@@ -255,6 +255,72 @@ async fn fetch_served(admin: Admin<'_>) -> Value {
     json!({ "coreVersions": core, "groups": groups, "resources": resources })
 }
 
+/// Shape errors of the fixture's `addons` allowlist: a non-empty `reason`
+/// and no overlap with an upstream group or group-version.
+fn addon_problems(upstream: &Value, addons: Option<&Map<String, Value>>) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (gv, addon) in addons.into_iter().flatten() {
+        let group = gv.split_once('/').map(|(g, _)| g);
+        let upstream_group = upstream["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| Some(g["name"].as_str().unwrap()) == group);
+        if group.is_none() || upstream["resources"].get(gv).is_some() || upstream_group {
+            failures.push(format!("addon {gv}: overlaps the upstream surface"));
+        }
+        if addon["reason"].as_str().is_none_or(|r| r.trim().is_empty()) {
+            failures.push(format!("addon {gv}: needs a non-empty `reason`"));
+        }
+    }
+    failures
+}
+
+/// Failures of the served add-on group-version `gv` (`rs`) against its
+/// recorded resources: none more, none less, the same compared fields.
+fn compare_addon(gv: &str, addon: &Value, rs: &Value) -> Vec<String> {
+    let mut failures = Vec::new();
+    let want = addon["resources"].as_object().unwrap();
+    let got = rs.as_object().unwrap();
+    let names: BTreeSet<&String> = want.keys().chain(got.keys()).collect();
+    for name in names {
+        let (Some(w), Some(g)) = (want.get(name), got.get(name)) else {
+            failures.push(if want.contains_key(name) {
+                format!("{gv}/{name}: the {gv} add-on is served without it")
+            } else {
+                format!("{gv}/{name}: served but not a resource of the {gv} add-on")
+            });
+            continue;
+        };
+        for f in COMPARED {
+            if w.get(f) != g.get(f) {
+                failures.push(format!(
+                    "{gv}/{name}: {f} differs from the {gv} add-on: served {}, recorded {}",
+                    g.get(f).unwrap_or(&Value::Null),
+                    w.get(f).unwrap_or(&Value::Null),
+                ));
+            }
+        }
+    }
+    failures
+}
+
+/// Adds the `/apis` group entry each served add-on group-version implies.
+fn add_addon_groups(want_groups: &mut BTreeMap<String, Value>, served_addons: &[(&str, &Value)]) {
+    for &(gv, addon) in served_addons {
+        let Some((group, version)) = gv.split_once('/') else {
+            continue;
+        };
+        let entry = want_groups.entry(group.to_owned()).or_insert_with(|| {
+            json!({ "name": group, "versions": [], "preferredVersion": addon["preferredVersion"] })
+        });
+        entry["versions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(version));
+    }
+}
+
 /// Failures of `served` against the fixture (empty: the gate passes).
 #[allow(clippy::too_many_lines)]
 fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>) -> Vec<String> {
@@ -338,20 +404,7 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
         }
     }
     let addons = fixture.get("addons").and_then(Value::as_object);
-    for (gv, addon) in addons.into_iter().flatten() {
-        let group = gv.split_once('/').map(|(g, _)| g);
-        let upstream_group = upstream["groups"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|g| Some(g["name"].as_str().unwrap()) == group);
-        if group.is_none() || up_res.contains_key(gv) || upstream_group {
-            failures.push(format!("addon {gv}: overlaps the upstream surface"));
-        }
-        if addon["reason"].as_str().is_none_or(|r| r.trim().is_empty()) {
-            failures.push(format!("addon {gv}: needs a non-empty `reason`"));
-        }
-    }
+    failures.extend(addon_problems(upstream, addons));
     let mut served_addons = Vec::new();
     for (gv, rs) in served_res {
         if let Some(addon) = addons
@@ -359,30 +412,7 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
             .filter(|_| !up_res.contains_key(gv))
         {
             // An expected RustKube add-on: served exactly as recorded.
-            let want = addon["resources"].as_object().unwrap();
-            let got = rs.as_object().unwrap();
-            let names: BTreeSet<&String> = want.keys().chain(got.keys()).collect();
-            for name in names {
-                match (want.get(name), got.get(name)) {
-                    (None, _) => failures.push(format!(
-                        "{gv}/{name}: served but not a resource of the {gv} add-on"
-                    )),
-                    (Some(_), None) => {
-                        failures.push(format!("{gv}/{name}: the {gv} add-on is served without it"))
-                    }
-                    (Some(w), Some(g)) => {
-                        for f in COMPARED {
-                            if w.get(f) != g.get(f) {
-                                failures.push(format!(
-                                    "{gv}/{name}: {f} differs from the {gv} add-on: served {}, recorded {}",
-                                    g.get(f).unwrap_or(&Value::Null),
-                                    w.get(f).unwrap_or(&Value::Null),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
+            failures.extend(compare_addon(gv, addon, rs));
             served_addons.push((gv.as_str(), addon));
             continue;
         }
@@ -435,18 +465,7 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
             json!({ "name": name, "versions": versions, "preferredVersion": preferred }),
         );
     }
-    for (gv, addon) in served_addons {
-        let Some((group, version)) = gv.split_once('/') else {
-            continue;
-        };
-        let entry = want_groups.entry(group.to_owned()).or_insert_with(|| {
-            json!({ "name": group, "versions": [], "preferredVersion": addon["preferredVersion"] })
-        });
-        entry["versions"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!(version));
-    }
+    add_addon_groups(&mut want_groups, &served_addons);
     let got_groups: BTreeMap<String, Value> = served["groups"]
         .as_array()
         .unwrap()

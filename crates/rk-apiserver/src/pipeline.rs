@@ -2129,7 +2129,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     .await?
             }
             Some(rev) => {
-                Box::pin(self.write_builtin_takeover::<K>(&name, &key, rev, value, &side)).await?
+                Box::pin(self.write_builtin_takeover::<K>(&name, &key, rev, &value, &side)).await?
             }
         };
         match written {
@@ -2190,7 +2190,7 @@ impl<S: KvStore> ApiPipeline<S> {
         name: &str,
         key: &str,
         rev: Revision,
-        value: Bytes,
+        value: &Bytes,
         side: &[BatchOp],
     ) -> ApiResult<Option<Revision>> {
         let mut expect = ExpectRev::Exact(rev);
