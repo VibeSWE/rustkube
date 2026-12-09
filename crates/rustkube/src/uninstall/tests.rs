@@ -434,3 +434,62 @@ fn protection_rules() {
         assert!(protected(Path::new(p)).is_none(), "{p}");
     }
 }
+
+#[test]
+fn args_and_json_shapes() {
+    assert!(parse(&["--bin".to_owned(), "rel".to_owned()]).is_err());
+    assert!(parse(&["--bin".to_owned()]).is_err());
+    assert!(parse(&["--frobnicate".to_owned()]).is_err());
+    let a = parse(&[
+        "--dry-run".to_owned(),
+        "--keep-data".to_owned(),
+        "--bin=/opt/rk/rustkube".to_owned(),
+    ])
+    .unwrap()
+    .unwrap();
+    assert!(a.dry_run && a.keep_data);
+    assert_eq!(a.bin, Some(pb("/opt/rk/rustkube")));
+    assert!(parse(&["-h".to_owned()]).unwrap().is_none());
+    let (layout, scan) = busy_host();
+    let p = plan(&layout, &scan, Options::default());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = report(&mut out, &mut err, true, true, &p, None, &[], &[]);
+    assert_eq!(code, 0);
+    let s = String::from_utf8(out).unwrap();
+    assert!(
+        s.starts_with("{\"ok\":true,\"command\":\"uninstall\",\"dry_run\":true"),
+        "{s}"
+    );
+    assert!(s.contains("{\"action\":\"kill-cgroup\",\"target\":\"/sys/fs/cgroup/rustkube\",\"status\":\"planned\"}"), "{s}");
+    // A failed step or anything left behind is exit 1.
+    let results: Vec<Result<(), String>> = p.steps.iter().map(|_| Err("x".to_owned())).collect();
+    let mut out = Vec::new();
+    assert_eq!(
+        report(
+            &mut out,
+            &mut err,
+            true,
+            false,
+            &p,
+            Some(&results),
+            &[],
+            &[]
+        ),
+        1
+    );
+    let mut out = Vec::new();
+    assert_eq!(
+        report(
+            &mut out,
+            &mut err,
+            false,
+            false,
+            &p,
+            None,
+            &[Step::RemoveFile(pb("/x"))],
+            &[]
+        ),
+        1
+    );
+}
