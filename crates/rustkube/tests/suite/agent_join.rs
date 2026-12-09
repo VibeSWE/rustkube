@@ -4905,13 +4905,14 @@ async fn pod_cidr_of(admin: &RemoteClient, name: &str) -> Option<String> {
 /// `/24` blocks of `--pod-cidr` (the server's the first, where its old
 /// host-local range started); the worker's network task, over the agent's
 /// own `system:node` mTLS identity, writes the default conflist over the
-/// worker's block (routes off: no netlink here); a block is reused only
-/// after its Node is deleted, and a podCIDR set at registration is kept.
+/// worker's block (routes off: no netlink here) and quiesces it while
+/// another Node collides (F-158); a block is reused only after its Node is
+/// deleted, and a podCIDR set at registration is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist() {
     use rk_informer::ShutdownController;
     use rustkube_server_single::node_network::{
-        Masquerade, NodeNetworkConfig, run as run_node_network,
+        ConflistMode, Masquerade, NodeNetworkConfig, run as run_node_network,
     };
 
     let dir = test_dir("ipam");
@@ -4943,7 +4944,7 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
         NodeNetworkConfig {
             node_name: "node-a".to_owned(),
             data_dir: data.clone(),
-            write_conflist: true,
+            conflist: ConflistMode::Follow,
             routes: false,
             masquerade: Masquerade::Off,
             // F-141: the conflist is written only for one node block of
@@ -4979,6 +4980,36 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
         data.join("cni/ipam").display().to_string()
     );
     assert_eq!(v["plugins"][1]["type"], "portmap");
+    // F-158: the RUNNING worker stops new CNI ADDs once another Node
+    // claims its block (its conflist removed, leases kept) and resumes
+    // once the collision is gone.
+    let mut ghost = Node::default();
+    ghost.metadata.name = "ghost".to_owned();
+    ghost.spec.pod_cidr = "10.244.1.0/24".to_owned();
+    ghost.spec.pod_cidrs = vec!["10.244.1.0/24".to_owned()];
+    admin
+        .create_typed(&ctx(), &Kube::new(ghost), &CreateOptions::default())
+        .await
+        .unwrap();
+    eventually("node-a quiesced", WAIT, || {
+        let p = conflist.clone();
+        async move { (!p.exists()).then_some(()) }
+    })
+    .await;
+    admin
+        .delete_typed::<Kube<Node>>(
+            &ctx(),
+            NamespaceScope::Cluster,
+            "ghost",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    eventually("node-a conflist rewritten", WAIT, || {
+        let p = conflist.clone();
+        async move { p.exists().then_some(()) }
+    })
+    .await;
     net.shutdown();
     task.await.unwrap();
 
