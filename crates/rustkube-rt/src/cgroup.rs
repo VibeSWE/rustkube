@@ -6,7 +6,7 @@
 //! to their children; container leaves hold processes only.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `memory.events.local` counters relevant to termination.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -88,20 +88,323 @@ pub fn read_cgroup_events(leaf: &Path) -> io::Result<CgroupEvents> {
     parse_cgroup_events(&s).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
 }
 
-/// Creates `dir` (if missing) and enables `+memory +pids` (and best-effort `+cpu`) for
-/// its children. Returns the controllers actually enabled.
+/// Creates `dir` (if missing) and enables `+memory +pids` — and `+cpu` when
+/// `dir`'s parent offers it ([`enable_cpu`], verified) — for its children.
+/// Returns the controllers actually enabled.
+///
+/// `cpu` NOT offered is not an error here: CPU-limited pods then fail with
+/// [`no_cpu_controller`], and the runtime reports the missing controller once
+/// at startup (`RK rt cgroup_cpu_unavailable`), never per pod.
 ///
 /// # Errors
-/// `mkdir` failure or `+memory +pids` could not be enabled.
+/// `mkdir` failure, `+memory +pids` could not be enabled, or `cpu` is offered
+/// but enabling it failed.
 pub fn prepare_delegating(dir: &Path) -> io::Result<String> {
     match std::fs::create_dir(dir) {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
         _ => {}
     }
-    let ctl = dir.join("cgroup.subtree_control");
+    let ctl = dir.join(SUBTREE_CONTROL);
     std::fs::write(&ctl, "+memory +pids")?;
-    let _ = std::fs::write(&ctl, "+cpu"); // best effort: host may not delegate cpu
+    match enable_cpu(&CgroupFs, dir) {
+        Ok(()) | Err(CpuBlocker::NotOffered { .. }) => {}
+        Err(e) => return Err(e.into()),
+    }
     Ok(std::fs::read_to_string(&ctl)?.trim().to_owned())
+}
+
+/// `cgroup.controllers`: the controllers a cgroup's parent hands down to it.
+pub const CONTROLLERS: &str = "cgroup.controllers";
+/// `cgroup.subtree_control`: the controllers a cgroup hands down to its children.
+pub const SUBTREE_CONTROL: &str = "cgroup.subtree_control";
+
+/// How often [`delegate_cpu`] re-runs when `cpu` vanished from the parent
+/// between its two writes (systemd withdraws `cpu` from a cgroup it manages
+/// once no unit needs it; it cannot any more once a child enabled `cpu` in
+/// its own `cgroup.subtree_control` — the kernel answers `EBUSY`).
+const CPU_ENABLE_ATTEMPTS: usize = 3;
+
+/// The cgroup v2 interface-file operations `cpu` delegation needs — a trait
+/// so the logic can be tested against a model of the kernel's top-down rule
+/// without root.
+pub trait ControlFiles {
+    /// Reads `<dir>/<name>`.
+    ///
+    /// # Errors
+    /// The file is missing or unreadable.
+    fn read(&self, dir: &Path, name: &str) -> io::Result<String>;
+    /// Writes `value` to `<dir>/<name>` (never creates it).
+    ///
+    /// # Errors
+    /// The kernel refused the write.
+    fn write(&self, dir: &Path, name: &str, value: &str) -> io::Result<()>;
+    /// Whether this process may write `<dir>/<name>` (`access(W_OK)`).
+    fn writable(&self, dir: &Path, name: &str) -> bool;
+}
+
+/// The real cgroup v2 filesystem: `O_NOFOLLOW` on the directory and the
+/// file, never `O_CREAT`, a fresh open (offset 0) per write.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CgroupFs;
+
+impl ControlFiles for CgroupFs {
+    fn read(&self, dir: &Path, name: &str) -> io::Result<String> {
+        read_at(&open_cgroup_dir(dir)?, name)
+    }
+
+    fn write(&self, dir: &Path, name: &str, value: &str) -> io::Result<()> {
+        write_at(&open_cgroup_dir(dir)?, name, value)
+    }
+
+    fn writable(&self, dir: &Path, name: &str) -> bool {
+        rustix::fs::access(dir.join(name), rustix::fs::Access::WRITE_OK).is_ok()
+    }
+}
+
+/// Why the `cpu` controller cannot be handed down to a cgroup's children.
+#[derive(Debug)]
+pub enum CpuBlocker {
+    /// `cpu` is not in `<dir>/cgroup.controllers`: `dir`'s parent does not
+    /// hand it down (it is not in the parent's `cgroup.subtree_control`).
+    NotOffered {
+        /// The cgroup that is not offered `cpu`.
+        dir: PathBuf,
+        /// Its `cgroup.controllers`.
+        controllers: String,
+    },
+    /// `cpu` is offered to `dir` but not enabled in its
+    /// `cgroup.subtree_control`, and this process may not write that file.
+    NotWritable {
+        /// The cgroup whose `cgroup.subtree_control` is read-only to us.
+        dir: PathBuf,
+    },
+    /// Reading or writing an interface file of `dir` failed.
+    Io {
+        /// The cgroup.
+        dir: PathBuf,
+        /// What was done (`read cgroup.controllers`, `write +cpu to cgroup.subtree_control`, …).
+        op: &'static str,
+        /// The error.
+        error: io::Error,
+    },
+    /// `+cpu` was accepted, yet `cpu` is not in `<dir>/cgroup.subtree_control`.
+    NotApplied {
+        /// The cgroup.
+        dir: PathBuf,
+        /// Its `cgroup.subtree_control` after the write.
+        subtree_control: String,
+    },
+}
+
+impl std::fmt::Display for CpuBlocker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotOffered { dir, controllers } => write!(
+                f,
+                "cpu is not in {}/{CONTROLLERS} (\"{controllers}\"): its parent does not hand \
+                 the cpu controller down",
+                dir.display()
+            ),
+            Self::NotWritable { dir } => write!(
+                f,
+                "cpu is not enabled in {}/{SUBTREE_CONTROL} and this user may not enable it",
+                dir.display()
+            ),
+            Self::Io { dir, op, error } => {
+                write!(f, "{op} in {}: {error}", dir.display())?;
+                if error.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error()) {
+                    f.write_str(
+                        " (a kernel with CONFIG_RT_GROUP_SCHED refuses cpu while real-time \
+                         tasks run outside the root cgroup)",
+                    )?;
+                }
+                Ok(())
+            }
+            Self::NotApplied {
+                dir,
+                subtree_control,
+            } => write!(
+                f,
+                "+cpu was accepted but {}/{SUBTREE_CONTROL} is still \"{subtree_control}\"",
+                dir.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CpuBlocker {}
+
+impl From<CpuBlocker> for io::Error {
+    fn from(b: CpuBlocker) -> Self {
+        let kind = match &b {
+            CpuBlocker::NotOffered { .. } => io::ErrorKind::Unsupported,
+            CpuBlocker::NotWritable { .. } => io::ErrorKind::PermissionDenied,
+            CpuBlocker::Io { error, .. } => error.kind(),
+            CpuBlocker::NotApplied { .. } => io::ErrorKind::Other,
+        };
+        Self::new(kind, b.to_string())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn cpu_io(dir: &Path, op: &'static str, error: io::Error) -> CpuBlocker {
+    CpuBlocker::Io {
+        dir: dir.to_path_buf(),
+        op,
+        error,
+    }
+}
+
+/// Enables `cpu` for the children of `dir` (`+cpu` in its
+/// `cgroup.subtree_control`) unless it already is, then re-reads the file to
+/// prove the write took effect. Only `dir` itself is written.
+///
+/// # Errors
+/// [`CpuBlocker::NotOffered`] when `dir`'s parent does not hand `cpu` down
+/// (also when `dir` has no `cgroup.controllers`, i.e. is not a cgroup), else
+/// the failed read / write, or [`CpuBlocker::NotApplied`].
+pub fn enable_cpu(fs: &impl ControlFiles, dir: &Path) -> Result<(), CpuBlocker> {
+    let enabled = fs
+        .read(dir, SUBTREE_CONTROL)
+        .map_err(|e| cpu_io(dir, "read cgroup.subtree_control", e))?;
+    if has_controller(&enabled, "cpu") {
+        return Ok(());
+    }
+    let offered = match fs.read(dir, CONTROLLERS) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(cpu_io(dir, "read cgroup.controllers", e)),
+    };
+    if !has_controller(&offered, "cpu") {
+        return Err(CpuBlocker::NotOffered {
+            dir: dir.to_path_buf(),
+            controllers: offered.trim().to_owned(),
+        });
+    }
+    fs.write(dir, SUBTREE_CONTROL, "+cpu")
+        .map_err(|e| cpu_io(dir, "write +cpu to cgroup.subtree_control", e))?;
+    let now = fs
+        .read(dir, SUBTREE_CONTROL)
+        .map_err(|e| cpu_io(dir, "re-read cgroup.subtree_control", e))?;
+    if has_controller(&now, "cpu") {
+        Ok(())
+    } else {
+        Err(CpuBlocker::NotApplied {
+            dir: dir.to_path_buf(),
+            subtree_control: now.trim().to_owned(),
+        })
+    }
+}
+
+/// Hands `cpu` down to the children of `dir` (the server's
+/// `--rt-cgroup-parent`), first enabling it in `dir`'s **parent** when the
+/// parent does not offer it yet, then verifying `cpu` is in
+/// `<dir>/cgroup.subtree_control`.
+///
+/// Why the parent: a cgroup can only enable what its parent hands down. The
+/// default parent is the cgroup root, where systemd lists `cpu` in
+/// `cgroup.subtree_control` only while some unit needs it (e.g. a lingering
+/// `user@.service`), so `+cpu` in `dir` alone fails with `ENOENT` on a host
+/// where no such unit runs. The root always offers `cpu`; enabling it there
+/// is what runc's cgroupfs driver does as well. Once `dir` has `cpu` in its
+/// own `cgroup.subtree_control`, the kernel refuses (`EBUSY`) to withdraw it
+/// from the parent, so it stays for the life of `dir`. Ancestors above the
+/// parent are never written.
+///
+/// Returns `Ok(false)` when `dir` has no `cgroup.subtree_control` (not a
+/// cgroup v2 directory — nothing to delegate), `Ok(true)` once `cpu` is
+/// enabled.
+///
+/// # Errors
+/// The [`CpuBlocker`] that kept `cpu` from `dir`'s children.
+pub fn delegate_cpu(fs: &impl ControlFiles, dir: &Path) -> Result<bool, CpuBlocker> {
+    let mut last = None;
+    for _ in 0..CPU_ENABLE_ATTEMPTS {
+        match fs.read(dir, SUBTREE_CONTROL) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(cpu_io(dir, "read cgroup.subtree_control", e)),
+            Ok(s) if has_controller(&s, "cpu") => return Ok(true),
+            Ok(_) => {}
+        }
+        let offered = fs
+            .read(dir, CONTROLLERS)
+            .map_err(|e| cpu_io(dir, "read cgroup.controllers", e))?;
+        if !has_controller(&offered, "cpu") {
+            // Only a cgroup parent (not the cgroup2 mount's own parent).
+            if let Some(parent) = dir.parent() {
+                if fs.read(parent, SUBTREE_CONTROL).is_ok() {
+                    enable_cpu(fs, parent)?;
+                }
+            }
+        }
+        match enable_cpu(fs, dir) {
+            Ok(()) => return Ok(true),
+            // systemd withdrew `cpu` from the parent between the two writes:
+            // seen as "not offered", or as the kernel's `ENOENT` for `+cpu`.
+            Err(e) if cpu_withdrawn(&e) => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| CpuBlocker::NotOffered {
+        dir: dir.to_path_buf(),
+        controllers: String::new(),
+    }))
+}
+
+fn cpu_withdrawn(e: &CpuBlocker) -> bool {
+    match e {
+        CpuBlocker::NotOffered { .. } => true,
+        CpuBlocker::Io { error, .. } => error.kind() == io::ErrorKind::NotFound,
+        CpuBlocker::NotWritable { .. } | CpuBlocker::NotApplied { .. } => false,
+    }
+}
+
+/// Read-only preflight of [`delegate_cpu`]: the blocker when it is certain
+/// to fail for `dir` (which need not exist yet), `None` when `cpu` is
+/// already delegated, can be, or nothing can be checked (no cgroup v2 files
+/// at `dir`'s parent).
+#[must_use]
+pub fn delegate_cpu_blocker(fs: &impl ControlFiles, dir: &Path) -> Option<CpuBlocker> {
+    if fs
+        .read(dir, SUBTREE_CONTROL)
+        .is_ok_and(|s| has_controller(&s, "cpu"))
+    {
+        return None;
+    }
+    let parent = dir.parent()?;
+    let offered = fs.read(parent, CONTROLLERS).ok()?;
+    if !has_controller(&offered, "cpu") {
+        return Some(CpuBlocker::NotOffered {
+            dir: parent.to_path_buf(),
+            controllers: offered.trim().to_owned(),
+        });
+    }
+    let enabled = fs.read(parent, SUBTREE_CONTROL).ok()?;
+    if !has_controller(&enabled, "cpu") && !fs.writable(parent, SUBTREE_CONTROL) {
+        return Some(CpuBlocker::NotWritable {
+            dir: parent.to_path_buf(),
+        });
+    }
+    None
+}
+
+/// Read-only check for a cgroup that only enables `cpu` in itself (an
+/// external runtime's `--cgroup-parent`): [`CpuBlocker::NotOffered`] when
+/// `dir` exists as a cgroup but is not offered `cpu`.
+#[must_use]
+pub fn cpu_offered_blocker(fs: &impl ControlFiles, dir: &Path) -> Option<CpuBlocker> {
+    if fs
+        .read(dir, SUBTREE_CONTROL)
+        .is_ok_and(|s| has_controller(&s, "cpu"))
+    {
+        return None;
+    }
+    let offered = fs.read(dir, CONTROLLERS).ok()?;
+    (!has_controller(&offered, "cpu")).then(|| CpuBlocker::NotOffered {
+        dir: dir.to_path_buf(),
+        controllers: offered.trim().to_owned(),
+    })
 }
 
 /// Leaf limits written by `rustkube-launch` before it joins the leaf.
@@ -665,6 +968,323 @@ mod tests {
         assert!(!has_controller("cpuset io memory pids", "cpu"));
         assert!(!has_controller("", "cpu"));
         assert_eq!(no_cpu_controller().kind(), io::ErrorKind::Unsupported);
+    }
+
+    /// A cgroup v2 tree modelling the kernel's top-down rule: a cgroup is
+    /// offered what its parent enables (the root is offered everything),
+    /// `+X` of an unoffered controller is `ENOENT`, `-X` while a child
+    /// enables `X` is `EBUSY`.
+    #[derive(Default)]
+    struct FakeTree {
+        /// path → enabled controllers (`cgroup.subtree_control`).
+        dirs: std::cell::RefCell<std::collections::BTreeMap<PathBuf, Vec<&'static str>>>,
+        root: PathBuf,
+        /// Directories whose `cgroup.subtree_control` is read-only to us.
+        read_only: Vec<PathBuf>,
+        /// Errno for every `+cpu` write into this directory.
+        fail_cpu: Option<(PathBuf, rustix::io::Errno)>,
+        /// `+cpu` into this directory "succeeds" without effect.
+        ignore_cpu: Option<PathBuf>,
+        /// Times "systemd" withdraws `cpu` from the root just before a
+        /// child's write (the race [`delegate_cpu`] retries).
+        withdraw_root_cpu: std::cell::Cell<u32>,
+        writes: std::cell::RefCell<Vec<(PathBuf, String)>>,
+    }
+
+    const ALL: &[&str] = &["cpuset", "cpu", "io", "memory", "pids"];
+
+    impl FakeTree {
+        /// `/cg` (root, enabling `root_enabled`) with `/cg/rk` (enabling `rk_enabled`).
+        fn new(root_enabled: &[&'static str], rk_enabled: &[&'static str]) -> Self {
+            let t = Self {
+                root: PathBuf::from("/cg"),
+                ..Self::default()
+            };
+            t.dirs
+                .borrow_mut()
+                .insert(PathBuf::from("/cg"), root_enabled.to_vec());
+            t.dirs
+                .borrow_mut()
+                .insert(PathBuf::from("/cg/rk"), rk_enabled.to_vec());
+            t
+        }
+
+        fn offered(&self, dir: &Path) -> Option<Vec<&'static str>> {
+            if dir == self.root {
+                return Some(ALL.to_vec());
+            }
+            self.dirs.borrow().get(dir.parent()?).cloned()
+        }
+
+        fn enabled(&self, dir: &Path) -> Vec<&'static str> {
+            self.dirs.borrow().get(dir).cloned().unwrap_or_default()
+        }
+
+        fn disable(&self, dir: &Path, c: &str) -> io::Result<()> {
+            let busy = self
+                .dirs
+                .borrow()
+                .iter()
+                .any(|(p, en)| p.parent() == Some(dir) && en.contains(&c));
+            if busy {
+                return Err(rustix::io::Errno::BUSY.into());
+            }
+            if let Some(en) = self.dirs.borrow_mut().get_mut(dir) {
+                en.retain(|x| *x != c);
+            }
+            Ok(())
+        }
+    }
+
+    impl ControlFiles for FakeTree {
+        fn read(&self, dir: &Path, name: &str) -> io::Result<String> {
+            if !self.dirs.borrow().contains_key(dir) {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            match name {
+                CONTROLLERS => Ok(self.offered(dir).unwrap_or_default().join(" ")),
+                SUBTREE_CONTROL => Ok(self.enabled(dir).join(" ")),
+                _ => Err(io::ErrorKind::NotFound.into()),
+            }
+        }
+
+        fn write(&self, dir: &Path, name: &str, value: &str) -> io::Result<()> {
+            assert_eq!(name, SUBTREE_CONTROL);
+            self.writes
+                .borrow_mut()
+                .push((dir.to_path_buf(), value.to_owned()));
+            if self.read_only.iter().any(|p| p == dir) {
+                return Err(rustix::io::Errno::ACCESS.into());
+            }
+            if dir != self.root && self.withdraw_root_cpu.get() > 0 {
+                self.withdraw_root_cpu.set(self.withdraw_root_cpu.get() - 1);
+                let root = self.root.clone();
+                self.disable(&root, "cpu")?;
+            }
+            for tok in value.split_ascii_whitespace() {
+                let (on, c) = tok.split_at(1);
+                let c = *ALL.iter().find(|x| **x == c).unwrap_or(&"?");
+                if on == "-" {
+                    self.disable(dir, c)?;
+                    continue;
+                }
+                if !self.offered(dir).is_some_and(|o| o.contains(&c)) {
+                    return Err(rustix::io::Errno::NOENT.into());
+                }
+                if c == "cpu" {
+                    if let Some((_, e)) = self.fail_cpu.as_ref().filter(|(p, _)| p == dir) {
+                        return Err((*e).into());
+                    }
+                    if self.ignore_cpu.as_deref() == Some(dir) {
+                        continue;
+                    }
+                }
+                if let Some(en) = self.dirs.borrow_mut().get_mut(dir) {
+                    if !en.contains(&c) {
+                        en.push(c);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn writable(&self, dir: &Path, _name: &str) -> bool {
+            !self.read_only.iter().any(|p| p == dir)
+        }
+    }
+
+    fn rk() -> &'static Path {
+        Path::new("/cg/rk")
+    }
+
+    #[test]
+    fn fake_tree_models_the_kernel_rule() {
+        let t = FakeTree::new(&["memory", "pids"], &[]);
+        // The root does not hand cpu down: +cpu in its child is ENOENT.
+        let e = t.write(rk(), SUBTREE_CONTROL, "+cpu").err();
+        assert_eq!(
+            e.and_then(|e| e.raw_os_error()),
+            Some(rustix::io::Errno::NOENT.raw_os_error())
+        );
+        t.write(Path::new("/cg"), SUBTREE_CONTROL, "+cpu")
+            .unwrap_or_else(|e| panic!("{e}"));
+        t.write(rk(), SUBTREE_CONTROL, "+cpu")
+            .unwrap_or_else(|e| panic!("{e}"));
+        // ...and cannot be withdrawn from the root while rk enables it.
+        let e = t.write(Path::new("/cg"), SUBTREE_CONTROL, "-cpu").err();
+        assert_eq!(
+            e.and_then(|e| e.raw_os_error()),
+            Some(rustix::io::Errno::BUSY.raw_os_error())
+        );
+    }
+
+    #[test]
+    fn cpu_already_delegated_writes_nothing() {
+        let t = FakeTree::new(&["cpu", "memory", "pids"], &["cpu", "memory", "pids"]);
+        assert_eq!(delegate_cpu(&t, rk()).ok(), Some(true));
+        assert!(t.writes.borrow().is_empty());
+        assert!(delegate_cpu_blocker(&t, rk()).is_none());
+    }
+
+    #[test]
+    fn cpu_offered_by_parent_is_enabled_in_dir_only() {
+        let t = FakeTree::new(&["cpu", "memory", "pids"], &["memory", "pids"]);
+        assert!(delegate_cpu_blocker(&t, rk()).is_none());
+        assert_eq!(delegate_cpu(&t, rk()).ok(), Some(true));
+        assert_eq!(
+            *t.writes.borrow(),
+            [(PathBuf::from("/cg/rk"), "+cpu".to_owned())]
+        );
+    }
+
+    #[test]
+    fn cpu_absent_at_root_is_enabled_in_the_parent_then_pinned() {
+        // The Fedora/systemd case: no unit needs cpu, so the root does not
+        // hand it down and `+cpu` in rk alone would be ENOENT.
+        let t = FakeTree::new(&["memory", "pids"], &["memory", "pids"]);
+        assert!(matches!(
+            enable_cpu(&t, rk()),
+            Err(CpuBlocker::NotOffered { .. })
+        ));
+        assert!(delegate_cpu_blocker(&t, rk()).is_none(), "root is writable");
+        assert_eq!(delegate_cpu(&t, rk()).ok(), Some(true));
+        assert!(t.enabled(rk()).contains(&"cpu"));
+        // systemd can no longer withdraw it from the root.
+        assert!(t.write(Path::new("/cg"), SUBTREE_CONTROL, "-cpu").is_err());
+        assert!(t.enabled(Path::new("/cg")).contains(&"cpu"));
+    }
+
+    #[test]
+    fn cpu_withdrawn_between_the_two_writes_is_retried() {
+        let t = FakeTree::new(&["memory", "pids"], &["memory", "pids"]);
+        t.withdraw_root_cpu.set(1);
+        assert_eq!(delegate_cpu(&t, rk()).ok(), Some(true));
+        // A root that never keeps cpu: give up after the bounded retries.
+        let t2 = FakeTree::new(&["memory", "pids"], &["memory", "pids"]);
+        t2.withdraw_root_cpu.set(u32::MAX);
+        let e = delegate_cpu(&t2, rk());
+        assert!(
+            matches!(&e, Err(CpuBlocker::Io { op, error, .. }) if op.starts_with("write +cpu") && error.kind() == io::ErrorKind::NotFound),
+            "{e:?}"
+        );
+        // Each attempt re-enabled cpu in the root first.
+        let root_writes = t2
+            .writes
+            .borrow()
+            .iter()
+            .filter(|(p, _)| p == Path::new("/cg"))
+            .count();
+        assert_eq!(root_writes, CPU_ENABLE_ATTEMPTS);
+    }
+
+    #[test]
+    fn cpu_not_offered_to_the_parent_fails_naming_the_parent() {
+        // rk-parent is a non-root cgroup (/cg/rk) whose own parent (/cg)
+        // does not offer cpu: never walk further up.
+        let t = FakeTree::new(&["memory", "pids"], &["memory", "pids"]);
+        t.dirs
+            .borrow_mut()
+            .insert(PathBuf::from("/cg/rk/p"), vec!["memory", "pids"]);
+        let p = Path::new("/cg/rk/p");
+        let pre = delegate_cpu_blocker(&t, p);
+        assert!(
+            matches!(&pre, Some(CpuBlocker::NotOffered { dir, .. }) if dir == rk()),
+            "{pre:?}"
+        );
+        let e = delegate_cpu(&t, p);
+        assert!(
+            matches!(&e, Err(CpuBlocker::NotOffered { dir, controllers }) if dir == rk() && controllers == "memory pids"),
+            "{e:?}"
+        );
+        assert!(
+            !t.enabled(Path::new("/cg")).contains(&"cpu"),
+            "root untouched"
+        );
+        let msg = e.err().map_or_else(String::new, |e| e.to_string());
+        assert!(msg.contains("/cg/rk/cgroup.controllers"), "{msg}");
+    }
+
+    #[test]
+    fn cpu_enable_failing_is_reported_with_errno() {
+        let mut t = FakeTree::new(&["cpu", "memory", "pids"], &["memory", "pids"]);
+        t.fail_cpu = Some((rk().to_path_buf(), rustix::io::Errno::INVAL));
+        let e = delegate_cpu(&t, rk());
+        let msg = e
+            .as_ref()
+            .err()
+            .map_or_else(String::new, ToString::to_string);
+        assert!(matches!(e, Err(CpuBlocker::Io { .. })), "{msg}");
+        assert!(
+            msg.contains("write +cpu") && msg.contains("RT_GROUP_SCHED"),
+            "{msg}"
+        );
+        let io: io::Error = delegate_cpu(&t, rk())
+            .err()
+            .map_or_else(|| io::Error::other("unexpected success"), Into::into);
+        assert_eq!(io.raw_os_error(), None);
+        assert_eq!(io.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn cpu_write_without_effect_is_not_applied() {
+        let mut t = FakeTree::new(&["cpu", "memory", "pids"], &["memory", "pids"]);
+        t.ignore_cpu = Some(rk().to_path_buf());
+        let e = delegate_cpu(&t, rk());
+        assert!(
+            matches!(&e, Err(CpuBlocker::NotApplied { subtree_control, .. }) if subtree_control == "memory pids"),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn cpu_not_enabled_in_a_read_only_parent_is_a_preflight_blocker() {
+        let mut t = FakeTree::new(&["memory", "pids"], &["memory", "pids"]);
+        t.read_only = vec![PathBuf::from("/cg")];
+        let pre = delegate_cpu_blocker(&t, rk());
+        assert!(
+            matches!(pre, Some(CpuBlocker::NotWritable { .. })),
+            "{pre:?}"
+        );
+        let e = delegate_cpu(&t, rk());
+        assert!(matches!(e, Err(CpuBlocker::Io { .. })), "{e:?}");
+        assert_eq!(
+            io::Error::from(CpuBlocker::NotWritable {
+                dir: PathBuf::new()
+            })
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn cpu_checks_skip_non_cgroup_dirs() {
+        let t = FakeTree::new(&["cpu"], &[]);
+        let nowhere = Path::new("/tmp/not-a-cgroup/rk");
+        assert_eq!(delegate_cpu(&t, nowhere).ok(), Some(false));
+        assert!(delegate_cpu_blocker(&t, nowhere).is_none());
+        assert!(cpu_offered_blocker(&t, nowhere).is_none());
+    }
+
+    #[test]
+    fn cpu_offered_blocker_checks_the_dir_itself() {
+        let t = FakeTree::new(&["memory", "pids"], &["memory", "pids"]);
+        let b = cpu_offered_blocker(&t, rk());
+        assert!(
+            matches!(&b, Some(CpuBlocker::NotOffered { dir, .. }) if dir == rk()),
+            "{b:?}"
+        );
+        let ok = FakeTree::new(&["cpu", "memory", "pids"], &[]);
+        assert!(cpu_offered_blocker(&ok, rk()).is_none());
+        assert!(t.writes.borrow().is_empty() && ok.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn prepare_delegating_outside_cgroupfs_still_succeeds() {
+        // A plain directory has no cgroup.controllers: cpu is "not offered",
+        // which prepare_delegating tolerates (reported once by rt startup).
+        let dir = ScratchDir::new("prep-deleg").unwrap_or_else(|e| panic!("{e}"));
+        let ctl = prepare_delegating(&dir.0.join("pod")).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!has_controller(&ctl, "cpu"), "{ctl}");
     }
 
     /// Launch-time limits through the pinned directory, as `LeafGuard::join` does.
