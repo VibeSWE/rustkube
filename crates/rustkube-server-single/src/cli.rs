@@ -111,7 +111,9 @@ Options:
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
   --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
                                a real runtime so pods reach the API, else 127.0.0.1:6443)
-  --advertise-host <HOST>      Host written into admin.kubeconfig server URL
+  --advertise-host <HOST>      Host written into admin.kubeconfig server URL (default: the
+                               bind IP, else 127.0.0.1; with agent join on all interfaces:
+                               the node IP, so `rustkube token create` prints a reachable URL)
   --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
   --no-metrics                 Disable dedicated metrics listener
   --node-name <NAME>           Kubernetes Node name (default: the host name with a real runtime,
@@ -486,6 +488,32 @@ fn apply_quickstart_defaults(
     // node listens on all interfaces; admin.kubeconfig still uses 127.0.0.1.
     if !given("--bind-addr") {
         state.cfg.bind_addr = QUICKSTART_BIND_ADDR;
+    }
+}
+
+/// Agent join (`--enable-agent-join` / `--bootstrap-token[-file]`) on a
+/// listener on all interfaces without `--advertise-host`: advertises the
+/// node IP (or, when that is loopback, the default-route address), so the
+/// admin kubeconfig, the startup banner and the `--join` URL of `rustkube
+/// token create` name an address other hosts reach; the API serving
+/// certificate names it too (`pki::apiserver_sans`). Without agent join the
+/// admin kubeconfig keeps `127.0.0.1`, which survives DHCP address changes.
+fn apply_join_advertise_default(state: &mut ParseState, seen: &[&str]) {
+    let bind = state.cfg.bind_addr.ip();
+    if state.cfg.agent_join.is_none()
+        || seen.contains(&"--advertise-host")
+        || !bind.is_unspecified()
+    {
+        return;
+    }
+    // An IPv4 wildcard listener never accepts an IPv6 address.
+    let usable =
+        |ip: &IpAddr| !ip.is_loopback() && !ip.is_unspecified() && (bind.is_ipv6() || ip.is_ipv4());
+    let ip = Some(state.cfg.node_ip)
+        .filter(usable)
+        .or_else(|| default_route_ip().filter(usable));
+    if let Some(ip) = ip {
+        state.cfg.advertise_host = Some(ip.to_string());
     }
 }
 
@@ -1264,6 +1292,9 @@ where
     }
 
     apply_quickstart_defaults(&mut state, &seen, &mut spawn_runtime, reseal);
+    if !reseal {
+        apply_join_advertise_default(&mut state, &seen);
+    }
     // An explicit `--cni-conf-dir` already cleared it.
     state.cfg.cni.default_config &= default_cni;
     let cmd = finalize_server_state(state, no_metrics, spawn_runtime)?;
@@ -2438,6 +2469,7 @@ mod tests {
             panic!("expected RunSingleNode");
         };
         assert_eq!(cfg.bind_addr, "127.0.0.1:7443".parse().unwrap());
+        assert_eq!(cfg.advertise_host(), "127.0.0.1");
         // Reseal never starts a runtime, so no default --spawn-runtime.
         assert!(
             parse_args([
@@ -2448,6 +2480,41 @@ mod tests {
             ])
             .is_ok_and(|c| matches!(c, Command::ResealEncryptionMarker(_)))
         );
+    }
+
+    /// Agent join advertises the node IP (kubeconfig, banner, `token
+    /// create`, serving-cert SAN); a plain single node stays on loopback.
+    #[test]
+    fn agent_join_advertises_the_node_ip() {
+        let run = |extra: &[&str]| {
+            let args = ["server", "--node-ip", "10.0.0.9"].iter().chain(extra);
+            let Command::RunSingleNode(cfg) = parse_args(args.copied()).unwrap() else {
+                panic!("expected RunSingleNode");
+            };
+            cfg
+        };
+        let token = ["--bootstrap-token", "abcdef.0123456789abcdef"];
+        for join in [&["--enable-agent-join"][..], &token[..]] {
+            let cfg = run(join);
+            assert_eq!(cfg.bind_addr, QUICKSTART_BIND_ADDR);
+            assert_eq!(cfg.advertise_host.as_deref(), Some("10.0.0.9"));
+            assert_eq!(cfg.server_authority(6443), "10.0.0.9:6443");
+            let (_, ips) = crate::pki::apiserver_sans(&cfg);
+            assert!(ips.contains(&IpAddr::from([10, 0, 0, 9])), "{ips:?}");
+            assert!(ips.contains(&IpAddr::from([127, 0, 0, 1])), "{ips:?}");
+        }
+        // Without agent join the admin kubeconfig stays on loopback.
+        let cfg = run(&[]);
+        assert!(cfg.advertise_host.is_none());
+        assert_eq!(cfg.server_authority(6443), "127.0.0.1:6443");
+        // Explicit --advertise-host or a specific --bind-addr win.
+        let cfg = run(&["--enable-agent-join", "--advertise-host", "cp.lan"]);
+        assert_eq!(cfg.advertise_host.as_deref(), Some("cp.lan"));
+        let cfg = run(&["--enable-agent-join", "--bind-addr", "127.0.0.1:6443"]);
+        assert!(cfg.advertise_host.is_none());
+        let cfg = run(&["--enable-agent-join", "--bind-addr", "10.0.0.9:6443"]);
+        assert!(cfg.advertise_host.is_none());
+        assert_eq!(cfg.server_authority(6443), "10.0.0.9:6443");
     }
 
     #[test]
