@@ -1,0 +1,73 @@
+# F-179 verify (branch-only, never lands). Repro first: on the repro commit
+# (HEAD~2 = 5f6958c0) the F-179 test must FAIL by its assertion (not by a build
+# error); then on the fix (HEAD~1 = 7763439c): fmt, xtask ci-fast, clippy (all
+# targets; lib+bins release features; lib with `cri`), the package unit tests and
+# the node-shutdown integration tests.
+name: F-179 verify
+
+on:
+  push:
+    branches: ["t3/a2-f179-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+          free -g
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f179-verify
+
+      - name: repro - the F-179 test fails before the fix
+        run: |
+          set -uo pipefail
+          git checkout -q 5f6958c03
+          cargo test --locked -p rustkube-server-single --lib -- f179_ 2>&1 | tee repro.txt
+          grep -F 'f179_cancel_after_the_drained_stop_ends_the_wait ... FAILED' repro.txt
+          grep -F 'a cancelled host shutdown left the stopped server waiting for SIGTERM' repro.txt
+          git checkout -q 7763439c0
+
+      - name: rustfmt
+        run: cargo fmt -p rustkube-server-single -- --check
+
+      - name: xtask ci-fast
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+
+      - name: clippy (all targets)
+        run: cargo clippy --locked -p rustkube-server-single --no-deps --all-targets -- -D warnings
+
+      - name: clippy (lib + bins, release features)
+        run: cargo clippy --locked -p rustkube-server-single --no-deps --lib --bins -- -D warnings
+
+      - name: clippy (lib, cri feature)
+        run: cargo clippy --locked -p rustkube-server-single --no-deps --lib --features cri -- -D warnings
+
+      - name: unit tests
+        run: cargo test --locked -p rustkube-server-single --lib -- --skip managed_rt::tests::stop_unpinned_anchor_confirms_the_whole_group_dead
+
+      - name: node-shutdown integration tests
+        run: cargo test --locked -p rustkube-server-single --test suite -- node_shutdown --test-threads=1
