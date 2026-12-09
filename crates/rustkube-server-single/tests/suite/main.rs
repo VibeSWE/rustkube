@@ -227,6 +227,8 @@ mod https_issuer_coredns;
 mod impersonation_negative;
 mod json_patch_audit2;
 mod metrics_api;
+// Graceful node shutdown through the shipped path (fake runtime, channel source).
+mod node_shutdown;
 mod pod_logs;
 mod psa_conformance;
 mod rbac_semantics;

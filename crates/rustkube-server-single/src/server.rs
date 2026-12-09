@@ -255,6 +255,48 @@ where
             .map_err(|e| err_kubelet(format!("tear down pods of the owned runtime: {e}")))
     }
 
+    /// Arms graceful node shutdown over systemd-logind for a real runtime
+    /// (never the fake one). `release_after_drain == false` (the server owns
+    /// a managed runtime): the inhibitor lock is kept until the server has
+    /// fully stopped that runtime too (`entry.rs`).
+    fn arm_node_shutdown(
+        &self,
+        release_after_drain: bool,
+    ) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        #[cfg(target_os = "linux")]
+        {
+            fn logind(
+                cfg: &rk_kubelet::KubeletConfig,
+            ) -> Box<dyn rk_kubelet::node_shutdown::ShutdownSource> {
+                Box::new(rk_kubelet::logind::LogindShutdownSource::new(
+                    rk_kubelet::logind::LogindOptions::for_budget(cfg.node_shutdown.total()),
+                ))
+            }
+            match self {
+                Self::Rt(k) => k.start_node_shutdown(logind(k.config()), release_after_drain),
+                Self::Fake(..) => None,
+                #[cfg(feature = "cri")]
+                Self::Cri(k) => k.start_node_shutdown(logind(k.config()), release_after_drain),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = release_after_drain;
+            None
+        }
+    }
+
+    /// [`ServerHandle::arm_fake_node_shutdown`].
+    fn arm_fake_node_shutdown(
+        &self,
+        source: Box<dyn rk_kubelet::node_shutdown::ShutdownSource>,
+    ) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        match self {
+            Self::Fake(k, _) => k.start_node_shutdown(source, true),
+            _ => None,
+        }
+    }
+
     fn fake_handles(&self) -> Option<&FakeKubeletHandles> {
         if let Self::Fake(_, h) = self {
             Some(h)
@@ -438,6 +480,9 @@ where
     /// sandbox down first. By default the managed runtime is detached from
     /// instead and every pod keeps running.
     owns_runtime: bool,
+    /// Graceful node shutdown (`--shutdown-grace-period`; `None` when off,
+    /// without a kubelet, or with the fake runtime).
+    node_shutdown: Option<rk_kubelet::node_shutdown::NodeShutdownHandle>,
     bg_shutdown: ShutdownController,
     bg_tasks: Vec<JoinHandle<()>>,
     /// In-process add-ons (`rk-controller-manager`, `rk-proxy`).
@@ -1356,6 +1401,9 @@ where
             bg_shutdown.signal(),
             bringup_ctl.signal(),
         ));
+        let node_shutdown = kubelet
+            .as_ref()
+            .and_then(|k| k.arm_node_shutdown(config.managed_runtime.is_none()));
         return Ok(ServerHandle {
             data_dir: config.data_dir,
             kubeconfig_path,
@@ -1381,6 +1429,7 @@ where
             kubelet,
             kubelet_endpoint,
             owns_runtime,
+            node_shutdown,
             bg_shutdown,
             bg_tasks,
             addons: Addons::none(),
@@ -1717,6 +1766,9 @@ where
     pipeline.mark_ready();
 
     let boot_duration = boot_started.elapsed();
+    let node_shutdown = kubelet
+        .as_ref()
+        .and_then(|k| k.arm_node_shutdown(config.managed_runtime.is_none()));
     Ok(ServerHandle {
         data_dir: config.data_dir,
         kubeconfig_path,
@@ -1742,6 +1794,7 @@ where
         kubelet,
         kubelet_endpoint,
         owns_runtime,
+        node_shutdown,
         bg_shutdown,
         bg_tasks,
         addons,
@@ -1954,6 +2007,28 @@ where
     /// [`ServerError`] if storage or kubelet/addon shutdown fails.
     pub async fn shutdown(self) -> Result<(), ServerError> {
         Box::pin(self.shutdown_inner()).await
+    }
+
+    /// Graceful node shutdown, when armed (`--shutdown-grace-period` with a
+    /// real runtime): its phase, drain notification and inhibitor lock.
+    #[must_use]
+    pub fn node_shutdown(&self) -> Option<&rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        self.node_shutdown.as_ref()
+    }
+
+    /// Arms graceful node shutdown on a FAKE-runtime kubelet with a
+    /// caller-driven `source` (tests announce `PrepareForShutdown` through a
+    /// [`rk_kubelet::node_shutdown::ChannelShutdownSource`] instead of
+    /// logind). `None` for real runtimes (they arm logind at start), without
+    /// a kubelet, or when the configured grace period is zero.
+    #[must_use]
+    pub fn arm_fake_node_shutdown(
+        &self,
+        source: Box<dyn rk_kubelet::node_shutdown::ShutdownSource>,
+    ) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        self.kubelet
+            .as_deref()
+            .and_then(|k| k.arm_fake_node_shutdown(source))
     }
 
     /// [`Self::shutdown`] that also tears every pod's runtime state down
@@ -2497,6 +2572,7 @@ async fn start_ha_control_plane(
         kubelet: None,
         kubelet_endpoint: None,
         owns_runtime,
+        node_shutdown: None,
         bg_shutdown,
         bg_tasks,
         addons: Addons::none(),
@@ -4345,6 +4421,7 @@ fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> Kub
     kcfg.kubernetes_service_host = Some(config.kubernetes_service_ip().to_string());
     kcfg.kubernetes_service_port = Some(443);
     kcfg.eviction = config.eviction.clone();
+    kcfg.node_shutdown = config.node_shutdown.clone();
     kcfg
 }
 
