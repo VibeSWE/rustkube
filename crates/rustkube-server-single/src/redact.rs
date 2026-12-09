@@ -14,36 +14,38 @@ use std::borrow::Cow;
 /// Replaces a redacted credential (URL userinfo or query).
 pub const REDACTED: &str = "REDACTED";
 
-/// `value` with any URL userinfo (everything before the last `@` after an
-/// optional `scheme://`) and query (after `?`) replaced by [`REDACTED`], for
-/// echoing ONE config value in an error. Borrowed when nothing is redacted;
-/// idempotent.
+/// `value` with the UNION of its possible URL userinfo (everything before the
+/// last `@` after an optional `scheme://`; a password may itself contain `@`,
+/// `/`, `?` or `#`) and query (everything after the first `?`) replaced by
+/// [`REDACTED`], for echoing ONE config value in an error. When the first `?`
+/// comes before the last `@` (an `@` inside the query, or a `?` inside the
+/// password) the two overlap and everything after `scheme://` is redacted
+/// (F-174: `https://h/p?e=a@b&token=SECRET` never keeps `token=SECRET`).
+/// Borrowed when nothing is redacted; idempotent.
 #[must_use]
 pub fn redact_value(value: &str) -> Cow<'_, str> {
     let (scheme, rest) = match value.find("://") {
         Some(i) => value.split_at(i + 3),
         None => ("", value),
     };
-    // Last `@`: a password may itself contain `@`, `/`, `?` or `#`.
-    let after_user = rest
-        .rfind('@')
-        .map_or(rest, |at| rest.get(at + 1..).unwrap_or(""));
-    let had_user = after_user.len() != rest.len();
-    let (host_path, had_query) = match after_user.find('?') {
-        Some(q) => (after_user.get(..q).unwrap_or(""), true),
-        None => (after_user, false),
-    };
-    if !had_user && !had_query {
+    let (at, q) = (rest.rfind('@'), rest.find('?'));
+    if at.is_none() && q.is_none() {
         return Cow::Borrowed(value);
     }
     let mut out = String::with_capacity(value.len());
     out.push_str(scheme);
-    if had_user {
+    if matches!((at, q), (Some(at), Some(q)) if q < at) {
+        out.push_str(REDACTED);
+        return Cow::Owned(out);
+    }
+    let host_start = at.map_or(0, |at| at + 1);
+    let host_end = q.unwrap_or(rest.len());
+    if at.is_some() {
         out.push_str(REDACTED);
         out.push('@');
     }
-    out.push_str(host_path);
-    if had_query {
+    out.push_str(rest.get(host_start..host_end).unwrap_or(""));
+    if q.is_some() {
         out.push('?');
         out.push_str(REDACTED);
     }
@@ -51,12 +53,20 @@ pub fn redact_value(value: &str) -> Cow<'_, str> {
 }
 
 /// Whether `tok` (one whitespace/quote-delimited word of a message) looks
-/// like a credential-bearing URL: `scheme://…@…` or `scheme://…?…`, or a
-/// schemeless `user:password@host`.
+/// like a credential-bearing URL: `scheme://…@…` or `scheme://…?…`, a
+/// schemeless `user:password@host`, or (F-174) a schemeless query URL
+/// `host[/path]?key=value` (a `.`, `/` or `:` before the first `?` and an
+/// `=` after it), whatever `@` the query holds.
 fn is_secret_bearing(tok: &str) -> bool {
     let at = tok.rfind('@');
     if tok.contains("://") {
         return at.is_some() || tok.contains('?');
+    }
+    if tok
+        .split_once('?')
+        .is_some_and(|(before, after)| before.contains(['.', '/', ':']) && after.contains('='))
+    {
+        return true;
     }
     at.and_then(|at| tok.get(..at))
         .is_some_and(|u| u.contains(':'))
@@ -77,7 +87,7 @@ fn is_word_boundary(c: char, prev: Option<char>) -> bool {
 /// passed through [`redact_value`]. Borrowed when nothing is redacted.
 #[must_use]
 pub fn redact_text(msg: &str) -> Cow<'_, str> {
-    if !msg.contains('@') && !msg.contains("://") {
+    if !msg.contains('@') && !msg.contains("://") && !msg.contains('?') {
         return Cow::Borrowed(msg);
     }
     let mut out = String::with_capacity(msg.len());
@@ -191,6 +201,42 @@ mod tests {
         assert!(!redact_text(&m).contains("ANARY-7f3a"), "{m}");
     }
 
+    /// F-174 (Savant S-2): an `@` inside the query used to end the userinfo
+    /// scan and leave the rest of the query, token included, in clear.
+    #[test]
+    fn query_holding_an_at_sign_never_leaks_the_token() {
+        for (input, want) in [
+            ("https://h/p?e=a@b&token=RKCANARY-7f3a", "https://REDACTED"),
+            ("https://u:x?y@h/p", "https://REDACTED"),
+            ("h.example/p?e=a@b&token=RKCANARY-7f3a", "REDACTED"),
+            (
+                "reg.example/v2?token=RKCANARY-7f3a",
+                "reg.example/v2?REDACTED",
+            ),
+        ] {
+            let got = redact_value(input);
+            assert_eq!(got, want, "{input}");
+            assert!(!got.contains(C), "{input}: {got}");
+            assert_eq!(redact_value(&got), got, "idempotent: {input}");
+        }
+        // The stderr backstop catches both shapes inside any message,
+        // schemeless ones included.
+        for url in [
+            "https://h/p?e=a@b&token=RKCANARY-7f3a",
+            "h.example/p?e=a@b&token=RKCANARY-7f3a",
+            "reg.example/v2?token=RKCANARY-7f3a",
+        ] {
+            for m in [
+                format!("bad value {url} here"),
+                format!("bad value {url:?}"),
+                serde_json::json!({ "message": url }).to_string(),
+            ] {
+                let r = redact_text(&m);
+                assert!(!r.contains(C), "{m} -> {r}");
+            }
+        }
+    }
+
     #[test]
     fn redact_text_leaves_ordinary_messages_alone() {
         for m in [
@@ -198,6 +244,8 @@ mod tests {
             "unit rustkube@node.service failed; mail ops@example.com",
             "--initial-cluster entry \"1=127.0.0.1:7001\" is bad",
             "see https://kubernetes.io/docs/x for details",
+            "unknown flag --foo? did you mean --foo-bar?",
+            "is x=1? no",
         ] {
             assert!(matches!(redact_text(m), Cow::Borrowed(_)), "{m}");
         }
