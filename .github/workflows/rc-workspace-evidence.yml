@@ -64,6 +64,11 @@ jobs:
           n = 6
           shards = [{"id": f"s{i}", "crates": " ".join(rest[i::n]), "jobs": 4, "threads": 4} for i in range(n)]
           shards += [{"id": h, "crates": h, "jobs": 2, "threads": 2} for h in heavy if h in names]
+          import os
+          only = "../harness/.github/rc-ws-only.txt"
+          if os.path.exists(only):  # rerun list: "<crate> <build-jobs> <test-threads> [tag]" per line, each alone
+              rows = [l.split() for l in open(only) if l.strip() and not l.startswith("#")]
+              shards = [{"id": (r[0] + "-" + r[3]) if len(r) > 3 else r[0], "crates": r[0], "jobs": int(r[1]), "threads": int(r[2])} for r in rows]
           print("shards=" + json.dumps(shards))
           EOF
 
@@ -88,6 +93,8 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           sudo mkdir -p /mnt/target && sudo chown "$(id -u):$(id -g)" /mnt/target
+          # 16 GB swap so a heavy suite slows down instead of OOM-killing the runner agent (rk-apiserver lost the runner).
+          sudo fallocate -l 16G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap -q /mnt/swapfile && sudo swapon /mnt/swapfile
           df -h / /mnt; free -m
       - uses: actions/checkout@v4
         with:

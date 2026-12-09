@@ -1,0 +1,6 @@
+# rc5 2e342b1e reruns after run 48361637425
+rk-apiserver 1 1
+rk-raft-store 4 1 r1
+rk-raft-store 4 4 r2
+rk-controller-manager 4 2 r1
+rk-controller-manager 4 4 r2
