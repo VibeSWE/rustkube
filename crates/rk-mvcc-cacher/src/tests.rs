@@ -3318,3 +3318,211 @@ fn pin_table_min_expiry_matches_full_scan_reference() {
         }
     }
 }
+
+// ---------------------------------------------------------------- F-106
+// History kept alive past the ring by pinned snapshots, and queued watch
+// events, stay within small injected budgets; pinned history is released on
+// unpin, lease expiry and the end of a WatchList initial stream.
+
+/// One ring eviction's charge for `put(s, "/other", "x")` (key, value, prev).
+const F106_EVICTION: usize = DELTA_OVERHEAD_BYTES + 6 + 1 + 1;
+
+fn f106_store(retained: usize) -> (MvccCacher, Arc<Manual>) {
+    manual_store(MvccConfig {
+        ring_max_events: 4,
+        pin_capacity: 4,
+        pin_ttl_ns: 1_000,
+        retained_history_max_bytes: retained,
+        ..MvccConfig::default()
+    })
+}
+
+#[test]
+fn f106_retained_history_over_budget_revokes_the_oldest_lease() {
+    let budget = 10 * F106_EVICTION;
+    let (s, _clock) = f106_store(budget);
+    for i in 0..4 {
+        put(&s, &format!("/i/{i}"), "v");
+    }
+    let snap = s.list_page_counted(b"/i/", None, 1, None).unwrap();
+    put(&s, "/other", "x");
+    // Within budget the lease survives eviction past its revision (F-075).
+    for _ in 0..5 {
+        put(&s, "/other", "x");
+    }
+    assert!(s.compacted_revision() > snap.page.rev);
+    let st = s.stats();
+    assert!(st.retained_history_bytes > 0, "{st:?}");
+    assert!(st.retained_history_bytes <= budget, "{st:?}");
+    assert_eq!(st.retained_history_releases, 0);
+    let page2 = s
+        .list_page_counted(
+            b"/i/",
+            snap.page.continue_after.as_deref(),
+            1,
+            Some(snap.page.rev),
+        )
+        .unwrap();
+    assert_eq!(page2.page.rev, snap.page.rev);
+    // Every later write keeps the retained history within budget; once it
+    // would exceed it the lease is revoked and its tree freed.
+    for _ in 0..32 {
+        put(&s, "/other", "x");
+        let st = s.stats();
+        assert!(st.retained_history_bytes <= budget, "{st:?}");
+    }
+    let st = s.stats();
+    assert_eq!(st.retained_history_releases, 1, "{st:?}");
+    assert_eq!(st.retained_history_bytes, 0, "{st:?}");
+    assert_eq!(st.pins, 0);
+    assert!(is_410(s.list_page_counted(
+        b"/i/",
+        page2.page.continue_after.as_deref(),
+        1,
+        Some(page2.page.rev),
+    )));
+}
+
+#[test]
+fn f106_retained_history_is_released_on_unpin_and_lease_expiry() {
+    let (s, clock) = f106_store(1 << 20);
+    for i in 0..4 {
+        put(&s, &format!("/i/{i}"), "v");
+    }
+    let a = s.list_page_counted(b"/i/", None, 1, None).unwrap();
+    for _ in 0..8 {
+        put(&s, "/other", "x");
+    }
+    assert!(s.stats().retained_history_bytes > 0);
+    s.unpin(a.page.rev);
+    assert_eq!(s.stats().retained_history_bytes, 0, "released on unpin");
+
+    let b = s.list_page_counted(b"/i/", None, 1, None).unwrap();
+    for _ in 0..8 {
+        put(&s, "/other", "x");
+    }
+    assert!(s.compacted_revision() > b.page.rev);
+    assert!(s.stats().retained_history_bytes > 0);
+    clock.0.store(10_000, Ordering::SeqCst);
+    let st = s.stats();
+    assert_eq!(st.retained_history_bytes, 0, "released on expiry: {st:?}");
+    assert_eq!(st.retained_history_releases, 0, "nothing revoked");
+    assert_eq!(st.pins, 0);
+}
+
+/// Drain a WatchList cursor's initial events: `Ok(n)` added before the
+/// end-of-initial-events bookmark, or the error it failed with.
+fn f106_drain_initial(w: &mut MvccWatch) -> Result<usize, StoreError> {
+    let mut added = 0;
+    loop {
+        match w.try_next()? {
+            Some(WatchEvent::Added { .. }) => added += 1,
+            Some(WatchEvent::Bookmark {
+                initial_events_end: true,
+                ..
+            }) => return Ok(added),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn f106_watch_list_snapshot_is_released_at_the_end_of_its_initial_stream() {
+    let (s, _clock) = f106_store(1 << 20);
+    for i in 0..200 {
+        put(&s, &format!("/w/{i:03}"), "v");
+    }
+    let mut w = s.watch_list(b"/w/").unwrap();
+    for _ in 0..8 {
+        put(&s, "/other", "x");
+    }
+    assert!(s.stats().retained_history_bytes > 0);
+    assert_eq!(f106_drain_initial(&mut w), Ok(200));
+    let st = s.stats();
+    assert_eq!(st.retained_history_bytes, 0, "{st:?}");
+    assert_eq!(st.watchlist_snapshot_revisions, 0);
+    assert_eq!(w.try_next().unwrap(), None, "the cursor stays live");
+}
+
+#[test]
+fn f106_watch_list_snapshot_over_budget_fails_the_cursor_with_a_retryable_503() {
+    let budget = 10 * F106_EVICTION;
+    let (s, _clock) = f106_store(budget);
+    for i in 0..200 {
+        put(&s, &format!("/w/{i:03}"), "v");
+    }
+    let mut w = s.watch_list(b"/w/").unwrap();
+    // Start streaming (one batch is buffered), then outgrow the budget.
+    assert!(matches!(
+        w.try_next().unwrap(),
+        Some(WatchEvent::Added { .. })
+    ));
+    for _ in 0..32 {
+        put(&s, "/other", "x");
+        assert!(s.stats().retained_history_bytes <= budget);
+    }
+    let st = s.stats();
+    assert_eq!(st.retained_history_releases, 1, "{st:?}");
+    assert_eq!(st.retained_history_bytes, 0, "{st:?}");
+    assert_eq!(
+        f106_drain_initial(&mut w),
+        Err(StoreError::Transient(watch::WATCHLIST_SNAPSHOT_EVICTED))
+    );
+    assert!(w.is_failed());
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
+    // A fresh WatchList at the head streams again.
+    let mut again = s.watch_list(b"/w/").unwrap();
+    assert_eq!(f106_drain_initial(&mut again), Ok(200));
+}
+
+#[test]
+fn f106_watch_buffer_budget_overflows_slow_watchers_without_blocking_writers() {
+    // One queued `put(s, "/q/k", "v")` event: key, value, prev.
+    let event = DELTA_OVERHEAD_BYTES + 4 + 1 + 1;
+    let budget = 6 * event;
+    // The default ring keeps every revision: overflow is the buffer budget's
+    // retryable 503, never a compacted 410.
+    let (s, _clock) = manual_store(MvccConfig {
+        watch_buffer_max_bytes: budget,
+        ..MvccConfig::default()
+    });
+    let slow = || {
+        s.subscribe_with(
+            b"/q/",
+            s.current_revision(),
+            WatchOptions {
+                queue_capacity: 1000,
+                bookmarks: false,
+            },
+        )
+        .unwrap()
+    };
+    let (mut a, mut b) = (slow(), slow());
+    put(&s, "/q/k", "v");
+    assert!(s.stats().watch_buffer_bytes > 0);
+    for _ in 0..16 {
+        put(&s, "/q/k", "v");
+        let st = s.stats();
+        assert!(st.watch_buffer_bytes <= budget, "{st:?}");
+    }
+    for w in [&mut a, &mut b] {
+        let mut delivered = 0;
+        let err = loop {
+            match w.try_next() {
+                Ok(Some(_)) => delivered += 1,
+                Ok(None) => panic!("a watcher over the shared budget must overflow"),
+                Err(e) => break e,
+            }
+        };
+        assert!(delivered <= 6, "{delivered}");
+        assert_eq!(err, StoreError::Transient(rk_store_api::WATCH_OVERFLOWED));
+    }
+    drop((a, b));
+    assert_eq!(s.stats().watch_buffer_bytes, 0);
+    // The budget is free again: a new watcher receives every event.
+    let mut c = slow();
+    let last = put(&s, "/q/k", "v");
+    assert!(
+        matches!(c.try_next().unwrap(), Some(WatchEvent::Modified { entry, .. }) if entry.mod_rev == last)
+    );
+}
