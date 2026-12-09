@@ -31,25 +31,34 @@ pub const DEFAULT_MAX_OBJECTS_PER_GVR: usize = 100_000;
 /// tuning limit).
 pub const MAX_SOURCE_RATE: u32 = 10_000;
 
+/// Lower bound of `--source-qps`: one source `GET` per 1000 s (F-054). Keeps
+/// the pacer's emission interval (`1 / qps`, at most 1000 s) and burst window
+/// (`burst / qps`, at most ~116 days) far inside `Duration` / `Instant` range,
+/// so a typo such as `1e-20` (an interval past `Duration::MAX`) or `5e-324`
+/// (an infinite one) is refused as a config error instead of panicking the
+/// mirror at startup.
+pub const MIN_SOURCE_QPS: f64 = 0.001;
+
 /// Client-side pacing of every source `GET` (discovery, get, list page and
 /// watch open): `qps` sustained requests per second with bursts of up to
 /// `burst` back-to-back requests. Bounds the load the first sync (one paged
 /// `LIST` per GVR) puts on a co-resident K3s etcd.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct SourceRateLimit {
-    /// Sustained requests per second (finite, `> 0`, `<= MAX_SOURCE_RATE`).
+    /// Sustained requests per second (`MIN_SOURCE_QPS..=MAX_SOURCE_RATE`).
     pub qps: f64,
     /// Requests allowed back-to-back before pacing (`1..=MAX_SOURCE_RATE`).
     pub burst: u32,
 }
 
 impl SourceRateLimit {
-    /// Validates `qps` and `burst` (fail closed on NaN, infinity, zero or
-    /// out-of-range values).
+    /// Validates `qps` and `burst` (fail closed on NaN, infinity, zero,
+    /// below-[`MIN_SOURCE_QPS`] or out-of-range values).
     pub fn new(qps: f64, burst: u32) -> Result<Self, MirrorError> {
-        if !qps.is_finite() || qps <= 0.0 || qps > f64::from(MAX_SOURCE_RATE) {
+        if !(MIN_SOURCE_QPS..=f64::from(MAX_SOURCE_RATE)).contains(&qps) {
             return Err(MirrorError::config(format!(
-                "--source-qps must be a finite number in (0, {MAX_SOURCE_RATE}], got {qps}"
+                "--source-qps must be a finite number in [{MIN_SOURCE_QPS}, {MAX_SOURCE_RATE}], \
+                 got {qps}"
             )));
         }
         if burst == 0 || burst > MAX_SOURCE_RATE {
@@ -74,7 +83,14 @@ struct Pacer {
 
 impl Pacer {
     fn new(limit: SourceRateLimit) -> Self {
-        let per_request = Duration::from_secs_f64(1.0 / limit.qps);
+        // `SourceRateLimit`'s fields are public: clamp again so a value that
+        // bypassed `SourceRateLimit::new` can never panic `from_secs_f64`.
+        let qps = if limit.qps.is_nan() {
+            MIN_SOURCE_QPS
+        } else {
+            limit.qps.clamp(MIN_SOURCE_QPS, f64::from(MAX_SOURCE_RATE))
+        };
+        let per_request = Duration::from_secs_f64(1.0 / qps);
         Self {
             per_request,
             window: per_request.saturating_mul(limit.burst),
@@ -396,6 +412,29 @@ mod tests {
         // Once the backlog has drained, the next request goes out at once.
         let later = now + Duration::from_millis(3500);
         assert_eq!(pacer.reserve(later), Duration::ZERO);
+    }
+
+    /// F-054: the slowest accepted rate (`MIN_SOURCE_QPS`) at the largest
+    /// burst builds a pacer whose interval and window stay in range, and a
+    /// limit that bypassed `SourceRateLimit::new` (public fields) is clamped
+    /// instead of panicking `Duration::from_secs_f64`.
+    #[test]
+    fn pacer_never_panics_at_or_below_the_qps_floor() {
+        use std::time::{Duration, Instant};
+
+        use super::{MAX_SOURCE_RATE, MIN_SOURCE_QPS, Pacer, SourceRateLimit};
+        let slowest = SourceRateLimit::new(MIN_SOURCE_QPS, MAX_SOURCE_RATE).expect("floor ok");
+        let pacer = Pacer::new(slowest);
+        assert_eq!(pacer.per_request, Duration::from_secs(1000));
+        let now = Instant::now();
+        assert_eq!(pacer.reserve(now), Duration::ZERO, "inside the burst");
+        for qps in [1e-20, 5e-324, 0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let bypass = SourceRateLimit { qps, burst: 1 };
+            assert!(SourceRateLimit::new(qps, 1).is_err(), "{qps} refused");
+            let pacer = Pacer::new(bypass);
+            assert!(pacer.per_request <= Duration::from_secs(1000), "{qps}");
+            assert_eq!(pacer.reserve(now), Duration::ZERO, "{qps}: burst of 1");
+        }
     }
 
     #[test]

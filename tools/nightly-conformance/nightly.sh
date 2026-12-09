@@ -45,7 +45,8 @@
 #   RK_NIGHTLY_GUARD_UNIT    systemd unit the guard watches (default: k3s)
 #   RK_GUARD_RESUME_SLOW     a paused run resumes below this many slow applies / 5 min (default: 150)
 #   Forwarded to the node's start-rk.sh when set: RK_NODE_IFACE RK_POD_CIDR RK_POD_SUBNET
-#   RK_POD_GATEWAY RK_RESOLV_CONF PROCS. gboat-build.sh and guard.sh read their own RK_GBOAT_* /
+#   RK_POD_GATEWAY RK_RESOLV_CONF PROCS, and RK_PREPULL=1 (run-one.sh pre-pulls the e2e images
+#   after node-up, prepull.py). gboat-build.sh and guard.sh read their own RK_GBOAT_* /
 #   RK_GUARD_* variables (see their headers). See README.txt in this directory for the runbook.
 set -uo pipefail
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
@@ -82,7 +83,7 @@ done
 for s in $SLICES; do [ -f "$T/slices/$s.regex" ] || { echo "unknown slice $s"; exit 2; }; done
 # Optional node-side overrides, forwarded through `sudo env` (values must be shell-safe).
 NODE_ENV=""
-for v in RK_NODE_IFACE RK_POD_CIDR RK_POD_SUBNET RK_POD_GATEWAY RK_RESOLV_CONF PROCS; do
+for v in RK_NODE_IFACE RK_POD_CIDR RK_POD_SUBNET RK_POD_GATEWAY RK_RESOLV_CONF PROCS RK_PREPULL; do
   val=${!v:-}
   [ -n "$val" ] || continue
   [[ "$val" =~ ^[A-Za-z0-9_./:-]+$ ]] || { echo "bad value for $v"; exit 2; }
@@ -103,7 +104,7 @@ say() { echo "[$(date +%FT%T)] $*"; }
 meta() { echo "$1=$2" >> "$OUT/META"; }
 meta DATE "$DATE"; meta SHA "$SHA"; meta SHA8 "$S8"; meta REV "$REV"; meta BRANCH "$BRANCH"
 meta RESOLVED_AT "$(date +%FT%T)"; meta MODE "$MODE"; meta SLICES "$SLICES"; meta NODE "$NODE"
-meta PROCS "${PROCS:-3}"; meta E2E_EXTRA_ARGS ""; QUAL=0
+meta PROCS "${PROCS:-3}"; meta E2E_EXTRA_ARGS ""; meta PREPULL "${RK_PREPULL:-0}"; QUAL=0
 git -C "$REPO" show "$SHA:conformance/ledger.toml" > "$OUT/ledger.toml" 2>/dev/null || { say "no conformance/ledger.toml at $S8"; exit 2; }
 if [ "$GUARD_ON" = 1 ]; then
   NR_BASE=$(systemctl show "${RK_NIGHTLY_GUARD_UNIT:-k3s}" -p NRestarts --value 2>/dev/null || echo 0)
@@ -223,7 +224,7 @@ rc_qualify "$BIN" || finish rc-mismatch 3
 # --- (c) stage
 cp "$BIN/SHA256SUMS" "$OUT/SHA256SUMS"
 H=$(mktemp -d "$OUT/.h.XXXX")
-cp "$T"/{setup-node.sh,start-rk.sh,node-up.sh,node-reset.sh,run-slice.sh,run-one.sh,coredns.json} "$H/"; mkdir -p "$H/slices"; cp "$T"/slices/*.regex "$H/slices/"
+cp "$T"/{setup-node.sh,start-rk.sh,node-up.sh,node-reset.sh,run-slice.sh,run-one.sh,prepull.py,coredns.json} "$H/"; mkdir -p "$H/slices"; cp "$T"/slices/*.regex "$H/slices/"
 tar czf "$OUT/harness.tgz" -C "$H" . && rm -rf "$H"
 ionice -c3 scp -q -l 20000 -o BatchMode=yes "$OUT/harness.tgz" "$NODE:/var/tmp/rk-nightly-harness.tgz" || finish stage-failed 4
 $SSH "set -e; mkdir -p /tmp/rkh && tar xzf /var/tmp/rk-nightly-harness.tgz -C /tmp/rkh && bash /tmp/rkh/setup-node.sh >/dev/null && cp /tmp/rkh/*.sh /tmp/rkh/coredns.json $C/ && rm -rf $C/slices && cp -r /tmp/rkh/slices $C/slices && rm -rf /tmp/rkh" || { say "node setup failed"; finish setup-failed 4; }

@@ -51,6 +51,8 @@ def _make_fake_bins(bin_dir: Path, names: list[str] | None = None) -> None:
         p = bin_dir / name
         p.write_bytes(f"#!/bin/sh\n# fake {name}\n".encode("utf-8"))
         os.chmod(p, 0o755)
+    if names is None:
+        rc.make_alias_links(bin_dir)  # historical names -> the multicall `rustkube`
 
 
 class TestReleaseCandidate(unittest.TestCase):
@@ -89,7 +91,10 @@ class TestReleaseCandidate(unittest.TestCase):
             v_all = rc.verify_bin_dir(manifest_path, out_dir / "rc1" / "bin")
             self.assertTrue(v_all["ok"])
             self.assertEqual(v_all["commit"], sha)
-            self.assertEqual(len(v_all["verified_binaries"]), len(rc.SHIPPED_BINARIES))
+            # cut --copy-bins links the historical names next to the multicall exe; every present alias verifies
+            self.assertEqual(len(v_all["verified_binaries"]), len(rc.SHIPPED_BINARIES) + len(rc.MULTICALL_ALIASES))
+            self.assertEqual(os.readlink(out_dir / "rc1" / "bin" / "rustkube-rt"), "rustkube")
+            self.assertEqual(v_all["aliases"]["rustkube-server-single"], "rustkube")
 
             v_sub = rc.verify_bin_dir(manifest_path, bins, required_binaries=["rustkube-server-single"])
             self.assertEqual(v_sub["verified_binaries"], ["rustkube-server-single"])
@@ -165,7 +170,7 @@ class TestReleaseCandidate(unittest.TestCase):
             self.assertIn("missing binary", str(ctx.exception))
 
             # Symlinked binary must also be refused.
-            (bins / "rustkube").symlink_to(bins / "rustkube-anchor")
+            (bins / "rustkube").symlink_to(bins / "rk-shadow-mirror")
             with self.assertRaises(rc.RcError) as ctx2:
                 rc.verify_bin_dir(manifest_path, bins)
             self.assertIn("non-symlink", str(ctx2.exception))

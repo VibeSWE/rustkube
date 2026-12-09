@@ -27,9 +27,9 @@ use rk_admission::plugins::default_storage_class::{
 use rk_admission::plugins::pod_security;
 use rk_admission::{
     AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, AdmissionOutcome,
-    BuiltinPlugin, ClusterStateLookup, ConnectOptions, IngressClassInfo, NamespaceState,
-    PriorityClassInfo, RuntimeClassInfo, ServiceAccountInfo, StorageClassInfo,
-    select_default_storage_class,
+    AdmissionPhase, BuiltinPlugin, ClusterStateLookup, ConnectOptions, IngressClassInfo,
+    NamespaceState, PriorityClassInfo, RuntimeClassInfo, ServiceAccountInfo, StateNeeds,
+    StorageClassInfo, select_default_storage_class,
 };
 use rk_api_authentication::TokenRequest;
 use rk_api_core::{
@@ -365,6 +365,10 @@ impl<S: KvStore> ApiPipeline<S> {
         self.cfg.admission.is_some() || !self.admission_plugins.is_empty()
     }
 
+    /// Prefetches the cluster state of one chain phase. `needs`
+    /// ([`rk_admission::AdmissionChain::state_needs`]) gates the
+    /// PriorityClass / LimitRange lists and the Pod's ServiceAccount /
+    /// RuntimeClass / owner-Node reads; everything else is always fetched.
     #[allow(clippy::cognitive_complexity)]
     async fn snapshot(
         &self,
@@ -372,6 +376,7 @@ impl<S: KvStore> ApiPipeline<S> {
         obj: &AdmissionObject,
         prefetch_ingress_classes: bool,
         pin: Option<&NamespacePin>,
+        needs: StateNeeds,
     ) -> ApiResult<Snapshot> {
         let mut snap = Snapshot::default();
         if let Some(pin) = pin {
@@ -416,11 +421,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 .collect();
         }
         let pod = obj.as_pod();
-        if pod.is_some() || obj.as_priority_class().is_some() {
+        if needs.priority_classes && (pod.is_some() || obj.as_priority_class().is_some()) {
             let pcs = self.list_all::<PriorityClass>("").await?;
             snap.priority_classes = Some(pcs.iter().map(pc_info).collect());
         }
-        if pod.is_some() || obj.as_pvc().is_some() {
+        if needs.limit_ranges && (pod.is_some() || obj.as_pvc().is_some()) {
             snap.limit_ranges = self.list_all::<LimitRange>(ns).await?;
         }
         if obj.as_pvc().is_some() {
@@ -442,7 +447,8 @@ impl<S: KvStore> ApiPipeline<S> {
             Box::pin(self.snapshot_pod_certificate_request(ns, pcr, &mut snap)).await?;
         }
         if let Some(pod) = pod {
-            self.populate_pod_snapshot(&mut snap, ns, pod).await?;
+            self.populate_pod_snapshot(&mut snap, ns, pod, needs)
+                .await?;
         }
         Ok(snap)
     }
@@ -452,8 +458,14 @@ impl<S: KvStore> ApiPipeline<S> {
         snap: &mut Snapshot,
         ns: &str,
         pod: &Pod,
+        needs: StateNeeds,
     ) -> ApiResult<()> {
-        if let Some(rc_name) = pod.spec.runtime_class_name.as_deref() {
+        if let Some(rc_name) = pod
+            .spec
+            .runtime_class_name
+            .as_deref()
+            .filter(|_| needs.runtime_class)
+        {
             if !rc_name.is_empty() {
                 if let Some(rc) = Box::pin(self.lookup::<RuntimeClass>("", rc_name)).await? {
                     snap.runtime_class = Some(rc_info(&rc));
@@ -464,13 +476,16 @@ impl<S: KvStore> ApiPipeline<S> {
             .metadata
             .owner_references
             .iter()
-            .find(|o| o.kind == "Node" && !o.name.is_empty())
+            .find(|o| needs.owner_node && o.kind == "Node" && !o.name.is_empty())
         {
             // Boxed: keeps every Pod write future (which awaits this
             // snapshot) small for the rare mirror-Pod lookup.
             snap.node = Box::pin(self.lookup::<Node>("", &owner.name))
                 .await?
                 .map(Box::new);
+        }
+        if !needs.service_account {
+            return Ok(());
         }
         let sa = if pod.spec.service_account_name.is_empty() {
             "default"
@@ -650,8 +665,10 @@ impl<S: KvStore> ApiPipeline<S> {
                 && chain
                     .config()
                     .is_enabled(BuiltinPlugin::DefaultIngressClass);
+            let needs = chain.state_needs(AdmissionPhase::Mutate, &attrs);
             let snap =
-                Box::pin(self.snapshot(a.ns, obj, prefetch_ingress_classes, a.ns_pin)).await?;
+                Box::pin(self.snapshot(a.ns, obj, prefetch_ingress_classes, a.ns_pin, needs))
+                    .await?;
             match chain.admit_mutate(&attrs, obj, old, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
@@ -706,7 +723,11 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let attrs = Self::attributes(gvr, a, w);
         if let Some(chain) = &self.cfg.admission {
-            let snap = Box::pin(self.snapshot(a.ns, obj, false, a.ns_pin)).await?;
+            // Not reused from the mutating phase: mutating webhooks (and
+            // the chain itself) may change the references a fresh read
+            // resolves (`spec.serviceAccountName`, `runtimeClassName`, …).
+            let needs = chain.state_needs(AdmissionPhase::Validate, &attrs);
+            let snap = Box::pin(self.snapshot(a.ns, obj, false, a.ns_pin, needs)).await?;
             match chain.admit_validate(&attrs, obj, old, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
@@ -989,7 +1010,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .with_name(obj.metadata().name.as_str())
             .with_dry_run(w.dry_run);
         if let Some(chain) = &self.cfg.admission {
-            let snap = Box::pin(self.snapshot(ns, &obj, false, None)).await?;
+            let snap = Box::pin(self.snapshot(ns, &obj, false, None, StateNeeds::ALL)).await?;
             match chain.admit_mutate(&attrs, &mut obj, None, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {
@@ -1002,7 +1023,7 @@ impl<S: KvStore> ApiPipeline<S> {
             p.admit(&attrs, &mut obj, None).map_err(|e| rejected(&e))?;
         }
         if let Some(chain) = &self.cfg.admission {
-            let snap = Box::pin(self.snapshot(ns, &obj, false, None)).await?;
+            let snap = Box::pin(self.snapshot(ns, &obj, false, None, StateNeeds::ALL)).await?;
             match chain.admit_validate(&attrs, &obj, None, &snap) {
                 Ok(out) => self.admission_outcome(out),
                 Err(e) => {

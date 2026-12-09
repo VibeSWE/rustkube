@@ -1307,6 +1307,19 @@ impl<E: KubeletEnv> Worker<E> {
                 format!("initial pod cgroup setup failed: {reason}"),
             ));
         }
+        if self.observed_generation_behind() {
+            // Upstream `SyncPod` publishes the status (`SetPodStatus` stamps
+            // `observedGeneration = pod.Generation`) BEFORE the runtime
+            // kills, pulls and starts containers: a spec update must be
+            // observed even while its image pull or a long grace period
+            // blocks this worker. Like upstream's asynchronous status
+            // manager, a failed write never holds back the container work;
+            // the end-of-sync write reports it.
+            Box::pin(self.write_status(false)).await.ok();
+            if self.removed {
+                return Ok(Outcome::Continue);
+            }
+        }
         if Box::pin(self.kill_for_restart(&groups)).await || resize.killed {
             groups = self.containers().await?;
         }
@@ -1331,6 +1344,19 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(Outcome::Terminate);
         }
         Ok(Outcome::Continue)
+    }
+
+    /// `true` when an earlier generation of this pod was published and the
+    /// spec has moved past it — the published value is the status this
+    /// kubelet last wrote, else the API's. A pod never published yet (first
+    /// sync, generation 0 observed) is left to the regular end-of-sync write.
+    fn observed_generation_behind(&self) -> bool {
+        let published = self
+            .sh
+            .status
+            .last_observed_generation(&self.uid)
+            .unwrap_or(self.pod.status.observed_generation);
+        published != 0 && published != self.pod.metadata.generation
     }
 
     async fn finish_completed_resize(&mut self) {

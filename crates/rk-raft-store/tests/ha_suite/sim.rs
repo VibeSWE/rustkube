@@ -308,6 +308,9 @@ impl SimNode {
         x ^= x >> 31;
         x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         cfg.node.boot_nonce = (x ^ (x >> 29)) | 1;
+        // The simulated cluster exercises design C from the first watermark on (the
+        // explicit F-050 transition); `persist`'s unit tests cover the `"HL"` default.
+        cfg.mark_slots_from_start = true;
         cfg
     }
 
@@ -532,6 +535,16 @@ impl Cluster {
         }
         n.wal = Some(wal);
         n.driver = Some(HaDriver::new(replica, t, clock, TICK_MS));
+    }
+
+    /// Replaces stopped replica `id`'s WAL disk and snapshot store (an offline seed or
+    /// restore): its pre-crash durability no longer applies.
+    pub fn replace_storage(&mut self, id: u64, ckpts: SimCkpts, disk: Disk) {
+        let n = self.nodes.get_mut(&id).unwrap();
+        assert!(n.driver.is_none(), "replica {id} must be stopped");
+        n.ckpts = ckpts;
+        n.disk = disk;
+        n.durable_at_crash = None;
     }
 
     /// Power cut: everything not yet durable is lost.

@@ -35,14 +35,17 @@ DEFAULT_GBOAT_IMAGE = "rustkube-dev-v10-h"
 DEFAULT_GBOAT_ALERT_HOURLY = "0.222"
 
 # Every shipped RustKube binary included in a release-candidate manifest.
+# Single executable (UX stack part 1, 24389d9d; supervisor 2026-12-09): the node ships ONE `rustkube` file whose
+# role comes from argv[0]. rk-shadow-mirror is soak harness tooling, pinned so the shadow-soak gate can verify it.
 SHIPPED_BINARIES: tuple[tuple[str, str, str], ...] = (
-    ("rustkube-server-single", "rustkube-server-single", "rustkube-server-single"),
     ("rustkube", "rustkube", "rustkube"),
-    ("rustkube-rt", "rustkube-rt", "rustkube-rt"),
-    ("rustkube-launch", "rustkube-rt", "rustkube-launch"),
-    ("rustkube-anchor", "rustkube-anchor", "rustkube-anchor"),
     ("rk-shadow-mirror", "rk-shadow-mirror", "rk-shadow-mirror"),
 )
+# Historical binary names: argv[0] aliases of the multicall `rustkube` (rustkube::multicall::Role). A manifest that
+# declares them (`multicall_aliases`) lets a gate stage <alias> as a symlink to `rustkube`, or as a byte-identical copy
+# (tools that dereference symlinks), and still verify against the ONE pinned digest.
+MULTICALL_EXE = "rustkube"
+MULTICALL_ALIASES: tuple[str, ...] = ("rustkube-server-single", "rustkube-anchor", "rustkube-rt", "rustkube-launch")
 
 RC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -57,6 +60,9 @@ CUTOVER_GATES: dict[str, tuple[str, int]] = {
     "conformance-70": ("conformance-70-run", 2),
     "conformance-100": ("conformance-100-run", 2),
     "three-node-ha": ("three-node-ha", 1),
+    # Supervisor 2026-12-08 (F-053 re-proof): the >= 20 leader-SIGKILL p99 < 5 s
+    # failover run is its own required gate, not an alternative way to pass HA.
+    "three-node-ha-leader-kills": ("three-node-ha-leader-kills", 1),
     "shadow-soak": ("shadow-soak", 1),
     "test-crash-powerloss": ("test-crash-powerloss", 1),
     "rollback-rehearsal": ("rollback-rehearsal", 1),
@@ -75,6 +81,9 @@ HARNESS_OVERRIDE_ALLOWED: dict[str, frozenset[str]] = {
     "shadow-soak": frozenset({"rk-shadow-mirror"}),
 }
 CONFORMANCE_TOTAL = 462
+DEFAULT_FINDINGS = Path.home() / ".cache" / "rk-review-backlog" / "FINDINGS.tsv"
+FINDING_ID_RE = re.compile(r"^F-[0-9]+$")
+WORKSPACE_EVIDENCE_SCHEMA = 1
 CONFORMANCE_MIN_70 = 324
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -201,6 +210,18 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
     rf = manifest.get("results_file")
     if not isinstance(rf, str) or not rf:
         raise RcError("manifest missing results_file")
+    aliases = manifest.get("multicall_aliases")
+    if aliases is not None:
+        if not isinstance(aliases, list) or not aliases or not all(isinstance(a, str) for a in aliases) \
+                or sorted(set(aliases)) != sorted(aliases) or not set(aliases) <= set(MULTICALL_ALIASES):
+            raise RcError(f"invalid multicall_aliases: {aliases!r}")
+        if MULTICALL_EXE not in bins or set(aliases) & set(bins):
+            raise RcError("multicall_aliases need the `rustkube` binary and must not also be pinned files")
+    ws = manifest.get("workspace_tests")
+    if ws is not None:
+        if not isinstance(ws, dict) or ws.get("commit") != commit or not isinstance(ws.get("runner_euid"), int) \
+                or ws.get("runner_euid") == 0 or not SHA256_RE.match(str(ws.get("junit_sha256", ""))):
+            raise RcError("invalid workspace_tests block (commit/runner_euid/junit_sha256)")
     return manifest
 
 
@@ -238,16 +259,26 @@ def verify_bin_dir(
 
     bins_map: dict[str, dict[str, Any]] = manifest["binaries"]
     targets = list(required_binaries) if required_binaries else sorted(bins_map.keys())
+    if not required_binaries:
+        # Fail closed: an alias name PRESENT in the dir is part of what a gate may run, so it must verify too
+        # (a tampered regular file under `rustkube-server-single` must not hide behind a clean `rustkube`).
+        targets += [a for a in sorted(manifest.get("multicall_aliases") or ())
+                    if (bdir / a).is_symlink() or (bdir / a).exists()]
     if not targets:
         raise RcError("no binaries selected for verification")
 
     errors: list[str] = []
     verified: dict[str, dict[str, Any]] = {}
+    aliases = set(manifest.get("multicall_aliases") or ())
+    alias_of: dict[str, str] = {}
     for name in targets:
-        if name not in bins_map:
+        via = None
+        if name not in bins_map and name in aliases:
+            via = MULTICALL_EXE
+        elif name not in bins_map:
             errors.append(f"binary {name!r} is not listed in RC manifest {manifest['rc_id']!r}")
             continue
-        expected = bins_map[name]
+        expected = bins_map[via or name]
         p = bdir / name
         if not p.exists():
             errors.append(f"missing binary: {p}")
@@ -257,6 +288,17 @@ def verify_bin_dir(
         except OSError as exc:
             errors.append(f"cannot stat {p}: {exc}")
             continue
+        if via is not None and stat.S_ISLNK(st.st_mode):
+            # Only `<alias> -> rustkube` in the same directory: never a link that could point anywhere else.
+            if os.readlink(p) != MULTICALL_EXE:
+                errors.append(f"alias {p} must be a symlink to exactly {MULTICALL_EXE!r} (got {os.readlink(p)!r})")
+                continue
+            p = bdir / MULTICALL_EXE
+            try:
+                st = os.lstat(p)
+            except OSError as exc:
+                errors.append(f"alias {name} target missing: {exc}")
+                continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             errors.append(f"binary must be a regular non-symlink file: {p}")
             continue
@@ -275,6 +317,9 @@ def verify_bin_dir(
             )
             continue
         verified[name] = {"sha256": actual_sha, "size_bytes": actual_sz}
+        if via is not None:
+            verified[name]["alias_of"] = via
+            alias_of[name] = via
 
     if errors:
         raise RcError("; ".join(errors))
@@ -288,7 +333,35 @@ def verify_bin_dir(
         "manifest_sha256": manifest_sha,
         "verified_binaries": sorted(verified.keys()),
         "binaries": verified,
+        "aliases": alias_of,
     }
+
+
+def make_alias_links(bin_dir: Path) -> list[str]:
+    """Create `<alias> -> rustkube` symlinks next to the multicall exe (replacing stale alias entries)."""
+    made = []
+    for alias in MULTICALL_ALIASES:
+        p = Path(bin_dir) / alias
+        if p.is_symlink() or p.exists():
+            p.unlink()
+        os.symlink(MULTICALL_EXE, p)
+        made.append(alias)
+    return made
+
+
+def stage_bins(rc_path: Path, out_dir: Path, names: list[str] | None = None) -> dict[str, Any]:
+    """Stage an RC's verified binaries (copied from <rc dir>/bin) plus alias symlinks into out_dir for a gate."""
+    manifest, _ = load_manifest(rc_path)
+    src = Path(rc_path).parent / "bin"
+    files = sorted(manifest["binaries"]) if not names else sorted(set(names) & set(manifest["binaries"]))
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for n in files:
+        shutil.copy2(src / n, out / n)
+    if "multicall_aliases" in manifest:
+        make_alias_links(out)
+    targets = files + sorted(manifest.get("multicall_aliases") or ())
+    return verify_bin_dir(rc_path, out, targets)
 
 
 def resolve_results_path(rc_path: Path, manifest: dict[str, Any]) -> Path:
@@ -303,6 +376,17 @@ def parse_harness_override(spec: str) -> tuple[str, dict[str, str]]:
     if not eq or not at or not name:
         raise RcError(f"--harness-override must be <binary>=<sha256>@<commit>: {spec!r}")
     return name.strip(), {"sha256": sha.strip(), "commit": commit.strip()}
+
+
+def collect_harness_overrides(specs: list[str]) -> dict[str, dict[str, str]] | None:
+    """Parse repeated `--harness-override` flags; a second declaration for one binary is refused."""
+    out: dict[str, dict[str, str]] = {}
+    for spec in specs:
+        name, rec = parse_harness_override(spec)
+        if name in out:
+            raise RcError(f"duplicate --harness-override for {name!r}: declare each binary once")
+        out[name] = rec
+    return out or None
 
 
 def check_harness_overrides(gate: str, overrides: dict[str, Any] | None,
@@ -373,7 +457,11 @@ def record_gate_result(
     if harness_overrides:
         entry["harness_overrides"] = {k: dict(v) for k, v in sorted(harness_overrides.items())}
 
-    results_path = resolve_results_path(rc_path, manifest)
+    _append_results_line(resolve_results_path(rc_path, manifest), entry)
+    return entry
+
+
+def _append_results_line(results_path: Path, entry: dict[str, Any]) -> None:
     results_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(results_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
     try:
@@ -386,7 +474,6 @@ def record_gate_result(
             fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
-    return entry
 
 
 def atomic_write_json(path: Path, obj: dict[str, Any], mode: int = 0o600) -> None:
@@ -571,6 +658,17 @@ def cmd_cut(args: argparse.Namespace) -> int:
     commit = git_rev_parse(repo, args.commit)
     cargo_toml = git_show_file(repo, commit, "Cargo.toml")
     cargo_profile = parse_cargo_release_profile(cargo_toml)
+    # rc2+ cut criterion (supervisor 2026-12-08, F-083): a NON-ROOT full-workspace
+    # nextest green on this exact commit, apart from registered owned reds.
+    # Checked before any build so a red candidate costs nothing.
+    ws_tests: dict[str, Any] | None = None
+    if args.workspace_evidence:
+        ws_tests = workspace_evidence(Path(args.workspace_evidence), commit,
+                                      Path(args.known_reds) if args.known_reds else None,
+                                      Path(args.findings))
+    elif not args.from_bin_dir:
+        raise RcError("a real cut needs --workspace-evidence <dir> from tools/release-candidate/workspace-test.sh "
+                      "(non-root full-workspace nextest on the candidate commit)")
 
     out_root = Path(args.out_dir).expanduser().resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -643,8 +741,15 @@ def cmd_cut(args: argparse.Namespace) -> int:
         "binaries": binaries_meta,
         "results_file": "results.jsonl",
     }
+    if ws_tests is not None:
+        manifest["workspace_tests"] = ws_tests
+    if MULTICALL_EXE in binaries_meta:
+        manifest["multicall_aliases"] = list(MULTICALL_ALIASES)
     validate_manifest(manifest)
     atomic_write_json(manifest_path, manifest, mode=0o600)
+
+    if hash_dir == stage_bin_dir and "multicall_aliases" in manifest:
+        make_alias_links(stage_bin_dir)
 
     results_path = rc_dir / "results.jsonl"
     if not results_path.exists():
@@ -664,6 +769,110 @@ def cmd_cut(args: argparse.Namespace) -> int:
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
+
+
+def _junit_cases(junit: Path) -> tuple[list[str], list[str]]:
+    """(all test ids, failed test ids) from a nextest JUnit file; id = `<classname>::<name>`."""
+    import xml.etree.ElementTree as ET  # noqa: PLC0415
+
+    try:
+        root = ET.parse(junit).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise RcError(f"cannot parse workspace JUnit {junit}: {exc}") from exc
+    tests: list[str] = []
+    failed: list[str] = []
+    for tc in root.iter("testcase"):
+        tid = f"{tc.get('classname', '')}::{tc.get('name', '')}"
+        tests.append(tid)
+        if tc.find("failure") is not None or tc.find("error") is not None:
+            failed.append(tid)
+    return tests, failed
+
+
+def _load_known_reds(path: Path) -> dict[str, str]:
+    """`<test id>\t<F-id>` lines (`#` comments allowed) -> {test id: F-id}."""
+    out: dict[str, str] = {}
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 2 or not FINDING_ID_RE.match(parts[1].strip()):
+            raise RcError(f"{path}:{n}: expected '<test id>\\t<F-id>'")
+        out[parts[0].strip()] = parts[1].strip()
+    return out
+
+
+def _load_findings(path: Path) -> dict[str, dict[str, str]]:
+    rows = path.read_text(encoding="utf-8").splitlines()
+    if not rows:
+        raise RcError(f"empty findings register: {path}")
+    head = rows[0].split("\t")
+    return {f[0]: dict(zip(head, f)) for f in (r.split("\t") for r in rows[1:]) if f and FINDING_ID_RE.match(f[0])}
+
+
+def workspace_evidence(evidence_dir: Path, commit: str, known_reds: Path | None,
+                       findings: Path) -> dict[str, Any]:
+    """Validate a `workspace-test.sh` run for `commit` (fail-closed) and summarize it for the manifest.
+
+    Requires: provenance for exactly `commit`, a non-root runner (euid != 0), a
+    complete nextest exit, the JUnit file whose sha256 the provenance names, and
+    every failing test listed in `known_reds` against an OPEN finding that has
+    an owner in the findings register.
+    """
+    ed = Path(evidence_dir)
+    prov_p, junit_p = ed / "provenance.json", ed / "junit.xml"
+    for p in (prov_p, junit_p):
+        if not p.is_file() or p.is_symlink():
+            raise RcError(f"workspace evidence is missing {p.name}: {ed}")
+    try:
+        prov = json.loads(prov_p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RcError(f"cannot parse {prov_p}: {exc}") from exc
+    if prov.get("schema") != WORKSPACE_EVIDENCE_SCHEMA:
+        raise RcError(f"unsupported workspace evidence schema {prov.get('schema')!r}")
+    if prov.get("commit") != commit:
+        raise RcError(f"workspace tests ran on {prov.get('commit')!r}, not the candidate {commit}")
+    euid = prov.get("euid")
+    if not isinstance(euid, int) or isinstance(euid, bool) or euid == 0:
+        raise RcError(f"workspace tests must run as a NON-ROOT user (euid {euid!r})")
+    if prov.get("complete") is not True:
+        raise RcError("workspace test run did not complete (build failure, timeout or abort)")
+    junit_sha, _ = sha256_file(junit_p)
+    if prov.get("junit_sha256") != junit_sha:
+        raise RcError("junit.xml does not match the provenance sha256")
+    tests, failed = _junit_cases(junit_p)
+    if not tests:
+        raise RcError("workspace JUnit has no test cases")
+    reds = _load_known_reds(known_reds) if known_reds else {}
+    register = _load_findings(findings) if (reds and failed) else {}
+    allowed: list[dict[str, str]] = []
+    problems: list[str] = []
+    for tid in sorted(set(failed)):
+        fid = reds.get(tid)
+        if fid is None:
+            problems.append(f"unregistered red: {tid}")
+            continue
+        row = register.get(fid)
+        if row is None:
+            problems.append(f"{tid}: {fid} is not in {findings}")
+        elif not (row.get("owner") or "").strip():
+            problems.append(f"{tid}: {fid} has no owner")
+        elif (row.get("status") or "").upper().startswith("CLOSED"):
+            problems.append(f"{tid}: {fid} is CLOSED but the test still fails")
+        else:
+            allowed.append({"test": tid, "finding": fid, "owner": row["owner"].strip()})
+    if problems:
+        raise RcError("workspace tests are not green: " + "; ".join(problems[:20])
+                      + (f" (+{len(problems) - 20} more)" if len(problems) > 20 else ""))
+    return {
+        "commit": commit,
+        "runner_euid": euid,
+        "junit_sha256": junit_sha,
+        "tests": len(tests),
+        "failed": len(set(failed)),
+        "allowed_reds": allowed,
+        "finished_utc": str(prov.get("finished_utc", "")),
+    }
 
 
 def read_results(rc_path: Path) -> tuple[dict[str, Any], str, list[dict[str, Any]], list[str]]:
@@ -693,8 +902,49 @@ def read_results(rc_path: Path) -> tuple[dict[str, Any], str, list[dict[str, Any
         if bad:
             rejected.append(f"line {n} ({e.get('gate')}): {', '.join(bad)} differ from the manifest")
             continue
+        e["_line"] = n
         entries.append(e)
     return manifest, manifest_sha, entries, rejected
+
+
+def entry_id(e: dict[str, Any]) -> str:
+    """Stable id of one results line (what a waiver names): 16 hex of sha256 over its line number in the
+    append-only results file plus its canonical JSON, so two identical FAIL lines get distinct ids."""
+    body = {k: v for k, v in e.items() if k != "_line"}
+    text = f"{e.get('_line')}:" + json.dumps(body, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def is_waiver(e: dict[str, Any]) -> bool:
+    return e.get("kind") == "waiver"
+
+
+def record_waiver(rc_path: Path, fail_id: str, reason: str, by: str, *, date_utc: str | None = None) -> dict[str, Any]:
+    """Append a supervisor waiver for ONE recorded FAIL (fail-closed status otherwise blocks on it)."""
+    manifest, manifest_sha, entries, _ = read_results(rc_path)
+    fails = {entry_id(e): e for e in entries if not is_waiver(e) and e.get("verdict") == "FAIL"}
+    if fail_id not in fails:
+        raise RcError(f"no recorded FAIL with id {fail_id!r} on {manifest['rc_id']} (see `status` fails)")
+    if any(is_waiver(e) and e.get("waives") == fail_id for e in entries):
+        raise RcError(f"FAIL {fail_id} is already waived")
+    if len(reason.strip()) < 20:
+        raise RcError("a waiver needs a reason of at least 20 characters")
+    if not by.strip():
+        raise RcError("a waiver needs --by (who decided it)")
+    entry = {
+        "schema": SCHEMA_VERSION,
+        "kind": "waiver",
+        "rc_id": manifest["rc_id"],
+        "manifest_sha256": manifest_sha,
+        "commit": manifest["commit"],
+        "gate": fails[fail_id]["gate"],
+        "waives": fail_id,
+        "reason": reason.strip(),
+        "waived_by": by.strip(),
+        "date_utc": date_utc or utc_now_iso(),
+    }
+    _append_results_line(resolve_results_path(rc_path, manifest), entry)
+    return entry
 
 
 def entry_counts(e: dict[str, Any]) -> bool:
@@ -712,16 +962,26 @@ def entry_counts(e: dict[str, Any]) -> bool:
 
 def rc_status(rc_path: Path) -> dict[str, Any]:
     """Fold results.jsonl into a per-cutover-gate qualification verdict (fail-closed)."""
-    manifest, manifest_sha, entries, rejected = read_results(rc_path)
+    manifest, manifest_sha, all_entries, rejected = read_results(rc_path)
+    entries = [e for e in all_entries if not is_waiver(e)]
+    # Fail-closed (supervisor 2026-12-08): every FAIL recorded on the RC, on any
+    # gate, blocks until a waiver names it. No PASS before or after erases it.
+    # INCOMPLETE (preemption, harness gap) is shown but does not block.
+    waivers = {e.get("waives"): e for e in all_entries if is_waiver(e)}
+    fails = [{"id": entry_id(e), "gate": e.get("gate"), "log_ref": e.get("log_ref"), "date_utc": e.get("date_utc"),
+              "waived": entry_id(e) in waivers,
+              "waiver_reason": (waivers.get(entry_id(e)) or {}).get("reason")}
+             for e in entries if e.get("verdict") == "FAIL"]
+    unwaived = [f for f in fails if not f["waived"]]
     gates: dict[str, Any] = {}
     for gate, (source, need) in CUTOVER_GATES.items():
         mine = [e for e in entries if e.get("gate") == source]
         counting = [e for e in mine if entry_counts(e)]
         latest = mine[-1] if mine else None
-        # A later non-PASS result does not erase earlier passes, but it is shown:
-        # the operator must explain it before cutover.
+        gate_unwaived = [f["id"] for f in unwaived if f["gate"] == source]
         gates[gate] = {
-            "qualified": len(counting) >= need,
+            "qualified": len(counting) >= need and not gate_unwaived,
+            "unwaived_fails": gate_unwaived,
             "counting_passes": len(counting),
             "required_passes": need,
             "runs": len(mine),
@@ -734,6 +994,10 @@ def rc_status(rc_path: Path) -> dict[str, Any]:
     other = sorted({str(e.get("gate")) for e in entries} - {src for src, _ in CUTOVER_GATES.values()})
     missing = [g for g, v in gates.items() if not v["qualified"]]
     blockers = list(rejected)
+    blockers += [f"unwaived FAIL {f['id']} on {f['gate']} ({f['log_ref']}): rerun cannot erase it; "
+                 f"needs `rc.py waive` by the supervisor" for f in unwaived]
+    if "workspace_tests" not in manifest:
+        blockers.append("manifest has no non-root full-workspace test evidence (cut --workspace-evidence)")
     if manifest["builder"] == "pre-built":
         # `cut --from-bin-dir` hashes whatever it is given: no evidence the
         # binaries were built from `commit` with the fat-LTO release profile.
@@ -750,6 +1014,7 @@ def rc_status(rc_path: Path) -> dict[str, Any]:
         "rejected_result_lines": rejected,
         "gates": gates,
         "informative_gates": other,
+        "fails": fails,
     }
 
 
@@ -780,11 +1045,14 @@ def conformance_verdicts(rc_path: Path, run_dir: Path) -> dict[str, Any]:
     if meta.get("SHA") != manifest["commit"]:
         raise RcError(f"conformance run commit {meta.get('SHA')!r} is not RC commit {manifest['commit']}")
     sums = _read_sums(sums_p)
-    if "rustkube-server-single" not in sums:
-        raise RcError("conformance SHA256SUMS does not list rustkube-server-single")
+    if "rustkube-server-single" not in sums and not (manifest.get("multicall_aliases") and MULTICALL_EXE in sums):
+        raise RcError("conformance SHA256SUMS does not list the server (rustkube-server-single, or the multicall rustkube)")
+    aliases = set(manifest.get("multicall_aliases") or ())
     verified: list[str] = []
     for name, sha in sorted(sums.items()):
         rec = manifest["binaries"].get(name)
+        if rec is None and name in aliases:
+            rec = manifest["binaries"][MULTICALL_EXE]  # an alias hashes to the one multicall file
         if rec is None:
             raise RcError(f"conformance binary {name!r} is not in RC manifest {manifest['rc_id']!r}")
         if rec["sha256"] != sha:
@@ -831,10 +1099,16 @@ def cmd_record_conformance(args: argparse.Namespace) -> int:
     note = f"{v['passed']}/{v['total']} passed, regressions={v['regressions']}"
     if v["reasons"]:
         note += "; " + "; ".join(v["reasons"])
+    # Supervisor ruling 2026-12-08: conformance-70 records every run; conformance-100 records only a
+    # full 462/462 PASS, so an expected 460/462 run never writes a blocking conformance-100 FAIL.
+    gates = ["conformance-70-run"] + (["conformance-100-run"] if v["conformance-100-run"] == "PASS" else [])
     entries = [record_gate_result(Path(args.rc), gate, v[gate], str(args.run_dir),
                                   verified_binaries=v["verified_binaries"], notes=note[:500])
-               for gate in ("conformance-70-run", "conformance-100-run")]
-    print(json.dumps({"ok": True, "verdicts": v, "recorded": entries}, indent=2, sort_keys=True))
+               for gate in gates]
+    skipped = [] if "conformance-100-run" in gates else [{"gate": "conformance-100-run", "verdict": v["conformance-100-run"],
+                                                           "why": "recorded only on a full 462/462 pass"}]
+    print(json.dumps({"ok": True, "verdicts": v, "recorded": entries, "not_recorded": skipped},
+                     indent=2, sort_keys=True))
     return 0
 
 
@@ -849,6 +1123,18 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_stage(args: argparse.Namespace) -> int:
+    names = [b.strip() for b in args.binaries.split(",") if b.strip()] if args.binaries else None
+    print(json.dumps(stage_bins(Path(args.rc), Path(args.out), names), indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_waive(args: argparse.Namespace) -> int:
+    entry = record_waiver(Path(args.rc), args.fail_id, args.reason, args.by)
+    print(json.dumps(entry, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_record(args: argparse.Namespace) -> int:
     vb = [b.strip() for b in args.verified_binaries.split(",") if b.strip()] if args.verified_binaries else None
     entry = record_gate_result(
@@ -859,7 +1145,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         counts_for_gate=args.counts_for_gate,
         verified_binaries=vb,
         notes=args.notes,
-        harness_overrides=dict(parse_harness_override(o) for o in args.harness_override) or None,
+        harness_overrides=collect_harness_overrides(args.harness_override),
     )
     print(json.dumps(entry, indent=2, sort_keys=True))
     return 0
@@ -883,6 +1169,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--binaries", default=None, help="Comma-separated subset of shipped binaries (default: all 6)")
     c.add_argument("--out-dir", default=str(DEFAULT_RC_ROOT), help=f"Private RC cache root (default: {DEFAULT_RC_ROOT})")
     c.add_argument("--force", action="store_true", help="Overwrite an existing manifest for the same --rc-id")
+    c.add_argument("--workspace-evidence", default=None,
+                   help="dir from workspace-test.sh (provenance.json + junit.xml); required unless --from-bin-dir")
+    c.add_argument("--known-reds", default=None, help="TSV '<test id>\\t<F-id>' of registered, owned reds")
+    c.add_argument("--findings", default=str(DEFAULT_FINDINGS), help=f"findings register (default {DEFAULT_FINDINGS})")
 
     v = sub.add_parser("verify", help="Verify staged binaries against an RC manifest (fail-closed)")
     v.add_argument("--rc", required=True, help="Path to RC manifest.json")
@@ -908,6 +1198,17 @@ def build_parser() -> argparse.ArgumentParser:
                          help="Record a nightly-conformance run dir as conformance-70-run / conformance-100-run")
     rcf.add_argument("--rc", required=True, help="Path to RC manifest.json")
     rcf.add_argument("--run-dir", required=True, help="nightly/<date>-<sha8> dir (META, results.json, SHA256SUMS)")
+
+    st = sub.add_parser("stage", help="Copy an RC's pinned binaries + multicall alias symlinks into a gate bin dir, verified")
+    st.add_argument("--rc", required=True, help="Path to RC manifest.json (binaries come from <rc dir>/bin)")
+    st.add_argument("--out", required=True, help="Destination bin dir")
+    st.add_argument("--binaries", help="Comma-separated pinned files to copy (default: all); aliases always added")
+
+    w = sub.add_parser("waive", help="Supervisor only: waive ONE recorded FAIL (by its `status` fails[].id) with a reason")
+    w.add_argument("--rc", required=True, help="Path to RC manifest.json")
+    w.add_argument("--fail-id", required=True, help="16-hex id of the FAIL entry, from `status` fails[]")
+    w.add_argument("--reason", required=True, help="Why this FAIL does not block cutover (>= 20 chars)")
+    w.add_argument("--by", required=True, help="Who decided the waiver (the supervisor)")
     return p
 
 
@@ -925,6 +1226,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(args)
         if args.command == "record-conformance":
             return cmd_record_conformance(args)
+        if args.command == "stage":
+            return cmd_stage(args)
+        if args.command == "waive":
+            return cmd_waive(args)
         raise RcError(f"unknown command: {args.command!r}")
     except RcError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)

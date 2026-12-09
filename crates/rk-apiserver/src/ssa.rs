@@ -24,6 +24,11 @@
 //! back (`ScaleHandler`), so a `Scale` apply conflicts with (or, forced,
 //! takes over from) the parent's `spec.replicas` manager.
 
+use std::any::TypeId;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+
 use rk_api_autoscaling::Scale;
 use rk_api_meta::schema::Message;
 use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
@@ -208,6 +213,27 @@ pub(crate) fn to_value<M: Message>(m: &M) -> ApiResult<Value> {
     value_of(&json)
 }
 
+/// `to_value(&M::default())`, computed once per message type: the create-path
+/// "live" side of every tracked write and apply. One process-wide map keyed by
+/// [`TypeId`] (a `static` in a generic fn is shared by every instantiation, so
+/// the key is what keeps distinct types apart); a failed conversion is not
+/// cached and surfaces exactly like the uncached call.
+fn empty_value<M: Message + Default + 'static>() -> ApiResult<Arc<Value>> {
+    static CACHE: OnceLock<RwLock<HashMap<TypeId, Arc<Value>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(RwLock::default);
+    let key = TypeId::of::<M>();
+    if let Some(v) = cache
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(Arc::clone(v));
+    }
+    let v = Arc::new(to_value(&M::default())?);
+    let mut map = cache.write().unwrap_or_else(PoisonError::into_inner);
+    Ok(Arc::clone(map.entry(key).or_insert(v)))
+}
+
 fn value_of(json: &[u8]) -> ApiResult<Value> {
     let limits = rk_ssa::ParseLimits {
         max_bytes: usize::MAX,
@@ -242,7 +268,7 @@ fn target<'a, K: ApiKind>(
 
 /// One side of a tracked write.
 struct Side<'a> {
-    value: Value,
+    value: Cow<'a, Value>,
     managed: &'a [ManagedFieldsEntry],
     uid: &'a str,
 }
@@ -261,8 +287,21 @@ pub(crate) fn track<K: ApiKind>(
         return;
     };
     let empty = K::default();
-    let live = live.unwrap_or(&empty);
-    let (Ok(lv), Ok(nv)) = (to_value(live), to_value(&*new)) else {
+    let cached;
+    let (live, lv) = match live {
+        Some(l) => match to_value(l) {
+            Ok(v) => (l, Cow::Owned(v)),
+            Err(_) => return,
+        },
+        None => match empty_value::<K>() {
+            Ok(v) => {
+                cached = v;
+                (&empty, Cow::Borrowed(&*cached))
+            }
+            Err(_) => return,
+        },
+    };
+    let Ok(nv) = to_value(&*new) else {
         return;
     };
     let t = target::<K>(descriptor, manager, sub, now, None);
@@ -438,17 +477,20 @@ pub(crate) fn apply<K: ApiKind>(
     let descriptor = crate::patch::descriptor::<K>()
         .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
     let empty = K::default();
-    let empty_value = to_value(&empty)?;
-    let live = live.unwrap_or(&empty);
+    let empty_value = empty_value::<K>()?;
     let t = target::<K>(
         descriptor,
         req.manager,
         req.sub,
         req.now,
-        Some(&empty_value),
+        Some(&*empty_value),
     );
+    let (live, value) = match live {
+        Some(l) => (l, Cow::Owned(to_value(l)?)),
+        None => (&empty, Cow::Borrowed(&*empty_value)),
+    };
     let side = Side {
-        value: to_value(live)?,
+        value,
         managed: &live.meta().managed_fields,
         uid: &live.meta().uid,
     };
@@ -539,7 +581,7 @@ pub(crate) fn cr_track(
     };
     let nv = json_value(new).ok()?;
     let side = Side {
-        value: lv,
+        value: Cow::Owned(lv),
         managed,
         uid,
     };
@@ -571,12 +613,12 @@ pub(crate) fn cr_apply(
     let empty = serde_json::Value::Object(serde_json::Map::new());
     let side = match live {
         Some(l) => Side {
-            value: json_value(l.obj)?,
+            value: Cow::Owned(json_value(l.obj)?),
             managed: l.managed,
             uid: l.uid,
         },
         None => Side {
-            value: json_value(&empty)?,
+            value: Cow::Owned(json_value(&empty)?),
             managed: &[],
             uid: "",
         },
@@ -764,7 +806,7 @@ fn apply_scale_inner(
             "failed to create manager for existing fields: failed to convert live object (/; autoscaling/v1, Kind=Scale) to proper version: request to convert CR to an invalid group/version: autoscaling/v1",
         )));
     }
-    let empty = to_value(&Scale::default())?;
+    let empty = empty_value::<Scale>()?;
     let t = Target {
         descriptor,
         api_version: smd::SCALE_API_VERSION,
@@ -773,7 +815,7 @@ fn apply_scale_inner(
         subresource: "scale",
         scope: FieldScope::All,
         now: req.now,
-        empty: Some(&empty),
+        empty: Some(&*empty),
         registry: None,
     };
     let live_value = to_value(scale)?;
@@ -817,6 +859,27 @@ fn apply_scale_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cached create-path "live" value is exactly `to_value(&M::default())`
+    /// and is never shared between message types.
+    #[test]
+    fn empty_value_is_per_type_and_exact() {
+        use rk_api_core::{ConfigMap, Pod};
+        fn json(v: &Value) -> Vec<u8> {
+            v.to_json()
+        }
+        let pod = empty_value::<Pod>().unwrap();
+        let cm = empty_value::<ConfigMap>().unwrap();
+        let scale = empty_value::<Scale>().unwrap();
+        assert_eq!(json(&pod), json(&to_value(&Pod::default()).unwrap()));
+        assert_eq!(json(&cm), json(&to_value(&ConfigMap::default()).unwrap()));
+        assert_eq!(json(&scale), json(&to_value(&Scale::default()).unwrap()));
+        assert_ne!(json(&pod), json(&cm));
+        assert_ne!(json(&pod), json(&scale));
+        // Second lookup hits the cache and still yields that type's value.
+        assert!(Arc::ptr_eq(&pod, &empty_value::<Pod>().unwrap()));
+        assert!(Arc::ptr_eq(&cm, &empty_value::<ConfigMap>().unwrap()));
+    }
 
     #[test]
     fn manager_from_user_agent() {

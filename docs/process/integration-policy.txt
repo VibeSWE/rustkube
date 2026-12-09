@@ -78,9 +78,18 @@ rustkube-server-single binary: discovery plus one real client request (kubectl o
     0 only when every 7.1 gate has its counting PASS results recorded against that manifest
     (two full conformance runs each for conformance-70 and conformance-100). A result counts only
     if the gate verified at least one staged binary's sha256 against the manifest.
+    The HA leader-kill failover run (`three-node-ha --leader-kills 20`, p99 < 5 s) is its own
+    required gate, three-node-ha-leader-kills. Status is fail-closed: any FAIL recorded on the RC,
+    on any gate, blocks until the supervisor waives that one FAIL with a reason
+    (`run.sh waive --fail-id <id> --reason ... --by supervisor`); a later PASS never erases it.
+    INCOMPLETE runs (preemption) are listed but do not block.
     One declared exception: the shadow-soak gate may run the soak mirror (harness tooling, not a
     cutover binary) from another full-release build, recorded as `--harness-override
     rk-shadow-mirror=<sha256>@<commit>` and listed by `status`. The server never takes an override.
+    A real cut also needs `--workspace-evidence` from `tools/release-candidate/workspace-test.sh`:
+    a full-workspace nextest on the candidate commit, run as a NON-ROOT user, recorded in the
+    manifest. It must be green except for reds listed in `--known-reds` against an open
+    FINDINGS.tsv entry with an owner; `status` blocks any manifest without it.
 7.3 Release and gate builders default to the integration branch, never `main`.
 
 8. Conformance

@@ -356,6 +356,8 @@ pub struct NodeStats {
     pub snapshots_received: u64,
     /// Messages dropped for a foreign cluster lineage ([`crate::ha::lineage`]).
     pub foreign_lineage: u64,
+    /// `(sender, lineage)` of the last message dropped for a foreign lineage.
+    pub last_foreign_lineage: (NodeId, u64),
     /// ReadIndex rounds confirmed.
     pub reads_confirmed: u64,
     /// Write-forwarding frames dropped before reaching the state machine (sender not a
@@ -522,6 +524,9 @@ pub struct RaftNode {
     heartbeat_elapsed: u32,
     randomized: u32,
     rng: u64,
+    /// The current pre-vote round is the first after an election timeout: only then
+    /// does [`Self::yields_pre_vote`] apply its tie-break (F-076).
+    pre_vote_first_round: bool,
     votes: BTreeMap<NodeId, bool>,
     progress: BTreeMap<NodeId, Progress>,
     term_start: u64,
@@ -627,6 +632,7 @@ impl RaftNode {
             heartbeat_elapsed: 0,
             randomized: cfg.election_ticks.max(1),
             rng: cfg.seed ^ cfg.id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ cfg.cluster_id,
+            pre_vote_first_round: false,
             votes: BTreeMap::new(),
             progress: BTreeMap::new(),
             term_start: 0,
@@ -995,7 +1001,12 @@ impl RaftNode {
             self.election_elapsed = self.election_elapsed.saturating_add(1);
             if self.promotable() && self.election_elapsed >= self.randomized {
                 self.election_elapsed = 0;
-                self.campaign(self.cfg.pre_vote, false, TransitionReason::ElectionTimeout);
+                let reason = if self.role == Role::PreCandidate {
+                    TransitionReason::PreVoteRetry
+                } else {
+                    TransitionReason::ElectionTimeout
+                };
+                self.campaign(self.cfg.pre_vote, false, reason);
             }
         }
     }
@@ -1045,6 +1056,11 @@ impl RaftNode {
     }
 
     fn randomize(&mut self) {
+        self.randomize_from(self.cfg.election_ticks);
+    }
+
+    /// Next timer in `[base, 2 * base)` ticks.
+    fn randomize_from(&mut self, base: u32) {
         // xorshift64*: deterministic jitter per (seed, id, cluster).
         let mut x = self.rng | 1;
         x ^= x >> 12;
@@ -1052,9 +1068,27 @@ impl RaftNode {
         x ^= x >> 27;
         self.rng = x;
         let r = x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33;
-        let base = u64::from(self.cfg.election_ticks.max(1));
+        let base = u64::from(base.max(1));
         let jitter = r % base;
         self.randomized = u32::try_from(base + jitter).unwrap_or(u32::MAX);
+    }
+
+    /// Base of the F-053 pre-vote retry timer: `max(2 * heartbeat, election / 4)` ticks,
+    /// at most one election timeout (`[5, 10)` ticks = 0.5-1 s at the HA defaults).
+    ///
+    /// A pre-vote round only starts after a whole randomized election timeout without
+    /// leader contact, but its messages can still go unanswered: a voter whose own
+    /// clock lags by a tick is inside its leader lease and drops it, a frame is lost,
+    /// or a concurrent lower-ID pre-candidate denies it ([`Self::yields_pre_vote`]).
+    /// Waiting another full `[election, 2 * election)` for the retry pushed leader
+    /// failover past the 5 s release budget. A pre-vote changes no term and every voter
+    /// still in its lease ignores it, so retrying it sooner cannot disrupt a live leader
+    /// (the F-027 fsync-stall window, `election_ticks`, still governs the first attempt
+    /// and every real, term-bumping election).
+    #[must_use]
+    pub fn pre_vote_retry_ticks(&self) -> u32 {
+        let e = self.cfg.election_ticks.max(1);
+        (2 * self.cfg.heartbeat_ticks).max(e / 4).clamp(1, e)
     }
 
     // ------------------------------------------------------------------ outputs
@@ -1287,6 +1321,7 @@ impl RaftNode {
         // vote, or replaces our log / state machine.
         if crate::ha::lineage::conflicts(self.lineage, m.lineage_id) {
             self.stats.foreign_lineage += 1;
+            self.stats.last_foreign_lineage = (m.from, m.lineage_id);
             return;
         }
         if matches!(
@@ -1540,7 +1575,14 @@ impl RaftNode {
         self.votes.insert(self.cfg.id, true);
         self.leader = 0;
         self.election_elapsed = 0;
-        self.randomize();
+        self.pre_vote_first_round = pre && reason == TransitionReason::ElectionTimeout;
+        if pre {
+            // An unanswered pre-vote round retries soon (F-053); see
+            // `pre_vote_retry_ticks`.
+            self.randomize_from(self.pre_vote_retry_ticks());
+        } else {
+            self.randomize();
+        }
         let target = if pre {
             self.role = Role::PreCandidate;
             self.term + 1
@@ -1608,6 +1650,40 @@ impl RaftNode {
         false
     }
 
+    /// F-053 pre-vote tie-break: `false` when this replica is itself pre-campaigning for
+    /// the same target term (`term == self.term + 1`) and `from` must not be granted.
+    ///
+    /// A pre-vote records nothing, so two replicas whose election timers fire together
+    /// (equal randomized timeouts, e.g. both survivors of a leader crash) would grant
+    /// each other's pre-vote, both start the real election of the same term, vote for
+    /// themselves and split it: the next attempt waits a whole re-randomized election
+    /// timeout (2-4 s at the HA default), pushing failover past the release budget. A
+    /// pre-candidate therefore yields a *concurrent* pre-vote only to a strictly more
+    /// up-to-date log or, on an equal log, to the lower replica ID, so at most one of
+    /// the concurrent pre-candidates collects the others' grants.
+    ///
+    /// Safety is untouched (a pre-vote never changes a term or a vote). Liveness: the
+    /// rule applies only during this replica's FIRST pre-vote round for that exact term
+    /// (the one an election timeout started, where lockstep timers collide); a denied
+    /// pre-candidate stays in its round (one rejection is no quorum) and follows the
+    /// winner's real `Vote`. Should the winner's own pre-vote have gone unanswered (a
+    /// voter still inside its leader lease drops it), the winner retries within
+    /// [`Self::pre_vote_retry_ticks`], not a whole election timeout.
+    ///
+    /// F-076: retry rounds grant without the tie-break. Applied in every round, a lower
+    /// ID that can never reach a quorum itself (e.g. five voters, two dead, a broken
+    /// link between the other two survivors, or persistent one-way loss) denied the one
+    /// replica that could, forever. Retry timers are independently jittered, so two
+    /// retry rounds colliding into a split is rare and costs one election timeout, after
+    /// which the re-campaign is a first round again.
+    fn yields_pre_vote(&self, from: NodeId, term: u64, mark: LogMark) -> bool {
+        !self.pre_vote_first_round
+            || self.role != Role::PreCandidate
+            || term != self.term + 1
+            || mark > self.last_mark()
+            || from < self.cfg.id
+    }
+
     fn handle_vote(&mut self, from: NodeId, term: u64, pre: bool, mark: LogMark) {
         // At least as up-to-date as the log *and* as the durable watermark: a log that lost
         // acknowledged entries (TruncateToPrefix) never elects a leader missing them.
@@ -1620,7 +1696,8 @@ impl RaftNode {
         // campaigning and vote tallying remain strictly restricted to active voters.
         let joined = !self.membership.voters().is_empty();
         let can_vote = if pre {
-            term > self.term || (self.leader == 0 && (self.vote == 0 || self.vote == from))
+            (term > self.term || (self.leader == 0 && (self.vote == 0 || self.vote == from)))
+                && self.yields_pre_vote(from, term, mark)
         } else {
             self.vote == from || (self.vote == 0 && self.leader == 0)
         };

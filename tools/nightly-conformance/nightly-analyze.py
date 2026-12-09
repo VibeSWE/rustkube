@@ -15,10 +15,15 @@ FAIL CLOSED (policy 19). Every in-scope spec gets exactly one disposition: passe
 vacuous, multinode, interrupted (its slice/suite was interrupted, timed out, launch-failed or gave up, or
 the spec itself was interrupted) or notrun (in scope, no result). In scope = every ledger id for a full
 run; for a partial one the ids matching META FOCUS (a nightly-2n.sh --focus run; a focus that does not
-compile keeps every id in scope) or else the ids owned by META SLICES; the rest are "unscheduled". The run is INCOMPLETE
+compile keeps every id in scope) or else the ids owned by META SLICES; the rest are "unscheduled". A
+focus run parses the JUnit of every slice in META SLICES and its scope also takes every id ginkgo
+reports a non-skipped result for (ginkgo matches FOCUS against the full container + leaf name, which a
+search over the ledger id can miss: such a spec is never "unscheduled", F-055). The run is INCOMPLETE
 when the requested status is not "complete", a slice is listed in META INCOMPLETE_SLICES, a slice JUnit
-is missing/unparseable or reports a SpecialSuiteFailureReason, or any in-scope spec is interrupted or
-notrun. An incomplete run reports no regression count, never updates the ledger and never counts:
+is missing/unparseable or reports a SpecialSuiteFailureReason, a partial run's scope is empty (e.g. a
+FOCUS typo that matches nothing: "scope-empty", never a green PASS=0), a QUALIFYING full run has no
+pass baseline at all (no ledger.toml pass, no retired pass-ledger, no earlier pass: "baseline-empty",
+never a vacuous REGRESSIONS=0), or any in-scope spec is interrupted or notrun. An incomplete run reports no regression count, never updates the ledger and never counts:
   complete:   PASS=<n> RAN=<n> REGRESSIONS=<n> NEW=<n>
   incomplete: INCOMPLETE=<reason> PASS=<n> RAN=<n> INTERRUPTED=<n> NOTRUN=<n>
 Rules: the 2 ids in <tools-dir>/multinode.txt count only from a two-node run (META TOPOLOGY two-node);
@@ -73,7 +78,13 @@ elif focus_re is not None:
 else:
     picked = set(meta.get("SLICES", "").split())
     in_scope = lambda i: owner.get(i) in picked
-scope_slices = sorted({owner.get(i, "") for i in ids if in_scope(i)} - {""}) if mode != "full" else sorted(set(owner.values()))
+if mode == "full":
+    scope_slices = sorted(set(owner.values()))
+else:
+    scope_slices = sorted({owner.get(i, "") for i in ids if in_scope(i)} - {""})
+    if focus_re is not None:
+        # F-055: ginkgo may run specs the ledger-id search misses; read every listed slice.
+        scope_slices = sorted(set(scope_slices) | (set(meta.get("SLICES", "").split()) & set(owner.values())))
 bad_slices = {}  # slice -> why it did not finish cleanly
 for sl in meta.get("INCOMPLETE_SLICES", "").split():
     bad_slices[sl] = "harness marked incomplete"
@@ -110,10 +121,17 @@ for sl in scope_slices:
         if st == "passed" and name in vacuous: st = "vacuous"
         res[name] = {"slice": sl, "status": st, "time": float(tc.get("time") or 0), "message": msg[:4000]}
 
+if focus_re is not None:
+    # F-055: a spec ginkgo reports a (non-skipped) result for was selected by FOCUS, whatever the
+    # ledger-id search says: it is in scope, so its failure is a regression, never "unscheduled".
+    focus_match, reported = in_scope, {i for i, r in res.items() if r["status"] != "skipped"}
+    in_scope = lambda i: focus_match(i) or i in reported
+
 rows = []
 for i in ids:
     sl = owner.get(i, "")
-    r = res.get(i) or {"slice": sl, "status": "notrun" if in_scope(i) else "unscheduled", "time": 0.0, "message": ""}
+    r = (res.get(i) if in_scope(i) else None) or \
+        {"slice": sl, "status": "notrun" if in_scope(i) else "unscheduled", "time": 0.0, "message": ""}
     # An interrupted suite reports every spec it never reached as skipped: those are not results.
     if sl in bad_slices and r["status"] in ("skipped", "notrun"):
         r = {**r, "status": "interrupted", "message": r["message"] or bad_slices[sl]}
@@ -160,8 +178,14 @@ why = []
 if status != "complete": why.append(f"status-{status}")
 if bad_slices:
     why.append("slices-all" if set(scope_slices) <= set(bad_slices) else "slices-" + ",".join(sorted(bad_slices)))
+if mode != "full" and not scoped: why.append("scope-empty")  # F-055: a scope typo is never a green run
 if interrupted: why.append(f"interrupted-{len(interrupted)}")
 if notrun: why.append(f"notrun-{len(notrun)}")
+# A qualifying full run with no pass baseline at all (no ledger.toml pass, no retired pass-ledger, no
+# earlier pass) would report a vacuous REGRESSIONS=0 (rc1 47501ab1: 0 on the VM, 23 once the 456-id
+# pass-ledger was present): never a green gate data point.
+if qualifying and mode == "full" and not ledger and "passed" not in prev.values():
+    why.append("baseline-empty")
 complete = not why
 regress, new = [], []
 for r in scoped:  # notrun / interrupted are not passes: a previously passing spec there is a regression

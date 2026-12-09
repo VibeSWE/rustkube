@@ -12,13 +12,13 @@ use crate::{help, usage_or_json, wants_json};
 
 use super::Error;
 use super::export::{
-    ExportedSnapshot, SecretPolicy, encode_and_verify, plan_export, read_k3s_bootstrap_keys,
-    read_rksnap,
+    ExportedSnapshot, SecretPolicy, check_fence, encode_and_verify, plan_export,
+    read_k3s_bootstrap_keys, read_rksnap,
 };
 use super::export_manifest::{
     VerifiedExport, default_manifest_path, verify_export_files, write_export_files,
 };
-use super::export_secrets::{K3sSecretTarget, SecretPipeline};
+use super::export_secrets::{K3sEncryptionConfig, K3sSecretTarget, KeyEncoding, SecretPipeline};
 
 /// `rustkube migrate export-snapshot --help` / `verify-export --help`.
 pub const EXPORT_USAGE: &str = "\
@@ -29,28 +29,39 @@ usage:
   export-snapshot converts a verified RustKube RKSNAP archive into a K3s-restorable
   etcd v3 bbolt snapshot (with 32-byte SHA-256 trailer) plus a sidecar integrity
   manifest (<FILE>.manifest.json) for `k3s server --cluster-reset
-  --cluster-reset-restore-path <FILE>`.
+  --cluster-reset-restore-path <FILE>`. Both are published as one generation in
+  <FILE>.d/ (single commit point: the <FILE>.d/current link); <FILE> and the
+  manifest are symlinks through it, so they always name the same pair (copy
+  with `cp -L` / `rsync -L`).
 
       --out FILE                    target etcd v3 snapshot path (required unless --dry-run)
+      --fence-rev R                 REQUIRED: the API revision fenced before the snapshot was
+                                    saved; refused (nothing written) unless the snapshot's
+                                    head revision is >= R
       --manifest FILE               integrity manifest path (default: <FILE>.manifest.json)
       --kms-key-file PATH           RustKube local KMS 0600 key file to decrypt k8s:enc: Secrets
       --kms-config PATH             RustKube JSON KMS config (incl. previousKeys / kmsv2 socket)
       --kms-socket PATH             RustKube KMS v2 Unix socket path
-      --k3s-encryption-config PATH  K3s apiserver.config.k8s.io/v1 EncryptionConfiguration JSON
-                                    (first/write provider must be identity, aescbc, secretbox, or aesgcm)
+      --k3s-encryption-config PATH  K3s apiserver.config.k8s.io/v1 EncryptionConfiguration JSON: every
+                                    exported resource (CRs included) uses its FIRST matching rule
+                                    (`secrets`, `widgets.example.com`, `*.` core, `*.<group>`, `*.*`);
+                                    each rule's write provider must be identity, aescbc, secretbox
+                                    or aesgcm; masked or invalid rules are refused
       --target-provider PROVIDER    explicit K3s Secrets target: identity|aescbc|secretbox|aesgcm
                                     (required if --k3s-encryption-config is omitted and any Secret is exported)
-      --target-key-file PATH        0600 key file (base64, hex, or raw) for --target-provider != identity
+      --target-key-file PATH        0600 key file for --target-provider != identity
+      --target-key-encoding E       raw|hex|base64: how --target-key-file encodes the key; required
+                                    when the file is a valid key in more than one encoding
       --target-key-name NAME        key name in k8s:enc:<provider>:v1:<NAME>: prefix (default: key1)
       --k3s-bootstrap-from FILE     optional pre-cutover K3s etcd snapshot to copy /bootstrap/* keys
       --dry-run                     read, convert, encode and self-check; write nothing
-      --force                       replace existing --out / --manifest files atomically
+      --force                       republish over an existing --out / --manifest (atomically)
       --skip-rejects                export despite non-mandatory rejects (mandatory rejects always fail)
   -o, --output text|json            output format (default text)
 
   verify-export runs the restore-prep integrity check (manifest schema + exported_keys,
   byte length, whole-file SHA-256, 32-byte bbolt trailer, bbolt structure, live key
-  count, revisions, Secrets prefix) before passing <SNAPSHOT> to K3s cluster-reset.
+  count, revisions, Secrets and encrypted-resource prefixes, Event leases) before passing <SNAPSHOT> to K3s cluster-reset.
 
 exit codes: 0 ok, 1 I/O, 2 usage, 3 corrupt, 4 refused, 5 unsupported, 6 rejected
 ";
@@ -58,6 +69,7 @@ exit codes: 0 ok, 1 I/O, 2 usage, 3 corrupt, 4 refused, 5 unsupported, 6 rejecte
 const EXPORT_SPEC: Spec = &[
     ("--out", &[], true),
     ("--manifest", &[], true),
+    ("--fence-rev", &[], true),
     ("--kms-key-file", &[], true),
     ("--kms-config", &[], true),
     ("--kms-socket", &[], true),
@@ -65,6 +77,7 @@ const EXPORT_SPEC: Spec = &[
     ("--target-provider", &[], true),
     ("--target-key-file", &[], true),
     ("--target-key-name", &[], true),
+    ("--target-key-encoding", &[], true),
     ("--k3s-bootstrap-from", &[], true),
     ("--dry-run", &[], false),
     ("--force", &[], false),
@@ -77,6 +90,7 @@ struct ExportCliOpts {
     rksnap: PathBuf,
     out_path: PathBuf,
     manifest_path: PathBuf,
+    fence_rev: u64,
     kms_key_file: Option<PathBuf>,
     kms_config: Option<PathBuf>,
     kms_socket: Option<PathBuf>,
@@ -84,6 +98,7 @@ struct ExportCliOpts {
     target_provider: Option<String>,
     target_key_file: Option<PathBuf>,
     target_key_name: Option<String>,
+    target_key_encoding: Option<String>,
     k3s_bootstrap_from: Option<PathBuf>,
     dry_run: bool,
     force: bool,
@@ -110,6 +125,16 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
         None if out_path.as_os_str().is_empty() => PathBuf::new(),
         None => default_manifest_path(&out_path),
     };
+    let fence_rev = match p.get("--fence-rev").map(str::parse::<u64>) {
+        Some(Ok(r)) if r > 0 => r,
+        Some(_) => return Err("--fence-rev needs a positive revision".to_owned()),
+        None => {
+            return Err(
+                "missing --fence-rev R: the API revision fenced before the snapshot was saved (a rollback export must prove the snapshot covers it)"
+                    .to_owned(),
+            );
+        }
+    };
     let kms_key_file = p.get("--kms-key-file").map(PathBuf::from);
     let kms_config = p.get("--kms-config").map(PathBuf::from);
     let kms_socket = p.get("--kms-socket").map(PathBuf::from);
@@ -123,21 +148,26 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
     let target_provider = p.get("--target-provider").map(str::to_owned);
     let target_key_file = p.get("--target-key-file").map(PathBuf::from);
     let target_key_name = p.get("--target-key-name").map(str::to_owned);
-    if k3s_enc_config.is_some()
-        && (target_provider.is_some() || target_key_file.is_some() || target_key_name.is_some())
-    {
+    let target_key_encoding = p.get("--target-key-encoding").map(str::to_owned);
+    let key_flags =
+        target_key_file.is_some() || target_key_name.is_some() || target_key_encoding.is_some();
+    if k3s_enc_config.is_some() && (target_provider.is_some() || key_flags) {
         return Err(
-            "cannot combine --k3s-encryption-config with --target-provider/--target-key-file/--target-key-name"
+            "cannot combine --k3s-encryption-config with --target-provider/--target-key-file/--target-key-name/--target-key-encoding"
                 .to_owned(),
         );
     }
-    if target_provider.is_none() && (target_key_file.is_some() || target_key_name.is_some()) {
-        return Err("--target-key-file and --target-key-name require --target-provider".to_owned());
+    if target_provider.is_none() && key_flags {
+        return Err(
+            "--target-key-file, --target-key-name and --target-key-encoding require --target-provider"
+                .to_owned(),
+        );
     }
     Ok(ExportCliOpts {
         rksnap,
         out_path,
         manifest_path,
+        fence_rev,
         kms_key_file,
         kms_config,
         kms_socket,
@@ -145,6 +175,7 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
         target_provider,
         target_key_file,
         target_key_name,
+        target_key_encoding,
         k3s_bootstrap_from: p.get("--k3s-bootstrap-from").map(PathBuf::from),
         dry_run,
         force: p.has("--force"),
@@ -154,13 +185,25 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
 }
 
 fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
-    let target = if let Some(p) = &opts.k3s_enc_config {
-        Some(K3sSecretTarget::from_k3s_config_file(p)?)
+    // F-048: the whole target rule set is parsed and validated before
+    // anything is read or written; every exported resource uses its first
+    // matching rule.
+    let config = opts
+        .k3s_enc_config
+        .as_deref()
+        .map(K3sEncryptionConfig::from_file)
+        .transpose()?;
+    let target = if let Some(c) = &config {
+        Some(c.secrets_target()?.clone())
     } else if let Some(prov) = &opts.target_provider {
         Some(K3sSecretTarget::from_provider_and_key_file(
             prov,
             opts.target_key_file.as_deref(),
             opts.target_key_name.as_deref(),
+            opts.target_key_encoding
+                .as_deref()
+                .map(KeyEncoding::parse)
+                .transpose()?,
         )?)
     } else {
         None
@@ -176,12 +219,16 @@ fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
     } else {
         opts.kms_socket.as_ref().map(KmsConfig::unix_socket)
     };
-    let pipe = SecretPipeline::new(kms_cfg.as_ref(), target)?;
+    let pipe = match config {
+        Some(c) => SecretPipeline::with_encryption_config(kms_cfg.as_ref(), c)?,
+        None => SecretPipeline::new(kms_cfg.as_ref(), target)?,
+    };
     Ok(SecretPolicy::Configured(Box::new(pipe)))
 }
 
 fn run_export_core(opts: &ExportCliOpts) -> Result<(ExportedSnapshot, bool), Error> {
     let src = read_rksnap(&opts.rksnap)?;
+    check_fence(src.head_rev, opts.fence_rev)?;
     let bootstrap = match &opts.k3s_bootstrap_from {
         Some(p) => read_k3s_bootstrap_keys(p)?,
         None => Vec::new(),
@@ -250,12 +297,15 @@ fn print_export_ok(
             .str("source", &opts.rksnap.display().to_string())
             .str("out", &opts.out_path.display().to_string())
             .str("manifest", &opts.manifest_path.display().to_string())
+            .num("fence_rev", opts.fence_rev)
+            .num("source_head_rev", r.source_head_rev)
             .num("source_keys", r.source_keys)
             .num("exported_keys", m.exported_keys)
             .num("builtin_objects", r.builtin_objects)
             .num("custom_resources", r.custom_resources)
             .num("k3s_bootstrap_keys", r.k3s_bootstrap_keys)
             .num("secrets_decrypted", r.secrets_decrypted)
+            .num("leased_events", r.leased_events)
             .str("secrets_encryption_mode", &m.secrets_encryption_mode)
             .num(
                 "converted_ctbs",

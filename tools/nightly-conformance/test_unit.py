@@ -130,6 +130,35 @@ class ShellEntryPointsTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertIn(b"bad RK_2N_IFACE", r.stdout)
             self.assertEqual(os.listdir(d), [])
+            for bad in ("10;rm", "3601", "-1"):
+                r = run(["bash", str(HERE / "nightly-2n.sh"), "--server-node", "a", "--agent-node", "b", "--bin-dir", d],
+                        {**base, "RK_2N_MVCC_STATS_SECS": bad})
+                self.assertEqual(r.returncode, 2, bad)
+                self.assertIn(b"bad RK_2N_MVCC_STATS_SECS", r.stdout)
+            self.assertEqual(os.listdir(d), [])
+
+    def test_collect_unit_logs_is_never_silent(self) -> None:
+        # F-080: a missing run dir or no *.log files prints a NO_LOGS line (never an empty capture or a
+        # literal '*.log' tail); present logs each get a `=== name` header.
+        s = str(HERE / "collect-unit-logs.sh")
+        with tempfile.TemporaryDirectory() as base:
+            r = run(["sh", s, "abcd1234", "server", base])
+            self.assertEqual(r.returncode, 0)
+            self.assertTrue(r.stdout.startswith(b"NO_LOGS: run dir "), r.stdout)
+            d = os.path.join(base, "rk2n-abcd1234-agent")
+            os.makedirs(d)
+            r = run(["sh", s, "abcd1234", "agent", base])
+            self.assertTrue(r.stdout.startswith(b"NO_LOGS: no *.log files"), r.stdout)
+            self.assertNotIn(b"tail:", r.stdout + r.stderr)
+            for name, body in (("agent.log", b"a1\n"), ("rt.log", b"r1\n")):
+                with open(os.path.join(d, name), "wb") as f:
+                    f.write(body)
+            r = run(["sh", s, "abcd1234", "agent", base])
+            self.assertEqual(r.stdout, b"=== agent.log\na1\n=== rt.log\nr1\n")
+            for bad in (["ab;cd", "agent", base], ["abcd1234", "etcd", base]):
+                r = run(["sh", s, *bad])
+                self.assertEqual(r.returncode, 2, bad)
+                self.assertTrue(r.stdout.startswith(b"NO_LOGS: bad "))
 
     def test_gboat_build_usage(self) -> None:
         r = run(["bash", str(HERE / "gboat-build.sh"), "--help"])
@@ -145,6 +174,162 @@ class ShellEntryPointsTest(unittest.TestCase):
         r = run(["bash", str(HERE / "guard.sh"), "--help"])
         self.assertEqual(r.returncode, 0)
         self.assertIn(b"RK_NIGHTLY_GUARD_UNIT", r.stdout)
+
+
+def _load_prepull():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("rk_nightly_prepull", HERE / "prepull.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class FakeCluster:
+    """kubectl stand-in: every pod becomes `outcome[image]` after `delay` polls."""
+
+    def __init__(self, outcomes: dict[str, str], delay: int = 1, ns_exists: bool = False, delete_ok: bool = True):
+        self.outcomes, self.delay, self.delete_ok = outcomes, delay, delete_ok
+        self.ns = ns_exists
+        self.pods: dict[str, list] = {}  # name -> [image, polls seen]
+        self.max_active = 0
+        self.deleted = False
+
+    def __call__(self, *args: str, stdin: str | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
+        ok = subprocess.CompletedProcess(args, 0, "", "")
+        bad = subprocess.CompletedProcess(args, 1, "", "NotFound")
+        if args[:2] == ("get", "namespace"):
+            return ok if self.ns else bad
+        if args[:2] == ("get", "serviceaccount"):
+            return ok
+        if args[:2] == ("apply", "-f"):
+            doc = json.loads(stdin)
+            if doc["kind"] == "Namespace":
+                self.ns = True
+            else:
+                self.pods[doc["metadata"]["name"]] = [doc["spec"]["containers"][0]["image"], 0]
+                live = sum(1 for img, _ in self.pods.values() if self.outcomes.get(img) != "gone")
+                self.max_active = max(self.max_active, live)
+            return ok
+        if args[:2] == ("get", "pods"):
+            items = []
+            for name, st in self.pods.items():
+                st[1] += 1
+                out = self.outcomes[st[0]]
+                if st[1] <= self.delay or out == "hang":
+                    cs = [{"state": {"waiting": {"reason": "ContainerCreating"}}}]
+                elif out == "pulled":
+                    cs = [{"state": {"running": {}}}]
+                elif out == "crash":
+                    cs = [{"state": {"waiting": {"reason": "CrashLoopBackOff"}}}]
+                else:
+                    cs = [{"state": {"waiting": {"reason": out}}}]
+                items.append({"metadata": {"name": name}, "status": {"containerStatuses": cs}})
+                if out in ("pulled", "crash") and st[1] > self.delay:
+                    self.outcomes[st[0]] = "gone"  # finished pods no longer count as in flight
+            return subprocess.CompletedProcess(args, 0, json.dumps({"items": items}), "")
+        if args[:2] == ("delete", "namespace"):
+            self.deleted = True
+            if self.delete_ok:
+                self.ns = False
+                return ok
+            return bad
+        raise AssertionError(f"unexpected kubectl {args}")
+
+
+class PrepullTest(unittest.TestCase):
+    pp = _load_prepull()
+
+    def run_prepull(self, k: FakeCluster, images: list[str], timeout: float = 100, parallel: int = 2) -> dict:
+        now = [0.0]
+        return self.pp.prepull(k, "rk-prepull", images, timeout, parallel,
+                               clock=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+
+    def test_parse_image_list_drops_noise_unpullable_and_duplicates(self) -> None:
+        text = "\n".join([
+            "I1208 13:31:42.000 some log line",
+            "registry.k8s.io/e2e-test-images/agnhost:2.56",
+            "invalid.registry.k8s.io/invalid/alpine:3.1",
+            "gcr.io/authenticated-image-pulling/alpine:3.7",
+            "registry.k8s.io/etcd:3.6.4-0",
+            "registry.k8s.io/e2e-test-images/agnhost:2.56",
+            "registry.k8s.io/pause@sha256:" + "a" * 64,
+            "",
+        ])
+        self.assertEqual(self.pp.parse_image_list(text), [
+            "registry.k8s.io/e2e-test-images/agnhost:2.56",
+            "registry.k8s.io/etcd:3.6.4-0",
+            "registry.k8s.io/pause@sha256:" + "a" * 64,
+        ])
+
+    def test_classify(self) -> None:
+        def pod(state):
+            return {"status": {"containerStatuses": [{"state": state}]}}
+        c = self.pp.classify
+        self.assertEqual(c({}), "pending")
+        self.assertEqual(c(pod({"waiting": {"reason": "ContainerCreating"}})), "pending")
+        self.assertEqual(c(pod({"waiting": {"reason": "ErrImagePull"}})), "pending")  # retried by the kubelet
+        self.assertEqual(c(pod({"waiting": {"reason": "ImagePullBackOff"}})), "failed:ImagePullBackOff")
+        self.assertEqual(c(pod({"waiting": {"reason": "RunContainerError"}})), "pulled")
+        self.assertEqual(c(pod({"running": {}})), "pulled")
+        self.assertEqual(c(pod({"terminated": {"exitCode": 2}})), "pulled")
+
+    def test_pod_manifest_reuses_pulled_images(self) -> None:
+        m = self.pp.pod_manifest("rk-prepull", 7, "registry.k8s.io/etcd:3.6.4-0")
+        self.assertEqual(m["metadata"]["name"], "prepull-007")
+        self.assertEqual(m["spec"]["containers"][0]["imagePullPolicy"], "IfNotPresent")
+        self.assertEqual(m["spec"]["restartPolicy"], "Never")
+        self.assertFalse(m["spec"]["automountServiceAccountToken"])
+
+    def test_pulls_with_bounded_parallelism_reports_failures_and_cleans_up(self) -> None:
+        k = FakeCluster({"a/x:1": "pulled", "a/y:1": "crash", "a/z:1": "ImagePullBackOff", "a/w:1": "pulled", "a/v:1": "pulled"})
+        r = self.run_prepull(k, ["a/x:1", "a/y:1", "a/z:1", "a/w:1", "a/v:1"], parallel=2)
+        self.assertEqual(r["exit"], 0, r)
+        self.assertEqual(sorted(r["pulled"]), ["a/v:1", "a/w:1", "a/x:1", "a/y:1"])
+        self.assertEqual(r["failed"], {"a/z:1": "ImagePullBackOff"})
+        self.assertEqual(r["timed_out"], [])
+        self.assertLessEqual(k.max_active, 2)
+        self.assertTrue(k.deleted and r["namespace_deleted"])
+
+    def test_timeout_reports_unfinished_images_and_still_deletes(self) -> None:
+        k = FakeCluster({"a/x:1": "pulled", "a/h:1": "hang", "a/q:1": "pulled"})
+        r = self.run_prepull(k, ["a/h:1", "a/x:1", "a/q:1"], timeout=10, parallel=1)
+        self.assertEqual(r["exit"], 0)
+        self.assertEqual(r["timed_out"], ["a/h:1", "a/x:1", "a/q:1"])
+        self.assertTrue(r["namespace_deleted"])
+
+    def test_refuses_existing_namespace_without_touching_it(self) -> None:
+        k = FakeCluster({}, ns_exists=True)
+        r = self.run_prepull(k, ["a/x:1"])
+        self.assertEqual(r["exit"], 4)
+        self.assertFalse(k.deleted)
+
+    def test_undeletable_namespace_is_exit_5(self) -> None:
+        k = FakeCluster({"a/x:1": "pulled"}, delete_ok=False)
+        r = self.run_prepull(k, ["a/x:1"])
+        self.assertEqual(r["exit"], 5)
+        self.assertFalse(r["namespace_deleted"])
+
+    def test_main_usage_and_list_images_errors(self) -> None:
+        self.assertEqual(self.pp.main([]), 2)
+        base = ["--e2e", "/nonexistent/e2e.test", "--kubectl", "kubectl", "--kubeconfig", "kc"]
+        self.assertEqual(self.pp.main([*base, "--parallel", "0"]), 2)
+        self.assertEqual(self.pp.main([*base, "--namespace", "Bad_NS"]), 2)
+        self.assertEqual(self.pp.main(base), 3)
+        with tempfile.TemporaryDirectory() as d:
+            fake = pathlib.Path(d) / "e2e.test"
+            fake.write_text("#!/bin/sh\necho 'just a log line'\n")
+            fake.chmod(0o755)
+            self.assertEqual(self.pp.main(["--e2e", str(fake), "--kubectl", "kubectl", "--kubeconfig", "kc"]), 3)
+
+    def test_wired_opt_in_into_the_slice_runner(self) -> None:
+        one = (HERE / "run-one.sh").read_text()
+        self.assertIn('if [ "${RK_PREPULL:-0}" = 1 ]; then', one)
+        self.assertIn("GIVEUP prepull-cleanup", one)
+        self.assertLess(one.index("GIVEUP node-up"), one.index('python3 "$C/prepull.py"'))
+        self.assertLess(one.index('python3 "$C/prepull.py"'), one.index('run-slice.sh" "$SL"'))
+        nightly = (HERE / "nightly.sh").read_text()
+        self.assertIn("prepull.py,coredns.json", nightly)
+        self.assertIn("PROCS RK_PREPULL; do", nightly)
 
 
 class GatesTest(unittest.TestCase):
@@ -322,6 +507,39 @@ class AnalyzeTest(unittest.TestCase):
                 self._write(out, sl, {self.IDS[0]: "passed", self.IDS[3]: "failed"})
             self.assertTrue(self._analyze(nb, tools, out, mode="partial").startswith("INCOMPLETE=notrun-2 "))
 
+    def test_negative_focus_matching_nothing_is_incomplete_not_green(self) -> None:
+        # F-055: a FOCUS typo selects no ledger id and ginkgo ran nothing: never PASS=0 RAN=0 REGRESSIONS=0.
+        with tempfile.TemporaryDirectory() as d:
+            meta = "SLICES=s00 s01\nTOPOLOGY=two-node\nFOCUS=nomatch-typo\n"
+            nb, tools, out = self._setup(pathlib.Path(d), meta=meta,
+                                         slices={"s00": self.IDS[:2], "s01": self.IDS[2:]})
+            for sl in ("s00", "s01"):
+                self._write(out, sl, {i: "skipped" for i in self.IDS})
+            line = self._analyze(nb, tools, out, mode="partial")
+            self.assertTrue(line.startswith("INCOMPLETE=scope-empty "), line)
+            self.assertNotIn("REGRESSIONS=", line)
+            self.assertEqual(set(self._statuses(out).values()), {"unscheduled"})
+        # The same for a slice-partial run that names no slice.
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d), meta="SLICES=\n")
+            self.assertTrue(self._analyze(nb, tools, out, mode="partial").startswith("INCOMPLETE=scope-empty "))
+
+    def test_negative_focus_container_match_failure_is_a_regression(self) -> None:
+        # F-055: ginkgo matches FOCUS against the container + leaf name, so it can run (and fail) a spec
+        # whose ledger id the analyzer's search misses. That spec is in scope: its failure is a
+        # regression (it is in the pass ledger), never "unscheduled" in a complete run.
+        with tempfile.TemporaryDirectory() as d:
+            meta = "SLICES=s00 s01\nTOPOLOGY=two-node\nFOCUS=" + re.escape(self.IDS[0]) + "\n"
+            nb, tools, out = self._setup(pathlib.Path(d), meta=meta,
+                                         slices={"s00": self.IDS[:2], "s01": self.IDS[2:]})
+            cases = {self.IDS[0]: "passed", self.IDS[1]: "skipped", self.IDS[2]: "failed", self.IDS[3]: "skipped"}
+            for sl in ("s00", "s01"):
+                self._write(out, sl, cases)
+            self.assertEqual(self._analyze(nb, tools, out, mode="partial"), "PASS=1 RAN=2 REGRESSIONS=1 NEW=1")
+            st = self._statuses(out)
+            self.assertEqual([st[i] for i in self.IDS], ["passed", "unscheduled", "failed", "unscheduled"])
+            self.assertIn("REGRESSION\ts01\t" + self.IDS[2], (out / "diff.txt").read_text())
+
     def test_multinode_specs_count_on_a_two_node_venue(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)
@@ -387,6 +605,23 @@ class AnalyzeTest(unittest.TestCase):
                                    self.IDS[2]: ("pass", None), self.IDS[3]: ("pass", "bbbbbbbb")})
             self.assertEqual(prop["wire_content_type"], "application/vnd.kubernetes.protobuf")
             self.assertIn("RC rc9", (out / "summary.md").read_text())
+
+    def test_negative_qualifying_run_without_any_baseline_is_incomplete(self) -> None:
+        # rc1 47501ab1: the VM had no pass-ledger.txt / seed, so 23 ledger passes that failed read REGRESSIONS=0.
+        with tempfile.TemporaryDirectory() as d:
+            nb, tools, out = self._setup(pathlib.Path(d), meta="QUALIFYING=1\nRC_ID=rc9\nTOPOLOGY=two-node\n")
+            (nb / "pass-ledger.txt").unlink()
+            self._write(out, "s00", {self.IDS[0]: "passed", self.IDS[1]: "failed", self.IDS[2]: "failed",
+                                     self.IDS[3]: "passed"})
+            self.assertTrue(self._analyze(nb, tools, out).startswith("INCOMPLETE=baseline-empty "))
+            self.assertFalse((out / "ledger-proposed.toml").exists())
+            # The same run with the retired pass-ledger present reports its regressions.
+            (nb / "pass-ledger.txt").write_text(self.IDS[1] + "\n" + self.IDS[2] + "\n")
+            self.assertTrue(self._analyze(nb, tools, out).startswith("PASS=2 RAN=4 REGRESSIONS=2 "))
+            # A non-qualifying iteration run never counts anyway: unchanged behavior.
+            (nb / "pass-ledger.txt").unlink()
+            (out / "META").write_text("DATE=2026-01-02\nSHA8=bbbbbbbb\nSHA=" + "b" * 40 + "\nTOPOLOGY=two-node\n")
+            self.assertTrue(self._analyze(nb, tools, out).startswith("PASS=2 RAN=4 REGRESSIONS=0 "))
 
     def test_negative_ledger_pass_that_fails_is_a_regression(self) -> None:
         with tempfile.TemporaryDirectory() as d:

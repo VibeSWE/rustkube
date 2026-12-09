@@ -8,7 +8,7 @@
 //! (limits, `start_after`, historical `at`, continuations, `unpin`, lease TTL via a
 //! manual clock, lease-capacity eviction), `Compact` (valid, below-floor, future),
 //! ring-budget implicit compaction (event and byte budgets), `Watch` / `WatchList`
-//! (prefixes, `queue_capacity` 0/1/4/16, bookmarks, WatchList cursor limit), polling
+//! (prefixes, `queue_capacity` 0/1/4/16, bookmarks, WatchList distinct-snapshot limit), polling
 //! and dropping watchers.
 //!
 //! Asserted on every step:
@@ -372,6 +372,8 @@ struct WModel {
     last_bookmark: u64,
     registered: bool,
     holds_watchlist_slot: bool,
+    /// Snapshot revision pinned while `holds_watchlist_slot`.
+    pos_pinned: u64,
     failed: Option<StoreError>,
     pos: u64,
 }
@@ -387,8 +389,9 @@ struct Model {
     events: Vec<(u64, Bytes, WatchEvent)>,
     ring: VecDeque<(u64, usize)>,
     charged: usize,
-    /// Active `continue` leases in insertion order: `(rev, expires_ns)`.
-    leases: VecDeque<(u64, u64)>,
+    /// Active `continue` leases in insertion order: `(rev, expires_ns, snapshot)`;
+    /// `snapshot` leases (issued on the head) survive budget eviction (F-075).
+    leases: VecDeque<(u64, u64, bool)>,
     now: u64,
     watchers: Vec<WModel>,
     watchlists: usize,
@@ -412,6 +415,16 @@ fn to_event(rev: u64, prev: Option<KvEntry>, cur: Option<KvEntry>) -> WatchEvent
 }
 
 impl Model {
+    /// Distinct snapshot revisions pinned by WatchLists still streaming.
+    fn pinned_revisions(&self) -> usize {
+        self.watchers
+            .iter()
+            .filter(|w| w.holds_watchlist_slot)
+            .map(|w| w.pos_pinned)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
     fn new(s: Setup) -> Self {
         Model {
             s,
@@ -449,22 +462,28 @@ impl Model {
 
     fn expire(&mut self) {
         let now = self.now;
-        self.leases.retain(|&(_, exp)| exp > now);
+        self.leases.retain(|&(_, exp, _)| exp > now);
     }
 
     fn has_lease(&mut self, rev: u64) -> bool {
         self.expire();
-        self.leases.iter().any(|&(r, _)| r == rev)
+        self.leases.iter().any(|&(r, _, _)| r == rev)
     }
 
-    fn lease_insert(&mut self, rev: u64) {
+    fn has_snapshot_lease(&mut self, rev: u64) -> bool {
+        self.expire();
+        self.leases.iter().any(|&(r, _, snap)| r == rev && snap)
+    }
+
+    fn lease_insert(&mut self, rev: u64, snap: bool) {
         self.expire();
         let exp = self.now.saturating_add(self.s.ttl);
         if let Some(l) = self.leases.iter_mut().find(|l| l.0 == rev) {
             l.1 = exp;
+            l.2 |= snap;
             return;
         }
-        self.leases.push_back((rev, exp));
+        self.leases.push_back((rev, exp, snap));
         while self.leases.len() > self.s.pin_cap {
             self.leases.pop_front();
         }
@@ -478,9 +497,16 @@ impl Model {
         }
     }
 
+    /// Explicit compaction: every lease below the floor ends.
     fn prune_leases(&mut self) {
         let floor = self.floor;
-        self.leases.retain(|&(r, _)| r >= floor);
+        self.leases.retain(|&(r, _, _)| r >= floor);
+    }
+
+    /// Budget eviction: only overlay leases below the floor end.
+    fn prune_overlay_leases(&mut self) {
+        let floor = self.floor;
+        self.leases.retain(|&(r, _, snap)| r >= floor || snap);
     }
 
     fn commit(&mut self, key: Bytes, cur: Option<KvEntry>) {
@@ -508,7 +534,7 @@ impl Model {
             self.floor = r;
         }
         if self.floor > old_floor {
-            self.prune_leases();
+            self.prune_overlay_leases();
         }
         let ev = to_event(rev, prev, cur);
         self.events.push((rev, key.clone(), ev.clone()));
@@ -585,6 +611,7 @@ impl Model {
         let continuation = start_after.is_some() && at.is_some();
         let at = match at {
             None => self.head,
+            Some(r) if r < self.floor && continuation && self.has_snapshot_lease(r) => r,
             Some(r) if r < self.floor => {
                 return Err(StoreError::Compacted {
                     requested: Revision(r),
@@ -607,7 +634,8 @@ impl Model {
             if continuation {
                 self.lease_renew(at);
             } else {
-                self.lease_insert(at);
+                let snap = at == self.head;
+                self.lease_insert(at, snap);
             }
         }
         Ok(page)
@@ -783,7 +811,8 @@ impl Run {
                 watch_queue_capacity: 16,
                 pin_capacity: s.pin_cap,
                 pin_ttl_ns: s.ttl,
-                max_watchlist_cursors: s.max_watchlists,
+                max_watchlist_snapshots: s.max_watchlists,
+                ..MvccConfig::default()
             })
             .clock(clock.clone());
         if s.index {
@@ -964,7 +993,7 @@ impl Run {
                     self.m.cursors[i.index(self.m.cursors.len())].rev
                 };
                 self.store.unpin(Revision(rev));
-                self.m.leases.retain(|&(r, _)| r != rev);
+                self.m.leases.retain(|&(r, _, _)| r != rev);
             }
             Op::Compact(at) => {
                 let target = match at {
@@ -1034,6 +1063,7 @@ impl Run {
                     last_bookmark: self.m.head,
                     registered: true,
                     holds_watchlist_slot: false,
+                    pos_pinned: 0,
                     failed: None,
                     pos: from,
                     last: from,
@@ -1049,7 +1079,14 @@ impl Run {
                     bookmarks: *bookmarks,
                 };
                 let got = self.store.watch_list_with(&prefix(*p), opts);
-                if self.m.watchlists >= self.m.s.max_watchlists {
+                let head = self.m.head;
+                if !self
+                    .m
+                    .watchers
+                    .iter()
+                    .any(|w| w.holds_watchlist_slot && w.pos_pinned == head)
+                    && self.m.pinned_revisions() >= self.m.s.max_watchlists
+                {
                     assert_eq!(
                         got.err(),
                         Some(StoreError::Transient(
@@ -1088,6 +1125,7 @@ impl Run {
                     last_bookmark: self.m.head,
                     registered: true,
                     holds_watchlist_slot: true,
+                    pos_pinned: self.m.head,
                     failed: None,
                     pos: self.m.head,
                     last: 0,
@@ -1359,6 +1397,7 @@ impl Run {
         assert_eq!(st.watch_overflows, m.overflows);
         assert_eq!(st.pins, m.leases.len(), "leases {:?}", m.leases);
         assert_eq!(st.watchlist_snapshots, m.watchlists);
+        assert_eq!(st.watchlist_snapshot_revisions, m.pinned_revisions());
         if m.s.index {
             let rows = m
                 .head_state()

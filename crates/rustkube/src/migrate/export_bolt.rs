@@ -13,6 +13,12 @@
 //! * Pages `3..pgid`: balanced B+Tree pages for top-level buckets (`key`,
 //!   `meta`) and the root bucket leaf referencing them.
 //! * Trailer: raw 32-byte SHA-256 of pages `0..pgid`.
+//! * F-047: TTL-bound keys (Kubernetes Events) carry `mvccpb.KeyValue.lease`
+//!   and their leases are written to the `lease` bucket (`leasepb.Lease`
+//!   keyed by the 8-byte big-endian ID, etcd `server/lease/lessor.go`), so
+//!   etcd's lessor recovers and expires them exactly like the leases
+//!   `kube-apiserver` grants Events itself (`RemainingTTL` = 0: the full TTL
+//!   restarts at the restored member's first leader promotion).
 //!
 //! Every exported live key preserves its `(create_rev, mod_rev, version)` inside
 //! `mvccpb.KeyValue` and is indexed under `<mod_rev: 8B BE>_<sub_rev: 8B BE>` in
@@ -57,6 +63,17 @@ pub struct ExportKv {
     pub mod_rev: u64,
     /// Modification count since creation (`>= 1`).
     pub version: u64,
+    /// Attached etcd lease ID (`0` = none); must name an [`ExportLease`].
+    pub lease: i64,
+}
+
+/// One etcd lease written to the `lease` bucket (`leasepb.Lease`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportLease {
+    /// Positive lease ID.
+    pub id: i64,
+    /// Granted TTL in seconds (`> 0`).
+    pub ttl_secs: i64,
 }
 
 /// Summary of an encoded etcd v3 snapshot.
@@ -123,7 +140,59 @@ pub fn encode_mvcc_kv(kv: &ExportKv) -> Vec<u8> {
     if !kv.value.is_empty() {
         push_bytes_field(5, &kv.value, &mut out);
     }
+    push_varint_field(6, u64::from_ne_bytes(kv.lease.to_ne_bytes()), &mut out);
     out
+}
+
+/// Encodes one etcd `leasepb.Lease` (`ID = 1`, `TTL = 2`; `RemainingTTL`
+/// omitted).
+#[must_use]
+pub fn encode_lease(l: &ExportLease) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    push_varint_field(1, u64::from_ne_bytes(l.id.to_ne_bytes()), &mut out);
+    push_varint_field(2, u64::from_ne_bytes(l.ttl_secs.to_ne_bytes()), &mut out);
+    out
+}
+
+/// The sorted `lease` bucket entries; every attached lease must exist and
+/// every lease must be positive with a positive TTL.
+fn prepare_lease_entries(
+    kvs: &[ExportKv],
+    leases: &[ExportLease],
+) -> Result<Vec<LeafEntry>, Error> {
+    let mut sorted: Vec<ExportLease> = leases.to_vec();
+    sorted.sort_by_key(|l| l.id);
+    for pair in sorted.windows(2) {
+        if let (Some(a), Some(b)) = (pair.first(), pair.get(1))
+            && a.id == b.id
+        {
+            return Err(encode_err(format!("duplicate lease ID {}", a.id)));
+        }
+    }
+    if let Some(l) = sorted.iter().find(|l| l.id <= 0 || l.ttl_secs <= 0) {
+        return Err(encode_err(format!(
+            "invalid lease ID {} TTL {}",
+            l.id, l.ttl_secs
+        )));
+    }
+    if let Some(kv) = kvs
+        .iter()
+        .find(|kv| kv.lease != 0 && sorted.binary_search_by_key(&kv.lease, |l| l.id).is_err())
+    {
+        return Err(encode_err(format!(
+            "key `{}` is attached to unknown lease {}",
+            String::from_utf8_lossy(&kv.key),
+            kv.lease
+        )));
+    }
+    Ok(sorted
+        .iter()
+        .map(|l| LeafEntry {
+            flags: 0,
+            key: l.id.to_be_bytes().to_vec(),
+            value: encode_lease(l),
+        })
+        .collect())
 }
 
 /// Encodes an etcd MVCC revision key `<main: 8B BE>_<sub: 8B BE>` (17 bytes).
@@ -488,6 +557,7 @@ fn prepare_key_entries(kvs: &[ExportKv], head_rev: u64) -> Result<(Vec<LeafEntry
 /// ascending even when multiple keys were committed at the same revision.
 pub fn write_etcd_snapshot(
     kvs: &[ExportKv],
+    leases: &[ExportLease],
     head_rev: u64,
     compacted_rev: u64,
 ) -> Result<(Vec<u8>, EtcdSnapshotStats), Error> {
@@ -500,6 +570,7 @@ pub fn write_etcd_snapshot(
         )));
     }
     let (key_entries, max_key_rev) = prepare_key_entries(kvs, head_rev)?;
+    let lease_entries = prepare_lease_entries(kvs, leases)?;
 
     // Ensure etcd recovery (`kvstore.go:restore`) recovers `currentRev >= head_rev`
     // even when trailing deletes or skipped RustKube-internal keys advanced
@@ -539,20 +610,30 @@ pub fn write_etcd_snapshot(
 
     let mut b = BoltBuilder::new();
     let key_root = b.write_bucket_tree(&key_entries)?;
+    let lease_root = if lease_entries.is_empty() {
+        None
+    } else {
+        Some(b.write_bucket_tree(&lease_entries)?)
+    };
     let meta_root = b.write_bucket_tree(&meta_entries)?;
-    // Top-level buckets in strictly ascending key order: "key" < "meta".
-    let root_entries = vec![
-        LeafEntry {
+    // Top-level buckets in strictly ascending key order: "key" < "lease" < "meta".
+    let mut root_entries = vec![LeafEntry {
+        flags: BUCKET_LEAF,
+        key: b"key".to_vec(),
+        value: bucket_header(key_root),
+    }];
+    if let Some(root) = lease_root {
+        root_entries.push(LeafEntry {
             flags: BUCKET_LEAF,
-            key: b"key".to_vec(),
-            value: bucket_header(key_root),
-        },
-        LeafEntry {
-            flags: BUCKET_LEAF,
-            key: b"meta".to_vec(),
-            value: bucket_header(meta_root),
-        },
-    ];
+            key: b"lease".to_vec(),
+            value: bucket_header(root),
+        });
+    }
+    root_entries.push(LeafEntry {
+        flags: BUCKET_LEAF,
+        key: b"meta".to_vec(),
+        value: bucket_header(meta_root),
+    });
     let root_pgid = b.write_bucket_tree(&root_entries)?;
     let total_pages = b.next_pgid;
 
@@ -588,6 +669,8 @@ pub fn write_etcd_snapshot(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::migrate::bolt;
 
@@ -609,10 +692,11 @@ mod tests {
                 create_rev: rev,
                 mod_rev: rev,
                 version: (i % 5) + 1,
+                lease: 0,
             });
         }
         let head = 1_000_000_000_500;
-        let (bytes, stats) = write_etcd_snapshot(&kvs, head, 1_000_000_000_010).unwrap();
+        let (bytes, stats) = write_etcd_snapshot(&kvs, &[], head, 1_000_000_000_010).unwrap();
         assert_eq!(stats.db_bytes % PAGE_SIZE, 0);
         assert_eq!(stats.total_bytes, stats.db_bytes + SHA_TRAILER_LEN);
         assert_eq!(stats.head_rev, head);
@@ -633,7 +717,7 @@ mod tests {
 
     #[test]
     fn empty_keyspace_encodes_and_verifies() {
-        let (bytes, stats) = write_etcd_snapshot(&[], 1_000_000_000_010, 0).unwrap();
+        let (bytes, stats) = write_etcd_snapshot(&[], &[], 1_000_000_000_010, 0).unwrap();
         assert_eq!(stats.key_count, 0);
         assert_eq!(stats.head_rev, 1_000_000_000_010);
         let src = bolt::read_etcd(&bytes).unwrap();
@@ -649,8 +733,51 @@ mod tests {
             create_rev: 10,
             mod_rev: 10,
             version: 1,
+            lease: 0,
         };
-        let err = write_etcd_snapshot(&[kv.clone(), kv], 10, 0).unwrap_err();
+        let err = write_etcd_snapshot(&[kv.clone(), kv], &[], 10, 0).unwrap_err();
         assert!(err.to_string().contains("duplicate"), "{err}");
+    }
+
+    /// F-047: leased keys round-trip with their `lease` bucket; a key bound
+    /// to a lease that is not written is refused.
+    #[test]
+    fn leases_round_trip_and_unknown_leases_are_refused() {
+        let ev = ExportKv {
+            key: b"/registry/events/default/ev1".to_vec(),
+            value: b"ev".to_vec(),
+            create_rev: 10,
+            mod_rev: 10,
+            version: 1,
+            lease: 0x1234_5678_0001,
+        };
+        let cm = ExportKv {
+            key: b"/registry/configmaps/default/cm".to_vec(),
+            value: b"cm".to_vec(),
+            create_rev: 11,
+            mod_rev: 11,
+            version: 1,
+            lease: 0,
+        };
+        let lease = ExportLease {
+            id: 0x1234_5678_0001,
+            ttl_secs: 3600,
+        };
+        let (bytes, _) = write_etcd_snapshot(&[ev.clone(), cm], &[lease], 11, 0).unwrap();
+        let src = bolt::read_etcd(&bytes).unwrap();
+        let got = src.kvs.iter().find(|k| k.key == ev.key).unwrap();
+        assert_eq!(got.lease, 0x1234_5678_0001);
+        let leases = bolt::read_etcd_leases(&bytes).unwrap();
+        assert_eq!(leases, BTreeMap::from([(0x1234_5678_0001, 3600)]));
+        let (plain, _) = write_etcd_snapshot(&[], &[], 11, 0).unwrap();
+        assert!(bolt::read_etcd_leases(&plain).unwrap().is_empty());
+
+        let err = write_etcd_snapshot(std::slice::from_ref(&ev), &[], 11, 0).unwrap_err();
+        assert!(err.to_string().contains("unknown lease"), "{err}");
+        let zero = ExportLease {
+            id: lease.id,
+            ttl_secs: 0,
+        };
+        assert!(write_etcd_snapshot(&[ev], &[zero], 11, 0).is_err());
     }
 }

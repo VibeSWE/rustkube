@@ -1488,7 +1488,7 @@ where
         target: &str,
         identity: &Identity,
     ) -> ApiResult<PreBodyDecision> {
-        self.ensure_rbac_fresh().await?;
+        self.ensure_rbac_fresh_for(identity).await?;
         // Single source of truth with KEP-5284 constrained impersonation
         // (`auth::request_target_from_http_method`, upstream `requestinfo.go:127-274`
         // + `filters/authorization.go:113-149`), parsed once: the same parse

@@ -1544,3 +1544,93 @@ async fn metrics_head_body_suppression_follows_authz_verb_classifier() {
 
     h.shutdown().await.unwrap();
 }
+
+/// F-089: the shipped single-node server is read-your-writes for RBAC, like the
+/// HA barrier (F-042): the request right after a committed grant is allowed and
+/// — the security-relevant half — the request right after a committed revocation
+/// is denied, with no wait for the watch-fed RBAC syncer. Repeated so a lagging
+/// syncer (the pre-fix behaviour) cannot pass by luck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rbac_grant_and_revoke_are_visible_to_the_next_request() {
+    let dir = TempDir::new().unwrap();
+    let h = SingleNodeServer::start(durable_cfg(dir.path(), "rbac-ryw-node"))
+        .await
+        .unwrap();
+    let addr = h.local_addr();
+    let kc_yaml = std::fs::read_to_string(h.kubeconfig_path()).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let ca = kc.ca_cert_pem.as_str();
+    let post = async |path: &str, body: &str| {
+        let (code, body) = raw_https_post_json(addr, path, ca, admin, body).await;
+        assert_eq!(code, 201, "POST {path}: {body}");
+    };
+    post(
+        "/api/v1/namespaces/default/serviceaccounts",
+        r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"ryw"}}"#,
+    )
+    .await;
+    post(
+        "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles",
+        r#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"Role","metadata":{"name":"ryw-cm"},"rules":[{"apiGroups":[""],"resources":["configmaps"],"verbs":["list"]}]}"#,
+    )
+    .await;
+    let (code, body) = raw_https_post_json(
+        addr,
+        "/api/v1/namespaces/default/serviceaccounts/ryw/token",
+        ca,
+        admin,
+        r#"{"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":3600}}"#,
+    )
+    .await;
+    assert_eq!(code, 201, "{body}");
+    let tok: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let bearer = format!("Bearer {}", tok["status"]["token"].as_str().unwrap());
+    let list = async || {
+        raw_https_request(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps",
+            ca,
+            None,
+            &[("Authorization", &bearer)],
+        )
+        .await
+        .unwrap()
+    };
+    assert_eq!(list().await.0, 403, "no grant yet");
+
+    for i in 0..10 {
+        post(
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings",
+            &format!(
+                r#"{{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"RoleBinding","metadata":{{"name":"ryw-{i}"}},"roleRef":{{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"ryw-cm"}},"subjects":[{{"kind":"ServiceAccount","name":"ryw","namespace":"default"}}]}}"#
+            ),
+        )
+        .await;
+        let (code, body) = list().await;
+        assert_eq!(
+            code, 200,
+            "round {i}: request right after the grant: {body}"
+        );
+
+        let (code, body) = raw_https_request(
+            addr,
+            "DELETE",
+            &format!("/apis/rbac.authorization.k8s.io/v1/namespaces/default/rolebindings/ryw-{i}"),
+            ca,
+            admin,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 200, "round {i}: revoke: {body}");
+        let (code, body) = list().await;
+        assert_eq!(
+            code, 403,
+            "round {i}: request right after the revocation: {body}"
+        );
+    }
+
+    h.shutdown().await.unwrap();
+}

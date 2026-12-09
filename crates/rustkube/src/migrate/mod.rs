@@ -78,6 +78,12 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 is kept as DIR/store.pre-import-*; PKI is kept); refused
                                 while a server runs on DIR
       --skip-rejects            import even when some keys are rejected (default: refuse)
+      --node-name NODE          the node this import runs on: an exported RustKube volume
+                                (rustkube.io/exported-local-pv) pinned to NODE must exist
+                                here as a directory; one pinned to another node (every
+                                one, without this flag) is restored and listed as pending:
+                                its node's local.csi.rustkube.io serves it only from its
+                                own record of that volume at that path
       --unsafe-allow-volatile   permit a tmpfs data dir (tests only)
   -o, --output text|json        output format (default text)
 
@@ -100,6 +106,7 @@ const IMPORT: Spec = &[
     ("--dry-run", &[], false),
     ("--force", &[], false),
     ("--skip-rejects", &[], false),
+    ("--node-name", &[], true),
     ("--unsafe-allow-volatile", &[], false),
 ];
 
@@ -198,7 +205,7 @@ pub struct Outcome {
 }
 
 /// Import options.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
     /// Forced source format.
     pub format: Option<source::Format>,
@@ -214,6 +221,9 @@ pub struct Options {
     pub skip_rejects: bool,
     /// Permit a tmpfs data dir.
     pub allow_volatile: bool,
+    /// F-077: the node this import runs on (`--node-name`); see
+    /// [`plan::plan_on_node`].
+    pub node_name: Option<String>,
 }
 
 /// Reads, plans and (unless `dry_run` or `precheck`) installs `source_path` into
@@ -224,10 +234,10 @@ pub struct Options {
 pub fn import(
     source_path: &Path,
     data_dir: &Path,
-    opts: Options,
+    opts: &Options,
 ) -> Result<Outcome, (Error, Option<Box<Outcome>>)> {
     let src = source::read(source_path, opts.format).map_err(|e| (e, None))?;
-    let plan = plan::plan(&src);
+    let plan = plan::plan_on_node(&src, opts.node_name.as_deref());
     let encoded = write::encode(&plan).map_err(|e| (e, None))?;
     let mut outcome = Outcome {
         format: src.format,
@@ -331,7 +341,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         as_json: p.json,
         precheck: opts.precheck,
     };
-    let code = match import(&file, &data_dir, opts) {
+    let code = match import(&file, &data_dir, &opts) {
         Ok(o) => print_outcome(out, &ctx, &o, None).map(|()| 0),
         Err((e, Some(o))) => print_outcome(out, &ctx, &o, Some(&e))
             .and_then(|()| print_error(out, err, &e, p.json, true))
@@ -364,6 +374,10 @@ fn options(p: &Parsed) -> Result<(Options, PathBuf), String> {
         force: p.has("--force"),
         skip_rejects: p.has("--skip-rejects"),
         allow_volatile: p.has("--unsafe-allow-volatile"),
+        node_name: match p.get("--node-name") {
+            Some("") => return Err("--node-name must not be empty".to_owned()),
+            n => n.map(str::to_owned),
+        },
     };
     Ok((opts, data_dir))
 }
@@ -399,6 +413,16 @@ fn pv_issues_json(items: &[plan::PvAdoptionIssue]) -> String {
             .str("source_form", &i.source_form)
             .str("path", &i.path)
             .str("reason", &i.reason)
+            .finish()
+    }))
+}
+
+fn pending_pvs_json(items: &[plan::PendingExportedPv]) -> String {
+    json::array(items.iter().map(|i| {
+        Obj::new()
+            .str("name", &i.name)
+            .str("node", &i.node)
+            .str("path", &i.path)
             .finish()
     }))
 }
@@ -478,6 +502,14 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .raw("skipped_keys", &items_json(&r.skipped, false))
         .raw("rejects", &items_json(&r.rejects, true))
         .raw("pv_adoption_issues", &pv_issues_json(&r.pv_adoption_issues))
+        .raw(
+            "restored_exported_pvs",
+            &json::array(r.restored_exported_pvs.iter().map(|n| json::string(n))),
+        )
+        .raw(
+            "exported_pvs_pending_node_verification",
+            &pending_pvs_json(&r.exported_pvs_pending_node_verification),
+        )
         .finish()
 }
 
@@ -596,6 +628,20 @@ fn print_outcome(
         } else {
             writeln!(out, "  REJECTED {}: {}", i.key, i.reason)?;
         }
+    }
+    for pv in &r.restored_exported_pvs {
+        writeln!(
+            out,
+            "  PV {pv}: restored from its rustkube.io/exported-local-pv marker to local.csi.rustkube.io"
+        )?;
+    }
+    for pv in &r.exported_pvs_pending_node_verification {
+        writeln!(
+            out,
+            "  PV {}: directory {} on node {} NOT verified by this import; that node's \
+             local.csi.rustkube.io serves it only from its own record of this volume at this path",
+            pv.name, pv.path, pv.node
+        )?;
     }
     if !r.pv_adoption_issues.is_empty() {
         writeln!(

@@ -153,6 +153,10 @@ pub struct HaVoterConfig {
     /// every `server --ha-cluster` control-plane voter, so any voter serves the
     /// full Kubernetes API through a rolling restart.
     pub forward_writes: bool,
+    /// MVCC history budget of this replica (`--history-*`, F-075); a control-plane
+    /// voter inherits the server's, with the minimum age already capped at its
+    /// compaction retention.
+    pub history: crate::history::HistoryBudget,
 }
 
 impl Default for HaVoterConfig {
@@ -175,6 +179,7 @@ impl Default for HaVoterConfig {
             write_timeout: Duration::from_secs(5),
             fault_wal_stall_file: None,
             forward_writes: false,
+            history: crate::history::HistoryBudget::default(),
         }
     }
 }
@@ -231,7 +236,7 @@ impl HaVoterConfig {
                 rk_wal::MAX_SEGMENT_LEN >> 20
             )));
         }
-        Ok(())
+        self.history.validate()
     }
 
     /// The 64-bit Raft cluster identity derived from [`Self::cluster_token`].
@@ -651,6 +656,15 @@ fn apply_raft_timing(node: &mut NodeConfig, election_ticks: u32) {
 }
 
 fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, ServerError> {
+    // F-043: never create an empty `ha/` replica over a restored data dir.
+    crate::restore_gate::refuse_restored_for_ha(&cfg.data_dir)?;
+    // F-060: a seeded dir opens only as the voter of the cluster it was seeded for.
+    let seeded = crate::restore_gate::check_ha_seed(
+        &cfg.data_dir,
+        cfg.cluster_id(),
+        &cfg.voters(),
+        cfg.node_id,
+    )?;
     let ha_dir = cfg.ha_dir();
     ensure_private_dir(&cfg.data_dir)?;
     ensure_private_dir(&ha_dir)?;
@@ -705,6 +719,8 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
 
     let cluster_id = cfg.cluster_id();
     let mut ha = HaConfig::new(cluster_id, cfg.node_id, &cfg.voters());
+    cfg.history.install("ha-replica", None);
+    ha.mvcc = cfg.history.mvcc(None);
     ha.node.seed = election_seed(cluster_id, cfg.node_id);
     apply_raft_timing(&mut ha.node, cfg.election_ticks);
     ha.forward_writes = cfg.forward_writes;
@@ -726,6 +742,8 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     tcfg.io_timeout = Duration::from_secs(1);
     tcfg.backoff_min = Duration::from_millis(20);
     tcfg.backoff_max = Duration::from_millis(250);
+    // Frames of another cluster ID are rejected with a `foreign_peer_rejected` line.
+    tcfg.observer = Some(raft_log_observer());
 
     let store = HaRaftStore::open(store_cfg, wal, ckpts, move |inbound| {
         TlsTransport::start(tcfg, listener, inbound)
@@ -734,6 +752,12 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     if existing_sidecar.is_none() {
         let write_res = crate::store_repair::write_wal_geometry_sidecar(&ha_dir, configured_geo);
         if let Err(e) = write_res {
+            store.shutdown();
+            return Err(e);
+        }
+    }
+    if seeded {
+        if let Err(e) = crate::restore_gate::consume_ha_seed(&cfg.data_dir) {
             store.shutdown();
             return Err(e);
         }

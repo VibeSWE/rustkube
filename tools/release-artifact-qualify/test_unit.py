@@ -35,6 +35,14 @@ from unittest import mock
 HERE = pathlib.Path(__file__).resolve().parent
 # Mutant copies run outside the repo; mutation_check.py points them back at it.
 REPO = pathlib.Path(os.environ.get("RK_QUALIFY_REPO_ROOT") or HERE.parent.parent)
+
+
+def server_single_entry_source() -> str:
+    """rustkube-server-single's command-line source: `src/entry.rs` since the single
+    `rustkube` executable (main.rs is a thin wrapper), `src/main.rs` before."""
+    src = REPO / "crates" / "rustkube-server-single" / "src"
+    entry = src / "entry.rs"
+    return (entry if entry.exists() else src / "main.rs").read_text()
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
@@ -362,7 +370,7 @@ class RepoContractTests(unittest.TestCase):
         self.assertIn(f'"compiler": "{qa.EXPECTED_VERSION_COMPILER}"', src)
 
     def test_version_output_formats_match_sources(self) -> None:
-        main_rs = (REPO / "crates" / "rustkube-server-single" / "src" / "main.rs").read_text()
+        main_rs = server_single_entry_source()
         self.assertIn('"rustkube-server-single {} (kubernetes {})\\n"', main_rs)
         lib_rs = (REPO / "crates" / "rustkube" / "src" / "lib.rs").read_text()
         self.assertIn('concat!("rustkube ", env!("CARGO_PKG_VERSION"), "\\n")', lib_rs)
@@ -414,11 +422,12 @@ class RepoContractTests(unittest.TestCase):
         )
 
     def test_graceful_shutdown_line_matches_server_source(self) -> None:
-        main_rs = (REPO / "crates" / "rustkube-server-single" / "src" / "main.rs").read_text()
+        main_rs = server_single_entry_source()
         self.assertIn(f'write_stdout("{qa.GRACEFUL_SHUTDOWN_LINE}\\n");', main_rs)
         self.assertIn(f'GRACEFUL_SHUTDOWN_LINE = "{qa.GRACEFUL_SHUTDOWN_LINE}"', FAKE_SERVER.read_text())
-        self.assertEqual(qa.REQUIRED_GATE_EVIDENCE,
-                         ("tarball", "sbom", "pgo-provenance", "conformance", "chaos", "three-node-efficiency"))
+        # PGO is optional (supervisor ruling 2026-12-08): never part of the required set.
+        self.assertEqual(qa.REQUIRED_GATE_EVIDENCE, ("tarball", "sbom", "conformance", "chaos", "three-node-efficiency"))
+        self.assertEqual(qa.OPTIONAL_EVIDENCE, ("pgo-provenance",))
 
 
 # ---------------------------------------------------------------------------
@@ -2271,6 +2280,60 @@ class R2SbomTests(TmpCase):
         self.assertEqual(run.calls, [])
 
 
+class SbomCommitBindingTests(TmpCase):
+    """F-086: with --rc the SBOM must declare exactly the RC commit (rustkube:commit)."""
+
+    COMMIT = "c" * 40
+
+    def cdx(self, digs: dict[str, str], commits: list[str]) -> dict:
+        return {"bomFormat": "CycloneDX",
+                "metadata": {"properties": [{"name": qa.SBOM_COMMIT_PROPERTY, "value": c} for c in commits]},
+                "components": [{"name": n, "hashes": [{"alg": "SHA-256", "content": d}]} for n, d in digs.items()]}
+
+    def run_rc(self, commits: list[str] | None, spdx_comment: str | None = None) -> dict:
+        bin_dir = make_artifact(pathlib.Path(tempfile.mkdtemp(dir=self.tmp)))
+        digs = {s.name: qa.sha256_file(bin_dir / s.name) for s in qa.REQUIRED_BINARIES}
+        doc = self.cdx(digs, commits or []) if spdx_comment is None else {
+            **spdx_sbom(digs), "creationInfo": {"comment": spdx_comment}}
+        sb = bin_dir.parent / "sbom.json"
+        sb.write_text(json.dumps(doc))
+        hook = types.SimpleNamespace(verify_rc=lambda *_a: {
+            "rc_id": "rc9", "commit": self.COMMIT, "branch": "t3/x", "profile": "release",
+            "manifest_sha256": "e" * 64, "verified_binaries": sorted(digs)})
+        with mock.patch.object(qa, "_load_rc_hook", return_value=hook):
+            return qa.qualify(opts(bin_dir, sbom=sb, rc=bin_dir.parent / "manifest.json"), runner=version_runner())
+
+    def test_declared_commits_parsed_from_both_formats(self) -> None:
+        self.assertEqual(qa.sbom_declared_commits(self.cdx({}, ["b" * 40, "a" * 40, "a" * 40])), ["a" * 40, "b" * 40])
+        self.assertEqual(qa.sbom_declared_commits({"spdxVersion": "SPDX-2.3",
+                                                   "creationInfo": {"comment": f"x rustkube:commit={'d' * 40} y"}}),
+                         ["d" * 40])
+        for junk in (None, [], {"metadata": {"properties": "x"}}, {"metadata": {"properties": [{"name": 1}]}}):
+            self.assertEqual(qa.sbom_declared_commits(junk), [])
+
+    def test_matching_commit_passes(self) -> None:
+        rep = self.run_rc([self.COMMIT])
+        self.assertEqual(rep["gates"]["sbom"]["status"], "pass", rep["failures"])
+        self.assertEqual(rep["gates"]["sbom"]["commits"], [self.COMMIT])
+        rep = self.run_rc(None, spdx_comment=f"rustkube:commit={self.COMMIT}")
+        self.assertEqual(rep["gates"]["sbom"]["status"], "pass", rep["failures"])
+
+    def test_missing_wrong_or_extra_commit_fails_with_rc(self) -> None:
+        for commits in ([], ["d" * 40], [self.COMMIT, "d" * 40]):
+            with self.subTest(commits=commits):
+                rep = self.run_rc(commits)
+                self.assertEqual(rep["verdict"], "FAIL")
+                self.assertIn("sbom-commit-mismatch", report_codes(rep))
+
+    def test_without_rc_commit_is_reported_not_enforced(self) -> None:
+        bin_dir = make_artifact(self.tmp)
+        digs = {s.name: qa.sha256_file(bin_dir / s.name) for s in qa.REQUIRED_BINARIES}
+        sb = self.tmp / "sbom.json"
+        sb.write_text(json.dumps(self.cdx(digs, [])))
+        rep = qa.qualify(opts(bin_dir, sbom=sb), runner=version_runner())
+        self.assertEqual((rep["gates"]["sbom"]["status"], rep["gates"]["sbom"]["commits"]), ("pass", []))
+
+
 class R2GateEvidenceTests(TmpCase):
     """P1-6/P1-7: counts_for_gate=True only with ALL digest-bound graph evidence."""
 
@@ -2302,10 +2365,37 @@ class R2GateEvidenceTests(TmpCase):
     def test_any_missing_evidence_is_partial(self) -> None:
         bin_dir = make_artifact(self.tmp)
         for kind in qa.EVIDENCE_KINDS:
+            if kind in qa.OPTIONAL_EVIDENCE:
+                continue
             with self.subTest(kind=kind):
                 rc, rep = self.cli(release_args(self.tmp, bin_dir, skip=(kind,)))
                 self.assertEqual((rc, rep["verdict"], rep["counts_for_gate"]), (1, "PARTIAL-PASS", False))
                 self.assertEqual(rep["missing_evidence"], [kind])
+
+    def test_missing_pgo_still_counts_and_reports_none(self) -> None:
+        bin_dir = make_artifact(self.tmp)
+        rc, rep = self.cli(release_args(self.tmp, bin_dir, skip=("pgo-provenance",)))
+        self.assertEqual((rc, rep["verdict"], rep["counts_for_gate"]), (0, "PASS", True), rep["failures"])
+        self.assertEqual(rep["missing_evidence"], [])
+        self.assertEqual(rep["pgo"], "none")
+        self.assertNotIn("pgo-provenance", rep["gates"]["evidence"]["items"])
+        rc, rep = self.cli(release_args(self.tmp, bin_dir))
+        self.assertEqual((rc, rep["verdict"], rep["pgo"]), (0, "PASS", "use"), rep["failures"])
+
+    def test_supplied_invalid_pgo_still_fails(self) -> None:
+        bin_dir = make_artifact(self.tmp)
+        for over in ({"pgo": "none"}, {"artifact_digest": "0" * 64}, {"profdata_sha256": "xyz"}, {"schema": "v0"}):
+            with self.subTest(over=over):
+                rc, rep = self.cli(release_args(self.tmp, bin_dir, pgo_provenance=over))
+                self.assertEqual((rc, rep["verdict"], rep["counts_for_gate"]), (1, "FAIL", False))
+                self.assertEqual(rep["pgo"], "unverified")
+                self.assertEqual(rep["gates"]["evidence"]["items"]["pgo-provenance"]["status"], "fail")
+        junk = self.tmp / "pgo-junk.json"
+        junk.write_text("not json")
+        args = release_args(self.tmp, bin_dir, skip=("pgo-provenance",)) + ["--pgo-provenance", str(junk)]
+        rc, rep = self.cli(args)
+        self.assertEqual((rc, rep["verdict"], rep["pgo"]), (1, "FAIL", "unverified"))
+        self.assertIn("evidence-invalid", report_codes(rep))
 
     def test_partial_run_with_full_evidence_is_still_partial(self) -> None:
         bin_dir = make_artifact(self.tmp)

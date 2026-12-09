@@ -156,6 +156,83 @@ const RECORD_MAX: u64 = 8 * 1024;
 /// Binaries the managed runtime needs next to each other.
 pub const RUNTIME_BINARIES: [&str; 3] = ["rustkube-anchor", "rustkube-rt", "rustkube-launch"];
 
+/// Hidden multicall subcommand that runs `rustkube-rt` (`rustkube __rt …`).
+pub const RT_SUBCOMMAND: &str = "__rt";
+
+/// Set by the multicall `rustkube` binary ([`use_self_exe_runtime`]).
+static SELF_EXE_RUNTIME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Called by the multicall `rustkube` binary before it runs the server:
+/// unless `--runtime-bin-dir` is given, `--spawn-runtime` then runs the
+/// anchor, rt and launch roles from `exe` itself (argv\[0\]
+/// `rustkube-anchor`, `rustkube __rt …`, argv\[0\] `rustkube-launch`)
+/// instead of sibling binaries, so one file is the whole node.
+pub fn use_self_exe_runtime(exe: PathBuf) {
+    let _first = SELF_EXE_RUNTIME.set(exe);
+}
+
+/// Where the managed runtime's executables come from.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RuntimeExe {
+    /// Separate `rustkube-anchor` / `rustkube-rt` / `rustkube-launch` files in a directory.
+    Siblings(PathBuf),
+    /// The multicall `rustkube` executable plays every role.
+    SelfExe(PathBuf),
+}
+
+impl RuntimeExe {
+    /// The rt program and its leading arguments (anchor execs these, then rt's flags).
+    fn rt_argv_prefix(&self) -> Vec<String> {
+        let disp = |p: &Path| p.to_string_lossy().into_owned();
+        match self {
+            Self::Siblings(dir) => vec![disp(&dir.join("rustkube-rt"))],
+            Self::SelfExe(exe) => vec![disp(exe), RT_SUBCOMMAND.to_owned()],
+        }
+    }
+
+    /// What rt passes as `--launch` (rt runs it with argv\[0\] `rustkube-launch`).
+    fn launch_bin(&self) -> PathBuf {
+        match self {
+            Self::Siblings(dir) => dir.join("rustkube-launch"),
+            Self::SelfExe(exe) => exe.clone(),
+        }
+    }
+
+    /// A [`Command`] that starts `rustkube-anchor`.
+    fn anchor_command(&self) -> Command {
+        match self {
+            Self::Siblings(dir) => Command::new(dir.join("rustkube-anchor")),
+            Self::SelfExe(exe) => {
+                let mut cmd = Command::new(exe);
+                cmd.arg0("rustkube-anchor");
+                cmd
+            }
+        }
+    }
+
+    /// Fails when an executable this mode needs is missing.
+    fn check(&self) -> Result<(), ServerError> {
+        let missing: Vec<PathBuf> = match self {
+            Self::Siblings(dir) => RUNTIME_BINARIES
+                .iter()
+                .map(|b| dir.join(b))
+                .filter(|p| !p.is_file())
+                .collect(),
+            Self::SelfExe(exe) => Some(exe.clone())
+                .filter(|p| !p.is_file())
+                .into_iter()
+                .collect(),
+        };
+        match missing.first() {
+            None => Ok(()),
+            Some(p) => Err(err_config(format!(
+                "--spawn-runtime: {} not found (run `rustkube server`, which includes the runtime, keep rustkube-anchor/-rt/-launch next to rustkube-server-single, or pass --runtime-bin-dir)",
+                p.display()
+            ))),
+        }
+    }
+}
+
 /// A running, server-owned `rustkube-anchor` (+ its `rustkube-rt`).
 #[derive(Debug)]
 pub struct ManagedRuntime {
@@ -332,6 +409,17 @@ fn release_retired_pins(
     }
 }
 
+/// `--runtime-bin-dir` when given, else the multicall executable when set
+/// ([`use_self_exe_runtime`]), else this executable's directory.
+fn resolve_runtime_exe(cfg: &ManagedRuntimeConfig) -> Result<RuntimeExe, ServerError> {
+    if cfg.bin_dir.is_none() {
+        if let Some(exe) = SELF_EXE_RUNTIME.get() {
+            return Ok(RuntimeExe::SelfExe(exe.clone()));
+        }
+    }
+    resolve_bin_dir(cfg).map(RuntimeExe::Siblings)
+}
+
 fn resolve_bin_dir(cfg: &ManagedRuntimeConfig) -> Result<PathBuf, ServerError> {
     if let Some(dir) = &cfg.bin_dir {
         return Ok(dir.clone());
@@ -356,19 +444,35 @@ pub fn anchor_argv(
     bin_dir: &Path,
     anchor_name: &str,
 ) -> Result<Vec<String>, ServerError> {
+    anchor_argv_for(
+        config,
+        cgroup_parent,
+        &RuntimeExe::Siblings(bin_dir.to_path_buf()),
+        anchor_name,
+    )
+}
+
+/// [`anchor_argv`] for any [`RuntimeExe`].
+///
+/// # Errors
+/// As [`anchor_argv`].
+pub fn anchor_argv_for(
+    config: &ServerConfig,
+    cgroup_parent: &Path,
+    exe: &RuntimeExe,
+    anchor_name: &str,
+) -> Result<Vec<String>, ServerError> {
     let run_dir = rt_run_dir(config)?;
     let disp = |p: &Path| p.to_string_lossy().into_owned();
-    Ok(vec![
-        "--socket".into(),
-        anchor_name.into(),
-        "--".into(),
-        disp(&bin_dir.join("rustkube-rt")),
+    let mut argv: Vec<String> = vec!["--socket".into(), anchor_name.into(), "--".into()];
+    argv.extend(exe.rt_argv_prefix());
+    argv.extend([
         "--anchor".into(),
         anchor_name.into(),
         "--run-dir".into(),
         disp(run_dir),
         "--launch".into(),
-        disp(&bin_dir.join("rustkube-launch")),
+        disp(&exe.launch_bin()),
         "--log-root".into(),
         disp(&config.data_dir.join("logs")),
         // The kubelet's pod-volumes directory (`<data-dir>/kubelet/pods`, see
@@ -379,7 +483,8 @@ pub fn anchor_argv(
         disp(&config.data_dir.join("kubelet").join("pods")),
         "--cgroup-parent".into(),
         disp(cgroup_parent),
-    ])
+    ]);
+    Ok(argv)
 }
 
 fn rt_run_dir(config: &ServerConfig) -> Result<&Path, ServerError> {
@@ -1990,6 +2095,16 @@ pub fn recover_recorded_cgroup_releasing_pins(
             n.starts_with(OWNED_CGROUP_PREFIX) && n.len() > OWNED_CGROUP_PREFIX.len()
         });
     if !owned {
+        if path.is_absolute()
+            && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            // A cgroup outside --rt-cgroup-parent that no longer exists (an
+            // earlier tool or flag set, gone since): nothing can still run
+            // there. Only the record is dropped; that path and the record's
+            // pins are never touched.
+            run.unlink(OWNED_CGROUP_STATE_FILE)?;
+            return Ok((Recovery::DroppedStale, Vec::new()));
+        }
         return Err(err_server(format!(
             "{} records {:?}, which is not a managed-runtime cgroup directly under --rt-cgroup-parent \
              {}; nothing was touched — check it and remove the file",
@@ -2132,16 +2247,8 @@ impl ManagedRuntime {
         config: &ServerConfig,
         managed: &ManagedRuntimeConfig,
     ) -> Result<Self, ServerError> {
-        let bin_dir = resolve_bin_dir(managed)?;
-        for b in RUNTIME_BINARIES {
-            let p = bin_dir.join(b);
-            if !p.is_file() {
-                return Err(err_config(format!(
-                    "--spawn-runtime: {} not found (build it next to rustkube-server-single or pass --runtime-bin-dir)",
-                    p.display()
-                )));
-            }
-        }
+        let runtime_exe = resolve_runtime_exe(managed)?;
+        runtime_exe.check()?;
         let run_dir = rt_run_dir(config)?.to_path_buf();
         let RuntimeMode::Rt { socket } = &config.runtime else {
             return Err(err_config(
@@ -2199,8 +2306,10 @@ impl ManagedRuntime {
             )))
         })?;
         let anchor_name = format!("rustkube-anchor-{}", std::process::id());
-        let argv = anchor_argv(config, cgroup.path(), &bin_dir, &anchor_name).map_err(rollback)?;
-        let mut anchor = Command::new(bin_dir.join("rustkube-anchor"))
+        let argv =
+            anchor_argv_for(config, cgroup.path(), &runtime_exe, &anchor_name).map_err(rollback)?;
+        let mut anchor = runtime_exe
+            .anchor_command()
             .args(&argv)
             .stdin(Stdio::null())
             .stdout(log)
@@ -2598,6 +2707,44 @@ mod tests {
     }
 
     #[test]
+    fn self_exe_runtime_runs_rt_and_launch_from_the_multicall_binary() {
+        let cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
+        let owned = Path::new("/sys/fs/cgroup/rk/rk-managed-1-00");
+        let exe = RuntimeExe::SelfExe(PathBuf::from("/usr/local/bin/rustkube"));
+        let argv = anchor_argv_for(&cfg, owned, &exe, "a1").unwrap();
+        assert_eq!(
+            argv.get(..10).unwrap(),
+            [
+                "--socket",
+                "a1",
+                "--",
+                "/usr/local/bin/rustkube",
+                RT_SUBCOMMAND,
+                "--anchor",
+                "a1",
+                "--run-dir",
+                "/run/rk",
+                "--launch",
+            ]
+        );
+        assert_eq!(
+            argv.get(10).map(String::as_str),
+            Some("/usr/local/bin/rustkube")
+        );
+        let cmd = exe.anchor_command();
+        assert_eq!(cmd.get_program(), "/usr/local/bin/rustkube");
+        // Missing multicall executable is reported with the fix.
+        let err = RuntimeExe::SelfExe(PathBuf::from("/nonexistent/rustkube"))
+            .check()
+            .unwrap_err();
+        assert!(
+            err.message().contains("rustkube server"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
     fn anchor_argv_wires_rt_flags_with_the_owned_subtree() {
         let mut cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
         let owned = Path::new("/sys/fs/cgroup/rk/rk-managed-1-00");
@@ -2954,12 +3101,14 @@ mod tests {
             Recovery::Nothing
         );
 
-        // The shared parent itself, a sibling outside the parent, or a
-        // legacy / unrecognised record: refused, never touched.
+        // The shared parent itself, an existing sibling outside the parent,
+        // or a legacy / unrecognised record: refused, never touched.
         let (dev, ino) = run.identity();
         let pmeta = std::fs::metadata(&parent).unwrap();
         let (pdev, pino) = (pmeta.dev(), pmeta.ino());
-        for bogus in [parent.clone(), dir.path().join("rk-managed-elsewhere")] {
+        let elsewhere = dir.path().join("rk-managed-elsewhere");
+        std::fs::create_dir_all(elsewhere.join("pod-y")).unwrap();
+        for bogus in [parent.clone(), elsewhere.clone()] {
             let rec = RecoveryRecord {
                 run_dir_dev: dev,
                 run_dir_ino: ino,
@@ -2972,6 +3121,23 @@ mod tests {
             assert!(recover_recorded_cgroup(&run, &parent).is_err());
             assert!(state.exists(), "record kept for the operator");
         }
+        assert!(elsewhere.join("pod-y").is_dir(), "never touched");
+        // A foreign path that no longer exists: nothing can run there, so
+        // only the record is dropped.
+        let rec = RecoveryRecord {
+            run_dir_dev: dev,
+            run_dir_ino: ino,
+            cgroup_path: dir.path().join("rk-ebpf-verify-1/rk-managed-2-gone"),
+            cgroup_dev: pdev,
+            cgroup_ino: pino,
+            socket_lb_pin_dir: RecordedPinDir::Legacy,
+        };
+        write_record(&run, &rec).unwrap();
+        assert_eq!(
+            recover_recorded_cgroup(&run, &parent).unwrap(),
+            Recovery::DroppedStale
+        );
+        assert!(!state.exists());
         std::fs::write(&state, parent.as_os_str().as_encoded_bytes()).unwrap();
         let err = recover_recorded_cgroup(&run, &parent).unwrap_err();
         assert!(err.message().contains("not a recognised"), "{err}");

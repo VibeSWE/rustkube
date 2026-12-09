@@ -244,6 +244,8 @@ fn spawn_runtime_server_exits_nonzero_when_its_anchor_dies() {
             "--spawn-runtime",
             "--ephemeral",
             "--no-metrics",
+            // Host checks are not what this test is about (non-root CI).
+            "--no-preflight",
         ])
         .arg("--bind-addr=127.0.0.1:0")
         .arg(format!("--data-dir={}", dir.path().join("data").display()))

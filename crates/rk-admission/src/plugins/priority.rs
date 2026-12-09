@@ -16,6 +16,7 @@
 
 use rk_api_meta::GroupResource;
 
+use crate::chain::{AdmissionPhase, StateNeeds};
 use crate::error::AdmissionError;
 use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
@@ -114,6 +115,31 @@ fn check_explicit_preemption(
         }
     }
     Ok(())
+}
+
+/// The [`StateNeeds`] of `Priority` in `phase`: all `PriorityClass`es on a
+/// main-resource Pod `Create` ([`mutate`]) and on a `PriorityClass` `Create` /
+/// `Update` ([`validate`]).
+#[must_use]
+pub fn state_needs(phase: AdmissionPhase, attrs: &AdmissionAttributes) -> StateNeeds {
+    let priority_classes = !attrs.has_subresource()
+        && match phase {
+            AdmissionPhase::Mutate => {
+                attrs.is_core_resource("pods") && attrs.operation == AdmissionOperation::Create
+            }
+            AdmissionPhase::Validate => {
+                attrs.gvr.group == "scheduling.k8s.io"
+                    && attrs.gvr.resource == "priorityclasses"
+                    && matches!(
+                        attrs.operation,
+                        AdmissionOperation::Create | AdmissionOperation::Update
+                    )
+            }
+        };
+    StateNeeds {
+        priority_classes,
+        ..StateNeeds::NONE
+    }
 }
 
 /// Mutating phase of `Priority` admission (`Pod` `Create` and `Update`).

@@ -72,7 +72,41 @@
           "minProperties": 1,
           "additionalProperties": { "$ref": "#/$defs/binaryRecord" }
         },
-        "results_file": { "type": "string", "minLength": 1 }
+        "results_file": { "type": "string", "minLength": 1 },
+        "multicall_aliases": {
+          "description": "Historical names served by the single multicall `rustkube` exe (argv[0] roles); verified as symlinks to, or byte-identical copies of, the pinned `rustkube`.",
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": { "enum": ["rustkube-server-single", "rustkube-anchor", "rustkube-rt", "rustkube-launch"] }
+        },
+        "workspace_tests": {
+          "description": "F-083 cut criterion: non-root full-workspace nextest on the candidate commit (workspace-test.sh); reds allowed only when registered to an open, owned finding.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["commit", "runner_euid", "junit_sha256", "tests", "failed", "allowed_reds", "finished_utc"],
+          "properties": {
+            "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+            "runner_euid": { "type": "integer", "minimum": 1 },
+            "junit_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "tests": { "type": "integer", "minimum": 1 },
+            "failed": { "type": "integer", "minimum": 0 },
+            "allowed_reds": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["test", "finding", "owner"],
+                "properties": {
+                  "test": { "type": "string", "minLength": 1 },
+                  "finding": { "type": "string", "pattern": "^F-[0-9]+$" },
+                  "owner": { "type": "string", "minLength": 1 }
+                }
+              }
+            },
+            "finished_utc": { "type": "string" }
+          }
+        }
       }
     },
     "resultEntry": {
@@ -105,10 +139,29 @@
         },
         "notes": { "type": "string" }
       }
+    },
+    "waiverEntry": {
+      "description": "Supervisor waiver of ONE recorded FAIL (rc.py waive); status is fail-closed on every unwaived FAIL.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "kind", "rc_id", "manifest_sha256", "commit", "gate", "waives", "reason", "waived_by", "date_utc"],
+      "properties": {
+        "schema": { "const": 1 },
+        "kind": { "const": "waiver" },
+        "rc_id": { "$ref": "#/$defs/rcId" },
+        "manifest_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "commit": { "$ref": "#/$defs/commitHex" },
+        "gate": { "type": "string", "minLength": 1 },
+        "waives": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "reason": { "type": "string", "minLength": 20 },
+        "waived_by": { "type": "string", "minLength": 1 },
+        "date_utc": { "type": "string", "format": "date-time" }
+      }
     }
   },
   "oneOf": [
     { "$ref": "#/$defs/manifest" },
-    { "$ref": "#/$defs/resultEntry" }
+    { "$ref": "#/$defs/resultEntry" },
+    { "$ref": "#/$defs/waiverEntry" }
   ]
 }

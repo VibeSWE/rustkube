@@ -243,7 +243,11 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
     def test_runtime_flags(self):
         argv = t.rt_argv(plan())
         sep = argv.index("--")
-        anchor_known = source_flags(REPO / "crates/rustkube-anchor/src/bin/rustkube-anchor.rs", stop_at_tests=False)
+        # The anchor's flags live in its library CLI since the single `rustkube`
+        # executable (the bin is a thin wrapper); fall back to the bin on older trees.
+        anchor_cli = REPO / "crates/rustkube-anchor/src/cli.rs"
+        anchor_src = anchor_cli if anchor_cli.exists() else REPO / "crates/rustkube-anchor/src/bin/rustkube-anchor.rs"
+        anchor_known = source_flags(anchor_src, stop_at_tests=False)
         rt_known = source_flags(REPO / "crates/rustkube-rt/src/rt.rs")
         self.assertEqual(set(flags_of(argv[:sep])) - anchor_known, set())
         self.assertEqual(set(flags_of(argv[sep + 1 :])) - rt_known, set())
@@ -251,6 +255,8 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
 
     def test_server_single_has_no_agent_subcommand(self):
         main_rs = (REPO / "crates/rustkube-server-single/src/cli.rs").read_text(encoding="utf-8")
+        # `--disable agent` (apply_disable) is a component switch, not a subcommand.
+        main_rs = re.sub(r"\nfn apply_disable\(.*?\n}\n", "\n", main_rs, flags=re.S)
         self.assertNotIn('"agent" =>', main_rs, "rustkube-server-single grew `agent`: the harness uses `rustkube agent`")
         self.assertEqual(t.agent_argv(plan())[:2], ["/opt/rk/bin/rustkube", "agent"])
 
@@ -525,6 +531,21 @@ class Rendering(unittest.TestCase):
         self.assertEqual(argv[argv.index("--") + 1 :], ["/bin/x", "a b"])
         with self.assertRaises(t.HarnessError):
             t.systemd_run_argv("k3s.service", ["/bin/x"], "/w/l", "/w", "d")
+
+    def test_mvcc_stats_env_is_opt_in_and_server_only(self):
+        u = "rk2n-abcd1234-server-server.service"
+        self.assertEqual(t.server_env(plan()), {})
+        self.assertNotIn("--setenv=RK_MVCC_STATS_SECS", " ".join(t.systemd_run_argv(u, ["/x"], "/l", "/w", "d", t.server_env(plan()))))
+        argv = t.systemd_run_argv(u, ["/x"], "/l", "/w", "d", t.server_env(plan(mvcc_stats_secs=10)))
+        self.assertIn("--setenv=RK_MVCC_STATS_SECS=10", argv)
+        self.assertLess(argv.index("--setenv=RK_MVCC_STATS_SECS=10"), argv.index("--"))
+        self.assertFalse(any("--mvcc-stats-secs" in v for v in t.plan_violations(plan(mvcc_stats_secs=10))))
+        for bad in (-1, 3601, "10"):
+            self.assertTrue(any("--mvcc-stats-secs" in v for v in t.plan_violations(plan(mvcc_stats_secs=bad))), bad)
+        with self.assertRaises(t.HarnessError):
+            t.systemd_run_argv(u, ["/x"], "/l", "/w", "d", {"ld_preload": "x"})
+        with self.assertRaises(t.HarnessError):
+            t.systemd_run_argv(u, ["/x"], "/l", "/w", "d", {"RK_X": "a b;c"})
 
     def test_routes_tagged(self):
         self.assertEqual(t.route_add_argv("10.247.1.0/24", "192.0.2.11", "eth0")[-2:], ["proto", "247"])

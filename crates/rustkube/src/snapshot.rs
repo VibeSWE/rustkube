@@ -9,14 +9,17 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use rk_raft_store_snapshot::{
-    DEFAULT_MAX_CHECKPOINT_BYTES, DataDirOptions, Error, ErrorKind, RestoreOptions, RestoreReport,
-    RestoreTarget, SaveOptions, SaveReport, SnapshotHeader, SourceIdentity, SyncChoice, SyncMode,
-    VerifyReport, Voter, hex, parse_initial_cluster, restore, restore_all_voters,
-    save_checkpoint_only, save_data_dir, verify_file,
+    DEFAULT_MAX_CHECKPOINT_BYTES, DataDirOptions, Error, ErrorKind, HaSaveOptions, RestoreOptions,
+    RestoreReport, RestoreTarget, SaveOptions, SaveReport, SnapshotHeader, SourceIdentity,
+    SyncChoice, SyncMode, VerifyReport, Voter, hex, parse_initial_cluster, restore,
+    restore_all_voters, save_checkpoint_only, save_data_dir, save_ha_data_dirs, verify_file,
 };
+use rk_store_api::Revision;
 
 use crate::json::{self, Obj};
 use crate::{help, usage_or_json, wants_json};
+
+mod seed;
 
 /// `rustkube ctl snapshot --help`.
 pub const USAGE: &str = "\
@@ -32,6 +35,15 @@ usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
                                    `rk-checkpoints/` (safe next to a running store or
                                    HA voter; excludes the WAL tail after it)
       --max-checkpoint-bytes N     bound for --from-checkpoint (default 8 GiB)
+  save <FILE> --ha-data-dirs D1,D2,D3 --fence-rev R [--ha-voter-count N]
+        HA cold save: reads every given STOPPED HA voter (`ha/wal/` + `ha/checkpoints/`)
+        read-only and saves the cluster's quorum-committed state (newest snapshot plus
+        the committed WAL tail proven across voters). Refused (4, nothing written) while
+        a voter runs, for fewer than a majority of the voters, mixed cluster histories,
+        or a head revision below R (RKSNAP head_rev units); 3 when the committed state
+        cannot be proven.
+      --ha-voter-count N           the cluster's voter count: required when no voter
+                                   holds an HA snapshot, checked against it otherwise
       --force                      replace an existing FILE
       --wal-sync MODE              probe (default) | buffered-fdatasync | direct-fdatasync |
                                    direct-odsync | direct-rwf-dsync
@@ -59,6 +71,21 @@ usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
         CRC-sealed rk-cluster.manifest) ready for a multi-voter HA Raft server, which is
         not part of this build; never start one as a standalone single-voter store.
 
+  restore <FILE> --ha-seed --voter-id N --data-dir DIR --initial-cluster 1=H:P,… --cluster-token T
+  restore <FILE> --ha-seed --data-dirs D1,D2,D3 --initial-cluster 1=H:P,… --cluster-token T
+        Seeds offline HA voter data dirs (`ha/` snapshot of FILE's exact state + CRC-sealed
+        rk-ha-seed record, no rk-cluster.manifest) from a single-node or HA save, one host
+        at a time (--voter-id) or every voter on one machine (--data-dirs, in id order).
+        Voters seeded from the same FILE, ids and token are byte-identical; start each with
+        `server --ha-cluster --cluster-id T --node-id N`: the first start refuses another
+        token, voter set or node id. DIR must be absent or empty; PKI is not seeded.
+      --cluster-token T            the HA servers' --cluster-id value (required)
+      --kms-key-file F | --kms-config F | --kms-socket S
+                                   the cluster's KMS configuration: the archive's encryption
+                                   marker must verify and EVERY k8s:enc: value must decrypt
+                                   with it before anything is written (refused, exit 4)
+      --unsafe-allow-volatile      permit a tmpfs data dir (tests only)
+
   verify <FILE>     full integrity check (CRC32C per header/record, SHA-256, order, EOF)
   status <FILE>     verify + header, encryption inventory and per-resource key counts
 
@@ -82,6 +109,9 @@ const SAVE: Spec = &[
     ("--node-id", &[], true),
     ("--voters", &[], true),
     ("--created-unix-secs", &[], true),
+    ("--ha-data-dirs", &[], true),
+    ("--fence-rev", &[], true),
+    ("--ha-voter-count", &[], true),
 ];
 const RESTORE: Spec = &[
     ("--data-dir", &[], true),
@@ -92,6 +122,14 @@ const RESTORE: Spec = &[
     ("--initial-cluster-token", &[], true),
     ("--max-checkpoint-bytes", &[], true),
     ("--force", &[], false),
+    ("--ha-seed", &[], false),
+    ("--voter-id", &[], true),
+    ("--data-dirs", &[], true),
+    ("--cluster-token", &[], true),
+    ("--kms-key-file", &[], true),
+    ("--kms-config", &[], true),
+    ("--kms-socket", &[], true),
+    ("--unsafe-allow-volatile", &[], false),
 ];
 
 #[derive(Debug, Default)]
@@ -244,6 +282,8 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
 enum Done {
     Save(SaveReport),
     Restore(RestoreReport),
+    /// `restore --ha-seed`: the report, cluster ID and voter set.
+    Seed(Box<(rk_raft_store_snapshot::HaSeedReport, u64, Vec<u64>)>),
     Verify(VerifyReport, bool),
 }
 
@@ -279,11 +319,52 @@ fn wal_sync(p: &Parsed) -> Result<SyncChoice, Failure> {
     })
 }
 
-fn cmd_save(p: &Parsed, file: &Path) -> Result<Done, Failure> {
-    let data_dir = p
-        .get("--data-dir")
+/// `save --ha-data-dirs D1,D2,… --fence-rev R`: the HA cold save of every stopped voter.
+fn save_ha(p: &Parsed, dirs: &str, file: &Path, opts: &SaveOptions) -> Result<SaveReport, Failure> {
+    for conflicting in ["--data-dir", "--from-checkpoint", "--wal-sync"] {
+        if p.has(conflicting) {
+            return Err(Failure::Usage(format!(
+                "--ha-data-dirs cannot be combined with {conflicting}"
+            )));
+        }
+    }
+    let data_dirs: Vec<PathBuf> = dirs
+        .split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| Failure::Usage("save needs --data-dir".to_owned()))?;
+        .collect();
+    if data_dirs.is_empty() {
+        return Err(Failure::Usage(
+            "--ha-data-dirs needs at least one directory".to_owned(),
+        ));
+    }
+    let fence = num(p, "--fence-rev")?
+        .ok_or_else(|| Failure::Usage("--ha-data-dirs needs --fence-rev".to_owned()))?;
+    let voter_count = num(p, "--ha-voter-count")?
+        .map(|n| {
+            usize::try_from(n).ok().filter(|&n| n > 0).ok_or_else(|| {
+                Failure::Usage("`--ha-voter-count` needs a positive integer".to_owned())
+            })
+        })
+        .transpose()?;
+    let mut hopts = HaSaveOptions::new(Revision(fence));
+    hopts.voter_count = voter_count;
+    hopts.allow_volatile = p.has("--unsafe-allow-volatile");
+    if let Some(max) = num(p, "--max-checkpoint-bytes")? {
+        hopts.max_snapshot_bytes = max;
+    }
+    Ok(save_ha_data_dirs(&data_dirs, file, &hopts, opts)?)
+}
+
+fn cmd_save(p: &Parsed, file: &Path) -> Result<Done, Failure> {
+    let data_dir = p.get("--data-dir").map(PathBuf::from);
+    if data_dir.is_none() && !p.has("--ha-data-dirs") {
+        return Err(Failure::Usage(
+            "save needs --data-dir (or --ha-data-dirs)".to_owned(),
+        ));
+    }
+    let data_dir = data_dir.unwrap_or_default();
     let identity = if p.has("--cluster-id") || p.has("--node-id") || p.has("--voters") {
         let voters = match p.get("--voters") {
             Some(v) => parse_initial_cluster(v)?
@@ -305,7 +386,13 @@ fn cmd_save(p: &Parsed, file: &Path) -> Result<Done, Failure> {
         identity,
         overwrite: p.has("--force"),
     };
-    let rep = if p.has("--from-checkpoint") {
+    let rep = if let Some(dirs) = p.get("--ha-data-dirs") {
+        save_ha(p, dirs, file, &opts)?
+    } else if p.has("--fence-rev") || p.has("--ha-voter-count") {
+        return Err(Failure::Usage(
+            "--fence-rev / --ha-voter-count need --ha-data-dirs".to_owned(),
+        ));
+    } else if p.has("--from-checkpoint") {
         let max = num(p, "--max-checkpoint-bytes")?.unwrap_or(DEFAULT_MAX_CHECKPOINT_BYTES);
         save_checkpoint_only(&data_dir, file, max, &opts)?
     } else {
@@ -325,6 +412,12 @@ fn cmd_save(p: &Parsed, file: &Path) -> Result<Done, Failure> {
 }
 
 fn cmd_restore(p: &Parsed, file: &Path) -> Result<Done, Failure> {
+    if p.has("--ha-seed") {
+        return seed::cmd_seed(p, file);
+    }
+    if let Some(f) = seed::SEED_ONLY.into_iter().find(|f| p.has(f)) {
+        return Err(Failure::Usage(format!("{f} is only valid with --ha-seed")));
+    }
     let name = p.get("--name").unwrap_or("default");
     let voters: Vec<Voter> = match p.get("--initial-cluster") {
         Some(v) => parse_initial_cluster(v)?,
@@ -442,10 +535,12 @@ fn print_done(out: &mut dyn Write, file: &Path, done: &Done, as_json: bool) -> i
                     }
                 }
                 Done::Restore(r) => restore_json(&path, r),
+                Done::Seed(seeded) => return seed::print(out, &path, seeded, true),
             };
         return writeln!(out, "{}", o.finish());
     }
     match done {
+        Done::Seed(seeded) => seed::print(out, &path, seeded, false),
         Done::Save(r) => {
             writeln!(out, "saved     {path}")?;
             writeln!(out, "sha256    {}", hex(&r.sha256))?;

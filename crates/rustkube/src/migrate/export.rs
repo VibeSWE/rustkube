@@ -21,13 +21,14 @@ use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::path::Path;
 
-use rk_apiserver::kind::types::{CustomResourceDefinition, Secret, StorageClass};
-use rk_apiserver::registry::{ResourceDef, ResourceId};
+use rk_apiserver::aggregation::{AUTOMANAGED_LABEL, AUTOMANAGED_ON_START, AUTOMANAGED_TRUE};
+use rk_apiserver::kind::types::{APIService, CustomResourceDefinition, Secret, StorageClass};
+use rk_apiserver::registry::{APISERVICES, ResourceDef, ResourceId};
 use rk_crd::compile::{CompiledCrd, compile_crd};
 use rk_raft_store_snapshot::{ErrorKind as SnapErrKind, SnapshotReader};
 use serde_json::Value;
 
-use super::export_bolt::{EtcdSnapshotStats, ExportKv, write_etcd_snapshot};
+use super::export_bolt::{EtcdSnapshotStats, ExportKv, ExportLease, write_etcd_snapshot};
 use super::export_convert::{
     ConvertedLocalPv, LOCAL_CSI_DRIVER, export_ctb, export_hpa, export_pv,
 };
@@ -63,6 +64,8 @@ pub struct RkSnapSource {
     pub compacted_rev: u64,
     /// Live keys in strictly ascending key order.
     pub kvs: Vec<ExportKv>,
+    /// Archived lease TTLs (`key -> ttl_secs`) of TTL-bound keys.
+    pub ttls: BTreeMap<Vec<u8>, u32>,
 }
 
 /// How Secrets are transformed between RustKube storage and K3s etcd storage.
@@ -116,6 +119,23 @@ impl SecretPolicy {
         }
     }
 
+    /// Encodes one exported non-Secret value of `resource.group` for the K3s
+    /// target key `storage_key` with the first matching target encryption
+    /// rule (F-048); returns it with its expected `k8s:enc:` prefix (`None` =
+    /// plaintext). Without a target configuration values stay plaintext.
+    pub fn encode_resource(
+        &self,
+        group: &str,
+        resource: &str,
+        storage_key: &[u8],
+        value: Vec<u8>,
+    ) -> Result<(Vec<u8>, Option<String>), String> {
+        match self {
+            Self::NoTarget => Ok((value, None)),
+            Self::Configured(p) => p.encode_resource(group, resource, storage_key, value),
+        }
+    }
+
     /// Encodes `plaintext` for K3s storage. Fails closed if no target was configured.
     pub fn encrypt(&mut self, storage_key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
         match self {
@@ -163,10 +183,15 @@ pub struct ExportReport {
     pub k3s_bootstrap_keys: u64,
     /// Secrets decrypted from RustKube KMS.
     pub secrets_decrypted: u64,
+    /// Events exported bound to an etcd lease carrying their TTL (F-047).
+    pub leased_events: u64,
     /// Target K3s Secrets encryption mode (`"identity"`, `"aescbc:v1:<name>"`, …).
     pub secrets_encryption_mode: String,
     /// Expected prefix on exported Secrets (`None` for plaintext `identity`).
     pub secrets_expected_prefix: Option<String>,
+    /// F-048: target key prefix -> expected `k8s:enc:` value prefix of every
+    /// other resource the target encryption configuration encrypts.
+    pub encrypted_prefixes: BTreeMap<String, String>,
     /// Skipped RustKube-only / non-portable keys.
     pub skipped: Vec<Item>,
     /// Rejected keys (fail closed).
@@ -178,6 +203,8 @@ pub struct ExportReport {
 pub struct ExportPlan {
     /// Exported live keys.
     pub kvs: Vec<ExportKv>,
+    /// etcd leases the leased keys of [`Self::kvs`] are bound to.
+    pub leases: Vec<ExportLease>,
     /// Target head revision.
     pub head_rev: u64,
     /// Target compaction floor.
@@ -214,15 +241,10 @@ fn read_rksnap_reader(inp: &mut dyn io::Read) -> Result<RkSnapSource, Error> {
     let head_rev = reader.header().head_rev.get();
     let compacted_rev = reader.header().compacted_rev.get();
     let mut kvs = Vec::with_capacity(usize::try_from(reader.header().key_count).unwrap_or(0));
+    let mut ttls = BTreeMap::new();
     while let Some(rec) = reader.next_record().map_err(|e| map_snap_err(&e))? {
-        if rec.ttl_secs.is_some() {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!(
-                    "source RKSNAP record `{}` carries a lease TTL; TTL export is unsupported",
-                    String::from_utf8_lossy(&rec.entry.key)
-                ),
-            ));
+        if let Some(ttl) = rec.ttl_secs {
+            ttls.insert(rec.entry.key.to_vec(), ttl);
         }
         kvs.push(ExportKv {
             key: rec.entry.key.to_vec(),
@@ -230,6 +252,7 @@ fn read_rksnap_reader(inp: &mut dyn io::Read) -> Result<RkSnapSource, Error> {
             create_rev: rec.entry.create_rev.get(),
             mod_rev: rec.entry.mod_rev.get(),
             version: rec.entry.version,
+            lease: 0,
         });
     }
     let sha256 = reader
@@ -240,6 +263,7 @@ fn read_rksnap_reader(inp: &mut dyn io::Read) -> Result<RkSnapSource, Error> {
         head_rev,
         compacted_rev,
         kvs,
+        ttls,
     })
 }
 
@@ -277,7 +301,7 @@ pub fn read_k3s_bootstrap_keys(etcd_snap_path: &Path) -> Result<Vec<SourceKv>, E
 }
 
 fn export_static_skip(key: &str) -> Option<&'static str> {
-    const PREFIXES: [(&str, &str); 6] = [
+    const PREFIXES: [(&str, &str); 4] = [
         (
             "/registry/rustkube.internal/",
             "RustKube server-private marker (not exported to K3s)",
@@ -290,14 +314,9 @@ fn export_static_skip(key: &str) -> Option<&'static str> {
             "/registry/masterleases/",
             "apiserver endpoint lease (re-created by K3s)",
         ),
-        ("/registry/events/", "Events are TTL-bound and not exported"),
         (
             "/registry/events.k8s.io/",
-            "Events are TTL-bound and not exported",
-        ),
-        (
-            "/registry/apiregistration.k8s.io/",
-            "APIService registrations are re-created by K3s",
+            "pre-unification events.k8s.io storage copy (K3s serves Events from /registry/events/)",
         ),
     ];
     if key == HEALTH_PROBE_KEY {
@@ -318,10 +337,48 @@ fn export_static_skip(key: &str) -> Option<&'static str> {
         .map(|&(_, r)| r)
 }
 
+/// F-044: whether one stored `APIService` is a server-managed *local*
+/// registration that the target re-creates by itself, and must therefore be
+/// skipped (every other `APIService` is exported verbatim: spec, metadata,
+/// `caBundle` / `insecureSkipTLSVerify` and `spec.service`).
+///
+/// Server-managed means exactly what upstream `autoregister` /
+/// `crdregistration` own (kube-aggregator
+/// `pkg/controllers/autoregister/autoregister_controller.go`, label
+/// `kube-aggregator.kubernetes.io/automanaged` = `onstart` | `true`): a
+/// local registration (`spec.service: null`) named `<version>.<group>` of
+/// its own `spec`. K3s re-registers each group-version it serves and deletes
+/// automanaged ones it does not. A user-created `APIService`, one whose
+/// label was dropped (user-owned), or any remote one (a `spec.service`
+/// backend, e.g. a metrics-server takeover of an `onstart` name) is user
+/// data the target cannot reconstruct, so it is exported.
+fn server_managed_api_service(a: &APIService) -> Option<&'static str> {
+    let managed = a
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(AUTOMANAGED_LABEL))
+        .map(String::as_str);
+    let local = a.spec.service.is_none();
+    let own_name = a.metadata.name == format!("{}.{}", a.spec.version, a.spec.group);
+    match managed {
+        Some(AUTOMANAGED_ON_START | AUTOMANAGED_TRUE) if local && own_name => {
+            Some("server-managed local APIService (automanaged; re-registered by K3s)")
+        }
+        _ => None,
+    }
+}
+
 struct ExportPlanner<'p> {
     secret_policy: &'p mut SecretPolicy,
     crds: BTreeMap<(String, String), Result<CompiledCrd, String>>,
     kvs: Vec<ExportKv>,
+    /// `ttl_secs -> lease ID`: one lease per distinct TTL, like upstream's
+    /// lease reuse for Events (`storage/etcd3/lease_manager.go`).
+    leases: BTreeMap<u32, i64>,
+    /// Lease ID base derived from the source archive digest (low 16 bits
+    /// zero), so restored IDs never repeat across exports.
+    lease_base: i64,
     report: ExportReport,
 }
 
@@ -346,6 +403,69 @@ impl ExportPlanner<'_> {
         *self.report.resources.entry(resource).or_insert(0) += 1;
     }
 
+    /// F-048: encodes one exported value of `resource.group` stored at the
+    /// target key `target_key` (under `key_prefix`) with the first matching
+    /// target encryption rule. A failure is a mandatory reject: a value the
+    /// target requires encrypted is never written in plaintext.
+    fn encode(
+        &mut self,
+        key: &str,
+        (group, resource): (&str, &str),
+        target_key: &[u8],
+        key_prefix: String,
+        value: Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        match self
+            .secret_policy
+            .encode_resource(group, resource, target_key, value)
+        {
+            Ok((v, Some(prefix))) => {
+                self.report
+                    .encrypted_prefixes
+                    .entry(key_prefix)
+                    .or_insert(prefix);
+                Some(v)
+            }
+            Ok((v, None)) => Some(v),
+            Err(e) => {
+                self.reject(key, format!("target encryption failed: {e}"), true);
+                None
+            }
+        }
+    }
+
+    /// F-047: exports one TTL-bound source key. Only Kubernetes Events are
+    /// TTL-bound in RustKube (registry `ttl`; upstream `TTLFunc` of
+    /// `pkg/registry/core/event/storage`), so they are exported bound to an
+    /// etcd lease of the same TTL; any other TTL-bearing key (or a zero
+    /// TTL) is unknown and fails closed as a mandatory reject.
+    fn process_leased(&mut self, kv: &ExportKv, key: &str, ttl: u32) {
+        let def = builtin_def(key)
+            .filter(|d| matches!(d.id, ResourceId::Events | ResourceId::EventsV1) && ttl > 0);
+        let Some(def) = def else {
+            let why = if ttl == 0 {
+                "carries a zero lease TTL (unsupported)".to_owned()
+            } else {
+                format!(
+                    "carries a {ttl}s lease TTL but is not a Kubernetes Event: TTL export is supported only for Events"
+                )
+            };
+            self.reject(key, why, true);
+            return;
+        };
+        let before = self.kvs.len();
+        self.process_builtin(kv, key, def);
+        if self.kvs.len() == before {
+            return;
+        }
+        let next = i64::try_from(self.leases.len()).unwrap_or(i64::MAX) + 1;
+        let id = *self.leases.entry(ttl).or_insert(self.lease_base | next);
+        if let Some(out) = self.kvs.last_mut() {
+            out.lease = id;
+        }
+        self.report.leased_events += 1;
+    }
+
     fn process_crd(&mut self, kv: &ExportKv, key: &str) {
         let name = key.strip_prefix(rk_crd::CRD_PREFIX).unwrap_or_default();
         let (plural, group) = name.split_once('.').unwrap_or((name, ""));
@@ -359,12 +479,22 @@ impl ExportPlanner<'_> {
                 return Err(format!("invalid CustomResourceDefinition: {errs}"));
             }
             let compiled = compile_crd(&crd).map_err(|e| format!("does not compile: {e}"))?;
+            let value = self
+                .encode(
+                    key,
+                    ("apiextensions.k8s.io", "customresourcedefinitions"),
+                    &kv.key,
+                    rk_crd::CRD_PREFIX.to_owned(),
+                    d.value,
+                )
+                .ok_or_else(|| "target encryption failed".to_owned())?;
             self.kvs.push(ExportKv {
                 key: kv.key.clone(),
-                value: d.value,
+                value,
                 create_rev: kv.create_rev,
                 mod_rev: kv.mod_rev,
                 version: kv.version,
+                lease: 0,
             });
             self.report.crds.push(name.to_owned());
             self.report.builtin_objects += 1;
@@ -407,7 +537,7 @@ impl ExportPlanner<'_> {
             }
         };
         let target_key = format!("/registry/{group}/{plural}/{tail}");
-        if builtin_def(&target_key).is_some() {
+        if export_builtin_def(&target_key).is_some() {
             self.reject(
                 key,
                 format!(
@@ -463,12 +593,22 @@ impl ExportPlanner<'_> {
                     detail.join("; ")
                 ));
             }
+            let Some(value) = self.encode(
+                key,
+                (&crd.group, &crd.spec_plural),
+                target_key.as_bytes(),
+                format!("/registry/{group}/{plural}/"),
+                kv.value.clone(),
+            ) else {
+                return Ok(());
+            };
             self.kvs.push(ExportKv {
                 key: target_key.into_bytes(),
-                value: kv.value.clone(),
+                value,
                 create_rev: kv.create_rev,
                 mod_rev: kv.mod_rev,
                 version: kv.version,
+                lease: 0,
             });
             self.report.custom_resources += 1;
             self.count(format!("{}.{}", crd.spec_plural, crd.group));
@@ -516,27 +656,23 @@ impl ExportPlanner<'_> {
         }
     }
 
-    fn process_builtin(&mut self, kv: &ExportKv, key: &str, def: &ResourceDef) {
-        let rest = key.get(def.prefix.len()..).unwrap_or_default();
-        let (ns, name) = match split_rest(rest, def.namespaced) {
-            Ok(pair) => pair,
-            Err(e) => {
-                self.reject(key, e, false);
-                return;
-            }
-        };
-        let out_value = match def.id {
-            ResourceId::Secrets => {
-                let Some(v) = self.process_secret(kv, key, ns, name) else {
-                    return;
-                };
-                v
-            }
+    /// Converts one built-in object into its upstream storage value, or
+    /// records the reject / skip and returns `None`.
+    fn builtin_value(
+        &mut self,
+        kv: &ExportKv,
+        key: &str,
+        def: &ResourceDef,
+        ns: &str,
+        name: &str,
+    ) -> Option<Vec<u8>> {
+        Some(match def.id {
+            ResourceId::Secrets => self.process_secret(kv, key, ns, name)?,
             ResourceId::ClusterTrustBundles => match export_ctb(&kv.value) {
                 Ok((val, meta, converted)) => {
                     if let Err(e) = check_meta(&meta, ns, name) {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                     if converted {
                         self.report.converted_ctbs.push(name.to_owned());
@@ -545,7 +681,7 @@ impl ExportPlanner<'_> {
                 }
                 Err(e) => {
                     self.reject(key, e, false);
-                    return;
+                    return None;
                 }
             },
             ResourceId::HorizontalPodAutoscalers | ResourceId::HorizontalPodAutoscalersV2 => {
@@ -553,7 +689,7 @@ impl ExportPlanner<'_> {
                     Ok((val, meta, converted)) => {
                         if let Err(e) = check_meta(&meta, ns, name) {
                             self.reject(key, e, false);
-                            return;
+                            return None;
                         }
                         if converted {
                             self.report.converted_hpas.push(format!("{ns}/{name}"));
@@ -562,7 +698,7 @@ impl ExportPlanner<'_> {
                     }
                     Err(e) => {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                 }
             }
@@ -570,7 +706,7 @@ impl ExportPlanner<'_> {
                 Ok((val, meta, converted)) => {
                     if let Err(e) = check_meta(&meta, ns, name) {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                     if let Some(info) = converted {
                         self.report.converted_local_pvs.push(info);
@@ -579,7 +715,24 @@ impl ExportPlanner<'_> {
                 }
                 Err(e) => {
                     self.reject(key, e, true);
-                    return;
+                    return None;
+                }
+            },
+            ResourceId::ApiServices => match decode_typed::<APIService>(&kv.value) {
+                Ok((svc, d)) => {
+                    if let Err(e) = check_meta(&d.meta, ns, name) {
+                        self.reject(key, e, false);
+                        return None;
+                    }
+                    if let Some(reason) = server_managed_api_service(&svc) {
+                        self.skip(key, reason);
+                        return None;
+                    }
+                    d.value
+                }
+                Err(e) => {
+                    self.reject(key, e, false);
+                    return None;
                 }
             },
             ResourceId::StorageClasses => match decode_typed::<StorageClass>(&kv.value) {
@@ -589,32 +742,66 @@ impl ExportPlanner<'_> {
                             key,
                             "StorageClass uses RustKube-only local.csi.rustkube.io provisioner",
                         );
-                        return;
+                        return None;
                     }
                     if let Err(e) = check_meta(&d.meta, ns, name) {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                     d.value
                 }
                 Err(e) => {
                     self.reject(key, e, false);
-                    return;
+                    return None;
                 }
             },
             _ => match decode_builtin(def.id, &kv.value) {
                 Ok(d) => {
                     if let Err(e) = check_meta(&d.meta, ns, name) {
                         self.reject(key, e, false);
-                        return;
+                        return None;
                     }
                     d.value
                 }
                 Err(e) => {
                     self.reject(key, e, false);
-                    return;
+                    return None;
                 }
             },
+        })
+    }
+
+    fn process_builtin(&mut self, kv: &ExportKv, key: &str, def: &ResourceDef) {
+        let rest = key.get(def.prefix.len()..).unwrap_or_default();
+        let (ns, name) = match split_rest(rest, def.namespaced) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.reject(key, e, false);
+                return;
+            }
+        };
+        let Some(out_value) = self.builtin_value(kv, key, def, ns, name) else {
+            return;
+        };
+        let out_value = if def.id == ResourceId::Secrets {
+            out_value
+        } else {
+            // Upstream stores `events.k8s.io` Events as core `events`.
+            let group = if def.id == ResourceId::EventsV1 {
+                ""
+            } else {
+                def.group
+            };
+            let Some(v) = self.encode(
+                key,
+                (group, def.resource),
+                &kv.key,
+                def.prefix.to_owned(),
+                out_value,
+            ) else {
+                return;
+            };
+            v
         };
         self.kvs.push(ExportKv {
             key: kv.key.clone(),
@@ -622,6 +809,7 @@ impl ExportPlanner<'_> {
             create_rev: kv.create_rev,
             mod_rev: kv.mod_rev,
             version: kv.version,
+            lease: 0,
         });
         self.report.builtin_objects += 1;
         let res = if def.group.is_empty() {
@@ -631,6 +819,35 @@ impl ExportPlanner<'_> {
         };
         self.count(res);
     }
+}
+
+/// The built-in resource owning an exported key: every always-served
+/// resource ([`builtin_def`]) plus the opt-in `apiservices` (F-044: the
+/// aggregation layer is optional on RustKube but always present on K3s, so
+/// stored `APIService`s are exported whenever they exist).
+fn export_builtin_def(key: &str) -> Option<&'static ResourceDef> {
+    builtin_def(key).or_else(|| key.starts_with(APISERVICES.prefix).then_some(&APISERVICES))
+}
+
+/// F-046 (export side, Astra rc1 #6): a rollback export is published only
+/// when the snapshot provably covers the fenced API revision `fence_rev`:
+/// its verified header `head_rev` (the evidence; the `RKSNAP` format is
+/// unchanged) must be `>= fence_rev`. Otherwise it fails closed
+/// ([`ErrorKind::Refused`], nothing written), naming both revisions.
+pub fn check_fence(head_rev: u64, fence_rev: u64) -> Result<(), Error> {
+    if head_rev >= fence_rev {
+        return Ok(());
+    }
+    Err(Error::new(
+        ErrorKind::Refused,
+        format!(
+            "snapshot head revision {head_rev} does not cover the fenced revision {fence_rev}: \
+             acknowledged writes after {head_rev} would be lost. Re-save the snapshot from the \
+             stopped voters (HA: `rustkube ctl snapshot save <out> --ha-data-dirs d1,d2,d3 \
+             --fence-rev {fence_rev}`; single node: `rustkube ctl snapshot save <out> --data-dir DIR`) \
+             and export again"
+        ),
+    ))
 }
 
 /// Plans the reverse export of a verified RustKube `RKSNAP` archive into K3s
@@ -643,10 +860,17 @@ pub fn plan_export(
 ) -> ExportPlan {
     let mode_name = secret_policy.mode_name();
     let expected_prefix = secret_policy.expected_prefix();
+    let digest_hi = src
+        .sha256
+        .first_chunk::<8>()
+        .map_or(0, |b| i64::from_be_bytes(*b));
     let mut p = ExportPlanner {
         secret_policy,
         crds: BTreeMap::new(),
         kvs: Vec::with_capacity(src.kvs.len() + k3s_bootstrap.len()),
+        leases: BTreeMap::new(),
+        // Positive, non-zero, low 16 bits free for the per-TTL index.
+        lease_base: (digest_hi & 0x3FFF_FFFF_FFFF_0000) | 0x1000_0000_0000_0000,
         report: ExportReport {
             source_rksnap_sha256: rk_raft_store_snapshot::hex(&src.sha256),
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
@@ -666,6 +890,8 @@ pub fn plan_export(
         };
         if let Some(reason) = export_static_skip(key) {
             p.skip(key, reason);
+        } else if let Some(&ttl) = src.ttls.get(&kv.key) {
+            p.process_leased(kv, key, ttl);
         } else if !key.starts_with("/registry/") {
             p.skip(key, "not under /registry/");
         } else if key.starts_with(rk_crd::CRD_PREFIX) {
@@ -678,7 +904,7 @@ pub fn plan_export(
     for (kv, key) in rest {
         if key.starts_with(rk_crd::CR_STORAGE_ROOT) {
             p.process_cr(kv, key);
-        } else if let Some(def) = builtin_def(key) {
+        } else if let Some(def) = export_builtin_def(key) {
             p.process_builtin(kv, key, def);
         } else {
             p.reject(
@@ -702,6 +928,7 @@ pub fn plan_export(
             create_rev: c,
             mod_rev: m,
             version: bkv.version.max(1),
+            lease: 0,
         });
         p.report.k3s_bootstrap_keys += 1;
     }
@@ -717,8 +944,17 @@ pub fn plan_export(
     p.report.head_rev = head;
     p.report.compacted_rev = src.compacted_rev.min(head);
 
+    let leases = p
+        .leases
+        .iter()
+        .map(|(&ttl, &id)| ExportLease {
+            id,
+            ttl_secs: i64::from(ttl),
+        })
+        .collect();
     ExportPlan {
         kvs: p.kvs,
+        leases,
         head_rev: head,
         compacted_rev: src.compacted_rev.min(head),
         report: p.report,
@@ -749,7 +985,8 @@ pub fn encode_and_verify(
         ));
     }
 
-    let (bytes, stats) = write_etcd_snapshot(&plan.kvs, plan.head_rev, plan.compacted_rev)?;
+    let (bytes, stats) =
+        write_etcd_snapshot(&plan.kvs, &plan.leases, plan.head_rev, plan.compacted_rev)?;
     plan.head_rev = stats.head_rev;
     plan.compacted_rev = stats.compacted_rev;
     plan.report.head_rev = stats.head_rev;
@@ -767,6 +1004,7 @@ pub fn encode_and_verify(
         compacted_rev: stats.compacted_rev,
         secrets_encryption_mode: plan.report.secrets_encryption_mode.clone(),
         secrets_expected_prefix: plan.report.secrets_expected_prefix.clone(),
+        encrypted_prefixes: plan.report.encrypted_prefixes.clone(),
         resources: plan.report.resources.clone(),
     };
 
@@ -790,12 +1028,20 @@ pub fn encode_and_verify(
             || got.create_rev != want.create_rev
             || got.mod_rev != want.mod_rev
             || got.version != want.version
+            || got.lease != want.lease
         {
             return Err(corrupt_export(format!(
                 "export self-check: entry `{}` differs after encode",
                 String::from_utf8_lossy(&got.key)
             )));
         }
+    }
+
+    let want_leases: BTreeMap<i64, i64> = plan.leases.iter().map(|l| (l.id, l.ttl_secs)).collect();
+    if bolt::read_etcd_leases(&bytes)? != want_leases {
+        return Err(corrupt_export(
+            "export self-check: decoded leases differ from plan",
+        ));
     }
 
     Ok(ExportedSnapshot {

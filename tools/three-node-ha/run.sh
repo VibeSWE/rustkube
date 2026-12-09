@@ -14,6 +14,8 @@
 # Usage:
 #   tools/three-node-ha/run.sh [--bin-dir <dir>] [--upgrade-bin-dir <dir>]
 #                              [--report-out <json>] [--no-download] [--self-test]
+#   tools/three-node-ha/run.sh --leader-kills <N> [--bin-dir <dir>] [--report-out <json>]
+#     (failover-latency gate: N >= 20 leader SIGKILLs, p99 failover < 5 s)
 #
 # Without --bin-dir (or RK_THREE_NODE_HA_BIN_DIR) builds the release
 # `rustkube-server-single` and `rustkube` binaries unless --self-test is given.

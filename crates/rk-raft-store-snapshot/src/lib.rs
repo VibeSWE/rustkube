@@ -42,6 +42,7 @@
 //! | :--- | :--- |
 //! | archive format: header CRC32C, per-record CRC32C frames, whole-file SHA-256 trailer | [`format`] |
 //! | cold / read-only checkpoint / live save, WAL geometry inference | [`save`] |
+//! | HA cold save: quorum-committed state of stopped voters, fenced by head revision | [`ha_save`] |
 //! | staged, `fsync`ed, refusal-first restore into 1..=9 voters | [`restore`] |
 //! | restored cluster identity + explicit voter set (`rk-cluster.manifest`) | [`manifest`] |
 //!
@@ -141,6 +142,7 @@ pub mod error;
 pub mod format;
 pub(crate) mod fsx;
 pub(crate) mod guard;
+pub mod ha_save;
 pub mod manifest;
 pub mod restore;
 pub mod save;
@@ -151,13 +153,15 @@ pub use crate::format::{
     SnapshotRecord, SnapshotWriter, SourceIdentity, SourceKind, TOOL, VerifyReport, hex,
     verify_reader,
 };
+pub use crate::ha_save::{HaSaveOptions, save_ha_data_dirs};
 pub use crate::manifest::{
     ClusterManifest, MANIFEST_FILE, MAX_VOTERS, Voter, parse_initial_cluster, validate_voters,
 };
 pub use crate::restore::{
-    DEFAULT_CLUSTER_TOKEN, DEFAULT_MAX_CHECKPOINT_BYTES, LoadedSnapshot, RESTORE_INDEX,
-    RESTORE_TERM, RestoreOptions, RestoreReport, RestoreTarget, RestoredVoter, derive_cluster_id,
-    load_verified, restore, restore_all_voters,
+    DEFAULT_CLUSTER_TOKEN, DEFAULT_MAX_CHECKPOINT_BYTES, HaSeedOptions, HaSeedRecord, HaSeedReport,
+    HaSeedTarget, LoadedSnapshot, RESTORE_INDEX, RESTORE_TERM, RestoreOptions, RestoreReport,
+    RestoreTarget, RestoredVoter, SEED_CONSUMED_FILE, SEED_FILE, derive_cluster_id, load_verified,
+    restore, restore_all_voters, seed_ha,
 };
 pub use crate::save::{
     CHECKPOINT_DIR_NAME, CHECKPOINT_SUBDIR, CaptureMeta, DataDirOptions, HA_SUBDIR,

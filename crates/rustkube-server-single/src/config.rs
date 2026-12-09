@@ -223,6 +223,9 @@ pub struct CniSettings {
     pub conf_dir: PathBuf,
     /// Ordered plugin binary search path.
     pub bin_dirs: Vec<PathBuf>,
+    /// Write and use [`crate::default_cni`]'s config when `conf_dir` has none
+    /// (cleared by an explicit `--cni-conf-dir` or `--no-default-cni`).
+    pub default_config: bool,
 }
 
 impl Default for CniSettings {
@@ -230,6 +233,7 @@ impl Default for CniSettings {
         Self {
             conf_dir: PathBuf::from(DEFAULT_CNI_CONF_DIR),
             bin_dirs: vec![PathBuf::from(DEFAULT_CNI_BIN_DIR)],
+            default_config: true,
         }
     }
 }
@@ -295,6 +299,10 @@ pub struct HaClusterConfig {
     pub election_ticks: u32,
     /// Chaos hook: durable WAL writes block while this file exists.
     pub fault_wal_stall_file: Option<PathBuf>,
+    /// Chaos hook (`--fault-rbac-publish-delay-ms`): the live RBAC syncer publishes
+    /// each snapshot after its first only this long after loading it — a voter whose
+    /// policy publisher lags its own apply stream (the F-042 negative test).
+    pub fault_rbac_publish_delay: Option<Duration>,
     /// `coordination.k8s.io/v1` Lease duration for `kube-controller-manager` & `kube-scheduler`.
     pub lease_duration: Duration,
     /// Monotonic Lease renewal deadline (`< lease_duration`).
@@ -315,6 +323,7 @@ impl Default for HaClusterConfig {
             tick: Duration::from_millis(100),
             election_ticks: crate::ha_voter::DEFAULT_HA_ELECTION_TICKS,
             fault_wal_stall_file: None,
+            fault_rbac_publish_delay: None,
             lease_duration: DEFAULT_HA_LEASE_DURATION,
             renew_deadline: DEFAULT_HA_RENEW_DEADLINE,
             retry_period: DEFAULT_HA_RETRY_PERIOD,
@@ -497,6 +506,9 @@ pub struct ServerConfig {
     /// `ReplicaSet`, `EndpointSlice`, `Namespace`, `ServiceAccount`,
     /// `RootCaPublisher`, `GarbageCollector`) in-process.
     pub enable_controllers: bool,
+    /// Create the built-in CoreDNS add-on (`crate::coredns`) when absent
+    /// (`--no-coredns` clears it; needs the agent and the controllers).
+    pub coredns: bool,
     /// Transport the in-process HPA controller reads the metrics APIs
     /// through (`None`: authenticated mTLS HTTPS against the server's own
     /// API listener as `system:rk-controller-manager`, so aggregated
@@ -528,12 +540,20 @@ pub struct ServerConfig {
     pub proxy_bpf_pin_root: PathBuf,
     /// Kubelet container runtime.
     pub runtime: RuntimeMode,
-    /// Optional audit log file (in addition to the in-memory ring). Writes
-    /// RustKube's native JSON-lines audit schema (`AuditRecord::to_json_line`),
-    /// not Kubernetes `audit.k8s.io/v1` `Event`.
+    /// Optional audit log file (in addition to the in-memory ring, if any).
+    /// Writes RustKube's native JSON-lines audit schema
+    /// (`AuditRecord::to_json_line`), not Kubernetes `audit.k8s.io/v1` `Event`.
     pub audit_log_path: Option<PathBuf>,
-    /// In-memory audit ring capacity (most recent events).
+    /// In-memory audit ring capacity (most recent events) when
+    /// [`Self::audit_ring`] is on.
     pub audit_capacity: usize,
+    /// Keep the most recent [`Self::audit_capacity`] audit records in memory
+    /// for `ServerHandle::audit()`. Off by default: nothing in the shipped
+    /// server reads the ring, and with neither the ring nor
+    /// [`Self::audit_log_path`] the per-request audit capture is skipped
+    /// (request metrics are still recorded). An explicit `--audit-capacity`
+    /// and [`Self::for_tests`] turn it on.
+    pub audit_ring: bool,
     /// `automountServiceAccountToken` policy of bootstrapped / controller-created
     /// `default` ServiceAccounts. `true` by default (matching upstream Kubernetes
     /// v1.37.3 `pkg/controller/serviceaccount/serviceaccounts_controller.go`):
@@ -653,6 +673,9 @@ pub struct ServerConfig {
     /// interval and `5m` retention; setting `interval = 0` disables periodic
     /// compaction.
     pub compaction: rk_apiserver::CompactionConfig,
+    /// MVCC history budget (`--history-*`, F-075), shared by the single-node store
+    /// and every HA replica.
+    pub history: crate::history::HistoryBudget,
     /// Storage TTL for Kubernetes Events (`--event-ttl`, upstream
     /// `kube-apiserver` default `1h`; `0` disables expiry).
     pub event_ttl: Duration,
@@ -900,6 +923,7 @@ impl ServerConfig {
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             enable_controllers: true,
+            coredns: true,
             hpa_metrics: None,
             enable_proxy: true,
             enable_metrics_api: false,
@@ -910,6 +934,7 @@ impl ServerConfig {
             },
             audit_log_path: None,
             audit_capacity: 16_384,
+            audit_ring: false,
             automount_default_sa_token: true,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             cni: CniSettings::default(),
@@ -930,6 +955,7 @@ impl ServerConfig {
             service_account_jwks_uri: None,
             allow_insecure_apiservice_tls: false,
             compaction: rk_apiserver::CompactionConfig::default(),
+            history: crate::history::HistoryBudget::default(),
             event_ttl: DEFAULT_EVENT_TTL,
             enable_aggregation: true,
             aggregation_resolver: None,
@@ -962,7 +988,19 @@ impl ServerConfig {
             allow_volatile: true,
         };
         c.startup_timeout = Duration::from_secs(5);
+        c.audit_ring = true;
         c
+    }
+
+    /// In-memory audit ring capacity handed to `AuditSink::new`: `0` (no
+    /// ring) unless [`Self::audit_ring`] is on.
+    #[must_use]
+    pub const fn audit_ring_capacity(&self) -> usize {
+        if self.audit_ring {
+            self.audit_capacity
+        } else {
+            0
+        }
     }
 
     /// Admin kubeconfig path.
@@ -1306,6 +1344,7 @@ impl ServerConfig {
                 "--compaction-retention exceeds maximum supported duration (365d)",
             ));
         }
+        self.history.validate()?;
         if self.admission_webhook_client_cert.is_some()
             != self.admission_webhook_client_key.is_some()
         {

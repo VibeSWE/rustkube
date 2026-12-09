@@ -2,7 +2,9 @@
 //! full save → verify → restore (1 and 3 voters) drill against real data dirs; plus the
 //! two-node `rustkube agent` join e2e ([`agent_join`]); `migrate import-snapshot` from
 //! synthetic etcd / kine / bundle sources ([`import_snapshot`]); `ctl pods|ps|logs|exec`
-//! against a fake `rustkube-rt` socket ([`native_ctl`]).
+//! against a fake `rustkube-rt` socket ([`native_ctl`]); the HA cold save of stopped
+//! voters at a rollback fence through the real binary ([`ha_save`]); `restore --ha-seed`
+//! encryption prechecks and identical per-host seeds ([`ha_seed`]).
 
 #![allow(
     clippy::unwrap_used,
@@ -27,7 +29,12 @@ use rk_store_api::{KvEntry, Revision, TxnOutcome, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig};
 
 mod agent_join;
+mod export_live;
 mod export_snapshot;
+#[path = "../../../rk-raft-store-snapshot/tests/suite/ha_fixture.rs"]
+mod ha_fixture;
+mod ha_save;
+mod ha_seed;
 mod import_snapshot;
 mod native_ctl;
 

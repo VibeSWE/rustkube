@@ -1649,6 +1649,54 @@ class SshExpectNodesTests(TmpCase):
         sq.validate_args(sq.parse_args(["--ssh-host", "node", "--bin-dir", "bin", "--expect-nodes", "1"]))
 
 
+class ServerArgTests(TmpCase):
+    """--server-arg: appended after the server defaults (last flag wins), forwarded
+    over --ssh-host, validated, recorded, and never counted for the gate."""
+
+    RUN = {"data_dir": "/d", "api_port": 1, "metrics_port": 2, "node_ip": "192.0.2.1", "cluster_dns": "10.96.0.10",
+           "cluster_domain": "cluster.local", "rt_dir": pathlib.Path("/r"), "cg_parent": "/c", "cni_conf_dir": "/n", "cni_bin_dir": "/b"}
+
+    def test_extra_flags_follow_the_defaults_so_they_override(self) -> None:
+        base = sq.server_argv(pathlib.Path("/bin-dir"), self.RUN)
+        self.assertEqual(base[-2:], ["--wal-fdatasync", "--allow-volatile-wal"])
+        argv = sq.server_argv(pathlib.Path("/bin-dir"), self.RUN, ["--wal-fdatasync=false"])
+        self.assertEqual(argv, [*base, "--wal-fdatasync=false"])
+        self.assertGreater(argv.index("--wal-fdatasync=false"), argv.index("--wal-fdatasync"))
+
+    def test_parse_and_validate(self) -> None:
+        args = sq.parse_args(["--node-local", "--bin-dir", "bin", "--server-arg=--wal-fdatasync=false", "--server-arg=--audit-log=/x"])
+        self.assertEqual(args.server_arg, ["--wal-fdatasync=false", "--audit-log=/x"])
+        sq.validate_args(args)
+        self.assertEqual(sq.parse_args(["--node-local", "--bin-dir", "bin"]).server_arg, [])
+        for bad in (["--kubeconfig", __file__, "--server-arg=--x"],
+                    ["--node-local", "--bin-dir", "bin", "--server-arg=positional"],
+                    ["--node-local", "--bin-dir", "bin", "--server-arg=--"],
+                    ["--node-local", "--bin-dir", "bin", "--server-arg=--a\n--b"]):
+            with self.subTest(bad=bad), self.assertRaises(sq.GateError):
+                sq.validate_args(sq.parse_args(bad))
+
+    def test_forwarded_to_the_remote_node_local_run(self) -> None:
+        script = sq.remote_script(sq.parse_args(["--ssh-host", "node", "--bin-dir", "bin", "--server-arg=--wal-fdatasync=false"]))
+        cmd = script.split("test_sonobuoy_quick.py\" ", 1)[1]
+        argv = shlex.split(cmd.replace('"$d"', "/stage"))
+        self.assertIn("--server-arg=--wal-fdatasync=false", argv)
+        remote = sq.parse_args(argv)
+        self.assertEqual(remote.server_arg, ["--wal-fdatasync=false"])
+        sq.validate_args(remote)
+        self.assertNotIn("--server-arg", sq.remote_node_argv(sq.parse_args(["--ssh-host", "node", "--bin-dir", "bin"])))
+
+    def test_server_args_never_count_for_the_gate(self) -> None:
+        rep = sq.exclude_server_args({"verdict": "PASS", "counts_for_gate": True, "failures": []}, ["--wal-fdatasync=false"])
+        self.assertEqual((rep["verdict"], rep["counts_for_gate"]), ("PASS", False))
+        self.assertEqual(rep["server_extra_args"], ["--wal-fdatasync=false"])
+        self.assertEqual(rep["gate_exclusions"].count(sq.SERVER_ARG_EXCLUSION), 1)
+        again = sq.exclude_server_args(rep, ["--wal-fdatasync=false"])
+        self.assertEqual(again["gate_exclusions"].count(sq.SERVER_ARG_EXCLUSION), 1)
+        clean = sq.exclude_server_args({"verdict": "PASS", "counts_for_gate": True, "failures": []}, [])
+        self.assertTrue(clean["counts_for_gate"])
+        self.assertNotIn("server_extra_args", clean)
+
+
 # ---------------------------------------------------------------------------
 # Astra R2: scoped delete, result-counts, symlinked work dir, keep-workdir, PSA
 # ---------------------------------------------------------------------------

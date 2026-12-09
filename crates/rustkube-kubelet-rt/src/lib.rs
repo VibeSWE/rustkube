@@ -3873,7 +3873,12 @@ mod tests {
         // Astra R2 P1-1: an `AlreadyExists` sandbox is reused only when its
         // recorded modes equal the request's (searched in non-test source).
         let src = include_str!("lib.rs");
-        let src = src.split("#[cfg(test)]").next().unwrap_or_default();
+        // Cut at the test module, not the first `#[cfg(test)]`: test-only helper
+        // items inside the product impls also carry that attribute.
+        let src = src
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .unwrap_or_default();
         let exists = src
             .split("Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {\n                    let list")
             .nth(1)

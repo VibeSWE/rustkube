@@ -20,7 +20,7 @@ use rk_crypto_kms::{
     AeadAlgorithm, DEFAULT_KMS_TIMEOUT, EncryptedKvStore, EncryptedWatch, KEY_LEN,
     KmsEnvelopeOptions, KmsProvider, LocalKms, SecretKey, Transformer, TransformerChain,
 };
-use rk_mvcc_cacher::{MvccWatch, Snapshot};
+use rk_mvcc_cacher::{MvccStats, MvccWatch, Snapshot};
 use rk_raft_store::ha::HaRaftStore;
 use rk_raft_store::{RaftStore, WatchProbe};
 use rk_store_api::{
@@ -1010,6 +1010,10 @@ where
     /// `GraphNodeAuthorizer` when the live graph watch is lagging).
     fn mvcc_snapshot(&self) -> Arc<Snapshot>;
 
+    /// Local MVCC cacher counters. `compacted` is the watch-history floor: a
+    /// LIST/WATCH below it gets `410 Expired`; ring eviction advances it.
+    fn mvcc_stats(&self) -> MvccStats;
+
     /// Opens a `watch_list_prefixes` cursor paired with its [`WatchProbe`].
     ///
     /// # Errors
@@ -1044,6 +1048,10 @@ impl ControlPlaneStore for RaftStore {
         self.mvcc().snapshot()
     }
 
+    fn mvcc_stats(&self) -> MvccStats {
+        self.mvcc().stats()
+    }
+
     fn watch_list_prefixes_with_probe(
         &self,
         prefixes: &[&[u8]],
@@ -1065,6 +1073,10 @@ impl ControlPlaneStore for RaftStore {
 impl ControlPlaneStore for HaStoreHandle {
     fn mvcc_snapshot(&self) -> Arc<Snapshot> {
         self.0.mvcc().snapshot()
+    }
+
+    fn mvcc_stats(&self) -> MvccStats {
+        self.0.mvcc().stats()
     }
 
     fn watch_list_prefixes_with_probe(
@@ -1543,6 +1555,15 @@ impl ControlPlaneStore for ServerStore {
             Self::SingleEncrypted(e) => e.inner().mvcc().snapshot(),
             Self::Ha(h) => h.mvcc_snapshot(),
             Self::HaEncrypted(e) => e.inner().mvcc_snapshot(),
+        }
+    }
+
+    fn mvcc_stats(&self) -> MvccStats {
+        match self {
+            Self::Single(s) => s.mvcc().stats(),
+            Self::SingleEncrypted(e) => e.inner().mvcc().stats(),
+            Self::Ha(h) => h.mvcc_stats(),
+            Self::HaEncrypted(e) => e.inner().mvcc_stats(),
         }
     }
 

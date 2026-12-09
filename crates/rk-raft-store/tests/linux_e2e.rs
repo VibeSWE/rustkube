@@ -30,7 +30,7 @@ use rk_store_api::{
     BatchOp, BatchTxnRequest, INITIAL_REVISION, KvStore, Revision, StoreError, TxnOutcome,
     TxnRequest, WatchCursor, WatchEvent,
 };
-use rk_wal::{Geometry, LinuxStoreConfig, SyncChoice, SyncMode, WalErrorKind};
+use rk_wal::{Geometry, LinuxStoreConfig, ProbeConfig, SyncChoice, SyncMode, WalErrorKind};
 
 mod format_golden;
 
@@ -357,6 +357,51 @@ fn futures_are_small_and_reads_complete_on_first_poll() {
         Some(WatchEvent::Added { .. })
     ));
     store.shutdown();
+    drop(store);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// `open_linux` surfaces the block store's report: a fixed mode is reported as chosen
+/// (no probe), and a probed open reports the probe and the mode it selected, so the
+/// server can log which durability mode it is really running with.
+#[test]
+fn open_linux_reports_the_selected_wal_sync_mode() {
+    let root = test_dir("wal-store-report");
+    let (store, report) = RaftStore::open_linux(
+        wal_cfg(&root, 256 * 1024, 4),
+        root.join("ckpt"),
+        RaftConfig::default(),
+    )
+    .unwrap();
+    let ws = report
+        .wal_store
+        .expect("open_linux records the block store report");
+    assert_eq!(ws.mode, Some(SyncMode::BufferedFdatasync));
+    assert!(ws.probe.is_none(), "a fixed mode never probes");
+    assert_eq!(ws.created_slots, 4);
+    drop(store);
+
+    let probed = LinuxStoreConfig {
+        sync: SyncChoice::Probe(ProbeConfig {
+            warmup: 1,
+            iterations: 4,
+            ..ProbeConfig::default()
+        }),
+        ..wal_cfg(&root, 256 * 1024, 4)
+    };
+    let (store, report) =
+        RaftStore::open_linux(probed, root.join("ckpt"), RaftConfig::default()).unwrap();
+    let ws = report
+        .wal_store
+        .expect("open_linux records the block store report");
+    let probe = ws
+        .probe
+        .as_ref()
+        .expect("a probed open keeps the probe report");
+    assert_eq!(ws.mode, Some(probe.selected));
+    assert_eq!(probe.fs, ws.fs);
+    assert!(!probe.results.is_empty());
+    assert_eq!(ws.created_slots, 0, "the reopen reuses every segment");
     drop(store);
     fs::remove_dir_all(&root).unwrap();
 }

@@ -5,13 +5,13 @@
 //! semantics, `/scale`, status validation, graceful deletion, pagination and
 //! the per-kind strategies (Secret, PVC, Deployment, Service, PriorityClass).
 
-use core::sync::atomic::{AtomicI64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
 use std::sync::Arc;
 
 use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin};
 use rk_api_meta::Time;
-use rk_apiserver::auth::{BoundFuture, BoundObjectSource, peek_bound_claims};
+use rk_apiserver::auth::{BoundFuture, BoundObjectSource};
 use rk_apiserver::rest::RestReply;
 use rk_apiserver::{
     ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, ChainAuthenticator, Clock,
@@ -27,7 +27,9 @@ use rk_mvcc_cacher::MvccCacher;
 use rk_wire::Method;
 use serde_json::{Value, json};
 
-use crate::common::{call, call_as, call_raw, drain, json_of};
+use crate::common::{
+    SA_ISSUER, call, call_as, call_raw, drain, forged_jwt, json_of, sa_jwt_claims,
+};
 
 type Api = ApiPipeline<MvccCacher>;
 
@@ -161,14 +163,23 @@ fn impersonation_is_authorized_before_identity_switch() {
 // ---------------------------------------------------------------------------
 
 fn sa_authenticator(api: &Arc<Api>) -> (ChainAuthenticator, Arc<ServiceAccountTokenAuthenticator>) {
-    let ring = SigningKeyRing::new(SigningKey::generate().unwrap());
-    let sa = Arc::new(
-        ServiceAccountTokenAuthenticator::new("https://kubernetes.default.svc", Arc::new(ring))
-            .unwrap(),
-    );
-    let chain = AuthenticatorChain::new().with_service_account(Arc::clone(&sa));
     let source: Arc<dyn BoundObjectSource> = Arc::<Api>::clone(api);
+    sa_authenticator_over(source)
+}
+
+fn sa_authenticator_over(
+    source: Arc<dyn BoundObjectSource>,
+) -> (ChainAuthenticator, Arc<ServiceAccountTokenAuthenticator>) {
+    let ring = SigningKeyRing::new(SigningKey::generate().unwrap());
+    let sa = Arc::new(ServiceAccountTokenAuthenticator::new(SA_ISSUER, Arc::new(ring)).unwrap());
+    let chain = AuthenticatorChain::new().with_service_account(Arc::clone(&sa));
     (ChainAuthenticator::new(chain, source), sa)
+}
+
+fn review(a: &ChainAuthenticator, token: &str) -> rk_api_authentication::TokenReview {
+    let mut r = rk_api_authentication::TokenReview::default();
+    r.spec.token = token.to_owned();
+    block_on(a.authenticate_token_with_audiences(&r)).expect("TokenReview never errors")
 }
 
 fn authn(a: &ChainAuthenticator, token: &str) -> Result<Identity, ApiError> {
@@ -214,7 +225,6 @@ fn deleting_or_recreating_bound_objects_revokes_tokens() {
         authn(&auth, &pod_token).unwrap().username,
         "system:serviceaccount:ns:sa"
     );
-    assert!(peek_bound_claims(Some(&format!("Bearer {pod_token}"))).is_some());
 
     // Pod deleted → pod-bound token revoked; recreated (new UID) → still revoked.
     assert_eq!(
@@ -262,9 +272,119 @@ fn bound_object_lookup_errors_fail_closed() {
         .token;
     let chain = AuthenticatorChain::new().with_service_account(issuer);
     let broken = ChainAuthenticator::new(chain, Arc::new(Broken));
+    // Fails closed with the generic upstream `DefaultUnauthorized` reply;
+    // the storage detail never reaches the caller.
     let e = authn(&broken, &token).unwrap_err();
-    assert_eq!(e.code(), 500);
-    assert!(e.message().contains("etcd unavailable"));
+    assert_eq!(
+        (e.code(), e.reason(), e.message()),
+        (401, "Unauthorized", "Unauthorized")
+    );
+    let r = review(&broken, &token);
+    assert!(!r.status.authenticated, "{r:?}");
+    assert_eq!(r.status.error, "token authentication failed");
+}
+
+/// The real pipeline as a bound-object source, counting `prefetch` calls.
+struct CountingSource {
+    api: Arc<Api>,
+    reads: AtomicUsize,
+}
+
+impl BoundObjectSource for CountingSource {
+    fn prefetch<'a>(&'a self, c: &'a KubernetesClaims) -> BoundFuture<'a> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.api.prefetch(c)
+    }
+}
+
+/// SECURITY: bound objects are read only for a ServiceAccount JWT whose
+/// signature (and issuer / validity / audience / identity claims) verified.
+/// Forged tokens naming real objects, or an empty namespace, are a generic
+/// `401 Unauthorized` (TokenReview: `authenticated: false`) with ZERO
+/// bound-object reads. Before verify-first ordering each forged token cost up
+/// to 5 store reads + decodes, and the empty-namespace one surfaced the
+/// ServiceAccount lookup's `404 NotFound` instead of `401`.
+#[test]
+fn forged_service_account_jwts_never_read_bound_objects() {
+    let a = Arc::new(api());
+    let (c, sa) = req(
+        &a,
+        Method::Post,
+        "/api/v1/namespaces/ns/serviceaccounts",
+        json!({"metadata": {"name": "sa"}}),
+    );
+    assert_eq!(c, 201, "{sa}");
+    let sa_uid = sa["metadata"]["uid"].as_str().unwrap().to_owned();
+    let mut p = pod("p", "");
+    p["spec"]["serviceAccountName"] = json!("sa");
+    let (c, po) = req(&a, Method::Post, PODS, p);
+    assert_eq!(c, 201, "{po}");
+    let pod_uid = po["metadata"]["uid"].as_str().unwrap().to_owned();
+
+    let source = Arc::new(CountingSource {
+        api: Arc::clone(&a),
+        reads: AtomicUsize::new(0),
+    });
+    let (auth, issuer) = sa_authenticator_over(Arc::clone(&source) as Arc<dyn BoundObjectSource>);
+    // Same issuer, attacker-held key: a well-formed token naming the real
+    // ServiceAccount and Pod.
+    let (_, attacker) = sa_authenticator_over(Arc::new(Broken));
+    let clock = rk_authn::SystemClock;
+    let wrong_key = attacker
+        .issue_token(
+            &IssueTokenParams::new("ns", "sa", &sa_uid).with_pod(ObjectRef::new("p", &pod_uid)),
+            &clock,
+        )
+        .unwrap()
+        .token;
+    let forged = [
+        wrong_key,
+        forged_jwt(&sa_jwt_claims("ns", "sa", &sa_uid, Some(("p", &pod_uid)))),
+        forged_jwt(&sa_jwt_claims("", "sa", &sa_uid, None)),
+        forged_jwt(&sa_jwt_claims("ns", "sa", &sa_uid, Some(("", "")))),
+    ];
+    for token in &forged {
+        let e = authn(&auth, token).unwrap_err();
+        assert_eq!(
+            (e.code(), e.reason(), e.message()),
+            (401, "Unauthorized", "Unauthorized"),
+            "{token}"
+        );
+        let r = review(&auth, token);
+        assert!(!r.status.authenticated, "{r:?}");
+        assert_eq!(r.status.error, "token authentication failed");
+        assert!(r.status.user.username.is_empty());
+    }
+    assert_eq!(
+        source.reads.load(Ordering::SeqCst),
+        0,
+        "forged tokens read storage"
+    );
+
+    // A validly signed bound token still authenticates (one prefetch each
+    // for HTTPS and TokenReview) ...
+    let token = issuer
+        .issue_token(
+            &IssueTokenParams::new("ns", "sa", &sa_uid).with_pod(ObjectRef::new("p", &pod_uid)),
+            &clock,
+        )
+        .unwrap()
+        .token;
+    assert_eq!(
+        authn(&auth, &token).unwrap().username,
+        "system:serviceaccount:ns:sa"
+    );
+    assert!(review(&auth, &token).status.authenticated);
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+    // ... and is revoked once its bound Pod is gone.
+    assert_eq!(
+        req(&a, Method::Delete, &format!("{PODS}/p"), Value::Null).0,
+        200
+    );
+    assert_eq!(authn(&auth, &token).unwrap_err().code(), 401);
+    let r = review(&auth, &token);
+    assert!(!r.status.authenticated, "{r:?}");
+    assert_eq!(r.status.error, "token authentication failed");
 }
 
 // ---------------------------------------------------------------------------

@@ -88,26 +88,42 @@ fn has_prefix(key: &[u8], prefix: &str) -> bool {
     key.starts_with(prefix.as_bytes())
 }
 
+/// Decodes the value stored at `key` exactly as the syncer does: `None` for a
+/// key outside the admission configuration prefixes, `Some(None)` for an
+/// undecodable admission configuration entry.
+fn decode_entry(key: &[u8], raw: &[u8]) -> Option<Option<Stored>> {
+    Some(if has_prefix(key, MUTATINGWEBHOOKCONFIGURATIONS.prefix) {
+        decode(raw).map(Stored::Mwc)
+    } else if has_prefix(key, VALIDATINGWEBHOOKCONFIGURATIONS.prefix) {
+        decode(raw).map(Stored::Vwc)
+    } else if has_prefix(key, VALIDATINGADMISSIONPOLICIES.prefix) {
+        decode(raw).map(Stored::Vap)
+    } else if has_prefix(key, VALIDATINGADMISSIONPOLICYBINDINGS.prefix) {
+        decode(raw).map(Stored::Vapb)
+    } else if has_prefix(key, MUTATINGADMISSIONPOLICIES.prefix) {
+        decode(raw).map(Stored::Map)
+    } else if has_prefix(key, MUTATINGADMISSIONPOLICYBINDINGS.prefix) {
+        decode(raw).map(Stored::Mapb)
+    } else {
+        return None;
+    })
+}
+
+/// Whether `raw`, stored at `key`, is an admission configuration entry the
+/// syncer cannot decode — i.e. one that keeps the dynamic admission snapshot
+/// degraded. The HTTPS mutation gate (F-045) serves a break-glass `DELETE`
+/// only for such an entry.
+pub(crate) fn is_undecodable_entry(key: &[u8], raw: &[u8]) -> bool {
+    matches!(decode_entry(key, raw), Some(None))
+}
+
 impl State {
     /// Applies one upsert; an undecodable value is reported and rejected
     /// WITHOUT removing any previously decoded last-good object for `key`
     /// (removal is reserved strictly for a real store `Deleted` event).
     fn upsert(&mut self, entry: &KvEntry) -> Result<(), String> {
         let key = entry.key.as_ref();
-        let raw = entry.value.as_ref();
-        let obj = if has_prefix(key, MUTATINGWEBHOOKCONFIGURATIONS.prefix) {
-            decode(raw).map(Stored::Mwc)
-        } else if has_prefix(key, VALIDATINGWEBHOOKCONFIGURATIONS.prefix) {
-            decode(raw).map(Stored::Vwc)
-        } else if has_prefix(key, VALIDATINGADMISSIONPOLICIES.prefix) {
-            decode(raw).map(Stored::Vap)
-        } else if has_prefix(key, VALIDATINGADMISSIONPOLICYBINDINGS.prefix) {
-            decode(raw).map(Stored::Vapb)
-        } else if has_prefix(key, MUTATINGADMISSIONPOLICIES.prefix) {
-            decode(raw).map(Stored::Map)
-        } else if has_prefix(key, MUTATINGADMISSIONPOLICYBINDINGS.prefix) {
-            decode(raw).map(Stored::Mapb)
-        } else {
+        let Some(obj) = decode_entry(key, entry.value.as_ref()) else {
             return Ok(());
         };
         match obj {
@@ -580,5 +596,26 @@ mod tests {
         );
         s.delete(&key);
         assert!(s.objects.is_empty());
+    }
+
+    /// F-045: only an admission configuration entry the syncer cannot decode is
+    /// a break-glass repair target; decodable entries and other keys are not.
+    #[test]
+    fn undecodable_entry_matches_the_syncer_decode() {
+        let (mut p, _) = vap("x");
+        let mut raw = Vec::new();
+        p.stamp_type_meta();
+        p.encode_for_storage(&mut raw).unwrap();
+        let garbage = b"\xff\xff not protobuf".as_slice();
+        for def in ADMISSION_CONFIGURATION {
+            let key = def.key("", "x");
+            assert!(is_undecodable_entry(key.as_bytes(), garbage), "{key}");
+        }
+        let vap_key = VALIDATINGADMISSIONPOLICIES.key("", "x");
+        assert!(!is_undecodable_entry(vap_key.as_bytes(), &raw));
+        assert!(!is_undecodable_entry(
+            b"/registry/configmaps/default/x",
+            garbage
+        ));
     }
 }

@@ -601,9 +601,14 @@ mod tests {
             assert_eq!(enc.scratch.capacity(), cap);
         }
 
-        let mut one = BytesMut::new();
+        // A fresh decoder needs the stream's leading zlib header, which only the
+        // encoder's *first* block carries; later blocks continue the same stream.
+        let mut enc = HeaderEncoder::default();
+        let (mut first, mut one) = (BytesMut::new(), BytesMut::new());
+        enc.encode(&headers, &mut first);
         enc.encode(&headers, &mut one);
         let mut dec = HeaderDecoder::new(1 << 20);
+        assert_eq!(dec.decode(&first).unwrap(), headers);
         dec.decode(&one).unwrap();
         let (ptr, cap) = (dec.raw.as_ptr(), dec.raw.capacity());
         assert!(cap > 0);

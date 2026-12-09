@@ -14,6 +14,7 @@
 //! | TCP + rustls TLS 1.3 mutual-auth transport | [`tls::TlsTransport`] | sockets |
 //! | threads + [`rk_store_api::KvStore`] + admin API | [`HaRaftStore`] | all of the above |
 //! | cold-path election / leader-change / slow-WAL observations | [`observe`] | callback |
+//! | committed state of stopped voters (offline WAL merge over a base snapshot) | [`offline`] | read-only |
 //!
 //! ## Safety invariants
 //!
@@ -47,8 +48,10 @@ pub mod log;
 pub mod msg;
 pub mod node;
 pub mod observe;
+pub mod offline;
 pub mod persist;
 pub mod replica;
+pub mod seed;
 pub mod snapshot;
 pub mod store;
 pub mod tls;

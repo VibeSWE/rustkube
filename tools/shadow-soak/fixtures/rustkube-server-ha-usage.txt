@@ -1,4 +1,4 @@
-Usage: rustkube-server-single server --single-node [OPTIONS]
+Usage: rustkube-server-single server [--single-node] [OPTIONS]
        rustkube-server-single server --disable-agent [OPTIONS]
        rustkube-server-single server --ha-cluster --disable-agent --node-id <ID> --initial-cluster <SPEC> --pki-dir <DIR> [OPTIONS]
        rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA VOTER OPTIONS]
@@ -14,17 +14,25 @@ Offline Store Maintenance:
                                expected WAL segment is missing/mismatched)
 
 Options:
-  --single-node                Run single-node control plane + kubelet
+  --single-node                Run single-node control plane + kubelet (the default mode)
   --disable-agent              Control-plane only: skip kubelet, runtime, CNI, proxy, and local node
                                (mandatory with --ha-cluster)
-  --data-dir <PATH>            Data root (default: /var/lib/rustkube)
+  --no-agent                   Same as --disable-agent
+  --disable <LIST>             Turn off built-in components, comma-separated / repeatable:
+                               agent, proxy, controllers, metrics, metrics-api, csi, aggregation,
+                               coredns, default-cni
+  --data-dir <PATH>            Data root (default: /var/lib/rustkube as root, else
+                               ~/.local/share/rustkube)
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
-  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 127.0.0.1:6443)
+  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
+                               a real runtime so pods reach the API, else 127.0.0.1:6443)
   --advertise-host <HOST>      Host written into admin.kubeconfig server URL
   --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
   --no-metrics                 Disable dedicated metrics listener
-  --node-name <NAME>           Kubernetes Node name (default: rustkube-node)
-  --node-ip <IP>               Node InternalIP (default: 127.0.0.1)
+  --node-name <NAME>           Kubernetes Node name (default: the host name with a real runtime,
+                               else rustkube-node)
+  --node-ip <IP>               Node InternalIP (default: the default-route address with a real
+                               runtime, else 127.0.0.1)
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
                                logs, exec, attach, port-forward and nodes/proxy to
                                the API server (default: 0 = ephemeral; upstream uses 10250)
@@ -42,6 +50,8 @@ Options:
   --resolv-conf <PATH>         Host resolv.conf for dnsPolicy=Default (default: /etc/resolv.conf)
   --no-controllers             Disable in-process rk-controller-manager core controllers
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
+  --no-coredns                 Do not create the built-in CoreDNS add-on (kube-system/coredns
+                               + Service kube-dns at --cluster-dns), e.g. to deploy your own DNS
   --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
                                socket-LB fast path over nftables; falls back to nftables
                                when BPF is unavailable)
@@ -67,15 +77,21 @@ Options:
                                --spawn-runtime its directory must be a dedicated 0700 dir
   --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
   --spawn-runtime              Start and own rustkube-anchor + rustkube-rt (stopped, with
-                               every container, on shutdown)
+                               every container, on shutdown); the default unless
+                               --runtime-socket, --fake-runtime or --cri-endpoint is given
+                               (--spawn-runtime=false to use an external runtime)
   --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
   --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); with
                                --spawn-runtime the server creates and owns
                                <PATH>/rk-managed-<pid>-<nonce> for its pods; with an external
                                --runtime-socket runtime, that runtime's --cgroup-parent (read
                                by the built-in metrics.k8s.io for container usage)
-  --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
-  --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
+  --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d; when it has no
+                               config and ptp, host-local and portmap are installed, the server
+                               writes and uses <data-dir>/cni/net.d/10-rustkube.conflist)
+  --no-default-cni             Never write that default CNI config
+  --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin, then the
+                               distro dirs /usr/libexec/cni and /usr/lib/cni for the default config)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
   --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
                                memory.available<100Mi,nodefs.available<10%,
@@ -107,6 +123,14 @@ Options:
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
   --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
+  --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
+                               and list continues from it never get 410 (default: 75s,
+                               capped at --compaction-retention; also `--ha-voter`)
+  --history-soft-mib <N>       MVCC history soft byte cap (default: 64)
+  --history-soft-events <N>    MVCC history soft revision cap (default: 65536)
+  --history-hard-mib <N>       MVCC history hard byte cap, regardless of age (default: 512)
+  --history-hard-events <N>    MVCC history hard revision cap, regardless of age
+                               (default: 1048576)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
@@ -179,4 +203,13 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
   --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
   --fault-wal-stall-file <PATH>
                                Chaos hook: durable WAL writes block while PATH exists
+  --fault-rbac-publish-delay-ms <N>
+                               Chaos hook: HA RBAC syncer publishes snapshots N ms late
+  --config <FILE>              Read flags from a YAML file (keys are flag names without --;
+                               default: RUSTKUBE_CONFIG, else /etc/rustkube/config.yaml if
+                               present); command-line flags override it
+  --error-format <text|json>   Startup errors as text (default) or one JSON line on stderr
+                               with code/cause/fix (also RUSTKUBE_ERROR_FORMAT=json)
+  --no-preflight               Skip the host checks (privileges, ports, data dir, runtime,
+                               CNI) that run before startup
   -V, --version                Show version

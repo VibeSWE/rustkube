@@ -12,6 +12,8 @@
 //!   timeout with zero dropped writes, and crash failover within budget;
 //! * [`mtls`] — real TCP + rustls TLS 1.3 mutual auth, three `HaRaftStore`s on
 //!   loopback, failover, learner catch-up, clean shutdown, impostor rejection;
+//! * [`seed`] — F-060: voters seeded offline from one archive checkpoint elect, serve
+//!   it and accept writes; voters seeded from different archives never form a quorum;
 //! * [`regress`] — one regression test per Phase-2 review finding;
 //! * [`regress_r2`] — one regression test per Astra 6.2 R2 review finding (`P1-1` …
 //!   `P1-7`, `P2-8`, `P2-9`);
@@ -67,8 +69,12 @@
 //! * [`transitions`] — election / leader-change observability: every role, term and
 //!   leader transition recorded with reason, elapsed and idle ticks, bounded when not
 //!   drained, and delivered by the threaded store to its observer.
+//! * [`offline`] — F-046: the committed state of stopped voters rebuilt offline (no
+//!   snapshot, snapshot + WAL tail, recycled WAL prefixes, majority, conflicts).
 //! * [`slow_sidecar`] — a >1 s hard-state sidecar `fsync` on the WAL thread never stalls
 //!   the event loop (no loop stall, step-down or election; writes and reads succeed).
+//! * [`regress_f053`] — F-053: leader-crash failover p99 below the `three-node-ha`
+//!   budget at the production election timing (split pre-votes converge in one round).
 
 #![allow(
     clippy::unwrap_used,
@@ -90,8 +96,10 @@ mod catchup;
 mod dst;
 mod forward;
 mod mtls;
+mod offline;
 mod regress;
 mod regress_check_align;
+mod regress_f053;
 mod regress_r11;
 mod regress_r12;
 mod regress_r13;
@@ -105,6 +113,7 @@ mod regress_r6;
 mod regress_r7;
 mod regress_r8;
 mod regress_r9;
+mod seed;
 mod sim;
 mod slow_sidecar;
 mod transitions;

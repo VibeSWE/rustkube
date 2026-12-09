@@ -281,6 +281,8 @@ fn store_cfg(id: NodeId, forward: bool, boot: u64) -> HaStoreConfig {
     let mut ha = HaConfig::new(CLUSTER, id, &VOTERS);
     ha.checkpoint_every_entries = 8;
     ha.forward_writes = forward;
+    // Design C under test from the first watermark on (F-050 explicit transition).
+    ha.mark_slots_from_start = true;
     ha.node.seed = 0xA11CE ^ id;
     ha.node.boot_nonce = boot;
     let mut cfg = HaStoreConfig::new(ha);

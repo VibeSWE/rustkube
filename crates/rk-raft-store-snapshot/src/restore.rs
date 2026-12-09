@@ -84,6 +84,11 @@ use crate::manifest::{
 };
 use crate::save::{CHECKPOINT_DIR_NAME, CHECKPOINT_SUBDIR, STORE_SUBDIR, WAL_DIR_NAME, WAL_SUBDIR};
 
+mod ha_seed;
+pub use ha_seed::{
+    HaSeedOptions, HaSeedRecord, HaSeedReport, HaSeedTarget, SEED_CONSUMED_FILE, SEED_FILE, seed_ha,
+};
+
 /// Raft term of every restored checkpoint (a brand-new cluster's first term).
 pub const RESTORE_TERM: u64 = 1;
 /// Raft log index of every restored checkpoint (the new log starts at index 2).

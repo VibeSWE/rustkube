@@ -51,7 +51,44 @@ const SECRETBOX_KEY: usize = 32;
 const SECRETBOX_NONCE: usize = 24;
 const DEFAULT_TARGET_KEY_NAME: &str = "key1";
 
-/// Target K3s storage encryption mode for `/registry/secrets/`.
+/// How a `--target-key-file` encodes its key (`--target-key-encoding`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEncoding {
+    /// The file's exact bytes are the key (no trimming).
+    Raw,
+    /// Hex text (one trailing newline / whitespace allowed).
+    Hex,
+    /// Standard padded base64 text, as in `encryption-config.json`
+    /// (one trailing newline / whitespace allowed).
+    Base64,
+}
+
+impl KeyEncoding {
+    /// Parses a `--target-key-encoding` value (`raw`, `hex`, `base64`).
+    pub fn parse(s: &str) -> Result<Self, Error> {
+        match s {
+            "raw" => Ok(Self::Raw),
+            "hex" => Ok(Self::Hex),
+            "base64" => Ok(Self::Base64),
+            other => Err(Error::new(
+                ErrorKind::Refused,
+                format!("unknown --target-key-encoding `{other}` (raw, hex, or base64)"),
+            )),
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Hex => "hex",
+            Self::Base64 => "base64",
+        }
+    }
+}
+
+/// Target K3s storage encryption mode (one `EncryptionConfiguration` write
+/// provider).
+#[derive(Clone)]
 pub enum K3sSecretTarget {
     /// Plaintext `k8s\0` protobuf (`identity: {}`).
     Identity,
@@ -124,26 +161,31 @@ impl K3sSecretTarget {
         }
     }
 
-    /// Parses a K3s `EncryptionConfiguration` JSON file (`apiserver.config.k8s.io/v1`).
+    /// Parses a K3s `EncryptionConfiguration` JSON file (`apiserver.config.k8s.io/v1`)
+    /// and returns its `secrets` write provider ([`Self::parse_k3s_config_json`]).
     pub fn from_k3s_config_file(path: &Path) -> Result<Self, Error> {
-        let raw = read_regular_file(path, MAX_ENC_CONFIG_BYTES, false, "K3s encryption config")?;
-        Self::parse_k3s_config_json(&raw)
+        K3sEncryptionConfig::from_file(path)?
+            .secrets_target()
+            .cloned()
     }
 
     /// Builds a target from explicit `--target-provider` + optional
-    /// `--target-key-file` / `--target-key-name` CLI flags. Fails closed on
-    /// unknown providers, missing keys, invalid key names, or bad key lengths.
+    /// `--target-key-file` / `--target-key-name` / `--target-key-encoding`
+    /// CLI flags. Fails closed on unknown providers, missing keys, invalid
+    /// key names, bad key lengths, or a key file that is ambiguous without
+    /// an explicit encoding ([`decode_key_file_bytes`]).
     pub fn from_provider_and_key_file(
         provider: &str,
         key_file: Option<&Path>,
         key_name: Option<&str>,
+        encoding: Option<KeyEncoding>,
     ) -> Result<Self, Error> {
         match provider {
             "identity" => {
-                if key_file.is_some() || key_name.is_some() {
+                if key_file.is_some() || key_name.is_some() || encoding.is_some() {
                     return Err(Error::new(
                         ErrorKind::Refused,
-                        "--target-key-file and --target-key-name cannot be used with --target-provider identity",
+                        "--target-key-file, --target-key-name and --target-key-encoding cannot be used with --target-provider identity",
                     ));
                 }
                 Ok(Self::Identity)
@@ -162,8 +204,9 @@ impl K3sSecretTarget {
                     "secretbox" => &[SECRETBOX_KEY],
                     _ => &[16, 32],
                 };
-                let raw = read_regular_file(path, MAX_KEY_FILE_BYTES, true, "target key file")?;
-                let key = decode_key_file_bytes(&raw, provider, valid_lens)?;
+                let (raw, _) =
+                    read_regular_file(path, MAX_KEY_FILE_BYTES, true, "target key file")?;
+                let key = decode_key_file_bytes(&raw, provider, valid_lens, encoding)?;
                 match provider {
                     "aescbc" => Ok(Self::AesCbc {
                         key_name: name,
@@ -188,78 +231,25 @@ impl K3sSecretTarget {
         }
     }
 
-    /// Parses a K3s `EncryptionConfiguration` JSON payload. Fails closed if no
-    /// `secrets` rule is present or if the FIRST (write) provider is not one
-    /// this tool implements.
+    /// Parses a K3s `EncryptionConfiguration` JSON payload and returns the
+    /// write provider of the first rule selecting core `secrets` (see
+    /// [`K3sEncryptionConfig`]). Fails closed if the configuration is invalid
+    /// or unsupported, or if no rule selects `secrets`.
     pub fn parse_k3s_config_json(bytes: &[u8]) -> Result<Self, Error> {
-        let doc: Value = serde_json::from_slice(bytes).map_err(|e| {
+        K3sEncryptionConfig::parse_json(bytes)?
+            .secrets_target()
+            .cloned()
+    }
+
+    /// Parses one `providers[]` element (exactly one provider) as a write
+    /// provider this tool implements.
+    fn parse_write_provider(provider: &Value) -> Result<Self, Error> {
+        let first = provider.as_object().ok_or_else(|| {
             Error::new(
                 ErrorKind::Corrupt,
-                format!("parse K3s EncryptionConfiguration JSON: {e}"),
+                "K3s EncryptionConfiguration provider must be a JSON object",
             )
         })?;
-        let obj = doc.as_object().ok_or_else(|| {
-            Error::new(
-                ErrorKind::Corrupt,
-                "K3s EncryptionConfiguration root must be a JSON object",
-            )
-        })?;
-        let kind = obj.get("kind").and_then(Value::as_str).unwrap_or_default();
-        let av = obj
-            .get("apiVersion")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if kind != "EncryptionConfiguration" || av != "apiserver.config.k8s.io/v1" {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                format!(
-                    "expected apiserver.config.k8s.io/v1 EncryptionConfiguration, got {av:?} {kind:?}"
-                ),
-            ));
-        }
-        let resources = obj
-            .get("resources")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Corrupt,
-                    "K3s EncryptionConfiguration missing `resources` array",
-                )
-            })?;
-        let rule = resources
-            .iter()
-            .find(|r| {
-                r.get("resources")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter()
-                            .any(|s| matches!(s.as_str(), Some("secrets" | "*.secrets" | "*.*" | "*")))
-                    })
-            })
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Refused,
-                    "K3s EncryptionConfiguration has no rule matching `secrets`; pass --target-provider identity if target K3s has secrets encryption disabled",
-                )
-            })?;
-        let providers = rule
-            .get("providers")
-            .and_then(Value::as_array)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Corrupt,
-                    "K3s EncryptionConfiguration secrets rule missing `providers` array",
-                )
-            })?;
-        let first = providers
-            .first()
-            .and_then(Value::as_object)
-            .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::Corrupt,
-                    "K3s EncryptionConfiguration secrets rule has empty `providers`",
-                )
-            })?;
         if first.len() != 1 {
             return Err(Error::new(
                 ErrorKind::Corrupt,
@@ -292,7 +282,7 @@ impl K3sSecretTarget {
             other => Err(Error::new(
                 ErrorKind::Unsupported,
                 format!(
-                    "unsupported K3s primary (write) Secrets encryption provider `{other}` (supported: identity, aescbc, secretbox, aesgcm)"
+                    "unsupported K3s primary (write) encryption provider `{other}` (supported: identity, aescbc, secretbox, aesgcm)"
                 ),
             )),
         }
@@ -407,6 +397,242 @@ impl K3sSecretTarget {
     }
 }
 
+/// One `EncryptionConfiguration` resource selector, as upstream
+/// `schema.ParseGroupResource` splits it at the first `.`: `secrets` ->
+/// (`""`, `secrets`), `widgets.example.com` -> (`example.com`, `widgets`),
+/// `*.` -> (`""`, `*`) (every core resource), `*.apps` -> (`apps`, `*`),
+/// `*.*` -> (`*`, `*`). So `*.secrets` selects the (nonexistent) API group
+/// `secrets`, never core Secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Selector {
+    group: String,
+    resource: String,
+}
+
+impl Selector {
+    /// Parses and validates one selector like upstream
+    /// `apiserver/pkg/apis/apiserver/validation` (`starResourceErr`,
+    /// `resourceNameErr`, `eventsGroupErr`, `extensionsGroupErr`).
+    fn parse(s: &str) -> Result<Self, Error> {
+        let bad = |why: &str| {
+            Err(Error::new(
+                ErrorKind::Corrupt,
+                format!("K3s EncryptionConfiguration resource `{s}`: {why}"),
+            ))
+        };
+        if s == "*" {
+            return bad("use `*.` to select all core resources or `*.*` to select all resources");
+        }
+        if s.is_empty() || s.bytes().any(|b| b.is_ascii_uppercase() || b == b'/') {
+            return bad("must be a lowercase resource or group-resource");
+        }
+        let (resource, group) = s.split_once('.').unwrap_or((s, ""));
+        if resource.is_empty()
+            || (resource.contains('*') && resource != "*")
+            || (group.contains('*') && group != "*")
+            || (group == "*" && resource != "*")
+        {
+            return bad("unsupported wildcard");
+        }
+        if group == "events.k8s.io" {
+            return bad("events.k8s.io Events are stored as core `events`: select `events`");
+        }
+        if group == "extensions" {
+            return bad("the `extensions` group has been removed");
+        }
+        Ok(Self {
+            group: group.to_owned(),
+            resource: resource.to_owned(),
+        })
+    }
+
+    fn matches(&self, group: &str, resource: &str) -> bool {
+        (self.group == "*" && self.resource == "*")
+            || (self.group == group && (self.resource == "*" || self.resource == resource))
+    }
+}
+
+/// One `EncryptionConfiguration` rule: its resource selectors and its write
+/// (first) provider. Later providers only decrypt and never affect what the
+/// export writes.
+#[derive(Clone)]
+struct EncryptionRule {
+    selectors: Vec<Selector>,
+    write: K3sSecretTarget,
+}
+
+/// A parsed K3s `apiserver.config.k8s.io/v1` `EncryptionConfiguration`
+/// (F-048, Astra rc1 #8): every exported resource (built-ins, CRDs and custom
+/// resources alike) is written with the write provider of the FIRST rule
+/// that selects it, and is plaintext (`identity`) if none does, exactly like
+/// the target `kube-apiserver`
+/// (`apiserver/pkg/server/options/encryptionconfig/config.go`
+/// `getTransformerOverrides` + `transformerFromOverrides`).
+///
+/// Fails closed, before anything is written: a rule masked by an earlier
+/// `*.<group>` / `*.` / `*.*` wildcard (upstream refuses to start: "resource
+/// is masked by earlier rule"), an invalid selector (`*`, uppercase), an
+/// empty rule, or a write provider this tool does not implement (e.g.
+/// `kms`) on ANY rule.
+#[derive(Clone)]
+pub struct K3sEncryptionConfig {
+    rules: Vec<EncryptionRule>,
+    /// Whether any provider (in any position) carries inline `keys`.
+    inline_keys: bool,
+}
+
+impl core::fmt::Debug for K3sEncryptionConfig {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut l = f.debug_list();
+        for r in &self.rules {
+            l.entry(&(&r.selectors, r.write.mode_name()));
+        }
+        l.finish()
+    }
+}
+
+impl K3sEncryptionConfig {
+    /// Reads and parses a K3s `EncryptionConfiguration` JSON file. A
+    /// configuration carrying inline key material (any provider with `keys`)
+    /// must be private (no group/other bits, like K3s's own `0600`
+    /// `encryption-config.json`), exactly as a standalone key file (F-052).
+    pub fn from_file(path: &Path) -> Result<Self, Error> {
+        let label = "K3s encryption config";
+        let (raw, mode) = read_regular_file(path, MAX_ENC_CONFIG_BYTES, false, label)?;
+        let cfg = Self::parse_json(&raw)?;
+        if cfg.inline_keys && mode & 0o077 != 0 {
+            return Err(Error::new(
+                ErrorKind::Refused,
+                format!(
+                    "{label} `{}` contains inline keys and must not be accessible by group/other (chmod 600)",
+                    path.display()
+                ),
+            ));
+        }
+        Ok(cfg)
+    }
+
+    /// Parses a K3s `EncryptionConfiguration` JSON payload.
+    pub fn parse_json(bytes: &[u8]) -> Result<Self, Error> {
+        let doc: Value = serde_json::from_slice(bytes).map_err(|e| {
+            Error::new(
+                ErrorKind::Corrupt,
+                format!("parse K3s EncryptionConfiguration JSON: {e}"),
+            )
+        })?;
+        let obj = doc.as_object().ok_or_else(|| {
+            Error::new(
+                ErrorKind::Corrupt,
+                "K3s EncryptionConfiguration root must be a JSON object",
+            )
+        })?;
+        let kind = obj.get("kind").and_then(Value::as_str).unwrap_or_default();
+        let av = obj
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind != "EncryptionConfiguration" || av != "apiserver.config.k8s.io/v1" {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "expected apiserver.config.k8s.io/v1 EncryptionConfiguration, got {av:?} {kind:?}"
+                ),
+            ));
+        }
+        let resources = obj
+            .get("resources")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    "K3s EncryptionConfiguration missing `resources` array",
+                )
+            })?;
+        let inline_keys = resources
+            .iter()
+            .filter_map(|r| r.get("providers").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_object)
+            .flat_map(|p| p.values())
+            .any(|cfg| cfg.get("keys").is_some());
+        let mut rules: Vec<EncryptionRule> = Vec::with_capacity(resources.len());
+        for (i, rule) in resources.iter().enumerate() {
+            let sels = rule
+                .get("resources")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Corrupt,
+                        format!("K3s EncryptionConfiguration rule {i} has no `resources`"),
+                    )
+                })?;
+            let mut selectors = Vec::with_capacity(sels.len());
+            for sel in sels {
+                let sel = Selector::parse(sel.as_str().unwrap_or_default())?;
+                // Upstream `config.go`: a selector after an earlier
+                // `*.<group>` or `*.*` would be masked; the target refuses it.
+                let masked = rules
+                    .iter()
+                    .flat_map(|r| &r.selectors)
+                    .chain(&selectors)
+                    .find(|m| m.resource == "*" && (m.group == "*" || m.group == sel.group));
+                if let Some(m) = masked {
+                    return Err(Error::new(
+                        ErrorKind::Corrupt,
+                        format!(
+                            "K3s EncryptionConfiguration resource `{}.{}` is masked by earlier rule `{}.{}`",
+                            sel.resource, sel.group, m.resource, m.group
+                        ),
+                    ));
+                }
+                selectors.push(sel);
+            }
+            let providers = rule
+                .get("providers")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Error::new(
+                        ErrorKind::Corrupt,
+                        format!("K3s EncryptionConfiguration rule {i} missing `providers` array"),
+                    )
+                })?;
+            let first = providers.first().ok_or_else(|| {
+                Error::new(
+                    ErrorKind::Corrupt,
+                    format!("K3s EncryptionConfiguration rule {i} has empty `providers`"),
+                )
+            })?;
+            let write = K3sSecretTarget::parse_write_provider(first)?;
+            rules.push(EncryptionRule { selectors, write });
+        }
+        Ok(Self { rules, inline_keys })
+    }
+
+    /// The write provider of the first rule selecting `resource.group`
+    /// (`group` empty for the core group); `None` = no rule (plaintext).
+    #[must_use]
+    pub fn resolve(&self, group: &str, resource: &str) -> Option<&K3sSecretTarget> {
+        self.rules
+            .iter()
+            .find(|r| r.selectors.iter().any(|s| s.matches(group, resource)))
+            .map(|r| &r.write)
+    }
+
+    /// The write provider for core `secrets`. A configuration that selects no
+    /// rule for Secrets fails closed (pass `--target-provider identity` for a
+    /// target with Secrets encryption disabled) rather than silently writing
+    /// plaintext Secrets.
+    pub fn secrets_target(&self) -> Result<&K3sSecretTarget, Error> {
+        self.resolve("", "secrets").ok_or_else(|| {
+            Error::new(
+                ErrorKind::Refused,
+                "K3s EncryptionConfiguration has no rule matching `secrets`; pass --target-provider identity if target K3s has secrets encryption disabled",
+            )
+        })
+    }
+}
+
 fn aes_gcm_key(key: &[u8]) -> Result<LessSafeKey, String> {
     let alg = match key.len() {
         16 => &AES_128_GCM,
@@ -425,7 +651,11 @@ fn aes_gcm_key(key: &[u8]) -> Result<LessSafeKey, String> {
 /// Complete RustKube KMS decrypt + K3s re-encrypt pipeline.
 pub struct SecretPipeline {
     kms: Option<EncryptionConfig>,
+    /// Write provider of core `secrets`.
     target: K3sSecretTarget,
+    /// Full target rule set (`--k3s-encryption-config`); `None` for an
+    /// explicit `--target-provider`, which only configures Secrets.
+    config: Option<K3sEncryptionConfig>,
 }
 
 impl core::fmt::Debug for SecretPipeline {
@@ -433,6 +663,7 @@ impl core::fmt::Debug for SecretPipeline {
         f.debug_struct("SecretPipeline")
             .field("has_kms", &self.kms.is_some())
             .field("target", &self.target)
+            .field("config", &self.config)
             .finish()
     }
 }
@@ -441,7 +672,29 @@ impl SecretPipeline {
     /// Builds a Secrets pipeline from an optional RustKube [`KmsConfig`] and an
     /// explicit target [`K3sSecretTarget`]. Runs the KMS self-test immediately.
     pub fn new(kms_cfg: Option<&KmsConfig>, target: K3sSecretTarget) -> Result<Self, Error> {
-        let kms = match kms_cfg {
+        Ok(Self {
+            kms: Self::kms(kms_cfg)?,
+            target,
+            config: None,
+        })
+    }
+
+    /// Builds a pipeline whose targets come from a whole K3s
+    /// [`K3sEncryptionConfig`]: Secrets and every other exported resource are
+    /// written with the first rule selecting them (F-048).
+    pub fn with_encryption_config(
+        kms_cfg: Option<&KmsConfig>,
+        config: K3sEncryptionConfig,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            kms: Self::kms(kms_cfg)?,
+            target: config.secrets_target()?.clone(),
+            config: Some(config),
+        })
+    }
+
+    fn kms(kms_cfg: Option<&KmsConfig>) -> Result<Option<EncryptionConfig>, Error> {
+        Ok(match kms_cfg {
             Some(cfg) => {
                 let enc = build_encryption_config(cfg).map_err(|e| {
                     Error::new(
@@ -452,8 +705,7 @@ impl SecretPipeline {
                 Some(enc)
             }
             None => None,
-        };
-        Ok(Self { kms, target })
+        })
     }
 
     /// Builds an explicit `identity` (plaintext) target pipeline with no RustKube KMS.
@@ -462,6 +714,7 @@ impl SecretPipeline {
         Self {
             kms: None,
             target: K3sSecretTarget::Identity,
+            config: None,
         }
     }
 
@@ -509,6 +762,99 @@ impl SecretPipeline {
     pub fn encrypt(&self, storage_key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
         self.target.encrypt(storage_key, plaintext)
     }
+
+    /// Encodes one exported non-Secret value of `resource.group` stored at
+    /// the TARGET key `storage_key` (the AES-GCM AAD): encrypted with the
+    /// first matching rule's write provider, else unchanged. Returns the
+    /// value and its expected `k8s:enc:` prefix (`None` = plaintext).
+    pub fn encode_resource(
+        &self,
+        group: &str,
+        resource: &str,
+        storage_key: &[u8],
+        value: Vec<u8>,
+    ) -> Result<(Vec<u8>, Option<String>), String> {
+        match self
+            .config
+            .as_ref()
+            .and_then(|c| c.resolve(group, resource))
+        {
+            None | Some(K3sSecretTarget::Identity) => Ok((value, None)),
+            Some(t) => Ok((t.encrypt(storage_key, &value)?, t.expected_prefix())),
+        }
+    }
+}
+
+/// Opens `path` once for a key / configuration read (F-052, Astra rc1 #12):
+/// `O_NOFOLLOW` (a symlink is refused, never followed) and `O_NONBLOCK` (a
+/// FIFO or device cannot stall the open). Every check is then made on this
+/// descriptor ([`read_checked_fd`]), so a file swapped in after the open is
+/// never consumed.
+fn open_nofollow(path: &Path, label: &str) -> Result<fs::File, Error> {
+    use rustix::fs::{Mode, OFlags};
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    match rustix::fs::open(path, flags, Mode::empty()) {
+        Ok(fd) => Ok(fs::File::from(fd)),
+        Err(rustix::io::Errno::LOOP) => Err(Error::new(
+            ErrorKind::Refused,
+            format!(
+                "{label} `{}` is a symlink: pass the real file",
+                path.display()
+            ),
+        )),
+        Err(e) => Err(Error::new(
+            ErrorKind::Io,
+            format!("open {label} `{}`: {e}", path.display()),
+        )),
+    }
+}
+
+/// Checks the OPEN descriptor `f` (regular file, at most `max_bytes`, and
+/// no group/other permission bits when `require_private`) and reads at most
+/// `max_bytes` from it. Returns the bytes and the file's permission bits.
+fn read_checked_fd(
+    f: fs::File,
+    path: &Path,
+    max_bytes: u64,
+    require_private: bool,
+    label: &str,
+) -> Result<(Zeroizing<Vec<u8>>, u32), Error> {
+    use std::io::Read as _;
+    let refused = |why: String| {
+        Err(Error::new(
+            ErrorKind::Refused,
+            format!("{label} `{}` {why}", path.display()),
+        ))
+    };
+    let meta = f.metadata().map_err(|e| {
+        Error::new(
+            ErrorKind::Io,
+            format!("stat {label} `{}`: {e}", path.display()),
+        )
+    })?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return refused(format!(
+            "must be a regular file of at most {max_bytes} bytes"
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if require_private && mode & 0o077 != 0 {
+        return refused("must not be accessible by group/other (chmod 600)".to_owned());
+    }
+    let mut raw = Zeroizing::new(Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0)));
+    f.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| {
+            Error::new(
+                ErrorKind::Io,
+                format!("read {label} `{}`: {e}", path.display()),
+            )
+        })?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > max_bytes {
+        return refused(format!("grew past {max_bytes} bytes while being read"));
+    }
+    Ok((raw, mode))
 }
 
 fn read_regular_file(
@@ -516,47 +862,9 @@ fn read_regular_file(
     max_bytes: u64,
     require_private: bool,
     label: &str,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
-        Error::new(
-            ErrorKind::Io,
-            format!("stat {label} `{}`: {e}", path.display()),
-        )
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(Error::new(
-            ErrorKind::Refused,
-            format!(
-                "{label} `{}` is a symlink: pass the real file",
-                path.display()
-            ),
-        ));
-    }
-    if !meta.is_file() || meta.len() > max_bytes {
-        return Err(Error::new(
-            ErrorKind::Refused,
-            format!(
-                "{label} `{}` must be a regular file of at most {max_bytes} bytes",
-                path.display()
-            ),
-        ));
-    }
-    if require_private && (meta.permissions().mode() & 0o077 != 0) {
-        return Err(Error::new(
-            ErrorKind::Refused,
-            format!(
-                "{label} `{}` must not be accessible by group/other (chmod 600)",
-                path.display()
-            ),
-        ));
-    }
-    let raw = fs::read(path).map_err(|e| {
-        Error::new(
-            ErrorKind::Io,
-            format!("read {label} `{}`: {e}", path.display()),
-        )
-    })?;
-    Ok(Zeroizing::new(raw))
+) -> Result<(Zeroizing<Vec<u8>>, u32), Error> {
+    let f = open_nofollow(path, label)?;
+    read_checked_fd(f, path, max_bytes, require_private, label)
 }
 
 fn validate_key_name(name: &str, provider: &str) -> Result<String, Error> {
@@ -619,37 +927,69 @@ fn parse_first_key(
     Ok((name, raw))
 }
 
-/// Decodes a `--target-key-file` payload: accepts canonical base64 (as in K3s
-/// `encryption-config.json`), lowercase/uppercase hex, or exact raw key bytes.
+/// Decodes a `--target-key-file` payload (F-049, Astra rc1 #9): never guesses
+/// between encodings. With an explicit `encoding` the file is decoded exactly
+/// that way (hex / base64 text may end in whitespace such as one newline;
+/// raw bytes are taken verbatim). Without one, every interpretation yielding
+/// a valid key length (raw bytes, hex text, base64 text) is computed and the
+/// file is accepted only if exactly one exists: e.g. a 32-character hex file
+/// is both a 16-byte hex key and a 32-byte raw key (and a 24-byte base64
+/// one), so it is refused until `--target-key-encoding` says which.
 fn decode_key_file_bytes(
     raw: &[u8],
     provider: &str,
     valid_lens: &[usize],
+    encoding: Option<KeyEncoding>,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if let Ok(text) = core::str::from_utf8(raw) {
-        let trimmed = text.trim();
-        let has_ws = trimmed.len() != raw.len();
-        if has_ws || !valid_lens.contains(&raw.len()) {
-            if let Some(decoded) = decode_base64_std(trimmed)
-                .ok()
-                .filter(|d| valid_lens.contains(&d.len()))
-            {
-                return Ok(Zeroizing::new(decoded));
-            }
-            if let Some(decoded) = decode_hex(trimmed).filter(|d| valid_lens.contains(&d.len())) {
-                return Ok(Zeroizing::new(decoded));
-            }
+    let text = core::str::from_utf8(raw).ok().map(str::trim_end);
+    let decode = |e: KeyEncoding| -> Option<Zeroizing<Vec<u8>>> {
+        let key = match e {
+            KeyEncoding::Raw => raw.to_vec(),
+            KeyEncoding::Hex => decode_hex(text?)?,
+            KeyEncoding::Base64 => decode_base64_std(text?).ok()?,
+        };
+        let key = Zeroizing::new(key);
+        valid_lens.contains(&key.len()).then_some(key)
+    };
+    if let Some(e) = encoding {
+        return decode(e).ok_or_else(|| {
+            Error::new(
+                ErrorKind::Corrupt,
+                format!(
+                    "target `{provider}` key file is not a {} key of length {valid_lens:?} bytes",
+                    e.name()
+                ),
+            )
+        });
+    }
+    let mut found: Vec<(KeyEncoding, Zeroizing<Vec<u8>>)> =
+        [KeyEncoding::Raw, KeyEncoding::Hex, KeyEncoding::Base64]
+            .into_iter()
+            .filter_map(|e| decode(e).map(|k| (e, k)))
+            .collect();
+    if found.len() == 1
+        && let Some((_, key)) = found.pop()
+    {
+        return Ok(key);
+    }
+    match found.len() {
+        0 => Err(Error::new(
+            ErrorKind::Corrupt,
+            format!(
+                "target `{provider}` key file has invalid length or encoding (expected a raw, hex, or base64 key of length {valid_lens:?} bytes)"
+            ),
+        )),
+        _ => {
+            let names: Vec<&str> = found.iter().map(|(e, _)| e.name()).collect();
+            Err(Error::new(
+                ErrorKind::Refused,
+                format!(
+                    "target `{provider}` key file is ambiguous: it is a valid {} key; pass --target-key-encoding raw|hex|base64",
+                    names.join(" or ")
+                ),
+            ))
         }
     }
-    if valid_lens.contains(&raw.len()) {
-        return Ok(Zeroizing::new(raw.to_vec()));
-    }
-    Err(Error::new(
-        ErrorKind::Corrupt,
-        format!(
-            "target `{provider}` key file has invalid length or encoding (expected raw, base64, or hex key of length {valid_lens:?} bytes)"
-        ),
-    ))
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -1052,6 +1392,7 @@ mod tests {
             "secretbox",
             Some(&sb_key_file),
             Some("secretboxkey"),
+            None,
         )
         .unwrap();
         assert_eq!(target_sb_file.decrypt(key, &out_sb).unwrap(), plain);
@@ -1156,7 +1497,7 @@ mod tests {
 
         // Unsupported explicit `--target-provider` refused.
         assert_eq!(
-            K3sSecretTarget::from_provider_and_key_file("kms", None, None)
+            K3sSecretTarget::from_provider_and_key_file("kms", None, None, None)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Unsupported
@@ -1231,7 +1572,7 @@ mod tests {
         fs::write(&bad_key, b"0123456789abcdef").unwrap(); // 16 bytes
         fs::set_permissions(&bad_key, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
-            K3sSecretTarget::from_provider_and_key_file("secretbox", Some(&bad_key), None)
+            K3sSecretTarget::from_provider_and_key_file("secretbox", Some(&bad_key), None, None)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corrupt
@@ -1324,6 +1665,277 @@ mod tests {
             pipe.decrypt(b"/registry/secrets/default/other", &kms_ct)
                 .is_err()
         );
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    fn enc_config(rules: &serde_json::Value) -> Result<K3sEncryptionConfig, Error> {
+        K3sEncryptionConfig::parse_json(
+            &serde_json::to_vec(&serde_json::json!({
+                "apiVersion": "apiserver.config.k8s.io/v1",
+                "kind": "EncryptionConfiguration",
+                "resources": rules
+            }))
+            .unwrap(),
+        )
+    }
+
+    fn mode(c: &K3sEncryptionConfig, group: &str, resource: &str) -> Option<String> {
+        c.resolve(group, resource).map(K3sSecretTarget::mode_name)
+    }
+
+    /// F-048 (Astra rc1 #8): the FIRST rule selecting a resource wins;
+    /// `*.` is the core wildcard, `*.<group>` a group wildcard (so `*.secrets`
+    /// is the API group `secrets`, never core Secrets), `*.*` everything.
+    #[test]
+    fn first_matching_rule_resolves_core_group_and_any_wildcards() {
+        let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        let c = enc_config(&serde_json::json!([
+            { "resources": ["*.apps", "*.secrets"],
+              "providers": [{ "secretbox": { "keys": [{ "name": "sb", "secret": b64_32 }] } }] },
+            { "resources": ["widgets.example.com"],
+              "providers": [{ "aesgcm": { "keys": [{ "name": "gcm", "secret": b64_32 }] } }] },
+            { "resources": ["*."],
+              "providers": [{ "aescbc": { "keys": [{ "name": "cbc", "secret": b64_32 }] } },
+                            { "identity": {} }] },
+            { "resources": ["*.*"], "providers": [{ "identity": {} }] }
+        ]))
+        .unwrap();
+        assert_eq!(mode(&c, "", "secrets").as_deref(), Some("aescbc:v1:cbc"));
+        assert_eq!(mode(&c, "", "configmaps").as_deref(), Some("aescbc:v1:cbc"));
+        assert_eq!(mode(&c, "", "events").as_deref(), Some("aescbc:v1:cbc"));
+        assert_eq!(
+            mode(&c, "apps", "deployments").as_deref(),
+            Some("secretbox:v1:sb")
+        );
+        assert_eq!(
+            mode(&c, "secrets", "anything").as_deref(),
+            Some("secretbox:v1:sb")
+        );
+        assert_eq!(
+            mode(&c, "example.com", "widgets").as_deref(),
+            Some("aesgcm:v1:gcm")
+        );
+        assert_eq!(
+            mode(&c, "example.com", "gadgets").as_deref(),
+            Some("identity")
+        );
+        assert_eq!(c.secrets_target().unwrap().mode_name(), "aescbc:v1:cbc");
+
+        // An exact resource repeated later never overrides the first rule.
+        let dup = enc_config(&serde_json::json!([
+            { "resources": ["configmaps"],
+              "providers": [{ "aesgcm": { "keys": [{ "name": "first", "secret": b64_32 }] } }] },
+            { "resources": ["configmaps", "secrets"],
+              "providers": [{ "aescbc": { "keys": [{ "name": "second", "secret": b64_32 }] } }] }
+        ]))
+        .unwrap();
+        assert_eq!(
+            mode(&dup, "", "configmaps").as_deref(),
+            Some("aesgcm:v1:first")
+        );
+        assert_eq!(
+            mode(&dup, "", "secrets").as_deref(),
+            Some("aescbc:v1:second")
+        );
+        // No rule: plaintext (upstream identity), and no Secrets rule refuses.
+        assert_eq!(mode(&dup, "apps", "deployments"), None);
+        let only_decoy = enc_config(&serde_json::json!([
+            { "resources": ["*.secrets"], "providers": [{ "identity": {} }] }
+        ]))
+        .unwrap();
+        assert_eq!(
+            only_decoy.secrets_target().unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+    }
+
+    /// F-048: configurations the target refuses (masked rules, `*`,
+    /// uppercase, `events.k8s.io`) or that this tool cannot honour (a `kms`
+    /// write provider on ANY rule, even one unrelated to Secrets) are refused.
+    #[test]
+    fn negative_masked_invalid_or_unsupported_rules_refused() {
+        let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        let cbc =
+            serde_json::json!([{ "aescbc": { "keys": [{ "name": "k", "secret": b64_32 }] } }]);
+        let id = serde_json::json!([{ "identity": {} }]);
+        let kind = |rules: serde_json::Value| enc_config(&rules).unwrap_err().kind();
+        // `secrets` after the core wildcard / `*.*` would be masked.
+        for first in ["*.", "*.*"] {
+            let err = enc_config(&serde_json::json!([
+                { "resources": [first], "providers": cbc },
+                { "resources": ["secrets"], "providers": id }
+            ]))
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corrupt);
+            assert!(err.to_string().contains("masked"), "{err}");
+        }
+        assert_eq!(
+            kind(serde_json::json!([
+                { "resources": ["*.apps"], "providers": cbc },
+                { "resources": ["deployments.apps"], "providers": id }
+            ])),
+            ErrorKind::Corrupt
+        );
+        for bad in [
+            "*",
+            "Secrets",
+            "events.events.k8s.io",
+            "*.events.k8s.io",
+            "secrets.*",
+            "se*",
+        ] {
+            assert_eq!(
+                kind(serde_json::json!([{ "resources": [bad], "providers": id }])),
+                ErrorKind::Corrupt,
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            kind(serde_json::json!([
+                { "resources": ["configmaps"],
+                  "providers": [{ "kms": { "apiVersion": "v2", "name": "x", "endpoint": "unix:///k.sock" } }] },
+                { "resources": ["secrets"], "providers": cbc }
+            ])),
+            ErrorKind::Unsupported
+        );
+        assert_eq!(
+            kind(serde_json::json!([{ "resources": [], "providers": id }])),
+            ErrorKind::Corrupt
+        );
+    }
+
+    /// F-049 (Astra rc1 #9): a 32-character hex key file is a 16-byte hex
+    /// key, a 32-byte raw key and (for AES-CBC) a 24-byte base64 key, so it
+    /// is refused without `--target-key-encoding`; with `hex` it is the
+    /// intended 16-byte key with and without a final newline.
+    #[test]
+    fn ambiguous_key_files_need_an_explicit_encoding() {
+        let hex = "00112233445566778899aabbccddeeff";
+        let want = hex_to_bytes(hex);
+        let cbc: &[usize] = &[16, 24, 32];
+        let gcm: &[usize] = &[16, 32];
+        for body in [hex.to_owned(), format!("{hex}\n")] {
+            let raw = body.as_bytes();
+            assert_eq!(
+                decode_key_file_bytes(raw, "aescbc", cbc, None)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Refused,
+                "{body:?}"
+            );
+            for lens in [cbc, gcm] {
+                let k = decode_key_file_bytes(raw, "aescbc", lens, Some(KeyEncoding::Hex)).unwrap();
+                assert_eq!(&k[..], &want[..]);
+            }
+        }
+        // Newline-free: also refused for AES-GCM (raw 32 vs hex 16).
+        let err = decode_key_file_bytes(hex.as_bytes(), "aesgcm", gcm, None).unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{err}");
+        // Explicit raw takes the bytes verbatim; a newline makes it invalid.
+        let raw32 = decode_key_file_bytes(hex.as_bytes(), "aesgcm", gcm, Some(KeyEncoding::Raw));
+        assert_eq!(&raw32.unwrap()[..], hex.as_bytes());
+        let nl = format!("{hex}\n");
+        assert_eq!(
+            decode_key_file_bytes(nl.as_bytes(), "aesgcm", gcm, Some(KeyEncoding::Raw))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corrupt
+        );
+        // Unambiguous encodings still decode without the flag.
+        let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\n";
+        let k = decode_key_file_bytes(b64_32.as_bytes(), "secretbox", &[32], None).unwrap();
+        assert_eq!(&k[..], b"0123456789abcdef0123456789abcdef");
+        assert_eq!(KeyEncoding::parse("hex").unwrap(), KeyEncoding::Hex);
+        assert!(KeyEncoding::parse("auto").is_err());
+    }
+
+    /// F-052 (Astra rc1 #12): every check binds to the descriptor that is
+    /// read. Deterministic replacement fixture: after the open, the path is
+    /// atomically replaced by another (group-readable) file; the checked
+    /// descriptor still yields the original bytes and the replacement is
+    /// never consumed. Symlinks, FIFOs (without blocking) and directories
+    /// are refused; group-readable inline-key configs are refused.
+    #[test]
+    fn key_reads_bind_to_the_checked_descriptor() {
+        let dir = std::env::temp_dir().join(format!("rk-f052-{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        let private = |p: &Path, body: &[u8], mode: u32| {
+            fs::write(p, body).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let key = dir.join("key");
+        private(&key, b"ORIGINAL-CHECKED-KEY", 0o600);
+        let fd = open_nofollow(&key, "target key file").unwrap();
+        let swap = dir.join("swap");
+        private(&swap, b"UNCHECKED-REPLACEMENT", 0o644);
+        fs::rename(&swap, &key).unwrap();
+        let (got, mode) = read_checked_fd(fd, &key, 64, true, "target key file").unwrap();
+        assert_eq!(&got[..], b"ORIGINAL-CHECKED-KEY");
+        assert_eq!(mode, 0o600);
+        // A fresh open sees (and refuses) the group-readable replacement.
+        assert_eq!(
+            read_regular_file(&key, 64, true, "k").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&key, &link).unwrap();
+        assert_eq!(
+            read_regular_file(&link, 64, false, "k").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+        let fifo = dir.join("fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            read_regular_file(&fifo, 64, true, "k").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+        assert_eq!(
+            read_regular_file(&dir, 64, false, "k").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+        let big = dir.join("big");
+        private(&big, &[b'a'; 65], 0o600);
+        assert_eq!(
+            read_regular_file(&big, 64, true, "k").unwrap_err().kind(),
+            ErrorKind::Refused
+        );
+
+        // Inline-key EncryptionConfiguration: private required; identity-only is not.
+        let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+        let with_keys = serde_json::to_vec(&serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{ "resources": ["secrets"], "providers": [
+                { "identity": {} },
+                { "aescbc": { "keys": [{ "name": "k", "secret": b64_32 }] } }
+            ] }]
+        }))
+        .unwrap();
+        let cfg = dir.join("enc.json");
+        private(&cfg, &with_keys, 0o640);
+        let err = K3sEncryptionConfig::from_file(&cfg).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Refused);
+        assert!(err.to_string().contains("inline keys"), "{err}");
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(K3sEncryptionConfig::from_file(&cfg).is_ok());
+        let identity_only = serde_json::to_vec(&serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{ "resources": ["secrets"], "providers": [{ "identity": {} }] }]
+        }))
+        .unwrap();
+        let open_cfg = dir.join("identity.json");
+        private(&open_cfg, &identity_only, 0o644);
+        assert!(K3sEncryptionConfig::from_file(&open_cfg).is_ok());
         drop(fs::remove_dir_all(&dir));
     }
 }

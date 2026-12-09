@@ -19,20 +19,23 @@ use std::os::unix::fs::PermissionsExt;
 use bytes::Bytes;
 use rk_api_certificates::{ClusterTrustBundle, ClusterTrustBundleSpec};
 use rk_api_core::{
-    CSIPersistentVolumeSource, ConfigMap, NodeSelector, NodeSelectorRequirement, NodeSelectorTerm,
-    ObjectReference, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimSpec,
-    PersistentVolumeSource, PersistentVolumeSpec, Secret, ServiceAccount, VolumeNodeAffinity,
+    CSIPersistentVolumeSource, ConfigMap, LocalVolumeSource, NodeSelector, NodeSelectorRequirement,
+    NodeSelectorTerm, ObjectReference, PersistentVolume, PersistentVolumeClaim,
+    PersistentVolumeClaimSpec, PersistentVolumeSource, PersistentVolumeSpec, Secret,
+    ServiceAccount, VolumeNodeAffinity,
 };
 use rk_api_meta::{ObjectMeta, OwnerReference, TypeMeta};
 use rk_apiserver::ApiKind;
 use rk_apiserver::kind::types::CustomResourceDefinition;
+use rk_raft_store::{RaftConfig, RaftStore};
 use rk_store_api::{TxnOutcome, TxnRequest};
+use rk_wal::LinuxStoreConfig;
 use rk_wire::{DecodeOptions, FieldValidation};
 use rustkube::migrate::bolt;
 use rustkube_server_single::store::{KmsConfig, build_encryption_config};
 use serde_json::Value;
 
-use super::{SAVE_FLAGS, cli, open, s, test_dir};
+use super::{SAVE_FLAGS, cli, open, s, test_dir, wal};
 
 fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
     obj.stamp_type_meta();
@@ -140,6 +143,11 @@ fn seed_store_with_kms(root: &std::path::Path) -> (std::path::PathBuf, std::path
         pb(pvc),
     );
 
+    // The RustKube-provisioned volume directory, with data in it: F-036
+    // re-cutover adopts it in place only when it exists on the importing host.
+    let vol = root.join("vols").join("pvc-rk-0");
+    fs::create_dir_all(&vol).unwrap();
+    fs::write(vol.join("payload"), b"f036-data").unwrap();
     let pv = PersistentVolume {
         metadata: ObjectMeta {
             name: "pvc-rk-0".to_owned(),
@@ -154,7 +162,7 @@ fn seed_store_with_kms(root: &std::path::Path) -> (std::path::PathBuf, std::path
                     volume_handle: "pvc-rk-0".to_owned(),
                     volume_attributes: Some(BTreeMap::from([(
                         "local.csi.rustkube.io/path".to_owned(),
-                        "/var/lib/rustkube/volumes/pvc-rk-0".to_owned(),
+                        s(&vol).to_owned(),
                     )])),
                     ..CSIPersistentVolumeSource::default()
                 })),
@@ -180,6 +188,8 @@ fn seed_store_with_kms(root: &std::path::Path) -> (std::path::PathBuf, std::path
                 })),
             })),
             persistent_volume_reclaim_policy: "Delete".to_owned(),
+            // RustKube's built-in default class shares K3s's `local-path` name.
+            storage_class_name: "local-path".to_owned(),
             ..PersistentVolumeSpec::default()
         },
         ..PersistentVolume::default()
@@ -294,6 +304,8 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     let exp = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&etcd_id),
@@ -346,10 +358,14 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
         .to_string(),
     )
     .unwrap();
+    // Inline keys: private like K3s's own encryption-config.json (F-052).
+    fs::set_permissions(&k3s_enc, fs::Permissions::from_mode(0o600)).unwrap();
     let etcd_cbc = root.join("k3s-cbc.db");
     let exp_cbc = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&etcd_cbc),
@@ -391,10 +407,14 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
         .to_string(),
     )
     .unwrap();
+    // Inline keys: private like K3s's own encryption-config.json (F-052).
+    fs::set_permissions(&k3s_sb, fs::Permissions::from_mode(0o600)).unwrap();
     let etcd_sb = root.join("k3s-sb.db");
     let exp_sb = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&etcd_sb),
@@ -430,6 +450,8 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     let exp_sb2 = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&etcd_sb2),
@@ -450,9 +472,179 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
 
     // 4. Re-import the identity etcd snapshot back through `migrate import-snapshot`
     //    to confirm complete structural/codec compatibility in both directions.
-    //    The RustKube-provisioned volume was exported as a classless `local` PV
-    //    (`Retain`), which the D-7b local-path adoption precheck cannot adopt: the
-    //    plain re-import fails closed (exit 6) naming it and writes nothing.
+    //    F-036: the RustKube-provisioned volume was exported as a classless `local`
+    //    PV (`Retain`) carrying a truthful `rustkube.io/exported-local-pv` marker;
+    //    its directory exists here, so the plain re-import passes the D-7b
+    //    precheck and restores the `local.csi.rustkube.io` PV, data in place.
+    let reimport_dir = root.join("reimport");
+    let imp = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&etcd_id),
+        "--data-dir",
+        s(&reimport_dir),
+        "--unsafe-allow-volatile",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(imp.code, 0, "reimport stdout={}", imp.stdout);
+    let ij: Value = serde_json::from_str(&imp.stdout).unwrap();
+    assert_eq!(ij["ok"], true);
+    assert_eq!(ij["builtin_objects"], 7);
+    assert_eq!(ij["custom_resources"], 1);
+    assert_eq!(ij["rejected"], 0);
+    assert_eq!(ij["pv_adoption_issues"], serde_json::json!([]), "{ij}");
+    assert_eq!(
+        ij["restored_exported_pvs"],
+        serde_json::json!(["pvc-rk-0"]),
+        "{ij}"
+    );
+    let pv = imported_pv(&reimport_dir, "pvc-rk-0");
+    let csi = pv.spec.persistent_volume_source.csi.as_ref().unwrap();
+    assert_eq!(csi.driver, "local.csi.rustkube.io");
+    assert_eq!(csi.volume_handle, "pvc-rk-0");
+    let attrs = csi.volume_attributes.as_ref().unwrap();
+    let vol = root.join("vols").join("pvc-rk-0");
+    assert_eq!(
+        attrs.get("local.csi.rustkube.io/path").map(String::as_str),
+        Some(s(&vol))
+    );
+    assert_eq!(
+        attrs
+            .get("local.csi.rustkube.io/origin")
+            .map(String::as_str),
+        Some("provisioned")
+    );
+    assert!(pv.spec.persistent_volume_source.local.is_none());
+    assert!(
+        pv.metadata.annotations.as_ref().is_none_or(|a| !a
+            .keys()
+            .any(|k| k.starts_with("rustkube.io/exported-local-pv"))),
+        "the marker is dropped on restore: {:?}",
+        pv.metadata.annotations
+    );
+    assert_eq!(pv.metadata.uid, "uid-pv-rt");
+    assert_eq!(pv.spec.claim_ref.as_ref().unwrap().uid, "uid-pvc-rt");
+    assert_eq!(pv.spec.persistent_volume_reclaim_policy, "Retain");
+    assert_eq!(fs::read(vol.join("payload")).unwrap(), b"f036-data");
+}
+
+/// The PV `name` as stored in an imported `<data_dir>/store`.
+fn imported_pv(data_dir: &std::path::Path, name: &str) -> PersistentVolume {
+    let store = data_dir.join("store");
+    let cfg = LinuxStoreConfig {
+        dir: store.join("wal"),
+        ..wal()
+    };
+    let st = RaftStore::open_linux(cfg, store.join("checkpoints"), RaftConfig::default())
+        .unwrap()
+        .0;
+    let key = format!("/registry/persistentvolumes/{name}");
+    let snap = st.mvcc().snapshot();
+    let e = snap
+        .iter_prefix(key.as_bytes())
+        .find(|e| e.key[..] == *key.as_bytes())
+        .unwrap_or_else(|| panic!("{key} missing"));
+    let pv = PersistentVolume::decode_from_storage(&e.value, &storage_opts()).unwrap();
+    drop(snap);
+    st.shutdown();
+    pv
+}
+
+/// F-036 (policy 21): an export marker that no longer matches its PV, and an
+/// unmarked classless `local` PV, are refused by the real binary's re-import
+/// (exit 6, nothing written); `--skip-rejects` imports them unchanged.
+#[test]
+fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv() {
+    let root = test_dir("export-f036-neg");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let vol = root.join("vols").join("pvc-rk-0");
+    let store = open(&src_dir);
+    let local_pv = |name: &str, marker: Option<String>| {
+        let mut pv = PersistentVolume {
+            metadata: ObjectMeta {
+                name: name.to_owned(),
+                uid: format!("uid-{name}"),
+                ..ObjectMeta::default()
+            },
+            ..PersistentVolume::default()
+        };
+        pv.metadata.annotations = marker.map(|m| {
+            BTreeMap::from([
+                ("rustkube.io/exported-local-pv".to_owned(), m),
+                (
+                    "rustkube.io/exported-local-pv-uid".to_owned(),
+                    format!("uid-{name}"),
+                ),
+            ])
+        });
+        pv.spec.persistent_volume_source.local = Some(Box::new(LocalVolumeSource {
+            path: s(&vol).to_owned(),
+            ..LocalVolumeSource::default()
+        }));
+        pv.spec.node_affinity = Some(Box::new(VolumeNodeAffinity {
+            required: Some(Box::new(NodeSelector {
+                node_selector_terms: Some(vec![NodeSelectorTerm {
+                    match_expressions: vec![NodeSelectorRequirement {
+                        key: "kubernetes.io/hostname".to_owned(),
+                        operator: "In".to_owned(),
+                        values: vec!["node-1".to_owned()],
+                    }],
+                    match_fields: Vec::new(),
+                }]),
+            })),
+        }));
+        pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        pb(pv)
+    };
+    // Marker names another node than the PV's node affinity.
+    put(
+        &store,
+        "/registry/persistentvolumes/pv-tampered",
+        local_pv("pv-tampered", Some(format!("node-2:{}", s(&vol)))),
+    );
+    put(
+        &store,
+        "/registry/persistentvolumes/pv-unmarked",
+        local_pv("pv-unmarked", None),
+    );
+    store.shutdown();
+
+    let rksnap = root.join("fence.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    let etcd_id = root.join("k3s-id.db");
+    let exp = cli(&[
+        "migrate",
+        "export-snapshot",
+        "--fence-rev",
+        "1",
+        s(&rksnap),
+        "--out",
+        s(&etcd_id),
+        "--kms-key-file",
+        s(&kek),
+        "--target-provider",
+        "identity",
+        "-o",
+        "json",
+    ]);
+    assert_eq!(
+        exp.code, 0,
+        "export stdout={} stderr={}",
+        exp.stdout, exp.stderr
+    );
+
     let reimport_dir = root.join("reimport");
     let reimport = |extra: &[&str]| {
         let mut args = vec![
@@ -471,24 +663,100 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     let refused = reimport(&[]);
     assert_eq!(refused.code, 6, "reimport stdout={}", refused.stdout);
     assert!(
-        refused.stdout.contains("pv_adoption_issues") && refused.stdout.contains("pvc-rk-0"),
-        "the refusal names the non-adoptable PV: {}",
+        refused.stdout.contains("pv-tampered")
+            && refused.stdout.contains("marker refused")
+            && refused.stdout.contains("pv-unmarked"),
+        "the refusal names both PVs: {}",
         refused.stdout
     );
     assert!(
         !reimport_dir.join("store").exists(),
         "a refused re-import writes nothing"
     );
-    //    With --skip-rejects everything imports and the PV stays reported.
+
+    // --skip-rejects is unchanged: both import as-is (still reported); the
+    // genuine export is still restored.
     let imp = reimport(&["--skip-rejects"]);
     assert_eq!(imp.code, 0, "reimport stdout={}", imp.stdout);
     let ij: Value = serde_json::from_str(&imp.stdout).unwrap();
-    assert_eq!(ij["ok"], true);
-    assert_eq!(ij["builtin_objects"], 7);
-    assert_eq!(ij["custom_resources"], 1);
-    assert_eq!(ij["rejected"], 0);
-    assert_eq!(ij["pv_adoption_issues"][0]["name"], "pvc-rk-0", "{ij}");
-    assert_eq!(ij["pv_adoption_issues"][0]["source_form"], "local", "{ij}");
+    let issues: Vec<&str> = ij["pv_adoption_issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(issues, ["pv-tampered", "pv-unmarked"], "{ij}");
+    assert_eq!(
+        ij["restored_exported_pvs"],
+        serde_json::json!(["pvc-rk-0"]),
+        "{ij}"
+    );
+    let tampered = imported_pv(&reimport_dir, "pv-tampered");
+    assert!(tampered.spec.persistent_volume_source.csi.is_none());
+    assert!(tampered.spec.persistent_volume_source.local.is_some());
+    assert!(
+        tampered
+            .metadata
+            .annotations
+            .as_ref()
+            .unwrap()
+            .contains_key("rustkube.io/exported-local-pv")
+    );
+    assert_eq!(fs::read(vol.join("payload")).unwrap(), b"f036-data");
+
+    // F-077: the directory is checked only on the marker's node (node-1).
+    // Without --node-name, or on another node, pvc-rk-0 is restored but
+    // reported pending that node's own check (never "verified" here).
+    let pending_of = |extra: &[&str]| {
+        let mut args = vec!["--skip-rejects", "--dry-run"];
+        args.extend_from_slice(extra);
+        let out = reimport(&args);
+        assert_eq!(out.code, 0, "{extra:?} stdout={}", out.stdout);
+        let j: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            j["restored_exported_pvs"],
+            serde_json::json!(["pvc-rk-0"]),
+            "{extra:?} {j}"
+        );
+        j["exported_pvs_pending_node_verification"].clone()
+    };
+    let pending = serde_json::json!([{"name": "pvc-rk-0", "node": "node-1", "path": s(&vol)}]);
+    assert_eq!(
+        ij["exported_pvs_pending_node_verification"], pending,
+        "{ij}"
+    );
+    assert_eq!(pending_of(&["--node-name", "node-2"]), pending);
+    assert_eq!(
+        pending_of(&["--node-name", "node-1"]),
+        serde_json::json!([]),
+        "verified on its own node"
+    );
+    // Data gone from node-1: refused on node-1 itself, but NOT on another
+    // node, whose disk says nothing about node-1's (the pre-F-077 import
+    // checked whatever host it ran on).
+    let moved = root.join("vols").join("moved-away");
+    fs::rename(&vol, &moved).unwrap();
+    let on_node_1 = reimport(&["--node-name", "node-1", "--skip-rejects", "--dry-run"]);
+    let j: Value = serde_json::from_str(&on_node_1.stdout).unwrap();
+    let missing: Vec<&Value> = j["pv_adoption_issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["name"] == "pvc-rk-0")
+        .collect();
+    assert!(
+        missing.len() == 1
+            && missing[0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("does not exist"),
+        "{j}"
+    );
+    assert_eq!(j["restored_exported_pvs"], serde_json::json!([]), "{j}");
+    assert_eq!(pending_of(&["--node-name", "node-2"]), pending);
+    fs::rename(&moved, &vol).unwrap();
+    // The flag must name a node.
+    assert_eq!(reimport(&["--node-name", ""]).code, 2);
 }
 
 #[test]
@@ -515,6 +783,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let no_kms = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&out_blocked),
@@ -532,6 +802,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let no_target = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&out_blocked),
@@ -565,6 +837,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let bad_prov = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&out_blocked),
@@ -585,6 +859,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let bad_keylen = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&out_blocked),
@@ -613,6 +889,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let bad_exp = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&bad_rksnap_path),
         "--out",
         s(&out_blocked),
@@ -632,6 +910,8 @@ fn cli_negative_tampered_and_partial_exports_refused() {
     let ok = cli(&[
         "migrate",
         "export-snapshot",
+        "--fence-rev",
+        "1",
         s(&rksnap),
         "--out",
         s(&good),
@@ -722,4 +1002,310 @@ fn cli_negative_tampered_and_partial_exports_refused() {
         "json",
     ]);
     assert_eq!(r.code, 3, "wrong exported_keys stdout={}", r.stdout);
+}
+
+/// Independent AES-CBC decryption with `openssl enc` (falls back to RustCrypto
+/// only when no `openssl` binary is installed).
+fn independent_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8], dir: &std::path::Path) -> Vec<u8> {
+    let hex = rk_raft_store_snapshot::hex;
+    let ct_path = dir.join("ct.bin");
+    fs::write(&ct_path, ct).unwrap();
+    let alg = format!("-aes-{}-cbc", key.len() * 8);
+    match std::process::Command::new("openssl")
+        .args(["enc", "-d", &alg, "-K", &hex(key), "-iv", &hex(iv), "-in"])
+        .arg(&ct_path)
+        .output()
+    {
+        Ok(o) => {
+            assert!(
+                o.status.success(),
+                "openssl could not decrypt with the intended key: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+            o.stdout
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            use cbc::cipher::{BlockDecryptMut as _, KeyIvInit as _, block_padding::Pkcs7};
+            assert_eq!(key.len(), 16);
+            cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv)
+                .unwrap()
+                .decrypt_padded_vec_mut::<Pkcs7>(ct)
+                .expect("decrypt with the intended key")
+        }
+        Err(e) => panic!("spawn openssl: {e}"),
+    }
+}
+
+/// F-049 (Astra rc1 #9): the release CLI with the same 32-character hex key
+/// file, with and without a final newline, encrypts the exported Secret
+/// under the INTENDED 16-byte key (checked by an independent reader:
+/// `openssl enc` for AES-CBC, `ring` with the test's own key for AES-GCM);
+/// without `--target-key-encoding` the ambiguous file is refused (exit 4)
+/// and nothing is written.
+#[test]
+fn cli_hex_key_file_encrypts_under_the_intended_key_or_is_refused() {
+    let root = test_dir("export-hex-key");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let rksnap = root.join("fence.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    let hex = "00112233445566778899aabbccddeeff";
+    let key: Vec<u8> = (0..16)
+        .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap())
+        .collect();
+    let sec_key = b"/registry/secrets/default/app-secret";
+    for (i, body) in [hex.to_owned(), format!("{hex}\n")].iter().enumerate() {
+        let key_file = root.join(format!("k{i}.hex"));
+        fs::write(&key_file, body).unwrap();
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+        for provider in ["aescbc", "aesgcm"] {
+            let out = root.join(format!("{provider}-{i}.db"));
+            let run = |extra: &[&str]| {
+                let mut args = vec![
+                    "migrate",
+                    "export-snapshot",
+                    "--fence-rev",
+                    "1",
+                    s(&rksnap),
+                    "--out",
+                    s(&out),
+                    "--kms-key-file",
+                    s(&kek),
+                    "--target-provider",
+                    provider,
+                    "--target-key-file",
+                    s(&key_file),
+                    "-o",
+                    "json",
+                ];
+                args.extend_from_slice(extra);
+                cli(&args)
+            };
+            // Ambiguous without an explicit encoding (the newline-terminated
+            // file is still hex-vs-base64 ambiguous for AES-CBC; for AES-GCM
+            // it is only hex, so it is accepted as that).
+            if i == 0 || provider == "aescbc" {
+                let refused = run(&[]);
+                assert_eq!(refused.code, 4, "{provider}/{i}: {}", refused.stdout);
+                assert!(refused.stdout.contains("ambiguous"), "{}", refused.stdout);
+                assert!(!out.exists(), "a refused export writes nothing");
+            }
+            let ok = run(&["--target-key-encoding", "hex"]);
+            assert_eq!(ok.code, 0, "{provider}/{i}: {} {}", ok.stdout, ok.stderr);
+            let db = bolt::read_etcd(&fs::read(&out).unwrap()).unwrap();
+            let stored = &db.kvs.iter().find(|k| k.key == sec_key).unwrap().value;
+            let body = stored
+                .strip_prefix(format!("k8s:enc:{provider}:v1:key1:").as_bytes())
+                .unwrap();
+            let plain = if provider == "aescbc" {
+                independent_cbc_decrypt(&key, &body[..16], &body[16..], &root)
+            } else {
+                let lsk = ring::aead::LessSafeKey::new(
+                    ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, &key).unwrap(),
+                );
+                let nonce = ring::aead::Nonce::try_assume_unique_for_key(&body[..12]).unwrap();
+                let mut buf = body[12..].to_vec();
+                lsk.open_in_place(nonce, ring::aead::Aad::from(&sec_key[..]), &mut buf)
+                    .expect("AES-GCM opens with the intended 16-byte key")
+                    .to_vec()
+            };
+            assert!(plain.starts_with(b"k8s\0"), "{provider}/{i}");
+            assert!(
+                plain
+                    .windows(b"secret-payload-v1".len())
+                    .any(|w| w == b"secret-payload-v1")
+            );
+        }
+    }
+}
+
+/// F-051 + F-052 (Astra rc1 #11, #12) through the release CLI: a fresh
+/// `--out` with an occupied `--manifest` is refused (exit 4) without leaving
+/// a database behind, and the retry at the same paths succeeds; `--force`
+/// republishes the pair atomically; a group-readable K3s encryption config
+/// carrying inline keys is refused (exit 4) and nothing is written.
+#[test]
+fn cli_export_pair_collision_retry_and_private_inline_key_config() {
+    let root = test_dir("export-publish");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let rksnap = root.join("fence.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    let out = root.join("pair.db");
+    let manifest = root.join("pair.db.manifest.json");
+    let export = |extra: &[&str]| {
+        let mut args = vec![
+            "migrate",
+            "export-snapshot",
+            "--fence-rev",
+            "1",
+            s(&rksnap),
+            "--out",
+            s(&out),
+            "--kms-key-file",
+            s(&kek),
+            "-o",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        cli(&args)
+    };
+    let identity = ["--target-provider", "identity"];
+
+    fs::write(&manifest, b"occupied").unwrap();
+    let r = export(&identity);
+    assert_eq!(r.code, 4, "collision stdout={}", r.stdout);
+    assert!(fs::symlink_metadata(&out).is_err(), "no orphan database");
+    assert!(!root.join("pair.db.d").exists());
+    assert_eq!(fs::read(&manifest).unwrap(), b"occupied");
+    fs::remove_file(&manifest).unwrap();
+    let r = export(&identity);
+    assert_eq!(r.code, 0, "retry stdout={} stderr={}", r.stdout, r.stderr);
+    let v = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
+    assert_eq!(v.code, 0, "verify stdout={}", v.stdout);
+    let first: Value = serde_json::from_str(&r.stdout).unwrap();
+    // Without --force the published pair is kept; with it, republished.
+    assert_eq!(export(&identity).code, 4);
+    let r = export(&["--target-provider", "identity", "--force"]);
+    assert_eq!(r.code, 0, "force stdout={}", r.stdout);
+    let v = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
+    assert_eq!(v.code, 0, "verify stdout={}", v.stdout);
+    let second: Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(first["exported_keys"], second["exported_keys"]);
+
+    // Group-readable inline-key K3s encryption config: refused, nothing written.
+    let cfg = root.join("group-readable.json");
+    fs::write(
+        &cfg,
+        serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{ "resources": ["secrets"], "providers": [
+                { "aescbc": { "keys": [{ "name": "k", "secret": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" }] } }
+            ] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&cfg, fs::Permissions::from_mode(0o640)).unwrap();
+    let blocked = root.join("blocked.db");
+    let r = cli(&[
+        "migrate",
+        "export-snapshot",
+        "--fence-rev",
+        "1",
+        s(&rksnap),
+        "--out",
+        s(&blocked),
+        "--kms-key-file",
+        s(&kek),
+        "--k3s-encryption-config",
+        s(&cfg),
+    ]);
+    assert_eq!(r.code, 4, "group-readable config stderr={}", r.stderr);
+    assert!(r.stderr.contains("inline keys") || r.stdout.contains("inline keys"));
+    assert!(fs::symlink_metadata(&blocked).is_err());
+}
+
+/// F-046 export side (Astra rc1 #6): the release CLI publishes a rollback
+/// export only with `--fence-rev R` and only when the snapshot's verified
+/// head revision covers it (`head_rev >= R`). A missing `--fence-rev`
+/// (usage, exit 2) and `R = head_rev + 1` (refused, exit 4, naming both
+/// revisions and the HA re-save command) write no output files;
+/// `R = head_rev` and `R < head_rev` succeed.
+#[test]
+fn cli_export_requires_fence_rev_covered_by_the_snapshot() {
+    let root = test_dir("export-fence");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let rksnap = root.join("fence.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+        "-o",
+        "json",
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    let head = serde_json::from_str::<Value>(&save.stdout).unwrap()["header"]["head_rev"]
+        .as_u64()
+        .unwrap();
+    let export = |name: &str, fence: Option<String>| {
+        let out = root.join(format!("{name}.db"));
+        let mut args = vec![
+            "migrate".to_owned(),
+            "export-snapshot".to_owned(),
+            s(&rksnap).to_owned(),
+            "--out".to_owned(),
+            s(&out).to_owned(),
+            "--kms-key-file".to_owned(),
+            s(&kek).to_owned(),
+            "--target-provider".to_owned(),
+            "identity".to_owned(),
+            "-o".to_owned(),
+            "json".to_owned(),
+        ];
+        if let Some(r) = fence {
+            args.extend(["--fence-rev".to_owned(), r]);
+        }
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        (cli(&argv), out)
+    };
+    let nothing_written = |out: &std::path::Path| {
+        assert!(fs::symlink_metadata(out).is_err());
+        let mut d = out.as_os_str().to_owned();
+        d.push(".d");
+        assert!(!std::path::Path::new(&d).exists());
+    };
+
+    let (r, out) = export("missing", None);
+    assert_eq!(r.code, 2, "missing --fence-rev stdout={}", r.stdout);
+    assert!(r.stdout.contains("--fence-rev"), "{}", r.stdout);
+    nothing_written(&out);
+
+    let (r, out) = export("behind", Some((head + 1).to_string()));
+    assert_eq!(r.code, 4, "head_rev < R stdout={}", r.stdout);
+    for want in [
+        head.to_string(),
+        (head + 1).to_string(),
+        "--ha-data-dirs".to_owned(),
+    ] {
+        assert!(r.stdout.contains(&want), "missing `{want}`: {}", r.stdout);
+    }
+    nothing_written(&out);
+
+    for (name, fence) in [("exact", head), ("older", head - 1)] {
+        let (r, out) = export(name, Some(fence.to_string()));
+        assert_eq!(r.code, 0, "{name}: stdout={} stderr={}", r.stdout, r.stderr);
+        let j: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_eq!(j["fence_rev"], fence);
+        assert_eq!(j["source_head_rev"], head);
+        let v = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
+        assert_eq!(v.code, 0, "{name}: verify stdout={}", v.stdout);
+    }
 }

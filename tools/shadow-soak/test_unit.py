@@ -6930,7 +6930,7 @@ class R7UnitNameRuleTests(WatchdogHelpers):
 
 #: The merged ``rustkube-server-ha`` CLI as of the latest wave5-batch ``cli.rs`` USAGE change
 #: (rebased R10): the commit whose USAGE the fixture copies.
-HA_CLI_COMMIT = "848fa9a6"
+HA_CLI_COMMIT = "492dd81c"
 USAGE_OPEN = 'pub const USAGE: &str = "\\\n'
 
 
@@ -6956,7 +6956,7 @@ class R8HaUsageFixtureTests(unittest.TestCase):
     def test_fixture_is_byte_identical_to_the_merged_ha_usage(self) -> None:
         usage = usage_from_cli_rs(self.shipped_cli_rs())
         self.assertIn("--ha-cluster", usage)
-        self.assertEqual(len(usage.splitlines()), 182)
+        self.assertEqual(len(usage.splitlines()), 215)
         self.assertEqual(SERVER_HELP, usage)
         self.assertEqual(set(ss.VOTER_REQUIRED_SERVER_FLAGS) - ss.parse_usage_flags(usage), set())
 
@@ -7532,6 +7532,11 @@ class MirrorPacingRenderTests(Base):
                                          "--run-as-user", "rkshadow", "--out", out, *extra])
         return rc, (read(out) if rc == 0 else stdout), err
 
+    def test_source_qps_floor_is_accepted(self) -> None:
+        rc, unit, err = self.render("--source-qps", "0.001")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("--source-qps 0.001", unit)
+
     def test_source_rate_flags_reach_the_exec_line_and_wrapper(self) -> None:
         rc, unit, err = self.render("--source-qps", "5", "--source-burst", "10")
         self.assertEqual(rc, 0, err)
@@ -7543,7 +7548,10 @@ class MirrorPacingRenderTests(Base):
         self.assertEqual(rc, 0, err)
         self.assertNotIn("--source-qps", unit)
         for extra in (["--source-burst", "5"], ["--source-qps", "0"], ["--source-qps", "nan"],
-                      ["--source-qps", "1", "--source-burst", "0"], ["--source-qps", "20000"]):
+                      ["--source-qps", "1", "--source-burst", "0"], ["--source-qps", "20000"],
+                      # F-054: below source.rs MIN_SOURCE_QPS (the mirror's pacer
+                      # would otherwise panic on an interval past Duration::MAX).
+                      ["--source-qps", "1e-20"], ["--source-qps", "5e-324"], ["--source-qps", "0.0009"]):
             with self.subTest(extra=extra):
                 rc, _, _ = self.render(*extra)
                 self.assertNotEqual(rc, 0)
@@ -8916,6 +8924,16 @@ class RcSoakReportTests(ReportHelpers):
                                       *self.rc_args(), "--harness-override", spec])
         self.assertEqual((rc, out), (1, ""))
         self.assertIn("!= declared", err)
+        self.assertEqual(self.entries(), [])
+
+    def test_negative_duplicate_override_refused(self) -> None:
+        self.ledger_days(1.0)
+        spec = self._mirror_override()
+        rc, out, err = self.run_main(["soak-report", *self.wd_args(), "--state-dir", self.state, *self.rc_args(),
+                                      "--harness-override", f"rk-shadow-mirror={'e' * 64}@{'c' * 40}",
+                                      "--harness-override", spec])
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("more than once", err)
         self.assertEqual(self.entries(), [])
 
     def test_negative_server_override_refused(self) -> None:

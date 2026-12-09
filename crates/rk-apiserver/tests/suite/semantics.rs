@@ -3593,7 +3593,7 @@ mod events_dual_prefix {
     #[test]
     fn events_watch_propagates_watchlist_slot_exhaustion_and_subscribe_needs_none() {
         let p = ApiPipeline::new(MvccCacher::with_config(MvccConfig {
-            max_watchlist_cursors: 1,
+            max_watchlist_snapshots: 1,
             ..MvccConfig::default()
         }));
         let s = p.store();
@@ -3601,6 +3601,13 @@ mod events_dual_prefix {
         put(s, pkey("ev-sh"), primary_raw("ev-sh", "primary wins"));
 
         let hog = s.watch_list(b"/registry/configmaps/").unwrap();
+        // Move the head off the hog's pinned revision (cursors there would
+        // share its snapshot), so every WatchList below needs a new one.
+        put(
+            s,
+            "/unrelated/advance-head".to_owned(),
+            Bytes::from_static(b"x"),
+        );
         for params in [
             WatchParams {
                 send_initial_events: Some(true),

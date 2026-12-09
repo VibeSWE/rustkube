@@ -1005,6 +1005,37 @@ impl Inner {
         Ok(())
     }
 
+    /// F-077: the node-side half of the export-marker check. A
+    /// `provisioned` volume context names the directory its PV was created
+    /// (or, re-imported from an `exported-local-pv` marker, exported) with;
+    /// this node serves it only when its own Ready record for `id` is that
+    /// same directory. The import cannot see another node's disk, so this is
+    /// where a restored PV pinned here is verified; a missing record is
+    /// `NOT_FOUND`, or re-seeded after verification for a restored PV
+    /// (F-084, see `seed_restored`).
+    fn check_provisioned_ctx_path(
+        rec: &VolumeRecord,
+        ctx: &BTreeMap<String, String>,
+    ) -> Result<(), Status> {
+        let origin = ctx.get(crate::local_path::CTX_ORIGIN).map(String::as_str);
+        let Some(path) = ctx.get(crate::local_path::CTX_PATH) else {
+            return Ok(());
+        };
+        if origin != Some("provisioned") || Path::new(path) == rec.path {
+            return Ok(());
+        }
+        Err(error::status(
+            Code::FailedPrecondition,
+            format!(
+                "volume {} is recorded on this node at {}, but its volume context names {path}; \
+                 refusing to publish a different directory than the PV was created or \
+                 exported with",
+                rec.id,
+                rec.path.display()
+            ),
+        ))
+    }
+
     /// Volume `id` from the tables, or lazily adopted from a node call's
     /// `volume_context` (`local.csi.rustkube.io/path` beneath a local-path
     /// root) for statically migrated PVs.
@@ -1087,14 +1118,142 @@ impl Inner {
         }
         if let Some(rec) = self.tables().volumes.get(id).cloned() {
             return match rec.phase {
-                Phase::Ready => Ok(rec),
+                Phase::Ready => {
+                    Self::check_provisioned_ctx_path(&rec, ctx)?;
+                    Ok(rec)
+                }
                 Phase::Creating | Phase::Deleting => Err(error::status(
                     Code::Aborted,
                     format!("volume {id} is being created or deleted"),
                 )),
             };
         }
+        if origin == Some("provisioned") && ctx.contains_key(crate::local_path::CTX_RESTORED_NODE) {
+            return self.seed_restored(id, ctx);
+        }
         Err(error::not_found(format!("volume {id} does not exist")))
+    }
+
+    /// F-084: re-creates the record of a PV that `migrate import-snapshot`
+    /// restored from an `exported-local-pv` marker, when this node has none
+    /// (a re-cutover with a fresh store and driver state on the same data
+    /// dir). The directory is verified HERE, on the node the marker named:
+    ///
+    /// - the volume context names this node
+    ///   ([`crate::local_path::CTX_RESTORED_NODE`]) and a restored PV uid;
+    /// - its path is exactly this driver's own `<storage root>/volumes/<id>`,
+    ///   opened beneath the storage root without following symlinks, and
+    ///   resolves to itself (a real directory, not a symlink);
+    /// - its [`crate::stamp`] (when present) names this volume id and PV uid;
+    /// - it is not another volume's directory, not in a recorded conflict,
+    ///   and not released with `Retain`.
+    ///
+    /// Anything else leaves the PV pending: `FAILED_PRECONDITION` (the
+    /// kubelet's `FailedMount` event carries the reason), nothing is written.
+    fn seed_restored(
+        &self,
+        id: &str,
+        ctx: &BTreeMap<String, String>,
+    ) -> Result<VolumeRecord, Status> {
+        use crate::local_path::{
+            CTX_CAPACITY, CTX_CLAIM_UID, CTX_PATH, CTX_RESTORED_NODE, CTX_RESTORED_PV_UID,
+        };
+        use crate::stamp::{XATTR_PV_UID, XATTR_VOLUME};
+        let node_id = &self.config.node_id;
+        let pending = |why: String| {
+            error::status(
+                Code::FailedPrecondition,
+                format!(
+                    "restored volume {id} is pending node verification and was not re-seeded \
+                     on node {node_id}: {why}"
+                ),
+            )
+        };
+        validate_id("volume id", id)?;
+        let node = ctx.get(CTX_RESTORED_NODE).map_or("", String::as_str);
+        if node != node_id {
+            return Err(pending(format!("its marker names node {node:?}")));
+        }
+        let pv_uid = ctx
+            .get(CTX_RESTORED_PV_UID)
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| pending(format!("no {CTX_RESTORED_PV_UID}")))?;
+        let expected = self.volumes_dir.join(id);
+        let path = ctx.get(CTX_PATH).map_or("", String::as_str);
+        if Path::new(path) != expected {
+            return Err(pending(format!(
+                "{path:?} is not this node's {}",
+                expected.display()
+            )));
+        }
+        let (_, fd) = self
+            .root
+            .open_abs(&expected)
+            .map_err(|e| pending(format!("{}: {}", expected.display(), e.message())))?;
+        let canon = crate::confine::real_path_unhooked(fd.as_fd())?;
+        if canon != expected {
+            return Err(pending(format!(
+                "{} resolves to {}",
+                expected.display(),
+                canon.display()
+            )));
+        }
+        for (name, want) in [(XATTR_VOLUME, id), (XATTR_PV_UID, pv_uid.as_str())] {
+            match crate::stamp::read(fd.as_fd(), name) {
+                Ok(None) => {}
+                Ok(Some(got)) if got == want => {}
+                Ok(Some(got)) => {
+                    return Err(pending(format!(
+                        "its {name} stamp is {got:?}, not {want:?}"
+                    )));
+                }
+                Err(e) => return Err(pending(e)),
+            }
+        }
+        let (identity, fsid) = identity_of_fd(fd.as_fd())?;
+        let subvol_uuid = self.storage.subvolume_root_uuid(fd.as_fd())?;
+        let _seeding = self
+            .adopt_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(rec) = self.tables().volumes.get(id).cloned() {
+            // Seeded concurrently: the ordinary checks apply.
+            Self::check_provisioned_ctx_path(&rec, ctx)?;
+            return Ok(rec);
+        }
+        if self.tables().retained.contains(id) {
+            return Err(pending(
+                "it was released with Retain on this node".to_owned(),
+            ));
+        }
+        self.check_exclusive(id, &canon, identity)?;
+        self.check_not_in_conflict(id, &canon, identity, fsid)?;
+        let rec = VolumeRecord {
+            id: id.to_owned(),
+            path: canon,
+            subvolume: subvol_uuid.is_some(),
+            origin: Origin::Provisioned,
+            capacity_bytes: ctx
+                .get(CTX_CAPACITY)
+                .and_then(|c| c.parse().ok())
+                .unwrap_or(0),
+            quota_enforced: false,
+            source: None,
+            identity,
+            fsid,
+            phase: Phase::Ready,
+            created_unix: now().0,
+            staging: None,
+            subvol_uuid,
+            claim_uid: ctx.get(CTX_CLAIM_UID).filter(|u| !u.is_empty()).cloned(),
+            pv_uid: Some(pv_uid.clone()),
+            uncommitted: false,
+            publish_attempted: false,
+            ownership_handed_off: false,
+        };
+        self.store.put_volume(&rec)?;
+        self.tables().volumes.insert(rec.id.clone(), rec.clone());
+        Ok(rec)
     }
 
     /// Persists the current publication table.

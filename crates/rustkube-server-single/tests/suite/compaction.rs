@@ -345,9 +345,9 @@ fn drain_lines(
 /// (`CARGO_BIN_EXE_rustkube-server-single`) on a durable `--data-dir`, stopped
 /// with `SIGTERM`. Records every `info: mvcc compaction completed` line that the
 /// production compactor (spawned by `SingleNodeServer::start`) prints.
-struct ShippedServer {
+pub(super) struct ShippedServer {
     child: Child,
-    addr: SocketAddr,
+    pub(super) addr: SocketAddr,
     /// `target=` of every completed scheduled compaction.
     compacted: Arc<Mutex<Vec<u64>>>,
     log: Arc<Mutex<String>>,
@@ -355,7 +355,7 @@ struct ShippedServer {
 }
 
 impl ShippedServer {
-    async fn start(data_dir: &Path, compaction: &[&str]) -> Self {
+    pub(super) async fn start(data_dir: &Path, compaction: &[&str]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
             .args([
                 "server",
@@ -430,7 +430,7 @@ impl ShippedServer {
         server
     }
 
-    fn log(&self) -> String {
+    pub(super) fn log(&self) -> String {
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -462,7 +462,7 @@ impl ShippedServer {
     }
 
     /// `SIGTERM`, then waits for a clean (zero) exit.
-    async fn stop(mut self) {
+    pub(super) async fn stop(mut self) {
         let pid = rustix::process::Pid::from_raw(i32::try_from(self.child.id()).unwrap())
             .expect("server pid");
         rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("SIGTERM");
@@ -497,14 +497,14 @@ impl Drop for ShippedServer {
 }
 
 /// Admin mTLS material the server generated under `<data-dir>/pki`.
-struct AdminTls {
-    ca: String,
+pub(super) struct AdminTls {
+    pub(super) ca: String,
     cert: String,
     key: String,
 }
 
 impl AdminTls {
-    fn load(data_dir: &Path) -> Self {
+    pub(super) fn load(data_dir: &Path) -> Self {
         let read = |name: &str| std::fs::read_to_string(data_dir.join("pki").join(name)).unwrap();
         Self {
             ca: read("ca.crt"),
@@ -513,7 +513,7 @@ impl AdminTls {
         }
     }
 
-    fn auth(&self) -> Option<(&str, &str)> {
+    pub(super) fn auth(&self) -> Option<(&str, &str)> {
         Some((self.cert.as_str(), self.key.as_str()))
     }
 }
@@ -946,4 +946,108 @@ async fn shipped_binary_zero_ttl_event_survives_reopen_with_positive_ttl() {
         "2s-leased Event posted after reopen must expire (404): {body_leased}"
     );
     server.stop().await;
+}
+
+/// `POST` (`name` new) or `PUT` (unconditional update) ConfigMap `name`.
+async fn write_cm(server: &ShippedServer, tls: &AdminTls, name: &str, value: &str, create: bool) {
+    let body = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": name},
+        "data": {"k": value},
+    })
+    .to_string();
+    let (status, resp) = if create {
+        Box::pin(super::raw_https_post_json(
+            server.addr,
+            GATE_CMS,
+            &tls.ca,
+            tls.auth(),
+            &body,
+        ))
+        .await
+    } else {
+        Box::pin(super::raw_https_http1_write(
+            server.addr,
+            "PUT",
+            &format!("{GATE_CMS}/{name}"),
+            "application/json",
+            &tls.ca,
+            tls.auth(),
+            &body,
+        ))
+        .await
+    };
+    assert_eq!(status, if create { 201 } else { 200 }, "{name}: {resp}");
+}
+
+/// F-075 through the shipped binary. With the default `--history-*` budget, ~3 MiB
+/// of ConfigMap overwrites (more than the old 2 MiB ring) leave an older RV
+/// readable (Exact LIST), watchable and its `continue` token valid. Negative: a
+/// 1 MiB hard cap still evicts that young history (`410`, warned), while the
+/// snapshot-backed `continue` lease survives; an inconsistent budget is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shipped_binary_history_budget_keeps_fresh_rvs_and_meters_the_hard_cap() {
+    let dir = TempDir::new().unwrap();
+    let blob = "x".repeat(600 << 10);
+    for tight in [false, true] {
+        let data_dir = dir.path().join(if tight { "tight" } else { "default" });
+        let flags: &[&str] = if tight {
+            &["--history-soft-mib=1", "--history-hard-mib=1"]
+        } else {
+            &[]
+        };
+        let server = ShippedServer::start(&data_dir, flags).await;
+        let tls = AdminTls::load(&data_dir);
+        assert!(server.log().contains("min_age=75s"), "{}", server.log());
+        let get = async |path: String| {
+            Box::pin(super::raw_https_get(
+                server.addr,
+                &path,
+                &tls.ca,
+                tls.auth(),
+            ))
+            .await
+        };
+        let rv = gate_create(&server, &tls, "v0").await;
+        write_cm(&server, &tls, "f075-a", "a", true).await;
+        let (status, page1) = get(format!("{GATE_CMS}?limit=1")).await;
+        assert_eq!(status, 200, "{page1}");
+        let page1: serde_json::Value = serde_json::from_str(&page1).unwrap();
+        let token = page1["metadata"]["continue"].as_str().unwrap().to_owned();
+        for i in 0..6 {
+            write_cm(&server, &tls, "f075-big", &format!("{i}{blob}"), i == 0).await;
+        }
+        let (exact, body) = gate_list_exact(&server, &tls, rv).await;
+        let (cont, cbody) = get(format!("{GATE_CMS}?limit=1&continue={token}")).await;
+        assert_eq!(cont, 200, "snapshot-backed continue lease: {cbody}");
+        if tight {
+            assert_eq!(exact, 410, "hard cap evicts young history: {body}");
+            assert!(server.log().contains("hard-cap"), "{}", server.log());
+        } else {
+            assert_eq!(exact, 200, "F-075: rv {rv} within the minimum age: {body}");
+            let (ws, events) = get(format!(
+                "{GATE_CMS}?watch=true&resourceVersion={rv}&timeoutSeconds=1"
+            ))
+            .await;
+            assert_eq!(ws, 200, "{events}");
+            assert!(!events.contains("\"ERROR\""), "{events}");
+            assert_eq!(
+                events.matches("\"MODIFIED\"").count(),
+                5,
+                "watch from rv {rv}"
+            );
+        }
+        server.stop().await;
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_rustkube-server-single"))
+        .args(["server", "--single-node", "--fake-runtime", "--ephemeral"])
+        .args(["--history-soft-mib=1024", "--history-hard-mib=512"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("--history-soft-mib"),
+        "{err}"
+    );
 }

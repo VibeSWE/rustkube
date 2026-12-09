@@ -260,7 +260,7 @@ async fn agent_join_r2_p1_4_v3_migration_narrows_r1_system_node_service_accounts
     handle2.shutdown().await.unwrap();
 }
 
-struct SpawnedSingleNode {
+pub(super) struct SpawnedSingleNode {
     child: Option<std::process::Child>,
     stdout_drain: Option<std::thread::JoinHandle<()>>,
     stderr_drain: Option<std::thread::JoinHandle<()>>,
@@ -271,7 +271,11 @@ struct SpawnedSingleNode {
 }
 
 impl SpawnedSingleNode {
-    async fn start(bin: &std::path::Path, data_dir: &std::path::Path, node: &str) -> Self {
+    pub(super) async fn start(
+        bin: &std::path::Path,
+        data_dir: &std::path::Path,
+        node: &str,
+    ) -> Self {
         Self::start_with_wal(bin, data_dir, node, 4, 4).await
     }
 
@@ -385,7 +389,7 @@ impl SpawnedSingleNode {
         proc_guard
     }
 
-    async fn stop_gracefully(mut self) {
+    pub(super) async fn stop_gracefully(mut self) {
         let mut child = self.child.take().unwrap();
         let pid = child.id().to_string();
         let _sig = std::process::Command::new("kill")
@@ -1590,4 +1594,118 @@ async fn r8_p1_store_delete_key_refuses_when_all_slots_pinned_preserving_old_wat
         String::from_utf8_lossy(&del.stderr)
     );
     assert!(String::from_utf8_lossy(&del.stdout).contains("deleted:"));
+}
+
+/// F-045 (rc1 security): the shipped `rustkube-server-single` binary (overrideable
+/// via `RUSTKUBE_SERVER_SINGLE_BIN` for release-binary verification) booted on a
+/// store holding a valid deny policy plus ONE undecodable admission entry must
+/// not dispatch any write while the policy snapshot is missing:
+/// 1. Healthy boot: create the deny-labeled-ConfigMap VAP + binding; stop.
+/// 2. Offline: inject undecodable bytes at a `ValidatingAdmissionPolicy` key.
+/// 3. Degraded boot: banner names the admission corruption, `/readyz` `503`, the
+///    admin's labeled AND unlabeled ConfigMap creates `503` with the objects
+///    absent, and no non-repair admission `DELETE` is served.
+/// 4. Break-glass API `DELETE` of the undecodable entry (RBAC-authorized admin).
+/// 5. Gate lifted: the policy denies the labeled ConfigMap, the unlabeled one is
+///    created.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn f045_degraded_admission_refuses_writes_until_break_glass_repair() {
+    use super::psa_conformance::{
+        f045_assert_policy_enforced, f045_assert_writes_refused, f045_create_deny_policy,
+    };
+    use rk_apiserver::registry::VALIDATINGADMISSIONPOLICIES;
+
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let vaps = "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies";
+    let corrupt_key = VALIDATINGADMISSIONPOLICIES.key("", "f045-corrupt");
+
+    // 1. Healthy boot: persist the valid deny policy through the API.
+    let boot1 = SpawnedSingleNode::start(&bin, data_dir, "f045-node").await;
+    assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let ca = kc.ca_cert_pem.as_str();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    f045_create_deny_policy(boot1.api_addr, ca, admin).await;
+    boot1.stop_gracefully().await;
+
+    // 2. Offline fault injection: one undecodable admission entry.
+    {
+        let store = open_durable_store_direct(data_dir);
+        store
+            .txn(TxnRequest::put(
+                corrupt_key.clone().into_bytes(),
+                b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
+            ))
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .unwrap();
+    }
+
+    // 3. Degraded boot: every ordinary write fails closed, objects absent.
+    let boot2 = SpawnedSingleNode::start(&bin, data_dir, "f045-node").await;
+    let addr = boot2.api_addr;
+    assert!(
+        boot2
+            .banner
+            .contains("DEGRADED (corrupt persisted admission configuration"),
+        "{}",
+        boot2.banner
+    );
+    let (code, body) = raw_https_get(addr, "/readyz", ca, admin).await;
+    assert_eq!(code, 503, "/readyz while admission is degraded: {body}");
+    f045_assert_writes_refused(addr, ca, admin).await;
+    let break_glass = r#"{"kind":"DeleteOptions","apiVersion":"v1","ignoreStoreReadErrorWithClusterBreakingPotential":true}"#;
+    for (what, path, opts) in [
+        (
+            "decodable policy (break-glass)",
+            format!("{vaps}/f045-deny-labeled"),
+            break_glass,
+        ),
+        (
+            "corrupt policy without break-glass",
+            format!("{vaps}/f045-corrupt"),
+            "{}",
+        ),
+        (
+            "policy collection (break-glass)",
+            vaps.to_owned(),
+            break_glass,
+        ),
+    ] {
+        let (code, body) =
+            raw_https_method_body(addr, "DELETE", &path, ca, admin, "application/json", opts).await;
+        assert_eq!(code, 503, "{what} DELETE while degraded: {body}");
+    }
+    let (code, body) = raw_https_get(addr, &format!("{vaps}/f045-deny-labeled"), ca, admin).await;
+    assert_eq!(
+        code, 200,
+        "deny policy must survive the degraded window: {body}"
+    );
+    f045_assert_writes_refused(addr, ca, admin).await;
+
+    // 4. Repair: break-glass DELETE of the undecodable entry only.
+    let (code, body) = raw_https_method_body(
+        addr,
+        "DELETE",
+        &format!("{vaps}/f045-corrupt"),
+        ca,
+        admin,
+        "application/json",
+        break_glass,
+    )
+    .await;
+    assert_eq!(code, 200, "break-glass admission repair: {body}");
+
+    // 5. Gate lifted; the restored policy decides.
+    f045_assert_policy_enforced(addr, ca, admin).await;
+    boot2.stop_gracefully().await;
 }

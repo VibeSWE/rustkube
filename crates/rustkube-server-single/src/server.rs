@@ -32,12 +32,14 @@ use rk_kubelet::runtime::DEFAULT_RUN_DIR;
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
 use rk_raft_store::ha::HaRaftStore;
-use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
+use rk_raft_store::{MemCheckpointStore, OpenReport, RaftConfig, RaftStore};
 use rk_scheduler::{
     DraOptions, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
 };
 use rk_store_api::KvStore;
-use rk_wal::{Geometry, LinuxStoreConfig, MemStore, ProbeConfig, SyncChoice, SyncMode};
+use rk_wal::{
+    Geometry, LinuxStoreConfig, MemStore, ProbeConfig, ProbeOutcome, SyncChoice, SyncMode,
+};
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
 use tokio::sync::oneshot;
@@ -69,8 +71,8 @@ use crate::controllers::{
 };
 use crate::csi::LocalCsi;
 use crate::error::{
-    ServerError, err_bootstrap, err_cancelled, err_config, err_kubelet, err_scheduler, err_server,
-    err_storage,
+    ErrorCode, ServerError, err_bootstrap, err_cancelled, err_config, err_kubelet, err_scheduler,
+    err_server, err_storage,
 };
 use crate::ha_server::{
     HaBringupArgs, RbacFreshness, admit_encryption_marker, build_ha_electors, run_ha_bringup,
@@ -264,29 +266,53 @@ where
     /// update reporting Ready=True (preventing stale persisted `Ready=True` from
     /// an earlier run from falsely satisfying readiness).
     fn is_healthy_and_published(&self) -> bool {
-        match self {
-            Self::Rt(k) => {
-                let h = k.health().snapshot();
-                h.runtime_ready
-                    && h.network_ready
-                    && k.stats().node_status_updates > 0
-                    && k.last_published_ready()
-            }
-            Self::Fake(k, _) => {
-                let h = k.health().snapshot();
-                h.runtime_ready
-                    && h.network_ready
-                    && k.stats().node_status_updates > 0
-                    && k.last_published_ready()
-            }
+        self.readiness_blocker().is_none()
+    }
+
+    /// Why [`Self::is_healthy_and_published`] is `false` (the first unmet
+    /// condition, as a diagnosis code plus a sentence), or `None` when it is
+    /// `true`; feeds the startup node-readiness timeout.
+    fn readiness_blocker(&self) -> Option<(ErrorCode, &'static str)> {
+        let (h, updates, published) = match self {
+            Self::Rt(k) => (
+                k.health().snapshot(),
+                k.stats().node_status_updates,
+                k.last_published_ready(),
+            ),
+            Self::Fake(k, _) => (
+                k.health().snapshot(),
+                k.stats().node_status_updates,
+                k.last_published_ready(),
+            ),
             #[cfg(feature = "cri")]
-            Self::Cri(k) => {
-                let h = k.health().snapshot();
-                h.runtime_ready
-                    && h.network_ready
-                    && k.stats().node_status_updates > 0
-                    && k.last_published_ready()
-            }
+            Self::Cri(k) => (
+                k.health().snapshot(),
+                k.stats().node_status_updates,
+                k.last_published_ready(),
+            ),
+        };
+        if !h.runtime_ready {
+            Some((
+                ErrorCode::RuntimeNotReady,
+                "the kubelet cannot reach a ready container runtime",
+            ))
+        } else if !h.network_ready {
+            Some((
+                ErrorCode::NetworkNotReady,
+                "the kubelet reports the pod network (CNI) is not ready",
+            ))
+        } else if updates == 0 {
+            Some((
+                ErrorCode::NodeNotReady,
+                "the kubelet has not published a node status yet",
+            ))
+        } else if !published {
+            Some((
+                ErrorCode::NodeNotReady,
+                "the kubelet's last published node status was not Ready",
+            ))
+        } else {
+            None
         }
     }
 }
@@ -621,7 +647,10 @@ where
             return Err(e);
         }
     };
-    let audit = match AuditSink::new(config.audit_capacity, config.audit_log_path.as_deref()) {
+    let audit = match AuditSink::new(
+        config.audit_ring_capacity(),
+        config.audit_log_path.as_deref(),
+    ) {
         Ok(a) => Arc::new(a),
         Err(e) => {
             shutdown_store(store).await;
@@ -683,6 +712,13 @@ where
             &config.psa_exemptions,
             config.event_ttl,
         )
+        // Read-your-writes RBAC (F-089): a committed RBAC write through this
+        // pipeline is published into the live snapshot before the next request
+        // is authorized (`ensure_rbac_fresh`), instead of waiting for the
+        // watch-fed syncer — a grant answers 200 and, the security-relevant
+        // half, a revocation answers 403 on the very next request. Both
+        // publishers order against the store's one revision watermark.
+        .with_rbac_snapshot_store(Arc::clone(&snapshot_store))
         .with_auth_apis()
         .with_token_issuer(Arc::clone(&sa_issuer))
         .with_flowcontrol(Arc::clone(&apf))
@@ -1161,6 +1197,10 @@ where
             bg_shutdown.signal(),
         ));
     }
+    bg_tasks.extend(crate::mvcc_stats::spawn_if_enabled(
+        &store,
+        bg_shutdown.signal(),
+    ));
     if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
         let slice_loopback = kubernetes_slice_reconciler_loopback(&store, &audit);
         let slice_store = store.clone();
@@ -1747,7 +1787,9 @@ where
         self.loopback.clone()
     }
 
-    /// Structured in-process audit sink recording every HTTPS and `Loopback` request.
+    /// Structured in-process audit sink recording every HTTPS and `Loopback`
+    /// request. Its ring is only populated with `ServerConfig::audit_ring`
+    /// on (`ServerConfig::for_tests`, or an explicit `--audit-capacity`).
     #[must_use]
     pub fn audit(&self) -> &Arc<AuditSink> {
         &self.audit
@@ -1914,6 +1956,19 @@ async fn start_ha_control_plane(
     boot_started: Instant,
     mut shutdown: ShutdownSignal,
 ) -> Result<ServerHandle<ServerStore>, ServerError> {
+    // F-043: refuse a restored data dir before the init lock or any store is created.
+    crate::restore_gate::refuse_restored_for_ha(&config.data_dir)?;
+    // F-060: and a seeded one seeded for another cluster ID, voter set or voter (checked
+    // again, then consumed, when the replica opens under the init lock).
+    {
+        let v = ha_cfg.to_voter_config(&config.data_dir, &config.pki_dir(), config.wal);
+        crate::restore_gate::check_ha_seed(
+            &config.data_dir,
+            v.cluster_id(),
+            &v.voters(),
+            v.node_id,
+        )?;
+    }
     let disable_agent = config.disable_agent;
     let owns_runtime = config.managed_runtime.is_some();
     let wal_stalls = Arc::new(AtomicU64::new(0));
@@ -1933,8 +1988,9 @@ async fn start_ha_control_plane(
             .as_ref()
             .map(build_encryption_config)
             .transpose()?;
-        let voter_cfg =
+        let mut voter_cfg =
             ha_open.to_voter_config(&cfg_open.data_dir, &cfg_open.pki_dir(), cfg_open.wal);
+        voter_cfg.history = cfg_open.voter_history();
         let (ha_store, raft_addr) = open_ha_replica_store(&voter_cfg, &stalls)?;
         let store = ServerStore::ha(ha_store, encryption);
         Ok::<_, ServerError>((pki, store, raft_addr))
@@ -2001,7 +2057,10 @@ async fn start_ha_control_plane(
             return Err(e);
         }
     };
-    let audit = match AuditSink::new(config.audit_capacity, config.audit_log_path.as_deref()) {
+    let audit = match AuditSink::new(
+        config.audit_ring_capacity(),
+        config.audit_log_path.as_deref(),
+    ) {
         Ok(a) => Arc::new(a),
         Err(e) => {
             shutdown_store(store).await;
@@ -2213,7 +2272,7 @@ async fn start_ha_control_plane(
         Arc::clone(&rbac_authoritative),
         Arc::clone(&rbac_syncer_healthy),
         Some(Arc::clone(&ha_store)),
-        Some(rbac_fresh),
+        Some(Arc::clone(&rbac_fresh)),
         Arc::clone(&admission_syncer_healthy),
         false,
         Some(node_proxy),
@@ -2237,7 +2296,10 @@ async fn start_ha_control_plane(
             Arc::clone(&rbac_authoritative),
             Arc::clone(&rbac_syncer_healthy),
             Some(Arc::clone(&ha_store)),
-            None,
+            // F-072: a `/metrics` scrape is an RBAC-authorized read like any other —
+            // it passes the same linearizable RBAC freshness barrier (health probes
+            // stay open), so a lagging voter never serves it on a revoked grant.
+            Some(rbac_fresh),
             Arc::clone(&admission_syncer_healthy),
             true,
             None,
@@ -2280,6 +2342,10 @@ async fn start_ha_control_plane(
             bg_shutdown.signal(),
         ));
     }
+    bg_tasks.extend(crate::mvcc_stats::spawn_if_enabled(
+        &store,
+        bg_shutdown.signal(),
+    ));
     if config.enable_aggregation {
         bg_tasks.push(spawn_aggregation_controller(
             Arc::clone(&pipeline),
@@ -2354,15 +2420,17 @@ async fn prepare_pki_and_server_store(
     let cfg = config.clone();
     let mut handle = tokio::task::spawn_blocking(move || {
         let _init_lock = init_lock;
-        ensure_private_dir(&cfg.pki_dir())?;
-        ensure_private_dir(&cfg.store_dir())?;
-        if cfg.storage == StorageMode::Durable {
-            ensure_private_dir(&cfg.store_dir().join("wal"))?;
-            ensure_private_dir(&cfg.store_dir().join("checkpoints"))?;
-        }
-        let pki = ClusterPki::load_or_bootstrap_locked(&cfg)?;
-        let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
-        let raft = open_storage_blocking(&cfg)?;
+        // F-043: a restored data dir is verified and opened before anything is written.
+        let early = open_restored_storage_first(&cfg)?;
+        let init = init_dirs_and_pki(&cfg).and_then(|pki| {
+            let encryption = cfg.kms.as_ref().map(build_encryption_config).transpose()?;
+            Ok((pki, encryption))
+        });
+        let (pki, encryption) = shutdown_early_on_err(init, early.as_ref())?;
+        let raft = match early {
+            Some(store) => store,
+            None => open_storage_blocking(&cfg)?,
+        };
         Ok::<_, ServerError>((pki, ServerStore::single(raft, encryption)))
     });
     tokio::select! {
@@ -2390,14 +2458,13 @@ async fn prepare_pki_and_storage(
     let mut handle = tokio::task::spawn_blocking(move || {
         // Hold `_init_lock` across PKI init + storage open (`0700` dirs).
         let _init_lock = init_lock;
-        ensure_private_dir(&cfg.pki_dir())?;
-        ensure_private_dir(&cfg.store_dir())?;
-        if cfg.storage == StorageMode::Durable {
-            ensure_private_dir(&cfg.store_dir().join("wal"))?;
-            ensure_private_dir(&cfg.store_dir().join("checkpoints"))?;
-        }
-        let pki = ClusterPki::load_or_bootstrap_locked(&cfg)?;
-        let store = open_storage_blocking(&cfg)?;
+        // F-043: a restored data dir is verified and opened before anything is written.
+        let early = open_restored_storage_first(&cfg)?;
+        let pki = shutdown_early_on_err(init_dirs_and_pki(&cfg), early.as_ref())?;
+        let store = match early {
+            Some(store) => store,
+            None => open_storage_blocking(&cfg)?,
+        };
         Ok::<_, ServerError>((pki, store))
     });
 
@@ -2414,10 +2481,51 @@ async fn prepare_pki_and_storage(
     }
 }
 
+/// F-043: for a restored data dir ([`crate::restore_gate::is_restored`]), opens (and so
+/// fully verifies) the restored store **before** the private dirs or the PKI are
+/// created; `None` for any other data dir, whose store opens after the PKI as before.
+fn open_restored_storage_first(cfg: &ServerConfig) -> Result<Option<RaftStore>, ServerError> {
+    crate::restore_gate::refuse_ha_seeded_for_single(&cfg.data_dir)?;
+    if crate::restore_gate::is_restored(&cfg.data_dir)? {
+        open_storage_blocking(cfg).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The private `0700` dirs, then the PKI (loaded, or bootstrapped on first start).
+fn init_dirs_and_pki(cfg: &ServerConfig) -> Result<ClusterPki, ServerError> {
+    ensure_private_dir(&cfg.pki_dir())?;
+    ensure_private_dir(&cfg.store_dir())?;
+    if cfg.storage == StorageMode::Durable {
+        ensure_private_dir(&cfg.store_dir().join("wal"))?;
+        ensure_private_dir(&cfg.store_dir().join("checkpoints"))?;
+    }
+    ClusterPki::load_or_bootstrap_locked(cfg)
+}
+
+/// Shuts an already opened (restored) store down when the startup step after it failed.
+fn shutdown_early_on_err<T>(
+    res: Result<T, ServerError>,
+    early: Option<&RaftStore>,
+) -> Result<T, ServerError> {
+    if res.is_err() {
+        if let Some(store) = early {
+            store.shutdown();
+        }
+    }
+    res
+}
+
 pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, ServerError> {
     let store_dir = config.store_dir();
     let wal_tuning = config.wal;
-    let raft_cfg = RaftConfig::default();
+    let retention = config.history_retention();
+    config.history.install("single-node", retention);
+    let raft_cfg = RaftConfig {
+        mvcc: config.history.mvcc(retention),
+        ..RaftConfig::default()
+    };
     match config.storage {
         StorageMode::Durable => {
             let wal_dir = store_dir.join("wal");
@@ -2448,8 +2556,36 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
                 WalSync::Fdatasync => SyncChoice::Fixed(SyncMode::BufferedFdatasync),
             };
             wal_cfg.allow_volatile = wal_tuning.allow_volatile;
-            let (store, _report) = RaftStore::open_linux(wal_cfg, ckpt_dir, raft_cfg)
-                .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?;
+            let (store, report) = if crate::restore_gate::is_restored(&config.data_dir)? {
+                // F-043: one voter, the restore checkpoint's exact SHA-256 and the
+                // recovered head are verified; a missing or unreadable checkpoint fails
+                // startup instead of opening an empty store.
+                let (manifest, store, report) = rk_raft_store_snapshot::open_restored_single_voter(
+                    &config.data_dir,
+                    wal_cfg,
+                    raft_cfg,
+                )
+                .map_err(|e| {
+                    err_storage(format!(
+                        "refusing restored data dir {}: {e}",
+                        config.data_dir.display()
+                    ))
+                })?;
+                let _ignored = writeln!(
+                    io::stderr().lock(),
+                    "info: opened restored data dir {}: cluster {} restore index {} checkpoint {:?} last replayed index {}",
+                    config.data_dir.display(),
+                    manifest.cluster_id,
+                    manifest.restore_index,
+                    report.checkpoint_index,
+                    report.last_replayed_index,
+                );
+                (store, report)
+            } else {
+                RaftStore::open_linux(wal_cfg, ckpt_dir, raft_cfg)
+                    .map_err(|e| err_storage(format!("open durable RaftStore: {e}")))?
+            };
+            log::info("storage", "wal_opened", wal_open_detail(&report));
             if existing_sidecar.is_none() {
                 if let Err(e) =
                     crate::store_repair::write_wal_geometry_sidecar(&store_dir, configured)
@@ -2461,6 +2597,7 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
             Ok(store)
         }
         StorageMode::Ephemeral => {
+            crate::restore_gate::refuse_restored_for_ephemeral(&config.data_dir)?;
             let geo = Geometry {
                 segment_len: 4 << 20,
                 slots: 4,
@@ -2473,6 +2610,61 @@ pub(crate) fn open_storage_blocking(config: &ServerConfig) -> Result<RaftStore, 
             Ok(store)
         }
     }
+}
+
+/// `key=value` detail of the `storage wal_opened` log line: the WAL filesystem, the
+/// durability mode in force and whether the start-up probe chose it (`source=probe`, with
+/// each probed mode's single-writer p50/p99 in microseconds) or it was fixed by
+/// `--wal-fdatasync` (`source=fixed`), plus NOCOW state and what recovery replayed.
+fn wal_open_detail(report: &OpenReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(256);
+    if let Some(ws) = &report.wal_store {
+        let mode = ws.mode.map_or("none", SyncMode::label);
+        let source = if ws.probe.is_some() { "probe" } else { "fixed" };
+        let _ignored = write!(
+            out,
+            "fs={} mode={mode} source={source} nocow={} segments_nocow={} created_slots={} ",
+            ws.fs.label(),
+            ws.nocow.label(),
+            ws.segments_nocow.label(),
+            ws.created_slots,
+        );
+        if let Some(probe) = &ws.probe {
+            out.push_str("probe=");
+            for (i, (m, outcome)) in probe.results.iter().enumerate() {
+                if i > 0 {
+                    out.push(';');
+                }
+                let _ignored = match outcome {
+                    ProbeOutcome::Durable(st) => write!(
+                        out,
+                        "{}:p50_us={},p99_us={}",
+                        m.label(),
+                        st.p50 / 1_000,
+                        st.p99 / 1_000
+                    ),
+                    ProbeOutcome::OpenRejected(errno) => {
+                        write!(out, "{}:open_rejected(errno={errno})", m.label())
+                    }
+                    ProbeOutcome::WriteRejected(errno) => {
+                        write!(out, "{}:write_rejected(errno={errno})", m.label())
+                    }
+                    ProbeOutcome::VerifyFailed => write!(out, "{}:verify_failed", m.label()),
+                };
+            }
+            out.push(' ');
+        }
+    }
+    let checkpoint = report
+        .checkpoint_index
+        .map_or_else(|| "none".to_owned(), |i| i.to_string());
+    let _ignored = write!(
+        out,
+        "checkpoint={checkpoint} replayed={} last_index={} term={}",
+        report.replayed_entries, report.last_replayed_index, report.term
+    );
+    out
 }
 
 async fn cleanup_listeners<S>(api_https: HttpsHandle, metrics_https: Option<HttpsHandle>, store: S)
@@ -4027,9 +4219,11 @@ where
         local_csi,
         loopback.clone(),
     ));
+    // `--cni-conf-dir`, or the server-written default (`crate::default_cni`).
+    let cni = crate::default_cni::effective(config)?;
     let cni_cfg = CniRuntimeConfig {
-        conf_dir: config.cni.conf_dir.clone(),
-        bin_dirs: config.cni.bin_dirs.clone(),
+        conf_dir: cni.conf_dir,
+        bin_dirs: cni.bin_dirs,
         state_dir: config.data_dir.join("cni"),
         ..CniRuntimeConfig::default()
     };
@@ -4148,6 +4342,24 @@ where
     }
 }
 
+/// `Ready=<status> (<reason>: <message>)` of `node`'s Ready condition, for
+/// the startup readiness timeout.
+fn describe_ready_condition(node: &rk_api_core::Node) -> String {
+    node.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "Ready")
+        .map_or_else(
+            || "node has no Ready condition yet".to_owned(),
+            |c| {
+                format!(
+                    "node reports Ready={} ({}: {})",
+                    c.status, c.reason, c.message
+                )
+            },
+        )
+}
+
 /// How long the local Node may report `Ready=True` while still carrying
 /// `not-ready:NoSchedule` before the server's node controller lifts it
 /// itself ([`clear_ready_node_not_ready_taint`]; NodeLifecycle normally
@@ -4175,6 +4387,8 @@ where
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let deadline = Instant::now() + timeout;
     let mut ready_since: Option<Instant> = None;
+    // Last observed reason the Node is not schedulable, for the timeout error.
+    let mut last_seen: Option<String> = None;
     loop {
         if shutdown.is_triggered() {
             return Err(err_cancelled(
@@ -4194,6 +4408,11 @@ where
                     if !node_has_not_ready_taint(&node.0) {
                         return Ok(());
                     }
+                    if last_seen.is_none() {
+                        last_seen = Some(
+                            "node is Ready=True but still carries the node.kubernetes.io/not-ready:NoSchedule taint".to_owned(),
+                        );
+                    }
                     let since = *ready_since.get_or_insert_with(Instant::now);
                     if lifecycle_owns_health
                         && since.elapsed() >= LOCAL_NOT_READY_FALLBACK
@@ -4203,15 +4422,27 @@ where
                     }
                 } else {
                     ready_since = None;
+                    last_seen = Some(describe_ready_condition(&node.0));
                 }
             }
         }
         let now = Instant::now();
         if now >= deadline {
+            let (code, why) = kubelet.readiness_blocker().map_or_else(
+                || {
+                    (
+                        ErrorCode::NodeNotReady,
+                        last_seen
+                            .unwrap_or_else(|| "the Node object was never readable".to_owned()),
+                    )
+                },
+                |(code, why)| (code, why.to_owned()),
+            );
             return Err(err_kubelet(format!(
-                "timed out after {}ms waiting for node {node_name:?} to report Ready=True and become schedulable",
+                "timed out after {}ms waiting for node {node_name:?} to report Ready=True and become schedulable: {why}",
                 timeout.as_millis()
-            )));
+            ))
+            .with_code(code));
         }
         let sleep_for = (deadline - now).min(Duration::from_millis(10));
         // PERF-ALLOW(fast-polling-timer): bounded startup readiness wait
@@ -4462,5 +4693,101 @@ mod metrics_decode_tests {
             .is_err()
         );
         assert!(decode_metrics_list_response("custom", br#"{"kind":"MetricValueList"}"#).is_err());
+    }
+}
+
+#[cfg(test)]
+mod wal_open_log_tests {
+    use super::*;
+    use rk_wal::{EffectiveNocow, FsKind, LatencyStats, NocowStatus, ProbeReport, StoreReport};
+
+    /// A real (in-memory) open report: no production block store behind it.
+    fn mem_open_report() -> OpenReport {
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (store, report) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        store.shutdown();
+        report
+    }
+
+    fn store_report(probe: Option<ProbeReport>, mode: SyncMode) -> StoreReport {
+        StoreReport {
+            fs: FsKind::Btrfs,
+            nocow: NocowStatus::Set,
+            dir_nocow: Some(true),
+            segments_nocow: EffectiveNocow::On,
+            mode: Some(mode),
+            probe,
+            created_slots: 4,
+            stale_probes_removed: 0,
+        }
+    }
+
+    fn lat(p50_us: u64, p99_us: u64) -> LatencyStats {
+        LatencyStats {
+            count: 64,
+            p50: p50_us * 1_000,
+            p99: p99_us * 1_000,
+            ..LatencyStats::default()
+        }
+    }
+
+    #[test]
+    fn probed_open_logs_selected_mode_and_every_probe_outcome() {
+        let mut report = mem_open_report();
+        let probe = ProbeReport {
+            fs: FsKind::Btrfs,
+            results: vec![
+                (SyncMode::DirectRwfDsync, ProbeOutcome::OpenRejected(22)),
+                (
+                    SyncMode::DirectODsync,
+                    ProbeOutcome::Durable(lat(812, 1_903)),
+                ),
+                (SyncMode::DirectFdatasync, ProbeOutcome::WriteRejected(5)),
+                (SyncMode::BufferedFdatasync, ProbeOutcome::VerifyFailed),
+            ],
+            selected: SyncMode::DirectODsync,
+        };
+        report.wal_store = Some(store_report(Some(probe), SyncMode::DirectODsync));
+        let line = wal_open_detail(&report);
+        assert!(
+            line.starts_with(
+                "fs=btrfs mode=direct+o_dsync source=probe nocow=set segments_nocow=on created_slots=4 \
+                 probe=direct+rwf_dsync:open_rejected(errno=22);\
+                 direct+o_dsync:p50_us=812,p99_us=1903;\
+                 direct+fdatasync:write_rejected(errno=5);\
+                 buffered+fdatasync:verify_failed checkpoint=none replayed="
+            ),
+            "{line}"
+        );
+        assert!(!line.contains('\n'), "{line}");
+    }
+
+    #[test]
+    fn fixed_mode_open_logs_source_fixed_without_probe() {
+        let mut report = mem_open_report();
+        report.wal_store = Some(store_report(None, SyncMode::BufferedFdatasync));
+        let line = wal_open_detail(&report);
+        assert!(
+            line.starts_with("fs=btrfs mode=buffered+fdatasync source=fixed nocow=set "),
+            "{line}"
+        );
+        assert!(!line.contains("probe="), "{line}");
+        assert!(line.ends_with(&format!("term={}", report.term)), "{line}");
+    }
+
+    #[test]
+    fn report_without_block_store_logs_only_recovery() {
+        let report = mem_open_report();
+        assert!(report.wal_store.is_none());
+        let line = wal_open_detail(&report);
+        assert!(line.starts_with("checkpoint=none replayed=0 "), "{line}");
     }
 }

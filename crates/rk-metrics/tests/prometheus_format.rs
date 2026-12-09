@@ -566,6 +566,11 @@ fn canonical_kubernetes_v137_metrics_all_subsystems_prometheus_and_openmetrics()
             "histogram",
         ),
         (names::RUSTKUBE_MEMORY_BYTES, "gauge"),
+        (names::RUSTKUBE_MVCC_RING_FORCED_EVICTIONS_TOTAL, "counter"),
+        (
+            names::RUSTKUBE_MVCC_LEASE_CAPACITY_EVICTIONS_TOTAL,
+            "counter",
+        ),
         (names::RUSTKUBE_METRICS_CARDINALITY_DROPPED_TOTAL, "counter"),
     ];
 

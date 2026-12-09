@@ -42,20 +42,27 @@ pub mod authz;
 pub mod bootstrap;
 pub mod cli;
 pub mod config;
+pub mod config_file;
 pub mod controllers;
+mod coredns;
 #[cfg(feature = "cri")]
 pub mod cri;
 pub mod csi;
 pub mod csi_node_sync;
 pub mod csi_provisioner;
+pub mod default_cni;
+pub mod diagnose;
+pub mod entry;
 pub mod error;
 pub mod ha_server;
 pub mod ha_voter;
+pub mod history;
 mod https;
 mod lease_fence;
 pub mod log;
 #[cfg(unix)]
 pub mod managed_rt;
+pub mod mvcc_stats;
 pub mod node_graph;
 pub mod node_metrics;
 mod node_proxy;
@@ -66,6 +73,7 @@ pub mod pki;
 pub mod proxy_owner;
 pub mod rbac_migration;
 pub mod reseal;
+mod restore_gate;
 pub mod rlimit;
 pub mod server;
 pub mod storage_protection;
@@ -90,7 +98,7 @@ pub use config::{
     DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, HaClusterConfig, Ipv4Cidr, MAX_EVENT_TTL,
     ManagedRuntime, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
-pub use error::{ErrorKind, ServerError};
+pub use error::{ErrorCode, ErrorKind, ServerError};
 pub use ha_server::{CONTROLLER_MANAGER_LEASE_NAME, SCHEDULER_LEASE_NAME};
 pub use ha_voter::{HaVoter, HaVoterConfig};
 pub use node_proxy::{NodeKubeletSources, node_kubelet_server};

@@ -215,7 +215,7 @@ wire_object!(
     true
 );
 
-async fn create_if_absent<C: RkClient, T: ResourceObject>(
+pub(crate) async fn create_if_absent<C: RkClient, T: ResourceObject>(
     client: &C,
     ctx: &RequestContext,
     obj: &T,
@@ -231,7 +231,9 @@ async fn create_if_absent<C: RkClient, T: ResourceObject>(
     }
 }
 
-async fn drain_wave(mut set: JoinSet<Result<(), ServerError>>) -> Result<(), ServerError> {
+pub(crate) async fn drain_wave(
+    mut set: JoinSet<Result<(), ServerError>>,
+) -> Result<(), ServerError> {
     while let Some(res) = set.join_next().await {
         match res {
             Ok(Ok(())) => {}
@@ -949,32 +951,21 @@ pub(crate) async fn reconcile_cluster_role<C: RkClient>(
     )))
 }
 
-fn build_recreated_binding(
-    existing: &ClusterRoleBinding,
-    desired: &ClusterRoleBinding,
-    merged_subjects: Vec<Subject>,
-) -> ClusterRoleBinding {
-    let mut labels = existing.metadata.labels.clone().unwrap_or_default();
-    if let Some(desired_labels) = &desired.metadata.labels {
-        for (k, v) in desired_labels {
-            labels.insert(k.clone(), v.clone());
-        }
-    }
-    let mut annotations = existing.metadata.annotations.clone().unwrap_or_default();
-    if let Some(desired_annotations) = &desired.metadata.annotations {
-        for (k, v) in desired_annotations {
-            annotations.insert(k.clone(), v.clone());
-        }
-    }
+/// The binding that replaces `desired`'s namesake when its `roleRef` differs:
+/// upstream `computeReconciledRoleBinding` (`reconcile_rolebindings.go`) uses
+/// the expected binding IN FULL (its subjects, labels and annotations only).
+/// The displaced binding's subjects never inherit the new role (F-041): a
+/// subject bound to some other role must not gain the controller's grant.
+fn build_recreated_binding(desired: &ClusterRoleBinding) -> ClusterRoleBinding {
     ClusterRoleBinding {
         type_meta: ClusterRoleBinding::type_meta(),
         metadata: ObjectMeta {
             name: desired.metadata.name.clone(),
-            labels: (!labels.is_empty()).then_some(labels),
-            annotations: (!annotations.is_empty()).then_some(annotations),
+            labels: desired.metadata.labels.clone(),
+            annotations: desired.metadata.annotations.clone(),
             ..ObjectMeta::default()
         },
-        subjects: merged_subjects,
+        subjects: desired.subjects.clone(),
         role_ref: desired.role_ref.clone(),
     }
 }
@@ -989,9 +980,9 @@ fn build_recreated_binding(
 /// * Present with matching `roleRef`: appends any missing desired subjects
 ///   (never removes existing subjects; guarded by `resourceVersion`).
 /// * Present with differing immutable `roleRef`: deletes with the observed
-///   `uid` + `resourceVersion` precondition and recreates with `desired`'s
-///   `roleRef` and `existing + missing desired` subjects (preserving existing
-///   custom labels/annotations).
+///   `uid` + `resourceVersion` precondition and recreates it as exactly
+///   `desired` (upstream: the expected binding in full). The displaced
+///   subjects are dropped, never granted the new role (F-041).
 ///
 /// # Errors
 /// [`ServerError`] on API failure or exhausted concurrent-update retries.
@@ -1073,7 +1064,7 @@ pub(crate) async fn reconcile_cluster_role_binding<C: RkClient>(
         }
 
         // `roleRef` is immutable in Kubernetes: recreate with a UID
-        // precondition, preserving existing subjects + missing desired subjects.
+        // precondition as exactly the desired binding (upstream; F-041).
         if existing.0.metadata.uid.is_empty() {
             return Err(err_bootstrap(format!(
                 "ClusterRoleBinding/{name} has no uid to guard roleRef recreation"
@@ -1093,7 +1084,7 @@ pub(crate) async fn reconcile_cluster_role_binding<C: RkClient>(
             }
         }
 
-        let recreated = build_recreated_binding(&existing.0, desired, merged_subjects);
+        let recreated = build_recreated_binding(desired);
         match client
             .create_typed(
                 ctx,
@@ -2641,6 +2632,12 @@ where
         }
     }
     drain_wave(wave3).await?;
+
+    // Wave 3a: the built-in CoreDNS add-on, created when absent on every
+    // start (`crate::coredns`; `--no-coredns` opts out).
+    if crate::coredns::enabled(config) {
+        crate::coredns::ensure(client, &ctx, config).await?;
+    }
 
     if needs_dra_pdb_migration && has_persisted_cluster_roles(store).await? {
         migrate_dra_pdb_controller_rbac(client, &ctx).await?;

@@ -8,7 +8,7 @@ Topology (all from the SHIPPED release binaries):
   * three voters `rustkube-server-single server --ha-cluster --disable-agent`
     sharing `ha-pki` cluster PKI + Raft peer mTLS, an `rk-crypto-kms` key,
     a bootstrap-token file (agent join) and production Raft timing (default
-    100 ms tick: 1-2 s election timeout); controller/scheduler Leases at
+    100 ms tick: 2-4 s election timeout); controller/scheduler Leases at
     3000/2000/500 ms;
   * one worker `rustkube agent --fake-runtime --bootstrap-kubeconfig ...`
     joined through a FOLLOWER (its CSR, Node and Lease writes are forwarded
@@ -57,6 +57,13 @@ Exit criteria (every one an explicit `check()`, identical under `python3 -O`):
      controller-manager and scheduler Leases have one holder agreed by all
      voters; the agent Node stayed `Ready` and its process alive.
   6. Clean SIGTERM teardown: every voter exits 0.
+
+`--leader-kills N` (N >= 20) runs a failover-latency gate instead: three voters
+under the HTTPS API prober, N leader SIGKILLs (the killed voter restarts and
+rejoins before the next one), each failover timed up to
+`KILL_MEASURE_TIMEOUT_S` with the survivors' raft election events recorded per
+round; it fails unless every round elected a leader, p99 (nearest rank) failover
+< `FAILOVER_BUDGET_S`, no integrity violation and no split brain (F-053).
 """
 
 from __future__ import annotations
@@ -65,6 +72,7 @@ import argparse
 import base64
 import importlib.util
 import json
+import math
 import os
 import secrets
 import signal
@@ -99,6 +107,8 @@ shutdown_failures = ha.shutdown_failures
 skew_install = ha.skew_install
 
 GATE = "three-node-ha"
+#: `--leader-kills N` records against its own required RC gate (policy 18, supervisor 2026-12-08).
+LEADER_KILLS_GATE = "three-node-ha-leader-kills"
 KUBECTL_SLOT = "1.37"
 VOTER_IDS = (1, 2, 3)
 WORKER_NODE = "rk-ha-worker"
@@ -326,6 +336,77 @@ def integrity_violations(window: dict[str, Any] | None) -> list[dict[str, Any]]:
     if window is None:
         return []
     return [f for f in window["failures"] if str(f.get("kind", "")).endswith(STALE_READ)]
+
+# ---------------------------------------------------------------------------
+# Leader-kill loop (`--leader-kills N`): failover-latency distribution gate
+# ---------------------------------------------------------------------------
+
+#: Per-round measurement ceiling: a failover slower than the budget is still
+#: timed (up to this) so the distribution, not just "failed", is reported.
+KILL_MEASURE_TIMEOUT_S = 20.0
+#: Fewest kills a `--leader-kills` run accepts: a p99 over fewer rounds is noise.
+MIN_LEADER_KILLS = 20
+#: Raft events kept per round in the report (election forensics): transitions and
+#: slow WAL batches (a vote is sent only once durable).
+ELECTION_EVENTS = ("pre_vote_started", "election_started", "leader_elected", "leader_changed", "wal_slow_persist")
+
+
+def nearest_rank(values: list[float], q: float) -> float:
+    """Nearest-rank percentile (`q` in (0, 1]): the smallest value with at least
+    `q` of the samples at or below it. For n <= 100, p99 is the maximum."""
+    check(bool(values), "percentile of an empty sample")
+    check(0.0 < q <= 1.0, f"percentile {q} outside (0, 1]")
+    xs = sorted(values)
+    rank = max(1, math.ceil(q * len(xs) - 1e-9))
+    return xs[min(rank, len(xs)) - 1]
+
+
+def failover_summary(seconds: list[float]) -> dict[str, Any]:
+    """p50 / p99 / max (and n) of per-kill failover times, in seconds."""
+    return {
+        "n": len(seconds),
+        "p50": round(nearest_rank(seconds, 0.50), 3),
+        "p99": round(nearest_rank(seconds, 0.99), 3),
+        "max": round(max(seconds), 3),
+    }
+
+
+def leader_kill_problems(rounds: list[dict[str, Any]], wanted: int, budget: float = FAILOVER_BUDGET_S) -> list[str]:
+    """Verdict of a leader-kill loop: every round elected a new leader, the run has
+    `wanted` (>= MIN_LEADER_KILLS) rounds and p99 failover < `budget`."""
+    problems: list[str] = []
+    if wanted < MIN_LEADER_KILLS:
+        problems.append(f"--leader-kills {wanted} < {MIN_LEADER_KILLS}: p99 would be noise")
+    if len(rounds) != wanted:
+        problems.append(f"ran {len(rounds)} of {wanted} leader kills")
+    stuck = [r["round"] for r in rounds if r.get("failover_s") is None]
+    if stuck:
+        problems.append(f"no new leader within {KILL_MEASURE_TIMEOUT_S}s in rounds {stuck}")
+    times = [float(r["failover_s"]) for r in rounds if r.get("failover_s") is not None]
+    if times:
+        s = failover_summary(times)
+        if s["p99"] >= budget:
+            problems.append(f"p99 failover {s['p99']}s >= budget {budget}s (p50 {s['p50']}s, max {s['max']}s, n={s['n']})")
+    return problems
+
+
+def parse_raft_events(text: str) -> list[dict[str, Any]]:
+    """`component=raft` election transitions (and slow WAL batches) of a voter log, as
+    compact dicts (`event`, `node_id`, `reason`, terms, `idle_ms`, `votes`, `fsync_ms`)."""
+    out: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        if "component=raft" not in line:
+            continue
+        kv = dict(tok.split("=", 1) for tok in line.split() if "=" in tok)
+        if kv.get("event") not in ELECTION_EVENTS:
+            continue
+        ev: dict[str, Any] = {k: kv[k] for k in ("event", "reason", "votes", "hard_state") if k in kv}
+        for k in ("node_id", "old_term", "new_term", "idle_ms", "elapsed_ms", "fsync_ms"):
+            if k in kv and kv[k].isdigit():
+                ev[k] = int(kv[k])
+        out.append(ev)
+    return out
+
 
 
 def assess_window(
@@ -1020,6 +1101,114 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
         report["ok"] = True
 
 
+def _log_offsets(c: Cluster) -> dict[int, int]:
+    out: dict[int, int] = {}
+    for vid in VOTER_IDS:
+        try:
+            out[vid] = (c.root / f"node-{vid}.log").stat().st_size
+        except OSError:
+            out[vid] = 0
+    return out
+
+
+def _log_since(c: Cluster, vid: int, offset: int) -> str:
+    try:
+        with open(c.root / f"node-{vid}.log", "rb") as f:
+            f.seek(offset)
+            return f.read().decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def run_leader_kills(args: argparse.Namespace, report: dict[str, Any]) -> None:
+    """`--leader-kills N`: three voters under the HTTPS API prober; N times SIGKILL
+    the leader, time the next leader of a higher term among the survivors (up to
+    `KILL_MEASURE_TIMEOUT_S`), restart the killed voter and wait for it to rejoin.
+    Fails unless every round elected a leader and p99 failover < FAILOVER_BUDGET_S;
+    integrity and split-brain checks as in the main gate."""
+    wanted = int(args.leader_kills)
+    check(wanted >= MIN_LEADER_KILLS, f"--leader-kills must be >= {MIN_LEADER_KILLS}")
+    bin_dir = Path(args.bin_dir or os.environ.get("RK_THREE_NODE_HA_BIN_DIR") or REPO_ROOT / "target" / "release")
+    binary = bin_dir / "rustkube-server-single"
+    check(binary.is_file() and os.access(binary, os.X_OK), f"missing executable release binary: {binary}")
+    report.update({"mode": "leader-kills", "binary": str(binary), "budget_s": FAILOVER_BUDGET_S})
+    rounds: list[dict[str, Any]] = []
+    report["rounds"] = rounds
+    with tempfile.TemporaryDirectory(prefix="rk-three-node-ha-kills-") as tmp:
+        c = Cluster(Path(tmp), binary, binary, None)
+        checks_passed = False
+        try:
+            c.kms_key.write_bytes(os.urandom(32))
+            os.chmod(c.kms_key, 0o600)
+            fd = os.open(c.token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(f"# {GATE}\n{make_bootstrap_token()}\n")
+            pki = subprocess.run([str(binary), "ha-pki", "--out", str(c.pki_dir), "--voters", "1,2,3"], capture_output=True, text=True, check=False)
+            check(pki.returncode == 0, f"ha-pki failed: {pki.stderr}")
+            for vid in VOTER_IDS:
+                c.spawn_voter(vid, binary)
+            c.ssl_ctx = build_ssl_context(c.pki_dir)
+            for vid in VOTER_IDS:
+                c.wait_ready(vid)
+                c.set_up(vid, True)
+            for target, name in ((c.api_prober, "api"), (c.raft_monitor, "raft")):
+                t = threading.Thread(target=target, name=f"{GATE}-{name}", daemon=True)
+                t.start()
+                c.threads.append(t)
+            time.sleep(2.0)
+            for i in range(1, wanted + 1):
+                deadline = time.monotonic() + READY_TIMEOUT_S
+                killed, term = 0, 0
+                while time.monotonic() < deadline:
+                    killed, term = c.leader_among(list(VOTER_IDS))
+                    if killed:
+                        break
+                    time.sleep(0.1)
+                check(killed in VOTER_IDS, f"round {i}: no leader before the kill")
+                survivors = [v for v in VOTER_IDS if v != killed]
+                offsets = _log_offsets(c)
+                # Vary the kill's phase against the heartbeat / election clocks.
+                time.sleep(secrets.randbelow(300) / 1000.0)
+                c.set_up(killed, False)
+                t_kill = time.monotonic()
+                kill_pgroup_sigkill(c.procs[killed])
+                rec: dict[str, Any] = {"round": i, "killed": killed, "old_term": term}
+                try:
+                    new_leader, new_term, failover_s = c.wait_new_leader(survivors, term, t_kill, KILL_MEASURE_TIMEOUT_S)
+                    rec.update({"new_leader": new_leader, "new_term": new_term, "failover_s": failover_s})
+                except GateError:
+                    rec["failover_s"] = None
+                time.sleep(0.3)
+                rec["events"] = {str(v): parse_raft_events(_log_since(c, v, offsets[v])) for v in survivors}
+                rounds.append(rec)
+                log(f"leader-kill {i}/{wanted}: killed {killed} term {term} -> {rec.get('new_leader')} term {rec.get('new_term')} in {rec['failover_s']}s")
+                c.spawn_voter(killed, binary)
+                rec["rejoin_ready_s"] = c.wait_ready(killed)
+                c.set_up(killed, True)
+                time.sleep(SETTLE_S)
+            c.stop_load()
+            times = [float(r["failover_s"]) for r in rounds if r.get("failover_s") is not None]
+            if times:
+                report["failover"] = failover_summary(times)
+            whole = c.api_log.window(0.0, time.monotonic())
+            report["api"] = whole | {"retries": c.api_log.retries}
+            bad = integrity_violations(whole)
+            check(not bad, f"{len(bad)} api integrity violations during the leader kills: {bad[:5]}")
+            sb = split_brain_terms(c.samples)
+            check(not sb, f"SPLIT BRAIN: several leaders in one term: {sb}")
+            problems = leader_kill_problems(rounds, wanted)
+            check(not problems, "; ".join(problems))
+            checks_passed = True
+        finally:
+            c.stop_load()
+            shutdown = {vid: terminate_pgroup(p, SIGTERM_GRACE_S) for vid, p in sorted(c.procs.items())}
+            report["shutdown"] = {str(k): v for k, v in shutdown.items()}
+            c.close_logs()
+            if not checks_passed:
+                report["log_tails"] = c.log_tails()
+        report["ok"] = True
+
+
 # ---------------------------------------------------------------------------
 # Self-test + entry point
 # ---------------------------------------------------------------------------
@@ -1045,6 +1234,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--rc", help="Policy-18 RC manifest.json: verify staged binaries and record result")
     p.add_argument("--no-download", action="store_true", help="Fail if the pinned kubectl is not cached")
     p.add_argument("--self-test", action="store_true", help="Run the offline self-test and exit")
+    p.add_argument(
+        "--leader-kills",
+        type=int,
+        metavar="N",
+        help=f"Instead of the gate: SIGKILL the leader N (>= {MIN_LEADER_KILLS}) times and require p99 failover < {FAILOVER_BUDGET_S}s",
+    )
     return p.parse_args(argv)
 
 
@@ -1060,7 +1255,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     report: dict[str, Any] = {"gate": GATE, "ok": False, "checks": {}}
     try:
-        run_live_gate(args, report)
+        if args.leader_kills is not None:
+            run_leader_kills(args, report)
+        else:
+            run_live_gate(args, report)
     except GateError as e:
         report["ok"] = False
         report["error"] = str(e)
@@ -1071,7 +1269,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             _load_rc_hook().record_rc(
                 args.rc,
-                GATE,
+                LEADER_KILLS_GATE if args.leader_kills is not None else GATE,
                 "PASS" if report.get("ok") else "FAIL",
                 str(args.report_out or "stdout"),
                 counts_for_gate=bool(report.get("ok")),

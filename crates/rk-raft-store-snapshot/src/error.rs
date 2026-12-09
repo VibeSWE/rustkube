@@ -166,6 +166,16 @@ pub(crate) fn wal_store_err(what: &str, e: &rk_wal::WalError) -> Error {
 }
 
 impl Error {
+    /// An error of `kind` built by a caller that layers its own refusals on the
+    /// library's (e.g. the CLI's encryption precheck before `seed_ha`), so they share
+    /// the exit codes and JSON shape.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
+        err(kind, detail)
+    }
+
     /// The category.
     #[must_use]
     pub fn kind(&self) -> ErrorKind {

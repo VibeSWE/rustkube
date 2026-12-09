@@ -13,6 +13,8 @@
 //! * `core/v1`:
 //!   - `POST /api/v1/namespaces/{ns}/serviceaccounts/{name}/token`
 
+use std::sync::Arc;
+
 use rk_admission::AdmissionObject;
 use rk_api_authentication::{
     SelfSubjectReview, TokenRequest, TokenReview, TokenReviewStatus, UserInfo,
@@ -32,8 +34,7 @@ use rk_store_api::KvStore;
 use rk_wire::{EndpointKind, RequestInfo, Verb};
 
 use crate::auth::{
-    AuthzAttributes, AuthzBridge, BoundObjectSource, BoundObjects, bound_record, check,
-    peek_bound_claims,
+    AuthzAttributes, AuthzBridge, BoundObjects, bound_record, check, finish_with_live_bound_objects,
 };
 use crate::error::{ApiError, ApiResult, gr};
 use crate::pipeline::{ApiPipeline, TokenReviewer, WriteOpts};
@@ -362,20 +363,21 @@ where
         &self,
         mut review: TokenReview,
     ) -> ApiResult<TokenReview> {
-        if let Some(chain) = self.token_authenticator() {
-            let bearer = format!("Bearer {}", review.spec.token);
-            let bound = match peek_bound_claims(Some(&bearer)) {
-                Some(claims) => self.prefetch(&claims).await?,
-                None => BoundObjects::default(),
-            };
-            Ok(chain.handle_token_review(&review, &bound, &SystemClock))
-        } else if let Some(issuer) = &self.token_issuer {
-            let bearer = format!("Bearer {}", review.spec.token);
-            let bound = match peek_bound_claims(Some(&bearer)) {
-                Some(claims) => self.prefetch(&claims).await?,
-                None => BoundObjects::default(),
-            };
-            Ok(issuer.handle_token_review(&review, &bound, &SystemClock))
+        // Bound objects are read only for a signature-verified token, and a
+        // storage failure is reported as a generic unauthenticated review. A
+        // ServiceAccount-only chain reviews exactly like
+        // `ServiceAccountTokenAuthenticator::handle_token_review`.
+        let chain = self.token_authenticator().or_else(|| {
+            self.token_issuer.as_ref().map(|issuer| {
+                Arc::new(
+                    rk_authn::AuthenticatorChain::new().with_service_account(Arc::clone(issuer)),
+                )
+            })
+        });
+        if let Some(chain) = chain {
+            let step = chain.token_review_begin(&review, &SystemClock);
+            let result = finish_with_live_bound_objects(&chain, self, step).await;
+            Ok(rk_authn::token_review_response(&review, result))
         } else {
             review.status = TokenReviewStatus {
                 authenticated: false,
@@ -1136,6 +1138,43 @@ pub(crate) mod tests {
             .with_group("system:serviceaccounts")
             .with_group("system:serviceaccounts:demo")
             .with_group("system:authenticated")
+    }
+
+    // F-089 forced interleaving: a SECOND publisher of the same `SnapshotStore`
+    // (the server's watch-fed RBAC syncer) that loaded its snapshot before the
+    // pipeline's RBAC write and publishes after the pipeline's post-write
+    // refresh must neither hide a grant nor restore a revoked one.
+    #[tokio::test]
+    async fn stale_second_publisher_never_regresses_pipeline_rbac_writes() {
+        let pipe = build_pipeline().await;
+        let store = Arc::clone(pipe.rbac_store.as_ref().expect("rbac store"));
+        let admin = Identity::new("admin")
+            .with_group("system:masters")
+            .with_group("system:authenticated");
+        let get = async |id: &Identity| {
+            pipe.handle(&get_json("/api/v1/namespaces/demo/configmaps", id))
+                .await
+                .into_response()
+                .expect("resp")
+                .code
+        };
+
+        // Syncer pass loaded before the grant commits...
+        let (pre_grant, pre_grant_rev) = pipe.rbac_snapshot_with_rev().await.expect("snap");
+        let sa_id = grant_cm_reader(&pipe, &admin).await;
+        // ...and publishes after the pipeline published the grant: discarded.
+        assert!(!store.store_at(Arc::new(pre_grant), pre_grant_rev.get()));
+        assert_eq!(get(&sa_id).await, 200, "grant visible on the next request");
+
+        // Same race on the security-relevant side: a revocation.
+        let (pre_revoke, pre_revoke_rev) = pipe.rbac_snapshot_with_rev().await.expect("snap");
+        let opts = WriteOpts::new(&admin, false);
+        Box::pin(pipe.delete::<RoleBinding>("demo", "reader-cm", &DeleteOptions::default(), &opts))
+            .await
+            .expect("delete rb");
+        assert!(!store.store_at(Arc::new(pre_revoke), pre_revoke_rev.get()));
+        assert_eq!(get(&sa_id).await, 403, "revoked grant never reappears");
+        assert!(store.revision() > Some(pre_revoke_rev.get()));
     }
 
     // P1-1 regression: publishing an older RBAC snapshot revision after a newer

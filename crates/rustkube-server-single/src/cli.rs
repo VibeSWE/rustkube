@@ -3,14 +3,14 @@
 //! `server --ha-voter` and the `ha-pki` peer-certificate generator.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{
     AgentJoin, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig, Ipv4Cidr, ManagedRuntime,
     RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
-use crate::error::{ServerError, err_config};
+use crate::error::{ErrorCode, ServerError, err_config};
 use crate::ha_voter::{
     DEFAULT_HA_WAL_SLOTS, DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, parse_initial_cluster,
 };
@@ -69,9 +69,21 @@ pub enum Command {
     Version,
 }
 
+/// Quick-start lines printed above [`USAGE`] by `--help`.
+pub const QUICKSTART: &str = "\
+Quick start (as root):
+  rustkube server                      one machine: API, controllers, kubelet and runtime
+  rustkube server --no-agent           control plane only (no kubelet / pods on this host)
+  rustkube server --fake-runtime       try the API without root (state under
+                                       ~/.local/share/rustkube; pods never really run)
+  then run the `next:` line it prints once ready
+Common: --data-dir, --node-name, --node-ip, --pod-cidr, --disable <LIST>, --error-format json
+
+";
+
 /// Usage summary printed for `--help`.
 pub const USAGE: &str = "\
-Usage: rustkube-server-single server --single-node [OPTIONS]
+Usage: rustkube-server-single server [--single-node] [OPTIONS]
        rustkube-server-single server --disable-agent [OPTIONS]
        rustkube-server-single server --ha-cluster --disable-agent --node-id <ID> --initial-cluster <SPEC> --pki-dir <DIR> [OPTIONS]
        rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA VOTER OPTIONS]
@@ -87,17 +99,25 @@ Offline Store Maintenance:
                                expected WAL segment is missing/mismatched)
 
 Options:
-  --single-node                Run single-node control plane + kubelet
+  --single-node                Run single-node control plane + kubelet (the default mode)
   --disable-agent              Control-plane only: skip kubelet, runtime, CNI, proxy, and local node
                                (mandatory with --ha-cluster)
-  --data-dir <PATH>            Data root (default: /var/lib/rustkube)
+  --no-agent                   Same as --disable-agent
+  --disable <LIST>             Turn off built-in components, comma-separated / repeatable:
+                               agent, proxy, controllers, metrics, metrics-api, csi, aggregation,
+                               coredns, default-cni
+  --data-dir <PATH>            Data root (default: /var/lib/rustkube as root, else
+                               ~/.local/share/rustkube)
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
-  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 127.0.0.1:6443)
+  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
+                               a real runtime so pods reach the API, else 127.0.0.1:6443)
   --advertise-host <HOST>      Host written into admin.kubeconfig server URL
   --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
   --no-metrics                 Disable dedicated metrics listener
-  --node-name <NAME>           Kubernetes Node name (default: rustkube-node)
-  --node-ip <IP>               Node InternalIP (default: 127.0.0.1)
+  --node-name <NAME>           Kubernetes Node name (default: the host name with a real runtime,
+                               else rustkube-node)
+  --node-ip <IP>               Node InternalIP (default: the default-route address with a real
+                               runtime, else 127.0.0.1)
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
                                logs, exec, attach, port-forward and nodes/proxy to
                                the API server (default: 0 = ephemeral; upstream uses 10250)
@@ -115,6 +135,8 @@ Options:
   --resolv-conf <PATH>         Host resolv.conf for dnsPolicy=Default (default: /etc/resolv.conf)
   --no-controllers             Disable in-process rk-controller-manager core controllers
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
+  --no-coredns                 Do not create the built-in CoreDNS add-on (kube-system/coredns
+                               + Service kube-dns at --cluster-dns), e.g. to deploy your own DNS
   --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
                                socket-LB fast path over nftables; falls back to nftables
                                when BPF is unavailable)
@@ -140,15 +162,21 @@ Options:
                                --spawn-runtime its directory must be a dedicated 0700 dir
   --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
   --spawn-runtime              Start and own rustkube-anchor + rustkube-rt (stopped, with
-                               every container, on shutdown)
+                               every container, on shutdown); the default unless
+                               --runtime-socket, --fake-runtime or --cri-endpoint is given
+                               (--spawn-runtime=false to use an external runtime)
   --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
   --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); with
                                --spawn-runtime the server creates and owns
                                <PATH>/rk-managed-<pid>-<nonce> for its pods; with an external
                                --runtime-socket runtime, that runtime's --cgroup-parent (read
                                by the built-in metrics.k8s.io for container usage)
-  --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d)
-  --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin)
+  --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d; when it has no
+                               config and ptp, host-local and portmap are installed, the server
+                               writes and uses <data-dir>/cni/net.d/10-rustkube.conflist)
+  --no-default-cni             Never write that default CNI config
+  --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin, then the
+                               distro dirs /usr/libexec/cni and /usr/lib/cni for the default config)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
   --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
                                memory.available<100Mi,nodefs.available<10%,
@@ -180,6 +208,14 @@ Options:
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
   --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
+  --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
+                               and list continues from it never get 410 (default: 75s,
+                               capped at --compaction-retention; also `--ha-voter`)
+  --history-soft-mib <N>       MVCC history soft byte cap (default: 64)
+  --history-soft-events <N>    MVCC history soft revision cap (default: 65536)
+  --history-hard-mib <N>       MVCC history hard byte cap, regardless of age (default: 512)
+  --history-hard-events <N>    MVCC history hard revision cap, regardless of age
+                               (default: 1048576)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
@@ -252,6 +288,15 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
   --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
   --fault-wal-stall-file <PATH>
                                Chaos hook: durable WAL writes block while PATH exists
+  --fault-rbac-publish-delay-ms <N>
+                               Chaos hook: HA RBAC syncer publishes snapshots N ms late
+  --config <FILE>              Read flags from a YAML file (keys are flag names without --;
+                               default: RUSTKUBE_CONFIG, else /etc/rustkube/config.yaml if
+                               present); command-line flags override it
+  --error-format <text|json>   Startup errors as text (default) or one JSON line on stderr
+                               with code/cause/fix (also RUSTKUBE_ERROR_FORMAT=json)
+  --no-preflight               Skip the host checks (privileges, ports, data dir, runtime,
+                               CNI) that run before startup
   -V, --version                Show version
 ";
 
@@ -264,6 +309,235 @@ CRI runtime (opt-in `cri` build):
   --cri-staging-root <PATH>    Kubelet-owned dir where non-private volumes are staged for the
                                CRI runtime (default: /run/rustkube/cri-staging)
 ";
+
+/// Every `--flag` named in [`USAGE`] (plus [`CRI_USAGE`] in a `cri` build),
+/// in order of first appearance.
+fn known_flags() -> Vec<&'static str> {
+    #[cfg(feature = "cri")]
+    let texts = [USAGE, CRI_USAGE];
+    #[cfg(not(feature = "cri"))]
+    let texts = [USAGE];
+    let mut out: Vec<&'static str> = Vec::new();
+    for text in texts {
+        for (start, _) in text.match_indices("--") {
+            let rest = text.get(start..).unwrap_or_default();
+            let end = rest
+                .char_indices()
+                .skip(2)
+                .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '-'))
+                .map_or(rest.len(), |(i, _)| i);
+            let flag = rest.get(..end).unwrap_or_default();
+            if flag.len() > 3 && !out.contains(&flag) {
+                out.push(flag);
+            }
+        }
+    }
+    out
+}
+
+/// Levenshtein distance (ASCII flags only; tiny inputs).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b = b.as_bytes();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.bytes().enumerate() {
+        let mut cur = Vec::with_capacity(b.len() + 1);
+        cur.push(i + 1);
+        for (j, &cb) in b.iter().enumerate() {
+            let sub = prev
+                .get(j)
+                .copied()
+                .unwrap_or(usize::MAX)
+                .saturating_add(usize::from(ca != cb));
+            let del = prev
+                .get(j + 1)
+                .copied()
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            let ins = cur.get(j).copied().unwrap_or(usize::MAX).saturating_add(1);
+            cur.push(sub.min(del).min(ins));
+        }
+        prev = cur;
+    }
+    prev.last().copied().unwrap_or(usize::MAX)
+}
+
+/// The documented flag closest to `flag` (a unique prefix match, else the
+/// nearest within a typo budget), for "did you mean" hints.
+#[must_use]
+pub fn suggest_flag(flag: &str) -> Option<&'static str> {
+    let known = known_flags();
+    let prefixed: Vec<&'static str> = known
+        .iter()
+        .copied()
+        .filter(|k| flag.len() > 4 && k.starts_with(flag))
+        .collect();
+    if let [only] = prefixed.as_slice() {
+        return Some(only);
+    }
+    let budget = (flag.len() / 4).clamp(1, 3);
+    known
+        .into_iter()
+        .map(|k| (edit_distance(flag, k), k))
+        .filter(|&(d, _)| d <= budget)
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, k)| k)
+}
+
+/// `true` when `flag` is documented in the usage text.
+pub(crate) fn is_known_flag(flag: &str) -> bool {
+    known_flags().contains(&flag)
+}
+
+/// An unknown-flag usage error for `flag`, with a "did you mean" hint.
+#[cold]
+#[inline(never)]
+fn err_unknown_flag(flag: &str) -> ServerError {
+    let hint = suggest_flag(flag).map_or_else(String::new, |s| format!("; did you mean {s}?"));
+    err_config(format!("unrecognized flag {flag:?}{hint}")).with_code(ErrorCode::UnknownFlag)
+}
+
+/// Components `--disable` can turn off.
+pub const DISABLE_ITEMS: [&str; 9] = [
+    "agent",
+    "proxy",
+    "controllers",
+    "metrics",
+    "metrics-api",
+    "csi",
+    "aggregation",
+    "coredns",
+    "default-cni",
+];
+
+/// Applies one `--disable` item.
+fn apply_disable(state: &mut ParseState, item: &str) -> Result<(), ServerError> {
+    let cfg = &mut state.cfg;
+    match item {
+        "agent" => cfg.disable_agent = true,
+        "proxy" => cfg.enable_proxy = false,
+        "controllers" => cfg.enable_controllers = false,
+        "metrics" => cfg.metrics_bind_addr = None,
+        "metrics-api" => cfg.enable_metrics_api = false,
+        "csi" => cfg.local_csi = false,
+        "aggregation" => cfg.enable_aggregation = false,
+        "coredns" => cfg.coredns = false,
+        "default-cni" => cfg.cni.default_config = false,
+        other => {
+            let near = DISABLE_ITEMS
+                .iter()
+                .copied()
+                .map(|k| (edit_distance(other, k), k))
+                .filter(|&(d, _)| d <= 2)
+                .min_by_key(|&(d, _)| d)
+                .map_or_else(String::new, |(_, k)| format!("; did you mean {k}?"));
+            return Err(err_config(format!(
+                "unknown --disable item {other:?}{near} (valid: {})",
+                DISABLE_ITEMS.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Quick-start defaults for flags the user did not give (`seen`):
+/// no mode flag means `--single-node`; a single node on a real runtime
+/// starts and owns its runtime (`--spawn-runtime`) unless an external
+/// `--runtime-socket` / `--cri-endpoint` / `--fake-runtime` is chosen, and
+/// is named after the host and addressed by its default-route IP.
+fn apply_quickstart_defaults(
+    state: &mut ParseState,
+    seen: &[&str],
+    spawn_runtime: &mut bool,
+    reseal: bool,
+) {
+    let given = |f: &str| seen.contains(&f);
+    if !given("--data-dir") {
+        if let Some(dir) = user_data_dir() {
+            state.cfg.data_dir = dir;
+        }
+    }
+    let ha_mode = state.ha_cluster || state.ha_touched;
+    if !state.single_node && !ha_mode && !state.cfg.disable_agent && !given("--single-node") {
+        state.single_node = true;
+    }
+    let real_node = !state.cfg.disable_agent && !state.fake_runtime;
+    if !real_node || reseal {
+        return;
+    }
+    if !given("--spawn-runtime") && !state.runtime_socket_set && state.cri_endpoint.is_none() {
+        *spawn_runtime = true;
+    }
+    if !given("--node-name") {
+        if let Some(name) = host_node_name() {
+            state.cfg.node_name = name;
+        }
+    }
+    if !given("--node-ip") {
+        if let Some(ip) = default_route_ip() {
+            state.cfg.node_ip = ip;
+        }
+    }
+    // Pods reach the API through the `kubernetes` Service, whose endpoint is
+    // this node's IP: a loopback-only listener would leave it empty and
+    // in-cluster clients (CoreDNS first) could never sync. Like k3s, a real
+    // node listens on all interfaces; admin.kubeconfig still uses 127.0.0.1.
+    if !given("--bind-addr") {
+        state.cfg.bind_addr = QUICKSTART_BIND_ADDR;
+    }
+}
+
+/// API listen address of a real node when `--bind-addr` is not given.
+const QUICKSTART_BIND_ADDR: SocketAddr =
+    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 6443);
+
+/// For a non-root user, `$XDG_DATA_HOME/rustkube` (else
+/// `~/.local/share/rustkube`) instead of the root-only default data dir.
+fn user_data_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    if rustix::process::geteuid().is_root() {
+        return None;
+    }
+    let xdg = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let base = xdg.or_else(|| {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|h| h.join(".local").join("share"))
+    })?;
+    Some(base.join("rustkube"))
+}
+
+/// This host's name as a valid Node name (lowercase DNS-1123 subdomain),
+/// or `None` when it is unreadable or not a valid name.
+fn host_node_name() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    node_name_from_hostname(&raw)
+}
+
+fn node_name_from_hostname(raw: &str) -> Option<String> {
+    let name = raw.trim().to_ascii_lowercase();
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    (!name.is_empty() && name.len() <= 253 && name != "localhost" && name.split('.').all(label_ok))
+        .then_some(name)
+}
+
+/// The source address the kernel would use for the default route (a UDP
+/// `connect`, which sends nothing), or `None` without a default route.
+fn default_route_ip() -> Option<IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // TEST-NET-1 (RFC 5737): never answered; only routing is consulted.
+    sock.connect("192.0.2.1:9").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
 
 struct ParseState {
     cfg: ServerConfig,
@@ -358,11 +632,33 @@ fn extend_csv(
     Ok(())
 }
 
+/// `--history-*` (F-075), shared by `server` and `server --ha-voter`.
+fn apply_history_flag(
+    h: &mut crate::history::HistoryBudget,
+    flag: &str,
+    value: &str,
+) -> Option<Result<(), ServerError>> {
+    let slot = match flag {
+        "--history-min-age" => {
+            return Some(parse_duration(flag, value).map(|d| h.min_age = d));
+        }
+        "--history-soft-mib" => &mut h.soft_mib,
+        "--history-soft-events" => &mut h.soft_events,
+        "--history-hard-mib" => &mut h.hard_mib,
+        "--history-hard-events" => &mut h.hard_events,
+        _ => return None,
+    };
+    Some(parse_num(flag, value).map(|v| *slot = v))
+}
+
 fn apply_extra_flag(
     cfg: &mut ServerConfig,
     flag: &str,
     value: &str,
 ) -> Option<Result<(), ServerError>> {
+    if let Some(res) = apply_history_flag(&mut cfg.history, flag, value) {
+        return Some(res);
+    }
     match flag {
         "--psa-exempt-usernames" => {
             Some(extend_csv(&mut cfg.psa_exemptions.usernames, flag, value))
@@ -470,6 +766,11 @@ fn apply_ha_cluster_flag(
             state.ha_touched = true;
             state.ha_cfg.fault_wal_stall_file = Some(PathBuf::from(value));
         }
+        "--fault-rbac-publish-delay-ms" => {
+            state.ha_touched = true;
+            state.ha_cfg.fault_rbac_publish_delay =
+                Some(std::time::Duration::from_millis(parse_num(flag, value)?));
+        }
         "--leader-elect-lease-duration-ms" => {
             state.ha_touched = true;
             state.ha_cfg.lease_duration = std::time::Duration::from_millis(parse_num(flag, value)?);
@@ -518,13 +819,57 @@ fn apply_eviction_flag(
     Ok(true)
 }
 
+/// Container runtime, CNI and registry flags; `false` when `flag` is none of them.
+fn apply_runtime_flag(state: &mut ParseState, flag: &str, value: &str) -> bool {
+    match flag {
+        "--runtime-socket" => {
+            state.runtime_socket = PathBuf::from(value);
+            state.runtime_socket_set = true;
+        }
+        "--cri-endpoint" => state.cri_endpoint = Some(PathBuf::from(value)),
+        "--cri-staging-root" => state.cri_staging_root = Some(PathBuf::from(value)),
+        "--runtime-bin-dir" => managed(state).bin_dir = Some(PathBuf::from(value)),
+        "--rt-cgroup-parent" => state.rt_cgroup_parent = Some(PathBuf::from(value)),
+        "--cni-conf-dir" => {
+            state.cfg.cni.conf_dir = PathBuf::from(value);
+            state.cfg.cni.default_config = false;
+        }
+        "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
+        "--insecure-registry" => state.cfg.insecure_registries.push(value.to_owned()),
+        _ => return false,
+    }
+    true
+}
+
+/// Plain boolean [`ServerConfig`] switches (`--flag[=BOOL]`, last wins).
+fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
+    let set: fn(&mut ServerConfig, bool) = match flag {
+        "--disable-agent" | "--no-agent" => |c, on| c.disable_agent = on,
+        "--no-controllers" => |c, on| c.enable_controllers = !on,
+        "--no-proxy" => |c, on| c.enable_proxy = !on,
+        "--no-coredns" => |c, on| c.coredns = !on,
+        "--enable-metrics-api" => |c, on| c.enable_metrics_api = on,
+        "--no-metrics-api" => |c, on| c.enable_metrics_api = !on,
+        "--no-aggregation" => |c, on| c.enable_aggregation = !on,
+        "--allow-volatile-wal" => |c, on| c.wal.allow_volatile = on,
+        "--anonymous-auth" => |c, on| c.anonymous_auth = on,
+        "--allow-insecure-apiservice-tls" => |c, on| c.allow_insecure_apiservice_tls = on,
+        "--no-local-csi" => |c, on| c.local_csi = !on,
+        "--adopt-k3s-local-path" => |c, on| c.adopt_k3s_local_path = on,
+        _ => return None,
+    };
+    Some(set)
+}
+
 fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), ServerError> {
     if let Some(res) = apply_extra_flag(&mut state.cfg, flag, &value) {
         return res;
     }
-    if apply_ha_cluster_flag(state, flag, &value)?
+    if apply_runtime_flag(state, flag, &value)
+        || apply_ha_cluster_flag(state, flag, &value)?
         || apply_eviction_flag(&mut state.eviction, flag, &value)?
         || apply_node_resource_flag(state, flag, &value)?
+        || apply_ux_flag(state, flag, &value)?
     {
         return Ok(());
     }
@@ -578,22 +923,12 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--cluster-domain" => state.cfg.cluster_domain = value,
         "--resolv-conf" => state.cfg.resolv_conf = PathBuf::from(value),
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
-        "--runtime-socket" => {
-            state.runtime_socket = PathBuf::from(value);
-            state.runtime_socket_set = true;
-        }
-        "--cri-endpoint" => state.cri_endpoint = Some(PathBuf::from(value)),
-        "--cri-staging-root" => state.cri_staging_root = Some(PathBuf::from(value)),
-        "--runtime-bin-dir" => managed(state).bin_dir = Some(PathBuf::from(value)),
-        "--rt-cgroup-parent" => state.rt_cgroup_parent = Some(PathBuf::from(value)),
-        "--cni-conf-dir" => state.cfg.cni.conf_dir = PathBuf::from(value),
-        "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
-        "--insecure-registry" => state.cfg.insecure_registries.push(value),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
         "--audit-capacity" => {
             state.cfg.audit_capacity = value
                 .parse::<usize>()
                 .map_err(|e| err_config(format!("invalid --audit-capacity {value:?}: {e}")))?;
+            state.cfg.audit_ring = true;
         }
         "--wal-segment-mib" => {
             let mib: u64 = value
@@ -634,9 +969,31 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<u32>()
                 .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
         }
-        other => return Err(err_config(format!("unrecognized flag {other:?}"))),
+        other => return Err(err_unknown_flag(other)),
     }
     Ok(())
+}
+
+/// Quick-start / diagnostics value flags (`--disable`, `--error-format`);
+/// `false` when `flag` is neither.
+fn apply_ux_flag(state: &mut ParseState, flag: &str, value: &str) -> Result<bool, ServerError> {
+    match flag {
+        "--disable" => {
+            for item in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                apply_disable(state, item)?;
+            }
+        }
+        "--error-format" => {
+            // Consumed by `diagnose::OutputOptions::scan` before parsing.
+            if !matches!(value, "text" | "json") {
+                return Err(err_config(format!(
+                    "invalid --error-format {value:?} (expected `text` or `json`)"
+                )));
+            }
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
 }
 
 /// Parses a non-negative duration: `0`, bare seconds (`300`), or one or more
@@ -812,9 +1169,22 @@ where
         )));
     }
 
+    // Flags from `--config` / RUSTKUBE_CONFIG / /etc/rustkube/config.yaml
+    // come first, so the command line overrides them.
+    let env_config = std::env::var("RUSTKUBE_CONFIG").ok();
+    let items: Vec<String> = core::iter::once("server".to_owned())
+        .chain(crate::config_file::with_config_args(
+            items.get(1..).unwrap_or_default().to_vec(),
+            env_config.as_deref(),
+            Path::new(crate::config_file::DEFAULT_CONFIG_PATH),
+        )?)
+        .collect();
     let mut state = ParseState::new();
     let mut spawn_runtime = false;
+    // Flags given explicitly, so quick-start defaults never override them.
+    let mut seen: Vec<&str> = Vec::new();
     let mut no_metrics = false;
+    let mut default_cni = true;
     let mut reseal = false;
     let mut i = 1usize;
 
@@ -824,11 +1194,16 @@ where
             _ => (arg.as_str(), None),
         };
         let switch = || bool_switch(flag, inline_val);
+        seen.push(flag);
+        if let Some(set) = cfg_switch(flag) {
+            set(&mut state.cfg, switch()?);
+            i += 1;
+            continue;
+        }
         match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--single-node" => state.single_node = switch()?,
-            "--disable-agent" => state.cfg.disable_agent = switch()?,
             "--reseal-encryption-marker" => reseal = switch()?,
             "--ha-cluster" => {
                 let on = switch()?;
@@ -847,11 +1222,11 @@ where
                 };
             }
             "--no-metrics" => no_metrics = switch()?,
-            "--no-controllers" => state.cfg.enable_controllers = !switch()?,
-            "--no-proxy" => state.cfg.enable_proxy = !switch()?,
-            "--enable-metrics-api" => state.cfg.enable_metrics_api = switch()?,
-            "--no-metrics-api" => state.cfg.enable_metrics_api = !switch()?,
-            "--no-aggregation" => state.cfg.enable_aggregation = !switch()?,
+            // Consumed by `diagnose::OutputOptions::scan` before parsing.
+            "--no-preflight" => {
+                let _skip = switch()?;
+            }
+            "--no-default-cni" => default_cni = !switch()?,
             "--fake-runtime" => state.fake_runtime = switch()?,
             "--spawn-runtime" => spawn_runtime = switch()?,
             "--wal-fdatasync" => {
@@ -861,13 +1236,6 @@ where
                     ServerConfig::new(DEFAULT_DATA_DIR).wal.sync
                 };
             }
-            "--allow-volatile-wal" => state.cfg.wal.allow_volatile = switch()?,
-            "--anonymous-auth" => state.cfg.anonymous_auth = switch()?,
-            "--allow-insecure-apiservice-tls" => {
-                state.cfg.allow_insecure_apiservice_tls = switch()?;
-            }
-            "--no-local-csi" => state.cfg.local_csi = !switch()?,
-            "--adopt-k3s-local-path" => state.cfg.adopt_k3s_local_path = switch()?,
             "--enable-agent-join" => {
                 if switch()? {
                     let _join = state.cfg.agent_join.get_or_insert_with(AgentJoin::default);
@@ -876,39 +1244,63 @@ where
                 }
             }
             _ => {
-                let value = match inline_val {
-                    Some(v) => v.to_owned(),
-                    None => {
-                        i += 1;
-                        items
-                            .get(i)
-                            .cloned()
-                            .ok_or_else(|| err_config(format!("missing value for {flag}")))?
-                    }
-                };
+                let value = flag_value(&items, &mut i, flag, inline_val)?;
                 apply_flag(&mut state, flag, value)?;
             }
         }
         i += 1;
     }
 
+    apply_quickstart_defaults(&mut state, &seen, &mut spawn_runtime, reseal);
+    // An explicit `--cni-conf-dir` already cleared it.
+    state.cfg.cni.default_config &= default_cni;
     let cmd = finalize_server_state(state, no_metrics, spawn_runtime)?;
-    match cmd {
-        Command::RunSingleNode(cfg) if reseal => {
-            if cfg.kms.is_none() {
-                return Err(err_config(
-                    "--reseal-encryption-marker requires the cluster's KMS configuration (--kms-key-file / --kms-socket / --kms-config) with the NEW write key",
-                ));
-            }
-            if spawn_runtime {
-                return Err(err_config(
-                    "--reseal-encryption-marker never starts a runtime; drop --spawn-runtime",
-                ));
-            }
-            Ok(Command::ResealEncryptionMarker(cfg))
-        }
-        other => Ok(other),
+    if reseal {
+        return into_reseal(cmd, spawn_runtime);
     }
+    Ok(cmd)
+}
+
+/// The value of a value-taking `flag`: `inline_val` (`--flag=V`) or the next
+/// item (advancing `i`); a missing value names the flag, or says it is unknown.
+fn flag_value(
+    items: &[String],
+    i: &mut usize,
+    flag: &str,
+    inline_val: Option<&str>,
+) -> Result<String, ServerError> {
+    if let Some(v) = inline_val {
+        return Ok(v.to_owned());
+    }
+    *i += 1;
+    items.get(*i).cloned().ok_or_else(|| {
+        if is_known_flag(flag) {
+            err_config(format!(
+                "missing value for {flag} (write `{flag} VALUE` or `{flag}=VALUE`)"
+            ))
+            .with_code(ErrorCode::MissingFlagValue)
+        } else {
+            err_unknown_flag(flag)
+        }
+    })
+}
+
+/// `--reseal-encryption-marker`: a single-node config with KMS becomes the reseal command.
+fn into_reseal(cmd: Command, spawn_runtime: bool) -> Result<Command, ServerError> {
+    let Command::RunSingleNode(cfg) = cmd else {
+        return Ok(cmd);
+    };
+    if cfg.kms.is_none() {
+        return Err(err_config(
+            "--reseal-encryption-marker requires the cluster's KMS configuration (--kms-key-file / --kms-socket / --kms-config) with the NEW write key",
+        ));
+    }
+    if spawn_runtime {
+        return Err(err_config(
+            "--reseal-encryption-marker never starts a runtime; drop --spawn-runtime",
+        ));
+    }
+    Ok(Command::ResealEncryptionMarker(cfg))
 }
 
 fn finalize_server_state(
@@ -925,10 +1317,12 @@ fn finalize_server_state(
             "--single-node and HA cluster flags (--ha-cluster / --node-id / --initial-cluster) are mutually exclusive",
         ));
     }
+    // Only an explicit `--single-node=false` gets here without a mode.
     if !state.single_node && !ha_mode && !state.cfg.disable_agent {
         return Err(err_config(
-            "`server` requires `--single-node`, `--disable-agent`, `--ha-cluster` (with `--node-id` + `--initial-cluster`), or `--ha-voter`",
-        ));
+            "`--single-node=false` leaves `server` without a mode: drop it (one node is the default), or use `--no-agent` / `--ha-cluster` (with `--node-id` + `--initial-cluster`)",
+        )
+        .with_code(ErrorCode::MissingMode));
     }
     if ha_mode {
         if !state.wal_slots_explicit {
@@ -1083,6 +1477,9 @@ fn take_value(
 }
 
 fn apply_ha_flag(cfg: &mut HaVoterConfig, flag: &str, value: &str) -> Result<(), ServerError> {
+    if let Some(res) = apply_history_flag(&mut cfg.history, flag, value) {
+        return res;
+    }
     match flag {
         "--data-dir" => cfg.data_dir = PathBuf::from(value),
         "--node-id" => cfg.node_id = parse_num(flag, value)?,
@@ -1698,15 +2095,51 @@ mod tests {
         );
         assert_eq!(cfg.insecure_registries, ["127.0.0.1:5000"]);
 
-        // Defaults: external runtime, stock CNI dirs.
+        // Defaults: the server owns its runtime, stock CNI dirs.
         let Command::RunSingleNode(cfg) = parse_args(["server", "--single-node"]).unwrap() else {
             panic!("expected RunSingleNode");
         };
-        assert!(cfg.managed_runtime.is_none());
+        assert!(cfg.managed_runtime.is_some());
         assert_eq!(cfg.cni.bin_dirs, [PathBuf::from("/opt/cni/bin")]);
+        // An explicit external runtime is never replaced by a managed one.
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--runtime-socket", "/run/ext/rt.sock"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_none());
+        assert!(cfg.cni.default_config && cfg.coredns);
+        let flags = |v: &[&str]| {
+            let mut a = vec!["server", "--single-node"];
+            a.extend_from_slice(v);
+            match parse_args(a) {
+                Ok(Command::RunSingleNode(c)) => (c.cni.default_config, c.coredns),
+                other => panic!("expected RunSingleNode, got {other:?}"),
+            }
+        };
+        assert_eq!(flags(&["--no-default-cni"]), (false, true));
+        assert_eq!(
+            flags(&["--no-default-cni", "--no-default-cni=false"]),
+            (true, true)
+        );
+        assert_eq!(
+            flags(&["--cni-conf-dir=/etc/x", "--no-default-cni=false"]),
+            (false, true)
+        );
+        assert_eq!(flags(&["--no-coredns"]), (true, false));
+        assert!(USAGE.contains("--no-default-cni") && USAGE.contains("--no-coredns"));
 
         // Managed-runtime knobs without --spawn-runtime, and with the fake runtime.
-        assert!(parse_args(["server", "--single-node", "--runtime-bin-dir", "/x"]).is_err());
+        assert!(
+            parse_args([
+                "server",
+                "--single-node",
+                "--spawn-runtime=false",
+                "--runtime-bin-dir",
+                "/x"
+            ])
+            .is_err()
+        );
         assert!(
             parse_args([
                 "server",
@@ -1771,10 +2204,16 @@ mod tests {
             cfg.managed_runtime.map(|m| m.cgroup_parent),
             Some(PathBuf::from("/sys/fs/cgroup/custom/rt"))
         );
-        // Relative or `..` paths are refused.
+        // Relative or `..` paths are refused for an external runtime (a
+        // managed runtime takes a subtree name instead).
         for bad in ["custom/rt", "/sys/fs/cgroup/../rt", "../rt"] {
-            let err =
-                parse_args(["server", "--single-node", "--rt-cgroup-parent", bad]).unwrap_err();
+            let err = parse_args([
+                "server",
+                "--runtime-socket=/run/ext/rt.sock",
+                "--rt-cgroup-parent",
+                bad,
+            ])
+            .unwrap_err();
             assert!(err.message().contains("--rt-cgroup-parent"), "{bad}: {err}");
         }
     }
@@ -1914,9 +2353,157 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_single_node_flag() {
-        let err = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap_err();
-        assert!(err.message().contains("--single-node"));
+    fn no_mode_flag_means_single_node_with_quickstart_defaults() {
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!cfg.disable_agent);
+        assert!(cfg.managed_runtime.is_some());
+        // Pods must reach the API through the `kubernetes` Service.
+        assert_eq!(cfg.bind_addr, QUICKSTART_BIND_ADDR);
+        // Sandboxes keep the historical node identity and loopback listener.
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--fake-runtime"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_none());
+        assert_eq!(cfg.bind_addr, crate::config::DEFAULT_BIND_ADDR);
+        assert_eq!(cfg.node_name, crate::config::DEFAULT_NODE_NAME);
+        assert_eq!(cfg.node_ip, IpAddr::from([127, 0, 0, 1]));
+        // Explicit flags always win over the defaults.
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--node-name", "n1", "--node-ip", "10.0.0.9"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.node_name, "n1");
+        assert_eq!(cfg.node_ip, IpAddr::from([10, 0, 0, 9]));
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--bind-addr", "127.0.0.1:7443"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.bind_addr, "127.0.0.1:7443".parse().unwrap());
+        // Reseal never starts a runtime, so no default --spawn-runtime.
+        assert!(
+            parse_args([
+                "server",
+                "--reseal-encryption-marker",
+                "--kms-key-file",
+                "/k"
+            ])
+            .is_ok_and(|c| matches!(c, Command::ResealEncryptionMarker(_)))
+        );
+    }
+
+    #[test]
+    fn disable_list_and_no_agent_alias() {
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--disable",
+            "proxy,metrics",
+            "--disable=csi",
+            "--fake-runtime",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!cfg.enable_proxy && !cfg.local_csi && cfg.metrics_bind_addr.is_none());
+        assert!(cfg.enable_controllers && cfg.coredns && cfg.cni.default_config);
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--disable=coredns,default-cni", "--fake-runtime"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!cfg.coredns && !cfg.cni.default_config);
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--no-agent"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.disable_agent && cfg.managed_runtime.is_none());
+        let err = parse_args(["server", "--disable", "proxi"]).unwrap_err();
+        assert!(
+            err.message().contains("did you mean proxy?"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn hostname_to_node_name() {
+        assert_eq!(
+            node_name_from_hostname("Build-Box-07\n").as_deref(),
+            Some("build-box-07")
+        );
+        assert_eq!(
+            node_name_from_hostname("a.b.example").as_deref(),
+            Some("a.b.example")
+        );
+        assert_eq!(node_name_from_hostname("localhost"), None);
+        assert_eq!(node_name_from_hostname("bad_name"), None);
+        assert_eq!(node_name_from_hostname("-x"), None);
+        assert_eq!(node_name_from_hostname(""), None);
+    }
+
+    #[test]
+    fn unknown_flags_get_a_did_you_mean_hint_and_code() {
+        // A trailing misspelt switch used to read "missing value for --spawn-runtim".
+        let err = parse_args(["server", "--single-node", "--spawn-runtim"]).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UnknownFlag);
+        assert!(
+            err.message().contains("did you mean --spawn-runtime?"),
+            "{}",
+            err.message()
+        );
+        // A misspelt switch followed by another flag (its value slot swallowed it).
+        let err =
+            parse_args(["server", "--single-node", "--no-proxi", "--data-dir", "/x"]).unwrap_err();
+        assert!(
+            err.message().contains("did you mean --no-proxy?"),
+            "{}",
+            err.message()
+        );
+        let err = parse_args(["server", "--single-node", "--zzzzzzzz", "1"]).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UnknownFlag);
+        assert!(!err.message().contains("did you mean"), "{}", err.message());
+        assert_eq!(suggest_flag("--data-di"), Some("--data-dir"));
+        // Within the typo budget (len / 4): "--bind-adress" is 4 edits away.
+        assert_eq!(suggest_flag("--bind-addres"), Some("--bind-addr"));
+    }
+
+    #[test]
+    fn known_value_flag_without_value_says_how_to_pass_it() {
+        let err = parse_args(["server", "--single-node", "--data-dir"]).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::MissingFlagValue);
+        assert!(
+            err.message().contains("--data-dir=VALUE"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn output_flags_are_accepted_and_validated() {
+        assert!(matches!(
+            parse_args([
+                "server",
+                "--single-node",
+                "--error-format",
+                "json",
+                "--no-preflight"
+            ]),
+            Ok(Command::RunSingleNode(_))
+        ));
+        assert!(parse_args(["server", "--single-node", "--error-format=yaml"]).is_err());
+        let flags = known_flags();
+        for f in [
+            "--single-node",
+            "--data-dir",
+            "--error-format",
+            "--no-preflight",
+            "--version",
+        ] {
+            assert!(flags.contains(&f), "{f} missing from USAGE scan");
+        }
     }
 
     /// Astra R2 P1-2: PSA exemptions are operator-configurable.
@@ -2106,6 +2693,40 @@ mod tests {
         assert!(!ServerConfig::for_tests("/tmp/rk").allow_insecure_apiservice_tls);
     }
 
+    /// The in-memory audit ring is opt-in: off by default (no audit consumer
+    /// unless `--audit-log`), on with an explicit `--audit-capacity`, whose
+    /// value and `>= 1` validation are unchanged.
+    #[test]
+    fn audit_ring_is_opt_in() {
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            match parse_args(v) {
+                Ok(Command::RunSingleNode(cfg)) => Ok((
+                    cfg.audit_ring,
+                    cfg.audit_ring_capacity(),
+                    cfg.audit_log_path.is_some(),
+                )),
+                Ok(_) => panic!("expected RunSingleNode"),
+                Err(e) => Err(e),
+            }
+        };
+        assert_eq!(parse(&[]).unwrap(), (false, 0, false));
+        assert_eq!(
+            parse(&["--audit-log", "/tmp/rk-audit.jsonl"]).unwrap(),
+            (false, 0, true)
+        );
+        assert_eq!(
+            parse(&["--audit-capacity", "32"]).unwrap(),
+            (true, 32, false)
+        );
+        assert!(parse(&["--audit-capacity", "0"]).is_err());
+        assert_eq!(
+            ServerConfig::for_tests("/tmp/rk").audit_ring_capacity(),
+            16_384
+        );
+    }
+
     /// `--cri-endpoint` selects [`RuntimeMode::Cri`] only in a `cri` build;
     /// a default build refuses it (never silently runs `rustkube-rt`).
     #[test]
@@ -2179,6 +2800,64 @@ mod tests {
             ] {
                 assert!(parse(bad).is_err(), "{bad:?}");
             }
+        }
+    }
+
+    #[test]
+    fn history_flags_parse_for_server_and_voter_and_reject_invalid() {
+        use crate::history::HistoryBudget;
+        let single = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node", "--fake-runtime", "--ephemeral"];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let voter = |extra: &[&str]| {
+            let mut v = vec![
+                "server",
+                "--ha-voter",
+                "--node-id",
+                "1",
+                "--initial-cluster=1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003",
+            ];
+            v.extend_from_slice(extra);
+            parse_args(v)
+        };
+        let Command::RunSingleNode(def) = single(&[]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(def.history, HistoryBudget::default());
+        let custom = [
+            "--history-min-age=2m",
+            "--history-soft-mib",
+            "32",
+            "--history-soft-events=1000",
+            "--history-hard-mib=128",
+            "--history-hard-events",
+            "5000",
+        ];
+        let want = HistoryBudget {
+            min_age: Duration::from_secs(120),
+            soft_mib: 32,
+            soft_events: 1000,
+            hard_mib: 128,
+            hard_events: 5000,
+        };
+        let Command::RunSingleNode(c) = single(&custom).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(c.history, want);
+        let Command::RunHaVoter(v) = voter(&custom).unwrap() else {
+            panic!("expected RunHaVoter");
+        };
+        assert_eq!(v.history, want);
+        for bad in [
+            &["--history-soft-mib", "x"][..],
+            &["--history-min-age", "soon"],
+            &["--history-soft-mib", "1024"],
+            &["--history-hard-events", "0"],
+        ] {
+            assert!(single(bad).is_err(), "single {bad:?}");
+            assert!(voter(bad).is_err(), "voter {bad:?}");
         }
     }
 
@@ -2424,6 +3103,16 @@ mod tests {
         assert_eq!(voter_ticks(&[]), 20);
         assert_eq!(cluster_ticks(&["--raft-election-ticks", "30"]), 30);
         assert_eq!(voter_ticks(&["--raft-election-ticks", "30"]), 30);
+        // The F-042 chaos hook: off unless asked for.
+        let delay = |extra: &[&str]| match cluster(extra).unwrap() {
+            Command::RunSingleNode(cfg) => cfg.ha.unwrap().fault_rbac_publish_delay,
+            other => panic!("expected RunSingleNode (HA control plane), got {other:?}"),
+        };
+        assert_eq!(delay(&[]), None);
+        assert_eq!(
+            delay(&["--fault-rbac-publish-delay-ms", "1500"]),
+            Some(std::time::Duration::from_millis(1500))
+        );
         assert_eq!(cluster_ticks(&["--raft-election-ticks=3"]), 3);
         assert_eq!(voter_ticks(&["--raft-election-ticks=600"]), 600);
         for bad in ["0", "1", "2", "601", "abc"] {

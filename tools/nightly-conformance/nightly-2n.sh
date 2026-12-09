@@ -64,8 +64,10 @@
 # default there: eth0; e.g. host0 on systemd-nspawn nodes).
 # Triage (opt-in): RK_2N_E2E_EXTRA_ARGS: extra e2e.test flags (whitespace-split, e.g.
 # --delete-namespace-on-failure=false); RK_2N_DEBUG_CAPTURE=1: before teardown, save each node's RustKube
-# unit journals, nft ruleset, iptables-save, conntrack and routes, plus the server's Services /
-# EndpointSlices / Pods, to <out>/debug/.
+# unit journals + log files, nft ruleset, iptables-save, conntrack and routes, plus the server's Services /
+# EndpointSlices / Pods, to <out>/debug/. RK_2N_MVCC_STATS_SECS=N (1..3600): the server logs an
+# `mvcc-stats sample` (rev, compacted = watch-history floor, ring events/bytes) every N s into server.log,
+# which the debug capture keeps (F-066: a 410 at a seconds-old resourceVersion).
 set -uo pipefail
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 T=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -84,6 +86,8 @@ CAP_CMD=""; UNCAP_CMD=""; START_CMD=""; CLEANUP_RID=""; CAPPED=0; TD_RC=0
 EXTRA_GUARD=${RK_2N_EXTRA_GUARD_CMD:-}
 IFACE=${RK_2N_IFACE:-}
 [ -z "$IFACE" ] || [[ "$IFACE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || { echo "bad RK_2N_IFACE '$IFACE'"; exit 2; }
+MSS=${RK_2N_MVCC_STATS_SECS:-}
+[ -z "$MSS" ] || { [[ "$MSS" =~ ^[0-9]{1,4}$ ]] && [ "$MSS" -le 3600 ]; } || { echo "bad RK_2N_MVCC_STATS_SECS '$MSS' (0..3600)"; exit 2; }
 SN=""; AN=""; REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
 show_help() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 need() { [ "$2" -ge 2 ] || { echo "$1 needs a value"; exit 2; }; }
@@ -177,11 +181,22 @@ rc_qualify() { # <bin-dir>: policy 19/R3. No manifest: iteration run. Manifest: 
   meta BINARIES_DESC "RC release profile (fat LTO, CGU 1), digests verified against the RC manifest"
 }
 debug_capture() { # read-only snapshot of both nodes while the cluster is still up
-  local dd=$OUT/debug role node k
+  local dd=$OUT/debug role node k first
   mkdir -p "$dd"; say "debug capture -> $dd"
   for role in server agent; do
     node=$SN; [ $role = agent ] && node=$AN
     ssh "${SSHO[@]}" "$node" "sudo -n journalctl --no-pager -o short-iso -u 'rk2n-$RID-$role-*' | tail -n 50000" > "$dd/$role-journal.txt" 2>&1
+    # The units log to files in the run workdir (StandardOutput=append:), not the journal: keep the
+    # last 256 MiB of each (server.log / agent.log / rt.log), compressed on the node. A missing run dir or
+    # no log files yields a `NO_LOGS: <why>` line, reported here (F-080).
+    ssh "${SSHO[@]}" "$node" "sudo -n sh -s -- $RID $role | gzip -1" < "$T/collect-unit-logs.sh" \
+      > "$dd/$role-logs.txt.gz" 2>"$dd/$role-logs.err"
+    first=$(gzip -dc "$dd/$role-logs.txt.gz" 2>/dev/null | head -n 1)
+    case "$first" in
+      "=== "*) ;;
+      NO_LOGS:*) say "debug capture: $role: $first" ;;
+      *) say "debug capture: $role: log collection failed ($(tail -n 1 "$dd/$role-logs.err" 2>/dev/null))" ;;
+    esac
     ssh "${SSHO[@]}" "$node" "sudo -n nft list ruleset" > "$dd/$role-nft.txt" 2>&1
     ssh "${SSHO[@]}" "$node" "sudo -n iptables-save; sudo -n iptables-legacy-save 2>/dev/null" > "$dd/$role-iptables.txt" 2>&1
     ssh "${SSHO[@]}" "$node" "command -v conntrack >/dev/null && sudo -n conntrack -L 2>&1 || cat /proc/net/nf_conntrack 2>&1 || echo 'no conntrack tool or proc file'" > "$dd/$role-conntrack.txt" 2>&1
@@ -486,7 +501,8 @@ require_guard cluster-up
 RID=$(python3 -I -c 'import secrets, string; a = string.ascii_lowercase + string.digits; print("".join(secrets.choice(a) for _ in range(8)))')
 "$H/run.sh" up --server-host "$SN" --agent-host "$AN" --server-bin-dir "$P" --agent-bin-dir "$P" \
   --server-cni-bin-dir "$C/cni" --agent-cni-bin-dir "$C/cni" --kubectl "$C/upstream/bin/kubectl" --run-id "$RID" \
-  --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} ${IFACE:+--iface "$IFACE"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
+  --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} ${IFACE:+--iface "$IFACE"} ${MSS:+--mvcc-stats-secs "$MSS"} \
+  --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
 UP_PID=$!
 while kill -0 "$UP_PID" 2>/dev/null; do
   tripped && { say "guard trip during cluster up: killing it (no teardown I/O now)"; kill -KILL "$UP_PID" 2>/dev/null; wait "$UP_PID"; finish stopped 20; }

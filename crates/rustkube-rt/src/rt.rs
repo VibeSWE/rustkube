@@ -266,6 +266,35 @@ impl RtConfig {
     }
 }
 
+/// The `rustkube-rt` command line, shared by the `rustkube-rt` binary and the
+/// multicall `rustkube __rt` / argv\[0\] `rustkube-rt`: runs rt with `args`
+/// (without the program name; `RK_RT_GENERATION` from the anchor) and returns
+/// the exit code. `--probe-exit N` just exits with `N` (the self-spawned
+/// `PIDFD_INFO_EXIT` probe child).
+#[must_use]
+pub fn main_with_args(args: Vec<OsString>) -> u8 {
+    if args.first().and_then(|a| a.to_str()) == Some("--probe-exit") {
+        return args
+            .get(1)
+            .and_then(|v| v.to_str().and_then(|s| s.parse::<u8>().ok()))
+            .unwrap_or(1);
+    }
+    let generation = std::env::var("RK_RT_GENERATION")
+        .ok()
+        .and_then(|g| g.parse().ok())
+        .unwrap_or(1);
+    match RtConfig::parse(args, generation).and_then(run) {
+        Ok(()) => 0,
+        Err(e) => {
+            drop(std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("rustkube-rt: {e}\n"),
+            ));
+            1
+        }
+    }
+}
+
 /// `rustkube-launch` next to the running binary.
 #[must_use]
 pub fn sibling_launch_bin() -> PathBuf {
@@ -439,6 +468,8 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
 fn probe_support(force_fallback: bool) -> io::Result<ExitInfoSupport> {
     let (kernel, release) = KernelVersion::running();
     let mut cmd = Command::new("/proc/self/exe");
+    // argv[0] picks the rt role in the multicall `rustkube` binary.
+    std::os::unix::process::CommandExt::arg0(&mut cmd, crate::RT_ARGV0);
     cmd.args(["--probe-exit", "42"])
         .env_clear()
         .stdin(Stdio::null())
@@ -1491,9 +1522,11 @@ impl Rt {
             self.cfg.generation,
             rustix::process::getpid().as_raw_nonzero()
         );
+        let mut cmd = Command::new("/proc/self/exe");
+        // argv[0] picks the rt role in the multicall `rustkube` binary.
+        std::os::unix::process::CommandExt::arg0(&mut cmd, crate::RT_ARGV0);
         let err = std::os::unix::process::CommandExt::exec(
-            Command::new("/proc/self/exe")
-                .args(&self.cfg.argv)
+            cmd.args(&self.cfg.argv)
                 .env("RK_RT_GENERATION", self.cfg.generation.to_string()),
         );
         Err(err)
