@@ -27,6 +27,11 @@ Use
   rk-colab-job <commit> workspace-test
   RK_COLAB_LANE=soak|cutover|other rk-colab-job ...   priority lane in the host queue (default other)
   RK_COLAB_PROFILE=<name> rk-colab-job ... release-*  build with --profile <name> (must exist in Cargo.toml)
+                                                       Non-qualifying callers (gate harnesses, MQ, smoke/venue/join
+                                                       tests, --focus rehearsals) use RK_COLAB_PROFILE=gate; the
+                                                       release-* default stays `release` for rc cuts, soaks,
+                                                       conformance-70/100, cutover, bench and PSS/size (the same
+                                                       policy as tools/lib/build-rk.sh for local builds).
   RK_COLAB_COLD=1 rk-colab-job ...                     clean build: fresh clone + empty target/
   RK_COLAB_NO_CACHE=1 rk-colab-job ...                 re-run even if an identical job finished recently
 
