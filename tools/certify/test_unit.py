@@ -5,14 +5,16 @@ Run: python3 -m unittest -v tools/certify/test_unit.py
 Covers: the verdict (exact [Conformance] count, failures, dry-run / suite markers, non-conformance specs,
 e2e.log, Sonobuoy plugin status, server identity), the official `sonobuoy run` argv, PRODUCT.yaml fields,
 README.md reproduction content, tarball member reading, package -> verify round trip and tamper detection,
-and CLI usage errors. The privacy / no-markdown scan of this
+the shell entry point, and the conformance workflow's certify mode. The privacy / no-markdown scan of this
 directory runs in tools/nightly-conformance/test_unit.py (PRIVACY_ROOTS)."""
 
 from __future__ import annotations
 
 import io
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -229,12 +231,40 @@ class TarballTest(unittest.TestCase):
                 c.read_e2e_members(bad)
 
 
-class CliTest(unittest.TestCase):
+class EntryPointTest(unittest.TestCase):
+    def run_sh(self, *args: str) -> subprocess.CompletedProcess:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp"), "LC_ALL": "C"}
+        return subprocess.run(["bash", str(HERE / "certify-2n.sh"), *args], env=env, capture_output=True, timeout=60)
+
+    def test_help_and_usage(self) -> None:
+        r = self.run_sh("--help")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for k in (b"certified-conformance", b"Exit codes", b"DEDICATED venue"):
+            self.assertIn(k, r.stdout)
+        self.assertEqual(self.run_sh().returncode, 2)
+        self.assertEqual(self.run_sh("--server-node", "a", "--agent-node", "a", "--bin-dir", "/x", "--out", "/y",
+                                     "--product-version", "1").returncode, 2)
+
     def test_python_cli_usage_errors(self) -> None:
         self.assertEqual(c.main(["package", "--out", "/nonexistent", "--commit", "x", "--product-version", "1",
                                  "--results", "/x", "--product-dir", "../evil"]), 2)
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(c.main(["verify", d]), 6)
+
+
+class WorkflowTest(unittest.TestCase):
+    def test_certify_mode_is_manual_attested_and_uploads_the_submission(self) -> None:
+        wf = (REPO / ".github" / "workflows" / "conformance.yml").read_text()
+        for want in ("mode:", "certify", "tools/certify/certify-2n.sh", "actions/attest-build-provenance",
+                     "id-token: write", "attestations: write", "cncf-submission-", "certify.py verify"):
+            self.assertIn(want, wf)
+        self.assertIn("workflow_dispatch", wf)
+        # The weekly schedule never certifies: certify jobs are gated on the dispatch input.
+        self.assertIn("inputs.mode == 'certify'", wf)
+        # A FAIL verdict exits 1; under the runner's `bash -e` that would skip recording `packaged`.
+        step = wf.split("id: certify", 1)[1].split("- name:", 1)[0]
+        self.assertIn("set +e", step)
+        self.assertLess(step.index("set +e"), step.index("certify-2n.sh"))
 
 
 if __name__ == "__main__":
