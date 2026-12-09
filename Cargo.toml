@@ -514,9 +514,11 @@ opt-level = 3
 # overrides (Cargo merges the parent's per-package tables; cargo testsuite
 # profile_custom.rs::overrides_with_custom), so no `[profile.gate.package.*]` copies are
 # needed; xtask dep-lint/perf-lint read only the release tables.
+# `lto = false` (user, 2026-12-08): the whole-binary thin-LTO link was 203 of 871 s of a
+# cold gate build, and gate binaries never feed perf/PSS/size numbers.
 [profile.gate]
 inherits = "release"
-lto = "thin"
+lto = false
 codegen-units = 16
 incremental = false
 strip = "symbols"

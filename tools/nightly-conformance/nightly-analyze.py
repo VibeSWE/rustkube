@@ -9,7 +9,7 @@ A complete, QUALIFYING full run writes <outdir>/ledger-proposed.toml (that ledge
 passes flipped to pass, since = <sha8>) for a reviewed commit; `cargo xtask ledger-check` enforces the
 monotonic rule on it. QUALIFYING (META QUALIFYING=1) is set by the harness only after the binaries
 verified against the policy-18 RC manifest for this commit (`rc.py verify --commit`), which pins the
-full release profile (fat LTO, CGU 1): iteration builds (thin LTO, `--profile gate`) never qualify (R3).
+full release profile (fat LTO, CGU 1): iteration builds (`--profile gate`: no LTO, CGU 16) never qualify (R3).
 
 FAIL CLOSED (policy 19). Every in-scope spec gets exactly one disposition: passed, failed, skipped,
 vacuous, multinode, interrupted (its slice/suite was interrupted, timed out, launch-failed or gave up, or
