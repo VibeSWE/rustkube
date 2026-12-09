@@ -49,14 +49,17 @@ def _make_rc_fixture(root: Path, *, tamper: bool = False) -> tuple[Path, Path]:
         "cargo_profile": {"lto": "fat", "codegen_units": 1},
         "binaries": binaries_meta,
         "results_file": "results.jsonl",
+        "multicall_aliases": list(rc_mod.MULTICALL_ALIASES),
         "workspace_tests": {"commit": "a" * 40, "runner_euid": 1001, "junit_sha256": "b" * 64,
                             "tests": 1, "failed": 0, "allowed_reds": [], "finished_utc": "2026-12-08T04:00:00Z"},
     }
+    rc_mod.make_alias_links(bin_dir)  # gates stage historical names as `<alias> -> rustkube`
     rc_dir = root / "rc1"
     rc_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = rc_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if tamper:
+        (bin_dir / "rustkube-server-single").unlink()  # a regular file under an alias must equal `rustkube`
         _make_exec(bin_dir / "rustkube-server-single", b"#!/bin/sh\necho TAMPERED\n")
     return manifest_path, bin_dir
 
