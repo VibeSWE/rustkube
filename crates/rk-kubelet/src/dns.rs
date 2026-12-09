@@ -44,6 +44,20 @@ pub fn is_valid_dns_domain(s: &str) -> bool {
         })
 }
 
+/// F-138: the one cluster-domain spelling a server publishes and every
+/// kubelet (embedded or `rustkube agent`) renders: [`is_valid_dns_domain`]
+/// grammar (the server's `--cluster-domain` rule), surrounding whitespace
+/// and one trailing dot dropped, ASCII-lowercased (DNS names are case
+/// insensitive). `None`: not a valid domain.
+#[must_use]
+pub fn normalize_cluster_domain(s: &str) -> Option<String> {
+    let d = s.trim();
+    if !is_valid_dns_domain(d) {
+        return None;
+    }
+    Some(d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase())
+}
+
 /// `true` for a resolver option name (`ndots`, `edns0`, `single-request-reopen`, ...).
 fn is_valid_option_name(s: &str) -> bool {
     !s.is_empty()
@@ -485,6 +499,25 @@ fn push_host_aliases(out: &mut String, pod: &v1::Pod) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cluster_domain_spellings_normalize_to_one() {
+        for (input, want) in [
+            ("cluster.local", "cluster.local"),
+            ("k8s.example.", "k8s.example"),
+            ("K8s.Example", "k8s.example"),
+            (" corp_zone.Internal. ", "corp_zone.internal"),
+        ] {
+            assert_eq!(
+                normalize_cluster_domain(input).as_deref(),
+                Some(want),
+                "{input:?}"
+            );
+        }
+        for bad in ["", ".", "a..b", "-a.b", "a b", "a\nsearch evil", "x.."] {
+            assert_eq!(normalize_cluster_domain(bad), None, "{bad:?}");
+        }
+    }
+
     use super::*;
 
     fn pod_in(ns: &str, policy: &str) -> v1::Pod {

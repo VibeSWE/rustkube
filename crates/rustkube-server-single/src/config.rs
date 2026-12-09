@@ -1298,7 +1298,7 @@ impl ServerConfig {
             return Err(err_config("startup_timeout must be > 0"));
         }
         // Rendered verbatim into every pod's `/etc/resolv.conf` search line.
-        if !rk_kubelet::dns::is_valid_dns_domain(&self.cluster_domain) {
+        if rk_kubelet::dns::normalize_cluster_domain(&self.cluster_domain).is_none() {
             return Err(err_config(format!(
                 "--cluster-domain {:?} is not a valid DNS domain",
                 self.cluster_domain

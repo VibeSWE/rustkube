@@ -65,7 +65,9 @@ impl NodeClusterConfig {
         let policy = cfg.node_cidr_policy()?;
         Ok(Self {
             cluster_dns: cfg.cluster_dns_ip(),
-            cluster_domain: cfg.cluster_domain.clone(),
+            // F-138: the normalized spelling every reader accepts.
+            cluster_domain: rk_kubelet::dns::normalize_cluster_domain(&cfg.cluster_domain)
+                .unwrap_or_else(|| cfg.cluster_domain.clone()),
             cluster_cidr: cfg.pod_cidr,
             node_cidr_mask_size: policy.mask,
         })
@@ -104,10 +106,9 @@ impl NodeClusterConfig {
         if cluster_dns.is_unspecified() || cluster_dns.is_loopback() || cluster_dns.is_multicast() {
             return Err(bad(KEY_CLUSTER_DNS, dns));
         }
-        let domain = get(KEY_CLUSTER_DOMAIN)?;
-        if !valid_domain(domain) {
-            return Err(bad(KEY_CLUSTER_DOMAIN, domain));
-        }
+        let raw_domain = get(KEY_CLUSTER_DOMAIN)?;
+        let domain = rk_kubelet::dns::normalize_cluster_domain(raw_domain)
+            .ok_or_else(|| bad(KEY_CLUSTER_DOMAIN, raw_domain))?;
         let cidr = get(KEY_CLUSTER_CIDR)?;
         let cluster_cidr: Ipv4Cidr = cidr
             .parse()
@@ -120,7 +121,7 @@ impl NodeClusterConfig {
             .ok_or_else(|| bad(KEY_NODE_CIDR_MASK_SIZE, mask))?;
         Ok(Self {
             cluster_dns,
-            cluster_domain: domain.to_owned(),
+            cluster_domain: domain,
             cluster_cidr,
             node_cidr_mask_size,
         })
@@ -143,20 +144,6 @@ impl NodeClusterConfig {
         cm.data = Some(self.to_data());
         Kube::new(cm)
     }
-}
-
-/// A lowercase DNS name of dot-separated RFC 1123 labels (what kubelet
-/// `--cluster-domain` accepts for the pod search path).
-fn valid_domain(d: &str) -> bool {
-    d.len() <= 253
-        && d.split('.').all(|l| {
-            !l.is_empty()
-                && l.len() <= 63
-                && !l.starts_with('-')
-                && !l.ends_with('-')
-                && l.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
 }
 
 /// `true` when a single-node server publishes [`NAME`] at startup: workers
@@ -271,7 +258,7 @@ mod tests {
             (KEY_CLUSTER_DNS, "kube-dns"),
             (KEY_CLUSTER_DNS, "0.0.0.0"),
             (KEY_CLUSTER_DNS, "127.0.0.1"),
-            (KEY_CLUSTER_DOMAIN, "Bad_Domain"),
+            (KEY_CLUSTER_DOMAIN, "-bad.example"),
             (KEY_CLUSTER_DOMAIN, "a\nnameserver 1.1.1.1"),
             (KEY_CLUSTER_DOMAIN, "a..b"),
             (KEY_CLUSTER_CIDR, "10.244.0.0"),
@@ -281,6 +268,35 @@ mod tests {
             let mut d = good.clone();
             d.insert(key.to_owned(), v.to_owned());
             assert!(NodeClusterConfig::from_data(&d).is_err(), "{key}={v:?}");
+        }
+    }
+
+    /// F-138: every domain spelling the server accepts is published in the
+    /// one normalized form workers parse, and a stored older spelling
+    /// (e.g. rc4's verbatim `k8s.example.`) still parses.
+    #[test]
+    fn every_accepted_domain_spelling_is_published_normalized() {
+        for (given, want) in [
+            ("k8s.example.", "k8s.example"),
+            ("K8s.Example", "k8s.example"),
+            ("corp_zone.local", "corp_zone.local"),
+        ] {
+            let mut cfg = ServerConfig::new("/var/lib/rustkube");
+            given.clone_into(&mut cfg.cluster_domain);
+            assert!(
+                rk_kubelet::dns::normalize_cluster_domain(&cfg.cluster_domain).is_some(),
+                "the server accepts {given:?}"
+            );
+            let c = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(c.cluster_domain, want);
+            let mut data = c.to_data();
+            assert_eq!(NodeClusterConfig::from_data(&data), Ok(c.clone()));
+            data.insert(KEY_CLUSTER_DOMAIN.to_owned(), given.to_owned());
+            assert_eq!(
+                NodeClusterConfig::from_data(&data),
+                Ok(c),
+                "stored {given:?}"
+            );
         }
     }
 
