@@ -13,6 +13,11 @@
 //!   the agent has not programmed yet (new pods) unreachable meanwhile,
 //!   but only while at least one NetworkPolicy exists cluster-wide (with
 //!   none, nothing can be selected, so lag never blocks pod traffic).
+//! * **Kernel drift**: every [`NetpolControllerConfig::resync_interval`]
+//!   the whole ruleset is reprogrammed as a new generation
+//!   ([`rk_netpol_nft::NetpolApplier::resync`]), so a known set flushed by
+//!   hand (a fail-closed outage while policies exist) or any other edit
+//!   is repaired within one interval.
 //! * **Shutdown / crash**: the table is never deleted, so enforcement
 //!   survives agent restarts; only `--network-policy=off` removes it
 //!   ([`rk_netpol_nft::NetpolApplier::remove_table`]).
@@ -106,6 +111,9 @@ pub fn detect_enforcing_cni<'a>(
 /// Default debounce coalescing informer bursts into one sync.
 pub const DEFAULT_NETPOL_DEBOUNCE: Duration = Duration::from_millis(100);
 
+/// Default period of the drift-repairing full resync.
+pub const DEFAULT_NETPOL_RESYNC_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Controller settings.
 #[derive(Clone, Debug)]
 pub struct NetpolControllerConfig {
@@ -118,6 +126,12 @@ pub struct NetpolControllerConfig {
     pub extra_gate_cidrs: Vec<Cidr>,
     /// Debounce window.
     pub debounce: Duration,
+    /// Period of the full resync that reprograms the kernel from the
+    /// informer caches even when nothing changed, repairing drift (a flushed
+    /// set, a deleted chain). Measured from the last full program; every
+    /// write is one (no deltas), so pod churn repairs at least as often.
+    /// `Duration::ZERO` disables it.
+    pub resync_interval: Duration,
     /// First retry delay after a failed sync.
     pub retry_base: Duration,
     /// Retry delay cap.
@@ -134,6 +148,7 @@ impl NetpolControllerConfig {
             node_name: node_name.into(),
             extra_gate_cidrs: Vec::new(),
             debounce: DEFAULT_NETPOL_DEBOUNCE,
+            resync_interval: DEFAULT_NETPOL_RESYNC_INTERVAL,
             retry_base: Duration::from_millis(200),
             retry_max: Duration::from_secs(10),
             subscription_capacity: 1024,
@@ -148,6 +163,7 @@ struct Stats {
     generation: AtomicU64,
     isolated_pods: AtomicU64,
     issues: AtomicU64,
+    repairs: AtomicU64,
     degraded: AtomicBool,
 }
 
@@ -164,6 +180,8 @@ pub struct NetpolStatsSnapshot {
     pub isolated_pods: u64,
     /// Policy problems found by the last compile.
     pub issues: u64,
+    /// Periodic resyncs that reprogrammed an unchanged ruleset (drift repair).
+    pub repairs: u64,
     /// The last sync failed (the previous generation is enforcing).
     pub degraded: bool,
 }
@@ -199,6 +217,7 @@ impl NetpolHandle {
             generation: s.generation.load(Ordering::Relaxed),
             isolated_pods: s.isolated_pods.load(Ordering::Relaxed),
             issues: s.issues.load(Ordering::Relaxed),
+            repairs: s.repairs.load(Ordering::Relaxed),
             degraded: s.degraded.load(Ordering::Relaxed),
         }
     }
@@ -227,6 +246,61 @@ pub fn build_ruleset(
     let compiled = compile(&policies, &pods, &nss, Scope::Node(&config.node_name));
     let issues = compiled.issues.len();
     (Ruleset::plan(&compiled, &pods, &gate), issues)
+}
+
+/// When the drift-repairing resync is next due (`None`: disabled).
+fn next_resync(interval: Duration) -> Option<tokio::time::Instant> {
+    (!interval.is_zero()).then(|| tokio::time::Instant::now() + interval)
+}
+
+async fn sleep_until_or_never(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// One successful [`NetpolApplier`] call, for [`record_success`].
+struct Written {
+    rep: rk_netpol_nft::SyncReport,
+    /// The ruleset differed from the applied one (a policy change, not a repair).
+    changed: bool,
+    since_woke: Duration,
+    /// Time inside the applier (the kernel program).
+    took: Duration,
+    isolated: usize,
+}
+
+fn record_success(
+    stats: &Stats,
+    metrics: Option<&'static ProxyMetrics>,
+    precondition_failed: bool,
+    w: &Written,
+) {
+    stats.degraded.store(precondition_failed, Ordering::Relaxed);
+    if let Some(m) = metrics {
+        m.set_network_policy_degraded(precondition_failed);
+        if w.changed {
+            m.observe_network_policy_sync(w.since_woke);
+        }
+        if !w.rep.unchanged {
+            m.observe_network_policy_program(w.took);
+        }
+    }
+    if w.rep.unchanged {
+        return;
+    }
+    let counter = if w.changed {
+        &stats.syncs
+    } else {
+        &stats.repairs
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    stats.generation.store(w.rep.generation, Ordering::Relaxed);
+    stats.isolated_pods.store(
+        u64::try_from(w.isolated).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
 }
 
 struct Informers {
@@ -318,7 +392,8 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
 
     /// Records `rustkube_network_policy_sync_duration_seconds` (from the
     /// change that woke the controller to the kernel holding it, debounce and
-    /// retries included) and `rustkube_network_policy_degraded` into
+    /// retries included), `rustkube_network_policy_program_duration_seconds`
+    /// (each full kernel program, drift repairs included) and `rustkube_network_policy_degraded` into
     /// `metrics` (normally `rk_metrics::global().proxy()`).
     #[must_use]
     pub fn with_metrics(mut self, metrics: &'static ProxyMetrics) -> Self {
@@ -368,6 +443,9 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
         let mut applier = Some(applier);
         let mut attempt = 0u32;
         let mut woke = Instant::now();
+        // A drift-repairing resync is due (the timer fired, or it failed).
+        let mut repair = false;
+        let mut resync_at = None;
         loop {
             inf.drain();
             let (rs, issues) = build_ruleset(
@@ -384,9 +462,11 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             let mut ap = applier
                 .take()
                 .ok_or_else(|| ProxyError::new(ProxyErrorKind::Dataplane, "netpol applier lost"))?;
-            let (ap, res) = tokio::task::spawn_blocking(move || {
-                let r = ap.sync(&rs);
-                (ap, r)
+            let changed = ap.applied() != Some(&rs);
+            let (ap, res, took) = tokio::task::spawn_blocking(move || {
+                let t0 = Instant::now();
+                let r = if repair { ap.resync(&rs) } else { ap.sync(&rs) };
+                (ap, r, t0.elapsed())
             })
             .await
             .map_err(|e| {
@@ -399,21 +479,22 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             match res {
                 Ok(rep) => {
                     attempt = 0;
-                    stats.degraded.store(precondition_failed, Ordering::Relaxed);
-                    if let Some(m) = metrics {
-                        m.set_network_policy_degraded(precondition_failed);
-                        if !rep.unchanged {
-                            m.observe_network_policy_sync(woke.elapsed());
-                        }
+                    // Every write is a full program (a new generation whose
+                    // cutover flushes and refills every set and map; there
+                    // are no deltas), so it repairs drift exactly like the
+                    // periodic resync and restarts its timer.
+                    if !rep.unchanged || resync_at.is_none() {
+                        resync_at = next_resync(config.resync_interval);
                     }
-                    if !rep.unchanged {
-                        stats.syncs.fetch_add(1, Ordering::Relaxed);
-                        stats.generation.store(rep.generation, Ordering::Relaxed);
-                        stats.isolated_pods.store(
-                            u64::try_from(isolated).unwrap_or(u64::MAX),
-                            Ordering::Relaxed,
-                        );
-                    }
+                    repair = false;
+                    let written = Written {
+                        rep,
+                        changed,
+                        since_woke: woke.elapsed(),
+                        took,
+                        isolated,
+                    };
+                    record_success(&stats, metrics, precondition_failed, &written);
                     synced_tx.send_replace(true);
                 }
                 Err(e) => {
@@ -445,6 +526,11 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                 open = inf.changed() => if !open {
                     return Err(ProxyError::new(ProxyErrorKind::Informer, "netpol informer closed"));
                 },
+                () = sleep_until_or_never(resync_at) => {
+                    repair = true;
+                    woke = Instant::now();
+                    continue;
+                }
             }
             woke = Instant::now();
             tokio::select! {
