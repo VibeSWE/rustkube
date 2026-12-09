@@ -33,7 +33,11 @@ pub const SEED_FILE: &str = "rk-ha-seed";
 /// The seed record once the first HA start accepted it (renamed by the server).
 pub const SEED_CONSUMED_FILE: &str = "rk-ha-seed.consumed";
 const TEMP_CHECKPOINT: &str = "seed.rkck";
-const RECORD_MAGIC: &str = "rk-ha-seed v1";
+/// F-098: v2 binds the seeded checkpoint ([`HaSeedRecord::checkpoint`]).
+const RECORD_MAGIC: &str = "rk-ha-seed v2";
+/// F-060 (rc2) records: no checkpoint binding. Still decoded (a consumed one fences
+/// restarts by its lineage and head), never accepted as a pending seed.
+const RECORD_MAGIC_V1: &str = "rk-ha-seed v1";
 
 /// The identity one seeded data dir starts with (module docs).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +54,9 @@ pub struct HaSeedRecord {
     pub lineage: u64,
     /// The archive's head revision.
     pub head_rev: u64,
+    /// F-098: the seeded checkpoint as `(index, SHA-256 of its file bytes)` under
+    /// `ha/checkpoints/`; `None` for a v1 record, which binds none.
+    pub checkpoint: Option<(u64, [u8; 32])>,
 }
 
 impl HaSeedRecord {
@@ -57,8 +64,13 @@ impl HaSeedRecord {
     #[must_use]
     pub fn encode(&self) -> String {
         let voters: Vec<String> = self.voters.iter().map(u64::to_string).collect();
-        let body = format!(
-            "{RECORD_MAGIC}\narchive_sha256={}\ncluster_id={:016x}\nvoters={}\nvoter={}\nlineage={:016x}\nhead_rev={}\n",
+        let magic = if self.checkpoint.is_some() {
+            RECORD_MAGIC
+        } else {
+            RECORD_MAGIC_V1
+        };
+        let mut body = format!(
+            "{magic}\narchive_sha256={}\ncluster_id={:016x}\nvoters={}\nvoter={}\nlineage={:016x}\nhead_rev={}\n",
             hex(&self.archive_sha256),
             self.cluster_id,
             voters.join(","),
@@ -66,6 +78,13 @@ impl HaSeedRecord {
             self.lineage,
             self.head_rev,
         );
+        if let Some((index, sha)) = &self.checkpoint {
+            body.push_str("checkpoint_index=");
+            body.push_str(&index.to_string());
+            body.push_str("\ncheckpoint_sha256=");
+            body.push_str(&hex(sha));
+            body.push('\n');
+        }
         let crc = rk_wal::crc32c(body.as_bytes());
         format!("{body}crc32c={crc:08x}\n")
     }
@@ -90,9 +109,11 @@ impl HaSeedRecord {
             return Err(bad("CRC mismatch"));
         }
         let mut lines = body.lines();
-        if lines.next() != Some(RECORD_MAGIC) {
-            return Err(bad("unknown version"));
-        }
+        let v2 = match lines.next() {
+            Some(RECORD_MAGIC) => true,
+            Some(RECORD_MAGIC_V1) => false,
+            _ => return Err(bad("unknown version")),
+        };
         let mut field = |name: &str| {
             lines
                 .next()
@@ -112,16 +133,19 @@ impl HaSeedRecord {
         let voter = field("voter")?.parse().map_err(|_e| bad("voter"))?;
         let lineage = u64::from_str_radix(&field("lineage")?, 16).map_err(|_e| bad("lineage"))?;
         let head_rev = field("head_rev")?.parse().map_err(|_e| bad("head_rev"))?;
-        let mut archive_sha256 = [0u8; 32];
-        if sha.len() != 64 {
-            return Err(bad("archive_sha256"));
-        }
-        for (o, pair) in archive_sha256
-            .iter_mut()
-            .zip(sha.as_bytes().chunks_exact(2))
-        {
-            let s = core::str::from_utf8(pair).map_err(|_e| bad("archive_sha256"))?;
-            *o = u8::from_str_radix(s, 16).map_err(|_e| bad("archive_sha256"))?;
+        let archive_sha256 = parse_sha256(&sha).ok_or_else(|| bad("archive_sha256"))?;
+        let checkpoint = if v2 {
+            let index = field("checkpoint_index")?
+                .parse()
+                .map_err(|_e| bad("checkpoint_index"))?;
+            let sha = parse_sha256(&field("checkpoint_sha256")?)
+                .ok_or_else(|| bad("checkpoint_sha256"))?;
+            Some((index, sha))
+        } else {
+            None
+        };
+        if lines.next().is_some() {
+            return Err(bad("trailing fields"));
         }
         Ok(HaSeedRecord {
             archive_sha256,
@@ -130,8 +154,91 @@ impl HaSeedRecord {
             voter,
             lineage,
             head_rev,
+            checkpoint,
         })
     }
+
+    /// F-098: checks that `data_dir`'s `ha/checkpoints/` holds exactly the checkpoint
+    /// this (pending) record was sealed with: that one `.chk` file, a regular file whose
+    /// bytes hash to [`Self::checkpoint`]. An incomplete copy (no or a truncated
+    /// checkpoint) or a foreign one (another archive's seed, an extra newer checkpoint)
+    /// would otherwise open as an empty or different history. Reads only.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Refused`] naming the mismatch (a v1 record binds no checkpoint);
+    /// [`ErrorKind::Io`] when the directory cannot be read.
+    pub fn verify_seeded_media(&self, data_dir: &Path) -> Result<()> {
+        let refuse = |why: String| err(ErrorKind::Refused, why);
+        let Some((index, want)) = self.checkpoint else {
+            return Err(refuse(format!(
+                "its {SEED_FILE} record was written by an older release and binds no \
+                 checkpoint; re-seed it with this release"
+            )));
+        };
+        let dir = data_dir.join(HA_SUBDIR).join(CHECKPOINT_DIR_NAME);
+        if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Err(refuse(format!("{} is missing", dir.display())));
+        }
+        let mut found = false;
+        for entry in fs::read_dir(&dir).map_err(|e| io_err("read", &dir, e))? {
+            let entry = entry.map_err(|e| io_err("read", &dir, e))?;
+            let name = entry.file_name();
+            match name.to_str().and_then(parse_checkpoint_file_name) {
+                Some((i, false)) if i == index => found = true,
+                Some((_, false)) => {
+                    return Err(refuse(format!(
+                        "{} holds checkpoint {} that is not the seeded one",
+                        dir.display(),
+                        name.to_string_lossy()
+                    )));
+                }
+                _ => {}
+            }
+        }
+        let name = checkpoint_file_name(index, false);
+        let path = dir.join(&name);
+        if !found || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            return Err(refuse(format!(
+                "the seeded checkpoint {} is missing",
+                path.display()
+            )));
+        }
+        let mut file = fs::File::open(&path).map_err(|e| io_err("open", &path, e))?;
+        let mut ctx = digest::Context::new(&digest::SHA256);
+        let mut buf = vec![0u8; 1 << 20];
+        let mut total = 0u64;
+        loop {
+            let n = file.read(&mut buf).map_err(|e| io_err("read", &path, e))?;
+            let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else {
+                break;
+            };
+            total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            if total > MAX_RECOVERY_SNAPSHOT_BYTES {
+                return Err(refuse(format!("{} is too large", path.display())));
+            }
+            ctx.update(chunk);
+        }
+        if ctx.finish().as_ref() != want.as_slice() {
+            return Err(refuse(format!(
+                "the seeded checkpoint {} does not match its {SEED_FILE} record (an \
+                 incomplete or foreign copy)",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn parse_sha256(text: &str) -> Option<[u8; 32]> {
+    let mut out = [0u8; 32];
+    if text.len() != 64 {
+        return None;
+    }
+    for (o, pair) in out.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        *o = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// One data dir to seed.
@@ -352,6 +459,8 @@ fn stage_seeds(
     let blob =
         encode_seed(&spec, &raw, 3, limits).map_err(|e| store_err("encode seed snapshot", &e))?;
     drop(raw);
+    // F-098: every record binds the exact checkpoint bytes `publish` writes below.
+    let checkpoint = Some((blob.index, crate::guard::sha256(&blob.bytes)));
     let mut first_fd = Some((first_fd, first_staging));
     for (i, t) in targets.iter().enumerate() {
         let (sfd, staging) = match first_fd.take() {
@@ -384,6 +493,7 @@ fn stage_seeds(
             voter,
             lineage: spec.lineage(),
             head_rev: streamed.header.head_rev.get(),
+            checkpoint,
         };
         write_new_file_at(
             sfd.as_fd(),
@@ -460,14 +570,24 @@ mod tests {
             voter: 2,
             lineage: 0x7fff_0000_0000_0001,
             head_rev: 42,
+            checkpoint: Some((7, [0xcd; 32])),
         };
         let text = r.encode();
+        assert!(text.starts_with("rk-ha-seed v2\n"), "{text}");
         assert_eq!(HaSeedRecord::decode(&text).unwrap(), r);
+        // F-060 v1 records still decode, binding no checkpoint.
+        let v1 = HaSeedRecord {
+            checkpoint: None,
+            ..r.clone()
+        };
+        let text1 = v1.encode();
+        assert!(text1.starts_with("rk-ha-seed v1\n"), "{text1}");
+        assert_eq!(HaSeedRecord::decode(&text1).unwrap(), v1);
         let damaged = text.replace("voter=2", "voter=3");
         assert_eq!(
             HaSeedRecord::decode(&damaged).unwrap_err().kind(),
             ErrorKind::Corrupt
         );
-        assert!(HaSeedRecord::decode("rk-ha-seed v2\ncrc32c=0\n").is_err());
+        assert!(HaSeedRecord::decode("rk-ha-seed v3\ncrc32c=0\n").is_err());
     }
 }

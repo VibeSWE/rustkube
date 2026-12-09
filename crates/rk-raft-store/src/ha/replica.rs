@@ -247,6 +247,18 @@ const fn fwd_budget_admits(held: usize, held_bytes: usize, len: usize) -> bool {
 /// transfers stay bounded by [`HaConfig::max_snapshot_file_bytes`].
 pub const MAX_RECOVERY_SNAPSHOT_BYTES: u64 = 8 << 30;
 
+/// F-098: what a replica opened on a seeded data dir (`restore --ha-seed`) must recover:
+/// an authoritative snapshot of the seeded lineage at or above the archived head. Its
+/// absence (empty media) or another lineage (a foreign copy) is refused before the WAL
+/// is opened, so a seeded voter never falls back to genesis or serves another history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeedFence {
+    /// The seeded lineage (`lineage::seeded`).
+    pub lineage: u64,
+    /// The archive's head revision.
+    pub min_rev: u64,
+}
+
 /// Replica configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HaConfig {
@@ -297,6 +309,8 @@ pub struct HaConfig {
     /// pre-design-C `"HL"` sidecar until it commits its first WAL format-v3 record, so a
     /// stopped voter can return in place to the pre-design-C release until then (F-050).
     pub mark_slots_from_start: bool,
+    /// F-098: set for a seeded data dir (see [`SeedFence`]); `None` otherwise.
+    pub seed_fence: Option<SeedFence>,
 }
 
 impl HaConfig {
@@ -319,6 +333,7 @@ impl HaConfig {
             chain_break: ChainBreakPolicy::TruncateToPrefix,
             forward_writes: false,
             mark_slots_from_start: false,
+            seed_fence: None,
         }
     }
 
@@ -1051,7 +1066,35 @@ impl Replica {
                 }
             }
         };
+        if let Some(fence) = cfg.seed_fence {
+            Self::check_seed_fence(fence, &base)?;
+        }
         Ok((cfg, base))
+    }
+
+    /// F-098: [`SeedFence`] against the recovered base (before the WAL is opened).
+    fn check_seed_fence(fence: SeedFence, base: &Base) -> Result<()> {
+        if !matches!(base.origin, BaseOrigin::Authoritative(_)) {
+            return Err(err(
+                ErrorKind::CheckpointCorrupt,
+                "seeded HA data dir holds no authoritative snapshot (incomplete copy or \
+                 empty media): refusing to start an empty history",
+            ));
+        }
+        if base.lineage_id != fence.lineage {
+            return Err(err(
+                ErrorKind::InvalidConfig,
+                "seeded HA data dir holds a snapshot of another lineage than its seed \
+                 record (a foreign copy)",
+            ));
+        }
+        if base.mvcc.current_revision().get() < fence.min_rev {
+            return Err(err(
+                ErrorKind::CheckpointCorrupt,
+                "seeded HA data dir's snapshot is older than the archived head",
+            ));
+        }
+        Ok(())
     }
 
     /// The lineage persisted by the newest authoritative snapshot and / or the sidecar.

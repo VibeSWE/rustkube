@@ -140,3 +140,50 @@ fn voters_seeded_from_different_archives_never_form_a_quorum() {
         "voter 1 (archive A) applied archive B's history"
     );
 }
+
+/// F-098 (Astra rc2 #1): a replica opened with the [`SeedFence`] of its seed record
+/// refuses empty media (an incomplete copy: no genesis fallback), a foreign lineage
+/// (another archive's seed) and a snapshot below the archived head, before its WAL is
+/// opened; the intact seed opens.
+#[test]
+fn seed_fence_refuses_empty_foreign_and_stale_media_before_the_wal() {
+    use rk_raft_store::ErrorKind;
+    use rk_raft_store::ha::{HaConfig, Replica, SeedFence};
+    let (seg, slots) = ClusterSpec::new(&VOTERS, 0x5eed_0098).disk;
+    let raw = archive_checkpoint();
+    let seeded = |archive: u8| {
+        let s = spec(archive);
+        let blob = encode_seed(&s, &raw, 3, SnapshotLimits::UNBOUNDED).unwrap();
+        let mut ckpts = SimCkpts::default();
+        seed_snapshot_store(&mut ckpts.inner, &s, &blob, SnapshotLimits::UNBOUNDED).unwrap();
+        ckpts
+    };
+    let fenced = |min_rev: u64| {
+        let mut cfg = HaConfig::new(CLUSTER, 1, &VOTERS);
+        cfg.seed_fence = Some(SeedFence {
+            lineage: spec(1).lineage(),
+            min_rev,
+        });
+        cfg
+    };
+    let open = |cfg: HaConfig, mut ckpts: SimCkpts| {
+        Replica::open(cfg, Disk::new(seg, slots), &mut ckpts.inner).map(|_| ())
+    };
+    let empty = open(fenced(HEAD), SimCkpts::default()).unwrap_err();
+    assert_eq!(empty.kind(), ErrorKind::CheckpointCorrupt, "{empty}");
+    assert!(
+        empty.to_string().contains("no authoritative snapshot"),
+        "{empty}"
+    );
+    let foreign = open(fenced(HEAD), seeded(2)).unwrap_err();
+    assert_eq!(foreign.kind(), ErrorKind::InvalidConfig, "{foreign}");
+    assert!(foreign.to_string().contains("another lineage"), "{foreign}");
+    let stale = open(fenced(HEAD + 1), seeded(1)).unwrap_err();
+    assert!(
+        stale.to_string().contains("older than the archived head"),
+        "{stale}"
+    );
+    open(fenced(HEAD), seeded(1)).expect("the intact seed opens");
+    // Unfenced (no seed record), empty media is a fresh cluster, as before.
+    open(HaConfig::new(CLUSTER, 1, &VOTERS), SimCkpts::default()).expect("genesis");
+}
