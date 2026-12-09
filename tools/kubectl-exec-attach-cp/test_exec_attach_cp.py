@@ -1333,45 +1333,41 @@ class Runner:
             rel_detail = "./rel-tool fallback-rejected"
 
         # Live proof that the SPDY-only kubelet genuinely rejects WebSocket upgrades with 400:
-        # register a temporary probe node pointing at `spdy_kubelet_port` WITH
-        # `ExtendWebSocketsToKubelet` declared, verify the kubelet rejects WS with 400.
-        probe_node = f"worker-spdy-ws-probe-{self.slug}"
-        probe_pod = "ep-spdy-ws-reject-probe"
-        r_pn = self.run_kubectl(
-            "create",
-            "-f",
-            "-",
-            "-o",
-            "json",
-            stdin={"apiVersion": "v1", "kind": "Node", "metadata": {"name": probe_node}},
-        )
-        expect(r_pn.returncode == 0, f"create probe node failed: {r_pn.stderr}")
-        pn_doc = json.loads(r_pn.stdout)
-        pn_doc["status"] = {
-            "addresses": [
-                {"type": "InternalIP", "address": "127.0.0.1"},
-                {"type": "Hostname", "address": probe_node},
-            ],
-            "daemonEndpoints": {"kubeletEndpoint": {"Port": self.server.spdy_kubelet_port}},
-            "declaredFeatures": ["ExtendWebSocketsToKubelet"],
-            "conditions": [{"type": "Ready", "status": "True"}],
-        }
-        r_pns = self.run_kubectl(
-            "replace", "--subresource=status", "-f", "-", "-o", "json", stdin=pn_doc
-        )
-        expect(r_pns.returncode == 0, f"update probe node status failed: {r_pns.stderr}")
-        self._create_pod(
-            probe_pod,
-            [{"name": "main", "image": "registry.k8s.io/pause:3.10.1"}],
-            node_name=probe_node,
-        )
-        self.server.clear_requests()
-        self.run_kubectl("exec", "-n", self.ns, probe_pod, "-c", "main", "--", "true")
-        kreqs_probe = self.server.get_kubelet_requests()
+        # temporarily declare `ExtendWebSocketsToKubelet` on the SPDY node's OWN Node
+        # object, so the API server sends the WebSocket upgrade straight to that
+        # kubelet, then restore the status. (A separate probe Node pointing at the same
+        # kubelet no longer works: the API server requires the kubelet serving
+        # certificate to name the Node it dials, so the TLS handshake fails first.)
+        spdy_node = self.server.spdy_node_name
+
+        def _set_ws_feature(declare: bool) -> None:
+            r_get = self.run_kubectl("get", "node", spdy_node, "-o", "json")
+            expect(r_get.returncode == 0, f"get node {spdy_node} failed: {r_get.stderr}")
+            doc = json.loads(r_get.stdout)
+            status = doc.setdefault("status", {})
+            feats = [f for f in status.get("declaredFeatures") or [] if f != "ExtendWebSocketsToKubelet"]
+            if declare:
+                feats.append("ExtendWebSocketsToKubelet")
+            if feats:
+                status["declaredFeatures"] = feats
+            else:
+                status.pop("declaredFeatures", None)
+            r_put = self.run_kubectl(
+                "replace", "--subresource=status", "-f", "-", "-o", "json", stdin=doc
+            )
+            expect(r_put.returncode == 0, f"update {spdy_node} status failed: {r_put.stderr}")
+
+        _set_ws_feature(True)
+        try:
+            self.server.clear_requests()
+            self.run_kubectl("exec", "-n", self.ns, "ep-spdy-node", "-c", "main", "--", "true")
+            kreqs_probe = self.server.get_kubelet_requests()
+        finally:
+            _set_ws_feature(False)
         ws_400 = [
             q
             for q in kreqs_probe
-            if q.get("node") == self.server.spdy_node_name
+            if q.get("node") == spdy_node
             and str(q.get("request_upgrade", "")).lower() == "websocket"
             and q.get("status") == 400
         ]
@@ -1379,8 +1375,6 @@ class Runner:
             bool(ws_400),
             f"expected SPDY-only kubelet to reject WebSocket upgrade with 400, got: {kreqs_probe!r}",
         )
-        self.run_kubectl("delete", "pod", "-n", self.ns, probe_pod)
-        self.run_kubectl("delete", "node", probe_node)
 
         labels = "+".join(m[0] for m in modes)
         return (

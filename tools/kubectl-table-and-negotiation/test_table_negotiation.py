@@ -977,6 +977,8 @@ class Runner:
                 "apiVersion": "apps/v1",
                 "kind": "ControllerRevision",
                 "metadata": {"name": "crev-a"},
+                # Upstream ValidateControllerRevisionCreate: `data` is mandatory (a JSON object).
+                "data": {"spec": {}},
                 "revision": 7,
             }
         )
