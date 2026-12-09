@@ -159,14 +159,24 @@ pub const RUNTIME_BINARIES: [&str; 3] = ["rustkube-anchor", "rustkube-rt", "rust
 /// Hidden multicall subcommand that runs `rustkube-rt` (`rustkube __rt …`).
 pub const RT_SUBCOMMAND: &str = "__rt";
 
+/// What every multicall role boundary executes (F-109): the CALLER's own
+/// executable inode. The server spawns the anchor through it, the anchor
+/// respawns rt through it, and rt starts `rustkube-launch` through it, so a
+/// package replacement at the installed path between generations can never
+/// start a different build under a running server or anchor. The recorded
+/// [`RuntimeExe::SelfExe`] path is only for the existence check and messages.
+pub const SELF_EXE_PROC: &str = "/proc/self/exe";
+
 /// Set by the multicall `rustkube` binary ([`use_self_exe_runtime`]).
 static SELF_EXE_RUNTIME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 /// Called by the multicall `rustkube` binary before it runs the server:
 /// unless `--runtime-bin-dir` is given, `--spawn-runtime` then runs the
-/// anchor, rt and launch roles from `exe` itself (argv\[0\]
-/// `rustkube-anchor`, `rustkube __rt …`, argv\[0\] `rustkube-launch`)
-/// instead of sibling binaries, so one file is the whole node.
+/// anchor, rt and launch roles from this same executable (argv\[0\]
+/// `rustkube-anchor`, `rustkube __rt …`, argv\[0\] `rustkube-launch`), each
+/// started through [`SELF_EXE_PROC`] so it is the very inode already running,
+/// instead of sibling binaries, so one file is the whole node. `exe` (the
+/// installed path) is checked to exist and named in messages.
 pub fn use_self_exe_runtime(exe: PathBuf) {
     let _first = SELF_EXE_RUNTIME.set(exe);
 }
@@ -186,7 +196,8 @@ impl RuntimeExe {
         let disp = |p: &Path| p.to_string_lossy().into_owned();
         match self {
             Self::Siblings(dir) => vec![disp(&dir.join("rustkube-rt"))],
-            Self::SelfExe(exe) => vec![disp(exe), RT_SUBCOMMAND.to_owned()],
+            // The anchor execs this: its own (= the server's) inode.
+            Self::SelfExe(_) => vec![SELF_EXE_PROC.to_owned(), RT_SUBCOMMAND.to_owned()],
         }
     }
 
@@ -194,7 +205,8 @@ impl RuntimeExe {
     fn launch_bin(&self) -> PathBuf {
         match self {
             Self::Siblings(dir) => dir.join("rustkube-launch"),
-            Self::SelfExe(exe) => exe.clone(),
+            // rt execs this: its own (= the anchor's = the server's) inode.
+            Self::SelfExe(_) => PathBuf::from(SELF_EXE_PROC),
         }
     }
 
@@ -202,8 +214,9 @@ impl RuntimeExe {
     fn anchor_command(&self) -> Command {
         match self {
             Self::Siblings(dir) => Command::new(dir.join("rustkube-anchor")),
-            Self::SelfExe(exe) => {
-                let mut cmd = Command::new(exe);
+            Self::SelfExe(_) => {
+                // The server's own inode, never a fresh lookup of the installed path.
+                let mut cmd = Command::new(SELF_EXE_PROC);
                 cmd.arg0("rustkube-anchor");
                 cmd
             }
@@ -2706,19 +2719,40 @@ mod tests {
         cfg
     }
 
+    /// F-109 negative test: a package replacement swaps the installed path for
+    /// a different program between generations, yet the anchor the server
+    /// spawns is still the very executable that is running. `/bin/true`
+    /// stands in for the new file; the child must instead be this test binary,
+    /// proven by libtest listing this test's own name.
+    #[test]
+    fn self_exe_anchor_runs_the_running_inode_not_the_installed_path() {
+        let replaced = RuntimeExe::SelfExe(PathBuf::from("/bin/true"));
+        let out = replaced
+            .anchor_command()
+            .args(["--list", "--format", "terse"])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            listed.contains("self_exe_anchor_runs_the_running_inode_not_the_installed_path"),
+            "child did not run this executable: {listed:.200}"
+        );
+    }
+
     #[test]
     fn self_exe_runtime_runs_rt_and_launch_from_the_multicall_binary() {
         let cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
         let owned = Path::new("/sys/fs/cgroup/rk/rk-managed-1-00");
         let exe = RuntimeExe::SelfExe(PathBuf::from("/usr/local/bin/rustkube"));
         let argv = anchor_argv_for(&cfg, owned, &exe, "a1").unwrap();
+        // F-109: every boundary runs the caller's own inode, never the path.
         assert_eq!(
             argv.get(..10).unwrap(),
             [
                 "--socket",
                 "a1",
                 "--",
-                "/usr/local/bin/rustkube",
+                SELF_EXE_PROC,
                 RT_SUBCOMMAND,
                 "--anchor",
                 "a1",
@@ -2727,12 +2761,15 @@ mod tests {
                 "--launch",
             ]
         );
-        assert_eq!(
-            argv.get(10).map(String::as_str),
-            Some("/usr/local/bin/rustkube")
-        );
+        assert_eq!(argv.get(10).map(String::as_str), Some(SELF_EXE_PROC));
+        assert!(!argv.iter().any(|a| a.contains("/usr/local/bin/rustkube")));
         let cmd = exe.anchor_command();
-        assert_eq!(cmd.get_program(), "/usr/local/bin/rustkube");
+        assert_eq!(cmd.get_program(), SELF_EXE_PROC);
+        assert_eq!(
+            cmd.get_args().next(),
+            None,
+            "the role comes from argv[0], set by arg0"
+        );
         // Missing multicall executable is reported with the fix.
         let err = RuntimeExe::SelfExe(PathBuf::from("/nonexistent/rustkube"))
             .check()
