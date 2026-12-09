@@ -39,7 +39,9 @@ use rk_informer::{
 };
 
 use super::super::fake::FakeServer;
-use super::super::{base_config, consistently, eventually, make_ns, start, stop};
+use super::super::{
+    base_config, consistently, eventually, eventually_within, make_ns, start, stop,
+};
 use super::{
     SHORT, config_with, controller_ref_to, job, job_cond, manual_clock, mark_ready_at, owned_pod,
     terminate_at, tracked, update_retry, wall,
@@ -737,6 +739,13 @@ fn ignore_exit_42() -> Option<Box<PodFailurePolicy>> {
     }))
 }
 
+/// F-136: budget for each 1000-pod drain wait below. Healthy runs took
+/// 20-42 s in total on loaded Colab debug builds (two waits), so the shared
+/// 20 s default flaked while the drain was still progressing. Every
+/// count/order assertion after the waits is unchanged; only the wall-clock
+/// allowance grows.
+const BULK_DRAIN: Duration = Duration::from_secs(120);
+
 /// Astra R5 P1-5 (a): a suspended Job with 500 policy-`Ignore`d failed
 /// pods AND 500 tracked active pods. Status tracking and the suspend
 /// scale-down share ONE 500-removal budget: the first reconcile releases
@@ -767,11 +776,15 @@ async fn r6_job_suspended_sync_shares_one_finalizer_budget() {
         seed(&server, &j, &format!("a-{i:03}"), None, |_| {});
     }
     let c = start_counted(&server, "r6a").await;
-    eventually(&server, "r6a", "every finalizer drained", || {
-        all_pods(&server, "r6a", "sus").iter().all(|p| !tracked(p))
-    })
+    eventually_within(
+        &server,
+        "r6a",
+        "every finalizer drained",
+        BULK_DRAIN,
+        || all_pods(&server, "r6a", "sus").iter().all(|p| !tracked(p)),
+    )
     .await;
-    eventually(&server, "r6a", "active pods deleted", || {
+    eventually_within(&server, "r6a", "active pods deleted", BULK_DRAIN, || {
         all_pods(&server, "r6a", "sus")
             .iter()
             .all(|p| p.status.phase == "Failed")
