@@ -107,8 +107,8 @@ use crate::serviceaccount::ServiceAccountController;
 use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
 use crate::storage::{
     AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
-    DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
-    PvcObj, PvcProtectionController, VacProtectionController,
+    DEFAULT_MAX_WAIT_FOR_UNMOUNT, ExpandController, PersistentVolumeController, PvObj,
+    PvProtectionController, PvcObj, PvcProtectionController, VacProtectionController,
 };
 use crate::storageversionmigrator::StorageVersionMigrator;
 use crate::util::{
@@ -162,7 +162,7 @@ use crate::workloads::{
 /// **Not implemented (owned by this node, `rk-controllers-rest`; still to
 /// do):** `ttl` (node TTL annotation),
 /// `serviceaccount-token` and `legacy-serviceaccount-token-cleaner`
-/// (legacy Secret-based tokens), `persistentvolume-expander`, `validatingadmissionpolicy-status`,
+/// (legacy Secret-based tokens), `validatingadmissionpolicy-status`,
 /// `service-cidr`, and the `kubernetes.io/kube-apiserver-client` CSR
 /// signer. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
 /// CSRs: upstream v1 validation rejects new `legacy-unknown` requests and
@@ -251,11 +251,15 @@ pub enum ControllerName {
     /// `clusterrole-aggregation` (writes aggregated `ClusterRole` rules;
     /// [`crate::clusterroleaggregation`]).
     ClusterRoleAggregation,
+    /// `persistentvolume-expander` (hands grown claims to their volume's
+    /// resizer; [`crate::storage::expand`]). Watches only `core/v1` claims,
+    /// so unlike the Track 09 storage controllers it is on by default.
+    PersistentVolumeExpander,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -284,6 +288,7 @@ impl ControllerName {
         Self::PodGarbageCollector,
         Self::EphemeralVolume,
         Self::ClusterRoleAggregation,
+        Self::PersistentVolumeExpander,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -291,7 +296,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 21] = [
+    pub const DEFAULT: [Self; 22] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -313,6 +318,7 @@ impl ControllerName {
         Self::PodGarbageCollector,
         Self::EphemeralVolume,
         Self::ClusterRoleAggregation,
+        Self::PersistentVolumeExpander,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -360,6 +366,7 @@ impl ControllerName {
             Self::PodGarbageCollector => "pod-garbage-collector-controller",
             Self::EphemeralVolume => crate::ephemeral::CONTROLLER_NAME,
             Self::ClusterRoleAggregation => crate::clusterroleaggregation::CONTROLLER_NAME,
+            Self::PersistentVolumeExpander => crate::storage::expand::CONTROLLER_NAME,
         }
     }
 
@@ -920,9 +927,12 @@ impl WorkloadInformers {
             revisions: opt(ds || sts).map(|()| f.informer()).transpose()?,
             daemonsets: opt(ds).map(|()| f.informer()).transpose()?,
             statefulsets: opt(sts || pdb).map(|()| f.informer()).transpose()?,
-            pvcs: opt(sts || quota || on(ControllerName::EphemeralVolume))
-                .map(|()| f.informer())
-                .transpose()?,
+            pvcs: opt(sts
+                || quota
+                || on(ControllerName::EphemeralVolume)
+                || on(ControllerName::PersistentVolumeExpander))
+            .map(|()| f.informer())
+            .transpose()?,
             jobs: opt(on(ControllerName::Job) || on(ControllerName::CronJob))
                 .map(|()| f.informer())
                 .transpose()?,
@@ -1278,7 +1288,8 @@ where
                 ControllerName::ReplicationController
                 | ControllerName::Endpoints
                 | ControllerName::EndpointSliceMirroring
-                | ControllerName::EphemeralVolume => {
+                | ControllerName::EphemeralVolume
+                | ControllerName::PersistentVolumeExpander => {
                     build_conformance(name, &ctrl_ctx, config, inf, cfg)?
                 }
                 ControllerName::PodGarbageCollector => build_pod_gc(ctrl_ctx, config, inf, cfg)?,
@@ -1713,7 +1724,8 @@ where
 }
 
 /// Builds one `rk-controllers-rest` controller (ReplicationController,
-/// Endpoints, EndpointSliceMirroring, EphemeralVolume).
+/// Endpoints, EndpointSliceMirroring, EphemeralVolume,
+/// PersistentVolumeExpander).
 fn build_conformance<C, F>(
     name: ControllerName,
     ctx: &ControllerContext<C, ManagerWriteSink<C, F>>,
@@ -1754,6 +1766,11 @@ where
             let pvcs = w.pvcs.as_ref().ok_or_else(missing)?;
             let r = EphemeralVolumeController::new(ctx.clone(), &inf.pods, pvcs);
             entry(name, r.into_controller(config, &inf.pods, pvcs)?)
+        }
+        ControllerName::PersistentVolumeExpander => {
+            let pvcs = w.pvcs.as_ref().ok_or_else(missing)?;
+            let r = ExpandController::new(ctx.clone(), pvcs);
+            entry(name, r.into_controller(config, pvcs)?)
         }
         _ => {
             let i = EndpointSliceMirroringInformers {
