@@ -26,9 +26,12 @@ pub mod controller;
 pub mod error;
 pub mod healthcheck;
 pub mod mode;
+pub mod netpol;
 pub mod resources;
 pub mod stats;
 
+pub use rk_netpol;
+pub use rk_netpol_nft;
 pub use rk_proxy_ebpf;
 pub use rk_proxy_model;
 pub use rk_proxy_nft;
@@ -44,5 +47,11 @@ pub use healthcheck::{
     format_health_http_response,
 };
 pub use mode::ProxyMode;
-pub use resources::{EndpointSliceResource, ServiceResource};
+pub use netpol::{
+    NetpolController, NetpolControllerConfig, NetpolHandle, NetpolStatsSnapshot, NetworkPolicyMode,
+};
+pub use resources::{
+    EndpointSliceResource, NamespaceResource, NetworkPolicyResource, NodeResource, PodResource,
+    ServiceResource,
+};
 pub use stats::ProxyStatsSnapshot;
