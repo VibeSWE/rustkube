@@ -61,6 +61,9 @@ if [[ "${1:-}" == "--self-test" ]]; then
         echo "==> [test-bench-vs-k3s-baseline] unit tests (python3 ${opt:-<no -O>})"
         # shellcheck disable=SC2086 # empty $opt must expand to nothing
         "$python_bin" $opt -m unittest discover -s "$script_dir" -p 'test_unit.py' "$@"
+        echo "==> [test-bench-vs-k3s-baseline] F-087 venue driver tests (python3 ${opt:-<no -O>})"
+        # shellcheck disable=SC2086
+        "$python_bin" $opt -m unittest discover -s "$script_dir/venue" -p 'test_venue.py' "$@"
     done
     exit 0
 fi
