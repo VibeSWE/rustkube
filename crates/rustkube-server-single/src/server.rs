@@ -1698,6 +1698,8 @@ where
                         masquerade: crate::node_network::Masquerade::Cluster(config.pod_cidr),
                         pod_network: config.node_cidr_policy().ok(),
                         component: "rustkube-server",
+                        backend: config.pod_overlay.backend,
+                        vxlan: config.pod_overlay.vxlan.clone(),
                     },
                     bg_shutdown.signal(),
                 ))));
