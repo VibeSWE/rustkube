@@ -3999,6 +3999,12 @@ where
                 RequestContext::new(crate::authz::storage_version_migrator_controller_identity())
                     .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             ),
+            // Upstream's `ephemeral-volume-controller` identity (V15 grant).
+            (
+                ControllerName::EphemeralVolume,
+                RequestContext::new(crate::authz::ephemeral_volume_controller_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ),
         ],
         registry,
         // Match upstream `kube-controller-manager` default `GCIgnoredResources`

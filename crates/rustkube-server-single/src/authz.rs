@@ -313,12 +313,19 @@ pub const MIGRATION_V12_CSR_AUTOAPPROVE: &[u8] = b"v12-csr-autoapprove";
 /// additive reconciliation. Administrator `autoupdate: "false"` opt-outs and
 /// extra rules/subjects are preserved.
 pub const MIGRATION_V13_STORAGE_VERSION_MIGRATOR: &[u8] = b"v13-storage-version-migrator";
-/// Migration marker (current): reconciles all 7 in-process
+/// Migration marker: reconciles all 7 in-process
 /// `system:controller:*` `ClusterRole`s and `ClusterRoleBinding`s to upstream's
 /// `kube-system` `ServiceAccount` subjects (`RemoveExtraSubjects=false`,
 /// preserving legacy `User` subjects on existing RustKube stores for rollback
 /// and respecting `rbac.authorization.kubernetes.io/autoupdate: "false"`).
 pub const MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS: &[u8] = b"v14-controller-service-accounts";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS`], the ephemeral volume
+/// controller ([`rk_controller_manager::ephemeral`]) is granted upstream's
+/// `system:controller:ephemeral-volume-controller` role and its `kube-system`
+/// ServiceAccount binding ([`ephemeral_volume_controller_cluster_role`]) via
+/// upstream additive reconciliation; every earlier role stays as it was.
+pub const MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER: &[u8] = b"v15-ephemeral-volume-controller";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -603,6 +610,15 @@ pub const LEGACY_USER_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
 pub const ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER: &str =
     "system:controller:storage-version-migrator-controller";
 
+/// ServiceAccount name of the in-process ephemeral volume controller.
+pub const SA_EPHEMERAL_VOLUME_CONTROLLER: &str = "ephemeral-volume-controller";
+/// Username of the in-process ephemeral volume controller (upstream
+/// `kube-system/ephemeral-volume-controller`).
+pub const USER_EPHEMERAL_VOLUME_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:ephemeral-volume-controller";
+/// ClusterRole / ClusterRoleBinding name for the ephemeral volume controller.
+pub const ROLE_EPHEMERAL_VOLUME_CONTROLLER: &str = "system:controller:ephemeral-volume-controller";
+
 /// Username of the in-process RBAC snapshot syncer.
 pub const USER_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
 /// ClusterRole / ClusterRoleBinding name for the RBAC snapshot syncer.
@@ -735,6 +751,13 @@ pub fn device_taint_eviction_controller_identity() -> Identity {
 #[must_use]
 pub fn storage_version_migrator_controller_identity() -> Identity {
     controller_sa_identity(USER_STORAGE_VERSION_MIGRATOR_CONTROLLER)
+}
+
+/// Least-privilege identity for the in-process ephemeral volume controller
+/// ([`ephemeral_volume_controller_cluster_role`]).
+#[must_use]
+pub fn ephemeral_volume_controller_identity() -> Identity {
+    controller_sa_identity(USER_EPHEMERAL_VOLUME_CONTROLLER)
 }
 
 fn rbac_meta(name: &str) -> ObjectMeta {
@@ -1141,8 +1164,11 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
 /// * `PodGarbageCollector`: force deletes orphaned, unscheduled-terminating,
 ///   out-of-service and excess terminated pods. It needs nothing beyond
 ///   [`controller_manager_cluster_role`] (`get list watch delete` on `pods`
-///   and `nodes`, `update` on `pods/status`), so no RBAC migration row.
-pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 7] = [
+///   and `nodes`, `update` on `pods/status`), so no RBAC migration row;
+/// * `EphemeralVolume`: creates the PVCs of generic ephemeral volumes, as
+///   its own upstream identity ([`ephemeral_volume_controller_identity`],
+///   V15 grant).
+pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 8] = [
     rk_controller_manager::ControllerName::CronJob,
     rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
     rk_controller_manager::ControllerName::ResourceQuota,
@@ -1150,6 +1176,7 @@ pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 7] = [
     rk_controller_manager::ControllerName::Endpoints,
     rk_controller_manager::ControllerName::EndpointSliceMirroring,
     rk_controller_manager::ControllerName::PodGarbageCollector,
+    rk_controller_manager::ControllerName::EphemeralVolume,
 ];
 
 /// Returns the additive `ClusterRole` of [`REST_CONTROLLERS`] (bound to the
@@ -1872,6 +1899,48 @@ pub fn storage_version_migrator_controller_cluster_role_binding() -> ClusterRole
     single_sa_binding(
         ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER,
         SA_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+    )
+}
+
+/// Upstream `system:controller:ephemeral-volume-controller`
+/// (`plugin/pkg/auth/authorizer/rbac/bootstrappolicy/controller_policy.go`):
+///
+/// ```text
+/// NewRule("get", "list", "watch").Groups(legacyGroup).Resources("pods")
+/// NewRule("update").Groups(legacyGroup).Resources("pods/finalizers")
+/// NewRule("get", "list", "watch", "create").Groups(legacyGroup).Resources("persistentvolumeclaims")
+/// eventsRule()
+/// ```
+#[must_use]
+pub fn ephemeral_volume_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_EPHEMERAL_VOLUME_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(&["get", "list", "watch"], &[""], &["pods"]),
+            wildcard_rule(&["update"], &[""], &["pods/finalizers"]),
+            wildcard_rule(
+                &["get", "list", "watch", "create"],
+                &[""],
+                &["persistentvolumeclaims"],
+            ),
+            wildcard_rule(
+                &["create", "update", "patch"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`ephemeral_volume_controller_cluster_role`] to
+/// `ServiceAccount("kube-system/ephemeral-volume-controller")`.
+#[must_use]
+pub fn ephemeral_volume_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_sa_binding(
+        ROLE_EPHEMERAL_VOLUME_CONTROLLER,
+        SA_EPHEMERAL_VOLUME_CONTROLLER,
     )
 }
 
