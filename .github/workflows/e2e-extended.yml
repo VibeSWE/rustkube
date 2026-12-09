@@ -1,0 +1,366 @@
+# Extended upstream e2e: the non-[Conformance] kubernetes/kubernetes e2e.test v1.37.3 specs a
+# production cluster should pass (tools/e2e-extended/plan.py picks and shards them), run on a two-node
+# RustKube cluster AND on a two-node upstream v1.37.3 kind cluster on the same runner type. Only specs
+# that pass upstream and fail on RustKube are gaps (tools/e2e-extended/compare.py); everything that
+# fails on both is the venue.
+#
+# Free on public-repo GitHub-hosted runners. Gap-finding only: never a qualifying run, never touches
+# conformance/ledger.toml or the gates. The same file lives on main and on t3/wave5-batch. Scheduled
+# runs use the default branch's copy: when the triggering ref predates the harness (main before wave5
+# merges), the run tests t3/wave5-batch instead (or the `ref` input).
+#
+# Dispatch: gh workflow run e2e-extended.yml --ref main -f tier=default
+#           (smoke: -f limit=12 -f shards=2; RustKube only: -f upstream=false)
+name: Extended e2e (two-node, vs upstream)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or SHA to test (empty = this ref, or t3/wave5-batch if this ref lacks the harness)"
+        type: string
+        default: ""
+      tier:
+        description: "default (~1,040 specs), slow (~510 [Slow] specs) or all"
+        type: choice
+        options: [default, slow, all]
+        default: default
+      shards:
+        description: "Parallel shards per side (1-10)"
+        type: string
+        default: "6"
+      limit:
+        description: "Smoke run: at most N specs in total (0 = the whole tier)"
+        type: string
+        default: "0"
+      procs:
+        description: "ginkgo --procs inside each shard ([Serial] specs always run alone)"
+        type: string
+        default: "4"
+      upstream:
+        description: "Also run the same shards on upstream v1.37.3 (kind) and diff"
+        type: boolean
+        default: true
+      profile:
+        description: "Cargo profile for the rustkube binary"
+        type: choice
+        options: [gate, release]
+        default: gate
+  schedule:
+    - cron: "0 6 * * 6"   # Saturday 06:00 UTC: default tier
+    - cron: "0 6 * * 3"   # Wednesday 06:00 UTC: slow tier
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-extended-${{ github.ref }}-${{ inputs.ref || 'auto' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve:
+    name: Resolve ref + plan shards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      ok: ${{ steps.ref.outputs.ok }}
+      sha: ${{ steps.ref.outputs.sha }}
+      ref: ${{ steps.ref.outputs.ref }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tier: ${{ steps.ref.outputs.tier }}
+    steps:
+      - name: Checkout (triggering ref)
+        uses: actions/checkout@v4
+
+      - name: Resolve the ref under test
+        id: ref
+        env:
+          IN_REF: ${{ inputs.ref }}
+          TIER: ${{ github.event.schedule == '0 6 * * 3' && 'slow' || inputs.tier || 'default' }}
+        run: |
+          set -euo pipefail
+          need="tools/nightly-conformance/nightly-2n.sh tools/nightly-conformance/setup-nspawn.sh tools/two-node-cluster/run.sh
+                conformance/ledger.toml tools/e2e-extended/plan.py tools/e2e-extended/compare.py
+                tools/e2e-extended/run-upstream-kind.sh tools/e2e-disruptive/upstream-e2e-v1.37.3-list-tests.txt"
+          has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
+          want=$IN_REF
+          if [ -z "$want" ]; then
+            if has_all HEAD; then want=$GITHUB_SHA
+            else want=t3/wave5-batch; echo "::notice::${GITHUB_REF_NAME} lacks the extended e2e harness: testing t3/wave5-batch"; fi
+          fi
+          git fetch --no-tags --depth 1 origin "$want"
+          sha=$(git rev-parse FETCH_HEAD)
+          ok=true
+          if ! has_all "$sha"; then
+            echo "::warning::$want ($sha) lacks the extended e2e harness (tools/e2e-extended + the two-node harness): skipping"; ok=false
+          fi
+          { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "tier=$TIER"; } >> "$GITHUB_OUTPUT"
+          echo "testing $want @ $sha (tier $TIER)"
+
+      - name: Fetch upstream e2e.test v1.37.3 (sha256-pinned)
+        if: steps.ref.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o kt.tgz https://dl.k8s.io/v1.37.3/kubernetes-test-linux-amd64.tar.gz
+          echo "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33  kt.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/kt" && tar -xzf kt.tgz -C "$RUNNER_TEMP/kt" kubernetes/test/bin/e2e.test && rm kt.tgz
+
+      - name: Plan + verify shards (ginkgo dry-run must select exactly the planned specs)
+        id: plan
+        if: steps.ref.outputs.ok == 'true'
+        env:
+          SHA: ${{ steps.ref.outputs.sha }}
+          TIER: ${{ steps.ref.outputs.tier }}
+          SHARDS: ${{ inputs.shards || '6' }}
+          LIMIT: ${{ inputs.limit || '0' }}
+        run: |
+          set -euo pipefail
+          [[ "$SHARDS" =~ ^([1-9]|10)$ ]] || { echo "shards must be 1..10"; exit 2; }
+          [[ "$LIMIT" =~ ^[0-9]{1,5}$ ]] || { echo "limit must be a number"; exit 2; }
+          git fetch --no-tags --depth 1 origin "$SHA"
+          mkdir -p "$RUNNER_TEMP/src" plan
+          git archive "$SHA" tools/e2e-extended tools/e2e-disruptive/upstream-e2e-v1.37.3-list-tests.txt | tar -x -C "$RUNNER_TEMP/src"
+          python3 -I "$RUNNER_TEMP/src/tools/e2e-extended/plan.py" \
+            --list "$RUNNER_TEMP/src/tools/e2e-disruptive/upstream-e2e-v1.37.3-list-tests.txt" \
+            --tier "$TIER" --shards "$SHARDS" --limit "$LIMIT" --out plan \
+            --verify-e2e "$RUNNER_TEMP/kt/kubernetes/test/bin/e2e.test" --matrix-out matrix.json
+          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload plan
+        if: steps.ref.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-ext-plan
+          path: plan/
+          retention-days: 30
+
+  build:
+    name: Build rustkube (${{ inputs.profile || 'gate' }})
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PROFILE: ${{ inputs.profile || 'gate' }}
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: conformance-${{ env.PROFILE }}
+          cache-targets: ${{ env.PROFILE == 'gate' }}
+
+      - name: Build the single binary
+        run: cargo build --locked --profile "$PROFILE" -p rustkube --bin rustkube
+
+      - name: Stage the multicall layout (rustkube + 4 alias symlinks + SHA256SUMS)
+        run: |
+          set -euo pipefail
+          S=stage/bin; mkdir -p "$S"
+          install -m 0755 "target/$PROFILE/rustkube" "$S/rustkube"
+          h=$(sha256sum "$S/rustkube" | cut -c1-64)
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -s rustkube "$S/$a"; done
+          ( cd "$S"
+            for n in rustkube-server-single rustkube rustkube-anchor rustkube-rt rustkube-launch; do echo "$h  $n"; done > SHA256SUMS
+            sha256sum -c --quiet SHA256SUMS )
+          tar -C stage -cJf rk-bin.tar.xz bin   # upload-artifact does not keep symlinks
+          ls -l "$S" rk-bin.tar.xz
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-ext-rk-bin
+          path: rk-bin.tar.xz
+          retention-days: 7
+
+  rustkube:
+    name: RustKube ${{ matrix.shard }}
+    needs: [resolve, build]
+    if: needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    env:
+      RK_NIGHTLY_GUARD: "0"     # no K3s on this runner, so the homelab load guard does not apply
+      RK_2N_IFACE: host0        # nspawn node interface
+      RK_2N_DEBUG_CAPTURE: "1"
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          echo "RK_NIGHTLY_HOME=$RUNNER_TEMP/rkconf" >> "$GITHUB_ENV"
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          df -h /; nproc; free -g; uname -r
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-ext-rk-bin
+          path: dl/e2e-ext-rk-bin
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-ext-plan
+          path: dl/e2e-ext-plan
+
+      - name: Unpack binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/rk"
+          tar -C "$RUNNER_TEMP/rk" -xJf dl/e2e-ext-rk-bin/rk-bin.tar.xz
+          cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l
+
+      - name: Boot the two nspawn nodes (rkA server, rkB agent)
+        env:
+          RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
+        # sudo -E is ignored on GitHub runners (env_reset), so pass the variable explicitly.
+        run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
+
+      - name: Run the shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          PROCS: ${{ inputs.procs || '4' }}
+        run: |
+          set -uo pipefail
+          focus=$(cat "dl/e2e-ext-plan/$SHARD.focus")
+          # An empty --focus would make nightly-2n.sh run every spec.
+          [ -n "$focus" ] || { echo "::error::empty focus for $SHARD"; exit 1; }
+          rc=0
+          bash tools/nightly-conformance/nightly-2n.sh --server-node rkA --agent-node rkB \
+            --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$SHA" --procs "$PROCS" --no-rerun --focus "$focus" || rc=$?
+          # The harness verdict counts [Conformance] specs only (a shard of other specs reads as
+          # INCOMPLETE / exit 6), so it is informational here: the shard's result is its JUnit,
+          # which the next step requires. Exit 4 (setup / cluster-up failure) still fails the job.
+          echo "nightly-2n.sh exit $rc"
+          [ "$rc" != 4 ] || exit 4
+
+      - name: Collect results
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -u
+          mkdir -p "results/$SHARD"
+          # shellcheck disable=SC2012 # harness run dirs are <date>-<sha8>-2n[-HHMM]: plain names
+          OUT=$(ls -dt "$RK_NIGHTLY_HOME"/nightly/*-2n* 2>/dev/null | head -1)
+          if [ -n "$OUT" ]; then cp -rL "$OUT"/. "results/$SHARD/" 2>/dev/null || true; fi
+          rm -rf "results/$SHARD/slices"   # symlinks to full/ (de-duplicated by compare.py anyway)
+          grep -oE 'Ran [0-9]+ of [0-9]+ Specs.*' "results/$SHARD/full/ginkgo.log" 2>/dev/null | tail -1 >> "$GITHUB_STEP_SUMMARY" || true
+          [ -s "results/$SHARD/full/junit_01.xml" ] || { echo "::error::$SHARD produced no JUnit"; exit 1; }
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-ext-rk-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  upstream:
+    name: Upstream ${{ matrix.shard }}
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || inputs.upstream)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          df -h /; nproc; free -g; uname -r
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-ext-plan
+          path: plan
+
+      - name: Run the shard on upstream v1.37.3 (kind)
+        env:
+          SHARD: ${{ matrix.shard }}
+          PROCS: ${{ inputs.procs || '4' }}
+        run: bash tools/e2e-extended/run-upstream-kind.sh --focus-file "plan/$SHARD.focus" --out "results/$SHARD" --procs "$PROCS"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-ext-up-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  compare:
+    name: Compare (gaps vs upstream)
+    needs: [resolve, rustkube, upstream]
+    if: always() && needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download plan and shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: e2e-ext-*
+          path: dl
+
+      - name: Diff
+        env:
+          NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
+        run: |
+          set -euo pipefail
+          mkdir -p rk up
+          for d in dl/e2e-ext-rk-s*; do if [ -d "$d" ]; then cp -r "$d"/. rk/; fi; done
+          for d in dl/e2e-ext-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
+          # A checked-in pass list (one spec per line), once there is one, turns drops into regressions.
+          extra=(); base=conformance/extended-e2e-pass.txt
+          if [ -s "$base" ]; then extra=(--baseline "$base"); fi
+          python3 -I tools/e2e-extended/compare.py --plan dl/e2e-ext-plan/plan.json --rk rk --up up \
+            --note "$NOTE" --out report "${extra[@]}"
+          cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-ext-report
+          path: report/
+          if-no-files-found: warn
+          retention-days: 90
