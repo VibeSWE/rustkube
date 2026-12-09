@@ -714,6 +714,8 @@ pub fn run(args: &[String]) -> ExitCode {
             write_stdout(USAGE);
             #[cfg(feature = "cri")]
             write_stdout(crate::cli::CRI_USAGE);
+            #[cfg(feature = "ha-fault-hooks")]
+            write_stdout(crate::cli::FAULT_USAGE);
             ExitCode::SUCCESS
         }
         Command::Version => {
