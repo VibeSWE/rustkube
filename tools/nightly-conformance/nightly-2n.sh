@@ -152,6 +152,11 @@ meta DATE "$DATE"; meta SHA "$SHA"; meta SHA8 "$S8"; meta REV "$REV"; meta RESOL
 meta MODE "$MODE"; meta SLICES "$ALL"; [ "$MODE" = full ] || meta FOCUS "$FOCUS"; meta TOPOLOGY "two-node (server + agent), one cluster for the whole suite"
 meta NODE "$SN (control plane) + $AN (agent)"; meta PROCS "$PROCS"; meta CNI_PROFILE conformance
 meta E2E_EXTRA_ARGS "${RK_2N_E2E_EXTRA_ARGS:-}"; QUAL=0
+# F-178: upstream e2e sets framework NumNodes only in ginkgo proc 1 when --num-nodes is unset (-1), so with
+# --procs>1 node-count-gated specs ("Requires at least 2 nodes (not -1)") skip at random on procs 2..N. The
+# topology is always exactly two nodes, so run-2n-e2e.sh passes --num-nodes=2 by default (an RK_2N_E2E_EXTRA_ARGS
+# --num-nodes=N still wins: it comes later on the command line).
+meta E2E_NUM_NODES 2
 meta VENUE_DESC "two-node cluster (tools/two-node-cluster, --cni-profile conformance): ONE cluster for all specs, [Serial] specs alone at the end"
 meta BINARIES_DESC "${RK_2N_BINARIES_DESC:-release (profile as built), --locked}"
 [ -n "$CLEANUP_RID" ] || git -C "$REPO" show "$SHA:conformance/ledger.toml" > "$OUT/ledger.toml" 2>/dev/null || { say "no conformance/ledger.toml at $S8"; exit 2; }
@@ -485,7 +490,7 @@ export PATH=$C/upstream/bin:$PATH HOME=/root
 timeout -k 120 $((TM + 5))m "$T/ginkgo" --procs="$N" --timeout="${TM}m" --no-color --poll-progress-after=20m \
   --focus="$F" "$T/e2e.test" -- \
   --kubeconfig="$KC" --provider=skeleton --kubectl-path="$C/upstream/bin/kubectl" \
-  --report-dir="$O" --e2e-output-dir="$O" --allowed-not-ready-nodes=0 "${X[@]}" > "$O/ginkgo.log" 2>&1
+  --report-dir="$O" --e2e-output-dir="$O" --allowed-not-ready-nodes=0 --num-nodes=2 "${X[@]}" > "$O/ginkgo.log" 2>&1
 echo "EXIT=$?" >> "$O/ginkgo.log"
 touch "$O.done"
 EOS

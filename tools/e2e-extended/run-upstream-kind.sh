@@ -83,7 +83,7 @@ rc=0
 ( cd "$OUT" && HOME=${HOME:-/tmp} timeout -k 120 $((TM + 5))m "$T/ginkgo" --procs="$PROCS" --timeout="${TM}m" \
     --no-color --poll-progress-after=20m --focus="$FOCUS" "$T/e2e.test" -- \
     --kubeconfig="$KC" --provider=skeleton --kubectl-path="$W/bin/kubectl" \
-    --report-dir="$OUT" --e2e-output-dir="$OUT" --allowed-not-ready-nodes=0 ) > "$OUT/ginkgo.log" 2>&1 || rc=$?
+    --report-dir="$OUT" --e2e-output-dir="$OUT" --allowed-not-ready-nodes=0 --num-nodes=2 ) > "$OUT/ginkgo.log" 2>&1 || rc=$?
 echo "EXIT=$rc" >> "$OUT/ginkgo.log"
 say "ginkgo exit $rc: $(grep -oE 'Ran [0-9]+ of [0-9]+ Specs in [0-9.]+ seconds' "$OUT/ginkgo.log" | tail -1)"
 k get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -n 300 > "$OUT/events-tail.txt" || true
