@@ -380,3 +380,6 @@ impl ShutdownSource for LogindShutdownSource {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -21,6 +21,7 @@ mod kubelet_status;
 mod lifecycle;
 mod network;
 mod node_lease;
+mod node_shutdown;
 mod pod_certificate;
 mod pod_os;
 mod probes;
