@@ -3415,6 +3415,11 @@ impl CorednsAddonAuthorizer {
                     && match attrs.verb {
                         "get" => named,
                         "create" => named || attrs.name.is_empty(),
+                        // F-139: the worker settings are this server's,
+                        // not user-owned like the CoreDNS objects.
+                        "update" => {
+                            attrs.resource == "configmaps" && attrs.name == crate::node_config::NAME
+                        }
                         _ => false,
                     }
             }
