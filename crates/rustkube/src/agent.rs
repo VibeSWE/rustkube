@@ -117,6 +117,7 @@ use rk_kubelet::adapters::{CniNetwork, OciImageService};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::config::TaintSpec;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+use rk_kubelet::node_shutdown::{NodeShutdownReport, ShutdownGracePeriods};
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
 use rk_proxy::rk_proxy_nft::{FakeNftBackend, NetlinkNftBackend, NftBackend, TableOwnership};
@@ -191,6 +192,16 @@ options:
                                   (default with a real runtime)
   --disable-proxy                 do not run the Service proxy
                                   (default with --fake-runtime)
+  --shutdown-grace-period <DUR>   graceful leave on SIGTERM/SIGINT (e.g. 30s): report
+                                  Ready=False, reject new pods and terminate running
+                                  ones (Failed/Terminated, replaced elsewhere at once)
+                                  within DUR before exiting; a second signal skips the
+                                  wait. Default: off (pods keep running across an
+                                  agent restart and are adopted again)
+  --shutdown-grace-period-critical-pods <DUR>
+                                  part of --shutdown-grace-period reserved for pods with
+                                  priority >= system-cluster-critical, killed last
+                                  (default: 0s)
   -h, --help                      show this help
 ";
 
@@ -390,6 +401,10 @@ pub struct AgentConfig {
     pub cluster_domain: String,
     /// Host `resolv.conf` (`--resolv-conf`).
     pub resolv_conf: PathBuf,
+    /// Graceful leave on `SIGTERM` / `SIGINT` (`--shutdown-grace-period`,
+    /// `--shutdown-grace-period-critical-pods`; `None`: off, the pods keep
+    /// running for the restarted agent to adopt).
+    pub shutdown_grace: Option<ShutdownGracePeriods>,
 }
 
 impl AgentConfig {
@@ -414,6 +429,7 @@ impl AgentConfig {
             cluster_dns: Vec::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
+            shutdown_grace: None,
         }
     }
 
@@ -538,6 +554,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cluster_dns = Vec::new();
     let mut cluster_domain = None;
     let mut resolv_conf = None;
+    let mut shutdown_total = None;
+    let mut shutdown_critical = None;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = match arg.split_once('=') {
@@ -629,6 +647,12 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 cluster_domain = Some(d);
             }
             "--resolv-conf" => resolv_conf = Some(PathBuf::from(value)),
+            "--shutdown-grace-period" => {
+                shutdown_total = Some(crate::shadow::parse_duration(flag, &value)?);
+            }
+            "--shutdown-grace-period-critical-pods" => {
+                shutdown_critical = Some(crate::shadow::parse_duration(flag, &value)?);
+            }
             "--cert-rotation-fraction" => {
                 fraction = Some(
                     value
@@ -646,6 +670,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         }
         i += 1;
     }
+    let shutdown_grace = shutdown_grace_periods(shutdown_total, shutdown_critical)?;
     if let Some(k) = node_kubeconfig {
         if kubeconfig.is_some() || server.is_some() || ca_cert.is_some() || token.is_some() {
             return Err(
@@ -681,6 +706,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 cluster_dns,
                 cluster_domain,
                 resolv_conf,
+                shutdown_grace,
             },
         )?;
         return Ok(AgentCommand::Run(Box::new(cfg)));
@@ -730,6 +756,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             cluster_dns,
             cluster_domain,
             resolv_conf,
+            shutdown_grace,
         },
     )?;
     Ok(AgentCommand::Run(Box::new(cfg)))
@@ -753,6 +780,34 @@ struct CommonFlags {
     cluster_dns: Vec<String>,
     cluster_domain: Option<String>,
     resolv_conf: Option<PathBuf>,
+    shutdown_grace: Option<ShutdownGracePeriods>,
+}
+
+/// `--shutdown-grace-period` / `--shutdown-grace-period-critical-pods`
+/// (upstream kubelet `shutdownGracePeriod` /
+/// `shutdownGracePeriodCriticalPods`): `None` when the leave is off.
+fn shutdown_grace_periods(
+    total: Option<Duration>,
+    critical: Option<Duration>,
+) -> Result<Option<ShutdownGracePeriods>, String> {
+    match (total, critical) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => {
+            Err("--shutdown-grace-period-critical-pods needs --shutdown-grace-period".to_owned())
+        }
+        (Some(t), c) if t.is_zero() => {
+            if c.is_some_and(|c| !c.is_zero()) {
+                return Err(
+                    "--shutdown-grace-period-critical-pods exceeds --shutdown-grace-period"
+                        .to_owned(),
+                );
+            }
+            Ok(None)
+        }
+        (Some(t), c) => ShutdownGracePeriods::new(t, c.unwrap_or_default())
+            .map(Some)
+            .map_err(|e| format!("--shutdown-grace-period: {e}")),
+    }
 }
 
 /// Applies [`CommonFlags`] to `cfg` and validates the result.
@@ -778,6 +833,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     if let Some(r) = f.resolv_conf {
         cfg.resolv_conf = r;
     }
+    cfg.shutdown_grace = f.shutdown_grace;
     cfg.runtime = if f.fake {
         AgentRuntime::Fake
     } else {
@@ -2152,6 +2208,13 @@ impl AgentKubelet {
         }
     }
 
+    async fn graceful_shutdown(&self, periods: ShutdownGracePeriods) -> NodeShutdownReport {
+        match self {
+            Self::Fake(k) => Box::pin(k.graceful_shutdown(periods)).await,
+            Self::Rt(k) => Box::pin(k.graceful_shutdown(periods)).await,
+        }
+    }
+
     fn published_ready(&self) -> bool {
         match self {
             Self::Fake(k) => k.last_published_ready(),
@@ -2309,6 +2372,16 @@ impl AgentHandle {
         }
         self.kubelet.shutdown().await;
         proxy_error
+    }
+
+    /// Graceful leave ([`rk_kubelet::node_shutdown`]): the node reports
+    /// `Ready=False`, rejects new pods and terminates its running pods
+    /// (`Failed` / `Terminated`, so their controllers replace them on
+    /// other nodes at once) within `periods.total`. Everything else (Lease,
+    /// Service proxy, kubelet endpoint) keeps running until
+    /// [`Self::shutdown`].
+    pub async fn graceful_leave(&self, periods: ShutdownGracePeriods) -> NodeShutdownReport {
+        Box::pin(self.kubelet.graceful_shutdown(periods)).await
     }
 
     /// Stops the agent the way a crash (`SIGKILL`, power loss) leaves the
@@ -3061,6 +3134,7 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             return 1;
         }
     };
+    let leave = cfg.shutdown_grace;
     rt.block_on(async move {
         let handle = match Box::pin(start_agent(cfg)).await {
             Ok(h) => h,
@@ -3101,12 +3175,55 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             drop(handle.shutdown().await);
             return 1;
         }
+        if let Some(periods) = leave {
+            Box::pin(leave_gracefully(&handle, periods, out, err)).await;
+        }
         if let Some(e) = handle.shutdown().await {
             drop(writeln!(err, "rustkube agent: proxy: {e}"));
             return 1;
         }
         0
     })
+}
+
+/// Runs the graceful leave on the first stop signal; a second signal cuts
+/// the wait short (the agent then stops at once, pods keep whatever state
+/// they reached).
+async fn leave_gracefully(
+    handle: &AgentHandle,
+    periods: ShutdownGracePeriods,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) {
+    drop(writeln!(
+        out,
+        "rustkube agent: leaving: node {} reports NotReady, terminating pods within {}s \
+         (signal again to skip)",
+        handle.node_name(),
+        periods.total.as_secs()
+    ));
+    tokio::select! {
+        report = handle.graceful_leave(periods) => {
+            if report.timed_out.is_empty() {
+                drop(writeln!(
+                    out,
+                    "rustkube agent: left: {} pod(s) terminated",
+                    report.terminated
+                ));
+            } else {
+                drop(writeln!(
+                    err,
+                    "rustkube agent: left: {} pod(s) terminated, {} still cleaning up: {:?}",
+                    report.terminated,
+                    report.timed_out.len(),
+                    report.timed_out
+                ));
+            }
+        }
+        () = wait_for_signal() => {
+            drop(writeln!(err, "rustkube agent: second signal: graceful leave cut short"));
+        }
+    }
 }
 
 /// One line per kubelet endpoint state change (`Pending` is silent).
@@ -3360,6 +3477,55 @@ mod tests {
         assert!((cfg.rotation_fraction - 0.5).abs() < f64::EPSILON);
         assert!(!cfg.proxy.is_enabled(), "fake runtime defaults to no proxy");
         assert!(!format!("{cfg:?}").contains("0123456789abcdef"));
+    }
+
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn parses_graceful_leave_flags() {
+        let base = [
+            "--bootstrap-kubeconfig",
+            "k",
+            "--node-name",
+            "w",
+            "--fake-runtime",
+        ];
+        let parse = |extra: &[&str]| {
+            let mut a: Vec<&str> = base.to_vec();
+            a.extend_from_slice(extra);
+            parse_args(&args(&a)).map(|c| match c {
+                AgentCommand::Run(cfg) => cfg.shutdown_grace,
+                AgentCommand::Help => unreachable!("help"),
+            })
+        };
+        assert_eq!(parse(&[]), Ok(None), "off by default");
+        assert_eq!(
+            parse(&["--shutdown-grace-period", "30s"]),
+            Ok(Some(
+                ShutdownGracePeriods::new(Duration::from_secs(30), Duration::ZERO).unwrap()
+            ))
+        );
+        assert_eq!(
+            parse(&[
+                "--shutdown-grace-period=1m",
+                "--shutdown-grace-period-critical-pods=10s"
+            ]),
+            Ok(Some(
+                ShutdownGracePeriods::new(Duration::from_secs(60), Duration::from_secs(10))
+                    .unwrap()
+            ))
+        );
+        assert_eq!(parse(&["--shutdown-grace-period", "0s"]), Ok(None));
+        assert!(parse(&["--shutdown-grace-period-critical-pods", "5s"]).is_err());
+        assert!(
+            parse(&[
+                "--shutdown-grace-period",
+                "10s",
+                "--shutdown-grace-period-critical-pods",
+                "20s"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--shutdown-grace-period", "soon"]).is_err());
     }
 
     #[test]
