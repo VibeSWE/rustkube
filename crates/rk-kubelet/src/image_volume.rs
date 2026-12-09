@@ -739,11 +739,11 @@ pub fn record_matches_mount(fd: BorrowedFd<'_>, rec: &ImageVolumeRecord) -> bool
 /// [`ErrorKind::Volume`].
 pub fn open_image_volume_base(pod_dir: &std::fs::File) -> Result<std::fs::File> {
     let name = IMAGE_VOLUME_BASE_DIR;
-    match mkdirat(pod_dir, name, Mode::from_raw_mode(0o555)) {
-        Ok(()) => {}
-        Err(e) if e == Errno::EXIST => {}
+    let created = match mkdirat(pod_dir, name, Mode::from_raw_mode(0o555)) {
+        Ok(()) => true,
+        Err(e) if e == Errno::EXIST => false,
         Err(e) => return Err(sys_err(name, "mkdir base layer", e)),
-    }
+    };
     let fd = openat(
         pod_dir,
         name,
@@ -751,6 +751,11 @@ pub fn open_image_volume_base(pod_dir: &std::fs::File) -> Result<std::fs::File> 
         Mode::empty(),
     )
     .map_err(|e| sys_err(name, "open base layer", e))?;
+    if created {
+        // Exact `0555` whatever the process umask (F-107).
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o555))
+            .map_err(|e| sys_err(name, "chmod base layer", e))?;
+    }
     let st = fstat(&fd).map_err(|e| sys_err(name, "stat base layer", e))?;
     if st.st_uid != rustix::process::geteuid().as_raw() || st.st_mode & 0o022 != 0 {
         return Err(err(
