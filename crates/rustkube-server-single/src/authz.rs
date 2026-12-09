@@ -3365,6 +3365,92 @@ impl ApiserverAuthorizer for KubernetesServiceEndpointsAuthorizer {
     }
 }
 
+/// Narrowly scoped internal authorizer for the HA controller-manager term's
+/// CoreDNS add-on reconcile ([`crate::coredns::reconcile_for_term`]).
+///
+/// Wired ONLY into the private in-process loopback the active
+/// `kube-controller-manager` Lease holder uses (wrapped in a Lease-term fence)
+/// — never into [`AuthorizerSet::external`], any HTTPS listener, or
+/// [`crate::ServerHandle`]. Grants `system:rk-bootstrap` EXCLUSIVELY:
+///
+/// * `kube-system` [`crate::coredns::NAMESPACED_OBJECTS`]: `get` by name, and
+///   collection `create` of those four resources (a `POST` is authorized
+///   without a name, as upstream);
+/// * [`crate::coredns::CLUSTER_OBJECTS`] (`system:coredns`): `get`, and the
+///   named create-on-update `PUT` (`update` + `create`) the reconciler uses
+///   for them, plus `escalate` / `bind` on `ClusterRole/system:coredns` — all
+///   by exact name, so no other RBAC object can be written or bound.
+///
+/// No `delete`, `patch`, `list`, subresource, other namespace, or
+/// `system:masters`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CorednsAddonAuthorizer;
+
+impl CorednsAddonAuthorizer {
+    fn allowed(attrs: &AuthzAttributes<'_>) -> bool {
+        if !attrs.resource_request
+            || attrs.identity.username != USER_BOOTSTRAP
+            || !attrs.subresource.is_empty()
+        {
+            return false;
+        }
+        match (attrs.api_group, attrs.resource) {
+            ("", "configmaps" | "services" | "serviceaccounts") | ("apps", "deployments") => {
+                let named = crate::coredns::is_addon_object(attrs.resource, attrs.name);
+                attrs.namespace == "kube-system"
+                    && match attrs.verb {
+                        "get" => named,
+                        "create" => named || attrs.name.is_empty(),
+                        _ => false,
+                    }
+            }
+            ("rbac.authorization.k8s.io", "clusterroles" | "clusterrolebindings") => {
+                attrs.namespace.is_empty()
+                    && crate::coredns::is_addon_cluster_object(attrs.resource, attrs.name)
+                    && match attrs.verb {
+                        "get" | "update" | "create" => true,
+                        "escalate" | "bind" => attrs.resource == "clusterroles",
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ApiserverAuthorizer for CorednsAddonAuthorizer {
+    fn authorize(&self, attrs: &AuthzAttributes<'_>) -> ApiDecision {
+        if Self::allowed(attrs) {
+            ApiDecision::Allow
+        } else {
+            ApiDecision::Deny("denied by CoreDNS add-on term authorizer".to_owned())
+        }
+    }
+
+    fn explain_authz(&self, attrs: &AuthzAttributes<'_>) -> AuthorizerResult {
+        let (decision, reason) = if Self::allowed(attrs) {
+            (
+                RbacDecision::Allow,
+                "allowed by CoreDNS add-on term authorizer",
+            )
+        } else {
+            (
+                RbacDecision::Deny,
+                "denied by CoreDNS add-on term authorizer",
+            )
+        };
+        AuthorizerResult {
+            decision,
+            reason: reason.to_owned(),
+            error: String::new(),
+        }
+    }
+
+    fn rules_for(&self, _identity: &Identity, _namespace: &str) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution::default()
+    }
+}
+
 /// Bridges [`rk_authz::AuthorizerChain`] to [`rk_apiserver::Authorizer`].
 #[derive(Clone, Debug)]
 pub struct ChainAuthorizerAdapter {
@@ -4048,6 +4134,153 @@ mod tests {
         assert!(mixed.contains(&custom_cm));
         assert!(mixed.contains(&custom_named_ep));
         assert!(mixed.contains(&custom_pc_list));
+    }
+
+    /// `(verb, api_group, resource, subresource, namespace, name)`.
+    type CorednsReq = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+
+    fn coredns_allows(identity: &Identity, req: CorednsReq) -> bool {
+        let (verb, api_group, resource, subresource, namespace, name) = req;
+        CorednsAddonAuthorizer.authorize(&AuthzAttributes {
+            identity,
+            verb,
+            resource_request: true,
+            api_group,
+            api_version: "",
+            resource,
+            subresource,
+            namespace,
+            name,
+            path: "",
+            field_selector: "",
+            label_selector: "",
+        }) == ApiDecision::Allow
+    }
+
+    /// Each case is `(as_admin, expected_allow, request)`; `as_admin: false`
+    /// is the bootstrap identity.
+    fn assert_coredns_cases(cases: &[(bool, bool, CorednsReq)]) {
+        let boot = bootstrap_identity();
+        let admin = Identity::default();
+        for &(as_admin, want, req) in cases {
+            let who = if as_admin { &admin } else { &boot };
+            assert_eq!(coredns_allows(who, req), want, "admin={as_admin} {req:?}");
+        }
+    }
+
+    #[test]
+    fn coredns_addon_authorizer_allows_only_the_named_kube_system_objects() {
+        let mut cases = Vec::new();
+        for (g, r, n) in [
+            ("", "serviceaccounts", "coredns"),
+            ("", "configmaps", "coredns"),
+            ("apps", "deployments", "coredns"),
+            ("", "services", "kube-dns"),
+        ] {
+            for verb in ["get", "create"] {
+                cases.extend([
+                    (false, true, (verb, g, r, "", "kube-system", n)),
+                    (true, false, (verb, g, r, "", "kube-system", n)),
+                    (false, false, (verb, g, r, "", "default", n)),
+                    (false, false, (verb, g, r, "", "kube-system", "other")),
+                    (false, false, (verb, g, r, "status", "kube-system", n)),
+                ]);
+            }
+            cases.push((false, true, ("create", g, r, "", "kube-system", "")));
+            cases.push((false, false, ("create", g, r, "", "default", "")));
+            for verb in ["update", "patch", "delete", "list", "watch", "escalate"] {
+                cases.push((false, false, (verb, g, r, "", "kube-system", n)));
+            }
+        }
+        // `deployments` only in `apps`; no other kube-system resource.
+        cases.extend([
+            (
+                false,
+                false,
+                ("create", "", "deployments", "", "kube-system", "coredns"),
+            ),
+            (
+                false,
+                false,
+                ("get", "", "secrets", "", "kube-system", "coredns"),
+            ),
+            (
+                false,
+                false,
+                ("get", "", "pods", "", "kube-system", "coredns"),
+            ),
+        ]);
+        assert_coredns_cases(&cases);
+    }
+
+    #[test]
+    fn coredns_addon_authorizer_allows_only_the_named_cluster_rbac() {
+        const RBAC: &str = "rbac.authorization.k8s.io";
+        let mut cases = Vec::new();
+        for r in ["clusterroles", "clusterrolebindings"] {
+            for verb in ["get", "create", "update"] {
+                cases.extend([
+                    (false, true, (verb, RBAC, r, "", "", "system:coredns")),
+                    (false, false, (verb, RBAC, r, "", "", "cluster-admin")),
+                    (true, false, (verb, RBAC, r, "", "", "system:coredns")),
+                    (
+                        false,
+                        false,
+                        (verb, RBAC, r, "", "kube-system", "system:coredns"),
+                    ),
+                ]);
+            }
+            // Never an unnamed (collection POST) RBAC create.
+            cases.push((false, false, ("create", RBAC, r, "", "", "")));
+            for verb in ["patch", "delete", "list", "watch"] {
+                cases.push((false, false, (verb, RBAC, r, "", "", "system:coredns")));
+            }
+        }
+        for verb in ["bind", "escalate"] {
+            cases.extend([
+                (
+                    false,
+                    true,
+                    (verb, RBAC, "clusterroles", "", "", "system:coredns"),
+                ),
+                (false, false, (verb, RBAC, "clusterroles", "", "", "")),
+                (
+                    false,
+                    false,
+                    (verb, RBAC, "clusterroles", "", "", "cluster-admin"),
+                ),
+                (
+                    false,
+                    false,
+                    (verb, RBAC, "roles", "", "kube-system", "system:coredns"),
+                ),
+                (
+                    false,
+                    false,
+                    (verb, RBAC, "clusterrolebindings", "", "", "system:coredns"),
+                ),
+            ]);
+        }
+        cases.extend([
+            (
+                false,
+                false,
+                ("create", RBAC, "roles", "", "kube-system", ""),
+            ),
+            (
+                false,
+                false,
+                ("create", RBAC, "rolebindings", "", "kube-system", ""),
+            ),
+        ]);
+        assert_coredns_cases(&cases);
     }
 
     #[test]
