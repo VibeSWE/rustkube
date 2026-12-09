@@ -44,6 +44,10 @@ const PROBE_QUEUE: usize = 1024;
 /// needed, `SIGKILL`) the runtime.
 pub const SHUTDOWN_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Upper bound on the node `Shutdown` event write of
+/// [`Kubelet::graceful_shutdown`] (the API may already be unreachable).
+const SHUTDOWN_EVENT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// `list_sandboxes`, bounded by [`SHUTDOWN_RUNTIME_PROBE_TIMEOUT`] (a timeout
 /// is an error, i.e. "runtime unreachable").
 async fn list_sandboxes_bounded<R: PodRuntime>(rt: &R) -> Result<Vec<crate::runtime::SandboxInfo>> {
@@ -93,7 +97,7 @@ pub struct Kubelet<E: KubeletEnv> {
     /// background sweep keeps retrying with back-off until it is clean.
     orphans_pending: Arc<AtomicBool>,
     /// `true` once this kubelet process has successfully published a `nodes/status`
-    /// update with `runtime_ready && network_ready`.
+    /// update with `Ready=True` ([`crate::node::HealthSnapshot::ready`]).
     published_ready: Arc<AtomicBool>,
     /// Orphan UIDs whose teardown succeeded but whose allocation / user-ID
     /// range release failed to persist and must be retried by the next sweep.
@@ -474,6 +478,7 @@ impl<E: KubeletEnv> Kubelet<E> {
                 Arc::clone(&checkpoints),
             )?,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
+            node_shutdown: AtomicBool::new(false),
             userns: crate::userns::UserNsManager::new(
                 config.resources.pods,
                 Arc::clone(&checkpoints),
@@ -739,6 +744,87 @@ impl<E: KubeletEnv> Kubelet<E> {
             &self.pending_releases,
         )
         .await
+    }
+
+    /// Graceful node shutdown ("graceful leave", [`crate::node_shutdown`]):
+    /// reports `Ready=False` ("node is shutting down") right away, rejects
+    /// every new pod, then terminates the running pods through their workers
+    /// — regular pods first (`periods.total - periods.critical`), critical
+    /// pods last (`periods.critical`) — each reported `Failed` /
+    /// `Terminated` with `DisruptionTarget`, so their controllers replace
+    /// them elsewhere immediately.
+    ///
+    /// Bounded by `periods.total`: each group waits at most its period for
+    /// its pods' cleanup. The kubelet keeps running (Lease, node status,
+    /// status writes) — call [`Self::shutdown`] afterwards to stop it.
+    /// Calling it again re-runs the kill pass over whatever is still active.
+    pub async fn graceful_shutdown(
+        &self,
+        periods: crate::node_shutdown::ShutdownGracePeriods,
+    ) -> crate::node_shutdown::NodeShutdownReport {
+        let sh = &self.shared;
+        // Admission first, so no pod can become active after the snapshot
+        // below without being rejected.
+        sh.node_shutdown.store(true, Ordering::Release);
+        self.health.set_shutting_down(true);
+        let node = &sh.config.node_name;
+        // Best effort and bounded: a node leaving the network must not spend
+        // its grace budget on an API write that can not succeed.
+        let msg = format!(
+            "Shutdown manager detected shutdown event, terminating pods within {:?}",
+            periods.total
+        );
+        let target = EventTarget::node(node, node);
+        let event = sh
+            .recorder
+            .record(&target, EventType::Normal, "Shutdown", &msg);
+        let _timed_out = tokio::time::timeout(SHUTDOWN_EVENT_TIMEOUT, Box::pin(event))
+            .await
+            .is_err();
+        let mut report = crate::node_shutdown::NodeShutdownReport::default();
+        let mut requested: HashSet<String> = HashSet::new();
+        for idx in 0..2 {
+            // Re-read the active pods per group: a pod admitted just before
+            // the flag was set reaches `Syncing` late and is caught by the
+            // critical (last) pass instead of being missed.
+            let active = active_pods(sh);
+            let planned = crate::node_shutdown::plan_groups(
+                active
+                    .iter()
+                    .map(|p| &p.pod.0)
+                    .filter(|p| !requested.contains(&p.metadata.uid)),
+                periods,
+            );
+            let [regular, critical] = planned;
+            let group = if idx == 0 {
+                regular
+            } else {
+                // Stragglers from the regular group go with the last pass.
+                let mut g = critical;
+                g.kills.extend(regular.kills);
+                g
+            };
+            for kill in &group.kills {
+                if sh.eviction.request_node_shutdown(&kill.uid, kill.grace) {
+                    report.requested += 1;
+                }
+                requested.insert(kill.uid.clone());
+                if let Some(w) = sh.registry.waker(&kill.uid) {
+                    w.notify_one();
+                }
+            }
+            let deadline = tokio::time::Instant::now() + group.period;
+            for kill in &group.kills {
+                let cleaned =
+                    tokio::time::timeout_at(deadline, sh.registry.wait_cleaned_up(&kill.uid)).await;
+                if cleaned.is_ok() {
+                    report.terminated += 1;
+                } else {
+                    report.timed_out.push(kill.uid.clone());
+                }
+            }
+        }
+        report
     }
 
     /// Stops every loop and worker **without touching containers** (a
@@ -1590,7 +1676,7 @@ async fn node_status_loop<E: KubeletEnv>(
         match out {
             Ok(NodeStatusOutcome::Updated) => {
                 lock(&stats).node_status_updates += 1;
-                published_ready.store(snap.runtime_ready && snap.network_ready, Ordering::Release);
+                published_ready.store(snap.ready(), Ordering::Release);
             }
             Err(e) if e.is_not_found() => {
                 // The Node object was deleted under us: register again.
