@@ -6,6 +6,7 @@
 //! rustkube ctl snapshot restore <FILE> --data-dir DIR --name NODE [--initial-cluster n1=URL,…]
 //!                                      [--cluster-id ID] [--initial-cluster-token T] [--force]
 //! rustkube ctl snapshot restore <FILE> --data-dir-root ROOT --initial-cluster n1=URL,n2=URL,n3=URL
+//! rustkube ctl snapshot voter-id <DATA_DIR> --voter-id N --cluster-token T  (F-120, offline)
 //! rustkube ctl snapshot verify  <FILE> [-o json]
 //! rustkube ctl snapshot status  <FILE> [-o json]
 //! rustkube ctl pods [--runtime-socket PATH] [-o json] [-q]
