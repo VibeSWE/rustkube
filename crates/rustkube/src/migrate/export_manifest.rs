@@ -508,6 +508,76 @@ pub(crate) enum PublishStage {
     GenerationWritten,
     /// `current` switched, stable links and pruning not done.
     Switched,
+    /// `current` switched and the `--out` link installed; the `--manifest`
+    /// link and pruning not done (F-102).
+    SnapshotLinked,
+}
+
+/// F-102 fault hook of the shipped binary (integration tests): names the
+/// [`PublishStage`] at which `migrate export-snapshot` stops publishing
+/// (`generation-written`, `switched`, `snapshot-linked`), exiting 1 exactly
+/// as a process terminated there would. It can only make an export fail
+/// earlier than a `kill` could; it never skips a check.
+pub const PUBLISH_FAULT_ENV: &str = "RK_TEST_EXPORT_PUBLISH_FAULT";
+
+impl PublishStage {
+    fn from_env() -> Option<Self> {
+        match std::env::var(PUBLISH_FAULT_ENV).ok()?.as_str() {
+            "generation-written" => Some(Self::GenerationWritten),
+            "switched" => Some(Self::Switched),
+            "snapshot-linked" => Some(Self::SnapshotLinked),
+            _ => None,
+        }
+    }
+}
+
+/// F-102: the per-destination publisher lock file inside `<out>.d/`.
+const LOCK: &str = ".publish.lock";
+
+/// Exclusive `flock` on `<out>.d/.publish.lock`, held across preflight,
+/// generation write, `current` switch, link install and prune. Dropping it
+/// releases the lock.
+struct PublishLock {
+    _file: File,
+}
+
+/// Takes the publisher lock of `root` without waiting: a second, overlapping
+/// publisher to the same destination fails clearly (`Refused`, exit 4) and
+/// writes nothing. The lock file must still be the locked inode afterwards
+/// (a failed first publication removes it with its root).
+fn lock_root(root: &Path) -> Result<PublishLock, Error> {
+    use std::os::unix::fs::MetadataExt as _;
+    let path = root.join(LOCK);
+    let busy = || {
+        Error::new(
+            ErrorKind::Refused,
+            format!(
+                "another export is publishing to `{}` (lock `{}` is held): wait for it to finish, then retry",
+                root.display(),
+                path.display()
+            ),
+        )
+    };
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| io_err("open", &path, &e))?;
+    match rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::WOULDBLOCK) => return Err(busy()),
+        Err(e) => return Err(io_err("flock", &path, &e.into())),
+    }
+    let held = f.metadata().map_err(|e| io_err("stat", &path, &e))?;
+    let same = fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.file_type().is_file() && m.dev() == held.dev() && m.ino() == held.ino());
+    if !same {
+        return Err(busy());
+    }
+    Ok(PublishLock { _file: f })
 }
 
 /// The on-disk publication layout of one `--out` / `--manifest` pair.
@@ -536,6 +606,21 @@ impl Layout {
                 "--out and --manifest must differ",
             ));
         }
+        // F-102: both stable links need an existing parent directory before
+        // anything is written (never a switched `current` with no manifest).
+        for (flag, p) in [("--out", out), ("--manifest", manifest)] {
+            let dir = parent_dir(p);
+            if !fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+                return Err(Error::new(
+                    ErrorKind::Refused,
+                    format!(
+                        "{flag} `{}`: parent directory `{}` does not exist (create it first)",
+                        p.display(),
+                        dir.display()
+                    ),
+                ));
+            }
+        }
         let parent = parent_dir(out);
         let root_name = format!("{name}.d");
         let root = parent.join(&root_name);
@@ -558,30 +643,82 @@ impl Layout {
         })
     }
 
-    /// Refuses (before anything is written) a destination that exists and
-    /// is not this layout's own link, unless `force`; a directory always.
-    fn preflight(&self, force: bool) -> Result<(), Error> {
-        for (dest, _) in &self.links {
+    /// Refuses (before anything is written) a destination that exists,
+    /// unless `force`; a directory always. F-102: a partial installation of
+    /// this layout (some stable links are this layout's own, the others
+    /// absent) whose `current` generation holds exactly `snap` + `man` is
+    /// recoverable without `force`: returns that generation, whose links the
+    /// retry finishes.
+    fn preflight(&self, force: bool, snap: &[u8], man: &[u8]) -> Result<Option<String>, Error> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(m) if !m.is_dir() => {
+                return Err(Error::new(
+                    ErrorKind::Refused,
+                    format!("`{}` exists and is not a directory", self.root.display()),
+                ));
+            }
+            _ => {}
+        }
+        let exists = |dest: &Path| {
+            Error::new(
+                ErrorKind::Refused,
+                format!(
+                    "output `{}` already exists (pass --force to replace)",
+                    dest.display()
+                ),
+            )
+        };
+        let mut own = 0usize;
+        let mut partial_dest = Path::new("");
+        for (dest, target) in &self.links {
             let Ok(m) = fs::symlink_metadata(dest) else {
                 continue;
             };
-            // Even this publication's own link is only replaced on --force.
-            if m.is_dir() || !force {
-                return Err(Error::new(
-                    ErrorKind::Refused,
-                    format!(
-                        "output `{}` already exists (pass --force to replace)",
-                        dest.display()
-                    ),
-                ));
+            if m.is_dir() {
+                return Err(exists(dest));
+            }
+            if force {
+                continue;
+            }
+            if fs::read_link(dest).ok().as_ref() != Some(target) {
+                return Err(exists(dest));
+            }
+            own += 1;
+            if partial_dest.as_os_str().is_empty() {
+                partial_dest = dest;
             }
         }
-        match fs::symlink_metadata(&self.root) {
-            Ok(m) if !m.is_dir() => Err(Error::new(
+        if force || own == 0 {
+            return Ok(None);
+        }
+        // Even this publication's own complete pair is only replaced on --force.
+        if own == self.links.len() {
+            return Err(exists(partial_dest));
+        }
+        let differs = || {
+            Error::new(
                 ErrorKind::Refused,
-                format!("`{}` exists and is not a directory", self.root.display()),
-            )),
-            _ => Ok(()),
+                format!(
+                    "output `{}` is a partial publication of different content (pass --force to replace)",
+                    partial_dest.display()
+                ),
+            )
+        };
+        let cur = fs::read_link(self.root.join(CURRENT)).map_err(|_e| differs())?;
+        let generation = cur
+            .to_str()
+            .filter(|g| g.starts_with("gen-") && !g.contains('/'))
+            .ok_or_else(differs)?
+            .to_owned();
+        let gen_dir = self.root.join(&generation);
+        let same = |leaf: &str, want: &[u8]| {
+            read_regular_not_symlink(&gen_dir.join(leaf), "generation file")
+                .is_ok_and(|have| have == want)
+        };
+        if same(GEN_SNAPSHOT, snap) && same(GEN_MANIFEST, man) {
+            Ok(Some(generation))
+        } else {
+            Err(differs())
         }
     }
 }
@@ -612,18 +749,23 @@ fn write_new_file(path: &Path, data: &[u8]) -> Result<(), Error> {
         .map_err(|e| io_err("write", path, &e))
 }
 
-/// Atomically points `link` at `target` (a fresh symlink renamed into place;
-/// `RENAME_NOREPLACE` unless `replace`), then fsyncs its directory.
-fn place_symlink(link: &Path, target: &Path, replace: bool) -> Result<(), Error> {
-    let dir = parent_dir(link);
-    let tmp = dir.join(format!(".rk-export-link-{}.tmp", unique_suffix()));
+/// Creates a fresh temporary symlink to `target` next to `link` (the
+/// prepared half of [`install_symlink`]).
+fn prepare_symlink(link: &Path, target: &Path) -> Result<PathBuf, Error> {
+    let tmp = parent_dir(link).join(format!(".rk-export-link-{}.tmp", unique_suffix()));
     std::os::unix::fs::symlink(target, &tmp).map_err(|e| io_err("symlink", &tmp, &e))?;
+    Ok(tmp)
+}
+
+/// Atomically renames the prepared `tmp` symlink onto `link`
+/// (`RENAME_NOREPLACE` unless `replace`), then fsyncs its directory.
+fn install_symlink(tmp: &Path, link: &Path, replace: bool) -> Result<(), Error> {
     let res = if replace {
-        fs::rename(&tmp, link)
+        fs::rename(tmp, link)
     } else {
         rustix::fs::renameat_with(
             rustix::fs::CWD,
-            &tmp,
+            tmp,
             rustix::fs::CWD,
             link,
             RenameFlags::NOREPLACE,
@@ -631,7 +773,7 @@ fn place_symlink(link: &Path, target: &Path, replace: bool) -> Result<(), Error>
         .map_err(io::Error::from)
     };
     if let Err(e) = res {
-        drop(fs::remove_file(&tmp));
+        drop(fs::remove_file(tmp));
         let kind = if e.kind() == io::ErrorKind::AlreadyExists {
             ErrorKind::Refused
         } else {
@@ -642,23 +784,36 @@ fn place_symlink(link: &Path, target: &Path, replace: bool) -> Result<(), Error>
             format!("publish `{}`: {e}", link.display()),
         ));
     }
-    fsync_dir(dir)
+    fsync_dir(parent_dir(link))
+}
+
+/// Atomically points `link` at `target`.
+fn place_symlink(link: &Path, target: &Path, replace: bool) -> Result<(), Error> {
+    let tmp = prepare_symlink(link, target)?;
+    install_symlink(&tmp, link, replace)
 }
 
 /// Publishes the exported etcd snapshot and its integrity manifest as ONE
-/// generation under a single commit point (F-051, Astra rc1 #11):
+/// generation under a single commit point (F-051, Astra rc1 #11; F-102,
+/// Astra rc2 #5):
 ///
-/// 1. Preflight: an existing `--out` / `--manifest` that is not this
-///    publication's own link is refused (exit 4) unless `force`, before
-///    anything is written.
-/// 2. Both files are written (`0600`, `fsync`ed) into a fresh
-///    `<out>.d/gen-<id>/` and re-verified from disk.
-/// 3. Commit: `<out>.d/current` is atomically renamed to point at the new
+/// 1. Both stable paths need an existing parent directory. Publishers of one
+///    destination are serialized by an exclusive `flock` on
+///    `<out>.d/.publish.lock`, held to the end; an overlapping publisher is
+///    refused (exit 4) and writes nothing.
+/// 2. Preflight (under the lock): an existing `--out` / `--manifest` is
+///    refused (exit 4) unless `force`, before anything is written, except a
+///    partial installation of identical content, whose links are finished.
+/// 3. Both files are written (`0600`, `fsync`ed) into a fresh
+///    `<out>.d/gen-<id>/` and re-verified from disk; both missing stable
+///    links are prepared as temporary symlinks in their directories.
+/// 4. Commit: `<out>.d/current` is atomically renamed to point at the new
 ///    generation. Before this point the previous pair is untouched; after it
 ///    the new pair is complete.
-/// 4. `<out>` and `--manifest` are (once) stable symlinks through `current`
+/// 5. `<out>` and `--manifest` are (once) stable symlinks through `current`
 ///    (`<out>.d/current/snapshot.db[.manifest.json]`), so both always name
-///    the same generation; older generations are pruned last.
+///    the same generation. Only after the new pair verifies are the
+///    generations `current` does not name pruned, still under the lock.
 ///
 /// A failure or termination at any point leaves either the complete old or
 /// the complete new pair, and a retry at the same paths succeeds.
@@ -675,7 +830,7 @@ pub fn write_export_files(
         snapshot_bytes,
         manifest,
         force,
-        None,
+        PublishStage::from_env(),
     )
 }
 
@@ -688,69 +843,142 @@ pub(crate) fn publish_pair(
     stop_at: Option<PublishStage>,
 ) -> Result<VerifiedExport, Error> {
     let layout = Layout::new(out_path, manifest_path)?;
-    layout.preflight(force)?;
-    let terminated = |stage| {
-        Error::new(
-            ErrorKind::Io,
-            format!("publication terminated at {stage:?} (fault injection)"),
-        )
-    };
-
+    let json = format!("{}\n", manifest.to_json());
+    // Unlocked first pass: a collision writes nothing (not even `<out>.d`).
+    layout.preflight(force, snapshot_bytes, json.as_bytes())?;
     let new_root = match fs::DirBuilder::new().mode(0o700).create(&layout.root) {
         Ok(()) => true,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
         Err(e) => return Err(io_err("create", &layout.root, &e)),
     };
-    let generation = format!("gen-{}", unique_suffix());
-    let gen_dir = layout.root.join(&generation);
-    let written = (|| -> Result<(), Error> {
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&gen_dir)
-            .map_err(|e| io_err("create", &gen_dir, &e))?;
-        write_new_file(&gen_dir.join(GEN_SNAPSHOT), snapshot_bytes)?;
-        let json = format!("{}\n", manifest.to_json());
-        write_new_file(&gen_dir.join(GEN_MANIFEST), json.as_bytes())?;
-        fsync_dir(&gen_dir)?;
-        fsync_dir(&layout.root)?;
-        verify_export_files(&gen_dir.join(GEN_SNAPSHOT), &gen_dir.join(GEN_MANIFEST)).map(drop)
-    })();
-    if let Err(e) = written {
-        // Nothing references the new generation: drop it (the old pair and
-        // `current` are untouched).
-        drop(fs::remove_dir_all(&gen_dir));
-        if new_root {
-            drop(fs::remove_dir(&layout.root));
-        }
-        return Err(e);
+    let lock = lock_root(&layout.root)?;
+    let mut publication = Publication {
+        layout: &layout,
+        new_root,
+        stop_at,
+        fresh_gen: None,
+        tmps: Vec::new(),
+    };
+    let res = publication.run(force, snapshot_bytes, json.as_bytes());
+    if res.is_err() {
+        publication.discard();
     }
-    if stop_at == Some(PublishStage::GenerationWritten) {
-        return Err(terminated(PublishStage::GenerationWritten));
+    drop(lock);
+    res
+}
+
+/// One locked publication; [`Publication::discard`] undoes whatever is not
+/// referenced yet (a fresh generation before the commit, prepared links).
+struct Publication<'a> {
+    layout: &'a Layout,
+    /// This call created `<out>.d/`.
+    new_root: bool,
+    stop_at: Option<PublishStage>,
+    /// The generation this call wrote, until `current` names it.
+    fresh_gen: Option<PathBuf>,
+    /// Prepared, not yet installed stable links (`(tmp, dest)`).
+    tmps: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Publication<'_> {
+    fn stop(&mut self, stage: PublishStage) -> Result<(), Error> {
+        if self.stop_at != Some(stage) {
+            return Ok(());
+        }
+        // Terminated: leave everything exactly as a killed process would.
+        self.fresh_gen = None;
+        self.tmps.clear();
+        self.new_root = false;
+        Err(Error::new(
+            ErrorKind::Io,
+            format!("publication terminated at {stage:?} (fault injection)"),
+        ))
     }
 
-    // The single commit point.
-    place_symlink(&layout.root.join(CURRENT), Path::new(&generation), true)?;
-    if stop_at == Some(PublishStage::Switched) {
-        return Err(terminated(PublishStage::Switched));
-    }
+    fn run(&mut self, force: bool, snap: &[u8], man: &[u8]) -> Result<VerifiedExport, Error> {
+        let layout = self.layout;
+        // Authoritative pass under the lock.
+        let generation = match layout.preflight(force, snap, man)? {
+            Some(g) => g,
+            None => {
+                let generation = format!("gen-{}", unique_suffix());
+                let gen_dir = layout.root.join(&generation);
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&gen_dir)
+                    .map_err(|e| io_err("create", &gen_dir, &e))?;
+                self.fresh_gen = Some(gen_dir.clone());
+                write_new_file(&gen_dir.join(GEN_SNAPSHOT), snap)?;
+                write_new_file(&gen_dir.join(GEN_MANIFEST), man)?;
+                fsync_dir(&gen_dir)?;
+                fsync_dir(&layout.root)?;
+                verify_export_files(&gen_dir.join(GEN_SNAPSHOT), &gen_dir.join(GEN_MANIFEST))?;
+                self.stop(PublishStage::GenerationWritten)?;
+                generation
+            }
+        };
 
-    for (dest, target) in &layout.links {
-        let ours = fs::read_link(dest).ok().as_ref() == Some(target);
-        if !ours {
-            place_symlink(dest, target, force)?;
-        }
-    }
-    if let Ok(entries) = fs::read_dir(&layout.root) {
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let stale = name.to_str().is_some_and(|n| {
-                (n.starts_with("gen-") && n != generation) || n.starts_with(".rk-export-link-")
-            });
-            if stale {
-                drop(fs::remove_dir_all(e.path()));
-                drop(fs::remove_file(e.path()));
+        // F-102: prepare every missing stable link before the commit, so a
+        // destination that cannot take its link is refused with the old
+        // pair intact.
+        for (dest, target) in &layout.links {
+            if fs::read_link(dest).ok().as_ref() != Some(target) {
+                let tmp = prepare_symlink(dest, target)?;
+                self.tmps.push((tmp, dest.clone()));
             }
         }
+
+        // The single commit point (a recovered generation is already current).
+        // From here on the generation may be referenced: never discard it (an
+        // unreferenced leftover is pruned by the next publication).
+        self.fresh_gen = None;
+        self.new_root = false;
+        place_symlink(&layout.root.join(CURRENT), Path::new(&generation), true)?;
+        self.stop(PublishStage::Switched)?;
+
+        let [(out, _), (man_path, _)] = &layout.links;
+        while !self.tmps.is_empty() {
+            let (tmp, dest) = self.tmps.remove(0);
+            install_symlink(&tmp, &dest, force)?;
+            if dest == *out {
+                self.stop(PublishStage::SnapshotLinked)?;
+            }
+        }
+        let verified = verify_export_files(out, man_path)?;
+        prune(&layout.root);
+        Ok(verified)
     }
-    verify_export_files(out_path, manifest_path)
+
+    fn discard(&mut self) {
+        for (t, _) in self.tmps.drain(..) {
+            drop(fs::remove_file(t));
+        }
+        if let Some(g) = self.fresh_gen.take() {
+            drop(fs::remove_dir_all(g));
+        }
+        if self.new_root {
+            drop(fs::remove_file(self.layout.root.join(LOCK)));
+            drop(fs::remove_dir(&self.layout.root));
+        }
+    }
+}
+
+/// Prunes (under the publisher lock, after the new pair verified) every
+/// generation but the one `current` names now, and stale temporary links.
+fn prune(root: &Path) {
+    let keep = fs::read_link(root.join(CURRENT)).ok();
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let stale = name.to_str().is_some_and(|n| {
+            (n.starts_with("gen-") && keep.as_deref() != Some(Path::new(n)))
+                || n.starts_with(".rk-export-link-")
+        });
+        if stale {
+            drop(fs::remove_dir_all(e.path()));
+            drop(fs::remove_file(e.path()));
+        }
+    }
 }
