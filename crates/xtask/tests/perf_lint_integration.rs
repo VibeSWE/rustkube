@@ -1374,14 +1374,29 @@ fn bad_in_ext_test() {
         "use std::collections::HashMap;\nfn f() { let _m: HashMap<u64, u32> = HashMap::new(); }\n",
     );
 
-    let default_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+    // The hot-crate WARN ratchet is on by default and the synthetic hot crate
+    // is absent from the baseline (= 0 allowed), so the default run blocks.
+    let ratchet_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["perf-lint", "--root"])
         .arg(&ws_warn.root)
         .output()
         .expect("run perf-lint default");
+    assert!(!ratchet_out.status.success());
+    let ratchet_err = String::from_utf8_lossy(&ratchet_out.stderr);
+    assert!(
+        ratchet_err.contains("HOT-CRATE RATCHET")
+            && ratchet_err.contains("`rk-hot-demo` [missing-size-assert]"),
+        "{ratchet_err}"
+    );
+
+    let default_out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["perf-lint", "--no-ratchet", "--root"])
+        .arg(&ws_warn.root)
+        .output()
+        .expect("run perf-lint --no-ratchet");
     assert!(
         default_out.status.success(),
-        "WARN-only workspace must exit 0 by default: {}",
+        "WARN-only workspace must exit 0 without the ratchet: {}",
         String::from_utf8_lossy(&default_out.stderr)
     );
     let stdout = String::from_utf8_lossy(&default_out.stdout);
@@ -1437,6 +1452,47 @@ pub fn slow(xs: &[&str]) {
     assert!(stderr.contains("hot-loop-alloc"));
 }
 
+#[test]
+fn cli_write_baseline_renders_hot_crate_warn_counts() {
+    let ws = TempWorkspace::new("write-baseline");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/rk-hot-base", "crates/rk-cold-base"]
+
+[profile.release.package.rk-hot-base]
+opt-level = 3
+"#,
+    );
+    for name in ["rk-hot-base", "rk-cold-base"] {
+        ws.write(
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        );
+        ws.write(
+            &format!("crates/{name}/src/lib.rs"),
+            "pub struct A { pub x: u8 }\npub struct B { pub y: u8 }\n",
+        );
+    }
+    ws.write("crates/xtask/src/.keep", "");
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["perf-lint", "--write-baseline", "--root"])
+        .arg(&ws.root)
+        .output()
+        .expect("run perf-lint --write-baseline");
+    assert!(
+        out.status.success(),
+        "--write-baseline must not apply the ratchet: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let baseline = fs::read_to_string(ws.root.join(perf_lint::HOT_WARN_BASELINE_PATH))
+        .expect("baseline written");
+    assert!(baseline.contains("pub const HOT_WARN_BASELINE: &[(&str, &str, usize)] = &["));
+    assert!(baseline.contains("(\"rk-hot-base\", \"missing-size-assert\", 2),"));
+    assert!(baseline.contains("(\"rk-hot-base\", \"hot-crate-missing-alloc-test\", 1),"));
+    assert!(!baseline.contains("rk-cold-base"), "{baseline}");
+}
+
 // ============================================================================
 // Advisory Contract Checks: hot-crate-missing-alloc-test,
 //   hot-crate-missing-size-guard, agents-md-line-budget (WARN)
@@ -1487,7 +1543,8 @@ opt-level = 3
     })
     .expect("run perf-lint missing contracts");
     assert_eq!(rep_missing.error_count(), 0);
-    assert!(rep_missing.is_ok(false));
+    // Hot-crate WARNs absent from the ratchet baseline (= 0 allowed) block.
+    assert!(!rep_missing.is_ok(false));
     assert!(!rep_missing.is_ok(true));
     assert!(rep_missing.findings.iter().any(|f| {
         f.crate_name == "rk-hot-bare" && f.rule == PerfRuleId::HotCrateMissingAllocTest

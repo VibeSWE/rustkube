@@ -15,7 +15,11 @@
 //!   * `tokio-builder-uncapped`
 //!   * `blocking-io-in-async`
 //!   * `vec-front-shift`
-//! * **WARN (advisory only — exits `0` unless `--strict` is passed):**
+//! * **WARN (advisory, but ratcheted for hot crates):** a plain run exits `0`
+//!   on WARNs outside hot crates. For hot `opt-level = 3` crates, the per-crate,
+//!   per-rule WARN count may not exceed [`crate::perf_lint_baseline::HOT_WARN_BASELINE`]
+//!   (the ratchet; `--no-ratchet` disables it, `--write-baseline` regenerates it,
+//!   `--strict` makes every WARN fatal):
 //!   * `inline-cold-error-format`
 //!   * `dyn-in-hot-loop`
 //!   * `large-generic-fn`
@@ -247,6 +251,8 @@ pub struct PerfLintOptions {
     pub llvm_lines: bool,
     /// Run nightly `-Z print-type-sizes` audit when nightly is available.
     pub type_sizes: bool,
+    /// Enforce the hot-crate WARN ratchet against [`crate::perf_lint_baseline::HOT_WARN_BASELINE`].
+    pub ratchet: bool,
 }
 
 impl Default for PerfLintOptions {
@@ -258,6 +264,7 @@ impl Default for PerfLintOptions {
             build_for_asm: false,
             llvm_lines: false,
             type_sizes: false,
+            ratchet: true,
         }
     }
 }
@@ -288,6 +295,8 @@ pub struct PerfLintReport {
     pub findings: Vec<Finding>,
     /// Informational notes from optional `--asm` / `--llvm-lines` / `--type-sizes` passes.
     pub notes: Vec<String>,
+    /// Hot-crate WARN ratchet violations (each one blocks CI).
+    pub ratchet_violations: Vec<String>,
 }
 
 impl PerfLintReport {
@@ -312,7 +321,9 @@ impl PerfLintReport {
     /// Returns `true` if the run should exit `0`.
     #[must_use]
     pub fn is_ok(&self, strict: bool) -> bool {
-        self.error_count() == 0 && (!strict || self.warn_count() == 0)
+        self.error_count() == 0
+            && self.ratchet_violations.is_empty()
+            && (!strict || self.warn_count() == 0)
     }
 
     /// Formats a grouped human-readable summary sorted by severity, rule ID, and crate.
@@ -349,6 +360,17 @@ impl PerfLintReport {
 
             for note in &self.notes {
                 let _ = writeln!(out, "perf-lint note: {note}");
+            }
+
+            if !self.ratchet_violations.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "perf-lint HOT-CRATE RATCHET ({} blocking; fix the new WARNs, or justify them with `// PERF-ALLOW(<rule>): <reason>`):",
+                    self.ratchet_violations.len()
+                );
+                for v in &self.ratchet_violations {
+                    let _ = writeln!(out, "  {v}");
+                }
             }
 
             let hot_list: Vec<&str> = self.hot_crates.iter().map(String::as_str).collect();
@@ -1380,6 +1402,7 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
         files_scanned: 0,
         findings: Vec::new(),
         notes: Vec::new(),
+        ratchet_violations: Vec::new(),
     };
 
     for krate in &crates {
@@ -1457,7 +1480,97 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
             .then_with(|| a.line.cmp(&b.line))
     });
 
+    if opts.ratchet {
+        let (violations, notes) = apply_hot_warn_ratchet(
+            &report.findings,
+            &report.hot_crates,
+            crate::perf_lint_baseline::HOT_WARN_BASELINE,
+        );
+        report.ratchet_violations = violations;
+        report.notes.extend(notes);
+    }
+
     Ok(report)
+}
+
+// ============================================================================
+// Hot-crate WARN ratchet
+// ============================================================================
+
+/// Counts WARN findings per `(hot crate, rule)` pair.
+#[must_use]
+pub fn hot_warn_counts(
+    findings: &[Finding],
+    hot_crates: &BTreeSet<String>,
+) -> BTreeMap<(String, &'static str), usize> {
+    let mut counts = BTreeMap::new();
+    for f in findings {
+        if f.severity == Severity::Warn && hot_crates.contains(&f.crate_name) {
+            *counts
+                .entry((f.crate_name.clone(), f.rule.as_str()))
+                .or_insert(0usize) += 1;
+        }
+    }
+    counts
+}
+
+/// Compares hot-crate WARN counts against `baseline` (`(crate, rule, max)`;
+/// pairs absent from it allow 0). Returns `(blocking violations, notes)`:
+/// a count above its baseline is a violation, a count below it is a note
+/// asking for the baseline to be tightened with `--write-baseline`.
+#[must_use]
+pub fn apply_hot_warn_ratchet(
+    findings: &[Finding],
+    hot_crates: &BTreeSet<String>,
+    baseline: &[(&str, &str, usize)],
+) -> (Vec<String>, Vec<String>) {
+    let counts = hot_warn_counts(findings, hot_crates);
+    let allowed: BTreeMap<(&str, &str), usize> =
+        baseline.iter().map(|&(c, r, n)| ((c, r), n)).collect();
+    let mut violations = Vec::new();
+    let mut notes = Vec::new();
+    for ((krate, rule), &n) in &counts {
+        let max = allowed.get(&(krate.as_str(), *rule)).copied().unwrap_or(0);
+        if n > max {
+            violations.push(format!(
+                "hot crate `{krate}` [{rule}]: {n} WARN finding(s) > ratchet baseline {max}"
+            ));
+        }
+    }
+    for (&(krate, rule), &max) in &allowed {
+        let n = counts.get(&(krate.to_owned(), rule)).copied().unwrap_or(0);
+        if n < max {
+            notes.push(format!(
+                "ratchet: hot crate `{krate}` [{rule}] is down to {n} (baseline {max}); tighten with `cargo xtask perf-lint --write-baseline`"
+            ));
+        }
+    }
+    (violations, notes)
+}
+
+/// Workspace-relative path of the generated ratchet baseline module.
+pub const HOT_WARN_BASELINE_PATH: &str = "crates/xtask/src/perf_lint_baseline.rs";
+
+/// Renders the `perf_lint_baseline.rs` module for the current hot-crate WARN counts.
+#[must_use]
+pub fn render_hot_warn_baseline(counts: &BTreeMap<(String, &'static str), usize>) -> String {
+    let mut out = String::from(
+        "//! Hot-crate `perf-lint` WARN ratchet baseline.\n\
+         //!\n\
+         //! GENERATED by `cargo xtask perf-lint --write-baseline`; do not hand-edit\n\
+         //! except to LOWER a count. `perf-lint` fails when a hot `opt-level = 3`\n\
+         //! crate has more WARN findings for a rule than listed here (absent = 0).\n\
+         \n\
+         /// `(hot crate, perf-lint rule id, max allowed WARN findings)`.\n\
+         pub const HOT_WARN_BASELINE: &[(&str, &str, usize)] = &[\n",
+    );
+    for ((krate, rule), n) in counts {
+        // `fmt::Write` on `String` is infallible.
+        #[allow(clippy::let_underscore_must_use)]
+        let _ = writeln!(out, "    (\"{krate}\", \"{rule}\", {n}),");
+    }
+    out.push_str("];\n");
+    out
 }
 
 /// Scans a single in-memory Rust source snippet as if it lived in `crate_meta`.
@@ -5430,6 +5543,51 @@ mod tests {
                 "expected `{other}` NOT to be classified as storage/cache/index crate"
             );
         }
+    }
+
+    #[test]
+    fn hot_warn_ratchet_blocks_growth_and_notes_shrinkage() {
+        let hot: BTreeSet<String> = ["rk-hot".to_owned()].into_iter().collect();
+        let f = |krate: &str, rule: PerfRuleId| Finding {
+            rule,
+            severity: rule.severity(),
+            crate_name: krate.to_owned(),
+            file: PathBuf::from("x.rs"),
+            line: 1,
+            message: String::new(),
+        };
+        let findings = vec![
+            f("rk-hot", PerfRuleId::MissingSizeAssert),
+            f("rk-hot", PerfRuleId::MissingSizeAssert),
+            f("rk-hot", PerfRuleId::InlineMisuse),
+            f("rk-cold", PerfRuleId::InlineMisuse),
+            f("rk-hot", PerfRuleId::HotLoopAlloc), // ERROR: not ratcheted
+        ];
+        let (v, n) = apply_hot_warn_ratchet(
+            &findings,
+            &hot,
+            &[
+                ("rk-hot", "missing-size-assert", 2),
+                ("rk-hot", "inline-misuse", 3),
+            ],
+        );
+        assert!(v.is_empty(), "{v:?}");
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].contains("inline-misuse") && n[0].contains("down to 1"));
+
+        let (v, _) =
+            apply_hot_warn_ratchet(&findings, &hot, &[("rk-hot", "missing-size-assert", 1)]);
+        assert_eq!(v.len(), 2, "{v:?}"); // 2 > 1, and inline-misuse absent = 0
+        assert!(
+            v.iter()
+                .any(|m| m.contains("missing-size-assert") && m.contains("2"))
+        );
+
+        let rendered = render_hot_warn_baseline(&hot_warn_counts(&findings, &hot));
+        assert!(rendered.contains("(\"rk-hot\", \"missing-size-assert\", 2),"));
+        assert!(rendered.contains("(\"rk-hot\", \"inline-misuse\", 1),"));
+        assert!(!rendered.contains("rk-cold"));
+        assert!(!rendered.contains("hot-loop-alloc"));
     }
 
     #[test]

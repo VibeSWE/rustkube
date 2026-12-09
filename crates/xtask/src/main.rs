@@ -36,10 +36,13 @@ Commands:
       Enforce the strict 4-tier Cargo workspace DAG, hot-vs-cold crate
       boundaries, and ADR-020 dependency hygiene.
 
-  perf-lint [--strict] [--asm] [--build] [--llvm-lines] [--type-sizes] [--root <path>]
+  perf-lint [--strict] [--no-ratchet] [--write-baseline] [--asm] [--build]
+            [--llvm-lines] [--type-sizes] [--root <path>]
       Scan workspace crates for hot-path bounds-check, allocation, SipHash,
       layout, monomorphization, and lock-hygiene hazards (ERRORs block CI;
-      WARNs are advisory unless `--strict` is passed).
+      hot-crate WARNs may not exceed the per-crate ratchet baseline in
+      crates/xtask/src/perf_lint_baseline.rs; other WARNs are advisory unless
+      `--strict` is passed). `--write-baseline` regenerates that baseline.
 
   ledger-check [--ledger <path>] [--baseline <path>] [--base-ref <git-ref>]
   conformance-check [--ledger <path>] [--baseline <path>] [--base-ref <git-ref>]
@@ -447,6 +450,7 @@ fn run_dep_lint(args: &[String]) -> Result<(), String> {
 
 fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
     let mut opts = PerfLintOptions::default();
+    let mut write_baseline = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -454,6 +458,15 @@ fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
         match flag {
             "--strict" => {
                 opts.strict = true;
+                i += 1;
+            }
+            "--no-ratchet" => {
+                opts.ratchet = false;
+                i += 1;
+            }
+            "--write-baseline" => {
+                write_baseline = true;
+                opts.ratchet = false;
                 i += 1;
             }
             "--asm" => {
@@ -484,6 +497,17 @@ fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
     }
 
     let report = perf_lint::run_perf_lint(&opts)?;
+    if write_baseline {
+        let counts = perf_lint::hot_warn_counts(&report.findings, &report.hot_crates);
+        let path = opts.root.join(perf_lint::HOT_WARN_BASELINE_PATH);
+        std::fs::write(&path, perf_lint::render_hot_warn_baseline(&counts))
+            .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
+        println!(
+            "perf-lint: wrote {} hot-crate ratchet entr(y/ies) to {}",
+            counts.len(),
+            path.display()
+        );
+    }
     let summary = report.format_summary();
     if report.is_ok(opts.strict) {
         print!("{summary}");
@@ -495,6 +519,11 @@ fn run_perf_lint_cmd(args: &[String]) -> Result<(), String> {
                 "{} perf-lint error(s) ({} warning(s))",
                 report.error_count(),
                 report.warn_count()
+            ))
+        } else if !report.ratchet_violations.is_empty() {
+            Err(format!(
+                "{} hot-crate perf-lint ratchet violation(s)",
+                report.ratchet_violations.len()
             ))
         } else {
             Err(format!(
