@@ -26,9 +26,10 @@ use rk_wal::device::{
 };
 use rk_wal::probe::PROBE_FILE_PREFIX;
 use rk_wal::{
-    AlignedBuf, BLOCK, BlockStore, EngineOptions, FsKind, Geometry, LatencyStats, LinuxDirectStore,
-    LinuxStoreConfig, LinuxWal, O_DSYNC_ONLY, ProbeConfig, SyncChoice, SyncMode, Wal, WalErrorKind,
-    WalRecordKind,
+    AlignedBuf, BLOCK, BlockStore, CacheMiss, CacheOutcome, CacheWrite, CheckFailure,
+    EngineOptions, FsKind, Geometry, IdentityField, LatencyStats, LinuxDirectStore,
+    LinuxStoreConfig, LinuxWal, O_DSYNC_ONLY, ProbeCache, ProbeConfig, ProbeOutcome, SyncChoice,
+    SyncMode, Wal, WalErrorKind, WalRecordKind,
 };
 
 fn test_dir(name: &str) -> PathBuf {
@@ -633,5 +634,294 @@ fn bench_probe_sparse_and_burst32_p95_within_budget() {
         burst.p95
     );
     drop(wal);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+// -------------------------------------------------------------------------------------------
+// Persisted probe pick (`rk_wal::probe_cache`): reused only for the same storage identity and
+// only after this start's coherency check passed; everything else runs the full probe.
+// -------------------------------------------------------------------------------------------
+
+const CACHE_FILE: &str = ".rk-wal-sync-cache";
+
+fn probed_cfg(dir: &Path, cache: ProbeCache) -> LinuxStoreConfig {
+    LinuxStoreConfig {
+        sync: SyncChoice::Probe(ProbeConfig {
+            warmup: 1,
+            iterations: 4,
+            allow_volatile: true,
+            cache,
+            ..ProbeConfig::default()
+        }),
+        ..small_cfg(dir, 2)
+    }
+}
+
+fn open_report(cfg: LinuxStoreConfig) -> rk_wal::StoreReport {
+    let wal = open_wal(cfg).unwrap();
+    let r = wal.with_engine(|e| e.store().report().clone());
+    drop(wal);
+    r
+}
+
+fn probe_leftovers(dir: &Path) -> Vec<std::ffi::OsString> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.as_bytes().starts_with(PROBE_FILE_PREFIX.as_bytes()))
+        .collect()
+}
+
+/// Rewrites the cache body with `f` and re-seals its CRC trailer.
+fn reseal_cache(dir: &Path, f: impl FnOnce(&str) -> String) {
+    let path = dir.join(CACHE_FILE);
+    let text = fs::read_to_string(&path).unwrap();
+    let body = f(&text[..text.find("crc32c=").unwrap()]);
+    let sealed = format!("{body}crc32c={:08x}\n", rk_wal::crc32c(body.as_bytes()));
+    fs::write(&path, sealed).unwrap();
+}
+
+#[test]
+fn first_open_probes_and_persists_then_reopen_reuses_after_the_check() {
+    let dir = test_dir("cache-reuse");
+    let first = open_report(probed_cfg(&dir, ProbeCache::Use));
+    let probe = first.probe.clone().expect("first open runs the full probe");
+    assert_eq!(first.cache, CacheOutcome::Miss(CacheMiss::Absent));
+    assert_eq!(first.cache_write, CacheWrite::Stored);
+    assert_eq!(first.mode, Some(probe.selected));
+    let text = fs::read_to_string(dir.join(CACHE_FILE)).unwrap();
+    assert!(text.starts_with("rk-wal-sync-cache v1\n"), "{text}");
+    assert!(
+        text.contains(&format!("\nmode={}\n", probe.selected.label())),
+        "{text}"
+    );
+    let meta = fs::metadata(dir.join(CACHE_FILE)).unwrap();
+    assert_eq!(meta.mode() & 0o777, 0o600, "private cache file");
+
+    let second = open_report(probed_cfg(&dir, ProbeCache::Use));
+    assert!(
+        second.probe.is_none(),
+        "a matching cache skips the timing probe"
+    );
+    assert_eq!(second.mode, Some(probe.selected), "same durable mode");
+    match second.cache {
+        CacheOutcome::Hit { check_p50, .. } => {
+            assert!(check_p50 > 0, "the coherency check ran and was timed");
+        }
+        other => panic!("expected a cache hit, got {other:?}"),
+    }
+    assert_eq!(
+        second.cache_write,
+        CacheWrite::NotAttempted,
+        "a hit never rewrites"
+    );
+    assert!(probe_leftovers(&dir).is_empty(), "check file removed");
+
+    // Durability across a cached reopen: records written under the cached mode replay.
+    let wal = open_wal(probed_cfg(&dir, ProbeCache::Use)).unwrap();
+    let base = wal.durable_index();
+    for i in 1..=5u64 {
+        assert_eq!(
+            wal.append(WalRecordKind::Entry, &i.to_le_bytes()).unwrap(),
+            base + i
+        );
+    }
+    drop(wal);
+    let wal = open_wal(probed_cfg(&dir, ProbeCache::Use)).unwrap();
+    let tail: Vec<Vec<u8>> = replay_all(&wal)
+        .into_iter()
+        .filter(|(ix, _)| *ix > base)
+        .map(|(_, d)| d)
+        .collect();
+    let want: Vec<Vec<u8>> = (1..=5u64).map(|i| i.to_le_bytes().to_vec()).collect();
+    assert_eq!(tail, want, "acknowledged records survive a cached reopen");
+    drop(wal);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn changed_identity_or_knobs_rerun_the_full_probe() {
+    let dir = test_dir("cache-stale");
+    drop(open_report(probed_cfg(&dir, ProbeCache::Use)));
+    // A cache file carried into another WAL directory (restore, copy) never applies there.
+    let other = test_dir("cache-stale-copy");
+    drop(open_report(probed_cfg(&other, ProbeCache::Use)));
+    fs::copy(dir.join(CACHE_FILE), other.join(CACHE_FILE)).unwrap();
+    let r = open_report(probed_cfg(&other, ProbeCache::Use));
+    assert_eq!(
+        r.cache,
+        CacheOutcome::Miss(CacheMiss::Stale(IdentityField::DirInode))
+    );
+    assert!(r.probe.is_some());
+
+    // Any recorded identity value that differs (here: the kernel release) re-probes.
+    reseal_cache(&dir, |b| b.replacen("\nkernel=", "\nkernel=old-", 1));
+    let r = open_report(probed_cfg(&dir, ProbeCache::Use));
+    assert_eq!(
+        r.cache,
+        CacheOutcome::Miss(CacheMiss::Stale(IdentityField::Kernel))
+    );
+    assert!(r.probe.is_some());
+    // Different probe knobs: the cached timing is not comparable.
+    let mut cfg = probed_cfg(&dir, ProbeCache::Use);
+    if let SyncChoice::Probe(p) = &mut cfg.sync {
+        p.iterations = 5;
+    }
+    let r = open_report(cfg);
+    assert_eq!(
+        r.cache,
+        CacheOutcome::Miss(CacheMiss::Stale(IdentityField::Probe))
+    );
+    assert!(r.probe.is_some());
+    assert_eq!(r.cache_write, CacheWrite::Stored);
+
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&other).unwrap();
+}
+
+#[test]
+fn torn_corrupt_or_squatted_cache_is_a_miss_never_an_error() {
+    let dir = test_dir("cache-corrupt");
+    drop(open_report(probed_cfg(&dir, ProbeCache::Use)));
+    let path = dir.join(CACHE_FILE);
+    let full = fs::read(&path).unwrap();
+    fs::write(&path, &full[..full.len() / 2]).unwrap();
+    let r = open_report(probed_cfg(&dir, ProbeCache::Use));
+    assert_eq!(r.cache, CacheOutcome::Miss(CacheMiss::Corrupt), "torn");
+    assert!(r.probe.is_some());
+    assert!(
+        matches!(
+            open_report(probed_cfg(&dir, ProbeCache::Use)).cache,
+            CacheOutcome::Hit { .. }
+        ),
+        "the torn file was replaced by a whole, valid one"
+    );
+
+    let mut flipped = fs::read(&path).unwrap();
+    let at = flipped.len() / 3;
+    flipped[at] ^= 0x20;
+    fs::write(&path, &flipped).unwrap();
+    let r = open_report(probed_cfg(&dir, ProbeCache::Use));
+    assert_eq!(r.cache, CacheOutcome::Miss(CacheMiss::Corrupt), "bit flip");
+
+    fs::write(&path, vec![b'x'; 8192]).unwrap();
+    let r = open_report(probed_cfg(&dir, ProbeCache::Use));
+    assert_eq!(r.cache, CacheOutcome::Miss(CacheMiss::Corrupt), "oversized");
+
+    // A directory squatting on the cache name: probe, and report that the write failed.
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let r = open_report(probed_cfg(&dir, ProbeCache::Use));
+    assert_eq!(r.cache, CacheOutcome::Miss(CacheMiss::Corrupt));
+    assert!(r.probe.is_some());
+    assert!(
+        matches!(r.cache_write, CacheWrite::Failed(_)),
+        "{:?}",
+        r.cache_write
+    );
+    assert!(probe_leftovers(&dir).is_empty(), "no temp file left behind");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn crash_mid_cache_write_leaves_the_old_pick_and_the_temp_is_swept() {
+    let dir = test_dir("cache-crash");
+    drop(open_report(probed_cfg(&dir, ProbeCache::Use)));
+    // A crash between writing the temp file and the rename leaves a partial temp.
+    fs::write(
+        dir.join(".rk-wal-probe-cache.tmp"),
+        b"rk-wal-sync-cache v1\nmod",
+    )
+    .unwrap();
+    let r = open_report(probed_cfg(&dir, ProbeCache::Use));
+    assert!(r.stale_probes_removed >= 1, "temp swept under the lock");
+    assert!(
+        matches!(r.cache, CacheOutcome::Hit { .. }),
+        "old pick intact: {:?}",
+        r.cache
+    );
+    assert!(probe_leftovers(&dir).is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn refresh_reprobes_and_off_never_touches_the_cache() {
+    let dir = test_dir("cache-refresh");
+    drop(open_report(probed_cfg(&dir, ProbeCache::Use)));
+    let r = open_report(probed_cfg(&dir, ProbeCache::Refresh));
+    assert_eq!(r.cache, CacheOutcome::Miss(CacheMiss::Refresh));
+    assert!(r.probe.is_some());
+    assert_eq!(r.cache_write, CacheWrite::Stored);
+
+    let off = test_dir("cache-off");
+    let r = open_report(probed_cfg(&off, ProbeCache::Off));
+    assert_eq!(r.cache, CacheOutcome::NotUsed);
+    assert_eq!(r.cache_write, CacheWrite::NotAttempted);
+    assert!(r.probe.is_some());
+    assert!(!off.join(CACHE_FILE).exists(), "Off writes nothing");
+
+    // A fixed mode never reads or writes the cache.
+    let r = open_report(small_cfg(&dir, 2));
+    assert_eq!(r.cache, CacheOutcome::NotUsed);
+    assert!(r.probe.is_none());
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&off).unwrap();
+}
+
+/// The per-start check is what gates reuse: a cached mode that fails it on this stack (here
+/// one whose `open(2)` the filesystem rejects) is never used, the full probe picks again and
+/// the cache is rewritten. Runs where the probe saw a rejected mode (e.g. `O_DIRECT` on a
+/// filesystem without it); skips otherwise.
+#[test]
+fn a_cached_mode_failing_the_check_falls_back_to_the_full_probe() {
+    let dir = test_dir("cache-check-fail");
+    let first = open_report(probed_cfg(&dir, ProbeCache::Use));
+    let probe = first.probe.unwrap();
+    let Some((rejected, errno)) = probe.results.iter().find_map(|(m, o)| match o {
+        ProbeOutcome::OpenRejected(e) => Some((*m, *e)),
+        _ => None,
+    }) else {
+        println!("skip: every mode opens on this filesystem");
+        fs::remove_dir_all(&dir).unwrap();
+        return;
+    };
+    let cached = format!("\nmode={}\n", probe.selected.label());
+    reseal_cache(&dir, |b| {
+        b.replacen(&cached, &format!("\nmode={}\n", rejected.label()), 1)
+    });
+    let r = open_report(probed_cfg(&dir, ProbeCache::Use));
+    assert_eq!(
+        r.cache,
+        CacheOutcome::Miss(CacheMiss::CheckFailed(CheckFailure::OpenRejected(errno)))
+    );
+    assert_eq!(r.mode, Some(probe.selected), "never runs the failing mode");
+    assert!(r.probe.is_some());
+    assert_eq!(r.cache_write, CacheWrite::Stored);
+    assert!(probe_leftovers(&dir).is_empty());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn check_mode_writes_and_reads_back_with_exactly_that_mode() {
+    let dir = test_dir("check-mode");
+    fs::create_dir_all(&dir).unwrap();
+    let d = open_dir(&dir).unwrap();
+    let fs_kind_ = fs_kind(&d).unwrap();
+    let out = rk_wal::check_mode(
+        std::os::fd::AsFd::as_fd(&d),
+        fs_kind_,
+        false,
+        SyncMode::BufferedFdatasync,
+        true,
+    )
+    .unwrap();
+    match out {
+        ProbeOutcome::Durable(s) => assert_eq!(
+            s.count,
+            usize::try_from(rk_wal::probe_cache::CHECK_ITERATIONS).unwrap()
+        ),
+        other => panic!("buffered+fdatasync must pass on a writable fs: {other:?}"),
+    }
+    assert!(probe_leftovers(&dir).is_empty());
     fs::remove_dir_all(&dir).unwrap();
 }

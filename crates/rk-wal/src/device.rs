@@ -24,8 +24,11 @@
 //!
 //! **Prepare (after recovery accepted the ring):** set `FS_NOCOW_FL` on the directory and
 //! re-read it ([`NocowStatus`]); unlink stale `.rk-wal-probe-*` files left by a crashed
-//! probe (safe: the probe always runs under the directory `flock`); run the start-up sync-mode
-//! probe ([`crate::probe`]) unless the mode is fixed; create *missing* slots atomically
+//! probe (safe: the probe always runs under the directory `flock`); unless the mode is fixed,
+//! either reuse the pick persisted for this exact storage identity after it passes this
+//! start's coherency check ([`crate::probe_cache`]: durable writes with that mode, every frame
+//! read back intact) or run the full start-up sync-mode probe ([`crate::probe`]) and persist
+//! its pick; create *missing* slots atomically
 //! ([`create_segments_atomically`]: `.tmp`, metadata-only [`preallocate_new`], `fsync`,
 //! `RENAME_NOREPLACE`; all `*at(dir_fd)`); **always** `fsync`
 //! the directory (even when nothing was created: a previous run may have crashed between its
@@ -63,7 +66,10 @@ use rustix::io::{Errno, ReadWriteFlags};
 use crate::error::{Result, WalErrorKind, err};
 use crate::frame::BLOCK;
 use crate::io::{BlockStore, Geometry};
-use crate::probe::{PROBE_FILE_PREFIX, ProbeConfig, ProbeReport, probe_in_dir};
+use crate::probe::{
+    PROBE_FILE_PREFIX, ProbeConfig, ProbeOutcome, ProbeReport, check_mode, probe_in_dir,
+};
+use crate::probe_cache::{self, CacheMiss, CacheOutcome, CacheWrite, ProbeCache, StorageIdentity};
 
 // ---------------------------------------------------------------------------------------------
 // Filesystem detection & FS_NOCOW_FL.
@@ -785,6 +791,12 @@ impl SyncMode {
         }
     }
 
+    /// Inverse of [`Self::label`].
+    #[must_use]
+    pub fn from_label(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.label() == s)
+    }
+
     /// `true` when the mode bypasses the page cache (aligned I/O required).
     #[must_use]
     pub fn is_direct(self) -> bool {
@@ -993,8 +1005,12 @@ pub struct StoreReport {
     pub segments_nocow: EffectiveNocow,
     /// Selected mode (`None` until prepared).
     pub mode: Option<SyncMode>,
-    /// Full probe report when the mode was probed.
+    /// Full probe report when the mode was probed (absent on a cache hit).
     pub probe: Option<ProbeReport>,
+    /// Whether the persisted pick was reused ([`crate::probe_cache`]).
+    pub cache: CacheOutcome,
+    /// Whether a full probe's pick was persisted.
+    pub cache_write: CacheWrite,
     /// Slots created by this open.
     pub created_slots: u32,
     /// Stale `.rk-wal-probe-*` files removed by this open.
@@ -1064,6 +1080,8 @@ impl LinuxDirectStore {
                 segments_nocow: EffectiveNocow::Unknown,
                 mode: None,
                 probe: None,
+                cache: CacheOutcome::NotUsed,
+                cache_write: CacheWrite::NotAttempted,
                 created_slots: 0,
                 stale_probes_removed: 0,
             },
@@ -1085,6 +1103,57 @@ impl LinuxDirectStore {
     #[must_use]
     pub fn config(&self) -> &LinuxStoreConfig {
         &self.cfg
+    }
+
+    /// [`SyncChoice::Probe`]: reuse the persisted pick when its storage identity still
+    /// matches **and** it passes this start's coherency check; otherwise run the full probe
+    /// and persist its pick. Caller holds the directory `flock` and has swept stale probe
+    /// files; the unconditional directory `fsync` after segment creation persists the
+    /// cache file's rename.
+    fn select_by_probe(
+        dir: BorrowedFd<'_>,
+        report: &mut StoreReport,
+        nocow: bool,
+        pcfg: &ProbeConfig,
+    ) -> Result<SyncMode> {
+        let fs = report.fs;
+        let id = (pcfg.cache != ProbeCache::Off)
+            .then(|| StorageIdentity::capture(dir, fs, nocow, report.dir_nocow, pcfg));
+        let miss = match (pcfg.cache, &id) {
+            (ProbeCache::Use, Some(id)) => match probe_cache::load(dir, id) {
+                Ok(pick) => {
+                    let outcome = check_mode(dir, fs, nocow, pick.mode, pcfg.allow_volatile)?;
+                    #[cfg(test)]
+                    let outcome = probe_cache::test_hook::FORCE_CHECK
+                        .with(core::cell::Cell::get)
+                        .unwrap_or(outcome);
+                    match outcome {
+                        ProbeOutcome::Durable(check) => {
+                            report.cache = CacheOutcome::Hit {
+                                cached_p50: pick.p50,
+                                check_p50: check.p50,
+                            };
+                            return Ok(pick.mode);
+                        }
+                        other => probe_cache::check_failure(&other)
+                            .map_or(CacheMiss::Corrupt, CacheMiss::CheckFailed),
+                    }
+                }
+                Err(miss) => miss,
+            },
+            _ => CacheMiss::Refresh,
+        };
+        let rep = probe_in_dir(dir, fs, nocow, pcfg)?;
+        let mode = rep.selected;
+        if let Some(id) = &id {
+            report.cache = CacheOutcome::Miss(miss);
+            report.cache_write = probe_cache::pick_of(&rep)
+                .map_or(CacheWrite::NotAttempted, |pick| {
+                    probe_cache::store(dir, id, &pick)
+                });
+        }
+        report.probe = Some(rep);
+        Ok(mode)
     }
 
     fn slot_index(slot: u32) -> Result<usize> {
@@ -1145,10 +1214,7 @@ impl BlockStore for LinuxDirectStore {
                     allow_volatile: pcfg.allow_volatile || self.cfg.allow_volatile,
                     ..pcfg
                 };
-                let rep = probe_in_dir(dir, self.report.fs, self.cfg.nocow, &pcfg)?;
-                let m = rep.selected;
-                self.report.probe = Some(rep);
-                m
+                Self::select_by_probe(dir, &mut self.report, self.cfg.nocow, &pcfg)?
             }
         };
         let missing: Vec<u32> = (0..geo.slots)
