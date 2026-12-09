@@ -18,9 +18,12 @@
 //!
 //! Runtime roles also rename the process (`/proc/self/comm`) to their
 //! historical name, because crash recovery and readiness checks identify
-//! `rustkube-rt` / `rustkube-launch` processes by name. A process started
-//! through `/proc/self/exe` (named `exe`) keeps that name, exactly as with
-//! the separate binaries.
+//! `rustkube-rt` / `rustkube-launch` processes by name. The server starts the
+//! anchor, and the anchor starts rt, through `/proc/self/exe` (F-109: a child
+//! always runs its parent's inode), so the long-lived anchor and rt are
+//! renamed even from `exe`. A launch stage started through `/proc/self/exe`
+//! keeps `exe`, exactly as with the separate binaries: its inner stages are
+//! not launchers.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
@@ -113,23 +116,26 @@ pub fn run_role(role: Role, skip: usize, args: Vec<OsString>) -> ExitCode {
 }
 
 /// Renames this process to `role`'s historical name unless it already has
-/// it or was started through `/proc/self/exe` (named `exe`, kept as is).
+/// it, or is a launch stage started through `/proc/self/exe` (named `exe`,
+/// kept as is; see [`needs_rename`]).
 fn name_process(role: Role) {
     const COMM: &str = "/proc/self/comm";
     let Ok(current) = std::fs::read_to_string(COMM) else {
         return;
     };
-    if needs_rename(current.trim_end(), role.name()) {
+    if needs_rename(current.trim_end(), role) {
         // Best effort: only diagnostics and recovery matching read it.
         drop(std::fs::write(COMM, role.name()));
     }
 }
 
-/// `true` when a process named `current` should be renamed to `wanted`.
-fn needs_rename(current: &str, wanted: &str) -> bool {
+/// `true` when a process of `role` named `current` should be renamed to
+/// the role's name.
+fn needs_rename(current: &str, role: Role) -> bool {
+    let wanted = role.name();
     // comm holds at most 15 bytes.
     let wanted = wanted.get(..15).unwrap_or(wanted);
-    current != wanted && current != "exe"
+    current != wanted && (current != "exe" || matches!(role, Role::Anchor | Role::Rt))
 }
 
 /// Writes `msg` to stderr (best effort).
@@ -192,12 +198,18 @@ mod tests {
 
     #[test]
     fn process_rename_rules() {
-        assert!(needs_rename("rustkube", "rustkube-rt"));
-        assert!(!needs_rename("rustkube-rt", "rustkube-rt"));
-        // /proc/self/exe re-execs keep `exe`, as with the separate binaries.
-        assert!(!needs_rename("exe", "rustkube-launch"));
+        assert!(needs_rename("rustkube", Role::Rt));
+        assert!(!needs_rename("rustkube-rt", Role::Rt));
+        // F-109: anchor and rt start through /proc/self/exe and still get their names.
+        assert!(needs_rename("exe", Role::Anchor));
+        assert!(needs_rename("exe", Role::Rt));
+        // Launch stages started through /proc/self/exe keep `exe`.
+        assert!(!needs_rename("exe", Role::Launch));
         // comm is truncated to 15 bytes.
-        assert!(!needs_rename("rustkube-launch", "rustkube-launch"));
-        assert!(!needs_rename("rustkube-server", "rustkube-server-single"));
+        assert!(!needs_rename("rustkube-launch", Role::Launch));
+        assert!(!needs_rename(
+            "rustkube-server",
+            Role::Server { legacy: true }
+        ));
     }
 }
