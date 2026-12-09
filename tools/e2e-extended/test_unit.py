@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/e2e-extended (plan.py selection/sharding/regexes, compare.py buckets).
+
+Run: python3 -m unittest tools/e2e-extended/test_unit.py
+"""
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+import compare  # noqa: E402
+import plan  # noqa: E402
+
+LIST = os.path.join(REPO, "tools", "e2e-disruptive", "upstream-e2e-v1.37.3-list-tests.txt")
+WORKFLOW = os.path.join(REPO, ".github", "workflows", "e2e-extended.yml")
+
+
+def matches(rx, name, description="Kubernetes e2e suite"):
+    """Ginkgo matches --focus against '<suite description> <spec text>'."""
+    return re.search(rx, f"{description} {name}") is not None
+
+
+class ClassifyTest(unittest.TestCase):
+    def test_tiers(self):
+        c = plan.classify
+        self.assertEqual(c("[sig-network] DNS should resolve a thing"), "default")
+        self.assertEqual(c("[sig-apps] Deployment rolls over [Serial]"), "default")
+        self.assertEqual(c("[sig-storage] Volume io works [Slow]"), "slow")
+        self.assertEqual(c("[sig-network] NetworkPolicy allows x [Feature:NetworkPolicy]"), "default")
+        self.assertEqual(c("[sig-node] gate x [FeatureGate:Foo] [Beta]"), "default")
+
+    def test_exclusions(self):
+        r = plan.exclusion_reason
+        self.assertEqual(r("[sig-apps] Deployment works [Conformance]"), "Conformance")
+        self.assertEqual(r("[sig-node] reboot it [Disruptive]"), "Disruptive")
+        self.assertEqual(r("[sig-node] x [Flaky]"), "Flaky")
+        self.assertEqual(r("[sig-node] x [FeatureGate:Foo] [Alpha]"), "Alpha")
+        self.assertEqual(r("[sig-node] x [FeatureGate:Foo] [Beta] [Feature:OffByDefault]"), "OffByDefault")
+        self.assertEqual(r("[sig-storage] x [Driver: gcepd] [Provider:gce]"), "Provider")
+        self.assertEqual(r("[sig-windows] x"), "Windows")
+        self.assertEqual(r("[sig-node] x [Feature:SELinux]"), "Feature:SELinux")
+        # an allowed feature does not rescue an always-excluded tag
+        self.assertEqual(r("[sig-network] x [Feature:NetworkPolicy] [Disruptive]"), "Disruptive")
+        self.assertIsNone(r("[sig-network] x [Feature:NetworkPolicy]"))
+
+
+class RegexTest(unittest.TestCase):
+    def test_exact_match_only(self):
+        names = ["[sig-x] a.b (c) [Serial]", "[sig-x] plain"]
+        rx = plan.focus_regex(names)
+        for n in names:
+            self.assertTrue(matches(rx, n), n)
+        self.assertFalse(matches(rx, "[sig-x] plain and longer"))
+        self.assertFalse(matches(rx, "[sig-x] axb (c) [Serial]"))   # '.' is literal
+        self.assertFalse(matches(rx, "[sig-y] prefix [sig-x] plainer"))
+        self.assertTrue(matches(rx, "[sig-x] plain", description=""))
+
+    def test_escape_is_go_compatible(self):
+        # Go RE2 rejects escaped non-punctuation (e.g. '\ '): only metacharacters get a backslash.
+        esc = plan.go_escape("a b-c/d:e,f'g\"h[i]$")
+        self.assertNotIn("\\ ", esc)
+        self.assertNotIn("\\-", esc)
+        self.assertEqual(esc, "a b-c/d:e,f'g\"h\\[i\\]\\$")
+
+
+class PlanTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.names = plan.read_list(LIST)
+
+    def test_source_list(self):
+        self.assertEqual(len(self.names), 3206)
+
+    def test_tiers_disjoint_and_all_is_union(self):
+        d = {n for n in self.names if plan.in_tier(n, "default")}
+        s = {n for n in self.names if plan.in_tier(n, "slow")}
+        a = {n for n in self.names if plan.in_tier(n, "all")}
+        self.assertFalse(d & s)
+        self.assertEqual(a, d | s)
+        self.assertGreater(len(d), 800)
+        self.assertFalse(any("[Conformance]" in n or "[Disruptive]" in n for n in a))
+
+    def test_shards_partition_and_balance(self):
+        p = plan.build_plan(self.names, "default", 6)
+        got = [n for s in p["shards"] for n in s["names"]]
+        self.assertEqual(len(got), len(set(got)))
+        self.assertEqual(set(got), {n for n in self.names if plan.in_tier(n, "default")})
+        sizes = [s["count"] for s in p["shards"]]
+        self.assertLessEqual(max(sizes) - min(sizes), 1)
+        serial = [s["serial"] for s in p["shards"]]
+        self.assertLessEqual(max(serial) - min(serial), 1)
+        for s in p["shards"]:
+            self.assertLessEqual(len(s["focus"].encode()), plan.MAX_FOCUS_BYTES)
+            for n in s["names"]:
+                self.assertTrue(matches(s["focus"], n))
+
+    def test_focus_selects_nothing_outside_its_shard(self):
+        p = plan.build_plan(self.names, "default", 3)
+        rx = re.compile(p["shards"][0]["focus"])
+        mine = set(p["shards"][0]["names"])
+        stray = [n for n in self.names if n not in mine and rx.search("Kubernetes e2e suite " + n)]
+        self.assertEqual(stray, [])
+
+    def test_limit_and_guards(self):
+        p = plan.build_plan(self.names, "default", 2, limit=12)
+        self.assertEqual(p["selected"], 12)
+        self.assertEqual(sum(s["count"] for s in p["shards"]), 12)
+        with self.assertRaises(ValueError):
+            plan.build_plan(self.names, "all", 1)          # one shard of everything: regex too big
+        with self.assertRaises(ValueError):
+            plan.build_plan(self.names, "nope", 2)
+
+    def test_cli_writes_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc = plan.main(["--list", LIST, "--tier", "slow", "--shards", "3", "--out", d,
+                            "--matrix-out", os.path.join(d, "m.json")])
+            self.assertEqual(rc, 0)
+            with open(os.path.join(d, "m.json")) as f:
+                self.assertEqual(json.load(f), ["s00", "s01", "s02"])
+            with open(os.path.join(d, "plan.json")) as f:
+                pj = json.load(f)
+            self.assertNotIn("focus", pj["shards"][0])
+            self.assertTrue(os.path.getsize(os.path.join(d, "s02.focus")) > 0)
+
+
+def junit(path, cases):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    body = []
+    for name, st in cases:
+        inner = {"pass": "", "fail": "<failure message='x'/>", "skip": "<skipped/>"}[st]
+        body.append(f'<testcase name="[It] {name}" status="{ {"pass": "passed", "fail": "failed", "skip": "skipped"}[st] }">{inner}</testcase>')
+    with open(path, "w") as f:
+        f.write('<testsuites><testsuite name="e2e">'
+                '<testcase name="[SynchronizedBeforeSuite]" status="passed"></testcase>'
+                + "".join(body) + "</testsuite></testsuites>")
+
+
+class CompareTest(unittest.TestCase):
+    def test_buckets(self):
+        b = compare.bucket
+        self.assertEqual(b("fail", "pass"), "gap")
+        self.assertEqual(b("skip", "pass"), "gap-skip")
+        self.assertEqual(b("missing", "pass"), "gap-missing")
+        self.assertEqual(b("pass", "pass"), "both-pass")
+        self.assertEqual(b("fail", "fail"), "both-fail")
+        self.assertEqual(b("pass", "fail"), "rk-only-pass")
+        self.assertEqual(b("fail", "skip"), "rk-fail-up-skip")
+        self.assertEqual(b("pass", "missing"), "up-missing")
+
+    def test_end_to_end(self):
+        names = ["[sig-a] one", "[sig-a] two", "[sig-b] three", "[sig-b] four", "[sig-b] five"]
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "plan.json"), "w") as f:
+                json.dump({"tier": "default", "limit": 0,
+                           "shards": [{"id": "s00", "names": names[:3]}, {"id": "s01", "names": names[3:]}]}, f)
+            junit(os.path.join(d, "rk", "s00", "full", "junit_01.xml"),
+                  [(names[0], "pass"), (names[1], "fail"), (names[2], "skip"), ("[sig-z] not planned", "fail")])
+            # s01 died on RustKube: no JUnit -> missing
+            junit(os.path.join(d, "up", "s00", "junit_01.xml"), [(names[0], "pass"), (names[1], "pass"), (names[2], "pass")])
+            junit(os.path.join(d, "up", "s01", "junit_01.xml"), [(names[3], "pass"), (names[4], "fail")])
+            with open(os.path.join(d, "base.txt"), "w") as f:
+                f.write("# old passes\n[sig-a] one\n[sig-a] two\n")
+            out = os.path.join(d, "out")
+            rc = compare.main(["--plan", os.path.join(d, "plan.json"), "--rk", os.path.join(d, "rk"),
+                               "--up", os.path.join(d, "up"), "--baseline", os.path.join(d, "base.txt"),
+                               "--fail-on-regression", "--out", out])
+            self.assertEqual(rc, 1)
+            with open(os.path.join(out, "counts.json")) as f:
+                c = json.load(f)
+            self.assertEqual(c["buckets"], {"both-pass": 1, "gap": 1, "gap-skip": 1, "gap-missing": 1, "other": 1})
+            self.assertEqual(c["regressions"], 1)
+            with open(os.path.join(out, "summary.txt")) as f:
+                s = f.read()
+            self.assertIn("[sig-a] two", s)
+            self.assertIn("Regressions vs baseline: **1**", s)
+            with open(os.path.join(out, "rk-pass.txt")) as f:
+                self.assertEqual([x for x in f.read().splitlines() if not x.startswith("#")], ["[sig-a] one"])
+
+    def test_without_upstream(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "plan.json"), "w") as f:
+                json.dump({"tier": "slow", "shards": [{"id": "s00", "names": ["[sig-a] x"]}]}, f)
+            junit(os.path.join(d, "rk", "s00", "junit_01.xml"), [("[sig-a] x", "fail")])
+            out = os.path.join(d, "out")
+            self.assertEqual(compare.main(["--plan", os.path.join(d, "plan.json"), "--rk", os.path.join(d, "rk"),
+                                           "--out", out]), 0)
+            with open(os.path.join(out, "summary.txt")) as f:
+                s = f.read()
+            self.assertIn("Upstream baseline: not run", s)
+            self.assertIn("[sig-a] x", s)
+
+
+class PinsTest(unittest.TestCase):
+    def test_kind_script_uses_the_nightly_pins(self):
+        with open(os.path.join(REPO, "tools", "nightly-conformance", "setup-node.sh")) as f:
+            node = f.read()
+        with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
+            kind = f.read()
+        kt = re.search(r"kubernetes-test-linux-amd64\.tar\.gz ([0-9a-f]{64})", node).group(1)
+        kubectl = re.search(r"bin/linux/amd64/kubectl ([0-9a-f]{64})", node).group(1)
+        self.assertIn(f"KT_SHA256={kt}", kind)
+        self.assertIn(f"KUBECTL_SHA256={kubectl}", kind)
+
+    def test_workflow_wires_the_tools(self):
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        for needle in ("tools/e2e-extended/plan.py", "tools/e2e-extended/compare.py",
+                       "tools/e2e-extended/run-upstream-kind.sh", "--verify-e2e", "nightly-2n.sh",
+                       "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33"):
+            self.assertIn(needle, wf)
+
+
+if __name__ == "__main__":
+    unittest.main()

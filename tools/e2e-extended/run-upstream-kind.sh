@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# run-upstream-kind.sh - the upstream baseline for .github/workflows/e2e-extended.yml: runs one
+# plan.py shard on a two-node upstream Kubernetes v1.37.3 cluster (kind: control plane + worker, the
+# control-plane taint removed so both nodes schedule pods, like the RustKube server + agent pair),
+# with exactly the ginkgo/e2e.test invocation of tools/nightly-conformance/nightly-2n.sh
+# (run-2n-e2e.sh), so a spec that passes here and fails on RustKube is a RustKube gap, not the venue.
+#
+# Usage: run-upstream-kind.sh --focus-file <shard.focus> --out <dir> [--procs N] [--timeout-min M]
+# Needs docker and sudo-less access to it (GitHub-hosted ubuntu runners). Pinned, sha256-verified
+# downloads only (the same e2e/kubectl pins as tools/nightly-conformance/setup-node.sh).
+# Writes <out>/junit_01.xml, <out>/ginkgo.log, <out>/cluster.txt. Exit 0 once ginkgo ran (the
+# results are in the JUnit), 2 usage, 4 setup failure.
+set -euo pipefail
+K8S=v1.37.3
+KIND_VER=v0.33.0
+KIND_SHA256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+KT_SHA256=57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33
+KUBECTL_SHA256=9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
+FOCUS_FILE=""; OUT=""; PROCS=4; TM=225
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --focus-file) FOCUS_FILE=$2; shift 2 ;;
+    --out) OUT=$2; shift 2 ;;
+    --procs) PROCS=$2; shift 2 ;;
+    --timeout-min) TM=$2; shift 2 ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown arg $1"; exit 2 ;;
+  esac
+done
+[ -s "$FOCUS_FILE" ] && [ -n "$OUT" ] || { echo "need --focus-file <non-empty file> and --out <dir>"; exit 2; }
+[[ "$PROCS" =~ ^[1-9][0-9]?$ ]] && [[ "$TM" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "bad --procs/--timeout-min"; exit 2; }
+W=${RUNNER_TEMP:-/tmp}/rk-ext-up
+mkdir -p "$W/dl" "$W/bin" "$W/kt" "$OUT"
+OUT=$(cd "$OUT" && pwd)
+NAME=rk-ext-up
+KC=$W/kubeconfig
+say() { echo "[$(date +%FT%T)] $*"; }
+fetch() { # url sha256 dest
+  [ -s "$3" ] && echo "$2  $3" | sha256sum -c --quiet - 2>/dev/null && return 0
+  curl -fsSL --retry 3 -o "$3.part" "$1"
+  echo "$2  $3.part" | sha256sum -c --quiet - || { echo "sha256 mismatch for $1"; exit 4; }
+  mv "$3.part" "$3"
+}
+fetch "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VER/kind-linux-amd64" "$KIND_SHA256" "$W/bin/kind"
+fetch "https://dl.k8s.io/release/$K8S/bin/linux/amd64/kubectl" "$KUBECTL_SHA256" "$W/bin/kubectl"
+fetch "https://dl.k8s.io/$K8S/kubernetes-test-linux-amd64.tar.gz" "$KT_SHA256" "$W/dl/kubernetes-test-linux-amd64.tar.gz"
+chmod 0755 "$W/bin/kind" "$W/bin/kubectl"
+[ -x "$W/kt/kubernetes/test/bin/e2e.test" ] || tar -xzf "$W/dl/kubernetes-test-linux-amd64.tar.gz" -C "$W/kt" \
+  kubernetes/test/bin/e2e.test kubernetes/test/bin/ginkgo
+T=$W/kt/kubernetes/test/bin
+export PATH=$W/bin:$PATH
+
+# No prebuilt kindest/node image exists for the exact patch release, so build it from the official
+# release artifacts (kind downloads them from dl.k8s.io).
+IMG=rk-e2e/kind-node:$K8S
+if ! docker image inspect "$IMG" >/dev/null 2>&1; then
+  say "building kind node image $IMG"
+  kind build node-image --type release "$K8S" --image "$IMG" > "$OUT/node-image.log" 2>&1 \
+    || { tail -40 "$OUT/node-image.log"; echo "kind node image build failed"; exit 4; }
+fi
+cat > "$W/kind.yaml" <<'EOF'
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+- role: control-plane
+- role: worker
+EOF
+kind delete cluster --name "$NAME" >/dev/null 2>&1 || true
+say "creating two-node kind cluster"
+kind create cluster --name "$NAME" --image "$IMG" --config "$W/kind.yaml" --kubeconfig "$KC" --wait 5m \
+  > "$OUT/kind-create.log" 2>&1 || { tail -40 "$OUT/kind-create.log"; echo "kind create failed"; exit 4; }
+k() { kubectl --kubeconfig "$KC" "$@"; }
+k taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null 2>&1 || true
+k wait --for=condition=Ready nodes --all --timeout=180s >/dev/null
+{ k version; echo; k get nodes -o wide; echo; k get pods -A -o wide; } > "$OUT/cluster.txt" 2>&1
+say "$(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; running ginkgo (procs=$PROCS, timeout ${TM}m)"
+
+rc=0
+( cd "$OUT" && HOME=${HOME:-/tmp} timeout -k 120 $((TM + 5))m "$T/ginkgo" --procs="$PROCS" --timeout="${TM}m" \
+    --no-color --poll-progress-after=20m --focus="$(cat "$FOCUS_FILE")" "$T/e2e.test" -- \
+    --kubeconfig="$KC" --provider=skeleton --kubectl-path="$W/bin/kubectl" \
+    --report-dir="$OUT" --e2e-output-dir="$OUT" --allowed-not-ready-nodes=0 ) > "$OUT/ginkgo.log" 2>&1 || rc=$?
+echo "EXIT=$rc" >> "$OUT/ginkgo.log"
+say "ginkgo exit $rc: $(grep -oE 'Ran [0-9]+ of [0-9]+ Specs in [0-9.]+ seconds' "$OUT/ginkgo.log" | tail -1)"
+k get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -n 300 > "$OUT/events-tail.txt" || true
+kind delete cluster --name "$NAME" >/dev/null 2>&1 || true
+[ -s "$OUT/junit_01.xml" ] || { echo "no junit_01.xml (ginkgo exit $rc)"; exit 4; }
+exit 0
