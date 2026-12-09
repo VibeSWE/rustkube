@@ -4,7 +4,7 @@
 Run: python3 -m unittest -v tools/nightly-conformance/test_unit.py
 Covers: --help / argument and env validation of the shell entry points, gates.py, nightly-analyze.py
 (regressions, ledger monotonicity), ratelimit.py, slice consistency, and a privacy scan of every
-committed file in this directory, tools/colab-offload/ and docs/process/."""
+committed file in this directory, tools/colab-offload/, tools/certify/ and docs/process/."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-PRIVACY_ROOTS = [HERE, REPO / "tools" / "colab-offload", REPO / "docs" / "process"]
+PRIVACY_ROOTS = [HERE, REPO / "tools" / "colab-offload", REPO / "tools" / "certify", REPO / "docs" / "process"]
 
 # Conventional Kubernetes defaults (pod network, kube-dns service IP), loopback/any, and the well-known cloud
 # metadata resolver (setup-nspawn.sh's default node DNS on GCE) are allowed.
