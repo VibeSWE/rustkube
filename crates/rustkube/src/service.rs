@@ -147,7 +147,9 @@ fn header(what: &str) -> String {
 
 fn service_common(kill: &str, detach_adopt: bool) -> String {
     let why = if detach_adopt {
-        "this binary adopts running pods (`rustkube features`): a restart keeps them"
+        "this binary detaches on stop and adopts on start (`rustkube features`):\n\
+         # a restart or upgrade keeps the pods; `rustkube uninstall` does the full\n\
+         # stop (`--stop-runtime-on-exit`)"
     } else {
         "this binary cannot adopt running pods (`rustkube features`): a stop or\n\
          # crash takes the whole runtime down, so no orphan runtime blocks the restart"

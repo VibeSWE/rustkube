@@ -110,10 +110,10 @@ fn unit_active(unit: &str) -> bool {
         })
 }
 
-/// PIDs (other than this process) whose executable is `bin` and that run
-/// neither inside one of RustKube's own units (stopping the unit stops
-/// those) nor below one of `runtime_cgroups` (container processes: the
-/// cgroup kill takes those).
+/// PIDs (other than this process) whose executable is `bin` and that do not
+/// run below one of `runtime_cgroups` (container processes: the cgroup kill
+/// takes those). Processes inside RustKube's own units count too: with
+/// `KillMode=process` a stop leaves the detached anchor / rt running there.
 #[must_use]
 pub fn stray_pids(bin: &Path, runtime_cgroups: &[PathBuf]) -> Vec<u32> {
     let me = std::process::id();
@@ -129,7 +129,7 @@ pub fn stray_pids(bin: &Path, runtime_cgroups: &[PathBuf]) -> Vec<u32> {
         })
         .filter(|&pid| {
             let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
-            !in_our_unit(&cg) && !in_cgroups(&cg, runtime_cgroups)
+            !in_cgroups(&cg, runtime_cgroups)
         })
         .collect();
     out.sort_unstable();
@@ -144,14 +144,6 @@ fn is_exe(exe: &Path, bin: &Path) -> bool {
             .to_str()
             .and_then(|s| s.strip_suffix(" (deleted)"))
             .is_some_and(|s| Path::new(s) == bin)
-}
-
-/// `true` when a `/proc/<pid>/cgroup` text places it in a RustKube unit.
-fn in_our_unit(cgroup: &str) -> bool {
-    cgroup.lines().any(|l| {
-        let path = l.rsplit(':').next().unwrap_or_default();
-        path.split('/').any(|seg| service::ALL_UNITS.contains(&seg))
-    })
 }
 
 /// `true` when a `/proc/<pid>/cgroup` text places it at or below one of
@@ -393,14 +385,6 @@ mod tests {
         assert!(is_exe(Path::new("/usr/local/bin/rustkube"), bin));
         assert!(is_exe(Path::new("/usr/local/bin/rustkube (deleted)"), bin));
         assert!(!is_exe(Path::new("/usr/local/bin/k3s"), bin));
-        assert!(in_our_unit("0::/system.slice/rustkube.service\n"));
-        assert!(in_our_unit(
-            "0::/system.slice/rustkube-agent-rt.service/x\n"
-        ));
-        assert!(!in_our_unit(
-            "0::/user.slice/user-1000.slice/session-2.scope\n"
-        ));
-        assert!(!in_our_unit("0::/system.slice/k3s.service\n"));
         let rt = [PathBuf::from("/sys/fs/cgroup/rustkube")];
         assert!(in_cgroups("0::/rustkube/rk-managed-1-a/pod/c\n", &rt));
         assert!(!in_cgroups("0::/rustkube-other/x\n", &rt));
