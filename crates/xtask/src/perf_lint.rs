@@ -38,6 +38,7 @@
 //!   * `fast-polling-timer`
 //!   * `spawn-in-loop`
 //!   * `unbounded-os-thread-stack`
+//!   * `large-enum-allow-without-size-assert`
 //!   * `bytes-slice-retention`
 //!   * `macro-and-log-bloat`
 
@@ -124,6 +125,10 @@ pub enum PerfRuleId {
     SpawnInLoop,
     /// Bare `std::thread::spawn` / `thread::spawn` without explicit `.stack_size(...)` via `thread::Builder`.
     UnboundedOsThreadStack,
+    /// `#[allow(clippy::large_enum_variant)]` (or `expect`) whose enum has no
+    /// compile-time `size_of::<Enum>()` assert in the same file, or that is not
+    /// attached to an enum at all (module / crate-level allow).
+    LargeEnumAllowWithoutSizeAssert,
     /// `Bytes::slice` / `Bytes::slice_ref` in a storage/cache/index crate without a detach or capacity check.
     BytesSliceRetention,
     /// `#[derive(Serialize/Deserialize)]` or `tracing::*!(...?...)` Debug-formatting in a hot `opt-level = 3` crate.
@@ -167,6 +172,7 @@ impl PerfRuleId {
             Self::FastPollingTimer => "fast-polling-timer",
             Self::SpawnInLoop => "spawn-in-loop",
             Self::UnboundedOsThreadStack => "unbounded-os-thread-stack",
+            Self::LargeEnumAllowWithoutSizeAssert => "large-enum-allow-without-size-assert",
             Self::BytesSliceRetention => "bytes-slice-retention",
             Self::MacroAndLogBloat => "macro-and-log-bloat",
             Self::AsmBoundsCheck => "asm-bounds-check",
@@ -205,6 +211,7 @@ impl PerfRuleId {
             | Self::FastPollingTimer
             | Self::SpawnInLoop
             | Self::UnboundedOsThreadStack
+            | Self::LargeEnumAllowWithoutSizeAssert
             | Self::BytesSliceRetention
             | Self::MacroAndLogBloat
             | Self::AsmBoundsCheck
@@ -1883,6 +1890,7 @@ fn analyze_lexed_file(
     };
 
     check_unjustified_indexing_allow(&mut ctx);
+    check_large_enum_allow_without_size_assert(&mut ctx);
     check_siphash_internal_key(&mut ctx);
     check_unbounded_tls_scratch(&mut ctx);
     check_tokio_sync_lock(&mut ctx);
@@ -1955,6 +1963,106 @@ fn attr_allows_indexing_slicing(inner: &[Token]) -> bool {
         }
     }
     false
+}
+
+// ============================================================================
+// Rule 1c: large-enum-allow-without-size-assert (WARN, all crates)
+// ============================================================================
+
+/// Every `clippy::large_enum_variant` escape must pin the enum's size with a
+/// `const _: () = assert!(size_of::<Enum>() ...)` in the same file, so the
+/// accepted inline payload cannot silently grow.
+fn check_large_enum_allow_without_size_assert(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        if ctx.lexed.in_test[i] {
+            i += 1;
+            continue;
+        }
+        let (ob, is_inner) = if is_outer_attr_start(tokens, i) {
+            (i + 1, false)
+        } else if is_inner_attr_start(tokens, i) {
+            (i + 2, true)
+        } else {
+            i += 1;
+            continue;
+        };
+        let Some(cb) = matching[ob] else {
+            i += 1;
+            continue;
+        };
+        if !attr_allows_clippy_lint(&tokens[ob + 1..cb], "large_enum_variant") {
+            i = cb + 1;
+            continue;
+        }
+        let attr_line = tokens[i].line;
+        let target = if is_inner {
+            None
+        } else {
+            attributed_enum_name(tokens, matching, cb + 1)
+        };
+        match target {
+            Some(name) if file_has_size_assert(tokens, name) => {}
+            Some(name) => ctx.emit(
+                PerfRuleId::LargeEnumAllowWithoutSizeAssert,
+                attr_line,
+                Some(attr_line),
+                format!(
+                    "`#[allow(clippy::large_enum_variant)]` on `enum {name}` needs an adjacent `const _: () = assert!(core::mem::size_of::<{name}>() <= N);` pinning the accepted size"
+                ),
+            ),
+            None => ctx.emit(
+                PerfRuleId::LargeEnumAllowWithoutSizeAssert,
+                attr_line,
+                Some(attr_line),
+                "`clippy::large_enum_variant` allowed outside a single `enum` item; attach it to each enum together with a `const` `size_of::<Enum>()` assert".to_owned(),
+            ),
+        }
+        i = cb + 1;
+    }
+}
+
+/// `allow(...)` / `expect(...)` / `cfg_attr(..., allow(...))` naming `clippy::<lint>`.
+fn attr_allows_clippy_lint(inner: &[Token], lint: &str) -> bool {
+    let is_allow = inner.first().is_some_and(|t| {
+        t.kind == TokKind::Ident && matches!(t.text.as_str(), "allow" | "expect" | "cfg_attr")
+    });
+    is_allow
+        && inner
+            .windows(3)
+            .any(|w| w[0].text == "clippy" && w[1].text == "::" && w[2].text == lint)
+}
+
+/// Skips further outer attributes and a visibility after an attribute ending at
+/// `start - 1`, returning the enum name when the attributed item is an `enum`.
+fn attributed_enum_name<'t>(
+    tokens: &'t [Token],
+    matching: &[Option<usize>],
+    mut start: usize,
+) -> Option<&'t str> {
+    while is_outer_attr_start(tokens, start) {
+        start = matching[start + 1]? + 1;
+    }
+    if tokens.get(start).is_some_and(|t| t.text == "pub") {
+        start += 1;
+        if tokens
+            .get(start)
+            .is_some_and(|t| t.kind == TokKind::OpenParen)
+        {
+            start = matching[start]? + 1;
+        }
+    }
+    if tokens.get(start).is_some_and(|t| t.text == "enum") {
+        tokens
+            .get(start + 1)
+            .filter(|t| t.kind == TokKind::Ident)
+            .map(|t| t.text.as_str())
+    } else {
+        None
+    }
 }
 
 // ============================================================================
@@ -5594,6 +5702,86 @@ mod tests {
         assert!(rendered.contains("(\"rk-hot\", \"inline-misuse\", 1),"));
         assert!(!rendered.contains("rk-cold"));
         assert!(!rendered.contains("hot-loop-alloc"));
+    }
+
+    #[test]
+    fn large_enum_allow_without_size_assert_rule() {
+        let rule = PerfRuleId::LargeEnumAllowWithoutSizeAssert;
+        assert_eq!(rule.severity(), Severity::Warn);
+        assert_eq!(rule.as_str(), "large-enum-allow-without-size-assert");
+        let cold = meta("rk-cold", false);
+        let path = Path::new("src/lib.rs");
+        let lint = |src: &str| lint_source_snippet(src, &cold, path);
+
+        // Positive: allow on an enum without any size assert (all crates).
+        let bad = "#[derive(Debug)]\n#[allow(clippy::large_enum_variant)]\npub enum E { A([u8; 512]), B }\n";
+        let f = lint(bad);
+        assert!(has(&f, rule), "{f:?}");
+        assert!(
+            f.iter()
+                .any(|x| x.rule == rule && x.line == 2 && x.message.contains("size_of::<E>"))
+        );
+        // Positive: `expect`, `cfg_attr`, and a size assert for a DIFFERENT type.
+        assert!(has(
+            &lint("#[expect(clippy::large_enum_variant)]\nenum E { A([u8; 512]), B }\n"),
+            rule
+        ));
+        assert!(has(
+            &lint(
+                "#[cfg_attr(feature = \"x\", allow(clippy::large_enum_variant))]\npub(crate) enum E { A([u8; 512]), B }\n"
+            ),
+            rule
+        ));
+        assert!(has(
+            &lint(
+                "#[allow(clippy::large_enum_variant)]\nenum E { A([u8; 512]), B }\nconst _: () = assert!(core::mem::size_of::<F>() <= 8);\n"
+            ),
+            rule
+        ));
+        // Positive: crate/module-level allow cannot be tied to one enum.
+        assert!(has(
+            &lint(
+                "#![allow(clippy::large_enum_variant)]\nenum E { A([u8; 512]), B }\nconst _: () = assert!(core::mem::size_of::<E>() <= 520);\n"
+            ),
+            rule
+        ));
+        assert!(has(
+            &lint(
+                "#[allow(clippy::large_enum_variant)]\nmod m { pub enum E { A([u8; 512]), B } }\n"
+            ),
+            rule
+        ));
+
+        // Negative: size assert present (after or before the enum, other attrs between).
+        assert!(!has(
+            &lint(
+                "#[allow(clippy::large_enum_variant)]\n#[derive(Copy, Clone)]\npub enum E { A([u8; 512]), B }\nconst _: () = assert!(core::mem::size_of::<E>() <= 520);\n"
+            ),
+            rule
+        ));
+        assert!(!has(
+            &lint(
+                "const _: () = assert!(size_of::<E>() <= 520);\n#[allow(clippy::large_enum_variant)]\nenum E { A([u8; 512]), B }\n"
+            ),
+            rule
+        ));
+        // Negative: other clippy allows, test code, explicit PERF-ALLOW.
+        assert!(!has(
+            &lint("#[allow(clippy::too_many_lines)]\nenum E { A, B }\n"),
+            rule
+        ));
+        assert!(!has(
+            &lint(
+                "#[cfg(test)]\nmod tests {\n    #[allow(clippy::large_enum_variant)]\n    enum E { A([u8; 512]), B }\n}\n"
+            ),
+            rule
+        ));
+        assert!(!has(
+            &lint(
+                "// PERF-ALLOW(large-enum-allow-without-size-assert): generated decoder state\n#[allow(clippy::large_enum_variant)]\nenum E { A([u8; 512]), B }\n"
+            ),
+            rule
+        ));
     }
 
     #[test]
