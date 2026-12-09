@@ -1,0 +1,310 @@
+//! Node-level pod egress masquerade of the default pod network
+//! ([`crate::default_cni`], whose ptp plugin runs with `ipMasq: false`).
+//!
+//! One nftables table `ip rustkube_podnet` (owner-marked, replaced
+//! atomically) with one `nat` POSTROUTING chain (Flannel-style):
+//!
+//! ```text
+//! ip daddr <pod range> accept         # pod -> pod (any node): source kept
+//! ip daddr 224.0.0.0/4 accept         # multicast
+//! ip saddr <pod range> masquerade     # pod -> outside: node address
+//! ```
+//!
+//! so cross-node pod traffic keeps the client pod's source IP (what
+//! NetworkPolicy peer selectors and servers see) while pod egress to
+//! everything outside the pod ranges still leaves with the node address.
+//! The server knows the cluster pod CIDR (`--pod-cidr`); a `rustkube agent`
+//! worker uses every Node's `spec.podCIDR` ([`crate::node_network`]).
+
+use std::net::Ipv4Addr;
+
+use rk_proxy::rk_proxy_nft::wire::{NFT_CMP_EQ, NFT_PAYLOAD_NETWORK_HEADER, NFT_REG_1};
+use rk_proxy::rk_proxy_nft::{
+    BaseChainHook, NF_ACCEPT, NF_INET_POST_ROUTING, NFPROTO_IPV4, NetlinkNftBackend, NftBackend,
+    NftExpr, NftOp, NftTransaction, PRIO_SRCNAT,
+};
+
+use crate::config::Ipv4Cidr;
+
+/// Table name (family `ip`).
+pub const TABLE: &str = "rustkube_podnet";
+/// Its only chain.
+pub const CHAIN: &str = "postrouting";
+/// `NFTA_TABLE_USERDATA` owner marker of [`TABLE`].
+pub const OWNER: &[u8] = b"rustkube-podnet";
+const MULTICAST: (Ipv4Addr, u8) = (Ipv4Addr::new(224, 0, 0, 0), 4);
+/// IPv4 header offsets of the source / destination address.
+const SADDR: u32 = 12;
+const DADDR: u32 = 16;
+
+fn mask(prefix: u8) -> [u8; 4] {
+    let m = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix.min(32)))
+    };
+    m.to_be_bytes()
+}
+
+/// `ip <saddr|daddr> <net>/<prefix>` match expressions.
+fn match_net(offset: u32, net: Ipv4Addr, prefix: u8) -> [NftExpr; 3] {
+    let m = mask(prefix);
+    let masked = u32::from(net) & u32::from_be_bytes(m);
+    [
+        NftExpr::PayloadLoad {
+            base: NFT_PAYLOAD_NETWORK_HEADER,
+            offset,
+            len: 4,
+            dreg: NFT_REG_1,
+        },
+        NftExpr::BitwiseMaskXor {
+            sreg: NFT_REG_1,
+            dreg: NFT_REG_1,
+            len: 4,
+            mask: m.to_vec(),
+            xor: vec![0; 4],
+        },
+        NftExpr::Cmp {
+            sreg: NFT_REG_1,
+            op: NFT_CMP_EQ,
+            data: masked.to_be_bytes().to_vec(),
+        },
+    ]
+}
+
+/// Sorted, deduplicated pod ranges with any range inside another dropped.
+#[must_use]
+pub fn normalize(ranges: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
+    let mut v: Vec<Ipv4Cidr> = ranges.to_vec();
+    v.sort_by_key(|c| (c.prefix, u32::from(c.addr)));
+    let mut out: Vec<Ipv4Cidr> = Vec::new();
+    for c in v {
+        if !out.iter().any(|o| o.contains_cidr(c)) {
+            out.push(c);
+        }
+    }
+    out.sort_by_key(|c| (u32::from(c.addr), c.prefix));
+    out
+}
+
+/// The transaction that atomically (re)creates [`TABLE`] for `ranges`
+/// (already [`normalize`]d; empty: the table only, no rules).
+#[must_use]
+pub fn masquerade_transaction(ranges: &[Ipv4Cidr]) -> NftTransaction {
+    let mut t = NftTransaction::new();
+    let family = NFPROTO_IPV4;
+    let table = TABLE.to_owned();
+    // Add (so the delete cannot fail) + delete + exclusive create = one
+    // atomic replace of whatever an earlier run left.
+    t.push(NftOp::AddTable {
+        family,
+        name: table.clone(),
+    });
+    t.push(NftOp::DeleteTable {
+        family,
+        name: table.clone(),
+    });
+    t.push(NftOp::CreateTableExclusive {
+        family,
+        name: table.clone(),
+        owner: OWNER.to_vec(),
+    });
+    t.push(NftOp::AddBaseChain {
+        family,
+        table: table.clone(),
+        name: CHAIN.to_owned(),
+        hook: BaseChainHook {
+            chain_type: "nat".to_owned(),
+            hooknum: NF_INET_POST_ROUTING,
+            priority: PRIO_SRCNAT,
+            policy: NF_ACCEPT,
+        },
+    });
+    let mut rule = |exprs: Vec<NftExpr>| {
+        t.push(NftOp::AddRule {
+            family,
+            table: table.clone(),
+            chain: CHAIN.to_owned(),
+            exprs,
+        });
+    };
+    let accept = || NftExpr::ImmediateVerdict {
+        code: NF_ACCEPT,
+        chain: None,
+    };
+    for r in ranges {
+        let mut e = match_net(DADDR, r.addr, r.prefix).to_vec();
+        e.push(accept());
+        rule(e);
+    }
+    if !ranges.is_empty() {
+        let mut e = match_net(DADDR, MULTICAST.0, MULTICAST.1).to_vec();
+        e.push(accept());
+        rule(e);
+    }
+    for r in ranges {
+        let mut e = match_net(SADDR, r.addr, r.prefix).to_vec();
+        e.push(NftExpr::Counter);
+        e.push(NftExpr::Masq { flags: None });
+        rule(e);
+    }
+    t
+}
+
+/// Programs [`masquerade_transaction`] into the host's nftables (blocking
+/// netlink; needs `CAP_NET_ADMIN`).
+///
+/// # Errors
+/// The nftables error, as text.
+pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<(), String> {
+    let txn = masquerade_transaction(&normalize(ranges));
+    NetlinkNftBackend::open()
+        .and_then(|b| b.apply_transaction(&txn))
+        .map(|_stats| ())
+        .map_err(|e| format!("nftables ip {TABLE}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cidr(s: &str) -> Ipv4Cidr {
+        let (a, p) = s.split_once('/').unwrap_or((s, "32"));
+        Ipv4Cidr {
+            addr: a.parse().unwrap_or_else(|e| panic!("{s}: {e}")),
+            prefix: p.parse().unwrap_or(32),
+        }
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    enum Verdict {
+        Accept,
+        Masquerade,
+        /// No rule matched: chain policy (accept, source kept).
+        Policy,
+    }
+
+    /// Evaluates the chain's rules on an IPv4 packet `src -> dst` (the
+    /// expression subset [`masquerade_transaction`] emits).
+    fn eval(t: &NftTransaction, src: &str, dst: &str) -> Verdict {
+        let mut hdr = [0u8; 20];
+        hdr[12..16].copy_from_slice(&src.parse::<Ipv4Addr>().unwrap().octets());
+        hdr[16..20].copy_from_slice(&dst.parse::<Ipv4Addr>().unwrap().octets());
+        'rules: for op in &t.ops {
+            let NftOp::AddRule { exprs, chain, .. } = op else {
+                continue;
+            };
+            assert_eq!(chain, CHAIN);
+            let mut reg = [0u8; 4];
+            for e in exprs {
+                match e {
+                    NftExpr::PayloadLoad {
+                        base, offset, len, ..
+                    } => {
+                        assert_eq!((*base, *len), (NFT_PAYLOAD_NETWORK_HEADER, 4));
+                        let o = usize::try_from(*offset).unwrap();
+                        reg.copy_from_slice(&hdr[o..o + 4]);
+                    }
+                    NftExpr::BitwiseMaskXor { mask, xor, .. } => {
+                        for ((r, m), x) in reg.iter_mut().zip(mask).zip(xor) {
+                            *r = (*r & m) ^ x;
+                        }
+                    }
+                    NftExpr::Cmp { op, data, .. } => {
+                        assert_eq!(*op, NFT_CMP_EQ);
+                        if reg[..] != data[..] {
+                            continue 'rules;
+                        }
+                    }
+                    NftExpr::Counter => {}
+                    NftExpr::ImmediateVerdict { code, .. } => {
+                        assert_eq!(*code, NF_ACCEPT);
+                        return Verdict::Accept;
+                    }
+                    NftExpr::Masq { .. } => return Verdict::Masquerade,
+                    other => panic!("unexpected expression {other:?}"),
+                }
+            }
+        }
+        Verdict::Policy
+    }
+
+    #[test]
+    fn table_is_replaced_atomically_with_one_nat_postrouting_chain() {
+        let t = masquerade_transaction(&[cidr("10.244.0.0/16")]);
+        assert!(
+            matches!(&t.ops[0], NftOp::AddTable { family, name } if *family == NFPROTO_IPV4 && name == TABLE)
+        );
+        assert!(matches!(&t.ops[1], NftOp::DeleteTable { name, .. } if name == TABLE));
+        assert!(
+            matches!(&t.ops[2], NftOp::CreateTableExclusive { name, owner, .. } if name == TABLE && owner == OWNER)
+        );
+        let NftOp::AddBaseChain { name, hook, .. } = &t.ops[3] else {
+            panic!("{:?}", t.ops[3]);
+        };
+        assert_eq!(name, CHAIN);
+        assert_eq!(hook.chain_type, "nat");
+        assert_eq!(hook.hooknum, NF_INET_POST_ROUTING);
+        assert_eq!((hook.priority, hook.policy), (PRIO_SRCNAT, NF_ACCEPT));
+        // 1 daddr accept + multicast accept + 1 saddr masquerade.
+        assert_eq!(t.ops.len(), 4 + 3);
+        let NftOp::AddRule { exprs, .. } = &t.ops[4] else {
+            panic!();
+        };
+        assert_eq!(
+            exprs[1],
+            NftExpr::BitwiseMaskXor {
+                sreg: NFT_REG_1,
+                dreg: NFT_REG_1,
+                len: 4,
+                mask: vec![255, 255, 0, 0],
+                xor: vec![0; 4],
+            }
+        );
+        assert!(matches!(&exprs[2], NftExpr::Cmp { data, .. } if data == &[10, 244, 0, 0]));
+    }
+
+    #[test]
+    fn cluster_cidr_keeps_pod_to_pod_sources_and_masquerades_egress() {
+        let t = masquerade_transaction(&normalize(&[cidr("10.244.0.0/16")]));
+        // Pod -> pod on another node (host-gw route): source preserved.
+        assert_eq!(eval(&t, "10.244.1.5", "10.244.2.7"), Verdict::Accept);
+        // Pod -> pod on the same node.
+        assert_eq!(eval(&t, "10.244.1.5", "10.244.1.9"), Verdict::Accept);
+        // Pod egress (internet, node IPs, other LANs): masqueraded.
+        assert_eq!(eval(&t, "10.244.1.5", "203.0.113.9"), Verdict::Masquerade);
+        assert_eq!(eval(&t, "10.244.0.5", "192.0.2.10"), Verdict::Masquerade);
+        // Multicast is left alone.
+        assert_eq!(eval(&t, "10.244.1.5", "224.0.0.251"), Verdict::Accept);
+        // Host traffic is never touched (also to pods).
+        assert_eq!(eval(&t, "192.0.2.10", "203.0.113.9"), Verdict::Policy);
+        assert_eq!(eval(&t, "192.0.2.10", "10.244.1.5"), Verdict::Accept);
+    }
+
+    #[test]
+    fn node_pod_cidrs_cover_every_node() {
+        let ranges = normalize(&[
+            cidr("10.244.2.0/24"),
+            cidr("10.244.0.0/24"),
+            cidr("10.244.1.0/24"),
+            cidr("10.244.1.0/24"),
+        ]);
+        assert_eq!(ranges.len(), 3);
+        let t = masquerade_transaction(&ranges);
+        for (src, dst) in [("10.244.0.5", "10.244.2.7"), ("10.244.2.7", "10.244.1.3")] {
+            assert_eq!(eval(&t, src, dst), Verdict::Accept, "{src} -> {dst}");
+        }
+        assert_eq!(eval(&t, "10.244.2.7", "198.51.100.1"), Verdict::Masquerade);
+        // Not a pod range (yet): not a pod source either.
+        assert_eq!(eval(&t, "10.244.3.4", "198.51.100.1"), Verdict::Policy);
+    }
+
+    #[test]
+    fn normalize_drops_nested_ranges_and_empty_renders_no_rules() {
+        assert_eq!(
+            normalize(&[cidr("10.244.1.0/24"), cidr("10.244.0.0/16")]),
+            vec![cidr("10.244.0.0/16")]
+        );
+        assert_eq!(masquerade_transaction(&[]).ops.len(), 4);
+    }
+}
