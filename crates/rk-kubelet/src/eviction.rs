@@ -797,7 +797,63 @@ impl<P: AsPod> AsPod for SourcedPod<P> {
     }
 }
 
-/// An eviction handed to the victim's pod worker.
+/// Why the kubelet itself terminates a pod.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum TerminationCause {
+    /// Node-pressure eviction on this signal (`reason: Evicted`).
+    Pressure(Signal),
+    /// Graceful node shutdown (`reason: Terminated`, see
+    /// [`crate::node_shutdown`]).
+    NodeShutdown,
+}
+
+impl TerminationCause {
+    /// Checkpoint token for [`Self::NodeShutdown`] (never a signal name).
+    pub const NODE_SHUTDOWN_NAME: &'static str = "node.shutdown";
+
+    /// Pod `status.reason` (and event reason) of the terminated pod.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Pressure(_) => REASON,
+            Self::NodeShutdown => crate::node_shutdown::NODE_SHUTDOWN_REASON,
+        }
+    }
+
+    /// Stable checkpoint token: the signal name, or
+    /// [`Self::NODE_SHUTDOWN_NAME`].
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pressure(s) => s.name(),
+            Self::NodeShutdown => Self::NODE_SHUTDOWN_NAME,
+        }
+    }
+
+    /// Inverse of [`Self::name`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        if name == Self::NODE_SHUTDOWN_NAME {
+            return Some(Self::NodeShutdown);
+        }
+        Signal::ALL
+            .into_iter()
+            .find(|s| s.name() == name)
+            .map(Self::Pressure)
+    }
+
+    /// The pressure signal, if this is a node-pressure eviction.
+    #[must_use]
+    pub const fn signal(self) -> Option<Signal> {
+        match self {
+            Self::Pressure(s) => Some(s),
+            Self::NodeShutdown => None,
+        }
+    }
+}
+
+/// A kubelet-initiated termination (node-pressure eviction or graceful node
+/// shutdown) handed to the pod's worker.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EvictionRequest {
     /// Victim UID.
@@ -806,8 +862,8 @@ pub struct EvictionRequest {
     pub message: String,
     /// Grace period override.
     pub grace: Duration,
-    /// Signal that triggered the eviction.
-    pub signal: Signal,
+    /// Why the pod is terminated.
+    pub cause: TerminationCause,
 }
 
 #[derive(Debug, Default)]
@@ -1308,10 +1364,29 @@ impl EvictionManager {
             uid: victim.metadata.uid.clone(),
             message: eviction_message(&t, s.observations.get(&t.signal), victim, s),
             grace,
-            signal: t.signal,
+            cause: TerminationCause::Pressure(t.signal),
         };
         self.lock().requests.insert(req.uid.clone(), req.clone());
         Some(req)
+    }
+
+    /// Queues a graceful-node-shutdown termination of pod `uid` for its
+    /// worker ([`crate::node_shutdown`]). A pending node-pressure eviction of
+    /// the same pod is kept (it already terminates the pod). Returns `true`
+    /// when the shutdown request was queued.
+    pub fn request_node_shutdown(&self, uid: &str, grace: Duration) -> bool {
+        match self.lock().requests.entry(uid.to_owned()) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(v) => {
+                v.insert(EvictionRequest {
+                    uid: uid.to_owned(),
+                    message: crate::node_shutdown::NODE_SHUTDOWN_MESSAGE.to_owned(),
+                    grace,
+                    cause: TerminationCause::NodeShutdown,
+                });
+                true
+            }
+        }
     }
 
     /// One housekeeping pass (upstream `synchronize`) at `now` over the
@@ -2055,7 +2130,7 @@ mod tests {
         );
         let ev = m.synchronize(t0, &s, &pods).unwrap();
         assert_eq!(
-            (ev.uid.as_str(), ev.signal),
+            (ev.uid.as_str(), ev.cause.signal().unwrap()),
             ("uid-many-procs", Signal::PidAvailable)
         );
         assert_eq!(
@@ -2074,7 +2149,7 @@ mod tests {
         );
         let ev = m.synchronize(t0, &s, &pods).unwrap();
         assert_eq!(
-            (ev.uid.as_str(), ev.signal),
+            (ev.uid.as_str(), ev.cause.signal().unwrap()),
             ("uid-few-procs", Signal::NodeFsInodesFree)
         );
         assert_eq!(m.conditions(), [Pressure::Disk, Pressure::Pid]);
@@ -2087,8 +2162,8 @@ mod tests {
             },
         );
         assert_eq!(
-            m.synchronize(t0, &s, &pods).unwrap().signal,
-            Signal::MemoryAvailable
+            m.synchronize(t0, &s, &pods).unwrap().cause,
+            TerminationCause::Pressure(Signal::MemoryAvailable)
         );
     }
 

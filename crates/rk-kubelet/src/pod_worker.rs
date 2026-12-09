@@ -862,6 +862,7 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// Kubelet admission (upstream `HandlePodAdditions` → `canAdmitPod`):
+    /// the graceful-node-shutdown check ([`crate::node_shutdown::admit`]),
     /// the eviction manager's pressure check, then the fit against node
     /// allocatable. A rejected pod never starts anything and is reported
     /// `Failed` with the rejection reason (upstream `rejectPod`). A transient
@@ -871,11 +872,14 @@ impl<E: KubeletEnv> Worker<E> {
         if self.should_terminate() {
             return;
         }
-        let verdict = match self
-            .sh
-            .eviction
-            .admit_with_source(&self.api_pod, self.source)
-        {
+        // Upstream admit handlers: the node-shutdown handler rejects every
+        // new pod while the node is leaving, before the pressure check.
+        let shutting_down = self.sh.node_shutdown.load(Ordering::Acquire);
+        let verdict = match crate::node_shutdown::admit(shutting_down).and_then(|()| {
+            self.sh
+                .eviction
+                .admit_with_source(&self.api_pod, self.source)
+        }) {
             Ok(()) => self.sh.alloc.add_pod(&self.api_pod),
             Err(r) => Err(AdmitError::Rejected(r)),
         };
@@ -914,7 +918,7 @@ impl<E: KubeletEnv> Worker<E> {
             return;
         };
         if !self.st.recorded_terminal {
-            self.st.failed = Some((crate::eviction::REASON.to_owned(), req.message.clone()));
+            self.st.failed = Some((req.cause.reason().to_owned(), req.message.clone()));
         }
         self.st.evicted = Some(req);
     }
@@ -942,14 +946,14 @@ impl<E: KubeletEnv> Worker<E> {
             return;
         }
         let req = self.sh.eviction.take_request(&self.uid).unwrap_or(req);
-        self.record(
-            "",
-            EventType::Warning,
-            crate::eviction::REASON,
-            &req.message,
-        )
-        .await;
-        self.st.failed = Some((crate::eviction::REASON.to_owned(), req.message.clone()));
+        // Upstream emits no per-pod event for a node-shutdown kill — and the
+        // API may already be unreachable (a node leaving the network), where
+        // the write would delay the kill by the client's request timeout.
+        if req.cause != crate::eviction::TerminationCause::NodeShutdown {
+            self.record("", EventType::Warning, req.cause.reason(), &req.message)
+                .await;
+        }
+        self.st.failed = Some((req.cause.reason().to_owned(), req.message.clone()));
         self.st.evicted = Some(req);
     }
 
