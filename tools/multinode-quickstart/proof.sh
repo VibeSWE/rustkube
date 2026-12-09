@@ -13,6 +13,9 @@
 # an off-segment peer, worker + single-node egress, F-109; with an agent that takes several --server URLs
 # (F153=auto|on|off, default auto: the agent's --help), rkD joins with all three voters and must stay Ready
 # and keep reporting pod status while its first --server voter is stopped (F-153, 3 more checks).
+# F-153b: default/kubernetes lists every live voter, drops a cleanly stopped one and lists it again on
+# rejoin; with F-153, rkE (seeded with voter 2 only) learns voters 1 and 3 and follows cp-1's stop/rejoin
+# (1 check always, 5 more with F-153).
 # Env: KIT (required: bin/rustkube [+ bin/SHA256SUMS] and kubectl), RK_NSPAWN_NET (bridge /24, first three
 # octets; as setup-nodes.sh), RC_SHA / RC_BIN_SHA256 (recorded; the hash is enforced when set), RC_ID /
 # RC_MANIFEST_SHA256 / HARNESS_SHA (recorded: an RC-binary run, see the workflow's rc_manifest input).
@@ -28,7 +31,7 @@ IMG_AG=registry.k8s.io/e2e-test-images/agnhost:2.52
 V1=$NET.11; V2=$NET.12; V3=$NET.13; WD=$NET.14; WE=$NET.15; SN=$NET.16
 TOKEN="f104pf.$(openssl rand -hex 8)"
 # Every CHECK line a complete run emits: a run that ends early or skips a check is never a PASS.
-EXPECTED_CHECKS=44
+EXPECTED_CHECKS=45
 FAILS=0
 on() { local n=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "$n" "$@"; }
 API=""   # a voter IP to talk to instead of the kubeconfig's (set while a voter is stopped)
@@ -64,7 +67,7 @@ F153=${F153:-auto}
 if [ "$F153" = auto ]; then
   F153=off; "$B" agent --help 2>/dev/null | grep -q -- '--server <URL>\[,<URL>' && F153=on
 fi
-[ "$F153" = on ] && EXPECTED_CHECKS=$((EXPECTED_CHECKS + 3))
+[ "$F153" = on ] && EXPECTED_CHECKS=$((EXPECTED_CHECKS + 8))
 step "binary"
 SHA=$(sha256sum "$B" | cut -d' ' -f1)
 # The toolchain that produced THESE bytes (.comment), next to what the workflow says it used.
@@ -128,6 +131,15 @@ done
 pass_if HA_VOTERS_READY "readyz ok on $ready/3 voters" [ $ready = 3 ]
 [ $ready = 3 ] || { on rkA 'sudo -n tail -n 30 /var/log/rk-server.log'; finish; }
 
+# F-153b: default/kubernetes (Endpoints AND EndpointSlice) lists every live voter.
+ep_ips() { k get endpoints kubernetes -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null | tr ' ' '\n' | sort | xargs; }
+slice_ips() { k get endpointslice kubernetes -o jsonpath='{.endpoints[*].addresses[*]}' 2>/dev/null | tr ' ' '\n' | sort | xargs; }
+ep_is() { local want; want=$(printf '%s\n' "$@" | sort | xargs); [ "$(ep_ips)" = "$want" ] && [ "$(slice_ips)" = "$want" ]; }
+waitfor 30 ep_is $V1 $V2 $V3
+pass_if KUBE_EP_ALL_VOTERS "endpoints=[$(ep_ips)] slice=[$(slice_ips)]" ep_is $V1 $V2 $V3
+# rkE's agent log lines `api-lb <event> target=<voter>:6443 source=learned` (counted, so a stale line never passes).
+rke_lb() { local n; n=$(on rkE "sudo -n grep -c 'api-lb event=$1 target=$2:6443' /var/log/rk-agent.log || true" 2>/dev/null | tail -n 1); echo "${n:-0}"; }
+
 step "workers rkD (via voter 1; F153=on: then voters 2, 3) and rkE (via voter 2): runtime + agent with NO pod/CNI wiring flags"
 start_worker() {
   local M=$1 name=$2 ip=$3 via=$4
@@ -143,6 +155,12 @@ start_worker rkD rkd $WD "$RKD_SERVERS"
 start_worker rkE rke $WE https://$V2:6443
 nready() { [ "$(k get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
 waitfor 180 nready rkd; waitfor 60 nready rke
+if [ "$F153" = on ]; then
+  # F-153b: rkE is seeded with voter 2 only and must discover voters 1 and 3 from default/kubernetes.
+  learned_others() { [ "$(rke_lb endpoint_learned $V1)" -ge 1 ] && [ "$(rke_lb endpoint_learned $V3)" -ge 1 ]; }
+  waitfor 90 learned_others
+  pass_if AGENT_LEARNED_VOTERS "rkE (seed $V2) learned $V1: $(rke_lb endpoint_learned $V1), $V3: $(rke_lb endpoint_learned $V3)" learned_others
+fi
 k get nodes -o wide
 both_ready() { nready rkd && nready rke; }
 pass_if NODES_READY "rkd+rke Ready" both_ready
@@ -316,7 +334,11 @@ if [ "$F153" = on ]; then
   step "F-153: stop rkd's first --server voter (cp-1); rkd fails over to cp-2/cp-3"
   API=$V2
   T0=$(date -u +%s)
+  DOWN0=$(rke_lb endpoint_down $V1); UP0=$(rke_lb endpoint_up $V1)
   on rkA 'sudo -n pkill -TERM -f "^/usr/local/bin/rustkube server --ha-cluster"'
+  # F-153b: a cleanly stopped voter removes its lease at once (well inside the 15 s TTL).
+  waitfor 12 ep_is $V2 $V3
+  pass_if KUBE_EP_DROPS_STOPPED "$(($(date -u +%s) - T0))s after stop: endpoints=[$(ep_ips)] slice=[$(slice_ips)]" ep_is $V2 $V3
   # Past the node-monitor grace period: a worker that lost its only API server is NotReady by then.
   sleep 75
   renewed_after_stop() {
@@ -331,10 +353,17 @@ if [ "$F153" = on ]; then
   pass_if AGENT_FAILOVER_POD_STATUS "pod on rkd created after the stop: $(k get pod f153-p -o jsonpath='{.status.phase} {.status.podIP}' 2>/dev/null)" pod_reported
   lb_logged() { on rkD "sudo -n grep -q 'endpoint_down.*$V1:6443' /var/log/rk-agent.log"; }
   pass_if AGENT_FAILOVER_LOGGED "rkd agent: endpoint_down for $V1:6443" lb_logged
+  learned_down() { [ "$(rke_lb endpoint_down $V1)" -gt "$DOWN0" ]; }
+  pass_if AGENT_LEARNED_DOWN "rkE marked learned $V1 down after the stop ($DOWN0 -> $(rke_lb endpoint_down $V1))" learned_down
   k delete pod f153-p --wait=false
   start_voter 1
   v1_back() { readyz_ok "$V1"; }
   waitfor 120 v1_back || echo "WARN: cp-1 not back"
+  waitfor 30 ep_is $V1 $V2 $V3
+  pass_if KUBE_EP_RESTORED "after cp-1 restart: endpoints=[$(ep_ips)] slice=[$(slice_ips)]" ep_is $V1 $V2 $V3
+  learned_up() { [ "$(rke_lb endpoint_up $V1)" -gt "$UP0" ]; }
+  waitfor 30 learned_up
+  pass_if AGENT_LEARNED_UP "rkE dials learned $V1 again after the rejoin ($UP0 -> $(rke_lb endpoint_up $V1))" learned_up
   API=""
 fi
 
