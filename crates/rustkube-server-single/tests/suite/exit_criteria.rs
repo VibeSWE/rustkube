@@ -45,7 +45,8 @@ async fn boot_to_ready_under_two_seconds() {
             .any(|t| t.key == "node.kubernetes.io/not-ready"),
         "not-ready taint must be cleared once node is Ready=True"
     );
-    assert_eq!(node.0.spec.pod_cidr, "10.244.0.0/16");
+    // Node IPAM: the server's own Node gets the first /24 of --pod-cidr.
+    assert_eq!(node.0.spec.pod_cidr, "10.244.0.0/24");
     assert_eq!(
         lease.spec.holder_identity.as_deref(),
         Some("fast-node"),

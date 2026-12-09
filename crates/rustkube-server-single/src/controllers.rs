@@ -88,9 +88,9 @@ pub use crate::authz::{
     resourceclaim_controller_identity, serviceaccount_controller_identity,
 };
 use crate::bootstrap::{NamespaceObj, ServiceAccountObj, default_service_account};
-use crate::config::Ipv4Cidr;
 use crate::error::ServerError;
 use crate::log;
+use crate::node_ipam::SharedIpam;
 use crate::store::{HaStoreHandle, ServerStore};
 
 /// Upstream node-lifecycle `TaintNodesByCondition`: pressure condition →
@@ -984,7 +984,7 @@ async fn reconcile_node<C: RkClient>(
     tracker: &HeartbeatTracker,
     node_name: &str,
     local_node_name: &str,
-    pod_cidr: Ipv4Cidr,
+    ipam: &SharedIpam,
     lease_grace: LeaseGrace,
     health: NodeHealthOwner,
     initial: bool,
@@ -1021,7 +1021,7 @@ async fn reconcile_node<C: RkClient>(
         tracker,
         node_name,
         local_node_name,
-        pod_cidr,
+        ipam,
         lease_grace.is_some(),
         health,
         check_grace,
@@ -1079,19 +1079,19 @@ async fn mark_node_status_unknown_if_stale<C: RkClient>(
     StaleStatusResult::Failed
 }
 
-/// Applies one spec reconciliation pass (`podCIDR`, abandoned-node cordon, and
-/// condition taints for `pass`) to `node`; returns `true` on change.
+/// Applies one spec reconciliation pass (`podCIDR` = `assign` when unset,
+/// abandoned-node cordon, and condition taints for `pass`) to `node`;
+/// returns `true` on change.
 fn apply_node_spec_pass(
     node: &mut Node,
-    cidr_str: &str,
-    is_local: bool,
+    assign: Option<&str>,
     is_member: bool,
     pass: TaintPass,
 ) -> bool {
     let mut changed = false;
-    if is_local && node.spec.pod_cidr.is_empty() {
-        node.spec.pod_cidr = cidr_str.to_owned();
-        node.spec.pod_cidrs = vec![cidr_str.to_owned()];
+    if let Some(cidr) = assign.filter(|_| node.spec.pod_cidr.is_empty()) {
+        node.spec.pod_cidr = cidr.to_owned();
+        node.spec.pod_cidrs = vec![cidr.to_owned()];
         changed = true;
     }
     let annotations = node.metadata.annotations.get_or_insert_with(BTreeMap::new);
@@ -1161,7 +1161,8 @@ fn barrier_taint(node: &Node, reachable: bool) -> Option<&'static str> {
     }
 }
 
-/// Reconciles one Node's `spec` (`podCIDR`, abandoned-node cordon, and the
+/// Reconciles one Node's `spec` (`podCIDR` from `ipam` for a member Node
+/// without one, abandoned-node cordon, and the
 /// condition taints owned by this pass), rechecking heartbeat freshness and
 /// the current `Ready` condition on every `409 Conflict` retry whenever
 /// `check_grace` is `Some` (with [`NodeHealthOwner::NodeLifecycle`]: the
@@ -1173,12 +1174,11 @@ async fn reconcile_node_spec<C: RkClient>(
     tracker: &HeartbeatTracker,
     node_name: &str,
     local_node_name: &str,
-    pod_cidr: Ipv4Cidr,
+    ipam: &SharedIpam,
     agent_join: bool,
     health: NodeHealthOwner,
     check_grace: Option<Duration>,
 ) -> bool {
-    let cidr_str = pod_cidr.to_string();
     let is_local = node_name == local_node_name;
     // Agent-join mode: every Node is a live cluster member (a joined
     // `rustkube agent` reports its own Ready condition and podCIDR).
@@ -1209,7 +1209,18 @@ async fn reconcile_node_spec<C: RkClient>(
             (NodeHealthOwner::NodeLifecycle, None) => TaintPass::None,
         };
 
-        if !apply_node_spec_pass(&mut node.0, &cidr_str, is_local, is_member, pass) {
+        // Node IPAM: a member Node keeps a `spec.podCIDR` it already has
+        // (recorded so the block is never handed out again) or gets the
+        // lowest free block.
+        let assign = if !is_member {
+            None
+        } else if node.0.spec.pod_cidr.is_empty() {
+            ipam.allocate(node_name)
+        } else {
+            let _seen = ipam.with(|a| a.observe(node_name, &node.0.spec.pod_cidr));
+            None
+        };
+        if !apply_node_spec_pass(&mut node.0, assign.as_deref(), is_member, pass) {
             return true;
         }
         match client
@@ -1239,17 +1250,51 @@ fn node_event_names(tracker: &HeartbeatTracker, ev: &InformerEvent<NodeObj>) -> 
     }
 }
 
+/// Frees a deleted Node's pod CIDR block unless a Node of that name
+/// (a re-registration) is already back in `nodes`.
+fn release_deleted_node(nodes: &[Arc<NodeObj>], ipam: &SharedIpam, name: &str) {
+    if !nodes.iter().any(|n| n.0.metadata.name == name) {
+        ipam.with(|a| a.release(name));
+    }
+}
+
+/// Logs and posts (best effort) the queued Node IPAM problems as Warning
+/// Events on their Nodes.
+async fn post_ipam_reports<C: RkClient>(client: &C, ctx: &RequestContext, ipam: &SharedIpam) {
+    for r in ipam.with(crate::node_ipam::NodeCidrAllocator::take_reports) {
+        log::warn(
+            "node-ipam",
+            r.reason,
+            format!(
+                "node={} message={}",
+                log::quote_value(&r.node),
+                log::quote_value(&r.message)
+            ),
+        );
+        Box::pin(crate::node_ipam::post_node_event(
+            client,
+            ctx,
+            &r.node,
+            "node-controller",
+            r.reason,
+            r.message,
+        ))
+        .await;
+    }
+}
+
 /// Runs the in-process node-lifecycle controller (`system:controller:node-controller`)
-/// bidirectionally reconciling `not-ready` taints and `spec.podCIDR` until `shutdown`.
+/// bidirectionally reconciling `not-ready` taints and `spec.podCIDR` (Node
+/// IPAM, [`crate::node_ipam`]) until `shutdown`.
 pub async fn run_node_controller<C>(
     client: C,
     local_node_name: String,
-    pod_cidr: Ipv4Cidr,
+    ipam: SharedIpam,
     shutdown: ShutdownSignal,
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    run_node_controller_with_ready(client, local_node_name, pod_cidr, None, shutdown).await;
+    run_node_controller_with_ready(client, local_node_name, ipam, None, shutdown).await;
 }
 
 /// [`run_node_controller_with_join`] for a single-node server whose node
@@ -1257,7 +1302,7 @@ pub async fn run_node_controller<C>(
 pub async fn run_node_controller_with_ready<C>(
     client: C,
     local_node_name: String,
-    pod_cidr: Ipv4Cidr,
+    ipam: SharedIpam,
     initial_reconcile_tx: Option<oneshot::Sender<bool>>,
     shutdown: ShutdownSignal,
 ) where
@@ -1266,7 +1311,7 @@ pub async fn run_node_controller_with_ready<C>(
     run_node_controller_with_join(
         client,
         local_node_name,
-        pod_cidr,
+        ipam,
         None,
         NodeHealthOwner::Server,
         initial_reconcile_tx,
@@ -1303,7 +1348,7 @@ pub async fn run_node_controller_with_ready<C>(
 pub async fn run_node_controller_with_join<C>(
     client: C,
     local_node_name: String,
-    pod_cidr: Ipv4Cidr,
+    ipam: SharedIpam,
     lease_grace: LeaseGrace,
     health: NodeHealthOwner,
     mut initial_reconcile_tx: Option<oneshot::Sender<bool>>,
@@ -1388,6 +1433,23 @@ pub async fn run_node_controller_with_join<C>(
 
     let tracker = HeartbeatTracker::default();
     let mut init_ok = true;
+    // Node IPAM: record every member Node's existing `spec.podCIDR` (oldest
+    // first) before assigning any block.
+    let mut members = node_inf.lister().snapshot().list_all();
+    members.retain(|n| lease_grace.is_some() || n.0.metadata.name == local_node_name);
+    members.sort_by(|a, b| {
+        a.0.metadata
+            .creation_timestamp
+            .cmp(&b.0.metadata.creation_timestamp)
+            .then_with(|| a.0.metadata.name.cmp(&b.0.metadata.name))
+    });
+    ipam.with(|a| {
+        for n in &members {
+            if !n.0.spec.pod_cidr.is_empty() {
+                let _seen = a.observe(&n.0.metadata.name, &n.0.spec.pod_cidr);
+            }
+        }
+    });
     for node in node_inf.lister().snapshot().list_all() {
         if !reconcile_node(
             &client,
@@ -1395,7 +1457,7 @@ pub async fn run_node_controller_with_join<C>(
             &tracker,
             &node.0.metadata.name,
             &local_node_name,
-            pod_cidr,
+            &ipam,
             lease_grace,
             health,
             true,
@@ -1420,6 +1482,7 @@ pub async fn run_node_controller_with_join<C>(
         handle.shutdown_and_join().await;
         return;
     }
+    post_ipam_reports(&client, &ctx, &ipam).await;
     log::info(
         "node-controller",
         "started",
@@ -1434,7 +1497,12 @@ pub async fn run_node_controller_with_join<C>(
     loop {
         let names = tokio::select! {
             () = shutdown.cancelled() => break,
-            Some(ev) = node_sub.recv() => node_event_names(&tracker, &ev),
+            Some(ev) = node_sub.recv() => {
+                if let InformerEvent::Deleted(n) = &ev {
+                    release_deleted_node(&node_inf.lister().snapshot().list_all(), &ipam, &n.0.metadata.name);
+                }
+                node_event_names(&tracker, &ev)
+            }
             _ = monitor.tick(), if lease_grace.is_some() && health == NodeHealthOwner::Server => node_inf
                 .lister()
                 .snapshot()
@@ -1452,7 +1520,7 @@ pub async fn run_node_controller_with_join<C>(
                 &tracker,
                 &name,
                 &local_node_name,
-                pod_cidr,
+                &ipam,
                 lease_grace,
                 health,
                 false,
@@ -1466,6 +1534,7 @@ pub async fn run_node_controller_with_join<C>(
                 );
             }
         }
+        post_ipam_reports(&client, &ctx, &ipam).await;
     }
     handle.shutdown_and_join().await;
     log::info("node-controller", "stopped", "");
@@ -1809,6 +1878,16 @@ mod tests {
     };
 
     use super::*;
+
+    /// A one-block (`10.244.0.0/24`) Node IPAM whose block is already the
+    /// local node `cp`'s, as after the server's own claim.
+    fn test_ipam() -> SharedIpam {
+        let policy =
+            crate::node_ipam::NodeCidrPolicy::new("10.244.0.0/24".parse().unwrap(), 24).unwrap();
+        let ipam = SharedIpam::new(policy);
+        assert_eq!(ipam.allocate("cp").as_deref(), Some("10.244.0.0/24"));
+        ipam
+    }
 
     fn cond(ty: &str, status: &str, hb_unix: i64) -> NodeCondition {
         NodeCondition {
@@ -2170,7 +2249,7 @@ mod tests {
 
     #[tokio::test]
     async fn conflict_retry_rechecks_freshness_on_status_update() {
-        let cidr: Ipv4Cidr = "10.244.0.0/24".parse().unwrap();
+        let cidr = &test_ipam();
         let grace = Duration::from_secs(40);
         let ctx = RequestContext::new(node_controller_identity());
         let old = unix_now() - 600;
@@ -2309,7 +2388,7 @@ mod tests {
 
     #[tokio::test]
     async fn conflict_retry_rechecks_lease_freshness_on_spec_update() {
-        let cidr: Ipv4Cidr = "10.244.0.0/24".parse().unwrap();
+        let cidr = &test_ipam();
         let grace = Duration::from_secs(40);
         let ctx = RequestContext::new(node_controller_identity());
         let old = unix_now() - 600;
@@ -2418,8 +2497,7 @@ mod tests {
         node.spec.taints = vec![taint(TAINT_UNREACHABLE, "", NO_SCHEDULE)];
         assert!(!apply_node_spec_pass(
             &mut node,
-            "10.244.0.0/24",
-            false,
+            None,
             true,
             TaintPass::Barrier { reachable: true },
         ));
@@ -2466,7 +2544,7 @@ mod tests {
     /// scheduler starts before NodeLifecycle) until `Ready=True` is restored.
     #[tokio::test]
     async fn lease_only_renewal_between_status_and_spec_keeps_pending_pod_off_worker() {
-        let cidr: Ipv4Cidr = "10.244.0.0/24".parse().unwrap();
+        let cidr = &test_ipam();
         let grace = Duration::from_secs(40);
         let ctx = RequestContext::new(node_controller_identity());
         let old = unix_now() - 600;
@@ -2631,7 +2709,7 @@ mod tests {
     /// schedulable only until `grace` elapses on the monotonic clock.
     #[tokio::test]
     async fn no_controllers_monitor_expires_future_dated_ready_heartbeat_after_grace() {
-        let cidr: Ipv4Cidr = "10.244.0.0/24".parse().unwrap();
+        let cidr = &test_ipam();
         let grace = Duration::from_secs(40);
         let ctx = RequestContext::new(node_controller_identity());
         let api = FakeApiServer::new(Arc::new(SystemClock));
@@ -2791,7 +2869,7 @@ mod tests {
     /// the barrier tainted `unreachable:NoSchedule`.
     #[tokio::test]
     async fn replacement_node_before_spec_read_is_reseeded_and_stays_tainted() {
-        let cidr: Ipv4Cidr = "10.244.0.0/24".parse().unwrap();
+        let cidr = &test_ipam();
         let grace = Duration::from_secs(40);
         let ctx = RequestContext::new(node_controller_identity());
         let old = unix_now() - 600;
@@ -2850,7 +2928,7 @@ mod tests {
     /// initial pass) never erases B's tracking state.
     #[tokio::test]
     async fn replacement_node_on_spec_conflict_retry_never_receives_pending_pod() {
-        let cidr: Ipv4Cidr = "10.244.0.0/24".parse().unwrap();
+        let cidr = &test_ipam();
         let grace = Duration::from_secs(40);
         let ctx = RequestContext::new(node_controller_identity());
         let old = unix_now() - 600;
@@ -3117,7 +3195,7 @@ mod tests {
     /// renewals every 10s keeps the live worker `Ready=True` past `grace`.
     #[tokio::test]
     async fn no_controllers_monitor_keeps_worker_ready_after_backward_lease_clock_step() {
-        let cidr: Ipv4Cidr = "10.244.0.0/24".parse().unwrap();
+        let cidr = &test_ipam();
         let grace = Duration::from_secs(40);
         let ctx = RequestContext::new(node_controller_identity());
         let old = unix_now() - 600;
@@ -3274,7 +3352,7 @@ mod tests {
     /// tainted `unreachable:NoSchedule`, and receives no pending Pod.
     #[tokio::test]
     async fn startup_barrier_never_credits_unrenewed_inherited_lease() {
-        let cidr: Ipv4Cidr = "10.244.0.0/24".parse().unwrap();
+        let cidr = &test_ipam();
         let grace = Duration::from_secs(40);
         let ctx = RequestContext::new(node_controller_identity());
         let old = unix_now() - 600;
@@ -3329,7 +3407,7 @@ mod tests {
     /// expires once the renewals stop.
     #[tokio::test]
     async fn no_controllers_monitor_keeps_replacement_renewing_inherited_lease_ready() {
-        let cidr: Ipv4Cidr = "10.244.0.0/24".parse().unwrap();
+        let cidr = &test_ipam();
         let grace = Duration::from_secs(40);
         let ctx = RequestContext::new(node_controller_identity());
         let api = FakeApiServer::new(Arc::new(SystemClock));
@@ -3394,7 +3472,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_startup_pass_preserves_network_unavailable_condition() {
-        let cidr: Ipv4Cidr = "10.244.0.0/24".parse().unwrap();
+        let cidr = &test_ipam();
         let grace = Duration::from_secs(40);
         let ctx = RequestContext::new(node_controller_identity());
         let old = unix_now() - 600;
