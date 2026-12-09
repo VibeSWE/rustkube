@@ -56,6 +56,9 @@ const FALLBACK_DELAY: Duration = Duration::from_millis(300);
 /// Minimum per-attempt timeout when serially dialing multiple addresses of the
 /// same family (matching Go `net/dial.go` `partialDeadline`).
 const SERIAL_MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// First per-try TCP connect timeout for one address; doubles after every
+/// unanswered try ([`dial_redial`], F-134).
+const CONNECT_TRY_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Sender = SendRequest<Full<Bytes>>;
 
@@ -360,8 +363,50 @@ fn partial_deadline(
     now.checked_add(attempt).unwrap_or(deadline).min(deadline)
 }
 
+/// Dials `addr` until `attempt_dl`, abandoning a connect that has had no
+/// answer within the current per-try timeout ([`CONNECT_TRY_TIMEOUT`],
+/// doubling per try) and redialing on a FRESH socket (F-134).
+///
+/// A webhook Service is dialed at its ClusterIP. Right after the Service is
+/// created, the node proxy may not have programmed its DNAT yet, so the first
+/// SYN leaves untranslated and is black-holed. Its conntrack entry then pins
+/// every retransmission of that socket to the untranslated path, so a single
+/// connect would hang until the whole webhook deadline (30 s for conversion).
+/// A fresh socket has a new source port, a new conntrack entry and therefore a
+/// fresh DNAT decision. Only the connect stage is retried (no request byte has
+/// been sent), so this is safe for non-idempotent admission calls too. An
+/// immediate error (refused, unreachable) is returned at once, as Go's dialer
+/// does; only an unanswered connect is redialed.
+///
+/// Returns `None` once `attempt_dl` passes without a connection.
+async fn dial_redial<T, F, Fut>(
+    addr: SocketAddr,
+    attempt_dl: tokio::time::Instant,
+    dial: &F,
+) -> Option<std::io::Result<T>>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: core::future::Future<Output = std::io::Result<T>>,
+{
+    let mut per_try = CONNECT_TRY_TIMEOUT;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= attempt_dl {
+            return None;
+        }
+        let try_dl = now
+            .checked_add(per_try)
+            .map_or(attempt_dl, |t| t.min(attempt_dl));
+        if let Ok(res) = tokio::time::timeout_at(try_dl, dial(addr)).await {
+            return Some(res);
+        }
+        per_try = per_try.saturating_mul(2);
+    }
+}
+
 /// Dials `addrs` sequentially within `deadline`, retaining the first dial
-/// error unless the shared `deadline` expires.
+/// error unless the shared `deadline` expires. Each address is redialed on a
+/// fresh socket while its connects go unanswered ([`dial_redial`]).
 async fn dial_serial_with<T, F, Fut>(
     addrs: &[SocketAddr],
     deadline: Option<tokio::time::Instant>,
@@ -380,10 +425,10 @@ where
                     return Err(DialErr::DeadlineExceeded);
                 }
                 let attempt_dl = partial_deadline(now, dl, addrs.len().saturating_sub(idx));
-                match tokio::time::timeout_at(attempt_dl, dial(addr)).await {
-                    Ok(Ok(conn)) => return Ok((addr, conn)),
-                    Ok(Err(e)) => call(format!("dial tcp {addr}: {e}")),
-                    Err(_elapsed) => {
+                match dial_redial(addr, attempt_dl, dial).await {
+                    Some(Ok(conn)) => return Ok((addr, conn)),
+                    Some(Err(e)) => call(format!("dial tcp {addr}: {e}")),
+                    None => {
                         if attempt_dl >= dl || tokio::time::Instant::now() >= dl {
                             return Err(DialErr::DeadlineExceeded);
                         }
@@ -1092,6 +1137,96 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("slow-primary-boom"), "{err}");
+    }
+
+    /// F-134: a webhook Service ClusterIP dialed before the node proxy has
+    /// programmed its DNAT black-holes the first SYN, and conntrack pins that
+    /// socket. The connect must be abandoned after the first per-try timeout
+    /// and redialed on a fresh socket, not left hanging until the 30 s
+    /// conversion deadline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn blackholed_first_syn_redials_on_a_fresh_socket() {
+        use std::io;
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let svc = SocketAddr::from((Ipv4Addr::new(10, 248, 0, 7), 9443));
+
+        // 1. First SYN black-holed (pending forever), the fresh socket
+        //    connects: success after ~one per-try timeout, two dials.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&tries);
+        let started = Instant::now();
+        let dl = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+        let (addr, tag) = connect_tcp_with(&[svc], dl, FALLBACK_DELAY, move |_a| {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    core::future::pending::<io::Result<&'static str>>().await
+                } else {
+                    Ok("fresh-socket")
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!((addr, tag), (svc, "fresh-socket"));
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "redialed before the first try timed out: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "black-holed first SYN pinned the connect: {elapsed:?}"
+        );
+
+        // 2. An immediate error (refused) is NOT redialed: one dial, prompt
+        //    failure, the error is kept.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&tries);
+        let started = Instant::now();
+        let dl = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+        let err = connect_tcp_with(&[svc], dl, FALLBACK_DELAY, move |_a| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Err::<(), _>(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "refused-once",
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("refused-once"), "{err}");
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // 3. Every SYN black-holed: redials (doubling per-try timeouts) until
+        //    the caller's deadline, then fails as a deadline, never past it.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&tries);
+        let started = Instant::now();
+        let dl = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+        let err = connect_tcp_with(&[svc], dl, FALLBACK_DELAY, move |_a| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            core::future::pending::<io::Result<()>>()
+        })
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("context deadline exceeded"),
+            "{err}"
+        );
+        assert_eq!(
+            tries.load(Ordering::SeqCst),
+            2,
+            "1 s try, then the 0.5 s rest"
+        );
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]
