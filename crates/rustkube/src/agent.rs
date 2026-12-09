@@ -2934,7 +2934,9 @@ async fn start_proxy(
 
 /// The settings `cfg` takes from its control plane after enrollment:
 /// published DNS / pod network policy (F-124, F-140, F-144) and the node
-/// IP toward the API server (F-125).
+/// IP toward the API server (F-125). F-141: a managed network's persisted
+/// default CNI config is removed before the kubelet starts; node-network
+/// writes it again once this node's range is validated.
 ///
 /// # Errors
 /// An actionable [`AgentError`] when a needed setting is unavailable.
@@ -2985,6 +2987,17 @@ async fn resolve_from_server(
             "node_ip",
             format!("node_ip={ip} source=route-to-api-server"),
         );
+    }
+    if let Some(p) = net.filter(|p| p.default_network) {
+        let removed = rustkube_server_single::default_cni::remove_owned(&p.conf_dir)
+            .map_err(|e| agent_err(e.to_string()))?;
+        if removed {
+            rustkube_server_single::log::info(
+                "agent",
+                "default_cni_quiesced",
+                "persisted default CNI config removed until this node's podCIDR is validated",
+            );
+        }
     }
     Ok(())
 }
