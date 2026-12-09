@@ -14,14 +14,17 @@
 //! startup on a single-node server with agent join, and by the elected
 //! `kube-controller-manager` Lease holder on every term of an HA control
 //! plane; it is published even with `--no-coredns` (a user-deployed DNS
-//! serves the same `--cluster-dns` IP). An existing object is never
-//! overwritten: delete it to republish the current flags.
+//! serves the same `--cluster-dns` IP). F-139: this server's flags are
+//! authoritative: a stored object that differs (an edit, a restore, an
+//! older server's spelling) is overwritten with them on every start / term,
+//! so the policy workers trust is the one the allocator and route planner
+//! use.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use rk_api_core::ConfigMap;
-use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
+use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions};
 use rk_controller_manager::Kube;
 
 use crate::bootstrap::create_if_absent;
@@ -65,7 +68,9 @@ impl NodeClusterConfig {
         let policy = cfg.node_cidr_policy()?;
         Ok(Self {
             cluster_dns: cfg.cluster_dns_ip(),
-            cluster_domain: cfg.cluster_domain.clone(),
+            // F-138: the normalized spelling every reader accepts.
+            cluster_domain: rk_kubelet::dns::normalize_cluster_domain(&cfg.cluster_domain)
+                .unwrap_or_else(|| cfg.cluster_domain.clone()),
             cluster_cidr: cfg.pod_cidr,
             node_cidr_mask_size: policy.mask,
         })
@@ -104,10 +109,9 @@ impl NodeClusterConfig {
         if cluster_dns.is_unspecified() || cluster_dns.is_loopback() || cluster_dns.is_multicast() {
             return Err(bad(KEY_CLUSTER_DNS, dns));
         }
-        let domain = get(KEY_CLUSTER_DOMAIN)?;
-        if !valid_domain(domain) {
-            return Err(bad(KEY_CLUSTER_DOMAIN, domain));
-        }
+        let raw_domain = get(KEY_CLUSTER_DOMAIN)?;
+        let domain = rk_kubelet::dns::normalize_cluster_domain(raw_domain)
+            .ok_or_else(|| bad(KEY_CLUSTER_DOMAIN, raw_domain))?;
         let cidr = get(KEY_CLUSTER_CIDR)?;
         let cluster_cidr: Ipv4Cidr = cidr
             .parse()
@@ -120,7 +124,7 @@ impl NodeClusterConfig {
             .ok_or_else(|| bad(KEY_NODE_CIDR_MASK_SIZE, mask))?;
         Ok(Self {
             cluster_dns,
-            cluster_domain: domain.to_owned(),
+            cluster_domain: domain,
             cluster_cidr,
             node_cidr_mask_size,
         })
@@ -145,20 +149,6 @@ impl NodeClusterConfig {
     }
 }
 
-/// A lowercase DNS name of dot-separated RFC 1123 labels (what kubelet
-/// `--cluster-domain` accepts for the pod search path).
-fn valid_domain(d: &str) -> bool {
-    d.len() <= 253
-        && d.split('.').all(|l| {
-            !l.is_empty()
-                && l.len() <= 63
-                && !l.starts_with('-')
-                && !l.ends_with('-')
-                && l.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-}
-
 /// `true` when a single-node server publishes [`NAME`] at startup: workers
 /// can join it (`--enable-agent-join` / bootstrap tokens).
 #[must_use]
@@ -173,12 +163,16 @@ pub(crate) fn per_leader_term(cfg: &ServerConfig) -> bool {
     cfg.ha.is_some() && cfg.enable_controllers
 }
 
-/// Creates [`NAME`] from `cfg` when absent; an existing object is left as
-/// it is (a warning names any difference from this server's flags).
+/// Conflicting writes retried by [`ensure`] before it gives up.
+const UPDATE_ATTEMPTS: usize = 3;
+
+/// Publishes [`NAME`] from `cfg`: created when absent, overwritten (data
+/// and our label; other metadata kept) when it differs (F-139: the server's
+/// flags are authoritative).
 ///
 /// # Errors
 /// [`ServerError`] (`startup.coredns-addon-failed`) when the read or the
-/// create fails.
+/// write fails.
 pub(crate) async fn ensure<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -186,31 +180,77 @@ pub(crate) async fn ensure<C: RkClient>(
 ) -> Result<(), ServerError> {
     let want = NodeClusterConfig::from_server(cfg).map_err(config_err)?;
     let scope = NamespaceScope::Namespaced(NAMESPACE.to_owned());
-    match client
-        .get_typed::<Kube<ConfigMap>>(ctx, scope, NAME, &GetOptions::default())
-        .await
-    {
-        Ok(have) => {
-            let data = have.0.data.unwrap_or_default();
-            if NodeClusterConfig::from_data(&data).as_ref() != Ok(&want) {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let have = match client
+            .get_typed::<Kube<ConfigMap>>(ctx, scope.clone(), NAME, &GetOptions::default())
+            .await
+        {
+            Ok(have) => have,
+            Err(e) if e.is_not_found() => {
+                return create_if_absent(client, ctx, &want.object(), &format!("ConfigMap/{NAME}"))
+                    .await
+                    .map_err(|e| e.with_code(ErrorCode::CorednsAddonFailed));
+            }
+            Err(e) => return Err(config_err(format!("get {NAMESPACE}/{NAME}: {e}"))),
+        };
+        let Some(update) = reconciled(have, &want) else {
+            return Ok(());
+        };
+        match client
+            .update_typed(ctx, &update, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => {
                 crate::log::warn(
                     "node-config",
-                    "differs",
+                    "reconciled",
                     format!(
-                        "{NAMESPACE}/{NAME} differs from this server's flags; workers use the \
-                         stored object (delete it to republish)"
+                        "{NAMESPACE}/{NAME} differed from this server's flags; rewritten to \
+                         clusterDNS={} clusterDomain={} clusterCIDR={} nodeCIDRMaskSize={}",
+                        want.cluster_dns,
+                        want.cluster_domain,
+                        want.cluster_cidr,
+                        want.node_cidr_mask_size
                     ),
                 );
+                return Ok(());
             }
-            Ok(())
+            Err(e) if (e.is_conflict() || e.is_not_found()) && attempt < UPDATE_ATTEMPTS => {}
+            Err(e) => {
+                return Err(config_err(format!(
+                    "update {NAMESPACE}/{NAME} to this server's flags: {e} (delete the object, \
+                     e.g. an immutable one, to republish)"
+                )));
+            }
         }
-        Err(e) if e.is_not_found() => {
-            create_if_absent(client, ctx, &want.object(), &format!("ConfigMap/{NAME}"))
-                .await
-                .map_err(|e| e.with_code(ErrorCode::CorednsAddonFailed))
-        }
-        Err(e) => Err(config_err(format!("get {NAMESPACE}/{NAME}: {e}"))),
     }
+}
+
+/// The update that makes `have` publish `want` (`None`: it already does,
+/// with our label). Keeps `have`'s metadata (resourceVersion precondition,
+/// other labels and annotations); replaces the data.
+fn reconciled(have: Kube<ConfigMap>, want: &NodeClusterConfig) -> Option<Kube<ConfigMap>> {
+    let labelled = have
+        .0
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|l| l.get(LABEL.0))
+        .is_some_and(|v| v == LABEL.1);
+    let data = have.0.data.clone().unwrap_or_default();
+    if labelled && data == want.to_data() {
+        return None;
+    }
+    let mut cm = have.0;
+    cm.data = Some(want.to_data());
+    cm.binary_data = None;
+    cm.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert(LABEL.0.to_owned(), LABEL.1.to_owned());
+    Some(Kube::new(cm))
 }
 
 #[cold]
@@ -271,7 +311,7 @@ mod tests {
             (KEY_CLUSTER_DNS, "kube-dns"),
             (KEY_CLUSTER_DNS, "0.0.0.0"),
             (KEY_CLUSTER_DNS, "127.0.0.1"),
-            (KEY_CLUSTER_DOMAIN, "Bad_Domain"),
+            (KEY_CLUSTER_DOMAIN, "-bad.example"),
             (KEY_CLUSTER_DOMAIN, "a\nnameserver 1.1.1.1"),
             (KEY_CLUSTER_DOMAIN, "a..b"),
             (KEY_CLUSTER_CIDR, "10.244.0.0"),
@@ -282,6 +322,75 @@ mod tests {
             d.insert(key.to_owned(), v.to_owned());
             assert!(NodeClusterConfig::from_data(&d).is_err(), "{key}={v:?}");
         }
+    }
+
+    /// F-138: every domain spelling the server accepts is published in the
+    /// one normalized form workers parse, and a stored older spelling
+    /// (e.g. rc4's verbatim `k8s.example.`) still parses.
+    #[test]
+    fn every_accepted_domain_spelling_is_published_normalized() {
+        for (given, want) in [
+            ("k8s.example.", "k8s.example"),
+            ("K8s.Example", "k8s.example"),
+            ("corp_zone.local", "corp_zone.local"),
+        ] {
+            let mut cfg = ServerConfig::new("/var/lib/rustkube");
+            given.clone_into(&mut cfg.cluster_domain);
+            assert!(
+                rk_kubelet::dns::normalize_cluster_domain(&cfg.cluster_domain).is_some(),
+                "the server accepts {given:?}"
+            );
+            let c = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(c.cluster_domain, want);
+            let mut data = c.to_data();
+            assert_eq!(NodeClusterConfig::from_data(&data), Ok(c.clone()));
+            data.insert(KEY_CLUSTER_DOMAIN.to_owned(), given.to_owned());
+            assert_eq!(
+                NodeClusterConfig::from_data(&data),
+                Ok(c),
+                "stored {given:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconciled_rewrites_only_a_differing_or_unlabelled_object() {
+        let want = NodeClusterConfig::from_server(&ServerConfig::new("/x"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(reconciled(want.object(), &want), None, "already published");
+        let mut other = want.object();
+        other.0.metadata.resource_version = "7".to_owned();
+        other
+            .0
+            .metadata
+            .annotations
+            .get_or_insert_with(BTreeMap::new)
+            .insert("note".to_owned(), "kept".to_owned());
+        other
+            .0
+            .data
+            .get_or_insert_with(BTreeMap::new)
+            .insert(KEY_CLUSTER_CIDR.to_owned(), "10.0.0.0/8".to_owned());
+        let fixed = reconciled(other, &want).unwrap_or_else(|| panic!("differs"));
+        assert_eq!(fixed.0.data, Some(want.to_data()));
+        assert_eq!(fixed.0.metadata.resource_version, "7", "precondition kept");
+        assert!(
+            fixed
+                .0
+                .metadata
+                .annotations
+                .is_some_and(|a| a.get("note").is_some_and(|v| v == "kept"))
+        );
+        let mut unlabelled = want.object();
+        unlabelled.0.metadata.labels = None;
+        let fixed = reconciled(unlabelled, &want).unwrap_or_else(|| panic!("no label"));
+        assert!(
+            fixed
+                .0
+                .metadata
+                .labels
+                .is_some_and(|l| l.get(LABEL.0).is_some_and(|v| v == LABEL.1))
+        );
     }
 
     #[test]

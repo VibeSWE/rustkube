@@ -172,6 +172,29 @@ pub fn write_owned(dir: &Path, contents: &str) -> Result<WriteOutcome, ServerErr
     Ok(WriteOutcome::Written)
 }
 
+/// F-141: removes our `dir/`[`FILE_NAME`] (never a file without
+/// [`MARKER_KEY`]) so no new pod gets an address until a validated config
+/// is written again; running pods keep theirs and are torn down from the
+/// CNI journal's recorded config. `true` when a file was removed.
+///
+/// # Errors
+/// [`ServerError`] on I/O failure.
+pub fn remove_owned(dir: &Path) -> Result<bool, ServerError> {
+    let path = dir.join(FILE_NAME);
+    match std::fs::read_to_string(&path) {
+        Ok(cur) if is_owned(&cur) => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(false),
+        Err(e) => return Err(write_err(&path, &e)),
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(write_err(&path, &e)),
+    }
+}
+
 fn is_owned(raw: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(raw)
         .is_ok_and(|v| v.get(MARKER_KEY).and_then(serde_json::Value::as_str) == Some(MARKER_VALUE))
@@ -227,6 +250,22 @@ mod tests {
         cfg.cni.conf_dir = tmp.join("etc-net.d");
         cfg.cni.bin_dirs = vec![bin];
         cfg
+    }
+
+    #[test]
+    fn remove_owned_removes_only_our_marked_config() {
+        // F-141: quiescing never touches an operator's file.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let dir = tmp.path().join("net.d");
+        assert_eq!(remove_owned(&dir).ok(), Some(false), "absent");
+        let ours = render(tmp.path(), "10.244.1.0/24");
+        assert_eq!(write_owned(&dir, &ours).ok(), Some(WriteOutcome::Written));
+        assert_eq!(remove_owned(&dir).ok(), Some(true));
+        assert!(!dir.join(FILE_NAME).exists());
+        std::fs::write(dir.join(FILE_NAME), "{\"name\":\"mine\"}")
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert_eq!(remove_owned(&dir).ok(), Some(false), "foreign");
+        assert!(dir.join(FILE_NAME).exists());
     }
 
     #[test]

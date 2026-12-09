@@ -181,6 +181,12 @@ options:
                                   Node's spec.podCIDR from the control plane and routes the other
                                   Nodes' podCIDRs via their InternalIPs: one L2 segment only)
   --no-default-cni                never write that default CNI config nor its routes
+  --cluster-cidr <CIDR>           the cluster pod network (the control plane's --pod-cidr) the
+                                  default CNI config trusts (default: read from
+                                  kube-system/rustkube-node-config; required for the default
+                                  network when the control plane does not publish it)
+  --node-cidr-mask-size <N>       its per-Node block size (default: /24, or the --cluster-cidr
+                                  prefix when smaller)
   --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin, then /usr/libexec/cni
                                   and /usr/lib/cni for the default config)
   --cluster-dns <IP>[,<IP>…]      cluster DNS Service IP(s) written into ClusterFirst pods'
@@ -571,6 +577,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cluster_dns = Vec::new();
     let mut cluster_domain = None;
     let mut resolv_conf = None;
+    let mut cluster_cidr = None;
+    let mut node_cidr_mask = None;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = match arg.split_once('=') {
@@ -658,15 +666,28 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 }
             }
             "--cluster-domain" => {
-                let d = value.trim().trim_end_matches('.').to_owned();
-                if !is_dns_subdomain(&d) {
-                    return Err(format!(
-                        "--cluster-domain {value:?} is not a lowercase RFC 1123 subdomain"
-                    ));
-                }
+                // F-138: the server's rule and spelling (lowercase, no
+                // trailing dot), shared with the published node config.
+                let d = rk_kubelet::dns::normalize_cluster_domain(&value).ok_or_else(|| {
+                    format!("--cluster-domain {value:?} is not a valid DNS domain")
+                })?;
                 cluster_domain = Some(d);
             }
             "--resolv-conf" => resolv_conf = Some(PathBuf::from(value)),
+            "--cluster-cidr" => {
+                cluster_cidr = Some(
+                    value
+                        .parse::<rustkube_server_single::config::Ipv4Cidr>()
+                        .map_err(|e| format!("--cluster-cidr {value:?}: {e}"))?,
+                );
+            }
+            "--node-cidr-mask-size" => {
+                node_cidr_mask = Some(
+                    value
+                        .parse::<u8>()
+                        .map_err(|e| format!("--node-cidr-mask-size {value:?}: {e}"))?,
+                );
+            }
             "--cert-rotation-fraction" => {
                 fraction = Some(
                     value
@@ -720,6 +741,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 cluster_dns,
                 cluster_domain,
                 resolv_conf,
+                cluster_cidr,
+                node_cidr_mask,
             },
         )?;
         return Ok(AgentCommand::Run(Box::new(cfg)));
@@ -770,6 +793,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             cluster_dns,
             cluster_domain,
             resolv_conf,
+            cluster_cidr,
+            node_cidr_mask,
         },
     )?;
     Ok(AgentCommand::Run(Box::new(cfg)))
@@ -794,6 +819,8 @@ struct CommonFlags {
     cluster_dns: Vec<String>,
     cluster_domain: Option<String>,
     resolv_conf: Option<PathBuf>,
+    cluster_cidr: Option<rustkube_server_single::config::Ipv4Cidr>,
+    node_cidr_mask: Option<u8>,
 }
 
 /// Applies [`CommonFlags`] to `cfg` and validates the result.
@@ -824,6 +851,21 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
         cfg.resolv_conf = r;
     }
     cfg.default_cni = f.cni_conf.is_none() && !f.no_default_cni;
+    // F-140: an independently configured pod network policy (the control
+    // plane's --pod-cidr / --node-cidr-mask-size) for the default network.
+    cfg.pod_network = match (f.cluster_cidr, f.node_cidr_mask) {
+        (None, None) => None,
+        (None, Some(_)) => return Err("--node-cidr-mask-size needs --cluster-cidr".to_owned()),
+        (Some(cidr), mask) => Some(
+            rustkube_server_single::node_ipam::NodeCidrPolicy::new(
+                cidr,
+                mask.unwrap_or_else(|| {
+                    rustkube_server_single::node_ipam::NodeCidrPolicy::default_mask(cidr)
+                }),
+            )
+            .map_err(|e| format!("--cluster-cidr / {e}"))?,
+        ),
+    };
     cfg.runtime = if f.fake {
         AgentRuntime::Fake
     } else {
@@ -2890,6 +2932,76 @@ async fn start_proxy(
     Ok(Some(task))
 }
 
+/// The settings `cfg` takes from its control plane after enrollment:
+/// published DNS / pod network policy (F-124, F-140, F-144) and the node
+/// IP toward the API server (F-125). F-141: a managed network's persisted
+/// default CNI config is removed before the kubelet starts; node-network
+/// writes it again once this node's range is validated.
+///
+/// # Errors
+/// An actionable [`AgentError`] when a needed setting is unavailable.
+async fn resolve_from_server(
+    cfg: &mut AgentConfig,
+    client: &RemoteClient,
+    net: Option<&default_network::NetworkPlan>,
+) -> Result<(), AgentError> {
+    // F-144: the CNI plan (CNI dirs only) decides first: only the
+    // RustKube-managed default network needs the pod network policy.
+    let managed = net.is_some_and(|p| p.default_network);
+    let needs = cluster_settings::needed(cfg, managed);
+    if needs.any() {
+        let s = Box::pin(cluster_settings::fetch(
+            client,
+            cluster_settings::WAIT,
+            needs,
+        ))
+        .await?;
+        cluster_settings::apply(cfg, &s, needs);
+        rustkube_server_single::log::info(
+            "agent",
+            "cluster_settings",
+            format!(
+                "cluster_dns={} cluster_domain={}",
+                cfg.cluster_dns.join(","),
+                cfg.cluster_domain
+            ),
+        );
+    }
+    // F-140: never program the managed network without a trusted policy.
+    if managed && cfg.pod_network.is_none() {
+        let hint = cluster_settings::Needs {
+            dns: false,
+            pod_network: true,
+        }
+        .flags_hint();
+        return Err(agent_err(format!(
+            "the default pod network needs the cluster pod network: pass {hint}"
+        )));
+    }
+    if cfg.node_ip_auto {
+        let url = client.server_url().to_owned();
+        let ip = blocking(move || node_ip::toward(&url, managed).map_err(agent_err)).await?;
+        cfg.node_ip = ip.to_string();
+        rustkube_server_single::log::info(
+            "agent",
+            "node_ip",
+            format!("node_ip={ip} source=route-to-api-server"),
+        );
+    }
+    if let Some(p) = net.filter(|p| p.default_network) {
+        let removed = rustkube_server_single::default_cni::remove_owned(&p.conf_dir)
+            .map_err(|e| agent_err(e.to_string()))?;
+        if removed {
+            rustkube_server_single::log::info(
+                "agent",
+                "default_cni_quiesced",
+                "persisted default CNI config removed until this node's podCIDR is validated",
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Bootstraps credentials (if needed) and starts the kubelet + rotator.
 ///
 /// # Errors
@@ -2907,29 +3019,8 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             (client, info, cfg.client_cert_path(), Some(renew_now))
         }
     };
-    if cluster_settings::needed(&cfg) {
-        let s = Box::pin(cluster_settings::fetch(&client, cluster_settings::WAIT)).await?;
-        cluster_settings::apply(&mut cfg, &s);
-        rustkube_server_single::log::info(
-            "agent",
-            "cluster_settings",
-            format!(
-                "cluster_dns={} cluster_domain={}",
-                cfg.cluster_dns.join(","),
-                cfg.cluster_domain
-            ),
-        );
-    }
-    if cfg.node_ip_auto {
-        let url = client.server_url().to_owned();
-        let ip = blocking(move || node_ip::toward(&url).map_err(agent_err)).await?;
-        cfg.node_ip = ip.to_string();
-        rustkube_server_single::log::info(
-            "agent",
-            "node_ip",
-            format!("node_ip={ip} source=route-to-api-server"),
-        );
-    }
+    let net = default_network::plan(&cfg);
+    Box::pin(resolve_from_server(&mut cfg, &client, net.as_ref())).await?;
     let status = Arc::new(RotationStatus::default());
     status.set(info);
     let trigger = Arc::new(Notify::new());
@@ -2963,7 +3054,6 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             },
             |a| a.port(),
         );
-    let net = default_network::plan(&cfg);
     let (kubelet, runtime) =
         AgentKubelet::build(&cfg, client.clone(), published_port, net.as_ref())?;
     kubelet.start().await?;
@@ -3502,6 +3592,16 @@ mod tests {
         };
         assert_eq!(cfg.cluster_dns, ["10.248.0.10", "fd00::a", "10.248.0.11"]);
         assert_eq!(cfg.cluster_domain, "example.internal");
+        // F-138: every spelling the server accepts, normalized like it.
+        for (given, want) in [
+            ("K8s.Example.", "k8s.example"),
+            ("corp_zone.local", "corp_zone.local"),
+        ] {
+            match parse(&["--cluster-domain", given]) {
+                Ok(AgentCommand::Run(c)) => assert_eq!(c.cluster_domain, want),
+                other => unreachable!("{given}: {other:?}"),
+            }
+        }
         assert_eq!(
             cfg.resolv_conf,
             PathBuf::from("/run/systemd/resolve/resolv.conf")
@@ -3509,7 +3609,8 @@ mod tests {
         for bad in [
             &["--cluster-dns", "kube-dns"][..],
             &["--cluster-dns", "10.0.0.1;nameserver 1.1.1.1"][..],
-            &["--cluster-domain", "Bad_Domain"][..],
+            &["--cluster-domain", "-bad.example"][..],
+            &["--cluster-domain", "bad..example"][..],
             &["--cluster-domain", "a\nnameserver 1.1.1.1"][..],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} must be refused");

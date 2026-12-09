@@ -5,9 +5,16 @@
 //! pods on a worker started without `--cluster-dns` still get the cluster
 //! resolver.
 //!
-//! Only for a RustKube control plane on a real runtime
+//! DNS settings only for a RustKube control plane on a real runtime
 //! ([`super::AgentConfig::cluster_settings_from_server`]): a `--kubeconfig`
-//! node (K3s / kubeadm) and `--fake-runtime` keep the flags as given.
+//! node (K3s / kubeadm) and `--fake-runtime` keep the DNS flags as given.
+//!
+//! F-140/F-144: the RustKube-managed default pod network (decided first,
+//! from the CNI dirs alone) needs a trusted pod network policy in every
+//! credential mode: `--cluster-cidr` / `--node-cidr-mask-size`, else the
+//! published object. Without either the agent refuses to start rather
+//! than program routes and masquerade from Node objects alone. An external
+//! CNI (`--cni-conf-dir`, an installed conflist) never needs it.
 
 use std::time::Duration;
 
@@ -25,12 +32,49 @@ pub const WAIT: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_secs(2);
 const LOG_EVERY: u32 = 8;
 
-/// `true` when `cfg` still needs a published setting: a DNS flag left out,
-/// or the default pod network (which needs the trusted pod network policy).
+/// What `cfg` still needs from the published settings, given whether the
+/// RustKube-managed default network runs (`managed`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Needs {
+    /// A DNS flag was left out (RustKube control plane only).
+    pub dns: bool,
+    /// The managed network has no `--cluster-cidr` policy.
+    pub pod_network: bool,
+}
+
+impl Needs {
+    /// Anything to read.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.dns || self.pod_network
+    }
+
+    /// The flags that make the read unnecessary.
+    #[must_use]
+    pub fn flags_hint(self) -> String {
+        let mut h = Vec::new();
+        if self.dns {
+            h.push("--cluster-dns and --cluster-domain");
+        }
+        if self.pod_network {
+            h.push(
+                "--cluster-cidr and --node-cidr-mask-size (the control plane's --pod-cidr / \
+                 --node-cidr-mask-size), or your own CNI via --cni-conf-dir",
+            );
+        }
+        h.join(", plus ")
+    }
+}
+
+/// What `cfg` needs from the control plane (`managed`: the default network
+/// runs, [`super::default_network::NetworkPlan::default_network`]).
 #[must_use]
-pub fn needed(cfg: &AgentConfig) -> bool {
-    cfg.cluster_settings_from_server
-        && (cfg.cluster_dns.is_empty() || !cfg.cluster_domain_explicit || cfg.default_cni)
+pub fn needed(cfg: &AgentConfig, managed: bool) -> Needs {
+    Needs {
+        dns: cfg.cluster_settings_from_server
+            && (cfg.cluster_dns.is_empty() || !cfg.cluster_domain_explicit),
+        pod_network: managed && cfg.pod_network.is_none(),
+    }
 }
 
 /// Reads the published settings, waiting up to `wait` for them to appear.
@@ -41,7 +85,9 @@ pub fn needed(cfg: &AgentConfig) -> bool {
 pub async fn fetch<C: RkClient>(
     client: &C,
     wait: Duration,
+    needs: Needs,
 ) -> Result<NodeClusterConfig, AgentError> {
+    let hint = needs.flags_hint();
     let ctx = enroll_ctx();
     let scope = || NamespaceScope::Namespaced(NAMESPACE.to_owned());
     let deadline = tokio::time::Instant::now() + wait;
@@ -52,16 +98,13 @@ pub async fn fetch<C: RkClient>(
             .await
         {
             Ok(cm) => {
-                return NodeClusterConfig::from_data(&cm.0.data.unwrap_or_default()).map_err(|e| {
-                    agent_err(format!(
-                        "{e}; fix it or pass --cluster-dns and --cluster-domain"
-                    ))
-                });
+                return NodeClusterConfig::from_data(&cm.0.data.unwrap_or_default())
+                    .map_err(|e| agent_err(format!("{e}; fix it or pass {hint}")));
             }
             Err(e) if e.is_forbidden() => {
                 return Err(agent_err(format!(
                     "the control plane refuses to share its cluster settings ({NAMESPACE}/{NAME}: \
-                     {e}); it predates them: upgrade it, or pass --cluster-dns and --cluster-domain"
+                     {e}); it predates them: upgrade it, or pass {hint}"
                 )));
             }
             Err(e) if e.is_not_found() => "not published yet".to_owned(),
@@ -70,7 +113,7 @@ pub async fn fetch<C: RkClient>(
         if tokio::time::Instant::now() >= deadline {
             return Err(agent_err(format!(
                 "no cluster settings from the control plane after {}s ({NAMESPACE}/{NAME}: {last}); \
-                 pass --cluster-dns and --cluster-domain",
+                 pass {hint}",
                 wait.as_secs()
             )));
         }
@@ -86,15 +129,19 @@ pub async fn fetch<C: RkClient>(
     }
 }
 
-/// Fills the settings `cfg` does not set itself.
-pub fn apply(cfg: &mut AgentConfig, s: &NodeClusterConfig) {
-    if cfg.cluster_dns.is_empty() {
-        cfg.cluster_dns = vec![s.cluster_dns.to_string()];
+/// Fills what `needs` asked for and `cfg` does not set itself.
+pub fn apply(cfg: &mut AgentConfig, s: &NodeClusterConfig, needs: Needs) {
+    if needs.dns {
+        if cfg.cluster_dns.is_empty() {
+            cfg.cluster_dns = vec![s.cluster_dns.to_string()];
+        }
+        if !cfg.cluster_domain_explicit {
+            cfg.cluster_domain.clone_from(&s.cluster_domain);
+        }
     }
-    if !cfg.cluster_domain_explicit {
-        cfg.cluster_domain.clone_from(&s.cluster_domain);
+    if cfg.pod_network.is_none() {
+        cfg.pod_network = s.pod_network();
     }
-    cfg.pod_network = s.pod_network();
 }
 
 #[cfg(test)]
@@ -141,10 +188,22 @@ mod tests {
     #[test]
     fn unset_flags_take_the_published_settings() {
         let mut cfg = parse(&[]);
-        assert!(needed(&cfg));
-        apply(&mut cfg, &published());
+        let needs = needed(&cfg, true);
+        assert_eq!(
+            needs,
+            Needs {
+                dns: true,
+                pod_network: true
+            }
+        );
+        apply(&mut cfg, &published(), needs);
         assert_eq!(cfg.cluster_dns, ["10.43.0.10"]);
         assert_eq!(cfg.cluster_domain, "rk.internal");
+        let net = cfg.pod_network.unwrap_or_else(|| panic!("no pod network"));
+        assert_eq!(
+            (net.cluster.to_string(), net.mask),
+            ("10.42.0.0/16".to_owned(), 24)
+        );
     }
 
     #[test]
@@ -155,31 +214,106 @@ mod tests {
             "--cluster-domain",
             "example.org",
         ];
-        let mut no_cni = both.to_vec();
-        no_cni.push("--no-default-cni");
-        assert!(!needed(&parse(&no_cni)), "nothing left to fetch");
-        // The default pod network still needs the published pod network.
+        // An external CNI (or none) with both DNS flags: nothing to read.
+        assert!(!needed(&parse(&both), false).any(), "nothing left to fetch");
+        // The managed default network still needs the pod network policy.
         let mut cfg = parse(&both);
-        assert!(needed(&cfg));
-        apply(&mut cfg, &published());
+        let needs = needed(&cfg, true);
+        assert_eq!(
+            needs,
+            Needs {
+                dns: false,
+                pod_network: true
+            }
+        );
+        apply(&mut cfg, &published(), needs);
+        assert!(cfg.pod_network.is_some());
+        assert_eq!(cfg.cluster_dns, ["10.96.0.53"]);
+        assert_eq!(cfg.cluster_domain, "example.org");
+        // ... unless it is configured on the command line (F-140).
+        let mut with_cidr = both.to_vec();
+        with_cidr.extend([
+            "--cluster-cidr",
+            "10.50.0.0/16",
+            "--node-cidr-mask-size",
+            "25",
+        ]);
+        let mut cfg = parse(&with_cidr);
+        assert!(!needed(&cfg, true).any());
+        apply(&mut cfg, &published(), needed(&cfg, true));
         let net = cfg.pod_network.unwrap_or_else(|| panic!("no pod network"));
         assert_eq!(
             (net.cluster.to_string(), net.mask),
-            ("10.42.0.0/16".to_owned(), 24)
+            ("10.50.0.0/16".to_owned(), 25)
         );
-        assert_eq!(cfg.cluster_dns, ["10.96.0.53"]);
-        assert_eq!(cfg.cluster_domain, "example.org");
 
         let mut cfg = parse(&["--cluster-domain", "example.org"]);
-        assert!(needed(&cfg));
-        apply(&mut cfg, &published());
+        let needs = needed(&cfg, false);
+        assert!(needs.dns && !needs.pod_network);
+        apply(&mut cfg, &published(), needs);
         assert_eq!(cfg.cluster_dns, ["10.43.0.10"]);
         assert_eq!(cfg.cluster_domain, "example.org");
     }
 
     #[test]
-    fn fake_runtime_and_foreign_control_planes_never_fetch() {
-        assert!(!needed(&parse(&["--fake-runtime"])));
+    fn cluster_cidr_flags_are_validated() {
+        let cfg = parse(&["--cluster-cidr", "10.60.0.0/16"]);
+        let net = cfg.pod_network.unwrap_or_else(|| panic!("no pod network"));
+        assert_eq!(net.mask, 24, "default block size");
+        for bad in [
+            &["--node-cidr-mask-size", "24"][..],
+            &["--cluster-cidr", "10.60.0.1/16"][..],
+            &[
+                "--cluster-cidr",
+                "10.60.0.0/16",
+                "--node-cidr-mask-size",
+                "8",
+            ][..],
+            &["--cluster-cidr", "fd00::/48"][..],
+        ] {
+            let mut args: Vec<String> = [
+                "--server",
+                "https://10.0.0.1:6443",
+                "--ca-cert",
+                "/ca.crt",
+                "--bootstrap-token",
+                "abcdef.0123456789abcdef",
+                "--node-name",
+                "w1",
+            ]
+            .map(str::to_owned)
+            .to_vec();
+            args.extend(bad.iter().map(|s| (*s).to_owned()));
+            assert!(parse_args(&args).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hints_name_the_flags_that_replace_the_read() {
+        let dns = Needs {
+            dns: true,
+            pod_network: false,
+        }
+        .flags_hint();
+        assert!(
+            dns.contains("--cluster-dns") && !dns.contains("--cluster-cidr"),
+            "{dns}"
+        );
+        let net = Needs {
+            dns: false,
+            pod_network: true,
+        }
+        .flags_hint();
+        assert!(
+            net.contains("--cluster-cidr") && net.contains("--cni-conf-dir"),
+            "{net}"
+        );
+        assert!(!net.contains("--cluster-dns"), "{net}");
+    }
+
+    #[test]
+    fn fake_runtime_and_foreign_control_planes_read_only_what_the_network_needs() {
+        assert!(!needed(&parse(&["--fake-runtime"]), false).any());
         let cfg = match parse_args(
             &[
                 "--kubeconfig",
@@ -194,6 +328,17 @@ mod tests {
             Ok(AgentCommand::Run(cfg)) => *cfg,
             other => panic!("{other:?}"),
         };
-        assert!(!needed(&cfg), "a --kubeconfig node keeps the host fallback");
+        assert!(
+            !needed(&cfg, false).any(),
+            "a --kubeconfig node keeps the host fallback"
+        );
+        // F-140: the managed network needs a trusted policy in every mode.
+        assert_eq!(
+            needed(&cfg, true),
+            Needs {
+                dns: false,
+                pod_network: true
+            }
+        );
     }
 }
