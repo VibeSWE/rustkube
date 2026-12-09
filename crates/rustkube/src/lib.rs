@@ -18,6 +18,7 @@
 //! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
 //! rustkube scheduler --kubeconfig PATH [--scheduler-name rustkube] [--shadow-default-scheduler] [OPTIONS]
 //! rustkube controller-manager --shadow-read-only --kubeconfig FILE [OPTIONS]
+//! rustkube install-service [--agent --join URL [--token-file PATH]] [--print] [--no-start]
 //! rustkube features [-o json]
 //! ```
 //!
@@ -85,6 +86,7 @@ pub mod multicall;
 pub mod native;
 pub mod scheduler;
 pub mod server;
+pub mod service;
 pub mod shadow;
 pub mod snapshot;
 
@@ -108,6 +110,8 @@ commands:
   agent [OPTIONS]                           join a control plane as a worker node
   scheduler [OPTIONS]                       secondary scheduler + read-only shadow mode
   controller-manager --shadow-read-only …   read-only controller shadow diff against a live cluster
+  install-service [--agent --join URL]      write, enable and start the systemd unit(s) (--print
+                                            to only show them)
   features [-o json]                        capabilities of this binary (unit KillMode etc.)
 
 run `rustkube ctl snapshot --help`, `rustkube ctl <pods|ps|logs|exec> --help` or
@@ -163,6 +167,7 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Some((cmd, rest)) if cmd == "migrate" => migrate::run(rest, out, err),
         Some((cmd, rest)) if cmd == "scheduler" => scheduler::run(rest, out, err),
         Some((cmd, rest)) if cmd == "controller-manager" => shadow::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "install-service" => service::run(rest, out, err),
         Some((cmd, rest)) if cmd == "features" || cmd == "--features" => {
             features::run(rest, out, err)
         }
