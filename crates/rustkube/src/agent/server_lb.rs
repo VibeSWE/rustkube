@@ -344,7 +344,8 @@ async fn probe_addr(
 /// TLS server name [`SERVER_NAME`] ([`ApiRoute::apply`]).
 pub struct ApiRoute {
     url: String,
-    origin: String,
+    /// The `--server` URLs, in order.
+    servers: Vec<String>,
     /// The pinned CA the probes verify against; clients trust exactly these.
     ca_ders: Vec<Vec<u8>>,
     shared: Arc<Shared>,
@@ -355,7 +356,7 @@ impl core::fmt::Debug for ApiRoute {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ApiRoute")
             .field("url", &self.url)
-            .field("origin", &self.origin)
+            .field("servers", &self.servers)
             .finish_non_exhaustive()
     }
 }
@@ -380,10 +381,9 @@ impl ApiRoute {
                 seeds.push(Endpoint::new(target, Source::Seed));
             }
         }
-        let origin = servers
-            .first()
-            .cloned()
-            .ok_or_else(|| agent_err("no --server"))?;
+        if servers.is_empty() {
+            return Err(agent_err("no --server"));
+        }
         let path = path.unwrap_or_default();
         let shared = Arc::new(Shared {
             endpoints: Mutex::new(seeds),
@@ -418,7 +418,7 @@ impl ApiRoute {
         );
         Ok(Self {
             url,
-            origin,
+            servers: servers.to_vec(),
             shared,
             ca_ders: ca_ders.to_vec(),
             tasks: Mutex::new(vec![prober, acceptor]),
@@ -435,7 +435,7 @@ impl ApiRoute {
     /// for `--node-ip` autodetection).
     #[must_use]
     pub fn origin(&self) -> &str {
-        &self.origin
+        self.servers.first().map_or("", String::as_str)
     }
 
     /// Points `cfg` at the balancer, trusting the pinned CA it probes with.
@@ -993,5 +993,23 @@ mod tests {
         );
         assert!(down.has_changed().unwrap(), "relays to it are closed");
         assert_eq!(reach(&route, &cluster).await, None);
+    }
+
+    /// F-162: `--node-ip` autodetection routes toward a verified API server
+    /// when the first seed no longer resolves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn node_ip_autodetect_uses_a_verified_backend_not_just_the_first_seed() {
+        let cluster = new_ca();
+        let (good, _good) = backend(&cluster, 1).await;
+        let servers = [
+            "https://rk-f162.invalid:6443".to_owned(),
+            format!("https://{good}"),
+        ];
+        let route = ApiRoute::start(&servers, &[cluster.cert_der().to_vec()])
+            .await
+            .unwrap();
+        assert_eq!(route.healthy_targets(), [good.to_string()]);
+        let ip = crate::agent::node_ip::detect(Some(&route), "https://unused.invalid", false).await;
+        assert_eq!(ip, Ok(IpAddr::from([127, 0, 0, 1])));
     }
 }

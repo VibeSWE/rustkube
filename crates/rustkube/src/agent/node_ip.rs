@@ -8,6 +8,24 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 
+use super::server_lb::ApiRoute;
+
+/// NEGATIVE CONTROL: the pre-F-162 selection (the first `--server` only),
+/// extracted unchanged from `resolve_from_server`.
+///
+/// # Errors
+/// As [`toward`].
+pub async fn detect(
+    route: Option<&ApiRoute>,
+    direct_url: &str,
+    peer_ipv4: bool,
+) -> Result<IpAddr, String> {
+    let url = route.map_or_else(|| direct_url.to_owned(), |r| r.origin().to_owned());
+    tokio::task::spawn_blocking(move || toward(&url, peer_ipv4))
+        .await
+        .map_err(|e| format!("node IP detection: {e}"))?
+}
+
 /// The source address toward the API server at `server_url`
 /// (`https://HOST[:PORT][/...]`; the default port is 443). Blocking: it may
 /// resolve a host name.
