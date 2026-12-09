@@ -8,6 +8,27 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 
+use super::server_lb::ApiRoute;
+
+/// This node's IP for `--node-ip` autodetection (F-162): with the API
+/// balancer, the route toward each API server address a probe verified
+/// (preference order), then toward each `--server` URL; without it, toward
+/// `direct_url`. The first qualifying source wins (see [`toward`]).
+///
+/// # Errors
+/// No candidate yields a qualifying source (the message ends in
+/// "pass --node-ip ...").
+pub async fn detect(
+    route: Option<&ApiRoute>,
+    direct_url: &str,
+    peer_ipv4: bool,
+) -> Result<IpAddr, String> {
+    let urls = route.map_or_else(|| vec![direct_url.to_owned()], ApiRoute::node_ip_targets);
+    tokio::task::spawn_blocking(move || toward_any(&urls, peer_ipv4))
+        .await
+        .map_err(|e| format!("node IP detection: {e}"))?
+}
+
 /// The source address toward the API server at `server_url`
 /// (`https://HOST[:PORT][/...]`; the default port is 443). Blocking: it may
 /// resolve a host name.
@@ -23,26 +44,45 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket}
 /// usable host, the host does not resolve, no route leads to it, or the
 /// route's source does not qualify.
 pub fn toward(server_url: &str, peer_ipv4: bool) -> Result<IpAddr, String> {
-    let fail = |why: String| {
-        let want = if peer_ipv4 {
-            " (the default pod network needs this node's IPv4 address on the network \
-             shared with the other nodes)"
-        } else {
-            ""
-        };
-        Err(format!(
-            "cannot pick this node's IP toward the API server {server_url:?}: {why}; pass \
-             --node-ip{want}"
-        ))
+    toward_any(&[server_url.to_owned()], peer_ipv4)
+}
+
+/// [`toward`] each of `servers` in order; the first qualifying source wins.
+///
+/// # Errors
+/// As [`toward`], listing why each server was skipped.
+pub fn toward_any(servers: &[String], peer_ipv4: bool) -> Result<IpAddr, String> {
+    let mut why = Vec::with_capacity(servers.len());
+    for s in servers {
+        match attempt(s, peer_ipv4) {
+            Ok(ip) => return Ok(ip),
+            Err(e) if servers.len() == 1 => why.push(e),
+            Err(e) => why.push(format!("{s}: {e}")),
+        }
+    }
+    if why.is_empty() {
+        why.push("no API server address".to_owned());
+    }
+    let want = if peer_ipv4 {
+        " (the default pod network needs this node's IPv4 address on the network shared \
+         with the other nodes)"
+    } else {
+        ""
     };
-    let (host, port) = match host_port(server_url) {
-        Ok(hp) => hp,
-        Err(e) => return fail(e),
-    };
-    let addrs: Vec<SocketAddr> = match (host.as_str(), port).to_socket_addrs() {
-        Ok(a) => a.collect(),
-        Err(e) => return fail(format!("resolve {host}: {e}")),
-    };
+    Err(format!(
+        "cannot pick this node's IP toward the API server {:?}: {}; pass --node-ip{want}",
+        servers.join(", "),
+        why.join("; ")
+    ))
+}
+
+/// One server URL: the qualifying route source, or why there is none.
+fn attempt(server_url: &str, peer_ipv4: bool) -> Result<IpAddr, String> {
+    let (host, port) = host_port(server_url)?;
+    let addrs: Vec<SocketAddr> = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host}: {e}"))?
+        .collect();
     let mut last = format!("{host} resolves to no address");
     for addr in addrs {
         if peer_ipv4 && !addr.is_ipv4() {
@@ -57,7 +97,7 @@ pub fn toward(server_url: &str, peer_ipv4: bool) -> Result<IpAddr, String> {
             Err(why) => last = why,
         }
     }
-    fail(last)
+    Err(last)
 }
 
 /// Whether the route source `src` toward `addr` may be advertised.
@@ -235,5 +275,34 @@ mod tests {
             let e = toward(url, false).expect_err(url);
             assert!(e.ends_with("pass --node-ip"), "{e}");
         }
+    }
+
+    #[test]
+    fn every_server_is_tried_before_asking_for_node_ip() {
+        // F-162: an unresolvable first server does not decide it.
+        let urls = |u: &[&str]| u.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            toward_any(
+                &urls(&["https://rk-f162.invalid:6443", "https://127.0.0.1:6443"]),
+                false
+            ),
+            Ok(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        let e = toward_any(
+            &urls(&["https://rk-f162.invalid:6443", "https://[::1]:6443"]),
+            true,
+        )
+        .expect_err("none qualifies");
+        assert!(e.contains("https://rk-f162.invalid:6443: resolve"), "{e}");
+        assert!(
+            e.contains("https://[::1]:6443: ::1 has no IPv4 address"),
+            "{e}"
+        );
+        assert!(
+            e.contains("pass --node-ip (the default pod network needs"),
+            "{e}"
+        );
+        let e = toward_any(&[], false).expect_err("empty");
+        assert!(e.contains("no API server address"), "{e}");
     }
 }
