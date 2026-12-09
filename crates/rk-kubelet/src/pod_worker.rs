@@ -543,6 +543,20 @@ pub(crate) fn resize_message(prefix: &str, pod: &v1::Pod, error: &str) -> String
     out
 }
 
+/// F-119: a container whose `StartContainer` call failed although the
+/// runtime may have started it (the reply was lost: the adapter's receive
+/// timeout, or a runtime restart between commit and reply). Kept until the
+/// runtime reports that incarnation running (then it is confirmed as
+/// started, see [`Worker::confirm_lost_starts`]) or no longer `Created`.
+#[derive(Debug)]
+struct UnconfirmedStart {
+    /// The spec image it was created from (`started_image` on success).
+    image: String,
+    /// Resources it was created with (`None` for an ephemeral container,
+    /// which has no allocation).
+    alloc: Option<ContainerAlloc>,
+}
+
 #[derive(Debug, Default)]
 struct PodState {
     /// Last `compute_pod_status` result of [`Worker::write_status`], reused
@@ -598,6 +612,8 @@ struct PodState {
     term_pending: bool,
     image_ids: HashMap<String, String>,
     post_started: HashSet<String>,
+    /// Starts whose reply was lost, by runtime container id (F-119).
+    unconfirmed_starts: HashMap<String, UnconfirmedStart>,
     reported_backoff: HashSet<String>,
     pull_failed_at: HashMap<String, Instant>,
     initialized: bool,
@@ -1299,6 +1315,7 @@ impl<E: KubeletEnv> Worker<E> {
         if !self.st.adopted {
             self.adopt(&groups);
         }
+        self.confirm_lost_starts(&groups);
         let resize = Box::pin(self.sync_resize(&groups)).await;
         if let Some(reason) = resize.initial_pod_cgroup_error {
             Box::pin(self.write_status(false)).await.ok();
@@ -4390,22 +4407,12 @@ impl<E: KubeletEnv> Worker<E> {
             let _rm = rt.remove_container(&cfg.id).await.is_err();
             return Ok(false);
         }
-        if let Err(e) = rt.start_container(&cfg.id).await {
-            let msg = e.detail().to_owned();
-            self.record(
-                &fp,
-                EventType::Warning,
-                reason::FAILED,
-                &format!("Error: {msg}"),
-            )
-            .await;
-            // Removed without recording `started_image` or clearing any
-            // kill marker: the required restart is retried.
-            let _rm = rt.remove_container(&cfg.id).await.is_err();
-            self.set_waiting(c, "RunContainerError", msg);
-            self.retry_container();
+        let Some(run_post_start) =
+            Box::pin(self.start_or_confirm(c, &cfg, &fp, is_ephemeral)).await
+        else {
             return Ok(false);
-        }
+        };
+        self.st.unconfirmed_starts.remove(&cfg.id);
         self.st
             .started_image
             .insert(cfg.id.clone(), c.image.clone());
@@ -4431,7 +4438,128 @@ impl<E: KubeletEnv> Worker<E> {
             // Termination stops it; `postStart` never runs for a deleted pod.
             return Ok(false);
         }
+        if !run_post_start {
+            self.begin_probes(c, &cfg.id, Duration::ZERO);
+            return Ok(true);
+        }
         Box::pin(self.post_start(c, &cfg.id, &fp)).await
+    }
+
+    /// `StartContainer` for `cfg`: `Some(true)` when it started (run
+    /// `postStart`), `None` when it failed (the event, removal attempt,
+    /// unconfirmed-start record, `RunContainerError` and retry are done).
+    ///
+    /// F-119: a failed `StartContainer` may only have lost its reply
+    /// (adapter receive timeout, runtime restart between commit and reply).
+    /// A container the runtime reports running is started (`Some(false)`):
+    /// it is never removed or started again, and — like upstream, which
+    /// never re-runs a hook for a failed start — its `postStart` is not run.
+    async fn start_or_confirm(
+        &mut self,
+        c: &v1::Container,
+        cfg: &ContainerConfig,
+        fp: &str,
+        is_ephemeral: bool,
+    ) -> Option<bool> {
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let Err(e) = rt.start_container(&cfg.id).await else {
+            return Some(true);
+        };
+        if self.runtime_reports_running(&cfg.id).await {
+            return Some(false);
+        }
+        let msg = e.detail().to_owned();
+        self.record(
+            fp,
+            EventType::Warning,
+            reason::FAILED,
+            &format!("Error: {msg}"),
+        )
+        .await;
+        // Removed without recording `started_image` or clearing any kill
+        // marker: the required restart is retried. A runtime that started it
+        // after all refuses the removal; the next sync then confirms the
+        // start (`confirm_lost_starts`).
+        let _rm = rt.remove_container(&cfg.id).await.is_err();
+        self.st.unconfirmed_starts.insert(
+            cfg.id.clone(),
+            UnconfirmedStart {
+                image: c.image.clone(),
+                alloc: (!is_ephemeral).then(|| ContainerAlloc::of(&c.resources)),
+            },
+        );
+        self.set_waiting(c, "RunContainerError", msg);
+        self.retry_container();
+        None
+    }
+
+    /// `true` only if the runtime lists container `id` as running (a failed
+    /// listing counts as not running).
+    async fn runtime_reports_running(&self, id: &str) -> bool {
+        self.sh
+            .deps
+            .runtime
+            .list_containers(Some(&self.uid))
+            .await
+            .is_ok_and(|list| list.iter().any(|x| x.id == id && x.is_running()))
+    }
+
+    /// F-119: an incarnation whose `StartContainer` reply was lost and that
+    /// the runtime now reports running is confirmed as started exactly like
+    /// a successful start, except that `postStart` is not run (upstream
+    /// never re-runs it): its probes start, the stale `RunContainerError`
+    /// is cleared and the replaced incarnation's kill markers are dropped.
+    /// Nothing is created, started or removed. Records of incarnations that
+    /// are no longer `Created` (exited, replaced, gone) are dropped.
+    fn confirm_lost_starts(&mut self, groups: &HashMap<String, Incarnations>) {
+        if self.st.unconfirmed_starts.is_empty() {
+            return;
+        }
+        let pod = Arc::clone(&self.pod);
+        let now_ns = system_time_ns(self.sh.deps.clock.now());
+        let mut pending = core::mem::take(&mut self.st.unconfirmed_starts);
+        for inc in groups.values() {
+            let Some(cur) = inc.current.as_ref() else {
+                continue;
+            };
+            let Some(lost) = pending.remove(&cur.id) else {
+                continue;
+            };
+            if !cur.is_running() {
+                if cur.state == ContainerRunState::Created {
+                    // Not started (yet): the regular start path handles it.
+                    self.st.unconfirmed_starts.insert(cur.id.clone(), lost);
+                }
+                continue;
+            }
+            if self.st.post_started.contains(&cur.id) {
+                continue;
+            }
+            self.st.started_image.insert(cur.id.clone(), lost.image);
+            if let Some(alloc) = lost.alloc {
+                self.sh
+                    .alloc
+                    .clear_resize_restart(&self.uid, &cur.name)
+                    .ok();
+                self.sh.alloc.set_actuated(&self.uid, &cur.name, alloc).ok();
+            }
+            if let Some(prev) = inc.previous.as_ref() {
+                // As `restart` does once the replacement started.
+                self.st.probe_killed.remove(&prev.id);
+                self.st.spec_changed.remove(&prev.id);
+                self.st.started_image.remove(&prev.id);
+            }
+            self.st.waiting.remove(&cur.name);
+            self.st.not_ready_attempts = 0;
+            let running_for = Duration::from_nanos(now_ns.saturating_sub(cur.started_ns));
+            match find_spec(&pod, &cur.name) {
+                Some((spec, _)) => self.begin_probes(spec, &cur.id, running_for),
+                // Ephemeral: no probes.
+                None => {
+                    self.st.post_started.insert(cur.id.clone());
+                }
+            }
+        }
     }
 
     /// Runs `postStart` (the container is not `started` before it returns);
@@ -4456,20 +4584,29 @@ impl<E: KubeletEnv> Worker<E> {
                 return Ok(false);
             }
         }
+        self.begin_probes(c, id, Duration::ZERO);
+        Ok(true)
+    }
+
+    /// Marks container `id` started (`postStart` done, or not owed) and
+    /// starts its probes.
+    fn begin_probes(&mut self, c: &v1::Container, id: &str, running_for: Duration) {
         self.st.post_started.insert(id.to_owned());
+        if self.sh.probes.is_probing(id) {
+            return;
+        }
         self.sh.probes.start(
-            &rt,
+            &self.sh.deps.runtime,
             ProbeTarget {
                 pod_uid: self.uid.clone(),
                 container_id: id.to_owned(),
                 container: c.clone(),
-                host,
-                running_for: Duration::ZERO,
+                host: self.probe_host(),
+                running_for,
                 seed_started: false,
                 seed_ready: false,
             },
         );
-        Ok(true)
     }
 
     // ------------------------------------------------------------------
