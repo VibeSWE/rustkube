@@ -300,6 +300,32 @@ impl NodeCidrAllocator {
         (e > s).then(|| legacy_pod_cidr_steps(node, &h.cidr, self.policy))
     }
 
+    /// F-141: why `node`'s recorded claim must not hand out pod addresses
+    /// (`None`: it may, or it has none). Outside the cluster pod CIDR, or
+    /// overlapping another Node's. A pre-IPAM multi-block claim alone is
+    /// allowed: it holds every block it touches ([`Self::multi_block_hint`]).
+    #[must_use]
+    pub fn claim_problem(&self, node: &str) -> Option<String> {
+        let h = self.held.get(node)?;
+        // A supernet of the cluster range has a span too (it touches every
+        // block) but would hand out addresses outside the pod network.
+        let inside = parse_pod_cidr(&h.cidr).is_some_and(|c| self.policy.cluster.contains_cidr(c));
+        if h.span.is_none() || !inside {
+            return Some(format!(
+                "spec.podCIDR {} is outside the cluster pod CIDR {}",
+                h.cidr, self.policy.cluster
+            ));
+        }
+        match self.overlap_of(node) {
+            Observe::Overlap(others) => Some(format!(
+                "spec.podCIDR {} overlaps the pod CIDR of node(s) {}",
+                h.cidr,
+                others.join(", ")
+            )),
+            Observe::Held | Observe::Outside => None,
+        }
+    }
+
     /// The first other Node (by name) holding more than one block.
     fn multi_block_holder(&self, except: &str) -> Option<(&str, &str)> {
         self.held
@@ -492,6 +518,42 @@ mod tests {
         assert_eq!(p.span(cidr("10.245.0.0/24")), None);
         let whole = NodeCidrPolicy::new(cidr("0.0.0.0/0"), 24).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(whole.block(0xff_ffff).to_string(), "255.255.255.0/24");
+    }
+
+    #[test]
+    fn claim_problem_refuses_outside_wider_and_overlapping_claims() {
+        // F-141: the local default CNI config hands out only a claim
+        // inside the cluster range that no other Node shares.
+        let mut a = alloc("10.244.0.0/16", 24);
+        assert_eq!(a.claim_problem("cp"), None, "no claim yet");
+        assert_eq!(a.allocate("cp").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.claim_problem("cp"), None);
+        // An rc2 whole-pool claim alone is fine (F-131 handles expansion).
+        let mut legacy = alloc("10.244.0.0/16", 24);
+        assert_eq!(legacy.observe("cp", "10.244.0.0/16"), Observe::Held);
+        assert_eq!(legacy.claim_problem("cp"), None);
+
+        let mut out = alloc("10.244.0.0/16", 24);
+        assert_eq!(out.observe("cp", "10.245.0.0/24"), Observe::Outside);
+        let why = out.claim_problem("cp").unwrap_or_default();
+        assert!(
+            why.contains("outside the cluster pod CIDR 10.244.0.0/16"),
+            "{why}"
+        );
+        assert_eq!(out.observe("wide", "10.0.0.0/8"), Observe::Held);
+        let why = out.claim_problem("wide").unwrap_or_default();
+        assert!(why.contains("outside the cluster pod CIDR"), "{why}");
+        assert_eq!(out.observe("v6", "fd00::/64"), Observe::Outside);
+        assert!(out.claim_problem("v6").is_some());
+
+        let mut dup = alloc("10.244.0.0/16", 24);
+        assert_eq!(dup.observe("w1", "10.244.3.0/24"), Observe::Held);
+        assert_eq!(
+            dup.observe("cp", "10.244.3.0/24"),
+            Observe::Overlap(vec!["w1".to_owned()])
+        );
+        let why = dup.claim_problem("cp").unwrap_or_default();
+        assert!(why.contains("overlaps the pod CIDR of node(s) w1"), "{why}");
     }
 
     #[test]
