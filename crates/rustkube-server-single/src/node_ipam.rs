@@ -380,18 +380,22 @@ impl NodeCidrAllocator {
 /// `spec.podCIDR` is set-once and a running kubelet re-registers a deleted
 /// Node from its own (stale) configuration, so the Node is deleted while no
 /// kubelet runs on it (`--disable-agent`), and only after no pod holds an
-/// address of the old range. F-146: the steps never delete pods directly
-/// (drain uses the Eviction API, so PodDisruptionBudgets apply) and never
-/// discard node-local data on the operator's behalf: `kubectl drain`
-/// without `--delete-emptydir-data` stops at such pods so their data can
-/// be copied off first. DaemonSet pods tolerate `unschedulable` and come
-/// back after a drain, so a `NoExecute` taint removes them once the other
-/// pods are gone; pods tolerating every taint are named for their owners
-/// to move. RustKube nodes run no static pods (there is no manifest
-/// directory), so no mirror pod can hold an address. Before the Node is
-/// deleted, the API shows no pod on it and the node's host-local IPAM
-/// directory holds no address reservation. A new Node object carries
-/// neither the cordon nor the taint.
+/// address of the old range. F-146: the steps never discard node-local
+/// data on the operator's behalf: `kubectl drain` without
+/// `--delete-emptydir-data` stops at such pods so their data can be copied
+/// off first. F-166: every pod other than a DaemonSet's leaves through the
+/// drain (the Eviction API, so PodDisruptionBudgets apply); nothing uses a
+/// `NoExecute` taint, whose eviction deletes any untolerating pod outside
+/// the Eviction API. DaemonSet pods tolerate `unschedulable` and come back
+/// after a drain, so only once the drain succeeded a `NoSchedule` taint
+/// stops their re-creation (an existing daemon pod keeps running under it)
+/// and the operator deletes exactly the pods a DaemonSet owns, after
+/// checking their budgets; a pod the drain left that no DaemonSet owns is
+/// never deleted: its owner moves it. RustKube nodes run no static pods
+/// (there is no manifest directory), so no mirror pod can hold an address.
+/// Before the Node is deleted, the API shows no pod on it and the node's
+/// host-local IPAM directory holds no address reservation. A new Node
+/// object carries neither the cordon nor the taint.
 #[must_use]
 pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -> String {
     format!(
@@ -400,12 +404,20 @@ pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -
          so no block is free for new nodes. To re-register {holder} with one block: \
          (1) copy off any data its pods keep only on this node (emptyDir, hostPath, local \
          volumes): it does not move with them; \
-         (2) `kubectl drain {holder} --ignore-daemonsets` (evictions honor \
-         PodDisruptionBudgets; it stops at pods with emptyDir data: back those up, then re-run \
-         with --delete-emptydir-data); \
-         (3) `kubectl taint node {holder} rustkube.io/pod-cidr-migration=:NoExecute` to remove \
-         DaemonSet pods, which the drain leaves; a pod that tolerates every taint stays: have \
-         its owner move it; \
+         (2) `kubectl drain {holder} --ignore-daemonsets` until it succeeds (evictions honor \
+         PodDisruptionBudgets, so it waits while a budget allows no disruption; it stops at \
+         pods with emptyDir data: back those up, then re-run with --delete-emptydir-data; \
+         never add --force or --disable-eviction: have the owner of a pod it refuses move it); \
+         (3) only after the drain succeeded, `kubectl taint node {holder} \
+         rustkube.io/pod-cidr-migration=:NoSchedule` so DaemonSets stop re-creating their pods \
+         there, then remove the pods the drain left: delete only pods owned by a DaemonSet \
+         (`kubectl get pods -A --field-selector spec.nodeName={holder} -o \
+         custom-columns=NS:.metadata.namespace,NAME:.metadata.name,\
+         OWNER:.metadata.ownerReferences[0].kind` \
+         shows OWNER DaemonSet), one at a time with `kubectl delete pod -n NS NAME`, after \
+         `kubectl get pdb -n NS` shows any budget selecting it with ALLOWED DISRUPTIONS above \
+         0 (at 0, deleting it is an exceptional disruption: get its owner's approval first); \
+         a pod no DaemonSet owns is never deleted: have its owner move it; \
          (4) wait until `kubectl get pods -A --field-selector spec.nodeName={holder}` lists \
          none, and on {holder} its data directory's cni/ipam/rustkube holds no file named \
          after an IP address (each is an address still in use); \
@@ -623,7 +635,9 @@ mod tests {
             "copy off any data",
             "kubectl drain cp --ignore-daemonsets`",
             "PodDisruptionBudgets",
-            "kubectl taint node cp rustkube.io/pod-cidr-migration=:NoExecute",
+            "rustkube.io/pod-cidr-migration=:NoSchedule",
+            "delete only pods owned by a DaemonSet",
+            "ALLOWED DISRUPTIONS",
             "spec.nodeName=cp",
             "cni/ipam/rustkube",
             "--disable-agent",
@@ -631,19 +645,36 @@ mod tests {
         ] {
             assert!(hint.contains(want), "{want:?} missing: {hint}");
         }
-        // F-146: no direct pod deletion, no up-front emptyDir discard.
-        assert!(!hint.contains("delete pods"), "{hint}");
+        // F-146: no up-front emptyDir discard.
         assert!(
             !hint.contains("--ignore-daemonsets --delete-emptydir-data"),
             "{hint}"
         );
-        let order: Vec<usize> = ["(1)", "(2)", "(3)", "(4)", "(5)", "kubectl delete node"]
-            .iter()
-            .map(|m| {
-                hint.find(m)
-                    .unwrap_or_else(|| panic!("{m} missing: {hint}"))
-            })
-            .collect();
+        // F-166: no NoExecute taint (it evicts any pod outside the Eviction
+        // API, bypassing PodDisruptionBudgets); the only direct deletion is
+        // of DaemonSet pods, after the PDB-honoring drain succeeded.
+        assert!(!hint.contains("NoExecute"), "{hint}");
+        assert!(!hint.contains("delete pods"), "{hint}");
+        assert_eq!(hint.matches("kubectl delete pod ").count(), 1, "{hint}");
+        let order: Vec<usize> = [
+            "(1)",
+            "(2)",
+            "until it succeeds",
+            "(3)",
+            "only after the drain succeeded",
+            ":NoSchedule",
+            "delete only pods owned by a DaemonSet",
+            "kubectl delete pod ",
+            "(4)",
+            "(5)",
+            "kubectl delete node",
+        ]
+        .iter()
+        .map(|m| {
+            hint.find(m)
+                .unwrap_or_else(|| panic!("{m} missing: {hint}"))
+        })
+        .collect();
         assert!(order.is_sorted(), "{hint}");
         // A joining worker finds no block, and its report names the holder
         // and the steps instead of "use a larger --pod-cidr".
