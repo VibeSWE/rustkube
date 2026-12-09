@@ -7,20 +7,55 @@
 #
 # Report + node logs are uploaded as `multinode-quickstart-<sha>`; the report is also the job summary.
 # An iteration/RC-gate smoke run, not a conformance run.
+#
+# RC mode (rc_commit set): the per-RC `default-cni-smoke` cutover gate (rc.py, results id
+# `multinode-quickstart`). The build job REPRODUCES the RC's `rustkube` bytes from rc_commit the way the RC
+# builder makes them (release profile, pinned rustc as root with CARGO_HOME=/root/.cargo since registry paths
+# are embedded, CARGO_INCREMENTAL=0, no RUSTFLAGS, --locked; rc4 matched byte-for-byte on GHA run
+# 48320301777) and FAILS before any proof runs unless the sha256 equals rc_sha256 (the RC manifest's). The
+# proof job then runs the harness at this workflow's commit on those bytes and writes META (SHA, HARNESS_REF,
+# RUSTC, RUN_URL, ...) and SHA256SUMS next to the report. Its verdict (also the job result) is PASS only when
+# BIN_HASH and INSTALLED_BYTES pass, F104_PROOF_RESULT is "PASS fails=0", no CHECK failed, F109_RUNTIME_INODE
+# passed, and proof.sh's "CHECKS total=N expected=M" has N == M >= rc_expected_checks (fail closed when fewer).
+# The verifier records it with rc.py record.
 name: Multi-node quick-start (no-flags workers)
 
 on:
   workflow_dispatch:
     inputs:
       profile:
-        description: "Cargo profile for the rustkube binary"
+        description: "Cargo profile for the rustkube binary (iteration runs; RC mode always builds release)"
         type: choice
         options: [gate, release]
         default: gate
       worker_flags:
-        description: "Extra agent flags for a controls run (empty = the no-flags proof)"
+        description: "Extra agent flags for a controls run (empty = the no-flags proof; must be empty in RC mode)"
         type: string
         default: ""
+      rc_commit:
+        description: "RC mode: the RC manifest's full 40-hex commit (empty = iteration run of this ref)"
+        type: string
+        default: ""
+      rc_sha256:
+        description: "RC mode: the manifest's rustkube sha256 (64 hex); the reproduced build must equal it"
+        type: string
+        default: ""
+      rc_id:
+        description: "RC mode: RC id, e.g. rc5 (recorded)"
+        type: string
+        default: ""
+      rc_manifest_sha256:
+        description: "RC mode: sha256 of the private manifest.json (recorded)"
+        type: string
+        default: ""
+      rc_rustc:
+        description: "RC mode: the rustc the RC was built with (manifest builder result)"
+        type: string
+        default: "1.100.1"
+      rc_expected_checks:
+        description: "RC mode: the kit's expected CHECK count (fail closed unless proof.sh's own CHECKS line matches and is at least this)"
+        type: string
+        default: "44"
   push:
     branches: ["t3/quickstart-smoke*"]
 
@@ -33,14 +68,23 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RC_COMMIT: ${{ inputs.rc_commit }}
+  RC_SHA256: ${{ inputs.rc_sha256 }}
+  RC_ID: ${{ inputs.rc_id }}
+  RC_MANIFEST_SHA256: ${{ inputs.rc_manifest_sha256 }}
+  RC_RUSTC: ${{ inputs.rc_rustc || '1.100.1' }}
+  RC_EXPECTED_CHECKS: ${{ inputs.rc_expected_checks || '44' }}
 
 jobs:
   build:
-    name: Build rustkube (${{ inputs.profile || 'gate' }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+    name: Build rustkube (${{ inputs.rc_commit != '' && 'RC reproduce' || inputs.profile || 'gate' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs:
+      rustc: ${{ steps.rcsha.outputs.rustc || steps.itbuild.outputs.rustc }}
     env:
       PROFILE: ${{ inputs.profile || 'gate' }}
+      WORKER_FLAGS: ${{ inputs.worker_flags }}
     steps:
       - name: Free runner disk
         run: |
@@ -49,24 +93,81 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ inputs.rc_commit != '' && '0' || '1' }}
 
+      # ---------- iteration run: this ref, gate (or release) profile ----------
       - name: Install Rust toolchain
+        if: env.RC_COMMIT == ''
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry and target
+        if: env.RC_COMMIT == ''
         uses: Swatinem/rust-cache@v2
         with:
           key: conformance-${{ env.PROFILE }}
           cache-targets: ${{ env.PROFILE == 'gate' }}
 
       - name: Build the single binary
-        run: cargo build --locked --profile "$PROFILE" -p rustkube --bin rustkube
+        id: itbuild
+        if: env.RC_COMMIT == ''
+        run: |
+          cargo build --locked --profile "$PROFILE" -p rustkube --bin rustkube
+          echo "BIN=target/$PROFILE/rustkube" >> "$GITHUB_ENV"
+          echo "rustc=$(rustc -V)" >> "$GITHUB_OUTPUT"
+
+      # ---------- RC mode: reproduce the RC bytes, fail closed on any mismatch ----------
+      - name: RC inputs (fail closed)
+        if: env.RC_COMMIT != ''
+        run: |
+          set -euo pipefail
+          [[ "$RC_COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::rc_commit must be a full 40-hex commit"; exit 1; }
+          [[ "$RC_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::rc_sha256 must be 64 hex"; exit 1; }
+          [[ "$RC_RUSTC" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::rc_rustc must be X.Y.Z"; exit 1; }
+          [[ "$RC_EXPECTED_CHECKS" =~ ^[1-9][0-9]*$ ]] || { echo "::error::rc_expected_checks must be a positive integer"; exit 1; }
+          [ -z "$RC_MANIFEST_SHA256" ] || [[ "$RC_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::rc_manifest_sha256 must be 64 hex"; exit 1; }
+          [ -z "$WORKER_FLAGS" ] || { echo "::error::worker_flags must be empty in RC mode (the gate is the no-flags proof)"; exit 1; }
+          git -c advice.detachedHead=false checkout -q --detach "$RC_COMMIT"
+          [ "$(git rev-parse HEAD)" = "$RC_COMMIT" ] && [ -z "$(git status --porcelain)" ]
+
+      - name: RC toolchain (rustc ${{ env.RC_RUSTC }} as root, CARGO_HOME=/root/.cargo, like the RC builder)
+        if: env.RC_COMMIT != ''
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain "$RC_RUSTC"
+          sudo -H /root/.cargo/bin/rustc -vV; gcc --version | head -1
+
+      - name: RC build (release, --locked, as root with a clean env)
+        if: env.RC_COMMIT != ''
+        run: |
+          set -euo pipefail
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          sudo chown -R "$(id -u):$(id -g)" target
+          echo "BIN=target/release/rustkube" >> "$GITHUB_ENV"
+
+      - name: RC sha256 must equal the manifest
+        id: rcsha
+        if: env.RC_COMMIT != ''
+        run: |
+          set -euo pipefail
+          got=$(sha256sum "$BIN" | cut -c1-64)
+          echo "rustc=$(sudo -H /root/.cargo/bin/rustc -V)" >> "$GITHUB_OUTPUT"
+          echo "manifest $RC_SHA256"; echo "built    $got"
+          if [ "$got" != "$RC_SHA256" ]; then
+            echo "::error::NOT REPRODUCIBLE: built $got, RC manifest $RC_SHA256 (no proof runs)"
+            echo "NOT REPRODUCIBLE: built \`$got\`, RC manifest \`$RC_SHA256\`" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "REPRODUCED ${RC_ID:-RC} rustkube \`$got\` from \`$RC_COMMIT\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Stage the binary + SHA256SUMS
         run: |
           set -euo pipefail
           mkdir -p stage/bin
-          install -m 0755 "target/$PROFILE/rustkube" stage/bin/rustkube
+          install -m 0755 "$BIN" stage/bin/rustkube
           ( cd stage/bin && sha256sum rustkube > SHA256SUMS && cat SHA256SUMS )
           tar -C stage -cJf rk-bin.tar.xz bin
 
@@ -80,8 +181,10 @@ jobs:
   proof:
     name: Proof (6 nspawn nodes)
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
+    env:
+      RC_RUSTC_SEEN: ${{ needs.build.outputs.rustc }}
     steps:
       - name: Free runner disk and stop Docker
         run: |
@@ -103,6 +206,10 @@ jobs:
           KIT=$RUNNER_TEMP/kit; echo "KIT=$KIT" >> "$GITHUB_ENV"
           mkdir -p "$KIT"; tar -C "$KIT" -xJf rk-bin.tar.xz
           ( cd "$KIT/bin" && sha256sum -c --quiet SHA256SUMS )
+          if [ -n "$RC_COMMIT" ]; then
+            got=$(sha256sum "$KIT/bin/rustkube" | cut -c1-64)
+            [ "$got" = "$RC_SHA256" ] || { echo "::error::kit rustkube $got != RC $RC_SHA256"; exit 1; }
+          fi
           curl -fsSLo "$KIT/kubectl" https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl
           echo "$(curl -fsSL https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl.sha256)  $KIT/kubectl" | sha256sum -c --quiet
           chmod 0755 "$KIT/kubectl"
@@ -115,13 +222,71 @@ jobs:
         env:
           WORKER_FLAGS: ${{ inputs.worker_flags }}
           RK_VENUE: gha
-        run: RC_SHA="$GITHUB_SHA" bash tools/multinode-quickstart/proof.sh
+        run: |
+          set -euo pipefail
+          [ -z "$RC_RUSTC_SEEN" ] || export RUSTC="$RC_RUSTC_SEEN"
+          if [ -n "$RC_COMMIT" ]; then
+            export RC_SHA="$RC_COMMIT" RC_BIN_SHA256="$RC_SHA256" HARNESS_SHA="$GITHUB_SHA"
+            [ -n "$RC_ID" ] || unset RC_ID
+            [ -n "$RC_MANIFEST_SHA256" ] || unset RC_MANIFEST_SHA256
+          else
+            export RC_SHA="$GITHUB_SHA"
+            unset RC_ID RC_MANIFEST_SHA256
+          fi
+          bash tools/multinode-quickstart/proof.sh
 
       - name: Summary
         if: always()
         run: |
           { echo '```'; cat "$KIT/f104-proof-report.txt" 2>/dev/null || echo "no report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           mkdir -p results && cp -r "$KIT/f104-proof-report.txt" "$KIT/logs" results/ 2>/dev/null || true
+
+      - name: RC verdict + META/SHA256SUMS for rc.py record (fail closed)
+        if: always() && env.RC_COMMIT != ''
+        run: |
+          set -uo pipefail
+          mkdir -p results
+          R="$KIT/f104-proof-report.txt"
+          checks=$(grep -c '^CHECK ' "$R" 2>/dev/null); checks=${checks:-0}
+          fails=$(grep -c '^CHECK [^ ]* FAIL' "$R" 2>/dev/null); fails=${fails:-0}
+          why=()
+          grep -qE '^F104_PROOF_RESULT PASS fails=0( |$)' "$R" 2>/dev/null || why+=("F104_PROOF_RESULT not 'PASS fails=0'")
+          ct=$(grep -oE '^CHECKS total=[0-9]+ expected=[0-9]+$' "$R" 2>/dev/null | tail -n 1)
+          ct_total=$(echo "$ct" | sed -nE 's/^CHECKS total=([0-9]+) .*/\1/p'); ct_exp=$(echo "$ct" | sed -nE 's/.* expected=([0-9]+)$/\1/p')
+          if [ -z "$ct" ]; then why+=("no 'CHECKS total=N expected=M' line")
+          else
+            [ "$ct_total" = "$ct_exp" ] || why+=("proof.sh CHECKS total=$ct_total != expected=$ct_exp")
+            [ "$ct_exp" -ge "$RC_EXPECTED_CHECKS" ] || why+=("kit expected=$ct_exp < rc_expected_checks $RC_EXPECTED_CHECKS")
+          fi
+          [ "$fails" = 0 ] || why+=("$fails CHECK FAIL line(s)")
+          [ "$checks" -ge "$RC_EXPECTED_CHECKS" ] || why+=("$checks CHECK lines < expected $RC_EXPECTED_CHECKS")
+          grep -q '^CHECK BIN_HASH PASS' "$R" 2>/dev/null || why+=("BIN_HASH not PASS")
+          grep -q '^CHECK F109_RUNTIME_INODE PASS' "$R" 2>/dev/null || why+=("F109_RUNTIME_INODE not PASS")
+          grep -q '^CHECK INSTALLED_BYTES PASS' "$R" 2>/dev/null || why+=("INSTALLED_BYTES not PASS")
+          bin=$(sha256sum "$KIT/bin/rustkube" | cut -c1-64)
+          [ "$bin" = "$RC_SHA256" ] || why+=("installed rustkube $bin != RC $RC_SHA256")
+          verdict=PASS; [ ${#why[@]} = 0 ] || verdict=FAIL
+          ( cd "$KIT/bin" && sha256sum rustkube ) > results/SHA256SUMS   # kit bytes; logs/SHA256SUMS = per-node installed
+          {
+            echo "GATE=multinode-quickstart"
+            echo "SHA=$RC_COMMIT"
+            echo "RC_ID=$RC_ID"
+            echo "RC_MANIFEST_SHA256=$RC_MANIFEST_SHA256"
+            echo "BIN_SHA256=$bin"
+            echo "HARNESS_REF=$GITHUB_SHA"
+            echo "RUSTC=$RC_RUSTC_SEEN"
+            echo "RUN_URL=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            echo "VENUE=GitHub Actions ubuntu-24.04, 6 systemd-nspawn nodes (tools/multinode-quickstart/setup-nodes.sh)"
+            echo "CHECKS=$checks"
+            echo "KIT_CHECKS_LINE=${ct:-none}"
+            echo "EXPECTED_CHECKS=$RC_EXPECTED_CHECKS"
+            echo "CHECK_FAILS=$fails"
+            echo "HARNESS_NOTES=proof.sh auto-approves kubelet serving CSRs (F-152) as harness behaviour"
+            echo "VERDICT=$verdict"
+            [ ${#why[@]} = 0 ] || echo "WHY=$(IFS='; '; echo "${why[*]}")"
+          } > results/META
+          cat results/META; cat results/META >> "$GITHUB_STEP_SUMMARY"
+          [ "$verdict" = PASS ]
 
       - name: Upload report and node logs
         if: always()
