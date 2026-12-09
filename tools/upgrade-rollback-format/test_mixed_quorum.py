@@ -35,8 +35,25 @@ different value.
 The report states `last_safe_rollback_point` and `counts_for_gate`, true only when the run
 passed, both binaries differ, every phase ran, the mixed-quorum large write was safe (F-022:
 clean refusal or every member v3-capable, no follower stopped), a v3 segment was observed after
-leader loss and downgrade, and the WAL was durable (no `--allow-volatile-wal`). Feed it to
+leader loss and downgrade, the WAL was durable (no `--allow-volatile-wal`), and both N and
+N+1 verify against their full-release RC manifests (`--rc-n`, `--rc-n1` or `RK_RC_MANIFEST`;
+a mismatch refuses the run, and without both it is an iteration run whatever its verdict,
+e.g. gate-profile CI builds). Feed it to
 `test_upgrade_rollback.py --mixed-quorum-report` to lift the single-node disqualification.
+
+N that already reads WAL v3 (F-149, `--n-reads-v3`, e.g. rc2 -> rc4 -> rc2): an N voter must
+SERVE every acknowledged write from a v3 store instead of refusing it (p1c, p4), which crosses
+the v3 record boundary in both directions with every acknowledged write checked. A pre-v3 N
+(before large frames) is not a supported rolling-upgrade source: an N+1 follower of a pre-v3
+leader replicates but never turns ready (its read barrier fails), so a pre-v3 cluster is
+upgraded offline (stop every voter, start every voter on N+1); no pre-v3 HA release was ever
+deployed.
+
+Upgrade step (F-118/F-120, F-150): an N+1 that refuses a pre-rc3 HA store with no
+`ha/rk-voter-id` gets it recorded once, while the voter is stopped, with
+`rustkube ctl snapshot voter-id <dir> --voter-id N --cluster-token rustkube-ha` (the voters'
+default `--cluster-id`) before its first N+1 boot, exactly as the upgrade note says; an N+1
+without that command skips it.
 
     tools/upgrade-rollback-format/run.sh --mixed-quorum --bin-dir-n <N dir> --bin-dir-n1 <N+1 dir>
 """
@@ -45,6 +62,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -67,6 +85,8 @@ for extra in (HERE, REPO_ROOT / "tools" / "server-ha"):
 import format_inspect as fi  # noqa: E402
 import test_server_ha as sh  # noqa: E402
 
+RC_PY = REPO_ROOT / "tools" / "release-candidate" / "rc.py"
+
 GATE = "test-upgrade-rollback-format"
 SCOPE = "mixed-version-quorum"
 VOTERS = (1, 2, 3)
@@ -78,6 +98,30 @@ LARGE_VALUE_BYTES = 1_000_000
 LARGE_PAD_BYTES = 200_000
 BIN_NAME = "rustkube-server-single"
 REQUIRED_PHASES = ("p0", "p1", "p1b", "p1c", "p2", "p3", "p4", "p5")
+# The voters' default `--cluster-id` token (they are started without one).
+CLUSTER_TOKEN = "rustkube-ha"
+_VOTER_ID_SUPPORT: dict[str, bool] = {}
+
+
+def supports_voter_id(binary: pathlib.Path) -> bool:
+    """Whether `binary` has `ctl snapshot voter-id` (F-118/F-120 and later; cached)."""
+    real = os.path.realpath(binary)
+    if real not in _VOTER_ID_SUPPORT:
+        out = subprocess.run([real, "ctl", "snapshot", "--help"], capture_output=True, text=True,
+                             timeout=30, check=False)
+        _VOTER_ID_SUPPORT[real] = "voter-id <DATA_DIR>" in out.stdout + out.stderr
+    return _VOTER_ID_SUPPORT[real]
+
+
+def legacy_voter_id_argv(binary: pathlib.Path, data_dir: pathlib.Path, voter: int) -> list[str] | None:
+    """F-150: the one-time upgrade step for a pre-rc3 store (replica state, no
+    `ha/rk-voter-id`), run with the multicall `rustkube` behind `binary`; `None` when the
+    store needs none."""
+    ha = data_dir / "ha"
+    if not (ha / "wal").is_dir() or (ha / "rk-voter-id").exists():
+        return None
+    return [os.path.realpath(binary), "ctl", "snapshot", "voter-id", str(data_dir),
+            "--voter-id", str(voter), "--cluster-token", CLUSTER_TOKEN]
 
 
 class GateError(RuntimeError):
@@ -103,6 +147,34 @@ def binary_identity(path: pathlib.Path) -> dict[str, str]:
     check(out.returncode == 0, f"{path} --version failed: {(out.stderr or out.stdout).strip()}")
     return {"path": str(path), "version": (out.stdout or out.stderr).strip(),
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def _rc_module() -> Any:
+    spec = importlib.util.spec_from_file_location("rk_release_candidate", RC_PY)
+    check(spec is not None and spec.loader is not None, f"cannot load {RC_PY}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def rc_binding(manifest: pathlib.Path | None, bin_dir: pathlib.Path) -> dict[str, Any]:
+    """Policy 18/19: bind one side's binaries to its release-candidate manifest.
+
+    No manifest: an iteration build (`{"verified": False}`), never gate credit. A manifest
+    whose full-release binaries do not match `bin_dir` (or does not pin `BIN_NAME`, the file
+    the voters run) refuses the run, as the nightly harness does.
+    """
+    if manifest is None:
+        return {"verified": False, "reason": "no RC manifest (iteration build)"}
+    rc = _rc_module()
+    try:
+        got = rc.verify_bin_dir(manifest, bin_dir)
+    except rc.RcError as e:
+        raise GateError(f"{bin_dir} does not verify against RC manifest {manifest}: {e}") from e
+    check(BIN_NAME in got.get("verified_binaries", []),
+          f"RC manifest {manifest} does not pin {BIN_NAME}, the binary the voters run")
+    return {"verified": True, "rc_id": got["rc_id"], "commit": got["commit"],
+            "profile": got["profile"], "manifest_sha256": got["manifest_sha256"]}
 
 
 def segment_versions(store: pathlib.Path) -> dict[str, int]:
@@ -181,6 +253,12 @@ def eligibility(report: dict[str, Any], *, volatile_wal: bool) -> tuple[bool, li
         reasons.append("no format-v3 WAL segment observed: the large write path was not exercised")
     if volatile_wal:
         reasons.append("allow-volatile-wal: durable filesystem check disabled")
+    rcs = report.get("rc") if isinstance(report.get("rc"), dict) else {}
+    for k, flag in (("n", "--rc-n"), ("n1", "--rc-n1")):
+        b = rcs.get(k) if isinstance(rcs.get(k), dict) else {}
+        if b.get("verified") is not True or b.get("profile") != "release":
+            reasons.append(f"{k} binaries not verified against a release-profile RC manifest "
+                           f"({flag}): iteration run")
     return not reasons, reasons
 
 
@@ -227,6 +305,11 @@ class Quorum:
 
     def start(self, i: int, ver: str) -> None:
         check(i not in self.procs, f"voter {i} already running")
+        vid = legacy_voter_id_argv(self.bins[ver], self.data[i], i) if ver == "n1" else None
+        if vid is not None and supports_voter_id(self.bins[ver]):
+            out = subprocess.run(vid, capture_output=True, text=True, timeout=60, check=False)
+            check(out.returncode == 0, f"voter {i}: ctl snapshot voter-id failed: {out.stderr}")
+            log(f"voter {i}: pre-rc3 store, identity recorded (ctl snapshot voter-id)")
         self.boots += 1
         log_path = self.work / f"node-{i}.boot{self.boots}-{ver}.log"
         with log_path.open("wb") as lf:
@@ -391,6 +474,17 @@ class Proof:
         check(tree_digest(q.store(i)) == before, f"N modified the store of voter {i} while refusing it")
         return {"exit_code": rc, "message": q.log_tail(i, 3)}
 
+    def serves_on_n(self, i: int, timeout: float) -> dict[str, Any]:
+        """F-149 (`--n-reads-v3`): starts stopped voter `i` on N over its v3 store; N must
+        rejoin and every acknowledged write must be served by every voter, then it stops
+        cleanly again."""
+        q = self.q
+        q.start(i, "n")
+        q.wait_ready(list(VOTERS), timeout)
+        self.verify("p1c-n-on-v3", list(VOTERS))
+        q.stop_clean(i)
+        return {"served_on_n": True}
+
     def restart(self, i: int, ver: str) -> None:
         self.q.stop_clean(i)
         self.q.start(i, ver)
@@ -443,7 +537,10 @@ class Proof:
         if fi.WAL_FORMAT_VERSION_LARGE in vers.values():
             check(large_p1 == 201,
                   f"p1c: voter {f1} wrote a v3 segment for an unacknowledged write: {large_p1}")
-            refusal = self.refuses_on_n(f1, t)
+            if self.args.n_reads_v3:
+                refusal = self.serves_on_n(f1, t)
+            else:
+                refusal = self.refuses_on_n(f1, t)
         else:
             check(side["magic"] != "HK" and not side["mark_file"],
                   f"p1c: voter {f1} published a design-C sidecar before any v3 segment: {side}")
@@ -558,6 +655,8 @@ class Proof:
             check(tree_digest(q.store(i)) == before[i],
                   f"p4: N modified the store of voter {i} while refusing it")
             downgrade.setdefault("messages", {})[str(i)] = q.log_tail(i, 5)
+        if self.args.n_reads_v3:
+            check(not refused, f"p4: N refused voters {refused} although it reads WAL v3 (F-149)")
         unsafe = [i for i in v3_voters if i not in refused]
         live = [i for i in VOTERS if q.alive(i)]
         if unsafe and 2 * len(live) <= len(VOTERS):
@@ -592,7 +691,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--bin-dir-n", type=pathlib.Path, required=True,
-                   help="dir holding release N rustkube-server-single (no WAL v3)")
+                   help="dir holding release N rustkube-server-single (no WAL v3, unless "
+                        "--n-reads-v3)")
+    p.add_argument("--n-reads-v3", action="store_true",
+                   help="N already reads WAL v3 (F-149): N must serve v3 stores, never refuse them")
     p.add_argument("--bin-dir-n1", type=pathlib.Path, required=True,
                    help="dir holding release N+1 rustkube-server-single (WAL v3)")
     p.add_argument("--work-root", type=pathlib.Path, default=None,
@@ -600,6 +702,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ready-timeout", type=float, default=60.0)
     p.add_argument("--allow-volatile-wal", action="store_true",
                    help="pass --allow-volatile-wal (tmpfs work root; never counts for the gate)")
+    p.add_argument("--rc-n1", type=pathlib.Path,
+                   default=os.environ.get("RK_RC_MANIFEST") or None,
+                   help="RC manifest.json for N+1 (default: $RK_RC_MANIFEST); without it, and "
+                        "without --rc-n, the run is an iteration run (counts_for_gate=false)")
+    p.add_argument("--rc-n", type=pathlib.Path,
+                   default=os.environ.get("RK_RC_MANIFEST_N") or None,
+                   help="RC manifest.json for N (default: $RK_RC_MANIFEST_N)")
     p.add_argument("--report-out", type=pathlib.Path, default=None)
     p.add_argument("--keep", action="store_true", help="keep the work dir")
     return p.parse_args(argv)
@@ -614,12 +723,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                               "binaries": {k: binary_identity(b) for k, b in bins.items()},
                               "phases_completed": [], "phases": {}, "v3_segment_observed": False,
                               "mixed_large_write_safe": False,
-                              "findings": []}
+                              "n_reads_v3": bool(args.n_reads_v3),
+                              "rc": {}, "findings": []}
     work = pathlib.Path(tempfile.mkdtemp(prefix="rk-mixed-quorum-", dir=args.work_root))
     q = Quorum(bins, work, args)
     proof = Proof(q, report, args)
     ok = False
     try:
+        report["rc"] = {"n": rc_binding(args.rc_n, args.bin_dir_n),
+                        "n1": rc_binding(args.rc_n1, args.bin_dir_n1)}
         q.bootstrap()
         proof.run()
         report["result"] = "PASS"
