@@ -43,10 +43,11 @@ pub(crate) fn reply_seq(name: &str) -> u32 {
 /// Lowercase hex of `b`, for readable golden diffs.
 pub(crate) fn hex(b: &[u8]) -> String {
     use std::fmt::Write as _;
-    b.iter().fold(String::with_capacity(b.len() * 2), |mut s, x| {
-        write!(s, "{x:02x}").expect("writing to a String cannot fail");
-        s
-    })
+    b.iter()
+        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
+            write!(s, "{x:02x}").expect("writing to a String cannot fail");
+            s
+        })
 }
 
 /// Asserts `ours` is byte-for-byte the request `iproute2` sent for `name`.

@@ -21,7 +21,8 @@
 //!   L3 TUN interfaces).
 //! * **VXLAN overlay netlink** ([`overlay`]: `vxlan` device, permanent neighbour and
 //!   `self` FDB entries, onlink routes with a preferred source, source policy rules,
-//!   link / neighbour / rule dumps), byte-for-byte the requests `iproute2` sends.
+//!   link / neighbour / rule dumps; [`ethtool`]: offload features over ethtool
+//!   generic netlink), byte-for-byte the requests `iproute2` sends.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -36,6 +37,7 @@
 
 pub mod config;
 pub mod error;
+pub mod ethtool;
 pub mod journal;
 pub mod mtu;
 pub mod netns;
