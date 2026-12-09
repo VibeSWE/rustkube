@@ -287,14 +287,16 @@ if [ -n "$HID" ]; then
   on $HM 'sudo -n pkill -TERM -f "^/usr/local/bin/rustkube server --ha-cluster"'
   new_holder() { local h; h=$(k -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.holderIdentity}' 2>/dev/null); [ -n "$h" ] && [ "$h" != "$H0" ]; }
   waitfor 120 new_holder
-  waitfor 180 dns_ready
   H1=$(k -n kube-system get lease kube-controller-manager -o jsonpath='{.spec.holderIdentity}' 2>/dev/null)
-  pass_if COREDNS_RECREATED "holder $H0 stopped -> $H1" dns_ready
+  # Bring the stopped voter back at once: a worker joined through it (one --server, no failover yet)
+  # cannot report its pods until it returns, and the re-created CoreDNS may land there.
   start_voter "$HID"
   readyz_back() { readyz_ok "$NET.$((10 + HID))"; }
   waitfor 120 readyz_back
   pass_if VOTER_RESTARTED "cp-$HID rejoined (readyz)" readyz_back
   API=""
+  waitfor 240 dns_ready
+  pass_if COREDNS_RECREATED "holder $H0 stopped -> $H1 re-created it" dns_ready
 else
   check COREDNS_RECREATED FAIL "no controller-manager lease holder ($H0)"
 fi
