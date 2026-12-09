@@ -671,7 +671,14 @@ mod tests {
         cfg.disable_agent = true;
         let want = crate::node_config::NodeClusterConfig::from_server(&cfg).unwrap();
         let ctl = ShutdownController::new();
-        assert!(reconcile_for_term(scoped.clone(), cfg.clone(), ctl.signal()).await);
+        assert!(
+            Box::pin(reconcile_for_term(
+                scoped.clone(),
+                cfg.clone(),
+                ctl.signal()
+            ))
+            .await
+        );
 
         let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
         let opts = GetOptions::default();
@@ -688,7 +695,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(reconcile_for_term(scoped, cfg, ctl.signal()).await);
+        assert!(Box::pin(reconcile_for_term(scoped, cfg, ctl.signal())).await);
         let restored = admin
             .get_typed::<Kube<ConfigMap>>(&actx, ks(), crate::node_config::NAME, &opts)
             .await
