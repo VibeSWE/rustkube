@@ -2379,6 +2379,25 @@ enum AdoptDecision {
     /// against the pinned anchor ([`adopt_or_stop_recorded`]), and startup
     /// is refused WITHOUT touching anything when it stays unresolved.
     Unavailable(String),
+    /// F-142: whether the recorded predecessor still runs is NOT established:
+    /// its anchor's `/proc` identity or `starttime`, this boot's id, or a
+    /// record could not be read. Never taken for an exit: retried like
+    /// [`Self::Unavailable`], and startup is refused with the records and the
+    /// owned subtree preserved when it stays unresolved.
+    Unresolved(String),
+}
+
+impl AdoptDecision {
+    /// Why it was decided (empty for [`Self::Adopt`]).
+    fn reason(&self) -> &str {
+        match self {
+            Self::Adopt => "",
+            Self::StopStale(why)
+            | Self::Fallback(why)
+            | Self::Unavailable(why)
+            | Self::Unresolved(why) => why,
+        }
+    }
 }
 
 /// One adoption fact: verified, positively disproved, or not readable now.
@@ -2417,14 +2436,15 @@ struct AdoptFacts<'a> {
     /// The recorded subtree is still there with its recorded identity
     /// (`No`: gone or replaced; `Unknown`: it could not be opened).
     subtree: Evidence,
-    /// This boot's id.
+    /// This boot's id (`None`: unreadable, never "another boot").
     boot_id: Option<&'a str>,
     /// The pin directory THIS instance's `rk-proxy` loader is handed.
     pin_dir: &'a RecordedPinDir,
     /// This server's euid.
     euid: u32,
-    /// The recorded anchor pid's identity (`None`: gone or exited).
-    anchor: Option<ProcFacts>,
+    /// The recorded anchor pid's identity: confirmed exited, alive, or
+    /// unreadable (F-142: never an exit).
+    anchor: Identity<ProcFacts>,
     /// What a connect to `rt.sock` found.
     socket: &'a SocketProbe,
     /// The identity of `rt.sock`'s `SO_PEERCRED` pid (`None`: not live,
@@ -2452,8 +2472,12 @@ struct AdoptFacts<'a> {
 /// ([`AdoptDecision::StopStale`]); evidence that is merely unavailable —
 /// `rt.sock` missing / stale / busy, rt or its command line unreadable —
 /// is [`AdoptDecision::Unavailable`].
+///
+/// F-142: before that, an anchor identity, `starttime` or boot id that
+/// cannot be READ is [`AdoptDecision::Unresolved`], never an exit or another
+/// boot.
 fn decide_adoption(f: &AdoptFacts<'_>) -> AdoptDecision {
-    use AdoptDecision::{Adopt, Fallback, StopStale, Unavailable};
+    use AdoptDecision::{Adopt, Fallback, StopStale, Unavailable, Unresolved};
     let Some(a) = f.anchor_rec else {
         return Fallback("no recorded anchor".to_owned());
     };
@@ -2472,17 +2496,33 @@ fn decide_adoption(f: &AdoptFacts<'_>) -> AdoptDecision {
                 .to_owned(),
         );
     }
-    if f.boot_id != Some(a.boot_id.as_str()) {
+    // F-142: only POSITIVE evidence (another boot, a confirmed exit, a
+    // readable identity that differs) is a fallback; an unreadable fact is
+    // Unresolved and never lets the recorded subtree be retired.
+    let Some(boot) = f.boot_id else {
+        return Unresolved(format!(
+            "this boot's id ({BOOT_ID_PATH}) is unreadable, so whether recorded \
+             rustkube-anchor pid {} still runs is unknown",
+            a.pid
+        ));
+    };
+    if boot != a.boot_id {
         return Fallback("recorded in another boot".to_owned());
     }
-    let Some(an) = &f.anchor else {
-        return Fallback(format!("recorded rustkube-anchor pid {} is gone", a.pid));
+    let an = match &f.anchor {
+        Identity::Alive(an) => an,
+        Identity::Exited => {
+            return Fallback(format!("recorded rustkube-anchor pid {} is gone", a.pid));
+        }
+        Identity::Unknown(why) => {
+            return Unresolved(format!("recorded rustkube-anchor pid {}: {why}", a.pid));
+        }
     };
     let st = &an.stat;
     if st.comm != ANCHOR_COMM
         || a.pgid != a.pid
         || st.pgrp != a.pid
-        || st.start != Some(a.start)
+        || st.start.is_some_and(|s| s != a.start)
         || an.euid != f.euid
         || st.is_dead()
     {
@@ -2490,6 +2530,12 @@ fn decide_adoption(f: &AdoptFacts<'_>) -> AdoptDecision {
             "pid {} is not the recorded rustkube-anchor (comm {:?}, pgrp {}, starttime {:?} vs \
              {}, euid {})",
             a.pid, st.comm, st.pgrp, st.start, a.start, an.euid
+        ));
+    }
+    if st.start.is_none() {
+        return Unresolved(format!(
+            "recorded rustkube-anchor pid {}: its starttime is unreadable",
+            a.pid
         ));
     }
     // From here on the anchor is verified to be OURS.
@@ -2600,21 +2646,67 @@ fn proc_euid(pid: i32) -> Option<u32> {
         .ok()
 }
 
+/// What reading a recorded process's identity established (F-142).
+#[derive(Clone, Debug)]
+enum Identity<T> {
+    /// CONFIRMED gone: no such pid (`ESRCH`), or its pidfd reports the exit
+    /// (or `/proc` shows a zombie).
+    Exited,
+    /// Pinned and read while alive.
+    Alive(T),
+    /// NOT established: a pidfd or `/proc` read error while the process was
+    /// not confirmed exited. Never the same as [`Self::Exited`].
+    Unknown(String),
+}
+
+impl Identity<(PidWatch, ProcFacts)> {
+    /// The facts alone (for [`AdoptFacts`]).
+    fn facts(&self) -> Identity<ProcFacts> {
+        match self {
+            Self::Exited => Identity::Exited,
+            Self::Alive((_, f)) => Identity::Alive(f.clone()),
+            Self::Unknown(why) => Identity::Unknown(why.clone()),
+        }
+    }
+
+    /// The pinned process when it was read alive.
+    fn alive(self) -> Option<(PidWatch, ProcFacts)> {
+        match self {
+            Self::Alive(p) => Some(p),
+            Self::Exited | Self::Unknown(_) => None,
+        }
+    }
+}
+
 /// Opens a pidfd on `pid`, then reads its identity, then confirms the pidfd
 /// still names a LIVE process: the facts then describe the pinned process
 /// (a recycled pid would fail the re-check or show another `starttime`).
-/// `None` when `pid` is gone, exited (a zombie) or unreadable.
-fn pin_and_identify(pid: i32) -> Option<(PidWatch, ProcFacts)> {
-    let w = PidWatch::open(pid).ok()?;
+/// F-142: only `ESRCH` or the pidfd's own exit report are an exit; a read
+/// error is [`Identity::Unknown`].
+fn pin_and_identify(pid: i32) -> Identity<(PidWatch, ProcFacts)> {
+    let w = match PidWatch::open(pid) {
+        Ok(w) => w,
+        Err(e) if e.raw_os_error() == Some(Errno::SRCH.raw_os_error()) => return Identity::Exited,
+        Err(e) => return Identity::Unknown(format!("pidfd_open: {e}")),
+    };
     if w.has_exited() {
-        return None;
+        return Identity::Exited;
     }
-    let stat = proc_stat(pid)?;
-    let euid = proc_euid(pid)?;
-    if w.has_exited() || stat.is_dead() {
-        return None;
+    let (stat, euid) = (proc_stat(pid), proc_euid(pid));
+    #[cfg(test)]
+    let (stat, euid) = if tests::identity_unreadable(pid) {
+        (None, None)
+    } else {
+        (stat, euid)
+    };
+    if w.has_exited() || stat.as_ref().is_some_and(ProcStat::is_dead) {
+        return Identity::Exited;
     }
-    Some((w, ProcFacts { stat, euid }))
+    match (stat, euid) {
+        (Some(stat), Some(euid)) => Identity::Alive((w, ProcFacts { stat, euid })),
+        (None, _) => Identity::Unknown(format!("/proc/{pid}/stat is unreadable")),
+        (Some(_), None) => Identity::Unknown(format!("/proc/{pid}/status is unreadable")),
+    }
 }
 
 /// A recorded runtime that [`decide_adoption`] accepted (or found provably
@@ -2627,8 +2719,9 @@ struct Recorded {
 }
 
 /// Gathers the [`AdoptFacts`] of whatever this run dir recorded (under the
-/// run-dir lock) and decides. Never signals anything; an unreadable record
-/// is simply "not adoptable" (today's recovery then reports it).
+/// run-dir lock) and decides. Never signals anything. F-142: a record that
+/// exists but cannot be read is [`AdoptDecision::Unresolved`] (an
+/// unrecognised one is still "not adoptable": today's recovery reports it).
 fn assess_adoption(
     run: &RunDir,
     config: &ServerConfig,
@@ -2645,18 +2738,34 @@ fn assess_adoption(
                 None,
             );
         }
-        Err(e) => return (AdoptDecision::Fallback(e.to_string()), None),
+        Err(e) => {
+            return (
+                AdoptDecision::Unresolved(format!("the anchor record: {e}")),
+                None,
+            );
+        }
     };
-    let record = read_state(run, OWNED_CGROUP_STATE_FILE)
-        .ok()
-        .flatten()
-        .and_then(|raw| RecoveryRecord::decode(&raw));
+    let record = match read_state(run, OWNED_CGROUP_STATE_FILE) {
+        Ok(raw) => raw.and_then(|raw| RecoveryRecord::decode(&raw)),
+        Err(e) => {
+            return (
+                AdoptDecision::Unresolved(format!("the recovery record: {e}")),
+                None,
+            );
+        }
+    };
     let boot = boot_id();
+    #[cfg(test)]
+    let boot = if tests::boot_id_unreadable() {
+        None
+    } else {
+        boot
+    };
     let euid = rustix::process::geteuid().as_raw();
-    let anchor = anchor_rec.as_ref().and_then(|a| pin_and_identify(a.pid));
+    let anchor = anchor_rec.as_ref().map(|a| pin_and_identify(a.pid));
     let probe = probe_rt_socket(socket);
     let rt = match &probe {
-        SocketProbe::Live { pid, .. } => pin_and_identify(*pid),
+        SocketProbe::Live { pid, .. } => pin_and_identify(*pid).alive(),
         _ => None,
     };
     let (cgroup, subtree) = match record
@@ -2691,13 +2800,13 @@ fn assess_adoption(
         boot_id: boot.as_deref(),
         pin_dir,
         euid,
-        anchor: anchor.as_ref().map(|(_, f)| f.clone()),
+        anchor: anchor.as_ref().map_or(Identity::Exited, Identity::facts),
         socket: &probe,
         rt: rt.as_ref().map(|(_, f)| f.clone()),
         rt_args,
     };
     let decision = decide_adoption(&facts);
-    let recorded = match (&decision, anchor, record) {
+    let recorded = match (&decision, anchor.and_then(Identity::alive), record) {
         (
             AdoptDecision::Adopt | AdoptDecision::StopStale(_) | AdoptDecision::Unavailable(_),
             Some((anchor, _)),
@@ -2735,6 +2844,48 @@ fn adopt_wait() -> Duration {
     ADOPT_WAIT
 }
 
+/// The startup refusal once [`ADOPT_WAIT`] passed with the recorded runtime
+/// still [`AdoptDecision::Unavailable`] or [`AdoptDecision::Unresolved`]:
+/// nothing was signalled, unlinked or retired.
+#[cold]
+#[inline(never)]
+fn refuse_unresolved(
+    d: &AdoptDecision,
+    recorded: Option<&Recorded>,
+    wait: Duration,
+    run: &Path,
+    data_dir: &Path,
+    socket: &Path,
+) -> ServerError {
+    if let (AdoptDecision::Unavailable(why), Some(r)) = (d, recorded) {
+        let pid = r.anchor.pid;
+        return err_server(format!(
+            "the recorded managed runtime (rustkube-anchor pid {pid}) is alive and verified ours, \
+             but its rustkube-rt could not be verified within {}s: {why}. Refusing to start \
+             WITHOUT touching it: the runtime and its pods keep running. Check {} and the \
+             anchor's state; once rustkube-rt serves {} again, start the server again. To \
+             replace the runtime instead, stop it first (kill -TERM -- -{pid}) and then start \
+             the server",
+            wait.as_secs(),
+            data_dir.join(RT_LOG_FILE).display(),
+            socket.display()
+        ));
+    }
+    let why = d.reason();
+    err_server(format!(
+        "could not establish within {}s whether the previous managed runtime recorded in {} is \
+         still running: {why}. Refusing to start WITHOUT touching it: its records \
+         ({ANCHOR_STATE_FILE}, {OWNED_CGROUP_STATE_FILE}) and its owned cgroup subtree, with any \
+         pods in it, are preserved. Make {BOOT_ID_PATH}, /proc/<anchor pid> and those records \
+         readable to this server (check /proc's hidepid= mount option and the server's \
+         privileges), then start the server again. To replace that runtime instead, stop its \
+         process group first (kill -TERM -- -<anchor pid>, the pid named above) and then start \
+         the server",
+        wait.as_secs(),
+        run.display()
+    ))
+}
+
 /// [`assess_adoption`] acted on: `Some` (with the verified subtree) to
 /// ADOPT; a provably-ours anchor with POSITIVE evidence against adopting it
 /// is stopped here through pidfds ([`AdoptDecision::StopStale`]); every
@@ -2745,7 +2896,9 @@ fn adopt_wait() -> Duration {
 /// assessment is repeated with a bounded backoff for up to [`ADOPT_WAIT`],
 /// holding the anchor's pidfd (its exit ends the wait at once). If it stays
 /// unresolved, startup is REFUSED without signalling anything: the anchor,
-/// rt and every pod keep running.
+/// rt and every pod keep running. F-142: the same holds when whether the
+/// predecessor still runs cannot be established at all
+/// ([`AdoptDecision::Unresolved`]): its records and subtree are preserved.
 ///
 /// # Errors
 /// [`ServerError`] when a stale anchor of ours cannot be confirmed stopped
@@ -2776,23 +2929,19 @@ fn adopt_or_stop_recorded(
                 }
                 return Ok(Some(rec));
             }
-            (AdoptDecision::Unavailable(why), recorded) => {
-                let pid = recorded.as_ref().map_or(0, |r| r.anchor.pid);
+            (d @ (AdoptDecision::Unavailable(_) | AdoptDecision::Unresolved(_)), recorded) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    return Err(err_server(format!(
-                        "the recorded managed runtime (rustkube-anchor pid {pid}) is alive and \
-                         verified ours, but its rustkube-rt could not be verified within {}s: \
-                         {why}. Refusing to start WITHOUT touching it: the runtime and its pods \
-                         keep running. Check {} and the anchor's state; once rustkube-rt serves \
-                         {} again, start the server again. To replace the runtime instead, stop \
-                         it first (kill -TERM -- -{pid}) and then start the server",
-                        wait.as_secs(),
-                        config.data_dir.join(RT_LOG_FILE).display(),
-                        socket.display()
-                    )));
+                    return Err(refuse_unresolved(
+                        &d,
+                        recorded.as_ref(),
+                        wait,
+                        &run.path,
+                        &config.data_dir,
+                        socket,
+                    ));
                 }
-                waited_for = Some(why);
+                waited_for = Some(d.reason().to_owned());
                 let step = delay.min(deadline.saturating_duration_since(now));
                 match &recorded {
                     // Held across the sleep: an anchor exit is seen at once
@@ -3723,6 +3872,35 @@ mod tests {
     thread_local! {
         static STATE_FAULT: Cell<Option<(&'static str, StateFault)>> = const { Cell::new(None) };
         static ADOPT_WAIT_OVERRIDE: Cell<Option<Duration>> = const { Cell::new(None) };
+        static PROC_FAULT: Cell<Option<ProcFault>> = const { Cell::new(None) };
+    }
+
+    /// What the adoption check cannot read ([`with_proc_fault`]).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum ProcFault {
+        /// `/proc/<pid>/stat` and `status` of this pid.
+        Identity(i32),
+        /// This boot's id.
+        BootId,
+    }
+
+    /// `true` when this thread makes `pid`'s `/proc` identity unreadable.
+    pub(super) fn identity_unreadable(pid: i32) -> bool {
+        PROC_FAULT.with(|f| f.get() == Some(ProcFault::Identity(pid)))
+    }
+
+    /// `true` when this thread makes the adoption check's boot id unreadable.
+    pub(super) fn boot_id_unreadable() -> bool {
+        PROC_FAULT.with(|f| f.get() == Some(ProcFault::BootId))
+    }
+
+    /// Runs `f` with `fault` injected into the adoption check (this thread
+    /// only).
+    fn with_proc_fault<T>(fault: ProcFault, f: impl FnOnce() -> T) -> T {
+        PROC_FAULT.with(|c| c.set(Some(fault)));
+        let r = f();
+        PROC_FAULT.with(|c| c.set(None));
+        r
     }
 
     /// `true` when this thread injects `at` into writes of `name`.
@@ -6152,7 +6330,7 @@ mod tests {
         boot: Option<String>,
         pin: RecordedPinDir,
         euid: u32,
-        anchor: Option<ProcFacts>,
+        anchor: Identity<ProcFacts>,
         socket: SocketProbe,
         rt: Option<ProcFacts>,
         subtree: Evidence,
@@ -6198,7 +6376,7 @@ mod tests {
             boot: Some("boot-1".to_owned()),
             pin: RecordedPinDir::Unreachable,
             euid: 0,
-            anchor: Some(facts(ANCHOR_COMM, 1, 100, 5000)),
+            anchor: Identity::Alive(facts(ANCHOR_COMM, 1, 100, 5000)),
             socket: SocketProbe::Live { pid: 101, uid: 0 },
             rt: Some(facts(RT_COMM, 100, 100, 5001)),
             subtree: Evidence::Yes,
@@ -6257,33 +6435,28 @@ mod tests {
     #[test]
     fn adoption_never_takes_a_process_it_cannot_prove_is_the_recorded_anchor() {
         type Break = fn(&mut AdoptCase);
-        let cases: [(&str, Break); 16] = [
+        let cases: [(&str, Break); 14] = [
             ("stale record / pid reuse: another starttime", |c| {
-                c.anchor = Some(facts(ANCHOR_COMM, 1, 100, 5999));
-            }),
-            ("starttime unreadable", |c| {
-                if let Some(a) = c.anchor.as_mut() {
-                    a.stat.start = None;
-                }
+                c.anchor = Identity::Alive(facts(ANCHOR_COMM, 1, 100, 5999));
             }),
             ("wrong comm", |c| {
-                c.anchor = Some(facts("bash", 1, 100, 5000));
+                c.anchor = Identity::Alive(facts("bash", 1, 100, 5000));
             }),
             ("wrong pgrp", |c| {
-                c.anchor = Some(facts(ANCHOR_COMM, 1, 42, 5000));
+                c.anchor = Identity::Alive(facts(ANCHOR_COMM, 1, 42, 5000));
             }),
             ("record says pgid != pid", |c| c.anchor_rec.pgid = 42),
             ("anchor runs as another euid", |c| {
-                if let Some(a) = c.anchor.as_mut() {
+                if let Identity::Alive(a) = &mut c.anchor {
                     a.euid = 1000;
                 }
             }),
             ("anchor is a zombie", |c| {
-                if let Some(a) = c.anchor.as_mut() {
+                if let Identity::Alive(a) = &mut c.anchor {
                     a.stat.state = b'Z';
                 }
             }),
-            ("anchor dead but rt alive", |c| c.anchor = None),
+            ("anchor dead but rt alive", |c| c.anchor = Identity::Exited),
             ("record for another run dir", |c| c.run = (1, 9)),
             ("anchor record for another run dir", |c| {
                 c.anchor_rec.run_dir_ino = 9;
@@ -6295,7 +6468,6 @@ mod tests {
                 c.rec.cgroup_path = PathBuf::from("/sys/fs/cgroup/other/rk-managed-10-ab");
             }),
             ("another boot", |c| c.boot = Some("boot-2".to_owned())),
-            ("boot id unreadable", |c| c.boot = None),
             (
                 "foreign peer cred on rt.sock: not the anchor's child",
                 |c| {
@@ -6411,6 +6583,78 @@ mod tests {
         };
         c.rt = None;
         assert!(is_fallback(&decide(&c)), "another uid serves rt.sock");
+    }
+
+    /// F-142: a predecessor whose status cannot be READ (its anchor's
+    /// identity or `starttime`, or this boot's id) is never taken for an
+    /// exit or another boot, whatever `rt.sock` shows: it is Unresolved
+    /// (waited for, then refused with records and subtree preserved).
+    #[test]
+    fn an_unreadable_predecessor_status_is_never_an_exit() {
+        type Break = fn(&mut AdoptCase);
+        let unreadable: [(&str, Break); 3] = [
+            ("anchor identity unreadable", |c| {
+                c.anchor = Identity::Unknown("/proc/100/stat is unreadable".to_owned());
+            }),
+            ("anchor starttime unreadable", |c| {
+                if let Identity::Alive(a) = &mut c.anchor {
+                    a.stat.start = None;
+                }
+            }),
+            ("boot id unreadable", |c| c.boot = None),
+        ];
+        let sockets: [(&str, fn() -> SocketProbe); 3] = [
+            ("live", || SocketProbe::Live { pid: 101, uid: 0 }),
+            ("missing", || SocketProbe::Missing),
+            ("stale", || SocketProbe::Stale),
+        ];
+        for (what, brk) in unreadable {
+            for (sock, probe) in sockets {
+                let mut c = adopt_case();
+                brk(&mut c);
+                c.socket = probe();
+                if !matches!(c.socket, SocketProbe::Live { .. }) {
+                    c.rt = None;
+                }
+                let d = decide(&c);
+                assert!(
+                    matches!(d, AdoptDecision::Unresolved(_)),
+                    "{what}, socket {sock}: {d:?}"
+                );
+            }
+        }
+        // A CONFIRMED exit or another boot is positive evidence: fallback.
+        let mut c = adopt_case();
+        c.anchor = Identity::Exited;
+        c.socket = SocketProbe::Missing;
+        c.rt = None;
+        assert!(is_fallback(&decide(&c)), "confirmed exit");
+        let mut c = adopt_case();
+        c.boot = Some("boot-2".to_owned());
+        c.socket = SocketProbe::Stale;
+        c.rt = None;
+        assert!(is_fallback(&decide(&c)), "another boot");
+        // A readable identity that differs stays positive evidence even
+        // with an unreadable starttime.
+        let mut c = adopt_case();
+        c.anchor = Identity::Alive(facts("bash", 1, 100, 5000));
+        if let Identity::Alive(a) = &mut c.anchor {
+            a.stat.start = None;
+        }
+        assert!(is_fallback(&decide(&c)), "another comm");
+    }
+
+    #[test]
+    fn identity_is_exited_only_when_confirmed() {
+        // A pid that cannot exist: ESRCH, a confirmed exit.
+        assert!(matches!(pin_and_identify(i32::MAX), Identity::Exited));
+        let me = i32::try_from(std::process::id()).unwrap();
+        assert!(matches!(pin_and_identify(me), Identity::Alive(_)));
+        let unknown = with_proc_fault(ProcFault::Identity(me), || pin_and_identify(me));
+        assert!(
+            matches!(&unknown, Identity::Unknown(why) if why.contains("unreadable")),
+            "{unknown:?}"
+        );
     }
 
     #[test]
@@ -6712,6 +6956,70 @@ mod tests {
         assert!(owned.is_dir(), "the subtree is kept");
         assert!(run.join(OWNED_CGROUP_STATE_FILE).exists());
         assert!(run.join(ANCHOR_STATE_FILE).exists());
+        kill_group(anchor);
+    }
+
+    /// F-142: the recorded anchor is alive, but whether it still runs cannot
+    /// be READ (its `/proc` identity, or this boot's id) while `rt.sock` is
+    /// stale or missing (rt crashed; the respawn is pending). Without the fix
+    /// this was taken for an exit: the anchor receipt was unlinked and the
+    /// owned subtree, with its pods, retired. Now the start waits, then is
+    /// REFUSED with both records and the subtree kept and nothing signalled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreadable_predecessor_is_refused_with_its_records_and_subtree_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((cfg, managed, rt, run)) = Box::pin(ready_runtime(dir.path())).await else {
+            return;
+        };
+        let bin = managed.bin_dir.clone().unwrap();
+        // Once killed, rt stays down for the whole test (respawn in 30 s).
+        std::fs::write(bin.join("respawn-delay"), "30").unwrap();
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let rt_pid = rt.rt_pid().unwrap();
+        let owned = rt.owned_cgroup().to_path_buf();
+        let _status = rt.detach();
+        rustix::process::kill_process(Pid::from_raw(rt_pid).unwrap(), Signal::KILL).unwrap();
+        until_dead(rt_pid).await;
+        let identity = ProcFault::Identity(anchor);
+        for (what, fault, socket_gone) in [
+            ("unreadable /proc identity, stale rt.sock", identity, false),
+            (
+                "unreadable boot id, stale rt.sock",
+                ProcFault::BootId,
+                false,
+            ),
+            ("unreadable /proc identity, rt.sock missing", identity, true),
+            (
+                "unreadable boot id, rt.sock missing",
+                ProcFault::BootId,
+                true,
+            ),
+        ] {
+            if socket_gone {
+                let _gone = std::fs::remove_file(run.join("rt.sock"));
+            }
+            let err = with_proc_fault(fault, || {
+                with_adopt_wait(Duration::from_millis(600), || {
+                    ManagedRuntime::spawn(&cfg, &managed)
+                })
+            })
+            .unwrap_err();
+            assert!(
+                err.message().contains("could not establish")
+                    && err
+                        .message()
+                        .contains("Refusing to start WITHOUT touching it"),
+                "{what}: {err}"
+            );
+            assert!(alive(anchor), "{what}: nothing was signalled");
+            assert!(owned.is_dir(), "{what}: the subtree was not retired");
+            assert!(run.join(ANCHOR_STATE_FILE).exists(), "{what}: receipt kept");
+            assert!(
+                run.join(OWNED_CGROUP_STATE_FILE).exists(),
+                "{what}: record kept"
+            );
+        }
+        std::fs::remove_file(bin.join("respawn-delay")).unwrap();
         kill_group(anchor);
     }
 
