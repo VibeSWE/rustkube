@@ -82,6 +82,8 @@ fn check_seeded(
         (sha, CLUSTER_ID, t.voter, lineage)
     );
     assert_eq!(rec.voters, voters);
+    // F-098: the record binds the one seeded checkpoint file.
+    rec.verify_seeded_media(d).expect("seeded media verifies");
     let mut store = DirCheckpointStore::open_with(
         d.join("ha").join("checkpoints"),
         DirCheckpointOptions {
@@ -95,6 +97,11 @@ fn check_seeded(
     assert_eq!(meta.membership.voters(), voters);
     assert!(meta.authoritative_membership);
     assert_eq!(ck.entries, want, "the archive's exact keyspace");
+    assert!(
+        ck.meta.current_rev.get() >= rec.head_rev,
+        "the seed snapshot covers the archived head (the replica's F-098 fence)"
+    );
+    assert_eq!(rec.checkpoint.map(|(i, _)| i), Some(meta.index));
     snapshot_files(d)
 }
 

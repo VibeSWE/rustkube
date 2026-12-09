@@ -22,11 +22,18 @@
 //! from the seed's ([`check_ha_seed`], before anything is written) and renames the record
 //! to [`SEED_CONSUMED_FILE`] once the replica opened ([`consume_ha_seed`]); the
 //! single-node server refuses a seeded dir either way ([`refuse_ha_seeded_for_single`]).
+//!
+//! **F-098 (Astra rc2 #1)**: a pending record is accepted only when `ha/checkpoints/`
+//! holds exactly the checkpoint it was sealed with (index + SHA-256 of its bytes,
+//! [`HaSeedRecord::verify_seeded_media`]), so an incomplete or foreign copy is refused
+//! before anything is written or consumed; and every seeded start (pending or consumed)
+//! opens the replica with an [`rk_raft_store::ha::SeedFence`], so it never falls back to
+//! genesis on empty media or recovers another lineage.
 
 use std::io;
 use std::path::Path;
 
-use rk_raft_store::ha::lineage;
+use rk_raft_store::ha::{SeedFence, lineage};
 use rk_raft_store_snapshot::{HaSeedRecord, MANIFEST_FILE, SEED_CONSUMED_FILE, SEED_FILE};
 
 use crate::error::{ServerError, err_config, err_io};
@@ -42,23 +49,55 @@ fn present(path: &Path) -> Result<bool, ServerError> {
     }
 }
 
-/// F-060: for a data dir holding a pending [`SEED_FILE`], checks the seed against this
-/// voter (`cluster_id` of its `--cluster-id` token, `voters`, `node_id`) and returns
-/// `true`; `false` without one. Reads only.
+/// What [`check_ha_seed`] found on a seeded data dir.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HaSeedGate {
+    /// The record is still pending ([`SEED_FILE`]): consume it once the replica opened.
+    pub(crate) pending: bool,
+    /// F-098: what the replica must recover (pending and consumed alike).
+    pub(crate) fence: SeedFence,
+}
+
+/// Reads and verifies one seed record (`name`: [`SEED_FILE`] or [`SEED_CONSUMED_FILE`]).
+fn read_seed_record(
+    data_dir: &Path,
+    name: &str,
+    refuse: &dyn Fn(String) -> ServerError,
+) -> Result<HaSeedRecord, ServerError> {
+    use std::io::Read as _;
+    let path = data_dir.join(name);
+    let is_file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
+    if !is_file {
+        return Err(refuse(format!("its {name} record is not a regular file")));
+    }
+    let mut text = String::new();
+    let file = std::fs::File::open(&path)
+        .map_err(|e| refuse(format!("cannot open its {name} record: {e}")))?;
+    file.take(MAX_SEED_BYTES)
+        .read_to_string(&mut text)
+        .map_err(|e| refuse(format!("cannot read its {name} record: {e}")))?;
+    let rec = HaSeedRecord::decode(&text).map_err(|e| refuse(e.to_string()))?;
+    if rec.lineage != lineage::seeded(rec.cluster_id, &rec.voters, &rec.archive_sha256) {
+        return Err(refuse(format!("its {name} record is inconsistent")));
+    }
+    Ok(rec)
+}
+
+/// F-060 / F-098: for a seeded data dir, the gate its replica opens under; `None` for an
+/// unseeded one. A pending [`SEED_FILE`] is checked against this voter (`cluster_id` of
+/// its `--cluster-id` token, `voters`, `node_id`) and against the checkpoint it sealed
+/// ([`HaSeedRecord::verify_seeded_media`]); a consumed one (a restart: the voter set may
+/// have changed since) only needs its `ha/` replica. Reads only.
 ///
 /// # Errors
-/// A configuration error naming the mismatch (or a damaged / symlinked record).
+/// A configuration error naming the mismatch (or a damaged / symlinked record, or an
+/// incomplete / foreign checkpoint copy).
 pub(crate) fn check_ha_seed(
     data_dir: &Path,
     cluster_id: u64,
     voters: &[u64],
     node_id: u64,
-) -> Result<bool, ServerError> {
-    use std::io::Read as _;
-    let path = data_dir.join(SEED_FILE);
-    if !present(&path)? {
-        return Ok(false);
-    }
+) -> Result<Option<HaSeedGate>, ServerError> {
     let refuse = |why: String| {
         err_config(format!(
             "refusing to start HA voter {node_id} on seeded data dir {}: {why}; nothing was \
@@ -66,22 +105,23 @@ pub(crate) fn check_ha_seed(
             data_dir.display()
         ))
     };
-    let is_file = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
-    if !is_file {
-        return Err(refuse(format!(
-            "its {SEED_FILE} record is not a regular file"
-        )));
+    if !present(&data_dir.join(SEED_FILE))? {
+        if !present(&data_dir.join(SEED_CONSUMED_FILE))? {
+            return Ok(None);
+        }
+        let rec = read_seed_record(data_dir, SEED_CONSUMED_FILE, &refuse)?;
+        if !present(&data_dir.join("ha"))? {
+            return Err(refuse("its ha/ replica directory is missing".to_owned()));
+        }
+        return Ok(Some(HaSeedGate {
+            pending: false,
+            fence: SeedFence {
+                lineage: rec.lineage,
+                min_rev: rec.head_rev,
+            },
+        }));
     }
-    let mut text = String::new();
-    let file = std::fs::File::open(&path)
-        .map_err(|e| refuse(format!("cannot open its {SEED_FILE} record: {e}")))?;
-    file.take(MAX_SEED_BYTES)
-        .read_to_string(&mut text)
-        .map_err(|e| refuse(format!("cannot read its {SEED_FILE} record: {e}")))?;
-    let rec = HaSeedRecord::decode(&text).map_err(|e| refuse(e.to_string()))?;
-    if rec.lineage != lineage::seeded(rec.cluster_id, &rec.voters, &rec.archive_sha256) {
-        return Err(refuse(format!("its {SEED_FILE} record is inconsistent")));
-    }
+    let rec = read_seed_record(data_dir, SEED_FILE, &refuse)?;
     if rec.cluster_id != cluster_id {
         return Err(refuse(format!(
             "it was seeded for cluster ID {:016x}, but this voter's --cluster-id token \
@@ -104,7 +144,15 @@ pub(crate) fn check_ha_seed(
     if !present(&data_dir.join("ha"))? {
         return Err(refuse("its ha/ replica directory is missing".to_owned()));
     }
-    Ok(true)
+    rec.verify_seeded_media(data_dir)
+        .map_err(|e| refuse(e.to_string()))?;
+    Ok(Some(HaSeedGate {
+        pending: true,
+        fence: SeedFence {
+            lineage: rec.lineage,
+            min_rev: rec.head_rev,
+        },
+    }))
 }
 
 /// F-060: marks a checked seed consumed after the replica opened on it (rename +
@@ -206,11 +254,18 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ha_seed_is_checked_consumed_and_refused_for_single_node() {
+        use rk_raft_store::checkpoint::checkpoint_file_name;
         let dir = tempfile::TempDir::new().unwrap();
         let d = dir.path();
-        assert!(!check_ha_seed(d, 7, &[1, 2, 3], 1).unwrap());
+        assert_eq!(check_ha_seed(d, 7, &[1, 2, 3], 1).unwrap(), None);
         refuse_ha_seeded_for_single(d).unwrap();
+        let ck_bytes = b"seeded checkpoint bytes".to_vec();
+        let ck_sha: [u8; 32] = ring::digest::digest(&ring::digest::SHA256, &ck_bytes)
+            .as_ref()
+            .try_into()
+            .unwrap();
         let rec = HaSeedRecord {
             archive_sha256: [3; 32],
             cluster_id: 7,
@@ -218,21 +273,67 @@ mod tests {
             voter: 2,
             lineage: lineage::seeded(7, &[1, 2, 3], &[3; 32]),
             head_rev: 10,
+            checkpoint: Some((5, ck_sha)),
+        };
+        let fence = SeedFence {
+            lineage: rec.lineage,
+            min_rev: 10,
         };
         std::fs::write(d.join(SEED_FILE), rec.encode()).unwrap();
         std::fs::create_dir(d.join("ha")).unwrap();
-        let msg = |r: Result<bool, ServerError>| r.unwrap_err().to_string();
+        let msg = |r: Result<Option<HaSeedGate>, ServerError>| r.unwrap_err().to_string();
         assert!(msg(check_ha_seed(d, 8, &[1, 2, 3], 2)).contains("--cluster-id token"));
         assert!(msg(check_ha_seed(d, 7, &[1, 2, 4], 2)).contains("seeded for voters"));
         assert!(msg(check_ha_seed(d, 7, &[1, 2, 3], 1)).contains("not --node-id 1"));
-        assert!(check_ha_seed(d, 7, &[1, 2, 3], 2).unwrap());
-        assert!(refuse_ha_seeded_for_single(d).is_err());
-        consume_ha_seed(d).unwrap();
+        // F-098: the identity matches, but the media is an incomplete copy.
+        let ck_dir = d.join("ha").join("checkpoints");
+        assert!(msg(check_ha_seed(d, 7, &[1, 2, 3], 2)).contains("is missing"));
+        std::fs::create_dir(&ck_dir).unwrap();
+        let ck = ck_dir.join(checkpoint_file_name(5, false));
+        let m = msg(check_ha_seed(d, 7, &[1, 2, 3], 2));
         assert!(
-            !check_ha_seed(d, 8, &[9], 9).unwrap(),
-            "consumed: plain restart"
+            m.contains("seeded checkpoint") && m.contains("is missing"),
+            "{m}"
+        );
+        std::fs::write(&ck, ck_bytes.get(..4).unwrap()).unwrap();
+        assert!(msg(check_ha_seed(d, 7, &[1, 2, 3], 2)).contains("incomplete or foreign"));
+        std::fs::write(&ck, &ck_bytes).unwrap();
+        let extra = ck_dir.join(checkpoint_file_name(9, false));
+        std::fs::write(&extra, b"foreign").unwrap();
+        assert!(msg(check_ha_seed(d, 7, &[1, 2, 3], 2)).contains("not the seeded one"));
+        std::fs::remove_file(&extra).unwrap();
+        let v1 = HaSeedRecord {
+            checkpoint: None,
+            ..rec.clone()
+        };
+        std::fs::write(d.join(SEED_FILE), v1.encode()).unwrap();
+        assert!(msg(check_ha_seed(d, 7, &[1, 2, 3], 2)).contains("older release"));
+        std::fs::write(d.join(SEED_FILE), rec.encode()).unwrap();
+        assert!(
+            d.join(SEED_FILE).exists(),
+            "refusals never consume the record"
+        );
+        assert_eq!(
+            check_ha_seed(d, 7, &[1, 2, 3], 2).unwrap(),
+            Some(HaSeedGate {
+                pending: true,
+                fence
+            })
         );
         assert!(refuse_ha_seeded_for_single(d).is_err());
+        consume_ha_seed(d).unwrap();
+        // A restart: the voter set may have changed, the fence stays.
+        assert_eq!(
+            check_ha_seed(d, 8, &[9], 9).unwrap(),
+            Some(HaSeedGate {
+                pending: false,
+                fence
+            })
+        );
+        assert!(refuse_ha_seeded_for_single(d).is_err());
+        std::fs::rename(d.join("ha"), d.join("ha.moved")).unwrap();
+        assert!(msg(check_ha_seed(d, 7, &[1, 2, 3], 2)).contains("ha/ replica directory"));
+        std::fs::rename(d.join("ha.moved"), d.join("ha")).unwrap();
         std::fs::write(
             d.join(SEED_FILE),
             rec.encode().replace("voter=2", "voter=3"),

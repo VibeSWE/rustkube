@@ -64,7 +64,7 @@ pub use crate::ha::node::{NodeConfig, Role};
 pub use crate::ha::observe::{
     RaftObservation, RaftObserver, RoleTransition, TransitionLog, TransitionReason,
 };
-pub use crate::ha::replica::{HaConfig, Replica, Request, Response, TRANSFER_TO_BEST};
+pub use crate::ha::replica::{HaConfig, Replica, Request, Response, SeedFence, TRANSFER_TO_BEST};
 pub use crate::ha::store::{
     HaFuture, HaRaftStore, HaReadFuture, HaStatus, HaStoreConfig, ReadConsistency,
 };

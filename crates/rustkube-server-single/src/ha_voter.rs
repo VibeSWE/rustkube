@@ -658,7 +658,8 @@ fn apply_raft_timing(node: &mut NodeConfig, election_ticks: u32) {
 fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, ServerError> {
     // F-043: never create an empty `ha/` replica over a restored data dir.
     crate::restore_gate::refuse_restored_for_ha(&cfg.data_dir)?;
-    // F-060: a seeded dir opens only as the voter of the cluster it was seeded for.
+    // F-060: a seeded dir opens only as the voter of the cluster it was seeded for, and
+    // (F-098) only on the checkpoint it was sealed with, fenced against empty media.
     let seeded = crate::restore_gate::check_ha_seed(
         &cfg.data_dir,
         cfg.cluster_id(),
@@ -724,6 +725,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     ha.node.seed = election_seed(cluster_id, cfg.node_id);
     apply_raft_timing(&mut ha.node, cfg.election_ticks);
     ha.forward_writes = cfg.forward_writes;
+    ha.seed_fence = seeded.map(|g| g.fence);
     let mut store_cfg = HaStoreConfig::new(ha);
     store_cfg.tick = cfg.tick;
     store_cfg.read_consistency = ReadConsistency::Linearizable;
@@ -756,7 +758,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
             return Err(e);
         }
     }
-    if seeded {
+    if seeded.is_some_and(|g| g.pending) {
         if let Err(e) = crate::restore_gate::consume_ha_seed(&cfg.data_dir) {
             store.shutdown();
             return Err(e);

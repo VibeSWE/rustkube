@@ -7,6 +7,11 @@
 //!    KMS-encrypted Secret, accept writes, and every seed record is consumed.
 //! 3. Three voters seeded one by one with three different tokens: no leader ever, and
 //!    each logs `foreign_peer_rejected mismatch=cluster_id`.
+//!
+//! F-098 (Astra rc2 #1): an incomplete copy (the seeded checkpoint missing) and a
+//! valid-but-foreign copy (another seed's checkpoint in its place) are refused before
+//! the record is consumed or anything is written; and a consumed voter restarted on
+//! emptied checkpoint media refuses instead of starting an empty history.
 
 use rk_raft_store::RaftConfig;
 use rk_raft_store_snapshot::{
@@ -82,6 +87,39 @@ fn seed(cluster: &HaCluster, snap: &Path, token: &str, ids: &[u64]) {
     seed_ha(snap, &targets, &opts).unwrap();
 }
 
+/// Starts voter `id` with `--cluster-id TOKEN` and returns its log once it exited
+/// unsuccessfully (it must refuse).
+async fn refused_start(cluster: &HaCluster, id: u64) -> String {
+    let mut child = cluster
+        .voter_command(id, &cluster.kms_args)
+        .args(["--cluster-id", TOKEN])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = wait_exit(&mut child, Duration::from_secs(60)).await;
+    let out = child.wait_with_output().unwrap();
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!status.expect(&log).success(), "voter {id} started:\n{log}");
+    log
+}
+
+/// The `.chk` files of a data dir's `ha/checkpoints/`.
+fn checkpoint_files(data_dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(data_dir.join("ha").join("checkpoints"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "chk"))
+        .collect();
+    out.sort();
+    out
+}
+
 fn wipe(cluster: &mut HaCluster) {
     for id in [1u64, 2, 3] {
         cluster.kill_node(id);
@@ -125,6 +163,52 @@ async fn f060_seeded_voters_gate_on_identity_serve_the_archive_and_fence_foreign
         !dir.join("pki").exists(),
         "single-node PKI bootstrap ran:\n{single}"
     );
+
+    // F-098: an incomplete copy (voter 1: its seeded checkpoint is missing) and a
+    // valid-but-foreign one (voter 2: another seed's checkpoint under the same name)
+    // are refused before the record is consumed or anything is written.
+    wipe(&mut cluster);
+    seed(&cluster, &snap, TOKEN, &[1, 2, 3]);
+    let foreign_dir = scratch.path().join("foreign-2");
+    seed_ha(
+        &snap,
+        &[HaSeedTarget {
+            voter: 2,
+            data_dir: foreign_dir.clone(),
+        }],
+        &HaSeedOptions {
+            cluster_id: fnv1a_64_nonzero(b"another-token"),
+            voters: vec![1, 2, 3],
+            max_checkpoint_bytes: 1 << 30,
+            allow_volatile: true,
+            expect_sha256: None,
+        },
+    )
+    .unwrap();
+    let ours = checkpoint_files(&cluster.data_dirs[&2]);
+    let theirs = checkpoint_files(&foreign_dir);
+    assert_eq!((ours.len(), theirs.len()), (1, 1), "{ours:?} {theirs:?}");
+    let (ours, theirs) = (ours.first().unwrap(), theirs.first().unwrap());
+    assert_eq!(ours.file_name(), theirs.file_name(), "same archive index");
+    std::fs::copy(theirs, ours).unwrap();
+    for f in checkpoint_files(&cluster.data_dirs[&1]) {
+        std::fs::remove_file(f).unwrap();
+    }
+    for (id, why) in [(1u64, "is missing"), (2, "incomplete or foreign")] {
+        let log = refused_start(&cluster, id).await;
+        assert!(
+            log.contains("seeded checkpoint") && log.contains(why),
+            "voter {id}: {log}"
+        );
+        let d = &cluster.data_dirs[&id];
+        assert!(d.join(SEED_FILE).exists() && !d.join(SEED_CONSUMED_FILE).exists());
+        assert!(!d.join("admin.kubeconfig").exists(), "{log}");
+        assert_eq!(
+            std::fs::read_dir(d.join("ha").join("wal")).unwrap().count(),
+            0,
+            "voter {id} wrote its WAL before refusing"
+        );
+    }
 
     // 2. Seeded for the right token: the archive is served and the seeds are consumed.
     wipe(&mut cluster);
@@ -176,6 +260,18 @@ async fn f060_seeded_voters_gate_on_identity_serve_the_archive_and_fence_foreign
         assert!(!d.join(SEED_FILE).exists(), "voter {id} seed not consumed");
         assert!(d.join(SEED_CONSUMED_FILE).exists(), "voter {id}");
     }
+    // F-098 restart-time guard: a consumed voter whose checkpoint media was emptied
+    // refuses to start rather than electing on an empty history.
+    let victim = [1u64, 2, 3].into_iter().find(|&id| id != leader).unwrap();
+    cluster.kill_node(victim);
+    for f in std::fs::read_dir(cluster.data_dirs[&victim].join("ha").join("checkpoints")).unwrap() {
+        std::fs::remove_file(f.unwrap().path()).unwrap();
+    }
+    let log = refused_start(&cluster, victim).await;
+    assert!(
+        log.contains("no authoritative snapshot"),
+        "voter {victim}: {log}"
+    );
 
     // 3. One token per voter (seeded host by host): never a leader, and a clear log line.
     wipe(&mut cluster);
