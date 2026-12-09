@@ -89,6 +89,7 @@ pub mod server;
 pub mod service;
 pub mod shadow;
 pub mod snapshot;
+pub mod uninstall;
 
 /// Exit code of a usage error.
 pub const EXIT_USAGE: u8 = 2;
