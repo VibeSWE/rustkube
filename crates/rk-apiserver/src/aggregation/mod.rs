@@ -1718,9 +1718,17 @@ where
         }
     }
 
-    /// The storage revision of the stored local built-in metrics
-    /// `APIService` ([`is_builtin_metrics_local`]); `None` when it is absent
-    /// or anything else (external, user-owned).
+    /// The storage revision at which an external create may replace the
+    /// stored local built-in metrics `APIService` ([`is_builtin_metrics_local`]);
+    /// `None` when it is absent or anything else (external, user-owned: the
+    /// create then fails `409 AlreadyExists` as usual).
+    ///
+    /// # Errors
+    /// `409 Conflict` while the local one still has a lifecycle of its own
+    /// ([`takeover_blocked`], F-167): terminating or holding finalizers. A
+    /// replacement would hand out a new uid and drop them, bypassing
+    /// finalization; the external create is refused until it is gone or
+    /// released.
     pub(crate) async fn builtin_metrics_local_rev(&self) -> ApiResult<Option<Revision>> {
         let Some((_, entry)) = self
             .fetch_entry::<APIService>("", BUILTIN_METRICS_API_SERVICE)
@@ -1736,7 +1744,13 @@ where
             return Ok(None);
         };
         let cur = crate::pipeline::decode_stored::<APIService>(&entry)?;
-        Ok(is_builtin_metrics_local(&cur).then_some(entry.mod_rev))
+        if !is_builtin_metrics_local(&cur) {
+            return Ok(None);
+        }
+        match takeover_blocked(&cur) {
+            Some(why) => Err(takeover_refused(why)),
+            None => Ok(Some(entry.mod_rev)),
+        }
     }
 
     /// Deletes each stale automanaged `APIService` of a listing — only the
@@ -2402,6 +2416,13 @@ fn keep_first_error(first: &mut Option<ApiError>, r: ApiResult<bool>) -> bool {
 /// (`spec.service` set) that replaces a stored local built-in one in place
 /// ([`is_builtin_metrics_local`]) instead of failing `409 AlreadyExists`:
 /// the built-in steps aside for metrics-server however it is installed.
+///
+/// Adoption is explicit and lifecycle-aware (F-167): only a released local
+/// registration — not terminating, no finalizers ([`takeover_blocked`]) —
+/// is replaced, at the exact revision it was checked at, so the swap is a
+/// delete-and-create with nothing left to finalize. The external object
+/// never inherits the local one's identity: it gets its own uid, creation
+/// time and labels.
 pub(crate) fn builtin_metrics_takeover(a: &APIService) -> bool {
     a.metadata.name == BUILTIN_METRICS_API_SERVICE && a.spec.service.is_some()
 }
@@ -2416,6 +2437,39 @@ pub(crate) fn is_builtin_metrics_local(a: &APIService) -> bool {
         && a.spec.service.is_none()
 }
 
+/// Why the stored local built-in metrics `APIService` `a` may not be
+/// replaced by an external create yet (F-167): it is terminating, or a
+/// finalizer still holds it. `None`: it is released and replaceable.
+pub(crate) fn takeover_blocked(a: &APIService) -> Option<String> {
+    let m = &a.metadata;
+    if m.deletion_timestamp.is_some() {
+        Some(
+            "it is being deleted (metadata.deletionTimestamp is set): create the external one \
+             once it is gone"
+                .to_owned(),
+        )
+    } else if m.finalizers.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "it still has finalizers {:?}: create the external one once they are removed",
+            m.finalizers
+        ))
+    }
+}
+
+/// `409 Conflict`: the local built-in metrics `APIService` is not
+/// released ([`takeover_blocked`]).
+#[cold]
+#[inline(never)]
+fn takeover_refused(why: String) -> ApiError {
+    ApiError::conflict(
+        crate::pipeline::qr::<APIService>(),
+        BUILTIN_METRICS_API_SERVICE,
+        &format!("the built-in metrics APIService cannot be replaced yet: {why}"),
+    )
+}
+
 /// The automanaged label value of `a`.
 fn automanaged(a: &APIService) -> Option<&str> {
     a.metadata
@@ -2425,6 +2479,8 @@ fn automanaged(a: &APIService) -> Option<&str> {
         .map(String::as_str)
 }
 
+#[cfg(test)]
+mod takeover_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2837,7 +2893,7 @@ mod tests {
 
     /// The external metrics-server `v1beta1.metrics.k8s.io` of a stock
     /// manifest / Helm chart (`spec.service` set, its own labels).
-    fn external_metrics_api_service() -> APIService {
+    pub(super) fn external_metrics_api_service() -> APIService {
         let mut a = APIService::default();
         a.metadata.name = BUILTIN_METRICS_API_SERVICE.to_owned();
         a.metadata.labels = Some(BTreeMap::from([(
