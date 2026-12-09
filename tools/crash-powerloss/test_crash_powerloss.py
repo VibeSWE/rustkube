@@ -2081,6 +2081,28 @@ def is_wal_corruption_line(line: str) -> bool:
     return bool(_WAL_CONTEXT_RE.search(line) and _WAL_CORRUPT_DIAG_RE.search(line))
 
 
+# UX part 1 S1 (diagnose.rs render_text): a startup error is `error: <action>: <message>` followed by indented
+# `  code:  <id>`, `  cause: ...`, `  fix:   ...` lines. Those belong to the error line above them; they are not a
+# later diagnostic. rc2 cpl-a2 midfile: the WAL refusal was correct but `code:  storage` became the "terminating"
+# line and was rejected as non-WAL.
+_STRUCTURED_TRAILER_RE = re.compile(r"^ {2}(?:code|cause|fix):\s")
+
+
+def _drop_structured_trailers(raw_lines: list[str]) -> list[str]:
+    """Remove `  code:` / `  cause:` / `  fix:` lines that directly follow a fatal line (or another such line)."""
+    out: list[str] = []
+    attached = False
+    for ln in raw_lines:
+        if not ln.strip():
+            out.append(ln)
+            continue
+        if attached and _STRUCTURED_TRAILER_RE.match(ln):
+            continue
+        attached = diagnostic_severity(ln.strip()) == "fatal"
+        out.append(ln)
+    return out
+
+
 def validate_wal_corruption_refusal(rc: int | None, log_text: str) -> tuple[bool, str]:
     """Require a non-signal non-zero exit whose TERMINATING diagnostic attributes the refusal to WAL corruption.
 
@@ -2099,7 +2121,7 @@ def validate_wal_corruption_refusal(rc: int | None, log_text: str) -> tuple[bool
     if rc < 0:
         return False, f"signal-death-{-rc}"
     non_wal = (False, f"non-wal-refusal-exit-{rc}")
-    lines = [ln.strip() for ln in log_text.splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in _drop_structured_trailers(log_text.splitlines()) if ln.strip()]
     sev = [diagnostic_severity(ln) for ln in lines]
     terminal_idx = [i for i, s in enumerate(sev) if s != "nonfatal"]
     if not terminal_idx:

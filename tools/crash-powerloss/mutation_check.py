@@ -25,6 +25,12 @@ T = "test_unit."
 
 # (name, [(old, new), ...], [test ids])
 MUTANTS: list[tuple[str, list[tuple[str, str]], list[str]]] = [
+    ("structured-trailer-ignored",
+     [("        if attached and _STRUCTURED_TRAILER_RE.match(ln):\n            continue\n", "")],
+     [T + "TestVerdicts.test_wal_refusal_structured_trailer"]),
+    ("structured-trailer-dropped-anywhere",
+     [("        if attached and _STRUCTURED_TRAILER_RE.match(ln):", "        if _STRUCTURED_TRAILER_RE.match(ln):")],
+     [T + "TestVerdicts.test_wal_refusal_structured_trailer"]),
     ("coredns-addon-left-on",
      [('        "--no-coredns",\n        *extra,', '        *extra,')],
      [T + "TestRealRuntimeGateMode.test_server_argv_runtime_modes"]),
