@@ -246,11 +246,17 @@ jobs:
           PROCS: ${{ inputs.procs || '4' }}
         run: |
           set -uo pipefail
+          focus=$(cat "dl/e2e-ext-plan/$SHARD.focus")
+          # An empty --focus would make nightly-2n.sh run every spec.
+          [ -n "$focus" ] || { echo "::error::empty focus for $SHARD"; exit 1; }
+          rc=0
           bash tools/nightly-conformance/nightly-2n.sh --server-node rkA --agent-node rkB \
-            --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$SHA" --procs "$PROCS" --no-rerun \
-            --focus "$(cat "dl/e2e-ext-plan/$SHARD.focus")"
-          # The harness's own verdict counts [Conformance] specs only; this shard's result is its JUnit.
-          echo "nightly-2n.sh exit $? (informational here)"
+            --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$SHA" --procs "$PROCS" --no-rerun --focus "$focus" || rc=$?
+          # The harness verdict counts [Conformance] specs only (a shard of other specs reads as
+          # INCOMPLETE / exit 6), so it is informational here: the shard's result is its JUnit,
+          # which the next step requires. Exit 4 (setup / cluster-up failure) still fails the job.
+          echo "nightly-2n.sh exit $rc"
+          [ "$rc" != 4 ] || exit 4
 
       - name: Collect results
         if: always()
