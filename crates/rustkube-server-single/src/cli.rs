@@ -302,10 +302,6 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
                                HA controller/scheduler Lease retry period ms (default: 2000)
   --client-bind-addr <ADDR>    (`--ha-voter` only) Loopback-only HTTP KV API (default: 127.0.0.1:2379)
   --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
-  --fault-wal-stall-file <PATH>
-                               Chaos hook: durable WAL writes block while PATH exists
-  --fault-rbac-publish-delay-ms <N>
-                               Chaos hook: HA RBAC syncer publishes snapshots N ms late
   --config <FILE>              Read flags from a YAML file (keys are flag names without --;
                                default: RUSTKUBE_CONFIG, else /etc/rustkube/config.yaml if
                                present); command-line flags override it
@@ -327,13 +323,43 @@ CRI runtime (opt-in `cri` build):
                                CRI runtime (default: /run/rustkube/cri-staging)
 ";
 
-/// Every `--flag` named in [`USAGE`] (plus [`CRI_USAGE`] in a `cri` build),
-/// in order of first appearance.
+/// Extra usage of a test build with the `ha-fault-hooks` feature (F-170): HA
+/// fault-injection controls that a release build does not parse at all.
+#[cfg(feature = "ha-fault-hooks")]
+pub const FAULT_USAGE: &str = "\
+HA fault injection (test-only `ha-fault-hooks` build):
+  --fault-rbac-publish-delay-ms <N>
+                               HA RBAC syncer publishes snapshots N ms late
+";
+
+#[cfg(feature = "cri")]
+const CRI_TEXT: &str = CRI_USAGE;
+#[cfg(not(feature = "cri"))]
+const CRI_TEXT: &str = "";
+#[cfg(feature = "ha-fault-hooks")]
+const FAULT_TEXT: &str = FAULT_USAGE;
+#[cfg(not(feature = "ha-fault-hooks"))]
+const FAULT_TEXT: &str = "";
+
+/// Accepted but never listed by `--help` (F-170, accepted by design for the
+/// `test-ha-chaos` gate, which must qualify on the release binary):
+/// `--fault-wal-stall-file <PATH>` makes every durable WAL write of an HA voter
+/// block while `<PATH>` exists. It is refused unless `<PATH>` is inside the
+/// node's data dir (outside its `ha/` store), and a voter started with it logs
+/// a `WARN ha fault_injection_enabled` line naming the flag.
+pub const HIDDEN_FLAGS: &[&str] = &["--fault-wal-stall-file"];
+
+/// Every `--flag` the parser accepts: [`documented_flags`] plus [`HIDDEN_FLAGS`].
 fn known_flags() -> Vec<&'static str> {
-    #[cfg(feature = "cri")]
-    let texts = [USAGE, CRI_USAGE];
-    #[cfg(not(feature = "cri"))]
-    let texts = [USAGE];
+    let mut out = documented_flags();
+    out.extend(HIDDEN_FLAGS.iter().copied().filter(|f| !out.contains(f)));
+    out
+}
+
+/// Every `--flag` named in [`USAGE`] (plus [`CRI_USAGE`] in a `cri` build and
+/// [`FAULT_USAGE`] in an `ha-fault-hooks` build), in order of first appearance.
+fn documented_flags() -> Vec<&'static str> {
+    let texts = [USAGE, CRI_TEXT, FAULT_TEXT];
     let mut out: Vec<&'static str> = Vec::new();
     for text in texts {
         for (start, _) in text.match_indices("--") {
@@ -382,7 +408,8 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// nearest within a typo budget), for "did you mean" hints.
 #[must_use]
 pub fn suggest_flag(flag: &str) -> Option<&'static str> {
-    let known = known_flags();
+    // Hidden fault controls are never suggested (F-170).
+    let known = documented_flags();
     let prefixed: Vec<&'static str> = known
         .iter()
         .copied()
@@ -843,6 +870,8 @@ fn apply_ha_cluster_flag(
             state.ha_touched = true;
             state.ha_cfg.fault_wal_stall_file = Some(PathBuf::from(value));
         }
+        // F-170: a test-only fault control; a release build rejects the flag.
+        #[cfg(feature = "ha-fault-hooks")]
         "--fault-rbac-publish-delay-ms" => {
             state.ha_touched = true;
             state.ha_cfg.fault_rbac_publish_delay =
@@ -3479,10 +3508,14 @@ mod tests {
             other => panic!("expected RunSingleNode (HA control plane), got {other:?}"),
         };
         assert_eq!(delay(&[]), None);
+        // F-170: test-only; a release build does not parse it.
+        #[cfg(feature = "ha-fault-hooks")]
         assert_eq!(
             delay(&["--fault-rbac-publish-delay-ms", "1500"]),
             Some(std::time::Duration::from_millis(1500))
         );
+        #[cfg(not(feature = "ha-fault-hooks"))]
+        assert!(cluster(&["--fault-rbac-publish-delay-ms", "1500"]).is_err());
         assert_eq!(cluster_ticks(&["--raft-election-ticks=3"]), 3);
         assert_eq!(voter_ticks(&["--raft-election-ticks=600"]), 600);
         for bad in ["0", "1", "2", "601", "abc"] {

@@ -590,7 +590,9 @@ class Cluster:
             self.voters[i] = Voter(
                 node_id=i, raft_port=free_port(), client_port=free_port(),
                 data_dir=work / f"node-{i}", log_path=work / f"node-{i}.log",
-                stall_file=work / f"node-{i}.wal-stall")
+                # F-170: the release binary accepts the stall control only inside
+                # the voter's data dir (outside its ha/ store).
+                stall_file=work / f"node-{i}" / "fault-wal-stall")
         self.links: dict[tuple[int, int], Any] = {}
 
     # -- lifecycle
