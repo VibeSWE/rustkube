@@ -19,8 +19,9 @@
 //!   `RTAX_MTU=1280` keeping pod `veth` at 1500+GSO/GRO, plus optional
 //!   plugin-config clamping and explicit rejection of `flannel host-gw` over
 //!   L3 TUN interfaces).
-//! * **VXLAN overlay netlink** ([`overlay`]: the `vxlan` device and link dumps),
-//!   byte-for-byte the requests `iproute2` sends.
+//! * **VXLAN overlay netlink** ([`overlay`]: `vxlan` device, permanent neighbour and
+//!   `self` FDB entries, onlink routes with a preferred source, source policy rules,
+//!   link / neighbour / rule dumps), byte-for-byte the requests `iproute2` sends.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
