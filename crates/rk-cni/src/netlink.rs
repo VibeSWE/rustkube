@@ -63,7 +63,7 @@ pub(crate) const IFLA_MTU: u16 = 4;
 // Routing constants.
 pub(crate) const RTN_UNICAST: u8 = 1;
 pub(crate) const RT_SCOPE_UNIVERSE: u8 = 0;
-const RT_SCOPE_NOWHERE: u8 = 255;
+pub(crate) const RT_SCOPE_NOWHERE: u8 = 255;
 pub(crate) const RT_TABLE_MAIN: u8 = 254;
 const RT_TABLE_UNSPEC: u8 = 0;
 
