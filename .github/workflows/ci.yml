@@ -35,7 +35,8 @@ jobs:
     runs-on: ubuntu-latest
     # A cold rust-cache build of the 80+ crate workspace takes >10 min on a hosted runner
     # (rustkube-server-single alone ~5 min); the in-script budget below still applies to warm runs.
-    timeout-minutes: 30
+    # Wave 5 outgrew 30 min: the PR #16 run was cancelled at 30 min, still building.
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
