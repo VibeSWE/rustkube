@@ -100,7 +100,7 @@ where
                 .iter()
                 .filter(|r| r.aggregation_rule.is_some())
                 .map(|r| ObjectKey::cluster(&r.metadata.name))
-                .collect()
+                .collect::<Vec<_>>()
         });
         Ok(ctrl)
     }
