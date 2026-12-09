@@ -4124,169 +4124,151 @@ mod tests {
         assert!(mixed.contains(&custom_pc_list));
     }
 
-    #[test]
-    fn coredns_addon_authorizer_allows_only_the_named_addon_objects() {
-        let authz = CorednsAddonAuthorizer;
+    /// `(verb, api_group, resource, subresource, namespace, name)`.
+    type CorednsReq = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    );
+
+    fn coredns_allows(identity: &Identity, req: CorednsReq) -> bool {
+        let (verb, api_group, resource, subresource, namespace, name) = req;
+        CorednsAddonAuthorizer.authorize(&AuthzAttributes {
+            identity,
+            verb,
+            resource_request: true,
+            api_group,
+            api_version: "",
+            resource,
+            subresource,
+            namespace,
+            name,
+            path: "",
+            field_selector: "",
+            label_selector: "",
+        }) == ApiDecision::Allow
+    }
+
+    /// Each case is `(as_admin, expected_allow, request)`; `as_admin: false`
+    /// is the bootstrap identity.
+    fn assert_coredns_cases(cases: &[(bool, bool, CorednsReq)]) {
         let boot = bootstrap_identity();
         let admin = Identity::default();
-        let allowed = |identity: &Identity,
-                       verb: &str,
-                       api_group: &str,
-                       resource: &str,
-                       subresource: &str,
-                       namespace: &str,
-                       name: &str| {
-            authz.authorize(&AuthzAttributes {
-                identity,
-                verb,
-                resource_request: true,
-                api_group,
-                api_version: "",
-                resource,
-                subresource,
-                namespace,
-                name,
-                path: "",
-                field_selector: "",
-                label_selector: "",
-            }) == ApiDecision::Allow
-        };
-        let ns = [
+        for &(as_admin, want, req) in cases {
+            let who = if as_admin { &admin } else { &boot };
+            assert_eq!(coredns_allows(who, req), want, "admin={as_admin} {req:?}");
+        }
+    }
+
+    #[test]
+    fn coredns_addon_authorizer_allows_only_the_named_kube_system_objects() {
+        let mut cases = Vec::new();
+        for (g, r, n) in [
             ("", "serviceaccounts", "coredns"),
             ("", "configmaps", "coredns"),
             ("apps", "deployments", "coredns"),
             ("", "services", "kube-dns"),
-        ];
-        for (g, r, n) in ns {
+        ] {
             for verb in ["get", "create"] {
-                assert!(
-                    allowed(&boot, verb, g, r, "", "kube-system", n),
-                    "{verb} {r}"
-                );
-                assert!(
-                    !allowed(&admin, verb, g, r, "", "kube-system", n),
-                    "{verb} {r}"
-                );
-                assert!(!allowed(&boot, verb, g, r, "", "default", n), "{verb} {r}");
-                assert!(!allowed(&boot, verb, g, r, "", "kube-system", "other"));
-                assert!(!allowed(&boot, verb, g, r, "status", "kube-system", n));
+                cases.extend([
+                    (false, true, (verb, g, r, "", "kube-system", n)),
+                    (true, false, (verb, g, r, "", "kube-system", n)),
+                    (false, false, (verb, g, r, "", "default", n)),
+                    (false, false, (verb, g, r, "", "kube-system", "other")),
+                    (false, false, (verb, g, r, "status", "kube-system", n)),
+                ]);
             }
-            assert!(allowed(&boot, "create", g, r, "", "kube-system", ""));
-            assert!(!allowed(&boot, "create", g, r, "", "default", ""));
+            cases.push((false, true, ("create", g, r, "", "kube-system", "")));
+            cases.push((false, false, ("create", g, r, "", "default", "")));
             for verb in ["update", "patch", "delete", "list", "watch", "escalate"] {
-                assert!(
-                    !allowed(&boot, verb, g, r, "", "kube-system", n),
-                    "{verb} {r}"
-                );
+                cases.push((false, false, (verb, g, r, "", "kube-system", n)));
             }
         }
         // `deployments` only in `apps`; no other kube-system resource.
-        assert!(!allowed(
-            &boot,
-            "create",
-            "",
-            "deployments",
-            "",
-            "kube-system",
-            "coredns"
-        ));
-        assert!(!allowed(
-            &boot,
-            "get",
-            "",
-            "secrets",
-            "",
-            "kube-system",
-            "coredns"
-        ));
-        assert!(!allowed(
-            &boot,
-            "get",
-            "",
-            "pods",
-            "",
-            "kube-system",
-            "coredns"
-        ));
-        let rbac = "rbac.authorization.k8s.io";
+        cases.extend([
+            (
+                false,
+                false,
+                ("create", "", "deployments", "", "kube-system", "coredns"),
+            ),
+            (
+                false,
+                false,
+                ("get", "", "secrets", "", "kube-system", "coredns"),
+            ),
+            (
+                false,
+                false,
+                ("get", "", "pods", "", "kube-system", "coredns"),
+            ),
+        ]);
+        assert_coredns_cases(&cases);
+    }
+
+    #[test]
+    fn coredns_addon_authorizer_allows_only_the_named_cluster_rbac() {
+        const RBAC: &str = "rbac.authorization.k8s.io";
+        let mut cases = Vec::new();
         for r in ["clusterroles", "clusterrolebindings"] {
             for verb in ["get", "create", "update"] {
-                assert!(allowed(&boot, verb, rbac, r, "", "", "system:coredns"));
-                assert!(!allowed(&boot, verb, rbac, r, "", "", "cluster-admin"));
-                assert!(!allowed(&admin, verb, rbac, r, "", "", "system:coredns"));
-                assert!(!allowed(
-                    &boot,
-                    verb,
-                    rbac,
-                    r,
-                    "",
-                    "kube-system",
-                    "system:coredns"
-                ));
+                cases.extend([
+                    (false, true, (verb, RBAC, r, "", "", "system:coredns")),
+                    (false, false, (verb, RBAC, r, "", "", "cluster-admin")),
+                    (true, false, (verb, RBAC, r, "", "", "system:coredns")),
+                    (
+                        false,
+                        false,
+                        (verb, RBAC, r, "", "kube-system", "system:coredns"),
+                    ),
+                ]);
             }
             // Never an unnamed (collection POST) RBAC create.
-            assert!(!allowed(&boot, "create", rbac, r, "", "", ""));
+            cases.push((false, false, ("create", RBAC, r, "", "", "")));
             for verb in ["patch", "delete", "list", "watch"] {
-                assert!(!allowed(&boot, verb, rbac, r, "", "", "system:coredns"));
+                cases.push((false, false, (verb, RBAC, r, "", "", "system:coredns")));
             }
         }
         for verb in ["bind", "escalate"] {
-            assert!(allowed(
-                &boot,
-                verb,
-                rbac,
-                "clusterroles",
-                "",
-                "",
-                "system:coredns"
-            ));
-            assert!(!allowed(&boot, verb, rbac, "clusterroles", "", "", ""));
-            assert!(!allowed(
-                &boot,
-                verb,
-                rbac,
-                "clusterroles",
-                "",
-                "",
-                "cluster-admin"
-            ));
-            assert!(!allowed(
-                &boot,
-                verb,
-                rbac,
-                "roles",
-                "",
-                "kube-system",
-                "system:coredns"
-            ));
-            assert!(!allowed(
-                &boot,
-                verb,
-                rbac,
-                "clusterrolebindings",
-                "",
-                "",
-                "system:coredns"
-            ));
+            cases.extend([
+                (
+                    false,
+                    true,
+                    (verb, RBAC, "clusterroles", "", "", "system:coredns"),
+                ),
+                (false, false, (verb, RBAC, "clusterroles", "", "", "")),
+                (
+                    false,
+                    false,
+                    (verb, RBAC, "clusterroles", "", "", "cluster-admin"),
+                ),
+                (
+                    false,
+                    false,
+                    (verb, RBAC, "roles", "", "kube-system", "system:coredns"),
+                ),
+                (
+                    false,
+                    false,
+                    (verb, RBAC, "clusterrolebindings", "", "", "system:coredns"),
+                ),
+            ]);
         }
-        assert!(!allowed(
-            &boot,
-            "create",
-            rbac,
-            "roles",
-            "",
-            "kube-system",
-            ""
-        ));
-        assert!(!allowed(
-            &boot,
-            "create",
-            rbac,
-            "rolebindings",
-            "",
-            "kube-system",
-            ""
-        ));
+        cases.extend([
+            (
+                false,
+                false,
+                ("create", RBAC, "roles", "", "kube-system", ""),
+            ),
+            (
+                false,
+                false,
+                ("create", RBAC, "rolebindings", "", "kube-system", ""),
+            ),
+        ]);
+        assert_coredns_cases(&cases);
     }
 
     #[test]

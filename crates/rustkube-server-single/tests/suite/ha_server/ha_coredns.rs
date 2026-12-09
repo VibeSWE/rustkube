@@ -185,7 +185,7 @@ async fn hand_over(hs: &[Voter], to: usize) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ha_elected_controller_manager_reconciles_coredns_once_and_on_takeover() {
     let root = TempDir::new().unwrap();
-    let hs = boot(root.path(), true).await;
+    let hs = Box::pin(boot(root.path(), true)).await;
     let first = leading(&hs).unwrap();
 
     let dep = until_present(&hs[0], "", "first term").await;
@@ -232,7 +232,7 @@ async fn ha_elected_controller_manager_reconciles_coredns_once_and_on_takeover()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ha_no_coredns_opt_out_creates_nothing() {
     let root = TempDir::new().unwrap();
-    let hs = boot(root.path(), false).await;
+    let hs = Box::pin(boot(root.path(), false)).await;
     // Well past a term's reconcile (it is the first term task).
     tokio::time::sleep(Duration::from_secs(3)).await;
     for path in [DEP, SVC, ROLE] {
