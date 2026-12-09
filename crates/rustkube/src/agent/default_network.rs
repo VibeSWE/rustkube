@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use rk_client_remote::RemoteClient;
 use rk_informer::ShutdownSignal;
 use rustkube_server_single::default_cni::{self, PLUGIN_PACKAGES, Plan};
-use rustkube_server_single::node_network::{self, Masquerade, NodeNetworkConfig};
+use rustkube_server_single::node_network;
 use tokio::task::JoinHandle;
 
 use super::{AgentConfig, AgentRuntime};
@@ -99,19 +99,11 @@ pub(super) fn spawn(
     }
     // F-140: `start_agent` refuses a managed network without a policy.
     let policy = cfg.pod_network?;
+    // F-158: every pass quiesces new pod allocations while this Node has
+    // no valid range (deleted, podCIDR cleared, collision).
     Some(tokio::spawn(Box::pin(node_network::run(
         client.clone(),
-        NodeNetworkConfig {
-            node_name: cfg.node_name.clone(),
-            data_dir: cfg.data_dir.clone(),
-            write_conflist: true,
-            routes: true,
-            // The trusted cluster range (F-126/F-140): a Node object cannot
-            // widen or narrow what is masqueraded.
-            masquerade: Masquerade::Cluster(policy.cluster),
-            pod_network: Some(policy),
-            component: "rustkube-agent",
-        },
+        node_network::worker_config(&cfg.node_name, cfg.data_dir.clone(), policy),
         shutdown,
     ))))
 }

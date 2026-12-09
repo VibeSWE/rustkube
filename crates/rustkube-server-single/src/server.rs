@@ -1619,11 +1619,24 @@ where
                     .await;
                 return Err(e);
             }
+            // F-158: fail closed: a stale default config that cannot be
+            // removed would keep handing out the invalid range.
             let local_pod_cidr =
-                if quiesce_invalid_local_claim(&config, &node_ipam, local_pod_cidr.as_deref()) {
-                    None
-                } else {
-                    local_pod_cidr
+                match quiesce_invalid_local_claim(&config, &node_ipam, local_pod_cidr.as_deref()) {
+                    Ok(true) => None,
+                    Ok(false) => local_pod_cidr,
+                    Err(e) => {
+                        let _teardown = Box::pin(addons.stop()).await;
+                        cleanup_bg_and_listeners(
+                            bg_shutdown,
+                            bg_tasks,
+                            api_https,
+                            metrics_https,
+                            store,
+                        )
+                        .await;
+                        return Err(e);
+                    }
                 };
             let (kubelet, kubelet_endpoint) = match build_kubelet(
                 &config,
@@ -1683,22 +1696,15 @@ where
             );
             // The default pod network: keep the pod egress masquerade and,
             // with joined workers, route their podCIDRs via their
-            // InternalIPs (`crate::node_network`).
+            // InternalIPs (`crate::node_network`); F-158: every pass
+            // quiesces new allocations once the startup claim is lost.
             if matches!(
                 crate::default_cni::plan(&config),
                 crate::default_cni::Plan::Write(_)
             ) {
                 bg_tasks.push(tokio::spawn(Box::pin(crate::node_network::run(
                     loopback.clone(),
-                    crate::node_network::NodeNetworkConfig {
-                        node_name: config.node_name.clone(),
-                        data_dir: config.data_dir.clone(),
-                        write_conflist: false,
-                        routes: config.agent_join.is_some(),
-                        masquerade: crate::node_network::Masquerade::Cluster(config.pod_cidr),
-                        pod_network: config.node_cidr_policy().ok(),
-                        component: "rustkube-server",
-                    },
+                    crate::node_network::embedded_config(&config, local_pod_cidr.as_deref()),
                     bg_shutdown.signal(),
                 ))));
             }
@@ -4622,16 +4628,20 @@ where
 
 /// F-141: the claim the local default CNI config may hand out addresses
 /// from. A claim outside the cluster pod CIDR or overlapping another
-/// Node's is withheld (`true`: the caller passes no claim to the kubelet)
-/// and our persisted default config removed, so no new pod gets an
-/// address from it (running pods keep theirs).
+/// Node's is withheld (`Ok(true)`: the caller passes no claim to the
+/// kubelet) and our persisted default config removed, so no new pod gets
+/// an address from it (running pods keep theirs).
+///
+/// # Errors
+/// F-158: the removal failed (fail closed: startup must not go on with a
+/// stale config still handing out the invalid range).
 fn quiesce_invalid_local_claim(
     config: &ServerConfig,
     ipam: &SharedIpam,
     claim: Option<&str>,
-) -> bool {
+) -> Result<bool, ServerError> {
     let Some(why) = ipam.with(|a| a.claim_problem(&config.node_name)) else {
-        return false;
+        return Ok(false);
     };
     let removed = crate::default_cni::remove_owned(&crate::default_cni::conf_dir(&config.data_dir));
     log::error(
@@ -4645,7 +4655,7 @@ fn quiesce_invalid_local_claim(
             log::quote_value(&format!("{removed:?}")),
         ),
     );
-    true
+    removed.map(|_removed| true)
 }
 
 /// Builds the kubelet and starts its HTTPS endpoint (streams reach the same
@@ -5313,5 +5323,47 @@ mod wal_open_log_tests {
         assert!(report.wal_store.is_none());
         let line = wal_open_detail(&report);
         assert!(line.starts_with("checkpoint=none replayed=0 "), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod local_claim_quiesce_tests {
+    use super::*;
+    use crate::default_cni::{FILE_NAME, conf_dir, render, write_owned};
+
+    #[test]
+    fn startup_quiesce_fails_closed_when_the_stale_config_cannot_be_removed() {
+        // F-158: a colliding local claim is withheld and our stale default
+        // config removed; when the removal fails, startup stops instead of
+        // starting the kubelet over the stale config.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut config = ServerConfig::for_tests(tmp.path());
+        config.node_name = "cp".to_owned();
+        let ipam = SharedIpam::for_config(&config);
+        let claim = "10.244.0.0/24";
+        ipam.with(|a| {
+            a.observe("cp", claim);
+        });
+        assert_eq!(
+            quiesce_invalid_local_claim(&config, &ipam, Some(claim)).ok(),
+            Some(false),
+            "a valid claim is kept"
+        );
+        ipam.with(|a| {
+            a.observe("w1", claim);
+        });
+        let dir = conf_dir(&config.data_dir);
+        assert!(write_owned(&dir, &render(&config.data_dir, claim)).is_ok());
+        assert_eq!(
+            quiesce_invalid_local_claim(&config, &ipam, Some(claim)).ok(),
+            Some(true)
+        );
+        assert!(!dir.join(FILE_NAME).exists());
+        // Unremovable (a directory in its place): an error, not a pass.
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let err = quiesce_invalid_local_claim(&config, &ipam, Some(claim))
+            .err()
+            .unwrap_or_else(|| panic!("a failed quiesce must fail startup"));
+        assert!(err.to_string().contains(FILE_NAME), "{err}");
     }
 }

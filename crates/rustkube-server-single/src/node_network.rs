@@ -37,6 +37,11 @@
 //! gets no conflist; the masquerade rule covers the cluster range only. A
 //! Node object therefore cannot steer routes to unrelated traffic.
 //!
+//! F-158: losing that range later (the Node deleted, its podCIDR cleared,
+//! a collision with another Node) quiesces new pod allocations on every
+//! pass, on workers and the server's embedded node alike
+//! ([`ConflistMode`]).
+//!
 //! A user-supplied CNI config always wins: then this never runs (no config,
 //! no routes).
 
@@ -337,6 +342,44 @@ pub fn own_block_problem(
     if let Some(why) = outside_policy(own, policy) {
         return Some(format!("spec.podCIDR {own} {why}"));
     }
+    overlap_problem(node, own, peers)
+}
+
+/// F-158: [`own_block_problem`] for the server's embedded node
+/// ([`ConflistMode::Pinned`]): only the range claimed (and validated) at
+/// startup may be handed out, still inside the cluster pod network and
+/// overlapping no other Node's podCIDR. A pre-IPAM multi-block claim
+/// (F-131) stays allowed, as at startup.
+#[must_use]
+pub fn pinned_block_problem(
+    node: &str,
+    own_cidr: &str,
+    claim: Option<&str>,
+    policy: Option<NodeCidrPolicy>,
+    peers: &[PeerNode],
+) -> Option<String> {
+    let Some(claim) = claim else {
+        return Some("the local pod CIDR claim was withheld at startup".to_owned());
+    };
+    if own_cidr != claim {
+        return Some(format!(
+            "spec.podCIDR {own_cidr:?} is not the range {claim} this server claimed at startup"
+        ));
+    }
+    let Some(own) = parse_pod_cidr(own_cidr) else {
+        return Some(format!("spec.podCIDR {own_cidr:?} is not an IPv4 CIDR"));
+    };
+    if let Some(p) = policy.filter(|p| !p.cluster.contains_cidr(own)) {
+        return Some(format!(
+            "spec.podCIDR {own} is outside the cluster pod network {}",
+            p.cluster
+        ));
+    }
+    overlap_problem(node, own, peers)
+}
+
+/// Other Nodes whose podCIDR (valid or not) overlaps `own`.
+fn overlap_problem(node: &str, own: Ipv4Cidr, peers: &[PeerNode]) -> Option<String> {
     let others: Vec<&str> = peers
         .iter()
         .filter(|p| p.name != node)
@@ -447,12 +490,72 @@ pub fn route_only_config(cfg: &ServerConfig) -> NodeNetworkConfig {
     NodeNetworkConfig {
         node_name: String::new(),
         data_dir: cfg.data_dir.clone(),
-        write_conflist: false,
+        conflist: ConflistMode::Off,
         routes: true,
         masquerade: Masquerade::Off,
         pod_network: cfg.node_cidr_policy().ok(),
         component: "rustkube-server",
     }
+}
+
+/// [`NodeNetworkConfig`] of the server's embedded node on the default
+/// network: `claim` is what startup validated and wrote the conflist over
+/// (`None`: withheld, [`ConflistMode::Pinned`]).
+#[must_use]
+pub fn embedded_config(cfg: &ServerConfig, claim: Option<&str>) -> NodeNetworkConfig {
+    NodeNetworkConfig {
+        node_name: cfg.node_name.clone(),
+        data_dir: cfg.data_dir.clone(),
+        conflist: ConflistMode::Pinned(claim.map(str::to_owned)),
+        routes: cfg.agent_join.is_some(),
+        masquerade: Masquerade::Cluster(cfg.pod_cidr),
+        pod_network: cfg.node_cidr_policy().ok(),
+        component: "rustkube-server",
+    }
+}
+
+/// [`NodeNetworkConfig`] of a `rustkube agent` worker on the default
+/// network, under the trusted pod network `policy` (F-126/F-140: a Node
+/// object can neither widen nor narrow what is masqueraded).
+#[must_use]
+pub fn worker_config(
+    node_name: &str,
+    data_dir: PathBuf,
+    policy: NodeCidrPolicy,
+) -> NodeNetworkConfig {
+    NodeNetworkConfig {
+        node_name: node_name.to_owned(),
+        data_dir,
+        conflist: ConflistMode::Follow,
+        routes: true,
+        masquerade: Masquerade::Cluster(policy.cluster),
+        pod_network: Some(policy),
+        component: "rustkube-agent",
+    }
+}
+
+/// What [`run`] does with this node's default conflist.
+///
+/// F-158: in every mode but [`Self::Off`], EVERY pass quiesces new CNI ADDs
+/// (removes our marked conflist, [`remove_owned`]) while this node has no
+/// valid range of its own: its Node deleted or `spec.podCIDR` cleared (an
+/// empty range), a range outside the trusted policy, or one colliding with
+/// another Node's. Running pods keep their addresses and are torn down from
+/// the CNI journal's recorded config and the host-local leases, which are
+/// never touched. A failed removal is reported and retried every few
+/// seconds (never followed by a write).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConflistMode {
+    /// Never touched (route-only peers: no Node, no pods).
+    Off,
+    /// Written over the Node's `spec.podCIDR` whenever it is a valid own
+    /// block ([`own_block_problem`]; workers).
+    Follow,
+    /// The server's embedded node: startup wrote the conflist over this
+    /// claim (`None`: withheld); only that exact range is ever (re)written
+    /// ([`pinned_block_problem`]), anything else quiesces until a restart
+    /// re-claims.
+    Pinned(Option<String>),
 }
 
 /// What [`run`] does on this node.
@@ -463,9 +566,8 @@ pub struct NodeNetworkConfig {
     /// Its state root (`<data-dir>/cni/net.d` gets the conflist,
     /// `<data-dir>/cni/ipam` the host-local leases).
     pub data_dir: PathBuf,
-    /// Write the default conflist over the Node's podCIDR once assigned
-    /// (workers; the server writes its own before its kubelet starts).
-    pub write_conflist: bool,
+    /// What happens to the default conflist ([`ConflistMode`]).
+    pub conflist: ConflistMode,
     /// Reconcile host-gw routes to the other Nodes.
     pub routes: bool,
     /// Keep the pod egress masquerade rule ([`crate::pod_masq`]).
@@ -495,6 +597,54 @@ struct Applied {
     problems: Vec<(String, String)>,
     errors: Vec<String>,
     changed: usize,
+    /// F-158: quiescing failed: retry soon (fail closed, never write).
+    quiesce_failed: bool,
+}
+
+/// The default conflist step of one pass ([`ConflistMode`]): `None` when
+/// nothing is reported (mode off, or no range yet and nothing to remove).
+fn conflist_pass(
+    cfg: &NodeNetworkConfig,
+    own_cidr: &str,
+    peers: &[PeerNode],
+) -> (Option<Result<WriteOutcome, String>>, bool) {
+    let problem = match &cfg.conflist {
+        ConflistMode::Off => return (None, false),
+        _ if own_cidr.is_empty() => {
+            Some("this node has no spec.podCIDR (Node deleted or podCIDR cleared)".to_owned())
+        }
+        ConflistMode::Follow => own_block_problem(&cfg.node_name, own_cidr, cfg.pod_network, peers),
+        ConflistMode::Pinned(claim) => pinned_block_problem(
+            &cfg.node_name,
+            own_cidr,
+            claim.as_deref(),
+            cfg.pod_network,
+            peers,
+        ),
+    };
+    let dir = conf_dir(&cfg.data_dir);
+    let Some(why) = problem else {
+        let res = write_owned(&dir, &render(&cfg.data_dir, own_cidr)).map_err(|e| e.to_string());
+        return (Some(res), false);
+    };
+    // F-141/F-158: quiesce new allocations until the range is valid again.
+    match remove_owned(&dir) {
+        Ok(true) => (
+            Some(Err(format!(
+                "{why}: default CNI config removed, no new pod starts here until it is fixed"
+            ))),
+            false,
+        ),
+        // A worker still waiting for its first podCIDR: nothing to report.
+        Ok(false) if own_cidr.is_empty() && cfg.conflist == ConflistMode::Follow => (None, false),
+        Ok(false) => (Some(Err(format!("{why}: no default CNI config"))), false),
+        Err(e) => (
+            Some(Err(format!(
+                "{why}: removing the default CNI config failed (retrying): {e}"
+            ))),
+            true,
+        ),
+    }
 }
 
 /// Writes the conflist (when due) and reconciles the routes (blocking:
@@ -510,25 +660,7 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
             out.errors.push(e);
         }
     }
-    if cfg.write_conflist && !own_cidr.is_empty() {
-        let dir = conf_dir(&cfg.data_dir);
-        out.conflist = Some(
-            match own_block_problem(&cfg.node_name, own_cidr, cfg.pod_network, peers) {
-                // F-141: quiesce new allocations until the range is valid.
-                Some(why) => Err(match remove_owned(&dir) {
-                    Ok(true) => format!(
-                        "{why}: default CNI config removed, no new pod starts here until it is \
-                         fixed"
-                    ),
-                    Ok(false) => format!("{why}: no default CNI config"),
-                    Err(e) => format!("{why}: removing the default CNI config failed: {e}"),
-                }),
-                None => {
-                    write_owned(&dir, &render(&cfg.data_dir, own_cidr)).map_err(|e| e.to_string())
-                }
-            },
-        );
-    }
+    (out.conflist, out.quiesce_failed) = conflist_pass(cfg, own_cidr, peers);
     if !cfg.routes {
         return out;
     }
@@ -617,9 +749,9 @@ where
         "node-network",
         "started",
         format!(
-            "node={} conflist={} routes={} masquerade={:?}",
+            "node={} conflist={:?} routes={} masquerade={:?}",
             log::quote_value(&cfg.node_name),
-            cfg.write_conflist,
+            cfg.conflist,
             cfg.routes,
             cfg.masquerade
         ),
@@ -699,6 +831,8 @@ where
     // InternalIP change (or the periodic resync) triggers a pass.
     let mut last: Option<(String, Vec<PeerNode>)> = None;
     let mut force = true;
+    // F-158: a failed quiesce is retried soon, not at the next resync.
+    let mut retry_quiesce = false;
     let result = loop {
         let mut peers: Vec<PeerNode> = inf
             .lister()
@@ -723,12 +857,19 @@ where
             let applied =
                 tokio::task::spawn_blocking(move || apply(&job_cfg, &job_cidr, &peers)).await;
             match applied {
-                Ok(a) => Box::pin(report(client, ctx, cfg, &own_cidr, a, reported)).await,
-                Err(e) => log::warn(
-                    "node-network",
-                    "apply_failed",
-                    format!("error={}", log::quote_value(&e.to_string())),
-                ),
+                Ok(a) => {
+                    retry_quiesce = a.quiesce_failed;
+                    Box::pin(report(client, ctx, cfg, &own_cidr, a, reported)).await;
+                }
+                Err(e) => {
+                    // The pass died: its quiesce may not have run.
+                    retry_quiesce = cfg.conflist != ConflistMode::Off;
+                    log::warn(
+                        "node-network",
+                        "apply_failed",
+                        format!("error={}", log::quote_value(&e.to_string())),
+                    );
+                }
             }
         }
         force = false;
@@ -738,6 +879,7 @@ where
                 break Err("node watch closed".to_owned());
             },
             _ = resync.tick() => force = true,
+            () = tokio::time::sleep(RETRY), if retry_quiesce => force = true,
         }
     };
     handle.shutdown_and_join().await;
@@ -755,7 +897,7 @@ async fn report<C: RkClient>(
     reported: &mut Reported,
 ) {
     let node = log::quote_value(&cfg.node_name);
-    if cfg.write_conflist && own_cidr.is_empty() && !reported.waiting {
+    if cfg.conflist == ConflistMode::Follow && own_cidr.is_empty() && !reported.waiting {
         reported.waiting = true;
         log::info(
             "node-network",
@@ -1139,6 +1281,166 @@ mod tests {
         );
     }
 
+    /// The conflist path of a [`conflist_pass`] node under `root`.
+    fn conflist_at(root: &std::path::Path) -> PathBuf {
+        conf_dir(root).join(crate::default_cni::FILE_NAME)
+    }
+
+    fn subnet_of(root: &std::path::Path) -> Option<String> {
+        let raw = std::fs::read_to_string(conflist_at(root)).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        v["plugins"][0]["ipam"]["ranges"][0][0]["subnet"]
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    #[test]
+    fn worker_quiesces_on_lost_node_cleared_cidr_and_collision_every_pass() {
+        // F-158: a RUNNING worker whose Node is deleted, whose podCIDR is
+        // cleared, or whose block collides with another Node's stops new
+        // CNI ADDs (our conflist removed); the IPAM leases stay.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let cfg = worker_config("me", tmp.path().to_path_buf(), policy());
+        assert_eq!(cfg.conflist, ConflistMode::Follow);
+        let lease = tmp.path().join("cni/ipam/rustkube/10.244.1.7");
+        std::fs::create_dir_all(lease.parent().unwrap_or(tmp.path()))
+            .unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::write(&lease, "ctr").unwrap_or_else(|e| panic!("write: {e}"));
+        // Not assigned yet: nothing written, nothing reported.
+        let waiting = [peer("w2", "10.244.2.0/24", None)];
+        assert_eq!(conflist_pass(&cfg, "", &waiting), (None, false));
+        let ok = [
+            peer("me", "10.244.1.0/24", None),
+            peer("w2", "10.244.2.0/24", None),
+        ];
+        let valid = |cfg: &NodeNetworkConfig| {
+            let (res, failed) = conflist_pass(cfg, "10.244.1.0/24", &ok);
+            assert!(matches!(res, Some(Ok(_))) && !failed, "{res:?}");
+            assert_eq!(subnet_of(tmp.path()).as_deref(), Some("10.244.1.0/24"));
+        };
+        let quiesced = |res: Option<Result<WriteOutcome, String>>, failed: bool, why: &str| {
+            let msg = res.and_then(Result::err).unwrap_or_default();
+            assert!(msg.contains(why) && msg.contains("removed"), "{msg}");
+            assert!(!failed);
+            assert!(
+                !conflist_at(tmp.path()).exists(),
+                "{why}: conflist must be gone"
+            );
+            assert!(lease.exists(), "running pods keep their leases");
+        };
+        valid(&cfg);
+        // The Node deleted (not in the snapshot): an empty range.
+        let (res, failed) = conflist_pass(&cfg, "", &waiting);
+        quiesced(res, failed, "no spec.podCIDR");
+        valid(&cfg);
+        // spec.podCIDR cleared.
+        let cleared = [peer("me", "", None), peer("w2", "10.244.2.0/24", None)];
+        let (res, failed) = conflist_pass(&cfg, "", &cleared);
+        quiesced(res, failed, "no spec.podCIDR");
+        valid(&cfg);
+        // Another Node now claims the same block.
+        let dup = [
+            peer("me", "10.244.1.0/24", None),
+            peer("w2", "10.244.1.0/24", None),
+        ];
+        let (res, failed) = conflist_pass(&cfg, "10.244.1.0/24", &dup);
+        quiesced(res, failed, "overlaps the podCIDR of node(s) w2");
+        // Still invalid on the next pass: stays quiesced, reported.
+        let (res, failed) = conflist_pass(&cfg, "10.244.1.0/24", &dup);
+        assert!(
+            res.and_then(Result::err)
+                .unwrap_or_default()
+                .contains("no default CNI config")
+        );
+        assert!(!failed && !conflist_at(tmp.path()).exists());
+        valid(&cfg);
+    }
+
+    #[test]
+    fn embedded_node_quiesces_on_lost_claim_and_rewrites_only_its_claim() {
+        // F-158: the server's own node (formerly never touched after
+        // startup) quiesces on the same losses, and only ever rewrites the
+        // range startup claimed.
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut sc = ServerConfig::for_tests(tmp.path());
+        sc.node_name = "cp".to_owned();
+        let claim = "10.244.0.0/24";
+        let cfg = embedded_config(&sc, Some(claim));
+        assert_eq!(cfg.conflist, ConflistMode::Pinned(Some(claim.to_owned())));
+        assert_eq!(cfg.pod_network, sc.node_cidr_policy().ok());
+        // What startup wrote (`default_cni::effective`).
+        let dir = conf_dir(tmp.path());
+        assert_eq!(
+            write_owned(&dir, &render(tmp.path(), claim)).ok(),
+            Some(WriteOutcome::Written)
+        );
+        let ok = [peer("cp", claim, None), peer("w1", "10.244.1.0/24", None)];
+        let pass = |own: &str, peers: &[PeerNode]| conflist_pass(&cfg, own, peers);
+        assert_eq!(pass(claim, &ok), (Some(Ok(WriteOutcome::Unchanged)), false));
+        let gone = |(res, failed): (Option<Result<WriteOutcome, String>>, bool), why: &str| {
+            let msg = res.and_then(Result::err).unwrap_or_default();
+            assert!(msg.contains(why), "{msg}");
+            assert!(!failed && !conflist_at(tmp.path()).exists(), "{why}");
+        };
+        gone(
+            pass("", &[peer("w1", "10.244.1.0/24", None)]),
+            "no spec.podCIDR",
+        );
+        assert_eq!(pass(claim, &ok), (Some(Ok(WriteOutcome::Written)), false));
+        gone(pass("", &[peer("cp", "", None)]), "no spec.podCIDR");
+        assert_eq!(pass(claim, &ok), (Some(Ok(WriteOutcome::Written)), false));
+        let dup = [peer("cp", claim, None), peer("w1", claim, None)];
+        gone(pass(claim, &dup), "overlaps the podCIDR of node(s) w1");
+        let moved = [peer("cp", "10.244.5.0/24", None)];
+        gone(pass("10.244.5.0/24", &moved), "claimed at startup");
+        assert_eq!(subnet_of(tmp.path()), None);
+        // A claim withheld at startup never gets a conflist.
+        let withheld = embedded_config(&sc, None);
+        let (res, _) = conflist_pass(&withheld, claim, &ok);
+        assert!(
+            res.and_then(Result::err)
+                .unwrap_or_default()
+                .contains("withheld")
+        );
+        assert!(!conflist_at(tmp.path()).exists());
+        // F-131: a pre-IPAM multi-block claim keeps working.
+        let legacy = embedded_config(&sc, Some("10.244.0.0/16"));
+        let only = [peer("cp", "10.244.0.0/16", None)];
+        assert_eq!(
+            conflist_pass(&legacy, "10.244.0.0/16", &only),
+            (Some(Ok(WriteOutcome::Written)), false)
+        );
+    }
+
+    #[test]
+    fn a_failed_quiesce_is_reported_retried_and_never_followed_by_a_write() {
+        // F-158: fail closed. The conflist path cannot be read or removed
+        // (here: a directory in its place).
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        std::fs::create_dir_all(conflist_at(tmp.path())).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let mut sc = ServerConfig::for_tests(tmp.path());
+        sc.node_name = "cp".to_owned();
+        for cfg in [
+            worker_config("cp", tmp.path().to_path_buf(), policy()),
+            embedded_config(&sc, Some("10.244.0.0/24")),
+        ] {
+            for own in ["", "10.244.0.0/24"] {
+                let peers = [peer("cp", own, None), peer("w1", "10.244.0.0/24", None)];
+                let (res, failed) = conflist_pass(&cfg, own, &peers);
+                let msg = res.and_then(Result::err).unwrap_or_default();
+                assert!(failed, "{:?} {own:?}: must retry", cfg.conflist);
+                assert!(
+                    msg.contains("removing the default CNI config failed"),
+                    "{msg}"
+                );
+                assert!(conflist_at(tmp.path()).is_dir(), "nothing written");
+            }
+        }
+        // Route-only peers never touch it.
+        let off = route_only_config(&sc);
+        assert_eq!(conflist_pass(&off, "", &[]), (None, false));
+    }
+
     #[test]
     fn route_only_peer_needs_disable_agent_joins_and_the_default_network() {
         let mut c = ServerConfig::for_tests("/tmp/x");
@@ -1148,7 +1450,7 @@ mod tests {
         c.agent_join = Some(crate::config::AgentJoin::default());
         assert!(route_only_peer(&c));
         let r = route_only_config(&c);
-        assert!(r.node_name.is_empty() && r.routes && !r.write_conflist);
+        assert!(r.node_name.is_empty() && r.routes && r.conflist == ConflistMode::Off);
         assert_eq!(r.masquerade, Masquerade::Off);
         c.cni.default_config = false;
         assert!(!route_only_peer(&c));
