@@ -100,6 +100,11 @@ same() { cmp -s "$WORK/$1" "$WORK/$2"; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 mounts_below() { awk -v r="$1/" 'index($5, r) == 1 {n++} END {print n + 0}' /proc/self/mountinfo; }
 managed_cgroups() { find /sys/fs/cgroup/rustkube -mindepth 1 -maxdepth 1 -type d -name 'rk-managed-*' 2>/dev/null | wc -l; }
+ipt_rk_rules() {
+  { iptables-save 2>/dev/null || true; ip6tables-save 2>/dev/null || true; } | grep -c -i rustkube || true
+}
+unit_cgroup_gone() { absent /sys/fs/cgroup/system.slice/rustkube.service; }
+stays_active() { sleep "$1"; unit_active && ! journalctl -u rustkube --since "-$(($1 + 60))s" --no-pager 2>/dev/null | grep -q 'startup cancelled'; }
 nft_rk_tables() { (nft list tables 2>/dev/null || true) | grep -c ' rustkube_' || true; }
 unit_active() { systemctl is-active --quiet rustkube.service; }
 
@@ -109,7 +114,19 @@ kill_mode_matches_features() {
   [ "$(systemctl show -p KillMode --value rustkube.service)" = "$want" ]
 }
 
-node_ready() { kubectl wait --for=condition=Ready node --all --timeout=300s >/dev/null; }
+# The API server may still be (re)starting: a refused connection makes
+# `kubectl wait` fail at once, so wait for /readyz first (up to 120s).
+api_up() {
+  local deadline=$((SECONDS + 120))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    kubectl get --raw=/readyz >/dev/null 2>&1 && return 0
+    sleep 2
+  done
+  echo "  /readyz never answered" >&2
+  return 1
+}
+
+node_ready() { api_up && kubectl wait --for=condition=Ready node --all --timeout=300s >/dev/null; }
 
 workload() {
   kubectl apply -f - >/dev/null <<EOF
@@ -133,7 +150,7 @@ spec:
 EOF
 }
 
-rolled_out() { kubectl rollout status deploy/rk-e2e --timeout=300s >/dev/null; }
+rolled_out() { api_up && kubectl rollout status deploy/rk-e2e --timeout=300s >/dev/null; }
 
 pod_serves() {
   local ip
@@ -147,6 +164,7 @@ pod_serves() {
 }
 
 container_started() {
+  api_up 2>/dev/null || true
   kubectl get pods -l app=rk-e2e \
     -o jsonpath='{.items[0].metadata.uid}/{.items[0].status.containerStatuses[0].state.running.startedAt}'
 }
@@ -222,7 +240,11 @@ if [ "$KEEP_DATA_PHASE" = 1 ]; then
   check "no mounts below the data dir" test "$(mounts_below /var/lib/rustkube)" -eq 0
   check "runtime cgroup removed" absent /sys/fs/cgroup/rustkube
   check "no rustkube_* nft tables" test "$(nft_rk_tables)" -eq 0
+  check "hostport rules swept (iptables as before install)" test "$(ipt_rk_rules)" -eq "$(cat "$WORK/base.ipt")"
+  check "unit cgroup released" unit_cgroup_gone
+  # Immediately, as a user would: the reinstall must not race the uninstall.
   check "reinstall exits 0" sh "$HERE/install.sh" --binary "$BIN2" --wait 300
+  check "service stays up after the reinstall (no stop during startup)" stays_active 15
   check "node Ready after reinstall" node_ready
   check "deployment survived (same store)" kubectl get deploy rk-e2e
   check "deployment rolled out after reinstall" rolled_out
@@ -243,6 +265,7 @@ RC=$?
 set -e
 INSTALLED=0
 check "uninstall exits 0" test "$RC" -eq 0
+check "unit cgroup released after uninstall" unit_cgroup_gone
 check "uninstall reports ok and nothing left" \
   grep -q '^{"ok":true,.*"left":\[\]' "$WORK/uninstall.json"
 

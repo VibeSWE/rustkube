@@ -22,7 +22,10 @@
 //! stop) →
 //! `cgroup.kill` the runtime cgroups (every pod and container) → CNI `DEL`
 //! of every attachment RustKube's journals record (veth, IPAM lease,
-//! iptables masquerade / hostport rules, by the plugins themselves) → unmount
+//! iptables masquerade / hostport rules, by the plugins themselves) → sweep
+//! the `portmap` hostport rules / `CNI-DN-*` chains still tagged
+//! `dnat name: "rustkube"` (pods killed without a `DEL`; every iptables
+//! backend) → unmount
 //! everything below the data / run dirs **deepest first** (netns pins,
 //! erofs / overlay / tmpfs, volume binds) → remove the cgroups deepest first
 //! → delete leftover host interfaces the journals name → delete the
@@ -37,7 +40,8 @@
 //! `/var/lib/rancher`, `/etc/rancher`, `/run/k3s`, `/var/lib/kubelet`,
 //! `/var/lib/cni`, `/etc/cni`, `/opt/cni`, any unit other than RustKube's
 //! own three, any interface the RustKube CNI journals do not name, any
-//! route without RustKube's `proto 82`, any
+//! route without RustKube's `proto 82`, any iptables rule not tagged with
+//! RustKube's CNI network name (K3s / flannel's `cbr0` ones included), any
 //! nf_tables table not named `rustkube_*`, and any cgroup outside a
 //! `rustkube*`-named runtime cgroup parent (only its `rk-managed-*` children
 //! otherwise). A directory is removed without crossing into another
@@ -109,6 +113,110 @@ pub const KNOWN_NFT_TABLES: [(&str, &str); 3] = [
 /// `rtm_protocol` of the host-gw pod network routes (`ip route … proto
 /// 82`): only routes carrying it are ever deleted.
 pub const OWNED_ROUTE_PROTOCOL: u8 = rustkube_server_single::node_network::RTPROT_RUSTKUBE;
+
+/// Name of RustKube's default CNI network (the conflist's `name`): the CNI
+/// `portmap` plugin tags its hostport rules with `dnat name: "<network>"`.
+pub const CNI_NETWORK: &str = "rustkube";
+/// Per-mapping chains `portmap` creates (`CNI-DN-<hash>`, older `CNI-SN-`).
+pub const HOSTPORT_CHAIN_PREFIXES: [&str; 2] = ["CNI-DN-", "CNI-SN-"];
+
+/// Leftover CNI `portmap` hostport rules of [`CNI_NETWORK`] in the `nat`
+/// table of one iptables backend (a pod killed without a CNI `DEL`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HostportRules {
+    /// `iptables`, `ip6tables`, `iptables-nft`, `iptables-legacy`, …: the
+    /// `<tool>-save` / `<tool>-restore` pair of that backend.
+    pub tool: String,
+    /// `-A <chain> …` lines (as `<tool>-save` prints them) tagged with our
+    /// network, outside [`Self::chains`].
+    pub rules: Vec<String>,
+    /// Per-mapping chains (flushed, then deleted) that our rules jump to
+    /// or that hold our rules.
+    pub chains: Vec<String>,
+}
+
+impl HostportRules {
+    /// The `<tool>-restore --noflush` input that deletes exactly these.
+    #[must_use]
+    pub fn restore_script(&self) -> String {
+        let mut s = String::from("*nat\n");
+        for r in &self.rules {
+            if let Some(rest) = r.strip_prefix("-A ") {
+                s.push_str("-D ");
+                s.push_str(rest);
+                s.push('\n');
+            }
+        }
+        for flag in ["-F", "-X"] {
+            for c in &self.chains {
+                s.push_str(flag);
+                s.push(' ');
+                s.push_str(c);
+                s.push('\n');
+            }
+        }
+        s.push_str("COMMIT\n");
+        s
+    }
+
+    /// Nothing to delete.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.chains.is_empty()
+    }
+}
+
+/// The hostport rules of CNI network `network` in a `<tool>-save` dump
+/// (`nat` table only). A rule is ours only when its comment carries
+/// `name: "<network>"` (the closing quote included, so `rustkube-x` never
+/// matches); K3s / flannel (`cbr0`) and every other network are ignored.
+#[must_use]
+pub fn parse_hostport(tool: &str, save: &str, network: &str) -> HostportRules {
+    let tags = [
+        format!("name: \\\"{network}\\\""),
+        format!("name: \"{network}\""),
+    ];
+    let is_chain = |c: &str| HOSTPORT_CHAIN_PREFIXES.iter().any(|p| c.starts_with(p));
+    let mut ours: Vec<(&str, &str)> = Vec::new();
+    let mut in_nat = false;
+    for line in save.lines() {
+        if let Some(table) = line.strip_prefix('*') {
+            in_nat = table.trim() == "nat";
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("-A ") else {
+            continue;
+        };
+        if !in_nat || !tags.iter().any(|t| line.contains(t.as_str())) {
+            continue;
+        }
+        if let Some(chain) = rest.split_whitespace().next() {
+            ours.push((chain, line));
+        }
+    }
+    let mut chains: Vec<String> = Vec::new();
+    for (chain, line) in &ours {
+        let target = line
+            .split_whitespace()
+            .skip_while(|w| *w != "-j" && *w != "-g")
+            .nth(1);
+        for c in [Some(*chain), target].into_iter().flatten() {
+            if is_chain(c) && !chains.iter().any(|x| x.as_str() == c) {
+                chains.push(c.to_owned());
+            }
+        }
+    }
+    let rules = ours
+        .iter()
+        .filter(|(chain, _)| !chains.iter().any(|c| c.as_str() == *chain))
+        .map(|(_, line)| (*line).to_owned())
+        .collect();
+    HostportRules {
+        tool: tool.to_owned(),
+        rules,
+        chains,
+    }
+}
 
 /// The cgroup v2 mount.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -281,6 +389,10 @@ pub enum Step {
     KillCgroup(PathBuf),
     /// CNI `DEL` replaying the journaled config and result.
     CniDel(CniAttachment),
+    /// Delete leftover `portmap` hostport rules / chains of [`CNI_NETWORK`]
+    /// (re-read right before, so a CNI `DEL` that already removed them is
+    /// not an error).
+    DeleteHostportRules(HostportRules),
     /// Lazy (`MNT_DETACH`) unmount of one mount point.
     Unmount(PathBuf),
     /// `rmdir` of one cgroup (children first).
@@ -319,6 +431,7 @@ impl Step {
             Self::StopProcesses { .. } => "stop-processes",
             Self::KillCgroup(_) => "kill-cgroup",
             Self::CniDel(_) => "cni-del",
+            Self::DeleteHostportRules(_) => "delete-hostport-rules",
             Self::Unmount(_) => "unmount",
             Self::RemoveCgroup(_) => "remove-cgroup",
             Self::DeleteLink(_) => "delete-link",
@@ -347,6 +460,12 @@ impl Step {
             | Self::RemoveCgroup(p)
             | Self::RemoveTree(p)
             | Self::RemoveFile(p) => p.display().to_string(),
+            Self::DeleteHostportRules(h) => format!(
+                "{} nat: {} rule(s), chains [{}]",
+                h.tool,
+                h.rules.len(),
+                h.chains.join(",")
+            ),
             Self::CniDel(a) => format!(
                 "{}/{}/{} ({})",
                 a.network,
@@ -505,6 +624,13 @@ fn plan_runtime(layout: &Layout, scan: &Scan, p: &mut Plan) {
     // CNI teardown by the plugins themselves, while netns pins still exist.
     for a in &scan.cni {
         p.steps.push(Step::CniDel(a.clone()));
+    }
+    // Hostport rules a pod killed without a `DEL` left behind (portmap only
+    // removes them on `DEL`), tagged with our network's name.
+    for h in &scan.hostport {
+        if !h.is_empty() {
+            p.steps.push(Step::DeleteHostportRules(h.clone()));
+        }
     }
     // Mounts strictly below the data / run dirs, deepest first; stacked
     // mounts on one path are unmounted once per layer (last mounted first).
@@ -918,6 +1044,7 @@ mod tests {
             ],
             nft_unprobed: vec![],
             owned_routes: vec![],
+            hostport: vec![],
             existing: vec![
                 pb("/usr/local/bin/rustkube"),
                 pb("/etc/rustkube"),
@@ -1139,6 +1266,107 @@ mod tests {
         assert_eq!(rendered(&p), ["delete-nft-table ip rustkube_podnet"]);
     }
 
+    /// `iptables-save` of a host running RustKube (two leaked mappings, one
+    /// with an orphaned chain) next to K3s (flannel's `cbr0`) and another
+    /// CNI network whose name merely starts with ours.
+    const SAVE: &str = r#"# Generated by iptables-save v1.8.10 (nf_tables)
+*filter
+:INPUT ACCEPT [0:0]
+-A INPUT -m comment --comment "dnat name: \"rustkube\" id: \"filter-table\"" -j ACCEPT
+COMMIT
+*nat
+:PREROUTING ACCEPT [0:0]
+:CNI-HOSTPORT-DNAT - [0:0]
+:CNI-DN-aaaa - [0:0]
+:CNI-DN-bbbb - [0:0]
+:CNI-DN-k3s0 - [0:0]
+:CNI-DN-cccc - [0:0]
+-A PREROUTING -m addrtype --dst-type LOCAL -j CNI-HOSTPORT-DNAT
+-A CNI-HOSTPORT-DNAT -p tcp -m comment --comment "dnat name: \"rustkube\" id: \"c1\"" -m multiport --dports 18080 -j CNI-DN-aaaa
+-A CNI-HOSTPORT-DNAT -p tcp -m comment --comment "dnat name: \"cbr0\" id: \"k1\"" -m multiport --dports 8080 -j CNI-DN-k3s0
+-A CNI-HOSTPORT-DNAT -p tcp -m comment --comment "dnat name: \"rustkube-other\" id: \"o1\"" -m multiport --dports 9090 -j CNI-DN-cccc
+-A CNI-DN-aaaa -s 10.42.0.5/32 -p tcp -m tcp --dport 18080 -j CNI-HOSTPORT-SETMARK
+-A CNI-DN-aaaa -p tcp -m tcp --dport 18080 -j DNAT --to-destination 10.42.0.5:8080
+-A CNI-DN-bbbb -p tcp -m comment --comment "dnat name: \"rustkube\" id: \"c2\"" -m tcp --dport 18081 -j DNAT --to-destination 10.42.0.6:8080
+-A CNI-DN-k3s0 -p tcp -m tcp --dport 8080 -j DNAT --to-destination 10.43.0.9:8080
+-A CNI-HOSTPORT-MASQ -m mark --mark 0x2000/0x2000 -j MASQUERADE
+COMMIT
+"#;
+
+    #[test]
+    fn hostport_sweep_takes_only_our_network_in_the_nat_table() {
+        let h = parse_hostport("iptables-nft", SAVE, CNI_NETWORK);
+        assert_eq!(h.tool, "iptables-nft");
+        assert_eq!(
+            h.rules,
+            [
+                r#"-A CNI-HOSTPORT-DNAT -p tcp -m comment --comment "dnat name: \"rustkube\" id: \"c1\"" -m multiport --dports 18080 -j CNI-DN-aaaa"#
+            ]
+        );
+        // The jump target and the orphaned chain holding our rule; never
+        // K3s's chain, the other network's, or the shared MASQ / SETMARK.
+        assert_eq!(h.chains, ["CNI-DN-aaaa", "CNI-DN-bbbb"]);
+        assert_eq!(
+            h.restore_script(),
+            "*nat\n\
+             -D CNI-HOSTPORT-DNAT -p tcp -m comment --comment \"dnat name: \\\"rustkube\\\" id: \\\"c1\\\"\" -m multiport --dports 18080 -j CNI-DN-aaaa\n\
+             -F CNI-DN-aaaa\n-F CNI-DN-bbbb\n-X CNI-DN-aaaa\n-X CNI-DN-bbbb\nCOMMIT\n"
+        );
+        assert!(parse_hostport("iptables", "*nat\nCOMMIT\n", CNI_NETWORK).is_empty());
+        // A plain-quoted comment (another iptables front end) matches too.
+        let plain = "*nat\n-A CNI-HOSTPORT-DNAT -m comment --comment 'dnat name: \"rustkube\" id: \"x\"' -j CNI-DN-dddd\n";
+        assert_eq!(
+            parse_hostport("iptables", plain, CNI_NETWORK).chains,
+            ["CNI-DN-dddd"]
+        );
+    }
+
+    #[test]
+    fn hostport_leftovers_are_planned_after_the_cni_del() {
+        let h = parse_hostport("iptables", SAVE, CNI_NETWORK);
+        let scan = Scan {
+            hostport: vec![h, HostportRules::default()],
+            ..Scan::default()
+        };
+        let p = plan(&Layout::defaults(), &scan, Options::default());
+        assert_eq!(
+            rendered(&p),
+            ["delete-hostport-rules iptables nat: 1 rule(s), chains [CNI-DN-aaaa,CNI-DN-bbbb]"]
+        );
+    }
+
+    #[test]
+    fn cni_network_is_the_default_conflist_name() {
+        let conf = rustkube_server_single::default_cni::render(
+            Path::new("/var/lib/rustkube"),
+            "10.42.0.0/24",
+        );
+        let v: serde_json::Value = serde_json::from_str(&conf).unwrap();
+        assert_eq!(
+            v.get("name").and_then(serde_json::Value::as_str),
+            Some(CNI_NETWORK)
+        );
+        let plugins: Vec<&str> = v
+            .get("plugins")
+            .and_then(serde_json::Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.get("type").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(plugins.contains(&"portmap"), "{plugins:?}");
+    }
+
+    #[test]
+    fn cni_journals_are_scanned_where_the_runtime_writes_them() {
+        assert_eq!(
+            scan::cni_journal_dirs(Path::new("/var/lib/rustkube")),
+            [
+                pb("/var/lib/rustkube/cni"),
+                pb("/var/lib/rustkube/cni/results")
+            ]
+        );
+    }
+
     #[test]
     fn known_tables_and_route_protocol_match_their_owners() {
         let known: Vec<(&str, &str)> = KNOWN_NFT_TABLES.to_vec();
@@ -1161,6 +1389,48 @@ mod tests {
         // Housekeeping alone is never "left behind".
         assert!(Step::DaemonReload.is_housekeeping());
         assert!(!Step::RemoveFile(pb("/x")).is_housekeeping());
+    }
+
+    /// The installer's `cleanup` EXIT trap runs under `set -eu`: a false
+    /// test as its last command once made every `--binary` install (no
+    /// download temp file) exit 1 after a successful install.
+    #[test]
+    fn install_sh_exit_trap_keeps_a_successful_exit_status() {
+        let installer = include_str!("../../../install/install.sh");
+        let cleanup = installer
+            .lines()
+            .find(|l| l.starts_with("cleanup()"))
+            .expect("install.sh defines cleanup()");
+        for shell in ["sh", "bash"] {
+            if std::process::Command::new(shell)
+                .args(["-c", "true"])
+                .status()
+                .is_err()
+            {
+                continue;
+            }
+            for with_tmp in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let tmp = dir.path().join("download");
+                let pki = dir.path().join("pki");
+                std::fs::write(&tmp, b"x").unwrap();
+                std::fs::create_dir(&pki).unwrap();
+                let (t, k) = if with_tmp {
+                    (tmp.display().to_string(), pki.display().to_string())
+                } else {
+                    (String::new(), String::new())
+                };
+                let script =
+                    format!("set -eu\nTMP='{t}'\nPKI='{k}'\n{cleanup}\ntrap cleanup EXIT\ntrue\n");
+                let st = std::process::Command::new(shell)
+                    .args(["-c", &script])
+                    .status()
+                    .unwrap();
+                assert!(st.success(), "{shell} (temp files: {with_tmp}): {st}");
+                assert_eq!(tmp.exists(), !with_tmp, "{shell}");
+                assert_eq!(pki.exists(), !with_tmp, "{shell}");
+            }
+        }
     }
 
     #[test]

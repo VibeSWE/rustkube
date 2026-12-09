@@ -19,7 +19,7 @@
 #   --enable-agent-join    RUSTKUBE_ENABLE_AGENT_JOIN=1  server accepts worker nodes
 #   --bin-dir DIR          RUSTKUBE_BIN_DIR       default /usr/local/bin
 #   --no-start             RUSTKUBE_NO_START=1    install and enable, do not (re)start
-#   --wait SECS            RUSTKUBE_WAIT_SECS     wait for the server's kubeconfig (default 180)
+#   --wait SECS            RUSTKUBE_WAIT_SECS     wait for the API server's /readyz (default 180)
 #
 # Uninstall: sudo rustkube-uninstall.sh   (or: sudo rustkube uninstall [--keep-data])
 set -eu
@@ -150,8 +150,12 @@ sha256_of() {
 }
 
 TMP=
-cleanup() { [ -n "$TMP" ] && rm -f "$TMP"; }
-trap cleanup EXIT INT TERM
+PKI=
+# Never a failing last command: under `set -e` a false test here would turn
+# the installer's exit status into 1.
+cleanup() { [ -z "$TMP" ] || rm -f "$TMP"; [ -z "$PKI" ] || rm -rf "$PKI"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
 
 mkdir -p "$BIN_DIR"
 if [ -n "$URL" ]; then
@@ -298,12 +302,51 @@ fi
 
 KUBECONFIG_PATH=$(printf '%s\n' "$OUT" | sed -n 's/^kubeconfig: \([^ ]*\).*/\1/p' | head -n 1)
 [ -n "$KUBECONFIG_PATH" ] || KUBECONFIG_PATH=/var/lib/rustkube/admin.kubeconfig
-info "waiting up to ${WAIT_SECS}s for the server (journalctl -u rustkube -f)"
+
+# /readyz of the API server the kubeconfig names, authenticated with its CA
+# and client certificate (re-read every time: a fresh install writes it
+# during startup). 0 ready, 1 not yet, 2 no kubectl / curl to probe with.
+# A kubeconfig left by an earlier run (upgrade, --keep-data) is not proof:
+# the restarted server answers /readyz only once it is up again.
+readyz() {
+  [ -s "$KUBECONFIG_PATH" ] || return 1
+  if command -v kubectl >/dev/null 2>&1; then
+    kubectl --kubeconfig "$KUBECONFIG_PATH" --request-timeout=5s get --raw=/readyz >/dev/null 2>&1
+    return
+  fi
+  command -v curl >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || return 2
+  server=$(sed -n 's/^ *server: *//p' "$KUBECONFIG_PATH" | head -n 1)
+  [ -n "$server" ] || return 1
+  [ -n "$PKI" ] || PKI=$(mktemp -d)
+  for kv in certificate-authority-data:ca client-certificate-data:crt client-key-data:key; do
+    sed -n "s/^ *${kv%%:*}: *//p" "$KUBECONFIG_PATH" | head -n 1 | base64 -d >"$PKI/${kv#*:}" 2>/dev/null || return 1
+  done
+  curl -fsS --max-time 5 --cacert "$PKI/ca" --cert "$PKI/crt" --key "$PKI/key" "$server/readyz" >/dev/null 2>&1
+}
+
+info "waiting up to ${WAIT_SECS}s for the API server (journalctl -u rustkube -f)"
 i=0
-while [ ! -s "$KUBECONFIG_PATH" ]; do
+active_for=0
+while :; do
+  state=$(systemctl is-active rustkube.service 2>/dev/null || true)
+  case $state in
+    inactive | failed)
+      journalctl -u rustkube -n 30 --no-pager >&2 2>/dev/null || true
+      fatal "rustkube.service is $state right after its start: see \`journalctl -u rustkube\` (startup errors print a code, cause and fix)"
+      ;;
+    active) active_for=$((active_for + 2)) ;;
+    *) active_for=0 ;;
+  esac
+  rc=0
+  readyz || rc=$?
+  [ "$rc" = 0 ] && break
+  if [ "$rc" = 2 ] && [ -s "$KUBECONFIG_PATH" ] && [ "$active_for" -ge 20 ]; then
+    info "note: no kubectl or curl to probe /readyz: the unit has been active for ${active_for}s"
+    break
+  fi
   if [ "$i" -ge "$WAIT_SECS" ]; then
     journalctl -u rustkube -n 30 --no-pager >&2 2>/dev/null || true
-    fatal "the server did not write $KUBECONFIG_PATH within ${WAIT_SECS}s: see \`journalctl -u rustkube\` (startup errors print a code, cause and fix)"
+    fatal "the API server was not ready within ${WAIT_SECS}s: see \`journalctl -u rustkube\` (startup errors print a code, cause and fix)"
   fi
   sleep 2
   i=$((i + 2))

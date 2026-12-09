@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 
-use super::{CniAttachment, Layout, OWNED_ROUTE_PROTOCOL, Step, scan};
+use super::{CNI_NETWORK, CniAttachment, HostportRules, Layout, OWNED_ROUTE_PROTOCOL, Step, scan};
 
 /// `SIGTERM` → `SIGKILL` grace for stray `rustkube` processes (a server
 /// drains its pods first).
@@ -47,6 +47,7 @@ fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
         Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.cgroup_parents),
         Step::KillCgroup(cg) => kill_cgroup(cg),
         Step::CniDel(a) => cni_del(a),
+        Step::DeleteHostportRules(h) => delete_hostport(h),
         Step::Unmount(m) => unmount(m),
         Step::RemoveCgroup(c) => remove_cgroup(c),
         Step::DeleteLink(l) => delete_link(l),
@@ -191,7 +192,12 @@ fn cni_del(a: &CniAttachment) -> Result<(), String> {
         // Already torn down (e.g. by the server's own shutdown).
         return Ok(());
     };
-    let cni_dir = a.state_dir.parent().unwrap_or(&a.state_dir).to_path_buf();
+    // `<data>/cni` (server / agent journals) or `<data>/cni/results`.
+    let cni_dir = if a.state_dir.ends_with("results") {
+        a.state_dir.parent().unwrap_or(&a.state_dir).to_path_buf()
+    } else {
+        a.state_dir.clone()
+    };
     let rt = rk_cni::CniRuntime::new(rk_cni::CniRuntimeConfig {
         conf_dir: cni_dir.join("net.d"),
         bin_dirs: CNI_BIN_DIRS
@@ -243,6 +249,43 @@ fn delete_link(l: &str) -> Result<(), String> {
         return Ok(());
     }
     run_tool("ip", &["link", "delete", "dev", l])
+}
+
+/// Deletes the hostport rules of [`CNI_NETWORK`] still present in `h`'s
+/// backend: re-read first (a CNI `DEL` may already have removed them), in
+/// one `<tool>-restore --noflush` transaction (rules, then chains).
+fn delete_hostport(h: &HostportRules) -> Result<(), String> {
+    let Some(dump) = scan::iptables_save(&h.tool) else {
+        return Err(format!("{}-save failed", h.tool));
+    };
+    let fresh = super::parse_hostport(&h.tool, &dump, CNI_NETWORK);
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let prog = format!("{}-restore", h.tool);
+    let mut child = Command::new(&prog)
+        .args(["--noflush", "-w"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{prog}: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(fresh.restore_script().as_bytes())
+            .map_err(|e| format!("{prog} stdin: {e}"))?;
+    }
+    let o = child
+        .wait_with_output()
+        .map_err(|e| format!("{prog}: {e}"))?;
+    if o.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{prog} --noflush: {}",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ))
+    }
 }
 
 fn delete_nft_table(family: &str, name: &str) -> Result<(), String> {

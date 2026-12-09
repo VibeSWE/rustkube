@@ -7,8 +7,8 @@ use std::process::{Command, Stdio};
 use std::net::{IpAddr, Ipv4Addr};
 
 use super::{
-    BIN_ALIASES, CniAttachment, KNOWN_NFT_TABLES, Layout, OWNED_ROUTE_PROTOCOL, UNINSTALL_SCRIPT,
-    UNINSTALL_SCRIPT_MARKER,
+    BIN_ALIASES, CNI_NETWORK, CniAttachment, HostportRules, KNOWN_NFT_TABLES, Layout,
+    OWNED_ROUTE_PROTOCOL, UNINSTALL_SCRIPT, UNINSTALL_SCRIPT_MARKER, parse_hostport,
 };
 use crate::service;
 
@@ -38,6 +38,8 @@ pub struct Scan {
     /// Main-table IPv4 routes tagged [`OWNED_ROUTE_PROTOCOL`] as
     /// `(dst, prefix)`.
     pub owned_routes: Vec<(Ipv4Addr, u8)>,
+    /// Leftover `portmap` hostport rules of [`CNI_NETWORK`], per backend.
+    pub hostport: Vec<HostportRules>,
     /// Layout paths that exist.
     pub existing: Vec<PathBuf>,
     /// The binary's aliases in its directory that are verifiably ours.
@@ -69,8 +71,13 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
         walk_dirs(parent, &mut s.cgroups);
     }
     for d in &layout.data_dirs {
-        scan_cni(&d.join("cni").join("results"), &mut s.cni, &mut warnings);
+        // The server / agent `CniRuntime` journals straight into
+        // `<data>/cni`; `<data>/cni/results` is the kubelet adapter layout.
+        for dir in cni_journal_dirs(d) {
+            scan_cni(&dir, &mut s.cni, &mut warnings);
+        }
     }
+    s.hostport = hostport_rules();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
         s.links = rd
             .filter_map(Result::ok)
@@ -274,6 +281,56 @@ fn scan_cni(state_dir: &Path, out: &mut Vec<CniAttachment>, warnings: &mut Vec<S
             });
         }
     }
+}
+
+/// The CNI result-journal dirs of data dir `data_dir`.
+#[must_use]
+pub fn cni_journal_dirs(data_dir: &Path) -> [PathBuf; 2] {
+    let cni = data_dir.join("cni");
+    let results = cni.join("results");
+    [cni, results]
+}
+
+/// iptables backends to sweep: the explicit `-legacy` / `-nft` variants
+/// when installed (both backends can hold rules), else the plain tool.
+const IPTABLES_FAMILIES: [(&str, [&str; 2]); 2] = [
+    ("iptables", ["iptables-legacy", "iptables-nft"]),
+    ("ip6tables", ["ip6tables-legacy", "ip6tables-nft"]),
+];
+
+/// `<tool>-save` output (every loaded table; never `-t`, which would load
+/// a legacy table module), or `None` when the tool is missing or fails.
+#[must_use]
+pub fn iptables_save(tool: &str) -> Option<String> {
+    let o = Command::new(format!("{tool}-save"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    o.status
+        .success()
+        .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// Leftover hostport rules of [`CNI_NETWORK`] in every iptables backend.
+fn hostport_rules() -> Vec<HostportRules> {
+    let mut out = Vec::new();
+    for (plain, variants) in IPTABLES_FAMILIES {
+        let mut dumps: Vec<(&str, String)> = variants
+            .iter()
+            .filter_map(|t| iptables_save(t).map(|s| (*t, s)))
+            .collect();
+        if dumps.is_empty() {
+            dumps.extend(iptables_save(plain).map(|s| (plain, s)));
+        }
+        for (tool, dump) in dumps {
+            let h = parse_hostport(tool, &dump, CNI_NETWORK);
+            if !h.is_empty() {
+                out.push(h);
+            }
+        }
+    }
+    out
 }
 
 /// `(dst, prefix)` when a kernel route is a main-table IPv4 route tagged
