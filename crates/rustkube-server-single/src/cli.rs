@@ -202,6 +202,15 @@ Options:
   --eviction-psi-accelerate <EXPR>
                                PSI some avg10 % accelerating soft eviction (default: memory=20,io=20)
   --eviction-psi-min <EXPR>    Optional minimum PSI some avg10 % required to evict (default: off)
+  --shutdown-grace-period <DUR>
+                               Graceful node shutdown: a host shutdown/reboot (systemd-logind)
+                               waits up to this long while pods are terminated, critical pods
+                               last (default: 30s; 0 = off; off without logind). A server
+                               stop, restart or upgrade never triggers it
+  --shutdown-grace-period-critical-pods <DUR>
+                               The part of it kept for critical pods (default: a third)
+  --shutdown-grace-period-by-pod-priority <PRIO=SECS,...>
+                               Per-priority budgets instead (e.g. 2000000000=10,0=20)
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
   --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
                                built-in local.csi.rustkube.io driver (Retain policy; requires
@@ -620,6 +629,17 @@ struct ParseState {
     /// `--cri-staging-root`.
     cri_staging_root: Option<PathBuf>,
     eviction: rk_kubelet::eviction::EvictionFlags,
+    /// `--shutdown-grace-period*` (resolved by
+    /// [`rk_kubelet::node_shutdown::NodeShutdownConfig::from_flags`]).
+    shutdown: ShutdownFlags,
+}
+
+/// The `--shutdown-grace-period*` flags as given.
+#[derive(Debug, Default)]
+struct ShutdownFlags {
+    period: Option<Duration>,
+    critical: Option<Duration>,
+    by_priority: Option<Vec<rk_kubelet::node_shutdown::PriorityGrace>>,
 }
 
 impl ParseState {
@@ -645,6 +665,7 @@ impl ParseState {
             cri_endpoint: None,
             cri_staging_root: None,
             eviction: rk_kubelet::eviction::EvictionFlags::default(),
+            shutdown: ShutdownFlags::default(),
         }
     }
 }
@@ -875,6 +896,27 @@ fn apply_eviction_flag(
     Ok(true)
 }
 
+/// `--shutdown-grace-period*`; `false` when `flag` is none of them.
+fn apply_shutdown_flag(
+    shutdown: &mut ShutdownFlags,
+    flag: &str,
+    value: &str,
+) -> Result<bool, ServerError> {
+    match flag {
+        "--shutdown-grace-period" => shutdown.period = Some(parse_duration(flag, value)?),
+        "--shutdown-grace-period-critical-pods" => {
+            shutdown.critical = Some(parse_duration(flag, value)?);
+        }
+        "--shutdown-grace-period-by-pod-priority" => {
+            let groups = rk_kubelet::node_shutdown::parse_by_pod_priority(value)
+                .map_err(|e| err_config(format!("invalid {flag}: {e}")))?;
+            shutdown.by_priority = Some(groups);
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// Container runtime, CNI and registry flags; `false` when `flag` is none of them.
 fn apply_runtime_flag(state: &mut ParseState, flag: &str, value: &str) -> bool {
     match flag {
@@ -924,6 +966,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
     if apply_runtime_flag(state, flag, &value)
         || apply_ha_cluster_flag(state, flag, &value)?
         || apply_eviction_flag(&mut state.eviction, flag, &value)?
+        || apply_shutdown_flag(&mut state.shutdown, flag, &value)?
         || apply_node_resource_flag(state, flag, &value)?
         || apply_ux_flag(state, flag, &value)?
     {
@@ -1489,6 +1532,12 @@ fn finalize_server_state(
         .eviction
         .build()
         .map_err(|e| err_config(format!("invalid --eviction-* flags: {e}")))?;
+    state.cfg.node_shutdown = rk_kubelet::node_shutdown::NodeShutdownConfig::from_flags(
+        state.shutdown.period,
+        state.shutdown.critical,
+        state.shutdown.by_priority.take(),
+    )
+    .map_err(|e| err_config(format!("invalid --shutdown-grace-period* flags: {e}")))?;
     state.cfg.validate()?;
     Ok(Command::RunSingleNode(Box::new(state.cfg)))
 }
@@ -2428,6 +2477,66 @@ mod tests {
         // The command line comes after the file, so it wins.
         assert!(parse("no-metrics-api: true\n", &["--enable-metrics-api"]));
         assert!(!parse("enable-metrics-api: true\n", &["--no-metrics-api"]));
+    }
+
+    #[test]
+    fn shutdown_grace_flags_default_on_and_resolve_like_upstream() {
+        use rk_kubelet::node_shutdown::{NodeShutdownConfig, PriorityGrace};
+        let parse = |extra: &[&str]| {
+            let mut v = vec!["server", "--single-node"];
+            v.extend_from_slice(extra);
+            match parse_args(v) {
+                Ok(Command::RunSingleNode(cfg)) => Ok(cfg.node_shutdown),
+                Ok(_) => panic!("expected RunSingleNode"),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let secs = Duration::from_secs;
+        assert_eq!(parse(&[]), Ok(NodeShutdownConfig::new(secs(30), secs(10))));
+        assert_eq!(
+            parse(&["--shutdown-grace-period=1m"]),
+            Ok(NodeShutdownConfig::new(secs(60), secs(20)))
+        );
+        assert_eq!(
+            parse(&[
+                "--shutdown-grace-period",
+                "45s",
+                "--shutdown-grace-period-critical-pods=15s"
+            ]),
+            Ok(NodeShutdownConfig::new(secs(45), secs(15)))
+        );
+        assert!(!parse(&["--shutdown-grace-period=0"]).unwrap().enabled());
+        let by = parse(&["--shutdown-grace-period-by-pod-priority=2000000000=10,0=20"]).unwrap();
+        assert_eq!(
+            by.groups(),
+            vec![
+                PriorityGrace {
+                    priority: 0,
+                    grace: secs(20)
+                },
+                PriorityGrace {
+                    priority: 2_000_000_000,
+                    grace: secs(10)
+                }
+            ]
+        );
+        assert!(
+            parse(&[
+                "--shutdown-grace-period=5s",
+                "--shutdown-grace-period-critical-pods=6s"
+            ])
+            .unwrap_err()
+            .contains("--shutdown-grace-period")
+        );
+        assert!(
+            parse(&[
+                "--shutdown-grace-period=30s",
+                "--shutdown-grace-period-by-pod-priority=0=5"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--shutdown-grace-period-by-pod-priority=x"]).is_err());
+        assert!(USAGE.contains("--shutdown-grace-period-critical-pods <DUR>"));
     }
 
     #[test]
