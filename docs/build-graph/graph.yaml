@@ -3465,3 +3465,178 @@
   proposed_by:
   - coordinator
   notes: 'BLOCKED ON USER DECISIONS — DO NOT SCHEDULE until user decides: (1) rk-raft-store durable-write batching (safety argument needed); (2) hardware CRC32C in rk-wal (unsafe or new dependency); (3) rk-store-api public type shrink. Owner: crate-perf thread.'
+- id: gate-conformance-runnable-again
+  kind: milestone
+  title: Conformance runnable again (conformance pause / rc3 gate cleared)
+  phase: 3
+  track: test
+  status: blocked
+  blocked_reason: 'Waits for the conformance pause / rc3 gate to clear; only the supervisor flips this to done (no work item).'
+  depends_on: []
+  soft_after: []
+  deliverable: The conformance pause is lifted and the rc3 gate has cleared, so conformance runs are scheduled again.
+  exit_criteria:
+  - rc3 cut and its Astra review passed (or the supervisor declares the rc3 gate cleared)
+  - conformance runs re-enabled (pause lifted), recorded by the supervisor
+  effort: S
+  dogfood: none
+  proposed_by:
+  - supervisor
+  notes: 'Gate node for the 2026-12-09 triage-584cc5de items: flip to done only when the supervisor records that conformance is runnable again. Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
+- id: triage-584cc5de-review
+  kind: ops
+  title: Review pass over the triage-584cc5de pending items before scheduling
+  phase: 3
+  track: ops
+  status: blocked
+  blocked_reason: 'PENDING (user 2026-12-09): waits for gate-conformance-runnable-again; nothing is scheduled before this review.'
+  depends_on:
+  - gate-conformance-runnable-again
+  soft_after: []
+  deliverable: Each pending triage-584cc5de node is re-checked against the then-current wave5 tip and either scheduled (status todo) or dismissed with a reason.
+  exit_criteria:
+  - every p0-* node below re-verified on the current tip (still reproducible, file/line refs updated)
+  - each node explicitly scheduled or dismissed by the reviewer
+  - deferred nodes re-assessed against their deferral condition
+  - dropped items confirmed as dismissed
+  effort: S
+  dogfood: none
+  proposed_by:
+  - triage-584cc5de
+  notes: 'Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09. Brief corrections: the shipped HA server is rustkube-server-single ha_voter/ha_server with explicit --node-id; rk-etcd-shim is quarantined and only exercised by etcd-robustness tooling. scripts/ci-tier1.sh:106 EXCLUDES rk-etcd-shim; its tests run only in .github/workflows/ci.yml:132-135. DISMISSED at triage (match upstream, no node): informer RV-regression (client-go store is unconditional too; LIST uses a consistent read); named-claim-binds-deleting-PV and prebound-capacity stuck state (upstream checkVolumeSatisfyClaim behaves the same; a pending claim''s size is immutable); Released CSI PV without a deleter (feature absent, same as upstream). Also dismissed: the stopSignal sub-item of p0-kubelet-lost-start-reply (gated off in rk-api-core/src/template.rs) and the members()-static sub-item of p0-ha-node-identity-guard (feature absent).'
+- id: p0-kubelet-lost-start-reply
+  kind: crate
+  title: 'Kubelet: a lost StartContainer reply must still start probes and never double-start'
+  phase: 3
+  track: '07'
+  status: blocked
+  blocked_reason: 'PENDING (user 2026-12-09): gated on gate-conformance-runnable-again, then the triage-584cc5de-review pass; do not schedule or start before that review.'
+  depends_on:
+  - triage-584cc5de-review
+  soft_after: []
+  deliverable: On a start error, if the runtime reports the container Running, mark it post-started without re-running the hook and start its probes instead of removing it.
+  exit_criteria:
+  - test lost_start_reply_still_probes_and_never_double_starts in rk-kubelet tests (FakeRuntime knobs start_then_fail, remove_refuses_running)
+  - a container that is Running after a lost start reply becomes started/ready and is never started twice
+  - postStart is NOT re-run (upstream parity)
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - triage-584cc5de
+  notes: 'Rank 1. pod_worker''s start error path calls remove_container (wave5 ~4393-4406); rustkube-rt refuses removing a Running container (rustkube-rt/src/handlers.rs:640-648); adopt runs once and probes start only from adopt/post_start, so the running container never becomes started/ready. Upstream parity: DIVERGES (kubelet does not remove on a StartContainer error; probes are per-spec; postStart is not re-run). stopSignal sub-item: dismissed (gated off in rk-api-core/src/template.rs). Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
+- id: p0-ha-node-identity-guard
+  kind: crate
+  title: HA data dir records its own node id and refuses a mismatched --node-id
+  phase: 3
+  track: '01'
+  status: blocked
+  blocked_reason: 'PENDING (user 2026-12-09): gated on gate-conformance-runnable-again, then the triage-584cc5de-review pass; do not schedule or start before that review.'
+  depends_on:
+  - triage-584cc5de-review
+  soft_after: []
+  deliverable: rk-raft-store persists the voter's own node id in its data dir and refuses to open the dir under a different id (durable format change).
+  exit_criteria:
+  - test ha_open_refuses_data_dir_of_another_node_id in rk-raft-store/tests/ha_suite/regress_r16.rs
+  - existing data dirs upgrade safely (format change has a migration / first-open record path)
+  - a remapped or swapped --node-id fails closed with a clear error
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - triage-584cc5de
+  notes: 'Rank 2. The data dir never records the self node id (persist.rs Sidecar holds term/vote/watermark/lineage only); lineage hashes only the voter id set, so a remapped/swapped id opens another node''s dir. The shim also derives ids positionally (rk-etcd-shim main.rs:825). Parity: DIVERGES from etcd (member id bound to the data dir). members()-static sub-item: feature absent, dropped. Brief corrections: the shipped HA server is rustkube-server-single ha_voter/ha_server with explicit --node-id; rk-etcd-shim is quarantined and only exercised by etcd-robustness tooling. scripts/ci-tier1.sh:106 EXCLUDES rk-etcd-shim; its tests run only in .github/workflows/ci.yml:132-135. Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
+- id: p0-raft-snapshot-vs-rc-suffix-pin
+  kind: crate
+  title: 'Test: an installed snapshot''s membership beats a durable RC suffix across a crash'
+  phase: 3
+  track: '01'
+  status: blocked
+  blocked_reason: 'PENDING (user 2026-12-09): gated on gate-conformance-runnable-again, then the triage-584cc5de-review pass; do not schedule or start before that review.'
+  depends_on:
+  - triage-584cc5de-review
+  soft_after: []
+  deliverable: A regression test pinning that replay keeps an installed snapshot's membership over a durable reconfiguration suffix after a crash.
+  exit_criteria:
+  - test installed_snapshot_membership_beats_durable_rc_suffix_across_crash in rk-raft-store/tests/ha_suite/regress_r16.rs
+  - test passes on the current tip (test only; open a fix node if it fails)
+  effort: S
+  dogfood: cloud-sandbox
+  proposed_by:
+  - triage-584cc5de
+  notes: Rank 3, test only. Replay drops RC entries like noops while awaiting the reset marker (persist.rs:507-512). Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.
+- id: p0-csi-expand-persist-order
+  kind: crate
+  title: 'rk-csi-local: persist expanded capacity before raising the qgroup'
+  phase: 3
+  track: 09
+  status: blocked
+  blocked_reason: 'PENDING (user 2026-12-09): gated on gate-conformance-runnable-again, then the triage-584cc5de-review pass; do not schedule or start before that review.'
+  depends_on:
+  - triage-584cc5de-review
+  soft_after: []
+  deliverable: ControllerExpandVolume persists the new capacity before raising the qgroup limit (expand_locked), so a crash never over-reports headroom.
+  exit_criteria:
+  - test expansion_crash_before_persist_never_over_reports_headroom
+  - ordering documented on expand_locked
+  effort: S
+  dogfood: cloud-sandbox
+  proposed_by:
+  - triage-584cc5de
+  notes: 'Rank 4, low priority: no in-tree caller of ControllerExpandVolume yet. Location: rk-csi-local controller.rs expand_locked. Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
+- id: p0-etcd-shim-bounded-range
+  kind: crate
+  title: 'rk-etcd-shim: paginated Range touches O(limit) values'
+  phase: 3
+  track: '01'
+  status: blocked
+  blocked_reason: 'PENDING (user 2026-12-09): gated on gate-conformance-runnable-again, then the triage-584cc5de-review pass; do not schedule or start before that review.'
+  depends_on:
+  - triage-584cc5de-review
+  soft_after: []
+  deliverable: Paginated Range no longer materializes the whole prefix via list_page(prefix, None, 0); values touched are O(limit) (a count may still walk keys, as etcd does).
+  exit_criteria:
+  - test paginated_range_touches_at_most_c_times_limit_values in rk-etcd-shim/tests/integration.rs
+  - all 4 list_page call sites in backend.rs bounded
+  - test runs where rk-etcd-shim tests actually run (.github/workflows/ci.yml, not ci-tier1.sh)
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - triage-584cc5de
+  notes: 'Rank 5, shim only. list_page(prefix, None, 0) materializes the whole prefix at 4 call sites in backend.rs on wave5. Brief corrections: the shipped HA server is rustkube-server-single ha_voter/ha_server with explicit --node-id; rk-etcd-shim is quarantined and only exercised by etcd-robustness tooling. scripts/ci-tier1.sh:106 EXCLUDES rk-etcd-shim; its tests run only in .github/workflows/ci.yml:132-135. Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
+- id: deferred-dst-membership-churn
+  kind: crate
+  title: 'DST: membership churn (Op::Conf) in the deterministic simulator'
+  phase: 3
+  track: '01'
+  status: blocked
+  blocked_reason: 'PENDING (user 2026-12-09): gated on gate-conformance-runnable-again, then the triage-584cc5de-review pass; do not schedule or start before that review.'
+  depends_on:
+  - triage-584cc5de-review
+  soft_after: []
+  deliverable: 'Deterministic simulation covers membership changes (Op::Conf: add_learner/promote/remove) once a production voter join/replace path exists.'
+  exit_criteria:
+  - a production caller of add_learner/promote/remove exists (deferral condition met)
+  - DST runs with Op::Conf churn and no safety violation
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - triage-584cc5de
+  notes: 'DEFERRED, no work: until a voter join/replace path ships there is no production caller of add_learner/promote/remove. Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
+- id: deferred-controller-staleness-guard
+  kind: crate
+  title: 'Controllers: EnsureReady / informer staleness guard'
+  phase: 3
+  track: '06'
+  status: blocked
+  blocked_reason: 'PENDING (user 2026-12-09): gated on gate-conformance-runnable-again, then the triage-584cc5de-review pass; do not schedule or start before that review.'
+  depends_on:
+  - triage-584cc5de-review
+  soft_after: []
+  deliverable: An EnsureReady/staleness guard for controllers, if the review finds a case the existing expectations do not cover.
+  exit_criteria:
+  - a concrete stale-informer case not covered by expectations is identified (deferral condition)
+  - regression test for that case
+  effort: M
+  dogfood: cloud-sandbox
+  proposed_by:
+  - triage-584cc5de
+  notes: 'DEFERRED, no work: expectations already cover the upstream-proven cases. Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
