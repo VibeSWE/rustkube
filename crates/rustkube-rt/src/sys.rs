@@ -1,4 +1,4 @@
-//! The crate's only `unsafe` island: two syscalls rustix 1.1.6 exposes solely as
+//! The crate's only `unsafe` island: syscalls rustix 1.1.6 exposes solely as
 //! `unsafe fn`, plus the single-threaded `fork` + child hook of `rustkube-launch exec`.
 //! Every other syscall (`setns`, `pivot_root`, `mount`, `capset`,
 //! `prctl`, `inotify`, `pidfd_*`, `SCM_RIGHTS`) goes through rustix's safe API.
@@ -10,6 +10,9 @@
 //!   ([`ns_get_userns`]); same reason (no typed rustix wrapper, `ioctl` is `unsafe`).
 //! * `unshare(2)` — `rustix::thread::unshare` is deprecated in favour of
 //!   `unshare_unsafe`, because `CLONE_FILES` can strand fds created by other threads.
+//! * `madvise(MADV_DONTNEED)` ([`release_exe_file_pages`]) — `rustix::mm::madvise` is
+//!   `unsafe` because dropping arbitrary memory is; the function only ever passes the
+//!   executable's own clean, read-only, private file mappings (F-096).
 //! * `signal(SIGCHLD, SIG_IGN)` ([`ignore_sigchld`]) — rustix 1.1.6 exposes
 //!   `sigaction` only through its unstable `runtime` module; the shared-PID
 //!   pod reaper needs the kernel's auto-reap disposition and nothing else.
@@ -222,6 +225,134 @@ pub fn unshare_namespaces(flags: UnshareFlags) -> io::Result<()> {
     // rejected above, and namespace flags never affect fd-table sharing.
     unsafe { rustix::thread::unshare_unsafe(flags) }?;
     Ok(())
+}
+
+/// One mapping of the running executable that [`release_exe_file_pages`] may
+/// drop: read-only, private, and without a single anonymous (copy-on-write),
+/// dirty or swapped page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CleanExeMapping {
+    start: usize,
+    len: usize,
+    rss_kib: u64,
+}
+
+/// The [`CleanExeMapping`]s of `exe` in a `/proc/<pid>/smaps` text. A mapping
+/// qualifies only when its header says `r` without `w`, private (`p`), and
+/// every one of `Anonymous`, `Private_Dirty`, `Shared_Dirty` and `Swap` is
+/// present and 0 kB: the loader's relocated RELRO segment is also `r--p`,
+/// but it holds anonymous copy-on-write pages, so it never qualifies.
+fn clean_exe_mappings(smaps: &str, exe: &str) -> Vec<CleanExeMapping> {
+    struct Cur {
+        start: usize,
+        len: usize,
+        candidate: bool,
+        rss_kib: u64,
+        zero_fields: u8,
+        dirty: bool,
+    }
+    const ZERO_FIELDS: [&str; 4] = ["Anonymous:", "Private_Dirty:", "Shared_Dirty:", "Swap:"];
+    fn finish(cur: Option<Cur>, out: &mut Vec<CleanExeMapping>) {
+        let Some(c) = cur else { return };
+        if c.candidate
+            && !c.dirty
+            && usize::from(c.zero_fields) == ZERO_FIELDS.len()
+            && c.rss_kib > 0
+        {
+            out.push(CleanExeMapping {
+                start: c.start,
+                len: c.len,
+                rss_kib: c.rss_kib,
+            });
+        }
+    }
+    let mut out = Vec::new();
+    let mut cur: Option<Cur> = None;
+    for line in smaps.lines() {
+        let mut fields = line.split_ascii_whitespace();
+        let Some(first) = fields.next() else { continue };
+        if let Some((Ok(lo), Ok(hi))) = first
+            .split_once('-')
+            .map(|(lo, hi)| (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16)))
+        {
+            finish(cur.take(), &mut out);
+            let perms = fields.next().unwrap_or("");
+            // offset, dev, inode; the rest of the line is the path (may hold spaces).
+            let path = line
+                .splitn(6, |c: char| c.is_ascii_whitespace())
+                .nth(5)
+                .map_or("", str::trim);
+            let p = perms.as_bytes();
+            let candidate = hi > lo
+                && path == exe
+                && p.first() == Some(&b'r')
+                && p.get(1) == Some(&b'-')
+                && p.get(3) == Some(&b'p');
+            cur = Some(Cur {
+                start: lo,
+                len: hi - lo,
+                candidate,
+                rss_kib: 0,
+                zero_fields: 0,
+                dirty: false,
+            });
+            continue;
+        }
+        let Some(c) = cur.as_mut() else { continue };
+        let kib = fields.next().and_then(|v| v.parse::<u64>().ok());
+        if first == "Rss:" {
+            c.rss_kib = kib.unwrap_or(0);
+        } else if ZERO_FIELDS.contains(&first) {
+            match kib {
+                Some(0) => c.zero_fields += 1,
+                _ => c.dirty = true,
+            }
+        }
+    }
+    finish(cur, &mut out);
+    out
+}
+
+/// Drops this process's resident pages of its own executable file that are
+/// clean and read-only (F-096); returns the KiB of RSS released.
+///
+/// For the multicall `rustkube` (~50 MiB) running as a node's anchor or rt,
+/// most of the executable's resident pages after startup are startup-only:
+/// what the dynamic loader read and what kernel fault-around (64 KiB
+/// windows) mapped next to the code that actually ran. They are clean page
+/// cache, so dropping the mappings frees nothing the program can observe:
+/// the next access refaults the identical file page. Long-lived roles call
+/// this once their startup is over, so the resident set shrinks to the
+/// steady-state working set. Writable mappings and the relocated RELRO
+/// segment (anonymous copy-on-write pages) are never touched; see
+/// [`clean_exe_mappings`].
+///
+/// # Errors
+/// Reading `/proc/self/exe` or `/proc/self/smaps`, or `madvise(2)`.
+pub fn release_exe_file_pages() -> io::Result<u64> {
+    let exe = std::fs::read_link("/proc/self/exe")?;
+    let smaps = std::fs::read_to_string("/proc/self/smaps")?;
+    let Some(exe) = exe.to_str() else {
+        return Ok(0);
+    };
+    let mut released = 0;
+    for m in clean_exe_mappings(&smaps, exe) {
+        // SAFETY: `m` is a private, read-only mapping of the executable file with no
+        // anonymous (copy-on-write), dirty or swapped page, as the kernel reported a
+        // moment ago. Without write permission no thread can add such a page in between
+        // (nothing here `mprotect`s it), so `MADV_DONTNEED` only removes page-table
+        // entries of clean page-cache pages: every later access refaults the same file
+        // bytes. No Rust object's memory changes, and no allocation lives in it.
+        unsafe {
+            rustix::mm::madvise(
+                std::ptr::without_provenance_mut(m.start),
+                m.len,
+                rustix::mm::Advice::LinuxDontNeed,
+            )
+        }?;
+        released += m.rss_kib;
+    }
+    Ok(released)
 }
 
 /// `MOUNT_ATTR_RDONLY` (`include/uapi/linux/mount.h`).
@@ -819,6 +950,93 @@ pub fn ns_get_userns<Fd: AsFd>(ns: Fd) -> io::Result<std::os::fd::OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One `/proc/self/smaps` entry: header plus the fields the filter reads.
+    fn smaps_entry(
+        range: &str,
+        perms: &str,
+        path: &str,
+        rss: u64,
+        anon: u64,
+        pdirty: u64,
+        swap: u64,
+    ) -> String {
+        format!(
+            "{range} {perms} 00000000 103:02 4242                      {path}\n\
+             Size:               1024 kB\nRss:                {rss} kB\nPss:                {rss} kB\n\
+             Shared_Clean:          0 kB\nShared_Dirty:          0 kB\nPrivate_Clean:       {rss} kB\n\
+             Private_Dirty:      {pdirty} kB\nAnonymous:          {anon} kB\nSwap:               {swap} kB\n\
+             VmFlags: rd mr mw me sd\n"
+        )
+    }
+
+    #[test]
+    fn clean_exe_mappings_keeps_only_clean_read_only_exe_ranges() {
+        let exe = "/usr/local/bin/rustkube";
+        let smaps = [
+            smaps_entry("1000-3000", "r--p", exe, 8, 0, 0, 0), // headers/.rodata/.rela.dyn: yes
+            smaps_entry("3000-9000", "r-xp", exe, 24, 0, 0, 0), // .text: yes
+            smaps_entry("9000-b000", "r--p", exe, 8, 8, 8, 0), // relocated RELRO: never
+            smaps_entry("b000-c000", "rw-p", exe, 4, 0, 0, 0), // writable: never
+            smaps_entry("c000-d000", "r--p", exe, 4, 0, 0, 4), // swapped COW page: never
+            smaps_entry("d000-e000", "r--p", exe, 0, 0, 0, 0), // nothing resident: skip
+            smaps_entry("e000-f000", "r-xp", "/usr/lib/libc.so.6", 4, 0, 0, 0), // not the exe
+            smaps_entry("f000-10000", "r--s", exe, 4, 0, 0, 0), // shared mapping: never
+            smaps_entry("7ff0-8000", "rw-p", "[stack]", 4, 4, 4, 0),
+        ]
+        .concat();
+        assert_eq!(
+            clean_exe_mappings(&smaps, exe),
+            [
+                CleanExeMapping {
+                    start: 0x1000,
+                    len: 0x2000,
+                    rss_kib: 8
+                },
+                CleanExeMapping {
+                    start: 0x3000,
+                    len: 0x6000,
+                    rss_kib: 24
+                },
+            ]
+        );
+        // A path with spaces and the kernel's " (deleted)" suffix must match exactly.
+        let gone = "/opt/rk bin/rustkube (deleted)";
+        let smaps = smaps_entry("1000-2000", "r-xp", gone, 4, 0, 0, 0);
+        assert_eq!(clean_exe_mappings(&smaps, gone).len(), 1);
+        assert!(clean_exe_mappings(&smaps, "/opt/rk bin/rustkube").is_empty());
+        // A field the filter must see is missing (older kernel / truncated read): never.
+        let truncated = smaps_entry("1000-2000", "r-xp", exe, 4, 0, 0, 0).replace("Swap:", "Swop:");
+        assert!(clean_exe_mappings(&truncated, exe).is_empty());
+    }
+
+    /// Releasing the executable's clean pages leaves the program intact: code,
+    /// constants, and the relocated RELRO pointers (vtables, `&'static str`
+    /// tables) keep working afterwards.
+    #[test]
+    fn release_exe_file_pages_keeps_the_program_intact() {
+        static NAMES: [&str; 3] = ["anchor", "rt", "launch"];
+        let shapes: Vec<Box<dyn Fn(u64) -> u64>> = vec![Box::new(|x| x + 1), Box::new(|x| x * 3)];
+        let before: Vec<u64> = shapes.iter().map(|f| f(7)).collect();
+        let first = release_exe_file_pages().expect("release");
+        let after: Vec<u64> = shapes.iter().map(|f| f(7)).collect();
+        assert_eq!(before, after);
+        assert_eq!(NAMES.concat(), "anchorrtlaunch");
+        assert!(
+            format!(
+                "{:?}",
+                CleanExeMapping {
+                    start: 1,
+                    len: 2,
+                    rss_kib: 3
+                }
+            )
+            .contains("rss_kib: 3")
+        );
+        // The test binary is the executable: something was resident and was dropped.
+        assert!(first > 0, "released {first} KiB");
+        release_exe_file_pages().expect("second release");
+    }
 
     /// [`ignore_sigchld`] makes the kernel reap exited children (no zombie is
     /// ever left for `waitpid`). Runs in a re-executed copy of this test

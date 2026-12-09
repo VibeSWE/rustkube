@@ -58,6 +58,11 @@ pub struct AnchorConfig {
     /// Test knob: `SO_SNDBUF` for accepted rt connections (tiny values force the
     /// drop-stalled-client and resumable-replay paths).
     pub client_sndbuf: Option<usize>,
+    /// Called once, after the first complete replay to rt: the anchor's
+    /// startup is over. The multicall `rustkube __anchor` passes a function
+    /// that drops the executable's startup-only resident pages (F-096; this
+    /// crate stays free of `unsafe`); `None` everywhere else.
+    pub after_first_replay: Option<fn()>,
 }
 
 impl AnchorConfig {
@@ -829,6 +834,9 @@ impl Anchor {
                 r.sent,
                 self.orphans_reaped
             );
+            if let Some(hook) = self.cfg.after_first_replay.take() {
+                hook();
+            }
         }
     }
 
@@ -967,6 +975,7 @@ mod tests {
             respawn_max: Duration::from_millis(8),
             max_slots,
             client_sndbuf: None,
+            after_first_replay: None,
         }
     }
 

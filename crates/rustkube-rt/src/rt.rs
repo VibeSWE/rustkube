@@ -461,6 +461,11 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
         rt.cfg.socket_path().display(),
         t0.elapsed().as_millis()
     );
+    // Startup is over: drop the executable's startup-only resident pages (F-096).
+    match crate::sys::release_exe_file_pages() {
+        Ok(kib) => emit!("RK rt exe_pages_released kib={kib}"),
+        Err(e) => emit!("RK rt exe_pages_release_failed err={e}"),
+    }
     rt.event_loop()?;
     if rt.reexec { rt.do_reexec() } else { Ok(()) }
 }

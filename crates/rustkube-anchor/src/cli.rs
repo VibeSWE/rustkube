@@ -20,6 +20,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<AnchorConfig, Strin
         respawn_max: Duration::from_secs(10),
         max_slots: 1024,
         client_sndbuf: None,
+        after_first_replay: None,
     };
     while let Some(a) = it.next() {
         let num = |v: Option<OsString>| {
@@ -57,7 +58,20 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<AnchorConfig, Strin
 /// returns the process exit code.
 #[must_use]
 pub fn main_with_args(args: impl IntoIterator<Item = OsString>) -> u8 {
-    match parse(args).and_then(|cfg| run(cfg).map_err(|e| e.to_string())) {
+    main_with_args_and_hook(args, None)
+}
+
+/// [`main_with_args`] with an [`AnchorConfig::after_first_replay`] hook.
+#[must_use]
+pub fn main_with_args_and_hook(
+    args: impl IntoIterator<Item = OsString>,
+    after_first_replay: Option<fn()>,
+) -> u8 {
+    let parsed = parse(args).map(|cfg| AnchorConfig {
+        after_first_replay,
+        ..cfg
+    });
+    match parsed.and_then(|cfg| run(cfg).map_err(|e| e.to_string())) {
         Ok(()) => 0,
         Err(e) => {
             drop(writeln!(std::io::stderr(), "rustkube-anchor: {e}"));

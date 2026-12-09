@@ -99,7 +99,10 @@ pub fn run_role(role: Role, skip: usize, args: Vec<OsString>) -> ExitCode {
         Role::Server { legacy: false } => crate::server::run_server(&rest),
         Role::Anchor => {
             name_process(role);
-            ExitCode::from(rustkube_anchor::cli::main_with_args(rest))
+            ExitCode::from(rustkube_anchor::cli::main_with_args_and_hook(
+                rest,
+                Some(release_anchor_exe_pages),
+            ))
         }
         Role::Rt => {
             name_process(role);
@@ -110,6 +113,20 @@ pub fn run_role(role: Role, skip: usize, args: Vec<OsString>) -> ExitCode {
             ExitCode::from(rustkube_rt::launch::main_with_args(rest.into_iter()))
         }
     }
+}
+
+/// The anchor's [`rustkube_anchor::anchor::AnchorConfig::after_first_replay`]
+/// hook: the anchor runs from this whole multicall executable, so once its
+/// startup is over it drops the startup-only resident pages (F-096; rt does
+/// the same itself after `RK rt ready`).
+fn release_anchor_exe_pages() {
+    use std::io::Write as _;
+    let line = match rustkube_rt::sys::release_exe_file_pages() {
+        Ok(kib) => format!("RK anchor exe_pages_released kib={kib}\n"),
+        Err(e) => format!("RK anchor exe_pages_release_failed err={e}\n"),
+    };
+    // The anchor's stdout is non-blocking: never panic on a full pipe.
+    drop(std::io::stdout().write_all(line.as_bytes()));
 }
 
 /// Renames this process to `role`'s historical name unless it already has
