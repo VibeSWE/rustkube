@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_core::Endpoints;
-use rk_client_api::{GetOptions, NamespaceScope, RkClient};
+use rk_client_api::{GetOptions, NamespaceScope, RkClient as _};
 use rk_controller_manager::resource::Kube;
 use rk_informer::ShutdownSignal;
 use rustls::RootCertStore;
@@ -156,7 +156,7 @@ impl Shared {
 
     /// Adds learned targets not known yet; returns how many were added.
     fn learn(&self, targets: Vec<String>) -> usize {
-        let mut added = 0;
+        let mut added = Vec::new();
         {
             let mut eps = self
                 .endpoints
@@ -166,13 +166,9 @@ impl Shared {
                 if eps.iter().any(|e| e.target == t) {
                     continue;
                 }
-                rustkube_server_single::log::info(
-                    "api-lb",
-                    "endpoint_learned",
-                    format!("target={t}"),
-                );
-                eps.push(Endpoint::new(t, Source::Learned));
-                added += 1;
+                let ep = Endpoint::new(t, Source::Learned);
+                added.push(Arc::clone(&ep));
+                eps.push(ep);
             }
             while eps.iter().filter(|e| e.source == Source::Learned).count() > MAX_LEARNED {
                 let Some(i) = eps.iter().position(|e| e.source == Source::Learned) else {
@@ -182,10 +178,17 @@ impl Shared {
                 gone.down.send_modify(|g| *g = g.wrapping_add(1));
             }
         }
-        if added > 0 {
+        for ep in &added {
+            rustkube_server_single::log::info(
+                "api-lb",
+                "endpoint_learned",
+                format!("target={}", ep.target),
+            );
+        }
+        if !added.is_empty() {
             self.wake.notify_one();
         }
-        added
+        added.len()
     }
 
     async fn probe_round(self: &Arc<Self>) {
@@ -350,10 +353,7 @@ impl ApiRoute {
 
     /// Learns the API servers the control plane publishes in
     /// `default/kubernetes`, every [`LEARN_EVERY`] until `stop`.
-    pub fn learn_from<C>(&self, client: C, mut stop: ShutdownSignal)
-    where
-        C: RkClient + Send + Sync + 'static,
-    {
+    pub fn learn_from(&self, client: rk_client_remote::RemoteClient, mut stop: ShutdownSignal) {
         let shared = Arc::clone(&self.shared);
         let task = tokio::spawn(async move {
             let ctx = enroll_ctx();
@@ -425,11 +425,12 @@ async fn run_acceptor(listener: TcpListener, shared: Arc<Shared>) {
     loop {
         match listener.accept().await {
             Ok((inbound, _peer)) => {
+                // PERF-ALLOW(spawn-in-loop): TCP accept loop, one relay task per agent client connection.
                 tokio::spawn(relay(inbound, Arc::clone(&shared)));
             }
             Err(e) => {
                 rustkube_server_single::log::warn("api-lb", "accept", e.to_string());
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         }
     }
