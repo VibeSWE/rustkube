@@ -84,7 +84,7 @@ use crate::authz::{
     MIGRATION_V9_VOLUME_CONTROLLERS, MIGRATION_V10_DEVICE_TAINT_EVICTION,
     MIGRATION_V11_CONTROLLERS_REST, MIGRATION_V12_CSR_AUTOAPPROVE,
     MIGRATION_V13_STORAGE_VERSION_MIGRATOR, MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS,
-    MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER, MIGRATION_V16_CLUSTERROLE_AGGREGATION_CONTROLLER,
+    MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER, MIGRATION_V16_CLUSTERROLE_AGGREGATION,
     ROLE_CONTROLLER_MANAGER, clusterrole_aggregation_controller_cluster_role,
     clusterrole_aggregation_controller_cluster_role_binding, controller_manager_cluster_role,
     controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
@@ -370,7 +370,7 @@ pub const MIGRATIONS: &[Row] = &[
     // `clusterrole-aggregation-controller` ServiceAccount identity; additive
     // reconciliation like V15.
     Row {
-        marker: MIGRATION_V16_CLUSTERROLE_AGGREGATION_CONTROLLER,
+        marker: MIGRATION_V16_CLUSTERROLE_AGGREGATION,
         steps: &[Step::Reconcile {
             role: clusterrole_aggregation_controller_cluster_role,
             binding: clusterrole_aggregation_controller_cluster_role_binding,
@@ -1261,13 +1261,10 @@ mod tests {
             KUBE_SYSTEM_SA_NAMESPACE, ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER,
             SA_CLUSTERROLE_AGGREGATION_CONTROLLER,
         };
-        assert_eq!(
-            latest_marker(),
-            MIGRATION_V16_CLUSTERROLE_AGGREGATION_CONTROLLER
-        );
+        assert_eq!(latest_marker(), MIGRATION_V16_CLUSTERROLE_AGGREGATION);
         let row = MIGRATIONS
             .iter()
-            .find(|r| r.marker == MIGRATION_V16_CLUSTERROLE_AGGREGATION_CONTROLLER)
+            .find(|r| r.marker == MIGRATION_V16_CLUSTERROLE_AGGREGATION)
             .unwrap();
         let [Step::Reconcile { role, binding }] = row.steps else {
             panic!("V16 must be a single Reconcile step");

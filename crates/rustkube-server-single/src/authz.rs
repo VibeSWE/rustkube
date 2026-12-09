@@ -333,8 +333,7 @@ pub const MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER: &[u8] = b"v15-ephemeral-vol
 /// role and its `kube-system` ServiceAccount binding
 /// ([`clusterrole_aggregation_controller_cluster_role`]) via upstream
 /// additive reconciliation; every earlier role stays as it was.
-pub const MIGRATION_V16_CLUSTERROLE_AGGREGATION_CONTROLLER: &[u8] =
-    b"v16-clusterrole-aggregation-controller";
+pub const MIGRATION_V16_CLUSTERROLE_AGGREGATION: &[u8] = b"v16-clusterrole-aggregation-controller";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
