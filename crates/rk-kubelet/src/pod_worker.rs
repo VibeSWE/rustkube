@@ -666,8 +666,8 @@ struct PodState {
     resize_in_progress: Option<v1::PodCondition>,
     /// The eviction manager evicted this pod.
     evicted: Option<EvictionRequest>,
-    /// Terminated for a graceful node shutdown, with this grace.
-    node_shutdown_grace: Option<Duration>,
+    /// Terminated for a graceful node shutdown or a drain, with this grace.
+    node_shutdown_grace: Option<(Duration, crate::node_shutdown::LeaveMode)>,
     /// Ephemeral container name → container id whose pid namespace it joins.
     pid_targets: HashMap<String, String>,
     /// Ephemeral containers already warned about an unsupported target.
@@ -877,7 +877,7 @@ impl<E: KubeletEnv> Worker<E> {
             // Upstream `nodeshutdown` admit handler.
             Err(AdmitError::Rejected(crate::allocation::Rejection {
                 reason: crate::node_shutdown::ADMIT_REASON.to_owned(),
-                message: crate::node_shutdown::ADMIT_MESSAGE.to_owned(),
+                message: self.sh.node_shutdown.admit_message().to_owned(),
             }))
         } else {
             match self
@@ -971,14 +971,14 @@ impl<E: KubeletEnv> Worker<E> {
         if self.st.node_shutdown_grace.is_some() || self.st.evicted.is_some() || self.st.terminal {
             return;
         }
-        let Some(grace) = self.sh.node_shutdown.take_kill(&self.uid) else {
+        let Some((grace, mode)) = self.sh.node_shutdown.take_kill(&self.uid) else {
             return;
         };
         self.st.failed = Some((
             crate::node_shutdown::POD_REASON.to_owned(),
-            crate::node_shutdown::POD_MESSAGE.to_owned(),
+            mode.pod_message().to_owned(),
         ));
-        self.st.node_shutdown_grace = Some(grace);
+        self.st.node_shutdown_grace = Some((grace, mode));
     }
 
     /// The kubelet-initiated disruption of this pod (eviction or node
@@ -989,7 +989,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
         self.st
             .node_shutdown_grace
-            .map(|g| (crate::node_shutdown::POD_MESSAGE, g))
+            .map(|(g, mode)| (mode.pod_message(), g))
     }
 
     fn should_terminate(&self) -> bool {
@@ -1060,7 +1060,7 @@ impl<E: KubeletEnv> Worker<E> {
             let first = if self.sh.node_shutdown.is_active() {
                 Err((
                     crate::node_shutdown::ADMIT_REASON,
-                    crate::node_shutdown::ADMIT_MESSAGE.to_owned(),
+                    self.sh.node_shutdown.admit_message().to_owned(),
                 ))
             } else {
                 admit_pod(&self.pod).map_err(|(why, msg)| (why, msg.to_owned()))

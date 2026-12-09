@@ -58,6 +58,36 @@ pub const EVENT_SHUTDOWN: &str = "NodeShutdown";
 /// Node event reason: graceful node shutdown is configured but cannot work
 /// on this host (it is off).
 pub const EVENT_UNAVAILABLE: &str = "NodeShutdownUnavailable";
+/// Why the node is being emptied (the [`ShutdownGate`]'s mode).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaveMode {
+    /// A host shutdown (`PrepareForShutdown(true)`): `Ready=False`.
+    Shutdown,
+    /// A drain while staying connected ([`crate::node_drain`]): the node
+    /// stays `Ready` and cordons itself.
+    Drain,
+}
+
+impl LeaveMode {
+    /// `status.message` / `DisruptionTarget` message of a pod it terminates.
+    #[must_use]
+    pub fn pod_message(self) -> &'static str {
+        match self {
+            Self::Shutdown => POD_MESSAGE,
+            Self::Drain => crate::node_drain::POD_MESSAGE,
+        }
+    }
+
+    /// Admission rejection message while it is in effect.
+    #[must_use]
+    pub fn admit_message(self) -> &'static str {
+        match self {
+            Self::Shutdown => ADMIT_MESSAGE,
+            Self::Drain => crate::node_drain::ADMIT_MESSAGE,
+        }
+    }
+}
+
 /// Upstream `scheduling.SystemCriticalPriority`: the critical-pods group.
 pub const SYSTEM_CRITICAL_PRIORITY: i32 = crate::eviction::SYSTEM_CRITICAL_PRIORITY;
 
@@ -462,36 +492,80 @@ impl NodeShutdownHandle {
     }
 }
 
-/// Per-kubelet state the pod workers consult.
+/// Per-kubelet state the pod workers consult: whether new pods are
+/// rejected (a host shutdown, or a [`crate::node_drain`] drain; the shutdown
+/// wins) and the pending terminations.
 #[derive(Debug, Default)]
 pub(crate) struct ShutdownGate {
-    active: AtomicBool,
-    kills: Mutex<HashMap<String, Duration>>,
+    shutdown: AtomicBool,
+    drain: AtomicBool,
+    kills: Mutex<HashMap<String, (Duration, LeaveMode)>>,
 }
 
 impl ShutdownGate {
     /// New pods are rejected.
     pub(crate) fn is_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
+        self.mode().is_some()
     }
 
-    fn kills(&self) -> std::sync::MutexGuard<'_, HashMap<String, Duration>> {
+    /// The leave in effect (a shutdown overrides a drain).
+    pub(crate) fn mode(&self) -> Option<LeaveMode> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            Some(LeaveMode::Shutdown)
+        } else if self.drain.load(Ordering::SeqCst) {
+            Some(LeaveMode::Drain)
+        } else {
+            None
+        }
+    }
+
+    /// The admission rejection message in effect.
+    pub(crate) fn admit_message(&self) -> &'static str {
+        self.mode().map_or(ADMIT_MESSAGE, LeaveMode::admit_message)
+    }
+
+    fn kills(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Duration, LeaveMode)>> {
         self.kills.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn set_active(&self, v: bool) {
-        self.active.store(v, Ordering::SeqCst);
-        if !v {
+    /// A host shutdown started (`true`) or was cancelled. A cancel keeps a
+    /// drain that was in effect before (and its pending kills).
+    pub(crate) fn set_active(&self, v: bool) {
+        self.shutdown.store(v, Ordering::SeqCst);
+        if !v && !self.drain.load(Ordering::SeqCst) {
             self.kills().clear();
         }
     }
 
-    fn request_kill(&self, uid: &str, grace: Duration) {
-        self.kills().insert(uid.to_owned(), grace);
+    /// Starts (or keeps) a drain; `false` while a host shutdown is in
+    /// progress.
+    pub(crate) fn begin_drain(&self) -> bool {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.drain.store(true, Ordering::SeqCst);
+        true
     }
 
-    /// The grace a worker must terminate its pod with, once.
-    pub(crate) fn take_kill(&self, uid: &str) -> Option<Duration> {
+    /// Ends a drain: `(was draining, pending kills dropped)`; `None` (and
+    /// nothing changes) while a host shutdown is in progress.
+    pub(crate) fn end_drain(&self) -> Option<(bool, usize)> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        let was = self.drain.swap(false, Ordering::SeqCst);
+        let mut kills = self.kills();
+        let dropped = kills.len();
+        kills.clear();
+        Some((was, dropped))
+    }
+
+    fn request_kill(&self, uid: &str, grace: Duration, mode: LeaveMode) {
+        self.kills().insert(uid.to_owned(), (grace, mode));
+    }
+
+    /// The grace (and why) a worker must terminate its pod with, once.
+    pub(crate) fn take_kill(&self, uid: &str) -> Option<(Duration, LeaveMode)> {
         self.kills().remove(uid)
     }
 }
@@ -595,7 +669,7 @@ impl<E: KubeletEnv> Manager<E> {
             ),
         )
         .await;
-        drain(&self.sh, &self.groups).await;
+        drain(&self.sh, &self.groups, LeaveMode::Shutdown).await;
         self.phase.send_replace(NodeShutdownPhase::Drained);
         if self.release_after_drain {
             self.lock.release();
@@ -631,9 +705,13 @@ impl<E: KubeletEnv> Manager<E> {
 }
 
 /// Terminates the active pods group by group (lowest priority first); each
-/// group is waited for at most its grace. Returns how many pods finished
-/// in time.
-async fn drain<E: KubeletEnv>(sh: &Arc<Shared<E>>, groups: &[PriorityGrace]) -> usize {
+/// group is waited for at most its grace. Returns how many pods were asked
+/// to terminate and how many of them finished in time.
+pub(crate) async fn drain<E: KubeletEnv>(
+    sh: &Arc<Shared<E>>,
+    groups: &[PriorityGrace],
+    mode: LeaveMode,
+) -> (usize, usize) {
     let mut buckets: Vec<Vec<(String, Duration)>> = vec![Vec::new(); groups.len()];
     for p in crate::manager::active_pods(sh) {
         let i = group_index(groups, p.pod.spec.priority.unwrap_or(0));
@@ -650,7 +728,7 @@ async fn drain<E: KubeletEnv>(sh: &Arc<Shared<E>>, groups: &[PriorityGrace]) -> 
             continue;
         }
         for (uid, grace) in bucket {
-            sh.node_shutdown.request_kill(uid, *grace);
+            sh.node_shutdown.request_kill(uid, *grace, mode);
             if let Some(w) = sh.registry.waker(uid) {
                 w.notify_one();
             }
@@ -665,7 +743,7 @@ async fn drain<E: KubeletEnv>(sh: &Arc<Shared<E>>, groups: &[PriorityGrace]) -> 
             }
         }
     }
-    done
+    (buckets.iter().map(Vec::len).sum(), done)
 }
 
 #[cfg(test)]

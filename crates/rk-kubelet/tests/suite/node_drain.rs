@@ -1,0 +1,211 @@
+//! Drain while staying connected, and rejoin (`rk_kubelet::node_drain`), on
+//! top of the graceful-node-shutdown pod groups.
+
+use std::time::Duration;
+
+use rk_api_core::core_v1 as v1;
+use rk_client_api::ClientError;
+use rk_kubelet::fake::FakeVerb;
+use rk_kubelet::node_drain::{ADMIT_MESSAGE, CordonState, DRAINED_ANNOTATION, POD_MESSAGE};
+use rk_kubelet::node_shutdown::{
+    ADMIT_REASON, ChannelShutdownSource, LeaveMode, NOT_READY_MESSAGE, NodeShutdownConfig,
+    NodeShutdownPhase, POD_REASON,
+};
+
+use crate::harness::{Harness, NODE, condition, config, container, pod, wait_until};
+
+fn budget() -> NodeShutdownConfig {
+    NodeShutdownConfig::new(Duration::from_secs(30), Duration::from_secs(10))
+}
+
+async fn ready(h: &Harness, name: &str) {
+    wait_until("pod Ready", Duration::from_secs(60), || {
+        h.pod(name)
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+}
+
+fn node_ready(h: &Harness) -> Option<(String, String)> {
+    let node = h.api.get::<v1::Node>("", NODE)?;
+    node.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "Ready")
+        .map(|c| (c.status.clone(), c.message.clone()))
+}
+
+/// `(spec.unschedulable, our annotation)` of the Node.
+fn cordon(h: &Harness) -> (bool, bool) {
+    let node = h.api.get::<v1::Node>("", NODE).expect("node");
+    let ours = node
+        .metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key(DRAINED_ANNOTATION));
+    (node.spec.unschedulable, ours)
+}
+
+fn assert_drained(p: &v1::Pod) {
+    assert_eq!(
+        (
+            p.status.phase.as_str(),
+            p.status.reason.as_str(),
+            p.status.message.as_str()
+        ),
+        ("Failed", POD_REASON, POD_MESSAGE),
+        "{}",
+        p.metadata.name
+    );
+    let d = p
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "DisruptionTarget")
+        .expect("DisruptionTarget");
+    assert_eq!(
+        (d.status.as_str(), d.reason.as_str(), d.message.as_str()),
+        ("True", "TerminationByKubelet", POD_MESSAGE)
+    );
+}
+
+/// A drain cordons the node, terminates its pods and rejects new ones while
+/// the node stays `Ready`; a rejoin lifts the cordon and admits pods again.
+#[tokio::test(start_paused = true)]
+async fn drain_cordons_and_stays_ready_then_rejoin_reopens() {
+    let h = Harness::start().await;
+    h.create_pod(&pod("web", vec![container("web")]));
+    ready(&h, "web").await;
+
+    let report = h.kubelet.drain(&budget()).await.expect("drain");
+    assert_eq!(
+        (report.requested, report.terminated, report.cordon),
+        (1, 1, CordonState::Done),
+        "{report:?}"
+    );
+    assert_eq!(h.kubelet.leave_mode(), Some(LeaveMode::Drain));
+    assert_drained(&h.pod("web").expect("web"));
+    assert_eq!(cordon(&h), (true, true));
+    assert!(h.has_event("NodeDrain", "cordoned"));
+
+    // Still a healthy, connected node: several status cycles stay Ready.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(node_ready(&h).map(|(s, _)| s).as_deref(), Some("True"));
+
+    h.create_pod(&pod("late", vec![container("late")]));
+    wait_until("late rejected", Duration::from_secs(30), || {
+        h.pod("late").is_some_and(|p| p.status.phase == "Failed")
+    })
+    .await;
+    let late = h.pod("late").expect("late");
+    assert_eq!(
+        (late.status.reason.as_str(), late.status.message.as_str()),
+        (
+            ADMIT_REASON,
+            format!("Pod was rejected: {ADMIT_MESSAGE}").as_str()
+        )
+    );
+
+    let back = h.kubelet.rejoin().await.expect("rejoin");
+    assert!(back.was_draining);
+    assert_eq!(back.cordon, CordonState::Done);
+    assert_eq!(h.kubelet.leave_mode(), None);
+    assert_eq!(cordon(&h), (false, false));
+    assert!(h.has_event("NodeRejoin", "admitting pods again"));
+    h.create_pod(&pod("after", vec![container("after")]));
+    ready(&h, "after").await;
+    // The drained pod stays terminated (its controller replaced it).
+    assert_eq!(h.pod("web").expect("web").status.phase, "Failed");
+
+    // Off / invalid budgets are refused up front.
+    assert!(
+        h.kubelet
+            .drain(&NodeShutdownConfig::default())
+            .await
+            .is_err()
+    );
+    let backwards = NodeShutdownConfig::new(Duration::from_secs(5), Duration::from_secs(9));
+    assert!(h.kubelet.drain(&backwards).await.is_err());
+    assert_eq!(h.kubelet.leave_mode(), None);
+    h.kubelet.shutdown().await;
+}
+
+/// A drain while the API is unreachable (a lid closing as the Wi-Fi drops)
+/// still terminates the pods locally; the cordon is written by the
+/// node-status loop once the API answers. Same for the rejoin's uncordon
+/// right after a resume.
+#[tokio::test(start_paused = true)]
+async fn cordon_written_offline_converges_when_the_api_returns() {
+    let h = Harness::start().await;
+    h.create_pod(&pod("web", vec![container("web")]));
+    ready(&h, "web").await;
+    let unavailable = || ClientError::transport("apiserver unreachable");
+    // Only cordon writes `PUT` the Node (status goes to `nodes/status`).
+    h.api.inject_fault(FakeVerb::Update, "nodes", unavailable());
+    h.api.inject_fault(FakeVerb::Update, "nodes", unavailable());
+
+    let report = h.kubelet.drain(&budget()).await.expect("drain");
+    assert_eq!(report.cordon, CordonState::Pending, "{report:?}");
+    assert_eq!(report.terminated, 1, "{report:?}");
+    assert_eq!(h.kubelet.cordon_state(), Some((true, CordonState::Pending)));
+    wait_until("cordon retried", Duration::from_secs(60), || {
+        cordon(&h) == (true, true)
+    })
+    .await;
+    wait_until("cordon state", Duration::from_secs(5), || {
+        h.kubelet.cordon_state() == Some((true, CordonState::Done))
+    })
+    .await;
+
+    h.api.inject_fault(FakeVerb::Update, "nodes", unavailable());
+    let back = h.kubelet.rejoin().await.expect("rejoin");
+    assert_eq!(back.cordon, CordonState::Pending);
+    assert_eq!(h.kubelet.leave_mode(), None, "admission reopens at once");
+    wait_until("uncordon retried", Duration::from_secs(60), || {
+        cordon(&h) == (false, false)
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// A host shutdown announced while drained takes over (`Ready=False`),
+/// refuses a rejoin and a new drain; once cancelled the drain is still in
+/// effect and a rejoin ends it.
+#[tokio::test(start_paused = true)]
+async fn a_host_shutdown_overrides_a_drain() {
+    let mut c = config();
+    c.node_shutdown = budget();
+    let h = Harness::start_with(c).await;
+    let (source, tx) = ChannelShutdownSource::pair();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), true)
+        .expect("enabled");
+    wait_until("armed", Duration::from_secs(60), || {
+        matches!(handle.phase(), NodeShutdownPhase::Armed(_))
+    })
+    .await;
+    let _drained = h.kubelet.drain(&budget()).await.expect("drain");
+    assert_eq!(h.kubelet.leave_mode(), Some(LeaveMode::Drain));
+
+    tx.send(true).await.expect("announce");
+    wait_until("node NotReady", Duration::from_secs(30), || {
+        node_ready(&h) == Some(("False".to_owned(), NOT_READY_MESSAGE.to_owned()))
+    })
+    .await;
+    assert_eq!(h.kubelet.leave_mode(), Some(LeaveMode::Shutdown));
+    assert!(h.kubelet.rejoin().await.is_err());
+    assert!(h.kubelet.drain(&budget()).await.is_err());
+
+    tx.send(false).await.expect("cancel");
+    wait_until("re-armed", Duration::from_secs(60), || {
+        matches!(handle.phase(), NodeShutdownPhase::Armed(_))
+    })
+    .await;
+    assert_eq!(h.kubelet.leave_mode(), Some(LeaveMode::Drain));
+    assert_eq!(cordon(&h), (true, true), "still drained");
+    let back = h.kubelet.rejoin().await.expect("rejoin");
+    assert!(back.was_draining);
+    assert_eq!(cordon(&h), (false, false));
+    h.kubelet.shutdown().await;
+}
