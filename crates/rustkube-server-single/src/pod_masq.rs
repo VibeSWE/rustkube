@@ -21,7 +21,7 @@ use std::net::Ipv4Addr;
 use rk_proxy::rk_proxy_nft::wire::{NFT_CMP_EQ, NFT_PAYLOAD_NETWORK_HEADER, NFT_REG_1};
 use rk_proxy::rk_proxy_nft::{
     BaseChainHook, NF_ACCEPT, NF_INET_POST_ROUTING, NFPROTO_IPV4, NetlinkNftBackend, NftBackend,
-    NftExpr, NftOp, NftTransaction, PRIO_SRCNAT,
+    NftError, NftExpr, NftOp, NftTransaction, PRIO_SRCNAT, TableOwnerProbe,
 };
 
 use crate::config::Ipv4Cidr;
@@ -88,22 +88,34 @@ pub fn normalize(ranges: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
 }
 
 /// The transaction that atomically (re)creates [`TABLE`] for `ranges`
-/// (already [`normalize`]d; empty: the table only, no rules).
+/// (already [`normalize`]d; empty: the table only, no rules), given what
+/// [`TableOwnerProbe`] found:
+///
+/// - absent: an exclusive create (fails if the table appeared meanwhile);
+/// - present with our [`OWNER`] marker: delete + exclusive create, one
+///   atomic replace of what an earlier run left;
+/// - anything else (another tool's table, or one without a marker): `None`,
+///   never touched. F-132: a same-named table is not proof of ownership.
 #[must_use]
-pub fn masquerade_transaction(ranges: &[Ipv4Cidr]) -> NftTransaction {
+pub fn masquerade_transaction(
+    probe: &TableOwnerProbe,
+    ranges: &[Ipv4Cidr],
+) -> Option<NftTransaction> {
     let mut t = NftTransaction::new();
     let family = NFPROTO_IPV4;
     let table = TABLE.to_owned();
-    // Add (so the delete cannot fail) + delete + exclusive create = one
-    // atomic replace of whatever an earlier run left.
-    t.push(NftOp::AddTable {
-        family,
-        name: table.clone(),
-    });
-    t.push(NftOp::DeleteTable {
-        family,
-        name: table.clone(),
-    });
+    match probe {
+        TableOwnerProbe::Absent => {}
+        TableOwnerProbe::Present {
+            userdata: Some(owner),
+        } if owner.as_slice() == OWNER => {
+            t.push(NftOp::DeleteTable {
+                family,
+                name: table.clone(),
+            });
+        }
+        TableOwnerProbe::Present { .. } => return None,
+    }
     t.push(NftOp::CreateTableExclusive {
         family,
         name: table.clone(),
@@ -148,20 +160,53 @@ pub fn masquerade_transaction(ranges: &[Ipv4Cidr]) -> NftTransaction {
         e.push(NftExpr::Masq { flags: None });
         rule(e);
     }
-    t
+    Some(t)
+}
+
+/// Ruleset generation conflicts (another writer committed between our
+/// probe and our batch) retried before giving up.
+const GENID_ATTEMPTS: usize = 5;
+
+/// Why [`ensure`] refuses to touch [`TABLE`].
+fn foreign_table(probe: &TableOwnerProbe) -> String {
+    let marker = match probe {
+        TableOwnerProbe::Present { userdata: Some(u) } => {
+            format!("owner marker {:?}", String::from_utf8_lossy(u))
+        }
+        _ => "no owner marker".to_owned(),
+    };
+    format!(
+        "nftables table ip {TABLE} exists with {marker}, not rustkube's; refusing to replace \
+         another tool's table. Rename that tool's table, or remove it if it is stale \
+         (`nft delete table ip {TABLE}`), then restart"
+    )
 }
 
 /// Programs [`masquerade_transaction`] into the host's nftables (blocking
 /// netlink; needs `CAP_NET_ADMIN`).
 ///
+/// F-132: reads the ruleset generation, probes [`TABLE`]'s owner marker,
+/// and commits pinned to that generation, so the table is replaced only
+/// when it is ours at the moment of the commit; a foreign table is refused.
+///
 /// # Errors
-/// The nftables error, as text.
+/// The nftables error, or the refusal of a foreign table, as text.
 pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<(), String> {
-    let txn = masquerade_transaction(&normalize(ranges));
-    NetlinkNftBackend::open()
-        .and_then(|b| b.apply_transaction(&txn))
-        .map(|_stats| ())
-        .map_err(|e| format!("nftables ip {TABLE}: {e}"))
+    let ranges = normalize(ranges);
+    let nft = |e: NftError| format!("nftables ip {TABLE}: {e}");
+    let b = NetlinkNftBackend::open().map_err(nft)?;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let genid = b.get_genid().map_err(nft)?;
+        let probe = b.probe_table_owner_in(NFPROTO_IPV4, TABLE).map_err(nft)?;
+        let txn = masquerade_transaction(&probe, &ranges).ok_or_else(|| foreign_table(&probe))?;
+        match b.apply_transaction_at_genid(&txn, genid) {
+            Ok(_stats) => return Ok(()),
+            Err(e) if e.is_genid_conflict() && attempt < GENID_ATTEMPTS => {}
+            Err(e) => return Err(nft(e)),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +219,11 @@ mod tests {
             addr: a.parse().unwrap_or_else(|e| panic!("{s}: {e}")),
             prefix: p.parse().unwrap_or(32),
         }
+    }
+
+    /// The transaction for a host without the table.
+    fn fresh(ranges: &[Ipv4Cidr]) -> NftTransaction {
+        masquerade_transaction(&TableOwnerProbe::Absent, ranges).expect("absent table")
     }
 
     #[derive(Debug, Eq, PartialEq)]
@@ -231,24 +281,33 @@ mod tests {
 
     #[test]
     fn table_is_replaced_atomically_with_one_nat_postrouting_chain() {
-        let t = masquerade_transaction(&[cidr("10.244.0.0/16")]);
+        let ours = TableOwnerProbe::Present {
+            userdata: Some(OWNER.to_vec()),
+        };
+        let t = masquerade_transaction(&ours, &[cidr("10.244.0.0/16")]).expect("our table");
         assert!(
-            matches!(&t.ops[0], NftOp::AddTable { family, name } if *family == NFPROTO_IPV4 && name == TABLE)
+            matches!(&t.ops[0], NftOp::DeleteTable { family, name } if *family == NFPROTO_IPV4 && name == TABLE)
         );
-        assert!(matches!(&t.ops[1], NftOp::DeleteTable { name, .. } if name == TABLE));
         assert!(
-            matches!(&t.ops[2], NftOp::CreateTableExclusive { name, owner, .. } if name == TABLE && owner == OWNER)
+            matches!(&t.ops[1], NftOp::CreateTableExclusive { family, name, owner } if *family == NFPROTO_IPV4 && name == TABLE && owner == OWNER)
         );
-        let NftOp::AddBaseChain { name, hook, .. } = &t.ops[3] else {
-            panic!("{:?}", t.ops[3]);
+        // Without the table: the exclusive create alone (no blind add+delete).
+        let created = fresh(&[cidr("10.244.0.0/16")]);
+        assert!(
+            matches!(&created.ops[0], NftOp::CreateTableExclusive { name, .. } if name == TABLE)
+        );
+        assert_eq!(created.ops[1..], t.ops[2..]);
+        let t = created;
+        let NftOp::AddBaseChain { name, hook, .. } = &t.ops[1] else {
+            panic!("{:?}", t.ops[1]);
         };
         assert_eq!(name, CHAIN);
         assert_eq!(hook.chain_type, "nat");
         assert_eq!(hook.hooknum, NF_INET_POST_ROUTING);
         assert_eq!((hook.priority, hook.policy), (PRIO_SRCNAT, NF_ACCEPT));
         // 1 daddr accept + multicast accept + 1 saddr masquerade.
-        assert_eq!(t.ops.len(), 4 + 3);
-        let NftOp::AddRule { exprs, .. } = &t.ops[4] else {
+        assert_eq!(t.ops.len(), 2 + 3);
+        let NftOp::AddRule { exprs, .. } = &t.ops[2] else {
             panic!();
         };
         assert_eq!(
@@ -266,7 +325,7 @@ mod tests {
 
     #[test]
     fn cluster_cidr_keeps_pod_to_pod_sources_and_masquerades_egress() {
-        let t = masquerade_transaction(&normalize(&[cidr("10.244.0.0/16")]));
+        let t = fresh(&normalize(&[cidr("10.244.0.0/16")]));
         // Pod -> pod on another node (host-gw route): source preserved.
         assert_eq!(eval(&t, "10.244.1.5", "10.244.2.7"), Verdict::Accept);
         // Pod -> pod on the same node.
@@ -290,7 +349,7 @@ mod tests {
             cidr("10.244.1.0/24"),
         ]);
         assert_eq!(ranges.len(), 3);
-        let t = masquerade_transaction(&ranges);
+        let t = fresh(&ranges);
         for (src, dst) in [("10.244.0.5", "10.244.2.7"), ("10.244.2.7", "10.244.1.3")] {
             assert_eq!(eval(&t, src, dst), Verdict::Accept, "{src} -> {dst}");
         }
@@ -305,6 +364,27 @@ mod tests {
             normalize(&[cidr("10.244.1.0/24"), cidr("10.244.0.0/16")]),
             vec![cidr("10.244.0.0/16")]
         );
-        assert_eq!(masquerade_transaction(&[]).ops.len(), 4);
+        assert_eq!(fresh(&[]).ops.len(), 2);
+    }
+
+    #[test]
+    fn a_foreign_or_unmarked_same_named_table_is_never_replaced() {
+        for userdata in [None, Some(b"someone-else".to_vec()), Some(Vec::new())] {
+            let probe = TableOwnerProbe::Present { userdata };
+            assert_eq!(
+                masquerade_transaction(&probe, &[cidr("10.244.0.0/16")]),
+                None,
+                "{probe:?}"
+            );
+            let why = foreign_table(&probe);
+            assert!(why.contains("refusing"), "{why}");
+            assert!(
+                why.contains(&format!("nft delete table ip {TABLE}")),
+                "{why}"
+            );
+        }
+        assert!(
+            foreign_table(&TableOwnerProbe::Present { userdata: None }).contains("no owner marker")
+        );
     }
 }
