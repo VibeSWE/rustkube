@@ -44,6 +44,17 @@ class TestFailClosed(unittest.TestCase):
         rc_mod.record_gate_result(self.rc, "three-node-ha-leader-kills", "PASS", "lk20", verified_binaries=RT_BINS)
         self.assertTrue(rc_mod.rc_status(self.rc)["qualifies_for_cutover"])
 
+    def test_default_cni_smoke_is_its_own_required_gate(self) -> None:
+        self.assertEqual(rc_mod.CUTOVER_GATES["default-cni-smoke"], ("multinode-quickstart", 1))
+        _record_all_but(self.rc, skip="default-cni-smoke")
+        self.assertEqual(rc_mod.rc_status(self.rc)["missing_gates"], ["default-cni-smoke"])
+        # The 462 pair (explicit CNI/DNS/node-IP flags) never stands in for it.
+        for _ in range(2):
+            rc_mod.record_gate_result(self.rc, "conformance-100-run", "PASS", "c100", verified_binaries=RT_BINS)
+        self.assertEqual(rc_mod.rc_status(self.rc)["missing_gates"], ["default-cni-smoke"])
+        rc_mod.record_gate_result(self.rc, "multinode-quickstart", "PASS", "mnq", verified_binaries=["rustkube"])
+        self.assertTrue(rc_mod.rc_status(self.rc)["qualifies_for_cutover"])
+
     def test_negative_standard_ha_pass_does_not_satisfy_leader_kills(self) -> None:
         _record_all_but(self.rc, skip="three-node-ha-leader-kills")
         rc_mod.record_gate_result(self.rc, "three-node-ha", "PASS", "again", verified_binaries=RT_BINS)

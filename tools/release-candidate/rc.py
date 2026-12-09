@@ -69,6 +69,11 @@ CUTOVER_GATES: dict[str, tuple[str, int]] = {
     "test-bench-vs-k3s-baseline": ("test-bench-vs-k3s-baseline", 1),
     "test-release-artifact-qualify": ("test-release-artifact-qualify", 1),
     "security-storage-review": ("security-storage-review", 1),
+    # Supervisor 2026-12-09 (F-104/F-148): the 462 pair runs agents with explicit
+    # --cni-conf-dir/--cluster-dns/--node-ip, so it never exercises the default
+    # worker network. One PASS of .github/workflows/multinode-quickstart.yml on the
+    # RC bytes (RC mode: reproduced build, sha256 == manifest) is required too.
+    "default-cni-smoke": ("multinode-quickstart", 1),
 }
 # Gates that exercise no binary (a review of the RC source). Every other gate
 # can only count when it verified at least one staged binary's digest.
