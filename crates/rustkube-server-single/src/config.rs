@@ -598,6 +598,10 @@ pub struct ServerConfig {
     pub startup_timeout: Duration,
     /// `rk-cni` config and plugin directories ([`RuntimeMode::Rt`] only).
     pub cni: CniSettings,
+    /// Default pod network backend between nodes (`--pod-network-backend`,
+    /// `--vxlan-*`; [`crate::pod_overlay`]). Boxed: futures that own a
+    /// `ServerConfig` stay under the `large_futures` limit.
+    pub pod_overlay: Box<crate::pod_overlay::PodNetworkSettings>,
     /// Registry `host[:port]` entries pulled over plaintext HTTP
     /// (`--insecure-registry`, e.g. an air-gapped `127.0.0.1:5000`).
     pub insecure_registries: Vec<String>,
@@ -1007,6 +1011,7 @@ impl ServerConfig {
             automount_default_sa_token: true,
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             cni: CniSettings::default(),
+            pod_overlay: Box::default(),
             insecure_registries: Vec::new(),
             eviction: rk_kubelet::eviction::EvictionConfig::default(),
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
