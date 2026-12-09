@@ -71,8 +71,8 @@ use crate::controllers::{
 };
 use crate::csi::LocalCsi;
 use crate::error::{
-    ServerError, err_bootstrap, err_cancelled, err_config, err_kubelet, err_scheduler, err_server,
-    err_storage,
+    ErrorCode, ServerError, err_bootstrap, err_cancelled, err_config, err_kubelet, err_scheduler,
+    err_server, err_storage,
 };
 use crate::ha_server::{
     HaBringupArgs, RbacFreshness, admit_encryption_marker, build_ha_electors, run_ha_bringup,
@@ -266,29 +266,53 @@ where
     /// update reporting Ready=True (preventing stale persisted `Ready=True` from
     /// an earlier run from falsely satisfying readiness).
     fn is_healthy_and_published(&self) -> bool {
-        match self {
-            Self::Rt(k) => {
-                let h = k.health().snapshot();
-                h.runtime_ready
-                    && h.network_ready
-                    && k.stats().node_status_updates > 0
-                    && k.last_published_ready()
-            }
-            Self::Fake(k, _) => {
-                let h = k.health().snapshot();
-                h.runtime_ready
-                    && h.network_ready
-                    && k.stats().node_status_updates > 0
-                    && k.last_published_ready()
-            }
+        self.readiness_blocker().is_none()
+    }
+
+    /// Why [`Self::is_healthy_and_published`] is `false` (the first unmet
+    /// condition, as a diagnosis code plus a sentence), or `None` when it is
+    /// `true`; feeds the startup node-readiness timeout.
+    fn readiness_blocker(&self) -> Option<(ErrorCode, &'static str)> {
+        let (h, updates, published) = match self {
+            Self::Rt(k) => (
+                k.health().snapshot(),
+                k.stats().node_status_updates,
+                k.last_published_ready(),
+            ),
+            Self::Fake(k, _) => (
+                k.health().snapshot(),
+                k.stats().node_status_updates,
+                k.last_published_ready(),
+            ),
             #[cfg(feature = "cri")]
-            Self::Cri(k) => {
-                let h = k.health().snapshot();
-                h.runtime_ready
-                    && h.network_ready
-                    && k.stats().node_status_updates > 0
-                    && k.last_published_ready()
-            }
+            Self::Cri(k) => (
+                k.health().snapshot(),
+                k.stats().node_status_updates,
+                k.last_published_ready(),
+            ),
+        };
+        if !h.runtime_ready {
+            Some((
+                ErrorCode::RuntimeNotReady,
+                "the kubelet cannot reach a ready container runtime",
+            ))
+        } else if !h.network_ready {
+            Some((
+                ErrorCode::NetworkNotReady,
+                "the kubelet reports the pod network (CNI) is not ready",
+            ))
+        } else if updates == 0 {
+            Some((
+                ErrorCode::NodeNotReady,
+                "the kubelet has not published a node status yet",
+            ))
+        } else if !published {
+            Some((
+                ErrorCode::NodeNotReady,
+                "the kubelet's last published node status was not Ready",
+            ))
+        } else {
+            None
         }
     }
 }
@@ -4309,6 +4333,24 @@ where
     }
 }
 
+/// `Ready=<status> (<reason>: <message>)` of `node`'s Ready condition, for
+/// the startup readiness timeout.
+fn describe_ready_condition(node: &rk_api_core::Node) -> String {
+    node.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "Ready")
+        .map_or_else(
+            || "node has no Ready condition yet".to_owned(),
+            |c| {
+                format!(
+                    "node reports Ready={} ({}: {})",
+                    c.status, c.reason, c.message
+                )
+            },
+        )
+}
+
 /// How long the local Node may report `Ready=True` while still carrying
 /// `not-ready:NoSchedule` before the server's node controller lifts it
 /// itself ([`clear_ready_node_not_ready_taint`]; NodeLifecycle normally
@@ -4336,6 +4378,8 @@ where
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let deadline = Instant::now() + timeout;
     let mut ready_since: Option<Instant> = None;
+    // Last observed reason the Node is not schedulable, for the timeout error.
+    let mut last_seen: Option<String> = None;
     loop {
         if shutdown.is_triggered() {
             return Err(err_cancelled(
@@ -4355,6 +4399,11 @@ where
                     if !node_has_not_ready_taint(&node.0) {
                         return Ok(());
                     }
+                    if last_seen.is_none() {
+                        last_seen = Some(
+                            "node is Ready=True but still carries the node.kubernetes.io/not-ready:NoSchedule taint".to_owned(),
+                        );
+                    }
                     let since = *ready_since.get_or_insert_with(Instant::now);
                     if lifecycle_owns_health
                         && since.elapsed() >= LOCAL_NOT_READY_FALLBACK
@@ -4364,15 +4413,27 @@ where
                     }
                 } else {
                     ready_since = None;
+                    last_seen = Some(describe_ready_condition(&node.0));
                 }
             }
         }
         let now = Instant::now();
         if now >= deadline {
+            let (code, why) = kubelet.readiness_blocker().map_or_else(
+                || {
+                    (
+                        ErrorCode::NodeNotReady,
+                        last_seen
+                            .unwrap_or_else(|| "the Node object was never readable".to_owned()),
+                    )
+                },
+                |(code, why)| (code, why.to_owned()),
+            );
             return Err(err_kubelet(format!(
-                "timed out after {}ms waiting for node {node_name:?} to report Ready=True and become schedulable",
+                "timed out after {}ms waiting for node {node_name:?} to report Ready=True and become schedulable: {why}",
                 timeout.as_millis()
-            )));
+            ))
+            .with_code(code));
         }
         let sleep_for = (deadline - now).min(Duration::from_millis(10));
         // PERF-ALLOW(fast-polling-timer): bounded startup readiness wait

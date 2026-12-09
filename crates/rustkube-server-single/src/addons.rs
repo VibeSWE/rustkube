@@ -47,7 +47,7 @@ use crate::volume_controllers::{VolumeControllersHandle, start_volume_controller
 #[cfg(target_os = "linux")]
 use crate::config::RuntimeMode;
 #[cfg(target_os = "linux")]
-use crate::error::{err_cancelled, err_server};
+use crate::error::{ErrorCode, err_cancelled, err_server};
 #[cfg(target_os = "linux")]
 use rk_informer::{SharedInformerFactory, ShutdownController};
 #[cfg(target_os = "linux")]
@@ -252,11 +252,11 @@ where
         }));
         tokio::select! {
             () = cancel.cancelled() => Err(err_cancelled("startup cancelled during rk-proxy sync")),
-            () = tokio::time::sleep_until(deadline) => Err(err_server("timed out waiting for rk-proxy initial nftables sync")),
+            () = tokio::time::sleep_until(deadline) => Err(err_server("timed out waiting for rk-proxy initial nftables sync").with_code(ErrorCode::ProxyNotSynced)),
             ok = synced_handle.wait_synced() => if ok {
                 Ok(())
             } else {
-                Err(err_server("rk-proxy exited before initial nftables sync"))
+                Err(err_server("rk-proxy exited before initial nftables sync").with_code(ErrorCode::ProxyNotSynced))
             },
         }
     }

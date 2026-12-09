@@ -18,10 +18,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use rk_informer::ShutdownController;
 use rustkube_server_single::cli::{Command, USAGE, parse_args};
+use rustkube_server_single::diagnose::{self, Context, HostFacts, OutputOptions};
 #[cfg(unix)]
 use rustkube_server_single::managed_rt::{ManagedRuntime, READY_TIMEOUT};
 use rustkube_server_single::store_repair::{StoreDeleteKeyConfig, delete_key};
-use rustkube_server_single::{ControlPlaneServer, ErrorKind};
+use rustkube_server_single::{ControlPlaneServer, ErrorCode, ErrorKind, ServerConfig, ServerError};
 
 fn write_stdout(msg: &str) {
     let mut out = io::stdout().lock();
@@ -31,6 +32,53 @@ fn write_stdout(msg: &str) {
 fn write_stderr(msg: &str) {
     let mut err = io::stderr().lock();
     let _ignored = err.write_all(msg.as_bytes());
+}
+
+/// Prints `e` as an actionable diagnosis (code, cause, fix; text or one JSON
+/// line per `opts`) under `action` and returns its stable exit code.
+fn report(
+    e: &ServerError,
+    action: &str,
+    cfg: Option<&ServerConfig>,
+    opts: OutputOptions,
+) -> ExitCode {
+    let ctx = Context {
+        action,
+        cfg,
+        facts: HostFacts::probe(),
+    };
+    let d = diagnose::diagnose(e, &ctx);
+    write_stderr(&diagnose::render(
+        core::slice::from_ref(&d),
+        action,
+        "server",
+        opts,
+    ));
+    ExitCode::from(d.exit_code)
+}
+
+/// Runs [`diagnose::preflight`] (unless `--no-preflight`), prints every
+/// finding, and returns the exit code when any finding is fatal.
+fn run_host_preflight(cfg: &ServerConfig, opts: OutputOptions) -> Result<(), ExitCode> {
+    if opts.skip_preflight {
+        return Ok(());
+    }
+    let findings = diagnose::preflight(cfg, HostFacts::probe());
+    if findings.is_empty() {
+        return Ok(());
+    }
+    write_stderr(&diagnose::render(&findings, "preflight", "server", opts));
+    match diagnose::exit_code_of(&findings) {
+        0 => Ok(()),
+        code => {
+            if !opts.json {
+                write_stderr(
+                    "rustkube-server-single: not starting; fix the problems above, or pass --no-preflight to skip these checks\n",
+                );
+            }
+            Err(ExitCode::from(code))
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -59,14 +107,13 @@ async fn wait_for_signal() {
 async fn start_managed_runtime(
     cfg: &rustkube_server_single::ServerConfig,
     shutdown_ctl: &ShutdownController,
+    opts: OutputOptions,
 ) -> Result<Option<ManagedRuntime>, ExitCode> {
     let Some(m) = cfg.managed_runtime.as_ref() else {
         return Ok(None);
     };
-    let mut rt = ManagedRuntime::spawn(cfg, m).map_err(|e| {
-        write_stderr(&format!("error: start managed runtime: {e}\n"));
-        ExitCode::FAILURE
-    })?;
+    let mut rt = ManagedRuntime::spawn(cfg, m)
+        .map_err(|e| report(&e, "start managed runtime", Some(cfg), opts))?;
     // R4 P1-1: what crash recovery of a predecessor did (its subtree and
     // every socket-LB pin directory released).
     if let Some(recovery) = rt.recovery() {
@@ -81,13 +128,21 @@ async fn start_managed_runtime(
     };
     if let Err(e) = ready {
         let status = stop_managed_runtime(rt).await;
-        match e {
-            Some(e) => write_stderr(&format!(
-                "error: managed runtime not ready: {e} (anchor: {status})\n"
-            )),
-            None => write_stderr("startup cancelled while starting runtime\n"),
-        }
-        return Err(ExitCode::FAILURE);
+        return Err(match e {
+            Some(e) => {
+                let code = match e.code() {
+                    ErrorCode::Unclassified => ErrorCode::RuntimeNotReady,
+                    c => c,
+                };
+                let e = ServerError::new(e.kind(), format!("{} (anchor: {status})", e.message()))
+                    .with_code(code);
+                report(&e, "managed runtime not ready", Some(cfg), opts)
+            }
+            None => {
+                write_stderr("startup cancelled while starting runtime\n");
+                ExitCode::FAILURE
+            }
+        });
     }
     write_stdout(&format!(
         "rustkube-server-single runtime ready: rustkube-anchor pid={} rustkube-rt pid={} cgroup={}\n",
@@ -126,6 +181,8 @@ fn supervise_anchor(
     rt: Option<&ManagedRuntime>,
     shutdown_ctl: &ShutdownController,
     failed: &Arc<AtomicBool>,
+    diag_cfg: &ServerConfig,
+    opts: OutputOptions,
 ) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
     let Some(rt) = rt else {
         return Ok(None);
@@ -134,12 +191,16 @@ fn supervise_anchor(
     let ctl = shutdown_ctl.clone();
     let failed = Arc::clone(failed);
     let pid = rt.anchor_pid();
+    let diag_cfg = diag_cfg.clone();
     Ok(Some(tokio::spawn(async move {
         watch.exited().await;
         failed.store(true, Ordering::SeqCst);
-        write_stderr(&format!(
-            "error: rustkube-anchor (pid {pid}) exited unexpectedly; shutting down\n"
-        ));
+        let e = ServerError::new(
+            ErrorKind::Kubelet,
+            format!("rustkube-anchor (pid {pid}) exited unexpectedly; shutting down"),
+        )
+        .with_code(ErrorCode::AnchorExited);
+        let _code = report(&e, "", Some(&diag_cfg), opts);
         ctl.shutdown();
     })))
 }
@@ -147,7 +208,17 @@ fn supervise_anchor(
 /// Runs `server --single-node` until SIGINT/SIGTERM (or a managed-runtime
 /// failure) and returns the process exit code.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> ExitCode {
+async fn run_single_node(
+    mut cfg: Box<rustkube_server_single::ServerConfig>,
+    opts: OutputOptions,
+) -> ExitCode {
+    // Host checks first: report every missing prerequisite at once, before
+    // anything is spawned or any port / data dir is touched.
+    if let Err(code) = run_host_preflight(&cfg, opts) {
+        return code;
+    }
+    // Kept for diagnoses after `cfg` moves into the server.
+    let diag_cfg = cfg.as_ref().clone();
     // Register SIGINT/SIGTERM handlers BEFORE start() and wire them to
     // the startup ShutdownController so early termination cancels startup
     // cleanly, drains partial components, and closes RaftStore.
@@ -167,13 +238,12 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
     // `csi-local` still holds a live adopted publication outside enabled roots.
     if let Err(e) = rustkube_server_single::csi::check_startup_csi_preflight(&cfg) {
         signal_task.abort();
-        write_stderr(&format!("error: start server: {e}\n"));
-        return ExitCode::FAILURE;
+        return report(&e, "start server", Some(&diag_cfg), opts);
     }
 
     // `--spawn-runtime`: bring up the server-owned anchor + rt first.
     #[cfg(unix)]
-    let mut managed_rt = match start_managed_runtime(&cfg, &shutdown_ctl).await {
+    let mut managed_rt = match start_managed_runtime(&cfg, &shutdown_ctl, opts).await {
         Ok(rt) => rt,
         Err(code) => {
             signal_task.abort();
@@ -199,11 +269,11 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
             }
             Some(Err(e)) => {
                 signal_task.abort();
-                write_stderr(&format!("error: pin managed runtime cgroup: {e}\n"));
+                let code = report(&e, "pin managed runtime cgroup", Some(&diag_cfg), opts);
                 if let Some(rt) = managed_rt.take() {
                     let _status = stop_managed_runtime(rt).await;
                 }
-                return ExitCode::FAILURE;
+                return code;
             }
         }
     }
@@ -219,7 +289,13 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
     }
     let runtime_failed = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
-    let anchor_watch = match supervise_anchor(managed_rt.as_ref(), &shutdown_ctl, &runtime_failed) {
+    let anchor_watch = match supervise_anchor(
+        managed_rt.as_ref(),
+        &shutdown_ctl,
+        &runtime_failed,
+        &diag_cfg,
+        opts,
+    ) {
         Ok(w) => w,
         Err(e) => {
             signal_task.abort();
@@ -255,7 +331,7 @@ async fn run_single_node(mut cfg: Box<rustkube_server_single::ServerConfig>) -> 
             } else if e.kind() == ErrorKind::Cancelled {
                 write_stderr(&format!("startup cancelled: {e}\n"));
             } else {
-                write_stderr(&format!("error: start server: {e}\n"));
+                return report(&e, "start server", Some(&diag_cfg), opts);
             }
             return ExitCode::FAILURE;
         }
@@ -472,11 +548,29 @@ const WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let env_format = std::env::var("RUSTKUBE_ERROR_FORMAT").ok();
+    let opts = OutputOptions::scan(&args, env_format.as_deref());
     let cmd = match parse_args(&args) {
         Ok(c) => c,
         Err(e) => {
-            write_stderr(&format!("error: {e}\n\n{USAGE}"));
-            return ExitCode::from(2);
+            // Every parse failure is a usage error (exit 2), whatever its kind.
+            let ctx = Context {
+                action: "",
+                cfg: None,
+                facts: HostFacts::probe(),
+            };
+            let mut d = diagnose::diagnose(&e, &ctx);
+            d.exit_code = diagnose::EXIT_USAGE;
+            write_stderr(&diagnose::render(
+                core::slice::from_ref(&d),
+                "",
+                "server",
+                opts,
+            ));
+            if !opts.json {
+                write_stderr("\nrun `rustkube-server-single --help` for every mode and flag\n");
+            }
+            return ExitCode::from(diagnose::EXIT_USAGE);
         }
     };
 
@@ -500,7 +594,7 @@ fn main() -> ExitCode {
             raise_nofile_limit();
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             match build_runtime(workers) {
-                Ok(rt) => rt.block_on(run_single_node(cfg)),
+                Ok(rt) => rt.block_on(run_single_node(cfg, opts)),
                 Err(code) => code,
             }
         }
