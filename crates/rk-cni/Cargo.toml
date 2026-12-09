@@ -1,6 +1,6 @@
 [package]
 name = "rk-cni"
-description = "Spec-strict CNI 1.0/1.1 runner, nsfs netns manager, write-ahead crash-recovery journal, and Tailscale MTU clamping."
+description = "Spec-strict CNI 1.0/1.1 runner, nsfs netns manager, write-ahead crash-recovery journal, Tailscale MTU clamping, and VXLAN overlay netlink (vxlan link)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

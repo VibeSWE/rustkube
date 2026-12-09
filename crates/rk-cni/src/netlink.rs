@@ -9,6 +9,9 @@
 //! 4. Installing / deleting IPv4 main-table gateway routes tagged with a
 //!    caller-owned routing protocol (`rtm_protocol`), so a node agent can
 //!    reconcile exactly the routes it owns (host-gw pod network).
+//!
+//! The framing helpers here are shared with [`crate::overlay`] (VXLAN links,
+//! neighbours, FDB entries, onlink routes) and [`crate::ethtool`] (generic netlink).
 
 #![deny(clippy::indexing_slicing)]
 
@@ -22,71 +25,71 @@ use rustix::net::{AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType};
 use crate::error::CniError;
 
 // Netlink message header & types (uapi/linux/netlink.h).
-const NLMSG_HDRLEN: usize = 16;
-const NLMSG_ERROR: u16 = 2;
-const NLMSG_DONE: u16 = 3;
+pub(crate) const NLMSG_HDRLEN: usize = 16;
+pub(crate) const NLMSG_ERROR: u16 = 2;
+pub(crate) const NLMSG_DONE: u16 = 3;
 
-const NLM_F_REQUEST: u16 = 0x0001;
-const NLM_F_MULTI: u16 = 0x0002;
-const NLM_F_ACK: u16 = 0x0004;
-const NLM_F_DUMP_INTR: u16 = 0x0010;
+pub(crate) const NLM_F_REQUEST: u16 = 0x0001;
+pub(crate) const NLM_F_MULTI: u16 = 0x0002;
+pub(crate) const NLM_F_ACK: u16 = 0x0004;
+pub(crate) const NLM_F_DUMP_INTR: u16 = 0x0010;
 const NLM_F_ROOT: u16 = 0x0100;
 const NLM_F_MATCH: u16 = 0x0200;
-const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
-const NLM_F_REPLACE: u16 = 0x0100;
-const NLM_F_CREATE: u16 = 0x0400;
+pub(crate) const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
+pub(crate) const NLM_F_REPLACE: u16 = 0x0100;
+pub(crate) const NLM_F_CREATE: u16 = 0x0400;
 
 // Standard Linux errno for missing network device (identical across Linux architectures).
 const ENODEV: i32 = 19;
 const MAX_DUMP_RETRIES: usize = 3;
 
 // rtnetlink message types (uapi/linux/rtnetlink.h).
-const RTM_NEWLINK: u16 = 16;
-const RTM_GETLINK: u16 = 18;
-const RTM_NEWROUTE: u16 = 24;
-const RTM_DELROUTE: u16 = 25;
+pub(crate) const RTM_NEWLINK: u16 = 16;
+pub(crate) const RTM_GETLINK: u16 = 18;
+pub(crate) const RTM_NEWROUTE: u16 = 24;
+pub(crate) const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 
 // Address families.
-const AF_UNSPEC: u8 = 0;
-const AF_INET: u8 = 2;
-const AF_INET6: u8 = 10;
+pub(crate) const AF_UNSPEC: u8 = 0;
+pub(crate) const AF_INET: u8 = 2;
+pub(crate) const AF_INET6: u8 = 10;
 
 // Interface flags & attributes.
-const IFF_UP: u32 = 1 << 0;
-const IFLA_IFNAME: u16 = 3;
-const IFLA_MTU: u16 = 4;
+pub(crate) const IFF_UP: u32 = 1 << 0;
+pub(crate) const IFLA_IFNAME: u16 = 3;
+pub(crate) const IFLA_MTU: u16 = 4;
 
 // Routing constants.
-const RTN_UNICAST: u8 = 1;
-const RT_SCOPE_UNIVERSE: u8 = 0;
+pub(crate) const RTN_UNICAST: u8 = 1;
+pub(crate) const RT_SCOPE_UNIVERSE: u8 = 0;
 const RT_SCOPE_NOWHERE: u8 = 255;
-const RT_TABLE_MAIN: u8 = 254;
+pub(crate) const RT_TABLE_MAIN: u8 = 254;
 const RT_TABLE_UNSPEC: u8 = 0;
 
 // Route attribute types (uapi/linux/rtnetlink.h).
-const RTA_DST: u16 = 1;
-const RTA_OIF: u16 = 4;
-const RTA_GATEWAY: u16 = 5;
+pub(crate) const RTA_DST: u16 = 1;
+pub(crate) const RTA_OIF: u16 = 4;
+pub(crate) const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
-const RTA_PREFSRC: u16 = 7;
+pub(crate) const RTA_PREFSRC: u16 = 7;
 const RTA_METRICS: u16 = 8;
 const RTA_CACHEINFO: u16 = 12;
 const RTA_TABLE: u16 = 15;
 const RTA_EXPIRES: u16 = 23;
-const NLA_F_NESTED: u16 = 1 << 15;
-const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
+pub(crate) const NLA_F_NESTED: u16 = 1 << 15;
+pub(crate) const NLA_TYPE_MASK: u16 = !(NLA_F_NESTED | (1 << 14));
 
 // Route metric sub-attribute (uapi/linux/rtnetlink.h).
 const RTAX_MTU: u16 = 2;
 
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1);
 
-fn next_seq() -> u32 {
+pub(crate) fn next_seq() -> u32 {
     NEXT_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
-const fn align4(len: usize) -> usize {
+pub(crate) const fn align4(len: usize) -> usize {
     (len + 3) & !3
 }
 
@@ -153,7 +156,7 @@ pub struct KernelRoute {
     raw_attrs: Vec<(u16, Vec<u8>)>,
 }
 
-fn open_route_socket() -> Result<OwnedFd, CniError> {
+pub(crate) fn open_route_socket() -> Result<OwnedFd, CniError> {
     let sock = rustix::net::socket_with(
         AddressFamily::NETLINK,
         SocketType::RAW,
@@ -168,7 +171,7 @@ fn open_route_socket() -> Result<OwnedFd, CniError> {
     Ok(sock)
 }
 
-fn push_nlmsghdr(buf: &mut Vec<u8>, msg_type: u16, flags: u16, seq: u32) {
+pub(crate) fn push_nlmsghdr(buf: &mut Vec<u8>, msg_type: u16, flags: u16, seq: u32) {
     buf.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_len patched later
     buf.extend_from_slice(&msg_type.to_ne_bytes());
     buf.extend_from_slice(&flags.to_ne_bytes());
@@ -176,7 +179,7 @@ fn push_nlmsghdr(buf: &mut Vec<u8>, msg_type: u16, flags: u16, seq: u32) {
     buf.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid = 0 (kernel)
 }
 
-fn finalize_nlmsg(buf: &mut [u8]) -> Result<(), CniError> {
+pub(crate) fn finalize_nlmsg(buf: &mut [u8]) -> Result<(), CniError> {
     let len = u32::try_from(buf.len()).map_err(|e| {
         CniError::netlink(
             "encode netlink header",
@@ -193,7 +196,7 @@ fn finalize_nlmsg(buf: &mut [u8]) -> Result<(), CniError> {
     Ok(())
 }
 
-fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) -> Result<(), CniError> {
+pub(crate) fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) -> Result<(), CniError> {
     let total_len = payload
         .len()
         .checked_add(4)
@@ -290,7 +293,7 @@ pub fn nlmsg_errno(payload: &[u8]) -> Option<i32> {
 
 /// `std::io::Error` for a kernel `-errno`. Saturating: an untrusted
 /// `i32::MIN` must not overflow the negation.
-fn kernel_error(errno: i32) -> std::io::Error {
+pub(crate) fn kernel_error(errno: i32) -> std::io::Error {
     std::io::Error::from_raw_os_error(errno.saturating_neg())
 }
 
@@ -389,13 +392,30 @@ pub fn parse_route_dump(
     seq: u32,
     routes: &mut Vec<KernelRoute>,
 ) -> Result<RouteDumpProgress, CniError> {
+    parse_dump(
+        buf,
+        seq,
+        RTM_NEWROUTE,
+        "RTM_GETROUTE dump",
+        routes,
+        parse_rtmsg,
+    )
+}
+
+/// Decode one datagram of the dump `seq` whose entries are `entry_type` messages,
+/// appending every body `decode` accepts to `out`.
+pub(crate) fn parse_dump<T>(
+    buf: &[u8],
+    seq: u32,
+    entry_type: u16,
+    ctx: &str,
+    out: &mut Vec<T>,
+    decode: impl Fn(&[u8]) -> Option<T>,
+) -> Result<RouteDumpProgress, CniError> {
     let mut progress = RouteDumpProgress::default();
     for msg in nl_messages(buf) {
         let Ok(msg) = msg else {
-            return Err(CniError::netlink(
-                "RTM_GETROUTE dump",
-                "malformed netlink message",
-            ));
+            return Err(CniError::netlink(ctx, "malformed netlink message"));
         };
         if msg.seq != seq {
             continue;
@@ -405,26 +425,25 @@ pub fn parse_route_dump(
         }
         match msg.msg_type {
             NLMSG_DONE => {
-                decode_nlmsg_done_error(msg.payload)?;
+                decode_nlmsg_done_error(ctx, msg.payload)?;
                 progress.done = true;
                 break;
             }
             NLMSG_ERROR => {
-                let errno = nlmsg_errno(msg.payload).ok_or_else(|| {
-                    CniError::netlink("RTM_GETROUTE dump", "truncated NLMSG_ERROR")
-                })?;
+                let errno = nlmsg_errno(msg.payload)
+                    .ok_or_else(|| CniError::netlink(ctx, "truncated NLMSG_ERROR"))?;
                 if errno != 0 {
                     return Err(CniError::netlink(
-                        "RTM_GETROUTE dump",
+                        ctx,
                         format!("kernel error: {}", kernel_error(errno)),
                     ));
                 }
                 progress.done = true;
                 break;
             }
-            RTM_NEWROUTE => {
-                if let Some(route) = parse_rtmsg(msg.payload) {
-                    routes.push(route);
+            t if t == entry_type => {
+                if let Some(entry) = decode(msg.payload) {
+                    out.push(entry);
                 }
                 if msg.flags & NLM_F_MULTI == 0 {
                     progress.done = true;
@@ -438,7 +457,7 @@ pub fn parse_route_dump(
 
 /// Iterate `(raw type, payload)` of the well-formed attributes in an NLA stream,
 /// stopping at the first truncated or undersized one.
-fn nla_iter(mut buf: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+pub(crate) fn nla_iter(mut buf: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     core::iter::from_fn(move || {
         let &[l0, l1, k0, k1] = buf.first_chunk::<4>()?;
         let len = usize::from(u16::from_ne_bytes([l0, l1]));
@@ -456,7 +475,7 @@ fn nla_iter(mut buf: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
     })
 }
 
-fn send_and_expect_ack(
+pub(crate) fn send_and_expect_ack(
     sock: &OwnedFd,
     msg: &[u8],
     expected_seq: u32,
@@ -523,10 +542,10 @@ fn classify_getlink_error(ifname: &str, nl_payload: &[u8]) -> Result<LinkLookup,
     ))
 }
 
-fn decode_nlmsg_done_error(nl_payload: &[u8]) -> Result<(), CniError> {
+fn decode_nlmsg_done_error(ctx: &str, nl_payload: &[u8]) -> Result<(), CniError> {
     match nlmsg_errno(nl_payload) {
         Some(code) if code < 0 => Err(CniError::netlink(
-            "RTM_GETROUTE dump",
+            ctx,
             format!("NLMSG_DONE reported kernel error: {}", kernel_error(code)),
         )),
         _ => Ok(()),
@@ -576,45 +595,58 @@ pub(crate) fn list_routes() -> Result<Vec<KernelRoute>, CniError> {
 }
 
 fn list_routes_on(sock: &OwnedFd) -> Result<Vec<KernelRoute>, CniError> {
+    run_dump(
+        sock,
+        "RTM_GETROUTE dump",
+        |seq| {
+            let mut msg = Vec::with_capacity(32);
+            push_nlmsghdr(&mut msg, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, seq);
+            // struct rtmsg (12 bytes), all zeros -> AF_UNSPEC (both IPv4 & IPv6).
+            msg.extend_from_slice(&[0u8; 12]);
+            finalize_nlmsg(&mut msg)?;
+            Ok(msg)
+        },
+        parse_route_dump,
+    )
+}
+
+/// Send the dump request `request(seq)` and collect every entry `parse` decodes
+/// until the dump ends, retrying the whole dump (up to 3 times) when the kernel
+/// flags it inconsistent (`NLM_F_DUMP_INTR`).
+pub(crate) fn run_dump<T>(
+    sock: &OwnedFd,
+    ctx: &str,
+    request: impl Fn(u32) -> Result<Vec<u8>, CniError>,
+    parse: impl Fn(&[u8], u32, &mut Vec<T>) -> Result<RouteDumpProgress, CniError>,
+) -> Result<Vec<T>, CniError> {
+    let mut recv_buf = vec![0u8; 32768];
     for _attempt in 0..MAX_DUMP_RETRIES {
         let seq = next_seq();
-        let mut msg = Vec::with_capacity(32);
-        push_nlmsghdr(&mut msg, RTM_GETROUTE, NLM_F_REQUEST | NLM_F_DUMP, seq);
-        // struct rtmsg (12 bytes), all zeros -> AF_UNSPEC (both IPv4 & IPv6).
-        msg.extend_from_slice(&[0u8; 12]);
-        finalize_nlmsg(&mut msg)?;
-
+        let msg = request(seq)?;
         rustix::net::send(sock, &msg, SendFlags::empty())
-            .map_err(|e| CniError::netlink("RTM_GETROUTE dump", format!("send failed: {e}")))?;
+            .map_err(|e| CniError::netlink(ctx, format!("send failed: {e}")))?;
 
-        let mut routes = Vec::new();
-        let mut recv_buf = vec![0u8; 32768];
+        let mut out = Vec::new();
         let mut dump_interrupted = false;
-
         loop {
             let (n, _) = rustix::net::recv(sock, &mut recv_buf, RecvFlags::empty())
-                .map_err(|e| CniError::netlink("RTM_GETROUTE dump", format!("recv failed: {e}")))?;
+                .map_err(|e| CniError::netlink(ctx, format!("recv failed: {e}")))?;
             if n == 0 {
-                return Err(CniError::netlink(
-                    "RTM_GETROUTE dump",
-                    "unexpected EOF during route dump",
-                ));
+                return Err(CniError::netlink(ctx, "unexpected EOF during dump"));
             }
             let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            let progress = parse_route_dump(slice, seq, &mut routes)?;
+            let progress = parse(slice, seq, &mut out)?;
             dump_interrupted |= progress.interrupted;
             if progress.done {
                 break;
             }
         }
-
         if !dump_interrupted {
-            return Ok(routes);
+            return Ok(out);
         }
     }
-
     Err(CniError::netlink(
-        "RTM_GETROUTE dump",
+        ctx,
         "kernel reported NLM_F_DUMP_INTR (inconsistent dump after retries)",
     ))
 }
@@ -680,7 +712,7 @@ pub fn parse_rtmsg(body: &[u8]) -> Option<KernelRoute> {
     Some(route)
 }
 
-fn decode_ip(family: u8, bytes: &[u8]) -> Option<IpAddr> {
+pub(crate) fn decode_ip(family: u8, bytes: &[u8]) -> Option<IpAddr> {
     match family {
         AF_INET => <[u8; 4]>::try_from(bytes)
             .ok()
@@ -970,8 +1002,8 @@ mod tests {
 
     #[test]
     fn nlmsg_done_negative_error_and_getlink_enodev_handling() {
-        assert!(decode_nlmsg_done_error(&0i32.to_ne_bytes()).is_ok());
-        assert!(decode_nlmsg_done_error(&(-12i32).to_ne_bytes()).is_err());
+        assert!(decode_nlmsg_done_error("dump", &0i32.to_ne_bytes()).is_ok());
+        assert!(decode_nlmsg_done_error("dump", &(-12i32).to_ne_bytes()).is_err());
 
         // -ENODEV maps to Missing; other kernel errors like -EPERM (-1) return Err.
         assert_eq!(
@@ -986,7 +1018,7 @@ mod tests {
         // Regression (proptest_parsers): `-errno` on an untrusted `i32::MIN` errno
         // overflowed (a panic under debug overflow checks / `panic = "abort"`).
         let min = i32::MIN.to_ne_bytes();
-        assert!(decode_nlmsg_done_error(&min).is_err());
+        assert!(decode_nlmsg_done_error("dump", &min).is_err());
         assert!(classify_getlink_error("eth0", &min).is_err());
         let mut ack = Vec::new();
         push_nlmsghdr(&mut ack, NLMSG_ERROR, 0, 7);
