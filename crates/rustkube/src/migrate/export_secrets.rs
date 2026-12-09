@@ -977,10 +977,11 @@ fn decode_key_file_bytes(
             .into_iter()
             .filter_map(|e| decode(e).map(|k| (e, k)))
             .collect();
-    if found.len() == 1
-        && let Some((_, key)) = found.pop()
-    {
-        return Ok(key);
+    // Nested, not a let-chain (MSRV 1.85).
+    if found.len() == 1 {
+        if let Some((_, key)) = found.pop() {
+            return Ok(key);
+        }
     }
     match found.len() {
         0 => Err(Error::new(
