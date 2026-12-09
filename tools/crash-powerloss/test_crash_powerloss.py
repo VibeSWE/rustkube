@@ -2422,6 +2422,9 @@ def build_server_argv(
         *(["--fake-runtime"] if runtime == RUNTIME_FAKE else []),
         "--no-proxy",
         "--no-metrics",
+        # No built-in CoreDNS add-on (UX part 1 S6, default on since 7951b684): its kube-system pod's mounts/netns
+        # would appear mid-run and be misread as leaked resources of the sentinel (rc2 cpl-a1 cycle 737).
+        "--no-coredns",
         *extra,
     ]
     if any(a.split("=", 1)[0] in FORBIDDEN_SERVER_FLAGS for a in argv) or "--wal-fdatasync" not in argv:

@@ -25,6 +25,9 @@ T = "test_unit."
 
 # (name, [(old, new), ...], [test ids])
 MUTANTS: list[tuple[str, list[tuple[str, str]], list[str]]] = [
+    ("coredns-addon-left-on",
+     [('        "--no-coredns",\n        *extra,', '        *extra,')],
+     [T + "TestRealRuntimeGateMode.test_server_argv_runtime_modes"]),
     # Baseline 20 mutants
     ("lost-write-ignored",
      [('            return VERDICT_LOST, {"acked_rv"', '            return VERDICT_OK, {"acked_rv"')],
