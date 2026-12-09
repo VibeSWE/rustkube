@@ -6930,7 +6930,7 @@ class R7UnitNameRuleTests(WatchdogHelpers):
 
 #: The merged ``rustkube-server-ha`` CLI as of the latest wave5-batch ``cli.rs`` USAGE change
 #: (rebased R10): the commit whose USAGE the fixture copies.
-HA_CLI_COMMIT = "db2661cd"
+HA_CLI_COMMIT = "5653ccda"
 USAGE_OPEN = 'pub const USAGE: &str = "\\\n'
 
 
