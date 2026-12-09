@@ -937,8 +937,10 @@ impl Publication<'_> {
         self.stop(PublishStage::Switched)?;
 
         let [(out, _), (man_path, _)] = &layout.links;
-        while !self.tmps.is_empty() {
-            let (tmp, dest) = self.tmps.remove(0);
+        // In preparation order (`--out` first); what is still queued on a
+        // failure stays in `tmps` for `discard`.
+        self.tmps.reverse();
+        while let Some((tmp, dest)) = self.tmps.pop() {
             install_symlink(&tmp, &dest, force)?;
             if dest == *out {
                 self.stop(PublishStage::SnapshotLinked)?;
