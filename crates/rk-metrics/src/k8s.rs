@@ -104,6 +104,9 @@ pub mod names {
     /// Native NetworkPolicy change-to-kernel latency histogram in seconds.
     pub const RUSTKUBE_NETWORK_POLICY_SYNC_DURATION_SECONDS: &str =
         "rustkube_network_policy_sync_duration_seconds";
+    /// Native NetworkPolicy full kernel program duration histogram in seconds.
+    pub const RUSTKUBE_NETWORK_POLICY_PROGRAM_DURATION_SECONDS: &str =
+        "rustkube_network_policy_program_duration_seconds";
     /// Native NetworkPolicy enforcer degraded gauge (`1` while the last sync failed).
     pub const RUSTKUBE_NETWORK_POLICY_DEGRADED: &str = "rustkube_network_policy_degraded";
     /// RustKube dropped metric series registrations due to cardinality cap.
@@ -2095,6 +2098,10 @@ pub struct ProxyMetrics {
     /// NetworkPolicy latency from an observed change to the kernel holding it
     /// (debounce and retries included).
     pub network_policy_sync_duration_seconds: Histogram64<15>,
+    /// `rustkube_network_policy_program_duration_seconds` (`0.001..16.384`):
+    /// one full generation programmed into the kernel (policy changes and the
+    /// periodic drift-repair resync alike), the per-node cost at scale.
+    pub network_policy_program_duration_seconds: Histogram64<15>,
     /// `rustkube_network_policy_degraded`: `1` while the last native sync failed
     /// (the previous generation keeps enforcing), `0` after a success, `-1` (not
     /// exported) until the native enforcer runs.
@@ -2115,6 +2122,7 @@ impl ProxyMetrics {
             sync_proxy_rules_duration_seconds: Histogram64::new(),
             network_programming_duration_seconds: Histogram64::new(),
             network_policy_sync_duration_seconds: Histogram64::new(),
+            network_policy_program_duration_seconds: Histogram64::new(),
             network_policy_degraded: Gauge::with_value(-1),
         }
     }
@@ -2123,6 +2131,13 @@ impl ProxyMetrics {
     #[inline]
     pub fn observe_network_policy_sync(&self, duration: Duration) {
         self.network_policy_sync_duration_seconds
+            .observe_duration(&PROXY_DURATION_BUCKETS, duration);
+    }
+
+    /// Observes one full native NetworkPolicy kernel program.
+    #[inline]
+    pub fn observe_network_policy_program(&self, duration: Duration) {
+        self.network_policy_program_duration_seconds
             .observe_duration(&PROXY_DURATION_BUCKETS, duration);
     }
 
@@ -2151,6 +2166,7 @@ impl ProxyMetrics {
         self.sync_proxy_rules_duration_seconds.reset();
         self.network_programming_duration_seconds.reset();
         self.network_policy_sync_duration_seconds.reset();
+        self.network_policy_program_duration_seconds.reset();
     }
 
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
@@ -2191,6 +2207,20 @@ impl ProxyMetrics {
             let snap = self.network_policy_sync_duration_seconds.snapshot();
             w.write_histogram_sample(
                 names::RUSTKUBE_NETWORK_POLICY_SYNC_DURATION_SECONDS,
+                &[],
+                &PROXY_DURATION_BUCKETS,
+                &snap,
+            )?;
+        }
+        if !self.network_policy_program_duration_seconds.is_empty() {
+            w.write_header(
+                names::RUSTKUBE_NETWORK_POLICY_PROGRAM_DURATION_SECONDS,
+                "Native NetworkPolicy full kernel program duration (changes and drift-repair resyncs), in seconds.",
+                MetricType::Histogram,
+            )?;
+            let snap = self.network_policy_program_duration_seconds.snapshot();
+            w.write_histogram_sample(
+                names::RUSTKUBE_NETWORK_POLICY_PROGRAM_DURATION_SECONDS,
                 &[],
                 &PROXY_DURATION_BUCKETS,
                 &snap,

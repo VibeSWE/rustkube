@@ -208,6 +208,20 @@ impl<B: NftBackend> NetpolApplier<B> {
         })
     }
 
+    /// Reprograms `rs` as a new generation even when it equals the applied
+    /// ruleset, repairing drift the kernel picked up behind our back (a
+    /// flushed known set or verdict map, an edited or deleted chain, a
+    /// dropped table): the in-memory "unchanged" shortcut of [`Self::sync`]
+    /// cannot see it. The swap is the usual atomic cutover, so traffic never
+    /// sees a half-repaired table.
+    ///
+    /// # Errors
+    /// As [`Self::sync`].
+    pub fn resync(&mut self, rs: &Ruleset) -> Result<SyncReport, NftError> {
+        self.applied = None;
+        self.sync(rs)
+    }
+
     fn cleanup(&self, keep: u64, batches: &mut usize) -> Result<(), NftError> {
         let inv = self.backend.list_table_objects(NETPOL_TABLE)?;
         let stale = |n: &&String| generation_of(n).is_some_and(|g| g != keep);
