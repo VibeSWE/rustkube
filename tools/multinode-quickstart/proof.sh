@@ -11,8 +11,11 @@
 # Checks: IPAM, worker default CNI, host-gw routes (workers + route-only voters), HA CoreDNS incl. re-create
 # after delete, pod DNS, cross-node Service +/- with source IP preserved, voter -> pod, actionable error for
 # an off-segment peer, worker + single-node egress, F-109; with an agent that takes several --server URLs
-# (F153=auto|on|off, default auto: the agent's --help), rkD joins with all three voters and must stay Ready
-# and keep reporting pod status while its first --server voter is stopped (F-153, 3 more checks).
+# (F153=auto|on|off, default auto: the agent's --help; RC_MODE=1 forces on), rkD joins with all three voters
+# and must stay Ready and keep reporting pod status while its first --server voter is stopped (F-153, 5 more
+# checks; F-168: cp-1 sampled down for the whole window, rkD's API connections only to cp-2/cp-3, and only
+# log lines written after the stop count). An agent without several --server URLs fails all 5 when forced.
+# RK_F168_TEST_RESTART_PRIMARY=1 (negative self-test only) restarts cp-1 20 s into the window.
 # Env: KIT (required: bin/rustkube [+ bin/SHA256SUMS] and kubectl), RK_NSPAWN_NET (bridge /24, first three
 # octets; as setup-nodes.sh), RC_SHA / RC_BIN_SHA256 (recorded; the hash is enforced when set), RC_ID /
 # RC_MANIFEST_SHA256 / HARNESS_SHA (recorded: an RC-binary run, see the workflow's rc_manifest input).
@@ -61,16 +64,19 @@ finish() {
 
 : > "$REPORT"
 F153=${F153:-auto}
-if [ "$F153" = auto ]; then
-  F153=off; "$B" agent --help 2>/dev/null | grep -q -- '--server <URL>\[,<URL>' && F153=on
+F153_AGENT=no; "$B" agent --help 2>/dev/null | grep -q -- '--server <URL>\[,<URL>' && F153_AGENT=yes
+if [ "${RC_MODE:-0}" = 1 ]; then
+  F153=on   # F-168: release qualification never skips the failover checks
+elif [ "$F153" = auto ]; then
+  F153=$([ $F153_AGENT = yes ] && echo on || echo off)
 fi
-[ "$F153" = on ] && EXPECTED_CHECKS=$((EXPECTED_CHECKS + 3))
+[ "$F153" = on ] && EXPECTED_CHECKS=$((EXPECTED_CHECKS + 5))
 step "binary"
 SHA=$(sha256sum "$B" | cut -d' ' -f1)
 # The toolchain that produced THESE bytes (.comment), next to what the workflow says it used.
 RUSTC_EMBEDDED=$(readelf -p .comment "$B" 2>/dev/null | grep -o 'rustc version [^)]*)' | sort -u | head -n 1)
 RUN_URL=${RUN_URL:-${GITHUB_SERVER_URL:+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID}}
-echo "F104_PROOF rc_sha=${RC_SHA:-unset} rc_id=${RC_ID:-none} rc_manifest_sha256=${RC_MANIFEST_SHA256:-none} harness_sha=${HARNESS_SHA:-unset} bin_sha256=$SHA started=$(date -u +%FT%TZ) venue=nspawn-6node-${RK_VENUE:-local} worker_flags='${WORKER_FLAGS:-}' f153=$F153" | tee -a "$REPORT"
+echo "F104_PROOF rc_sha=${RC_SHA:-unset} rc_id=${RC_ID:-none} rc_manifest_sha256=${RC_MANIFEST_SHA256:-none} harness_sha=${HARNESS_SHA:-unset} bin_sha256=$SHA started=$(date -u +%FT%TZ) venue=nspawn-6node-${RK_VENUE:-local} worker_flags='${WORKER_FLAGS:-}' f153=$F153 f153_agent=$F153_AGENT rc_mode=${RC_MODE:-0} test_restart_primary=${RK_F168_TEST_RESTART_PRIMARY:-0}" | tee -a "$REPORT"
 echo "RUSTC=${RUSTC:-unset} RUSTC_EMBEDDED='${RUSTC_EMBEDDED:-none}' RUN_URL=${RUN_URL:-local}" | tee -a "$REPORT"
 if [ -n "${RC_BIN_SHA256:-}" ]; then
   pass_if BIN_HASH "expected=$RC_BIN_SHA256" [ "$SHA" = "$RC_BIN_SHA256" ]
@@ -138,7 +144,7 @@ setsid -f /usr/local/bin/rustkube __anchor --socket @rk-f104-anchor -- /usr/loca
   on $M "sudo -n bash -c 'setsid -f /usr/local/bin/rustkube agent --server $via --ca-cert /etc/rustkube-ca.crt --bootstrap-token $TOKEN --node-name $name ${WORKER_FLAGS:-} > /var/log/rk-agent.log 2>&1 < /dev/null'"
 }
 RKD_SERVERS=https://$V1:6443
-[ "$F153" = on ] && RKD_SERVERS="$RKD_SERVERS,https://$V2:6443,https://$V3:6443"
+[ "$F153" = on ] && [ $F153_AGENT = yes ] && RKD_SERVERS="$RKD_SERVERS,https://$V2:6443,https://$V3:6443"
 start_worker rkD rkd $WD "$RKD_SERVERS"
 start_worker rkE rke $WE https://$V2:6443
 nready() { [ "$(k get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
@@ -312,13 +318,31 @@ fi
 waitfor 60 k exec cl-d -- nslookup f104.default.svc.cluster.local
 pass_if POD_DNS_AFTER_RECREATE "cl-d" k exec cl-d -- nslookup f104.default.svc.cluster.local
 
-if [ "$F153" = on ]; then
-  step "F-153: stop rkd's first --server voter (cp-1); rkd fails over to cp-2/cp-3"
+FAILOVER_CHECKS="AGENT_FAILOVER_READY AGENT_FAILOVER_POD_STATUS AGENT_FAILOVER_LOGGED AGENT_FAILOVER_PRIMARY_DOWN AGENT_FAILOVER_ALT_VOTER"
+if [ "$F153" = on ] && [ $F153_AGENT = no ]; then
+  for c in $FAILOVER_CHECKS; do check "$c" FAIL "the agent takes one --server only: no failover (F-153 missing)"; done
+elif [ "$F153" = on ]; then
+  step "F-153/F-168: stop rkd's first --server voter (cp-1); rkd fails over to cp-2/cp-3"
   API=$V2
+  LOG_OFF=$(on rkD 'sudo -n stat -c %s /var/log/rk-agent.log' 2>/dev/null || echo 0)
   T0=$(date -u +%s)
   on rkA 'sudo -n pkill -TERM -f "^/usr/local/bin/rustkube server --ha-cluster"'
+  KNOB=""
+  if [ "${RK_F168_TEST_RESTART_PRIMARY:-0}" = 1 ]; then ( sleep 20; start_voter 1 ) & KNOB=$!; fi
+  # Every ~5 s until the last failover check (from T0+5 s: the killed voter's sockets tear down first):
+  # cp-1's server process and :6443, and the peers of rkD's established connections to an API port.
+  SAMPLES="$KIT/logs/f168-window.txt"; : > "$SAMPLES"
+  sleep 5
+  ( while :; do
+      proc=$(on rkA 'pgrep -f "^/usr/local/bin/rustkube server --ha-cluster" >/dev/null && echo up || echo down' 2>/dev/null)
+      tcp=$(timeout 3 bash -c "exec 3<>/dev/tcp/$V1/6443" 2>/dev/null && echo open || echo closed)
+      peers=$(on rkD "ss -Htn state established '( dport = :6443 )'" 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ')
+      echo "$(date -u +%s) proc=${proc:-unknown} tcp=$tcp peers=$peers" >> "$SAMPLES"
+      sleep 5
+    done ) &
+  SAMPLER=$!
   # Past the node-monitor grace period: a worker that lost its only API server is NotReady by then.
-  sleep 75
+  sleep 70
   renewed_after_stop() {
     local rt; rt=$(k -n kube-node-lease get lease rkd -o jsonpath='{.spec.renewTime}' 2>/dev/null) || return 1
     [ -n "$rt" ] && [ "$(date -u -d "$rt" +%s)" -gt $((T0 + 30)) ]
@@ -329,11 +353,22 @@ if [ "$F153" = on ]; then
   pod_reported() { [ "$(k get pod f153-p -o jsonpath='{.status.phase}' 2>/dev/null)" = Running ] && [ -n "$(k get pod f153-p -o jsonpath='{.status.podIP}' 2>/dev/null)" ]; }
   waitfor 120 pod_reported
   pass_if AGENT_FAILOVER_POD_STATUS "pod on rkd created after the stop: $(k get pod f153-p -o jsonpath='{.status.phase} {.status.podIP}' 2>/dev/null)" pod_reported
-  lb_logged() { on rkD "sudo -n grep -q 'endpoint_down.*$V1:6443' /var/log/rk-agent.log"; }
-  pass_if AGENT_FAILOVER_LOGGED "rkd agent: endpoint_down for $V1:6443" lb_logged
+  # Only lines written after the stop (byte offset at T0): a historical endpoint_down never counts.
+  lb_logged() { on rkD "sudo -n tail -c +$((LOG_OFF + 1)) /var/log/rk-agent.log | grep -q 'endpoint_down.*$V1:6443'"; }
+  pass_if AGENT_FAILOVER_LOGGED "rkd agent, after byte $LOG_OFF: endpoint_down for $V1:6443" lb_logged
+  kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null
+  NS=$(wc -l < "$SAMPLES")
+  primary_down() { [ "$NS" -ge 10 ] && ! grep -qvE ' proc=down tcp=closed ' "$SAMPLES"; }
+  pass_if AGENT_FAILOVER_PRIMARY_DOWN "$NS samples over $(($(date -u +%s) - T0))s; up: $(grep -cvE ' proc=down tcp=closed ' "$SAMPLES")" primary_down
+  alt_voter() {
+    ! grep -qF -e "=$V1:6443" -e " $V1:6443" "$SAMPLES" \
+      && awk -v t=$((T0 + 30)) '$1 > t' "$SAMPLES" | grep -qE "[= ]($V2|$V3):6443"
+  }
+  pass_if AGENT_FAILOVER_ALT_VOTER "rkD peers: $(grep -oE '[0-9.]+:6443' "$SAMPLES" | sort | uniq -c | tr '\n' ' ')" alt_voter
   k delete pod f153-p --wait=false
-  start_voter 1
+  [ -n "$KNOB" ] && wait "$KNOB" 2>/dev/null
   v1_back() { readyz_ok "$V1"; }
+  v1_back || start_voter 1
   waitfor 120 v1_back || echo "WARN: cp-1 not back"
   API=""
 fi
