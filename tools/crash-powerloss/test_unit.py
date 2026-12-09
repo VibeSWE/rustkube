@@ -556,6 +556,33 @@ class TestVerdicts(unittest.TestCase):
         self.assertEqual(h.validate_wal_corruption_refusal(-11, "segfault"), (False, "signal-death-11"))
         self.assertEqual(h.validate_wal_corruption_refusal(0, "WAL corrupt"), (False, "exit-0"))
 
+    def test_wal_refusal_structured_trailer(self) -> None:
+        """UX part 1 S1 render_text: `error:` line + indented code/cause/fix trailer (rc2 cpl-a2 midfile)."""
+        rc2 = (
+            "rustkube level=INFO component=process event=rlimit-nofile soft=1024->1048576\n"
+            "error: start server: Storage: open durable RaftStore: rk-raft-store wal: open WAL (rk-wal corrupt: WAL "
+            "chain break or corrupt segment header; refusing to start (nothing modified))\n"
+            "  code:  storage\n"
+        )
+        self.assertEqual(h.validate_wal_corruption_refusal(1, rc2), (True, "refused"))
+        full = rc2 + "  cause: the WAL failed validation\n  fix:   restore from a snapshot\n"
+        self.assertEqual(h.validate_wal_corruption_refusal(1, full), (True, "refused"))
+        # A non-WAL structured error stays non-WAL, trailer or not.
+        bind = "error: start server: bind 127.0.0.1:6443: address already in use\n  code:  conflict.port-in-use\n"
+        self.assertEqual(h.validate_wal_corruption_refusal(1, bind), (False, "non-wal-refusal-exit-1"))
+        # A later unrelated fatal after the WAL error (with its own trailer) still rejects the refusal.
+        later = rc2 + "error: start server: bind 127.0.0.1:6443: address already in use\n  code:  conflict.port-in-use\n"
+        self.assertEqual(h.validate_wal_corruption_refusal(1, later), (False, "non-wal-refusal-exit-1"))
+        # Trailer-looking lines that do NOT follow a fatal line are not dropped: still terminating, still rejected.
+        orphan = "INFO rustkube: starting\n  code:  storage\n"
+        self.assertEqual(h.validate_wal_corruption_refusal(1, orphan), (False, "non-wal-refusal-exit-1"))
+        # A trailer separated from its error line by another log line is not attached: it stays terminating.
+        detached = rc2.replace("  code:  storage\n", "INFO rustkube: shutting down\n  code:  storage\n")
+        self.assertEqual(h.validate_wal_corruption_refusal(1, detached), (False, "non-wal-refusal-exit-1"))
+        # Un-indented `code:` is not the trailer format.
+        unindented = rc2.replace("  code:  storage", "code: storage")
+        self.assertEqual(h.validate_wal_corruption_refusal(1, unindented), (False, "non-wal-refusal-exit-1"))
+
     def test_malformed_2xx_empty_body_followed_by_404_is_violation(self) -> None:
         """R2-5: 201 empty body (or any malformed 2xx) followed by 404 MUST fail as a writer violation."""
         for status, resp_body, expected_verdict in (
