@@ -1268,11 +1268,20 @@ async fn node_config_is_published_and_readable_only_by_nodes() {
             .await,
     );
     // The agent's reader refuses a server that does not share the settings.
-    let err = Box::pin(cluster_settings::fetch(&boot, Duration::from_secs(5)))
-        .await
-        .unwrap_err()
-        .to_string();
+    let needs = cluster_settings::Needs {
+        dns: true,
+        pod_network: true,
+    };
+    let err = Box::pin(cluster_settings::fetch(
+        &boot,
+        Duration::from_secs(5),
+        needs,
+    ))
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("--cluster-dns"), "{err}");
+    assert!(err.contains("--cluster-cidr"), "{err}");
     server.shutdown().await.unwrap();
 }
 
