@@ -2604,7 +2604,7 @@
   title: Stock kube-state-metrics (list/watch every resource)
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-client-go-core
   - rk-api-groups-rest
@@ -2625,6 +2625,7 @@
   - "2026-12-07: tools/kube-state-metrics/run.sh --bin-dir <9296be49> --fake-runtime PREP-PASS in 3.1s (kube-state-metrics v2.20.0 sha256 17f9136203a8b2ea83a9defdb97f0a4527cbdeed0a062b0874c727a3b81000fa, zero reflector errors, /var/tmp/rk-logs/ksm-9296be49.json); differential K3s v1.37.2+k3s1 vs RustKube 9296be49 (sha256 958c9e3e, --no-local-csi --fake-runtime) across 16 resource kinds: 110/110 metric families identical (only_k3s=[], only_rk=[], telemetry_errors=[], /var/tmp/rk-logs/ksm-k3s-diff-9296be49.json)."
   - "2026-12-07T18:06:53Z: started 24h relist-storm soak (rk-ksm-soak24h.service + rk-ksm-soak24h-server.service --no-local-csi --no-proxy --fake-runtime, watch_ok=32 list_err=0 watch_err=0, 30m health timer); flip due 2026-12-08T18:06:53Z."
   - '2026-12-09 verifier soak housekeeping (~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md): rk-ksm-soak24h (kube-state-metrics v2.20.0 vs RustKube 9296be49) 24h verdict PASS. At the 24h mark (2026-12-08T17:37Z): server + ksm active, NRestarts 0, server RSS 58.6 MB, ksm RSS 54.4 MB, watch_ok 8915, watch_err 0, list_err 0. watch_err 0 throughout ~51h; server RSS flat at 58.9 MB at 50h. Units stopped, timer disabled.'
+  - 'DONE 2026-12-09 (supervisor approved): all 3 exit criteria met. (1) all default collectors start and report has-synced: 2026-12-07 PREP-PASS, zero reflector errors; (2) metric families diff clean vs K3s: 110/110 identical, no only_k3s/only_rk/telemetry errors; (3) no relist storms in 24h: verifier KSM soak on 9296be49 PASS at 24h, 0 watch_err and 0 list_err over ~51h, server RSS flat ~59 MB (~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md).'
 - id: tool-import-snapshot
   kind: tooling
   title: '`rustkube migrate import-snapshot` and 28-CRD replay gate'
