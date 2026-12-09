@@ -1748,7 +1748,7 @@ where
             return Ok(None);
         }
         match takeover_blocked(&cur) {
-            Some(why) => Err(takeover_refused(why)),
+            Some(why) => Err(takeover_refused(&why)),
             None => Ok(Some(entry.mod_rev)),
         }
     }
@@ -2462,7 +2462,7 @@ pub(crate) fn takeover_blocked(a: &APIService) -> Option<String> {
 /// released ([`takeover_blocked`]).
 #[cold]
 #[inline(never)]
-fn takeover_refused(why: String) -> ApiError {
+fn takeover_refused(why: &str) -> ApiError {
     ApiError::conflict(
         crate::pipeline::qr::<APIService>(),
         BUILTIN_METRICS_API_SERVICE,
