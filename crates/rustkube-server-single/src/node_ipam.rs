@@ -300,6 +300,32 @@ impl NodeCidrAllocator {
         (e > s).then(|| legacy_pod_cidr_steps(node, &h.cidr, self.policy))
     }
 
+    /// F-141: why `node`'s recorded claim must not hand out pod addresses
+    /// (`None`: it may, or it has none). Outside the cluster pod CIDR, or
+    /// overlapping another Node's. A pre-IPAM multi-block claim alone is
+    /// allowed: it holds every block it touches ([`Self::multi_block_hint`]).
+    #[must_use]
+    pub fn claim_problem(&self, node: &str) -> Option<String> {
+        let h = self.held.get(node)?;
+        // A supernet of the cluster range has a span too (it touches every
+        // block) but would hand out addresses outside the pod network.
+        let inside = parse_pod_cidr(&h.cidr).is_some_and(|c| self.policy.cluster.contains_cidr(c));
+        if h.span.is_none() || !inside {
+            return Some(format!(
+                "spec.podCIDR {} is outside the cluster pod CIDR {}",
+                h.cidr, self.policy.cluster
+            ));
+        }
+        match self.overlap_of(node) {
+            Observe::Overlap(others) => Some(format!(
+                "spec.podCIDR {} overlaps the pod CIDR of node(s) {}",
+                h.cidr,
+                others.join(", ")
+            )),
+            Observe::Held | Observe::Outside => None,
+        }
+    }
+
     /// The first other Node (by name) holding more than one block.
     fn multi_block_holder(&self, except: &str) -> Option<(&str, &str)> {
         self.held
@@ -353,21 +379,41 @@ impl NodeCidrAllocator {
 ///
 /// `spec.podCIDR` is set-once and a running kubelet re-registers a deleted
 /// Node from its own (stale) configuration, so the Node is deleted while no
-/// kubelet runs on it (`--disable-agent`), and only after its pods are gone
-/// (none may keep an address of the old range).
+/// kubelet runs on it (`--disable-agent`), and only after no pod holds an
+/// address of the old range. F-146: the steps never delete pods directly
+/// (drain uses the Eviction API, so PodDisruptionBudgets apply) and never
+/// discard node-local data on the operator's behalf: `kubectl drain`
+/// without `--delete-emptydir-data` stops at such pods so their data can
+/// be copied off first. DaemonSet pods tolerate `unschedulable` and come
+/// back after a drain, so a `NoExecute` taint removes them once the other
+/// pods are gone; pods tolerating every taint are named for their owners
+/// to move. RustKube nodes run no static pods (there is no manifest
+/// directory), so no mirror pod can hold an address. Before the Node is
+/// deleted, the API shows no pod on it and the node's host-local IPAM
+/// directory holds no address reservation. A new Node object carries
+/// neither the cordon nor the taint.
 #[must_use]
 pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -> String {
     format!(
         "node {holder} holds spec.podCIDR {cidr}, more than one /{mask} block of {cluster} \
          (assigned by a release before per-node pod CIDRs); a podCIDR cannot change in place, \
-         so no block is free for new nodes. To re-register {holder} with one block without \
-         losing workloads: (1) `kubectl drain {holder} --ignore-daemonsets \
-         --delete-emptydir-data`, then `kubectl delete pods -A --field-selector \
-         spec.nodeName={holder}` and wait until none are left; (2) restart its rustkube server \
-         once with --disable-agent (an agent: stop it) and run `kubectl delete node {holder}`; \
-         (3) start it again normally (an agent: without --pod-cidr): it re-registers with one \
-         block and drained workloads are scheduled again. Waiting nodes then get their blocks \
-         automatically",
+         so no block is free for new nodes. To re-register {holder} with one block: \
+         (1) copy off any data its pods keep only on this node (emptyDir, hostPath, local \
+         volumes): it does not move with them; \
+         (2) `kubectl drain {holder} --ignore-daemonsets` (evictions honor \
+         PodDisruptionBudgets; it stops at pods with emptyDir data: back those up, then re-run \
+         with --delete-emptydir-data); \
+         (3) `kubectl taint node {holder} rustkube.io/pod-cidr-migration=:NoExecute` to remove \
+         DaemonSet pods, which the drain leaves; a pod that tolerates every taint stays: have \
+         its owner move it; \
+         (4) wait until `kubectl get pods -A --field-selector spec.nodeName={holder}` lists \
+         none, and on {holder} its data directory's cni/ipam/rustkube holds no file named \
+         after an IP address (each is an address still in use); \
+         (5) restart its rustkube server once with --disable-agent (an agent: stop it) so no \
+         kubelet re-registers the old range, then `kubectl delete node {holder}`; \
+         (6) start it again normally (an agent: without --pod-cidr): it re-registers with one \
+         block, without the cordon and taint, and workloads are scheduled again. Waiting \
+         nodes then get their blocks automatically",
         mask = policy.mask,
         cluster = policy.cluster,
     )
@@ -495,6 +541,42 @@ mod tests {
     }
 
     #[test]
+    fn claim_problem_refuses_outside_wider_and_overlapping_claims() {
+        // F-141: the local default CNI config hands out only a claim
+        // inside the cluster range that no other Node shares.
+        let mut a = alloc("10.244.0.0/16", 24);
+        assert_eq!(a.claim_problem("cp"), None, "no claim yet");
+        assert_eq!(a.allocate("cp").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.claim_problem("cp"), None);
+        // An rc2 whole-pool claim alone is fine (F-131 handles expansion).
+        let mut legacy = alloc("10.244.0.0/16", 24);
+        assert_eq!(legacy.observe("cp", "10.244.0.0/16"), Observe::Held);
+        assert_eq!(legacy.claim_problem("cp"), None);
+
+        let mut out = alloc("10.244.0.0/16", 24);
+        assert_eq!(out.observe("cp", "10.245.0.0/24"), Observe::Outside);
+        let why = out.claim_problem("cp").unwrap_or_default();
+        assert!(
+            why.contains("outside the cluster pod CIDR 10.244.0.0/16"),
+            "{why}"
+        );
+        assert_eq!(out.observe("wide", "10.0.0.0/8"), Observe::Held);
+        let why = out.claim_problem("wide").unwrap_or_default();
+        assert!(why.contains("outside the cluster pod CIDR"), "{why}");
+        assert_eq!(out.observe("v6", "fd00::/64"), Observe::Outside);
+        assert!(out.claim_problem("v6").is_some());
+
+        let mut dup = alloc("10.244.0.0/16", 24);
+        assert_eq!(dup.observe("w1", "10.244.3.0/24"), Observe::Held);
+        assert_eq!(
+            dup.observe("cp", "10.244.3.0/24"),
+            Observe::Overlap(vec!["w1".to_owned()])
+        );
+        let why = dup.claim_problem("cp").unwrap_or_default();
+        assert!(why.contains("overlaps the pod CIDR of node(s) w1"), "{why}");
+    }
+
+    #[test]
     fn allocates_lowest_free_ipv4_block_idempotently_per_node() {
         let mut a = alloc("10.244.0.0/16", 24);
         assert_eq!(a.allocate("cp").as_deref(), Some("10.244.0.0/24"));
@@ -538,13 +620,31 @@ mod tests {
             .unwrap_or_else(|| panic!("no hint"));
         for want in [
             "node cp holds spec.podCIDR 10.244.0.0/16",
-            "kubectl drain cp",
+            "copy off any data",
+            "kubectl drain cp --ignore-daemonsets`",
+            "PodDisruptionBudgets",
+            "kubectl taint node cp rustkube.io/pod-cidr-migration=:NoExecute",
             "spec.nodeName=cp",
+            "cni/ipam/rustkube",
             "--disable-agent",
             "kubectl delete node cp",
         ] {
             assert!(hint.contains(want), "{want:?} missing: {hint}");
         }
+        // F-146: no direct pod deletion, no up-front emptyDir discard.
+        assert!(!hint.contains("delete pods"), "{hint}");
+        assert!(
+            !hint.contains("--ignore-daemonsets --delete-emptydir-data"),
+            "{hint}"
+        );
+        let order: Vec<usize> = ["(1)", "(2)", "(3)", "(4)", "(5)", "kubectl delete node"]
+            .iter()
+            .map(|m| {
+                hint.find(m)
+                    .unwrap_or_else(|| panic!("{m} missing: {hint}"))
+            })
+            .collect();
+        assert!(order.is_sorted(), "{hint}");
         // A joining worker finds no block, and its report names the holder
         // and the steps instead of "use a larger --pod-cidr".
         assert_eq!(a.allocate("w1"), None);

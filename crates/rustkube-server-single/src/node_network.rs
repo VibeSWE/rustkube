@@ -53,7 +53,7 @@ use rk_informer::{
 use rk_kubelet::api::NodeObj;
 
 use crate::config::{Ipv4Cidr, ServerConfig};
-use crate::default_cni::{WriteOutcome, conf_dir, render, write_owned};
+use crate::default_cni::{WriteOutcome, conf_dir, remove_owned, render, write_owned};
 use crate::log;
 use crate::node_ipam::{NodeCidrPolicy, parse_pod_cidr, post_node_event};
 
@@ -315,6 +315,45 @@ pub fn desired_routes(
     (want, problems)
 }
 
+/// F-141: why `node` must not hand out pod addresses from `own_cidr` (its
+/// `spec.podCIDR`) on the default network (`None`: it may). It must be
+/// exactly one node block of the trusted `policy` and overlap no other
+/// Node's podCIDR (valid or not: those addresses may be in use there).
+#[must_use]
+pub fn own_block_problem(
+    node: &str,
+    own_cidr: &str,
+    policy: Option<NodeCidrPolicy>,
+    peers: &[PeerNode],
+) -> Option<String> {
+    let Some(own) = parse_pod_cidr(own_cidr) else {
+        return Some(format!(
+            "spec.podCIDR {own_cidr:?} is not an IPv4 CIDR: the default pod network is IPv4 only"
+        ));
+    };
+    if policy.is_none() {
+        return Some("no trusted cluster pod network policy".to_owned());
+    }
+    if let Some(why) = outside_policy(own, policy) {
+        return Some(format!("spec.podCIDR {own} {why}"));
+    }
+    let others: Vec<&str> = peers
+        .iter()
+        .filter(|p| p.name != node)
+        .filter(|p| {
+            parse_pod_cidr(&p.pod_cidr)
+                .is_some_and(|c| c.contains_cidr(own) || own.contains_cidr(c))
+        })
+        .map(|p| p.name.as_str())
+        .collect();
+    (!others.is_empty()).then(|| {
+        format!(
+            "spec.podCIDR {own} overlaps the podCIDR of node(s) {}",
+            others.join(", ")
+        )
+    })
+}
+
 /// Why `cidr` is not a node block of `policy` (`None`: it is, or no policy
 /// is known).
 fn outside_policy(cidr: Ipv4Cidr, policy: Option<NodeCidrPolicy>) -> Option<String> {
@@ -472,18 +511,23 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
         }
     }
     if cfg.write_conflist && !own_cidr.is_empty() {
-        out.conflist = Some(match own {
-            Some(o) if cluster.is_some_and(|c| !c.contains_cidr(o)) => Err(format!(
-                "spec.podCIDR {o} is outside the cluster pod network {}: no default CNI config",
-                cluster.map(|c| c.to_string()).unwrap_or_default()
-            )),
-            Some(_) => write_owned(&conf_dir(&cfg.data_dir), &render(&cfg.data_dir, own_cidr))
-                .map_err(|e| e.to_string()),
-            None => Err(format!(
-                "spec.podCIDR {own_cidr:?} is not an IPv4 CIDR: the default pod network is IPv4 \
-                 only"
-            )),
-        });
+        let dir = conf_dir(&cfg.data_dir);
+        out.conflist = Some(
+            match own_block_problem(&cfg.node_name, own_cidr, cfg.pod_network, peers) {
+                // F-141: quiesce new allocations until the range is valid.
+                Some(why) => Err(match remove_owned(&dir) {
+                    Ok(true) => format!(
+                        "{why}: default CNI config removed, no new pod starts here until it is \
+                         fixed"
+                    ),
+                    Ok(false) => format!("{why}: no default CNI config"),
+                    Err(e) => format!("{why}: removing the default CNI config failed: {e}"),
+                }),
+                None => {
+                    write_owned(&dir, &render(&cfg.data_dir, own_cidr)).map_err(|e| e.to_string())
+                }
+            },
+        );
     }
     if !cfg.routes {
         return out;
@@ -1064,6 +1108,34 @@ mod tests {
                 .iter()
                 .any(|(p, m)| p == "a" && m.contains("ambiguous owner")),
             "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn own_block_problem_gates_the_worker_default_conflist() {
+        // F-141: a worker writes its conflist only for one node block of
+        // the trusted cluster range that no other Node shares.
+        let peers = [
+            peer("me", "10.244.1.0/24", None),
+            peer("w2", "10.244.2.0/24", None),
+            peer("v6", "fd00::/64", None),
+        ];
+        assert_eq!(
+            own_block_problem("me", "10.244.1.0/24", Some(policy()), &peers),
+            None
+        );
+        let p = |cidr: &str, pol: Option<NodeCidrPolicy>| {
+            own_block_problem("me", cidr, pol, &peers).unwrap_or_default()
+        };
+        assert!(p("fd00:1::/64", Some(policy())).contains("not an IPv4 CIDR"));
+        assert!(p("10.244.1.0/24", None).contains("no trusted cluster pod network policy"));
+        assert!(p("10.245.1.0/24", Some(policy())).contains("outside the cluster pod network"));
+        assert!(p("10.244.0.0/16", Some(policy())).contains("not one /24 node block"));
+        assert!(p("10.244.1.0/25", Some(policy())).contains("not one /24 node block"));
+        assert!(
+            p("10.244.2.0/24", Some(policy())).contains("overlaps the podCIDR of node(s) w2"),
+            "{}",
+            p("10.244.2.0/24", Some(policy()))
         );
     }
 

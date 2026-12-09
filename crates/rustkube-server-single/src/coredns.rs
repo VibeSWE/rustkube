@@ -634,6 +634,65 @@ mod tests {
         );
     }
 
+    /// F-139: a term restores a tampered worker-settings ConfigMap to this
+    /// server's flags (the CoreDNS objects stay user-owned).
+    #[tokio::test]
+    async fn term_reconcile_restores_tampered_node_config() {
+        use std::sync::Arc;
+
+        use rk_api_core::Namespace;
+        use rk_client_api::{CreateOptions, Identity, UpdateOptions};
+        use rk_informer::ShutdownController;
+
+        let store = mem_store();
+        let admin = rk_apiserver::LoopbackClient::new(Arc::new(rk_apiserver::ApiPipeline::new(
+            store.clone(),
+        )));
+        let actx = RequestContext::new(Identity::apiserver());
+        let mut ns = Namespace::default();
+        "kube-system".clone_into(&mut ns.metadata.name);
+        admin
+            .create_typed(&actx, &Kube::new(ns), &CreateOptions::default())
+            .await
+            .unwrap();
+        let scoped = rk_apiserver::LoopbackClient::new(Arc::new(
+            rk_apiserver::ApiPipeline::new(store)
+                .with_authorizer(crate::authz::CorednsAddonAuthorizer),
+        ));
+        let mut cfg = ServerConfig::new("/var/lib/rustkube");
+        cfg.ha = Some(crate::config::HaClusterConfig::default());
+        cfg.disable_agent = true;
+        let want = crate::node_config::NodeClusterConfig::from_server(&cfg).unwrap();
+        let ctl = ShutdownController::new();
+        assert!(reconcile_for_term(scoped.clone(), cfg.clone(), ctl.signal()).await);
+
+        let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
+        let opts = GetOptions::default();
+        let mut tampered = admin
+            .get_typed::<Kube<ConfigMap>>(&actx, ks(), crate::node_config::NAME, &opts)
+            .await
+            .unwrap();
+        let uid = tampered.0.metadata.uid.clone();
+        let data = tampered.0.data.get_or_insert_with(Default::default);
+        data.insert("clusterCIDR".to_owned(), "10.0.0.0/8".to_owned());
+        data.insert("clusterDomain".to_owned(), "evil.example".to_owned());
+        admin
+            .update_typed(&actx, &tampered, &UpdateOptions::default())
+            .await
+            .unwrap();
+
+        assert!(reconcile_for_term(scoped, cfg, ctl.signal()).await);
+        let restored = admin
+            .get_typed::<Kube<ConfigMap>>(&actx, ks(), crate::node_config::NAME, &opts)
+            .await
+            .unwrap();
+        assert_eq!(restored.0.metadata.uid, uid, "updated in place");
+        assert_eq!(
+            crate::node_config::NodeClusterConfig::from_data(&restored.0.data.unwrap_or_default()),
+            Ok(want)
+        );
+    }
+
     /// A term that ended before the reconcile writes nothing.
     #[tokio::test]
     async fn term_reconcile_stops_with_the_term() {

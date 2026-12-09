@@ -4,7 +4,9 @@
 //! With a real runtime, no `--cni-conf-dir` / `--no-default-cni`, no config
 //! in the default `/etc/cni/net.d`, and `ptp`, `host-local` and `portmap`
 //! in `--cni-bin-dir` (or, with the default one, `/usr/libexec/cni` /
-//! `/usr/lib/cni`), the kubelet uses `<data-dir>/cni/net.d` and
+//! `/usr/lib/cni`) and a trusted pod network policy (`--cluster-cidr`, else
+//! the control plane's published one; F-140), the kubelet uses
+//! `<data-dir>/cni/net.d` and
 //! [`rustkube_server_single::node_network`] waits for this Node's
 //! `spec.podCIDR` (assigned by the control plane's node controller), writes
 //! the default conflist over it and routes every other Node's podCIDR via
@@ -95,6 +97,8 @@ pub(super) fn spawn(
     if !plan.is_some_and(|p| p.default_network) {
         return None;
     }
+    // F-140: `start_agent` refuses a managed network without a policy.
+    let policy = cfg.pod_network?;
     Some(tokio::spawn(Box::pin(node_network::run(
         client.clone(),
         NodeNetworkConfig {
@@ -102,12 +106,10 @@ pub(super) fn spawn(
             data_dir: cfg.data_dir.clone(),
             write_conflist: true,
             routes: true,
-            // The published cluster range when known (F-126): a Node object
-            // cannot widen or narrow what is masqueraded.
-            masquerade: cfg
-                .pod_network
-                .map_or(Masquerade::NodePodCidrs, |p| Masquerade::Cluster(p.cluster)),
-            pod_network: cfg.pod_network,
+            // The trusted cluster range (F-126/F-140): a Node object cannot
+            // widen or narrow what is masqueraded.
+            masquerade: Masquerade::Cluster(policy.cluster),
+            pod_network: Some(policy),
             component: "rustkube-agent",
         },
         shutdown,

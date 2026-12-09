@@ -1569,6 +1569,12 @@ where
                     .await;
                 return Err(e);
             }
+            let local_pod_cidr =
+                if quiesce_invalid_local_claim(&config, &node_ipam, local_pod_cidr.as_deref()) {
+                    None
+                } else {
+                    local_pod_cidr
+                };
             let (kubelet, kubelet_endpoint) = match build_kubelet(
                 &config,
                 loopback.clone(),
@@ -4489,6 +4495,34 @@ where
     let pods = kubelet.pod_lookup();
     let endpoint = endpoint.start(config, NodeRuntime::Rt(runtime), pods, log_root)?;
     Ok((KubeletInstance::Rt(kubelet), endpoint))
+}
+
+/// F-141: the claim the local default CNI config may hand out addresses
+/// from. A claim outside the cluster pod CIDR or overlapping another
+/// Node's is withheld (`true`: the caller passes no claim to the kubelet)
+/// and our persisted default config removed, so no new pod gets an
+/// address from it (running pods keep theirs).
+fn quiesce_invalid_local_claim(
+    config: &ServerConfig,
+    ipam: &SharedIpam,
+    claim: Option<&str>,
+) -> bool {
+    let Some(why) = ipam.with(|a| a.claim_problem(&config.node_name)) else {
+        return false;
+    };
+    let removed = crate::default_cni::remove_owned(&crate::default_cni::conf_dir(&config.data_dir));
+    log::error(
+        "node-ipam",
+        "pod_cidr_quiesced",
+        format!(
+            "node={} claim={} reason={} default_cni_removed={}",
+            log::quote_value(&config.node_name),
+            log::quote_value(claim.unwrap_or("")),
+            log::quote_value(&why),
+            log::quote_value(&format!("{removed:?}")),
+        ),
+    );
+    true
 }
 
 /// Builds the kubelet and starts its HTTPS endpoint (streams reach the same
