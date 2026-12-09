@@ -50,8 +50,9 @@ fn reopen(dir: BorrowedFd<'_>) -> Result<OwnedFd, Errno> {
 
 /// Best-effort: sets stamp `name` = `value` on the directory `dir` pins.
 /// Returns whether it was written (`false` when the filesystem has no user
-/// xattrs or the write failed); a missing stamp only means the re-seed uses
-/// its fallback.
+/// xattrs or the write failed). There is no fallback (F-103): a restored
+/// volume without both stamps stays pending until an operator verifies and
+/// stamps it.
 pub fn write(dir: BorrowedFd<'_>, name: &str, value: &str) -> bool {
     reopen(dir)
         .and_then(|fd| rfs::fsetxattr(fd.as_fd(), name, value.as_bytes(), XattrFlags::empty()))

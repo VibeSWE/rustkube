@@ -1333,17 +1333,20 @@ fn storage_class(name: &str, uid: &str, edit: impl FnOnce(&mut StorageClass)) ->
         ..StorageClass::default()
     };
     edit(&mut sc);
+    // Stamped as `pb` stores it, so a decoded copy compares equal.
+    sc.stamp_type_meta();
     sc
 }
 
-/// F-099 (Astra rc2 #2): a user-created `local.csi.rustkube.io` class (UID,
-/// annotation, parameters, Retain, expansion) and an administrator-edited
-/// built-in `local-csi` survive a strict export with their fields, next to
-/// the claim that references the user class; only the pristine built-in
-/// `local-csi` class (re-created by RustKube on boot) is left out, and
-/// `verify-export` passes on the result.
+/// F-099 + F-123 (Astra rc2 #2, rc3 P0): strict export carries every
+/// StorageClass as stored, the built-in `local-csi` included, so the object
+/// K3s restores equals the source object field for field: a user-created
+/// `local.csi.rustkube.io` class (UID, annotation, parameters, Retain,
+/// expansion), an administrator-edited built-in, the pristine built-in, and
+/// the built-in customized only by a finalizer and an owner reference (the
+/// rc3 repro). `verify-export` passes on each result and nothing is skipped.
 #[test]
-fn cli_export_keeps_user_storage_classes_and_skips_only_the_pristine_builtin() {
+fn cli_export_keeps_every_storage_class_as_stored() {
     let root = test_dir("export-user-sc");
     let dir = root.join("src-store");
     let store = open(&dir);
@@ -1357,11 +1360,11 @@ fn cli_export_keeps_user_storage_classes_and_skips_only_the_pristine_builtin() {
         sc.reclaim_policy = Some("Retain".to_owned());
         sc.allow_volume_expansion = Some(true);
     });
-    put(&store, &format!("{p}rc2-user-retain"), pb(user));
+    put(&store, &format!("{p}rc2-user-retain"), pb(user.clone()));
     let edited = storage_class("local-csi", "uid-sc-builtin", |sc| {
         sc.mount_options = vec!["noatime".to_owned()];
     });
-    put(&store, &format!("{p}local-csi"), pb(edited));
+    put(&store, &format!("{p}local-csi"), pb(edited.clone()));
     let pvc = PersistentVolumeClaim {
         metadata: ObjectMeta {
             name: "user-claim".to_owned(),
@@ -1433,35 +1436,26 @@ fn cli_export_keeps_user_storage_classes_and_skips_only_the_pristine_builtin() {
             .map(|(_, v)| StorageClass::decode_from_storage(v, &storage_opts()).unwrap())
     };
 
-    // 1. Both the user class and the edited built-in are exported as stored.
-    let (back, j) = export("edited");
-    assert_eq!(j["skipped"], 0, "{j}");
-    let sc = get_sc(&back, "rc2-user-retain").expect("user StorageClass exported");
-    assert_eq!(sc.metadata.uid, "uid-sc-user");
-    assert_eq!(sc.provisioner, "local.csi.rustkube.io");
-    assert_eq!(sc.reclaim_policy.as_deref(), Some("Retain"));
-    assert_eq!(
-        sc.volume_binding_mode.as_deref(),
-        Some("WaitForFirstConsumer")
-    );
-    assert_eq!(sc.allow_volume_expansion, Some(true));
-    assert_eq!(
-        sc.parameters
-            .as_ref()
-            .and_then(|m| m.get("tier"))
-            .map(String::as_str),
-        Some("gold")
-    );
-    assert_eq!(
-        sc.metadata
-            .annotations
-            .as_ref()
-            .and_then(|m| m.get("example.com/owner"))
-            .map(String::as_str),
-        Some("ops")
-    );
-    let edited = get_sc(&back, "local-csi").expect("edited built-in exported");
-    assert_eq!(edited.mount_options, vec!["noatime".to_owned()]);
+    // Exports the store and checks that the restored classes equal `source`.
+    let export_equal = |tag: &str, builtin: &StorageClass| {
+        let (back, j) = export(tag);
+        assert_eq!(j["skipped"], 0, "{j}");
+        assert_eq!(
+            get_sc(&back, "rc2-user-retain").as_ref(),
+            Some(&user),
+            "{tag}: user class restored as stored"
+        );
+        assert_eq!(
+            get_sc(&back, "local-csi").as_ref(),
+            Some(builtin),
+            "{tag}: built-in local-csi restored as stored"
+        );
+        back
+    };
+
+    // 1. The user class and the edited built-in, next to the claim that
+    //    references the user class.
+    let back = export_equal("edited", &edited);
     let (_, claim) = back
         .iter()
         .find(|(k, _)| k.as_slice() == b"/registry/persistentvolumeclaims/default/user-claim")
@@ -1472,21 +1466,31 @@ fn cli_export_keeps_user_storage_classes_and_skips_only_the_pristine_builtin() {
         Some("rc2-user-retain")
     );
 
-    // 2. Restoring the pristine built-in: that one class alone is skipped.
+    // 2. The pristine built-in is exported too (bootstrap only re-creates it
+    //    when absent, so nothing is lost either way).
+    let pristine = storage_class("local-csi", "uid-sc-builtin", |_| {});
     let store = open(&dir);
-    put(
-        &store,
-        &format!("{p}local-csi"),
-        pb(storage_class("local-csi", "uid-sc-builtin", |_| {})),
-    );
+    put(&store, &format!("{p}local-csi"), pb(pristine.clone()));
     store.shutdown();
-    let (back, j) = export("pristine");
-    assert_eq!(j["skipped"], 1, "{j}");
-    assert!(
-        get_sc(&back, "local-csi").is_none(),
-        "pristine built-in skipped"
-    );
-    assert!(get_sc(&back, "rc2-user-retain").is_some());
+    export_equal("pristine", &pristine);
+
+    // 3. F-123 repro: the built-in customized only by a finalizer and an
+    //    owner reference keeps its UID and both fields.
+    let held = storage_class("local-csi", "uid-sc-builtin", |sc| {
+        sc.metadata.finalizers = vec!["review.example/retain".to_owned()];
+        sc.metadata.owner_references = vec![OwnerReference {
+            api_version: "v1".to_owned(),
+            kind: "ConfigMap".to_owned(),
+            name: "storage-owner".to_owned(),
+            uid: "uid-cm-owner".to_owned(),
+            controller: None,
+            block_owner_deletion: None,
+        }];
+    });
+    let store = open(&dir);
+    put(&store, &format!("{p}local-csi"), pb(held.clone()));
+    store.shutdown();
+    export_equal("finalizer", &held);
 }
 
 /// Runs the shipped `rustkube` binary (F-102), optionally with the
