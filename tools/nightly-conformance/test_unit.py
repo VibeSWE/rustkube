@@ -36,6 +36,8 @@ FORBIDDEN = [
     (re.compile(r"rk-corpus|Backups/|\.ssh/|kubeconfig\.yaml|gdrive", re.I), "private data path"),
     (re.compile(r"(?i)(api[_-]?key|secret|token|password)\s*[:=]\s*['\"]?[A-Za-z0-9/+_-]{12,}"), "secret value"),
 ]
+# The one email address meant to be public: the CNCF contact in tools/certify/product.json (read, never written here).
+PUBLIC_CONTACT = json.loads((REPO / "tools" / "certify" / "product.json").read_text()).get("contact_email_address") or None
 IP_RE = re.compile(r"(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\d.])")
 
 
@@ -56,7 +58,10 @@ def privacy_findings(roots: list[pathlib.Path]) -> list[str]:
                 text = "\n".join(l for l in text.splitlines() if "re.compile" not in l and "ALLOWED_IPS" not in l)
             for n, line in enumerate(text.splitlines(), 1):
                 for rx, why in FORBIDDEN:
-                    if rx.search(line):
+                    hits = [m.group(0) for m in rx.finditer(line)]
+                    if why == "email address":
+                        hits = [h for h in hits if h != PUBLIC_CONTACT]
+                    if hits:
                         out.append(f"{p.relative_to(REPO)}:{n}: {why}: {line.strip()[:120]}")
                 for m in IP_RE.finditer(line):
                     a, b = int(m.group(1)), int(m.group(2))
@@ -85,6 +90,16 @@ class PrivacyTest(unittest.TestCase):
         self.assertIn("email address", findings)
         self.assertIn("192.168" + ".1.5", findings)
         self.assertFalse(_private_ip(8, 8))
+
+    def test_only_the_product_contact_email_is_allowed(self) -> None:
+        self.assertTrue(PUBLIC_CONTACT and "@" in PUBLIC_CONTACT)
+        with tempfile.TemporaryDirectory(dir=REPO / "tools" / "certify") as d:
+            other = "someone" + "@" + "example.org"
+            (pathlib.Path(d) / "x.txt").write_text(f"contact {PUBLIC_CONTACT}\nleak {other}\n")
+            findings = privacy_findings([pathlib.Path(d)])
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("email address", findings[0])
+        self.assertIn(":2:", findings[0])
 
     def test_no_markdown_files(self) -> None:
         for root in PRIVACY_ROOTS:
