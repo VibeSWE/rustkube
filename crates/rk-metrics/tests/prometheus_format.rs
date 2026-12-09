@@ -755,10 +755,16 @@ fn network_policy_metrics_appear_once_the_enforcer_reports() {
         !doc.types
             .contains_key(names::RUSTKUBE_NETWORK_POLICY_SYNC_DURATION_SECONDS)
     );
+    assert!(
+        !doc.types
+            .contains_key(names::RUSTKUBE_NETWORK_POLICY_PROGRAM_DURATION_SECONDS)
+    );
 
     reg.proxy().set_network_policy_degraded(true);
     reg.proxy()
         .observe_network_policy_sync(Duration::from_millis(3));
+    reg.proxy()
+        .observe_network_policy_program(Duration::from_millis(9));
     let _ = enc.encode_to_string(&reg, &mut out);
     let doc = parse_exposition(&out, Format::PrometheusText004);
     assert_eq!(
@@ -779,6 +785,10 @@ fn network_policy_metrics_appear_once_the_enforcer_reports() {
     );
     assert!(
         out.contains("rustkube_network_policy_sync_duration_seconds_bucket{le=\"0.004\"} 1"),
+        "{out}"
+    );
+    assert!(
+        out.contains("rustkube_network_policy_program_duration_seconds_bucket{le=\"0.016\"} 1"),
         "{out}"
     );
     reg.proxy().set_network_policy_degraded(false);
