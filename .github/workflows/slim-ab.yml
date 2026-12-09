@@ -90,6 +90,8 @@ jobs:
       - name: Build
         env:
           VARIANT: ${{ matrix.variant }}
+          # Plain `Running` lines in build.log for the opt-level assertion below.
+          CARGO_TERM_COLOR: never
         run: |
           set -euo pipefail
           extra=()
@@ -123,7 +125,7 @@ jobs:
           VARIANT: ${{ matrix.variant }}
         run: |
           set -euo pipefail
-          lvl() { grep -E "Running \`.*rustc --crate-name $1 " build.log | grep -o 'opt-level=[0-9sz]*' | head -1 | cut -d= -f2; }
+          lvl() { sed 's/\x1b\[[0-9;]*m//g' build.log | grep -E -- "--crate-name $1 " | grep -o 'opt-level=[0-9sz]*' | head -1 | cut -d= -f2 || true; }
           hot=$(lvl rk_wire); cold=$(lvl rk_apiserver)
           echo "rk_wire opt-level=$hot  rk_apiserver opt-level=$cold"
           case "$VARIANT" in
