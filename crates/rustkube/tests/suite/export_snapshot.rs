@@ -1412,7 +1412,7 @@ fn cli_export_keeps_user_storage_classes_and_skips_only_the_pristine_builtin() {
         let kvs: Vec<(Vec<u8>, Vec<u8>)> = back
             .kvs
             .iter()
-            .map(|e| (e.key.to_vec(), e.value.to_vec()))
+            .map(|e| (e.key.clone(), e.value.clone()))
             .collect();
         (kvs, j)
     };
