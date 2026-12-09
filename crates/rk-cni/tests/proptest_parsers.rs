@@ -580,7 +580,7 @@ mod proptest_netlink {
             let _ = parse_rtmsg(&bytes);
             let _ = decode_rtax_mtu(&bytes);
             let _ = nlmsg_errno(&bytes);
-            // The VXLAN overlay decoders (`overlay`).
+            // The VXLAN overlay and ethtool decoders (`overlay`, `ethtool`).
             let mut links = Vec::new();
             drop(rk_cni::overlay::parse_link_dump(&bytes, seq, &mut links));
             prop_assert!(links.len() <= bytes.len() / (NLMSG_HDRLEN + 16));
@@ -593,6 +593,13 @@ mod proptest_netlink {
             drop(rk_cni::overlay::parse_rule_dump(&bytes, seq, &mut rules));
             prop_assert!(rules.len() <= bytes.len() / (NLMSG_HDRLEN + 12));
             prop_assert!(rk_cni::overlay::parse_fib_rule(&bytes).is_some() == (bytes.len() >= 12));
+            drop(rk_cni::ethtool::parse_get_family_reply(&bytes, seq));
+            drop(rk_cni::ethtool::parse_features_get_reply(
+                &bytes,
+                seq,
+                23,
+                rk_cni::ethtool::TX_CHECKSUM_IP_GENERIC,
+            ));
         }
 
         #[test]
