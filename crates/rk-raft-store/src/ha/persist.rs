@@ -84,8 +84,13 @@
 //!
 //! **Format transition (F-050, Astra rc1 #10):** the first `"HK"` publish is the first
 //! on-disk state a pre-design-C binary refuses, so it never precedes the first WAL
-//! frame such a binary refuses (format v3, a record over
-//! [`rk_wal::LEGACY_MAX_FRAME_BYTES`], gated cluster-wide on every voter advertising v3).
+//! frame such a binary refuses (gated cluster-wide on every voter advertising v3). That
+//! frame is the first holding a record over
+//! [`LEGACY_WAL_ENTRY_BYTES`](crate::ha::replica::LEGACY_WAL_ENTRY_BYTES): group commit
+//! packs records into frames of at most [`rk_wal::LEGACY_MAX_FRAME_BYTES`], so only such
+//! a record travels alone in a frame over that cap, which only a format-v3 segment
+//! holds (F-074: the threshold is the record payload, `FRAME_HEADER_LEN +
+//! RECORD_PREFIX_LEN` below the frame cap, not the cap itself).
 //! A writer uses mark slots only once [`WalWriter::mark_slots_enabled`]: when its
 //! sidecar is already `"HK"` or a valid mark slot exists, after it committed a job
 //! holding such a record, or after an explicit [`WalWriter::enable_mark_slots`]
@@ -98,8 +103,8 @@ use std::ops::ControlFlow;
 
 use bytes::Bytes;
 use rk_wal::{
-    BatchBuf, BlockStore, ChainBreakPolicy, EngineOptions, Geometry, LEGACY_MAX_FRAME_BYTES,
-    RecordRef, RecoveryReport, WalEngine, WalErrorKind, WalRecordKind,
+    BatchBuf, BlockStore, ChainBreakPolicy, EngineOptions, Geometry, RecordRef, RecoveryReport,
+    WalEngine, WalErrorKind, WalRecordKind,
 };
 
 use crate::checkpoint::{CheckpointStore, MARK_FILE_LEN, MARK_SLOT_LEN};
@@ -108,6 +113,20 @@ use crate::error::{Error, ErrorKind, Result, codec_err, err, io_err, wal_err};
 use crate::ha::lineage;
 use crate::ha::log::{HaEntry, RaftLog};
 use crate::ha::node::{HardState, LogMark, PersistJob};
+use crate::ha::replica::LEGACY_WAL_ENTRY_BYTES;
+
+// F-074: a record of `LEGACY_WAL_ENTRY_BYTES` still fits a format-v2 frame alone; one
+// byte more needs a format-v3 segment. The `"HK"` transition keys on exactly this.
+const _: () = assert!(
+    !rk_wal::frame::needs_large_segment(
+        LEGACY_WAL_ENTRY_BYTES + rk_wal::frame::FRAME_HEADER_LEN + rk_wal::frame::RECORD_PREFIX_LEN
+    ) && rk_wal::frame::needs_large_segment(
+        LEGACY_WAL_ENTRY_BYTES
+            + 1
+            + rk_wal::frame::FRAME_HEADER_LEN
+            + rk_wal::frame::RECORD_PREFIX_LEN
+    )
+);
 use crate::ha::wire::{Rd, check_crc, put_u64, seal_crc};
 
 const HS_MAGIC: [u8; 2] = *b"HS";
@@ -1253,12 +1272,13 @@ impl<S: BlockStore> WalWriter<S> {
             Ok(info) => {
                 self.written_mark = job.watermark;
                 // F-050: the first record over every pre-v3 reader's frame cap went to a
-                // v3 segment, so `"HK"` no longer moves the downgrade boundary.
+                // v3 segment, so `"HK"` no longer moves the downgrade boundary (F-074:
+                // exactly the records whose own frame needs a v3 segment).
                 if !self.marks_on
                     && job
                         .entries
                         .iter()
-                        .any(|e| e.raw.len() > LEGACY_MAX_FRAME_BYTES)
+                        .any(|e| e.raw.len() > LEGACY_WAL_ENTRY_BYTES)
                 {
                     self.marks_on = true;
                 }
@@ -1536,7 +1556,7 @@ mod tests {
             index,
             EntryKind::Put(crate::codec::PutEntry {
                 key: Bytes::from_static(b"/registry/configmaps/default/big"),
-                value: Bytes::from(vec![7u8; LEGACY_MAX_FRAME_BYTES + 1]),
+                value: Bytes::from(vec![7u8; rk_wal::LEGACY_MAX_FRAME_BYTES + 1]),
                 create_rev: rk_store_api::Revision(1_000_000_000_001),
                 mod_rev: rk_store_api::Revision(1_000_000_000_001),
                 version: 1,
@@ -1602,6 +1622,57 @@ mod tests {
         let (w, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, base).unwrap();
         assert!(w.mark_slots_enabled());
         assert_eq!(rec.watermark, LogMark::at(4, 1));
+    }
+
+    /// A `Put` at `index` whose encoded entry (`raw`) is exactly `raw_len` bytes.
+    fn sized_put(index: u64, raw_len: usize) -> HaEntry {
+        let mk = |value_len: usize| {
+            HaEntry::store(
+                1,
+                index,
+                EntryKind::Put(crate::codec::PutEntry {
+                    key: Bytes::from_static(b"/registry/configmaps/default/band"),
+                    value: Bytes::from(vec![7u8; value_len]),
+                    create_rev: rk_store_api::Revision(1_000_000_000_000 + index),
+                    mod_rev: rk_store_api::Revision(1_000_000_000_000 + index),
+                    version: 1,
+                    lease_ttl_secs: None,
+                }),
+            )
+            .unwrap()
+        };
+        let overhead = mk(raw_len).raw.len() - raw_len;
+        let e = mk(raw_len - overhead);
+        assert_eq!(e.raw.len(), raw_len);
+        e
+    }
+
+    /// F-074: the transition is exact. A record of [`LEGACY_WAL_ENTRY_BYTES`] still fits
+    /// a format-v2 frame and keeps `"HL"`; one byte more is the first v3 frame and flips
+    /// to `"HK"` (the band between it and the frame cap no longer stays `"HL"`).
+    #[test]
+    fn hk_transition_is_the_exact_v3_record_boundary() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 16 << 20,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        let (mut w, _) =
+            WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, ReplayBase::default()).unwrap();
+        let mut j = job(1, None, vec![sized_put(1, LEGACY_WAL_ENTRY_BYTES)], 1);
+        j.watermark = LogMark::at(1, 1);
+        w.persist(&j, &mut side).unwrap();
+        assert!(!w.mark_slots_enabled());
+        assert_eq!(&side.read(HARD_STATE_INDEX, 64).unwrap()[..2], b"HL");
+        assert!(side.read_mark_slots().unwrap().is_none());
+
+        let mut j = job(2, None, vec![sized_put(2, LEGACY_WAL_ENTRY_BYTES + 1)], 1);
+        j.watermark = LogMark::at(2, 1);
+        w.persist(&j, &mut side).unwrap();
+        assert!(w.mark_slots_enabled());
+        assert_eq!(&side.read(HARD_STATE_INDEX, 64).unwrap()[..2], b"HK");
+        assert!(side.read_mark_slots().unwrap().is_some());
     }
 
     /// The explicit transition ([`WalWriter::enable_mark_slots`]) switches at once.
