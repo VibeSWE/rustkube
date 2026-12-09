@@ -19,6 +19,9 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
+import contextlib
+import io
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -405,6 +408,79 @@ class LeaderKills(unittest.TestCase):
         report: dict = {"checks": {}}
         with self.assertRaises(g.GateError):
             g.run_leader_kills(g.parse_args(["--leader-kills", "3"]), report)
+
+    # --- RC binding in --leader-kills mode (rc2 lk20 ran unbound and recorded nothing while exiting 0) ---
+
+    def _rc_info(self) -> dict:
+        return {"rc_id": "rcT", "commit": "c" * 40, "branch": "b", "profile": "release",
+                "manifest_sha256": "m" * 64, "verified_binaries": ["rustkube", "rustkube-server-single"]}
+
+    def test_leader_kills_rc_verify_failure_is_gate_error(self) -> None:
+        class Hook:
+            def verify_rc(self, *a, **k):
+                raise RuntimeError("sha mismatch")
+        report: dict = {"checks": {}}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(g, "_load_rc_hook", return_value=Hook()):
+            with self.assertRaisesRegex(g.GateError, "RC manifest verification failed"):
+                g.run_leader_kills(g.parse_args(["--leader-kills", "20", "--bin-dir", d, "--rc", d + "/m.json"]), report)
+        self.assertNotIn("rc", report)
+
+    def test_leader_kills_binds_rc_before_running(self) -> None:
+        calls: list = []
+        info = self._rc_info()
+        class Hook:
+            def verify_rc(self, rc, bin_dir, names):
+                calls.append((rc, str(bin_dir), list(names)))
+                return info
+        report: dict = {"checks": {}}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(g, "_load_rc_hook", return_value=Hook()):
+            # no server binary in d: the run stops at the binary check, AFTER the RC binding
+            with self.assertRaises(g.GateError):
+                g.run_leader_kills(g.parse_args(["--leader-kills", "20", "--bin-dir", d, "--rc", d + "/m.json"]), report)
+        self.assertEqual(calls, [(d + "/m.json", d, ["rustkube-server-single"])])
+        self.assertEqual(report["rc"]["manifest_sha256"], "m" * 64)
+
+    def _main_with(self, fake_run, argv: list) -> tuple:
+        recorded: list = []
+        class Hook:
+            def record_rc(self, *a, **k):
+                recorded.append((a, k))
+        out = io.StringIO()
+        with mock.patch.object(g, "run_leader_kills", fake_run), \
+                mock.patch.object(g, "_load_rc_hook", return_value=Hook()), \
+                mock.patch.object(g.signal, "signal"), contextlib.redirect_stdout(out):
+            rc = g.main(argv)
+        return rc, json.loads(out.getvalue()), recorded
+
+    def test_main_rc_without_binding_fails_closed(self) -> None:
+        def fake_run(args, report):
+            report["ok"] = True  # a "passing" run that never bound to the manifest
+        rc, rep, recorded = self._main_with(fake_run, ["--leader-kills", "20", "--rc", "/nonexistent/m.json"])
+        self.assertEqual(rc, 1)
+        self.assertFalse(rep["ok"])
+        self.assertIn("did not verify the RC manifest", rep["error"])
+        self.assertEqual(recorded, [])
+
+    def test_main_rc_bound_records_leader_kills_gate(self) -> None:
+        info = self._rc_info()
+        def fake_run(args, report):
+            report["rc"] = info
+            report["ok"] = True
+        rc, rep, recorded = self._main_with(fake_run, ["--leader-kills", "20", "--rc", "/x/m.json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(recorded), 1)
+        a, k = recorded[0]
+        self.assertEqual(a[1], g.LEADER_KILLS_GATE)
+        self.assertEqual(a[2], "PASS")
+        self.assertTrue(k["counts_for_gate"])
+
+    def test_main_without_rc_unchanged(self) -> None:
+        def fake_run(args, report):
+            report["ok"] = True
+        rc, rep, recorded = self._main_with(fake_run, ["--leader-kills", "20"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(recorded, [])
 
 
 if __name__ == "__main__":
