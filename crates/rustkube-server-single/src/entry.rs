@@ -352,6 +352,12 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
         },
         handle.kubeconfig_path().display(),
     ));
+    if handle.is_ready() && handle.raft_addr().is_none() {
+        write_stdout(&format!(
+            "next: export KUBECONFIG={} && kubectl get nodes\n",
+            handle.kubeconfig_path().display()
+        ));
+    }
     let mut run_sig = shutdown_ctl.signal();
     run_sig.cancelled().await;
     signal_task.abort();
@@ -565,6 +571,7 @@ pub fn run(args: &[String]) -> ExitCode {
 
     match cmd {
         Command::Help => {
+            write_stdout(crate::cli::QUICKSTART);
             write_stdout(USAGE);
             #[cfg(feature = "cri")]
             write_stdout(crate::cli::CRI_USAGE);

@@ -70,8 +70,20 @@ pub enum Command {
 }
 
 /// Usage summary printed for `--help`.
+/// Quick-start lines printed above [`USAGE`] by `--help`.
+pub const QUICKSTART: &str = "\
+Quick start (as root):
+  rustkube server                      one machine: API, controllers, kubelet and runtime
+  rustkube server --no-agent           control plane only (no kubelet / pods on this host)
+  rustkube server --fake-runtime        try the API without root (state under
+                                       ~/.local/share/rustkube; pods never really run)
+  then run the `next:` line it prints once ready
+Common: --data-dir, --node-name, --node-ip, --pod-cidr, --disable <LIST>, --error-format json
+
+";
+
 pub const USAGE: &str = "\
-Usage: rustkube-server-single server --single-node [OPTIONS]
+Usage: rustkube-server-single server [--single-node] [OPTIONS]
        rustkube-server-single server --disable-agent [OPTIONS]
        rustkube-server-single server --ha-cluster --disable-agent --node-id <ID> --initial-cluster <SPEC> --pki-dir <DIR> [OPTIONS]
        rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA VOTER OPTIONS]
@@ -87,17 +99,23 @@ Offline Store Maintenance:
                                expected WAL segment is missing/mismatched)
 
 Options:
-  --single-node                Run single-node control plane + kubelet
+  --single-node                Run single-node control plane + kubelet (the default mode)
   --disable-agent              Control-plane only: skip kubelet, runtime, CNI, proxy, and local node
                                (mandatory with --ha-cluster)
-  --data-dir <PATH>            Data root (default: /var/lib/rustkube)
+  --no-agent                   Same as --disable-agent
+  --disable <LIST>             Turn off built-in components, comma-separated / repeatable:
+                               agent, proxy, controllers, metrics, metrics-api, csi, aggregation
+  --data-dir <PATH>            Data root (default: /var/lib/rustkube as root, else
+                               ~/.local/share/rustkube)
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
   --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 127.0.0.1:6443)
   --advertise-host <HOST>      Host written into admin.kubeconfig server URL
   --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
   --no-metrics                 Disable dedicated metrics listener
-  --node-name <NAME>           Kubernetes Node name (default: rustkube-node)
-  --node-ip <IP>               Node InternalIP (default: 127.0.0.1)
+  --node-name <NAME>           Kubernetes Node name (default: the host name with a real runtime,
+                               else rustkube-node)
+  --node-ip <IP>               Node InternalIP (default: the default-route address with a real
+                               runtime, else 127.0.0.1)
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
                                logs, exec, attach, port-forward and nodes/proxy to
                                the API server (default: 0 = ephemeral; upstream uses 10250)
@@ -140,7 +158,9 @@ Options:
                                --spawn-runtime its directory must be a dedicated 0700 dir
   --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
   --spawn-runtime              Start and own rustkube-anchor + rustkube-rt (stopped, with
-                               every container, on shutdown)
+                               every container, on shutdown); the default unless
+                               --runtime-socket, --fake-runtime or --cri-endpoint is given
+                               (--spawn-runtime=false to use an external runtime)
   --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
   --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); with
                                --spawn-runtime the server creates and owns
@@ -363,6 +383,134 @@ fn is_known_flag(flag: &str) -> bool {
 fn err_unknown_flag(flag: &str) -> ServerError {
     let hint = suggest_flag(flag).map_or_else(String::new, |s| format!("; did you mean {s}?"));
     err_config(format!("unrecognized flag {flag:?}{hint}")).with_code(ErrorCode::UnknownFlag)
+}
+
+/// Components `--disable` can turn off.
+pub const DISABLE_ITEMS: [&str; 7] = [
+    "agent",
+    "proxy",
+    "controllers",
+    "metrics",
+    "metrics-api",
+    "csi",
+    "aggregation",
+];
+
+/// Applies one `--disable` item.
+fn apply_disable(state: &mut ParseState, item: &str) -> Result<(), ServerError> {
+    let cfg = &mut state.cfg;
+    match item {
+        "agent" => cfg.disable_agent = true,
+        "proxy" => cfg.enable_proxy = false,
+        "controllers" => cfg.enable_controllers = false,
+        "metrics" => cfg.metrics_bind_addr = None,
+        "metrics-api" => cfg.enable_metrics_api = false,
+        "csi" => cfg.local_csi = false,
+        "aggregation" => cfg.enable_aggregation = false,
+        other => {
+            let near = DISABLE_ITEMS
+                .iter()
+                .copied()
+                .map(|k| (edit_distance(other, k), k))
+                .filter(|&(d, _)| d <= 2)
+                .min_by_key(|&(d, _)| d)
+                .map_or_else(String::new, |(_, k)| format!("; did you mean {k}?"));
+            return Err(err_config(format!(
+                "unknown --disable item {other:?}{near} (valid: {})",
+                DISABLE_ITEMS.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Quick-start defaults for flags the user did not give (`seen`):
+/// no mode flag means `--single-node`; a single node on a real runtime
+/// starts and owns its runtime (`--spawn-runtime`) unless an external
+/// `--runtime-socket` / `--cri-endpoint` / `--fake-runtime` is chosen, and
+/// is named after the host and addressed by its default-route IP.
+fn apply_quickstart_defaults(
+    state: &mut ParseState,
+    seen: &[&str],
+    spawn_runtime: &mut bool,
+    reseal: bool,
+) {
+    let given = |f: &str| seen.contains(&f);
+    if !given("--data-dir") {
+        if let Some(dir) = user_data_dir() {
+            state.cfg.data_dir = dir;
+        }
+    }
+    let ha_mode = state.ha_cluster || state.ha_touched;
+    if !state.single_node && !ha_mode && !state.cfg.disable_agent {
+        state.single_node = true;
+    }
+    let real_node = !state.cfg.disable_agent && !state.fake_runtime;
+    if !real_node || reseal {
+        return;
+    }
+    if !given("--spawn-runtime") && !state.runtime_socket_set && state.cri_endpoint.is_none() {
+        *spawn_runtime = true;
+    }
+    if !given("--node-name") {
+        if let Some(name) = host_node_name() {
+            state.cfg.node_name = name;
+        }
+    }
+    if !given("--node-ip") {
+        if let Some(ip) = default_route_ip() {
+            state.cfg.node_ip = ip;
+        }
+    }
+}
+
+/// For a non-root user, `$XDG_DATA_HOME/rustkube` (else
+/// `~/.local/share/rustkube`) instead of the root-only default data dir.
+fn user_data_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    if rustix::process::geteuid().is_root() {
+        return None;
+    }
+    let xdg = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let base = xdg.or_else(|| {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|h| h.join(".local").join("share"))
+    })?;
+    Some(base.join("rustkube"))
+}
+
+/// This host's name as a valid Node name (lowercase DNS-1123 subdomain),
+/// or `None` when it is unreadable or not a valid name.
+fn host_node_name() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    node_name_from_hostname(&raw)
+}
+
+fn node_name_from_hostname(raw: &str) -> Option<String> {
+    let name = raw.trim().to_ascii_lowercase();
+    let label_ok = |l: &str| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    (!name.is_empty() && name.len() <= 253 && name != "localhost" && name.split('.').all(label_ok))
+        .then_some(name)
+}
+
+/// The source address the kernel would use for the default route (a UDP
+/// `connect`, which sends nothing), or `None` without a default route.
+fn default_route_ip() -> Option<IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    // TEST-NET-1 (RFC 5737): never answered; only routing is consulted.
+    sock.connect("192.0.2.1:9").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
 }
 
 struct ParseState {
@@ -762,6 +910,11 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<u32>()
                 .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
         }
+        "--disable" => {
+            for item in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                apply_disable(state, item)?;
+            }
+        }
         "--error-format" => {
             // Consumed by `diagnose::OutputOptions::scan` before parsing.
             if !matches!(value.as_str(), "text" | "json") {
@@ -950,6 +1103,8 @@ where
 
     let mut state = ParseState::new();
     let mut spawn_runtime = false;
+    // Flags given explicitly, so quick-start defaults never override them.
+    let mut seen: Vec<&str> = Vec::new();
     let mut no_metrics = false;
     let mut reseal = false;
     let mut i = 1usize;
@@ -960,11 +1115,12 @@ where
             _ => (arg.as_str(), None),
         };
         let switch = || bool_switch(flag, inline_val);
+        seen.push(flag);
         match flag {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--single-node" => state.single_node = switch()?,
-            "--disable-agent" => state.cfg.disable_agent = switch()?,
+            "--disable-agent" | "--no-agent" => state.cfg.disable_agent = switch()?,
             "--reseal-encryption-marker" => reseal = switch()?,
             "--ha-cluster" => {
                 let on = switch()?;
@@ -1038,6 +1194,7 @@ where
         i += 1;
     }
 
+    apply_quickstart_defaults(&mut state, &seen, &mut spawn_runtime, reseal);
     let cmd = finalize_server_state(state, no_metrics, spawn_runtime)?;
     match cmd {
         Command::RunSingleNode(cfg) if reseal => {
@@ -1070,12 +1227,6 @@ fn finalize_server_state(
         return Err(err_config(
             "--single-node and HA cluster flags (--ha-cluster / --node-id / --initial-cluster) are mutually exclusive",
         ));
-    }
-    if !state.single_node && !ha_mode && !state.cfg.disable_agent {
-        return Err(err_config(
-            "`server` requires `--single-node`, `--disable-agent`, `--ha-cluster` (with `--node-id` + `--initial-cluster`), or `--ha-voter`",
-        )
-        .with_code(ErrorCode::MissingMode));
     }
     if ha_mode {
         if !state.wal_slots_explicit {
@@ -1848,15 +1999,31 @@ mod tests {
         );
         assert_eq!(cfg.insecure_registries, ["127.0.0.1:5000"]);
 
-        // Defaults: external runtime, stock CNI dirs.
+        // Defaults: the server owns its runtime, stock CNI dirs.
         let Command::RunSingleNode(cfg) = parse_args(["server", "--single-node"]).unwrap() else {
             panic!("expected RunSingleNode");
         };
-        assert!(cfg.managed_runtime.is_none());
+        assert!(cfg.managed_runtime.is_some());
         assert_eq!(cfg.cni.bin_dirs, [PathBuf::from("/opt/cni/bin")]);
+        // An explicit external runtime is never replaced by a managed one.
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--runtime-socket", "/run/ext/rt.sock"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_none());
 
         // Managed-runtime knobs without --spawn-runtime, and with the fake runtime.
-        assert!(parse_args(["server", "--single-node", "--runtime-bin-dir", "/x"]).is_err());
+        assert!(
+            parse_args([
+                "server",
+                "--single-node",
+                "--spawn-runtime=false",
+                "--runtime-bin-dir",
+                "/x"
+            ])
+            .is_err()
+        );
         assert!(
             parse_args([
                 "server",
@@ -2064,10 +2231,80 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_single_node_flag() {
-        let err = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap_err();
-        assert!(err.message().contains("--single-node"));
-        assert_eq!(err.code(), ErrorCode::MissingMode);
+    fn no_mode_flag_means_single_node_with_quickstart_defaults() {
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!cfg.disable_agent);
+        assert!(cfg.managed_runtime.is_some());
+        // Sandboxes keep the historical node identity.
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--fake-runtime"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.managed_runtime.is_none());
+        assert_eq!(cfg.node_name, crate::config::DEFAULT_NODE_NAME);
+        assert_eq!(cfg.node_ip, IpAddr::from([127, 0, 0, 1]));
+        // Explicit flags always win over the defaults.
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--node-name", "n1", "--node-ip", "10.0.0.9"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.node_name, "n1");
+        assert_eq!(cfg.node_ip, IpAddr::from([10, 0, 0, 9]));
+        // Reseal never starts a runtime, so no default --spawn-runtime.
+        assert!(
+            parse_args([
+                "server",
+                "--reseal-encryption-marker",
+                "--kms-key-file",
+                "/k"
+            ])
+            .is_ok_and(|c| matches!(c, Command::ResealEncryptionMarker(_)))
+        );
+    }
+
+    #[test]
+    fn disable_list_and_no_agent_alias() {
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--disable",
+            "proxy,metrics",
+            "--disable=csi",
+            "--fake-runtime",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!cfg.enable_proxy && !cfg.local_csi && cfg.metrics_bind_addr.is_none());
+        assert!(cfg.enable_controllers);
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--no-agent"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.disable_agent && cfg.managed_runtime.is_none());
+        let err = parse_args(["server", "--disable", "proxi"]).unwrap_err();
+        assert!(
+            err.message().contains("did you mean proxy?"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn hostname_to_node_name() {
+        assert_eq!(
+            node_name_from_hostname("Build-Box-07\n").as_deref(),
+            Some("build-box-07")
+        );
+        assert_eq!(
+            node_name_from_hostname("a.b.example").as_deref(),
+            Some("a.b.example")
+        );
+        assert_eq!(node_name_from_hostname("localhost"), None);
+        assert_eq!(node_name_from_hostname("bad_name"), None);
+        assert_eq!(node_name_from_hostname("-x"), None);
+        assert_eq!(node_name_from_hostname(""), None);
     }
 
     #[test]

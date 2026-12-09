@@ -2626,6 +2626,7 @@ dependencies = [
  "rk-wal",
  "rk-wire",
  "rustix 1.1.6",
+ "rustkube-anchor",
  "rustkube-kubelet-rt",
  "rustkube-oci",
  "rustkube-rt",
