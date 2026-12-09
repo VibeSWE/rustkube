@@ -121,24 +121,6 @@ const SAVE_FLAGS: [&str; 3] = [
     "--created-unix-secs=1700000000",
 ];
 
-/// The binary entry must not hold the stdio locks across `rustkube::run`:
-/// `rustkube agent` runs inside it for its whole life, and a held
-/// `StderrLock` blocks every tokio worker's first log line forever (the
-/// worker's default pod network never started on a real node).
-#[test]
-fn binary_main_does_not_hold_stdio_locks() {
-    let main = include_str!("../../src/main.rs");
-    let code: String = main
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !code.contains(".lock()"),
-        "src/main.rs locks stdio:\n{code}"
-    );
-}
-
 #[test]
 fn drill_save_verify_restore_one_and_three_voters() {
     let root = test_dir("drill");

@@ -1463,6 +1463,86 @@ async fn node_config_writes_are_reserved_to_the_control_plane() {
     server.shutdown().await.unwrap();
 }
 
+/// Kills the child process when dropped (a failed assertion included).
+struct KillOnDrop(std::process::Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        drop(self.0.kill());
+        drop(self.0.wait());
+    }
+}
+
+/// F-175 (F-148): the real `rustkube` binary runs `rustkube agent` inside
+/// `rustkube::run` for its whole life while its tokio workers log to
+/// stderr; a stdio lock held by `main` blocked every worker's first log
+/// line forever and the Node never became Ready. Behaviour, not source: the
+/// binary agent joins and its Node reaches Ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_agent_binary_reaches_ready_while_its_workers_log() {
+    let dir = test_dir("bin-agent");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let stderr_path = dir.join("agent.stderr");
+    let stdout = std::fs::File::create(dir.join("agent.stdout")).unwrap();
+    let stderr = std::fs::File::create(&stderr_path).unwrap();
+    let data = dir.join("bin-w1");
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args(["agent", "--server", server.server_url(), "--ca-cert"])
+        .arg(&ca)
+        .args([
+            "--bootstrap-token",
+            TOKEN,
+            "--node-name",
+            "bin-w1",
+            "--pod-cidr",
+            "10.244.7.0/24",
+            "--fake-runtime",
+            "--data-dir",
+        ])
+        .arg(&data)
+        .stdin(std::process::Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    let mut agent = KillOnDrop(child);
+    let ready = tokio::time::timeout(WAIT * 3, async {
+        loop {
+            if node_ready(&admin, "bin-w1").await.is_some() {
+                return;
+            }
+            if let Ok(Some(status)) = agent.0.try_wait() {
+                panic!(
+                    "the agent binary exited ({status}): {}",
+                    std::fs::read_to_string(&stderr_path).unwrap_or_default()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    let log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(
+        ready.is_ok(),
+        "the agent binary's Node never became Ready (a held stdio lock blocks its tokio \
+         workers' logging); stderr:\n{log}"
+    );
+    assert!(
+        agent.0.try_wait().unwrap().is_none(),
+        "still running: {log}"
+    );
+    drop(agent);
+    server.shutdown().await.unwrap();
+}
+
 async fn operator_issued(
     admin: &RemoteClient,
     name: &str,
