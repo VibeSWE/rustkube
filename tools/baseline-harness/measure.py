@@ -1048,10 +1048,13 @@ def classify_process(
 
     # Identify RustKube processes
     rk_role: Optional[str] = None
-    if exe in RUSTKUBE_CONTROL_NAMES or comm in RUSTKUBE_CONTROL_NAMES:
-        rk_role = "control_plane"
-    elif exe in RUSTKUBE_RUNTIME_NAMES or comm in RUSTKUBE_RUNTIME_NAMES:
+    # Runtime names first: under the single `rustkube` executable, rustkube-rt runs as
+    # `<path>/rustkube __rt …` (argv[0] basename `rustkube`, a control-plane name) and is
+    # identified by its comm `rustkube-rt`.
+    if exe in RUSTKUBE_RUNTIME_NAMES or comm in RUSTKUBE_RUNTIME_NAMES:
         rk_role = "runtime_daemon"
+    elif exe in RUSTKUBE_CONTROL_NAMES or comm in RUSTKUBE_CONTROL_NAMES:
+        rk_role = "control_plane"
     elif exe == "rk-dns" or comm == "rk-dns":
         rk_role = "dns"
     elif exe.startswith("containerd-shim") or comm.startswith("containerd-shim"):

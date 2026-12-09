@@ -259,6 +259,30 @@ def _write_fake_cgroup(
     )
 
 
+class TestMulticallClassification(unittest.TestCase):
+    """The single `rustkube` executable: roles come from comm when argv[0] is the shared binary."""
+
+    def test_multicall_runtime_is_a_runtime_daemon(self) -> None:
+        exe = "/opt/rk/bin/rustkube"
+        self.assertEqual(
+            measure.classify_process("rustkube-rt", [exe, "__rt", "--anchor", "a"], "rustkube"),
+            ("rustkube", "runtime_daemon"),
+        )
+        self.assertEqual(
+            measure.classify_process("rustkube-anchor", ["rustkube-anchor", "--socket", "a"], "rustkube"),
+            ("rustkube", "runtime_daemon"),
+        )
+        self.assertEqual(
+            measure.classify_process("rustkube", [exe, "server"], "rustkube"),
+            ("rustkube", "control_plane"),
+        )
+        # Separate binaries keep their roles.
+        self.assertEqual(
+            measure.classify_process("rustkube-rt", ["/opt/rk/bin/rustkube-rt", "--anchor", "a"], "rustkube"),
+            ("rustkube", "runtime_daemon"),
+        )
+
+
 class TestBaselineHarnessCore(unittest.TestCase):
     def test_parse_duration(self) -> None:
         self.assertEqual(measure.parse_duration("0"), 0.0)
