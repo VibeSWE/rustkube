@@ -1,0 +1,138 @@
+# F-149 live run: the 3-voter mixed-version quorum proof
+# (tools/upgrade-rollback-format/test_mixed_quorum.py --n-reads-v3) across the WAL v3 record
+# boundary, N = an older release that already reads WAL v3 (default: rc2) and N+1 = this ref.
+# Three loopback voters on the runner disk (durable WAL, --wal-fdatasync), no root, no nspawn.
+#
+# ITERATION run only: gate-profile binaries, so the report never counts for
+# `test-upgrade-rollback-format` and never updates a ledger or a gate. The report
+# (mixed-quorum.json) and, on failure, the voter logs are uploaded as artifacts.
+#
+# It runs on a push to a `t3/a2-f149-live-run*` branch (the file is not on the default branch,
+# so workflow_dispatch alone cannot start it there).
+name: Mixed-quorum WAL v3 (N reads v3)
+
+on:
+  push:
+    branches: ["t3/a2-f149-live-run*"]
+  workflow_dispatch:
+    inputs:
+      n_rev:
+        description: "Commit of release N (must already read WAL v3)"
+        type: string
+        default: "2656cdfd630c1c7edd1933a73d9e490aa7060fef"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mixed-quorum-v3-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  N_REV: ${{ inputs.n_rev || '2656cdfd630c1c7edd1933a73d9e490aa7060fef' }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.role }} (gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        role: [n, n1]
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.role == 'n' && env.N_REV || github.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mixed-quorum-${{ matrix.role }}
+
+      - name: Build the single binary
+        run: cargo build --locked --profile gate -p rustkube --bin rustkube
+
+      - name: Stage rustkube + the rustkube-server-single alias
+        run: |
+          set -euo pipefail
+          mkdir -p stage/bin
+          install -m 0755 target/gate/rustkube stage/bin/rustkube
+          ln -s rustkube stage/bin/rustkube-server-single
+          git rev-parse HEAD > stage/bin/COMMIT
+          tar -C stage -cJf rk-${{ matrix.role }}.tar.xz bin
+          cat stage/bin/COMMIT; ls -l stage/bin
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: rk-${{ matrix.role }}-${{ github.sha }}
+          path: rk-${{ matrix.role }}.tar.xz
+          retention-days: 3
+
+  mixed-quorum:
+    name: Mixed quorum N -> N+1 -> N (3 voters)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout (harness from this ref)
+        uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: rk-*-${{ github.sha }}
+          merge-multiple: true
+
+      - name: Unpack binaries
+        run: |
+          set -euo pipefail
+          for r in n n1; do
+            mkdir -p "$RUNNER_TEMP/$r"
+            tar -C "$RUNNER_TEMP/$r" -xJf "rk-$r.tar.xz"
+            echo "$r: $(cat "$RUNNER_TEMP/$r/bin/COMMIT")"
+          done
+          mkdir -p "$RUNNER_TEMP/mq"
+          df -hT "$RUNNER_TEMP"; nproc; free -g
+
+      - name: Run the mixed-quorum proof (--n-reads-v3)
+        run: |
+          set -euo pipefail
+          python3 -B tools/upgrade-rollback-format/test_mixed_quorum.py \
+            --bin-dir-n "$RUNNER_TEMP/n/bin" --bin-dir-n1 "$RUNNER_TEMP/n1/bin" \
+            --n-reads-v3 --work-root "$RUNNER_TEMP/mq" --ready-timeout 120 \
+            --report-out mixed-quorum.json 2>&1 | tee mixed-quorum.log
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Mixed quorum (N reads WAL v3)"
+            echo "N: \`$(cat "$RUNNER_TEMP/n/bin/COMMIT" 2>/dev/null)\`, N+1: \`$(cat "$RUNNER_TEMP/n1/bin/COMMIT" 2>/dev/null)\` (gate profile, non-qualifying)"
+            echo '```'
+            tail -n 1 mixed-quorum.log 2>/dev/null || echo "no log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report and voter logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mixed-quorum-${{ github.sha }}
+          path: |
+            mixed-quorum.json
+            mixed-quorum.log
+            ${{ runner.temp }}/mq/*/node-*.log
+          if-no-files-found: warn
+          retention-days: 7
