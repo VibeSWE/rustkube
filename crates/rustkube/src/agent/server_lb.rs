@@ -232,6 +232,8 @@ async fn probe(tls: &TlsConnector, name: &ServerName<'static>, target: &str) -> 
 pub struct ApiRoute {
     url: String,
     origin: String,
+    /// The pinned CA the probes verify against; clients trust exactly these.
+    ca_ders: Vec<Vec<u8>>,
     shared: Arc<Shared>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -305,6 +307,7 @@ impl ApiRoute {
             url,
             origin,
             shared,
+            ca_ders: ca_ders.to_vec(),
             tasks: Mutex::new(vec![prober, acceptor]),
         })
     }
@@ -322,13 +325,16 @@ impl ApiRoute {
         &self.origin
     }
 
-    /// Points `cfg` at the balancer.
+    /// Points `cfg` at the balancer, trusting the pinned CA it probes with.
     #[must_use]
     pub fn apply(
         &self,
         mut cfg: rk_client_remote::RemoteClientConfig,
     ) -> rk_client_remote::RemoteClientConfig {
         cfg.server_url.clone_from(&self.url);
+        // F-160: the client trusts the very CA the probes verified against
+        // (one loader, one bound), never a re-read of the file.
+        cfg.ca_trust = rk_client_remote::CaTrust::Der(self.ca_ders.clone());
         cfg.with_tls_server_name(SERVER_NAME)
     }
 
