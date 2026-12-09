@@ -25,6 +25,8 @@ IMG_BB=registry.k8s.io/e2e-test-images/busybox:1.36.1-1
 IMG_AG=registry.k8s.io/e2e-test-images/agnhost:2.52
 V1=$NET.11; V2=$NET.12; V3=$NET.13; WD=$NET.14; WE=$NET.15; SN=$NET.16
 TOKEN="f104pf.$(openssl rand -hex 8)"
+# Every CHECK line a complete run emits: a run that ends early or skips a check is never a PASS.
+EXPECTED_CHECKS=44
 FAILS=0
 on() { local n=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "$n" "$@"; }
 API=""   # a voter IP to talk to instead of the kubeconfig's (set while a voter is stopped)
@@ -37,6 +39,10 @@ waitfor() { local t=$1 i; shift; for ((i = 0; i < t; i += 2)); do "$@" >/dev/nul
 finish() {
   step "collect logs"
   mkdir -p "$KIT/logs"
+  local total
+  total=$(grep -c '^CHECK ' "$REPORT")
+  echo "CHECKS total=$total expected=$EXPECTED_CHECKS" | tee -a "$REPORT"
+  [ "$total" = "$EXPECTED_CHECKS" ] || FAILS=$((FAILS + 1))
   if [ "$FAILS" != 0 ]; then
     { k get nodes -o wide; k get csr; k get pods -A -o wide; k -n kube-system get deploy,lease
       for M in rkD rkE; do echo "== $M"; on $M 'sudo -n ss -ltnp; ip route; sudo -n nft list tables'; done
@@ -47,14 +53,18 @@ finish() {
       sudo test -f "/var/lib/machines/$M/var/log/$f.log" && sudo cat "/var/lib/machines/$M/var/log/$f.log" > "$KIT/logs/$M-$f.log"
     done
   done
-  if [ "$FAILS" = 0 ]; then echo "F104_PROOF_RESULT PASS fails=0" | tee -a "$REPORT"; else echo "F104_PROOF_RESULT FAIL fails=$FAILS" | tee -a "$REPORT"; fi
+  if [ "$FAILS" = 0 ]; then echo "F104_PROOF_RESULT PASS fails=0 checks=$total/$EXPECTED_CHECKS" | tee -a "$REPORT"; else echo "F104_PROOF_RESULT FAIL fails=$FAILS checks=$total/$EXPECTED_CHECKS" | tee -a "$REPORT"; fi
   exit $((FAILS > 0))
 }
 
 : > "$REPORT"
 step "binary"
 SHA=$(sha256sum "$B" | cut -d' ' -f1)
+# The toolchain that produced THESE bytes (.comment), next to what the workflow says it used.
+RUSTC_EMBEDDED=$(readelf -p .comment "$B" 2>/dev/null | grep -o 'rustc version [^)]*)' | sort -u | head -n 1)
+RUN_URL=${RUN_URL:-${GITHUB_SERVER_URL:+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID}}
 echo "F104_PROOF rc_sha=${RC_SHA:-unset} rc_id=${RC_ID:-none} rc_manifest_sha256=${RC_MANIFEST_SHA256:-none} harness_sha=${HARNESS_SHA:-unset} bin_sha256=$SHA started=$(date -u +%FT%TZ) venue=nspawn-6node-${RK_VENUE:-local} worker_flags='${WORKER_FLAGS:-}'" | tee -a "$REPORT"
+echo "RUSTC=${RUSTC:-unset} RUSTC_EMBEDDED='${RUSTC_EMBEDDED:-none}' RUN_URL=${RUN_URL:-local}" | tee -a "$REPORT"
 if [ -n "${RC_BIN_SHA256:-}" ]; then
   pass_if BIN_HASH "expected=$RC_BIN_SHA256" [ "$SHA" = "$RC_BIN_SHA256" ]
 elif [ -f "$KIT/bin/SHA256SUMS" ]; then
@@ -66,9 +76,14 @@ fi
 echo "kubectl $("$KIT/kubectl" version --client 2>/dev/null | head -1)" | tee -a "$REPORT"
 
 step "install the single binary (no alias symlinks: the server must self-exec its runtime, F-109)"
+mkdir -p "$KIT/logs"
 for M in rkA rkB rkC rkD rkE rkF; do
   sudo install -m 0755 "$B" "/var/lib/machines/$M/usr/local/bin/rustkube"
-done
+  echo "$(sudo sha256sum "/var/lib/machines/$M/usr/local/bin/rustkube" | cut -c1-64)  $M:/usr/local/bin/rustkube"
+done > "$KIT/logs/SHA256SUMS"
+cat "$KIT/logs/SHA256SUMS"
+installed_match() { [ "$(cut -c1-64 "$KIT/logs/SHA256SUMS" | sort -u)" = "$SHA" ]; }
+pass_if INSTALLED_BYTES "all 6 nodes run sha256 $SHA (logs/SHA256SUMS)" installed_match
 for M in rkD rkE rkF; do
   pass_if "CNI_PLUGINS_$M" "distro containernetworking-plugins" on $M 'test -x /usr/lib/cni/ptp && test -x /usr/lib/cni/host-local && test -x /usr/lib/cni/portmap'
   on $M 'sudo -n ls /etc/cni/net.d 2>/dev/null | grep -q . && echo "WARN: /etc/cni/net.d not empty" || true'
