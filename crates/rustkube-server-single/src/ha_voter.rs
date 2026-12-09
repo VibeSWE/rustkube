@@ -49,7 +49,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
 use rk_raft_store::ha::identity::{
-    VOTER_ID_FILE, VoterIdentity, read_voter_identity, write_voter_identity,
+    VOTER_ID_FILE, VoterIdentity, is_voter_identity_temp, read_voter_identity, write_voter_identity,
 };
 use rk_raft_store::ha::tls::{TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name};
 use rk_raft_store::ha::{
@@ -718,8 +718,48 @@ fn check_voter_identity(
     }
 }
 
+/// F-163 (Astra rc5): publishes `me` unless already `recorded`, then re-reads it.
+/// Callers hold `<data-dir>/.init.lock` from before the first identity read until the
+/// WAL `flock` is held (every server entry point: the HA cluster server, the
+/// standalone `--ha-voter`, reseal). The record is published without replacement
+/// ([`write_voter_identity`]) and must name exactly `me` before the WAL opens or the
+/// transport starts, so a racing writer (an offline `ctl snapshot voter-id`) can
+/// never leave this process serving as a member the store does not record.
+fn publish_voter_identity(
+    ha_dir: &Path,
+    me: &VoterIdentity,
+    recorded: bool,
+    data_dir: &Path,
+) -> Result<(), ServerError> {
+    if !recorded {
+        match write_voter_identity(ha_dir, me) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(err_storage(format!("write HA voter identity: {e}"))),
+        }
+    }
+    match read_voter_identity(ha_dir)
+        .map_err(|e| err_storage(format!("re-read HA voter identity: {e}")))?
+    {
+        Some(id) if id == *me => Ok(()),
+        Some(id) => Err(err_config(format!(
+            "refusing to start HA voter {} of cluster {:016x} on {}: another writer recorded \
+             voter {} of cluster {:016x} for this store first; nothing else was written",
+            me.node_id,
+            me.cluster_id,
+            data_dir.display(),
+            id.node_id,
+            id.cluster_id
+        ))),
+        None => Err(err_storage(format!(
+            "HA voter identity for {} vanished after it was published",
+            data_dir.display()
+        ))),
+    }
+}
+
 /// F-120: the first entry of the replica store `ha_dir` that is replica state:
-/// anything but the identity file, its temp file and empty `wal/` / `checkpoints/`
+/// anything but the identity file, its temp files and empty `wal/` / `checkpoints/`
 /// directories. `None` for a missing or stateless store.
 fn replica_state_entry(ha_dir: &Path) -> Result<Option<String>, ServerError> {
     let inspect =
@@ -729,11 +769,10 @@ fn replica_state_entry(ha_dir: &Path) -> Result<Option<String>, ServerError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(inspect(e)),
     };
-    let tmp = format!(".{VOTER_ID_FILE}.tmp");
     for entry in entries {
         let entry = entry.map_err(inspect)?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == VOTER_ID_FILE || name == tmp {
+        if name == VOTER_ID_FILE || is_voter_identity_temp(&name) {
             continue;
         }
         let is_dir = entry.file_type().map_err(inspect)?.is_dir();
@@ -799,10 +838,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     // F-120: this voter's identity is durable before any replica state exists and
     // before the transport starts (the first start's votes are cast as `me`), after
     // the read-only preflight (seed, identity, geometry sidecar, TLS identity, listener).
-    if !recorded {
-        write_voter_identity(&ha_dir, &me)
-            .map_err(|e| err_storage(format!("write HA voter identity: {e}")))?;
-    }
+    publish_voter_identity(&ha_dir, &me, recorded, &cfg.data_dir)?;
     ensure_private_dir(&ha_dir.join("wal"))?;
     ensure_private_dir(&ha_dir.join("checkpoints"))?;
 
@@ -933,9 +969,15 @@ impl HaVoter {
         let wal_stalls = Arc::new(AtomicU64::new(0));
         let open_cfg = cfg.clone();
         let stalls = Arc::clone(&wal_stalls);
-        let opened = tokio::task::spawn_blocking(move || open_replica(&open_cfg, &stalls))
-            .await
-            .map_err(|e| err_server(format!("HA replica open task failed: {e}")))??;
+        // F-163: the same `<data-dir>/.init.lock` the HA cluster entry holds, from
+        // before the first identity read until the replica (and its WAL `flock`) is
+        // open, so concurrent starts on one data dir are serialized.
+        let opened = tokio::task::spawn_blocking(move || {
+            let _init_lock = acquire_init_lock(&open_cfg.data_dir)?;
+            open_replica(&open_cfg, &stalls)
+        })
+        .await
+        .map_err(|e| err_server(format!("HA replica open task failed: {e}")))??;
         let shared = Arc::new(Shared {
             store: Arc::new(opened.store),
             voters: cfg.voters(),
@@ -2149,5 +2191,69 @@ mod tests {
         assert!(open_ha_replica_store(&voter2, &stalls).is_err());
         let (store, _) = open_ha_replica_store(&voter1, &stalls).unwrap();
         store.shutdown();
+    }
+
+    /// F-163 (Astra rc5): two standalone voter starts with different valid voter
+    /// configurations on one fresh data dir are serialized by `.init.lock`: exactly
+    /// one starts, the store records exactly its identity, the other fails before
+    /// opening a WAL or a transport, and no temp record is left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn f163_concurrent_standalone_starts_publish_one_identity() {
+        for round in 0..4 {
+            let dir = tempfile::tempdir().unwrap();
+            let cfgs: Vec<HaVoterConfig> = [1, 2]
+                .into_iter()
+                .map(|n| {
+                    let mut c = f120_voter(dir.path(), n);
+                    c.client_bind_addr = "127.0.0.1:0".parse().unwrap();
+                    c
+                })
+                .collect();
+            let starts: Vec<_> = cfgs
+                .iter()
+                .cloned()
+                .map(|c| tokio::spawn(HaVoter::start(c)))
+                .collect();
+            let mut winners = Vec::new();
+            let mut losers = Vec::new();
+            for (cfg, h) in cfgs.iter().zip(starts) {
+                match h.await.unwrap() {
+                    Ok(v) => winners.push((cfg.node_id, v)),
+                    Err(e) => losers.push((cfg.node_id, e)),
+                }
+            }
+            assert_eq!(
+                (winners.len(), losers.len()),
+                (1, 1),
+                "round {round}: losers {:?}",
+                losers
+                    .iter()
+                    .map(|(n, e)| format!("{n}: {e}"))
+                    .collect::<Vec<_>>()
+            );
+            let (won, voter) = winners.pop().unwrap();
+            let (lost, err) = losers.pop().unwrap();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!("belongs to voter {won}")),
+                "round {round}: voter {lost}: {msg}"
+            );
+            let ha_dir = cfgs.first().unwrap().ha_dir();
+            let recorded = read_voter_identity(&ha_dir).unwrap().unwrap();
+            assert_eq!(recorded.node_id, won, "round {round}");
+            assert!(
+                std::fs::read_dir(&ha_dir)
+                    .unwrap()
+                    .all(|e| !is_voter_identity_temp(&e.unwrap().file_name().to_string_lossy())),
+                "round {round}: temp record left"
+            );
+            voter.shutdown().await;
+            // The winner restarts on its own store; the loser still cannot.
+            let again = cfgs.iter().find(|c| c.node_id == won).unwrap().clone();
+            HaVoter::start(again).await.unwrap().shutdown().await;
+            let other = cfgs.iter().find(|c| c.node_id == lost).unwrap().clone();
+            assert!(HaVoter::start(other).await.is_err(), "round {round}");
+            assert_eq!(read_voter_identity(&ha_dir).unwrap(), Some(recorded));
+        }
     }
 }

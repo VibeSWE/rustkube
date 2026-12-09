@@ -174,6 +174,8 @@ fn ha_save_never_counts_copies_of_one_voter_as_a_majority() {
         node_id: 3,
         cluster_id: crate::ha_fixture::CLUSTER,
     };
+    // F-163: a record is never replaced in place; the operator removes it first.
+    std::fs::remove_file(ha3.join(VOTER_ID_FILE)).unwrap();
     write_voter_identity(&ha3, &three).unwrap();
     save_ha_data_dirs(
         &[dirs[0].clone(), dirs[2].clone()],
