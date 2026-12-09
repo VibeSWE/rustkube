@@ -900,25 +900,19 @@ fn try_flock(fd: &OwnedFd) -> rustix::io::Result<bool> {
 #[cold]
 #[inline(never)]
 fn busy_data_dir(dir: &Path) -> crate::Error {
-    err(
-        ErrorKind::Refused,
-        format!(
-            "`{}` is locked by a concurrent restore or a starting store: retry once it finished",
-            dir.display()
-        ),
-    )
+    crate::error::lock_busy(format!(
+        "`{}` is locked by a concurrent restore or a starting store: retry once it finished",
+        dir.display()
+    ))
 }
 
 #[cold]
 #[inline(never)]
 fn busy_parent(dir: &Path) -> crate::Error {
-    err(
-        ErrorKind::Refused,
-        format!(
-            "`{}` is locked by a concurrent restore, cold save or starting store operating in that directory: retry once it finished",
-            dir.display()
-        ),
-    )
+    crate::error::lock_busy(format!(
+        "`{}` is locked by a concurrent restore, cold save or starting store operating in that directory: retry once it finished",
+        dir.display()
+    ))
 }
 
 #[cold]
@@ -1793,15 +1787,29 @@ mod tests {
         });
         let res = DataDirLock::acquire(&a);
         fault::clear_hook();
-        assert_eq!(res.unwrap_err().kind(), ErrorKind::Refused);
+        let e = res.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused);
+        // F-061: a replaced data dir is final, never "retry once it finished".
+        assert!(!e.is_lock_busy(), "{e}");
         // Every lock taken was released again.
         let l = DataDirLock::acquire(&a).unwrap();
-        // While held, the parent is locked too: a second data dir in it is refused.
-        assert_eq!(
-            DataDirLock::acquire(&b).unwrap_err().kind(),
-            ErrorKind::Refused
-        );
+        // While held, the parent is locked too: a second data dir in it is refused,
+        // and only for the lock (F-061: a caller may retry it).
+        let e = DataDirLock::acquire(&b).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused);
+        assert!(e.is_lock_busy(), "{e}");
+        // The data dir's own lock is busy too (a concurrent restore of `a` itself).
+        let own = open_dir_path(&a, false).unwrap();
         drop(l);
+        assert!(try_flock(&own).unwrap());
+        assert!(DataDirLock::acquire(&a).unwrap_err().is_lock_busy());
+        // A missing data dir is refused for good.
+        assert!(
+            !DataDirLock::acquire(&dir.join("none"))
+                .unwrap_err()
+                .is_lock_busy()
+        );
+        drop(own);
         drop(DataDirLock::acquire(&b).unwrap());
         drop(fs::remove_dir_all(&dir));
     }
