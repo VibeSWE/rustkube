@@ -11,6 +11,8 @@ Install
 2. Put the wrapper on PATH, e.g.:
      ln -s <repo>/tools/colab-offload/rk-colab-job ~/.local/bin/rk-colab-job
    With a symlink, the default local checkout is the repo that holds the script.
+   Put rk-bin next to it (ln -s <repo>/tools/colab-offload/rk-bin ~/.local/bin/rk-bin) to enable
+   the binary reuse cache; without it, release jobs simply always build.
 3. Optional per-host settings go in ${XDG_CONFIG_HOME:-$HOME/.config}/rk-colab/env (mode 0600), or
    in the file named by RK_COLAB_ENV_FILE. The wrapper sources it first. Typical contents:
      RK_COLAB_REPO_URL=https://<public-git-host>/<owner>/rustkube   # if `origin` is not public https
@@ -45,6 +47,15 @@ Slots, warm runtimes and the result cache
   RK_COLAB_WARM_MAX_AGE (default 43200). Use RK_COLAB_COLD=1 for builds that must be clean.
 - An identical job (commit, mode, args, cold, profile) that passed or failed within
   RK_COLAB_CACHE_SECS (default 21600) returns its earlier result.json with "cached_from".
+- Binary reuse cache (rk-bin, $RK_BIN_CACHE, default ~/.cache/rk-bincache): a passed
+  release-server/release-bin build is stored under a key of its build-input tree (git blob ids
+  minus docs/, .github/, README.md, AGENTS.md, LICENSE), profile, package, bin, rustc and venue.
+  A later job with the same key, from any commit, returns that binary as result.json with
+  "bin_reuse" instead of building. Every reuse re-hashes the binary against its stored sha256 and
+  deletes a mismatching entry. RK_BIN_REUSE=0, RK_COLAB_COLD=1 or RK_COLAB_NO_CACHE=1 always
+  build. Direct use: `rk-bin get <rev> --profile gate --package rustkube --out ./rustkube`
+  (exit 1 = miss), `rk-bin ls`, `rk-bin gc`. Qualifying/RC builds still go through rc.py's
+  manifest checks. Tests: python3 -m unittest -v tools/colab-offload/test_rk_bin.py
 - A follow-up job can keep its predecessor's place in the lane with RK_COLAB_TICKET_TS=<epoch>.
 - Upgrading the script while jobs are queued: install with `mv --exchange` and keep the old file
   under another name until its wrappers exit, so they keep a live path.

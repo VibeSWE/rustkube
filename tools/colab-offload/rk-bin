@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""rk-bin: sha256-verified reuse cache for RustKube release/gate binaries.
+
+  rk-bin key <rev> [opts]                  print the cache key (no build, no I/O beyond git)
+  rk-bin get <rev> [opts] [--out PATH] [--json]
+                                           verified binary path on stdout (or a verified copy at
+                                           PATH; --json: meta.json + "path"); exit 1 on a miss,
+                                           3 on a corrupt entry (removed)
+  rk-bin put <rev> [opts] --file F [--builder ID]
+                                           store F (an ELF from a PASSED build of <rev>)
+  rk-bin ls                                one line per entry
+  rk-bin gc [--max-gib N] [--max-age-days D]
+
+  opts: --profile P (default gate)  --package PKG (default rustkube)  --bin BIN (default = PKG)
+        --rustc X.Y.Z (default $RK_BIN_RUSTC or 1.100.1)  --venue V (default colab)
+        --target T (default x86_64-unknown-linux-gnu)  --env-tag S (codegen env, default "")
+
+The key is sha256 over: a fingerprint of the build inputs at <rev> (`git ls-tree -r` blob ids
+minus docs/, .github/, README.md, AGENTS.md, LICENSE, so squash/rebase/merge or docs-only
+commits share it; Cargo.toml + Cargo.lock are included), profile, package, bin, rustc version,
+target, venue and env tag. A binary is only reused for the exact same inputs. There is no
+"close enough" matching.
+
+Store: $RK_BIN_CACHE (default ~/.cache/rk-bincache)/<k[:2]>/<k>/{<bin>, <bin>.sha256, meta.json}.
+Entries are immutable (written to a temp dir, fsynced, renamed). Every get re-hashes the binary
+and compares it with both <bin>.sha256 and meta.json. On a mismatch the entry is deleted.
+Qualifying / RC builds still go through rc.py's manifest checks; this cache only saves rebuilds.
+The repo is $RK_REPO_DIR when set, else the one containing the current directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+KEY_VERSION = 1
+EXCLUDED_PREFIXES = ("docs/", ".github/")
+EXCLUDED_FILES = {"README.md", "AGENTS.md", "LICENSE"}
+DEFAULT_RUSTC = "1.100.1"
+NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+RUSTC_RE = re.compile(r"^\d+\.\d+\.\d+$")
+GLIBC_RE = re.compile(rb"GLIBC_(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+class RkBinError(Exception):
+    def __init__(self, msg: str, code: int = 2) -> None:
+        super().__init__(msg)
+        self.code = code
+
+
+def cache_root() -> Path:
+    return Path(os.environ.get("RK_BIN_CACHE") or Path.home() / ".cache" / "rk-bincache")
+
+
+def repo_dir() -> str:
+    env = os.environ.get("RK_REPO_DIR")
+    if env:
+        return env
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RkBinError("not inside a git checkout and RK_REPO_DIR is unset")
+    return r.stdout.strip()
+
+
+def git(repo: str, *args: str) -> str:
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RkBinError(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+def input_fingerprint(repo: str, rev: str) -> tuple[str, str]:
+    """(fingerprint, commit) of the build inputs at `rev`."""
+    commit = git(repo, "rev-parse", "--verify", "-q", f"{rev}^{{commit}}").strip()
+    h = hashlib.sha256()
+    for line in git(repo, "ls-tree", "-r", "--full-tree", commit).splitlines():
+        # "<mode> <type> <object>\t<path>"
+        meta, _, path = line.partition("\t")
+        if path in EXCLUDED_FILES or path.startswith(EXCLUDED_PREFIXES):
+            continue
+        h.update(meta.encode() + b"\t" + path.encode() + b"\n")
+    return h.hexdigest(), commit
+
+
+def key_fields(a: argparse.Namespace, fingerprint: str) -> dict:
+    for name in ("profile", "package", "bin", "venue", "target"):
+        if not NAME_RE.match(getattr(a, name)):
+            raise RkBinError(f"bad --{name} '{getattr(a, name)}'")
+    if not RUSTC_RE.match(a.rustc):
+        raise RkBinError(f"--rustc must be X.Y.Z (got '{a.rustc}')")
+    return {
+        "v": KEY_VERSION, "inputs": fingerprint, "profile": a.profile, "package": a.package,
+        "bin": a.bin, "rustc": a.rustc, "target": a.target, "venue": a.venue, "env": a.env_tag,
+    }
+
+
+def key_of(fields: dict) -> str:
+    return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def entry_dir(key: str) -> Path:
+    return cache_root() / key[:2] / key
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def glibc_required(p: Path) -> str | None:
+    """Highest GLIBC_x.y symbol version the binary references (None if static / not glibc)."""
+    best = None
+    with open(p, "rb") as f:
+        for m in GLIBC_RE.finditer(f.read()):
+            v = tuple(int(x or 0) for x in m.groups())
+            best = v if best is None or v > best else best
+    if best is None:
+        return None
+    major, minor, patch = best
+    return f"{major}.{minor}" + (f".{patch}" if patch else "")
+
+
+def resolve(a: argparse.Namespace) -> tuple[str, dict, str]:
+    if a.bin is None:
+        a.bin = a.package
+    fp, commit = input_fingerprint(repo_dir(), a.rev)
+    fields = key_fields(a, fp)
+    return key_of(fields), fields, commit
+
+
+def verify_entry(d: Path, bin_name: str) -> Path:
+    """Re-hash the stored binary; delete the entry and raise (code 3) on any mismatch."""
+    b = d / bin_name
+    try:
+        want = (d / f"{bin_name}.sha256").read_text().split()[0]
+        meta = json.loads((d / "meta.json").read_text())
+        got = sha256_file(b)
+    except (OSError, ValueError, IndexError) as e:
+        shutil.rmtree(d, ignore_errors=True)
+        raise RkBinError(f"corrupt cache entry {d.name}: {e}; removed", 3) from e
+    if not (got == want == meta.get("sha256")):
+        shutil.rmtree(d, ignore_errors=True)
+        raise RkBinError(f"sha256 mismatch in cache entry {d.name} (got {got}); removed", 3)
+    return b
+
+
+def cmd_key(a: argparse.Namespace) -> int:
+    key, fields, commit = resolve(a)
+    print(json.dumps({"key": key, "commit": commit, **fields}) if a.json else key)
+    return 0
+
+
+def cmd_get(a: argparse.Namespace) -> int:
+    key, _, _ = resolve(a)
+    d = entry_dir(key)
+    if not (d / "meta.json").exists():
+        return 1
+    b = verify_entry(d, a.bin)
+    os.utime(d / "meta.json")  # LRU clock for gc
+    if a.out:
+        out = Path(a.out)
+        tmp = out.with_name(f".{out.name}.rkbin-{os.getpid()}")
+        shutil.copyfile(b, tmp)
+        if sha256_file(tmp) != (d / f"{a.bin}.sha256").read_text().split()[0]:
+            tmp.unlink(missing_ok=True)
+            raise RkBinError("copy did not verify", 3)
+        tmp.chmod(0o755)
+        tmp.replace(out)
+        b = out
+    if a.json:
+        meta = json.loads((d / "meta.json").read_text())
+        print(json.dumps({**meta, "path": str(b)}))
+    else:
+        print(b)
+    return 0
+
+
+def cmd_put(a: argparse.Namespace) -> int:
+    key, fields, commit = resolve(a)
+    src = Path(a.file)
+    with open(src, "rb") as f:
+        if f.read(4) != b"\x7fELF":
+            raise RkBinError(f"{src} is not an ELF binary")
+    d = entry_dir(key)
+    if (d / "meta.json").exists():
+        verify_entry(d, a.bin)  # identical inputs already stored (and still intact)
+        print(d / a.bin)
+        return 0
+    d.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=f".{key}.", dir=d.parent))
+    try:
+        dst = tmp / a.bin
+        shutil.copyfile(src, dst)
+        dst.chmod(0o755)
+        digest = sha256_file(dst)
+        if a.sha256 and a.sha256 != digest:
+            raise RkBinError(f"{src} sha256 {digest} != expected {a.sha256}")
+        (tmp / f"{a.bin}.sha256").write_text(f"{digest}  {a.bin}\n")
+        meta = {"key": key, "commit": commit, "sha256": digest, "size": dst.stat().st_size,
+                "glibc_required": glibc_required(dst), "builder": a.builder,
+                "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **fields}
+        (tmp / "meta.json").write_text(json.dumps(meta, indent=1, sort_keys=True) + "\n")
+        for p in tmp.iterdir():
+            with open(p, "rb") as f:
+                os.fsync(f.fileno())
+        try:
+            tmp.rename(d)
+        except OSError:
+            if not (d / "meta.json").exists():
+                raise
+            # A concurrent put of the same key won; keep theirs (verified).
+            shutil.rmtree(tmp, ignore_errors=True)
+            verify_entry(d, a.bin)
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+    print(d / a.bin)
+    return 0
+
+
+def entries() -> list[tuple[Path, dict]]:
+    out = []
+    for m in cache_root().glob("??/*/meta.json"):
+        try:
+            out.append((m.parent, json.loads(m.read_text())))
+        except (OSError, ValueError):
+            out.append((m.parent, {}))
+    return out
+
+
+def cmd_ls(_: argparse.Namespace) -> int:
+    for d, m in sorted(entries(), key=lambda e: e[1].get("created", "")):
+        print(f"{d.name[:16]} {m.get('created', '?')} {m.get('profile', '?')}/{m.get('package', '?')}/"
+              f"{m.get('bin', '?')} rustc {m.get('rustc', '?')} {m.get('venue', '?')} "
+              f"{(m.get('commit') or '?')[:10]} {m.get('size', 0) // (1 << 20)}MiB {m.get('builder') or ''}")
+    return 0
+
+
+def cmd_gc(a: argparse.Namespace) -> int:
+    now, cap = time.time(), int(a.max_gib * (1 << 30))
+    live = []
+    for d, m in entries():
+        try:
+            used = (d / "meta.json").stat().st_mtime
+        except OSError:
+            continue
+        if not m or now - used > a.max_age_days * 86400:
+            shutil.rmtree(d, ignore_errors=True)
+            continue
+        live.append((used, d, sum(p.stat().st_size for p in d.iterdir())))
+    total = sum(s for *_, s in live)
+    for _, d, size in sorted(live):
+        if total <= cap:
+            break
+        shutil.rmtree(d, ignore_errors=True)
+        total -= size
+    for tmp in cache_root().glob("??/.*"):  # temp dirs of interrupted puts
+        if now - tmp.stat().st_mtime > 3600:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="rk-bin", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def keyed(name: str) -> argparse.ArgumentParser:
+        s = sub.add_parser(name)
+        s.add_argument("rev")
+        s.add_argument("--profile", default="gate")
+        s.add_argument("--package", default="rustkube")
+        s.add_argument("--bin", default=None)
+        s.add_argument("--rustc", default=os.environ.get("RK_BIN_RUSTC") or DEFAULT_RUSTC)
+        s.add_argument("--venue", default="colab")
+        s.add_argument("--target", default="x86_64-unknown-linux-gnu")
+        s.add_argument("--env-tag", default="")
+        return s
+
+    keyed("key").add_argument("--json", action="store_true")
+    g = keyed("get")
+    g.add_argument("--out")
+    g.add_argument("--json", action="store_true")
+    s = keyed("put")
+    s.add_argument("--file", required=True)
+    s.add_argument("--sha256", help="expected sha256 of --file (refuse on mismatch)")
+    s.add_argument("--builder", default="")
+    sub.add_parser("ls")
+    s = sub.add_parser("gc")
+    s.add_argument("--max-gib", type=float, default=20)
+    s.add_argument("--max-age-days", type=float, default=14)
+    a = p.parse_args(argv)
+    try:
+        return {"key": cmd_key, "get": cmd_get, "put": cmd_put, "ls": cmd_ls, "gc": cmd_gc}[a.cmd](a)
+    except RkBinError as e:
+        print(f"rk-bin: {e}", file=sys.stderr)
+        return e.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

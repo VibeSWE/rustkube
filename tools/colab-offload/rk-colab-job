@@ -62,6 +62,13 @@
 #   RK_COLAB_NO_CACHE=1   always run; by default an identical (commit, mode, args, cold) job that
 #                         passed or failed in the last RK_COLAB_CACHE_SECS (default 21600)
 #                         returns its result.json with "cached_from" instead of re-running
+#   RK_BIN_REUSE=0        release-server/release-bin: skip the binary reuse cache (tools/colab-offload/
+#                         rk-bin). By default a passed build is stored keyed by its build-input tree
+#                         + profile/package/bin + rustc + venue, and a later job with the same key
+#                         (any commit with an identical non-doc tree) returns that binary, sha256
+#                         re-verified, as result.json with "bin_reuse" instead of building. Never
+#                         used with RK_COLAB_COLD=1 or RK_COLAB_NO_CACHE=1. Qualifying/RC builds
+#                         still go through rc.py manifest checks.
 #   RK_COLAB_TICKET_TS    epoch to queue with (a chained follow-up job keeps its first job's
 #                         place in the lane); clamped to at most 2*QUEUE_SECS in the past
 #
@@ -433,6 +440,62 @@ if [ "$PROFILE" != release ]; then
   fi
 fi
 
+# ---------- binary reuse cache (rk-bin): sha256-verified binary from identical build inputs ----------
+RKBIN=${RK_BIN_TOOL:-$(dirname "$SELF")/rk-bin}; [ -x "$RKBIN" ] || RKBIN=$(command -v rk-bin || true)
+BR_PKG=""; BR_BIN=""
+case "$MODE" in
+  release-server) BR_PKG=rustkube-server-single; BR_BIN=rustkube-server-single ;;
+  release-bin) BR_PKG=${EXTRA[0]}; BR_BIN=${EXTRA[1]} ;;
+esac
+binreuse_rustc() {  # newest rustc a Colab job reported (X.Y.Z), else rk-bin's pinned default
+  [ -n "${RK_BIN_RUSTC:-}" ] && { echo "$RK_BIN_RUSTC"; return; }
+  python3 - "$CACHE" <<'PYR' 2>/dev/null
+import glob, json, os, re, sys
+for p in sorted(glob.glob(os.path.join(sys.argv[1], 'rkc-*', 'result.json')), key=os.path.getmtime, reverse=True):
+    try: m = re.match(r'rustc (\d+\.\d+\.\d+)', json.load(open(p)).get('rustc') or '')
+    except Exception: continue
+    if m: print(m.group(1)); break
+PYR
+}
+BR_ON=0
+if [ -n "$BR_PKG" ] && [ -n "$RKBIN" ] && [ -n "$REPO_DIR" ] && [ "${RK_BIN_REUSE:-1}" != 0 ] \
+   && [ "${RK_COLAB_NO_CACHE:-0}" != 1 ] && [ "$COLD" != 1 ]; then BR_ON=1; fi
+if [ "$BR_ON" = 1 ]; then
+  BR_RUSTC=$(binreuse_rustc); BR_ARGS=(--profile "$PROFILE" --package "$BR_PKG" --bin "$BR_BIN" --venue colab)
+  [ -n "$BR_RUSTC" ] && BR_ARGS+=(--rustc "$BR_RUSTC")
+  BR_OUT="$CACHE/rkc-$(date +%Y%m%d-%H%M%S)-${SHORT:0:8}-reuse$$"
+  mkdir -p "$BR_OUT/bin" && chmod 700 "$BR_OUT"
+  br_rc=0; br_meta=$(RK_REPO_DIR="$REPO_DIR" "$RKBIN" get "$COMMIT" "${BR_ARGS[@]}" --out "$BR_OUT/bin/$BR_BIN" --json) || br_rc=$?
+  if [ $br_rc -eq 0 ]; then
+    log "binary reuse: identical build inputs already built (sha256 verified); RK_BIN_REUSE=0 forces a build"
+    python3 - "$BR_OUT" "$COMMIT" "$MODE" "${EXTRA[*]:-}" "$PROFILE" "$br_meta" <<'PYH' | tee "$BR_OUT/result.json"
+import json, os, sys
+out, commit, mode, args, profile, meta = sys.argv[1:7]; m = json.loads(meta)
+print(json.dumps({"job_id": os.path.basename(out), "commit": commit, "mode": mode, "args": args.split() if args else [],
+    "status": "passed", "wall_secs": 0, "units_used": 0.0, "out_dir": out, "rc": 0,
+    "binary": {"name": m["bin"], "size": m["size"], "sha256": m["sha256"]},
+    "rustc": "rustc " + m["rustc"], "profile": profile, "cold": 0,
+    "bin_reuse": {"key": m["key"], "built_from_commit": m["commit"], "builder": m.get("builder", ""),
+                  "created": m.get("created"), "glibc_required": m.get("glibc_required")}}))
+PYH
+    exit 0
+  fi
+  rm -rf -- "${BR_OUT:?}"
+  [ $br_rc -eq 1 ] || log "binary reuse: lookup failed (rc=$br_rc; a corrupt entry is removed); building"
+fi
+binreuse_put() {  # after a passed build: store the downloaded binary, checked against the remote sha256
+  [ "$BR_ON" = 1 ] && [ "$STATUS" = passed ] && [ -f "$OUT/summary.json" ] || return 0
+  local sha rv
+  read -r sha rv < <(python3 -c 'import json,re,sys; d=json.load(open(sys.argv[1])); b=d.get("binary") or {}
+m=re.match(r"rustc (\d+\.\d+\.\d+)", d.get("rustc") or "")
+print(b.get("sha256","") if b.get("name")==sys.argv[2] else "", m.group(1) if m else "")' "$OUT/summary.json" "$BR_BIN" 2>/dev/null)
+  [ -n "$sha" ] && [ -n "$rv" ] && [ -f "$OUT/bin/$BR_BIN" ] || return 0
+  RK_REPO_DIR="$REPO_DIR" "$RKBIN" put "$COMMIT" --profile "$PROFILE" --package "$BR_PKG" --bin "$BR_BIN" --venue colab \
+    --rustc "$rv" --file "$OUT/bin/$BR_BIN" --sha256 "$sha" --builder "$JOB_ID" >/dev/null 2>>"$LOCAL_LOG" \
+    && log "binary reuse: stored $BR_BIN for later jobs with identical build inputs" \
+    || log "WARNING: binary reuse: put failed (see $LOCAL_LOG); result unaffected"
+}
+
 # ---------- result cache: identical job that already ran to completion ----------
 if [ "${RK_COLAB_NO_CACHE:-0}" != 1 ]; then
   hit=$(python3 - "$CACHE" "$COMMIT" "$MODE" "$COLD" "$CACHE_SECS" "$PROFILE" "${EXTRA[@]}" <<'PY2'
@@ -446,7 +509,7 @@ for p in glob.glob(os.path.join(cache, 'rkc-*', 'result.json')):
         d = json.load(open(p))
     except Exception:
         continue
-    if d.get('cached_from') or d.get('commit') != commit or d.get('mode') != mode or d.get('args', []) != args: continue
+    if d.get('cached_from') or d.get('bin_reuse') or d.get('commit') != commit or d.get('mode') != mode or d.get('args', []) != args: continue
     if d.get('status') not in ('passed', 'failed'): continue
     if d.get('profile', 'release') != profile: continue
     if cold == '1' and int(d.get('cold', 1)) != 1: continue  # results from before warm runtimes were cold builds
@@ -779,6 +842,7 @@ d.update({"phase":a[12],"queued_secs":int(a[13]),"session":a[14] or None,
 print(json.dumps(d))' \
     "$JOB_ID" "$COMMIT" "$MODE" "${EXTRA[*]:-}" "$STATUS" "$(( $(date +%s) - START ))" "$units" "$SHAPE" "$NEED_BUNDLE" "$OUT" "$extra" \
     "$PHASE" "$QUEUED_SECS" "$SID" "$COLD" "${SLOT:-}" "${REUSED:-0}" "$PROFILE" | tee "$OUT/result.json"
+  binreuse_put
   exit "$RC"
 }
 trap 'cleanup EXIT' EXIT

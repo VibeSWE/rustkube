@@ -178,6 +178,32 @@ class ColabJobTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout.splitlines()[-1])["cached_from"], str(old))
 
+    def test_bin_reuse_hit_is_verified_and_bypasses_result_cache(self) -> None:
+        repo = self._repo("[workspace]\n")
+        env = {**self._env_with_repo(repo), "RK_BIN_CACHE": os.path.join(self.home, "bincache"),
+               "RK_BIN_RUSTC": "1.100.1"}
+        elf = pathlib.Path(self.home, "bin.elf")
+        elf.write_bytes(b"\x7fELF" + b"\0" * 60 + b"GLIBC_2.34\0")
+        put = subprocess.run([sys.executable, str(HERE / "rk-bin"), "put", "HEAD", "--profile", "release",
+                              "--package", "pkg", "--bin", "bin", "--rustc", "1.100.1", "--file", str(elf)],
+                             env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(put.returncode, 0, put.stderr)
+        for _ in range(2):  # the second run must re-verify, not come back from the result cache
+            r = run(["HEAD", "release-bin", "pkg", "bin"], env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            d = json.loads(r.stdout.splitlines()[-1])
+            self.assertNotIn("cached_from", d)
+            self.assertEqual((d["status"], d["binary"]["name"]), ("passed", "bin"))
+            self.assertIn("bin_reuse", d)
+            self.assertEqual(pathlib.Path(d["out_dir"], "bin", "bin").read_bytes(), elf.read_bytes())
+
+    def test_bin_reuse_python_compiles(self) -> None:
+        src = SCRIPT.read_text()
+        for tag in ("PYR", "PYH"):
+            m = re.search(rf"<<'{tag}'.*?\n(.*?)\n{tag}\n", src, re.S)
+            self.assertIsNotNone(m, tag)
+            compile(m.group(1) + "\n", tag, "exec")
+
     def test_cache_lookup_python_compiles(self) -> None:
         m = re.search(r"<<'PY2'\n(.*?)\nPY2\n", SCRIPT.read_text(), re.S)
         self.assertIsNotNone(m)
