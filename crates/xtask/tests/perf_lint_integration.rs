@@ -1481,6 +1481,102 @@ pub fn slow(xs: &[&str]) {
 }
 
 #[test]
+fn hot_crate_alloc_test_requires_decode_gate_for_pub_decoders() {
+    let ws = TempWorkspace::new("decode-gate");
+    ws.write(
+        "Cargo.toml",
+        r#"[workspace]
+members = ["crates/rk-hot-codec"]
+
+[profile.release.package.rk-hot-codec]
+opt-level = 3
+"#,
+    );
+    ws.write(
+        "crates/rk-hot-codec/Cargo.toml",
+        "[package]\nname = \"rk-hot-codec\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    ws.write(
+        "crates/rk-hot-codec/src/lib.rs",
+        r#"
+pub struct Row { pub id: u64 }
+const _: () = assert!(core::mem::size_of::<Row>() == 8);
+pub fn encode_into(r: &Row, out: &mut Vec<u8>) { out.extend_from_slice(&r.id.to_le_bytes()); }
+pub fn decode_into(raw: &[u8], r: &mut Row) { r.id = raw.len() as u64; }
+pub const fn decode_len(raw: &[u8]) -> usize { raw.len() }
+// PERF-ALLOW(hot-crate-missing-alloc-test): debug-only dump decoder
+pub fn decode_debug(raw: &[u8]) -> usize { raw.len() }
+pub(crate) fn decode_private(raw: &[u8]) -> usize { raw.len() }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn decode_len_alone() { assert_eq!(super::decode_len(b"x"), 1); }
+}
+"#,
+    );
+    // Encode-only gate: both public decoders are uncovered (one line each).
+    ws.write(
+        "crates/rk-hot-codec/tests/alloc.rs",
+        "use std::alloc::GlobalAlloc;\nfn gate() { rk_hot_codec::encode_into(&r, &mut out); }\n",
+    );
+    let lint_ws = || {
+        perf_lint::run_perf_lint(&PerfLintOptions {
+            root: ws.root.clone(),
+            ratchet: false,
+            ..Default::default()
+        })
+        .expect("run perf-lint decode gate")
+        .findings
+        .into_iter()
+        .filter(|f| f.rule == PerfRuleId::HotCrateMissingAllocTest)
+        .map(|f| (f.line, f.message))
+        .collect::<Vec<_>>()
+    };
+    let missing = lint_ws();
+    assert_eq!(missing.len(), 2, "{missing:?}");
+    assert!(
+        missing
+            .iter()
+            .any(|(l, m)| *l == 5 && m.contains("`decode_into`") && m.contains("warmed"))
+    );
+    assert!(
+        missing
+            .iter()
+            .any(|(l, m)| *l == 6 && m.contains("`decode_len`"))
+    );
+
+    // A warmed decode-into gate (plus decode_len) clears it; the plain
+    // `#[cfg(test)]` use of `decode_len` in src/ did not count on its own.
+    ws.write(
+        "crates/rk-hot-codec/tests/alloc.rs",
+        "use std::alloc::GlobalAlloc;\nfn gate() { rk_hot_codec::encode_into(&r, &mut out); rk_hot_codec::decode_into(b\"x\", &mut warmed); rk_hot_codec::decode_len(b\"x\"); }\n",
+    );
+    let covered = lint_ws();
+    assert!(covered.is_empty(), "{covered:?}");
+
+    // A marker-name-only file (no counting allocator) counts only its
+    // alloc-mentioning fns: a sibling round-trip test does not gate `decode_len`.
+    ws.write(
+        "crates/rk-hot-codec/tests/alloc.rs",
+        "use std::alloc::GlobalAlloc;\nfn gate() { rk_hot_codec::decode_into(b\"x\", &mut warmed); }\n",
+    );
+    ws.write(
+        "crates/rk-hot-codec/tests/suite.rs",
+        "fn round_trip() { rk_hot_codec::decode_len(b\"x\"); }\nfn encode_is_zero_alloc() { measure_allocs(|| ()); }\n",
+    );
+    let marker_only = lint_ws();
+    assert!(
+        marker_only.len() == 1 && marker_only[0].1.contains("`decode_len`"),
+        "{marker_only:?}"
+    );
+    ws.write(
+        "crates/rk-hot-codec/tests/suite.rs",
+        "fn round_trip() { rk_hot_codec::decode_len(b\"x\"); }\nfn decode_is_zero_alloc() { measure_allocs(|| rk_hot_codec::decode_len(b\"x\")); }\n",
+    );
+    assert!(lint_ws().is_empty());
+}
+
+#[test]
 fn cli_write_baseline_renders_hot_crate_warn_counts() {
     let ws = TempWorkspace::new("write-baseline");
     ws.write(

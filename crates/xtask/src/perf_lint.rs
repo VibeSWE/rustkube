@@ -108,7 +108,9 @@ pub enum PerfRuleId {
     AllocUnderLock,
     /// `#[inline(always)]` or `#[inline]` on a function `> 30` lines.
     InlineMisuse,
-    /// Hot crate lacking a zero-alloc / allocation-budget test (`GlobalAlloc` / `CountingAlloc` / `alloc_count`).
+    /// Hot crate lacking a zero-alloc / allocation-budget test (`GlobalAlloc` / `CountingAlloc` / `alloc_count`),
+    /// or exposing a bare `pub fn decode*` that no alloc-gated test calls (a warmed
+    /// decode-into gate is required, not just encode).
     HotCrateMissingAllocTest,
     /// Hot crate lacking any compile-time `size_of` assertion across its `src/` files.
     HotCrateMissingSizeGuard,
@@ -1446,6 +1448,7 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
         }
 
         let mut crate_has_size_guard = false;
+        let mut decoders: Vec<PubDecoder> = Vec::new();
         for (path, lexed) in &lexed_map {
             if skipped_test_files.contains(path) {
                 continue;
@@ -1459,6 +1462,9 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
             if krate.is_hot && !crate_has_size_guard && file_has_compile_time_size_guard(lexed) {
                 crate_has_size_guard = true;
             }
+            if krate.is_hot {
+                collect_pub_decoders(lexed, &rel, &mut decoders);
+            }
             analyze_lexed_file(lexed, krate, &rel, &mut report.findings);
         }
 
@@ -1467,6 +1473,7 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
                 &opts.root,
                 krate,
                 crate_has_size_guard,
+                &decoders,
                 &mut report.findings,
             )?;
         }
@@ -1644,10 +1651,54 @@ fn collect_rs_files_inner(dir: &Path, skip_aux_dirs: bool) -> Result<Vec<PathBuf
 // Advisory Contract Checks: Hot Crate Alloc Test, Hot Crate Size Guard, AGENTS.md
 // ============================================================================
 
+/// A bare `pub fn decode*` entry point in a hot crate's non-test `src/`.
+struct PubDecoder {
+    name: String,
+    file: PathBuf,
+    line: usize,
+}
+
+/// Collects bare-`pub` (not `pub(crate)`) `fn decode*` items outside test code,
+/// skipping ones carrying `// PERF-ALLOW(hot-crate-missing-alloc-test): <reason>`.
+fn collect_pub_decoders(lexed: &LexedFile, rel: &Path, out: &mut Vec<PubDecoder>) {
+    let tokens = &lexed.tokens;
+    for i in 0..tokens.len() {
+        if lexed.in_test[i] || tokens[i].text != "pub" {
+            continue;
+        }
+        let mut j = i + 1;
+        while tokens
+            .get(j)
+            .is_some_and(|t| matches!(t.text.as_str(), "const" | "async" | "unsafe"))
+        {
+            j += 1;
+        }
+        if tokens.get(j).is_none_or(|t| t.text != "fn") {
+            continue;
+        }
+        let Some(name_tok) = tokens.get(j + 1) else {
+            continue;
+        };
+        if name_tok.kind != TokKind::Ident || !name_tok.text.starts_with("decode") {
+            continue;
+        }
+        let line = tokens[i].line;
+        if lexed.is_suppressed(line, PerfRuleId::HotCrateMissingAllocTest, Some(line)) {
+            continue;
+        }
+        out.push(PubDecoder {
+            name: name_tok.text.clone(),
+            file: rel.to_path_buf(),
+            line,
+        });
+    }
+}
+
 fn check_hot_crate_contracts(
     root: &Path,
     krate: &CrateMeta,
     has_size_guard: bool,
+    decoders: &[PubDecoder],
     findings: &mut Vec<Finding>,
 ) -> Result<(), String> {
     let manifest_abs = krate.dir.join("Cargo.toml");
@@ -1670,7 +1721,7 @@ fn check_hot_crate_contracts(
         });
     }
 
-    if !crate_has_alloc_test(krate)? {
+    let Some(gated_idents) = crate_alloc_gate_idents(krate)? else {
         findings.push(Finding {
             rule: PerfRuleId::HotCrateMissingAllocTest,
             severity: PerfRuleId::HotCrateMissingAllocTest.severity(),
@@ -1682,12 +1733,41 @@ fn check_hot_crate_contracts(
                 krate.name
             ),
         });
+        return Ok(());
+    };
+
+    for d in decoders {
+        if !gated_idents.contains(&d.name) {
+            findings.push(Finding {
+                rule: PerfRuleId::HotCrateMissingAllocTest,
+                severity: PerfRuleId::HotCrateMissingAllocTest.severity(),
+                crate_name: krate.name.clone(),
+                file: d.file.clone(),
+                line: d.line,
+                message: format!(
+                    "public decoder `{}` is never called by an alloc-gated test; add a `CountingAlloc` gate that decodes into a warmed (reused) target and asserts 0 steady-state allocations (encode-only gates do not cover decode)",
+                    d.name
+                ),
+            });
+        }
     }
 
     Ok(())
 }
 
-fn crate_has_alloc_test(krate: &CrateMeta) -> Result<bool, String> {
+/// Identifiers referenced by the crate's alloc-gated test code, or `None` when
+/// the crate has no alloc gate at all.
+///
+/// * A file installing a counting allocator (`GlobalAlloc` / `global_allocator`)
+///   counts whole, since every call in that test binary runs under the counter.
+/// * A file matched only by a marker name (`zero_alloc`, `alloc_count`, ...)
+///   counts only the `fn` items whose name or body mentions `alloc`, so one
+///   `*_zero_alloc_*` test does not turn a whole proptest suite into a gate.
+/// * In `src/`, only `#[cfg(test)]` tokens count, so a decoder's own definition
+///   next to a gate never satisfies the decode-gate requirement.
+fn crate_alloc_gate_idents(krate: &CrateMeta) -> Result<Option<BTreeSet<String>>, String> {
+    let mut found = false;
+    let mut idents = BTreeSet::new();
     for sub in ["tests", "src"] {
         let dir = krate.dir.join(sub);
         if !dir.is_dir() {
@@ -1697,12 +1777,49 @@ fn crate_has_alloc_test(krate: &CrateMeta) -> Result<bool, String> {
             let raw = fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
             let lexed = lex_rust(&raw);
-            if lexed_file_has_alloc_marker(&lexed) {
-                return Ok(true);
+            if !lexed_file_has_alloc_marker(&lexed) {
+                continue;
+            }
+            found = true;
+            let tokens = &lexed.tokens;
+            let in_scope = |i: usize| sub == "tests" || lexed.in_test.get(i).copied() == Some(true);
+            let installs_counter = tokens.iter().any(|t| {
+                t.kind == TokKind::Ident
+                    && matches!(t.text.as_str(), "GlobalAlloc" | "global_allocator")
+            });
+            if installs_counter {
+                for (i, tok) in tokens.iter().enumerate() {
+                    if tok.kind == TokKind::Ident && in_scope(i) {
+                        idents.insert(tok.text.clone());
+                    }
+                }
+                continue;
+            }
+            for i in 0..tokens.len() {
+                if tokens[i].text != "fn" || !in_scope(i) {
+                    continue;
+                }
+                let Some((open, close)) = find_fn_body_braces(tokens, &lexed.matching, i) else {
+                    continue;
+                };
+                let Some(item) = tokens.get(i + 1..=close) else {
+                    continue;
+                };
+                let mentions_alloc = item.iter().any(|t| {
+                    t.kind == TokKind::Ident && t.text.to_ascii_lowercase().contains("alloc")
+                });
+                if mentions_alloc {
+                    idents.extend(
+                        tokens[open..close]
+                            .iter()
+                            .filter(|t| t.kind == TokKind::Ident)
+                            .map(|t| t.text.clone()),
+                    );
+                }
             }
         }
     }
-    Ok(false)
+    Ok(found.then_some(idents))
 }
 
 fn lexed_file_has_alloc_marker(lexed: &LexedFile) -> bool {
