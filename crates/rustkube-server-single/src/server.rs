@@ -258,31 +258,44 @@ where
     /// Arms graceful node shutdown over systemd-logind for a real runtime
     /// (never the fake one). `release_after_drain == false` (the server owns
     /// a managed runtime): the inhibitor lock is kept until the server has
-    /// fully stopped that runtime too (`entry.rs`).
-    fn arm_node_shutdown(
-        &self,
-        release_after_drain: bool,
-    ) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
+    /// fully stopped that runtime too (`entry.rs`), and the announcements
+    /// stay observable after the kubelet stopped
+    /// ([`crate::host_shutdown::tee`], F-179).
+    fn arm_node_shutdown(&self, release_after_drain: bool) -> ArmedNodeShutdown {
         #[cfg(target_os = "linux")]
         {
-            fn logind(
-                cfg: &rk_kubelet::KubeletConfig,
-            ) -> Box<dyn rk_kubelet::node_shutdown::ShutdownSource> {
-                Box::new(rk_kubelet::logind::LogindShutdownSource::new(
-                    rk_kubelet::logind::LogindOptions::for_budget(cfg.node_shutdown.total()),
-                ))
-            }
-            match self {
-                Self::Rt(k) => k.start_node_shutdown(logind(k.config()), release_after_drain),
-                Self::Fake(..) => None,
+            let logind = |cfg: &rk_kubelet::KubeletConfig| {
+                let source: Box<dyn rk_kubelet::node_shutdown::ShutdownSource> =
+                    Box::new(rk_kubelet::logind::LogindShutdownSource::new(
+                        rk_kubelet::logind::LogindOptions::for_budget(cfg.node_shutdown.total()),
+                    ));
+                if release_after_drain {
+                    (source, None)
+                } else {
+                    let (source, host) = crate::host_shutdown::tee(source);
+                    (source, Some(host))
+                }
+            };
+            let (handle, host) = match self {
+                Self::Rt(k) => {
+                    let (source, host) = logind(k.config());
+                    (k.start_node_shutdown(source, release_after_drain), host)
+                }
+                Self::Fake(..) => (None, None),
                 #[cfg(feature = "cri")]
-                Self::Cri(k) => k.start_node_shutdown(logind(k.config()), release_after_drain),
-            }
+                Self::Cri(k) => {
+                    let (source, host) = logind(k.config());
+                    (k.start_node_shutdown(source, release_after_drain), host)
+                }
+            };
+            // Without a manager (grace period 0) nothing is announced.
+            let host = host.filter(|_| handle.is_some());
+            (handle, host)
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = release_after_drain;
-            None
+            (None, None)
         }
     }
 
@@ -443,6 +456,13 @@ pub struct SingleNodeServer;
 #[derive(Debug)]
 pub struct ControlPlaneServer;
 
+/// [`ServerHandle::node_shutdown`] plus, with a managed runtime,
+/// [`ServerHandle::host_shutdown`].
+type ArmedNodeShutdown = (
+    Option<rk_kubelet::node_shutdown::NodeShutdownHandle>,
+    Option<crate::host_shutdown::HostShutdownWatch>,
+);
+
 /// Running server handle with coordinated graceful shutdown.
 pub struct ServerHandle<S: ControlPlaneStore = RaftStore>
 where
@@ -483,6 +503,9 @@ where
     /// Graceful node shutdown (`--shutdown-grace-period`; `None` when off,
     /// without a kubelet, or with the fake runtime).
     node_shutdown: Option<rk_kubelet::node_shutdown::NodeShutdownHandle>,
+    /// The host's shutdown announcements after the kubelet stopped (managed
+    /// runtime only; F-179).
+    host_shutdown: Option<crate::host_shutdown::HostShutdownWatch>,
     bg_shutdown: ShutdownController,
     bg_tasks: Vec<JoinHandle<()>>,
     /// In-process add-ons (`rk-controller-manager`, `rk-proxy`).
@@ -1401,9 +1424,9 @@ where
             bg_shutdown.signal(),
             bringup_ctl.signal(),
         ));
-        let node_shutdown = kubelet
-            .as_ref()
-            .and_then(|k| k.arm_node_shutdown(config.managed_runtime.is_none()));
+        let (node_shutdown, host_shutdown) = kubelet.as_ref().map_or((None, None), |k| {
+            k.arm_node_shutdown(config.managed_runtime.is_none())
+        });
         return Ok(ServerHandle {
             data_dir: config.data_dir,
             kubeconfig_path,
@@ -1430,6 +1453,7 @@ where
             kubelet_endpoint,
             owns_runtime,
             node_shutdown,
+            host_shutdown,
             bg_shutdown,
             bg_tasks,
             addons: Addons::none(),
@@ -1766,9 +1790,9 @@ where
     pipeline.mark_ready();
 
     let boot_duration = boot_started.elapsed();
-    let node_shutdown = kubelet
-        .as_ref()
-        .and_then(|k| k.arm_node_shutdown(config.managed_runtime.is_none()));
+    let (node_shutdown, host_shutdown) = kubelet.as_ref().map_or((None, None), |k| {
+        k.arm_node_shutdown(config.managed_runtime.is_none())
+    });
     Ok(ServerHandle {
         data_dir: config.data_dir,
         kubeconfig_path,
@@ -1795,6 +1819,7 @@ where
         kubelet_endpoint,
         owns_runtime,
         node_shutdown,
+        host_shutdown,
         bg_shutdown,
         bg_tasks,
         addons,
@@ -2014,6 +2039,14 @@ where
     #[must_use]
     pub fn node_shutdown(&self) -> Option<&rk_kubelet::node_shutdown::NodeShutdownHandle> {
         self.node_shutdown.as_ref()
+    }
+
+    /// The host's shutdown announcements, still observed after the kubelet
+    /// stopped (armed with a managed runtime only; F-179): a cancel after the
+    /// drained stop must bring the server back.
+    #[must_use]
+    pub fn host_shutdown(&self) -> Option<&crate::host_shutdown::HostShutdownWatch> {
+        self.host_shutdown.as_ref()
     }
 
     /// Arms graceful node shutdown on a FAKE-runtime kubelet with a
@@ -2573,6 +2606,7 @@ async fn start_ha_control_plane(
         kubelet_endpoint: None,
         owns_runtime,
         node_shutdown: None,
+        host_shutdown: None,
         bg_shutdown,
         bg_tasks,
         addons: Addons::none(),
