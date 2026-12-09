@@ -1,0 +1,370 @@
+#!/bin/sh
+# RustKube installer for Linux: installs the `rustkube` binary, writes
+# /etc/rustkube/config.yaml, and installs + starts the systemd unit that the
+# binary itself generates (`rustkube install-service`). Re-running it
+# upgrades the binary in place and restarts the service.
+#
+#   sudo sh install.sh --binary ./rustkube                       # server node
+#   sudo sh install.sh --binary ./rustkube --enable-agent-join   # server that accepts workers
+#   sudo RUSTKUBE_JOIN_TOKEN=K10… sh install.sh --binary ./rustkube --join https://cp:6443
+#   curl -sfL "$URL/install.sh" | sudo RUSTKUBE_DOWNLOAD_URL=… RUSTKUBE_SHA256=… sh -
+#
+# Options (each also as an environment variable):
+#   --binary PATH          RUSTKUBE_BINARY        install this local binary
+#   --url URL              RUSTKUBE_DOWNLOAD_URL  download the binary (needs --sha256)
+#   --sha256 HEX           RUSTKUBE_SHA256        expected sha256 (mandatory with --url)
+#   --join URL             RUSTKUBE_JOIN_URL      agent mode: join this control plane; the
+#                                                 token comes from RUSTKUBE_JOIN_TOKEN or
+#   --token-file PATH      RUSTKUBE_TOKEN_FILE    a 0600 file (never on a command line)
+#   --enable-agent-join    RUSTKUBE_ENABLE_AGENT_JOIN=1  server accepts worker nodes
+#   --bin-dir DIR          RUSTKUBE_BIN_DIR       default /usr/local/bin
+#   --no-start             RUSTKUBE_NO_START=1    install and enable, do not (re)start
+#   --wait SECS            RUSTKUBE_WAIT_SECS     wait for the API server's /readyz (default 180)
+#
+# Uninstall: sudo rustkube-uninstall.sh   (or: sudo rustkube uninstall [--keep-data])
+set -eu
+
+BINARY=${RUSTKUBE_BINARY:-}
+URL=${RUSTKUBE_DOWNLOAD_URL:-}
+SHA256=${RUSTKUBE_SHA256:-}
+JOIN=${RUSTKUBE_JOIN_URL:-}
+TOKEN_FILE=${RUSTKUBE_TOKEN_FILE:-}
+ENABLE_JOIN=${RUSTKUBE_ENABLE_AGENT_JOIN:-0}
+BIN_DIR=${RUSTKUBE_BIN_DIR:-/usr/local/bin}
+NO_START=${RUSTKUBE_NO_START:-0}
+WAIT_SECS=${RUSTKUBE_WAIT_SECS:-180}
+CONFIG=/etc/rustkube/config.yaml
+
+info() { echo "[rustkube] $*"; }
+fatal() {
+  echo "[rustkube] error: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'USAGE_EOF'
+usage: sudo sh install.sh [--binary PATH | --url URL --sha256 HEX]
+                          [--enable-agent-join | --join URL [--token-file PATH]]
+                          [--bin-dir DIR] [--no-start] [--wait SECS]
+
+Installs rustkube to /usr/local/bin, writes /etc/rustkube/config.yaml and
+installs + starts the systemd unit (`rustkube install-service`). Re-running
+upgrades in place. Server mode by default; --join URL installs an agent
+(token in RUSTKUBE_JOIN_TOKEN or --token-file). Every option also reads an
+environment variable: RUSTKUBE_BINARY, RUSTKUBE_DOWNLOAD_URL, RUSTKUBE_SHA256,
+RUSTKUBE_JOIN_URL, RUSTKUBE_TOKEN_FILE, RUSTKUBE_ENABLE_AGENT_JOIN=1,
+RUSTKUBE_BIN_DIR, RUSTKUBE_NO_START=1, RUSTKUBE_WAIT_SECS.
+Uninstall: sudo rustkube-uninstall.sh [--keep-data]
+USAGE_EOF
+  exit 0
+}
+
+need_value() {
+  [ $# -ge 2 ] && [ -n "$2" ] || fatal "$1 needs a value"
+}
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --binary) need_value "$@"; BINARY=$2; shift 2 ;;
+    --binary=*) BINARY=${1#*=}; shift ;;
+    --url) need_value "$@"; URL=$2; shift 2 ;;
+    --url=*) URL=${1#*=}; shift ;;
+    --sha256) need_value "$@"; SHA256=$2; shift 2 ;;
+    --sha256=*) SHA256=${1#*=}; shift ;;
+    --join) need_value "$@"; JOIN=$2; shift 2 ;;
+    --join=*) JOIN=${1#*=}; shift ;;
+    --token-file) need_value "$@"; TOKEN_FILE=$2; shift 2 ;;
+    --token-file=*) TOKEN_FILE=${1#*=}; shift ;;
+    --enable-agent-join | --multi-node) ENABLE_JOIN=1; shift ;;
+    --bin-dir) need_value "$@"; BIN_DIR=$2; shift 2 ;;
+    --bin-dir=*) BIN_DIR=${1#*=}; shift ;;
+    --no-start) NO_START=1; shift ;;
+    --wait) need_value "$@"; WAIT_SECS=$2; shift 2 ;;
+    --wait=*) WAIT_SECS=${1#*=}; shift ;;
+    -h | --help) usage ;;
+    *) fatal "unknown option $1 (see --help)" ;;
+  esac
+done
+
+# --- host checks -------------------------------------------------------------
+[ "$(id -u)" -eq 0 ] || fatal "run as root: sudo sh $0 … (the installer writes $BIN_DIR, /etc and systemd units)"
+
+case $(uname -s) in
+  Linux) ;;
+  Darwin) fatal "macOS hosts are not supported yet (RustKube nodes need Linux; a VM-based host CLI is planned)" ;;
+  *) fatal "$(uname -s) is not supported: RustKube nodes need Linux" ;;
+esac
+
+case $(uname -m) in
+  x86_64 | amd64) ARCH=amd64 ;;
+  aarch64 | arm64)
+    ARCH=arm64
+    if [ -z "$BINARY" ]; then
+      fatal "no arm64 build is published yet: build one (cargo build --release -p rustkube --bin rustkube on an aarch64 Linux host) and pass --binary PATH"
+    fi
+    ;;
+  *) fatal "unsupported architecture $(uname -m) (x86_64 is published, arm64 builds from source)" ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+  INIT=systemd
+elif command -v openrc >/dev/null 2>&1 || [ -d /run/openrc ]; then
+  fatal "OpenRC is not supported yet: install the binary, then adapt \`rustkube install-service --print\`"
+else
+  fatal "no supported init system found (systemd is required)"
+fi
+
+[ -f /sys/fs/cgroup/cgroup.controllers ] ||
+  fatal "cgroup v2 (unified hierarchy) is required: boot with systemd.unified_cgroup_hierarchy=1"
+
+case $BIN_DIR in
+  /*) ;;
+  *) fatal "--bin-dir must be absolute" ;;
+esac
+case $WAIT_SECS in
+  '' | *[!0-9]*) fatal "--wait takes whole seconds" ;;
+esac
+BIN=$BIN_DIR/rustkube
+
+if [ -n "$JOIN" ]; then
+  MODE=agent
+  case $JOIN in
+    https://?*) ;;
+    *) fatal "--join must be the https:// control-plane URL that \`rustkube token create\` prints" ;;
+  esac
+  [ "$ENABLE_JOIN" = 1 ] && fatal "--enable-agent-join is a server option; it does not combine with --join"
+else
+  MODE=server
+  [ -n "$TOKEN_FILE" ] && fatal "--token-file needs --join URL (agent mode)"
+fi
+
+# --- binary --------------------------------------------------------------------
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d' ' -f1
+  else
+    fatal "neither sha256sum nor shasum is installed"
+  fi
+}
+
+TMP=
+PKI=
+# Never a failing last command: under `set -e` a false test here would turn
+# the installer's exit status into 1.
+cleanup() { [ -z "$TMP" ] || rm -f "$TMP"; [ -z "$PKI" ] || rm -rf "$PKI"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+mkdir -p "$BIN_DIR"
+if [ -n "$URL" ]; then
+  [ -z "$BINARY" ] || fatal "pass either --binary or --url, not both"
+  case $SHA256 in
+    '') fatal "--url needs --sha256 (RUSTKUBE_SHA256): downloads are always verified" ;;
+  esac
+  printf '%s' "$SHA256" | grep -Eq '^[0-9a-fA-F]{64}$' || fatal "--sha256 must be 64 hex digits"
+  TMP=$(mktemp "$BIN_DIR/.rustkube.download.XXXXXX")
+  info "downloading $URL ($ARCH)"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$TMP" "$URL" || fatal "download failed: $URL"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --https-only -O "$TMP" "$URL" || fatal "download failed: $URL"
+  else
+    fatal "curl or wget is required to download"
+  fi
+  SRC=$TMP
+elif [ -n "$BINARY" ]; then
+  [ -f "$BINARY" ] || fatal "--binary $BINARY: no such file"
+  SRC=$BINARY
+elif [ -x "$BIN" ]; then
+  info "no --binary/--url given: keeping $BIN"
+  SRC=$BIN
+else
+  fatal "pass --binary PATH (a rustkube build) or --url URL --sha256 HEX; no release download host is published yet"
+fi
+
+GOT=$(sha256_of "$SRC")
+[ -n "$GOT" ] || fatal "cannot hash $SRC"
+if [ -n "$SHA256" ]; then
+  WANT=$(printf '%s' "$SHA256" | tr 'A-F' 'a-f')
+  [ "$GOT" = "$WANT" ] || fatal "sha256 mismatch for $SRC: got $GOT, want $WANT"
+fi
+chmod 0755 "$SRC" 2>/dev/null || true
+VERSION=$("$SRC" --version 2>/dev/null) || fatal "$SRC does not run here (wrong architecture or not a rustkube binary)"
+case $VERSION in
+  rustkube\ *) ;;
+  *) fatal "$SRC is not a rustkube binary (--version printed: $VERSION)" ;;
+esac
+
+if [ "$SRC" = "$BIN" ]; then
+  :
+elif [ -f "$BIN" ] && [ "$(sha256_of "$BIN")" = "$GOT" ]; then
+  info "$BIN is already $VERSION ($GOT)"
+else
+  if [ -f "$BIN" ]; then
+    info "upgrading $BIN: $("$BIN" --version 2>/dev/null || echo unknown) -> $VERSION"
+  else
+    info "installing $VERSION to $BIN"
+  fi
+  NEW=$(mktemp "$BIN_DIR/.rustkube.new.XXXXXX")
+  cp "$SRC" "$NEW"
+  chmod 0755 "$NEW"
+  # Atomic: a running server keeps its old inode until the restart below.
+  mv -f "$NEW" "$BIN"
+fi
+
+# The uninstall wrapper (`rustkube uninstall` recognises it by its marker line).
+cat >"$BIN_DIR/.rustkube-uninstall.sh.new" <<'UNINSTALL_EOF'
+#!/bin/sh
+# rustkube-uninstall.sh: installed by RustKube
+# Removes RustKube from this host. The work is done by `rustkube uninstall`
+# (the same command on every platform); this wrapper only finds the binary.
+#   sudo rustkube-uninstall.sh [--dry-run] [--keep-data] [-o json]
+# RUSTKUBE_BIN overrides the binary (default: `rustkube` next to this script).
+set -eu
+BIN=${RUSTKUBE_BIN:-$(cd "$(dirname "$0")" && pwd)/rustkube}
+if [ "$(id -u)" -ne 0 ]; then
+  echo "rustkube-uninstall.sh: run as root: sudo $0 $*" >&2
+  exit 4
+fi
+if [ ! -x "$BIN" ]; then
+  echo "rustkube-uninstall.sh: $BIN not found (set RUSTKUBE_BIN=/path/to/rustkube)" >&2
+  exit 1
+fi
+exec "$BIN" uninstall --bin "$BIN" "$@"
+UNINSTALL_EOF
+chmod 0755 "$BIN_DIR/.rustkube-uninstall.sh.new"
+mv -f "$BIN_DIR/.rustkube-uninstall.sh.new" "$BIN_DIR/rustkube-uninstall.sh"
+
+# --- configuration -------------------------------------------------------------
+mkdir -p /etc/rustkube
+chmod 0755 /etc/rustkube
+if [ "$MODE" = server ]; then
+  if [ ! -f "$CONFIG" ]; then
+    info "writing $CONFIG"
+    cat >"$CONFIG" <<'CONFIG_EOF'
+# RustKube server configuration: every key is a `rustkube server` flag
+# without the leading `--` (see `rustkube server --help`); a list repeats the
+# flag. Apply changes with `systemctl restart rustkube`.
+#
+# node-name: my-node
+# pod-cidr: 10.244.0.0/16
+# disable: [metrics-api]
+# insecure-registry:
+#   - 10.0.0.5:5000
+CONFIG_EOF
+    chmod 0644 "$CONFIG"
+  fi
+  if [ "$ENABLE_JOIN" = 1 ]; then
+    if grep -Eq '^enable-agent-join:[[:space:]]*true[[:space:]]*$' "$CONFIG"; then
+      :
+    elif grep -Eq '^enable-agent-join:' "$CONFIG"; then
+      sed 's/^enable-agent-join:.*/enable-agent-join: true/' "$CONFIG" >"$CONFIG.new"
+      mv -f "$CONFIG.new" "$CONFIG"
+    else
+      printf '%s\n' '# Accept rustkube agent worker nodes (see: rustkube token create).' \
+        'enable-agent-join: true' >>"$CONFIG"
+    fi
+    info "agent join enabled in $CONFIG"
+  fi
+fi
+
+# --- service -------------------------------------------------------------------
+set -- install-service --bin "$BIN"
+if [ "$MODE" = agent ]; then
+  set -- "$@" --agent --join "$JOIN"
+  if [ -n "$TOKEN_FILE" ]; then
+    [ -f "$TOKEN_FILE" ] || fatal "--token-file $TOKEN_FILE: no such file"
+    set -- "$@" --token-file "$TOKEN_FILE"
+  elif [ -z "${RUSTKUBE_JOIN_TOKEN:-}" ] && [ ! -s /etc/rustkube/join-token ]; then
+    fatal "agent mode needs the join token: RUSTKUBE_JOIN_TOKEN=… (from \`rustkube token create\` on the control plane) or --token-file PATH"
+  fi
+fi
+[ "$NO_START" = 1 ] && set -- "$@" --no-start
+OUT=$("$BIN" "$@") || fatal "\`$BIN $*\` failed"
+printf '%s\n' "$OUT"
+
+if [ "$MODE" = server ]; then
+  for d in /opt/cni/bin /usr/libexec/cni /usr/lib/cni; do
+    [ -x "$d/ptp" ] && CNI_OK=1
+  done
+  [ "${CNI_OK:-0}" = 1 ] || info "warning: the CNI plugins (ptp, host-local, portmap) are not installed: Debian/Ubuntu/Fedora \`containernetworking-plugins\`, Arch \`cni-plugins\`"
+fi
+
+[ "$NO_START" = 1 ] && exit 0
+[ "$INIT" = systemd ] || exit 0
+
+if [ "$MODE" = agent ]; then
+  info "agent started; it joins $JOIN (journalctl -u rustkube-agent -f)"
+  exit 0
+fi
+
+KUBECONFIG_PATH=$(printf '%s\n' "$OUT" | sed -n 's/^kubeconfig: \([^ ]*\).*/\1/p' | head -n 1)
+[ -n "$KUBECONFIG_PATH" ] || KUBECONFIG_PATH=/var/lib/rustkube/admin.kubeconfig
+
+# /readyz of the API server the kubeconfig names, authenticated with its CA
+# and client certificate (re-read every time: a fresh install writes it
+# during startup). 0 ready, 1 not yet, 2 no kubectl / curl to probe with.
+# A kubeconfig left by an earlier run (upgrade, --keep-data) is not proof:
+# the restarted server answers /readyz only once it is up again.
+readyz() {
+  [ -s "$KUBECONFIG_PATH" ] || return 1
+  if command -v kubectl >/dev/null 2>&1; then
+    kubectl --kubeconfig "$KUBECONFIG_PATH" --request-timeout=5s get --raw=/readyz >/dev/null 2>&1
+    return
+  fi
+  command -v curl >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 || return 2
+  server=$(sed -n 's/^ *server: *//p' "$KUBECONFIG_PATH" | head -n 1)
+  [ -n "$server" ] || return 1
+  [ -n "$PKI" ] || PKI=$(mktemp -d)
+  for kv in certificate-authority-data:ca client-certificate-data:crt client-key-data:key; do
+    sed -n "s/^ *${kv%%:*}: *//p" "$KUBECONFIG_PATH" | head -n 1 | base64 -d >"$PKI/${kv#*:}" 2>/dev/null || return 1
+  done
+  curl -fsS --max-time 5 --cacert "$PKI/ca" --cert "$PKI/crt" --key "$PKI/key" "$server/readyz" >/dev/null 2>&1
+}
+
+info "waiting up to ${WAIT_SECS}s for the API server (journalctl -u rustkube -f)"
+i=0
+active_for=0
+while :; do
+  state=$(systemctl is-active rustkube.service 2>/dev/null || true)
+  case $state in
+    inactive | failed)
+      journalctl -u rustkube -n 30 --no-pager >&2 2>/dev/null || true
+      fatal "rustkube.service is $state right after its start: see \`journalctl -u rustkube\` (startup errors print a code, cause and fix)"
+      ;;
+    active) active_for=$((active_for + 2)) ;;
+    *) active_for=0 ;;
+  esac
+  rc=0
+  readyz || rc=$?
+  [ "$rc" = 0 ] && break
+  if [ "$rc" = 2 ] && [ -s "$KUBECONFIG_PATH" ] && [ "$active_for" -ge 20 ]; then
+    info "note: no kubectl or curl to probe /readyz: the unit has been active for ${active_for}s"
+    break
+  fi
+  if [ "$i" -ge "$WAIT_SECS" ]; then
+    journalctl -u rustkube -n 30 --no-pager >&2 2>/dev/null || true
+    fatal "the API server was not ready within ${WAIT_SECS}s: see \`journalctl -u rustkube\` (startup errors print a code, cause and fix)"
+  fi
+  sleep 2
+  i=$((i + 2))
+done
+
+info "RustKube server is up"
+echo "  kubeconfig: $KUBECONFIG_PATH"
+echo "  next: export KUBECONFIG=$KUBECONFIG_PATH && kubectl get nodes"
+command -v kubectl >/dev/null 2>&1 ||
+  echo "  (kubectl is not installed: https://kubernetes.io/docs/tasks/tools/)"
+if grep -Eq '^enable-agent-join:[[:space:]]*true' "$CONFIG"; then
+  echo "  add a worker: sudo $BIN token create   (prints the agent install command)"
+else
+  if "$BIN" features 2>/dev/null | grep -qx 'runtime-detach-adopt=true'; then
+    KEEP="running pods are kept"
+  else
+    KEEP="this restarts the node's pods"
+  fi
+  echo "  workers: add \`enable-agent-join: true\` to $CONFIG and \`systemctl restart rustkube\` ($KEEP), then \`rustkube token create\`"
+fi
+echo "  uninstall: sudo $BIN_DIR/rustkube-uninstall.sh   (--keep-data keeps the cluster state)"
