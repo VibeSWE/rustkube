@@ -494,8 +494,13 @@ pub struct ServerConfig {
     /// Inclusive Service NodePort range (`--service-node-port-range`, default
     /// `30000-32767`, upstream `cmd/kube-apiserver/app/options/options.go:127`).
     pub service_node_port_range: rk_apiserver::alloc::NodePortRange,
-    /// Pod network range assigned to the node (`spec.podCIDR`).
+    /// Cluster pod network (`--pod-cidr`): each Node gets one
+    /// [`Self::node_cidr_mask`] block of it as `spec.podCIDR`
+    /// ([`crate::node_ipam`]).
     pub pod_cidr: Ipv4Cidr,
+    /// Per-Node pod CIDR prefix (`--node-cidr-mask-size`; `None`:
+    /// [`crate::node_ipam::NodeCidrPolicy::default_mask`], `/24`).
+    pub node_cidr_mask_size: Option<u8>,
     /// Cluster DNS IP (`kube-dns` Service ClusterIP) injected into `ClusterFirst`
     /// pods' `/etc/resolv.conf` (default: `service_cidr + 10`, e.g. `10.96.0.10`).
     pub cluster_dns: Option<IpAddr>,
@@ -825,6 +830,18 @@ impl core::fmt::Debug for AgentJoin {
 }
 
 impl ServerConfig {
+    /// The Node IPAM policy: [`Self::pod_cidr`] in
+    /// [`Self::node_cidr_mask_size`] blocks.
+    ///
+    /// # Errors
+    /// A message when the mask does not fit the pod CIDR.
+    pub fn node_cidr_policy(&self) -> Result<crate::node_ipam::NodeCidrPolicy, String> {
+        let mask = self
+            .node_cidr_mask_size
+            .unwrap_or_else(|| crate::node_ipam::NodeCidrPolicy::default_mask(self.pod_cidr));
+        crate::node_ipam::NodeCidrPolicy::new(self.pod_cidr, mask)
+    }
+
     /// The in-process CSR approver / signer configuration: present in
     /// agent-join mode and whenever the in-process controllers run
     /// (`None` only with `--no-controllers` and without
@@ -920,6 +937,7 @@ impl ServerConfig {
                 addr: Ipv4Addr::new(10, 244, 0, 0),
                 prefix: 16,
             },
+            node_cidr_mask_size: None,
             cluster_dns: None,
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
@@ -1265,6 +1283,7 @@ impl ServerConfig {
         if self.pod_cidr.prefix > 30 {
             return Err(err_config("--pod-cidr is too small"));
         }
+        self.node_cidr_policy().map_err(err_config)?;
         if self.audit_capacity == 0 {
             return Err(err_config("--audit-capacity must be >= 1"));
         }

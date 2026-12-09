@@ -81,6 +81,7 @@ use crate::ha_voter::open_ha_replica_store;
 use crate::https::{HttpsHandle, bind_tcp_listener, serve_https};
 use crate::log;
 use crate::node_graph::run_node_graph_feeder;
+use crate::node_ipam::SharedIpam;
 use crate::node_proxy::{KubeletEndpoint, KubeletEndpointSetup};
 use crate::node_stream::NodeRuntime;
 use crate::pki::{ClusterPki, acquire_init_lock_cancellable, ensure_private_dir};
@@ -1304,20 +1305,24 @@ where
         };
         log::warn("server", "degraded", reason);
         let (kubelet, kubelet_endpoint) = match kubelet_setup {
-            Some(setup) => match build_kubelet(&config, loopback.clone(), setup, &local_csi) {
-                Ok((k, endpoint)) => (Some(Arc::new(k)), Some(endpoint)),
-                Err(e) => {
-                    cleanup_bg_and_listeners(
-                        bg_shutdown,
-                        bg_tasks,
-                        api_https,
-                        metrics_https,
-                        store,
-                    )
-                    .await;
-                    return Err(e);
+            // The node controller has not run yet: no podCIDR claim (an
+            // existing default CNI config is reused, none is written).
+            Some(setup) => {
+                match build_kubelet(&config, loopback.clone(), setup, &local_csi, None) {
+                    Ok((k, endpoint)) => (Some(Arc::new(k)), Some(endpoint)),
+                    Err(e) => {
+                        cleanup_bg_and_listeners(
+                            bg_shutdown,
+                            bg_tasks,
+                            api_https,
+                            metrics_https,
+                            store,
+                        )
+                        .await;
+                        return Err(e);
+                    }
                 }
-            },
+            }
             None => (None, None),
         };
         let deferred = degraded_rbac.then(|| DeferredBootstrap {
@@ -1437,10 +1442,12 @@ where
         &loopback,
         &bg_shutdown.signal(),
     ));
+    let node_ipam = SharedIpam::for_config(&config);
     if !disable_agent || agent_join {
         bg_tasks.push(spawn_node_controller(
             &config,
             &loopback,
+            node_ipam.clone(),
             node_init_tx,
             &bg_shutdown.signal(),
         ));
@@ -1520,31 +1527,53 @@ where
     let (kubelet, kubelet_endpoint) = match kubelet_setup {
         None => (None, None),
         Some(setup) => {
-            let (kubelet, kubelet_endpoint) =
-                match build_kubelet(&config, loopback.clone(), setup, &local_csi) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        log::error(
-                            "kubelet",
-                            "start_failed",
-                            format!(
-                                "node={} error={}",
-                                log::quote_value(&config.node_name),
-                                log::quote_value(&e.to_string())
-                            ),
-                        );
-                        let _teardown = Box::pin(addons.stop()).await;
-                        cleanup_bg_and_listeners(
-                            bg_shutdown,
-                            bg_tasks,
-                            api_https,
-                            metrics_https,
-                            store,
-                        )
-                        .await;
-                        return Err(e);
-                    }
-                };
+            // Node IPAM: the local Node's block, claimed after the node
+            // controller recorded every existing Node (its own podCIDR on
+            // a restart; the first free block on a fresh cluster).
+            let local_pod_cidr = node_ipam.allocate(&config.node_name);
+            if local_pod_cidr.is_none() {
+                let e = err_config(format!(
+                    "no free /{} pod CIDR block left in --pod-cidr {} for node {:?}: delete \
+                     unused Nodes or use a larger --pod-cidr / --node-cidr-mask-size",
+                    node_ipam.with(|a| a.policy().mask),
+                    config.pod_cidr,
+                    config.node_name
+                ));
+                let _teardown = Box::pin(addons.stop()).await;
+                cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
+                    .await;
+                return Err(e);
+            }
+            let (kubelet, kubelet_endpoint) = match build_kubelet(
+                &config,
+                loopback.clone(),
+                setup,
+                &local_csi,
+                local_pod_cidr.as_deref(),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    log::error(
+                        "kubelet",
+                        "start_failed",
+                        format!(
+                            "node={} error={}",
+                            log::quote_value(&config.node_name),
+                            log::quote_value(&e.to_string())
+                        ),
+                    );
+                    let _teardown = Box::pin(addons.stop()).await;
+                    cleanup_bg_and_listeners(
+                        bg_shutdown,
+                        bg_tasks,
+                        api_https,
+                        metrics_https,
+                        store,
+                    )
+                    .await;
+                    return Err(e);
+                }
+            };
             let kubelet_start_res = tokio::select! {
                 () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
                 res = Box::pin(kubelet.start()) => res,
@@ -2826,6 +2855,7 @@ fn spawn_compactor<S: rk_store_api::KvStore>(
 fn spawn_node_controller<S>(
     config: &ServerConfig,
     loopback: &AuditingLoopback<S>,
+    ipam: SharedIpam,
     node_init_tx: oneshot::Sender<bool>,
     bg_signal: &ShutdownSignal,
 ) -> JoinHandle<()>
@@ -2848,7 +2878,7 @@ where
     tokio::spawn(run_node_controller_with_join(
         loopback.clone(),
         local_name,
-        config.pod_cidr,
+        ipam,
         config.agent_join.as_ref().map(|j| j.node_lease_grace),
         health,
         Some(node_init_tx),
@@ -3105,6 +3135,7 @@ where
         tasks.push(spawn_node_controller(
             config,
             loopback,
+            SharedIpam::for_config(config),
             node_init_tx,
             bg_signal,
         ));
@@ -4336,8 +4367,9 @@ where
         local_csi,
         loopback.clone(),
     ));
-    // `--cni-conf-dir`, or the server-written default (`crate::default_cni`).
-    let cni = crate::default_cni::effective(config)?;
+    // `--cni-conf-dir`, or the server-written default (`crate::default_cni`)
+    // over the Node's claimed podCIDR.
+    let cni = crate::default_cni::effective(config, kcfg.pod_cidr.as_deref())?;
     let cni_cfg = CniRuntimeConfig {
         conf_dir: cni.conf_dir,
         bin_dirs: cni.bin_dirs,
@@ -4363,17 +4395,21 @@ where
 
 /// Builds the kubelet and starts its HTTPS endpoint (streams reach the same
 /// runtime the kubelet drives).
+/// `pod_cidr`: the local Node's claimed `spec.podCIDR` (registered by the
+/// kubelet and used by the default CNI config, [`crate::default_cni`]).
 fn build_kubelet<S>(
     config: &ServerConfig,
     loopback: AuditingLoopback<S>,
     endpoint: KubeletEndpointSetup,
     local_csi: &LocalCsi,
+    pod_cidr: Option<&str>,
 ) -> Result<(KubeletInstance<S>, KubeletEndpoint), ServerError>
 where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let kcfg = build_kubelet_config(config, endpoint.port());
+    let mut kcfg = build_kubelet_config(config, endpoint.port());
+    kcfg.pod_cidr = pod_cidr.map(str::to_owned);
     let log_root = kcfg.log_root.clone();
     let clock = Arc::new(SystemClock);
 

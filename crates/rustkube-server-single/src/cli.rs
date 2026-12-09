@@ -129,7 +129,9 @@ Options:
                                Alias for --service-cidr (upstream kube-apiserver flag name)
   --service-node-port-range <RANGE>
                                Inclusive Service NodePort range, e.g. 30000-32767 (default: 30000-32767)
-  --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16)
+  --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16); every Node gets its
+                               own block of it as spec.podCIDR
+  --node-cidr-mask-size <N>    Prefix of each Node's pod CIDR block (default: 24)
   --cluster-dns <IP>           Cluster DNS IP for pod /etc/resolv.conf (default: 10.96.0.10)
   --cluster-domain <DOMAIN>    Cluster DNS domain suffix (default: cluster.local)
   --resolv-conf <PATH>         Host resolv.conf for dnsPolicy=Default (default: /etc/resolv.conf)
@@ -173,7 +175,9 @@ Options:
                                by the built-in metrics.k8s.io for container usage)
   --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d; when it has no
                                config and ptp, host-local and portmap are installed, the server
-                               writes and uses <data-dir>/cni/net.d/10-rustkube.conflist)
+                               writes and uses <data-dir>/cni/net.d/10-rustkube.conflist over
+                               the Node's spec.podCIDR and, with joined workers, routes each
+                               peer Node's podCIDR via its InternalIP: all Nodes on one L2 segment)
   --no-default-cni             Never write that default CNI config
   --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin, then the
                                distro dirs /usr/libexec/cni and /usr/lib/cni for the default config)
@@ -915,6 +919,11 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}")))?;
         }
         "--pod-cidr" => state.cfg.pod_cidr = value.parse::<Ipv4Cidr>()?,
+        "--node-cidr-mask-size" => {
+            state.cfg.node_cidr_mask_size = Some(value.parse::<u8>().map_err(|e| {
+                err_config(format!("invalid --node-cidr-mask-size {value:?}: {e}"))
+            })?);
+        }
         "--cluster-dns" => {
             let ip = value
                 .parse::<IpAddr>()
@@ -2129,6 +2138,18 @@ mod tests {
         );
         assert_eq!(flags(&["--no-coredns"]), (true, false));
         assert!(USAGE.contains("--no-default-cni") && USAGE.contains("--no-coredns"));
+        let Command::RunSingleNode(cfg) = parse_args([
+            "server",
+            "--single-node",
+            "--pod-cidr",
+            "10.42.0.0/16",
+            "--node-cidr-mask-size=26",
+        ])
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.node_cidr_policy().map(|p| p.mask), Ok(26));
+        assert!(parse_args(["server", "--node-cidr-mask-size", "x"]).is_err());
 
         // Managed-runtime knobs without --spawn-runtime, and with the fake runtime.
         assert!(
