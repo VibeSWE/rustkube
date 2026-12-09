@@ -326,7 +326,7 @@ impl<S: KvStore> ApiPipeline<S> {
     /// write has not yet been published into the configured
     /// [`rk_authz::SnapshotStore`].
     #[must_use]
-    pub(crate) fn rbac_is_dirty(&self) -> bool {
+    pub fn rbac_is_dirty(&self) -> bool {
         self.rbac_store.is_some()
             && (self.rbac_sync.in_flight_writes.load(Ordering::Acquire) > 0
                 || self.rbac_sync.required_rv.load(Ordering::Acquire)

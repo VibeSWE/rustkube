@@ -3371,6 +3371,18 @@ pub struct ChainAuthorizerAdapter {
     chain: AuthorizerChain,
 }
 
+#[cfg(test)]
+impl ChainAuthorizerAdapter {
+    /// Tests: `system:masters` -> live (ungated) RBAC over `store`.
+    pub(crate) fn rbac_only_for_tests(store: Arc<SnapshotStore>) -> Self {
+        let rbac: Arc<dyn RbacTraitAuthorizer> = Arc::new(RbacAuthorizer::new(store));
+        Self {
+            chain: AuthorizerChain::with_privileged_group(vec![("rbac".to_owned(), rbac)])
+                .expect("RBAC-only chain"),
+        }
+    }
+}
+
 impl ChainAuthorizerAdapter {
     fn full_attrs<'a>(
         attrs: &'a AuthzAttributes<'a>,
