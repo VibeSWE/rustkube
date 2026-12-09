@@ -283,8 +283,8 @@ def one_run(label: str, binary: str, rnd: int, a, logdir: pathlib.Path) -> dict:
     work = pathlib.Path(tempfile.mkdtemp(prefix="rk-slim-ab-client-"))
     log = open(logdir / f"{label}-r{rnd}.log", "w")  # noqa: SIM115 - closed in finally
     t0 = time.monotonic()
-    srv = subprocess.Popen([binary, "server", "--data-dir", str(data_dir), "--stop-runtime-on-exit"],
-                           stdout=subprocess.PIPE, stderr=log, text=True)
+    srv = subprocess.Popen([binary, "server", "--data-dir", str(data_dir), "--stop-runtime-on-exit",
+                            *a.server_arg], stdout=subprocess.PIPE, stderr=log, text=True)
     found: list[str] = []
     t_next: list[float] = []
 
@@ -414,6 +414,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--settle", type=float, default=15.0)
     ap.add_argument("--boot-timeout", type=float, default=300.0)
     ap.add_argument("--kubectl", default="kubectl")
+    ap.add_argument("--server-arg", action="append", default=[],
+                    help="extra `rustkube server` flag, repeatable (write as --server-arg=--flag=value)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--summary")
     ap.add_argument("--logdir", default="slim-ab-logs")

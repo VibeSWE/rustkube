@@ -164,6 +164,22 @@ jobs:
           sudo tar -C /opt/cni/bin -xzf "${tmp_dir}/${CNI_TARBALL}"
           rm -rf "$tmp_dir"
 
+      - name: Pod network config (explicit ptp + host-local, like tools/nightly-conformance)
+        run: |
+          set -euo pipefail
+          # The runner image may ship its own /etc/cni/net.d configs, which stop the server
+          # writing its default one (run 48391369019: CNI never Ready); pin ours instead.
+          echo "runner /etc/cni/net.d:"; ls -la /etc/cni/net.d 2>/dev/null || echo "(absent)"
+          d=/var/tmp/slim-ab-cni
+          sudo mkdir -p "$d/net.d" "$d/ipam"
+          printf '%s\n' '{"cniVersion": "1.0.0", "name": "slim-ab", "plugins": [' \
+            '{"type": "ptp", "ipMasq": true, "ipam": {"type": "host-local", "dataDir": "'"$d"'/ipam",' \
+            ' "ranges": [[{"subnet": "10.244.0.0/24", "gateway": "10.244.0.1"}]], "routes": [{"dst": "0.0.0.0/0"}]}},' \
+            '{"type": "portmap", "capabilities": {"portMappings": true}, "snat": true}]}' \
+            | sudo tee "$d/net.d/10-slim-ab.conflist"
+          python3 -m json.tool "$d/net.d/10-slim-ab.conflist" >/dev/null
+          sudo sysctl -qw net.ipv4.ip_forward=1
+
       - uses: actions/download-artifact@v4
         with:
           pattern: bin-*
@@ -185,6 +201,7 @@ jobs:
           done
           rc=0
           sudo python3 tools/slim-ab/bench.py "${args[@]}" --rounds "$ROUNDS" \
+            --server-arg=--cni-conf-dir=/var/tmp/slim-ab-cni/net.d --server-arg=--pod-cidr=10.244.0.0/16 \
             --out slim-ab-results.json --summary slim-ab-summary.md --logdir slim-ab-logs || rc=$?
           sudo chown -R "$(id -u):$(id -g)" slim-ab-results.json slim-ab-summary.md slim-ab-logs || true
           {
