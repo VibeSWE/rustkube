@@ -2966,15 +2966,114 @@ class MulticallArtifactTests(TmpCase):
         self.assertEqual((split["layout"], split["gates"]["inventory"]["budgets"]["agent"]["status"]), ("split", "applies"))
 
     def test_single_exe_is_held_to_the_full_not_the_agent_budget(self) -> None:
+        # Measured against the FULL reference (informational since the 2026-12-08 size-cap removal), never the agent one.
         bin_dir = make_multicall(self.tmp)
         with open(bin_dir / "rustkube", "r+b") as f:
             f.truncate(qa.CI_TIER1_AGENT_LIMIT_BYTES + 1)
         rep = qa.qualify(opts(bin_dir), runner=version_runner())
-        self.assertNotIn("over-budget", report_codes(rep))
+        self.assertEqual((rep["verdict"], rep["failures"]), ("PARTIAL-PASS", []))
+        entry = rep["gates"]["inventory"]["binaries"]["rustkube"]
+        self.assertEqual((entry["size_status"], entry["over_reference_budget"]), ("informational", False))
+        self.assertIs(rep["gates"]["inventory"]["budgets"]["full"]["over_reference_budget"], False)
         with open(bin_dir / "rustkube", "r+b") as f:
             f.truncate(qa.CI_TIER1_FULL_LIMIT_BYTES + 1)
         rep = qa.qualify(opts(bin_dir), runner=version_runner())
-        self.assertIn(("over-budget", "rustkube"), {(f["code"], f["binary"]) for f in rep["failures"]})
+        self.assertNotIn("over-budget", report_codes(rep))
+        self.assertIs(rep["gates"]["inventory"]["binaries"]["rustkube"]["over_reference_budget"], True)
+
+    def test_multicall_size_is_informational_but_still_fully_elf_checked(self) -> None:
+        # rc2: rustkube 52386496 B (49.96 MiB) > 48 MiB. Past the old budget+1MiB hash-and-skip threshold the exe
+        # must STILL be read, staged and ELF-checked; its size is reported, never a failure.
+        self.assertEqual((qa.MULTICALL_SPEC.size_gate, qa.MAX_INFORMATIONAL_READ_BYTES), (False, 256 * qa.MIB))
+        size = qa.CI_TIER1_FULL_LIMIT_BYTES + 2 * qa.MIB
+        bin_dir = make_multicall(self.sub("ok"))
+        with open(bin_dir / "rustkube", "r+b") as f:
+            f.truncate(size)
+        rep = qa.qualify(opts(bin_dir), runner=version_runner())
+        self.assertEqual((rep["verdict"], rep["failures"]), ("PARTIAL-PASS", []))
+        inv = rep["gates"]["inventory"]
+        self.assertEqual(inv["status"], "pass")
+        entry = inv["binaries"]["rustkube"]
+        self.assertEqual((entry["size_bytes"], entry["size_status"], entry["size_reason"], entry["over_reference_budget"]),
+                         (size, "informational", qa.SIZE_INFORMATIONAL_REASON, True))
+        self.assertEqual(inv["budgets"]["full"],
+                         {"limit_bytes": qa.CI_TIER1_FULL_LIMIT_BYTES, "status": "informational",
+                          "reason": qa.SIZE_INFORMATIONAL_REASON, "applies_to": ["rustkube"],
+                          "size_bytes": {"rustkube": size}, "over_reference_budget": True})
+        self.assertEqual((rep["budgets"]["full_status"], rep["budgets"]["full_reason"]),
+                         ("informational", qa.SIZE_INFORMATIONAL_REASON))
+        self.assertEqual(rep["gates"]["elf"]["binaries"]["rustkube"]["pie"], True)
+        # Not skipped: a non-ELF file of the same size still fails elf-parse (and nothing size-related).
+        bad = make_multicall(self.sub("bad"), exe=b"\x7fNOTANELF")
+        with open(bad / "rustkube", "r+b") as f:
+            f.truncate(size)
+        rep = qa.qualify(opts(bad), runner=version_runner())
+        codes = {(f["code"], f["binary"]) for f in rep["failures"]}
+        self.assertIn(("elf-parse", "rustkube"), codes)
+        self.assertFalse({"over-budget", "too-large-to-qualify"} & report_codes(rep), codes)
+        self.assertEqual(rep["gates"]["inventory"]["binaries"]["rustkube"]["sha256"],
+                         hashlib.sha256((b"\x7fNOTANELF").ljust(size, b"\0")).hexdigest())
+
+    def test_multicall_above_the_sanity_read_cap_is_too_large_to_qualify(self) -> None:
+        bin_dir = make_multicall(self.tmp)
+        with open(bin_dir / "rustkube", "r+b") as f:
+            f.truncate(2 * qa.MIB + 1)
+        with mock.patch.object(qa, "MAX_INFORMATIONAL_READ_BYTES", 2 * qa.MIB):
+            rep = qa.qualify(opts(bin_dir), runner=version_runner())
+        self.assertEqual(rep["verdict"], "FAIL")
+        codes = report_codes(rep)
+        self.assertIn(("too-large-to-qualify", "rustkube"), {(f["code"], f["binary"]) for f in rep["failures"]})
+        self.assertNotIn("over-budget", codes)
+        self.assertEqual(rep["gates"]["inventory"]["status"], "fail")
+        # Refused BEFORE reading it into memory: hashed only, never staged or ELF-parsed.
+        self.assertIn("sha256", rep["gates"]["inventory"]["binaries"]["rustkube"])
+        self.assertNotIn("rustkube", rep["gates"]["elf"].get("binaries", {}))
+        with mock.patch.object(qa, "MAX_INFORMATIONAL_READ_BYTES", 2 * qa.MIB + 1):  # at the cap: read + checked
+            rep = qa.qualify(opts(bin_dir), runner=version_runner())
+        self.assertEqual((rep["verdict"], rep["failures"]), ("PARTIAL-PASS", []))
+
+    def test_growth_between_fstat_and_read_is_rechecked(self) -> None:
+        real = qa._read_all_fd
+
+        def grow(target: str, by: int):  # type: ignore[no-untyped-def]
+            def read(fd: int) -> bytes:
+                data = real(fd)
+                return data + b"\0" * by if os.readlink(f"/proc/self/fd/{fd}").endswith("/" + target) else data
+            return read
+
+        split = make_artifact(self.sub("split"))
+        with open(split / "rustkube-anchor", "r+b") as f:
+            f.truncate(qa.CI_TIER1_AGENT_LIMIT_BYTES)
+        with mock.patch.object(qa, "_read_all_fd", grow("rustkube-anchor", 1)):
+            rep = qa.qualify(opts(split), runner=version_runner())
+        self.assertIn(("over-budget", "rustkube-anchor"), {(f["code"], f["binary"]) for f in rep["failures"]})
+        multi = make_multicall(self.sub("multi"))
+        with open(multi / "rustkube", "r+b") as f:
+            f.truncate(qa.MIB)
+        with mock.patch.object(qa, "MAX_INFORMATIONAL_READ_BYTES", qa.MIB), \
+                mock.patch.object(qa, "_read_all_fd", grow("rustkube", 1)):
+            rep = qa.qualify(opts(multi), runner=version_runner())
+        self.assertEqual({(f["code"], f["binary"]) for f in rep["failures"] if f["gate"] == "inventory"},
+                         {("too-large-to-qualify", "rustkube")})
+        entry = rep["gates"]["inventory"]["binaries"]["rustkube"]
+        self.assertEqual((entry["size_bytes"], entry["over_reference_budget"]), (qa.MIB + 1, False))
+
+    def test_split_layout_size_is_still_a_gate(self) -> None:
+        # The rc1-style 5-binary layout is unchanged: over budget fails, and past budget+1MiB it is hashed, not read.
+        for spec in qa.REQUIRED_BINARIES:
+            self.assertTrue(spec.size_gate, spec.name)
+        bin_dir = make_artifact(self.tmp)
+        with open(bin_dir / qa.SERVER_BINARY, "r+b") as f:
+            f.truncate(qa.CI_TIER1_FULL_LIMIT_BYTES + 2 * qa.MIB)
+        rep = qa.qualify(opts(bin_dir), runner=version_runner())
+        self.assertEqual(rep["layout"], "split")
+        self.assertIn(("over-budget", qa.SERVER_BINARY), {(f["code"], f["binary"]) for f in rep["failures"]})
+        self.assertNotIn("too-large-to-qualify", report_codes(rep))
+        inv = rep["gates"]["inventory"]
+        self.assertEqual((inv["status"], inv["binaries"][qa.SERVER_BINARY]["size_status"]), ("fail", "gate"))
+        self.assertNotIn("over_reference_budget", inv["binaries"][qa.SERVER_BINARY])
+        self.assertEqual((inv["budgets"]["full"]["status"], rep["budgets"]["full_status"]), ("applies", "applies"))
+        self.assertNotIn(qa.SERVER_BINARY, rep["gates"]["elf"].get("binaries", {}))
 
     def test_server_version_is_checked_through_the_alias_role(self) -> None:
         bin_dir = make_multicall(self.tmp)

@@ -10,8 +10,11 @@ smoke-only `--bin-dir`) and fails closed unless every gate passes:
                    regular non-symlink executable ELF, stripped, and within the
                    `scripts/ci-tier1.sh` size budget (48 MiB full server / 25 MiB agent; user decision 2026-12-08).
                    Multicall layout (RC manifest `multicall_aliases`, or without --rc a
-                   rustkube-server-single symlink): ONE `rustkube` ELF held to the 48 MiB
-                   full-server budget (the agent budget is reported `not-applicable`: no
+                   rustkube-server-single symlink): ONE `rustkube` ELF whose size is
+                   INFORMATIONAL against the 48 MiB full-server reference (user decision
+                   2026-12-08: size cap removed for now; it is still fully read, staged and
+                   ELF-checked up to a 256 MiB sanity cap, above which it fails
+                   `too-large-to-qualify`); the agent budget is reported `not-applicable` (no
                    separate file). Every alias present must be declared and a symlink to
                    exactly `rustkube` (tarball: the only accepted link member); any other
                    link fails. Aliases are not in SHA256SUMS. `--version` runs for the
@@ -113,6 +116,10 @@ class BinarySpec:
     # Regex for the single `--version` stdout line; group(1) = crate version.
     # None means the binary has no `--version` contract and is never executed.
     version_re: str | None = None
+    # False: size is reported against budget_bytes but never fails the inventory gate (multicall exe, see
+    # SIZE_INFORMATIONAL_REASON); the binary is still fully read, staged and ELF-checked up to
+    # MAX_INFORMATIONAL_READ_BYTES.
+    size_gate: bool = True
 
 
 _SEMVER = r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?(?:\+[0-9A-Za-z.]+)?)"
@@ -139,12 +146,20 @@ SERVER_BINARY = "rustkube-server-single"
 # aliases (symlinks to exactly `rustkube`, never separate files). test_unit.py guards drift against rc.py.
 MULTICALL_EXE = "rustkube"
 MULTICALL_ALIASES: tuple[str, ...] = ("rustkube-server-single", "rustkube-anchor", "rustkube-rt", "rustkube-launch")
-# The multicall exe IS the server, so the "full server <= 48 MiB" budget applies to it. The "agent <= 25 MiB" budget
-# has no separate file to apply to: reported not-applicable with this reason, never silently passed.
-MULTICALL_SPEC = BinarySpec(MULTICALL_EXE, CI_TIER1_FULL_LIMIT_BYTES, "full", rf"^rustkube {_SEMVER}$")
+# The multicall exe IS the server, so it is measured against the "full server <= 48 MiB" reference, but (user decision
+# 2026-12-08, size cap removed for now) that is INFORMATIONAL, not a gate. The "agent <= 25 MiB" budget has no
+# separate file to apply to: reported not-applicable with this reason, never silently passed.
+MULTICALL_SPEC = BinarySpec(MULTICALL_EXE, CI_TIER1_FULL_LIMIT_BYTES, "full", rf"^rustkube {_SEMVER}$", size_gate=False)
+SIZE_INFORMATIONAL_REASON = (
+    "user decision 2026-12-08: binary size cap removed for now; multicall exe size reported informational "
+    "against the 48 MiB reference (not a gate)"
+)
+# Sanity read cap for size_gate=False binaries: below it the file is fully read, staged and ELF-checked exactly like
+# an in-budget binary; above it qualification refuses (`too-large-to-qualify`) instead of reading it into memory.
+MAX_INFORMATIONAL_READ_BYTES = 256 * MIB
 AGENT_BUDGET_NA_REASON = (
     "multicall artifact: the agent roles (agent, anchor, rt, launch) are argv[0] roles of the single rustkube exe, "
-    "which is held to the full-server budget; there is no separate agent file"
+    "which is measured (informationally) against the full-server reference; there is no separate agent file"
 )
 SMOKE_ROLES = ("server", "anchor", "rt", "launch")
 ROLES_NOT_STARTED_REASON = (
@@ -3516,9 +3531,19 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
                 if size == 0:
                     inv_fail("empty-binary", f"{p} is empty")
                     continue
-                if size > spec.budget_bytes:
-                    inv_fail("over-budget", f"{spec.name} {size} bytes > {spec.tier} budget {spec.budget_bytes} bytes")
-                if size > spec.budget_bytes + MIB:
+                if spec.size_gate:
+                    entry["size_status"] = "gate"
+                    if size > spec.budget_bytes:
+                        inv_fail("over-budget", f"{spec.name} {size} bytes > {spec.tier} budget {spec.budget_bytes} bytes")
+                    read_cap = spec.budget_bytes + MIB
+                else:
+                    entry.update(size_status="informational", size_reason=SIZE_INFORMATIONAL_REASON,
+                                 over_reference_budget=size > spec.budget_bytes)
+                    read_cap = MAX_INFORMATIONAL_READ_BYTES
+                if size > read_cap:
+                    if not spec.size_gate:
+                        inv_fail("too-large-to-qualify",
+                                 f"{spec.name} {size} bytes > sanity read cap {MAX_INFORMATIONAL_READ_BYTES} bytes")
                     digests[spec.name] = _sha256_fd(fd)
                     entry["sha256"] = digests[spec.name]
                     continue
@@ -3531,8 +3556,14 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
             if actual_size == 0:
                 inv_fail("empty-binary", f"{p} is empty")
                 continue
-            if actual_size > spec.budget_bytes and size <= spec.budget_bytes:
-                inv_fail("over-budget", f"{spec.name} {actual_size} bytes > {spec.tier} budget {spec.budget_bytes} bytes")
+            if spec.size_gate:
+                if actual_size > spec.budget_bytes and size <= spec.budget_bytes:
+                    inv_fail("over-budget", f"{spec.name} {actual_size} bytes > {spec.tier} budget {spec.budget_bytes} bytes")
+            else:
+                entry["over_reference_budget"] = actual_size > spec.budget_bytes
+                if actual_size > MAX_INFORMATIONAL_READ_BYTES:  # grew past the sanity cap after fstat
+                    inv_fail("too-large-to-qualify",
+                             f"{spec.name} {actual_size} bytes > sanity read cap {MAX_INFORMATIONAL_READ_BYTES} bytes")
             digests[spec.name] = hashlib.sha256(data).hexdigest()
             entry["sha256"] = digests[spec.name]
             try:
@@ -3549,6 +3580,19 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
             "agent": {"limit_bytes": CI_TIER1_AGENT_LIMIT_BYTES, "status": "applies",
                       "applies_to": [s.name for s in specs if s.tier == "agent"]},
         }
+        info_full = [s for s in specs if s.tier == "full" and not s.size_gate]
+        if info_full:
+            sizes = {s.name: inventory[s.name].get("size_bytes") for s in info_full}
+            budgets_rec["full"] = {
+                "limit_bytes": CI_TIER1_FULL_LIMIT_BYTES, "status": "informational",
+                "reason": SIZE_INFORMATIONAL_REASON, "applies_to": [s.name for s in info_full],
+                "size_bytes": sizes,
+                "over_reference_budget": any(isinstance(v, int) and v > CI_TIER1_FULL_LIMIT_BYTES
+                                             for v in sizes.values()),
+            }
+        report["budgets"]["full_status"] = budgets_rec["full"]["status"]
+        if info_full:
+            report["budgets"]["full_reason"] = SIZE_INFORMATIONAL_REASON
         if layout == "multicall":
             aliases_ok, alias_problems = check_aliases(bin_dir, declared_aliases)
             for code, detail, name in alias_problems:
