@@ -1663,7 +1663,62 @@ fn cli_export_publication_is_locked_prepared_and_recoverable() {
     fs::remove_file(&odd_man).unwrap();
     let r = export(&odd, &secretbox, None);
     assert_eq!(r.code, 4, "different content stdout={}", r.stdout);
-    assert!(r.stdout.contains("partial publication"), "{}", r.stdout);
+    assert!(r.stdout.contains("interrupted publication"), "{}", r.stdout);
+    let mut args = secretbox.clone();
+    args.push("--force");
+    assert_eq!(export(&odd, &args, None).code, 0);
+    verify(&odd, None);
+    // F-145 (Astra rc4): an ENCRYPTED database link without its manifest. A
+    // same-input retry re-encrypts (fresh nonces) and is refused, naming the
+    // recovery; `verify-export --finish-publication` verifies the published
+    // generation and adds only the manifest link: same generation, same bytes.
+    fs::remove_file(&odd_man).unwrap();
+    let odd_d = root.join("odd.db.d");
+    let held = generations(&odd_d);
+    let db_before = fs::read(&odd).unwrap();
+    let r = export(&odd, &secretbox, None);
+    assert_eq!(r.code, 4, "encrypted retry stdout={}", r.stdout);
+    assert!(r.stdout.contains("--finish-publication"), "{}", r.stdout);
+    let fin = bin(
+        &[
+            "migrate",
+            "verify-export",
+            s(&odd),
+            "--finish-publication",
+            "-o",
+            "json",
+        ],
+        None,
+    );
+    assert_eq!(
+        fin.code, 0,
+        "finish stdout={} stderr={}",
+        fin.stdout, fin.stderr
+    );
+    assert!(fs::read_link(&odd_man).is_ok(), "manifest link installed");
+    assert_eq!(generations(&odd_d), held, "nothing re-exported");
+    assert_eq!(
+        fs::read(&odd).unwrap(),
+        db_before,
+        "database bytes unchanged"
+    );
+    verify(&odd, None);
+    // Finishing a complete pair only verifies it; a foreign manifest file is
+    // never replaced.
+    let again = bin(
+        &["migrate", "verify-export", s(&odd), "--finish-publication"],
+        None,
+    );
+    assert_eq!(again.code, 0, "{}", again.stdout);
+    fs::remove_file(&odd_man).unwrap();
+    fs::write(&odd_man, b"{}").unwrap();
+    let foreign = bin(
+        &["migrate", "verify-export", s(&odd), "--finish-publication"],
+        None,
+    );
+    assert_eq!(foreign.code, 4, "{}", foreign.stdout);
+    assert_eq!(fs::read(&odd_man).unwrap(), b"{}");
+    fs::remove_file(&odd_man).unwrap();
     let mut args = secretbox.clone();
     args.push("--force");
     assert_eq!(export(&odd, &args, None).code, 0);

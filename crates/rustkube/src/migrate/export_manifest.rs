@@ -192,8 +192,9 @@ pub struct VerifiedExport {
     pub compacted_rev: u64,
     /// Count of `/registry/secrets/` keys verified against the expected prefix.
     pub secret_count: usize,
-    /// F-129: why a publication pruned no old generations (its `current` could
-    /// not be confirmed); the published pair itself verified. Always `None`
+    /// F-129/F-147: why the cleanup after a publication is incomplete (its
+    /// `current` could not be confirmed, or named stale entries could not be
+    /// removed); the published pair itself verified. Always `None`
     /// from [`verify_export_files`] / [`verify_export_bytes`].
     pub prune_error: Option<String>,
 }
@@ -727,8 +728,13 @@ impl Layout {
             Error::new(
                 ErrorKind::Refused,
                 format!(
-                    "output `{}` is a partial publication of different content (pass --force to replace)",
-                    partial_dest.display()
+                    "output `{}` is an interrupted publication of different content: keep it as is \
+                     with `rustkube migrate verify-export {} --manifest {} --finish-publication` \
+                     (verifies and finishes it, nothing re-exported), or pass --force to replace it \
+                     with this export",
+                    partial_dest.display(),
+                    self.links[0].0.display(),
+                    self.links[1].0.display()
                 ),
             )
         };
@@ -1002,6 +1008,31 @@ impl Publication<'_> {
 /// `keep`; an unreadable or different `current` (or an unlistable root) is
 /// returned instead, and every generation stays.
 pub(crate) fn prune(root: &Path, keep: &str) -> Result<(), String> {
+    prune_with(root, keep, remove_stale)
+}
+
+/// Removes one stale entry by its own type (a directory tree, or a file or
+/// symlink); one that is already gone counts as removed (F-147).
+pub(crate) fn remove_stale(path: &Path) -> io::Result<()> {
+    let res = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match res {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// [`prune`] with the entry remover injected (tests). F-147: every entry that
+/// could not be listed or removed is named in the returned error; the
+/// verified generation is never touched.
+pub(crate) fn prune_with(
+    root: &Path,
+    keep: &str,
+    remove: impl Fn(&Path) -> io::Result<()>,
+) -> Result<(), String> {
     let cur = root.join(CURRENT);
     match fs::read_link(&cur) {
         Ok(t) if t == Path::new(keep) => {}
@@ -1021,15 +1052,91 @@ pub(crate) fn prune(root: &Path, keep: &str) -> Result<(), String> {
     }
     let entries = fs::read_dir(root)
         .map_err(|e| format!("list `{}`: {e}: old generations kept", root.display()))?;
-    for e in entries.flatten() {
-        let name = e.file_name();
+    let mut failed = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                failed.push(format!("an entry of `{}`: {e}", root.display()));
+                continue;
+            }
+        };
+        let name = entry.file_name();
         let stale = name.to_str().is_some_and(|n| {
             (n.starts_with("gen-") && n != keep) || n.starts_with(".rk-export-link-")
         });
-        if stale {
-            drop(fs::remove_dir_all(e.path()));
-            drop(fs::remove_file(e.path()));
+        if !stale {
+            continue;
+        }
+        if let Err(e) = remove(&entry.path()) {
+            failed.push(format!("`{}`: {e}", entry.path().display()));
         }
     }
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not remove {} stale entr{} ({}); the verified `{keep}` is kept",
+            failed.len(),
+            if failed.len() == 1 { "y" } else { "ies" },
+            failed.join("; ")
+        ))
+    }
+}
+
+/// F-145 (Astra rc4): finishes an interrupted publication AS IS, without
+/// re-exporting (so an encrypted generation is never re-encrypted or
+/// replaced). Under the publisher lock: `out` must be this layout's own
+/// database link; when the `manifest` link is missing, the generation
+/// `current` names is verified from its own files and only then is the
+/// manifest link installed (never over an existing file). An already
+/// complete pair is just verified. Returns the verification of the finished
+/// pair.
+///
+/// # Errors
+///
+/// [`ErrorKind::Refused`] when `out` is not this layout's database link, the
+/// manifest path holds something else, or `current` names no generation;
+/// the verification errors of [`verify_export_files`].
+pub fn finish_publication(out: &Path, manifest: &Path) -> Result<VerifiedExport, Error> {
+    let layout = Layout::new(out, manifest)?;
+    let refuse = |why: String| Error::new(ErrorKind::Refused, why);
+    if !fs::symlink_metadata(&layout.root).is_ok_and(|m| m.is_dir()) {
+        return Err(refuse(format!(
+            "`{}` is not an export publication directory: nothing to finish",
+            layout.root.display()
+        )));
+    }
+    let _lock = lock_root(&layout.root)?;
+    let [(out, out_target), (man, man_target)] = &layout.links;
+    if fs::read_link(out).ok().as_ref() != Some(out_target) {
+        return Err(refuse(format!(
+            "`{}` is not this publication's database link (`{}`): nothing to finish",
+            out.display(),
+            out_target.display()
+        )));
+    }
+    if fs::symlink_metadata(man).is_ok() {
+        if fs::read_link(man).ok().as_ref() != Some(man_target) {
+            return Err(refuse(format!(
+                "`{}` exists and is not this publication's manifest link (`{}`)",
+                man.display(),
+                man_target.display()
+            )));
+        }
+    } else {
+        let cur = layout.root.join(CURRENT);
+        let generation = fs::read_link(&cur)
+            .ok()
+            .and_then(|g| {
+                g.to_str()
+                    .filter(|g| g.starts_with("gen-") && !g.contains('/'))
+                    .map(str::to_owned)
+            })
+            .ok_or_else(|| refuse(format!("`{}` names no generation", cur.display())))?;
+        let gen_dir = layout.root.join(generation);
+        verify_export_files(&gen_dir.join(GEN_SNAPSHOT), &gen_dir.join(GEN_MANIFEST))?;
+        place_symlink(man, man_target, false)?;
+    }
+    verify_export_files(out, man)
 }
