@@ -3007,6 +3007,33 @@ fn rollback_spawn(
     }
 }
 
+/// F-127: the just-spawned anchor could not be recorded durably. It is
+/// stopped again with its whole group (confirmed), its anchor record is
+/// removed, and [`rollback_spawn`] releases the subtree and recovery record.
+/// Returns the actionable startup error.
+fn rollback_unrecorded(
+    anchor: &mut Child,
+    anchor_pid: i32,
+    cgroup: &OwnedCgroup,
+    run: &RunDir,
+    why: &ServerError,
+) -> ServerError {
+    let stopped = stop_unpinned_anchor(anchor, anchor_pid, KILL_CONFIRM);
+    let unrecorded = run.unlink(ANCHOR_STATE_FILE);
+    let e = err_server(format!(
+        "record the managed runtime for adoption: {why}; without a durable record a later \
+         restart could not adopt it and would refuse its live rt.sock, so the runtime just \
+         started was stopped again. Check that {} is writable and its filesystem healthy \
+         (dmesg), then start the server again",
+        run.path.display()
+    ));
+    let e = match unrecorded {
+        Ok(()) => e,
+        Err(u) => err_server(format!("{e}; {u}")),
+    };
+    rollback_spawn(cgroup, run, stopped, e)
+}
+
 impl ManagedRuntime {
     /// Pins the run dir and takes the run-dir lock. When a previous instance
     /// of this run dir left its runtime running (it detached, crashed, or
@@ -3157,20 +3184,13 @@ impl ManagedRuntime {
         // startup fails.
         if let Err(e) = write_anchor_record(&run, &cgroup, &anchor_fd) {
             drop(anchor_fd);
-            let stopped = stop_unpinned_anchor(&mut anchor, anchor_pid, KILL_CONFIRM);
-            let unrecorded = run.unlink(ANCHOR_STATE_FILE);
-            let e = err_server(format!(
-                "record the managed runtime for adoption: {e}; without a durable record a \
-                 later restart could not adopt it and would refuse its live rt.sock, so the \
-                 runtime just started was stopped again. Check that {} is writable and its \
-                 filesystem healthy (dmesg), then start the server again",
-                run.path.display()
+            return Err(rollback_unrecorded(
+                &mut anchor,
+                anchor_pid,
+                &cgroup,
+                &run,
+                &e,
             ));
-            let e = match unrecorded {
-                Ok(()) => e,
-                Err(u) => err_server(format!("{e}; {u}")),
-            };
-            return Err(rollback_spawn(&cgroup, &run, stopped, e));
         }
         let recovery = (!notes.is_empty()).then(|| notes.join("; "));
         Ok(Self {
@@ -6360,7 +6380,7 @@ mod tests {
             }),
             ("peer exited between connect and pidfd", |c| c.rt = None),
             ("rt command line unreadable", |c| {
-                c.rt_args = Evidence::Unknown
+                c.rt_args = Evidence::Unknown;
             }),
             ("owned subtree could not be opened", |c| {
                 c.subtree = Evidence::Unknown;
