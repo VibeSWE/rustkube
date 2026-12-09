@@ -1149,3 +1149,48 @@ fn publish_fault_hook_needs_the_test_feature() {
     assert_eq!(PublishStage::parse_hook(true, Some("bogus")), None);
     assert_eq!(PublishStage::parse_hook(true, None), None);
 }
+
+/// F-147 (Astra rc4): pruning names every stale entry it could not remove,
+/// removes the others, treats an already-removed entry as removed and never
+/// touches the verified generation.
+#[test]
+fn prune_names_failed_entries_and_is_idempotent() {
+    use crate::migrate::export_manifest::{prune_with, remove_stale};
+
+    let root = std::env::temp_dir().join(format!("rk-f147-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    for g in ["gen-a", "gen-b", "gen-c"] {
+        std::fs::create_dir_all(root.join(g)).unwrap();
+        std::fs::write(root.join(g).join("snapshot.db"), b"x").unwrap();
+    }
+    std::fs::write(root.join(".rk-export-link-x.tmp"), b"").unwrap();
+    std::os::unix::fs::symlink("gen-b", root.join("current")).unwrap();
+
+    let err = prune_with(&root, "gen-b", |p| {
+        if p.ends_with("gen-a") {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        } else {
+            remove_stale(p)
+        }
+    })
+    .unwrap_err();
+    assert!(
+        err.contains("gen-a") && err.contains("1 stale entry"),
+        "{err}"
+    );
+    assert!(err.contains("`gen-b` is kept"), "{err}");
+    assert!(root.join("gen-a").is_dir(), "failed entry still there");
+    assert!(!root.join("gen-c").exists() && !root.join(".rk-export-link-x.tmp").exists());
+    assert!(
+        root.join("gen-b").join("snapshot.db").is_file(),
+        "verified generation kept"
+    );
+
+    // Already gone counts as removed; a dangling symlink is removed as a link.
+    remove_stale(&root.join("gen-zzz")).unwrap();
+    std::os::unix::fs::symlink("nowhere", root.join(".rk-export-link-y.tmp")).unwrap();
+    crate::migrate::export_manifest::prune(&root, "gen-b").unwrap();
+    assert!(!root.join("gen-a").exists() && !root.join(".rk-export-link-y.tmp").exists());
+    assert!(root.join("gen-b").is_dir());
+    std::fs::remove_dir_all(&root).unwrap();
+}

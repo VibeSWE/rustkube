@@ -16,7 +16,8 @@ use super::export::{
     read_k3s_bootstrap_keys, read_rksnap,
 };
 use super::export_manifest::{
-    VerifiedExport, default_manifest_path, verify_export_files, write_export_files,
+    VerifiedExport, default_manifest_path, finish_publication, verify_export_files,
+    write_export_files,
 };
 use super::export_secrets::{K3sEncryptionConfig, K3sSecretTarget, KeyEncoding, SecretPipeline};
 
@@ -24,7 +25,7 @@ use super::export_secrets::{K3sEncryptionConfig, K3sSecretTarget, KeyEncoding, S
 pub const EXPORT_USAGE: &str = "\
 usage:
   rustkube migrate export-snapshot <RKSNAP> [--out FILE] [flags]
-  rustkube migrate verify-export   <SNAPSHOT> [--manifest FILE] [-o text|json]
+  rustkube migrate verify-export   <SNAPSHOT> [--manifest FILE] [--finish-publication] [-o text|json]
 
   export-snapshot converts a verified RustKube RKSNAP archive into a K3s-restorable
   etcd v3 bbolt snapshot (with 32-byte SHA-256 trailer) plus a sidecar integrity
@@ -65,14 +66,21 @@ usage:
   the new complete pair, stays published; nothing half-written is ever named
   by <FILE>. Re-run the same command. A run interrupted before <FILE> was
   linked never exposed a database, so a plain retry finishes it even though
-  encrypted output differs on every run (fresh nonces); only a database link
-  whose manifest link is missing needs identical content or --force. Run
-  verify-export on the result before handing it to K3s. One export per
+  encrypted output differs on every run (fresh nonces). A database link whose
+  manifest link is missing (e.g. left by an older release) is finished by an
+  identical retry; otherwise keep it as is with `verify-export <FILE>
+  [--manifest M] --finish-publication` (verifies the published generation, then
+  adds only the manifest link; nothing is re-exported or re-encrypted), or
+  replace it with --force. Run verify-export on the result before handing it
+  to K3s. One export per
   destination at a time (a second one is refused, exit 4).
 
   verify-export runs the restore-prep integrity check (manifest schema + exported_keys,
   byte length, whole-file SHA-256, 32-byte bbolt trailer, bbolt structure, live key
   count, revisions, Secrets and encrypted-resource prefixes, Event leases) before passing <SNAPSHOT> to K3s cluster-reset.
+      --finish-publication          finish an interrupted publication as is: verify the generation
+                                    <SNAPSHOT> links to, then add the missing manifest link (under the
+                                    publisher lock; never replaces a file, never re-exports)
 
 exit codes: 0 ok, 1 I/O, 2 usage, 3 corrupt, 4 refused, 5 unsupported, 6 rejected
 ";
@@ -95,7 +103,10 @@ const EXPORT_SPEC: Spec = &[
     ("--skip-rejects", &[], false),
 ];
 
-const VERIFY_SPEC: Spec = &[("--manifest", &[], true)];
+const VERIFY_SPEC: Spec = &[
+    ("--manifest", &[], true),
+    ("--finish-publication", &[], false),
+];
 
 struct ExportCliOpts {
     rksnap: PathBuf,
@@ -484,7 +495,7 @@ pub fn run_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
             if let Some(why) = &run.3 {
                 drop(writeln!(
                     err,
-                    "rustkube migrate export-snapshot: warning: the export is published and verified, but no old generation was pruned: {why}"
+                    "rustkube migrate export-snapshot: warning: the export is published and verified, but cleanup is incomplete: {why}"
                 ));
             }
             if run.2 == SRC_CONFIG_DEFAULT {
@@ -542,7 +553,12 @@ pub fn run_verify_export(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
         }
         None => default_manifest_path(&snap),
     };
-    match verify_export_files(&snap, &manifest) {
+    let res = if parsed.has("--finish-publication") {
+        finish_publication(&snap, &manifest)
+    } else {
+        verify_export_files(&snap, &manifest)
+    };
+    match res {
         Ok(v) => print_verify_ok(out, &snap, &manifest, &v, parsed.json).map_or(1, |()| 0),
         Err(e) => print_cli_error(out, err, "verify-export", &e, parsed.json),
     }
