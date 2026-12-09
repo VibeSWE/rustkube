@@ -369,6 +369,32 @@ fn server_managed_api_service(a: &APIService) -> Option<&'static str> {
     }
 }
 
+/// F-099: the one StorageClass the export leaves out: the server's own
+/// built-in `local-csi` class (provisioner `local.csi.rustkube.io`) exactly as
+/// bootstrap creates it (no labels or annotations, no parameters, mount
+/// options, expansion or topologies, the built-in reclaim and binding modes).
+/// RustKube re-creates it on its next boot. Every other class, including a
+/// user-created or administrator-edited one for the same provisioner, is user
+/// data K3s cannot reconstruct (UID, parameters, reclaim and binding policy),
+/// so it is exported as stored: K3s stores a class whose driver it lacks.
+fn server_managed_storage_class(sc: &StorageClass) -> Option<&'static str> {
+    let builtin = rustkube_server_single::csi_provisioner::default_storage_classes()
+        .into_iter()
+        .find(|b| b.provisioner == LOCAL_CSI_DRIVER)?;
+    let m = &sc.metadata;
+    let pristine = m.name == builtin.metadata.name
+        && sc.provisioner == builtin.provisioner
+        && m.labels.as_ref().is_none_or(BTreeMap::is_empty)
+        && m.annotations.as_ref().is_none_or(BTreeMap::is_empty)
+        && sc.parameters.as_ref().is_none_or(BTreeMap::is_empty)
+        && sc.mount_options.is_empty()
+        && sc.allowed_topologies.is_empty()
+        && sc.allow_volume_expansion.is_none_or(|e| !e)
+        && sc.reclaim_policy == builtin.reclaim_policy
+        && sc.volume_binding_mode == builtin.volume_binding_mode;
+    pristine.then_some("server-managed built-in local-csi StorageClass (re-created by RustKube)")
+}
+
 struct ExportPlanner<'p> {
     secret_policy: &'p mut SecretPolicy,
     crds: BTreeMap<(String, String), Result<CompiledCrd, String>>,
@@ -737,11 +763,8 @@ impl ExportPlanner<'_> {
             },
             ResourceId::StorageClasses => match decode_typed::<StorageClass>(&kv.value) {
                 Ok((sc, d)) => {
-                    if sc.provisioner == LOCAL_CSI_DRIVER {
-                        self.skip(
-                            key,
-                            "StorageClass uses RustKube-only local.csi.rustkube.io provisioner",
-                        );
+                    if let Some(reason) = server_managed_storage_class(&sc) {
+                        self.skip(key, reason);
                         return None;
                     }
                     if let Err(e) = check_meta(&d.meta, ns, name) {

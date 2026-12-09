@@ -26,7 +26,7 @@ use rk_api_core::{
 };
 use rk_api_meta::{ObjectMeta, OwnerReference, TypeMeta};
 use rk_apiserver::ApiKind;
-use rk_apiserver::kind::types::CustomResourceDefinition;
+use rk_apiserver::kind::types::{CustomResourceDefinition, StorageClass};
 use rk_raft_store::{RaftConfig, RaftStore};
 use rk_store_api::{TxnOutcome, TxnRequest};
 use rk_wal::LinuxStoreConfig;
@@ -1308,4 +1308,173 @@ fn cli_export_requires_fence_rev_covered_by_the_snapshot() {
         let v = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
         assert_eq!(v.code, 0, "{name}: verify stdout={}", v.stdout);
     }
+}
+
+fn storage_class(name: &str, uid: &str, edit: impl FnOnce(&mut StorageClass)) -> StorageClass {
+    let mut sc = StorageClass {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            uid: uid.to_owned(),
+            ..ObjectMeta::default()
+        },
+        provisioner: "local.csi.rustkube.io".to_owned(),
+        reclaim_policy: Some("Delete".to_owned()),
+        volume_binding_mode: Some("WaitForFirstConsumer".to_owned()),
+        ..StorageClass::default()
+    };
+    edit(&mut sc);
+    sc
+}
+
+/// F-099 (Astra rc2 #2): a user-created `local.csi.rustkube.io` class (UID,
+/// annotation, parameters, Retain, expansion) and an administrator-edited
+/// built-in `local-csi` survive a strict export with their fields, next to
+/// the claim that references the user class; only the pristine built-in
+/// `local-csi` class (re-created by RustKube on boot) is left out, and
+/// `verify-export` passes on the result.
+#[test]
+fn cli_export_keeps_user_storage_classes_and_skips_only_the_pristine_builtin() {
+    let root = test_dir("export-user-sc");
+    let dir = root.join("src-store");
+    let store = open(&dir);
+    let p = "/registry/storageclasses/";
+    let user = storage_class("rc2-user-retain", "uid-sc-user", |sc| {
+        sc.metadata.annotations = Some(BTreeMap::from([(
+            "example.com/owner".to_owned(),
+            "ops".to_owned(),
+        )]));
+        sc.parameters = Some(BTreeMap::from([("tier".to_owned(), "gold".to_owned())]));
+        sc.reclaim_policy = Some("Retain".to_owned());
+        sc.allow_volume_expansion = Some(true);
+    });
+    put(&store, &format!("{p}rc2-user-retain"), pb(user));
+    let edited = storage_class("local-csi", "uid-sc-builtin", |sc| {
+        sc.mount_options = vec!["noatime".to_owned()];
+    });
+    put(&store, &format!("{p}local-csi"), pb(edited));
+    let pvc = PersistentVolumeClaim {
+        metadata: ObjectMeta {
+            name: "user-claim".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-pvc-user".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeClaimSpec {
+            storage_class_name: Some("rc2-user-retain".to_owned()),
+            ..PersistentVolumeClaimSpec::default()
+        },
+        ..PersistentVolumeClaim::default()
+    };
+    put(
+        &store,
+        "/registry/persistentvolumeclaims/default/user-claim",
+        pb(pvc),
+    );
+    store.shutdown();
+
+    let export = |tag: &str| {
+        let rksnap = root.join(format!("{tag}.rksnap"));
+        let save = cli(&[
+            "ctl",
+            "snapshot",
+            "save",
+            s(&rksnap),
+            "--data-dir",
+            s(&dir),
+            SAVE_FLAGS[0],
+            SAVE_FLAGS[1],
+            SAVE_FLAGS[2],
+        ]);
+        assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+        let db = root.join(format!("{tag}.db"));
+        let exp = cli(&[
+            "migrate",
+            "export-snapshot",
+            "--fence-rev",
+            "1",
+            s(&rksnap),
+            "--out",
+            s(&db),
+            "--target-provider",
+            "identity",
+            "-o",
+            "json",
+        ]);
+        assert_eq!(
+            exp.code, 0,
+            "export stdout={} stderr={}",
+            exp.stdout, exp.stderr
+        );
+        let ver = cli(&["migrate", "verify-export", s(&db), "-o", "json"]);
+        assert_eq!(ver.code, 0, "verify stdout={}", ver.stdout);
+        let j: Value = serde_json::from_str(&exp.stdout).unwrap();
+        let back = bolt::read_etcd(&fs::read(&db).unwrap()).unwrap();
+        let kvs: Vec<(Vec<u8>, Vec<u8>)> = back
+            .kvs
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+        (kvs, j)
+    };
+    let get_sc = |kvs: &[(Vec<u8>, Vec<u8>)], name: &str| {
+        let k = format!("{p}{name}");
+        kvs.iter()
+            .find(|(key, _)| key.as_slice() == k.as_bytes())
+            .map(|(_, v)| StorageClass::decode_from_storage(v, &storage_opts()).unwrap())
+    };
+
+    // 1. Both the user class and the edited built-in are exported as stored.
+    let (back, j) = export("edited");
+    assert_eq!(j["skipped"], 0, "{j}");
+    let sc = get_sc(&back, "rc2-user-retain").expect("user StorageClass exported");
+    assert_eq!(sc.metadata.uid, "uid-sc-user");
+    assert_eq!(sc.provisioner, "local.csi.rustkube.io");
+    assert_eq!(sc.reclaim_policy.as_deref(), Some("Retain"));
+    assert_eq!(
+        sc.volume_binding_mode.as_deref(),
+        Some("WaitForFirstConsumer")
+    );
+    assert_eq!(sc.allow_volume_expansion, Some(true));
+    assert_eq!(
+        sc.parameters
+            .as_ref()
+            .and_then(|m| m.get("tier"))
+            .map(String::as_str),
+        Some("gold")
+    );
+    assert_eq!(
+        sc.metadata
+            .annotations
+            .as_ref()
+            .and_then(|m| m.get("example.com/owner"))
+            .map(String::as_str),
+        Some("ops")
+    );
+    let edited = get_sc(&back, "local-csi").expect("edited built-in exported");
+    assert_eq!(edited.mount_options, vec!["noatime".to_owned()]);
+    let (_, claim) = back
+        .iter()
+        .find(|(k, _)| k.as_slice() == b"/registry/persistentvolumeclaims/default/user-claim")
+        .expect("claim exported");
+    let claim = PersistentVolumeClaim::decode_from_storage(claim, &storage_opts()).unwrap();
+    assert_eq!(
+        claim.spec.storage_class_name.as_deref(),
+        Some("rc2-user-retain")
+    );
+
+    // 2. Restoring the pristine built-in: that one class alone is skipped.
+    let store = open(&dir);
+    put(
+        &store,
+        &format!("{p}local-csi"),
+        pb(storage_class("local-csi", "uid-sc-builtin", |_| {})),
+    );
+    store.shutdown();
+    let (back, j) = export("pristine");
+    assert_eq!(j["skipped"], 1, "{j}");
+    assert!(
+        get_sc(&back, "local-csi").is_none(),
+        "pristine built-in skipped"
+    );
+    assert!(get_sc(&back, "rc2-user-retain").is_some());
 }
