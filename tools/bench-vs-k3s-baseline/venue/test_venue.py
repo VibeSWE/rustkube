@@ -16,6 +16,7 @@ import json
 import math
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from contextlib import redirect_stderr
@@ -43,6 +44,28 @@ def b64(b: bytes) -> str:
     return base64.b64encode(b).decode()
 
 
+class WakeupBreakdown(unittest.TestCase):
+    def test_breakdown_attributes_per_process_and_thread(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for pid, pcomm, tids in ((10, "rustkube-server", {11: "raft-tick", 12: "tokio-rt"}), (20, "rustkube", {21: "agent"})):
+                (root / str(pid)).mkdir()
+                (root / str(pid) / "comm").write_text(pcomm + "\n")
+                for tid, tcomm in tids.items():
+                    (root / str(pid) / "task" / str(tid)).mkdir(parents=True)
+                    (root / str(pid) / "task" / str(tid) / "comm").write_text(tcomm + "\n")
+            t0 = {11: 100, 12: 10, 21: 0}
+            t1 = {11: 700, 12: 70, 21: 60}
+            b = v.wakeup_breakdown({10, 20}, t0, t1, 60, proc=str(root), top=2)
+        self.assertEqual(b["per_process_per_s"], {"rustkube": 1.0, "rustkube-server": 11.0})
+        self.assertEqual(b["top_threads_per_s"], [["rustkube-server/raft-tick", 10.0], ["rustkube-server/tokio-rt", 1.0]])
+
+    def test_breakdown_skips_threads_missing_from_either_sample(self) -> None:
+        b = v.wakeup_breakdown(set(), {}, {}, 60, proc="/nonexistent")
+        self.assertEqual(b, {"per_process_per_s": {}, "top_threads_per_s": []})
+
+
 class Params(unittest.TestCase):
     def test_good_params(self) -> None:
         self.assertEqual(v.check_params(dict(GOOD_PARAMS)), [])
@@ -54,6 +77,14 @@ class Params(unittest.TestCase):
                          ("K3S_VERSION", "v1.37.2+k3s1;rm"), ("VM_TYPE", ""), ("TOOLS_COMMIT", "HEAD")):
             p = dict(GOOD_PARAMS, **{key: bad})
             self.assertTrue(v.check_params(p), f"{key}={bad!r} accepted")
+
+    def test_server_env_is_one_plain_var_for_rustkube_only(self) -> None:
+        self.assertEqual(v.check_params(dict(GOOD_PARAMS, SERVER_ENV="MALLOC_ARENA_MAX=2")), [])
+        self.assertEqual(v.check_params(dict(GOOD_PARAMS, SERVER_ENV="")), [])
+        for bad in ("malloc=2", "A=1 B=2", "A=$(id)", "A=1;rm", "=2", "A"):
+            self.assertTrue(v.check_params(dict(GOOD_PARAMS, SERVER_ENV=bad)), f"SERVER_ENV={bad!r} accepted")
+        k3s = dict(GOOD_PARAMS, MODE="three-k3s", SERVER_ENV="MALLOC_ARENA_MAX=2")
+        self.assertTrue(any("RustKube modes only" in e for e in v.check_params(k3s)))
 
     def test_read_env(self) -> None:
         env = v.read_env("# c\nMODE=single-k3s\nK3S_VERSION=v1.37.2+k3s1\n\nEMPTY=''\n")
@@ -260,8 +291,9 @@ class IdleProbeParsers(unittest.TestCase):
 
     def test_bpf_attribution(self) -> None:
         maps = [{"id": 1, "bytes_memlock": 4096, "pids": [{"pid": 10, "comm": "rustkube"}]},
-                {"id": 2, "bytes_memlock": 8192, "pids": [{"pid": 99, "comm": "systemd"}]}, {"id": 3, "bytes_memlock": 1}]
-        self.assertEqual(v.bpf_memlock_for_pids(maps, {10, 11}), (4096, 1))
+                {"id": 2, "bytes_memlock": 8192, "pids": [{"pid": 99, "comm": "systemd"}]}, {"id": 3, "bytes_memlock": 1},
+                {"id": 4, "bytes_memlock": 512, "pinned": ["/sys/fs/bpf/x"]}]
+        self.assertEqual(v.bpf_memlock_for_pids(maps, {10, 11}), {1: 4096, 4: 512})
         with self.assertRaises(v.VenueError):
             v.bpf_memlock_for_pids([{"id": 1, "pids": [{"pid": 10}]}], {10})
         with self.assertRaises(v.VenueError):
@@ -274,21 +306,41 @@ def report(host: str, pss: float = 40 * v.MIB, target: str = "rustkube", approx:
 
 
 RC = {"commit": COMMIT, "binaries": {b: {"sha256": SHA, "size_bytes": 1} for b in v.RK_BINS}}
-IDLE = {"window_s": 60, "bpf_method": "bpftool unavailable on the VM: bpf_maps_mib reported as 0 (NOT measured)",
-        "nodes": {m: {"idle_wakeups_per_s": 3.5, "sched_yield": 0, "bpf_maps_mib": 0.0} for m in ("rkn1", "rkn2", "rkn3")}}
+K3S_VERIFY = {"version": "v1.37.2+k3s1", "url": "https://x/k3s", "checksums_url": "https://x/s", "sha256": SHA}
+FACTS = {"mode": "three-rustkube", "vm_type": "large", "cpu_model": "AMD EPYC", "vcpus": 8, "mem_total_bytes": 1 << 34,
+         "kernel": "7.0.0-1018-gcp", "os": "Ubuntu 24.04", "arch": "x86_64", "dmi_product": "Google Compute Engine"}
+BPF = {"bytes": 0, "map_count": 0, "bpftool_bytes": 0, "fdinfo_bytes": 0, "pinned_maps": 0, "pinned_other_objects": 0,
+       "method": "bpftool v7.8.1 (...); no BPF maps loaded by the scope processes and none pinned: 0 is a measured value",
+       "errors": []}
+BREAKDOWN = {"per_process_per_s": {"rustkube": 1.0, "rustkube-server": 2.5}, "top_threads_per_s": [["rustkube-server/raft", 2.0]]}
+
+
+def idle(target: str = "rustkube") -> dict:
+    return {"target": target, "scope": v.SCOPE_DOC[target], "window_s": 60, "bpftool": {"available": True},
+            "nodes": {m: {"idle_wakeups_per_s": 3.5, "sched_yield": 0, "bpf": dict(BPF), "breakdown": BREAKDOWN}
+                      for m in ("rkn1", "rkn2", "rkn3")}}
 
 
 class ThreeNodeFile(unittest.TestCase):
-    def good(self) -> dict:
-        return v.build_three_node(RC, IDLE, {m: report(m) for m in ("rkn1", "rkn2", "rkn3")})
+    def good(self, target: str = "rustkube") -> dict:
+        sysv = RC if target == "rustkube" else K3S_VERIFY
+        return v.build_three_node(target, sysv, idle(target), {m: report(m, target=target) for m in ("rkn1", "rkn2", "rkn3")},
+                                  FACTS, 10, 60)
 
-    def test_build_is_valid(self) -> None:
+    def test_build_is_valid_for_both_targets(self) -> None:
         doc = self.good()
         self.assertEqual(v.validate_three_node(doc), [])
         self.assertEqual([n["node"] for n in doc["nodes"]], ["rkn1", "rkn2", "rkn3"])
         self.assertEqual(doc["nodes"][0]["pss_mib"], 40.0)
-        self.assertIn("NOT measured", doc["method"])
+        self.assertEqual(doc["nodes"][0]["wakeup_breakdown"], BREAKDOWN)
+        self.assertEqual(doc["workload"], {"pods_per_node": 10, "settle_s": 60, "idle_window_s": 60, "workload_stopped": True})
+        self.assertEqual(doc["venue"]["vcpus"], 8)
+        self.assertNotIn("not measured", json.dumps(doc).lower())
         self.assertEqual(set(doc["binaries"]), set(v.RK_BINS))
+        k = self.good("k3s")
+        self.assertEqual(v.validate_three_node(k), [])
+        self.assertEqual((k["target"], k["commit"], k["k3s_version"], k["binaries"]), ("k3s", None, "v1.37.2+k3s1", {"k3s": SHA}))
+        self.assertIn("k3s server", k["scope"])
 
     def test_build_fails_closed(self) -> None:
         good = {m: report(m) for m in ("rkn1", "rkn2", "rkn3")}
@@ -301,20 +353,33 @@ class ThreeNodeFile(unittest.TestCase):
         ]
         for reps in bad_inputs:
             with self.assertRaises((v.VenueError, KeyError)):
-                v.build_three_node(RC, IDLE, reps)
-        idle = copy.deepcopy(IDLE)
-        idle["nodes"]["rkn3"]["idle_wakeups_per_s"] = math.nan
+                v.build_three_node("rustkube", RC, idle(), reps, FACTS, 10, 60)
+        i = idle()
+        i["nodes"]["rkn3"]["idle_wakeups_per_s"] = math.nan
         with self.assertRaises(v.VenueError):
-            v.build_three_node(RC, idle, good)
+            v.build_three_node("rustkube", RC, i, good, FACTS, 10, 60)
+        with self.assertRaises(v.VenueError):  # a K3s idle probe cannot become a RustKube measurement
+            v.build_three_node("rustkube", RC, idle("k3s"), good, FACTS, 10, 60)
+        i = idle()
+        i["nodes"]["rkn1"]["bpf"] = dict(BPF, method="bpftool unavailable on the VM: bpf_maps_mib reported as 0 (NOT measured)")
+        with self.assertRaises(v.VenueError):
+            v.build_three_node("rustkube", RC, i, good, FACTS, 10, 60)
 
     def test_validator_negatives(self) -> None:
         mutations = [
-            lambda d: d.update(schema="rustkube.three-node-measurement/v2"),
+            lambda d: d.update(schema="rustkube.three-node-measurement/v1"),
+            lambda d: d.update(target="kind"),
             lambda d: d.update(commit="abc"),
+            lambda d: d.update(k3s_version="v1.37.2+k3s1"),
             lambda d: d["binaries"].update({"rustkube-server-single": "xyz"}),
             lambda d: d["binaries"].pop("rustkube-server-single"),
             lambda d: d.update(extra=1),
             lambda d: d.update(method=" "),
+            lambda d: d.update(scope="every process"),
+            lambda d: d["venue"].pop("kernel"),
+            lambda d: d["venue"].update(vcpus="8"),
+            lambda d: d["workload"].update(workload_stopped=False),
+            lambda d: d["workload"].update(pods_per_node=0),
             lambda d: d["nodes"].pop(),
             lambda d: d["nodes"][1].update(node="rkn1"),
             lambda d: d["nodes"][0].update(pss_mib=0.0),
@@ -323,11 +388,17 @@ class ThreeNodeFile(unittest.TestCase):
             lambda d: d["nodes"][0].update(sched_yield=True),
             lambda d: d["nodes"][0].update(sched_yield=1.5),
             lambda d: d["nodes"][0].pop("sched_yield"),
+            lambda d: d["nodes"][0].pop("wakeup_breakdown"),
+            lambda d: d["nodes"][0]["bpf"].update(method="bpftool unavailable: 0 (NOT measured)"),
+            lambda d: d["nodes"][0]["bpf"].pop("method"),
         ]
         for i, mut in enumerate(mutations):
             d = self.good()
             mut(d)
             self.assertTrue(v.validate_three_node(d), f"mutation #{i} accepted")
+        k = self.good("k3s")
+        k["commit"] = COMMIT
+        self.assertTrue(v.validate_three_node(k), "a K3s measurement must not claim a RustKube commit")
         self.assertTrue(v.validate_three_node([]))
 
     def test_cli_validate(self) -> None:
@@ -340,6 +411,271 @@ class ThreeNodeFile(unittest.TestCase):
             f.write_text(json.dumps(d))
             with redirect_stderr(io.StringIO()):
                 self.assertEqual(v.main(["validate-three-node", str(f)]), 1)
+
+
+def fake_proc(root: Path, procs: dict) -> None:
+    """procs: {pid: (machine|None, comm, argv list, {fd: (link, fdinfo text)})}."""
+    for pid, (machine, comm, argv, fds) in procs.items():
+        d = root / str(pid)
+        (d / "fd").mkdir(parents=True)
+        (d / "fdinfo").mkdir()
+        cg = f"/machine.slice/systemd-nspawn@{machine}.service/payload" if machine else "/system.slice/x.service"
+        (d / "cgroup").write_text(f"0::{cg}\n")
+        (d / "comm").write_text(comm + "\n")
+        (d / "cmdline").write_text("\0".join(argv) + "\0")
+        for fd, (link, info) in fds.items():
+            (d / "fd" / str(fd)).symlink_to(link)
+            (d / "fdinfo" / str(fd)).write_text(info)
+
+
+def fdinfo(mid: int, mem: int) -> str:
+    return f"pos:\t0\nflags:\t02000002\nmap_type:\t1\nmemlock:\t{mem}\nmap_id:\t{mid}\nfrozen:\t0\n"
+
+
+class Scope(unittest.TestCase):
+    def test_rustkube_scope_is_voter_plus_agent_only(self) -> None:
+        r = lambda comm, *argv: v.scope_role("rustkube", comm, list(argv))  # noqa: E731
+        self.assertEqual(r("rustkube-server", "/opt/rkbench/bin/rustkube-server-single", "server", "--ha-cluster"), "voter")
+        self.assertEqual(r("rustkube", "/opt/rkbench/bin/rustkube", "agent", "--node-name", "rkn1"), "agent")
+        self.assertEqual(r("rustkube", "/opt/rkbench/bin/rustkube", "server", "--ha-cluster"), "voter")  # single binary
+        for comm, argv in (("rustkube-rt", ["/opt/rkbench/bin/rustkube-rt", "--anchor", "x"]),
+                           ("rustkube", ["/opt/rkbench/bin/rustkube", "rt", "--anchor", "x"]),   # multicall runtime
+                           ("rustkube-anchor", ["/opt/rkbench/bin/rustkube-anchor", "--socket", "x"]),
+                           ("rustkube-launch", ["/opt/rkbench/bin/rustkube-launch"]),
+                           ("rustkube-server", ["/opt/rkbench/bin/rustkube-server-single", "ha-pki"]),
+                           ("pause", ["/pause"]), ("containerd-shim", ["containerd-shim-runc-v2"]), ("sshd", [])):
+            self.assertIsNone(r(comm, *argv), f"{comm} {argv} must be outside the RustKube scope")
+
+    def test_k3s_scope_is_the_server_process_only(self) -> None:
+        r = lambda comm, *argv: v.scope_role("k3s", comm, list(argv))  # noqa: E731
+        self.assertEqual(r("k3s-server", "/usr/local/bin/k3s", "server"), "server")
+        self.assertEqual(r("k3s-server"), "server")                       # argv rewritten / hidden
+        self.assertEqual(r("k3s", "/usr/local/bin/k3s", "server", "--cluster-init"), "server")
+        for comm, argv in (("containerd", ["containerd", "-c", "/var/lib/rancher/k3s/agent/etc/containerd/config.toml"]),
+                           ("containerd-shim", ["/var/lib/rancher/k3s/data/x/bin/containerd-shim-runc-v2", "-namespace"]),
+                           ("pause", ["/pause"]), ("k3s", ["/usr/local/bin/k3s", "kubectl"]), ("k3s-agent", ["k3s", "agent"])):
+            self.assertIsNone(r(comm, *argv), f"{comm} {argv} must be outside the K3s scope")
+        with self.assertRaises(v.VenueError):
+            v.scope_role("kind", "x", [])
+
+    def test_machine_pids_and_check_scope(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_proc(root, {
+                10: ("rkn1", "rustkube-server", ["/b/rustkube-server-single", "server"], {}),
+                11: ("rkn1", "rustkube", ["/b/rustkube", "agent"], {}),
+                12: ("rkn1", "rustkube-rt", ["/b/rustkube-rt"], {}),
+                13: ("rkn1", "pause", ["/pause"], {}),
+                20: (None, "rustkube", ["/b/rustkube", "agent"], {}),     # on the host, not in a node
+            })
+            found = v.machine_pids("rustkube", proc=str(root))
+        self.assertEqual(set(found), {"rkn1"})
+        self.assertEqual(found["rkn1"]["scope"], {10, 11})
+        self.assertEqual(found["rkn1"]["roles"], {"voter": {10}, "agent": {11}})
+        self.assertEqual(found["rkn1"]["all"], {10, 11, 12, 13})
+        v.check_scope("rustkube", ["rkn1"], found)
+        for bad, machines in ((found, ["rkn1", "rkn2"]),
+                              ({"rkn1": dict(found["rkn1"], roles={"voter": {10}, "agent": set()})}, ["rkn1"]),
+                              ({"rkn1": dict(found["rkn1"], roles={"voter": {10, 14}, "agent": {11}})}, ["rkn1"])):
+            with self.assertRaises(v.VenueError):
+                v.check_scope("rustkube", machines, bad)
+        with self.assertRaises(v.VenueError):
+            v.check_scope("k3s", ["rkn1"], {"rkn1": {"roles": {"server": set()}}})
+
+
+class Bpftool(unittest.TestCase):
+    def runner(self, table: dict):  # type: ignore[no-untyped-def]
+        def run(argv, **_k):  # type: ignore[no-untyped-def]
+            rc, out = table.get(argv[0], (127, ""))
+            return subprocess.CompletedProcess(argv, rc, out, "")
+        return run
+
+    OK = (0, "bpftool v7.8.1\nusing libbpf v1.6\nfeatures: llvm, skeletons\n")
+
+    def test_version_must_really_run(self) -> None:
+        self.assertEqual(v.bpftool_version("/b", self.runner({"/b": self.OK})), "bpftool v7.8.1")
+        # The Ubuntu wrapper without a kernel-matched binary exits non-zero (or prints a warning only).
+        for res in ((2, "WARNING: bpftool not found for kernel 7.0.0-1018-gcp\n"), (0, "WARNING: bpftool not found\n"), (0, "")):
+            self.assertIsNone(v.bpftool_version("/b", self.runner({"/b": res})))
+
+        def boom(*_a, **_k):  # type: ignore[no-untyped-def]
+            raise FileNotFoundError("/b")
+        self.assertIsNone(v.bpftool_version("/b", boom))
+
+    def test_locate_prefers_a_working_local_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            lt = d / "linux-tools-bpftool"
+            lt.write_bytes(b"elf")
+            run = self.runner({"/usr/sbin/bpftool": (2, "WARNING: bpftool not found\n"), str(lt): self.OK})
+            info = v.locate_bpftool(False, d / "dl", run=run, which=lambda _n: "/usr/sbin/bpftool",
+                                    globber=lambda g: [str(lt)] if g == v.BPFTOOL_GLOBS[0] else [])
+            self.assertEqual((info["available"], info["source"], info["path"]), (True, "linux-tools-dir", str(lt)))
+            self.assertEqual(info["sha256"], hashlib.sha256(b"elf").hexdigest())
+            self.assertIn("does not run", info["attempts"][0])
+            none = v.locate_bpftool(False, d / "dl", run=self.runner({}), which=lambda _n: None, globber=lambda _g: [])
+            self.assertEqual(none["available"], False)
+
+    def tgz(self, members: dict) -> bytes:
+        bio = io.BytesIO()
+        with tarfile.open(fileobj=bio, mode="w:gz") as tf:
+            for name, data in members.items():
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+        return bio.getvalue()
+
+    def test_static_release_is_pinned_and_verified(self) -> None:
+        self.assertTrue(v.BPFTOOL_URL.startswith("https://github.com/libbpf/bpftool/releases/download/v7.8.1/"))
+        self.assertTrue(v.HEX64.match(v.BPFTOOL_SHA256))
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            payload = self.tgz({"bpftool": b"static-elf"})
+            seen = []
+
+            def fetch(url, sha, dest):  # type: ignore[no-untyped-def]
+                seen.append((url, sha))
+                dest.write_bytes(payload)
+            run = self.runner({str(d / "bpftool"): self.OK})
+            info = v.locate_bpftool(True, d, run=run, which=lambda _n: None, globber=lambda _g: [], fetch=fetch)
+            self.assertEqual(seen, [(v.BPFTOOL_URL, v.BPFTOOL_SHA256)])
+            self.assertEqual((info["available"], info["source"], info["tarball_sha256"]), (True, "static-github", v.BPFTOOL_SHA256))
+            self.assertEqual(info["sha256"], hashlib.sha256(b"static-elf").hexdigest())
+            # Static download is never attempted with --local-only.
+            self.assertFalse(v.locate_bpftool(False, d, run=run, which=lambda _n: None, globber=lambda _g: [],
+                                              fetch=fetch)["available"])
+            self.assertEqual(len(seen), 1)
+
+            def mismatch(url, sha, dest):  # type: ignore[no-untyped-def]
+                v.verify_sha256(Path(__file__), sha)  # the real check: a different file never matches the pin
+            with self.assertRaises(v.VenueError):  # sha256 mismatch fails closed, no fallback
+                v.locate_bpftool(True, d, run=run, which=lambda _n: None, globber=lambda _g: [], fetch=mismatch)
+
+            def offline(url, sha, dest):  # type: ignore[no-untyped-def]
+                raise OSError("network unreachable")
+            info = v.locate_bpftool(True, d, run=run, which=lambda _n: None, globber=lambda _g: [], fetch=offline)
+            self.assertEqual(info["available"], False)  # -> method c
+
+    def test_extract_needs_exactly_one_bpftool(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            t = d / "t.tgz"
+            t.write_bytes(self.tgz({"bpftool": b"x"}))
+            self.assertEqual(v.extract_bpftool(t, d).read_bytes(), b"x")
+            for members in ({"README": b"x"}, {"a/bpftool": b"x", "b/bpftool": b"y"}, {"bpftool": b""}):
+                t.write_bytes(self.tgz(members))
+                with self.assertRaises(v.VenueError):
+                    v.extract_bpftool(t, d)
+
+
+class BpfMaps(unittest.TestCase):
+    def test_parse_fdinfo(self) -> None:
+        self.assertEqual(v.parse_fdinfo_map(fdinfo(7, 4096)), (7, 4096))
+        self.assertEqual(v.parse_fdinfo_map("pos:\t0\n"), (None, None))
+
+    def test_fd_maps_scope_only_and_deduplicated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_proc(root, {
+                10: ("rkn1", "rustkube-server", ["x", "server"], {3: (v.BPF_MAP_LINK, fdinfo(7, 4096)),
+                                                                   4: (v.BPF_MAP_LINK, fdinfo(7, 4096)),
+                                                                   5: ("socket:[1]", "pos:\t0\n")}),
+                11: ("rkn1", "rustkube", ["x", "agent"], {3: (v.BPF_MAP_LINK, fdinfo(8, 8192))}),
+                12: ("rkn1", "rustkube-rt", ["x"], {3: (v.BPF_MAP_LINK, fdinfo(9, 1 << 20))}),
+            })
+            self.assertEqual(v.fd_bpf_maps({10, 11}, proc=str(root)), {7: 4096, 8: 8192})
+            with self.assertRaises(v.VenueError):  # a scope process vanished
+                v.fd_bpf_maps({10, 99}, proc=str(root))
+            (root / "11" / "fdinfo" / "3").write_text("pos:\t0\n")  # bpf-map fd without memlock
+            with self.assertRaises(v.VenueError):
+                v.fd_bpf_maps({11}, proc=str(root))
+
+    def test_pinned_maps(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "bpf"
+            (root / "sub").mkdir(parents=True)
+            for f in ("m1", "sub/p1"):
+                (root / f).write_text("")
+            info = {str(root / "m1"): ("map", 5, 2048), str(root / "sub" / "p1"): ("other", None, None)}
+            self.assertEqual(v.pinned_bpf_maps([str(root), str(root), "/nonexistent"], lambda p: info[p]), ({5: 2048}, 1))
+            self.assertEqual(v.pinned_bpf_maps([str(Path(td) / "none")], lambda p: info[p]), ({}, 0))
+
+            def denied(p):  # type: ignore[no-untyped-def]
+                raise PermissionError(1, "EPERM")
+            with self.assertRaises(v.VenueError):  # pinned objects exist but memlock is unobtainable: explicit failure
+                v.pinned_bpf_maps([str(root)], denied)
+
+    def measure(self, td: str, fds: dict, bpftool_maps, obj_get=None, pinned: bool = False):  # type: ignore[no-untyped-def]
+        root = Path(td)
+        fake_proc(root, {10: ("rkn1", "rustkube-server", ["x", "server"], fds)})
+        bpffs = root / "bpffs"
+        bpffs.mkdir()
+        if pinned:
+            (bpffs / "pin").write_text("")
+        return v.bpf_node_measure({10}, [str(bpffs)], bpftool_maps, "bpftool v7.8.1 (static-github)", proc=str(root),
+                                  obj_get=obj_get or (lambda _p: ("map", 9, 1024)))
+
+    def test_bpftool_primary_with_fdinfo_cross_check(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = self.measure(td, {3: (v.BPF_MAP_LINK, fdinfo(7, 4096))},
+                             [{"id": 7, "bytes_memlock": 4096, "pids": [{"pid": 10}]}], pinned=True)
+        self.assertEqual((r["bytes"], r["bpftool_bytes"], r["fdinfo_bytes"], r["pinned_maps"]), (5120, 4096, 5120, 1))
+        self.assertIn("cross-checked", r["method"])
+        self.assertIn("max of both", r["method"])
+
+    def test_method_c_without_bpftool(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = self.measure(td, {3: (v.BPF_MAP_LINK, fdinfo(7, 4096))}, None)
+        self.assertEqual((r["bytes"], r["map_count"], r["bpftool_bytes"]), (4096, 1, None))
+        self.assertTrue(r["method"].startswith("method c"))
+        self.assertNotIn("not measured", r["method"].lower())
+
+    def test_zero_maps_is_a_measured_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            r = self.measure(td, {}, None)
+        self.assertEqual(r["bytes"], 0)
+        self.assertIn("no BPF maps loaded", r["method"])
+
+    def test_bpftool_only_when_fdinfo_fails(self) -> None:
+        def denied(p):  # type: ignore[no-untyped-def]
+            raise PermissionError(1, "EPERM")
+        with tempfile.TemporaryDirectory() as td:
+            r = self.measure(td, {}, [{"id": 7, "bytes_memlock": 4096, "pids": [{"pid": 10}]}], obj_get=denied, pinned=True)
+        self.assertEqual((r["bytes"], r["fdinfo_bytes"]), (4096, None))
+        self.assertTrue(r["errors"])
+
+    def test_both_methods_failing_fails_closed(self) -> None:
+        def denied(p):  # type: ignore[no-untyped-def]
+            raise PermissionError(1, "EPERM")
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(v.VenueError):
+                self.measure(td, {}, None, obj_get=denied, pinned=True)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(v.VenueError):  # bpftool JSON unusable and fdinfo fails
+                self.measure(td, {}, {"not": "a list"}, obj_get=denied, pinned=True)
+
+    def test_no_not_measured_path_left(self) -> None:
+        src = (HERE / "venue.py").read_text() + (HERE / "run-venue.sh").read_text()
+        self.assertNotIn("NOT measured", src)
+
+
+class RunVenueScript(unittest.TestCase):
+    def setUp(self) -> None:
+        self.text = (HERE / "run-venue.sh").read_text()
+
+    def test_idle_probe_runs_for_both_three_node_systems(self) -> None:
+        self.assertNotIn('if [ "$MODE" = three-rustkube ]', self.text)
+        self.assertIn('venue idle-probe --target "$TARGET"', self.text)
+        self.assertIn('three-node-file --target "$TARGET"', self.text)
+
+    def test_serviceaccount_wait_precedes_pod_creation(self) -> None:
+        sa = self.text.index('wait_for 120 "serviceaccount default/default" kc get serviceaccount default -n default')
+        self.assertLess(sa, self.text.index("venue pods --node"))
+
+    def test_bpftool_fallback_order(self) -> None:
+        order = [self.text.index(s) for s in ("bpftool_locate --local-only", 'linux-tools-$(uname -r)" linux-tools-gcp',
+                                              'BT_RC=0; bpftool_locate || BT_RC=$?')]
+        self.assertEqual(order, sorted(order))
 
 
 class ShellSyntax(unittest.TestCase):

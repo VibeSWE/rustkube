@@ -14,6 +14,7 @@
 #                                 (--cluster-init + 2 joins)
 #   three-rustkube                same nspawn venue: 3 HA voters `server --ha-cluster --disable-agent` +
 #                                 `rustkube agent` + `rustkube-rt` per node
+# Both three-* modes end with the same F-095 idle probe and write three-node-measurement.json.
 # nspawn-setup.sh builds the 3-node venue: the two-node conformance venue plus a third node and a /dev/kmsg
 # bind, keeping the cpu-delegation, /proc/sys, apt-timer and mirror fixes; it fails closed with VENUE_BROKEN.
 #
@@ -87,11 +88,37 @@ run venue check-params "$S/params.env" || fail "invalid params.env"
 . "$S/params.env"
 cp "$S/params.env" "$OUT/params.env"
 case $MODE in *-k3s) TARGET=k3s ;; *) TARGET=rustkube ;; esac
+# Informational A/B only: extra env for the rustkube-server-single unit (validated by check-params).
+SETENV=()
+[ -z "${SERVER_ENV:-}" ] || SETENV=("--setenv=$SERVER_ENV")
+[ -z "${SERVER_ENV:-}" ] || log "EXPERIMENT: rustkube-server-single env $SERVER_ENV (informational, not gate evidence)"
 log "F-087 venue run: $MODE (target $TARGET, duration $DURATION, interval $INTERVAL, $PODS pods/node, $RATE cycles/s/node)"
 
 # Venue prep for every mode (F-066): no package upgrade may restart anything mid-run.
 systemctl stop apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service 2>/dev/null || true
 systemctl mask apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service >/dev/null 2>&1 || true
+# BPF-map measurement tool for the 3-node idle probe (F-095 ruling 2), identical for BOTH systems. Order:
+#  a) a bpftool that really runs (`bpftool version`): on PATH or inside /usr/lib/linux-tools*/ (the image ships
+#     linux-tools-<kernel> while the Ubuntu wrapper may not find it), then apt linux-tools-$(uname -r), then
+#     linux-tools-gcp; b) the pinned static libbpf/bpftool release (sha256-verified; a mismatch FAILS the run);
+#  c) none: the probe measures /proc fdinfo memlock + pinned maps without bpftool. "Not measured" never happens:
+#     if c) fails too, the probe fails. $OUT/bpftool.json records which tool (source, version, sha256) was used.
+bpftool_locate() { venue bpftool-locate --dest-dir "$W/bpftool" --out "$OUT/bpftool.json" "$@" 2>>"$OUT/logs/bpftool-install.log"; }
+BT_RC=0; bpftool_locate --local-only || BT_RC=$?
+if [ "$BT_RC" = 3 ]; then
+  apt-get update -q >>"$OUT/logs/bpftool-install.log" 2>&1 || true
+  for pkg in "linux-tools-$(uname -r)" linux-tools-gcp; do
+    apt-get install -y -q linux-tools-common "$pkg" >>"$OUT/logs/bpftool-install.log" 2>&1 || true
+    BT_RC=0; bpftool_locate --local-only || BT_RC=$?
+    [ "$BT_RC" = 3 ] || break
+  done
+fi
+if [ "$BT_RC" = 3 ]; then BT_RC=0; bpftool_locate || BT_RC=$?; fi
+case $BT_RC in
+  0) log "bpftool: $(python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(d["source"], d["path"], d["version"], d["sha256"])' "$OUT/bpftool.json")" ;;
+  3) log "no working bpftool (see logs/bpftool-install.log): the idle probe uses method c (fdinfo memlock + pinned maps)" ;;
+  *) fail "bpftool locate/verify failed (static release sha256 mismatch?) - see logs/bpftool-install.log" ;;
+esac
 # Real per-task nr_wakeups for measure.py AND the idle probe, identically on both systems.
 sysctl -qw kernel.sched_schedstats=1 && [ "$(cat /proc/sys/kernel/sched_schedstats)" = 1 ] || fail "cannot enable kernel.sched_schedstats"
 run venue facts --mode "$MODE" --vm-type "$VM_TYPE" --measure-py "$MEASURE" --tools-commit "$TOOLS_COMMIT" --out "$OUT/venue-facts.json"
@@ -139,7 +166,7 @@ if ! three; then
   else
     stage_rk_root "" 10.244.0.0/24
     install -d -m 0700 /var/lib/rkbench/data /run/rkbench-rt && mkdir -p /sys/fs/cgroup/rkbench
-    run systemd-run --unit=rkbench-rk --property=Delegate=yes -- /opt/rkbench/bin/rustkube-server-single server \
+    run systemd-run --unit=rkbench-rk --property=Delegate=yes "${SETENV[@]}" -- /opt/rkbench/bin/rustkube-server-single server \
       --single-node --spawn-runtime "${NO_DNS[@]}" --data-dir /var/lib/rkbench/data --bind-addr 127.0.0.1:6443 --node-name "$NODE" \
       --node-ip "$IP" --pod-cidr 10.244.0.0/16 --runtime-socket /run/rkbench-rt/rt.sock --runtime-bin-dir /opt/rkbench/bin \
       --rt-cgroup-parent /sys/fs/cgroup/rkbench --cni-conf-dir /var/lib/rkbench-cni/net.d --cni-bin-dir /opt/rkbench/cni
@@ -183,7 +210,7 @@ else
       stage_rk_root "$R" "10.244.$((i + 1)).0/24"
       cp -a "$P" "$R/var/lib/rkbench/pki" && chmod 0700 "$R/var/lib/rkbench/pki"
       install -m 0600 "$W/bootstrap-tokens" "$R/var/lib/rkbench/bootstrap-tokens"
-      in_node "$m" "$(q systemd-run --unit=rkbench-voter --property=Delegate=yes -- /opt/rkbench/bin/rustkube-server-single \
+      in_node "$m" "$(q systemd-run --unit=rkbench-voter --property=Delegate=yes "${SETENV[@]}" -- /opt/rkbench/bin/rustkube-server-single \
         server --ha-cluster --disable-agent "${NO_DNS[@]}" --node-id $((i + 1)) --node-name "cp-$m" --initial-cluster "$IC" \
         --bind-addr 0.0.0.0:6443 --advertise-host "${IPS[$i]}" --data-dir /var/lib/rkbench/data \
         --pki-dir /var/lib/rkbench/pki --bootstrap-token-file /var/lib/rkbench/bootstrap-tokens)"
@@ -271,17 +298,20 @@ if three; then
   for m in "${NODES[@]}"; do cp "/var/lib/machines/$m/opt/rkbench/out/report.json" "$OUT/reports/$TARGET-$m.json"; done
 fi
 
-# ------------------------------------------------------------------ three-node measurement (RustKube 3-node only)
-if [ "$MODE" = three-rustkube ]; then
-  log "idle: settle ${SETTLE}s, then wakeups + sched_yield windows of ${IDLE_WINDOW}s"
+# ------------------------------------------------------------------ three-node idle probe + measurement (BOTH systems)
+# F-095: the same idle probe (scope = voter + agent | k3s server, see venue.py SCOPE_DOC) runs after the workload
+# stopped with the same settle, window and pods, so the rc2 gate can compare RustKube <= K3s per node.
+if three; then
+  log "idle ($TARGET): settle ${SETTLE}s, then wakeups + sched_yield windows of ${IDLE_WINDOW}s"
   sleep "$SETTLE"
   command -v strace >/dev/null || apt-get install -y -q strace >/dev/null || fail "strace unavailable"
-  command -v bpftool >/dev/null || apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)" >/dev/null 2>&1 || true
-  run venue idle-probe --machines rkn1,rkn2,rkn3 --window "$IDLE_WINDOW" --out "$OUT/idle-probe.json" || fail "idle probe could not measure"
-  run venue three-node-file --rc-verify "$OUT/rc-verify.json" --idle "$OUT/idle-probe.json" \
-    --report "rkn1=$OUT/reports/rustkube-rkn1.json" --report "rkn2=$OUT/reports/rustkube-rkn2.json" \
-    --report "rkn3=$OUT/reports/rustkube-rkn3.json" --out "$OUT/three-node-measurement.json" || fail "three-node measurement not buildable"
+  run venue idle-probe --target "$TARGET" --machines rkn1,rkn2,rkn3 --window "$IDLE_WINDOW" --bpftool "$OUT/bpftool.json" \
+    --out "$OUT/idle-probe.json" || fail "idle probe could not measure"
+  if [ "$TARGET" = k3s ]; then VERIFY=$OUT/k3s-verify.json; else VERIFY=$OUT/rc-verify.json; fi
+  run venue three-node-file --target "$TARGET" --verify "$VERIFY" --idle "$OUT/idle-probe.json" --facts "$OUT/venue-facts.json" \
+    --pods "$PODS" --settle "$SETTLE" --report "rkn1=$OUT/reports/$TARGET-rkn1.json" --report "rkn2=$OUT/reports/$TARGET-rkn2.json" \
+    --report "rkn3=$OUT/reports/$TARGET-rkn3.json" --out "$OUT/three-node-measurement.json" || fail "three-node measurement not buildable"
   run venue validate-three-node "$OUT/three-node-measurement.json" || fail "three-node measurement invalid"
 fi
-echo "OK $MODE" >"$OUT/RESULT"
+if [ -n "${SERVER_ENV:-}" ]; then echo "OK EXPERIMENT $MODE env=$SERVER_ENV (informational, not gate evidence)" >"$OUT/RESULT"; else echo "OK $MODE" >"$OUT/RESULT"; fi
 log "DONE $MODE"
