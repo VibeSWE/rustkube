@@ -68,6 +68,9 @@ pub enum ErrorCode {
     DiskFull = 16,
     /// The default CNI config could not be written under `--data-dir`.
     CniDefaultConfigUnwritable = 17,
+    /// The cgroup v2 `cpu` controller cannot be handed down to the runtime's
+    /// cgroup, so every pod with a CPU request or limit would fail.
+    CgroupCpuUnavailable = 18,
     /// A listen address is already taken.
     PortInUse = 20,
     /// Another process holds the data dir lock.
@@ -105,6 +108,7 @@ impl ErrorCode {
             Self::PermissionDenied => "env.permission-denied",
             Self::DiskFull => "env.disk-full",
             Self::CniDefaultConfigUnwritable => "env.cni-default-config-unwritable",
+            Self::CgroupCpuUnavailable => "env.cgroup-cpu-unavailable",
             Self::PortInUse => "conflict.port-in-use",
             Self::DataDirLocked => "conflict.data-dir-locked",
             Self::ProxyNotSynced => "startup.proxy-not-synced",
@@ -343,6 +347,22 @@ fn explain(code: ErrorCode, ctx: &Context<'_>) -> Diagnosis {
             &[],
             EXIT_ENVIRONMENT,
         ),
+        ErrorCode::CgroupCpuUnavailable => {
+            let parent = cfg
+                .and_then(|c| {
+                    c.managed_runtime
+                        .as_ref()
+                        .map(|m| &m.cgroup_parent)
+                        .or(c.external_rt_cgroup_parent.as_ref())
+                })
+                .map_or_else(|| "--rt-cgroup-parent".to_owned(), |p| p.display().to_string());
+            (
+                format!("pods with a CPU request or limit need the cgroup v2 `cpu` controller under {parent}, but its parent cgroup does not hand `cpu` down and RustKube cannot enable it there (systemd enables `cpu` in a cgroup it manages only while some unit needs it)"),
+                "run the server from a systemd unit with `Delegate=yes` or `CPUWeight=` set (e.g. `systemd-run -p CPUWeight=100 …`), or point --rt-cgroup-parent at a delegated slice that has `cpu` in cgroup.subtree_control".into(),
+                &[],
+                EXIT_ENVIRONMENT,
+            )
+        }
         ErrorCode::DataDirNotWritable => (
             format!("this user cannot create or write the data directory {data_dir}"),
             format!("{SUDO_FIX}, or choose a directory you own: --data-dir <PATH>"),
@@ -492,6 +512,15 @@ fn finding(code: ErrorCode, severity: Severity, message: String, ctx: &Context<'
 /// clean host never sees a false fatal.
 #[must_use]
 pub fn preflight(cfg: &ServerConfig, facts: HostFacts) -> Vec<Diagnosis> {
+    preflight_with(cfg, facts, &rustkube_rt::cgroup::CgroupFs)
+}
+
+/// [`preflight`] reading cgroup files through `cgroups` (tests model them).
+fn preflight_with(
+    cfg: &ServerConfig,
+    facts: HostFacts,
+    cgroups: &impl rustkube_rt::cgroup::ControlFiles,
+) -> Vec<Diagnosis> {
     let ctx = Context {
         action: "preflight",
         cfg: Some(cfg),
@@ -514,6 +543,16 @@ pub fn preflight(cfg: &ServerConfig, facts: HostFacts) -> Vec<Diagnosis> {
             "/sys/fs/cgroup is not a cgroup v2 hierarchy".into(),
             &ctx,
         ));
+    }
+    if agent && cfg.runtime != RuntimeMode::Fake && facts.cgroup_v2 {
+        if let Some(message) = cpu_controller_problem(cfg, cgroups) {
+            out.push(finding(
+                ErrorCode::CgroupCpuUnavailable,
+                Severity::Fatal,
+                message,
+                &ctx,
+            ));
+        }
     }
     if cfg.storage != StorageMode::Ephemeral {
         if let Some(blocked) = unwritable_ancestor(&cfg.data_dir) {
@@ -569,6 +608,27 @@ pub fn preflight(cfg: &ServerConfig, facts: HostFacts) -> Vec<Diagnosis> {
     }
     out.sort_by_key(|d| d.severity != Severity::Fatal);
     out
+}
+
+/// Why pods with a CPU request or limit are certain to fail under `cfg`:
+/// the managed runtime's `--rt-cgroup-parent` cannot get `cpu` from its
+/// parent (the server enables it there at startup when it can, see
+/// [`rustkube_rt::cgroup::delegate_cpu`]), or an external runtime's
+/// `--rt-cgroup-parent` is not offered `cpu`. `None` when fine or when
+/// nothing can be checked.
+fn cpu_controller_problem(
+    cfg: &ServerConfig,
+    fs: &impl rustkube_rt::cgroup::ControlFiles,
+) -> Option<String> {
+    use rustkube_rt::cgroup::{cpu_offered_blocker, delegate_cpu_blocker};
+    let blocker = match (&cfg.managed_runtime, &cfg.external_rt_cgroup_parent) {
+        (Some(m), _) => delegate_cpu_blocker(fs, &m.cgroup_parent),
+        (None, Some(external)) => cpu_offered_blocker(fs, external),
+        (None, None) => None,
+    }?;
+    Some(format!(
+        "the cgroup v2 cpu controller is unavailable to the runtime: {blocker}"
+    ))
 }
 
 /// The path that blocks creating/writing `dir`: `dir` itself when it exists
@@ -709,7 +769,7 @@ mod tests {
     use super::*;
     use crate::error::{err_config, err_io, err_server};
 
-    const ALL: [ErrorCode; 20] = [
+    const ALL: [ErrorCode; 21] = [
         ErrorCode::Unclassified,
         ErrorCode::UnknownFlag,
         ErrorCode::MissingFlagValue,
@@ -730,6 +790,7 @@ mod tests {
         ErrorCode::AnchorExited,
         ErrorCode::CniDefaultConfigUnwritable,
         ErrorCode::CorednsAddonFailed,
+        ErrorCode::CgroupCpuUnavailable,
     ];
 
     fn facts(root: bool) -> HostFacts {
@@ -972,5 +1033,203 @@ mod tests {
             .unwrap_or_else(|e| panic!("chmod: {e}"));
         assert_eq!(unwritable_ancestor(&ro.join("a/b")), Some(ro.clone()));
         assert_eq!(unwritable_ancestor(&tmp.path().join("x/y")), None);
+    }
+
+    /// cgroup v2 interface files as a map (`(dir, file)` → content).
+    #[derive(Default)]
+    struct FakeCgroups {
+        files: std::collections::BTreeMap<(PathBuf, &'static str), String>,
+        read_only: Vec<PathBuf>,
+        /// Errno for `+cpu` writes.
+        fail_cpu: Option<rustix::io::Errno>,
+    }
+
+    impl FakeCgroups {
+        /// `/cg` (the root) enabling `root_enabled`; `/cg/rk` exists when `rk` is set.
+        fn new(root_enabled: &str, rk: Option<&str>) -> Self {
+            let mut f = Self::default();
+            f.set("/cg", "cpuset cpu io memory pids", root_enabled);
+            if let Some(en) = rk {
+                f.set("/cg/rk", root_enabled, en);
+            }
+            f
+        }
+
+        fn set(&mut self, dir: &str, offered: &str, enabled: &str) {
+            let dir = PathBuf::from(dir);
+            self.files.insert(
+                (dir.clone(), rustkube_rt::cgroup::CONTROLLERS),
+                offered.into(),
+            );
+            self.files
+                .insert((dir, rustkube_rt::cgroup::SUBTREE_CONTROL), enabled.into());
+        }
+    }
+
+    impl rustkube_rt::cgroup::ControlFiles for FakeCgroups {
+        fn read(&self, dir: &Path, name: &str) -> std::io::Result<String> {
+            self.files
+                .iter()
+                .find(|((d, n), _)| d == dir && *n == name)
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+
+        fn write(&self, _dir: &Path, _name: &str, _value: &str) -> std::io::Result<()> {
+            Err(self.fail_cpu.unwrap_or(rustix::io::Errno::NOENT).into())
+        }
+
+        fn writable(&self, dir: &Path, _name: &str) -> bool {
+            !self.read_only.iter().any(|p| p == dir)
+        }
+    }
+
+    fn managed_cfg(tmp: &Path, cgroup_parent: &str) -> ServerConfig {
+        let mut cfg = ServerConfig::new(tmp.join("data"));
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap_or_else(|e| panic!("{e}"));
+        cfg.metrics_bind_addr = None;
+        // An existing socket: no runtime-socket warning for external runtimes.
+        let socket = tmp.join("rt.sock");
+        if tmp.exists() {
+            std::fs::write(&socket, b"").unwrap_or_else(|e| panic!("write: {e}"));
+        }
+        cfg.runtime = RuntimeMode::Rt { socket };
+        cfg.managed_runtime = Some(crate::config::ManagedRuntime {
+            bin_dir: None,
+            cgroup_parent: PathBuf::from(cgroup_parent),
+            stop_on_exit: false,
+        });
+        cfg.cni.default_config = false;
+        cfg.cni.conf_dir = tmp.join("cni");
+        if tmp.exists() {
+            std::fs::create_dir_all(&cfg.cni.conf_dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+            std::fs::write(cfg.cni.conf_dir.join("10-x.conflist"), b"{}")
+                .unwrap_or_else(|e| panic!("write: {e}"));
+        }
+        cfg
+    }
+
+    fn cpu_codes(cfg: &ServerConfig, fs: &FakeCgroups) -> Vec<(&'static str, Severity, u8)> {
+        preflight_with(cfg, facts(true), fs)
+            .iter()
+            .map(|d| (d.code, d.severity, d.exit_code))
+            .collect()
+    }
+
+    const CPU_FATAL: (&str, Severity, u8) = (
+        "env.cgroup-cpu-unavailable",
+        Severity::Fatal,
+        EXIT_ENVIRONMENT,
+    );
+
+    #[test]
+    fn preflight_cpu_present_is_silent() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let cfg = managed_cfg(tmp.path(), "/cg/rk");
+        // Already handed down to the runtime cgroup's children.
+        let fs = FakeCgroups::new("cpu memory pids", Some("cpu memory pids"));
+        assert_eq!(cpu_codes(&cfg, &fs), []);
+        // Offered by the (writable) root but not enabled yet: the server
+        // enables it at startup, so nothing to report.
+        let fs = FakeCgroups::new("memory pids", None);
+        assert_eq!(cpu_codes(&cfg, &fs), []);
+    }
+
+    #[test]
+    fn preflight_cpu_absent_is_fatal_with_cause_and_fix() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        // --rt-cgroup-parent below a non-root cgroup that is not offered cpu.
+        let cfg = managed_cfg(tmp.path(), "/cg/rk/p");
+        let fs = FakeCgroups::new("memory pids", Some("memory pids"));
+        assert_eq!(cpu_codes(&cfg, &fs), [CPU_FATAL]);
+        let ds = preflight_with(&cfg, facts(true), &fs);
+        let d = ds.first().unwrap_or_else(|| panic!("no finding"));
+        assert!(
+            d.message.contains("/cg/rk/cgroup.controllers"),
+            "{}",
+            d.message
+        );
+        let cause = d.cause.as_deref().unwrap_or_default();
+        assert!(cause.contains("/cg/rk/p"), "{cause}");
+        let fix = d.fix.as_deref().unwrap_or_default();
+        assert!(
+            fix.contains("Delegate=yes")
+                && fix.contains("CPUWeight=")
+                && fix.contains("--rt-cgroup-parent"),
+            "{fix}"
+        );
+        assert_eq!(exit_code_of(&ds), EXIT_ENVIRONMENT);
+        let text = render(&ds, "preflight", "server", OutputOptions::default());
+        assert!(text.contains("code:  env.cgroup-cpu-unavailable"), "{text}");
+        // An external runtime's --rt-cgroup-parent must itself be offered cpu.
+        let mut ext = managed_cfg(tmp.path(), "/cg/rk");
+        ext.managed_runtime = None;
+        ext.external_rt_cgroup_parent = Some(PathBuf::from("/cg/rk"));
+        assert_eq!(cpu_codes(&ext, &fs), [CPU_FATAL]);
+        let ok = FakeCgroups::new("cpu memory pids", Some(""));
+        assert_eq!(cpu_codes(&ext, &ok), []);
+    }
+
+    #[test]
+    fn preflight_cpu_not_enableable_is_fatal() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let cfg = managed_cfg(tmp.path(), "/cg/rk");
+        let mut fs = FakeCgroups::new("memory pids", None);
+        fs.read_only = vec![PathBuf::from("/cg")];
+        assert_eq!(cpu_codes(&cfg, &fs), [CPU_FATAL]);
+        let ds = preflight_with(&cfg, facts(true), &fs);
+        let msg = ds.first().map_or_else(String::new, |d| d.message.clone());
+        assert!(msg.contains("may not enable it"), "{msg}");
+    }
+
+    #[test]
+    fn startup_cpu_enable_failure_is_environment_exit_10() {
+        // The runtime-start path (after preflight): the write itself fails.
+        let mut fs = FakeCgroups::new("cpu memory pids", Some("memory pids"));
+        fs.fail_cpu = Some(rustix::io::Errno::BUSY);
+        let e = crate::managed_rt::delegate_cpu_controller_with(&fs, Path::new("/cg/rk"))
+            .err()
+            .unwrap_or_else(|| panic!("enable should fail"));
+        assert_eq!(e.code(), ErrorCode::CgroupCpuUnavailable);
+        assert!(e.message().contains("write +cpu"), "{}", e.message());
+        let cfg = managed_cfg(Path::new("/nonexistent"), "/cg/rk");
+        let d = diagnose(&e, &ctx(Some(&cfg), true));
+        assert_eq!(d.code, "env.cgroup-cpu-unavailable");
+        assert_eq!(d.exit_code, EXIT_ENVIRONMENT);
+        // Outside cgroupfs (tests, no cgroup.subtree_control): nothing to do.
+        let none = FakeCgroups::default();
+        assert!(crate::managed_rt::delegate_cpu_controller_with(&none, Path::new("/x/rk")).is_ok());
+    }
+
+    #[test]
+    fn adopted_runtime_without_cpu_is_a_warning_only() {
+        let fs = FakeCgroups::new("cpu memory pids", Some("memory pids"));
+        let e = crate::managed_rt::adopted_cpu_warning(&fs, Path::new("/cg/rk"))
+            .unwrap_or_else(|| panic!("expected a warning"));
+        assert_eq!(e.code(), ErrorCode::CgroupCpuUnavailable);
+        assert!(
+            e.message().contains("--stop-runtime-on-exit"),
+            "{}",
+            e.message()
+        );
+        let ok = FakeCgroups::new("cpu memory pids", Some("cpu memory pids"));
+        assert!(crate::managed_rt::adopted_cpu_warning(&ok, Path::new("/cg/rk")).is_none());
+        let none = FakeCgroups::default();
+        assert!(crate::managed_rt::adopted_cpu_warning(&none, Path::new("/x")).is_none());
+    }
+
+    #[test]
+    fn preflight_cpu_check_skips_no_agent_and_fake_runtime() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let fs = FakeCgroups::new("memory pids", Some("memory pids"));
+        let mut cfg = managed_cfg(tmp.path(), "/cg/rk/p");
+        cfg.disable_agent = true; // --no-agent
+        assert_eq!(cpu_codes(&cfg, &fs), []);
+        let mut cfg = managed_cfg(tmp.path(), "/cg/rk/p");
+        cfg.runtime = RuntimeMode::Fake; // --fake-runtime
+        assert_eq!(cpu_codes(&cfg, &fs), []);
+        let mut cfg = managed_cfg(tmp.path(), "/cg/rk/p");
+        cfg.managed_runtime = None; // no runtime cgroup to check
+        assert_eq!(cpu_codes(&cfg, &fs), []);
     }
 }

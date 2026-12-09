@@ -116,7 +116,8 @@ use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal};
 
 use crate::config::{ManagedRuntime as ManagedRuntimeConfig, RuntimeMode, ServerConfig};
-use crate::error::{ServerError, err_config, err_server};
+use crate::diagnose::ErrorCode;
+use crate::error::{ErrorKind, ServerError, err_config, err_server};
 
 /// `SIGTERM` → `SIGKILL` escalation delay for the anchor and rt.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -301,6 +302,80 @@ pub struct ManagedRuntime {
     /// What crash recovery of a predecessor did at spawn (`None`: no
     /// record was found).
     recovery: Option<String>,
+    /// [`CpuController::WarnIfUnavailable`]: why `cpu` is unavailable.
+    cpu_warning: Option<ServerError>,
+}
+
+/// What [`ManagedRuntime::spawn_with`] does when the cgroup v2 `cpu`
+/// controller cannot be handed down to the runtime
+/// ([`delegate_cpu_controller`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CpuController {
+    /// Refuse to start ([`ErrorCode::CgroupCpuUnavailable`]): every pod with
+    /// a CPU request or limit would fail while the node looks healthy.
+    #[default]
+    Require,
+    /// Start anyway and report it once ([`ManagedRuntime::cpu_warning`]);
+    /// `--no-preflight`.
+    WarnIfUnavailable,
+}
+
+/// Hands the `cpu` controller down to `--rt-cgroup-parent`'s children —
+/// enabling it in that directory's parent first when the parent does not
+/// offer it (see [`rustkube_rt::cgroup::delegate_cpu`]) — and verifies it
+/// is in `<parent>/cgroup.subtree_control`. A `parent` outside cgroupfs
+/// (tests) is left alone.
+///
+/// # Errors
+/// [`ErrorCode::CgroupCpuUnavailable`] naming the blocking file and errno.
+pub fn delegate_cpu_controller(parent: &Path) -> Result<(), ServerError> {
+    delegate_cpu_controller_with(&rustkube_rt::cgroup::CgroupFs, parent)
+}
+
+pub(crate) fn delegate_cpu_controller_with(
+    fs: &impl rustkube_rt::cgroup::ControlFiles,
+    parent: &Path,
+) -> Result<(), ServerError> {
+    rustkube_rt::cgroup::delegate_cpu(fs, parent)
+        .map(drop)
+        .map_err(|b| {
+            ServerError::new(
+                ErrorKind::Server,
+                format!(
+                    "cannot enable the cgroup v2 cpu controller for --rt-cgroup-parent {}: {b}",
+                    parent.display()
+                ),
+            )
+            .with_code(ErrorCode::CgroupCpuUnavailable)
+        })
+}
+
+/// An ADOPTED runtime (started by a previous instance, possibly one without
+/// [`delegate_cpu_controller`]) whose owned subtree does not hand `cpu` to
+/// its pods: CPU-limited pods fail until the runtime is restarted. Never
+/// fatal — adoption must not disturb the running pods.
+pub(crate) fn adopted_cpu_warning(
+    fs: &impl rustkube_rt::cgroup::ControlFiles,
+    owned: &Path,
+) -> Option<ServerError> {
+    let enabled = fs.read(owned, rustkube_rt::cgroup::SUBTREE_CONTROL).ok()?;
+    if rustkube_rt::cgroup::has_controller(&enabled, "cpu") {
+        return None;
+    }
+    Some(
+        ServerError::new(
+            ErrorKind::Server,
+            format!(
+                "the adopted runtime's cgroup {} does not hand the cpu controller to its pods \
+                 (cgroup.subtree_control \"{}\"); pods with a CPU request or limit fail until \
+                 the runtime restarts: stop the server with --stop-runtime-on-exit, then start it \
+                 again",
+                owned.display(),
+                enabled.trim()
+            ),
+        )
+        .with_code(ErrorCode::CgroupCpuUnavailable),
+    )
 }
 
 /// R3 P1-3 / R4 P1-1: releases the socket-LB bpffs pins (`rk_sk_revnat`
@@ -1483,8 +1558,8 @@ enum PinOutcome {
 
 impl OwnedCgroup {
     /// Creates a fresh subtree under `parent` (created if missing, with the
-    /// `memory` + `pids` controllers — and `cpu` when delegated — enabled for
-    /// its children). `mkdirat` is exclusive: an existing name is never
+    /// `memory` + `pids` controllers enabled for its children; `cpu` is
+    /// [`delegate_cpu_controller`]'s job). `mkdirat` is exclusive: an existing name is never
     /// reused. The parent dirfd and the new root's fd are pinned — and only
     /// after [`validate_fresh_dir`] proved the pinned directory is the
     /// private, empty one this call just created.
@@ -1526,7 +1601,8 @@ impl OwnedCgroup {
                         parent.join("cgroup.subtree_control").display()
                     ))
                 })?;
-                let _cpu = ctl.write_all(b"+cpu"); // best effort: host may not delegate cpu
+                // `cpu` is NOT best effort: [`delegate_cpu_controller`]
+                // enables and verifies it right after this subtree exists.
             }
             Err(Errno::NOENT) => {} // not a cgroupfs directory (tests)
             Err(e) => {
@@ -3063,6 +3139,21 @@ impl ManagedRuntime {
         config: &ServerConfig,
         managed: &ManagedRuntimeConfig,
     ) -> Result<Self, ServerError> {
+        Self::spawn_with(config, managed, CpuController::Require)
+    }
+
+    /// [`Self::spawn`] with an explicit policy for a `cpu` controller that
+    /// cannot be handed down to the runtime ([`delegate_cpu_controller`],
+    /// run right after the owned subtree exists, before anything starts).
+    ///
+    /// # Errors
+    /// As [`Self::spawn`], plus [`ErrorCode::CgroupCpuUnavailable`] under
+    /// [`CpuController::Require`].
+    pub fn spawn_with(
+        config: &ServerConfig,
+        managed: &ManagedRuntimeConfig,
+        cpu: CpuController,
+    ) -> Result<Self, ServerError> {
         let runtime_exe = resolve_runtime_exe(managed)?;
         runtime_exe.check()?;
         let run_dir = rt_run_dir(config)?.to_path_buf();
@@ -3129,6 +3220,11 @@ impl ManagedRuntime {
         // Rollback of a failed spawn BEFORE anything was started: no process
         // can be in flight, so only the subtree's removal gates the record.
         let rollback = |e: ServerError| rollback_spawn(&cgroup, &run, Ok(()), e);
+        let cpu_warning = match delegate_cpu_controller(&managed.cgroup_parent) {
+            Ok(()) => None,
+            Err(e) if cpu == CpuController::WarnIfUnavailable => Some(e),
+            Err(e) => return Err(rollback(e)),
+        };
         write_record(
             &run,
             &RecoveryRecord::new(&run, &cgroup).with_pin_dir(recorded_pin_dir),
@@ -3204,6 +3300,7 @@ impl ManagedRuntime {
             proc_root: PathBuf::from("/proc"),
             socket_lb_pin_dir,
             recovery,
+            cpu_warning,
         })
     }
 
@@ -3218,6 +3315,8 @@ impl ManagedRuntime {
         record: &RecoveryRecord,
         notes: &[String],
     ) -> Self {
+        // Read-only: the adopted runtime's pods keep running either way.
+        let cpu_warning = adopted_cpu_warning(&rustkube_rt::cgroup::CgroupFs, cgroup.path());
         let mut recovery = format!(
             "adopted the running runtime of a previous instance: rustkube-anchor pid {} keeps \
              its pods in {}",
@@ -3239,7 +3338,16 @@ impl ManagedRuntime {
             proc_root: PathBuf::from("/proc"),
             socket_lb_pin_dir: record.socket_lb_pin_dir.dir().map(Path::to_path_buf),
             recovery: Some(recovery),
+            cpu_warning,
         }
+    }
+
+    /// Why the `cpu` controller could not be handed down to the runtime
+    /// (only with [`CpuController::WarnIfUnavailable`]; CPU-limited pods
+    /// then fail). Report it once at startup.
+    #[must_use]
+    pub fn cpu_warning(&self) -> Option<&ServerError> {
+        self.cpu_warning.as_ref()
     }
 
     /// What starting did about a previous instance's runtime (adopted it,

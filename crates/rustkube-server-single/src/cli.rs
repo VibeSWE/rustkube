@@ -302,7 +302,8 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
   --error-format <text|json>   Startup errors as text (default) or one JSON line on stderr
                                with code/cause/fix (also RUSTKUBE_ERROR_FORMAT=json)
   --no-preflight               Skip the host checks (privileges, ports, data dir, runtime,
-                               CNI) that run before startup
+                               CNI, cgroup cpu controller) that run before startup; a cpu
+                               controller that cannot be enabled is then only a warning
   -V, --version                Show version
 ";
 
