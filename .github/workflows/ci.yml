@@ -44,6 +44,13 @@ jobs:
       - name: Free runner disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # Disk is not the limit (110 GB free), memory is: with 15 GB RAM + 2 GB swap the
+          # runner was shut down three times on PR #16 while compiling rustkube-server-single.
+          # Add 16 GB of swap; CARGO_BUILD_JOBS below caps parallel rustc peaks.
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
           df -h /; nproc; free -g
 
       - name: Checkout
@@ -66,6 +73,9 @@ jobs:
           CI_CONFORMANCE_REPORT: ${{ inputs.conformance_report || vars.CI_CONFORMANCE_REPORT || '' }}
           CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_CHECK_FMT: "1"
+          # Two parallel rustc processes keep the wave5 workspace build inside the
+          # runner's memory (see "Free runner disk").
+          CARGO_BUILD_JOBS: "2"
           # Track 10 §3 targets < 90s; warm GitHub-hosted runs take ~384s at the
           # wave-4 workspace size (79 crates), so enforce a realistic ceiling for now.
           CI_TIER1_MAX_SECS: "480"
