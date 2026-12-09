@@ -1,6 +1,6 @@
 [package]
 name = "rustkube"
-description = "Tier 3 multicall RustKube binary: `rustkube ctl snapshot save|restore|verify|status` (portable, checksummed rk-raft-store snapshots, 1- and N-voter restore), `rustkube ctl pods|ps|logs|exec` (native rustkube-rt inspection over rt.sock; no CRI facade), `rustkube migrate import-snapshot` (etcd v3 / K3s kine SQLite / JSON bundle import into a server data dir), `rustkube server --single-node` (execs the sibling `rustkube-server-single`), `rustkube agent` (remote worker join: CSR TLS bootstrap, mTLS kubelet, live client-cert rotation, rk-proxy Service dataplane), and `rustkube scheduler` (rk-scheduler as a secondary `schedulerName: rustkube` scheduler plus a read-only shadow of `default-scheduler`)."
+description = "Tier 3 multicall RustKube binary: `rustkube ctl snapshot save|restore|verify|status` (portable, checksummed rk-raft-store snapshots, 1- and N-voter restore), `rustkube ctl pods|ps|logs|exec` (native rustkube-rt inspection over rt.sock; no CRI facade), `rustkube migrate import-snapshot` (etcd v3 / K3s kine SQLite / JSON bundle import into a server data dir), `rustkube server --single-node` (runs the server in-process; with --spawn-runtime this one executable is also the anchor/rt/launch node runtime, and the historical binary names work as links), `rustkube agent` (remote worker join: CSR TLS bootstrap, mTLS kubelet, live client-cert rotation, rk-proxy Service dataplane), and `rustkube scheduler` (rk-scheduler as a secondary `schedulerName: rustkube` scheduler plus a read-only shadow of `default-scheduler`)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -48,6 +48,7 @@ rk-store-api.workspace = true
 rk-wire.workspace = true
 # `termios`: `ctl exec -t` reads the pty mode to forward stdin EOF as VEOF.
 rustix = { workspace = true, features = ["termios"] }
+rustkube-anchor.workspace = true
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
 # `ctl pods|ps|logs|exec`: the rt API client + CRI log parser (no protocol copy).

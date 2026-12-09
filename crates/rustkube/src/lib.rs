@@ -42,7 +42,11 @@
 //! `state.db` or a JSON bundle into a fresh `rustkube-server-single` data dir (see
 //! [`migrate`]).
 //!
-//! `server` `execve`s `rustkube-server-single` from the same directory (see [`server`]).
+//! `server` runs the server in this process, and with `--spawn-runtime` the
+//! node runtime (anchor, rt, launch) is this same executable: one file is the
+//! whole node (see [`multicall`], [`server`]). The historical binary names
+//! (`rustkube-server-single`, `rustkube-anchor`, `rustkube-rt`,
+//! `rustkube-launch`) work as symlinks / hard links to `rustkube`.
 //!
 //! Invoked as `rustkube-ctl` (symlink / hard link), the leading `ctl` is implied.
 //!
@@ -74,6 +78,7 @@ use std::path::Path;
 pub mod agent;
 pub mod json;
 pub mod migrate;
+pub mod multicall;
 pub mod native;
 pub mod scheduler;
 pub mod server;
@@ -94,7 +99,8 @@ commands:
   migrate import-snapshot <SOURCE>          import an etcd / K3s state.db / JSON snapshot
   migrate export-snapshot <RKSNAP>          export a verified RKSNAP to a K3s etcd v3 snapshot
   migrate verify-export   <SNAPSHOT>        verify an exported K3s etcd snapshot + manifest
-  server [OPTIONS]                          run single-node or 3-voter HA control plane (rustkube-server-single)
+  server [OPTIONS]                          run single-node or 3-voter HA control plane; with
+                                            --spawn-runtime this binary is the node runtime too
   ha-pki --out DIR [--voters 1,2,3]         mint shared cluster PKI + Raft peer mTLS identities
   agent [OPTIONS]                           join a control plane as a worker node
   scheduler [OPTIONS]                       secondary scheduler + read-only shadow mode
@@ -112,11 +118,8 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         .and_then(|p| Path::new(p).file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("rustkube");
-    // `server` forwards raw (possibly non-UTF-8) arguments untouched.
-    let rest = args.get(1..).unwrap_or_default();
-    if prog != "rustkube-ctl" && server::is_server_invocation(rest) {
-        return server::exec_server(rest, err);
-    }
+    // `server` and the runtime roles are dispatched by `main` ([`multicall`])
+    // before this CLI runs.
     // Scanned on the raw arguments, before UTF-8 decoding can fail.
     let as_json = wants_json_os(args.get(1..).unwrap_or_default());
     let mut argv: Vec<String> = Vec::with_capacity(args.len() + 1);
