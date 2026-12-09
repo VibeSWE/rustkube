@@ -10,7 +10,7 @@ use crate::config::{
     AgentJoin, DEFAULT_DATA_DIR, DEFAULT_RUNTIME_SOCKET, HaClusterConfig, Ipv4Cidr, ManagedRuntime,
     RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
-use crate::error::{ServerError, err_config};
+use crate::error::{ErrorCode, ServerError, err_config};
 use crate::ha_voter::{
     DEFAULT_HA_WAL_SLOTS, DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, parse_initial_cluster,
 };
@@ -262,6 +262,10 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
                                Chaos hook: durable WAL writes block while PATH exists
   --fault-rbac-publish-delay-ms <N>
                                Chaos hook: HA RBAC syncer publishes snapshots N ms late
+  --error-format <text|json>   Startup errors as text (default) or one JSON line on stderr
+                               with code/cause/fix (also RUSTKUBE_ERROR_FORMAT=json)
+  --no-preflight               Skip the host checks (privileges, ports, data dir, runtime,
+                               CNI) that run before startup
   -V, --version                Show version
 ";
 
@@ -274,6 +278,92 @@ CRI runtime (opt-in `cri` build):
   --cri-staging-root <PATH>    Kubelet-owned dir where non-private volumes are staged for the
                                CRI runtime (default: /run/rustkube/cri-staging)
 ";
+
+/// Every `--flag` named in [`USAGE`] (plus [`CRI_USAGE`] in a `cri` build),
+/// in order of first appearance.
+fn known_flags() -> Vec<&'static str> {
+    #[cfg(feature = "cri")]
+    let texts = [USAGE, CRI_USAGE];
+    #[cfg(not(feature = "cri"))]
+    let texts = [USAGE];
+    let mut out: Vec<&'static str> = Vec::new();
+    for text in texts {
+        for (start, _) in text.match_indices("--") {
+            let rest = text.get(start..).unwrap_or_default();
+            let end = rest
+                .char_indices()
+                .skip(2)
+                .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '-'))
+                .map_or(rest.len(), |(i, _)| i);
+            let flag = rest.get(..end).unwrap_or_default();
+            if flag.len() > 3 && !out.contains(&flag) {
+                out.push(flag);
+            }
+        }
+    }
+    out
+}
+
+/// Levenshtein distance (ASCII flags only; tiny inputs).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b = b.as_bytes();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.bytes().enumerate() {
+        let mut cur = Vec::with_capacity(b.len() + 1);
+        cur.push(i + 1);
+        for (j, &cb) in b.iter().enumerate() {
+            let sub = prev
+                .get(j)
+                .copied()
+                .unwrap_or(usize::MAX)
+                .saturating_add(usize::from(ca != cb));
+            let del = prev
+                .get(j + 1)
+                .copied()
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            let ins = cur.get(j).copied().unwrap_or(usize::MAX).saturating_add(1);
+            cur.push(sub.min(del).min(ins));
+        }
+        prev = cur;
+    }
+    prev.last().copied().unwrap_or(usize::MAX)
+}
+
+/// The documented flag closest to `flag` (a unique prefix match, else the
+/// nearest within a typo budget), for "did you mean" hints.
+#[must_use]
+pub fn suggest_flag(flag: &str) -> Option<&'static str> {
+    let known = known_flags();
+    let prefixed: Vec<&'static str> = known
+        .iter()
+        .copied()
+        .filter(|k| flag.len() > 4 && k.starts_with(flag))
+        .collect();
+    if let [only] = prefixed.as_slice() {
+        return Some(only);
+    }
+    let budget = (flag.len() / 4).clamp(1, 3);
+    known
+        .into_iter()
+        .map(|k| (edit_distance(flag, k), k))
+        .filter(|&(d, _)| d <= budget)
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, k)| k)
+}
+
+/// `true` when `flag` is documented in the usage text.
+fn is_known_flag(flag: &str) -> bool {
+    known_flags().contains(&flag)
+}
+
+/// An unknown-flag usage error for `flag`, with a "did you mean" hint.
+#[cold]
+#[inline(never)]
+fn err_unknown_flag(flag: &str) -> ServerError {
+    let hint = suggest_flag(flag).map_or_else(String::new, |s| format!("; did you mean {s}?"));
+    err_config(format!("unrecognized flag {flag:?}{hint}")).with_code(ErrorCode::UnknownFlag)
+}
 
 struct ParseState {
     cfg: ServerConfig,
@@ -672,7 +762,15 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<u32>()
                 .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
         }
-        other => return Err(err_config(format!("unrecognized flag {other:?}"))),
+        "--error-format" => {
+            // Consumed by `diagnose::OutputOptions::scan` before parsing.
+            if !matches!(value.as_str(), "text" | "json") {
+                return Err(err_config(format!(
+                    "invalid --error-format {value:?} (expected `text` or `json`)"
+                )));
+            }
+        }
+        other => return Err(err_unknown_flag(other)),
     }
     Ok(())
 }
@@ -885,6 +983,10 @@ where
                 };
             }
             "--no-metrics" => no_metrics = switch()?,
+            // Consumed by `diagnose::OutputOptions::scan` before parsing.
+            "--no-preflight" => {
+                let _skip = switch()?;
+            }
             "--no-controllers" => state.cfg.enable_controllers = !switch()?,
             "--no-proxy" => state.cfg.enable_proxy = !switch()?,
             "--enable-metrics-api" => state.cfg.enable_metrics_api = switch()?,
@@ -918,10 +1020,16 @@ where
                     Some(v) => v.to_owned(),
                     None => {
                         i += 1;
-                        items
-                            .get(i)
-                            .cloned()
-                            .ok_or_else(|| err_config(format!("missing value for {flag}")))?
+                        items.get(i).cloned().ok_or_else(|| {
+                            if is_known_flag(flag) {
+                                err_config(format!(
+                                    "missing value for {flag} (write `{flag} VALUE` or `{flag}=VALUE`)"
+                                ))
+                                .with_code(ErrorCode::MissingFlagValue)
+                            } else {
+                                err_unknown_flag(flag)
+                            }
+                        })?
                     }
                 };
                 apply_flag(&mut state, flag, value)?;
@@ -966,7 +1074,8 @@ fn finalize_server_state(
     if !state.single_node && !ha_mode && !state.cfg.disable_agent {
         return Err(err_config(
             "`server` requires `--single-node`, `--disable-agent`, `--ha-cluster` (with `--node-id` + `--initial-cluster`), or `--ha-voter`",
-        ));
+        )
+        .with_code(ErrorCode::MissingMode));
     }
     if ha_mode {
         if !state.wal_slots_explicit {
@@ -1958,6 +2067,68 @@ mod tests {
     fn rejects_missing_single_node_flag() {
         let err = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap_err();
         assert!(err.message().contains("--single-node"));
+        assert_eq!(err.code(), ErrorCode::MissingMode);
+    }
+
+    #[test]
+    fn unknown_flags_get_a_did_you_mean_hint_and_code() {
+        // A trailing misspelt switch used to read "missing value for --spawn-runtim".
+        let err = parse_args(["server", "--single-node", "--spawn-runtim"]).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UnknownFlag);
+        assert!(
+            err.message().contains("did you mean --spawn-runtime?"),
+            "{}",
+            err.message()
+        );
+        // A misspelt switch followed by another flag (its value slot swallowed it).
+        let err =
+            parse_args(["server", "--single-node", "--no-proxi", "--data-dir", "/x"]).unwrap_err();
+        assert!(
+            err.message().contains("did you mean --no-proxy?"),
+            "{}",
+            err.message()
+        );
+        let err = parse_args(["server", "--single-node", "--zzzzzzzz", "1"]).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UnknownFlag);
+        assert!(!err.message().contains("did you mean"), "{}", err.message());
+        assert_eq!(suggest_flag("--data-di"), Some("--data-dir"));
+        assert_eq!(suggest_flag("--bind-adress"), Some("--bind-addr"));
+    }
+
+    #[test]
+    fn known_value_flag_without_value_says_how_to_pass_it() {
+        let err = parse_args(["server", "--single-node", "--data-dir"]).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::MissingFlagValue);
+        assert!(
+            err.message().contains("--data-dir=VALUE"),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn output_flags_are_accepted_and_validated() {
+        assert!(matches!(
+            parse_args([
+                "server",
+                "--single-node",
+                "--error-format",
+                "json",
+                "--no-preflight"
+            ]),
+            Ok(Command::RunSingleNode(_))
+        ));
+        assert!(parse_args(["server", "--single-node", "--error-format=yaml"]).is_err());
+        let flags = known_flags();
+        for f in [
+            "--single-node",
+            "--data-dir",
+            "--error-format",
+            "--no-preflight",
+            "--version",
+        ] {
+            assert!(flags.contains(&f), "{f} missing from USAGE scan");
+        }
     }
 
     /// Astra R2 P1-2: PSA exemptions are operator-configurable.

@@ -1122,6 +1122,8 @@ impl Rt {
             None,
         )?;
         let mut cmd = Command::new(&self.cfg.launch_bin);
+        // argv[0] picks the launch role when `--launch` is the multicall `rustkube`.
+        std::os::unix::process::CommandExt::arg0(&mut cmd, crate::LAUNCH_ARGV0);
         cmd.arg(mode)
             .args(spec.to_args())
             .env_clear()

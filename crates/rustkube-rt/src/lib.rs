@@ -120,6 +120,13 @@ pub mod util;
 pub use rustkube_anchor::emit;
 pub use rustkube_anchor::wire;
 
+/// argv\[0\] of the rt role: every self-exec of rt sets it, so the multicall
+/// `rustkube` binary dispatches the re-exec back to rt.
+pub const RT_ARGV0: &str = "rustkube-rt";
+/// argv\[0\] of the launch role: rt runs `--launch` and launch re-runs
+/// itself with it, so the multicall `rustkube` dispatches to launch.
+pub const LAUNCH_ARGV0: &str = "rustkube-launch";
+
 /// Numbers measured by `tests/e2e.rs` on the reference VM (see crate docs).
 pub const MEASURED: &str = concat!(
     "anchor rss=2308KiB pss=556KiB; rt rss=2700KiB pss=948KiB; ",
