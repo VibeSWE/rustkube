@@ -4,15 +4,17 @@
 //! [`SERVER_NAME`], in every RustKube API server certificate, against the
 //! pinned cluster CA). Endpoints: the `--server` seeds (preferred in order,
 //! never dropped) plus the addresses `default/kubernetes` publishes (at most
-//! [`MAX_LEARNED`]). Only an endpoint whose latest probe verified a
-//! [`SERVER_NAME`] certificate from the pinned CA is dialed; with none the
-//! connection is refused, never relayed to an unverified endpoint. Relays to
-//! an endpoint that turns unhealthy are closed, so watches move on.
+//! [`MAX_LEARNED`]). A relay dials only the exact socket address whose
+//! latest probe (within [`VERIFIED_TTL`]) verified a [`SERVER_NAME`]
+//! certificate from the pinned CA, never a re-resolution of the name; with
+//! none the connection is refused. One failed certificate check revokes an
+//! endpoint at once (F-161). Relays to an endpoint that turns unhealthy are
+//! closed, so watches move on.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rk_api_core::Endpoints;
 use rk_client_api::{GetOptions, NamespaceScope, RkClient as _};
@@ -35,9 +37,13 @@ pub const SERVER_NAME: &str = "kubernetes.default.svc";
 pub const PROBE_EVERY: Duration = Duration::from_secs(5);
 /// Connect + handshake budget of one probe (each).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-/// Consecutive probe failures that mark a healthy endpoint down (a refused
-/// relay dial marks it down at once).
+/// Whole-probe budget (name resolution and every address tried).
+const PROBE_BUDGET: Duration = PROBE_EVERY;
+/// Consecutive unreachable probes that mark a healthy endpoint down (a
+/// refused relay dial or a failed certificate check marks it down at once).
 const PROBE_FAILS_DOWN: u32 = 2;
+/// How long one verification of an address keeps it dialable.
+pub const VERIFIED_TTL: Duration = Duration::from_secs(3 * PROBE_EVERY.as_secs());
 /// Relay dial budget per endpoint.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a connection waits for a probe round when nothing is healthy.
@@ -49,6 +55,7 @@ pub const MAX_LEARNED: usize = 16;
 
 const _: () = assert!(PROBE_TIMEOUT.as_secs() < PROBE_EVERY.as_secs());
 const _: () = assert!(WAIT_HEALTHY.as_secs() > PROBE_EVERY.as_secs());
+const _: () = assert!(VERIFIED_TTL.as_secs() > PROBE_BUDGET.as_secs() + PROBE_EVERY.as_secs());
 
 /// Where an endpoint came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,13 +75,22 @@ impl Source {
     }
 }
 
+/// The socket address a probe verified, and when.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Verified {
+    addr: SocketAddr,
+    at: Instant,
+}
+
 struct Endpoint {
-    /// `host:port` (a dial target).
+    /// `host:port` (what the probe resolves; never dialed by a relay).
     target: String,
     source: Source,
-    healthy: AtomicBool,
+    /// The address the latest successful probe verified (`None`: down).
+    verified: Mutex<Option<Verified>>,
     fails: AtomicU32,
-    /// Bumped when the endpoint turns unhealthy: closes its relays.
+    /// Bumped when the endpoint turns unhealthy or its verified address
+    /// changes: closes its relays.
     down: watch::Sender<u64>,
 }
 
@@ -83,27 +99,61 @@ impl Endpoint {
         Arc::new(Self {
             target,
             source,
-            healthy: AtomicBool::new(false),
+            verified: Mutex::new(None),
             fails: AtomicU32::new(0),
             down: watch::channel(0).0,
         })
     }
 
-    fn mark_up(&self) {
+    fn state(&self) -> std::sync::MutexGuard<'_, Option<Verified>> {
+        self.verified.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The address a relay may dial at `now`: verified within
+    /// [`VERIFIED_TTL`].
+    fn dialable_at(&self, now: Instant) -> Option<SocketAddr> {
+        let v = (*self.state())?;
+        (now.saturating_duration_since(v.at) < VERIFIED_TTL).then_some(v.addr)
+    }
+
+    fn dialable(&self) -> Option<SocketAddr> {
+        self.dialable_at(Instant::now())
+    }
+
+    /// The last verified address, expired or not (tried first by a probe).
+    fn last_verified(&self) -> Option<SocketAddr> {
+        self.state().map(|v| v.addr)
+    }
+
+    /// A probe verified `addr` (at `at`).
+    fn mark_up(&self, addr: SocketAddr, at: Instant) {
         self.fails.store(0, Ordering::Relaxed);
-        if !self.healthy.swap(true, Ordering::AcqRel) {
+        let prev = self.state().replace(Verified { addr, at });
+        if prev.is_some_and(|p| p.addr != addr) {
+            self.down.send_modify(|g| *g = g.wrapping_add(1));
+        }
+        if prev.is_none_or(|p| p.addr != addr) {
             rustkube_server_single::log::info(
                 "api-lb",
                 "endpoint_up",
-                format!("target={} source={}", self.target, self.source.as_str()),
+                format!(
+                    "target={} addr={addr} source={}",
+                    self.target,
+                    self.source.as_str()
+                ),
             );
         }
     }
 
-    /// `threshold` consecutive failures turn a healthy endpoint down.
+    /// `threshold` consecutive failures turn a healthy endpoint down (1: at
+    /// once).
     fn mark_failed(&self, threshold: u32, reason: &str) {
         let fails = self.fails.fetch_add(1, Ordering::AcqRel).saturating_add(1);
-        if fails >= threshold && self.healthy.swap(false, Ordering::AcqRel) {
+        if fails < threshold {
+            return;
+        }
+        let was = self.state().take();
+        if was.is_some() {
             self.down.send_modify(|g| *g = g.wrapping_add(1));
             rustkube_server_single::log::warn(
                 "api-lb",
@@ -136,12 +186,16 @@ impl Shared {
             .clone()
     }
 
-    /// Healthy endpoints in preference order (seeds first, in `--server`
-    /// order; then learned, oldest first).
-    fn healthy(&self) -> Vec<Arc<Endpoint>> {
-        let mut eps = self.snapshot();
-        eps.retain(|e| e.healthy.load(Ordering::Acquire));
-        eps.sort_by_key(|e| e.source == Source::Learned);
+    /// Healthy endpoints with the exact address to dial, in preference
+    /// order (seeds first, in `--server` order; then learned, oldest first).
+    fn healthy(&self) -> Vec<(Arc<Endpoint>, SocketAddr)> {
+        let now = Instant::now();
+        let mut eps: Vec<_> = self
+            .snapshot()
+            .into_iter()
+            .filter_map(|e| e.dialable_at(now).map(|a| (e, a)))
+            .collect();
+        eps.sort_by_key(|(e, _)| e.source == Source::Learned);
         eps
     }
 
@@ -187,9 +241,11 @@ impl Shared {
         for ep in self.snapshot() {
             let me = Arc::clone(self);
             set.spawn(async move {
-                match probe(&me.tls, &me.name, &ep.target).await {
-                    Ok(()) => ep.mark_up(),
-                    Err(why) => ep.mark_failed(PROBE_FAILS_DOWN, &why),
+                let prefer = ep.last_verified();
+                match probe(&me.tls, &me.name, &ep.target, prefer).await {
+                    Ok(addr) => ep.mark_up(addr, Instant::now()),
+                    Err(ProbeError::Unreachable(why)) => ep.mark_failed(PROBE_FAILS_DOWN, &why),
+                    Err(ProbeError::Rejected(why)) => ep.mark_failed(1, &why),
                 }
             });
         }
@@ -212,17 +268,74 @@ impl Shared {
     }
 }
 
-/// One probe: TCP connect, then a TLS handshake that must verify a
-/// certificate for `name` chaining to the pinned CA.
-async fn probe(tls: &TlsConnector, name: &ServerName<'static>, target: &str) -> Result<(), String> {
-    let tcp = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(target))
+/// Why a probe did not verify an address.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeError {
+    /// No address answered in time (counts toward [`PROBE_FAILS_DOWN`]).
+    Unreachable(String),
+    /// A TLS handshake failed (certificate, SAN or protocol): revokes at
+    /// once.
+    Rejected(String),
+}
+
+/// Addresses tried per probe.
+const PROBE_ADDRS: usize = 4;
+
+/// One probe: resolves `target`, then for each address (`prefer` first) a
+/// TCP connect and a TLS handshake that must verify a certificate for
+/// `name` chaining to the pinned CA. Returns the first verified address.
+async fn probe(
+    tls: &TlsConnector,
+    name: &ServerName<'static>,
+    target: &str,
+    prefer: Option<SocketAddr>,
+) -> Result<SocketAddr, ProbeError> {
+    tokio::time::timeout(PROBE_BUDGET, probe_addrs(tls, name, target, prefer))
         .await
-        .map_err(|_elapsed| "connect timeout".to_owned())?
-        .map_err(|e| format!("connect: {e}"))?;
+        .unwrap_or_else(|_elapsed| Err(ProbeError::Unreachable("probe timeout".to_owned())))
+}
+
+async fn probe_addrs(
+    tls: &TlsConnector,
+    name: &ServerName<'static>,
+    target: &str,
+    prefer: Option<SocketAddr>,
+) -> Result<SocketAddr, ProbeError> {
+    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(target)
+        .await
+        .map_err(|e| ProbeError::Unreachable(format!("resolve: {e}")))?
+        .collect();
+    if let Some(i) = prefer.and_then(|p| addrs.iter().position(|a| *a == p)) {
+        addrs.swap(0, i);
+    }
+    addrs.truncate(PROBE_ADDRS);
+    let mut err = ProbeError::Unreachable("resolve: no address".to_owned());
+    for addr in addrs {
+        match probe_addr(tls, name, addr).await {
+            Ok(()) => return Ok(addr),
+            Err(ProbeError::Rejected(why)) => err = ProbeError::Rejected(format!("{addr}: {why}")),
+            Err(ProbeError::Unreachable(why)) if !matches!(err, ProbeError::Rejected(_)) => {
+                err = ProbeError::Unreachable(format!("{addr}: {why}"));
+            }
+            Err(ProbeError::Unreachable(_)) => {}
+        }
+    }
+    Err(err)
+}
+
+async fn probe_addr(
+    tls: &TlsConnector,
+    name: &ServerName<'static>,
+    addr: SocketAddr,
+) -> Result<(), ProbeError> {
+    let tcp = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_elapsed| ProbeError::Unreachable("connect timeout".to_owned()))?
+        .map_err(|e| ProbeError::Unreachable(format!("connect: {e}")))?;
     let mut tls_stream = tokio::time::timeout(PROBE_TIMEOUT, tls.connect(name.clone(), tcp))
         .await
-        .map_err(|_elapsed| "tls handshake timeout".to_owned())?
-        .map_err(|e| format!("tls: {e}"))?;
+        .map_err(|_elapsed| ProbeError::Unreachable("tls handshake timeout".to_owned()))?
+        .map_err(|e| ProbeError::Rejected(format!("tls: {e}")))?;
     let _closed = tls_stream.shutdown().await;
     Ok(())
 }
@@ -344,7 +457,7 @@ impl ApiRoute {
         self.shared
             .healthy()
             .into_iter()
-            .map(|e| e.target.clone())
+            .map(|(e, _)| e.target.clone())
             .collect()
     }
 
@@ -440,8 +553,9 @@ async fn relay(mut inbound: TcpStream, shared: Arc<Shared>) {
         if attempt > 0 {
             shared.wait_healthy(WAIT_HEALTHY).await;
         }
-        for ep in shared.healthy() {
-            let dialed = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(&ep.target)).await;
+        for (ep, addr) in shared.healthy() {
+            // F-161: the exact verified address, never a re-resolution.
+            let dialed = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr)).await;
             let mut out = match dialed {
                 Ok(Ok(out)) => out,
                 Ok(Err(e)) => {
@@ -454,7 +568,7 @@ async fn relay(mut inbound: TcpStream, shared: Arc<Shared>) {
                 }
             };
             let mut down = ep.down.subscribe();
-            if !ep.healthy.load(Ordering::Acquire) {
+            if ep.dialable() != Some(addr) {
                 continue;
             }
             let _nodelay = out.set_nodelay(true);
@@ -680,13 +794,14 @@ mod tests {
         let l = Endpoint::new("198.51.100.1:1".into(), Source::Learned);
         let b = Endpoint::new("192.0.2.2:1".into(), Source::Seed);
         let shared = shared_with(vec![Arc::clone(&a), Arc::clone(&l), Arc::clone(&b)]);
+        let at: SocketAddr = "127.0.0.1:1".parse().unwrap();
         for e in [&a, &l, &b] {
-            e.mark_up();
+            e.mark_up(at, Instant::now());
         }
         let order = |s: &Shared| {
             s.healthy()
                 .iter()
-                .map(|e| e.target.clone())
+                .map(|(e, _)| e.target.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -695,14 +810,11 @@ mod tests {
         );
         let down = a.down.subscribe();
         a.mark_failed(PROBE_FAILS_DOWN, "x");
-        assert!(
-            a.healthy.load(Ordering::Acquire),
-            "one failed probe keeps it up"
-        );
+        assert!(a.dialable().is_some(), "one unreachable probe keeps it up");
         a.mark_failed(PROBE_FAILS_DOWN, "x");
         assert!(down.has_changed().unwrap(), "relays to it are closed");
         assert_eq!(order(&shared), ["192.0.2.2:1", "198.51.100.1:1"]);
-        a.mark_up();
+        a.mark_up(at, Instant::now());
         assert_eq!(
             order(&shared)[0],
             "192.0.2.1:1",
@@ -710,8 +822,25 @@ mod tests {
         );
     }
 
+    fn new_ca() -> rk_authn::ClusterCa {
+        rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap()
+    }
+
     /// A TLS backend that writes `id` after the handshake.
     async fn backend(ca: &rk_authn::ClusterCa, id: u8) -> (SocketAddr, JoinHandle<()>) {
+        backend_on(ca, id, SocketAddr::from(([127, 0, 0, 1], 0))).await
+    }
+
+    /// [`backend`] on a given address (e.g. the port another one released).
+    async fn backend_on(
+        ca: &rk_authn::ClusterCa,
+        id: u8,
+        bind: SocketAddr,
+    ) -> (SocketAddr, JoinHandle<()>) {
         let spec = rk_authn::LeafCertSpec::server(
             "kube-apiserver".to_owned(),
             vec![SERVER_NAME.to_owned()],
@@ -731,7 +860,7 @@ mod tests {
             )
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l = TcpListener::bind(bind).await.unwrap();
         let addr = l.local_addr().unwrap();
         let task = tokio::spawn(async move {
             while let Ok((s, _)) = l.accept().await {
@@ -768,13 +897,6 @@ mod tests {
     /// connection is refused instead of reaching the unverified one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn relays_only_to_endpoints_with_a_pinned_ca_certificate() {
-        let new_ca = || {
-            rk_authn::ClusterCa::generate(
-                &rk_authn::CaBootstrapConfig::default(),
-                &rk_authn::SystemClock,
-            )
-            .unwrap()
-        };
         let (cluster, rogue_ca) = (new_ca(), new_ca());
         let (rogue, _r) = backend(&rogue_ca, 9).await;
         let (good, good_task) = backend(&cluster, 1).await;
@@ -817,5 +939,59 @@ mod tests {
             "never the unverified seed"
         );
         assert!(route.healthy_targets().is_empty());
+    }
+
+    /// F-161: a verification pins one address and expires.
+    #[test]
+    fn verification_pins_the_address_and_expires() {
+        let ep = Endpoint::new("cp.example:6443".into(), Source::Seed);
+        let a: SocketAddr = "192.0.2.1:6443".parse().unwrap();
+        let b: SocketAddr = "192.0.2.2:6443".parse().unwrap();
+        let t0 = Instant::now();
+        assert_eq!(ep.dialable_at(t0), None);
+        ep.mark_up(a, t0);
+        assert_eq!(ep.dialable_at(t0), Some(a));
+        assert_eq!(ep.dialable_at(t0 + VERIFIED_TTL), None, "expired");
+        assert_eq!(ep.last_verified(), Some(a), "probed first next time");
+        let down = ep.down.subscribe();
+        ep.mark_up(b, t0);
+        assert!(
+            down.has_changed().unwrap(),
+            "relays to the old address close"
+        );
+        assert_eq!(ep.dialable_at(t0), Some(b));
+        ep.mark_failed(1, "tls: bad certificate");
+        assert_eq!(ep.dialable_at(t0), None);
+    }
+
+    /// F-161: a relay dials the exact address the probe verified (a name
+    /// seed is resolved by the probe only), and the first failed
+    /// certificate check of that address revokes it at once (no
+    /// second-strike grace) and closes its relays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_certificate_failure_revokes_a_verified_endpoint_at_once() {
+        let (cluster, rogue_ca) = (new_ca(), new_ca());
+        let (addr, good_task) = backend(&cluster, 1).await;
+        let seed = format!("localhost:{}", addr.port());
+        let route = ApiRoute::start(&[format!("https://{seed}")], &[cluster.cert_der().to_vec()])
+            .await
+            .unwrap();
+        assert_eq!(route.healthy_targets(), [seed]);
+        let pinned: Vec<SocketAddr> = route.shared.healthy().iter().map(|(_, a)| *a).collect();
+        assert_eq!(pinned, [addr], "the verified address, not the name");
+        assert_eq!(reach(&route, &cluster).await, Some(1));
+        let ep = Arc::clone(&route.shared.snapshot()[0]);
+        let down = ep.down.subscribe();
+
+        good_task.abort();
+        let _gone = good_task.await;
+        let (_same, _rogue) = backend_on(&rogue_ca, 9, addr).await;
+        route.shared.probe_round().await;
+        assert!(
+            route.healthy_targets().is_empty(),
+            "one rogue certificate on the verified address revokes it"
+        );
+        assert!(down.has_changed().unwrap(), "relays to it are closed");
+        assert_eq!(reach(&route, &cluster).await, None);
     }
 }
