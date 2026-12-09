@@ -12,7 +12,8 @@
 # after delete, pod DNS, cross-node Service +/- with source IP preserved, voter -> pod, actionable error for
 # an off-segment peer, worker + single-node egress, F-109.
 # Env: KIT (required: bin/rustkube [+ bin/SHA256SUMS] and kubectl), RK_NSPAWN_NET (bridge /24, first three
-# octets; as setup-nodes.sh), RC_SHA / RC_BIN_SHA256 (recorded; the hash is enforced when set).
+# octets; as setup-nodes.sh), RC_SHA / RC_BIN_SHA256 (recorded; the hash is enforced when set), RC_ID /
+# RC_MANIFEST_SHA256 / HARNESS_SHA (recorded: an RC-binary run, see the workflow's rc_manifest input).
 # Output: $KIT/f104-proof-report.txt ("CHECK <name> PASS|FAIL <detail>", last line F104_PROOF_RESULT) and
 # $KIT/logs/; exit 0 only when every check passed.
 set -uo pipefail
@@ -53,7 +54,7 @@ finish() {
 : > "$REPORT"
 step "binary"
 SHA=$(sha256sum "$B" | cut -d' ' -f1)
-echo "F104_PROOF rc_sha=${RC_SHA:-unset} bin_sha256=$SHA started=$(date -u +%FT%TZ) venue=nspawn-6node-${RK_VENUE:-local} worker_flags='${WORKER_FLAGS:-}'" | tee -a "$REPORT"
+echo "F104_PROOF rc_sha=${RC_SHA:-unset} rc_id=${RC_ID:-none} rc_manifest_sha256=${RC_MANIFEST_SHA256:-none} harness_sha=${HARNESS_SHA:-unset} bin_sha256=$SHA started=$(date -u +%FT%TZ) venue=nspawn-6node-${RK_VENUE:-local} worker_flags='${WORKER_FLAGS:-}'" | tee -a "$REPORT"
 if [ -n "${RC_BIN_SHA256:-}" ]; then
   pass_if BIN_HASH "expected=$RC_BIN_SHA256" [ "$SHA" = "$RC_BIN_SHA256" ]
 elif [ -f "$KIT/bin/SHA256SUMS" ]; then
