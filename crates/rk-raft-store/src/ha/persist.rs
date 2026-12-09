@@ -1781,6 +1781,86 @@ mod tests {
         assert_eq!((rec.hard_state.term, sc.term, sc.vote), (3, 3, 1));
     }
 
+    /// F-121 (pin): a stale `"RC"` entry in the durable pre-install suffix never takes
+    /// effect across a crash after a snapshot install. Replay skips everything before the
+    /// installed snapshot's own marker, so [`RaftNode::new`] keeps the snapshot's
+    /// membership both while the marker is still pending and after it is written.
+    #[test]
+    fn installed_snapshot_membership_beats_durable_rc_suffix_across_crash() {
+        use crate::ha::conf::{ConfChange, Membership};
+        use crate::ha::node::{NodeConfig, NodeState, RaftNode};
+
+        let snap_membership = Membership::with_voters(&[1, 2, 3]);
+        let stale = Membership::with_voters(&[1, 2, 3, 4]);
+        let stale_rc = HaEntry::conf(1, 11, ConfChange::PromoteLearner(4), &stale);
+        let restore = |rec: Recovered| {
+            RaftNode::new(
+                NodeConfig::new(7, 1),
+                NodeState {
+                    hard_state: rec.hard_state,
+                    log: rec.log,
+                    membership: snap_membership.clone(),
+                    pending_reset: rec.pending_reset,
+                    watermark: rec.watermark,
+                },
+            )
+        };
+
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        {
+            let (mut w, _) =
+                WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+            // A divergent (term 1) suffix 1..=12 whose entry 11 reconfigures to {1,2,3,4},
+            // durable before a snapshot (10, 3) with voters {1,2,3} was installed...
+            let mut suffix: Vec<HaEntry> = (1..=10).map(|i| noop(1, i)).collect();
+            suffix.push(stale_rc.clone());
+            suffix.push(noop(1, 12));
+            write(&mut w, &mut side, &job(1, None, suffix, 1));
+        }
+        // Without the install the RC entry is live: the fixture really carries it.
+        let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+        assert_eq!(rec.log.entry(11).map(|e| e.raw.clone()), Some(stale_rc.raw));
+        assert_eq!(restore(rec).membership(), &stale);
+
+        // ...and the replica crashed after publishing it, before its marker was written.
+        let installed = ReplayBase {
+            at: (10, 3),
+            requires_reset: true,
+            sidecar: load_hard_state(&mut side).unwrap(),
+            min_replay_lsn: 0,
+        };
+        let (mut w, rec) =
+            WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, installed).unwrap();
+        assert_eq!(rec.pending_reset, Some((10, 3)));
+        let node = restore(rec);
+        assert_eq!(node.membership(), &snap_membership, "marker pending");
+        assert_eq!(node.membership_at(10), snap_membership);
+        assert_eq!(
+            (node.log().last_index(), node.log().len()),
+            (10, 0),
+            "pre-install suffix (incl. the RC at 11) ignored"
+        );
+
+        // The marker is written first on the next job; a post-marker entry overwrites 11.
+        write(
+            &mut w,
+            &mut side,
+            &job(1, Some((10, 3)), vec![noop(3, 11)], 3),
+        );
+        drop(w);
+        let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, installed).unwrap();
+        assert_eq!((rec.log.last_index(), rec.log.term(11)), (11, Some(3)));
+        assert_eq!(rec.pending_reset, None);
+        let node = restore(rec);
+        assert_eq!(node.membership(), &snap_membership, "marker durable");
+        assert_eq!(node.membership_at(11), snap_membership);
+    }
+
     /// P1-3 (R3): records below a local snapshot's replay floor never replay above it,
     /// even when a `TruncateToPrefix` dropped the overwrite that superseded them.
     #[test]
