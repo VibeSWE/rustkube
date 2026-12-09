@@ -710,8 +710,25 @@ mod tests {
         );
     }
 
+    fn new_ca() -> rk_authn::ClusterCa {
+        rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap()
+    }
+
     /// A TLS backend that writes `id` after the handshake.
     async fn backend(ca: &rk_authn::ClusterCa, id: u8) -> (SocketAddr, JoinHandle<()>) {
+        backend_on(ca, id, SocketAddr::from(([127, 0, 0, 1], 0))).await
+    }
+
+    /// [`backend`] on a given address (e.g. the port another one released).
+    async fn backend_on(
+        ca: &rk_authn::ClusterCa,
+        id: u8,
+        bind: SocketAddr,
+    ) -> (SocketAddr, JoinHandle<()>) {
         let spec = rk_authn::LeafCertSpec::server(
             "kube-apiserver".to_owned(),
             vec![SERVER_NAME.to_owned()],
@@ -731,7 +748,7 @@ mod tests {
             )
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let l = TcpListener::bind(bind).await.unwrap();
         let addr = l.local_addr().unwrap();
         let task = tokio::spawn(async move {
             while let Ok((s, _)) = l.accept().await {
@@ -768,13 +785,6 @@ mod tests {
     /// connection is refused instead of reaching the unverified one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn relays_only_to_endpoints_with_a_pinned_ca_certificate() {
-        let new_ca = || {
-            rk_authn::ClusterCa::generate(
-                &rk_authn::CaBootstrapConfig::default(),
-                &rk_authn::SystemClock,
-            )
-            .unwrap()
-        };
         let (cluster, rogue_ca) = (new_ca(), new_ca());
         let (rogue, _r) = backend(&rogue_ca, 9).await;
         let (good, good_task) = backend(&cluster, 1).await;
@@ -817,5 +827,30 @@ mod tests {
             "never the unverified seed"
         );
         assert!(route.healthy_targets().is_empty());
+    }
+
+    /// F-161: the first failed certificate check of a verified endpoint
+    /// revokes it at once (no second-strike grace) and closes its relays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_certificate_failure_revokes_a_verified_endpoint_at_once() {
+        let (cluster, rogue_ca) = (new_ca(), new_ca());
+        let (addr, good_task) = backend(&cluster, 1).await;
+        let route = ApiRoute::start(&[format!("https://{addr}")], &[cluster.cert_der().to_vec()])
+            .await
+            .unwrap();
+        assert_eq!(route.healthy_targets(), [addr.to_string()]);
+        let ep = Arc::clone(&route.shared.snapshot()[0]);
+        let down = ep.down.subscribe();
+
+        good_task.abort();
+        let _gone = good_task.await;
+        let (_same, _rogue) = backend_on(&rogue_ca, 9, addr).await;
+        route.shared.probe_round().await;
+        assert!(
+            route.healthy_targets().is_empty(),
+            "one rogue certificate on the verified address revokes it"
+        );
+        assert!(down.has_changed().unwrap(), "relays to it are closed");
+        assert_eq!(reach(&route, &cluster).await, None);
     }
 }
