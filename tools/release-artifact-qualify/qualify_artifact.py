@@ -9,6 +9,16 @@ smoke-only `--bin-dir`) and fails closed unless every gate passes:
                    rustkube-rt, rustkube-launch, rustkube-anchor) is present, a
                    regular non-symlink executable ELF, stripped, and within the
                    `scripts/ci-tier1.sh` size budget (48 MiB full server / 25 MiB agent; user decision 2026-12-08).
+                   Multicall layout (RC manifest `multicall_aliases`, or without --rc a
+                   rustkube-server-single symlink): ONE `rustkube` ELF held to the 48 MiB
+                   full-server budget (the agent budget is reported `not-applicable`: no
+                   separate file). Every alias present must be declared and a symlink to
+                   exactly `rustkube` (tarball: the only accepted link member); any other
+                   link fails. Aliases are not in SHA256SUMS. `--version` runs for the
+                   rustkube and rustkube-server-single roles via argv[0]; the smoke starts
+                   the exe as argv[0] rustkube-server-single (the only role it starts:
+                   anchor/rt/launch memory is reported as not measured). rc1-style 5-binary
+                   artifacts are qualified exactly as before.
   2. manifest   -- a deterministic sha256sum(1)-compatible `SHA256SUMS` is
                    computed (optionally written) and, when present or required,
                    verified; its own SHA-256 is the `artifact_digest` that must be
@@ -30,7 +40,10 @@ smoke-only `--bin-dir`) and fails closed unless every gate passes:
   6. evidence   -- the SBOM (`--sbom`, exact SHA-256 of every binary; with `--rc` it must
                    also bind `rustkube:commit` to the RC commit) and the conformance, chaos and
                    three-node-efficiency `rustkube.release-evidence/v1` docs, all bound to
-                   `artifact_digest`. PGO is NOT required (supervisor ruling 2026-12-08, homelab
+                   `artifact_digest`. Three-node idle wakeups (F-095 ruling 2026-12-09): the
+                   hard rule is per node RustKube <= same-venue K3s (same scope, pods, window);
+                   the ADR-024 `< 6/s` goal is reported as `adr_goal_6_per_s_met`, not enforced.
+                   A node whose BPF maps were "not measured" is invalid evidence. PGO is NOT required (supervisor ruling 2026-12-08, homelab
                    cutover): `--pgo-provenance` is optional and informational; the report says
                    `"pgo": "none"` when it is absent, but a supplied doc must still be valid and
                    digest-bound or the run FAILs. `package_rc.py` produces all of these after the
@@ -121,6 +134,22 @@ OPTIONAL_BINARIES: tuple[BinarySpec, ...] = (
     BinarySpec("rustkube-agent", CI_TIER1_AGENT_LIMIT_BYTES, "agent"),
 )
 SERVER_BINARY = "rustkube-server-single"
+# Single executable (tools/release-candidate/rc.py SHIPPED_BINARIES since t3/rc-single-binary): an RC whose manifest
+# declares `multicall_aliases` ships ONE `rustkube` ELF whose role comes from argv[0]; the historical names are
+# aliases (symlinks to exactly `rustkube`, never separate files). test_unit.py guards drift against rc.py.
+MULTICALL_EXE = "rustkube"
+MULTICALL_ALIASES: tuple[str, ...] = ("rustkube-server-single", "rustkube-anchor", "rustkube-rt", "rustkube-launch")
+# The multicall exe IS the server, so the "full server <= 48 MiB" budget applies to it. The "agent <= 25 MiB" budget
+# has no separate file to apply to: reported not-applicable with this reason, never silently passed.
+MULTICALL_SPEC = BinarySpec(MULTICALL_EXE, CI_TIER1_FULL_LIMIT_BYTES, "full", rf"^rustkube {_SEMVER}$")
+AGENT_BUDGET_NA_REASON = (
+    "multicall artifact: the agent roles (agent, anchor, rt, launch) are argv[0] roles of the single rustkube exe, "
+    "which is held to the full-server budget; there is no separate agent file"
+)
+SMOKE_ROLES = ("server", "anchor", "rt", "launch")
+ROLES_NOT_STARTED_REASON = (
+    "the loopback smoke runs `server --single-node --fake-runtime`: no anchor/rt/launch process is started"
+)
 
 # DT_NEEDED allowlist: glibc runtime + libgcc unwinder + program interpreters.
 ALLOWED_NEEDED = frozenset(
@@ -178,7 +207,11 @@ THREE_NODE_COUNT = 3
 # "3-node PSS <= 384 MiB hard ceiling": the SUM of the three control-plane nodes' PSS, not per node.
 MAX_CLUSTER_PSS_MIB = 384.0
 MAX_BPF_MAPS_MIB_PER_NODE = 2.0  # "BPF maps <= 2 MiB/node"
-MAX_IDLE_WAKEUPS_PER_S = 6.0  # "idle wakeups < 6/s" (strict)
+# ADR-024 / graph.yaml "idle wakeups < 6/s" (strict). Since the F-095 ruling it is a REPORTED goal only
+# (`adr_goal_6_per_s_met`), not a blocking budget. The rc2 hard gate is relative: per node, RustKube same-scope
+# idle wakeups/s <= K3s same-scope idle wakeups/s from the same F-087 venue (`k3s_idle_wakeups_per_s`).
+MAX_IDLE_WAKEUPS_PER_S = 6.0
+IDLE_WAKEUPS_RULING = "F-095 ruling 2026-12-09: rc2 hard gate RK<=K3s same-scope; <6/s ADR goal tracked post-rc2"
 MAX_SCHED_YIELD = 0  # "sched_yield == 0"
 
 # ---------------------------------------------------------------------------
@@ -2718,14 +2751,19 @@ def _normalize_tar_name(raw: str) -> str:
     return "/".join(parts)
 
 
-def extract_tarball_safely(data: bytes, dest: PinnedDir) -> tuple[str, list[str]]:
-    """Extracts a release tarball into the pinned private dir; returns (root_subdir, file names).
+def extract_tarball_safely(
+    data: bytes, dest: PinnedDir, *, alias_links: frozenset[str] = frozenset(MULTICALL_ALIASES)
+) -> tuple[str, list[str]]:
+    """Extracts a release tarball into the pinned private dir; returns (root_subdir, entry names).
 
-    Only regular files and directories are accepted. Rejected (nothing is extracted): absolute
-    paths, `..` traversal, NUL/backslash names, symlinks, hard links, devices, FIFOs, sparse or
-    other special members, duplicate (normalized) entries, and any layout other than flat files or
-    files directly inside ONE top-level directory. Files are created exclusively via openat(dir_fd)
-    with O_NOFOLLOW, mode 0500 (owner-exec in the archive) or 0400.
+    Only regular files, directories and multicall alias symlinks are accepted. An alias symlink is
+    accepted only when its name is one of `alias_links` (the declared multicall aliases), its target
+    is exactly `rustkube` (same directory: no path, no traversal), it sits next to the files, and the
+    archive ships a regular `rustkube` file. Rejected (nothing is extracted): absolute paths, `..`
+    traversal, NUL/backslash names, any other symlink, hard links, devices, FIFOs, sparse or other
+    special members, duplicate (normalized) entries, and any layout other than flat files or files
+    directly inside ONE top-level directory. Files are created exclusively via openat(dir_fd) with
+    O_NOFOLLOW, mode 0500 (owner-exec in the archive) or 0400; aliases via symlinkat(dir_fd).
     """
     try:
         tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
@@ -2735,6 +2773,7 @@ def extract_tarball_safely(data: bytes, dest: PinnedDir) -> tuple[str, list[str]
         seen: set[str] = set()
         dirs: set[str] = set()
         files: list[tuple[str, tarfile.TarInfo]] = []
+        links: list[str] = []
         total = 0
         count = 0
         # Incremental: limits apply to EACH member as it is read (never after a full getmembers()
@@ -2750,10 +2789,13 @@ def extract_tarball_safely(data: bytes, dest: PinnedDir) -> tuple[str, list[str]
             if count > TARBALL_MAX_MEMBERS:
                 raise TarballError("tarball-too-large", f"more than {TARBALL_MAX_MEMBERS} members")
             norm = _normalize_tar_name(m.name)
-            if m.issym() or m.islnk():
+            is_link = False
+            if m.issym() and norm.rsplit("/", 1)[-1] in alias_links and m.linkname == MULTICALL_EXE:
+                is_link, is_dir = True, False  # a declared multicall alias -> rustkube (same dir)
+            elif m.issym() or m.islnk():
                 kind = "symlink" if m.issym() else "hardlink"
                 raise TarballError("tarball-link", f"{m.name!r} is a {kind} -> {m.linkname!r}")
-            if m.isdir():
+            elif m.isdir():
                 is_dir = True
             elif m.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not m.issparse():
                 is_dir = False
@@ -2769,17 +2811,21 @@ def extract_tarball_safely(data: bytes, dest: PinnedDir) -> tuple[str, list[str]
             if is_dir:
                 dirs.add(norm)
                 continue
+            if is_link:
+                links.append(norm)
+                continue
             total += m.size
             if total > TARBALL_MAX_UNPACKED_BYTES:
                 raise TarballError("tarball-too-large", f"unpacked size > {TARBALL_MAX_UNPACKED_BYTES} bytes at {m.name!r}")
             files.append((norm, m))
         if not files:
             raise TarballError("tarball-empty", "archive contains no regular files")
-        if all("/" not in n for n, _ in files):
+        entries = [n for n, _ in files] + links
+        if all("/" not in n for n in entries):
             root = ""
         else:
-            tops = {n.split("/", 1)[0] for n, _ in files}
-            if len(tops) != 1 or not all(n.count("/") == 1 for n, _ in files):
+            tops = {n.split("/", 1)[0] for n in entries}
+            if len(tops) != 1 or not all(n.count("/") == 1 for n in entries):
                 raise TarballError(
                     "tarball-layout", "files must be flat or directly inside exactly one top-level directory"
                 )
@@ -2787,6 +2833,8 @@ def extract_tarball_safely(data: bytes, dest: PinnedDir) -> tuple[str, list[str]
         for d in sorted(dirs):
             if d != root:
                 raise TarballError("tarball-layout", f"unexpected directory {d!r}")
+        if links and not any(n.rsplit("/", 1)[-1] == MULTICALL_EXE for n, _ in files):
+            raise TarballError("tarball-link", f"alias symlinks {sorted(links)} but no regular {MULTICALL_EXE!r} file")
         target_fd = dest.fd
         if root:
             target_fd = _make_private_subdir(dest.fd, root)
@@ -2809,6 +2857,10 @@ def extract_tarball_safely(data: bytes, dest: PinnedDir) -> tuple[str, list[str]
                         written += os.write(wfd, view[written:])
                 finally:
                     os.close(wfd)
+                names.append(base)
+            for norm in links:
+                base = norm.rsplit("/", 1)[-1]
+                os.symlink(MULTICALL_EXE, base, dir_fd=target_fd)
                 names.append(base)
         finally:
             if target_fd != dest.fd:
@@ -2975,15 +3027,27 @@ def verify_evidence(kind: str, doc: Any, artifact_digest: str | None) -> list[tu
                 pss = _finite_number(node.get("pss_mib"))
                 bpf = _finite_number(node.get("bpf_maps_mib"))
                 wk = _finite_number(node.get("idle_wakeups_per_s"))
+                k3s_wk = _finite_number(node.get("k3s_idle_wakeups_per_s"))
                 sy = _nonneg_int(node.get("sched_yield"))
                 if pss is None or bpf is None or wk is None or sy is None or min(pss, bpf, wk) < 0:
                     out.append(("evidence-invalid", f"three-node-efficiency: node {i} has missing/invalid measurements"))
                     continue
+                if k3s_wk is None or k3s_wk < 0:
+                    out.append(("evidence-invalid", f"three-node-efficiency: node {i} has no same-venue K3s idle "
+                                                    "wakeups baseline (k3s_idle_wakeups_per_s)"))
+                    continue
+                method = node.get("bpf_method")
+                if not isinstance(method, str) or not method.strip() or "not measured" in method.lower():
+                    out.append(("evidence-invalid", f"three-node-efficiency: node {i} BPF maps were not measured "
+                                                    f"(bpf_method {method!r})"))
+                    continue
                 pss_values.append(pss)
                 if bpf > MAX_BPF_MAPS_MIB_PER_NODE:
                     out.append(("evidence-budget", f"node {i} BPF maps {bpf} MiB > {MAX_BPF_MAPS_MIB_PER_NODE} MiB"))
-                if wk >= MAX_IDLE_WAKEUPS_PER_S:
-                    out.append(("evidence-budget", f"node {i} idle wakeups {wk}/s >= {MAX_IDLE_WAKEUPS_PER_S}/s"))
+                # F-095 rc2 hard gate: same-scope RustKube <= K3s; the absolute < 6/s goal is reported only.
+                if wk > k3s_wk:
+                    out.append(("evidence-budget", f"node {i} idle wakeups {wk}/s > same-venue K3s {k3s_wk}/s "
+                                                   "(F-095 rc2 gate RK<=K3s same-scope)"))
                 if sy > MAX_SCHED_YIELD:
                     out.append(("evidence-budget", f"node {i} sched_yield {sy} != {MAX_SCHED_YIELD}"))
             # The 384 MiB ceiling is for the whole 3-node control plane: SUM of the per-node PSS.
@@ -2999,9 +3063,68 @@ def verify_evidence(kind: str, doc: Any, artifact_digest: str | None) -> list[tu
     return out
 
 
+def idle_adr_goal_met(doc: Any) -> bool | None:
+    """Informational ADR-024 goal (every node's idle wakeups < MAX_IDLE_WAKEUPS_PER_S); None when unreadable."""
+    nodes = doc.get("nodes") if isinstance(doc, dict) else None
+    if not isinstance(nodes, list) or not nodes or not all(isinstance(n, dict) for n in nodes):
+        return None
+    vals = [_finite_number(n.get("idle_wakeups_per_s")) for n in nodes]
+    if any(v is None for v in vals):
+        return None
+    return all(v < MAX_IDLE_WAKEUPS_PER_S for v in vals if v is not None)
+
+
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
+
+
+def smoke_role_memory(srec: dict[str, Any], exe: str) -> dict[str, Any]:
+    """Per-role idle memory from the smoke. Only the server role runs (as argv[0] rustkube-server-single of `exe`);
+    its PSS comes from smaps_rollup, so file pages shared with other processes of the same exe count once in total."""
+    idle = srec.get("idle") if isinstance(srec.get("idle"), dict) else {}
+    out: dict[str, Any] = {"server": {"measured": bool(idle), "exe": exe, "argv0": SERVER_BINARY,
+                                      "pss_kib": idle.get("pss_kib"), "vm_rss_kib": idle.get("vm_rss_kib"),
+                                      "vm_hwm_kib": idle.get("vm_hwm_kib")}}
+    for role in SMOKE_ROLES[1:]:
+        out[role] = {"measured": False, "reason": ROLES_NOT_STARTED_REASON}
+    return out
+
+
+def resolve_layout(bin_dir: pathlib.Path, rc_aliases: list[str] | None, rc_given: bool) -> str:
+    """"multicall" (one rustkube ELF + argv[0] aliases) or "split" (rc1-style separate binaries). With --rc the
+    manifest decides (`multicall_aliases`). Without it only a rustkube-server-single SYMLINK selects multicall (the
+    alias is then verified to point at exactly `rustkube`); a missing server stays split, i.e. missing-binary."""
+    if rc_given:
+        return "multicall" if rc_aliases else "split"
+    return "multicall" if (bin_dir / SERVER_BINARY).is_symlink() else "split"
+
+
+def check_aliases(bin_dir: pathlib.Path, declared: frozenset[str]) -> tuple[dict[str, str], list[tuple[str, str, str]]]:
+    """({alias: link target}, [(code, detail, name)]) for a multicall bin dir: every alias present must be
+    declared and a symlink to exactly `rustkube`; any other symlink in the dir is an extra link (refused)."""
+    ok: dict[str, str] = {}
+    problems: list[tuple[str, str, str]] = []
+    for entry in sorted(os.scandir(bin_dir), key=lambda e: e.name):
+        if entry.name not in MULTICALL_ALIASES:
+            if entry.is_symlink():
+                problems.append(("extra-link", f"{entry.path} is a symlink but not a multicall alias", entry.name))
+            continue
+        if entry.name not in declared:
+            problems.append(("alias-undeclared", f"{entry.name} is present but not a declared multicall alias "
+                                                 f"(declared: {sorted(declared)})", entry.name))
+            continue
+        if not entry.is_symlink():
+            problems.append(("alias-invalid", f"{entry.path} must be a symlink to exactly {MULTICALL_EXE!r}, "
+                                              "not a separate file", entry.name))
+            continue
+        target = os.readlink(entry.path)
+        if target != MULTICALL_EXE:
+            problems.append(("alias-invalid", f"{entry.path} -> {target!r}: must be exactly {MULTICALL_EXE!r}",
+                             entry.name))
+            continue
+        ok[entry.name] = target
+    return ok, problems
 
 
 @dataclass
@@ -3289,6 +3412,7 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
     companion_ids: dict[str, tuple[int, int]] = {}
     bin_dir: pathlib.Path | None = opts.bin_dir
     cancelled: int | None = None
+    aliases_ok: dict[str, str] = {}
     try:
         work_root.mkdir(parents=True, exist_ok=True)
 
@@ -3328,11 +3452,31 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
                 k: rc_info[k]
                 for k in ("rc_id", "commit", "branch", "profile", "manifest_sha256", "verified_binaries")
             }
+            try:  # verify_rc validated this manifest; only its declared multicall aliases are read here
+                rc_doc = json.loads(_read_input_file(opts.rc, EVIDENCE_MAX_BYTES).decode("utf-8"))
+                rc_aliases = rc_doc.get("multicall_aliases") if isinstance(rc_doc, dict) else None
+            except (OSError, ValueError, UnicodeDecodeError) as e:
+                fails.append(Failure("rc", "rc-mismatch", f"cannot read multicall_aliases from {opts.rc}: {e}"))
+                raise _Abort from e
+            if rc_aliases is not None and (not isinstance(rc_aliases, list)
+                                           or not set(rc_aliases) <= set(MULTICALL_ALIASES)):
+                fails.append(Failure("rc", "rc-mismatch", f"invalid multicall_aliases {rc_aliases!r}"))
+                raise _Abort
+            report["rc"]["multicall_aliases"] = rc_aliases
+
+        # Layout: one multicall rustkube ELF (+ argv[0] aliases) or rc1-style separate binaries.
+        rc_aliases_decl = (report.get("rc") or {}).get("multicall_aliases")
+        layout = resolve_layout(bin_dir, rc_aliases_decl, opts.rc is not None)
+        declared_aliases = frozenset(rc_aliases_decl if opts.rc is not None else MULTICALL_ALIASES) \
+            if layout == "multicall" else frozenset()
+        report["layout"] = layout
+        server_src = MULTICALL_EXE if layout == "multicall" else SERVER_BINARY
 
         # Gate 1: inventory + size + safe O_NOFOLLOW open + immutable pinned staging + ELF parse.
         inventory: dict[str, Any] = {}
         elf_infos: dict[str, ElfInfo] = {}
-        specs = list(REQUIRED_BINARIES) + [s for s in OPTIONAL_BINARIES if os.path.lexists(bin_dir / s.name)]
+        base_specs = [MULTICALL_SPEC] if layout == "multicall" else list(REQUIRED_BINARIES)
+        specs = base_specs + [s for s in OPTIONAL_BINARIES if os.path.lexists(bin_dir / s.name)]
         for spec in specs:
             _cancel_checkpoint()
             p = bin_dir / spec.name
@@ -3399,7 +3543,21 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
                 elf_infos[spec.name] = parse_elf(data)
             except ElfError as e:
                 fails.append(Failure("elf", "elf-parse", str(e), spec.name))
-        report["gates"]["inventory"] = {"status": _gate(fails, "inventory"), "binaries": inventory}
+        budgets_rec: dict[str, Any] = {
+            "full": {"limit_bytes": CI_TIER1_FULL_LIMIT_BYTES, "status": "applies",
+                     "applies_to": [s.name for s in specs if s.tier == "full"]},
+            "agent": {"limit_bytes": CI_TIER1_AGENT_LIMIT_BYTES, "status": "applies",
+                      "applies_to": [s.name for s in specs if s.tier == "agent"]},
+        }
+        if layout == "multicall":
+            aliases_ok, alias_problems = check_aliases(bin_dir, declared_aliases)
+            for code, detail, name in alias_problems:
+                fails.append(Failure("inventory", code, detail, name))
+            if not budgets_rec["agent"]["applies_to"]:
+                budgets_rec["agent"] = {"limit_bytes": CI_TIER1_AGENT_LIMIT_BYTES, "status": "not-applicable",
+                                        "reason": AGENT_BUDGET_NA_REASON}
+        report["gates"]["inventory"] = {"status": _gate(fails, "inventory"), "binaries": inventory,
+                                        "layout": layout, "aliases": aliases_ok, "budgets": budgets_rec}
 
         # Gate 2: manifest.
         mgate: dict[str, Any] = {}
@@ -3448,6 +3606,8 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
             # (or a SHA256SUMS that is not the canonical rendering) would let evidence be reused
             # for a different release payload.
             for entry_name in tar_entries:
+                if entry_name in aliases_ok:
+                    continue  # a verified `<alias> -> rustkube` link: no bytes of its own (not in SHA256SUMS)
                 if entry_name == MANIFEST_NAME:
                     if src_text_for_tar(bin_dir) != manifest_text:
                         fails.append(Failure("tarball", "tarball-manifest-noncanonical",
@@ -3565,6 +3725,9 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
             for code, detail in problems:
                 fails.append(Failure("evidence", code, detail))
             item["status"] = "fail" if problems else "pass"
+            if kind == "three-node-efficiency":  # reported, never blocking (F-095 ruling)
+                item["adr_goal_6_per_s_met"] = idle_adr_goal_met(doc)
+                item["idle_wakeups_gate"] = IDLE_WAKEUPS_RULING
         evgate["status"] = _gate(fails, "evidence")
         report["gates"]["evidence"] = evgate
 
@@ -3580,12 +3743,18 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
             vgate["aborted"] = True
             fails.append(Failure("version", "version-aborted", "aborted: prior inventory/manifest/elf gate failed"))
         else:
-            for spec in REQUIRED_BINARIES:
-                if spec.version_re is None or spec.name not in staged:
+            # (role spec, staged source file): in a multicall artifact every role is the ONE rustkube exe,
+            # executed with the role's name as argv[0] (multicall dispatch), e.g. the server's kube version.
+            version_roles = [(spec, MULTICALL_EXE if layout == "multicall" else spec.name)
+                             for spec in REQUIRED_BINARIES if layout == "split" or spec.name in (MULTICALL_EXE, SERVER_BINARY)]
+            if layout == "multicall":
+                vgate["via"] = MULTICALL_EXE
+            for spec, src_name in version_roles:
+                if spec.version_re is None or src_name not in staged:
                     continue
                 _cancel_checkpoint()
-                sf = staged[spec.name]
-                drift = _verify_source_unchanged(bin_dir / spec.name, identities[spec.name], digests[spec.name])
+                sf = staged[src_name]
+                drift = _verify_source_unchanged(bin_dir / src_name, identities[src_name], digests[src_name])
                 if drift is not None:
                     fails.append(Failure("version", "artifact-changed", drift, spec.name))
                     continue
@@ -3593,7 +3762,7 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
                 if sdrift is not None:
                     fails.append(Failure("version", "staged-artifact-changed", sdrift, spec.name))
                     continue
-                vcmd = [str(sf.path), "--version"]
+                vcmd = [spec.name, "--version"]
                 try:
                     if pass_exec_fd:
                         rc, out, _err = runner(vcmd, 10.0, exec_fd=sf.fd)
@@ -3602,7 +3771,7 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
                 except (OSError, subprocess.TimeoutExpired) as e:
                     fails.append(Failure("version", "version-exec", f"{type(e).__name__}: {e}", spec.name))
                     continue
-                drift_after = _verify_source_unchanged(bin_dir / spec.name, identities[spec.name], digests[spec.name])
+                drift_after = _verify_source_unchanged(bin_dir / src_name, identities[src_name], digests[src_name])
                 if drift_after is not None:
                     fails.append(Failure("version", "artifact-changed", drift_after, spec.name))
                 sdrift_after = verify_staged(sf)
@@ -3628,20 +3797,20 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
         elif prior_failed:
             code = (
                 "smoke-not-runnable"
-                if SERVER_BINARY not in digests
-                or any(f.binary == SERVER_BINARY and f.code in ("not-executable", "elf-parse") for f in fails)
+                if server_src not in digests
+                or any(f.binary == server_src and f.code in ("not-executable", "elf-parse") for f in fails)
                 else "smoke-aborted"
             )
             fails.append(Failure("smoke", code, "aborted: prior inventory/manifest/elf gate failed", SERVER_BINARY))
             report["gates"]["smoke"] = {"status": "fail", "aborted": True}
-        elif SERVER_BINARY not in staged:
-            fails.append(Failure("smoke", "smoke-not-runnable", f"{SERVER_BINARY} missing or not staged", SERVER_BINARY))
+        elif server_src not in staged:
+            fails.append(Failure("smoke", "smoke-not-runnable", f"{server_src} missing or not staged", SERVER_BINARY))
             report["gates"]["smoke"] = {"status": "fail"}
         else:
             _cancel_checkpoint()
-            sf = staged[SERVER_BINARY]
+            sf = staged[server_src]
             drift_before = _verify_source_unchanged(
-                bin_dir / SERVER_BINARY, identities[SERVER_BINARY], digests[SERVER_BINARY]
+                bin_dir / server_src, identities[server_src], digests[server_src]
             ) or verify_staged(sf)
             if drift_before is not None:
                 fails.append(Failure("smoke", "artifact-changed", drift_before, SERVER_BINARY))
@@ -3650,9 +3819,10 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
                 smoke_kw: dict[str, Any] = {"extra_env": opts.smoke_env, "keep_run_dir": opts.keep_run_dir}
                 if _accepts_kw(smoke_runner, "exec_fd"):
                     smoke_kw["exec_fd"] = sf.fd
-                srec, sfails = smoke_runner(sf.path, opts.budgets, work_root, **smoke_kw)
+                # argv[0] is always the server role name: the multicall exe dispatches on it (same as today).
+                srec, sfails = smoke_runner(pathlib.Path(SERVER_BINARY), opts.budgets, work_root, **smoke_kw)
                 drift_after = _verify_source_unchanged(
-                    bin_dir / SERVER_BINARY, identities[SERVER_BINARY], digests[SERVER_BINARY]
+                    bin_dir / server_src, identities[server_src], digests[server_src]
                 )
                 if drift_after is not None:
                     sfails.append(Failure("smoke", "artifact-changed", drift_after, SERVER_BINARY))
@@ -3662,6 +3832,7 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
                     sfails.append(Failure("smoke", "staged-artifact-changed", sdrift_after, SERVER_BINARY))
                     srec["status"] = "fail"
                 fails.extend(sfails)
+                srec["role_memory"] = smoke_role_memory(srec, server_src)
                 report["gates"]["smoke"] = srec
 
         # Gate 6: final integrity -- every digested byte (server, all runtime helpers, every
@@ -3684,6 +3855,14 @@ def _qualify(opts: Options, *, runner: Runner, smoke_runner: SmokeRunner) -> dic
             problem = _verify_source_unchanged(bin_dir / name, ident, verified_extra[name])
             if problem is not None:
                 fails.append(Failure("integrity", "artifact-changed", problem, name))
+        for name, target in sorted(aliases_ok.items()):
+            try:
+                now = os.readlink(bin_dir / name)
+            except OSError as e:
+                now = f"<{e}>"
+            if now != target:
+                fails.append(Failure("integrity", "artifact-changed", f"alias {name} -> {now!r} (was {target!r})", name))
+        igate["aliases"] = sorted(aliases_ok)
         igate["status"] = _gate(fails, "integrity")
         report["gates"]["integrity"] = igate
     except _Abort:

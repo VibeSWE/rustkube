@@ -16,6 +16,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import pathlib
 import re
@@ -251,6 +252,15 @@ def artifact_digest_of(bin_dir: pathlib.Path) -> str:
     return hashlib.sha256(qa.render_manifest(digs).encode()).hexdigest()
 
 
+BPF_METHOD = "bpftool v7.8.1 (static-github): bytes_memlock ..., cross-checked by /proc fdinfo memlock"
+
+
+def three_node(pss: float = 28.0, wk: float = 2.5, k3s_wk: float = 200.0, **over) -> dict:
+    """One three-node-efficiency evidence node (F-095: RustKube + same-venue K3s idle wakeups)."""
+    return {"pss_mib": pss, "bpf_maps_mib": 1.5, "bpf_method": BPF_METHOD, "idle_wakeups_per_s": wk,
+            "k3s_idle_wakeups_per_s": k3s_wk, "sched_yield": 0, **over}
+
+
 def evidence_doc(kind: str, digest: str, **over) -> dict:
     doc: dict = {"schema": qa.EVIDENCE_SCHEMA, "kind": kind, "artifact_digest": digest}
     if kind == "pgo-provenance":
@@ -259,7 +269,7 @@ def evidence_doc(kind: str, digest: str, **over) -> dict:
         doc.update(result="pass", passed=12, failed=0)
     else:
         # 3 x 28 MiB = 84 MiB <= the 96 MiB ceiling for the SUM of the three nodes.
-        doc.update(nodes=[{"pss_mib": 28.0, "bpf_maps_mib": 1.5, "idle_wakeups_per_s": 2.5, "sched_yield": 0}] * 3)
+        doc.update(nodes=[three_node(28.0)] * 3)
     doc.update(over)
     return doc
 
@@ -2300,6 +2310,7 @@ class SbomCommitBindingTests(TmpCase):
         hook = types.SimpleNamespace(verify_rc=lambda *_a: {
             "rc_id": "rc9", "commit": self.COMMIT, "branch": "t3/x", "profile": "release",
             "manifest_sha256": "e" * 64, "verified_binaries": sorted(digs)})
+        (bin_dir.parent / "manifest.json").write_text("{}")  # split RC: no multicall_aliases
         with mock.patch.object(qa, "_load_rc_hook", return_value=hook):
             return qa.qualify(opts(bin_dir, sbom=sb, rc=bin_dir.parent / "manifest.json"), runner=version_runner())
 
@@ -2405,7 +2416,7 @@ class R2GateEvidenceTests(TmpCase):
 
     def test_unbound_or_failing_evidence_fails(self) -> None:
         bin_dir = make_artifact(self.tmp)
-        bad_node = {"pss_mib": 129.0, "bpf_maps_mib": 2.5, "idle_wakeups_per_s": 6.0, "sched_yield": 1}
+        bad_node = three_node(129.0, wk=6.0, k3s_wk=5.0, bpf_maps_mib=2.5, sched_yield=1)
         cases = [
             ({"chaos": {"artifact_digest": "0" * 64}}, "evidence-digest-mismatch"),
             ({"conformance": {"result": "fail", "failed": 3}}, "evidence-failed"),
@@ -2420,7 +2431,7 @@ class R2GateEvidenceTests(TmpCase):
                 self.assertIn(code, report_codes(rep))
         budget = qa.verify_evidence("three-node-efficiency", evidence_doc("three-node-efficiency", "d" * 64,
                                     nodes=[bad_node] * 3), "d" * 64)
-        # 3 x (BPF, wakeups, sched_yield) per node + ONE cluster-wide PSS-sum violation.
+        # 3 x (BPF, wakeups RK > K3s, sched_yield) per node + ONE cluster-wide PSS-sum violation.
         self.assertEqual(len([c for c, _ in budget if c == "evidence-budget"]), 10)
 
 
@@ -2884,11 +2895,266 @@ class R3CommitTests(TmpCase):
         self.assertEqual((rc, rep["verdict"]), (2, "FAIL"))
 
 
+def make_multicall(root: pathlib.Path, *, aliases: tuple[str, ...] = qa.MULTICALL_ALIASES,
+                   exe: bytes | None = None) -> pathlib.Path:
+    """A multicall bin dir: ONE rustkube ELF + `<alias> -> rustkube` symlinks."""
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    p = bin_dir / qa.MULTICALL_EXE
+    p.write_bytes(exe if exe is not None else build_elf() + b"multicall")
+    p.chmod(0o755)
+    for a in aliases:
+        os.symlink(qa.MULTICALL_EXE, bin_dir / a)
+    return bin_dir
+
+
+def multicall_tar(exe: bytes, links: dict[str, str] | None = None, extra: list | None = None,
+                  top: str = "rustkube-rc9") -> bytes:
+    links = {a: qa.MULTICALL_EXE for a in qa.MULTICALL_ALIASES} if links is None else links
+    sums = qa.render_manifest({qa.MULTICALL_EXE: hashlib.sha256(exe).hexdigest()})
+    members = [tar_member(top, type=tarfile.DIRTYPE), tar_member(f"{top}/{qa.MULTICALL_EXE}", data=exe),
+               tar_member(f"{top}/{qa.MANIFEST_NAME}", data=sums.encode(), mode=0o644)]
+    members += [tar_member(f"{top}/{n}", type=tarfile.SYMTYPE, linkname=t) for n, t in sorted(links.items())]
+    return tar_bytes(members + list(extra or []))
+
+
+class MulticallArtifactTests(TmpCase):
+    """Single executable (t3/rc-single-binary): one rustkube ELF + argv[0] aliases, rc1-style layout unchanged."""
+
+    def sub(self, name: str) -> pathlib.Path:
+        d = self.tmp / name
+        d.mkdir()
+        return d
+
+    def test_aliases_match_rc_py(self) -> None:
+        spec = importlib.util.spec_from_file_location("rk_rc_drift", REPO / "tools" / "release-candidate" / "rc.py")
+        rc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rc)  # type: ignore[union-attr]
+        self.assertEqual((qa.MULTICALL_EXE, qa.MULTICALL_ALIASES), (rc.MULTICALL_EXE, rc.MULTICALL_ALIASES))
+        self.assertEqual(qa.MULTICALL_SPEC.budget_bytes, qa.CI_TIER1_FULL_LIMIT_BYTES)
+
+    def test_layout_resolution(self) -> None:
+        split = make_artifact(self.sub("s"))
+        multi = make_multicall(self.sub("m"))
+        self.assertEqual(qa.resolve_layout(split, None, False), "split")
+        self.assertEqual(qa.resolve_layout(multi, None, False), "multicall")
+        (self.tmp / "e").mkdir()
+        self.assertEqual(qa.resolve_layout(self.tmp / "e", None, False), "split")  # missing server stays split
+        self.assertEqual(qa.resolve_layout(split, ["rustkube-rt"], True), "multicall")  # the RC manifest decides
+        self.assertEqual(qa.resolve_layout(multi, None, True), "split")
+
+    def test_bin_dir_qualifies_as_one_exe_with_full_budget(self) -> None:
+        bin_dir = make_multicall(self.tmp)
+        run = version_runner()
+        rep = qa.qualify(opts(bin_dir), runner=run)
+        self.assertEqual((rep["verdict"], rep["failures"]), ("PARTIAL-PASS", []))
+        inv = rep["gates"]["inventory"]
+        self.assertEqual((rep["layout"], sorted(inv["binaries"]), inv["binaries"]["rustkube"]["tier"]),
+                         ("multicall", ["rustkube"], "full"))
+        self.assertEqual(inv["binaries"]["rustkube"]["budget_bytes"], qa.CI_TIER1_FULL_LIMIT_BYTES)
+        self.assertEqual(inv["budgets"]["full"]["applies_to"], ["rustkube"])
+        self.assertEqual((inv["budgets"]["agent"]["status"], inv["budgets"]["agent"]["reason"]),
+                         ("not-applicable", qa.AGENT_BUDGET_NA_REASON))
+        self.assertEqual(inv["aliases"], {a: "rustkube" for a in qa.MULTICALL_ALIASES})
+        self.assertEqual(sorted(rep["gates"]["version"]["binaries"]), ["rustkube", "rustkube-server-single"])
+        self.assertEqual(sorted(c[0] for c in run.calls), ["rustkube", "rustkube-server-single"])
+        self.assertEqual(rep["gates"]["elf"]["binaries"]["rustkube"]["pie"], True)
+        self.assertEqual(rep["gates"]["integrity"]["aliases"], sorted(qa.MULTICALL_ALIASES))
+        # The split layout keeps the agent budget (rc1-style artifacts unchanged).
+        split = qa.qualify(opts(make_artifact(self.sub("x"))),
+                           runner=version_runner())
+        self.assertEqual((split["layout"], split["gates"]["inventory"]["budgets"]["agent"]["status"]), ("split", "applies"))
+
+    def test_single_exe_is_held_to_the_full_not_the_agent_budget(self) -> None:
+        bin_dir = make_multicall(self.tmp)
+        with open(bin_dir / "rustkube", "r+b") as f:
+            f.truncate(qa.CI_TIER1_AGENT_LIMIT_BYTES + 1)
+        rep = qa.qualify(opts(bin_dir), runner=version_runner())
+        self.assertNotIn("over-budget", report_codes(rep))
+        with open(bin_dir / "rustkube", "r+b") as f:
+            f.truncate(qa.CI_TIER1_FULL_LIMIT_BYTES + 1)
+        rep = qa.qualify(opts(bin_dir), runner=version_runner())
+        self.assertIn(("over-budget", "rustkube"), {(f["code"], f["binary"]) for f in rep["failures"]})
+
+    def test_server_version_is_checked_through_the_alias_role(self) -> None:
+        bin_dir = make_multicall(self.tmp)
+        rep = qa.qualify(opts(bin_dir), runner=version_runner({"rustkube-server-single": "rustkube 0.0.1\n"}))
+        self.assertIn("rustkube-server-single", {f["binary"] for f in rep["failures"] if f["gate"] == "version"})
+
+    def test_smoke_runs_the_single_exe_as_server_and_reports_role_memory(self) -> None:
+        exe = build_elf() + b"multicall"
+        bin_dir = make_multicall(self.tmp, exe=exe)
+        seen: dict = {}
+
+        def smoke(server_bin, budgets, work_root, *, exec_fd=None, **kw):  # type: ignore[no-untyped-def]
+            seen["argv0"] = server_bin.name
+            seen["bytes"] = os.pread(exec_fd, len(exe) + 1, 0)
+            return {"status": "pass", "idle": {"pss_kib": 30000, "vm_rss_kib": 41000, "vm_hwm_kib": 42000}}, []
+        rep = qa.qualify(opts(bin_dir, smoke=True), runner=version_runner(), smoke_runner=smoke)
+        self.assertEqual((seen["argv0"], seen["bytes"]), ("rustkube-server-single", exe))
+        mem = rep["gates"]["smoke"]["role_memory"]
+        self.assertEqual((mem["server"]["measured"], mem["server"]["exe"], mem["server"]["pss_kib"]), (True, "rustkube", 30000))
+        for role in ("anchor", "rt", "launch"):
+            self.assertEqual((mem[role]["measured"], mem[role]["reason"]), (False, qa.ROLES_NOT_STARTED_REASON))
+
+    def test_alias_retargeted_during_the_run_fails_integrity(self) -> None:
+        bin_dir = make_multicall(self.tmp)
+
+        def smoke(server_bin, budgets, work_root, **kw):  # type: ignore[no-untyped-def]
+            os.unlink(bin_dir / "rustkube-rt")
+            os.symlink("SHA256SUMS", bin_dir / "rustkube-rt")
+            return {"status": "pass"}, []
+        rep = qa.qualify(opts(bin_dir, smoke=True), runner=version_runner(), smoke_runner=smoke)
+        self.assertIn(("integrity", "artifact-changed", "rustkube-rt"),
+                      {(f["gate"], f["code"], f["binary"]) for f in rep["failures"]})
+
+    def test_bad_aliases_in_a_bin_dir_fail(self) -> None:
+        cases = {
+            "alias-invalid": lambda d: (os.unlink(d / "rustkube-rt"), os.symlink("rk-shadow-mirror", d / "rustkube-rt")),
+            "alias-invalid ": lambda d: (os.unlink(d / "rustkube-rt"), os.symlink("../bin/rustkube", d / "rustkube-rt")),
+            "alias-invalid  ": lambda d: (os.unlink(d / "rustkube-rt"), shutil.copy2(d / "rustkube", d / "rustkube-rt")),
+            "extra-link": lambda d: os.symlink("rustkube", d / "rustkube-agentd"),
+            "missing-binary": lambda d: os.unlink(d / "rustkube"),
+        }
+        for i, (code, mutate) in enumerate(cases.items()):
+            with self.subTest(code=code):
+                root = self.tmp / f"c{i}"
+                root.mkdir()
+                bin_dir = make_multicall(root)
+                mutate(bin_dir)
+                rep = qa.qualify(opts(bin_dir), runner=version_runner())
+                self.assertEqual(rep["verdict"], "FAIL")
+                self.assertIn(code.strip(), report_codes(rep))
+        # check_aliases directly: an alias that is not declared (e.g. by the RC manifest) is refused.
+        bin_dir = make_multicall(self.sub("u"))
+        ok, problems = qa.check_aliases(bin_dir, frozenset({"rustkube-server-single"}))
+        self.assertEqual(sorted(ok), ["rustkube-server-single"])
+        self.assertEqual({(c, n) for c, _d, n in problems},
+                         {("alias-undeclared", a) for a in qa.MULTICALL_ALIASES if a != "rustkube-server-single"})
+
+    def test_tarball_with_alias_symlinks_qualifies(self) -> None:
+        exe = build_elf() + b"multicall"
+        tb = self.tmp / "rustkube-rc9.tar.gz"
+        tb.write_bytes(multicall_tar(exe))
+        digest = hashlib.sha256(qa.render_manifest({"rustkube": hashlib.sha256(exe).hexdigest()}).encode()).hexdigest()
+        sbom = self.tmp / "sbom.json"
+        sbom.write_text(json.dumps(spdx_sbom({"rustkube": hashlib.sha256(exe).hexdigest()})))
+        args = ["--tarball", str(tb), "--sbom", str(sbom)]
+        for kind, flag in (("conformance", "--conformance-evidence"), ("chaos", "--chaos-evidence"),
+                           ("three-node-efficiency", "--three-node-evidence")):
+            ev = self.tmp / f"{kind}.json"
+            ev.write_text(json.dumps(evidence_doc(kind, digest)))
+            args += [flag, str(ev)]
+        out = self.tmp / "report.json"
+        rc = qa.main(args + ["--report-out", str(out)], runner=version_runner(),
+                     smoke_runner=lambda *a, **k: ({"status": "pass"}, []))
+        rep = json.loads(out.read_text())
+        self.assertEqual((rc, rep["verdict"], rep["counts_for_gate"], rep["layout"]), (0, "PASS", True, "multicall"),
+                         rep["failures"])
+        self.assertEqual(rep["artifact_digest"], digest)  # aliases are not in SHA256SUMS
+        self.assertEqual(rep["gates"]["tarball"]["entries"], sorted(["SHA256SUMS", "rustkube", *qa.MULTICALL_ALIASES]))
+
+    def test_tarball_link_negatives_fail(self) -> None:
+        exe = build_elf() + b"multicall"
+        good = {a: "rustkube" for a in qa.MULTICALL_ALIASES}
+        cases = [
+            ("alias -> elsewhere", dict(good, **{"rustkube-rt": "SHA256SUMS"}), [], "tarball-link"),
+            ("alias -> traversal", dict(good, **{"rustkube-rt": "../rustkube-rc9/rustkube"}), [], "tarball-link"),
+            ("alias -> absolute", dict(good, **{"rustkube-rt": "/usr/bin/rustkube"}), [], "tarball-link"),
+            ("undeclared alias", dict(good, **{"rustkube-agent": "rustkube"}), [], "tarball-link"),
+            ("extra link", good, [tar_member("rustkube-rc9/README", type=tarfile.SYMTYPE, linkname="rustkube")],
+             "tarball-link"),
+            ("hardlink alias", {}, [tar_member("rustkube-rc9/rustkube-rt", type=tarfile.LNKTYPE,
+                                               linkname="rustkube-rc9/rustkube")], "tarball-link"),
+            ("alias in a subdir", good, [tar_member("rustkube-rc9/sub/rustkube-launch", type=tarfile.SYMTYPE,
+                                                    linkname="rustkube")], "tarball-layout"),
+        ]
+        for label, links, extra, code in cases:
+            with self.subTest(label=label):
+                pinned = qa._pin_new_dir(self.tmp, "rk-qualify-tar-")
+                try:
+                    with self.assertRaises(qa.TarballError) as cm:
+                        qa.extract_tarball_safely(multicall_tar(exe, links, extra), pinned)
+                    self.assertEqual(cm.exception.code, code)
+                    self.assertEqual(os.listdir(pinned.path), [])
+                finally:
+                    pinned.close()
+        # An alias without the rustkube file it names.
+        no_exe = tar_bytes([tar_member("t", type=tarfile.DIRTYPE), tar_member("t/rk-shadow-mirror", data=b"x"),
+                            tar_member("t/rustkube-rt", type=tarfile.SYMTYPE, linkname="rustkube")])
+        pinned = qa._pin_new_dir(self.tmp, "rk-qualify-tar-")
+        self.addCleanup(pinned.close)
+        with self.assertRaises(qa.TarballError) as cm:
+            qa.extract_tarball_safely(no_exe, pinned)
+        self.assertEqual(cm.exception.code, "tarball-link")
+        # End to end: the qualifier FAILs (no execution) on an alias pointing elsewhere.
+        tb = self.tmp / "bad.tar.gz"
+        tb.write_bytes(multicall_tar(exe, dict(good, **{"rustkube-server-single": "SHA256SUMS"})))
+        run = version_runner()
+        rep = qa.qualify(qa.Options(tarball=tb, smoke=False, expect_version="0.0.1"), runner=run)
+        self.assertEqual((rep["verdict"], report_codes(rep)), ("FAIL", {"tarball-link"}))
+        self.assertEqual(run.calls, [])
+
+
+class F095IdleGateTests(TmpCase):
+    """F-095 ruling 2026-12-09: rc2 hard gate RK <= K3s same-scope per node; < 6/s is reported, not enforced;
+    BPF maps "not measured" is never valid evidence."""
+
+    D = "d" * 64
+
+    def verify(self, nodes: list[dict]) -> list[tuple[str, str]]:
+        return qa.verify_evidence("three-node-efficiency", evidence_doc("three-node-efficiency", self.D, nodes=nodes), self.D)
+
+    def test_rustkube_must_not_exceed_k3s_on_any_node(self) -> None:
+        self.assertEqual(self.verify([three_node(wk=7.0, k3s_wk=7.0)] * 3), [])  # equal is allowed
+        got = self.verify([three_node(wk=7.0, k3s_wk=7.0), three_node(wk=7.001, k3s_wk=7.0), three_node()])
+        self.assertEqual(codes(got), {"evidence-budget"})
+        self.assertEqual(len(got), 1)
+        self.assertIn("node 1 idle wakeups 7.001/s > same-venue K3s 7.0/s", got[0][1])
+
+    def test_adr_goal_is_reported_not_blocking(self) -> None:
+        hot = [three_node(wk=177.0, k3s_wk=240.0)] * 3  # smoke-like numbers: above 6/s, below K3s
+        self.assertEqual(self.verify(hot), [])
+        self.assertIs(qa.idle_adr_goal_met(evidence_doc("three-node-efficiency", self.D, nodes=hot)), False)
+        self.assertIs(qa.idle_adr_goal_met(evidence_doc("three-node-efficiency", self.D)), True)
+        self.assertIs(qa.idle_adr_goal_met(evidence_doc("three-node-efficiency", self.D,
+                                                        nodes=[three_node(wk=5.999), three_node(wk=6.0), three_node()])), False)
+        for bad in ({"nodes": None}, {"nodes": [{"idle_wakeups_per_s": "x"}]}, {"nodes": []}):
+            self.assertIsNone(qa.idle_adr_goal_met(bad))
+        self.assertIn("RK<=K3s same-scope; <6/s ADR goal tracked post-rc2", qa.IDLE_WAKEUPS_RULING)
+
+    def test_missing_or_invalid_k3s_baseline_is_invalid(self) -> None:
+        drop = three_node()
+        drop.pop("k3s_idle_wakeups_per_s")
+        for node in (drop, three_node(k3s_wk=-1.0), three_node(k3s_wk=math.nan), three_node(k3s_wk=True)):  # type: ignore[arg-type]
+            with self.subTest(node=node):
+                self.assertEqual(codes(self.verify([node, three_node(), three_node()])), {"evidence-invalid"})
+
+    def test_not_measured_bpf_is_invalid(self) -> None:
+        drop = three_node()
+        drop.pop("bpf_method")
+        for node in (drop, three_node(bpf_method=""), three_node(bpf_maps_mib=0.0,
+                     bpf_method="bpftool unavailable on the VM: bpf_maps_mib reported as 0 (NOT measured)")):
+            with self.subTest(node=node):
+                self.assertEqual(codes(self.verify([three_node(), node, three_node()])), {"evidence-invalid"})
+
+    def test_report_carries_the_adr_goal(self) -> None:
+        bin_dir = make_artifact(self.tmp)
+        out = self.tmp / "report.json"
+        args = release_args(self.tmp, bin_dir, three_node_efficiency={"nodes": [three_node(wk=177.0, k3s_wk=240.0)] * 3})
+        rc = qa.main(args + ["--report-out", str(out)], runner=version_runner(),
+                     smoke_runner=lambda *a, **k: ({"status": "pass"}, []))
+        rep = json.loads(out.read_text())
+        item = rep["gates"]["evidence"]["items"]["three-node-efficiency"]
+        self.assertEqual((rc, rep["verdict"], item["status"], item["adr_goal_6_per_s_met"]), (0, "PASS", "pass", False))
+        self.assertEqual(item["idle_wakeups_gate"], qa.IDLE_WAKEUPS_RULING)
+
+
 class R3EvidenceTests(TmpCase):
     """P1-7 / P1-8: cluster-wide PSS ceiling; evidence binds to EVERY shipped file."""
 
     def node(self, pss: float) -> dict:
-        return {"pss_mib": pss, "bpf_maps_mib": 1.0, "idle_wakeups_per_s": 1.0, "sched_yield": 0}
+        return three_node(pss, wk=1.0, bpf_maps_mib=1.0)
 
     def test_pss_ceiling_is_the_three_node_sum(self) -> None:
         d = "d" * 64
