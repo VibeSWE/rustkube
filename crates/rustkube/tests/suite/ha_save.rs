@@ -84,3 +84,53 @@ fn the_real_binary_saves_stopped_ha_voters_at_the_fence_and_refuses_otherwise() 
         .unwrap();
     assert_eq!(st.status.code(), Some(2), "{st:?}");
 }
+
+fn voter_id(dir: &Path, node: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args(["ctl", "snapshot", "voter-id", s(dir)])
+        .args(["--voter-id", node, "--cluster-token", "f120-token"])
+        .args(["--unsafe-allow-volatile", "-o", "json"])
+        .output()
+        .unwrap()
+}
+
+/// F-120: `ctl snapshot voter-id` records a pre-rc3 voter's member identity once,
+/// offline: refused (exit 4, nothing written) while the voter runs or when the store
+/// records another identity; idempotent for the same one.
+#[test]
+fn the_real_binary_records_a_legacy_voters_identity_once_offline() {
+    use rk_raft_store::ha::identity::{VOTER_ID_FILE, VoterIdentity, read_voter_identity};
+
+    let root = test_dir("ha-voter-id");
+    let dirs = three_voters(&root, KEYS);
+    let ha = dirs[2].join("ha");
+    std::fs::remove_file(ha.join(VOTER_ID_FILE)).unwrap();
+    {
+        let _running = hold_wal_lock(&dirs[2]);
+        let st = voter_id(&dirs[2], "3");
+        assert_eq!(st.status.code(), Some(4), "{st:?}");
+        assert_eq!(read_voter_identity(&ha).unwrap(), None, "nothing written");
+    }
+    let st = voter_id(&dirs[2], "3");
+    assert_eq!(st.status.code(), Some(0), "{st:?}");
+    let mine = VoterIdentity {
+        node_id: 3,
+        cluster_id: rustkube_server_single::ha_voter::fnv1a_64_nonzero(b"f120-token"),
+    };
+    assert_eq!(read_voter_identity(&ha).unwrap(), Some(mine));
+    assert_eq!(voter_id(&dirs[2], "3").status.code(), Some(0), "idempotent");
+    let st = voter_id(&dirs[2], "2");
+    assert_eq!(st.status.code(), Some(4), "{st:?}");
+    assert!(
+        String::from_utf8_lossy(&st.stdout).contains("already records voter 3"),
+        "{st:?}"
+    );
+    assert_eq!(read_voter_identity(&ha).unwrap(), Some(mine));
+    // Usage: the member ID is mandatory.
+    let st = Command::new(env!("CARGO_BIN_EXE_rustkube"))
+        .args(["ctl", "snapshot", "voter-id", s(&dirs[2])])
+        .args(["--cluster-token", "t"])
+        .output()
+        .unwrap();
+    assert_eq!(st.status.code(), Some(2), "{st:?}");
+}

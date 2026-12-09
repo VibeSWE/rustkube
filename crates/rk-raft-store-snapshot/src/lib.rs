@@ -153,7 +153,7 @@ pub use crate::format::{
     SnapshotRecord, SnapshotWriter, SourceIdentity, SourceKind, TOOL, VerifyReport, hex,
     verify_reader,
 };
-pub use crate::ha_save::{HaSaveOptions, save_ha_data_dirs};
+pub use crate::ha_save::{HaSaveOptions, record_voter_identity, save_ha_data_dirs};
 pub use crate::manifest::{
     ClusterManifest, MANIFEST_FILE, MAX_VOTERS, Voter, parse_initial_cluster, validate_voters,
 };

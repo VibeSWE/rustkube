@@ -24,6 +24,7 @@ mod seed;
 /// `rustkube ctl snapshot --help`.
 pub const USAGE: &str = "\
 usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
+       rustkube ctl snapshot voter-id <DATA_DIR> --voter-id N --cluster-token T
 
   save <FILE> --data-dir DIR
         Cold save: opens DIR (`store/wal/` + `store/checkpoints/`, or rk-etcd-shim's
@@ -86,6 +87,15 @@ usage: rustkube ctl snapshot <save|restore|verify|status> <FILE> [flags]
                                    with it before anything is written (refused, exit 4)
       --unsafe-allow-volatile      permit a tmpfs data dir (tests only)
 
+  voter-id <DATA_DIR> --voter-id N --cluster-token T
+        Records which member of which cluster the STOPPED HA voter in DATA_DIR is, once,
+        for a store from a release before rc3 (no ha/rk-voter-id): the server refuses to
+        start such a store rather than guess, since a copied data dir would count as a
+        second member. Checked against the store first: an established voter whose
+        snapshot names this cluster and whose membership includes N. Refused (4, nothing
+        written) while the voter runs or when the store records another identity.
+      --unsafe-allow-volatile      permit a tmpfs data dir (tests only)
+
   verify <FILE>     full integrity check (CRC32C per header/record, SHA-256, order, EOF)
   status <FILE>     verify + header, encryption inventory and per-resource key counts
 
@@ -112,6 +122,11 @@ const SAVE: Spec = &[
     ("--ha-data-dirs", &[], true),
     ("--fence-rev", &[], true),
     ("--ha-voter-count", &[], true),
+];
+const VOTER_ID: Spec = &[
+    ("--voter-id", &[], true),
+    ("--cluster-token", &[], true),
+    ("--unsafe-allow-volatile", &[], false),
 ];
 const RESTORE: Spec = &[
     ("--data-dir", &[], true),
@@ -224,6 +239,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let spec: Spec = match cmd.as_str() {
         "save" => SAVE,
         "restore" => RESTORE,
+        "voter-id" => VOTER_ID,
         "verify" | "status" => &[],
         other => {
             return usage_or_json(
@@ -253,6 +269,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let result = match cmd.as_str() {
         "save" => cmd_save(&p, &file),
         "restore" => cmd_restore(&p, &file),
+        "voter-id" => cmd_voter_id(&p, &file),
         "verify" => verify_file(&file)
             .map(|r| Done::Verify(r, false))
             .map_err(Failure::Lib),
@@ -285,6 +302,8 @@ enum Done {
     /// `restore --ha-seed`: the report, cluster ID and voter set.
     Seed(Box<(rk_raft_store_snapshot::HaSeedReport, u64, Vec<u64>)>),
     Verify(VerifyReport, bool),
+    /// `voter-id`: the recorded member and cluster ID.
+    VoterId(u64, u64),
 }
 
 enum Failure {
@@ -296,6 +315,28 @@ impl From<Error> for Failure {
     fn from(e: Error) -> Self {
         Failure::Lib(e)
     }
+}
+
+/// `voter-id <DATA_DIR>` (F-120).
+fn cmd_voter_id(p: &Parsed, data_dir: &Path) -> Result<Done, Failure> {
+    let node_id = num(p, "--voter-id")?
+        .filter(|&n| n != 0)
+        .ok_or_else(|| Failure::Usage("voter-id needs --voter-id N (nonzero)".to_owned()))?;
+    let token = p.get("--cluster-token").ok_or_else(|| {
+        Failure::Usage(
+            "voter-id needs --cluster-token (the HA servers' --cluster-id value)".to_owned(),
+        )
+    })?;
+    let cluster_id = rustkube_server_single::ha_voter::fnv1a_64_nonzero(token.as_bytes());
+    rk_raft_store_snapshot::record_voter_identity(
+        data_dir,
+        rk_raft_store::ha::identity::VoterIdentity {
+            node_id,
+            cluster_id,
+        },
+        p.has("--unsafe-allow-volatile"),
+    )?;
+    Ok(Done::VoterId(node_id, cluster_id))
 }
 
 fn num(p: &Parsed, k: &str) -> Result<Option<u64>, Failure> {
@@ -536,11 +577,21 @@ fn print_done(out: &mut dyn Write, file: &Path, done: &Done, as_json: bool) -> i
                 }
                 Done::Restore(r) => restore_json(&path, r),
                 Done::Seed(seeded) => return seed::print(out, &path, seeded, true),
+                Done::VoterId(node, cluster) => Obj::new()
+                    .bool("ok", true)
+                    .str("command", "voter-id")
+                    .str("data_dir", &path)
+                    .num("voter_id", *node)
+                    .str("cluster_id", &format!("{cluster:016x}")),
             };
         return writeln!(out, "{}", o.finish());
     }
     match done {
         Done::Seed(seeded) => seed::print(out, &path, seeded, false),
+        Done::VoterId(node, cluster) => writeln!(
+            out,
+            "recorded  {path}  voter {node} of cluster {cluster:016x}"
+        ),
         Done::Save(r) => {
             writeln!(out, "saved     {path}")?;
             writeln!(out, "sha256    {}", hex(&r.sha256))?;

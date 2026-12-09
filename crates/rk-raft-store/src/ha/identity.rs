@@ -4,8 +4,11 @@
 //! it is: a filesystem copy of voter 1 is byte-for-byte another "voter 1", and an
 //! offline save counting input stores would accept two copies of one member as two
 //! votes. The server writes [`VOTER_ID_FILE`] (CRC-sealed `node_id` + `cluster_id`)
-//! next to the replica's `wal/` and `checkpoints/` the first time the replica opens.
-//! It refuses to start a voter on a store recorded for another member or cluster. An
+//! next to the replica's `wal/` and `checkpoints/` before the replica first opens
+//! (F-120: before any replica state exists and before the transport starts). It
+//! refuses to start a voter on a store recorded for another member or cluster, and on
+//! a store with replica state but no identity (an older release's) until the operator
+//! records it offline (`rustkube ctl snapshot voter-id`). An
 //! offline save uses each member ID once ([`crate::ha::offline::check_distinct_members`])
 //! and refuses a store that has no identity.
 //!
