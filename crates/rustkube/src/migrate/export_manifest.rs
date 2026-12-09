@@ -192,6 +192,10 @@ pub struct VerifiedExport {
     pub compacted_rev: u64,
     /// Count of `/registry/secrets/` keys verified against the expected prefix.
     pub secret_count: usize,
+    /// F-129: why a publication pruned no old generations (its `current` could
+    /// not be confirmed); the published pair itself verified. Always `None`
+    /// from [`verify_export_files`] / [`verify_export_bytes`].
+    pub prune_error: Option<String>,
 }
 
 #[cold]
@@ -378,6 +382,7 @@ pub fn verify_export_bytes(
         head_rev: src.head_rev,
         compacted_rev: src.compacted_rev,
         secret_count,
+        prune_error: None,
     })
 }
 
@@ -508,14 +513,14 @@ pub(crate) enum PublishStage {
     GenerationWritten,
     /// `current` switched, stable links and pruning not done.
     Switched,
-    /// `current` switched and the `--out` link installed; the `--manifest`
-    /// link and pruning not done (F-102).
-    SnapshotLinked,
+    /// `current` switched and the `--manifest` link installed; the `--out`
+    /// database link (always installed last, F-130) and pruning not done.
+    ManifestLinked,
 }
 
 /// F-102 fault hook of the shipped binary (integration tests): names the
 /// [`PublishStage`] at which `migrate export-snapshot` stops publishing
-/// (`generation-written`, `switched`, `snapshot-linked`), exiting 1 exactly
+/// (`generation-written`, `switched`, `manifest-linked`), exiting 1 exactly
 /// as a process terminated there would. It can only make an export fail
 /// earlier than a `kill` could; it never skips a check.
 pub const PUBLISH_FAULT_ENV: &str = "RK_TEST_EXPORT_PUBLISH_FAULT";
@@ -525,7 +530,7 @@ impl PublishStage {
         match std::env::var(PUBLISH_FAULT_ENV).ok()?.as_str() {
             "generation-written" => Some(Self::GenerationWritten),
             "switched" => Some(Self::Switched),
-            "snapshot-linked" => Some(Self::SnapshotLinked),
+            "manifest-linked" => Some(Self::ManifestLinked),
             _ => None,
         }
     }
@@ -644,11 +649,18 @@ impl Layout {
     }
 
     /// Refuses (before anything is written) a destination that exists,
-    /// unless `force`; a directory always. F-102: a partial installation of
-    /// this layout (some stable links are this layout's own, the others
-    /// absent) whose `current` generation holds exactly `snap` + `man` is
-    /// recoverable without `force`: returns that generation, whose links the
-    /// retry finishes.
+    /// unless `force`; a directory always. A partial installation of this
+    /// layout (some stable links are this layout's own, the others absent)
+    /// is recoverable without `force`:
+    ///
+    /// * F-130: only the `--manifest` link (the `--out` database link is
+    ///   installed last, so the interrupted publication never made a
+    ///   database reachable): `None`, a fresh publication whose `current`
+    ///   switch the manifest link follows, whatever the new content;
+    /// * F-102: the `--out` link without the manifest (left by an older
+    ///   binary or a removed manifest) whose `current` generation holds
+    ///   exactly `snap` + `man`: returns that generation, whose links the
+    ///   retry finishes; different content needs `force`.
     fn preflight(&self, force: bool, snap: &[u8], man: &[u8]) -> Result<Option<String>, Error> {
         match fs::symlink_metadata(&self.root) {
             Ok(m) if !m.is_dir() => {
@@ -694,6 +706,10 @@ impl Layout {
         // Even this publication's own complete pair is only replaced on --force.
         if own == self.links.len() {
             return Err(exists(partial_dest));
+        }
+        let [(out, _), _] = &self.links;
+        if fs::symlink_metadata(out).is_err() {
+            return Ok(None);
         }
         let differs = || {
             Error::new(
@@ -812,8 +828,11 @@ fn place_symlink(link: &Path, target: &Path, replace: bool) -> Result<(), Error>
 ///    the new pair is complete.
 /// 5. `<out>` and `--manifest` are (once) stable symlinks through `current`
 ///    (`<out>.d/current/snapshot.db[.manifest.json]`), so both always name
-///    the same generation. Only after the new pair verifies are the
-///    generations `current` does not name pruned, still under the lock.
+///    the same generation. F-130: the manifest link is installed first and
+///    the `<out>` database link last, so a reachable database always has
+///    its manifest. Only after the new pair verifies are the other
+///    generations pruned, still under the lock, and only while `current`
+///    still names the verified one (F-129).
 ///
 /// A failure or termination at any point leaves either the complete old or
 /// the complete new pair, and a retry at the same paths succeeds.
@@ -937,17 +956,17 @@ impl Publication<'_> {
         self.stop(PublishStage::Switched)?;
 
         let [(out, _), (man_path, _)] = &layout.links;
-        // In preparation order (`--out` first); what is still queued on a
+        // F-130: reverse preparation order, so the manifest link goes first
+        // and the `--out` database link last; what is still queued on a
         // failure stays in `tmps` for `discard`.
-        self.tmps.reverse();
         while let Some((tmp, dest)) = self.tmps.pop() {
             install_symlink(&tmp, &dest, force)?;
-            if dest == *out {
-                self.stop(PublishStage::SnapshotLinked)?;
+            if dest == *man_path {
+                self.stop(PublishStage::ManifestLinked)?;
             }
         }
-        let verified = verify_export_files(out, man_path)?;
-        prune(&layout.root);
+        let mut verified = verify_export_files(out, man_path)?;
+        verified.prune_error = prune(&layout.root, &generation).err();
         Ok(verified)
     }
 
@@ -966,21 +985,39 @@ impl Publication<'_> {
 }
 
 /// Prunes (under the publisher lock, after the new pair verified) every
-/// generation but the one `current` names now, and stale temporary links.
-fn prune(root: &Path) {
-    let keep = fs::read_link(root.join(CURRENT)).ok();
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
+/// generation but `keep`, the one this publication verified, and stale
+/// temporary links. F-129: nothing is deleted unless `current` still names
+/// `keep`; an unreadable or different `current` (or an unlistable root) is
+/// returned instead, and every generation stays.
+pub(crate) fn prune(root: &Path, keep: &str) -> Result<(), String> {
+    let cur = root.join(CURRENT);
+    match fs::read_link(&cur) {
+        Ok(t) if t == Path::new(keep) => {}
+        Ok(t) => {
+            return Err(format!(
+                "`{}` names `{}`, not the verified `{keep}`: old generations kept",
+                cur.display(),
+                t.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "read `{}`: {e}: old generations kept",
+                cur.display()
+            ));
+        }
+    }
+    let entries = fs::read_dir(root)
+        .map_err(|e| format!("list `{}`: {e}: old generations kept", root.display()))?;
     for e in entries.flatten() {
         let name = e.file_name();
         let stale = name.to_str().is_some_and(|n| {
-            (n.starts_with("gen-") && keep.as_deref() != Some(Path::new(n)))
-                || n.starts_with(".rk-export-link-")
+            (n.starts_with("gen-") && n != keep) || n.starts_with(".rk-export-link-")
         });
         if stale {
             drop(fs::remove_dir_all(e.path()));
             drop(fs::remove_file(e.path()));
         }
     }
+    Ok(())
 }

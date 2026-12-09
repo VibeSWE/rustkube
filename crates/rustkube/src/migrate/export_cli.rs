@@ -249,8 +249,9 @@ fn build_secret_policy(opts: &ExportCliOpts) -> Result<(SecretPolicy, &'static s
 }
 
 /// One successful export: the result, whether it was written (not a dry
-/// run), and where the Secrets target came from.
-type ExportRun = (ExportedSnapshot, bool, &'static str);
+/// run), where the Secrets target came from, and why old generations were
+/// not pruned (F-129; the published pair verified either way).
+type ExportRun = (ExportedSnapshot, bool, &'static str, Option<String>);
 
 fn run_export_core(opts: &ExportCliOpts) -> Result<ExportRun, Error> {
     let src = read_rksnap(&opts.rksnap)?;
@@ -263,16 +264,16 @@ fn run_export_core(opts: &ExportCliOpts) -> Result<ExportRun, Error> {
     let plan = plan_export(&src, &bootstrap, &mut policy);
     let exported = encode_and_verify(plan, opts.skip_rejects)?;
     if !opts.dry_run {
-        let _verified = write_export_files(
+        let verified = write_export_files(
             &opts.out_path,
             &opts.manifest_path,
             &exported.bytes,
             &exported.manifest,
             opts.force,
         )?;
-        return Ok((exported, true, source));
+        return Ok((exported, true, source, verified.prune_error));
     }
-    Ok((exported, false, source))
+    Ok((exported, false, source, None))
 }
 
 fn err_obj(e: &Error) -> String {
@@ -306,7 +307,7 @@ fn print_cli_error(
 fn print_export_ok(
     out: &mut dyn Write,
     opts: &ExportCliOpts,
-    (exp, written, source): &ExportRun,
+    (exp, written, source, _): &ExportRun,
 ) -> std::io::Result<()> {
     let (written, source) = (*written, *source);
     let r = &exp.plan.report;
@@ -471,6 +472,12 @@ pub fn run_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
     };
     match run_export_core(&opts) {
         Ok(run) => {
+            if let Some(why) = &run.3 {
+                drop(writeln!(
+                    err,
+                    "rustkube migrate export-snapshot: warning: the export is published and verified, but no old generation was pruned: {why}"
+                ));
+            }
             if run.2 == SRC_CONFIG_DEFAULT {
                 drop(writeln!(
                     err,

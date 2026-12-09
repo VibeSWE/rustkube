@@ -1524,9 +1524,11 @@ fn generations(d: &std::path::Path) -> (Vec<String>, String) {
 
 /// F-102 (Astra rc2 #5) through the shipped binary: (1) a `--manifest` whose
 /// parent is absent is refused (exit 4) before any switch, keeping the
-/// previous complete pair; (2) a publication failing between the database
-/// link and the manifest link leaves a recoverable state that the ordinary
-/// retry finishes (a different-content retry still needs `--force`);
+/// previous complete pair; (2) F-130: a publication failing between the
+/// manifest link and the database link (installed last) exposes no database,
+/// and any plain retry finishes it, while a database link without its
+/// manifest is finished by an identical retry (different content needs
+/// `--force`);
 /// (3) an overlapping publisher (held lock, then two real processes) is
 /// refused and never removes the other's or the current generation.
 #[test]
@@ -1635,24 +1637,34 @@ fn cli_export_publication_is_locked_prepared_and_recoverable() {
     );
     verify(&first, Some(&absent));
 
-    // (2) Failure between the database link and the manifest link.
+    // (2) F-130: failure between the manifest link and the database link
+    // (installed last): no database is reachable without its manifest.
     let mid = root.join("mid.db");
     let mid_man = root.join("mid.db.manifest.json");
-    let r = export(&mid, &identity, Some("snapshot-linked"));
+    let r = export(&mid, &secretbox, Some("manifest-linked"));
     assert_eq!(r.code, 1, "fault stdout={}", r.stdout);
-    assert!(fs::symlink_metadata(&mid).is_ok() && fs::symlink_metadata(&mid_man).is_err());
-    // The plain retry (identical content) finishes the links, no --force.
-    let r = export(&mid, &identity, None);
+    assert!(fs::symlink_metadata(&mid_man).is_ok() && fs::symlink_metadata(&mid).is_err());
+    // A plain retry, even of different (freshly encrypted) content, needs no
+    // --force: the interrupted publication never exposed a database.
+    let r = export(&mid, &secretbox, None);
     assert_eq!(r.code, 0, "retry stdout={} stderr={}", r.stdout, r.stderr);
     verify(&mid, None);
     assert_eq!(generations(&root.join("mid.db.d")).0.len(), 1);
-    // A partial publication of different content still needs --force.
+    // F-102: a database link without its manifest (an older binary, or a
+    // removed manifest) is finished by an identical retry ...
     let odd = root.join("odd.db");
-    assert_eq!(export(&odd, &secretbox, Some("snapshot-linked")).code, 1);
+    let odd_man = root.join("odd.db.manifest.json");
+    assert_eq!(export(&odd, &identity, None).code, 0);
+    fs::remove_file(&odd_man).unwrap();
     let r = export(&odd, &identity, None);
+    assert_eq!(r.code, 0, "identical retry stdout={}", r.stdout);
+    verify(&odd, None);
+    // ... while different content still needs --force.
+    fs::remove_file(&odd_man).unwrap();
+    let r = export(&odd, &secretbox, None);
     assert_eq!(r.code, 4, "different content stdout={}", r.stdout);
     assert!(r.stdout.contains("partial publication"), "{}", r.stdout);
-    let mut args = identity.clone();
+    let mut args = secretbox.clone();
     args.push("--force");
     assert_eq!(export(&odd, &args, None).code, 0);
     verify(&odd, None);
