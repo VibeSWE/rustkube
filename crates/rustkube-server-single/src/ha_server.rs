@@ -16,9 +16,13 @@
 //! issue goes through a [`LeaseFencedClient`] bound to the active term, so a
 //! reconciliation already in flight when the term is revoked can never commit.
 //! On every controller-manager term (bootstrap or takeover) the holder
-//! re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
-//! its own apiserver listener and creates any missing CoreDNS add-on object
-//! (`crate::coredns::reconcile_for_term`).
+//! re-publishes `Service/default/kubernetes` for its own apiserver listener
+//! and creates any missing CoreDNS add-on object
+//! (`crate::coredns::reconcile_for_term`). The Service's backends
+//! (`Endpoints` / `EndpointSlice` `default/kubernetes`) list EVERY live
+//! apiserver: each voter renews its own lease and reconciles them to the
+//! union of the live leases ([`crate::apiserver_leases`]), independent of
+//! any Lease term.
 //!
 //! Both electors campaign ONLY while this voter is the Raft leader
 //! (`campaign_while_raft_leader`): voters forward follower writes to the
@@ -55,6 +59,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::admission_sync::run_admission_config_sync;
+use crate::apiserver_leases::{ApiserverLeaseReconciler, run_apiserver_lease_reconciler};
 use crate::audit::{AuditSink, AuditingLoopback};
 use crate::authz::{
     BootstrapPhaseGate, BootstrapPlan, PREFIX_CLUSTERROLEBINDINGS, PREFIX_CLUSTERROLES,
@@ -62,9 +67,8 @@ use crate::authz::{
     load_rbac_snapshot_from_store, read_rbac_migration_marker,
 };
 use crate::bootstrap::{
-    bootstrap_cluster_with_outcome, reconcile_kubernetes_service_endpoints,
+    bootstrap_cluster_with_outcome, reconcile_kubernetes_service,
     reconcile_steady_system_node_binding, run_default_service_cidr_reconciler,
-    run_kubernetes_endpoint_slice_reconciler,
 };
 use crate::config::{HaClusterConfig, ServerConfig};
 use crate::controllers::{
@@ -107,7 +111,7 @@ const HA_BOOTSTRAP_RETRY_MAX: Duration = Duration::from_millis(500);
 /// lost to a concurrent write before admission fails closed (each one already
 /// scanned every Secret; a store that never stops moving needs an operator).
 const HA_MARKER_MAX_REAUDITS: u32 = 8;
-/// Backoff ceiling of the per-term `default/kubernetes` endpoint reconciler.
+/// Backoff ceiling of the per-term `Service/default/kubernetes` reconciler.
 const ENDPOINTS_RETRY_MAX: Duration = Duration::from_secs(2);
 
 /// Blocks HA startup (cancellably) until the durable cluster Secrets
@@ -469,8 +473,8 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
                         }
                     };
                     // A pending `default/kubernetes` slice finalization is
-                    // finished by the controller-manager term's endpoint
-                    // reconciler (which re-runs on every term).
+                    // finished by every voter's lease endpoint reconciler
+                    // (which retries on every pass).
                     if outcome.is_ok() {
                         if let Ok((cache, rev)) =
                             Box::pin(load_rbac_snapshot_from_store(&store)).await
@@ -632,6 +636,23 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     // followers serve linearizable ReadIndex reads and watches).
     pipeline.mark_ready();
 
+    // Every voter with a reachable address renews its own apiserver lease
+    // and keeps `default/kubernetes` listing every live voter (upstream
+    // `--endpoint-reconciler-type=lease`); on shutdown it removes itself.
+    let service_alloc = config.service_alloc_config();
+    if let Some(ip) = config.kubernetes_endpoint_ip() {
+        let reconciler = ApiserverLeaseReconciler::new(
+            store.clone(),
+            kubernetes_service_endpoints_loopback(&store, service_alloc, &audit),
+            ip,
+            apiserver_port,
+        );
+        tasks.spawn(Box::pin(run_apiserver_lease_reconciler(
+            reconciler,
+            bg_signal.clone(),
+        )));
+    }
+
     // Phase 3: Start Lease-fenced controller-manager (`kube-system/kube-controller-manager`)
     // and Lease-fenced scheduler (`kube-system/kube-scheduler`) with the electors
     // constructed (and validated) before startup returned.
@@ -640,7 +661,6 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         scheduler: sched_elector,
         scheduler_options,
     } = electors;
-    let service_alloc = config.service_alloc_config();
     let cm_args = Arc::new(ControllerTermArgs {
         endpoints_loopback: kubernetes_service_endpoints_loopback(&store, service_alloc, &audit),
         cidr_loopback: default_service_cidr_reconciler_loopback(&store, &audit),
@@ -761,7 +781,8 @@ struct ControllerTermArgs {
     pipeline: Arc<ApiPipeline<ServerStore>>,
     loopback: AuditingLoopback<ServerStore>,
     /// Private loopback authorized ONLY for `default/kubernetes` Service /
-    /// Endpoints / EndpointSlice (see `KubernetesServiceEndpointsAuthorizer`).
+    /// Endpoints / EndpointSlice (see `KubernetesServiceEndpointsAuthorizer`);
+    /// the term uses it for the Service alone.
     endpoints_loopback: AuditingLoopback<ServerStore>,
     /// Private loopback authorized ONLY for `ServiceCIDR/kubernetes`
     /// (see `DefaultServiceCidrReconcilerAuthorizer`).
@@ -777,37 +798,30 @@ struct ControllerTermArgs {
     leading_flag: Arc<AtomicBool>,
 }
 
-/// Re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
-/// this voter's listener at the start of every controller-manager term
-/// (retrying while the term lasts), then finishes any pending owned-slice
-/// finalization.
-async fn reconcile_kubernetes_endpoints_for_term(
+/// Re-publishes `Service/default/kubernetes` for this voter's listener at the
+/// start of every controller-manager term (retrying while the term lasts).
+/// The backends are NOT touched: they list every live apiserver lease
+/// ([`crate::apiserver_leases`]), so a takeover never shrinks them.
+async fn reconcile_kubernetes_service_for_term(
     client: LeaseFencedClient<AuditingLoopback<ServerStore>>,
-    store: ServerStore,
     config: ServerConfig,
     apiserver_port: u16,
     mut shutdown: ShutdownSignal,
 ) {
     let mut backoff = HA_BOOTSTRAP_POLL;
-    let pending = loop {
+    loop {
         let res = tokio::select! {
             () = shutdown.cancelled() => return,
-            r = Box::pin(reconcile_kubernetes_service_endpoints(&client, &config, apiserver_port)) => r,
+            r = Box::pin(reconcile_kubernetes_service(&client, &config, apiserver_port)) => r,
         };
-        if let Ok(pending) = res {
-            break pending;
+        if res.is_ok() {
+            return;
         }
         tokio::select! {
             () = shutdown.cancelled() => return,
             () = tokio::time::sleep(backoff) => {}
         }
         backoff = (backoff * 2).min(ENDPOINTS_RETRY_MAX);
-    };
-    if let Some(pending) = pending {
-        Box::pin(run_kubernetes_endpoint_slice_reconciler(
-            store, client, pending, shutdown,
-        ))
-        .await;
     }
 }
 
@@ -826,16 +840,14 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         CONTROLLER_MANAGER_LEASE_NAME,
     );
 
-    // Publish THIS voter's apiserver address behind `default/kubernetes` so
-    // in-cluster clients follow Lease takeover.
-    term_tasks.spawn(Box::pin(reconcile_kubernetes_endpoints_for_term(
+    // Point `Service/default/kubernetes` at THIS voter's listener port.
+    term_tasks.spawn(Box::pin(reconcile_kubernetes_service_for_term(
         LeaseFencedClient::new(
             args.endpoints_loopback.clone(),
             term.clone(),
             LEASE_NAMESPACE,
             CONTROLLER_MANAGER_LEASE_NAME,
         ),
-        args.store.clone(),
         args.config.clone(),
         args.apiserver_port,
         term_sig.clone(),
