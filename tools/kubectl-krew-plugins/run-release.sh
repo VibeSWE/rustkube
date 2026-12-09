@@ -14,8 +14,11 @@
 # Usage (real containers on a remote Linux node via SSH + sudo):
 #   tools/kubectl-krew-plugins/run-release.sh --ssh-host <host> [--ssh-config <path>] [--bin-dir <dir>]
 #
-# Without --bin-dir the release binaries are built first (RK_RELEASE_BIN_DIR=<dir>
-# skips the build as well).
+# Without --bin-dir, `rustkube` is built first with tools/lib/build-rk.sh (`gate`
+# profile -> target/gate/ + historical-name symlinks; RK_BUILD_PROFILE=release only
+# for qualifying/measured runs), plus rustkube-rt's `crilog_writer` example in the
+# same profile (<bin dir>/examples/). RK_RELEASE_BIN_DIR=<dir> skips the build as
+# well (Colab-built binaries for non-qualifying runs: RK_COLAB_PROFILE=gate).
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -34,13 +37,12 @@ fi
 
 bin_dir="${RK_RELEASE_BIN_DIR:-}"
 if [[ -z "$bin_dir" ]]; then
-    echo "==> [test-kubectl-krew-plugins/release] building release binaries" >&2
-    (
-        cd "$repo_root"
-        cargo build --release --locked \
-            -p rustkube -p rustkube-server-single -p rustkube-anchor -p rustkube-rt \
-            --bins --example crilog_writer
-    )
-    bin_dir="${CARGO_TARGET_DIR:-$repo_root/target}/release"
+    echo "==> [test-kubectl-krew-plugins/release] building rustkube with tools/lib/build-rk.sh" >&2
+    bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
+    # The sandbox stage's log writer, in the same profile (Cargo's profile dir name; `debug` is `dev`).
+    profile=$(basename -- "$bin_dir")
+    [[ "$profile" == debug ]] && profile=dev
+    echo "==> [test-kubectl-krew-plugins/release] cargo build --locked -p rustkube-rt --example crilog_writer --profile $profile" >&2
+    (cd "$repo_root" && cargo build --locked -p rustkube-rt --example crilog_writer --profile "$profile")
 fi
 exec python3 "${script_dir}/test_release_server.py" --bin-dir "$bin_dir" "$@"

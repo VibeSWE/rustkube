@@ -13,7 +13,7 @@
 # zero storage writes across the whole read sweep.
 #
 # Then the shipped-server stage (`test_release_server.py`, the definition of
-# done): the RELEASE `rustkube-server-single server --single-node
+# done): the shipped `rustkube-server-single server --single-node
 # --spawn-runtime --enable-metrics-api` binary (the built-in metrics API is
 # on by default; the flag is passed explicitly) with its REAL runtime (rustkube-anchor / -rt /
 # -launch, real busybox containers in real cgroups, stock CNI) inside private
@@ -42,8 +42,12 @@
 #                                      pinned containernetworking/plugins archive)
 #   RK_HARNESS_PROFILE=debug|release   Cargo profile for `client_go_harness` (default: debug)
 #   RK_APISERVER_HARNESS_BIN=<path>    Use a pre-built harness binary instead of running cargo
-#   RK_RELEASE_BIN_DIR=<dir>           Use pre-built release binaries (dir holding
-#                                      `rustkube-server-single`) instead of `cargo build --release`
+#   RK_RELEASE_BIN_DIR=<dir>           Use pre-built binaries (dir holding `rustkube-server-single`
+#                                      and the runtime names) instead of building `rustkube` with
+#                                      tools/lib/build-rk.sh (`gate` profile -> target/gate/ +
+#                                      historical-name symlinks; Colab: RK_COLAB_PROFILE=gate)
+#   RK_BUILD_PROFILE=gate|release      Self-build profile (default gate; release only for
+#                                      qualifying/measured runs)
 #   KUBECTL_SLOTS=1.36,1.37,1.38       Subset of pinned kubectl minors (default: all pinned)
 #   SKEW_HARNESS_CACHE=<dir>           Pinned binary cache directory
 #
@@ -239,9 +243,8 @@ fi
 if want_stage release; then
     bin_dir="${RK_RELEASE_BIN_DIR:-}"
     if [[ -z "$bin_dir" ]]; then
-        echo "==> [test-kubectl-top] building release rustkube-server-single + runtime (anchor, rt, launch)"
-        (cd "$repo_root" && cargo build --release --locked -p rustkube-server-single -p rustkube-anchor -p rustkube-rt --bins)
-        bin_dir="${CARGO_TARGET_DIR:-$repo_root/target}/release"
+        echo "==> [test-kubectl-top] building rustkube (server + runtime names) with tools/lib/build-rk.sh"
+        bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
     fi
     python3 "${script_dir}/test_release_server.py" --bin-dir "$bin_dir" "${extra_args[@]}"
 fi
