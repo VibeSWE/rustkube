@@ -1178,11 +1178,13 @@ async fn metrics_server_apiservice_takes_over_and_falls_back() {
     assert_local(&rig, &local_op).await;
     let back = rig.get_api_service(APISERVICE).await;
     assert_eq!(
-        back["metadata"]["labels"]["kube-aggregator.kubernetes.io/automanaged"],
-        "onstart",
+        back["metadata"]["labels"]["kube-aggregator.kubernetes.io/automanaged"], "onstart",
         "{back}"
     );
-    assert!(back["spec"].get("service").is_none_or(Value::is_null), "{back}");
+    assert!(
+        back["spec"].get("service").is_none_or(Value::is_null),
+        "{back}"
+    );
     assert_eq!(rig.available(APISERVICE).await.1, "Local");
 
     // A stock metrics-server CREATE (Helm / `kubectl create`) over the
