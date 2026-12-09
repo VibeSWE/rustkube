@@ -16,6 +16,17 @@
 //!    needs all nodes on one L2 segment, otherwise use `--cni-conf-dir` with
 //!    a multi-node CNI.
 //!
+//! 3. (egress) keeps the node's pod masquerade rule ([`crate::pod_masq`]:
+//!    pod sources to destinations outside the pod ranges only, so pod ->
+//!    pod traffic across nodes keeps its source IP), installed before the
+//!    conflist is written.
+//!
+//! A *route-only peer* (an empty `node_name`: a `--disable-agent` server /
+//! HA voter of a cluster with joined workers, [`route_only_peer`]) has no
+//! podCIDR, conflist or pods: it only keeps the host-gw routes so the
+//! control plane reaches worker pods (webhooks, aggregated APIs, `kubectl
+//! port-forward` targets), with the same on-link check (logged, no Event).
+//!
 //! A user-supplied CNI config always wins: then this never runs (no config,
 //! no routes).
 
@@ -31,7 +42,7 @@ use rk_informer::{
 };
 use rk_kubelet::api::NodeObj;
 
-use crate::config::Ipv4Cidr;
+use crate::config::{Ipv4Cidr, ServerConfig};
 use crate::default_cni::{WriteOutcome, conf_dir, render, write_owned};
 use crate::log;
 use crate::node_ipam::{parse_pod_cidr, post_node_event};
@@ -187,7 +198,8 @@ pub struct GatewayRoute {
 
 /// Desired host-gw routes from this node (`own`) to `peers`, plus one
 /// `(peer, message)` per peer that cannot be routed. Peers without a
-/// podCIDR yet are skipped silently.
+/// podCIDR yet are skipped silently; so is, for a route-only peer (`own`
+/// empty, no `own_cidr`), a worker on this very host.
 #[must_use]
 pub fn desired_routes(
     own: &str,
@@ -242,6 +254,9 @@ pub fn desired_routes(
                 });
                 continue;
             }
+            // A route-only peer sharing a host with a worker reaches its
+            // pods directly.
+            OnLink::Local if own.is_empty() => continue,
             OnLink::Local => format!("{ip} is an address of this host"),
             OnLink::Gateway(gw) => format!("{ip} is only reachable through router {gw}"),
             OnLink::Unreachable => format!("there is no route to {ip}"),
@@ -311,10 +326,43 @@ pub fn diff_routes(desired: &[GatewayRoute], routes: &[HostRoute], own_protocol:
     diff
 }
 
+/// Which pod ranges the node's egress masquerade rule covers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Masquerade {
+    /// No masquerade rule (route-only peers).
+    Off,
+    /// The cluster pod CIDR (`--pod-cidr`, known to the server).
+    Cluster(Ipv4Cidr),
+    /// Every Node's `spec.podCIDR` (workers, which do not know `--pod-cidr`).
+    NodePodCidrs,
+}
+
+/// Whether a server is a route-only peer of the default pod network:
+/// `--disable-agent` (incl. every HA voter) with joined workers, the
+/// default network not opted out (`--no-default-cni` / `--cni-conf-dir` /
+/// `--disable default-cni`).
+#[must_use]
+pub fn route_only_peer(cfg: &ServerConfig) -> bool {
+    cfg.disable_agent && cfg.agent_join.is_some() && cfg.cni.default_config
+}
+
+/// [`NodeNetworkConfig`] of a route-only peer ([`route_only_peer`]).
+#[must_use]
+pub fn route_only_config(cfg: &ServerConfig) -> NodeNetworkConfig {
+    NodeNetworkConfig {
+        node_name: String::new(),
+        data_dir: cfg.data_dir.clone(),
+        write_conflist: false,
+        routes: true,
+        masquerade: Masquerade::Off,
+        component: "rustkube-server",
+    }
+}
+
 /// What [`run`] does on this node.
 #[derive(Clone, Debug)]
 pub struct NodeNetworkConfig {
-    /// This node's Node name.
+    /// This node's Node name (empty: a route-only peer without a Node).
     pub node_name: String,
     /// Its state root (`<data-dir>/cni/net.d` gets the conflist,
     /// `<data-dir>/cni/ipam` the host-local leases).
@@ -324,6 +372,8 @@ pub struct NodeNetworkConfig {
     pub write_conflist: bool,
     /// Reconcile host-gw routes to the other Nodes.
     pub routes: bool,
+    /// Keep the pod egress masquerade rule ([`crate::pod_masq`]).
+    pub masquerade: Masquerade,
     /// Event source component.
     pub component: &'static str,
 }
@@ -352,6 +402,13 @@ struct Applied {
 fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied {
     let mut out = Applied::default();
     let own = parse_pod_cidr(own_cidr);
+    // Masquerade first: pods started over a new conflist need it.
+    let ranges = masquerade_ranges(cfg.masquerade, peers);
+    if !ranges.is_empty() {
+        if let Err(e) = crate::pod_masq::ensure(&ranges) {
+            out.errors.push(e);
+        }
+    }
     if cfg.write_conflist && !own_cidr.is_empty() {
         out.conflist = Some(match own {
             Some(_) => write_owned(&conf_dir(&cfg.data_dir), &render(&cfg.data_dir, own_cidr))
@@ -407,6 +464,19 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
     out
 }
 
+/// The pod ranges [`crate::pod_masq`] covers (empty: nothing to install).
+#[must_use]
+pub fn masquerade_ranges(m: Masquerade, peers: &[PeerNode]) -> Vec<Ipv4Cidr> {
+    match m {
+        Masquerade::Off => Vec::new(),
+        Masquerade::Cluster(c) => vec![c],
+        Masquerade::NodePodCidrs => peers
+            .iter()
+            .filter_map(|p| parse_pod_cidr(&p.pod_cidr))
+            .collect(),
+    }
+}
+
 /// Dedups log lines / Events across passes.
 #[derive(Default)]
 struct Reported {
@@ -422,15 +492,20 @@ pub async fn run<C>(client: C, cfg: NodeNetworkConfig, mut shutdown: ShutdownSig
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let ctx = node_context(&cfg.node_name);
+    let ctx = if cfg.node_name.is_empty() {
+        RequestContext::new(crate::authz::node_controller_identity())
+    } else {
+        node_context(&cfg.node_name)
+    };
     log::info(
         "node-network",
         "started",
         format!(
-            "node={} conflist={} routes={}",
+            "node={} conflist={} routes={} masquerade={:?}",
             log::quote_value(&cfg.node_name),
             cfg.write_conflist,
-            cfg.routes
+            cfg.routes,
+            cfg.masquerade
         ),
     );
     let mut reported = Reported::default();
@@ -607,7 +682,7 @@ async fn report<C: RkClient>(
     for e in errors.difference(&reported.errors) {
         log::warn(
             "node-network",
-            "route_error",
+            "network_error",
             format!("node={node} error={}", log::quote_value(e)),
         );
     }
@@ -623,6 +698,9 @@ async fn report<C: RkClient>(
                 log::quote_value(msg)
             ),
         );
+        if cfg.node_name.is_empty() {
+            continue;
+        }
         Box::pin(post_node_event(
             client,
             ctx,
@@ -769,6 +847,96 @@ mod tests {
             "{far}"
         );
         assert!(far.contains("router 192.0.2.254"), "{far}");
+    }
+
+    #[test]
+    fn route_only_peer_routes_every_node_and_installs_them() {
+        // A `--disable-agent` voter at 192.0.2.10: no Node of its own, a
+        // worker co-located on this host (192.0.2.10) is skipped silently.
+        let peers = [
+            peer("cp", "10.244.0.0/24", Some("192.0.2.12")),
+            peer("w1", "10.244.1.0/24", Some("192.0.2.11")),
+            peer("colocated", "10.244.2.0/24", Some("192.0.2.10")),
+            peer("far", "10.244.3.0/24", Some("203.0.113.9")),
+            peer("pending", "", Some("192.0.2.13")),
+        ];
+        let rt = host();
+        let (want, problems) = desired_routes("", None, &peers, &rt);
+        let gw = |dst: &str, via: &str| GatewayRoute {
+            dst: ip(dst),
+            dst_len: 24,
+            via: ip(via),
+        };
+        assert_eq!(
+            want,
+            vec![
+                gw("10.244.0.0", "192.0.2.12"),
+                gw("10.244.1.0", "192.0.2.11")
+            ]
+        );
+        let flagged: Vec<&str> = problems.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(flagged, ["far"]);
+        // Fresh voter: both routes installed, nothing else touched.
+        let d = diff_routes(&want, &rt, RTPROT_RUSTKUBE);
+        assert_eq!(d.install, want);
+        assert!(d.remove.is_empty() && d.foreign.is_empty(), "{d:?}");
+        // Worker w1 left: its owned route goes.
+        let mut installed = rt.clone();
+        installed.push(route(
+            RT_TABLE_MAIN,
+            RTPROT_RUSTKUBE,
+            RTN_UNICAST,
+            "10.244.0.0/24",
+            Some("192.0.2.12"),
+        ));
+        installed.push(route(
+            RT_TABLE_MAIN,
+            RTPROT_RUSTKUBE,
+            RTN_UNICAST,
+            "10.244.1.0/24",
+            Some("192.0.2.11"),
+        ));
+        let (want, _) = desired_routes("", None, &peers[..1], &installed);
+        let d = diff_routes(&want, &installed, RTPROT_RUSTKUBE);
+        assert!(d.install.is_empty(), "{d:?}");
+        assert_eq!(d.remove, vec![(ip("10.244.1.0"), 24)]);
+    }
+
+    #[test]
+    fn masquerade_ranges_follow_the_mode() {
+        let peers = [
+            peer("a", "10.244.0.0/24", Some("192.0.2.11")),
+            peer("b", "", Some("192.0.2.12")),
+            peer("c", "10.244.2.0/24", None),
+        ];
+        assert!(masquerade_ranges(Masquerade::Off, &peers).is_empty());
+        let cluster = parse_pod_cidr("10.244.0.0/16").unwrap();
+        assert_eq!(
+            masquerade_ranges(Masquerade::Cluster(cluster), &peers),
+            vec![cluster]
+        );
+        assert_eq!(
+            masquerade_ranges(Masquerade::NodePodCidrs, &peers),
+            vec![
+                parse_pod_cidr("10.244.0.0/24").unwrap(),
+                parse_pod_cidr("10.244.2.0/24").unwrap()
+            ]
+        );
+    }
+
+    #[test]
+    fn route_only_peer_needs_disable_agent_joins_and_the_default_network() {
+        let mut c = ServerConfig::for_tests("/tmp/x");
+        assert!(!route_only_peer(&c));
+        c.disable_agent = true;
+        assert!(!route_only_peer(&c));
+        c.agent_join = Some(crate::config::AgentJoin::default());
+        assert!(route_only_peer(&c));
+        let r = route_only_config(&c);
+        assert!(r.node_name.is_empty() && r.routes && !r.write_conflist);
+        assert_eq!(r.masquerade, Masquerade::Off);
+        c.cni.default_config = false;
+        assert!(!route_only_peer(&c));
     }
 
     #[test]

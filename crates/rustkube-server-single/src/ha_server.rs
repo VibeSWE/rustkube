@@ -617,6 +617,15 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         }
     }
     tasks.spawn(run_flowcontrol(Arc::clone(&pipeline), bg_signal.clone()));
+    // Every voter (not only the leader) routes worker pod CIDRs so
+    // webhooks / aggregated APIs / port-forwards reach worker pods.
+    if crate::node_network::route_only_peer(&config) {
+        tasks.spawn(Box::pin(crate::node_network::run(
+            loopback.clone(),
+            crate::node_network::route_only_config(&config),
+            bg_signal.clone(),
+        )));
+    }
 
     // Flip `/readyz` from `503` -> `200 ok` on this voter (both leader and
     // followers serve linearizable ReadIndex reads and watches).

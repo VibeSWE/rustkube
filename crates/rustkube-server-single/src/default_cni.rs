@@ -14,6 +14,10 @@
 //! the same config once the node controller assigned their podCIDR
 //! ([`crate::node_network`], which also routes peer podCIDRs).
 //!
+//! The ptp plugin runs with `ipMasq: false`: one node-level rule
+//! ([`crate::pod_masq`]) masquerades pod egress to outside the pod ranges
+//! only, so pod -> pod traffic across nodes keeps its source IP.
+//!
 //! Host-local keeps its leases under `<data-dir>/cni/ipam/rustkube`
 //! whatever the range: narrowing a pre-IPAM `/16` config to the Node's `/24`
 //! leaves running pods' leases in place (released on teardown), and new
@@ -117,7 +121,7 @@ pub fn render(data_dir: &Path, pod_cidr: &str) -> String {
         "plugins": [
             {
                 "type": "ptp",
-                "ipMasq": true,
+                "ipMasq": false,
                 "ipam": {
                     "type": "host-local",
                     "dataDir": ipam_dir.display().to_string(),
@@ -239,7 +243,7 @@ mod tests {
         assert_eq!(list.plugins.len(), 2);
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
         assert_eq!(v["plugins"][0]["type"], "ptp");
-        assert_eq!(v["plugins"][0]["ipMasq"], true);
+        assert_eq!(v["plugins"][0]["ipMasq"], false);
         assert_eq!(v["plugins"][0]["ipam"]["type"], "host-local");
         assert_eq!(
             v["plugins"][0]["ipam"]["ranges"][0][0]["subnet"],

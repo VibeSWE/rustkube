@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use rk_client_remote::RemoteClient;
 use rk_informer::ShutdownSignal;
 use rustkube_server_single::default_cni::{self, PLUGIN_PACKAGES, Plan};
-use rustkube_server_single::node_network::{self, NodeNetworkConfig};
+use rustkube_server_single::node_network::{self, Masquerade, NodeNetworkConfig};
 use tokio::task::JoinHandle;
 
 use super::{AgentConfig, AgentRuntime};
@@ -95,17 +95,18 @@ pub(super) fn spawn(
     if !plan.is_some_and(|p| p.default_network) {
         return None;
     }
-    Some(tokio::spawn(node_network::run(
+    Some(tokio::spawn(Box::pin(node_network::run(
         client.clone(),
         NodeNetworkConfig {
             node_name: cfg.node_name.clone(),
             data_dir: cfg.data_dir.clone(),
             write_conflist: true,
             routes: true,
+            masquerade: Masquerade::NodePodCidrs,
             component: "rustkube-agent",
         },
         shutdown,
-    )))
+    ))))
 }
 
 #[cfg(test)]
