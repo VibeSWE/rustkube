@@ -10,7 +10,9 @@
 #   rkF          .16      single-node `rustkube server` (egress masquerade, F-109 runtime inode/comm)
 # Checks: IPAM, worker default CNI, host-gw routes (workers + route-only voters), HA CoreDNS incl. re-create
 # after delete, pod DNS, cross-node Service +/- with source IP preserved, voter -> pod, actionable error for
-# an off-segment peer, worker + single-node egress, F-109.
+# an off-segment peer, worker + single-node egress, F-109; with an agent that takes several --server URLs
+# (F153=auto|on|off, default auto: the agent's --help), rkD joins with all three voters and must stay Ready
+# and keep reporting pod status while its first --server voter is stopped (F-153, 3 more checks).
 # Env: KIT (required: bin/rustkube [+ bin/SHA256SUMS] and kubectl), RK_NSPAWN_NET (bridge /24, first three
 # octets; as setup-nodes.sh), RC_SHA / RC_BIN_SHA256 (recorded; the hash is enforced when set), RC_ID /
 # RC_MANIFEST_SHA256 / HARNESS_SHA (recorded: an RC-binary run, see the workflow's rc_manifest input).
@@ -58,12 +60,17 @@ finish() {
 }
 
 : > "$REPORT"
+F153=${F153:-auto}
+if [ "$F153" = auto ]; then
+  F153=off; "$B" agent --help 2>/dev/null | grep -q -- '--server <URL>\[,<URL>' && F153=on
+fi
+[ "$F153" = on ] && EXPECTED_CHECKS=$((EXPECTED_CHECKS + 3))
 step "binary"
 SHA=$(sha256sum "$B" | cut -d' ' -f1)
 # The toolchain that produced THESE bytes (.comment), next to what the workflow says it used.
 RUSTC_EMBEDDED=$(readelf -p .comment "$B" 2>/dev/null | grep -o 'rustc version [^)]*)' | sort -u | head -n 1)
 RUN_URL=${RUN_URL:-${GITHUB_SERVER_URL:+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID}}
-echo "F104_PROOF rc_sha=${RC_SHA:-unset} rc_id=${RC_ID:-none} rc_manifest_sha256=${RC_MANIFEST_SHA256:-none} harness_sha=${HARNESS_SHA:-unset} bin_sha256=$SHA started=$(date -u +%FT%TZ) venue=nspawn-6node-${RK_VENUE:-local} worker_flags='${WORKER_FLAGS:-}'" | tee -a "$REPORT"
+echo "F104_PROOF rc_sha=${RC_SHA:-unset} rc_id=${RC_ID:-none} rc_manifest_sha256=${RC_MANIFEST_SHA256:-none} harness_sha=${HARNESS_SHA:-unset} bin_sha256=$SHA started=$(date -u +%FT%TZ) venue=nspawn-6node-${RK_VENUE:-local} worker_flags='${WORKER_FLAGS:-}' f153=$F153" | tee -a "$REPORT"
 echo "RUSTC=${RUSTC:-unset} RUSTC_EMBEDDED='${RUSTC_EMBEDDED:-none}' RUN_URL=${RUN_URL:-local}" | tee -a "$REPORT"
 if [ -n "${RC_BIN_SHA256:-}" ]; then
   pass_if BIN_HASH "expected=$RC_BIN_SHA256" [ "$SHA" = "$RC_BIN_SHA256" ]
@@ -121,17 +128,19 @@ done
 pass_if HA_VOTERS_READY "readyz ok on $ready/3 voters" [ $ready = 3 ]
 [ $ready = 3 ] || { on rkA 'sudo -n tail -n 30 /var/log/rk-server.log'; finish; }
 
-step "workers rkD (via voter 1) and rkE (via voter 2): runtime + agent with NO pod/CNI wiring flags"
+step "workers rkD (via voter 1; F153=on: then voters 2, 3) and rkE (via voter 2): runtime + agent with NO pod/CNI wiring flags"
 start_worker() {
   local M=$1 name=$2 ip=$3 via=$4
   sudo install -m 0644 /var/lib/machines/rkA/var/lib/rk-pki/ca.crt "/var/lib/machines/$M/etc/rustkube-ca.crt"
   on $M "sudo -n bash -c 'rm -rf /var/lib/rustkube-agent /run/rustkube; mkdir -p /var/lib/rustkube-agent/kubelet/pods /var/lib/rustkube-agent/logs; install -d -m 0700 /run/rustkube
 setsid -f /usr/local/bin/rustkube __anchor --socket @rk-f104-anchor -- /usr/local/bin/rustkube __rt --anchor @rk-f104-anchor --run-dir /run/rustkube --launch /usr/local/bin/rustkube --log-root /var/lib/rustkube-agent/logs --volume-root /var/lib/rustkube-agent/kubelet/pods --cgroup-parent /sys/fs/cgroup/rustkube > /var/log/rk-rt.log 2>&1 < /dev/null'"
   waitfor 30 on $M 'sudo -n test -S /run/rustkube/rt.sock' || echo "WARN: $M rt.sock not up"
-  on $M "sudo -n bash -c 'setsid -f /usr/local/bin/rustkube agent --server https://$via:6443 --ca-cert /etc/rustkube-ca.crt --bootstrap-token $TOKEN --node-name $name ${WORKER_FLAGS:-} > /var/log/rk-agent.log 2>&1 < /dev/null'"
+  on $M "sudo -n bash -c 'setsid -f /usr/local/bin/rustkube agent --server $via --ca-cert /etc/rustkube-ca.crt --bootstrap-token $TOKEN --node-name $name ${WORKER_FLAGS:-} > /var/log/rk-agent.log 2>&1 < /dev/null'"
 }
-start_worker rkD rkd $WD $V1
-start_worker rkE rke $WE $V2
+RKD_SERVERS=https://$V1:6443
+[ "$F153" = on ] && RKD_SERVERS="$RKD_SERVERS,https://$V2:6443,https://$V3:6443"
+start_worker rkD rkd $WD "$RKD_SERVERS"
+start_worker rkE rke $WE https://$V2:6443
 nready() { [ "$(k get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
 waitfor 180 nready rkd; waitfor 60 nready rke
 k get nodes -o wide
@@ -302,6 +311,32 @@ else
 fi
 waitfor 60 k exec cl-d -- nslookup f104.default.svc.cluster.local
 pass_if POD_DNS_AFTER_RECREATE "cl-d" k exec cl-d -- nslookup f104.default.svc.cluster.local
+
+if [ "$F153" = on ]; then
+  step "F-153: stop rkd's first --server voter (cp-1); rkd fails over to cp-2/cp-3"
+  API=$V2
+  T0=$(date -u +%s)
+  on rkA 'sudo -n pkill -TERM -f "^/usr/local/bin/rustkube server --ha-cluster"'
+  # Past the node-monitor grace period: a worker that lost its only API server is NotReady by then.
+  sleep 75
+  renewed_after_stop() {
+    local rt; rt=$(k -n kube-node-lease get lease rkd -o jsonpath='{.spec.renewTime}' 2>/dev/null) || return 1
+    [ -n "$rt" ] && [ "$(date -u -d "$rt" +%s)" -gt $((T0 + 30)) ]
+  }
+  failover_ready() { nready rkd && renewed_after_stop; }
+  pass_if AGENT_FAILOVER_READY "rkd Ready, lease renewTime $(k -n kube-node-lease get lease rkd -o jsonpath='{.spec.renewTime}' 2>/dev/null) (cp-1 stopped $(date -u -d @$T0 +%T))" failover_ready
+  run_on f153-p rkd $IMG_BB sleep 600
+  pod_reported() { [ "$(k get pod f153-p -o jsonpath='{.status.phase}' 2>/dev/null)" = Running ] && [ -n "$(k get pod f153-p -o jsonpath='{.status.podIP}' 2>/dev/null)" ]; }
+  waitfor 120 pod_reported
+  pass_if AGENT_FAILOVER_POD_STATUS "pod on rkd created after the stop: $(k get pod f153-p -o jsonpath='{.status.phase} {.status.podIP}' 2>/dev/null)" pod_reported
+  lb_logged() { on rkD "sudo -n grep -q 'endpoint_down.*$V1:6443' /var/log/rk-agent.log"; }
+  pass_if AGENT_FAILOVER_LOGGED "rkd agent: endpoint_down for $V1:6443" lb_logged
+  k delete pod f153-p --wait=false
+  start_voter 1
+  v1_back() { readyz_ok "$V1"; }
+  waitfor 120 v1_back || echo "WARN: cp-1 not back"
+  API=""
+fi
 
 step "single-node server on rkF: egress + F-109"
 on rkF "sudo -n bash -c 'rm -rf /var/lib/rustkube; setsid -f /usr/local/bin/rustkube server --pod-cidr 10.245.0.0/16 --advertise-host $SN > /var/log/rk-server.log 2>&1 < /dev/null'"
