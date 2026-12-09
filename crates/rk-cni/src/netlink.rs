@@ -41,6 +41,8 @@ pub(crate) const NLM_F_CREATE: u16 = 0x0400;
 
 // Standard Linux errno for missing network device (identical across Linux architectures).
 const ENODEV: i32 = 19;
+/// `ENOENT`: e.g. an unknown generic netlink family.
+pub(crate) const ENOENT: i32 = 2;
 const MAX_DUMP_RETRIES: usize = 3;
 
 // rtnetlink message types (uapi/linux/rtnetlink.h).
@@ -157,17 +159,25 @@ pub struct KernelRoute {
 }
 
 pub(crate) fn open_route_socket() -> Result<OwnedFd, CniError> {
+    open_netlink_socket(None, "NETLINK_ROUTE")
+}
+
+/// A bound netlink socket of `protocol` (`None` = `NETLINK_ROUTE`).
+pub(crate) fn open_netlink_socket(
+    protocol: Option<rustix::net::Protocol>,
+    what: &str,
+) -> Result<OwnedFd, CniError> {
     let sock = rustix::net::socket_with(
         AddressFamily::NETLINK,
         SocketType::RAW,
         SocketFlags::CLOEXEC,
-        None, // Protocol 0 = NETLINK_ROUTE
+        protocol,
     )
-    .map_err(|e| CniError::netlink("open NETLINK_ROUTE socket", e.to_string()))?;
+    .map_err(|e| CniError::netlink(format!("open {what} socket"), e.to_string()))?;
 
     let addr = SocketAddrNetlink::new(0, 0);
     rustix::net::bind(&sock, &addr)
-        .map_err(|e| CniError::netlink("bind NETLINK_ROUTE socket", e.to_string()))?;
+        .map_err(|e| CniError::netlink(format!("bind {what} socket"), e.to_string()))?;
     Ok(sock)
 }
 
