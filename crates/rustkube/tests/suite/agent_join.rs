@@ -1751,7 +1751,7 @@ async fn bootstrap_identity_claims_are_durable_and_reserved_names_denied() {
     // P1-2 (b): the issued CSR is garbage-collected after 1 h; there is no
     // Node object. The claim still blocks every new bootstrap request for
     // the name until the credential expires.
-    let gc_at = first.metadata.creation_timestamp.unix_seconds() + 3600;
+    let gc_at = completed_gc_at(&first);
     assert!(gc_due(&first, gc_at, &cfg));
     admin
         .delete(
@@ -2035,7 +2035,7 @@ async fn every_issued_kubelet_client_cert_is_claimed_and_backfilled_before_gc() 
     assert_eq!(claim.csr_uid, m.0.metadata.uid);
     assert_eq!((claim.claimed_at, claim.owner_generation), (now, 1));
     assert!(claim.expires_at >= not_after);
-    let gc_at = manual.metadata.creation_timestamp.unix_seconds() + 3600;
+    let gc_at = completed_gc_at(&manual);
     assert!(gc(&admin, &cfg, &manual, gc_at).await);
     assert!(
         get::<Kube<CertificateSigningRequest>>(&admin, None, "manual-m")
@@ -2083,7 +2083,7 @@ async fn every_issued_kubelet_client_cert_is_claimed_and_backfilled_before_gc() 
     }
     // GC backfills the claim BEFORE it deletes the request.
     let not_after = cert_not_after(&legacy);
-    let gc_at = legacy.metadata.creation_timestamp.unix_seconds() + 3600;
+    let gc_at = completed_gc_at(&legacy);
     assert!(gc_at < not_after);
     assert!(gc(&admin, &cfg, &legacy, gc_at).await);
     let claim = claim_of(&admin, "node-l")
@@ -2106,8 +2106,7 @@ async fn every_issued_kubelet_client_cert_is_claimed_and_backfilled_before_gc() 
     assert_eq!(claim.csr_uid, rec.metadata.uid);
     assert!(claim.expires_at >= cert_not_after(&rec));
     // An expired certificate (past notAfter + slack) needs no claim.
-    let expired_at =
-        (cert_not_after(&old) + 300).max(old.metadata.creation_timestamp.unix_seconds() + 3600);
+    let expired_at = (cert_not_after(&old) + 300).max(completed_gc_at(&old));
     assert!(gc(&admin, &cfg, &old, expired_at).await);
     assert_eq!(claim_of(&admin, "node-o").await, None);
     server.shutdown().await.unwrap();
@@ -2547,6 +2546,23 @@ async fn csrs_for_node(admin: &RemoteClient, node: &str) -> Vec<CertificateSigni
         .collect()
 }
 
+/// When a completed request is GC-due: `gc_due` measures the completed TTL
+/// from its latest `Approved` / `Denied` / `Failed` condition, not from
+/// creation. F-154: an approval that crossed a second boundary made
+/// `creation + 3600` one second early, and the test flaked.
+fn completed_gc_at(csr: &CertificateSigningRequest) -> i64 {
+    let ttl = i64::try_from(CsrControllerConfig::default().completed_ttl.as_secs()).unwrap();
+    let done = csr
+        .status
+        .conditions
+        .iter()
+        .filter(|c| matches!(c.type_.as_str(), "Approved" | "Denied" | "Failed"))
+        .map(|c| c.last_update_time.unix_seconds())
+        .max()
+        .unwrap_or(0);
+    done.max(csr.metadata.creation_timestamp.unix_seconds()) + ttl
+}
+
 fn serial_hex_of(agent: &AgentHandle) -> String {
     agent.rotation().current().unwrap().serial_hex
 }
@@ -2567,7 +2583,7 @@ async fn csr_gc_deletes_are_preconditioned_on_uid_and_resource_version() {
     assert!(reconcile(&admin, &signer, &cfg, "gc-p", unix_now()).await);
     let snap = csr_named(&admin, "gc-p").await;
     assert!(snap.status.certificate.is_some());
-    let gc_at = snap.metadata.creation_timestamp.unix_seconds() + 3600;
+    let gc_at = completed_gc_at(&snap);
     assert!(gc_due(&snap, gc_at, &cfg));
 
     // Modified after the snapshot: new resourceVersion.
@@ -2645,7 +2661,7 @@ async fn gc_never_treats_a_malformed_claim_as_covering_an_issued_cert() {
     assert_eq!(claim_of(&admin, "node-mf").await, None, "malformed");
 
     let not_after = cert_not_after(&legacy);
-    let gc_at = legacy.metadata.creation_timestamp.unix_seconds() + 3600;
+    let gc_at = completed_gc_at(&legacy);
     assert!(gc_at < not_after && gc_due(&legacy, gc_at, &cfg));
     assert!(!gc(&admin, &cfg, &legacy, gc_at).await);
     assert_eq!(
@@ -4170,7 +4186,7 @@ async fn gc_never_backfills_a_claim_naming_another_node() {
     assert_eq!(claim_of(&admin, "node-wn").await, Some(foreign.clone()));
 
     let not_after = cert_not_after(&legacy);
-    let gc_at = legacy.metadata.creation_timestamp.unix_seconds() + 3600;
+    let gc_at = completed_gc_at(&legacy);
     assert!(gc_at < not_after && gc_due(&legacy, gc_at, &cfg));
     assert!(!gc(&admin, &cfg, &legacy, gc_at).await);
     assert_eq!(
