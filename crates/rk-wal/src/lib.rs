@@ -97,6 +97,7 @@
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
+#![deny(clippy::redundant_clone)]
 #![cfg_attr(
     not(test),
     deny(
