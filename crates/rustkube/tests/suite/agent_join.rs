@@ -4894,7 +4894,7 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
     task.await.unwrap();
 
     // A podCIDR set at registration is kept (and never handed out).
-    let mut cfg_b = agent_config(&url, &ca, "node-b", &dir, "10.244.2.0/24", 0.7);
+    let cfg_b = agent_config(&url, &ca, "node-b", &dir, "10.244.2.0/24", 0.7);
     let b = Box::pin(start_agent(cfg_b)).await.unwrap();
     eventually("node-b Ready", WAIT, || node_ready(&admin, "node-b")).await;
     assert_eq!(

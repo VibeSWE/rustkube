@@ -175,6 +175,9 @@ pub struct KubeletConfig {
     /// in `*`) of **namespaced** sysctls pods may set beyond
     /// [`crate::sysctl::SAFE_SYSCTLS`] (default: none).
     pub allowed_unsafe_sysctls: Vec<String>,
+    /// Graceful node shutdown (KEP-2000; default off, as upstream). Armed
+    /// by [`crate::Kubelet::start_node_shutdown`].
+    pub node_shutdown: crate::node_shutdown::NodeShutdownConfig,
 }
 
 impl KubeletConfig {
@@ -220,6 +223,7 @@ impl KubeletConfig {
             kubernetes_service_port: None,
             checkpoints: None,
             eviction: crate::eviction::EvictionConfig::default(),
+            node_shutdown: crate::node_shutdown::NodeShutdownConfig::default(),
             allowed_unsafe_sysctls: Vec::new(),
         }
     }

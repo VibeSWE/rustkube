@@ -1,0 +1,787 @@
+//! Graceful node shutdown (KEP-2000, upstream `pkg/kubelet/nodeshutdown`).
+//!
+//! When the host announces an imminent shutdown (systemd-logind
+//! `PrepareForShutdown(true)` while this kubelet holds a *delay* inhibitor
+//! lock), the kubelet:
+//!
+//! 1. reports `Ready=False` ("node is shutting down") and rejects every new
+//!    pod at admission (reason `NodeShutdown`);
+//! 2. terminates the running pods group by group, lowest priority first
+//!    ([`NodeShutdownConfig::groups`]): each pod gets `min(its own grace,
+//!    the group's grace)` and the group is waited for at most its grace;
+//! 3. marks each terminated pod `Failed` / `Terminated` ("Pod was terminated
+//!    in response to imminent node shutdown.") with a `DisruptionTarget`
+//!    condition (reason `TerminationByKubelet`);
+//! 4. reports [`NodeShutdownPhase::Drained`] and — unless the embedder still
+//!    has work to do before the host may go down (a server that owns its
+//!    runtime stops it first) — releases the lock.
+//!
+//! `PrepareForShutdown(false)` (the shutdown was cancelled) undoes 1 and
+//! re-takes the lock; pods already terminated stay terminated (upstream).
+//!
+//! Only that signal starts a shutdown: a kubelet (or server / agent)
+//! process that is itself stopped, restarted or replaced never does — the
+//! inhibitor lock simply goes away with the process.
+//!
+//! The host side is behind [`ShutdownSource`]: [`crate::logind`] on Linux,
+//! [`ChannelShutdownSource`] in tests. A source that cannot be armed (no
+//! logind, no D-Bus — e.g. inside a container) turns the feature off with a
+//! Node event; the kubelet keeps running.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::{mpsc, watch};
+
+use crate::context::{KubeletEnv, Shared};
+use crate::events::{EventTarget, EventType};
+use crate::node::NodeHealth;
+
+/// `status.reason` of a pod terminated for a node shutdown.
+pub const POD_REASON: &str = "Terminated";
+/// `status.message` (and `DisruptionTarget` message) of such a pod.
+pub const POD_MESSAGE: &str = "Pod was terminated in response to imminent node shutdown.";
+/// Admission rejection reason while the node is shutting down.
+pub const ADMIT_REASON: &str = "NodeShutdown";
+/// Admission rejection message while the node is shutting down.
+pub const ADMIT_MESSAGE: &str = "Pod was rejected as the node is shutting down.";
+/// `Ready=False` message while the node is shutting down.
+pub const NOT_READY_MESSAGE: &str = "node is shutting down";
+/// Node event reason: a shutdown started (or was cancelled).
+pub const EVENT_SHUTDOWN: &str = "NodeShutdown";
+/// Node event reason: graceful node shutdown is configured but cannot work
+/// on this host (it is off).
+pub const EVENT_UNAVAILABLE: &str = "NodeShutdownUnavailable";
+/// Upstream `scheduling.SystemCriticalPriority`: the critical-pods group.
+pub const SYSTEM_CRITICAL_PRIORITY: i32 = crate::eviction::SYSTEM_CRITICAL_PRIORITY;
+
+/// rustkube's default `--shutdown-grace-period` (upstream's is 0 = off): a
+/// rustkube server only DETACHES from its runtime when it stops, so without
+/// a graceful node shutdown a host reboot leaves every pod to systemd's final
+/// SIGKILL sweep. 30 s matches the default pod `terminationGracePeriodSeconds`.
+pub const DEFAULT_GRACE_PERIOD: Duration = Duration::from_secs(30);
+
+/// One `shutdownGracePeriodByPodPriority` entry: pods whose priority is at
+/// least `priority` (and below the next entry's) get at most `grace`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PriorityGrace {
+    /// Lower bound (inclusive) of the group's pod priorities.
+    pub priority: i32,
+    /// Time budget of the whole group.
+    pub grace: Duration,
+}
+
+/// Graceful node shutdown settings (upstream `shutdownGracePeriod`,
+/// `shutdownGracePeriodCriticalPods`, `shutdownGracePeriodByPodPriority`).
+/// The default (all zero / empty) is off.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct NodeShutdownConfig {
+    /// Total delay requested for a shutdown (`0` = off).
+    pub grace_period: Duration,
+    /// Part of [`Self::grace_period`] reserved for critical pods.
+    pub grace_period_critical_pods: Duration,
+    /// Explicit priority groups (mutually exclusive with the two durations).
+    pub by_pod_priority: Vec<PriorityGrace>,
+}
+
+impl NodeShutdownConfig {
+    /// `shutdownGracePeriod` + `shutdownGracePeriodCriticalPods`.
+    #[must_use]
+    pub fn new(grace_period: Duration, grace_period_critical_pods: Duration) -> Self {
+        Self {
+            grace_period,
+            grace_period_critical_pods,
+            by_pod_priority: Vec::new(),
+        }
+    }
+
+    /// rustkube's default: [`DEFAULT_GRACE_PERIOD`], a third of it for
+    /// critical pods.
+    #[must_use]
+    pub fn rustkube_default() -> Self {
+        Self::new(DEFAULT_GRACE_PERIOD, DEFAULT_GRACE_PERIOD / 3)
+    }
+
+    /// From the `--shutdown-grace-period*` flags: an unset period is
+    /// [`DEFAULT_GRACE_PERIOD`] (`0` turns the feature off), an unset
+    /// critical share a third of the period (whole seconds); by-priority
+    /// groups replace both (which must then be unset or `0`).
+    ///
+    /// # Errors
+    ///
+    /// [`Self::validate`].
+    pub fn from_flags(
+        period: Option<Duration>,
+        critical: Option<Duration>,
+        by_priority: Option<Vec<PriorityGrace>>,
+    ) -> Result<Self, String> {
+        let cfg = if let Some(groups) = by_priority {
+            Self {
+                grace_period: period.unwrap_or_default(),
+                grace_period_critical_pods: critical.unwrap_or_default(),
+                by_pod_priority: groups,
+            }
+        } else {
+            let p = period.unwrap_or(DEFAULT_GRACE_PERIOD);
+            let c = critical.unwrap_or_else(|| Duration::from_secs(p.as_secs() / 3));
+            Self::new(p, c)
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Checks the upstream validation rules.
+    ///
+    /// # Errors
+    ///
+    /// A human-readable description of the first violated rule.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.by_pod_priority.is_empty() {
+            if !self.grace_period.is_zero() || !self.grace_period_critical_pods.is_zero() {
+                return Err(
+                    "shutdown-grace-period-by-pod-priority excludes shutdown-grace-period and \
+                     shutdown-grace-period-critical-pods"
+                        .to_owned(),
+                );
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for g in &self.by_pod_priority {
+                if !seen.insert(g.priority) {
+                    return Err(format!(
+                        "shutdown-grace-period-by-pod-priority lists priority {} twice",
+                        g.priority
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        if self.grace_period_critical_pods > self.grace_period {
+            return Err(format!(
+                "shutdown-grace-period-critical-pods ({}s) must not exceed shutdown-grace-period ({}s)",
+                self.grace_period_critical_pods.as_secs(),
+                self.grace_period.as_secs()
+            ));
+        }
+        Ok(())
+    }
+
+    /// The priority groups, ascending by priority (the kill order); empty
+    /// when the feature is off. Upstream `migrateConfig`: the two durations
+    /// become `{0: period - critical, SystemCritical: critical}`.
+    #[must_use]
+    pub fn groups(&self) -> Vec<PriorityGrace> {
+        let mut groups = if self.by_pod_priority.is_empty() {
+            if self.grace_period.is_zero() || self.grace_period_critical_pods > self.grace_period {
+                return Vec::new();
+            }
+            vec![
+                PriorityGrace {
+                    priority: 0,
+                    grace: self.grace_period - self.grace_period_critical_pods,
+                },
+                PriorityGrace {
+                    priority: SYSTEM_CRITICAL_PRIORITY,
+                    grace: self.grace_period_critical_pods,
+                },
+            ]
+        } else {
+            self.by_pod_priority.clone()
+        };
+        groups.sort_by_key(|g| g.priority);
+        if groups.iter().all(|g| g.grace.is_zero()) {
+            return Vec::new();
+        }
+        groups
+    }
+
+    /// Whether a shutdown is handled at all.
+    #[must_use]
+    pub fn enabled(&self) -> bool {
+        !self.groups().is_empty()
+    }
+
+    /// The whole budget (sum of the groups): what the host must wait.
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        self.groups().iter().map(|g| g.grace).sum()
+    }
+}
+
+/// Upstream `groupByPriority`: the group with the largest lower bound not
+/// above `priority` (pods below every bound join the first group).
+#[must_use]
+pub fn group_index(groups: &[PriorityGrace], priority: i32) -> usize {
+    groups
+        .iter()
+        .rposition(|g| g.priority <= priority)
+        .unwrap_or(0)
+}
+
+/// Parses `shutdown-grace-period-by-pod-priority`: comma-separated
+/// `<priority>=<seconds>` pairs (e.g. `2000000000=10,100000=20,0=30`).
+///
+/// # Errors
+///
+/// A malformed pair.
+pub fn parse_by_pod_priority(raw: &str) -> Result<Vec<PriorityGrace>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let Some((p, s)) = part.split_once('=') else {
+            return Err(format!("`{part}`: want <priority>=<seconds>"));
+        };
+        let priority = p
+            .trim()
+            .parse::<i32>()
+            .map_err(|e| format!("`{part}`: priority: {e}"))?;
+        let secs = s
+            .trim()
+            .trim_end_matches('s')
+            .parse::<u64>()
+            .map_err(|e| format!("`{part}`: seconds: {e}"))?;
+        out.push(PriorityGrace {
+            priority,
+            grace: Duration::from_secs(secs),
+        });
+    }
+    Ok(out)
+}
+
+/// Parses a `--shutdown-grace-period*` duration: bare seconds (`30`) or
+/// `<n>h`, `<n>m`, `<n>s` segments (`30s`, `1m30s`).
+///
+/// # Errors
+///
+/// A malformed duration.
+pub fn parse_grace(raw: &str) -> Result<Duration, String> {
+    let bad = || format!("invalid duration {raw:?} (expected e.g. `30s`, `1m30s` or `30`)");
+    if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+        return raw
+            .parse::<u64>()
+            .map(Duration::from_secs)
+            .map_err(|e| format!("{e}: {}", bad()));
+    }
+    let mut total = 0_u64;
+    let mut digits = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        let unit = match c {
+            'h' => 3600,
+            'm' => 60,
+            's' => 1,
+            _ => return Err(bad()),
+        };
+        let n = digits
+            .parse::<u64>()
+            .map_err(|e| format!("{e}: {}", bad()))?;
+        total = n
+            .checked_mul(unit)
+            .and_then(|v| total.checked_add(v))
+            .ok_or_else(bad)?;
+        digits.clear();
+    }
+    if raw.is_empty() || !digits.is_empty() {
+        return Err(bad());
+    }
+    Ok(Duration::from_secs(total))
+}
+
+/// Where the shutdown lifecycle stands (published on [`NodeShutdownHandle`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NodeShutdownPhase {
+    /// Arming the source.
+    Starting,
+    /// Off: the source could not be armed or went away (why).
+    Unavailable(String),
+    /// Lock held, waiting for a shutdown (source detail, e.g. the delay).
+    Armed(String),
+    /// A shutdown was announced: pods are being terminated.
+    ShuttingDown,
+    /// Every pod group was handled.
+    Drained,
+}
+
+/// The inhibitor lock: whatever keeps the host waiting (the logind fd).
+/// Cloned by the embedder so the lock can outlive the kubelet's own stop.
+#[derive(Clone, Default)]
+pub struct InhibitLock(Arc<Mutex<Option<Box<dyn Any + Send>>>>);
+
+impl fmt::Debug for InhibitLock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InhibitLock")
+            .field("held", &self.is_held())
+            .finish()
+    }
+}
+
+impl InhibitLock {
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn Any + Send>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds `token` (dropping any previous one).
+    pub fn hold(&self, token: Box<dyn Any + Send>) {
+        *self.slot() = Some(token);
+    }
+
+    /// Releases the lock; `true` when one was held.
+    pub fn release(&self) -> bool {
+        let token = self.slot().take();
+        token.is_some()
+    }
+
+    /// Whether a lock is held.
+    #[must_use]
+    pub fn is_held(&self) -> bool {
+        self.slot().is_some()
+    }
+}
+
+/// A boxed `Send` future.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The host's shutdown announcements.
+pub trait ShutdownSource: Send + 'static {
+    /// Subscribes to announcements (first call) and takes a delay lock into
+    /// `lock`. `Ok` carries a detail for logs; `Err` turns the feature off.
+    fn inhibit<'a>(&'a mut self, lock: &'a InhibitLock) -> BoxFuture<'a, Result<String, String>>;
+
+    /// The next `PrepareForShutdown` value; `None` once the source ended.
+    fn next(&mut self) -> BoxFuture<'_, Option<bool>>;
+}
+
+/// A [`ShutdownSource`] fed through a channel (tests, simulations).
+#[derive(Debug)]
+pub struct ChannelShutdownSource {
+    rx: mpsc::Receiver<bool>,
+    fail: Option<String>,
+    inhibits: Arc<AtomicUsize>,
+}
+
+impl ChannelShutdownSource {
+    /// A source and the sender of its `PrepareForShutdown` values.
+    #[must_use]
+    pub fn pair() -> (Self, mpsc::Sender<bool>) {
+        let (tx, rx) = mpsc::channel(8);
+        (
+            Self {
+                rx,
+                fail: None,
+                inhibits: Arc::new(AtomicUsize::new(0)),
+            },
+            tx,
+        )
+    }
+
+    /// A source that cannot be armed (`why`).
+    #[must_use]
+    pub fn unavailable(why: &str) -> Self {
+        let (mut s, _tx) = Self::pair();
+        s.fail = Some(why.to_owned());
+        s
+    }
+
+    /// Counts successful [`ShutdownSource::inhibit`] calls.
+    #[must_use]
+    pub fn inhibit_count(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.inhibits)
+    }
+}
+
+impl ShutdownSource for ChannelShutdownSource {
+    fn inhibit<'a>(&'a mut self, lock: &'a InhibitLock) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            if let Some(why) = &self.fail {
+                return Err(why.clone());
+            }
+            lock.hold(Box::new(()));
+            self.inhibits.fetch_add(1, Ordering::SeqCst);
+            Ok("channel".to_owned())
+        })
+    }
+
+    fn next(&mut self) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(self.rx.recv())
+    }
+}
+
+/// Watches a running node-shutdown manager (cheap to clone).
+#[derive(Clone, Debug)]
+pub struct NodeShutdownHandle {
+    phase: watch::Receiver<NodeShutdownPhase>,
+    lock: InhibitLock,
+}
+
+impl NodeShutdownHandle {
+    /// The current phase.
+    #[must_use]
+    pub fn phase(&self) -> NodeShutdownPhase {
+        self.phase.borrow().clone()
+    }
+
+    /// A shutdown was announced (and not cancelled).
+    #[must_use]
+    pub fn started(&self) -> bool {
+        matches!(
+            *self.phase.borrow(),
+            NodeShutdownPhase::ShuttingDown | NodeShutdownPhase::Drained
+        )
+    }
+
+    /// The next phase change; `None` once the manager is gone.
+    pub async fn changed(&mut self) -> Option<NodeShutdownPhase> {
+        self.phase.changed().await.ok()?;
+        Some(self.phase())
+    }
+
+    /// Resolves once every pod group was handled (never when the manager
+    /// stops first).
+    pub async fn drained(&mut self) {
+        loop {
+            if *self.phase.borrow_and_update() == NodeShutdownPhase::Drained {
+                return;
+            }
+            if self.phase.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    /// The inhibitor lock (release it once the host may go down).
+    #[must_use]
+    pub fn lock(&self) -> &InhibitLock {
+        &self.lock
+    }
+}
+
+/// Per-kubelet state the pod workers consult.
+#[derive(Debug, Default)]
+pub(crate) struct ShutdownGate {
+    active: AtomicBool,
+    kills: Mutex<HashMap<String, Duration>>,
+}
+
+impl ShutdownGate {
+    /// New pods are rejected.
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    fn kills(&self) -> std::sync::MutexGuard<'_, HashMap<String, Duration>> {
+        self.kills.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_active(&self, v: bool) {
+        self.active.store(v, Ordering::SeqCst);
+        if !v {
+            self.kills().clear();
+        }
+    }
+
+    fn request_kill(&self, uid: &str, grace: Duration) {
+        self.kills().insert(uid.to_owned(), grace);
+    }
+
+    /// The grace a worker must terminate its pod with, once.
+    pub(crate) fn take_kill(&self, uid: &str) -> Option<Duration> {
+        self.kills().remove(uid)
+    }
+}
+
+/// Everything the manager task owns.
+pub(crate) struct Manager<E: KubeletEnv> {
+    pub(crate) sh: Arc<Shared<E>>,
+    pub(crate) health: Arc<NodeHealth>,
+    pub(crate) source: Box<dyn ShutdownSource>,
+    pub(crate) lock: InhibitLock,
+    pub(crate) phase: watch::Sender<NodeShutdownPhase>,
+    pub(crate) groups: Vec<PriorityGrace>,
+    pub(crate) release_after_drain: bool,
+}
+
+/// A new manager's handle and phase sender.
+pub(crate) fn channel(
+    lock: &InhibitLock,
+) -> (watch::Sender<NodeShutdownPhase>, NodeShutdownHandle) {
+    let (tx, rx) = watch::channel(NodeShutdownPhase::Starting);
+    (
+        tx,
+        NodeShutdownHandle {
+            phase: rx,
+            lock: lock.clone(),
+        },
+    )
+}
+
+impl<E: KubeletEnv> Manager<E> {
+    async fn node_event(&mut self, ty: EventType, reason: &str, message: &str) {
+        let node = &self.sh.config.node_name;
+        self.sh
+            .recorder
+            .record(&EventTarget::node(node, node), ty, reason, message)
+            .await;
+    }
+
+    async fn unavailable(&mut self, why: String) {
+        self.node_event(
+            EventType::Normal,
+            EVENT_UNAVAILABLE,
+            &format!("graceful node shutdown is off: {why}"),
+        )
+        .await;
+        self.phase.send_replace(NodeShutdownPhase::Unavailable(why));
+    }
+
+    /// The manager task: arm, then react to announcements until the source
+    /// ends or the kubelet stops (the task is aborted then).
+    pub(crate) async fn run(mut self) {
+        match self.source.inhibit(&self.lock).await {
+            Ok(detail) => {
+                self.phase.send_replace(NodeShutdownPhase::Armed(detail));
+            }
+            Err(why) => return self.unavailable(why).await,
+        }
+        let mut stop = self.sh.shutdown.clone();
+        loop {
+            let ev = tokio::select! {
+                ev = self.source.next() => ev,
+                _ = stop.changed() => return,
+            };
+            match ev {
+                None => {
+                    self.lock.release();
+                    self.shutdown_cleared();
+                    return self
+                        .unavailable("the shutdown announcement stream ended".to_owned())
+                        .await;
+                }
+                Some(true) => self.shutdown().await,
+                Some(false) => self.cancel().await,
+            }
+        }
+    }
+
+    fn shutdown_cleared(&self) {
+        self.sh.node_shutdown.set_active(false);
+        self.health.set_shutting_down(false);
+    }
+
+    async fn shutdown(&mut self) {
+        if matches!(
+            *self.phase.borrow(),
+            NodeShutdownPhase::ShuttingDown | NodeShutdownPhase::Drained
+        ) {
+            return;
+        }
+        // Ready=False and admission closed BEFORE any pod is touched.
+        self.sh.node_shutdown.set_active(true);
+        self.health.set_shutting_down(true);
+        self.phase.send_replace(NodeShutdownPhase::ShuttingDown);
+        let budget: Duration = self.groups.iter().map(|g| g.grace).sum();
+        self.node_event(
+            EventType::Normal,
+            EVENT_SHUTDOWN,
+            &format!(
+                "Node is shutting down: terminating pods within {}s",
+                budget.as_secs()
+            ),
+        )
+        .await;
+        drain(&self.sh, &self.groups).await;
+        self.phase.send_replace(NodeShutdownPhase::Drained);
+        if self.release_after_drain {
+            self.lock.release();
+        }
+    }
+
+    async fn cancel(&mut self) {
+        if !matches!(
+            *self.phase.borrow(),
+            NodeShutdownPhase::ShuttingDown | NodeShutdownPhase::Drained
+        ) {
+            return;
+        }
+        self.shutdown_cleared();
+        self.node_event(
+            EventType::Normal,
+            EVENT_SHUTDOWN,
+            "Node shutdown was cancelled",
+        )
+        .await;
+        let rearmed = if self.lock.is_held() {
+            Ok("lock kept".to_owned())
+        } else {
+            self.source.inhibit(&self.lock).await
+        };
+        match rearmed {
+            Ok(detail) => {
+                self.phase.send_replace(NodeShutdownPhase::Armed(detail));
+            }
+            Err(why) => self.unavailable(why).await,
+        }
+    }
+}
+
+/// Terminates the active pods group by group (lowest priority first); each
+/// group is waited for at most its grace. Returns how many pods finished
+/// in time.
+async fn drain<E: KubeletEnv>(sh: &Arc<Shared<E>>, groups: &[PriorityGrace]) -> usize {
+    let mut buckets: Vec<Vec<(String, Duration)>> = vec![Vec::new(); groups.len()];
+    for p in crate::manager::active_pods(sh) {
+        let i = group_index(groups, p.pod.spec.priority.unwrap_or(0));
+        let (Some(g), Some(bucket)) = (groups.get(i), buckets.get_mut(i)) else {
+            continue;
+        };
+        // Upstream: the group's grace caps the pod's own.
+        let grace = crate::lifecycle::pod_grace(&p.pod).min(g.grace);
+        bucket.push((p.pod.metadata.uid.clone(), grace));
+    }
+    let mut done = 0;
+    for (g, bucket) in groups.iter().zip(&buckets) {
+        if bucket.is_empty() {
+            continue;
+        }
+        for (uid, grace) in bucket {
+            sh.node_shutdown.request_kill(uid, *grace);
+            if let Some(w) = sh.registry.waker(uid) {
+                w.notify_one();
+            }
+        }
+        let deadline = tokio::time::Instant::now() + g.grace;
+        for (uid, _) in bucket {
+            if tokio::time::timeout_at(deadline, sh.registry.wait_cleaned_up(uid))
+                .await
+                .is_ok()
+            {
+                done += 1;
+            }
+        }
+    }
+    done
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    #[test]
+    fn two_durations_become_a_regular_and_a_critical_group() {
+        let c = NodeShutdownConfig::new(secs(30), secs(10));
+        assert_eq!(
+            c.groups(),
+            vec![
+                PriorityGrace {
+                    priority: 0,
+                    grace: secs(20)
+                },
+                PriorityGrace {
+                    priority: SYSTEM_CRITICAL_PRIORITY,
+                    grace: secs(10)
+                },
+            ]
+        );
+        assert_eq!(c.total(), secs(30));
+        assert!(c.enabled());
+        assert!(!NodeShutdownConfig::default().enabled());
+        assert!(!NodeShutdownConfig::new(Duration::ZERO, Duration::ZERO).enabled());
+    }
+
+    #[test]
+    fn flags_default_to_30s_with_a_third_for_critical_pods() {
+        let d = NodeShutdownConfig::from_flags(None, None, None).expect("default");
+        assert_eq!(d, NodeShutdownConfig::rustkube_default());
+        assert_eq!(d, NodeShutdownConfig::new(secs(30), secs(10)));
+        let p = NodeShutdownConfig::from_flags(Some(secs(60)), None, None).expect("60");
+        assert_eq!(p, NodeShutdownConfig::new(secs(60), secs(20)));
+        let off = NodeShutdownConfig::from_flags(Some(Duration::ZERO), None, None).expect("off");
+        assert!(!off.enabled());
+        assert!(NodeShutdownConfig::from_flags(Some(secs(5)), Some(secs(9)), None).is_err());
+        let g = vec![PriorityGrace {
+            priority: 0,
+            grace: secs(7),
+        }];
+        let by = NodeShutdownConfig::from_flags(None, None, Some(g.clone())).expect("by");
+        assert_eq!((by.total(), by.grace_period), (secs(7), Duration::ZERO));
+        assert!(NodeShutdownConfig::from_flags(Some(secs(30)), None, Some(g)).is_err());
+    }
+
+    #[test]
+    fn validation_follows_upstream() {
+        assert!(
+            NodeShutdownConfig::new(secs(10), secs(20))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            NodeShutdownConfig::new(secs(20), secs(20))
+                .validate()
+                .is_ok()
+        );
+        let mut c = NodeShutdownConfig::new(secs(20), Duration::ZERO);
+        c.by_pod_priority = vec![PriorityGrace {
+            priority: 1,
+            grace: secs(3),
+        }];
+        assert!(c.validate().is_err());
+        c.grace_period = Duration::ZERO;
+        assert!(c.validate().is_ok());
+        c.by_pod_priority.push(PriorityGrace {
+            priority: 1,
+            grace: secs(4),
+        });
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn pods_join_the_highest_group_not_above_their_priority() {
+        let groups = parse_by_pod_priority("2000000000=10, 0=30,100000=20s").expect("parse");
+        let c = NodeShutdownConfig {
+            by_pod_priority: groups,
+            ..NodeShutdownConfig::default()
+        };
+        let g = c.groups();
+        assert_eq!(
+            g.iter().map(|g| g.priority).collect::<Vec<_>>(),
+            vec![0, 100_000, SYSTEM_CRITICAL_PRIORITY]
+        );
+        assert_eq!(c.total(), secs(60));
+        assert_eq!(group_index(&g, -5), 0);
+        assert_eq!(group_index(&g, 0), 0);
+        assert_eq!(group_index(&g, 99_999), 0);
+        assert_eq!(group_index(&g, 100_000), 1);
+        assert_eq!(group_index(&g, SYSTEM_CRITICAL_PRIORITY - 1), 1);
+        assert_eq!(group_index(&g, i32::MAX), 2);
+        assert!(parse_by_pod_priority("x=1").is_err());
+        assert_eq!(parse_grace("30").expect("bare"), secs(30));
+        assert_eq!(parse_grace("1m30s").expect("mixed"), secs(90));
+        assert_eq!(parse_grace("1h").expect("h"), secs(3600));
+        for bad in ["", "s", "10x", "5m3", "-1s"] {
+            assert!(parse_grace(bad).is_err(), "{bad}");
+        }
+        assert!(parse_by_pod_priority("1").is_err());
+    }
+
+    #[test]
+    fn the_lock_is_shared_by_its_clones() {
+        let l = InhibitLock::default();
+        let c = l.clone();
+        assert!(!c.is_held());
+        l.hold(Box::new(7_u8));
+        assert!(c.is_held());
+        assert!(c.release());
+        assert!(!l.is_held());
+        assert!(!l.release());
+    }
+}

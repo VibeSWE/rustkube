@@ -535,7 +535,14 @@ mod tests {
         ));
         let cfg = ServerConfig::new("/var/lib/rustkube");
         let ctl = ShutdownController::new();
-        assert!(reconcile_for_term(scoped.clone(), cfg.clone(), ctl.signal()).await);
+        assert!(
+            Box::pin(reconcile_for_term(
+                scoped.clone(),
+                cfg.clone(),
+                ctl.signal()
+            ))
+            .await
+        );
 
         let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
         let opts = GetOptions::default();
@@ -563,7 +570,7 @@ mod tests {
         );
 
         // A later term (failover): every object present, nothing re-created.
-        assert!(reconcile_for_term(scoped, cfg, ctl.signal()).await);
+        assert!(Box::pin(reconcile_for_term(scoped, cfg, ctl.signal())).await);
         let dep2 = admin
             .get_typed::<Kube<Deployment>>(&actx, ks(), "coredns", &opts)
             .await
@@ -598,7 +605,7 @@ mod tests {
         let sig = ctl.signal();
         ctl.shutdown();
         let cfg = ServerConfig::new("/var/lib/rustkube");
-        assert!(!reconcile_for_term(client.clone(), cfg, sig).await);
+        assert!(!Box::pin(reconcile_for_term(client.clone(), cfg, sig)).await);
         let ctx = RequestContext::new(Identity::apiserver());
         let got = client
             .get_typed::<Kube<Deployment>>(
