@@ -331,9 +331,10 @@ fn explain(code: ErrorCode, ctx: &Context<'_>) -> Diagnosis {
             "the in-process Service proxy programs nftables, which needs root or CAP_NET_ADMIN".into(),
             format!(
                 "{SUDO_FIX}; with root but no CAP_NET_ADMIN (a container), start without the \
-                 Service proxy: --no-proxy; to try the API without root: --fake-runtime"
+                 Service proxy: --no-proxy; without root, run the control plane only: --no-agent \
+                 (or drop the node flags)"
             ),
-            &["--no-proxy"],
+            &["--no-proxy", "--no-agent"],
             EXIT_ENVIRONMENT,
         ),
         ErrorCode::CgroupV2Missing => (
@@ -795,7 +796,7 @@ mod tests {
         let d = diagnose(&e, &ctx(None, false));
         assert_eq!(d.code, "env.needs-net-admin");
         assert_eq!(d.exit_code, EXIT_ENVIRONMENT);
-        assert_eq!(d.fix_args, ["--no-proxy"]);
+        assert_eq!(d.fix_args, ["--no-proxy", "--no-agent"]);
         assert!(d.message.contains("rk-proxy exited"), "{}", d.message);
         let d = diagnose(&e, &ctx(None, true));
         assert_eq!(d.code, "startup.proxy-not-synced");
