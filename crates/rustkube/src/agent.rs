@@ -3482,6 +3482,58 @@ mod tests {
         drop(std::fs::remove_dir_all(&base));
     }
 
+    /// F-160: a CA the balancer cannot load fails enrollment; the agent never
+    /// silently falls back to a direct, unprobed seed. That covers an
+    /// oversized bundle (over the agent's bound, but under the API client's
+    /// own 512 KiB) and a missing file. With a usable CA, the clients trust
+    /// exactly the certificates the probes verify against.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_route_fails_closed_without_a_usable_pinned_ca() {
+        let dir = scratch("api-route-ca");
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .expect("ca");
+        let cfg = |ca_cert: PathBuf| {
+            AgentConfig::new(
+                BootstrapSource::Token {
+                    server: "https://127.0.0.1:1".to_owned(),
+                    ca_cert,
+                    token: Zeroizing::new("abcdef.0123456789abcdef".to_owned()),
+                },
+                "w",
+            )
+        };
+        let big = dir.join("big-ca.crt");
+        let mut pem = ca.cert_pem().to_owned();
+        while u64::try_from(pem.len()).unwrap() <= MAX_CERT_FILE_BYTES {
+            pem.push_str("# padding outside any PEM block\n");
+        }
+        std::fs::write(&big, &pem).expect("write");
+        for bad in [big, dir.join("missing.crt")] {
+            let got = Box::pin(start_api_route(&cfg(bad.clone()))).await;
+            assert!(got.is_err(), "{}: {got:?}", bad.display());
+        }
+        let good = dir.join("ca.crt");
+        std::fs::write(&good, ca.cert_pem()).expect("write");
+        let route = Box::pin(start_api_route(&cfg(good)))
+            .await
+            .expect("route")
+            .expect("a pinned CA starts the balancer");
+        let client = route.apply(
+            RemoteClientConfig::new("https://192.0.2.1:6443")
+                .expect("url")
+                .with_ca_file("/nonexistent/ca.crt"),
+        );
+        assert!(
+            matches!(&client.ca_trust, CaTrust::Der(d) if *d == vec![ca.cert_der().to_vec()]),
+            "{:?}",
+            client.ca_trust
+        );
+        let _cleanup = std::fs::remove_dir_all(&dir);
+    }
+
     /// A fresh per-test directory under the system temp dir.
     fn scratch(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
