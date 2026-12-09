@@ -3,6 +3,7 @@
 //! `k8s.io/apimachinery/pkg/util/intstr`, and `k8s.io/apimachinery/pkg/util/rand`.
 
 use core::cmp::Ordering;
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -20,114 +21,48 @@ use crate::resource::{ApiKind, Kube};
 
 /// Default bounded capacity of the asynchronous Event recorder channel.
 pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
-// The `client-go/tools/record` correlator lives in `rk-event-record`, shared with the kubelet.
-use rk_event_record::{BoundedCache, next_event_unix_nano};
+// The `client-go/tools/record` correlator (aggregation, dedup and the spam filter)
+// lives in `rk-event-record`, shared with the kubelet.
 pub use rk_event_record::{
-    CorrelatedEvent, DEFAULT_AGGREGATE_INTERVAL_SECS, DEFAULT_AGGREGATE_MAX_EVENTS,
-    EventCorrelationKey, EventCorrelator, MAX_EVENT_CORRELATOR_ENTRIES,
+    CorrelatedEvent, CorrelatorOptions, DEFAULT_AGGREGATE_INTERVAL_SECS,
+    DEFAULT_AGGREGATE_MAX_EVENTS, DEFAULT_SPAM_BURST, DEFAULT_SPAM_QPS, EventCorrelationKey,
+    EventCorrelator, EventSourceObjectSpamFilter, MAX_EVENT_CORRELATOR_ENTRIES,
 };
-/// Upstream `defaultSpamBurst` (`client-go/tools/record/events_cache.go:47`):
-/// burst of 25 events allowed per `(source, involvedObject, type)`.
-pub const DEFAULT_SPAM_BURST: u32 = 25;
-/// Upstream `defaultSpamQPS` (`client-go/tools/record/events_cache.go:48`):
-/// refill rate of 1 token per 300 seconds (5 minutes).
-pub const DEFAULT_SPAM_QPS: f64 = 1.0 / 300.0;
+use rk_event_record::{PassiveClock, next_event_unix_nano};
 
-/// Spam-filter key (`client-go/tools/record/events_cache.go:70-82` `getSpamKey`).
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct SpamEventKey {
-    component: String,
-    host: String,
-    kind: String,
-    namespace: String,
-    name: String,
-    uid: String,
-    api_version: String,
-    event_type: String,
-}
-
-impl SpamEventKey {
-    fn from_event(ev: &Event) -> Self {
-        Self {
-            component: ev.source.component.clone(),
-            host: ev.source.host.clone(),
-            kind: ev.involved_object.kind.clone(),
-            namespace: ev.involved_object.namespace.clone(),
-            name: ev.involved_object.name.clone(),
-            uid: ev.involved_object.uid.clone(),
-            api_version: ev.involved_object.api_version.clone(),
-            event_type: ev.type_.clone(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct SpamBucket {
-    tokens: f64,
-    last_refill: RuntimeInstant,
-}
-
-/// Upstream `client-go/tools/record.EventSourceObjectSpamFilter`
-/// (`client-go/tools/record/events_cache.go:43-152,514`): per-source+object
-/// token bucket with burst 25 and refill rate 1 token per 300 seconds.
+/// The event correlator's spam-filter clock over a [`RuntimeClock`]: its monotonic
+/// time since this adapter was made, so a manual runtime clock drives the token
+/// refill in tests.
 #[derive(Debug)]
-pub struct EventSourceObjectSpamFilter {
-    burst: f64,
-    qps: f64,
-    buckets: BoundedCache<SpamEventKey, SpamBucket>,
+pub struct RuntimeSpamClock {
+    clock: RuntimeClock,
+    origin: RuntimeInstant,
 }
 
-impl Default for EventSourceObjectSpamFilter {
-    fn default() -> Self {
-        Self::new()
+impl RuntimeSpamClock {
+    /// Reads `clock` from now on.
+    #[must_use]
+    pub fn new(clock: RuntimeClock) -> Self {
+        let origin = clock.now_monotonic();
+        Self { clock, origin }
     }
 }
 
-impl EventSourceObjectSpamFilter {
-    /// Creates an [`EventSourceObjectSpamFilter`] with upstream defaults
-    /// (`maxLruCacheEntries = 4096`, `defaultSpamBurst = 25`,
-    /// `defaultSpamQPS = 1/300`).
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_limits(
-            MAX_EVENT_CORRELATOR_ENTRIES,
-            DEFAULT_SPAM_BURST,
-            DEFAULT_SPAM_QPS,
-        )
+impl PassiveClock for RuntimeSpamClock {
+    fn now(&self) -> Duration {
+        self.clock
+            .now_monotonic()
+            .saturating_duration_since(self.origin)
     }
+}
 
-    /// Creates a spam filter with explicit LRU capacity, burst and QPS.
-    #[must_use]
-    pub fn with_limits(max_entries: usize, burst: u32, qps: f64) -> Self {
-        Self {
-            burst: f64::from(burst),
-            qps: qps.max(0.0),
-            buckets: BoundedCache::new(max_entries),
-        }
-    }
-
-    /// Returns `true` when `event` exceeds the per-(source, object, type)
-    /// token bucket and MUST be suppressed (`events_cache.go:128-152`).
-    pub fn filter(&mut self, event: &Event, now: RuntimeInstant) -> bool {
-        let key = SpamEventKey::from_event(event);
-        let mut bucket = self.buckets.get(&key).cloned().unwrap_or(SpamBucket {
-            tokens: self.burst,
-            last_refill: now,
-        });
-        let elapsed = now
-            .saturating_duration_since(bucket.last_refill)
-            .as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.qps).min(self.burst);
-        bucket.last_refill = now;
-        let filtered = if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            false
-        } else {
-            true
-        };
-        self.buckets.insert(key, bucket);
-        filtered
-    }
+/// An upstream-default [`EventCorrelator`] whose spam filter reads `clock`.
+#[must_use]
+pub fn event_correlator(clock: &RuntimeClock) -> EventCorrelator {
+    EventCorrelator::with_options(CorrelatorOptions {
+        clock: Some(Arc::new(RuntimeSpamClock::new(clock.clone()))),
+        ..CorrelatorOptions::default()
+    })
 }
 
 /// Queued `core/v1` [`Event`] together with an optional per-controller
@@ -1053,40 +988,44 @@ mod tests {
 
     #[test]
     fn event_spam_filter_enforces_burst_25_and_300s_refill() {
-        use core::time::Duration;
         let clock = rk_controller_runtime::ManualRuntimeClock::with_offsets(Duration::ZERO, 1_000);
         let rt_clock = RuntimeClock::Manual(Arc::clone(&clock));
-        let mut filter = EventSourceObjectSpamFilter::new();
-        let mut ev = Event::default();
-        ev.source.component = "controllermanager".to_owned();
-        ev.involved_object = ObjectReference {
-            api_version: "policy/v1".to_owned(),
-            kind: "PodDisruptionBudget".to_owned(),
-            namespace: "ns".to_owned(),
-            name: "pdb-1".to_owned(),
-            uid: "uid-1".to_owned(),
-            ..ObjectReference::default()
+        let mut corr = event_correlator(&rt_clock);
+        let ev = |i: u32| {
+            let mut ev = Event::default();
+            ev.source.component = "controllermanager".to_owned();
+            ev.involved_object = ObjectReference {
+                api_version: "policy/v1".to_owned(),
+                kind: "PodDisruptionBudget".to_owned(),
+                namespace: "ns".to_owned(),
+                name: "pdb-1".to_owned(),
+                uid: "uid-1".to_owned(),
+                ..ObjectReference::default()
+            };
+            ev.type_ = "Warning".to_owned();
+            ev.reason = "UnmanagedPods".to_owned();
+            // Distinct messages: the spam bucket ignores reason and message.
+            ev.message = format!("m{i}");
+            ev
         };
-        ev.type_ = "Warning".to_owned();
-        ev.reason = "UnmanagedPods".to_owned();
 
         for i in 0..DEFAULT_SPAM_BURST {
             assert!(
-                !filter.filter(&ev, rt_clock.now_monotonic()),
+                corr.correlate(ev(i)).is_some(),
                 "event {i} within burst 25 must pass"
             );
         }
         assert!(
-            filter.filter(&ev, rt_clock.now_monotonic()),
+            corr.correlate(ev(25)).is_none(),
             "26th event within 5m must be suppressed"
         );
         // 299s is not enough for 1 token (rate = 1/300s).
         clock.advance(Duration::from_secs(299));
-        assert!(filter.filter(&ev, rt_clock.now_monotonic()));
-        // At 300s, 1 token refills and passes, then 27th is suppressed again.
+        assert!(corr.correlate(ev(26)).is_none());
+        // At 300s, 1 token refills and passes, then the next is suppressed again.
         clock.advance(Duration::from_secs(1));
-        assert!(!filter.filter(&ev, rt_clock.now_monotonic()));
-        assert!(filter.filter(&ev, rt_clock.now_monotonic()));
+        assert!(corr.correlate(ev(27)).is_some());
+        assert!(corr.correlate(ev(28)).is_none());
     }
 
     #[test]
@@ -1115,7 +1054,7 @@ mod tests {
             ev.first_timestamp = t;
             ev.last_timestamp = t;
             ev.count = 1;
-            let res = corr.correlate(ev);
+            let res = corr.correlate(ev).expect("within the spam burst");
             if i + 1 == DEFAULT_AGGREGATE_MAX_EVENTS {
                 last_agg = Some(res.event);
             }
@@ -1184,7 +1123,7 @@ mod tests {
             ev
         };
 
-        let first = corr.correlate(make("pdb-1.aaa", 100));
+        let first = corr.correlate(make("pdb-1.aaa", 100)).expect("first");
         assert!(first.patch.is_none());
         assert_eq!(first.event.count, 1);
         assert_eq!(first.event.metadata.name, "pdb-1.aaa");
@@ -1194,7 +1133,7 @@ mod tests {
         saved.metadata.resource_version = "42".to_owned();
         corr.update_state(first.key, &saved);
 
-        let second = corr.correlate(make("pdb-1.bbb", 105));
+        let second = corr.correlate(make("pdb-1.bbb", 105)).expect("second");
         let patch_bytes = second
             .patch
             .expect("duplicate event must produce merge patch");

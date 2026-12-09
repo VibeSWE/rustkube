@@ -1,6 +1,6 @@
 [package]
 name = "rk-event-record"
-description = "Tier 0: upstream client-go/tools/record EventCorrelator (identical-Event dedup into count/lastTimestamp merge patches, similar-message aggregation, bounded LRU caches), shared by rk-controller-manager and rk-kubelet. Pure data: no I/O, no async runtime, no serde_json."
+description = "Tier 0: upstream client-go/tools/record EventCorrelator (identical-Event dedup into count/lastTimestamp merge patches, similar-message aggregation, the per-source/object/type spam-filter token bucket, bounded LRU caches), shared by rk-controller-manager and rk-kubelet. Pure data: no I/O, no async runtime, no serde_json."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
