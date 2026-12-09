@@ -206,6 +206,14 @@ options:
                                   stopped if rt died (default: /sys/fs/cgroup/rustkube)
   --cert-rotation-fraction <F>    rotate the client cert at F of its lifetime (default: 0.7)
   --cert-expiration-secs <N>      requested client-cert lifetime (CSR expirationSeconds)
+  --shutdown-grace-period <DUR>   graceful node shutdown: a host shutdown/reboot
+                                  (systemd-logind) waits up to this long while pods are
+                                  terminated, critical pods last (default: 30s; 0 = off;
+                                  off without logind); an agent stop never triggers it
+  --shutdown-grace-period-critical-pods <DUR>
+                                  the part of it kept for critical pods (default: a third)
+  --shutdown-grace-period-by-pod-priority <PRIO=SECS,...>
+                                  per-priority budgets instead (e.g. 2000000000=10,0=20)
   --enable-proxy                  run the rk-proxy nftables Service proxy
                                   (default with a real runtime)
   --disable-proxy                 do not run the Service proxy
@@ -428,6 +436,10 @@ pub struct AgentConfig {
     /// API servers after the first `--server` (repeated or comma-separated
     /// `--server`): failover endpoints of the [`server_lb`] balancer (F-153).
     pub fallback_servers: Vec<String>,
+    /// Graceful node shutdown (`--shutdown-grace-period*`; default on,
+    /// see [`rk_kubelet::node_shutdown::DEFAULT_GRACE_PERIOD`]); armed over
+    /// systemd-logind with a real runtime only.
+    pub node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig,
 }
 
 impl AgentConfig {
@@ -458,6 +470,7 @@ impl AgentConfig {
             cluster_settings_from_server: false,
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             fallback_servers: Vec::new(),
+            node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
         }
     }
 
@@ -587,6 +600,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut resolv_conf = None;
     let mut cluster_cidr = None;
     let mut node_cidr_mask = None;
+    let mut shutdown: (Option<Duration>, Option<Duration>, Option<Vec<_>>) = (None, None, None);
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = match arg.split_once('=') {
@@ -706,6 +720,24 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                         .map_err(|e| format!("--node-cidr-mask-size {value:?}: {e}"))?,
                 );
             }
+            "--shutdown-grace-period" => {
+                shutdown.0 = Some(
+                    rk_kubelet::node_shutdown::parse_grace(&value)
+                        .map_err(|e| format!("--shutdown-grace-period: {e}"))?,
+                );
+            }
+            "--shutdown-grace-period-critical-pods" => {
+                shutdown.1 = Some(
+                    rk_kubelet::node_shutdown::parse_grace(&value)
+                        .map_err(|e| format!("--shutdown-grace-period-critical-pods: {e}"))?,
+                );
+            }
+            "--shutdown-grace-period-by-pod-priority" => {
+                shutdown.2 = Some(
+                    rk_kubelet::node_shutdown::parse_by_pod_priority(&value)
+                        .map_err(|e| format!("--shutdown-grace-period-by-pod-priority: {e}"))?,
+                );
+            }
             "--cert-rotation-fraction" => {
                 fraction = Some(
                     value
@@ -723,6 +755,10 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         }
         i += 1;
     }
+    let node_shutdown = rk_kubelet::node_shutdown::NodeShutdownConfig::from_flags(
+        shutdown.0, shutdown.1, shutdown.2,
+    )
+    .map_err(|e| format!("invalid --shutdown-grace-period* flags: {e}"))?;
     if let Some(k) = node_kubeconfig {
         if kubeconfig.is_some() || !servers.is_empty() || ca_cert.is_some() || token.is_some() {
             return Err(
@@ -739,6 +775,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         }
         let node_name = node_name.ok_or("missing --node-name")?;
         let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(k), node_name);
+        cfg.node_shutdown = node_shutdown;
         apply_common(
             &mut cfg,
             CommonFlags {
@@ -789,6 +826,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let node_name = node_name.ok_or("missing --node-name")?;
     let mut cfg = AgentConfig::new(bootstrap, node_name);
     cfg.fallback_servers = servers.collect();
+    cfg.node_shutdown = node_shutdown;
     if let Some(f) = fraction {
         cfg.rotation_fraction = f;
     }
@@ -2202,6 +2240,7 @@ impl AgentKubelet {
         kcfg.cluster_dns.clone_from(&cfg.cluster_dns);
         kcfg.cluster_domain.clone_from(&cfg.cluster_domain);
         kcfg.resolv_conf_path.clone_from(&cfg.resolv_conf);
+        kcfg.node_shutdown.clone_from(&cfg.node_shutdown);
         if let Some(every) = cfg.lease_renew_interval {
             kcfg.lease_renew_interval = every;
         }
@@ -2280,6 +2319,26 @@ impl AgentKubelet {
         }
     }
 
+    /// Arms graceful node shutdown over systemd-logind (a real runtime only;
+    /// the agent's runtime is external, so the kubelet releases the lock
+    /// itself once the pods are drained).
+    fn arm_node_shutdown(&self) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        match self {
+            Self::Fake(_) => None,
+            #[cfg(target_os = "linux")]
+            Self::Rt(k) => {
+                let opts =
+                    rk_kubelet::logind::LogindOptions::for_budget(k.config().node_shutdown.total());
+                k.start_node_shutdown(
+                    Box::new(rk_kubelet::logind::LogindShutdownSource::new(opts)),
+                    true,
+                )
+            }
+            #[cfg(not(target_os = "linux"))]
+            Self::Rt(_) => None,
+        }
+    }
+
     fn published_ready(&self) -> bool {
         match self {
             Self::Fake(k) => k.last_published_ready(),
@@ -2325,6 +2384,8 @@ pub struct AgentHandle {
     /// The default pod network task ([`default_network`]; `None`: a user
     /// CNI config or the in-memory runtime).
     network: Option<JoinHandle<()>>,
+    /// Graceful node shutdown (`None`: off, or the in-memory runtime).
+    node_shutdown: Option<rk_kubelet::node_shutdown::NodeShutdownHandle>,
     /// The API server balancer every client goes through (dropped last).
     _route: Option<server_lb::ApiRoute>,
 }
@@ -2339,6 +2400,12 @@ impl core::fmt::Debug for AgentHandle {
 }
 
 impl AgentHandle {
+    /// Graceful node shutdown, when armed.
+    #[must_use]
+    pub fn node_shutdown(&self) -> Option<&rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        self.node_shutdown.as_ref()
+    }
+
     /// Node name.
     #[must_use]
     pub fn node_name(&self) -> &str {
@@ -3136,6 +3203,10 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         }
     };
     let network = default_network::spawn(&cfg, net.as_ref(), &client, bg.signal());
+    let node_shutdown = kubelet.arm_node_shutdown();
+    if let Some(ns) = node_shutdown.clone() {
+        drop(tokio::spawn(log_node_shutdown(ns)));
+    }
     Ok(AgentHandle {
         node_name: cfg.node_name,
         client,
@@ -3149,6 +3220,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         endpoint,
         endpoint_state,
         network,
+        node_shutdown,
         _route: route,
     })
 }
@@ -3201,6 +3273,44 @@ async fn start_api_route(cfg: &AgentConfig) -> Result<Option<server_lb::ApiRoute
     Box::pin(server_lb::ApiRoute::start(&servers, &cas))
         .await
         .map(Some)
+}
+
+/// Logs each graceful-node-shutdown phase until the manager stops.
+async fn log_node_shutdown(mut ns: rk_kubelet::node_shutdown::NodeShutdownHandle) {
+    use rk_kubelet::node_shutdown::NodeShutdownPhase as P;
+    let mut last = None;
+    loop {
+        let phase = ns.phase();
+        if last.as_ref() != Some(&phase) {
+            match &phase {
+                P::Starting => {}
+                P::Unavailable(why) => rustkube_server_single::log::warn(
+                    "agent",
+                    "node-shutdown",
+                    format!("off: {why}"),
+                ),
+                P::Armed(detail) => rustkube_server_single::log::info(
+                    "agent",
+                    "node-shutdown",
+                    format!("armed: {detail}"),
+                ),
+                P::ShuttingDown => rustkube_server_single::log::info(
+                    "agent",
+                    "node-shutdown",
+                    "host shutdown announced: Node NotReady, terminating pods",
+                ),
+                P::Drained => rustkube_server_single::log::info(
+                    "agent",
+                    "node-shutdown",
+                    "pods drained; logind delay lock released",
+                ),
+            }
+            last = Some(phase);
+        }
+        if ns.changed().await.is_none() {
+            return;
+        }
+    }
 }
 
 /// Starts the kubelet endpoint task on the reserved `listener` (see
@@ -3719,6 +3829,47 @@ mod tests {
     /// `--cluster-dns` / `--cluster-domain` / `--resolv-conf` (upstream
     /// kubelet flags): without them a worker's `ClusterFirst` pods fall back
     /// to the host's resolvers and never see the cluster DNS Service.
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn parses_shutdown_grace_flags_default_on() {
+        use rk_kubelet::node_shutdown::NodeShutdownConfig;
+        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
+        let parse = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            parse_args(&args(&a)).map(|c| match c {
+                AgentCommand::Run(cfg) => cfg.node_shutdown,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            })
+        };
+        let secs = Duration::from_secs;
+        assert_eq!(parse(&[]), Ok(NodeShutdownConfig::new(secs(30), secs(10))));
+        assert_eq!(
+            parse(&[
+                "--shutdown-grace-period=2m",
+                "--shutdown-grace-period-critical-pods",
+                "30s"
+            ]),
+            Ok(NodeShutdownConfig::new(secs(120), secs(30)))
+        );
+        assert!(!parse(&["--shutdown-grace-period", "0"]).unwrap().enabled());
+        assert_eq!(
+            parse(&["--shutdown-grace-period-by-pod-priority=0=12"])
+                .unwrap()
+                .total(),
+            secs(12)
+        );
+        assert!(
+            parse(&[
+                "--shutdown-grace-period=5s",
+                "--shutdown-grace-period-critical-pods=9s"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--shutdown-grace-period=abc"]).is_err());
+        assert!(USAGE.contains("--shutdown-grace-period-critical-pods <DUR>"));
+    }
+
     #[test]
     #[allow(clippy::unreachable)]
     fn parses_cluster_dns_flags() {

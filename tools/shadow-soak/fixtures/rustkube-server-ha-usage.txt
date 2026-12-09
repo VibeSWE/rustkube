@@ -116,6 +116,15 @@ Options:
   --eviction-psi-accelerate <EXPR>
                                PSI some avg10 % accelerating soft eviction (default: memory=20,io=20)
   --eviction-psi-min <EXPR>    Optional minimum PSI some avg10 % required to evict (default: off)
+  --shutdown-grace-period <DUR>
+                               Graceful node shutdown: a host shutdown/reboot (systemd-logind)
+                               waits up to this long while pods are terminated, critical pods
+                               last (default: 30s; 0 = off; off without logind). A server
+                               stop, restart or upgrade never triggers it
+  --shutdown-grace-period-critical-pods <DUR>
+                               The part of it kept for critical pods (default: a third)
+  --shutdown-grace-period-by-pod-priority <PRIO=SECS,...>
+                               Per-priority budgets instead (e.g. 2000000000=10,0=20)
   --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
   --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
                                built-in local.csi.rustkube.io driver (Retain policy; requires

@@ -469,9 +469,20 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
             handle.kubeconfig_path().display()
         ));
     }
+    // Graceful node shutdown (logind `PrepareForShutdown`): with a managed
+    // runtime the drained server stops for good (below); otherwise the
+    // kubelet releases the lock itself and the server keeps serving.
+    let node_shutdown = handle.node_shutdown().cloned();
+    let node_shutdown_log = node_shutdown.clone().map(log_node_shutdown);
     let mut run_sig = shutdown_ctl.signal();
-    run_sig.cancelled().await;
-    signal_task.abort();
+    #[cfg(unix)]
+    let managed = managed_rt.is_some();
+    #[cfg(not(unix))]
+    let managed = false;
+    let cause = wait_for_stop(&mut run_sig, node_shutdown.clone().filter(|_| managed)).await;
+    if cause == StopCause::Signal {
+        signal_task.abort();
+    }
     // Stop watching BEFORE the orderly stop (an anchor exit from
     // here on is ours, not a failure).
     #[cfg(unix)]
@@ -485,7 +496,13 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
     // first tears every pod sandbox down (CNI DEL, netns, overlay) while rt
     // and CNI are still up; Pod objects stay in the API.
     let mut failed = runtime_failed.load(Ordering::SeqCst);
-    let exit = runtime_exit(stop_on_exit, failed);
+    // Once the host announced its shutdown the runtime is stopped for good
+    // (pods first), so systemd's final sweep finds nothing; a plain stop,
+    // restart or upgrade never gets here.
+    let node_down = node_shutdown
+        .as_ref()
+        .is_some_and(rk_kubelet::node_shutdown::NodeShutdownHandle::started);
+    let exit = runtime_exit(stop_on_exit || node_down, failed);
     #[cfg(unix)]
     let teardown = managed_rt.is_some() && exit == RuntimeExit::Stop && !stop_on_exit;
     #[cfg(not(unix))]
@@ -501,6 +518,13 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
             failed = true;
         }
     }
+    if let Some(log) = node_shutdown_log {
+        log.abort();
+    }
+    // Only now may the host go down.
+    if node_down && node_shutdown.as_ref().is_some_and(|ns| ns.lock().release()) {
+        write_stdout("rustkube-server-single node-shutdown: released the logind delay lock\n");
+    }
     if let Err(e) = res {
         write_stderr(&format!("error: shutdown failed: {e}\n"));
         return ExitCode::FAILURE;
@@ -509,8 +533,78 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
         write_stderr("rustkube-server-single stopped after a managed runtime failure\n");
         return ExitCode::FAILURE;
     }
+    if cause == StopCause::NodeShutdown {
+        // Stay up (stopped) until systemd stops this unit as part of the
+        // shutdown: an exit now could have `Restart=always` bring a fresh
+        // server (and runtime) up on a host that is going down.
+        write_stdout(
+            "rustkube-server-single stopped for the node shutdown; waiting for SIGTERM \
+             (if the shutdown was cancelled, restart this service)\n",
+        );
+        run_sig.cancelled().await;
+        signal_task.abort();
+    }
     write_stdout("rustkube-server-single stopped\n");
     ExitCode::SUCCESS
+}
+
+/// Why the server stops.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StopCause {
+    /// SIGTERM / SIGINT (or a fatal runtime failure).
+    Signal,
+    /// The host's shutdown drained every pod (managed runtime only).
+    NodeShutdown,
+}
+
+/// Waits for a stop signal or, when `node_shutdown` is given, a drained
+/// node shutdown.
+async fn wait_for_stop(
+    run_sig: &mut rk_informer::ShutdownSignal,
+    node_shutdown: Option<rk_kubelet::node_shutdown::NodeShutdownHandle>,
+) -> StopCause {
+    let Some(mut ns) = node_shutdown else {
+        run_sig.cancelled().await;
+        return StopCause::Signal;
+    };
+    tokio::select! {
+        () = run_sig.cancelled() => StopCause::Signal,
+        () = ns.drained() => StopCause::NodeShutdown,
+    }
+}
+
+/// One stdout line per graceful-node-shutdown phase.
+fn node_shutdown_line(p: &rk_kubelet::node_shutdown::NodeShutdownPhase) -> Option<String> {
+    use rk_kubelet::node_shutdown::NodeShutdownPhase as P;
+    let what = match p {
+        P::Starting => return None,
+        P::Unavailable(why) => format!("off: {why}"),
+        P::Armed(detail) => format!("armed: {detail}"),
+        P::ShuttingDown => "host shutdown announced: Node NotReady, terminating pods".to_owned(),
+        P::Drained => "every pod group handled".to_owned(),
+    };
+    Some(format!("rustkube-server-single node-shutdown: {what}\n"))
+}
+
+/// Prints each phase change until the manager stops.
+fn log_node_shutdown(
+    mut ns: rk_kubelet::node_shutdown::NodeShutdownHandle,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut last = None;
+        loop {
+            let phase = ns.phase();
+            if last.as_ref() != Some(&phase) {
+                if let Some(line) = node_shutdown_line(&phase) {
+                    write_stdout(&line);
+                }
+                last = Some(phase);
+            }
+            if ns.changed().await.is_none() {
+                return;
+            }
+        }
+    })
 }
 
 /// `server --ha-voter`: serve one durable `rk-raft-store-ha` voter until
@@ -851,6 +945,26 @@ mod tests {
 
     /// Item 1: only `--stop-runtime-on-exit` or a dead runtime stops the
     /// managed runtime; every other exit detaches (pods keep running).
+    #[test]
+    fn node_shutdown_phases_print_one_line_each() {
+        use rk_kubelet::node_shutdown::NodeShutdownPhase as P;
+        assert_eq!(node_shutdown_line(&P::Starting), None);
+        assert_eq!(
+            node_shutdown_line(&P::Unavailable("no logind".to_owned())).as_deref(),
+            Some("rustkube-server-single node-shutdown: off: no logind\n")
+        );
+        assert!(
+            node_shutdown_line(&P::Armed("logind delay lock held".to_owned()))
+                .is_some_and(|l| l.contains("armed: logind delay lock held"))
+        );
+        assert!(
+            node_shutdown_line(&P::ShuttingDown).is_some_and(|l| l.contains("terminating pods"))
+        );
+        assert!(
+            node_shutdown_line(&P::Drained).is_some_and(|l| l.contains("every pod group handled"))
+        );
+    }
+
     #[test]
     fn runtime_exit_detaches_unless_asked_or_failed() {
         assert_eq!(runtime_exit(false, false), RuntimeExit::Detach);

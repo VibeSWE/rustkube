@@ -603,6 +603,15 @@ pub struct ServerConfig {
     pub insecure_registries: Vec<String>,
     /// Node-pressure eviction thresholds and timing (`--eviction-*`).
     pub eviction: rk_kubelet::eviction::EvictionConfig,
+    /// Graceful node shutdown (`--shutdown-grace-period*`). Default ON
+    /// ([`rk_kubelet::node_shutdown::DEFAULT_GRACE_PERIOD`], a third
+    /// reserved for critical pods), unlike upstream's off: a server stop only DETACHES from its
+    /// runtime, so without it a host reboot would leave every pod to
+    /// systemd's final SIGKILL sweep (no preStop hooks, no graceful exit,
+    /// stale `Running` statuses). Armed only where systemd-logind is
+    /// reachable (off with a log line otherwise) and only for a real
+    /// runtime; only a logind `PrepareForShutdown(true)` triggers it.
+    pub node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig,
     /// `Some` when the server supervises its own `rustkube-anchor` +
     /// `rustkube-rt` (`--spawn-runtime`; [`RuntimeMode::Rt`] only).
     pub managed_runtime: Option<ManagedRuntime>,
@@ -1000,6 +1009,7 @@ impl ServerConfig {
             cni: CniSettings::default(),
             insecure_registries: Vec::new(),
             eviction: rk_kubelet::eviction::EvictionConfig::default(),
+            node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
             managed_runtime: None,
             rt_pod_cgroup_parent: None,
             external_rt_cgroup_parent: None,
