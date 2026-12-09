@@ -26,6 +26,8 @@
 #       [--expect-artifact-digest <hex>] [--no-smoke] [--max-cold-start-ms N] [--max-idle-rss-kib N]
 #   Multicall RCs (manifest multicall_aliases): the tarball holds ONE rustkube ELF + SHA256SUMS (+ rk-shadow-mirror)
 #   and `<alias> -> rustkube` symlinks (aliases are not in SHA256SUMS); rc1-style 5-binary RCs are unchanged.
+#   The multicall rustkube size is INFORMATIONAL vs the 48 MiB reference (user decision 2026-12-08: size cap removed
+#   for now) but it is still fully ELF-checked; rc1-style RCs keep the size gate.
 #   counts_for_gate=true requires the tarball, SBOM and the conformance, chaos and three-node evidence,
 #   all bound to artifact_digest (with --rc the SBOM must also declare rustkube:commit = RC commit).
 #   PGO is optional (supervisor ruling 2026-12-08): absent -> report "pgo": "none" and the run can still
