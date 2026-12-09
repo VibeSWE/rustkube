@@ -14,6 +14,11 @@ fn main() -> ExitCode {
     // block every tokio worker's first log line forever (`std` locks are
     // reentrant only for the holder) — a worker agent then never starts its
     // default pod network and stays NotReady.
-    let code = rustkube::run(&args, &mut std::io::stdout(), &mut std::io::stderr());
+    // NEGATIVE CONTROL: the pre-F-148 entry (stdio locked across run).
+    let code = rustkube::run(
+        &args,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    );
     ExitCode::from(code)
 }
