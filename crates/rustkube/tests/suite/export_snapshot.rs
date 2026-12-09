@@ -1309,3 +1309,243 @@ fn cli_export_requires_fence_rev_covered_by_the_snapshot() {
         assert_eq!(v.code, 0, "{name}: verify stdout={}", v.stdout);
     }
 }
+
+/// Runs the shipped `rustkube` binary (F-102), optionally with the
+/// publication fault hook set.
+fn bin(args: &[&str], fault: Option<&str>) -> super::Out {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rustkube"));
+    cmd.args(args)
+        .env_remove(rustkube::migrate::export_manifest::PUBLISH_FAULT_ENV);
+    if let Some(f) = fault {
+        cmd.env(rustkube::migrate::export_manifest::PUBLISH_FAULT_ENV, f);
+    }
+    let o = cmd.output().unwrap();
+    super::Out {
+        code: u8::try_from(o.status.code().unwrap()).unwrap(),
+        stdout: String::from_utf8(o.stdout).unwrap(),
+        stderr: String::from_utf8(o.stderr).unwrap(),
+    }
+}
+
+/// The `gen-*` directories of `<out>.d` and the one `current` names.
+fn generations(d: &std::path::Path) -> (Vec<String>, String) {
+    let mut gens: Vec<String> = fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("gen-"))
+        .collect();
+    gens.sort();
+    let cur = fs::read_link(d.join("current")).unwrap();
+    (gens, cur.to_str().unwrap().to_owned())
+}
+
+/// F-102 (Astra rc2 #5) through the shipped binary: (1) a `--manifest` whose
+/// parent is absent is refused (exit 4) before any switch, keeping the
+/// previous complete pair; (2) a publication failing between the database
+/// link and the manifest link leaves a recoverable state that the ordinary
+/// retry finishes (a different-content retry still needs `--force`);
+/// (3) an overlapping publisher (held lock, then two real processes) is
+/// refused and never removes the other's or the current generation.
+#[test]
+fn cli_export_publication_is_locked_prepared_and_recoverable() {
+    let root = test_dir("export-f102");
+    let (src_dir, kek) = seed_store_with_kms(&root);
+    let rksnap = root.join("f102.rksnap");
+    let save = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&src_dir),
+        SAVE_FLAGS[0],
+        SAVE_FLAGS[1],
+        SAVE_FLAGS[2],
+    ]);
+    assert_eq!(save.code, 0, "save stderr={}", save.stderr);
+    let sb_key = root.join("sb.key");
+    fs::write(&sb_key, "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=\n").unwrap();
+    fs::set_permissions(&sb_key, fs::Permissions::from_mode(0o600)).unwrap();
+    let identity: Vec<&str> = vec!["--target-provider", "identity"];
+    let secretbox: Vec<&str> = vec![
+        "--target-provider",
+        "secretbox",
+        "--target-key-file",
+        s(&sb_key),
+        "--target-key-name",
+        "f102",
+    ];
+    let export = |out: &std::path::Path, extra: &[&str], fault: Option<&str>| {
+        let mut args = vec![
+            "migrate",
+            "export-snapshot",
+            "--fence-rev",
+            "1",
+            s(&rksnap),
+            "--out",
+            s(out),
+            "--kms-key-file",
+            s(&kek),
+            "-o",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        bin(&args, fault)
+    };
+    let verify = |out: &std::path::Path, man: Option<&std::path::Path>| {
+        let mut args = vec!["migrate", "verify-export", s(out), "-o", "json"];
+        if let Some(m) = man {
+            args.extend(["--manifest", s(m)]);
+        }
+        let v = bin(&args, None);
+        assert_eq!(
+            v.code,
+            0,
+            "verify {}: {} {}",
+            out.display(),
+            v.stdout,
+            v.stderr
+        );
+        serde_json::from_str::<Value>(&v.stdout).unwrap()
+    };
+    let digest = |out: &std::path::Path| {
+        let m: Value = serde_json::from_slice(
+            &fs::read(fs::canonicalize(out.with_extension("db.manifest.json")).unwrap()).unwrap(),
+        )
+        .unwrap();
+        m["snapshot_sha256"].as_str().unwrap().to_owned()
+    };
+
+    // A complete previous pair.
+    let pair = root.join("pair.db");
+    let pair_d = root.join("pair.db.d");
+    let r = export(&pair, &identity, None);
+    assert_eq!(r.code, 0, "first stdout={} stderr={}", r.stdout, r.stderr);
+    verify(&pair, None);
+    let before = generations(&pair_d);
+    let old_digest = digest(&pair);
+
+    // (1) Missing --manifest parent: refused before any switch.
+    let absent = root.join("absent-dir").join("m.json");
+    let mut args = secretbox.clone();
+    args.extend(["--force", "--manifest", s(&absent)]);
+    let r = export(&pair, &args, None);
+    assert_eq!(r.code, 4, "absent parent stdout={}", r.stdout);
+    assert!(r.stdout.contains("does not exist"), "{}", r.stdout);
+    assert_eq!(generations(&pair_d), before, "nothing switched or written");
+    verify(&pair, None);
+    assert_eq!(digest(&pair), old_digest);
+    // ... and a first publication with an absent manifest parent leaves nothing.
+    let first = root.join("first.db");
+    let mut args = identity.clone();
+    args.extend(["--manifest", s(&absent)]);
+    assert_eq!(export(&first, &args, None).code, 4);
+    assert!(fs::symlink_metadata(&first).is_err());
+    assert!(!root.join("first.db.d").exists());
+    // Once the parent exists, the same command succeeds.
+    fs::create_dir(absent.parent().unwrap()).unwrap();
+    let r = export(&first, &args, None);
+    assert_eq!(
+        r.code, 0,
+        "after mkdir stdout={} stderr={}",
+        r.stdout, r.stderr
+    );
+    verify(&first, Some(&absent));
+
+    // (2) Failure between the database link and the manifest link.
+    let mid = root.join("mid.db");
+    let mid_man = root.join("mid.db.manifest.json");
+    let r = export(&mid, &identity, Some("snapshot-linked"));
+    assert_eq!(r.code, 1, "fault stdout={}", r.stdout);
+    assert!(fs::symlink_metadata(&mid).is_ok() && fs::symlink_metadata(&mid_man).is_err());
+    // The plain retry (identical content) finishes the links, no --force.
+    let r = export(&mid, &identity, None);
+    assert_eq!(r.code, 0, "retry stdout={} stderr={}", r.stdout, r.stderr);
+    verify(&mid, None);
+    assert_eq!(generations(&root.join("mid.db.d")).0.len(), 1);
+    // A partial publication of different content still needs --force.
+    let odd = root.join("odd.db");
+    assert_eq!(export(&odd, &secretbox, Some("snapshot-linked")).code, 1);
+    let r = export(&odd, &identity, None);
+    assert_eq!(r.code, 4, "different content stdout={}", r.stdout);
+    assert!(r.stdout.contains("partial publication"), "{}", r.stdout);
+    let mut args = identity.clone();
+    args.push("--force");
+    assert_eq!(export(&odd, &args, None).code, 0);
+    verify(&odd, None);
+    // Termination right after the switch: the new pair is complete.
+    let mut args = secretbox.clone();
+    args.push("--force");
+    assert_eq!(export(&pair, &args, Some("switched")).code, 1);
+    verify(&pair, None);
+    assert_ne!(digest(&pair), old_digest);
+    let mut args = identity.clone();
+    args.push("--force");
+    assert_eq!(export(&pair, &args, None).code, 0);
+    assert_eq!(digest(&pair), old_digest);
+    let before = generations(&pair_d);
+    assert_eq!(before.0, vec![before.1.clone()]);
+
+    // (3a) A publisher holding the lock: the overlapping one is refused,
+    // writes nothing and removes nothing.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(pair_d.join(".publish.lock"))
+        .unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let mut args = secretbox.clone();
+    args.push("--force");
+    let r = export(&pair, &args, None);
+    assert_eq!(r.code, 4, "locked stdout={}", r.stdout);
+    assert!(
+        r.stdout.contains("another export is publishing"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(generations(&pair_d), before);
+    verify(&pair, None);
+    drop(held);
+    assert_eq!(export(&pair, &args, None).code, 0);
+    verify(&pair, None);
+
+    // (3b) Two real overlapping publishers of different content: each exits
+    // 0 or is refused by the lock (4); the result is always one complete
+    // pair whose generation `current` names.
+    for round in 0..4 {
+        let run = |extra: &[&str]| {
+            let mut args: Vec<String> = [
+                "migrate",
+                "export-snapshot",
+                "--fence-rev",
+                "1",
+                s(&rksnap),
+                "--out",
+                s(&pair),
+                "--kms-key-file",
+                s(&kek),
+                "--force",
+            ]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+            args.extend(extra.iter().map(ToString::to_string));
+            std::process::Command::new(env!("CARGO_BIN_EXE_rustkube"))
+                .args(&args)
+                .env_remove(rustkube::migrate::export_manifest::PUBLISH_FAULT_ENV)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let (mut a, mut b) = (run(&identity), run(&secretbox));
+        let codes = [a.wait().unwrap().code(), b.wait().unwrap().code()];
+        assert!(
+            codes.iter().all(|c| matches!(c, Some(0 | 4))) && codes.contains(&Some(0)),
+            "round {round}: {codes:?}"
+        );
+        verify(&pair, None);
+        let (gens, cur) = generations(&pair_d);
+        assert_eq!(gens, vec![cur], "round {round}");
+    }
+}
