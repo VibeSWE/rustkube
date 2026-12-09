@@ -1416,7 +1416,7 @@ where
         target: &str,
         identity: &Identity,
     ) -> ApiResult<PreBodyDecision> {
-        self.ensure_rbac_fresh().await?;
+        self.ensure_rbac_fresh_for(identity).await?;
         let method = Method::parse(raw_method);
         let mut scratch = UrlScratch::new();
         let no_frag = target.split_once('#').map_or(target, |(t, _)| t);

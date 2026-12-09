@@ -1140,6 +1140,43 @@ pub(crate) mod tests {
             .with_group("system:authenticated")
     }
 
+    // F-089 forced interleaving: a SECOND publisher of the same `SnapshotStore`
+    // (the server's watch-fed RBAC syncer) that loaded its snapshot before the
+    // pipeline's RBAC write and publishes after the pipeline's post-write
+    // refresh must neither hide a grant nor restore a revoked one.
+    #[tokio::test]
+    async fn stale_second_publisher_never_regresses_pipeline_rbac_writes() {
+        let pipe = build_pipeline().await;
+        let store = Arc::clone(pipe.rbac_store.as_ref().expect("rbac store"));
+        let admin = Identity::new("admin")
+            .with_group("system:masters")
+            .with_group("system:authenticated");
+        let get = async |id: &Identity| {
+            pipe.handle(&get_json("/api/v1/namespaces/demo/configmaps", id))
+                .await
+                .into_response()
+                .expect("resp")
+                .code
+        };
+
+        // Syncer pass loaded before the grant commits...
+        let (pre_grant, pre_grant_rev) = pipe.rbac_snapshot_with_rev().await.expect("snap");
+        let sa_id = grant_cm_reader(&pipe, &admin).await;
+        // ...and publishes after the pipeline published the grant: discarded.
+        assert!(!store.store_at(Arc::new(pre_grant), pre_grant_rev.get()));
+        assert_eq!(get(&sa_id).await, 200, "grant visible on the next request");
+
+        // Same race on the security-relevant side: a revocation.
+        let (pre_revoke, pre_revoke_rev) = pipe.rbac_snapshot_with_rev().await.expect("snap");
+        let opts = WriteOpts::new(&admin, false);
+        Box::pin(pipe.delete::<RoleBinding>("demo", "reader-cm", &DeleteOptions::default(), &opts))
+            .await
+            .expect("delete rb");
+        assert!(!store.store_at(Arc::new(pre_revoke), pre_revoke_rev.get()));
+        assert_eq!(get(&sa_id).await, 403, "revoked grant never reappears");
+        assert!(store.revision() > Some(pre_revoke_rev.get()));
+    }
+
     // P1-1 regression: publishing an older RBAC snapshot revision after a newer
     // revocation is rejected/ignored and never restores revoked permissions.
     #[tokio::test]

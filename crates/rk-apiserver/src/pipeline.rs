@@ -3309,7 +3309,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     "no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential",
                 ));
             }
-            self.ensure_rbac_fresh().await?;
+            self.ensure_rbac_fresh_for(w.identity).await?;
             check(
                 &*self.authz,
                 &AuthzAttributes {
@@ -3432,7 +3432,7 @@ impl<S: KvStore> ApiPipeline<S> {
         opts: &DeleteOptions,
         w: &WriteOpts<'_>,
     ) -> ApiResult<Option<DeleteOutcome<K>>> {
-        self.ensure_rbac_fresh().await?;
+        self.ensure_rbac_fresh_for(w.identity).await?;
         check(
             &*self.authz,
             &AuthzAttributes {
