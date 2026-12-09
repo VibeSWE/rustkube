@@ -106,8 +106,18 @@ async fn start_managed_runtime(
     let Some(m) = cfg.managed_runtime.as_ref() else {
         return Ok(None);
     };
-    let mut rt = ManagedRuntime::spawn(cfg, m)
-        .map_err(|e| report(&e, "start managed runtime", Some(cfg), opts))?;
+    // F-128: adopting may wait (bounded, `managed_rt::ADOPT_WAIT`) for a
+    // recorded runtime that is respawning its rt: never on a runtime thread.
+    let (spawn_cfg, spawn_m) = (cfg.clone(), m.clone());
+    let spawned = tokio::task::spawn_blocking(move || ManagedRuntime::spawn(&spawn_cfg, &spawn_m))
+        .await
+        .unwrap_or_else(|e| {
+            Err(crate::ServerError::new(
+                crate::ErrorKind::Server,
+                format!("managed runtime start task: {e}"),
+            ))
+        });
+    let mut rt = spawned.map_err(|e| report(&e, "start managed runtime", Some(cfg), opts))?;
     // R4 P1-1: what crash recovery of a predecessor did (its subtree and
     // every socket-LB pin directory released).
     if let Some(recovery) = rt.recovery() {
