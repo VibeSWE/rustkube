@@ -2980,7 +2980,7 @@ async fn resolve_from_server(
     }
     if cfg.node_ip_auto {
         let url = client.server_url().to_owned();
-        let ip = blocking(move || node_ip::toward(&url).map_err(agent_err)).await?;
+        let ip = blocking(move || node_ip::toward(&url, managed).map_err(agent_err)).await?;
         cfg.node_ip = ip.to_string();
         rustkube_server_single::log::info(
             "agent",
