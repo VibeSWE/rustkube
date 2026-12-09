@@ -14,9 +14,10 @@
 # subset such as `--kubectl 1.37` reports PARTIAL-PASS, counts_for_gate=false):
 #   tools/kubectl-debug/run.sh --node-local --bin-dir <dir>
 #
-# <dir> holds the release binaries (node-local also needs the runtime ones):
-#   cargo build --release --locked -p rustkube-server-single \
-#       -p rustkube-anchor -p rustkube-rt --bins
+# <dir> holds rustkube plus its role-name symlinks (node-local also uses the
+# runtime ones); this builds it and prints it (gate profile -> target/gate/;
+# RK_BUILD_PROFILE=release only for qualifying or measured runs):
+#   tools/lib/build-rk.sh --default-profile gate
 #
 # Every verdict is an explicit check (no Python `assert`), so it also runs
 # under `-O` / `-OO`. A teardown problem (server exit status, cgroup,

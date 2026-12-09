@@ -946,7 +946,7 @@ class BootedServer:
         removes it too, after the server stopped and before the verdict is published."""
         self.bin = Path(bin_dir) / self.BIN
         if not self.bin.is_file() or not os.access(self.bin, os.X_OK):
-            raise HarnessError(f"{self.bin} is missing or not executable (build it with `cargo build --release -p rustkube-server-single`)")
+            raise HarnessError(f"{self.bin} is missing or not executable (build it with `tools/lib/build-rk.sh --default-profile gate`, which prints the bin dir)")
         shown = Path(display_run_dir or run_dir)
         cred_dir = Path(secrets_dir or run_dir)
         cred_shown = (Path(display_secrets_dir) if display_secrets_dir is not None

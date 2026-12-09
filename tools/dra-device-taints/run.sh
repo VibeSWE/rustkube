@@ -12,7 +12,8 @@
 #     (`DisruptionTarget`) and reports `EvictionInProgress` on the rule.
 #
 # Environment knobs:
-#   RK_PROFILE=release|debug          cargo profile (default: release)
+#   RK_PROFILE=gate|release|debug     build profile (default: gate -> target/gate/; release only
+#                                     for qualifying/measured runs); RK_BUILD_PROFILE overrides it
 #   RK_SERVER_SINGLE_BIN=<path>       prebuilt rustkube-server-single (skips cargo)
 #   KUBECTL=<path>                    kubectl v1.37.3 (default: pinned from
 #                                     tools/kubectl-skew-harness/versions.json, sha256-verified)
@@ -37,36 +38,10 @@ done
 
 server_bin="${RK_SERVER_SINGLE_BIN:-}"
 if [[ -z "$server_bin" ]]; then
-    profile="${RK_PROFILE:-release}"
-    cargo_args=(build --locked -p rustkube-server-single --bin rustkube-server-single --message-format=json-render-diagnostics)
-    case "$profile" in
-        release) cargo_args+=(--release) ;;
-        debug) ;;
-        *) echo "ERROR: unsupported RK_PROFILE=${profile} (expected release or debug)" >&2; exit 1 ;;
-    esac
-    echo "==> [dra-device-taints] building rustkube-server-single (profile=${profile})"
-    build_json=$(cd "$repo_root" && cargo "${cargo_args[@]}")
-    server_bin=$(
-        python3 -c '
-import json, sys
-exe = ""
-for line in sys.stdin:
-    line = line.strip()
-    if not line.startswith("{"):
-        continue
-    msg = json.loads(line)
-    if (
-        msg.get("reason") == "compiler-artifact"
-        and msg.get("target", {}).get("name") == "rustkube-server-single"
-        and "bin" in msg.get("target", {}).get("kind", [])
-        and msg.get("executable")
-    ):
-        exe = msg["executable"]
-if not exe:
-    raise SystemExit("ERROR: cargo did not report the rustkube-server-single executable")
-print(exe)
-' <<< "$build_json"
-    )
+    # Legacy RK_PROFILE (release|debug|gate) is this tool's default; RK_BUILD_PROFILE overrides it.
+    echo "==> [dra-device-taints] building rustkube (tools/lib/build-rk.sh, default profile ${RK_PROFILE:-gate})"
+    bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile "${RK_PROFILE:-gate}" --repo-root "$repo_root")
+    server_bin="$bin_dir/rustkube-server-single"
 fi
 
 if [[ ! -x "$server_bin" ]]; then

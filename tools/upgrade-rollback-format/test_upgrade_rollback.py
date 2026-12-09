@@ -474,7 +474,7 @@ def server_binary(bin_dir: pathlib.Path) -> pathlib.Path:
     if not path.is_file() or not os.access(path, os.X_OK):
         raise GateError(
             f"{path} is not an executable file; build it with "
-            f"`cargo build --release --locked -p rustkube-server-single --bins`"
+            f"`tools/lib/build-rk.sh --default-profile gate` (prints the bin dir)"
         )
     return path.resolve()
 

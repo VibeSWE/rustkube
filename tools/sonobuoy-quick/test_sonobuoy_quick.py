@@ -4381,8 +4381,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "  run.sh --kubeconfig <admin.kubeconfig> --report-out <report.json>\n"
             "  sudo run.sh --node-local --bin-dir <release-bin-dir> --report-out <report.json>\n"
             "  run.sh --ssh-host <host> [--ssh-config <file>] --bin-dir <release-bin-dir>\n"
-            "release binaries: cargo build --release --locked -p rustkube -p rustkube-server-single "
-            "-p rustkube-anchor -p rustkube-rt --bins\n"
+            "binaries: tools/lib/build-rk.sh --default-profile gate (prints the bin dir: rustkube plus\n"
+            "  its role-name symlinks; RK_BUILD_PROFILE=release only for qualifying/measured runs)\n"
             "exit status: 0 PASS, 1 FAIL, 2 usage error"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,

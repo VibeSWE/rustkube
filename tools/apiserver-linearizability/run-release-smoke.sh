@@ -7,8 +7,11 @@
 #   ./tools/apiserver-linearizability/run-release-smoke.sh [BIN_DIR]
 #   ./tools/apiserver-linearizability/run-release-smoke.sh --self-test
 #
-# Defaults BIN_DIR to <repo-root>/target/release (set RK_BUILD_RELEASE=1 to
-# build missing release binaries automatically).
+# Defaults BIN_DIR to <target>/gate (<target>/release with RK_BUILD_PROFILE=release;
+# <target> = CARGO_TARGET_DIR or <repo-root>/target). With RK_BUILD_RELEASE=1 and no
+# BIN_DIR, builds first: rustkube via tools/lib/build-rk.sh (RK_BUILD_PROFILE, default
+# gate; release only for qualifying/measured runs) plus rk-linearizability with the
+# same profile, and uses that bin dir.
 set -euo pipefail
 umask 077
 
@@ -238,26 +241,32 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit $?
 fi
 
-BIN_DIR="${1:-${RK_RELEASE_BIN_DIR:-$REPO_ROOT/target/release}}"
+case "${RK_BUILD_PROFILE:-gate}" in
+    release) profile_dir=release profile_flags=(--release) ;;
+    gate) profile_dir=gate profile_flags=(--profile gate) ;;
+    *) echo "error: unsupported RK_BUILD_PROFILE=${RK_BUILD_PROFILE} (expected gate or release)" >&2; exit 2 ;;
+esac
+target_dir="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+[[ "$target_dir" == /* ]] || target_dir="$REPO_ROOT/$target_dir"
+BIN_DIR="${1:-${RK_RELEASE_BIN_DIR:-}}"
+if [[ -z "$BIN_DIR" && "${RK_BUILD_RELEASE:-0}" == "1" ]]; then
+    echo "[release-smoke] building rustkube (tools/lib/build-rk.sh) + rk-linearizability (${profile_dir})..." >&2
+    BIN_DIR=$("$REPO_ROOT/tools/lib/build-rk.sh" --default-profile gate --repo-root "$REPO_ROOT")
+    (cd "$REPO_ROOT" && cargo build --locked -p rk-dst --bin rk-linearizability "${profile_flags[@]}")
+fi
+BIN_DIR="${BIN_DIR:-$target_dir/$profile_dir}"
 
 SERVER_BIN="${RK_SERVER_BIN:-$BIN_DIR/rustkube-server-single}"
 LINCHECK_BIN="${RK_LINCHECK_BIN:-$BIN_DIR/rk-linearizability}"
 
-if [[ "${RK_BUILD_RELEASE:-0}" == "1" ]] && { [[ ! -x "$SERVER_BIN" ]] || [[ ! -x "$LINCHECK_BIN" ]]; }; then
-    echo "[release-smoke] building release rustkube-server-single + rk-linearizability..." >&2
-    cargo build --release --locked --manifest-path "$REPO_ROOT/Cargo.toml" \
-        -p rustkube-server-single -p rk-dst \
-        --bin rustkube-server-single --bin rk-linearizability
-fi
-
 if [[ ! -x "$SERVER_BIN" ]]; then
-    echo "error: release server binary not found or not executable: $SERVER_BIN" >&2
-    echo "hint: build with 'cargo build --release --locked -p rustkube-server-single -p rk-dst --bin rustkube-server-single --bin rk-linearizability'" >&2
+    echo "error: server binary not found or not executable: $SERVER_BIN" >&2
+    echo "hint: RK_BUILD_RELEASE=1 $0 (tools/lib/build-rk.sh + 'cargo build --locked -p rk-dst --bin rk-linearizability ${profile_flags[*]}')" >&2
     exit 2
 fi
 if [[ ! -x "$LINCHECK_BIN" ]]; then
-    echo "error: release rk-linearizability binary not found or not executable: $LINCHECK_BIN" >&2
-    echo "hint: build with 'cargo build --release --locked -p rustkube-server-single -p rk-dst --bin rustkube-server-single --bin rk-linearizability'" >&2
+    echo "error: rk-linearizability binary not found or not executable: $LINCHECK_BIN" >&2
+    echo "hint: RK_BUILD_RELEASE=1 $0 (tools/lib/build-rk.sh + 'cargo build --locked -p rk-dst --bin rk-linearizability ${profile_flags[*]}')" >&2
     exit 2
 fi
 

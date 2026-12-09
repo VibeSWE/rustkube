@@ -14,7 +14,9 @@
 # required by default unless RK_OPERATOR_ALLOW_PARTIAL_NO_ADMISSION=1 is set).
 #
 # Environment knobs:
-#   RK_SERVER_SINGLE_BIN=<path>      Use a pre-built release binary (skips cargo)
+#   RK_SERVER_SINGLE_BIN=<path>      Use a pre-built binary (skips cargo)
+#   RK_BUILD_PROFILE=gate|release    Self-build profile (tools/lib/build-rk.sh; default gate ->
+#                                    target/gate/; release only for qualifying/measured runs)
 #   RK_OPERATOR_WEBHOOK_HOST=<ip>    Address the operator's webhook server binds
 #                                    (default: first non-loopback IPv4; the shipped
 #                                    server refuses loopback webhook destinations)
@@ -43,14 +45,12 @@ fi
 
 server_bin="${RK_SERVER_SINGLE_BIN:-}"
 if [[ -z "$server_bin" ]]; then
-    echo "==> [test-controller-runtime-operator] building rustkube-server-single (release)"
-    (cd "$repo_root" && cargo build --locked --release -p rustkube-server-single --bin rustkube-server-single)
-    target_dir=$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps \
-        | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-    server_bin="$target_dir/release/rustkube-server-single"
+    echo "==> [test-controller-runtime-operator] building rustkube (tools/lib/build-rk.sh, default profile gate)"
+    bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
+    server_bin="$bin_dir/rustkube-server-single"
 fi
 if [[ ! -x "$server_bin" ]]; then
-    echo "ERROR: release binary not found or not executable: ${server_bin}" >&2
+    echo "ERROR: server binary not found or not executable: ${server_bin}" >&2
     exit 1
 fi
 if command -v realpath >/dev/null 2>&1; then
