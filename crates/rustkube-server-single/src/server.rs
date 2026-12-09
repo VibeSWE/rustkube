@@ -4212,9 +4212,11 @@ where
         local_csi,
         loopback.clone(),
     ));
+    // `--cni-conf-dir`, or the server-written default (`crate::default_cni`).
+    let cni = crate::default_cni::effective(config)?;
     let cni_cfg = CniRuntimeConfig {
-        conf_dir: config.cni.conf_dir.clone(),
-        bin_dirs: config.cni.bin_dirs.clone(),
+        conf_dir: cni.conf_dir,
+        bin_dirs: cni.bin_dirs,
         state_dir: config.data_dir.join("cni"),
         ..CniRuntimeConfig::default()
     };

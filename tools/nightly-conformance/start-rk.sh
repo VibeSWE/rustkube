@@ -59,6 +59,7 @@ rm -rf "${DATA:?}"
 install -d -o root -g root -m 0700 "$(dirname "$DATA")" "$DATA"
 cd "$W"
 RUST_LOG="${RUST_LOG:-info}" setsid nohup "$BIN/rustkube-server-single" server --single-node --spawn-runtime \
+  --no-coredns \
   --data-dir "$DATA" \
   --bind-addr 0.0.0.0:6443 \
   --advertise-host 127.0.0.1 \

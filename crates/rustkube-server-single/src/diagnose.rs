@@ -65,6 +65,8 @@ pub enum ErrorCode {
     PermissionDenied = 15,
     /// The filesystem is full (`ENOSPC`).
     DiskFull = 16,
+    /// The default CNI config could not be written under `--data-dir`.
+    CniDefaultConfigUnwritable = 17,
     /// A listen address is already taken.
     PortInUse = 20,
     /// Another process holds the data dir lock.
@@ -79,6 +81,8 @@ pub enum ErrorCode {
     NodeNotReady = 33,
     /// The managed `rustkube-anchor` exited unexpectedly.
     AnchorExited = 34,
+    /// The built-in CoreDNS add-on objects could not be created.
+    CorednsAddonFailed = 35,
 }
 
 const _: () = assert!(core::mem::size_of::<ErrorCode>() == 2);
@@ -99,6 +103,7 @@ impl ErrorCode {
             Self::CniConfigMissing => "env.cni-config-missing",
             Self::PermissionDenied => "env.permission-denied",
             Self::DiskFull => "env.disk-full",
+            Self::CniDefaultConfigUnwritable => "env.cni-default-config-unwritable",
             Self::PortInUse => "conflict.port-in-use",
             Self::DataDirLocked => "conflict.data-dir-locked",
             Self::ProxyNotSynced => "startup.proxy-not-synced",
@@ -106,6 +111,7 @@ impl ErrorCode {
             Self::NetworkNotReady => "startup.network-not-ready",
             Self::NodeNotReady => "startup.node-not-ready",
             Self::AnchorExited => "runtime.anchor-exited",
+            Self::CorednsAddonFailed => "startup.coredns-addon-failed",
         }
     }
 }
@@ -354,8 +360,8 @@ fn explain(code: ErrorCode, ctx: &Context<'_>) -> Diagnosis {
         ErrorCode::CniConfigMissing => {
             let dir = cfg.map_or_else(|| "--cni-conf-dir".to_owned(), |c| c.cni.conf_dir.display().to_string());
             (
-                format!("no CNI network config (*.conflist / *.conf / *.json) in {dir}, so pods get no network and the node stays NotReady"),
-                "install a CNI config plus its plugins (e.g. `ptp` + `portmap` from containernetworking/plugins in /opt/cni/bin), or point --cni-conf-dir / --cni-bin-dir at yours".into(),
+                format!("no CNI network config (*.conflist / *.conf / *.json) in {dir}, and the default config RustKube writes needs the `ptp`, `host-local` and `portmap` plugins, so pods get no network and the node stays NotReady"),
+                format!("install the CNI plugins ({}) and restart, or point --cni-conf-dir / --cni-bin-dir at your own config and plugins", crate::default_cni::PLUGIN_PACKAGES),
                 &[],
                 EXIT_ENVIRONMENT,
             )
@@ -373,6 +379,12 @@ fn explain(code: ErrorCode, ctx: &Context<'_>) -> Diagnosis {
         ErrorCode::DiskFull => (
             format!("the filesystem holding {data_dir} is full"),
             "free space there (`df -h`), or choose a larger filesystem with --data-dir".into(),
+            &[],
+            EXIT_ENVIRONMENT,
+        ),
+        ErrorCode::CniDefaultConfigUnwritable => (
+            format!("the server could not write its default CNI config under {data_dir}/cni/net.d"),
+            "check free space and ownership of --data-dir, or use your own config: --cni-conf-dir <PATH> (or --no-default-cni)".into(),
             &[],
             EXIT_ENVIRONMENT,
         ),
@@ -421,6 +433,15 @@ fn explain(code: ErrorCode, ctx: &Context<'_>) -> Diagnosis {
             &[],
             EXIT_NOT_READY,
         ),
+        ErrorCode::CorednsAddonFailed => {
+            let ip = cfg.map_or_else(|| "--cluster-dns".to_owned(), |c| c.cluster_dns_ip().to_string());
+            (
+                format!("the built-in CoreDNS add-on (kube-system/coredns, Service kube-dns at {ip}) could not be created"),
+                "keep --cluster-dns inside --service-cidr and free of other Services, or deploy your own DNS and start with --no-coredns".into(),
+                &["--no-coredns"],
+                EXIT_FAILURE,
+            )
+        }
         ErrorCode::AnchorExited => (
             "the server-owned runtime supervisor (rustkube-anchor) died".into(),
             format!("check rustkube-rt's log under {data_dir}/logs and `journalctl -k` for OOM kills, then restart the server"),
@@ -522,11 +543,22 @@ pub fn preflight(cfg: &ServerConfig, facts: HostFacts) -> Vec<Diagnosis> {
                 &ctx,
             ));
         }
-        if !has_cni_config(&cfg.cni.conf_dir) {
+        let dir = cfg.cni.conf_dir.display();
+        let missing = match crate::default_cni::plan(cfg) {
+            // The default config will be written: nothing to warn about.
+            crate::default_cni::Plan::Write(_) => None,
+            crate::default_cni::Plan::MissingPlugins(m) => Some(format!(
+                "no CNI network config in {dir}, and the default config's plugins are missing: {}",
+                m.join(", ")
+            )),
+            crate::default_cni::Plan::Keep => (!has_cni_config(&cfg.cni.conf_dir))
+                .then(|| format!("no CNI network config in {dir}")),
+        };
+        if let Some(message) = missing {
             out.push(finding(
                 ErrorCode::CniConfigMissing,
                 Severity::Warning,
-                format!("no CNI network config in {}", cfg.cni.conf_dir.display()),
+                message,
                 &ctx,
             ));
         }
@@ -566,7 +598,8 @@ fn port_in_use(addr: SocketAddr) -> bool {
     matches!(TcpListener::bind(addr), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
 }
 
-fn has_cni_config(dir: &Path) -> bool {
+/// `true` when `dir` holds a `*.conflist` / `*.conf` / `*.json` file.
+pub(crate) fn has_cni_config(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|rd| {
         rd.flatten().any(|e| {
             let p = e.path();
@@ -668,7 +701,7 @@ mod tests {
     use super::*;
     use crate::error::{err_config, err_io, err_server};
 
-    const ALL: [ErrorCode; 18] = [
+    const ALL: [ErrorCode; 20] = [
         ErrorCode::Unclassified,
         ErrorCode::UnknownFlag,
         ErrorCode::MissingFlagValue,
@@ -687,6 +720,8 @@ mod tests {
         ErrorCode::NetworkNotReady,
         ErrorCode::NodeNotReady,
         ErrorCode::AnchorExited,
+        ErrorCode::CniDefaultConfigUnwritable,
+        ErrorCode::CorednsAddonFailed,
     ];
 
     fn facts(root: bool) -> HostFacts {
@@ -832,6 +867,7 @@ mod tests {
             socket: tmp.path().join("missing/rt.sock"),
         };
         cfg.cni.conf_dir = tmp.path().join("no-cni");
+        cfg.cni.bin_dirs = vec![tmp.path().join("no-plugins")];
         let ds = preflight(&cfg, facts(false));
         let codes: Vec<_> = ds.iter().map(|d| (d.code, d.severity)).collect();
         assert_eq!(
@@ -844,6 +880,63 @@ mod tests {
             ]
         );
         assert_eq!(exit_code_of(&ds), EXIT_ENVIRONMENT);
+        let cni = ds.iter().find(|d| d.code == "env.cni-config-missing");
+        let cni = cni.unwrap_or_else(|| panic!("no cni finding"));
+        assert!(cni.message.contains("host-local"), "{}", cni.message);
+        let fix = cni.fix.as_deref().unwrap_or_default();
+        assert!(
+            fix.contains("containernetworking-plugins") && fix.contains("cni-plugins"),
+            "{fix}"
+        );
+    }
+
+    #[test]
+    fn preflight_does_not_warn_when_the_default_cni_config_will_be_written() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        for p in crate::default_cni::REQUIRED_PLUGINS {
+            std::fs::write(bin.join(p), b"").unwrap_or_else(|e| panic!("write: {e}"));
+        }
+        let mut cfg = ServerConfig::new(tmp.path().join("data"));
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap_or_else(|e| panic!("{e}"));
+        cfg.metrics_bind_addr = None;
+        cfg.runtime = RuntimeMode::Rt {
+            socket: tmp.path().join("rt.sock"),
+        };
+        cfg.managed_runtime = Some(crate::config::ManagedRuntime {
+            bin_dir: None,
+            cgroup_parent: tmp.path().join("cg"),
+        });
+        cfg.cni.conf_dir = tmp.path().join("empty");
+        cfg.cni.bin_dirs = vec![bin];
+        let codes: Vec<_> = preflight(&cfg, facts(true))
+            .iter()
+            .map(|d| d.code)
+            .collect();
+        assert!(codes.is_empty(), "{codes:?}");
+        cfg.cni.default_config = false; // --cni-conf-dir / --no-default-cni
+        let codes: Vec<_> = preflight(&cfg, facts(true))
+            .iter()
+            .map(|d| d.code)
+            .collect();
+        assert_eq!(codes, ["env.cni-config-missing"]);
+    }
+
+    #[test]
+    fn coredns_failure_points_at_no_coredns() {
+        let cfg = ServerConfig::new("/var/lib/rustkube");
+        let e = crate::error::err_bootstrap("create Service/kube-system/kube-dns: invalid")
+            .with_code(ErrorCode::CorednsAddonFailed);
+        let d = diagnose(&e, &ctx(Some(&cfg), true));
+        assert_eq!(d.code, "startup.coredns-addon-failed");
+        assert_eq!(d.fix_args, ["--no-coredns"]);
+        assert!(
+            d.cause
+                .as_deref()
+                .unwrap_or_default()
+                .contains("10.96.0.10")
+        );
     }
 
     #[test]
