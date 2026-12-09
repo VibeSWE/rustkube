@@ -11,6 +11,9 @@
 //!   its TTL instead of aborting the whole export.
 //! * F-048: every exported resource uses the first matching target
 //!   `EncryptionConfiguration` rule; a protected ConfigMap never leaks.
+//! * F-101: a ConfigMap-only target configuration stays authoritative:
+//!   ConfigMaps are encrypted, unmatched Secrets keep the upstream default
+//!   identity transformer, and no override can drop the config.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -358,6 +361,9 @@ fn shipped_server_configmap_marker_encrypted_by_first_matching_rule() {
         "export stdout={} stderr={}",
         exp.stdout, exp.stderr
     );
+    let ej: Value = serde_json::from_str(&exp.stdout).unwrap();
+    assert_eq!(ej["secrets_encryption_mode"], "aescbc:v1:cbc");
+    assert_eq!(ej["secrets_target_source"], "encryption-config-rule");
     let ver = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
     assert_eq!(ver.code, 0, "verify stdout={}", ver.stdout);
     let bytes = std::fs::read(&out).unwrap();
@@ -418,5 +424,169 @@ fn shipped_server_configmap_marker_encrypted_by_first_matching_rule() {
         );
         assert!(!out.exists(), "{name}: nothing written");
         assert!(!root.join(format!("{name}.db.manifest.json")).exists());
+    }
+}
+
+/// F-101 (Astra rc2 #4): a target configuration that encrypts only
+/// ConfigMaps (AES-CBC) and leaves Secrets at the default identity
+/// transformer is honoured as a whole through the shipped CLI:
+///
+/// * (a) export succeeds; the ConfigMap is the `k8s:enc:aescbc:v1:cbc:`
+///   envelope and its marker is absent from the raw database; the Secret is
+///   plaintext `k8s\0` protobuf (identity), as K3s stores it under that
+///   config; `verify-export` passes;
+/// * (b) an independent AES-CBC reader with the config's key recovers the
+///   original ConfigMap;
+/// * (c) the config plus `--target-provider`/`--target-key-file` is a usage
+///   error (exit 2) naming the config as the sole authority; nothing written;
+/// * the Secrets target source is reported (`secrets_target_source`, plus a
+///   stderr note), and a Secret-covering config still encrypts Secrets
+///   (`shipped_server_configmap_marker_encrypted_by_first_matching_rule`).
+#[test]
+fn shipped_server_configmap_only_config_keeps_target_policy() {
+    const MARKER: &str = "F101-CONFIGMAP-ONLY-MARKER";
+    const SECRET: &str = "F101-IDENTITY-SECRET";
+    const SECRET_B64: &str = "RjEwMS1JREVOVElUWS1TRUNSRVQ="; // base64(SECRET)
+    const B64_32: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    const KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
+    const CM_KEY: &str = "/registry/configmaps/default/f101-protected";
+    const SECRET_KEY: &str = "/registry/secrets/default/f101-secret";
+    let root = test_dir("export-live-cm-only");
+    let cm = serde_json::json!({
+        "apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": { "name": "f101-protected", "namespace": "default" },
+        "data": { "marker": MARKER }
+    });
+    let secret = serde_json::json!({
+        "apiVersion": "v1", "kind": "Secret",
+        "metadata": { "name": "f101-secret", "namespace": "default" },
+        "data": { "token": SECRET_B64 }
+    });
+    let (data_dir, ()) = with_server(&root, async |admin: &RemoteClient| {
+        let v1 = |r: &str| GroupVersionResource::new("", "v1", r);
+        create_json(admin, v1("configmaps"), &cm).await;
+        create_json(admin, v1("secrets"), &secret).await;
+    });
+    let rksnap = save(&root, &data_dir);
+    let cfg = root.join("cm-only.json");
+    write_enc_config(
+        &cfg,
+        &serde_json::json!([
+            { "resources": ["configmaps"],
+              "providers": [{ "aescbc": { "keys": [{ "name": "cbc", "secret": B64_32 }] } },
+                            { "identity": {} }] }
+        ]),
+    );
+    let export = |out: &Path, extra: &[&str]| {
+        let mut args = vec![
+            "migrate",
+            "export-snapshot",
+            "--fence-rev",
+            "1",
+            s(&rksnap),
+            "--out",
+            s(out),
+            "--k3s-encryption-config",
+            s(&cfg),
+            "-o",
+            "json",
+        ];
+        args.extend_from_slice(extra);
+        cli(&args)
+    };
+
+    // (a) Export succeeds with the config alone.
+    let out = root.join("k3s.db");
+    let exp = export(&out, &[]);
+    assert_eq!(
+        exp.code, 0,
+        "export stdout={} stderr={}",
+        exp.stdout, exp.stderr
+    );
+    let ej: Value = serde_json::from_str(&exp.stdout).unwrap();
+    assert_eq!(ej["secrets_encryption_mode"], "identity");
+    assert_eq!(
+        ej["secrets_target_source"],
+        "encryption-config-default-identity"
+    );
+    assert!(
+        exp.stderr
+            .contains("no --k3s-encryption-config rule selects `secrets`"),
+        "stderr={}",
+        exp.stderr
+    );
+    let ver = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
+    assert_eq!(ver.code, 0, "verify stdout={}", ver.stdout);
+    let vj: Value = serde_json::from_str(&ver.stdout).unwrap();
+    assert!(vj["secret_count"].as_u64().unwrap() >= 1, "{}", ver.stdout);
+    let bytes = std::fs::read(&out).unwrap();
+    assert!(
+        !bytes.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()),
+        "ConfigMap marker present in plaintext in the raw export"
+    );
+    let manifest: Value =
+        serde_json::from_slice(&std::fs::read(root.join("k3s.db.manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest["encrypted_prefixes"]["/registry/configmaps/"],
+        "k8s:enc:aescbc:v1:cbc:"
+    );
+    assert!(manifest["secrets_expected_prefix"].is_null());
+    let etcd = bolt::read_etcd(&bytes).unwrap();
+    let value = |k: &str| {
+        etcd.kvs
+            .iter()
+            .find(|kv| kv.key == k.as_bytes())
+            .unwrap_or_else(|| panic!("`{k}` missing from the export"))
+            .value
+            .clone()
+    };
+    let has = |hay: &[u8], needle: &str| hay.windows(needle.len()).any(|w| w == needle.as_bytes());
+    let sec = value(SECRET_KEY);
+    assert!(
+        sec.starts_with(b"k8s\0"),
+        "Secret must be identity protobuf"
+    );
+    assert!(has(&sec, SECRET), "identity Secret readable as plaintext");
+
+    // (b) The ConfigMap decrypts with the config's key to the original.
+    let cm_val = value(CM_KEY);
+    let body = cm_val
+        .strip_prefix(b"k8s:enc:aescbc:v1:cbc:".as_slice())
+        .expect("ConfigMap carries the aescbc envelope");
+    let plain =
+        super::export_snapshot::independent_cbc_decrypt(KEY, &body[..16], &body[16..], &root);
+    assert!(plain.starts_with(b"k8s\0"));
+    assert!(has(&plain, MARKER), "decrypted ConfigMap holds the marker");
+    assert!(has(&plain, "f101-protected"));
+
+    // (c) A second Secrets source next to the authoritative config is a
+    // usage error, and nothing is written.
+    let key_file = root.join("cbc.key");
+    std::fs::write(&key_file, B64_32).unwrap();
+    std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    for (name, extra) in [
+        ("identity", vec!["--target-provider", "identity"]),
+        (
+            "aescbc",
+            vec![
+                "--target-provider",
+                "aescbc",
+                "--target-key-file",
+                s(&key_file),
+            ],
+        ),
+        ("key-only", vec!["--target-key-file", s(&key_file)]),
+    ] {
+        let o = root.join(format!("conflict-{name}.db"));
+        let r = export(&o, &extra);
+        assert_eq!(r.code, 2, "{name}: stdout={} stderr={}", r.stdout, r.stderr);
+        let msg = format!("{}{}", r.stdout, r.stderr);
+        assert!(msg.contains("pass only the config"), "{name}: {msg}");
+        assert!(!o.exists(), "{name}: nothing written");
+        assert!(
+            !root
+                .join(format!("conflict-{name}.db.manifest.json"))
+                .exists()
+        );
     }
 }

@@ -45,8 +45,10 @@ usage:
       --k3s-encryption-config PATH  K3s apiserver.config.k8s.io/v1 EncryptionConfiguration JSON: every
                                     exported resource (CRs included) uses its FIRST matching rule
                                     (`secrets`, `widgets.example.com`, `*.` core, `*.<group>`, `*.*`);
-                                    each rule's write provider must be identity, aescbc, secretbox
-                                    or aesgcm; masked or invalid rules are refused
+                                    a resource no rule selects (Secrets too) is written identity, like
+                                    the target kube-apiserver; each rule's write provider must be
+                                    identity, aescbc, secretbox or aesgcm; masked or invalid rules are
+                                    refused; excludes --target-provider/--target-key-*
       --target-provider PROVIDER    explicit K3s Secrets target: identity|aescbc|secretbox|aesgcm
                                     (required if --k3s-encryption-config is omitted and any Secret is exported)
       --target-key-file PATH        0600 key file for --target-provider != identity
@@ -152,8 +154,11 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
     let key_flags =
         target_key_file.is_some() || target_key_name.is_some() || target_key_encoding.is_some();
     if k3s_enc_config.is_some() && (target_provider.is_some() || key_flags) {
+        // F-101: the configuration is authoritative for every resource,
+        // Secrets included (no rule selecting `secrets` = upstream identity),
+        // so a second Secrets source could only contradict it.
         return Err(
-            "cannot combine --k3s-encryption-config with --target-provider/--target-key-file/--target-key-name/--target-key-encoding"
+            "cannot combine --k3s-encryption-config with --target-provider/--target-key-file/--target-key-name/--target-key-encoding: the encryption config alone decides every resource's target (Secrets that no rule selects are written identity, like the target kube-apiserver); pass only the config"
                 .to_owned(),
         );
     }
@@ -184,17 +189,34 @@ fn parse_export_opts(p: &Parsed) -> Result<ExportCliOpts, String> {
     })
 }
 
-fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
+/// `secrets_target_source`: the first `--k3s-encryption-config` rule
+/// selecting `secrets`.
+const SRC_CONFIG_RULE: &str = "encryption-config-rule";
+/// `secrets_target_source`: no rule selects `secrets`, so they keep the
+/// upstream default identity transformer (F-101).
+const SRC_CONFIG_DEFAULT: &str = "encryption-config-default-identity";
+/// `secrets_target_source`: explicit `--target-provider`.
+const SRC_PROVIDER: &str = "target-provider";
+/// `secrets_target_source`: no target given (any Secret is refused).
+const SRC_NONE: &str = "none";
+
+fn build_secret_policy(opts: &ExportCliOpts) -> Result<(SecretPolicy, &'static str), Error> {
     // F-048: the whole target rule set is parsed and validated before
     // anything is read or written; every exported resource uses its first
-    // matching rule.
+    // matching rule. F-101: that includes Secrets no rule selects (identity).
     let config = opts
         .k3s_enc_config
         .as_deref()
         .map(K3sEncryptionConfig::from_file)
         .transpose()?;
+    let source = match (&config, &opts.target_provider) {
+        (Some(c), _) if c.selects_secrets() => SRC_CONFIG_RULE,
+        (Some(_), _) => SRC_CONFIG_DEFAULT,
+        (None, Some(_)) => SRC_PROVIDER,
+        (None, None) => SRC_NONE,
+    };
     let target = if let Some(c) = &config {
-        Some(c.secrets_target()?.clone())
+        Some(c.secrets_target().clone())
     } else if let Some(prov) = &opts.target_provider {
         Some(K3sSecretTarget::from_provider_and_key_file(
             prov,
@@ -210,7 +232,7 @@ fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
     };
     let Some(target) = target else {
         // Fail closed if any Secret is encountered during planning.
-        return Ok(SecretPolicy::NoTarget);
+        return Ok((SecretPolicy::NoTarget, source));
     };
     let kms_cfg = if let Some(p) = &opts.kms_config {
         Some(SecretPipeline::load_kms_config(p)?)
@@ -223,17 +245,21 @@ fn build_secret_policy(opts: &ExportCliOpts) -> Result<SecretPolicy, Error> {
         Some(c) => SecretPipeline::with_encryption_config(kms_cfg.as_ref(), c)?,
         None => SecretPipeline::new(kms_cfg.as_ref(), target)?,
     };
-    Ok(SecretPolicy::Configured(Box::new(pipe)))
+    Ok((SecretPolicy::Configured(Box::new(pipe)), source))
 }
 
-fn run_export_core(opts: &ExportCliOpts) -> Result<(ExportedSnapshot, bool), Error> {
+/// One successful export: the result, whether it was written (not a dry
+/// run), and where the Secrets target came from.
+type ExportRun = (ExportedSnapshot, bool, &'static str);
+
+fn run_export_core(opts: &ExportCliOpts) -> Result<ExportRun, Error> {
     let src = read_rksnap(&opts.rksnap)?;
     check_fence(src.head_rev, opts.fence_rev)?;
     let bootstrap = match &opts.k3s_bootstrap_from {
         Some(p) => read_k3s_bootstrap_keys(p)?,
         None => Vec::new(),
     };
-    let mut policy = build_secret_policy(opts)?;
+    let (mut policy, source) = build_secret_policy(opts)?;
     let plan = plan_export(&src, &bootstrap, &mut policy);
     let exported = encode_and_verify(plan, opts.skip_rejects)?;
     if !opts.dry_run {
@@ -244,9 +270,9 @@ fn run_export_core(opts: &ExportCliOpts) -> Result<(ExportedSnapshot, bool), Err
             &exported.manifest,
             opts.force,
         )?;
-        return Ok((exported, true));
+        return Ok((exported, true, source));
     }
-    Ok((exported, false))
+    Ok((exported, false, source))
 }
 
 fn err_obj(e: &Error) -> String {
@@ -280,9 +306,9 @@ fn print_cli_error(
 fn print_export_ok(
     out: &mut dyn Write,
     opts: &ExportCliOpts,
-    exp: &ExportedSnapshot,
-    written: bool,
+    (exp, written, source): &ExportRun,
 ) -> std::io::Result<()> {
+    let (written, source) = (*written, *source);
     let r = &exp.plan.report;
     let m = &exp.manifest;
     if opts.as_json {
@@ -307,6 +333,7 @@ fn print_export_ok(
             .num("secrets_decrypted", r.secrets_decrypted)
             .num("leased_events", r.leased_events)
             .str("secrets_encryption_mode", &m.secrets_encryption_mode)
+            .str("secrets_target_source", source)
             .num(
                 "converted_ctbs",
                 u64::try_from(r.converted_ctbs.len()).unwrap_or(u64::MAX),
@@ -360,7 +387,7 @@ fn print_export_ok(
     )?;
     writeln!(
         out,
-        "  conversions: {} CTBs (v1->v1beta1), {} HPAs (v1->v2), {} local-CSI PVs; secrets: {} decrypted, target {}",
+        "  conversions: {} CTBs (v1->v1beta1), {} HPAs (v1->v2), {} local-CSI PVs; secrets: {} decrypted, target {} ({source})",
         r.converted_ctbs.len(),
         r.converted_hpas.len(),
         r.converted_local_pvs.len(),
@@ -443,7 +470,15 @@ pub fn run_export(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
         }
     };
     match run_export_core(&opts) {
-        Ok((exp, written)) => print_export_ok(out, &opts, &exp, written).map_or(1, |()| 0),
+        Ok(run) => {
+            if run.2 == SRC_CONFIG_DEFAULT {
+                drop(writeln!(
+                    err,
+                    "rustkube migrate export-snapshot: note: no --k3s-encryption-config rule selects `secrets`; Secrets are written with the default identity transformer (unencrypted), exactly as the target kube-apiserver stores them under this config"
+                ));
+            }
+            print_export_ok(out, &opts, &run).map_or(1, |()| 0)
+        }
         Err(e) => print_cli_error(out, err, "export-snapshot", &e, opts.as_json),
     }
 }
