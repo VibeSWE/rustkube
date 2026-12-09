@@ -1883,4 +1883,105 @@ mod tests {
         );
         store2.shutdown();
     }
+
+    /// Every file under `dir` with its bytes, plus every directory (`None`).
+    fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                if path.is_dir() {
+                    out.insert(rel, None);
+                    walk(root, &path, out);
+                } else {
+                    out.insert(rel, Some(std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for (rel, bytes) in tree(from) {
+            match bytes {
+                None => std::fs::create_dir_all(to.join(rel)).unwrap(),
+                Some(b) => std::fs::write(to.join(rel), b).unwrap(),
+            }
+        }
+    }
+
+    /// F-118 (Savant S-20): a copied or reassigned voter data dir is refused
+    /// by the server before anything is written. Deleting
+    /// `check_voter_identity` (or its call in `open_replica`) fails this test.
+    #[test]
+    fn f118_voter_refuses_a_data_dir_recorded_for_another_voter_or_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki_dir = dir.path().join("pki");
+        write_ha_pki(&pki_dir, &[1, 2], DEFAULT_RAFT_DNS_SUFFIX).unwrap();
+        let mut voter1 = HaVoterConfig {
+            data_dir: dir.path().join("voter1"),
+            node_id: 1,
+            initial_cluster: BTreeMap::from([
+                (1, "127.0.0.1:0".parse().unwrap()),
+                (2, "127.0.0.1:0".parse().unwrap()),
+            ]),
+            raft_bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            tls_dir: Some(pki_dir),
+            ..HaVoterConfig::default()
+        };
+        voter1.wal.slots = 4;
+        voter1.wal.segment_bytes = 1 << 20;
+        voter1.wal.allow_volatile = true;
+        let stalls = Arc::new(AtomicU64::new(0));
+
+        // The first open records which voter of which cluster the store is.
+        let (store, _) = open_ha_replica_store(&voter1, &stalls).unwrap();
+        store.shutdown();
+        let mine = VoterIdentity {
+            node_id: 1,
+            cluster_id: voter1.cluster_id(),
+        };
+        assert_eq!(read_voter_identity(&voter1.ha_dir()).unwrap(), Some(mine));
+
+        // Voter 2 started on a copy of voter 1's dir.
+        let copied = dir.path().join("voter2");
+        copy_tree(&voter1.data_dir, &copied);
+        let voter2 = HaVoterConfig {
+            data_dir: copied.clone(),
+            node_id: 2,
+            ..voter1.clone()
+        };
+        // Voter 1 of another cluster started on a copy of the same dir.
+        let foreign = HaVoterConfig {
+            node_id: 1,
+            cluster_token: "another-cluster".to_owned(),
+            ..voter2.clone()
+        };
+        assert_ne!(foreign.cluster_id(), voter1.cluster_id());
+        let before = tree(&copied);
+        for (cfg, who) in [(&voter2, "voter 2"), (&foreign, "another cluster")] {
+            let Err(err) = open_ha_replica_store(cfg, &stalls) else {
+                panic!("{who}: opened a store recorded for voter 1");
+            };
+            assert_eq!(err.kind(), crate::ErrorKind::Config, "{who}: {err}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!(
+                    "belongs to voter 1 of cluster {:016x}",
+                    mine.cluster_id
+                )),
+                "{who}: {msg}"
+            );
+            assert!(msg.contains("nothing was written"), "{who}: {msg}");
+            assert!(tree(&copied) == before, "{who}: the refused open wrote");
+        }
+
+        // Its own voter still opens it.
+        let (store, _) = open_ha_replica_store(&voter1, &stalls).unwrap();
+        store.shutdown();
+        assert_eq!(read_voter_identity(&voter1.ha_dir()).unwrap(), Some(mine));
+    }
 }
