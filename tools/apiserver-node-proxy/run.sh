@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Release gate for build-graph node `rk-apiserver-node-proxy`: the shipped
-# release `rustkube-server-single --fake-runtime` serving pods/{log,exec,
+# `rustkube-server-single --fake-runtime` serving pods/{log,exec,
 # attach,portforward,proxy}, nodes/proxy and services/proxy to the real
 # pinned kubectl v1.37.3 (WebSocket and SPDY/3.1), kubelet TLS verified
 # against the cluster CA, RBAC on the exact subresource verb before any
-# upgrade; then the same release server with `--spawn-runtime` (real
+# upgrade; then the same server with `--spawn-runtime` (real
 # rustkube-anchor + rustkube-rt + rustkube-launch, never the fake runtime) in
 # fresh namespaces, where the real `kubectl attach -it` to a `tty: true` pod
 # must deliver typed input and a terminal resize to the container payload.
@@ -13,9 +13,11 @@
 # test_apiserver_node_proxy.py for the full check list.
 #
 # Environment knobs:
-#   RK_SERVER_BIN=<path>      Use a pre-built release rustkube-server-single
-#                             (default: `cargo build --locked --release`)
-#   RK_RT_BIN_DIR=<dir>       Dir of release rustkube-anchor/-rt/-launch
+#   RK_SERVER_BIN=<path>      Use a pre-built rustkube-server-single (default: build
+#                             `rustkube` with tools/lib/build-rk.sh, `gate` profile,
+#                             into target/gate/ with the historical-name symlinks)
+#   RK_BUILD_PROFILE=<p>      gate (default) | release (qualifying/measured runs only) | dev
+#   RK_RT_BIN_DIR=<dir>       Dir of rustkube-anchor/-rt/-launch
 #                             (default: the RK_SERVER_BIN dir)
 #   SKEW_HARNESS_CACHE=<dir>  Pinned kubectl cache (tools/kubectl-skew-harness)
 #   BUSYBOX=<path>            Static busybox for the tty pod image (default: PATH)
@@ -100,12 +102,10 @@ write_fail_report() { # exit_code(JSON) summary error -- atomic: temp + sync + r
 
 fail_reason=""
 failed_cmd=""
-build_json=""
 die() { fail_reason="$*"; printf 'ERROR: [apiserver-node-proxy] %s\n' "$*" >&2; exit 1; }
 on_exit() { # every exit before the harness is exec'd is a prerequisite FAIL
     local rc=$? why
     trap - EXIT ERR
-    [[ -z "$build_json" ]] || rm -f -- "$build_json"
     if (( rc != 0 )); then
         why=${fail_reason:-"prerequisite step failed (exit $rc): ${failed_cmd:-unknown command}"}
         write_fail_report "$rc" "apiserver-node-proxy gate: FAIL, prerequisite: $why" "$why" \
@@ -146,66 +146,15 @@ if [[ "$isolation" != root && -z "${RK_NP_IN_SCOPE:-}" ]]; then
         env RK_NP_IN_SCOPE=1 RK_NP_RT_ISOLATION="$isolation" RK_NP_REPORT="$report" "$self" "$@"
 fi
 
-# ---- release binaries ----
+# ---- binaries (gate profile unless RK_BUILD_PROFILE says otherwise) ----
 server_bin="${RK_SERVER_BIN:-}"
 rt_bin_dir="${RK_RT_BIN_DIR:-}"
 if [[ -z "$server_bin" ]]; then
-    log "cargo build --locked --release -p rustkube-server-single -p rustkube-anchor -p rustkube-rt"
-    build_json=$(mktemp -- "${TMPDIR:-/tmp}/rk-np-cargo-build.XXXXXX")
-    (cd "$repo_root" && cargo build --locked --release --message-format=json \
-        -p rustkube-server-single -p rustkube-anchor -p rustkube-rt) > "$build_json"
-    built_server=""
-    built_anchor=""
-    built_rt=""
-    built_launch=""
-    while IFS=$'\t' read -r art_name art_exe; do
-        case "$art_name" in
-            rustkube-server-single) built_server=$art_exe ;;
-            rustkube-anchor) built_anchor=$art_exe ;;
-            rustkube-rt) built_rt=$art_exe ;;
-            rustkube-launch) built_launch=$art_exe ;;
-        esac
-    done < <(awk '
-        /"reason"[[:space:]]*:[[:space:]]*"compiler-artifact"/ && /"kind"[[:space:]]*:[[:space:]]*\[[^]]*"bin"/ {
-            line = $0
-            if (match(line, /"executable"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"/)) {
-                exe = substr(line, RSTART, RLENGTH)
-                sub(/^"executable"[[:space:]]*:[[:space:]]*"/, "", exe)
-                sub(/"$/, "", exe)
-                gsub(/\\"/, "\"", exe)
-                gsub(/\\\\/, "\\", exe)
-                name = exe
-                sub(/^.*\//, "", name)
-                if (match(line, /"target"[[:space:]]*:[[:space:]]*\{[^}]*"name"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-                    t = substr(line, RSTART, RLENGTH)
-                    if (match(t, /"name"[[:space:]]*:[[:space:]]*"[^"]*"/)) {
-                        name = substr(t, RSTART, RLENGTH)
-                        sub(/^"name"[[:space:]]*:[[:space:]]*"/, "", name)
-                        sub(/"$/, "", name)
-                    }
-                }
-                if (exe != "") printf "%s\t%s\n", name, exe
-            }
-        }
-    ' "$build_json")
-    rm -f -- "$build_json"
-    build_json=""
-    [[ -n "$built_server" ]] || die "cargo build did not report executable artifact for rustkube-server-single"
-    server_bin="$built_server"
-    if [[ -z "$rt_bin_dir" ]]; then
-        for pair in "rustkube-anchor:$built_anchor" "rustkube-rt:$built_rt" "rustkube-launch:$built_launch"; do
-            bname=${pair%%:*}
-            bpath=${pair#*:}
-            [[ -n "$bpath" ]] || die "cargo build did not report executable artifact for $bname"
-            [[ -x "$bpath" ]] || die "built real-runtime binary not executable: $bpath"
-            bdir=$(dirname -- "$bpath")
-            if [[ -z "$rt_bin_dir" ]]; then
-                rt_bin_dir="$bdir"
-            elif [[ "$rt_bin_dir" != "$bdir" ]]; then
-                die "built real-runtime binaries are in different directories: $rt_bin_dir vs $bdir ($bname)"
-            fi
-        done
-    fi
+    # One link: `rustkube` + its historical-name symlinks (tools/lib/build-rk.sh).
+    built_dir=$("$script_dir/../lib/build-rk.sh" --default-profile gate --repo-root "$repo_root") \
+        || die "tools/lib/build-rk.sh failed (cargo build --locked -p rustkube --bin rustkube; see stderr)"
+    server_bin="$built_dir/rustkube-server-single"
+    rt_bin_dir="${rt_bin_dir:-$built_dir}"
 fi
 [[ -x "$server_bin" ]] || die "server binary not found or not executable: $server_bin"
 rt_bin_dir="${rt_bin_dir:-$(dirname "$server_bin")}"

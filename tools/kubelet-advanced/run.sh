@@ -20,7 +20,10 @@
 #
 # Environment knobs:
 #   RK_KUBELET_ADVANCED_MODE=auto|fake|real
-#   RK_KUBELET_ADVANCED_BIN_DIR=<dir>   prebuilt release binaries (skips cargo)
+#   RK_KUBELET_ADVANCED_BIN_DIR=<dir>   prebuilt binaries (skips cargo; Colab: RK_COLAB_PROFILE=gate)
+#   RK_BUILD_PROFILE=gate|release       self-build profile (tools/lib/build-rk.sh: `rustkube` +
+#                                       historical-name symlinks; default gate -> target/gate/,
+#                                       release only for qualifying/measured runs)
 #   RK_KUBELET_ADVANCED_REPORT=<path>   JSON report (default: <work>/report.json)
 #   RK_KUBELET_ADVANCED_WORK=<dir>      work root (default: <repo>/target/kubelet-advanced)
 #   RK_KUBELET_ADVANCED_CACHE=<dir>     download cache (default: ~/.cache/rustkube/kubelet-advanced)
@@ -371,15 +374,12 @@ main() {
     local cache="${RK_KUBELET_ADVANCED_CACHE:-$HOME/.cache/rustkube/kubelet-advanced}"
     mkdir -p -- "$cache"
 
-    # ---- binaries (release) ----
+    # ---- binaries (one `rustkube` build gives every name, fake and real) ----
     if [[ -n "${RK_KUBELET_ADVANCED_BIN_DIR:-}" ]]; then
         BIN=$(cd "$RK_KUBELET_ADVANCED_BIN_DIR" && pwd)
     else
-        local -a pkgs=(-p rustkube-server-single)
-        [[ "$mode" == real ]] && pkgs+=(-p rustkube-anchor -p rustkube-rt)
-        log "building ${pkgs[*]} (release)"
-        (cd "$repo_root" && cargo build --locked --release "${pkgs[@]}") >&2
-        BIN="${CARGO_TARGET_DIR:-$repo_root/target}/release"
+        log "building rustkube with tools/lib/build-rk.sh"
+        BIN=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
     fi
     local -a need=(rustkube-server-single)
     [[ "$mode" == real ]] && need+=(rustkube-anchor rustkube-rt rustkube-launch)
