@@ -3,7 +3,7 @@
 //! `server --ha-voter` and the `ha-pki` peer-certificate generator.
 
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::config::{
@@ -282,6 +282,9 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
                                Chaos hook: durable WAL writes block while PATH exists
   --fault-rbac-publish-delay-ms <N>
                                Chaos hook: HA RBAC syncer publishes snapshots N ms late
+  --config <FILE>              Read flags from a YAML file (keys are flag names without --;
+                               default: RUSTKUBE_CONFIG, else /etc/rustkube/config.yaml if
+                               present); command-line flags override it
   --error-format <text|json>   Startup errors as text (default) or one JSON line on stderr
                                with code/cause/fix (also RUSTKUBE_ERROR_FORMAT=json)
   --no-preflight               Skip the host checks (privileges, ports, data dir, runtime,
@@ -373,7 +376,7 @@ pub fn suggest_flag(flag: &str) -> Option<&'static str> {
 }
 
 /// `true` when `flag` is documented in the usage text.
-fn is_known_flag(flag: &str) -> bool {
+pub(crate) fn is_known_flag(flag: &str) -> bool {
     known_flags().contains(&flag)
 }
 
@@ -1101,6 +1104,16 @@ where
         )));
     }
 
+    // Flags from `--config` / RUSTKUBE_CONFIG / /etc/rustkube/config.yaml
+    // come first, so the command line overrides them.
+    let env_config = std::env::var("RUSTKUBE_CONFIG").ok();
+    let items: Vec<String> = core::iter::once("server".to_owned())
+        .chain(crate::config_file::with_config_args(
+            items.get(1..).unwrap_or_default().to_vec(),
+            env_config.as_deref(),
+            Path::new(crate::config_file::DEFAULT_CONFIG_PATH),
+        )?)
+        .collect();
     let mut state = ParseState::new();
     let mut spawn_runtime = false;
     // Flags given explicitly, so quick-start defaults never override them.
