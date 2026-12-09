@@ -378,6 +378,17 @@ impl InhibitLock {
 /// A boxed `Send` future.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// One host announcement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostEvent {
+    /// `PrepareForShutdown(b)`.
+    Shutdown(bool),
+    /// `PrepareForSleep(b)` (only from sources asked to watch for it): the
+    /// node drains ([`crate::node_drain`]) and releases the lock so the host
+    /// can suspend; on resume it rejoins and re-takes the lock.
+    Sleep(bool),
+}
+
 /// The host's shutdown announcements.
 pub trait ShutdownSource: Send + 'static {
     /// Subscribes to announcements (first call) and takes a delay lock into
@@ -386,12 +397,20 @@ pub trait ShutdownSource: Send + 'static {
 
     /// The next `PrepareForShutdown` value; `None` once the source ended.
     fn next(&mut self) -> BoxFuture<'_, Option<bool>>;
+
+    /// The next announcement, sleep included; `None` once the source ended.
+    /// Defaults to [`Self::next`] (a source that does not watch for sleep).
+    fn next_event(&mut self) -> BoxFuture<'_, Option<HostEvent>> {
+        let next = self.next();
+        Box::pin(async move { next.await.map(HostEvent::Shutdown) })
+    }
 }
 
 /// A [`ShutdownSource`] fed through a channel (tests, simulations).
 #[derive(Debug)]
 pub struct ChannelShutdownSource {
     rx: mpsc::Receiver<bool>,
+    sleep: Option<mpsc::Receiver<bool>>,
     fail: Option<String>,
     inhibits: Arc<AtomicUsize>,
 }
@@ -404,6 +423,7 @@ impl ChannelShutdownSource {
         (
             Self {
                 rx,
+                sleep: None,
                 fail: None,
                 inhibits: Arc::new(AtomicUsize::new(0)),
             },
@@ -417,6 +437,14 @@ impl ChannelShutdownSource {
         let (mut s, _tx) = Self::pair();
         s.fail = Some(why.to_owned());
         s
+    }
+
+    /// Also announces sleeps: the sender of its `PrepareForSleep` values.
+    #[must_use]
+    pub fn with_sleep(mut self) -> (Self, mpsc::Sender<bool>) {
+        let (tx, rx) = mpsc::channel(8);
+        self.sleep = Some(rx);
+        (self, tx)
     }
 
     /// Counts successful [`ShutdownSource::inhibit`] calls.
@@ -440,6 +468,19 @@ impl ShutdownSource for ChannelShutdownSource {
 
     fn next(&mut self) -> BoxFuture<'_, Option<bool>> {
         Box::pin(self.rx.recv())
+    }
+
+    fn next_event(&mut self) -> BoxFuture<'_, Option<HostEvent>> {
+        let Self { rx, sleep, .. } = self;
+        Box::pin(async move {
+            match sleep.as_mut() {
+                None => rx.recv().await.map(HostEvent::Shutdown),
+                Some(sleep) => tokio::select! {
+                    v = rx.recv() => v.map(HostEvent::Shutdown),
+                    v = sleep.recv() => v.map(HostEvent::Sleep),
+                },
+            }
+        })
     }
 }
 
@@ -579,6 +620,10 @@ pub(crate) struct Manager<E: KubeletEnv> {
     pub(crate) phase: watch::Sender<NodeShutdownPhase>,
     pub(crate) groups: Vec<PriorityGrace>,
     pub(crate) release_after_drain: bool,
+    /// Asleep (drained for a `PrepareForSleep(true)`, lock released):
+    /// `Some(whether a drain was already in effect before)`, which keeps the
+    /// node drained on resume.
+    pub(crate) asleep: Option<bool>,
 }
 
 /// A new manager's handle and phase sender.
@@ -626,7 +671,7 @@ impl<E: KubeletEnv> Manager<E> {
         let mut stop = self.sh.shutdown.clone();
         loop {
             let ev = tokio::select! {
-                ev = self.source.next() => ev,
+                ev = self.source.next_event() => ev,
                 _ = stop.changed() => return,
             };
             match ev {
@@ -637,8 +682,10 @@ impl<E: KubeletEnv> Manager<E> {
                         .unavailable("the shutdown announcement stream ended".to_owned())
                         .await;
                 }
-                Some(true) => self.shutdown().await,
-                Some(false) => self.cancel().await,
+                Some(HostEvent::Shutdown(true)) => self.shutdown().await,
+                Some(HostEvent::Shutdown(false)) => self.cancel().await,
+                Some(HostEvent::Sleep(true)) => self.sleep().await,
+                Some(HostEvent::Sleep(false)) => self.wake().await,
             }
         }
     }
@@ -690,6 +737,45 @@ impl<E: KubeletEnv> Manager<E> {
             "Node shutdown was cancelled",
         )
         .await;
+        self.rearm().await;
+    }
+
+    /// `PrepareForSleep(true)`: drain like [`crate::node_drain`] (the node
+    /// stays `Ready` and cordons itself) within the groups' budget, then
+    /// release the lock so the host can suspend. Ignored during a shutdown.
+    async fn sleep(&mut self) {
+        if self.asleep.is_some()
+            || matches!(
+                *self.phase.borrow(),
+                NodeShutdownPhase::ShuttingDown | NodeShutdownPhase::Drained
+            )
+        {
+            return;
+        }
+        let kept = self.sh.node_shutdown.mode() == Some(LeaveMode::Drain);
+        self.asleep = Some(kept);
+        // A refused drain means a shutdown started meanwhile: it drains.
+        let _drained = crate::node_drain::drain(&self.sh, &self.groups).await;
+        self.lock.release();
+        self.phase.send_replace(NodeShutdownPhase::Armed(
+            "sleeping: pods drained, lock released for the suspend".to_owned(),
+        ));
+    }
+
+    /// `PrepareForSleep(false)`: the host resumed. Rejoin (unless a drain
+    /// was already in effect before the sleep) and re-take the lock.
+    async fn wake(&mut self) {
+        let Some(kept) = self.asleep.take() else {
+            return;
+        };
+        if !kept {
+            let _rejoined = crate::node_drain::rejoin(&self.sh).await;
+        }
+        self.rearm().await;
+    }
+
+    /// Re-takes the lock (if it is not held) and publishes the phase.
+    async fn rearm(&mut self) {
         let rearmed = if self.lock.is_held() {
             Ok("lock kept".to_owned())
         } else {
