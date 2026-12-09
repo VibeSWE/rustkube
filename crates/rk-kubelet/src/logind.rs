@@ -9,7 +9,9 @@
 //!   logind reload it (`KillUnit(systemd-logind.service, main, SIGHUP)`, as
 //!   upstream); subscribe to `PrepareForShutdown` (`AddMatch`) BEFORE taking
 //!   the `delay` lock (`Inhibit("shutdown", …, "delay")`, an fd passed over
-//!   `SCM_RIGHTS`) so no announcement can be missed;
+//!   `SCM_RIGHTS`) so no announcement can be missed; with
+//!   [`LogindOptions::sleep`] also `PrepareForSleep`, under one
+//!   `shutdown:sleep` lock;
 //! - a watcher thread turns each `PrepareForShutdown(b)` into a channel
 //!   message — only when the signal's sender runs as root
 //!   (`GetConnectionUnixUser`): an unprivileged bus client cannot fake a
@@ -26,7 +28,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use crate::node_shutdown::{BoxFuture, InhibitLock, ShutdownSource};
+use crate::node_shutdown::{BoxFuture, HostEvent, InhibitLock, ShutdownSource};
 
 mod dbus;
 
@@ -41,6 +43,8 @@ const MANAGER: &str = "org.freedesktop.login1.Manager";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const MATCH_RULE: &str = "type='signal',interface='org.freedesktop.login1.Manager',\
                           member='PrepareForShutdown',path='/org/freedesktop/login1'";
+const SLEEP_MATCH_RULE: &str = "type='signal',interface='org.freedesktop.login1.Manager',\
+                                member='PrepareForSleep',path='/org/freedesktop/login1'";
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Watcher read timeout (how soon it notices its consumer is gone).
@@ -179,14 +183,14 @@ fn ensure_delay(c: &mut Conn, opts: &LogindOptions) -> String {
     )
 }
 
-fn take_lock(c: &mut Conn, who: &str, why: &str) -> Result<OwnedFd, String> {
+fn take_lock(c: &mut Conn, what: &str, who: &str, why: &str) -> Result<OwnedFd, String> {
     let mut m = c.call(
         LOGIN1,
         LOGIN1_PATH,
         MANAGER,
         "Inhibit",
         &[
-            Arg::Str("shutdown"),
+            Arg::Str(what),
             Arg::Str(who),
             Arg::Str(why),
             Arg::Str("delay"),
@@ -212,6 +216,26 @@ fn prepare_for_shutdown(m: &Message) -> Option<bool> {
     m.first_u32().ok().map(|v| v != 0)
 }
 
+/// `PrepareForSleep(b)` from logind's interface and path.
+fn prepare_for_sleep(m: &Message) -> Option<bool> {
+    if m.kind != SIGNAL
+        || m.member != "PrepareForSleep"
+        || m.interface != MANAGER
+        || m.path != LOGIN1_PATH
+        || m.signature != "b"
+    {
+        return None;
+    }
+    m.first_u32().ok().map(|v| v != 0)
+}
+
+/// The announcement `m` carries, if any.
+fn host_event(m: &Message) -> Option<HostEvent> {
+    prepare_for_shutdown(m)
+        .map(HostEvent::Shutdown)
+        .or_else(|| prepare_for_sleep(m).map(HostEvent::Sleep))
+}
+
 fn sender_uid(c: &mut Conn, sender: &str) -> Result<u32, String> {
     c.call(
         BUS,
@@ -223,9 +247,9 @@ fn sender_uid(c: &mut Conn, sender: &str) -> Result<u32, String> {
     .first_u32()
 }
 
-/// Forwards root-sent `PrepareForShutdown` values until the consumer or
-/// the bus goes away.
-fn watch(mut c: Conn, tx: &mpsc::Sender<bool>) {
+/// Forwards root-sent announcements until the consumer or the bus goes
+/// away.
+fn watch(mut c: Conn, tx: &mpsc::Sender<HostEvent>) {
     let mut root: HashMap<String, bool> = HashMap::new();
     loop {
         if tx.is_closed() {
@@ -236,7 +260,7 @@ fn watch(mut c: Conn, tx: &mpsc::Sender<bool>) {
             Err(e) if is_timeout(&e) => continue,
             Err(_) => return,
         };
-        let Some(v) = prepare_for_shutdown(&m) else {
+        let Some(v) = host_event(&m) else {
             continue;
         };
         let trusted = if let Some(t) = root.get(&m.sender) {
@@ -260,13 +284,22 @@ fn watch(mut c: Conn, tx: &mpsc::Sender<bool>) {
 
 /// Subscribes on a dedicated connection and starts the watcher thread;
 /// returns once the match rule is installed.
-fn spawn_watcher(bus: PathBuf, tx: mpsc::Sender<bool>) -> Result<(), String> {
+fn spawn_watcher(bus: PathBuf, tx: mpsc::Sender<HostEvent>, sleep: bool) -> Result<(), String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
     std::thread::Builder::new()
         .name("rk-logind-watch".to_owned())
         .spawn(move || {
             let conn = Conn::open(&bus).and_then(|mut c| {
                 c.call(BUS, BUS_PATH, BUS, "AddMatch", &[Arg::Str(MATCH_RULE)])?;
+                if sleep {
+                    c.call(
+                        BUS,
+                        BUS_PATH,
+                        BUS,
+                        "AddMatch",
+                        &[Arg::Str(SLEEP_MATCH_RULE)],
+                    )?;
+                }
                 c.sock
                     .set_read_timeout(Some(WATCH_POLL))
                     .map_err(|e| e.to_string())?;
@@ -302,6 +335,9 @@ pub struct LogindOptions {
     pub dropin_dir: PathBuf,
     /// System bus socket.
     pub bus: PathBuf,
+    /// Also drain on `PrepareForSleep` (lid close, suspend): the lock then
+    /// delays sleep too ([`HostEvent::Sleep`]).
+    pub sleep: bool,
 }
 
 impl LogindOptions {
@@ -314,6 +350,7 @@ impl LogindOptions {
             why: "Terminating pods before the node shuts down".to_owned(),
             dropin_dir: PathBuf::from(DROPIN_DIR),
             bus: system_bus(),
+            sleep: false,
         }
     }
 }
@@ -322,7 +359,7 @@ impl LogindOptions {
 #[derive(Debug)]
 pub struct LogindShutdownSource {
     opts: LogindOptions,
-    rx: Option<mpsc::Receiver<bool>>,
+    rx: Option<mpsc::Receiver<HostEvent>>,
 }
 
 impl LogindShutdownSource {
@@ -333,7 +370,7 @@ impl LogindShutdownSource {
     }
 }
 
-type Armed = (Option<mpsc::Receiver<bool>>, OwnedFd, String);
+type Armed = (Option<mpsc::Receiver<HostEvent>>, OwnedFd, String);
 
 fn arm(opts: &LogindOptions, subscribe: bool) -> Result<Armed, String> {
     if !opts.bus.exists() {
@@ -346,12 +383,17 @@ fn arm(opts: &LogindOptions, subscribe: bool) -> Result<Armed, String> {
     let detail = ensure_delay(&mut c, opts);
     let rx = if subscribe {
         let (tx, rx) = mpsc::channel(8);
-        spawn_watcher(opts.bus.clone(), tx)?;
+        spawn_watcher(opts.bus.clone(), tx, opts.sleep)?;
         Some(rx)
     } else {
         None
     };
-    let fd = take_lock(&mut c, &opts.who, &opts.why)?;
+    let what = if opts.sleep {
+        "shutdown:sleep"
+    } else {
+        "shutdown"
+    };
+    let fd = take_lock(&mut c, what, &opts.who, &opts.why)?;
     Ok((rx, fd, detail))
 }
 
@@ -373,11 +415,17 @@ impl ShutdownSource for LogindShutdownSource {
 
     fn next(&mut self) -> BoxFuture<'_, Option<bool>> {
         Box::pin(async move {
-            match self.rx.as_mut() {
-                Some(rx) => rx.recv().await,
-                None => None,
+            let rx = self.rx.as_mut()?;
+            loop {
+                if let HostEvent::Shutdown(v) = rx.recv().await? {
+                    return Some(v);
+                }
             }
         })
+    }
+
+    fn next_event(&mut self) -> BoxFuture<'_, Option<HostEvent>> {
+        Box::pin(async move { self.rx.as_mut()?.recv().await })
     }
 }
 

@@ -124,6 +124,23 @@ fn only_logind_prepare_for_shutdown_counts() {
         &[Arg::Bool(true)],
     );
     assert_eq!(prepare_for_shutdown(&decode(&other).expect("d")), None);
+    // logind's own PrepareForSleep is a sleep announcement.
+    let sleep = encode(
+        SIGNAL,
+        4,
+        &[
+            Field::Path(LOGIN1_PATH),
+            Field::Interface(MANAGER),
+            Field::Member("PrepareForSleep"),
+        ],
+        &[Arg::Bool(true)],
+    );
+    let sleep = decode(&sleep).expect("sleep");
+    assert_eq!(prepare_for_sleep(&sleep), Some(true));
+    assert_eq!(host_event(&sleep), Some(HostEvent::Sleep(true)));
+    let m = decode(&signal(":1.8", true)).expect("signal");
+    assert_eq!(host_event(&m), Some(HostEvent::Shutdown(true)));
+    assert_eq!(prepare_for_sleep(&m), None);
 }
 
 #[test]
@@ -256,7 +273,7 @@ fn handshake_inhibit_and_root_only_signals_over_a_fake_bus() {
         bus
     });
     let mut c = Conn::handshake(client).expect("handshake");
-    let fd = take_lock(&mut c, "rustkube", "why").expect("inhibit");
+    let fd = take_lock(&mut c, "shutdown", "rustkube", "why").expect("inhibit");
     // The received fd is the peer of `lock_keep`.
     let mut via = UnixStream::from(fd);
     via.write_all(b"x").expect("write lock fd");
@@ -265,8 +282,8 @@ fn handshake_inhibit_and_root_only_signals_over_a_fake_bus() {
     assert_eq!(&got, b"x");
     let (tx, mut rx) = mpsc::channel(4);
     let watcher = std::thread::spawn(move || watch(c, &tx));
-    assert_eq!(rx.blocking_recv(), Some(true));
-    assert_eq!(rx.blocking_recv(), Some(false));
+    assert_eq!(rx.blocking_recv(), Some(HostEvent::Shutdown(true)));
+    assert_eq!(rx.blocking_recv(), Some(HostEvent::Shutdown(false)));
     drop(rx);
     let bus = bus.join().expect("bus");
     drop(bus);
