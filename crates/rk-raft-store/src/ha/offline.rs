@@ -570,6 +570,73 @@ fn common_identity(voters: &[OfflineVoter]) -> Result<(u64, Option<&BaseSnapshot
     Ok((found, base))
 }
 
+/// F-100 (Astra rc2 #3): checks that `voters[k]` is member `members[k]` and that no
+/// member is given twice. Two copies of one voter's store (a copied or moved
+/// directory, a bind mount) would otherwise count as two votes in
+/// [`recover_committed`]'s quorum evidence. Every ID must be nonzero, distinct and
+/// eligible: a voter of the newest snapshot's membership or of any membership change
+/// logged above it. `cluster_id` is the cluster the identities were recorded for, and
+/// must match the snapshots'.
+///
+/// # Errors
+///
+/// [`OfflineFailure::Refused`] naming the duplicate, ineligible or foreign member (or a
+/// length mismatch).
+pub fn check_distinct_members(
+    voters: &[OfflineVoter],
+    members: &[u64],
+    cluster_id: Option<u64>,
+) -> Result<(), OfflineError> {
+    if voters.len() != members.len() {
+        return Err(fail(
+            OfflineFailure::Refused,
+            "one member ID per voter store is required",
+        ));
+    }
+    let (_, base) = common_identity(voters)?;
+    if let (Some((meta, _)), Some(c)) = (base, cluster_id) {
+        if meta.cluster_id != c {
+            return Err(fail(
+                OfflineFailure::Refused,
+                format!(
+                    "the voter identities name cluster {c:#x}, the snapshots cluster {:#x}",
+                    meta.cluster_id
+                ),
+            ));
+        }
+    }
+    let base_at = base.map_or(0, |(m, _)| m.index);
+    let mut eligible: Vec<u64> =
+        base.map_or_else(Vec::new, |(m, _)| m.membership.voters().to_vec());
+    for v in voters {
+        for (_, e) in v.log.entries.range(base_at.saturating_add(1)..) {
+            if let Ok(HaPayload::Conf { membership, .. }) = e.payload() {
+                eligible.extend_from_slice(membership.voters());
+            }
+        }
+    }
+    let mut seen: Vec<u64> = Vec::with_capacity(members.len());
+    for &id in members {
+        if id == 0 || seen.contains(&id) {
+            return Err(fail(
+                OfflineFailure::Refused,
+                format!(
+                    "member {id} is given more than once: copies of one voter's store are \
+                     never independent votes"
+                ),
+            ));
+        }
+        if !eligible.is_empty() && !eligible.contains(&id) {
+            return Err(fail(
+                OfflineFailure::Refused,
+                format!("member {id} is not a voter of the cluster's membership {eligible:?}"),
+            ));
+        }
+        seen.push(id);
+    }
+    Ok(())
+}
+
 /// Rebuilds the committed state of the cluster the stopped `voters` belong to (module
 /// docs). `voter_count` is the cluster's voter count; it is required when no voter holds
 /// a snapshot (the membership is then recorded nowhere) and must match the newest

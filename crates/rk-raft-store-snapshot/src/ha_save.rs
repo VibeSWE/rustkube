@@ -16,6 +16,13 @@
 //! * **Identity / majority:** one cluster lineage and cluster ID across voters; at least
 //!   a majority of the cluster's voters (from the newest snapshot's membership, or
 //!   [`HaSaveOptions::voter_count`] when no voter holds a snapshot).
+//! * **Distinct members (F-100, Astra rc2 #3):** every input must be a different voter
+//!   store (no two with the same `(dev, inode)`: a repeated path, a symlink or a bind
+//!   mount) and must record its member identity
+//!   ([`rk_raft_store::ha::identity::VOTER_ID_FILE`], written by the server). Each
+//!   member ID counts once and must be a voter of the membership
+//!   ([`check_distinct_members`]). A copied or moved voter directory carries its
+//!   original ID and is refused as a duplicate, never counted as a second vote.
 //! * **Fence:** the archive is written only when its head revision (the RKSNAP header's
 //!   `head_rev`, the exporter's fence evidence) is at least [`HaSaveOptions::fence_rev`];
 //!   otherwise [`ErrorKind::Refused`] and nothing is written.
@@ -27,7 +34,10 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-use rk_raft_store::ha::offline::{OfflineError, OfflineFailure, OfflineVoter, recover_committed};
+use rk_raft_store::ha::identity::{VOTER_ID_FILE, VoterIdentity, read_voter_identity};
+use rk_raft_store::ha::offline::{
+    OfflineError, OfflineFailure, OfflineVoter, check_distinct_members, recover_committed,
+};
 use rk_raft_store::{DirCheckpointOptions, DirCheckpointStore};
 use rk_store_api::Revision;
 use rk_wal::{LinuxDirectStore, LinuxStoreConfig, SyncChoice, SyncMode};
@@ -139,11 +149,51 @@ pub fn save_ha_data_dirs(
     let mut voters = Vec::with_capacity(pinned.len());
     // Every WAL `flock` stays held until every voter was read.
     let mut wal_locks = Vec::with_capacity(pinned.len());
+    let mut members = Vec::with_capacity(pinned.len());
+    let mut stores: Vec<(u64, u64)> = Vec::with_capacity(pinned.len());
+    let mut cluster: Option<u64> = None;
     for (src, layout) in &pinned {
-        let (voter, wal) = load_voter(src, *layout, hopts)?;
+        let (voter, wal, id, store) = load_voter(src, *layout, hopts)?;
+        let dir = src.path.as_path();
+        if stores.contains(&store) {
+            return Err(err(
+                ErrorKind::Refused,
+                format!(
+                    "HA voter `{}` is the same store as another input (same inode): one voter \
+                     is never two votes",
+                    dir.display()
+                ),
+            ));
+        }
+        let Some(id) = id else {
+            return Err(err(
+                ErrorKind::Refused,
+                format!(
+                    "HA voter `{}` records no member identity ({VOTER_ID_FILE}, written on \
+                     every voter start since rc3): start each voter once with this release \
+                     before a cold save, so copies of one voter cannot count as votes",
+                    dir.display()
+                ),
+            ));
+        };
+        if cluster.is_some_and(|c| c != id.cluster_id) {
+            return Err(err(
+                ErrorKind::Refused,
+                format!(
+                    "HA voter `{}` records cluster {:#x}, another input {:#x}",
+                    dir.display(),
+                    id.cluster_id,
+                    cluster.unwrap_or_default()
+                ),
+            ));
+        }
+        cluster = Some(id.cluster_id);
+        members.push(id.node_id);
+        stores.push(store);
         voters.push(voter);
         wal_locks.push(wal);
     }
+    check_distinct_members(&voters, &members, cluster).map_err(|e| offline_err(&e))?;
     let state = recover_committed(&voters, hopts.voter_count).map_err(|e| offline_err(&e))?;
     drop(wal_locks);
     drop(locks);
@@ -181,19 +231,32 @@ pub fn save_ha_data_dirs(
     )
 }
 
-/// Loads one locked voter read-only; returns it with its WAL store (holding the WAL
-/// directory's `flock`).
-fn load_voter(
-    src: &SourceDir,
-    layout: StoreLayout,
-    hopts: &HaSaveOptions,
-) -> Result<(OfflineVoter, LinuxDirectStore)> {
+/// One loaded voter: its state, its WAL store (holding the WAL directory's `flock`),
+/// its recorded member identity and its store directory's `(dev, inode)`.
+type LoadedVoter = (
+    OfflineVoter,
+    LinuxDirectStore,
+    Option<VoterIdentity>,
+    (u64, u64),
+);
+
+/// Loads one locked voter read-only ([`LoadedVoter`]).
+fn load_voter(src: &SourceDir, layout: StoreLayout, hopts: &HaSaveOptions) -> Result<LoadedVoter> {
     let data_dir = src.path.as_path();
     let (wal_name, ckpt_name) = layout.leaves();
     let store_dir = layout.base_path(data_dir);
     let wal_dir = store_dir.join(wal_name);
     let ckpt_dir = store_dir.join(ckpt_name);
     let base_fd = layout.open_base(src, data_dir)?;
+    let st = rustix::fs::fstat(&base_fd)
+        .map_err(|e| crate::error::io_err("stat HA store directory", &store_dir, e.into()))?;
+    let store_inode = crate::fsx::file_id(&st);
+    let identity = read_voter_identity(&store_dir).map_err(|e| {
+        err(
+            ErrorKind::Refused,
+            format!("HA voter `{}`: member identity: {e}", data_dir.display()),
+        )
+    })?;
     let wal_fd = open_subdir_checked(base_fd.as_fd(), wal_name, &wal_dir, "HA WAL directory")?;
     let ck_fd = open_subdir_checked(
         base_fd.as_fd(),
@@ -222,5 +285,5 @@ fn load_voter(
     .map_err(|e| store_err("open HA checkpoint directory", &e))?;
     let voter = OfflineVoter::load(&mut wal, &mut ckpts, hopts.max_snapshot_bytes)
         .map_err(|e| voter_err(data_dir, &e))?;
-    Ok((voter, wal))
+    Ok((voter, wal, identity, store_inode))
 }

@@ -96,6 +96,7 @@ fn ha_save_refuses_a_running_voter_and_mixed_histories() {
     let foreign = root.join("foreign");
     write_voter(
         &foreign,
+        3,
         &cluster_log(KEYS),
         KEYS + 2,
         lineage::fresh(CLUSTER + 1, &[1, 2, 3]),
@@ -107,4 +108,78 @@ fn ha_save_refuses_a_running_voter_and_mixed_histories() {
     refused(&twice, &out, &hopts(0));
     // Stopped again: the save succeeds.
     save_ha_data_dirs(&dirs, &out, &hopts(0), &SaveOptions::default()).unwrap();
+}
+
+/// Recursively copies `from` to `to` (a collector duplicating a node backup).
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dst = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &dst);
+        } else {
+            std::fs::copy(entry.path(), &dst).unwrap();
+        }
+    }
+}
+
+/// F-100 (Astra rc2 #3): copies of one voter are never independent votes. Voter 1
+/// alone holds the marker committed. Voter 1 plus a filesystem copy of voter 1 (or a
+/// moved copy, or a symlink to it) must not certify the marker as a majority of three:
+/// the save refuses with nothing written. A store without a member identity (an older
+/// release's) and one recording another cluster are refused too. The two distinct
+/// voters 1 + 3 still save.
+#[test]
+fn ha_save_never_counts_copies_of_one_voter_as_a_majority() {
+    use rk_raft_store::ha::identity::{VOTER_ID_FILE, VoterIdentity, write_voter_identity};
+
+    let root = test_dir("ha-copies");
+    let dirs = three_voters(&root, KEYS);
+    let out = root.join("c.rksnap");
+    let copy = root.join("n1-copy");
+    copy_tree(&dirs[0], &copy);
+    refused(&[dirs[0].clone(), copy.clone()], &out, &hopts(0));
+    let moved = root.join("moved/n1");
+    std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    std::fs::rename(&copy, &moved).unwrap();
+    refused(&[dirs[0].clone(), moved.clone()], &out, &hopts(0));
+    // Other paths to the same store: a symlink, and `n1/.` (one inode).
+    let link = root.join("n1-link");
+    std::os::unix::fs::symlink(&dirs[0], &link).unwrap();
+    refused(&[dirs[0].clone(), link], &out, &hopts(0));
+    refused(&[dirs[0].clone(), dirs[0].join(".")], &out, &hopts(0));
+
+    // An older store without an identity is refused (never guessed distinct).
+    let ha3 = dirs[2].join("ha");
+    std::fs::remove_file(ha3.join(VOTER_ID_FILE)).unwrap();
+    let e = save_ha_data_dirs(
+        &[dirs[0].clone(), dirs[2].clone()],
+        &out,
+        &hopts(0),
+        &SaveOptions::default(),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    assert!(e.to_string().contains("no member identity"), "{e}");
+    // Another cluster's identity.
+    let foreign = VoterIdentity {
+        node_id: 3,
+        cluster_id: crate::ha_fixture::CLUSTER + 1,
+    };
+    write_voter_identity(&ha3, &foreign).unwrap();
+    refused(&[dirs[0].clone(), dirs[2].clone()], &out, &hopts(0));
+    // Restored: two distinct members of three save the provable head.
+    let three = VoterIdentity {
+        node_id: 3,
+        cluster_id: crate::ha_fixture::CLUSTER,
+    };
+    write_voter_identity(&ha3, &three).unwrap();
+    save_ha_data_dirs(
+        &[dirs[0].clone(), dirs[2].clone()],
+        &out,
+        &hopts(0),
+        &SaveOptions::default(),
+    )
+    .unwrap();
 }

@@ -48,6 +48,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
+use rk_raft_store::ha::identity::{VoterIdentity, read_voter_identity, write_voter_identity};
 use rk_raft_store::ha::tls::{TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name};
 use rk_raft_store::ha::{
     HaConfig, HaRaftStore, HaStatus, HaStoreConfig, NodeConfig, NodeId, RaftObservation,
@@ -655,6 +656,34 @@ fn apply_raft_timing(node: &mut NodeConfig, election_ticks: u32) {
         .max(election_ticks.saturating_mul(2));
 }
 
+/// F-100: the store records which member of which cluster it is (an offline save
+/// counts each member once); never open it as another one. Returns this voter's
+/// identity and whether the store already records it.
+fn check_voter_identity(
+    cfg: &HaVoterConfig,
+    ha_dir: &Path,
+) -> Result<(VoterIdentity, bool), ServerError> {
+    let me = VoterIdentity {
+        node_id: cfg.node_id,
+        cluster_id: cfg.cluster_id(),
+    };
+    let recorded = read_voter_identity(ha_dir)
+        .map_err(|e| err_storage(format!("read HA voter identity: {e}")))?;
+    match recorded {
+        None => Ok((me, false)),
+        Some(id) if id == me => Ok((me, true)),
+        Some(id) => Err(err_config(format!(
+            "refusing to start HA voter {} of cluster {:016x} on {}: its store belongs to \
+             voter {} of cluster {:016x} (a copied or reassigned data dir); nothing was written",
+            me.node_id,
+            me.cluster_id,
+            cfg.data_dir.display(),
+            id.node_id,
+            id.cluster_id
+        ))),
+    }
+}
+
 fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, ServerError> {
     // F-043: never create an empty `ha/` replica over a restored data dir.
     crate::restore_gate::refuse_restored_for_ha(&cfg.data_dir)?;
@@ -667,6 +696,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
         cfg.node_id,
     )?;
     let ha_dir = cfg.ha_dir();
+    let (me, recorded) = check_voter_identity(cfg, &ha_dir)?;
     ensure_private_dir(&cfg.data_dir)?;
     ensure_private_dir(&ha_dir)?;
     ensure_private_dir(&ha_dir.join("wal"))?;
@@ -756,6 +786,12 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
         if let Err(e) = write_res {
             store.shutdown();
             return Err(e);
+        }
+    }
+    if !recorded {
+        if let Err(e) = write_voter_identity(&ha_dir, &me) {
+            store.shutdown();
+            return Err(err_storage(format!("write HA voter identity: {e}")));
         }
     }
     if seeded.is_some_and(|g| g.pending) {
