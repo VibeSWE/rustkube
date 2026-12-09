@@ -131,6 +131,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+pub mod default_network;
 pub mod kubelet_endpoint;
 
 use kubelet_endpoint::EndpointState;
@@ -171,8 +172,14 @@ options:
   --runtime-socket <PATH>         rustkube-rt API socket (default: /run/rustkube/rt.sock);
                                   run that rustkube-rt with --volume-root <data-dir>/kubelet/pods
                                   (hostPath volumes are passed as pinned SCM_RIGHTS fds)
-  --cni-conf-dir <PATH>           CNI network config dir (default: /etc/cni/net.d)
-  --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin)
+  --cni-conf-dir <PATH>           CNI network config dir (default: /etc/cni/net.d; when it has
+                                  no config and ptp, host-local and portmap are installed, the
+                                  agent writes <data-dir>/cni/net.d/10-rustkube.conflist over the
+                                  Node's spec.podCIDR from the control plane and routes the other
+                                  Nodes' podCIDRs via their InternalIPs: one L2 segment only)
+  --no-default-cni                never write that default CNI config nor its routes
+  --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin, then /usr/libexec/cni
+                                  and /usr/lib/cni for the default config)
   --cluster-dns <IP>[,<IP>…]      cluster DNS Service IP(s) written into ClusterFirst pods'
                                   resolv.conf (upstream kubelet --cluster-dns; repeatable).
                                   Without it ClusterFirst pods fall back to the host's
@@ -375,6 +382,9 @@ pub struct AgentConfig {
     pub labels: BTreeMap<String, String>,
     /// Kubelet runtime.
     pub runtime: AgentRuntime,
+    /// Use the default pod network when the CNI conf dir has no config
+    /// ([`default_network`]; cleared by `--cni-conf-dir` / `--no-default-cni`).
+    pub default_cni: bool,
     /// Rotate at this fraction of the certificate lifetime (`0 < f < 1`).
     pub rotation_fraction: f64,
     /// Requested certificate lifetime (`None`: the signer's maximum).
@@ -407,6 +417,7 @@ impl AgentConfig {
             taints: Vec::new(),
             labels: BTreeMap::new(),
             runtime: AgentRuntime::Fake,
+            default_cni: true,
             rotation_fraction: DEFAULT_ROTATION_FRACTION,
             cert_expiration: None,
             proxy: AgentProxy::Off,
@@ -529,6 +540,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut data_dir = None;
     let mut pod_cidr = None;
     let mut fake = false;
+    let mut no_default_cni = false;
     let mut proxy: Option<bool> = None;
     let mut socket = None;
     let mut cni_conf = None;
@@ -548,6 +560,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "-h" | "--help" => return Ok(AgentCommand::Help),
             "--fake-runtime" => {
                 fake = true;
+                i += 1;
+                continue;
+            }
+            "--no-default-cni" => {
+                no_default_cni = true;
                 i += 1;
                 continue;
             }
@@ -674,6 +691,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 taints,
                 labels,
                 fake,
+                no_default_cni,
                 proxy,
                 socket,
                 cni_conf,
@@ -723,6 +741,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             taints,
             labels,
             fake,
+            no_default_cni,
             proxy,
             socket,
             cni_conf,
@@ -746,6 +765,7 @@ struct CommonFlags {
     taints: Vec<TaintSpec>,
     labels: BTreeMap<String, String>,
     fake: bool,
+    no_default_cni: bool,
     proxy: Option<bool>,
     socket: Option<PathBuf>,
     cni_conf: Option<PathBuf>,
@@ -778,6 +798,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     if let Some(r) = f.resolv_conf {
         cfg.resolv_conf = r;
     }
+    cfg.default_cni = f.cni_conf.is_none() && !f.no_default_cni;
     cfg.runtime = if f.fake {
         AgentRuntime::Fake
     } else {
@@ -2065,6 +2086,7 @@ impl AgentKubelet {
         cfg: &AgentConfig,
         client: RemoteClient,
         kubelet_port: u16,
+        net: Option<&default_network::NetworkPlan>,
     ) -> Result<(Self, NodeRuntime), AgentError> {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
@@ -2115,9 +2137,13 @@ impl AgentKubelet {
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
                 );
                 let volumes = Arc::new(HostVolumeManager::new(&kcfg.root_dir, true));
+                let (conf_dir, bin_dirs) = net.map_or_else(
+                    || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),
+                    |p| (p.conf_dir.clone(), p.bin_dirs.clone()),
+                );
                 let network = Arc::new(CniNetwork::new(CniRuntime::new(CniRuntimeConfig {
-                    conf_dir: cni_conf_dir.clone(),
-                    bin_dirs: vec![cni_bin_dir.clone()],
+                    conf_dir,
+                    bin_dirs,
                     state_dir: cfg.data_dir.join("cni"),
                     ..CniRuntimeConfig::default()
                 })));
@@ -2194,6 +2220,9 @@ pub struct AgentHandle {
     /// The kubelet endpoint task (`None`: no endpoint).
     endpoint: Option<JoinHandle<()>>,
     endpoint_state: watch::Receiver<EndpointState>,
+    /// The default pod network task ([`default_network`]; `None`: a user
+    /// CNI config or the in-memory runtime).
+    network: Option<JoinHandle<()>>,
 }
 
 impl core::fmt::Debug for AgentHandle {
@@ -2306,6 +2335,10 @@ impl AgentHandle {
         if let Some(endpoint) = self.endpoint {
             // Drains the endpoint's connections and streams.
             let _joined = endpoint.await;
+        }
+        if let Some(network) = self.network {
+            // Routes and the conflist stay: running pods keep their network.
+            let _joined = network.await;
         }
         self.kubelet.shutdown().await;
         proxy_error
@@ -2882,7 +2915,9 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
             },
             |a| a.port(),
         );
-    let (kubelet, runtime) = AgentKubelet::build(&cfg, client.clone(), published_port)?;
+    let net = default_network::plan(&cfg);
+    let (kubelet, runtime) =
+        AgentKubelet::build(&cfg, client.clone(), published_port, net.as_ref())?;
     kubelet.start().await?;
     let bg = ShutdownController::new();
     let (endpoint, endpoint_state) = start_endpoint(
@@ -2914,6 +2949,7 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
             return Err(e);
         }
     };
+    let network = default_network::spawn(&cfg, net.as_ref(), &client, bg.signal());
     Ok(AgentHandle {
         node_name: cfg.node_name,
         client,
@@ -2926,6 +2962,7 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         proxy,
         endpoint,
         endpoint_state,
+        network,
     })
 }
 
