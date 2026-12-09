@@ -299,7 +299,7 @@ class ArgsTest(unittest.TestCase):
 
     def test_missing_binary_has_build_hint(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            with self.assertRaisesRegex(tur.GateError, "cargo build --release"):
+            with self.assertRaisesRegex(tur.GateError, "tools/lib/build-rk.sh --default-profile gate"):
                 tur.server_binary(pathlib.Path(d))
 
     def test_check_survives_optimize(self) -> None:

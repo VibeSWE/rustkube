@@ -15,8 +15,9 @@
 # exit-criteria settings, real-server evidence, clean teardown) is a gate PASS;
 # a passing partial / loosened run exits 3 unless --diagnostic is given.
 #
-# Without --bin-dir (or RK_HA_CHAOS_BIN_DIR) the release binary is built first:
-#   cargo build --release --locked -p rustkube-server-single --bin rustkube-server-single
+# Without --bin-dir (or RK_HA_CHAOS_BIN_DIR) the binary is built first with
+#   tools/lib/build-rk.sh --default-profile gate   (RK_BUILD_PROFILE=release for
+#   qualifying/measured runs; gate artifacts land in target/gate/)
 #
 # Before ANY build / preflight step, an existing --report-out is replaced by a
 # provisional FAIL report; when that replacement fails (e.g. ENOSPC) the old file is
@@ -70,14 +71,12 @@ if ! write_fail_report "building" "run in progress (provisional verdict, run.sh)
 fi
 
 if [[ $have_bin_dir -eq 0 && -z "${RK_HA_CHAOS_BIN_DIR:-}" ]]; then
-    if ! (cd "$repo_root" && cargo build --release --locked -p rustkube-server-single \
-        --bin rustkube-server-single); then
-        write_fail_report "build-failed" "release build of rustkube-server-single failed" || true
-        echo "[test-ha-chaos] FAIL: release build failed" >&2
+    if ! bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root"); then
+        write_fail_report "build-failed" "build of rustkube (tools/lib/build-rk.sh) failed" || true
+        echo "[test-ha-chaos] FAIL: build failed" >&2
         exit 1
     fi
-    target_dir="${CARGO_TARGET_DIR:-$repo_root/target}"
-    export RK_HA_CHAOS_BIN_DIR="$target_dir/release"
+    export RK_HA_CHAOS_BIN_DIR="$bin_dir"
 fi
 
 exec python3 "$script_dir/test_ha_chaos.py" "$@"

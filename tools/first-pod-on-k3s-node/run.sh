@@ -30,8 +30,9 @@
 # gate-owned` is a `local-gate-owned-smoke` run: `runtime_survival_verdict`
 # shows the result, `milestone_verdict` is `not-qualifying-local-target`.
 #
-# Without --bin-dir the release binaries are built first (RK_RELEASE_BIN_DIR=<dir>
-# skips the build as well).
+# Without --bin-dir, rustkube is built first with tools/lib/build-rk.sh
+# (RK_BUILD_PROFILE, default gate -> target/gate/; release only for qualifying or
+# measured runs; RK_RELEASE_BIN_DIR=<dir> skips the build as well).
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -51,11 +52,7 @@ fi
 
 bin_dir="${RK_RELEASE_BIN_DIR:-}"
 if [[ -z "$bin_dir" ]]; then
-    echo "==> [first-pod-on-k3s-node] building release binaries" >&2
-    (
-        cd "$repo_root"
-        cargo build --release --locked -p rustkube -p rustkube-server-single -p rustkube-rt -p rustkube-anchor --bins
-    )
-    bin_dir="${CARGO_TARGET_DIR:-$repo_root/target}/release"
+    echo "==> [first-pod-on-k3s-node] building rustkube (tools/lib/build-rk.sh, default profile gate)" >&2
+    bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
 fi
 exec python3 "$harness" --bin-dir "$bin_dir" "$@"

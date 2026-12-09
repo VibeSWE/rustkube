@@ -8,7 +8,9 @@
 # PV binder).
 #
 # Environment knobs:
-#   RK_SERVER_BIN=<path>        Use a pre-built release binary (skips cargo)
+#   RK_SERVER_BIN=<path>        Use a pre-built binary (skips cargo)
+#   RK_BUILD_PROFILE=gate|release  Self-build profile (tools/lib/build-rk.sh; default gate ->
+#                             target/gate/; release only for qualifying/measured runs)
 #   SKEW_HARNESS_CACHE=<dir>    Pinned kubectl cache directory
 #
 # Usage:
@@ -27,14 +29,12 @@ done
 
 server_bin="${RK_SERVER_BIN:-}"
 if [[ -z "$server_bin" ]]; then
-    echo "==> [controllers-workloads] building rustkube-server-single (release)"
-    (cd "$repo_root" && cargo build --locked --release -p rustkube-server-single --bin rustkube-server-single)
-    target_dir=$(cd "$repo_root" && cargo metadata --locked --format-version 1 --no-deps \
-        | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')
-    server_bin="$target_dir/release/rustkube-server-single"
+    echo "==> [controllers-workloads] building rustkube (tools/lib/build-rk.sh, default profile gate)"
+    bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
+    server_bin="$bin_dir/rustkube-server-single"
 fi
 if [[ ! -x "$server_bin" ]]; then
-    echo "ERROR: release binary not found or not executable: ${server_bin}" >&2
+    echo "ERROR: server binary not found or not executable: ${server_bin}" >&2
     exit 1
 fi
 

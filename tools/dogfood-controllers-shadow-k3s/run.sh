@@ -16,8 +16,9 @@
 #   tools/dogfood-controllers-shadow-k3s/run.sh --target-kubeconfig <ro.kubeconfig> [--rustkube <bin>] [--duration 168h]
 # (the run timeout scales with --settle + --duration; the report must prove the full window)
 #
-# Without --bin-dir / --rustkube the release binaries are built first
-# (RK_RELEASE_BIN_DIR=<dir> skips the build as well).
+# Without --bin-dir / --rustkube, rustkube is built first with tools/lib/build-rk.sh
+# (RK_BUILD_PROFILE, default gate -> target/gate/; release only for qualifying or
+# measured runs). RK_RELEASE_BIN_DIR=<dir> skips the build as well.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -41,12 +42,8 @@ fi
 
 bin_dir="${RK_RELEASE_BIN_DIR:-}"
 if [[ -z "$bin_dir" ]]; then
-    echo "==> [dogfood-controllers-shadow-k3s] building release binaries" >&2
-    (
-        cd "$repo_root"
-        cargo build --release --locked -p rustkube -p rustkube-server-single --bins
-    )
-    bin_dir="${CARGO_TARGET_DIR:-$repo_root/target}/release"
+    echo "==> [dogfood-controllers-shadow-k3s] building rustkube (tools/lib/build-rk.sh, default profile gate)" >&2
+    bin_dir=$("$repo_root/tools/lib/build-rk.sh" --default-profile gate --repo-root "$repo_root")
 fi
 
 if (( target )); then

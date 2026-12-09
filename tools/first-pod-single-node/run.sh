@@ -42,7 +42,8 @@
 #       cgroups and processes left.
 #
 # Environment knobs:
-#   RK_PROFILE=release|debug        cargo profile (default: release)
+#   RK_PROFILE=gate|release|debug   build profile (default: gate -> target/gate/; release only
+#                                   for qualifying/measured runs); RK_BUILD_PROFILE overrides it
 #   RK_FIRST_POD_BIN_DIR=<dir>      prebuilt rustkube{,-server-single,-anchor,-rt,-launch}
 #                                   (skips cargo)
 #   BUSYBOX=<path>                  static busybox for the image (default: `command -v busybox`)
@@ -564,17 +565,13 @@ if [[ "$mode" == rootless && -z "${RK_FP_IN_SCOPE:-}" ]]; then
 fi
 
 # ---- binaries ----
-profile="${RK_PROFILE:-release}"
 if [[ -n "${RK_FIRST_POD_BIN_DIR:-}" ]]; then
     BIN=$(cd "$RK_FIRST_POD_BIN_DIR" && pwd)
 else
-    log "building rustkube, rustkube-server-single, rustkube-anchor, rustkube-rt (profile=$profile)"
-    cargo_args=(build --locked -p rustkube -p rustkube-server-single -p rustkube-anchor -p rustkube-rt)
-    [[ "$profile" == release ]] && cargo_args+=(--release)
-    (cd "$repo_root" && cargo "${cargo_args[@]}")
-    target_dir=$(cd "$repo_root" && cargo metadata --format-version 1 --no-deps \
-        | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-    BIN="$target_dir/$([[ "$profile" == release ]] && echo release || echo debug)"
+    # One multicall `rustkube` link; the role names are symlinks to it (tools/lib/build-rk.sh).
+    # Legacy RK_PROFILE (gate|release|debug) is this tool's default; RK_BUILD_PROFILE overrides it.
+    log "building rustkube (tools/lib/build-rk.sh, default profile ${RK_PROFILE:-gate})"
+    BIN=$("$repo_root/tools/lib/build-rk.sh" --default-profile "${RK_PROFILE:-gate}" --repo-root "$repo_root")
 fi
 for b in rustkube rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do
     [[ -x "$BIN/$b" ]] || die "missing binary $BIN/$b"
