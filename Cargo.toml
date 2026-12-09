@@ -521,6 +521,55 @@ codegen-units = 16
 incremental = false
 strip = "symbols"
 
+# Size-first variant of `release` (opt-in; `release` above stays the default and the only
+# qualifying profile for rc cuts, soaks, conformance and benchmarks). Same fat LTO, cgu 1,
+# panic=abort, stripped symbols and unwind tables (crash backtraces) as `release`; trades
+# speed for size via `opt-level = "z"` on every crate, hot kernels included. Build it with
+# the linker hygiene flags: `RELEASE_PROFILE=release-slim scripts/build-release.sh`, binary
+# in target/<triple>/release-slim/. Size/speed A/B: .github/workflows/slim-ab.yml.
+# `inherits` copies the release hot-kernel `opt-level = 3` package tables (see the gate
+# comment above), so each one is overridden here; slim-ab.yml fails if a release hot
+# kernel has no matching `[profile.release-slim.package.<name>]` table.
+[profile.release-slim]
+inherits = "release"
+opt-level = "z"
+
+[profile.release-slim.package.rk-metrics]
+opt-level = "z"
+
+[profile.release-slim.package.rk-meta-soa]
+opt-level = "z"
+
+[profile.release-slim.package.rk-store-api]
+opt-level = "z"
+
+[profile.release-slim.package.rk-mvcc-cacher]
+opt-level = "z"
+
+[profile.release-slim.package.rk-wal]
+opt-level = "z"
+
+[profile.release-slim.package.crc32c]
+opt-level = "z"
+
+[profile.release-slim.package.rk-wire]
+opt-level = "z"
+
+[profile.release-slim.package.rk-authz-eval]
+opt-level = "z"
+
+[profile.release-slim.package.rk-scheduler-core]
+opt-level = "z"
+
+[profile.release-slim.package.rk-cel]
+opt-level = "z"
+
+[profile.release-slim.package.rk-dyndoc]
+opt-level = "z"
+
+[profile.release-slim.package.rk-dns-wire]
+opt-level = "z"
+
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).
 # Leave symbols intact during build so BOLT/objcopy can split debuginfo and strip post-link.
 [profile.release-pgo]

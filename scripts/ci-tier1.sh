@@ -176,6 +176,7 @@ py_cache_dir=$(mktemp -d)
 trap 'rm -rf "$py_cache_dir"' EXIT
 run_step "baseline-harness unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/baseline-harness/test_measure.py
 run_step "quickstart-gate unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/quickstart-gate/test_unit.py
+run_step "slim-ab bench helper unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/slim-ab/test_unit.py
 run_step "e2e-extended unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/e2e-extended/test_unit.py
 run_step "e2e-extended run-upstream-kind.sh syntax check" bash -n tools/e2e-extended/run-upstream-kind.sh
 run_step "build-rk helper unit tests (fake cargo)" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/lib/test_build_rk.py

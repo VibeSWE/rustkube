@@ -1,0 +1,212 @@
+# Size/speed A/B of the opt-in `release-slim` Cargo profile against the shipped `release`
+# profile. Informational only (never a qualifying run): four builds of the single `rustkube`
+# binary with one pinned toolchain, then ONE runner boots each as a fresh single-node server
+# and drives the same API workload (tools/slim-ab/bench.py: interleaved rounds, rotating
+# order), so every variant sees the same hardware.
+#
+#   release            what ships today: `cargo build --profile release`, default linker
+#   release-linked     release + scripts/build-release.sh linker hygiene (lld, ICF, RELR)
+#   release-slim       opt-level "z" everywhere (hot kernels included) + linker hygiene
+#   release-slim-hot3  release-slim, but the release hot kernels kept at opt-level 3
+#
+# Dispatch: gh workflow run slim-ab.yml --ref <branch> [-f rounds=3]
+name: Slim profile size/speed A/B
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "Interleaved benchmark rounds per variant"
+        type: string
+        default: "3"
+  push:
+    branches: ["t3/release-slim*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: slim-ab-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  TOOLCHAIN: "1.100.1"
+  # Same flags scripts/build-release.sh appends on Linux when ld.lld is present.
+  LINK_FLAGS: >-
+    -Ctarget-cpu=x86-64
+    -Clink-arg=-Wl,--gc-sections -Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,--icf=safe
+    -Clink-arg=-Wl,-z,pack-relative-relocs -Clink-arg=-Wl,-z,keep-text-section-prefix
+
+jobs:
+  profile-lint:
+    name: release-slim overrides every release hot kernel
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check [profile.release-slim.package.*] covers [profile.release.package.*]
+        shell: python3 {0}
+        run: |
+          import re, sys
+          text = open("Cargo.toml").read()
+          def pkgs(profile):
+              return set(re.findall(r'^\[profile\.' + re.escape(profile) + r'\.package\.("?)([A-Za-z0-9_-]+)\1\]', text, re.M))
+          rel = {p for _, p in pkgs("release")}
+          slim = {p for _, p in pkgs("release-slim")}
+          missing = sorted(rel - slim)
+          print("release hot kernels:", sorted(rel))
+          if missing:
+              print(f"::error::release-slim inherits opt-level 3 for {missing}; add [profile.release-slim.package.<name>] opt-level = \"z\"")
+              sys.exit(1)
+
+  build:
+    name: Build ${{ matrix.variant }}
+    needs: profile-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [release, release-linked, release-slim, release-slim-hot3]
+    steps:
+      - name: Free runner disk and add swap (fat LTO, codegen-units 1)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo fallocate -l 16G /swapfile-ab && sudo chmod 600 /swapfile-ab
+          sudo mkswap /swapfile-ab >/dev/null && sudo swapon /swapfile-ab
+          free -g; df -h /
+
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.TOOLCHAIN }} and lld
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+          sudo apt-get update -qq && sudo apt-get install -y -qq lld >/dev/null
+          rustc -vV; ld.lld --version
+
+      - name: Build
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          extra=()
+          case "$VARIANT" in
+            release)        profile=release ;;
+            release-linked) profile=release;      export RUSTFLAGS="$LINK_FLAGS" ;;
+            release-slim)   profile=release-slim; export RUSTFLAGS="$LINK_FLAGS" ;;
+            release-slim-hot3)
+              profile=release-slim; export RUSTFLAGS="$LINK_FLAGS"
+              for p in $(sed -n 's/^\[profile\.release\.package\.\([A-Za-z0-9_-]*\)\]$/\1/p' Cargo.toml); do
+                extra+=(--config "profile.release-slim.package.$p.opt-level=3")
+              done ;;
+            *) echo "::error::unknown variant $VARIANT"; exit 1 ;;
+          esac
+          echo "profile=$profile RUSTFLAGS=${RUSTFLAGS:-} extra=${extra[*]:-}"
+          start=$(date +%s)
+          cargo build --locked -v --profile "$profile" "${extra[@]}" -p rustkube --bin rustkube 2> build.log \
+            || { tail -60 build.log; exit 1; }
+          secs=$(( $(date +%s) - start ))
+          mkdir -p out
+          cp "target/$profile/rustkube" "out/rustkube"
+          {
+            echo "variant=$VARIANT"; echo "profile=$profile"; echo "build_secs=$secs"
+            echo "bytes=$(stat -c %s out/rustkube)"; echo "sha256=$(sha256sum out/rustkube | cut -c1-64)"
+            echo "rustc=$(rustc -V)"; echo "commit=$GITHUB_SHA"
+          } | tee out/build.txt
+          size -A out/rustkube | tee out/sections.txt
+
+      - name: Assert the per-crate opt-levels the variant promises
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          lvl() { grep -E "Running \`.*rustc --crate-name $1 " build.log | grep -o 'opt-level=[0-9sz]*' | head -1 | cut -d= -f2; }
+          hot=$(lvl rk_wire); cold=$(lvl rk_apiserver)
+          echo "rk_wire opt-level=$hot  rk_apiserver opt-level=$cold"
+          case "$VARIANT" in
+            release|release-linked) want_hot=3; want_cold=s ;;
+            release-slim)           want_hot=z; want_cold=z ;;
+            release-slim-hot3)      want_hot=3; want_cold=z ;;
+          esac
+          [ "$hot" = "$want_hot" ] && [ "$cold" = "$want_cold" ] \
+            || { echo "::error::$VARIANT expected rk_wire=$want_hot rk_apiserver=$want_cold"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.variant }}
+          path: out/
+          retention-days: 14
+
+  bench:
+    name: Boot + API workload A/B (one runner)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned stock CNI plugins v1.6.2
+        run: |
+          set -euo pipefail
+          CNI_VERSION="v1.6.2"
+          CNI_TARBALL="cni-plugins-linux-amd64-${CNI_VERSION}.tgz"
+          CNI_SHA256="b8e811578fb66023f90d2e238d80cec3bdfca4b44049af74c374d4fae0f9c090"
+          tmp_dir=$(mktemp -d)
+          curl -fsSL -o "${tmp_dir}/${CNI_TARBALL}" \
+            "https://github.com/containernetworking/plugins/releases/download/${CNI_VERSION}/${CNI_TARBALL}"
+          echo "${CNI_SHA256}  ${tmp_dir}/${CNI_TARBALL}" | sha256sum -c -
+          sudo mkdir -p /opt/cni/bin
+          sudo tar -C /opt/cni/bin -xzf "${tmp_dir}/${CNI_TARBALL}"
+          rm -rf "$tmp_dir"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: bins
+
+      - name: Helper unit tests
+        run: python3 -m unittest discover -s tools/slim-ab -p 'test_unit.py' 2>&1 | grep -E '^(Ran|OK|FAILED)'
+
+      - name: Run the A/B
+        env:
+          ROUNDS: ${{ inputs.rounds || '3' }}
+        run: |
+          set -euo pipefail
+          [[ "$ROUNDS" =~ ^[1-9][0-9]?$ ]] || { echo "::error::rounds must be 1..99"; exit 1; }
+          chmod +x bins/*/rustkube
+          args=()
+          for v in release release-linked release-slim release-slim-hot3; do
+            args+=(--bin "$v=$PWD/bins/bin-$v/rustkube")
+          done
+          rc=0
+          sudo python3 tools/slim-ab/bench.py "${args[@]}" --rounds "$ROUNDS" \
+            --out slim-ab-results.json --summary slim-ab-summary.md --logdir slim-ab-logs || rc=$?
+          sudo chown -R "$(id -u):$(id -g)" slim-ab-results.json slim-ab-summary.md slim-ab-logs || true
+          {
+            echo "## Slim profile A/B (${ROUNDS} rounds, commit ${GITHUB_SHA::8})"
+            echo
+            echo "| variant | build s | bytes |"
+            echo "|---|---|---|"
+            for v in release release-linked release-slim release-slim-hot3; do
+              f="bins/bin-$v/build.txt"
+              echo "| $v | $(sed -n 's/^build_secs=//p' "$f") | $(sed -n 's/^bytes=//p' "$f") |"
+            done
+            echo
+            cat slim-ab-summary.md
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: slim-ab-results
+          path: |
+            slim-ab-results.json
+            slim-ab-summary.md
+            slim-ab-logs/
+            bins/*/build.txt
+            bins/*/sections.txt
+          retention-days: 30
