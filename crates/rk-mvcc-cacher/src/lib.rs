@@ -90,12 +90,17 @@ pub struct MvccConfig {
     ///
     /// The bound exists to cap retained historical CoW trees, and every cursor
     /// opened at the same head revision shares one `Arc<Snapshot>`, so admission
-    /// counts distinct pinned revisions, not cursors: any number of cursors may
-    /// join a revision that is already pinned (per-cursor state is the same
-    /// bounded queue a plain watch has). A `watch_list` that would pin a new
+    /// counts distinct pinned revisions here; cursors are bounded separately by
+    /// [`Self::max_watchlist_cursors`]. A `watch_list` that would pin a new
     /// revision beyond this bound fails with a retryable
     /// [`StoreError::Transient`] (`503`) until one revision is released.
     pub max_watchlist_snapshots: usize,
+    /// Maximum WatchList cursors concurrently streaming initial events, across
+    /// all revisions (`0` = unbounded). F-106: each holds per-cursor state (its
+    /// slot and at most one batch of buffered initial entries) until its initial
+    /// stream ends, it fails or it is dropped; past the bound `watch_list` fails
+    /// with a retryable [`StoreError::Transient`] (`503`).
+    pub max_watchlist_cursors: usize,
     /// Minimum age (clock nanoseconds) of a delta before the soft ring budget
     /// (`ring_max_events` / `ring_max_bytes`) may evict it (F-075, `0` = none).
     pub ring_min_age_ns: u64,
@@ -125,6 +130,7 @@ impl Default for MvccConfig {
             pin_capacity: 64,
             pin_ttl_ns: 300 * 1_000_000_000,
             max_watchlist_snapshots: 64,
+            max_watchlist_cursors: 0,
             ring_min_age_ns: 0,
             ring_hard_max_events: 0,
             ring_hard_max_bytes: 0,
@@ -140,7 +146,8 @@ impl MvccConfig {
     /// watch, historical read or `continue` from a revision committed within the
     /// last 75 s never gets `410` while memory stays bounded; 256 `continue` leases.
     /// F-106: history kept alive past the ring by pinned snapshots and queued
-    /// watch events are each bounded at 256 MiB.
+    /// watch events are each bounded at 256 MiB, WatchList initial streams at
+    /// 4096 concurrent cursors.
     #[must_use]
     pub const fn production() -> Self {
         MvccConfig {
@@ -150,6 +157,7 @@ impl MvccConfig {
             pin_capacity: 256,
             pin_ttl_ns: 300 * 1_000_000_000,
             max_watchlist_snapshots: 64,
+            max_watchlist_cursors: 4096,
             ring_min_age_ns: 75 * 1_000_000_000,
             ring_hard_max_events: 1 << 20,
             ring_hard_max_bytes: 512 << 20,

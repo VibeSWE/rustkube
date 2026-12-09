@@ -31,7 +31,8 @@
 //!   At most [`crate::MvccConfig::max_watchlist_snapshots`] distinct snapshot
 //!   *revisions* may be pinned by cursors streaming initial events at once,
 //!   bounding retained historical CoW trees; cursors opened at an already-pinned
-//!   revision share its `Arc<Snapshot>` and are admitted without a new slot.
+//!   revision share its `Arc<Snapshot>` and are admitted without a new slot, up
+//!   to [`crate::MvccConfig::max_watchlist_cursors`] cursors in all (F-106).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
@@ -79,15 +80,22 @@ pub(crate) struct WatchlistPins {
 }
 
 impl WatchlistPins {
-    /// Admit one cursor at `snap`'s revision: joining a pinned revision always
-    /// succeeds (sharing its snapshot); pinning a new one fails once `max`
-    /// distinct revisions are pinned. Returns the cursor's handle on the shared
-    /// snapshot.
+    /// Admit one cursor at `snap`'s revision: refused once `max_cursors`
+    /// cursors stream initial events (`0` = unbounded); joining a pinned
+    /// revision then succeeds (sharing its snapshot); pinning a new one fails
+    /// once `max` distinct revisions are pinned. Returns the cursor's handle on
+    /// the shared snapshot.
     fn try_acquire(
         &mut self,
         snap: &Arc<Snapshot>,
         max: usize,
+        max_cursors: usize,
     ) -> Result<Weak<Snapshot>, StoreError> {
+        if max_cursors != 0 && self.cursors >= max_cursors {
+            return Err(StoreError::Transient(
+                "too many concurrent WatchList cursors",
+            ));
+        }
         let weak = if let Some(p) = self.revs.get_mut(&snap.rev) {
             p.cursors += 1;
             Arc::downgrade(p.snap.get_or_insert_with(|| Arc::clone(snap)))
@@ -752,7 +760,11 @@ impl MvccWatch {
         opts: WatchOptions,
     ) -> Result<Self, StoreError> {
         let rev = snap.rev;
-        let snap = lock(&core.watchlists).try_acquire(snap, core.cfg.max_watchlist_snapshots)?;
+        let snap = lock(&core.watchlists).try_acquire(
+            snap,
+            core.cfg.max_watchlist_snapshots,
+            core.cfg.max_watchlist_cursors,
+        )?;
         let slot = Slot::new(opts, rev, normalize_prefixes(prefixes), &core.watch_bytes);
         let id = lock(&core.hub).register(&slot);
         Ok(MvccWatch {

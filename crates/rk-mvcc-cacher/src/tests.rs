@@ -3526,3 +3526,39 @@ fn f106_watch_buffer_budget_overflows_slow_watchers_without_blocking_writers() {
         matches!(c.try_next().unwrap(), Some(WatchEvent::Modified { entry, .. }) if entry.mod_rev == last)
     );
 }
+
+/// F-106 (Astra rc3): cursors joining one pinned revision are bounded too, not
+/// only distinct revisions; a slot is released when the initial stream ends,
+/// when the cursor fails and when it is dropped.
+#[test]
+fn f106_watch_list_cursors_on_one_revision_are_bounded_and_released() {
+    let s = MvccCacher::with_config(MvccConfig {
+        max_watchlist_cursors: 3,
+        ..MvccConfig::default()
+    });
+    for i in 0..10 {
+        put(&s, &format!("/c/{i}"), "v");
+    }
+    let mut ws: Vec<_> = (0..3).map(|_| s.watch_list(b"/c/").unwrap()).collect();
+    assert_eq!(
+        s.stats().watchlist_snapshot_revisions,
+        1,
+        "one shared revision"
+    );
+    assert_eq!(
+        s.watch_list(b"/c/").unwrap_err(),
+        StoreError::Transient("too many concurrent WatchList cursors")
+    );
+    // Completion releases a slot.
+    assert_eq!(f106_drain_initial(&mut ws[0]), Ok(10));
+    let mut fourth = s.watch_list(b"/c/").unwrap();
+    assert!(s.watch_list(b"/c/").is_err());
+    // So does dropping a cursor mid-stream.
+    drop(ws.pop());
+    let fifth = s.watch_list(b"/c/").unwrap();
+    assert_eq!(s.stats().watchlist_snapshots, 3);
+    assert_eq!(f106_drain_initial(&mut fourth), Ok(10));
+    drop((ws, fifth));
+    assert_eq!(s.stats().watchlist_snapshots, 0);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
+}
