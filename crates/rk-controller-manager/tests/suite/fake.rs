@@ -499,6 +499,8 @@ pub(crate) struct FakeServer {
     write_hooks: Arc<Mutex<Vec<(String, String, WriteHook)>>>,
     /// `(kind key, delay)`: client LISTs of the kind are delayed.
     list_delays: Arc<Mutex<Vec<(String, Duration)>>>,
+    /// Client LISTs carrying a label selector, per kind (F-133).
+    selector_lists: Arc<Mutex<HashMap<String, usize>>>,
     /// `(kind key, name)`: GETs of that object never return.
     hang_gets: Arc<Mutex<Vec<(String, String)>>>,
     /// `(kind key, name, hits)`: GETs of that object answer `500`.
@@ -739,6 +741,7 @@ impl FakeServer {
             named_update_faults: Arc::default(),
             write_hooks: Arc::default(),
             list_delays: Arc::default(),
+            selector_lists: Arc::default(),
             hang_gets: Arc::default(),
             get_faults: Arc::default(),
             hung_gets: Arc::default(),
@@ -802,6 +805,17 @@ impl FakeServer {
                 ks.corrupt.push(name.to_owned());
             }
         });
+    }
+
+    /// Client LISTs of `group/resource` that carried a label selector (the
+    /// informers list without one).
+    pub(crate) fn selector_lists(&self, group: &str, resource: &str) -> usize {
+        self.selector_lists
+            .lock()
+            .unwrap()
+            .get(&gvr_key(group, resource))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Holds every watch event of `group/resource` (open watchers see
@@ -2815,6 +2829,14 @@ impl RkClient for FakeServer {
             .unwrap()
             .insert(ctx.caller_identity().username.clone());
         let key = Self::kind_key(&collection.gvr);
+        if !opts.label_selector.is_empty() {
+            *self
+                .selector_lists
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default() += 1;
+        }
         let paused = {
             let mut p = self.paused_lists.lock().unwrap();
             p.iter()

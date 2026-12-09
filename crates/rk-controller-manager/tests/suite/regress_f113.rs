@@ -126,3 +126,61 @@ async fn f113_lagging_slice_cache_never_duplicates_the_controllers_own_slices() 
     .await;
     stop(h).await;
 }
+
+/// F-133 (Astra rc3, F-113 residual): the tracker's retry limit is no proof
+/// that the cache caught up. With the slice informer stuck behind the
+/// controller's own creates, syncs past the limit must read the Service's
+/// slices from the API server (a label-selected LIST) and never create a
+/// second generated-name slice for an endpoint group from the stale absence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f133_retry_limit_reads_the_server_instead_of_duplicating_slices() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    let h = start(&server, base_config(&[ControllerName::EndpointSlice])).await;
+    server.create_obj(web_pod(1, 3000)).await;
+    server.create_obj(web_pod(2, 3001)).await;
+    server.hold_watch_events(SLICES.0, SLICES.1);
+    server.create_obj(web_service()).await;
+    eventually(&server, NS, "one slice per Pod created", || {
+        published(&server) == (2, 2, 2)
+    })
+    .await;
+
+    // Keep the Service syncing while the cache never shows the creates, well
+    // past the tracker's 12 stale syncs.
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    let mut touch = 0u32;
+    while server.selector_lists(SLICES.0, SLICES.1) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retry limit never led to an authoritative list"
+        );
+        touch += 1;
+        let mut svc = server.get::<Service>(NS, "web").unwrap();
+        svc.metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert("f133/touch".to_owned(), touch.to_string());
+        server.update_obj(svc).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            published(&server),
+            (2, 2, 2),
+            "a stale-cache sync duplicated a slice (touch {touch})"
+        );
+    }
+    consistently(
+        "syncs past the retry limit keep one slice per endpoint group",
+        Duration::from_millis(800),
+        || published(&server) == (2, 2, 2),
+    )
+    .await;
+    server.release_watch_events(SLICES.0, SLICES.1);
+    consistently(
+        "the caught-up cache keeps the two slices",
+        Duration::from_millis(400),
+        || published(&server) == (2, 2, 2),
+    )
+    .await;
+    stop(h).await;
+}
