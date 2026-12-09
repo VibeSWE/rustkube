@@ -28,7 +28,7 @@ IMG_AG=registry.k8s.io/e2e-test-images/agnhost:2.52
 V1=$NET.11; V2=$NET.12; V3=$NET.13; WD=$NET.14; WE=$NET.15; SN=$NET.16
 TOKEN="f104pf.$(openssl rand -hex 8)"
 # Every CHECK line a complete run emits: a run that ends early or skips a check is never a PASS.
-EXPECTED_CHECKS=44
+EXPECTED_CHECKS=45   # 44 + F-153b KUBE_EP_ALL_VOTERS (run branch only)
 FAILS=0
 on() { local n=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "$n" "$@"; }
 API=""   # a voter IP to talk to instead of the kubeconfig's (set while a voter is stopped)
@@ -64,7 +64,7 @@ F153=${F153:-auto}
 if [ "$F153" = auto ]; then
   F153=off; "$B" agent --help 2>/dev/null | grep -q -- '--server <URL>\[,<URL>' && F153=on
 fi
-[ "$F153" = on ] && EXPECTED_CHECKS=$((EXPECTED_CHECKS + 3))
+[ "$F153" = on ] && EXPECTED_CHECKS=$((EXPECTED_CHECKS + 5))   # + F-153b KUBE_EP_DROPS_STOPPED/RESTORED
 step "binary"
 SHA=$(sha256sum "$B" | cut -d' ' -f1)
 # The toolchain that produced THESE bytes (.comment), next to what the workflow says it used.
@@ -127,6 +127,13 @@ for ip in $V1 $V2 $V3; do
 done
 pass_if HA_VOTERS_READY "readyz ok on $ready/3 voters" [ $ready = 3 ]
 [ $ready = 3 ] || { on rkA 'sudo -n tail -n 30 /var/log/rk-server.log'; finish; }
+
+# F-153b: default/kubernetes (Endpoints AND EndpointSlice) lists every live voter.
+ep_ips() { k get endpoints kubernetes -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null | tr ' ' '\n' | sort | xargs; }
+slice_ips() { k get endpointslice kubernetes -o jsonpath='{.endpoints[*].addresses[*]}' 2>/dev/null | tr ' ' '\n' | sort | xargs; }
+ep_is() { local want; want=$(printf '%s\n' "$@" | sort | xargs); [ "$(ep_ips)" = "$want" ] && [ "$(slice_ips)" = "$want" ]; }
+waitfor 30 ep_is $V1 $V2 $V3
+pass_if KUBE_EP_ALL_VOTERS "endpoints=[$(ep_ips)] slice=[$(slice_ips)]" ep_is $V1 $V2 $V3
 
 step "workers rkD (via voter 1; F153=on: then voters 2, 3) and rkE (via voter 2): runtime + agent with NO pod/CNI wiring flags"
 start_worker() {
@@ -317,6 +324,9 @@ if [ "$F153" = on ]; then
   API=$V2
   T0=$(date -u +%s)
   on rkA 'sudo -n pkill -TERM -f "^/usr/local/bin/rustkube server --ha-cluster"'
+  # F-153b: a cleanly stopped voter removes its lease at once (well inside the 15 s TTL).
+  waitfor 12 ep_is $V2 $V3
+  pass_if KUBE_EP_DROPS_STOPPED "$(($(date -u +%s) - T0))s after stop: endpoints=[$(ep_ips)] slice=[$(slice_ips)]" ep_is $V2 $V3
   # Past the node-monitor grace period: a worker that lost its only API server is NotReady by then.
   sleep 75
   renewed_after_stop() {
@@ -335,6 +345,8 @@ if [ "$F153" = on ]; then
   start_voter 1
   v1_back() { readyz_ok "$V1"; }
   waitfor 120 v1_back || echo "WARN: cp-1 not back"
+  waitfor 30 ep_is $V1 $V2 $V3
+  pass_if KUBE_EP_RESTORED "after cp-1 restart: endpoints=[$(ep_ips)] slice=[$(slice_ips)]" ep_is $V1 $V2 $V3
   API=""
 fi
 
