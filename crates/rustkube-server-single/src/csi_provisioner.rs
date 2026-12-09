@@ -24,6 +24,10 @@
 //!   precondition). Only a PV whose `volumeHandle` equals its own name is
 //!   ever deleted through the driver: a forged PV can never delete another
 //!   volume's data. `Retain` keeps the data and the PV (`Released`).
+//! * **resize** ([`resize`]): a bound claim of this node's volume whose
+//!   storage request grew gets `ControllerExpandVolume`, then the PV
+//!   capacity and the claim's resize status (the `external-resizer`'s job
+//!   elsewhere).
 //! * **register**: the node's `CSINode` lists the driver (what the kubelet's
 //!   plugin registration does for external drivers), so the scheduler's
 //!   `VolumeBinding` plugin accepts the node for the driver's classes.
@@ -59,6 +63,8 @@ use rk_csi_node::csi::{AccessModeKind, CapacityRange, VolumeCapability};
 use rk_informer::{
     InformerConfig, OverflowPolicy, SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
 };
+
+pub mod resize;
 
 /// Provisioner names served by the built-in driver.
 pub const PROVISIONERS: [&str; 2] = [DRIVER_NAME, LOCAL_PATH_PROVISIONER];
@@ -175,7 +181,9 @@ pub fn resolve_claim_class<'a>(
 /// The two StorageClasses bootstrapped when the built-in driver is enabled:
 /// [`STORAGE_CLASS_LOCAL_PATH`] (`rancher.io/local-path`, the default class,
 /// exactly like K3s) and [`STORAGE_CLASS_LOCAL_CSI`]
-/// (`local.csi.rustkube.io`); both `Delete` + `WaitForFirstConsumer`.
+/// (`local.csi.rustkube.io`); both `Delete` + `WaitForFirstConsumer`, and
+/// both `allowVolumeExpansion: true` (the driver expands online through
+/// [`resize`]; K3s's own `local-path` class cannot be expanded).
 #[must_use]
 pub fn default_storage_classes() -> [StorageClass; 2] {
     let mk = |name: &str, provisioner: &str, default: bool| {
@@ -194,6 +202,7 @@ pub fn default_storage_classes() -> [StorageClass; 2] {
             provisioner: provisioner.to_owned(),
             reclaim_policy: Some("Delete".to_owned()),
             volume_binding_mode: Some("WaitForFirstConsumer".to_owned()),
+            allow_volume_expansion: Some(true),
             ..StorageClass::default()
         }
     };
@@ -1041,6 +1050,24 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                     }
                 }
                 ClaimDecision::Skip | ClaimDecision::Wait => {}
+            }
+        }
+        let pv_by_name: BTreeMap<&str, &PersistentVolume> = pvs
+            .iter()
+            .map(|v| (v.0.metadata.name.as_str(), &v.0))
+            .collect();
+        for pvc in pvcs {
+            let pvc = &pvc.0;
+            let Some(pv) = pv_by_name.get(pvc.spec.volume_name.as_str()) else {
+                continue;
+            };
+            if resize::decide_resize(pvc, pv, &self.node).is_none() {
+                continue;
+            }
+            let key = format!("resize/{}/{}", pvc.metadata.namespace, pvc.metadata.name);
+            active_keys.insert(key.clone());
+            if self.retries.ready(&key) {
+                Box::pin(self.resize(pvc, &key)).await;
             }
         }
         for pv in pvs {

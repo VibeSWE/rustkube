@@ -313,7 +313,7 @@ fn cases() -> Vec<Case> {
     const V8: &[u8] = b"v8-workload-controllers";
     const V9: &[u8] = b"v9-volume-controllers";
     const V10: &[u8] = b"v10-device-taint-eviction";
-    const LATEST: &[u8] = b"v16-clusterrole-aggregation-controller";
+    const LATEST: &[u8] = b"v17-local-csi-resizer";
     const FUTURE: &[u8] = b"v99-written-by-a-newer-server";
     let r1 = fixture_rules("controller-manager-role.127db85.json");
     let v4 = fixture_rules("controller-manager-role.381ebd1.json");
