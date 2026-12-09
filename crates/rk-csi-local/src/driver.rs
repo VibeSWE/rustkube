@@ -1144,7 +1144,8 @@ impl Inner {
     /// - its path is exactly this driver's own `<storage root>/volumes/<id>`,
     ///   opened beneath the storage root without following symlinks, and
     ///   resolves to itself (a real directory, not a symlink);
-    /// - its [`crate::stamp`] (when present) names this volume id and PV uid;
+    /// - its [`crate::stamp`] is present and names this volume id and PV uid
+    ///   (F-103: an unstamped directory is never adopted automatically);
     /// - it is not another volume's directory, not in a recorded conflict,
     ///   and not released with `Retain`.
     ///
@@ -1158,7 +1159,7 @@ impl Inner {
         use crate::local_path::{
             CTX_CAPACITY, CTX_CLAIM_UID, CTX_PATH, CTX_RESTORED_NODE, CTX_RESTORED_PV_UID,
         };
-        use crate::stamp::{XATTR_PV_UID, XATTR_VOLUME};
+        use crate::stamp::{XATTR_PV_UID, XATTR_VOLUME, XATTR_VOLUME_LEGACY};
         let node_id = &self.config.node_id;
         let pending = |why: String| {
             error::status(
@@ -1198,16 +1199,35 @@ impl Inner {
                 canon.display()
             )));
         }
-        for (name, want) in [(XATTR_VOLUME, id), (XATTR_PV_UID, pv_uid.as_str())] {
-            match crate::stamp::read(fd.as_fd(), name) {
-                Ok(None) => {}
-                Ok(Some(got)) if got == want => {}
-                Ok(Some(got)) => {
+        // F-103: both stamps are required; a missing one leaves the PV
+        // pending for an operator (see `crate::stamp`).
+        for (names, want) in [
+            (&[XATTR_VOLUME, XATTR_VOLUME_LEGACY][..], id),
+            (&[XATTR_PV_UID][..], pv_uid.as_str()),
+        ] {
+            let mut found = None;
+            for name in names {
+                if let Some(got) = crate::stamp::read(fd.as_fd(), name).map_err(&pending)? {
+                    found = Some((*name, got));
+                    break;
+                }
+            }
+            match found {
+                Some((_, got)) if got == want => {}
+                Some((name, got)) => {
                     return Err(pending(format!(
                         "its {name} stamp is {got:?}, not {want:?}"
                     )));
                 }
-                Err(e) => return Err(pending(e)),
+                None => {
+                    let name = names.first().copied().unwrap_or_default();
+                    return Err(pending(format!(
+                        "{} has no {name} stamp; verify its provenance and contents, then \
+                         stamp it: setfattr -n {XATTR_VOLUME} -v {id} and setfattr -n \
+                         {XATTR_PV_UID} -v {pv_uid}",
+                        expected.display()
+                    )));
+                }
             }
         }
         let (identity, fsid) = identity_of_fd(fd.as_fd())?;

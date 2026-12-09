@@ -17,8 +17,11 @@
 #        (`--spawn-runtime`, node f036-node, fresh driver state):
 #        a re-cutover into a NEW data-dir path is refused at mount; on the SAME
 #        path with the directory gone the Pod gets FailedMount and nothing is
-#        created; once the directory is back the driver re-seeds its record and
-#        the Pod mounts and reads the volume's data. Needs rustkube-anchor,
+#        created; with the directory back but unstamped, stamped for another
+#        volume, or substituted by a symlink, it stays FailedMount with no
+#        driver record (F-103); once the operator stamps the verified
+#        directory the driver re-seeds its record and the Pod mounts and reads
+#        the volume's data (digest checked). Needs rustkube-anchor,
 #        rustkube-rt and rustkube-launch in RK_RT_BIN_DIR (default: the
 #        directory of RK_SERVER_BIN), the K3s CNI plugins it unpacked, and a
 #        registry for RK_F084_IMAGE (RK_CNI_BIN_DIR overrides the plugin dir);
@@ -810,6 +813,32 @@ for e in json.load(sys.stdin)["items"]:
     echo "FailedMount: $msg" >&2
     printf '%s' "$msg"
   }
+  # The first FailedMount message for the reader Pod containing $1 and none
+  # of $2.. (earlier refusals of the same Pod stay in its events).
+  failed_mount_with() {
+    local msg=""
+    for _ in $(seq 1 150); do
+      msg="$(kctl_node get events -n default -o json | python3 -c '
+import json, sys
+need, skip = sys.argv[1], sys.argv[2:]
+for e in json.load(sys.stdin)["items"]:
+    m = e.get("message", "")
+    if e["involvedObject"].get("name") == "rk-csi-reader" and e.get("reason") == "FailedMount" \
+            and need in m and not any(x in m for x in skip):
+        print(m); break
+' "$@" || true)"
+      [[ -n "$msg" ]] && break
+      sleep 2
+    done
+    echo "FailedMount: $msg" >&2
+    [[ -n "$msg" ]] || die "($mode) F-103: no FailedMount containing '$1'"
+    check_eq "rk-csi-reader.pending" "$(kctl_node get pod rk-csi-reader -o jsonpath='{.status.phase}')" "Pending"
+    no_record "$RK_DATA"
+  }
+  set_stamp() {
+    python3 -c 'import os, sys; os.setxattr(sys.argv[1], sys.argv[2], sys.argv[3].encode())' "$@" \
+      || die "($mode) F-103 needs user xattrs on $1's filesystem"
+  }
   no_record() {
     if grep -rqs rk-csi-pv "$1/csi-local/state"; then
       die "($mode) F-084: the node driver recorded rk-csi-pv under $1 after a refused mount"
@@ -851,9 +880,27 @@ PY
   test ! -e "$CSI_VOL" || die "($mode) F-084: a refused mount created $CSI_VOL"
   no_record "$RK_DATA"
 
-  # (c) The directory is back: the kubelet's retry re-seeds the record after
-  # verifying it here, and the Pod mounts and reads the volume's data.
+  # (c) F-103 matrix on the same path; each refusal leaves the Pod pending
+  # and writes no record. c1: the directory is back but unstamped (as the
+  # harness created it: like a pre-F-084 volume or one whose xattrs a copy
+  # lost) -> pending until an operator verifies and stamps it.
   mv "$CSI_AWAY" "$CSI_VOL"
+  failed_mount_with "has no user.rustkube.csi-volume stamp"
+  # c2: stamped for another volume.
+  set_stamp "$CSI_VOL" user.rustkube.csi-volume rk-csi-other
+  set_stamp "$CSI_VOL" user.rustkube.csi.pv-uid "$CSI_PV_UID"
+  failed_mount_with 'csi-volume stamp is "rk-csi-other"'
+  # c3: a symlink substituted under the volume root.
+  mv "$CSI_VOL" "$CSI_AWAY"
+  ln -s "$CSI_AWAY" "$CSI_VOL"
+  failed_mount_with "pending node verification" "No such file" "has no " "stamp is"
+  rm "$CSI_VOL"
+  mv "$CSI_AWAY" "$CSI_VOL"
+  # c4: the operator verified the directory and stamps it: re-seeded, the Pod
+  # mounts it and reads the known payload.
+  local DIGEST
+  DIGEST="$(sha256sum <"$CSI_VOL/payload")"
+  set_stamp "$CSI_VOL" user.rustkube.csi-volume rk-csi-pv
   local PHASE=""
   for _ in $(seq 1 150); do
     PHASE="$(kctl_node get pod rk-csi-reader -o jsonpath='{.status.phase}')"
@@ -862,9 +909,10 @@ PY
   done
   check_eq "rk-csi-reader.phase" "$PHASE" "Succeeded"
   check_eq "rk-csi-vol.read-by-pod" "$(cat "$CSI_VOL/from-pod")" "f036-payload-$mode"
+  check_eq "rk-csi-vol.digest" "$(sha256sum <"$CSI_VOL/from-pod")" "$DIGEST"
   grep -rqs rk-csi-pv "$RK_DATA/csi-local/state" || die "($mode) F-084: no driver record after the mount"
   stop_node
-  echo "PASS [$mode]: F-084 new data-dir path refused; same path: dir gone -> FailedMount, nothing created; dir back -> re-seeded, Pod read its data"
+  echo "PASS [$mode]: F-084/F-103 new data-dir path refused; same path: dir gone, unstamped, wrong stamp, symlink -> FailedMount, no record; operator-stamped -> re-seeded, Pod read its data (digest matches)"
 }
 
 if [[ "$K3S_SECRETS_MODE" == "all" ]]; then

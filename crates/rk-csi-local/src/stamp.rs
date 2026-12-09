@@ -9,14 +9,17 @@
 //! when its PV is bound ([`XATTR_PV_UID`]), let it check that the directory
 //! was provisioned for that volume id and PV.
 //!
+//! F-103: the stamp is REQUIRED for an automatic re-seed. Both attributes
+//! must be present and match the volume id and the restored PV uid; a
+//! directory without them (created before F-084, on a filesystem without user
+//! xattrs, or whose attributes were lost in a copy) stays pending until an
+//! operator has verified its provenance and contents and then stamps it
+//! (`setfattr -n <name> -v <value> <dir>`, both attributes; the
+//! `FailedMount` reason names them). rc2 builds wrote the volume id under
+//! [`XATTR_VOLUME_LEGACY`], which is still read.
+//!
 //! The stamp is a consistency check, not authentication: whoever can write
-//! the directory (its Pods too) can change `user.*` attributes. It is
-//! best-effort: a filesystem without user xattrs (e.g. an old tmpfs) gets
-//! no stamp, and volumes created before F-084 have none. For those the
-//! re-seed falls back to the driver's own naming (the directory must be
-//! exactly `<storage root>/volumes/<volume id>`, a real directory) plus the
-//! restored PV uid, which the import checked against the marker's uid
-//! annotation.
+//! the directory (its Pods too) can change `user.*` attributes.
 #![forbid(unsafe_code)]
 
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -24,8 +27,10 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use rk_mount::rustix::fs::{self as rfs, Mode, OFlags, XattrFlags};
 use rk_mount::rustix::io::Errno;
 
-/// Volume id the directory was provisioned for.
-pub const XATTR_VOLUME: &str = "user.rustkube.csi.volume";
+/// Volume id the directory was provisioned for (canonical name).
+pub const XATTR_VOLUME: &str = "user.rustkube.csi-volume";
+/// The name rc2 builds wrote [`XATTR_VOLUME`] under; read, never written.
+pub const XATTR_VOLUME_LEGACY: &str = "user.rustkube.csi.volume";
 /// UID of the PersistentVolume the volume was bound to.
 pub const XATTR_PV_UID: &str = "user.rustkube.csi.pv-uid";
 

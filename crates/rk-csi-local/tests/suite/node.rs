@@ -1059,17 +1059,20 @@ fn f077_provisioned_context_must_name_the_recorded_directory() {
         .unwrap();
 }
 
-/// F-084: a PV `migrate import-snapshot` restored from an
+/// F-084/F-103: a PV `migrate import-snapshot` restored from an
 /// `exported-local-pv` marker is mountable again on its own node after a
 /// re-cutover that wiped the driver's state (same data dir): the driver
-/// re-verifies the directory there and re-seeds the record. Every other case
-/// stays pending (`FAILED_PRECONDITION`) and writes nothing.
+/// re-verifies the directory there, including BOTH stamps, and re-seeds the
+/// record. Every other case (unstamped or half-stamped included) stays
+/// pending (`FAILED_PRECONDITION`) and writes nothing; an operator who has
+/// verified an unstamped directory stamps it, and a later inode swap is
+/// refused.
 #[test]
 fn f084_restored_volume_is_reseeded_only_after_verification_on_its_node() {
     use rk_csi_local::Origin;
     // On the target dir's filesystem (user xattrs), not a possibly old tmpfs.
     let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let (d, [vol, old, link, other, outside]) = f084_volumes(tmp.path());
+    let (d, [vol, old, link, other, outside, half]) = f084_volumes(tmp.path());
     drop(d);
     // Re-cutover on the same data dir: fresh driver state.
     std::fs::remove_dir_all(tmp.path().join("storage/state")).unwrap();
@@ -1108,7 +1111,19 @@ fn f084_restored_volume_is_reseeded_only_after_verification_on_its_node() {
             "stamped for another volume id",
             "pvc-x",
             f084_ctx(&other, "node-a", "uid-pv"),
-            "csi.volume stamp",
+            "csi-volume stamp",
+        ),
+        (
+            "unstamped (pre-F-084 or xattrs lost)",
+            "pvc-old",
+            f084_ctx(&old, "node-a", "uid-old"),
+            "has no user.rustkube.csi-volume stamp",
+        ),
+        (
+            "volume stamp only, no PV uid stamp",
+            "pvc-half",
+            f084_ctx(&half, "node-a", "uid-half"),
+            "has no user.rustkube.csi.pv-uid stamp",
         ),
     ] {
         let e = d
@@ -1138,7 +1153,15 @@ fn f084_restored_volume_is_reseeded_only_after_verification_on_its_node() {
         b"f084-data"
     );
 
-    // The unstamped pre-F-084 volume falls back to the driver's own name.
+    // The operator verified the unstamped volume and stamped it (the
+    // volume id under the rc2 name, still read).
+    f103_stamp(
+        &old,
+        &[
+            (rk_csi_local::stamp::XATTR_VOLUME_LEGACY, "pvc-old"),
+            (rk_csi_local::stamp::XATTR_PV_UID, "uid-old"),
+        ],
+    );
     let staging_old = k.join("globalmount-old");
     std::fs::create_dir_all(&staging_old).unwrap();
     d.node_stage_volume(&stage_req(
@@ -1158,13 +1181,53 @@ fn f084_restored_volume_is_reseeded_only_after_verification_on_its_node() {
     assert_eq!(d.volume("pvc-rs").unwrap().identity, rec.identity);
     assert!(d.volume("pvc-old").is_some());
     assert!(d.volume("pvc-ln").is_none());
+
+    f103_swapped_inode_is_refused(&d, tmp.path(), &vol, &staging);
+    assert_eq!(d.volume("pvc-rs").unwrap().identity, rec.identity);
+}
+
+/// Sets each `(xattr, value)` stamp on `dir`.
+fn f103_stamp(dir: &Path, stamps: &[(&str, &str)]) {
+    let fd = std::fs::File::open(dir).unwrap();
+    for (name, value) in stamps {
+        assert!(rk_csi_local::stamp::write(
+            std::os::fd::AsFd::as_fd(&fd),
+            name,
+            value
+        ));
+    }
+}
+
+/// F-103: a same-name directory swapped in after the re-seed (stamps copied)
+/// is not the recorded inode: staging it is refused.
+fn f103_swapped_inode_is_refused(d: &LocalDriver, tmp: &Path, vol: &Path, staging: &Path) {
+    use rk_csi_local::stamp::{XATTR_PV_UID, XATTR_VOLUME};
+    d.node_unstage_volume(&NodeUnstageVolumeRequest {
+        volume_id: "pvc-rs".into(),
+        staging_target_path: staging.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    std::fs::rename(vol, tmp.join("pvc-rs.moved")).unwrap();
+    std::fs::create_dir(vol).unwrap();
+    f103_stamp(vol, &[(XATTR_VOLUME, "pvc-rs"), (XATTR_PV_UID, "uid-pv")]);
+    let e = d
+        .node_stage_volume(&stage_req(
+            "pvc-rs",
+            staging,
+            &f084_ctx(vol, "node-a", "uid-pv"),
+        ))
+        .unwrap_err();
+    assert!(
+        !d.publications().contains(staging),
+        "swapped inode staged: {e}"
+    );
 }
 
 /// F-084 fixture: a stamped volume `pvc-rs` (bound to PV `uid-pv`), an
 /// unstamped pre-F-084 `pvc-old`, a symlink `pvc-ln` to `pvc-rs`, a `pvc-x`
-/// stamped for `pvc-rs`, and a copy outside the storage root. Returns the
-/// still-open driver and those paths.
-fn f084_volumes(tmp: &Path) -> (LocalDriver, [std::path::PathBuf; 5]) {
+/// stamped for `pvc-rs`, a copy outside the storage root, and `pvc-half`
+/// with only its volume stamp. Returns the still-open driver and those paths.
+fn f084_volumes(tmp: &Path) -> (LocalDriver, [std::path::PathBuf; 6]) {
     use rk_csi_local::local_path::PARAM_CLAIM_UID;
     use rk_csi_local::stamp::{XATTR_PV_UID, XATTR_VOLUME};
     let d = portable(tmp);
@@ -1203,7 +1266,11 @@ fn f084_volumes(tmp: &Path) -> (LocalDriver, [std::path::PathBuf; 5]) {
     // A copy outside the storage root.
     let outside = tmp.join("elsewhere/pvc-rs");
     std::fs::create_dir_all(&outside).unwrap();
-    (d, [vol, old, link, other, outside])
+    // Its volume stamp only (e.g. never bound before the export).
+    let half = vol.with_file_name("pvc-half");
+    std::fs::create_dir(&half).unwrap();
+    f103_stamp(&half, &[(XATTR_VOLUME, "pvc-half")]);
+    (d, [vol, old, link, other, outside, half])
 }
 
 /// F-084: the volume context of a PV restored from an export marker.
