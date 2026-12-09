@@ -4407,41 +4407,11 @@ impl<E: KubeletEnv> Worker<E> {
             let _rm = rt.remove_container(&cfg.id).await.is_err();
             return Ok(false);
         }
-        // F-119: a failed `StartContainer` may only have lost its reply
-        // (adapter receive timeout, runtime restart between commit and
-        // reply). A container the runtime reports running is started: it is
-        // never removed or started again, and — like upstream, which never
-        // re-runs a hook for a failed start — its `postStart` is not run.
-        let mut run_post_start = true;
-        if let Err(e) = rt.start_container(&cfg.id).await {
-            if self.runtime_reports_running(&cfg.id).await {
-                run_post_start = false;
-            } else {
-                let msg = e.detail().to_owned();
-                self.record(
-                    &fp,
-                    EventType::Warning,
-                    reason::FAILED,
-                    &format!("Error: {msg}"),
-                )
-                .await;
-                // Removed without recording `started_image` or clearing any
-                // kill marker: the required restart is retried. A runtime
-                // that started it after all refuses the removal; the next
-                // sync then confirms the start (`confirm_lost_starts`).
-                let _rm = rt.remove_container(&cfg.id).await.is_err();
-                self.st.unconfirmed_starts.insert(
-                    cfg.id.clone(),
-                    UnconfirmedStart {
-                        image: c.image.clone(),
-                        alloc: (!is_ephemeral).then(|| ContainerAlloc::of(&c.resources)),
-                    },
-                );
-                self.set_waiting(c, "RunContainerError", msg);
-                self.retry_container();
-                return Ok(false);
-            }
-        }
+        let Some(run_post_start) =
+            Box::pin(self.start_or_confirm(c, &cfg, &fp, is_ephemeral)).await
+        else {
+            return Ok(false);
+        };
         self.st.unconfirmed_starts.remove(&cfg.id);
         self.st
             .started_image
@@ -4473,6 +4443,54 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(true);
         }
         Box::pin(self.post_start(c, &cfg.id, &fp)).await
+    }
+
+    /// `StartContainer` for `cfg`: `Some(true)` when it started (run
+    /// `postStart`), `None` when it failed (the event, removal attempt,
+    /// unconfirmed-start record, `RunContainerError` and retry are done).
+    ///
+    /// F-119: a failed `StartContainer` may only have lost its reply
+    /// (adapter receive timeout, runtime restart between commit and reply).
+    /// A container the runtime reports running is started (`Some(false)`):
+    /// it is never removed or started again, and — like upstream, which
+    /// never re-runs a hook for a failed start — its `postStart` is not run.
+    async fn start_or_confirm(
+        &mut self,
+        c: &v1::Container,
+        cfg: &ContainerConfig,
+        fp: &str,
+        is_ephemeral: bool,
+    ) -> Option<bool> {
+        let rt = Arc::clone(&self.sh.deps.runtime);
+        let Err(e) = rt.start_container(&cfg.id).await else {
+            return Some(true);
+        };
+        if self.runtime_reports_running(&cfg.id).await {
+            return Some(false);
+        }
+        let msg = e.detail().to_owned();
+        self.record(
+            fp,
+            EventType::Warning,
+            reason::FAILED,
+            &format!("Error: {msg}"),
+        )
+        .await;
+        // Removed without recording `started_image` or clearing any kill
+        // marker: the required restart is retried. A runtime that started it
+        // after all refuses the removal; the next sync then confirms the
+        // start (`confirm_lost_starts`).
+        let _rm = rt.remove_container(&cfg.id).await.is_err();
+        self.st.unconfirmed_starts.insert(
+            cfg.id.clone(),
+            UnconfirmedStart {
+                image: c.image.clone(),
+                alloc: (!is_ephemeral).then(|| ContainerAlloc::of(&c.resources)),
+            },
+        );
+        self.set_waiting(c, "RunContainerError", msg);
+        self.retry_container();
+        None
     }
 
     /// `true` only if the runtime lists container `id` as running (a failed
