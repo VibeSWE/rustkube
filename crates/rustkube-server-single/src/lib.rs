@@ -64,6 +64,7 @@ pub mod log;
 pub mod managed_rt;
 pub mod mvcc_stats;
 pub mod node_graph;
+pub mod node_ipam;
 pub mod node_metrics;
 mod node_proxy;
 pub mod node_role;

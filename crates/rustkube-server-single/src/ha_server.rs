@@ -875,7 +875,7 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         term_tasks.spawn(run_node_controller_with_join(
             fenced.clone(),
             local_name,
-            args.config.pod_cidr,
+            crate::node_ipam::SharedIpam::for_config(&args.config),
             args.config.agent_join.as_ref().map(|j| j.node_lease_grace),
             health,
             None,

@@ -3,11 +3,21 @@
 //! When the agent is on, `--cni-conf-dir` was not given (nor
 //! `--no-default-cni`) and the default conf dir holds no
 //! `*.conflist|*.conf|*.json`, the server writes [`FILE_NAME`] (ptp +
-//! host-local IPAM over `--pod-cidr` + portmap with SNAT: the config the
-//! nightly conformance runs use) into `<data-dir>/cni/net.d` and points the
-//! kubelet there. It never writes to `/etc/cni/net.d`, and only when the
+//! host-local IPAM over the Node's own `spec.podCIDR` block of `--pod-cidr`
+//! ([`crate::node_ipam`]) + portmap with SNAT: the config the nightly
+//! conformance runs use) into `<data-dir>/cni/net.d` and points the kubelet
+//! there. It never writes to `/etc/cni/net.d`, and only when the
 //! [`REQUIRED_PLUGINS`] exist in a plugin dir. A rewrite touches only a file
 //! carrying [`MARKER_KEY`]: a user's file at that path is left alone.
+//!
+//! `rustkube agent` workers follow the same rules ([`plan_dirs`]) and write
+//! the same config once the node controller assigned their podCIDR
+//! ([`crate::node_network`], which also routes peer podCIDRs).
+//!
+//! Host-local keeps its leases under `<data-dir>/cni/ipam/rustkube`
+//! whatever the range: narrowing a pre-IPAM `/16` config to the Node's `/24`
+//! leaves running pods' leases in place (released on teardown), and new
+//! pods get addresses of the new range only.
 
 use std::path::{Path, PathBuf};
 
@@ -49,14 +59,33 @@ pub fn conf_dir(data_dir: &Path) -> PathBuf {
 /// Decides [`Plan`] for `cfg` (reads only the conf and plugin dirs).
 #[must_use]
 pub fn plan(cfg: &ServerConfig) -> Plan {
-    if cfg.disable_agent
-        || !matches!(cfg.runtime, RuntimeMode::Rt { .. })
-        || !cfg.cni.default_config
-        || has_cni_config(&cfg.cni.conf_dir)
-    {
+    if cfg.disable_agent || !matches!(cfg.runtime, RuntimeMode::Rt { .. }) {
         return Plan::Keep;
     }
-    let mut bin_dirs = cfg.cni.bin_dirs.clone();
+    plan_dirs(
+        cfg.cni.default_config,
+        &cfg.cni.conf_dir,
+        &cfg.cni.bin_dirs,
+        &cfg.data_dir,
+    )
+}
+
+/// [`plan`] for any node with a real runtime (the server's own node or a
+/// `rustkube agent` worker): `default_config` is cleared by an explicit
+/// `--cni-conf-dir` or `--no-default-cni`; a config in `conf_dir` wins;
+/// with only the default `bin_dirs`, the [`DISTRO_BIN_DIRS`] are searched
+/// too.
+#[must_use]
+pub fn plan_dirs(
+    default_config: bool,
+    conf_dir: &Path,
+    bin_dirs: &[PathBuf],
+    data_dir: &Path,
+) -> Plan {
+    if !default_config || has_cni_config(conf_dir) {
+        return Plan::Keep;
+    }
+    let mut bin_dirs = bin_dirs.to_vec();
     if bin_dirs == [PathBuf::from(DEFAULT_CNI_BIN_DIR)] {
         bin_dirs.extend(DISTRO_BIN_DIRS.iter().map(PathBuf::from));
     }
@@ -69,17 +98,18 @@ pub fn plan(cfg: &ServerConfig) -> Plan {
     }
     bin_dirs.retain(|d| d.is_dir());
     Plan::Write(CniSettings {
-        conf_dir: conf_dir(&cfg.data_dir),
+        conf_dir: conf_dir(data_dir),
         bin_dirs,
         default_config: true,
     })
 }
 
-/// The default conflist for `cfg` (stable bytes, so an unchanged file is
-/// never rewritten).
+/// The default conflist of the node whose state root is `data_dir`, with
+/// host-local handing out `pod_cidr` (the Node's `spec.podCIDR`; stable
+/// bytes, so an unchanged file is never rewritten).
 #[must_use]
-pub fn render(cfg: &ServerConfig) -> String {
-    let ipam_dir = cfg.data_dir.join("cni").join("ipam");
+pub fn render(data_dir: &Path, pod_cidr: &str) -> String {
+    let ipam_dir = data_dir.join("cni").join("ipam");
     let v = serde_json::json!({
         "cniVersion": "1.0.0",
         "name": "rustkube",
@@ -91,7 +121,7 @@ pub fn render(cfg: &ServerConfig) -> String {
                 "ipam": {
                     "type": "host-local",
                     "dataDir": ipam_dir.display().to_string(),
-                    "ranges": [[{ "subnet": cfg.pod_cidr.to_string() }]],
+                    "ranges": [[{ "subnet": pod_cidr }]],
                     "routes": [{ "dst": "0.0.0.0/0" }],
                 },
             },
@@ -151,22 +181,26 @@ fn write_err(path: &Path, e: &std::io::Error) -> ServerError {
 }
 
 /// The CNI settings the kubelet uses: `cfg.cni`, or the default config's
-/// after writing it ([`plan`] = [`Plan::Write`]).
+/// ([`plan`] = [`Plan::Write`]) after writing it over `pod_cidr`, the
+/// local Node's claimed `spec.podCIDR` (`None`: an existing config there is
+/// reused, none is written).
 ///
 /// # Errors
 /// [`ServerError`] (`env.cni-default-config-unwritable`) when it cannot be written.
-pub fn effective(cfg: &ServerConfig) -> Result<CniSettings, ServerError> {
+pub fn effective(cfg: &ServerConfig, pod_cidr: Option<&str>) -> Result<CniSettings, ServerError> {
     let Plan::Write(settings) = plan(cfg) else {
         return Ok(cfg.cni.clone());
     };
-    let outcome = write_owned(&settings.conf_dir, &render(cfg))?;
+    let Some(pod_cidr) = pod_cidr else {
+        return Ok(settings);
+    };
+    let outcome = write_owned(&settings.conf_dir, &render(&cfg.data_dir, pod_cidr))?;
     crate::log::info(
         "cni",
         "default_config",
         format!(
-            "dir={} outcome={outcome:?} pod_cidr={}",
+            "dir={} outcome={outcome:?} pod_cidr={pod_cidr}",
             crate::log::quote_value(&settings.conf_dir.display().to_string()),
-            cfg.pod_cidr
         ),
     );
     Ok(settings)
@@ -195,7 +229,7 @@ mod tests {
     fn writes_ptp_host_local_portmap_into_data_dir_and_is_idempotent() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
-        let s = effective(&cfg).unwrap_or_else(|e| panic!("effective: {e}"));
+        let s = effective(&cfg, Some("10.244.0.0/24")).unwrap_or_else(|e| panic!("effective: {e}"));
         assert_eq!(s.conf_dir, tmp.path().join("data/cni/net.d"));
         assert_eq!(s.bin_dirs, cfg.cni.bin_dirs);
         let raw = std::fs::read_to_string(s.conf_dir.join(FILE_NAME))
@@ -209,7 +243,7 @@ mod tests {
         assert_eq!(v["plugins"][0]["ipam"]["type"], "host-local");
         assert_eq!(
             v["plugins"][0]["ipam"]["ranges"][0][0]["subnet"],
-            "10.244.0.0/16"
+            "10.244.0.0/24"
         );
         assert_eq!(v["plugins"][1]["type"], "portmap");
         assert_eq!(v["plugins"][1]["snat"], true);
@@ -219,13 +253,16 @@ mod tests {
             write_owned(&s.conf_dir, &raw).ok(),
             Some(WriteOutcome::Unchanged)
         );
-        // A changed --pod-cidr rewrites our own file.
-        let mut cfg2 = cfg.clone();
-        cfg2.pod_cidr = "10.42.0.0/16".parse().unwrap_or_else(|e| panic!("{e}"));
+        // A changed podCIDR (e.g. a pre-IPAM /16) rewrites our own file.
         assert_eq!(
-            write_owned(&s.conf_dir, &render(&cfg2)).ok(),
+            write_owned(&s.conf_dir, &render(&cfg.data_dir, "10.244.0.0/16")).ok(),
             Some(WriteOutcome::Written)
         );
+        // No claimed podCIDR: the existing config is reused, untouched.
+        let again = effective(&cfg, None).unwrap_or_else(|e| panic!("effective: {e}"));
+        assert_eq!(again.conf_dir, s.conf_dir);
+        let kept = std::fs::read_to_string(s.conf_dir.join(FILE_NAME)).unwrap_or_default();
+        assert!(kept.contains("10.244.0.0/16"), "{kept}");
     }
 
     #[test]
@@ -237,7 +274,7 @@ mod tests {
         std::fs::write(dir.join(FILE_NAME), mine).unwrap_or_else(|e| panic!("write: {e}"));
         let cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
         assert_eq!(
-            write_owned(&dir, &render(&cfg)).ok(),
+            write_owned(&dir, &render(&cfg.data_dir, "10.244.0.0/24")).ok(),
             Some(WriteOutcome::Foreign)
         );
         let after = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap_or_default();
@@ -266,6 +303,9 @@ mod tests {
         std::fs::write(cfg.cni.conf_dir.join("87-podman.conflist"), "{}")
             .unwrap_or_else(|e| panic!("write: {e}"));
         assert_eq!(plan(&cfg), Plan::Keep);
-        assert_eq!(effective(&cfg).ok(), Some(cfg.cni.clone()));
+        assert_eq!(
+            effective(&cfg, Some("10.244.0.0/24")).ok(),
+            Some(cfg.cni.clone())
+        );
     }
 }
