@@ -6,13 +6,32 @@
 # `conformance-<sha8>` artifact and the summary is written to the job page. A run here is an
 # ITERATION run (no RC manifest): it never updates conformance/ledger.toml or the gates, and it is
 # not a CNCF submission by itself.
+#
+# mode=certify (manual dispatch only; the weekly schedule never certifies) is the CNCF way instead:
+# a release-profile build with a pinned toolchain, then UNMODIFIED Sonobuoy
+# `run --mode=certified-conformance` (pinned in tools/sonobuoy-quick/versions.json) on a fresh cluster
+# of the same two nodes, via tools/certify/certify-2n.sh. It uploads `cncf-submission-<sha>`:
+# v1.37/rustkube/{PRODUCT.yaml,README.md,e2e.log,junit_01.xml} (the cncf/k8s-conformance PR content),
+# the full Sonobuoy results tarball and evidence, provenance.json, verdict.json and SHA256SUMS, and
+# attests the binary, the submission files and the results tarball with GitHub artifact attestations
+# (check with `gh attestation verify <file> --repo <owner>/<repo>`; check the folder with
+# `python3 tools/certify/certify.py verify <dir>`).
 name: Conformance (two-node)
 
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "iteration = our harness (ginkgo); certify = CNCF certified-conformance via Sonobuoy + submission artifact"
+        type: choice
+        options: [iteration, certify]
+        default: iteration
+      product_version:
+        description: "certify only: PRODUCT.yaml version (empty = 0.0.1+<sha8>)"
+        type: string
+        default: ""
       profile:
-        description: "Cargo profile for the rustkube binary (gate = fast thin-LTO; release = fat LTO, slow)"
+        description: "Cargo profile for the rustkube binary (gate = fast thin-LTO; release = fat LTO, slow; certify always uses release)"
         type: choice
         options: [gate, release]
         default: gate
@@ -57,13 +76,15 @@ jobs:
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build rustkube (${{ inputs.profile || 'gate' }})
+    name: Build rustkube (${{ inputs.mode == 'certify' && 'release' || inputs.profile || 'gate' }})
     needs: preflight
     if: needs.preflight.outputs.ok == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
-      PROFILE: ${{ inputs.profile || 'gate' }}
+      # A certification binary is always the full release profile, built with a pinned toolchain.
+      PROFILE: ${{ inputs.mode == 'certify' && 'release' || inputs.profile || 'gate' }}
+      TOOLCHAIN: ${{ inputs.mode == 'certify' && '1.100.1' || 'stable' }}
     steps:
       - name: Free runner disk
         run: |
@@ -74,7 +95,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
@@ -95,6 +118,10 @@ jobs:
           ( cd "$S"
             for n in rustkube-server-single rustkube rustkube-anchor rustkube-rt rustkube-launch; do echo "$h  $n"; done > SHA256SUMS
             sha256sum -c --quiet SHA256SUMS )
+          # How the binary was built (read by tools/certify for provenance.json and README.md).
+          { echo "rustc=$(rustc -V)"; echo "cargo=$(cargo -V)"; echo "profile=$PROFILE"; echo "commit=$GITHUB_SHA"
+            echo "command=cargo build --locked --profile $PROFILE -p rustkube --bin rustkube"
+            echo "runner=$ImageOS $ImageVersion"; echo "built_utc=$(date -u +%FT%TZ)"; } > "$S/BUILDINFO.txt"
           # upload-artifact does not keep symlinks, so ship a tarball.
           tar -C stage -cJf rk-bin.tar.xz bin
           ls -l "$S" rk-bin.tar.xz
@@ -109,6 +136,7 @@ jobs:
   conformance:
     name: Conformance (2 nspawn nodes)
     needs: build
+    if: inputs.mode != 'certify'
     runs-on: ubuntu-latest
     # nightly-2n.sh caps the main ginkgo run at 225 min plus <= 40 min for the informational re-run.
     timeout-minutes: 345
@@ -178,5 +206,107 @@ jobs:
         with:
           name: conformance-${{ github.sha }}
           path: results/
+          if-no-files-found: warn
+          retention-days: 90
+
+  certify:
+    name: Certify (CNCF certified-conformance, 2 nspawn nodes)
+    needs: build
+    if: inputs.mode == 'certify'
+    runs-on: ubuntu-latest
+    # Sonobuoy certified-conformance runs the specs serially; certify.py waits up to 330 min.
+    timeout-minutes: 355
+    permissions:
+      contents: read
+      id-token: write       # GitHub artifact attestations (Sigstore)
+      attestations: write
+    env:
+      RK_2N_IFACE: host0
+      OUT: ${{ github.workspace }}/certify-out
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          df -h /; nproc; free -g
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: rk-bin-${{ github.sha }}
+
+      - name: Unpack binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/rk"
+          tar -C "$RUNNER_TEMP/rk" -xJf rk-bin.tar.xz
+          cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l && cat BUILDINFO.txt
+
+      - name: Attest the release binary
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ runner.temp }}/rk/bin/rustkube
+
+      - name: Boot the two nspawn nodes (rkA server, rkB agent)
+        env:
+          RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
+        run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
+
+      - name: Certified-conformance run (Sonobuoy, unmodified)
+        id: certify
+        env:
+          PV: ${{ inputs.product_version }}
+        run: |
+          set -uo pipefail
+          [ -n "$PV" ] || PV="0.0.1+${GITHUB_SHA::8}"
+          venue="GitHub-hosted runner ($ImageOS $ImageVersion, $(nproc) vCPU, kernel $(uname -r)): two systemd-nspawn nodes from tools/nightly-conformance/setup-nspawn.sh"
+          bash tools/certify/certify-2n.sh --server-node rkA --agent-node rkB --bin-dir "$RUNNER_TEMP/rk/bin" \
+            --out "$OUT" --sha "$GITHUB_SHA" --product-version "$PV" --venue "$venue"
+          rc=$?
+          echo "certify-2n.sh exit $rc (0 PASS, 1 FAIL, 4 setup, 6 verify mismatch)"
+          [ -s "$OUT/verdict.json" ] && echo "packaged=true" >> "$GITHUB_OUTPUT"
+          exit $rc
+
+      - name: Re-verify the packaged folder
+        if: always() && steps.certify.outputs.packaged == 'true'
+        run: python3 -I -B tools/certify/certify.py verify "$OUT"
+
+      - name: Attest the submission and the Sonobuoy results
+        if: always() && steps.certify.outputs.packaged == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            ${{ env.OUT }}/v1.37/rustkube/*
+            ${{ env.OUT }}/evidence/sonobuoy-results.tar.gz
+            ${{ env.OUT }}/provenance.json
+            ${{ env.OUT }}/verdict.json
+            ${{ env.OUT }}/SHA256SUMS
+
+      - name: Summary
+        if: always()
+        run: |
+          set -u
+          V="$OUT/verdict.json"
+          if [ ! -s "$V" ]; then echo "### Certify: no verdict (setup failed; see the job log)" >> "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          python3 -I - "$V" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          v = json.load(open(sys.argv[1]))
+          c = v.get("counts", {})
+          print(f"### Certify: {v['verdict']}: {c.get('passed', 0)}/{c.get('expected_conformance_specs')} [Conformance] passed, {c.get('failed', 0)} failed")
+          print(f"- Kubernetes {v['kubernetes_version']}; submission folder `{v['submission_dir']}`; PR title `{v['pr_title']}`")
+          print(f"- ready_to_submit: **{v['ready_to_submit']}**" + (f" (fill in tools/certify/product.json: {', '.join(v['product_missing'])})" if v['product_missing'] else ""))
+          for r in v.get("reasons", [])[:20]:
+              print(f"- {r}")
+          print("- Check a download: `python3 tools/certify/certify.py verify <dir>` and `gh attestation verify <file> --repo ${{ github.repository }}`")
+          PY
+
+      - name: Upload the submission and evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cncf-submission-${{ github.sha }}
+          path: ${{ env.OUT }}/
           if-no-files-found: warn
           retention-days: 90
