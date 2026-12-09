@@ -403,6 +403,63 @@ fn clean_host_has_an_empty_plan() {
     assert!(!Step::RemoveFile(pb("/x")).is_housekeeping());
 }
 
+/// The installer's `cleanup` EXIT trap runs under `set -eu`: a false
+/// test as its last command once made every `--binary` install (no
+/// download temp file) exit 1 after a successful install.
+#[test]
+fn install_sh_exit_trap_keeps_a_successful_exit_status() {
+    let installer = include_str!("../../../../install/install.sh");
+    let cleanup = installer
+        .lines()
+        .find(|l| l.starts_with("cleanup()"))
+        .expect("install.sh defines cleanup()");
+    for shell in ["sh", "bash"] {
+        if std::process::Command::new(shell)
+            .args(["-c", "true"])
+            .status()
+            .is_err()
+        {
+            continue;
+        }
+        for with_tmp in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let tmp = dir.path().join("download");
+            let pki = dir.path().join("pki");
+            std::fs::write(&tmp, b"x").unwrap();
+            std::fs::create_dir(&pki).unwrap();
+            let (t, k) = if with_tmp {
+                (tmp.display().to_string(), pki.display().to_string())
+            } else {
+                (String::new(), String::new())
+            };
+            let script =
+                format!("set -eu\nTMP='{t}'\nPKI='{k}'\n{cleanup}\ntrap cleanup EXIT\ntrue\n");
+            let st = std::process::Command::new(shell)
+                .args(["-c", &script])
+                .status()
+                .unwrap();
+            assert!(st.success(), "{shell} (temp files: {with_tmp}): {st}");
+            assert_eq!(tmp.exists(), !with_tmp, "{shell}");
+            assert_eq!(pki.exists(), !with_tmp, "{shell}");
+        }
+    }
+}
+
+#[test]
+fn install_sh_embeds_the_marked_uninstall_wrapper_verbatim() {
+    let wrapper = include_str!("../../../../install/rustkube-uninstall.sh");
+    let installer = include_str!("../../../../install/install.sh");
+    assert!(
+        installer.contains(wrapper),
+        "install.sh drifted from rustkube-uninstall.sh"
+    );
+    assert_eq!(wrapper.lines().nth(1), Some(UNINSTALL_SCRIPT_MARKER));
+    assert!(wrapper.contains("exec \"$BIN\" uninstall --bin \"$BIN\" \"$@\""));
+    // The installer drives the binary's own unit generator.
+    assert!(installer.contains("set -- install-service --bin \"$BIN\""));
+    assert!(installer.contains("--url needs --sha256"));
+}
+
 #[test]
 fn protection_rules() {
     for p in [
