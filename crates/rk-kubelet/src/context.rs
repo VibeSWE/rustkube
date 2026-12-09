@@ -273,8 +273,11 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) registry: PodRegistry,
     /// Admission against node allocatable + in-place resize allocations.
     pub(crate) alloc: crate::allocation::AllocationManager,
-    /// Node-pressure eviction.
+    /// Node-pressure eviction (also carries graceful-node-shutdown kills).
     pub(crate) eviction: crate::eviction::EvictionManager,
+    /// Set once a graceful node shutdown started ([`crate::node_shutdown`]):
+    /// new pods are rejected at admission.
+    pub(crate) node_shutdown: std::sync::atomic::AtomicBool,
     /// `hostUsers: false` ID ranges.
     pub(crate) userns: crate::userns::UserNsManager,
     pub(crate) shutdown: watch::Receiver<bool>,

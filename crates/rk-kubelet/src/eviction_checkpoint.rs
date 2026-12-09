@@ -14,8 +14,9 @@
 //!   worker checks [`EvictionCheckpoint::get`] before admission and before
 //!   `sync_pod`. A pod evicted before a crash between container teardown and
 //!   the terminal `pods/status` write resumes termination directly and writes
-//!   `phase: Failed`, `reason: Evicted`, `DisruptionTarget` — never starting
-//!   new containers under `restartPolicy: Always`.
+//!   `phase: Failed`, `reason: Evicted` (`Terminated` for a graceful node
+//!   shutdown, [`crate::eviction::TerminationCause`]), `DisruptionTarget` —
+//!   never starting new containers under `restartPolicy: Always`.
 //! * **When released:** [`EvictionCheckpoint::release`] removes the pod's
 //!   entry only **after** termination cleanup has completed (containers
 //!   stopped, terminal status written or pod gone from the API, sandbox and
@@ -27,7 +28,7 @@ use std::time::Duration;
 
 use crate::checkpoint::CheckpointDir;
 use crate::error::{ErrorKind, Result, err};
-use crate::eviction::{EvictionRequest, Signal};
+use crate::eviction::{EvictionRequest, TerminationCause};
 
 /// Checkpoint file name inside [`CheckpointDir`].
 pub const EVICTION_FILE: &str = "evicted_pods_state";
@@ -72,17 +73,13 @@ fn unescape_field(s: &str) -> Option<String> {
     Some(out)
 }
 
-fn signal_from_name(name: &str) -> Option<Signal> {
-    Signal::ALL.into_iter().find(|s| s.name() == name)
-}
-
 fn encode(entries: &BTreeMap<String, EvictionRequest>) -> String {
     let mut out = String::from("v1\n");
     for req in entries.values() {
         let line = format!(
             "{}\t{}\t{}\t{}\t{}\n",
             escape_field(&req.uid),
-            req.signal.name(),
+            req.cause.name(),
             req.grace.as_secs(),
             req.grace.subsec_nanos(),
             escape_field(&req.message),
@@ -102,7 +99,7 @@ fn decode(raw: &[u8]) -> Option<BTreeMap<String, EvictionRequest>> {
     for line in lines {
         let mut parts = line.splitn(5, '\t');
         let uid = unescape_field(parts.next()?)?;
-        let signal = signal_from_name(parts.next()?)?;
+        let cause = TerminationCause::from_name(parts.next()?)?;
         let secs: u64 = parts.next()?.parse().ok()?;
         let nanos: u32 = parts.next()?.parse().ok()?;
         if nanos >= 1_000_000_000 || uid.is_empty() {
@@ -113,7 +110,7 @@ fn decode(raw: &[u8]) -> Option<BTreeMap<String, EvictionRequest>> {
             uid: uid.clone(),
             message,
             grace: Duration::new(secs, nanos),
-            signal,
+            cause,
         };
         if out.insert(uid, req).is_some() {
             return None;
@@ -204,14 +201,38 @@ impl EvictionCheckpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::eviction::Signal;
 
     fn req(uid: &str, msg: &str) -> EvictionRequest {
         EvictionRequest {
             uid: uid.to_owned(),
             message: msg.to_owned(),
             grace: Duration::new(5, 250_000_000),
-            signal: Signal::MemoryAvailable,
+            cause: TerminationCause::Pressure(Signal::MemoryAvailable),
         }
+    }
+
+    /// A graceful-node-shutdown decision survives a kubelet restart with its
+    /// cause, next to a node-pressure eviction (same `v1` format: the cause
+    /// column holds `node.shutdown` instead of a signal name).
+    #[test]
+    fn node_shutdown_cause_round_trips() {
+        let dir = Arc::new(CheckpointDir::in_memory());
+        let ckpt = EvictionCheckpoint::new(Arc::clone(&dir)).unwrap();
+        let pressure = req("uid-a", "low memory");
+        let leave = EvictionRequest {
+            uid: "uid-b".to_owned(),
+            message: crate::node_shutdown::NODE_SHUTDOWN_MESSAGE.to_owned(),
+            grace: Duration::from_secs(20),
+            cause: TerminationCause::NodeShutdown,
+        };
+        ckpt.record(&pressure).unwrap();
+        ckpt.record(&leave).unwrap();
+        let raw = String::from_utf8(dir.load(EVICTION_FILE).unwrap().unwrap()).unwrap();
+        assert!(raw.contains("uid-b\tnode.shutdown\t20\t0\t"), "{raw:?}");
+        let reopened = EvictionCheckpoint::new(dir).unwrap();
+        assert_eq!(reopened.get("uid-a"), Some(pressure));
+        assert_eq!(reopened.get("uid-b"), Some(leave));
     }
 
     #[test]
