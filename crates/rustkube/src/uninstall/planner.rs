@@ -1,0 +1,737 @@
+//! The pure half of `rustkube uninstall`: what is RustKube's on a host
+//! ([`Layout`], the protection rules), the host [`Scan`] it is planned from,
+//! and [`plan`], which turns them into ordered [`Step`]s.
+
+use std::net::Ipv4Addr;
+use std::path::{Component, Path, PathBuf};
+
+use crate::service;
+
+/// Names (other than `rustkube`) the binary may be linked under in its dir.
+pub const BIN_ALIASES: [&str; 5] = [
+    "rustkube-server-single",
+    "rustkube-anchor",
+    "rustkube-rt",
+    "rustkube-launch",
+    "rustkube-ctl",
+];
+
+/// The uninstall wrapper script `install.sh` puts next to the binary.
+pub const UNINSTALL_SCRIPT: &str = "rustkube-uninstall.sh";
+/// Line that marks [`UNINSTALL_SCRIPT`] as ours (only then is it removed).
+pub const UNINSTALL_SCRIPT_MARKER: &str = "# rustkube-uninstall.sh: installed by RustKube";
+
+/// nf_tables tables RustKube creates are all named with this prefix
+/// (`inet rustkube_proxy`, `inet rustkube_netpol`, `ip rustkube_podnet`).
+pub const NFT_TABLE_PREFIX: &str = "rustkube_";
+/// RustKube's tables as `(family, name)`, used when no `nft` CLI exists:
+/// the `inet` ones are probed over netlink, the others (which RustKube's
+/// netlink client cannot list) are deleted unconditionally (idempotent).
+pub const KNOWN_NFT_TABLES: [(&str, &str); 3] = [
+    ("inet", "rustkube_proxy"),
+    ("inet", "rustkube_netpol"),
+    ("ip", "rustkube_podnet"),
+];
+/// `rtm_protocol` of the host-gw pod network routes (`ip route … proto
+/// 82`): only routes carrying it are ever deleted.
+pub const OWNED_ROUTE_PROTOCOL: u8 = rustkube_server_single::node_network::RTPROT_RUSTKUBE;
+
+/// Name of RustKube's default CNI network (the conflist's `name`): the CNI
+/// `portmap` plugin tags its hostport rules with `dnat name: "<network>"`.
+pub const CNI_NETWORK: &str = "rustkube";
+/// Per-mapping chains `portmap` creates (`CNI-DN-<hash>`, older `CNI-SN-`).
+pub const HOSTPORT_CHAIN_PREFIXES: [&str; 2] = ["CNI-DN-", "CNI-SN-"];
+
+/// Leftover CNI `portmap` hostport rules of [`CNI_NETWORK`] in the `nat`
+/// table of one iptables backend (a pod killed without a CNI `DEL`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HostportRules {
+    /// `iptables`, `ip6tables`, `iptables-nft`, `iptables-legacy`, …: the
+    /// `<tool>-save` / `<tool>-restore` pair of that backend.
+    pub tool: String,
+    /// `-A <chain> …` lines (as `<tool>-save` prints them) tagged with our
+    /// network, outside [`Self::chains`].
+    pub rules: Vec<String>,
+    /// Per-mapping chains (flushed, then deleted) that our rules jump to
+    /// or that hold our rules.
+    pub chains: Vec<String>,
+}
+
+impl HostportRules {
+    /// The `<tool>-restore --noflush` input that deletes exactly these.
+    #[must_use]
+    pub fn restore_script(&self) -> String {
+        let mut s = String::from("*nat\n");
+        for r in &self.rules {
+            if let Some(rest) = r.strip_prefix("-A ") {
+                s.push_str("-D ");
+                s.push_str(rest);
+                s.push('\n');
+            }
+        }
+        for flag in ["-F", "-X"] {
+            for c in &self.chains {
+                s.push_str(flag);
+                s.push(' ');
+                s.push_str(c);
+                s.push('\n');
+            }
+        }
+        s.push_str("COMMIT\n");
+        s
+    }
+
+    /// Nothing to delete.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.chains.is_empty()
+    }
+}
+
+/// The hostport rules of CNI network `network` in a `<tool>-save` dump
+/// (`nat` table only). A rule is ours only when its comment carries
+/// `name: "<network>"` (the closing quote included, so `rustkube-x` never
+/// matches); K3s / flannel (`cbr0`) and every other network are ignored.
+#[must_use]
+pub fn parse_hostport(tool: &str, save: &str, network: &str) -> HostportRules {
+    let tags = [
+        format!("name: \\\"{network}\\\""),
+        format!("name: \"{network}\""),
+    ];
+    let is_chain = |c: &str| HOSTPORT_CHAIN_PREFIXES.iter().any(|p| c.starts_with(p));
+    let mut ours: Vec<(&str, &str)> = Vec::new();
+    let mut in_nat = false;
+    for line in save.lines() {
+        if let Some(table) = line.strip_prefix('*') {
+            in_nat = table.trim() == "nat";
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("-A ") else {
+            continue;
+        };
+        if !in_nat || !tags.iter().any(|t| line.contains(t.as_str())) {
+            continue;
+        }
+        if let Some(chain) = rest.split_whitespace().next() {
+            ours.push((chain, line));
+        }
+    }
+    let mut chains: Vec<String> = Vec::new();
+    for (chain, line) in &ours {
+        let target = line
+            .split_whitespace()
+            .skip_while(|w| *w != "-j" && *w != "-g")
+            .nth(1);
+        for c in [Some(*chain), target].into_iter().flatten() {
+            if is_chain(c) && !chains.iter().any(|x| x.as_str() == c) {
+                chains.push(c.to_owned());
+            }
+        }
+    }
+    let rules = ours
+        .iter()
+        .filter(|(chain, _)| !chains.iter().any(|c| c.as_str() == *chain))
+        .map(|(_, line)| (*line).to_owned())
+        .collect();
+    HostportRules {
+        tool: tool.to_owned(),
+        rules,
+        chains,
+    }
+}
+
+/// The cgroup v2 mount.
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// Name prefix of a server-owned runtime cgroup subtree.
+pub const OWNED_CGROUP_PREFIX: &str = "rk-managed-";
+
+/// Paths no plan ever removes, unmounts or writes below (K3s and shared
+/// system state). A path equal to one of these, or below one, is protected.
+pub const PROTECTED_TREES: [&str; 9] = [
+    "/var/lib/rancher",
+    "/etc/rancher",
+    "/run/k3s",
+    "/run/flannel",
+    "/var/lib/kubelet",
+    "/var/lib/cni",
+    "/etc/cni",
+    "/opt/cni",
+    "/var/lib/rook",
+];
+
+/// System directories that are never removed themselves (their RustKube
+/// children may be).
+pub const SYSTEM_DIRS: [&str; 22] = [
+    "/",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/home",
+    "/lib",
+    "/opt",
+    "/proc",
+    "/root",
+    "/run",
+    "/sbin",
+    "/srv",
+    "/sys",
+    "/sys/fs/bpf",
+    "/sys/fs/cgroup",
+    "/tmp",
+    "/usr",
+    "/usr/local",
+    "/usr/local/bin",
+    "/var",
+    "/var/lib",
+];
+
+/// What to uninstall from, as installed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Layout {
+    /// The installed `rustkube` binary.
+    pub bin: PathBuf,
+    /// systemd system unit directory.
+    pub unit_dir: PathBuf,
+    /// `/etc/rustkube` (config.yaml, join token, env file).
+    pub etc_dir: PathBuf,
+    /// Server and agent data dirs.
+    pub data_dirs: Vec<PathBuf>,
+    /// Runtime run dirs (`rt.sock`'s directory).
+    pub run_dirs: Vec<PathBuf>,
+    /// Runtime cgroup parents (`--rt-cgroup-parent`, agent `--cgroup-parent`).
+    pub cgroup_parents: Vec<PathBuf>,
+    /// Socket-LB bpffs pin roots (`--proxy-bpf-pin-root`).
+    pub bpf_pin_roots: Vec<PathBuf>,
+}
+
+impl Layout {
+    /// The default install: `/usr/local/bin/rustkube`, `/etc/rustkube`,
+    /// `/var/lib/rustkube` + `/var/lib/rustkube-agent`, `/run/rustkube`,
+    /// `/sys/fs/cgroup/rustkube`, `/sys/fs/bpf/rustkube-proxy`.
+    #[must_use]
+    pub fn defaults() -> Self {
+        Self {
+            bin: PathBuf::from(service::DEFAULT_BIN),
+            unit_dir: PathBuf::from(service::DEFAULT_UNIT_DIR),
+            etc_dir: PathBuf::from(service::ETC_DIR),
+            data_dirs: vec![
+                PathBuf::from(rustkube_server_single::config::DEFAULT_DATA_DIR),
+                PathBuf::from(service::AGENT_DATA_DIR),
+            ],
+            run_dirs: vec![PathBuf::from(service::RUN_DIR)],
+            cgroup_parents: vec![PathBuf::from(
+                rustkube_server_single::config::DEFAULT_RT_CGROUP_PARENT,
+            )],
+            bpf_pin_roots: vec![PathBuf::from(
+                rk_proxy::rk_proxy_ebpf::desired::DEFAULT_PIN_ROOT,
+            )],
+        }
+    }
+
+    /// Adds the paths of the server configuration this host would run with
+    /// (`/etc/rustkube/config.yaml` / `RUSTKUBE_CONFIG`), if it parses.
+    ///
+    /// # Errors
+    /// The parse error text (the defaults still apply).
+    pub fn add_server_config(&mut self) -> Result<(), String> {
+        use rustkube_server_single::cli::{Command, parse_args};
+        let cfg = match parse_args(["server"]) {
+            Ok(Command::RunSingleNode(cfg) | Command::ResealEncryptionMarker(cfg)) => cfg,
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(e.message().to_owned()),
+        };
+        push_unique(&mut self.data_dirs, cfg.data_dir.clone());
+        if let rustkube_server_single::RuntimeMode::Rt { socket } = &cfg.runtime {
+            if let Some(dir) = socket.parent().filter(|d| d.is_absolute()) {
+                push_unique(&mut self.run_dirs, dir.to_path_buf());
+            }
+        }
+        if let Some(m) = &cfg.managed_runtime {
+            push_unique(&mut self.cgroup_parents, m.cgroup_parent.clone());
+        }
+        if let Some(p) = &cfg.external_rt_cgroup_parent {
+            push_unique(&mut self.cgroup_parents, p.clone());
+        }
+        push_unique(&mut self.bpf_pin_roots, cfg.proxy_bpf_pin_root.clone());
+        Ok(())
+    }
+
+    /// The directory of [`Self::bin`].
+    #[must_use]
+    pub fn bin_dir(&self) -> &Path {
+        self.bin.parent().unwrap_or_else(|| Path::new("/"))
+    }
+}
+
+fn push_unique(v: &mut Vec<PathBuf>, p: PathBuf) {
+    if !v.contains(&p) {
+        v.push(p);
+    }
+}
+
+/// `uninstall` options.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Options {
+    /// Keep the data dirs and `/etc/rustkube`.
+    pub keep_data: bool,
+}
+
+/// One CNI attachment RustKube's journals record.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CniAttachment {
+    /// The journal (`<data-dir>/cni/results`).
+    pub state_dir: PathBuf,
+    /// CNI network name.
+    pub network: String,
+    /// `CNI_CONTAINERID`.
+    pub container_id: String,
+    /// Sandbox interface name.
+    pub ifname: String,
+    /// Host-side interfaces of its cached result (e.g. the ptp veth).
+    pub host_ifaces: Vec<String>,
+}
+
+/// One uninstall action.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Step {
+    /// `systemctl stop UNIT`.
+    StopUnit(String),
+    /// `systemctl disable UNIT`.
+    DisableUnit(String),
+    /// `SIGTERM` (then `SIGKILL`) every process running this executable.
+    StopProcesses {
+        /// The executable.
+        exe: PathBuf,
+        /// PIDs seen by the scan (the executor looks again).
+        pids: Vec<u32>,
+    },
+    /// Write `1` to `cgroup.kill` (whole subtree) and wait until empty.
+    KillCgroup(PathBuf),
+    /// CNI `DEL` replaying the journaled config and result.
+    CniDel(CniAttachment),
+    /// Delete leftover `portmap` hostport rules / chains of [`CNI_NETWORK`]
+    /// (re-read right before, so a CNI `DEL` that already removed them is
+    /// not an error).
+    DeleteHostportRules(HostportRules),
+    /// Lazy (`MNT_DETACH`) unmount of one mount point.
+    Unmount(PathBuf),
+    /// `rmdir` of one cgroup (children first).
+    RemoveCgroup(PathBuf),
+    /// Delete a host network interface.
+    DeleteLink(String),
+    /// Delete a main-table IPv4 route tagged [`OWNED_ROUTE_PROTOCOL`].
+    DeleteRoute {
+        /// Destination network.
+        dst: std::net::Ipv4Addr,
+        /// Destination prefix length.
+        prefix: u8,
+    },
+    /// Delete an nf_tables table.
+    DeleteNftTable {
+        /// Family (`inet`, `ip`, `ip6`, …).
+        family: String,
+        /// Table name.
+        name: String,
+    },
+    /// Remove a directory tree (same filesystem only, nothing mounted below).
+    RemoveTree(PathBuf),
+    /// Remove one file or symlink.
+    RemoveFile(PathBuf),
+    /// `systemctl daemon-reload`.
+    DaemonReload,
+}
+
+impl Step {
+    /// Short action name (`-o json` `action`).
+    #[must_use]
+    pub const fn action(&self) -> &'static str {
+        match self {
+            Self::StopUnit(_) => "stop-unit",
+            Self::DisableUnit(_) => "disable-unit",
+            Self::StopProcesses { .. } => "stop-processes",
+            Self::KillCgroup(_) => "kill-cgroup",
+            Self::CniDel(_) => "cni-del",
+            Self::DeleteHostportRules(_) => "delete-hostport-rules",
+            Self::Unmount(_) => "unmount",
+            Self::RemoveCgroup(_) => "remove-cgroup",
+            Self::DeleteLink(_) => "delete-link",
+            Self::DeleteRoute { .. } => "delete-route",
+            Self::DeleteNftTable { .. } => "delete-nft-table",
+            Self::RemoveTree(_) => "remove-tree",
+            Self::RemoveFile(_) => "remove-file",
+            Self::DaemonReload => "daemon-reload",
+        }
+    }
+
+    /// What it acts on (`-o json` `target`).
+    #[must_use]
+    pub fn target(&self) -> String {
+        match self {
+            Self::StopUnit(u) | Self::DisableUnit(u) | Self::DeleteLink(u) => u.clone(),
+            Self::StopProcesses { exe, pids } if pids.is_empty() => {
+                format!("{} (any left after the unit stop)", exe.display())
+            }
+            Self::StopProcesses { exe, pids } => {
+                let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
+                format!("{} (pids {})", exe.display(), pids.join(","))
+            }
+            Self::KillCgroup(p)
+            | Self::Unmount(p)
+            | Self::RemoveCgroup(p)
+            | Self::RemoveTree(p)
+            | Self::RemoveFile(p) => p.display().to_string(),
+            Self::DeleteHostportRules(h) => format!(
+                "{} nat: {} rule(s), chains [{}]",
+                h.tool,
+                h.rules.len(),
+                h.chains.join(",")
+            ),
+            Self::CniDel(a) => format!(
+                "{}/{}/{} ({})",
+                a.network,
+                a.container_id,
+                a.ifname,
+                a.state_dir.display()
+            ),
+            Self::DeleteRoute { dst, prefix } => {
+                format!("{dst}/{prefix} proto {OWNED_ROUTE_PROTOCOL}")
+            }
+            Self::DeleteNftTable { family, name } => format!("{family} {name}"),
+            Self::DaemonReload => "systemd".to_owned(),
+        }
+    }
+
+    /// `true` for steps that only matter when something else is removed
+    /// (not "left behind" on their own).
+    #[must_use]
+    pub const fn is_housekeeping(&self) -> bool {
+        matches!(self, Self::DaemonReload)
+    }
+}
+
+/// Something deliberately not removed, and why.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Kept {
+    /// The path / object.
+    pub what: String,
+    /// Why it stays.
+    pub why: String,
+}
+
+/// The ordered uninstall plan.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Plan {
+    /// Steps in execution order.
+    pub steps: Vec<Step>,
+    /// Things left on purpose.
+    pub kept: Vec<Kept>,
+}
+
+/// `true` when `p` is absolute and has no `.` / `..` components.
+#[must_use]
+pub fn is_normalized_absolute(p: &Path) -> bool {
+    p.is_absolute()
+        && p.components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
+
+/// Why `p` must never be removed or unmounted, if it must not.
+#[must_use]
+pub fn protected(p: &Path) -> Option<&'static str> {
+    if !is_normalized_absolute(p) {
+        return Some("not a normalized absolute path");
+    }
+    if PROTECTED_TREES.iter().any(|t| p.starts_with(t)) {
+        return Some("K3s / shared Kubernetes state: never touched by rustkube uninstall");
+    }
+    if SYSTEM_DIRS.iter().any(|d| p == Path::new(d)) {
+        return Some("system directory");
+    }
+    None
+}
+
+/// The cgroups under `parent` that are RustKube's to kill and remove:
+/// `parent` itself when its name starts with `rustkube`, else only its
+/// direct [`OWNED_CGROUP_PREFIX`] children (a shared parent is never
+/// killed). `existing` lists every cgroup dir the scan found.
+fn owned_cgroup_roots<'a>(parent: &Path, existing: &'a [PathBuf]) -> Vec<&'a PathBuf> {
+    let parent_owned = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("rustkube"));
+    existing
+        .iter()
+        .filter(|c| {
+            if parent_owned {
+                c.as_path() == parent
+            } else {
+                c.parent() == Some(parent)
+                    && c.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(OWNED_CGROUP_PREFIX))
+            }
+        })
+        .collect()
+}
+
+/// Number of path components (depth) for deepest-first ordering.
+fn depth(p: &Path) -> usize {
+    p.components().count()
+}
+
+/// Builds the ordered uninstall plan (pure; see the module docs for the
+/// order and the safety rules).
+#[must_use]
+pub fn plan(layout: &Layout, scan: &Scan, opts: Options) -> Plan {
+    let mut p = Plan::default();
+    plan_units_and_processes(layout, scan, &mut p);
+    plan_runtime(layout, scan, &mut p);
+    plan_files(layout, scan, opts, &mut p);
+    p
+}
+
+fn plan_units_and_processes(layout: &Layout, scan: &Scan, p: &mut Plan) {
+    // Agent before its runtime; the server alone.
+    for unit in service::ALL_UNITS {
+        let installed = scan.unit_files.iter().any(|u| u == unit);
+        let active = scan.active_units.iter().any(|u| u == unit);
+        if active || installed {
+            p.steps.push(Step::StopUnit(unit.to_owned()));
+        }
+        if installed {
+            p.steps.push(Step::DisableUnit(unit.to_owned()));
+        }
+    }
+    // The full stop (`--stop-runtime-on-exit` semantics): a unit stop of a
+    // detach-adopt binary (`KillMode=process`) leaves the anchor / rt (and
+    // with them every pod) running, so whatever still runs this executable
+    // after the unit stops is stopped here, then the cgroup kill below takes
+    // every pod. With `KillMode=control-group` this finds nothing.
+    let stops_a_unit = p.steps.iter().any(|s| matches!(s, Step::StopUnit(_)));
+    if stops_a_unit || !scan.stray_pids.is_empty() {
+        p.steps.push(Step::StopProcesses {
+            exe: layout.bin.clone(),
+            pids: scan.stray_pids.clone(),
+        });
+    }
+}
+
+fn plan_runtime(layout: &Layout, scan: &Scan, p: &mut Plan) {
+    // Every pod / container: kill the owned cgroup subtrees.
+    let mut owned_roots: Vec<&PathBuf> = Vec::new();
+    for parent in &layout.cgroup_parents {
+        let refused = if !parent.starts_with(CGROUP_ROOT) {
+            Some("not below /sys/fs/cgroup")
+        } else if parent == Path::new(CGROUP_ROOT) {
+            Some("the cgroup root is never killed")
+        } else {
+            protected(parent)
+        };
+        if let Some(why) = refused {
+            p.kept.push(Kept {
+                what: parent.display().to_string(),
+                why: why.to_owned(),
+            });
+            continue;
+        }
+        for root in owned_cgroup_roots(parent, &scan.cgroups) {
+            if !owned_roots.contains(&root) {
+                owned_roots.push(root);
+                p.steps.push(Step::KillCgroup(root.clone()));
+            }
+        }
+    }
+    // CNI teardown by the plugins themselves, while netns pins still exist.
+    for a in &scan.cni {
+        p.steps.push(Step::CniDel(a.clone()));
+    }
+    // Hostport rules a pod killed without a `DEL` left behind (portmap only
+    // removes them on `DEL`), tagged with our network's name.
+    for h in &scan.hostport {
+        if !h.is_empty() {
+            p.steps.push(Step::DeleteHostportRules(h.clone()));
+        }
+    }
+    // Mounts strictly below the data / run dirs, deepest first; stacked
+    // mounts on one path are unmounted once per layer (last mounted first).
+    let roots: Vec<&PathBuf> = layout.data_dirs.iter().chain(&layout.run_dirs).collect();
+    let mut mounts: Vec<(usize, &PathBuf)> =
+        scan.mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                roots.iter().any(|r| {
+                    m.starts_with(r) && m.as_path() != r.as_path() && protected(r).is_none()
+                }) && protected(m).is_none()
+            })
+            .collect();
+    mounts.sort_by(|(ia, a), (ib, b)| depth(b).cmp(&depth(a)).then(ib.cmp(ia)));
+    for (_, m) in mounts {
+        p.steps.push(Step::Unmount(m.clone()));
+    }
+    // Cgroup dirs of the owned subtrees, children first.
+    let mut cgs: Vec<&PathBuf> = scan
+        .cgroups
+        .iter()
+        .filter(|c| owned_roots.iter().any(|r| c.starts_with(r)))
+        .collect();
+    cgs.sort_by_key(|c| std::cmp::Reverse(depth(c)));
+    for c in cgs {
+        p.steps.push(Step::RemoveCgroup(c.clone()));
+    }
+    // Host interfaces our journals name and that still exist.
+    let mut links: Vec<&String> = scan
+        .cni
+        .iter()
+        .flat_map(|a| &a.host_ifaces)
+        .filter(|l| scan.links.contains(l))
+        .collect();
+    links.sort();
+    links.dedup();
+    for l in links {
+        p.steps.push(Step::DeleteLink(l.clone()));
+    }
+    // Host-gw pod network routes (the scan keeps only our protocol's).
+    let mut routes = scan.owned_routes.clone();
+    routes.sort_unstable();
+    routes.dedup();
+    for (dst, prefix) in routes {
+        p.steps.push(Step::DeleteRoute { dst, prefix });
+    }
+    let mut tables: Vec<&(String, String)> = Vec::new();
+    for t in scan.nft_tables.iter().chain(&scan.nft_unprobed) {
+        if t.1.starts_with(NFT_TABLE_PREFIX) && !tables.contains(&t) {
+            tables.push(t);
+        }
+    }
+    for (family, name) in tables {
+        p.steps.push(Step::DeleteNftTable {
+            family: family.clone(),
+            name: name.clone(),
+        });
+    }
+}
+
+fn plan_files(layout: &Layout, scan: &Scan, opts: Options, p: &mut Plan) {
+    let exists = |q: &Path| scan.existing.iter().any(|e| e == q);
+    let mut trees: Vec<&PathBuf> = layout
+        .bpf_pin_roots
+        .iter()
+        .chain(&layout.run_dirs)
+        .collect();
+    if opts.keep_data {
+        for d in layout.data_dirs.iter().chain([&layout.etc_dir]) {
+            if exists(d) {
+                p.kept.push(Kept {
+                    what: d.display().to_string(),
+                    why: "--keep-data".to_owned(),
+                });
+            }
+        }
+    } else {
+        let defaults = Layout::defaults().data_dirs;
+        for d in &layout.data_dirs {
+            // A configured (non-default) data dir is removed only when it
+            // holds RustKube state: a typo'd `data-dir: /home/me` never is.
+            if defaults.contains(d) || scan.data_dirs_with_state.contains(d) {
+                trees.push(d);
+            } else if exists(d) {
+                p.kept.push(Kept {
+                    what: d.display().to_string(),
+                    why: "configured data dir without RustKube state (no pki/ or store/)"
+                        .to_owned(),
+                });
+            }
+        }
+        trees.push(&layout.etc_dir);
+    }
+    for t in trees {
+        if !exists(t) {
+            continue;
+        }
+        match protected(t) {
+            Some(why) => p.kept.push(Kept {
+                what: t.display().to_string(),
+                why: why.to_owned(),
+            }),
+            None => p.steps.push(Step::RemoveTree(t.clone())),
+        }
+    }
+    let mut units_removed = false;
+    for unit in service::ALL_UNITS {
+        if scan.unit_files.iter().any(|u| u == unit) {
+            p.steps.push(Step::RemoveFile(layout.unit_dir.join(unit)));
+            units_removed = true;
+        }
+    }
+    if units_removed {
+        p.steps.push(Step::DaemonReload);
+    }
+    for a in &scan.aliases {
+        p.steps.push(Step::RemoveFile(a.clone()));
+    }
+    if exists(&layout.bin) {
+        match protected(&layout.bin) {
+            Some(why) => p.kept.push(Kept {
+                what: layout.bin.display().to_string(),
+                why: why.to_owned(),
+            }),
+            None => p.steps.push(Step::RemoveFile(layout.bin.clone())),
+        }
+    }
+}
+
+/// Human-readable plan (the `--dry-run` text).
+#[must_use]
+pub fn render_plan(plan: &Plan) -> String {
+    use core::fmt::Write as _;
+    let mut s = String::new();
+    if plan.steps.is_empty() {
+        s.push_str("nothing to remove: RustKube is not installed here\n");
+    }
+    for st in &plan.steps {
+        let _infallible = writeln!(s, "  {:<16} {}", st.action(), st.target());
+    }
+    for k in &plan.kept {
+        let _infallible = writeln!(s, "  {:<16} {} ({})", "keep", k.what, k.why);
+    }
+    s
+}
+
+/// What the scan found (input of the pure [`super::plan`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Scan {
+    /// RustKube unit names whose unit file exists in the unit dir.
+    pub unit_files: Vec<String>,
+    /// RustKube unit names systemd reports active / activating.
+    pub active_units: Vec<String>,
+    /// Processes running the installed binary outside RustKube's units.
+    pub stray_pids: Vec<u32>,
+    /// Every mount point, in `/proc/self/mountinfo` order.
+    pub mounts: Vec<PathBuf>,
+    /// Every cgroup dir in the subtrees of the layout's cgroup parents
+    /// (parents included), parents before children.
+    pub cgroups: Vec<PathBuf>,
+    /// Attachments in RustKube's CNI journals.
+    pub cni: Vec<CniAttachment>,
+    /// Existing network interface names.
+    pub links: Vec<String>,
+    /// nf_tables tables as `(family, name)`.
+    pub nft_tables: Vec<(String, String)>,
+    /// RustKube tables that could not be listed (no `nft` CLI and a family
+    /// the netlink probe cannot dump): deleted unconditionally.
+    pub nft_unprobed: Vec<(String, String)>,
+    /// Main-table IPv4 routes tagged [`OWNED_ROUTE_PROTOCOL`] as
+    /// `(dst, prefix)`.
+    pub owned_routes: Vec<(Ipv4Addr, u8)>,
+    /// Leftover `portmap` hostport rules of [`CNI_NETWORK`], per backend.
+    pub hostport: Vec<HostportRules>,
+    /// Layout paths that exist.
+    pub existing: Vec<PathBuf>,
+    /// The binary's aliases in its directory that are verifiably ours.
+    pub aliases: Vec<PathBuf>,
+    /// Data dirs that hold RustKube state (a `pki/` or `store/` subdir).
+    pub data_dirs_with_state: Vec<PathBuf>,
+}
