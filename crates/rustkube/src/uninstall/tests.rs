@@ -3,9 +3,74 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::service;
 
 fn pb(s: &str) -> PathBuf {
     PathBuf::from(s)
+}
+
+/// A host with a full default server install, pods running, and K3s
+/// installed side by side.
+fn busy_host() -> (Layout, Scan) {
+    let layout = Layout::defaults();
+    let scan = Scan {
+        unit_files: vec![service::SERVER_UNIT.to_owned(), "k3s.service".to_owned()],
+        active_units: vec![service::SERVER_UNIT.to_owned(), "k3s.service".to_owned()],
+        stray_pids: vec![],
+        mounts: vec![
+            pb("/"),
+            pb("/var/lib/rustkube"),
+            pb("/var/lib/rustkube/cni/netns/cni-1"),
+            pb("/var/lib/rustkube/kubelet/pods/u1/volumes/kubernetes.io~empty-dir/t"),
+            pb("/var/lib/rustkube/kubelet/pods/u1/volumes/kubernetes.io~empty-dir/t"),
+            pb("/run/rustkube/netns/sb1"),
+            pb("/var/lib/rancher/k3s/agent/containerd/x/rootfs"),
+            pb("/run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/y/shm"),
+            pb("/var/lib/kubelet/pods/z/volumes/kubernetes.io~projected/kube-api-access"),
+            pb("/var/lib/rustkube-other/m"),
+        ],
+        cgroups: vec![
+            pb("/sys/fs/cgroup/rustkube"),
+            pb("/sys/fs/cgroup/rustkube/rk-managed-10-ab"),
+            pb("/sys/fs/cgroup/rustkube/rk-managed-10-ab/pod-u1"),
+            pb("/sys/fs/cgroup/rustkube/rk-managed-10-ab/pod-u1/c1"),
+        ],
+        cni: vec![CniAttachment {
+            state_dir: pb("/var/lib/rustkube/cni/results"),
+            network: "rustkube".to_owned(),
+            container_id: "ab".repeat(32),
+            ifname: "eth0".to_owned(),
+            host_ifaces: vec!["veth1234abcd".to_owned()],
+        }],
+        links: vec![
+            "lo".to_owned(),
+            "cni0".to_owned(),
+            "flannel.1".to_owned(),
+            "veth1234abcd".to_owned(),
+            "vethk3s0001".to_owned(),
+        ],
+        nft_tables: vec![
+            ("inet".to_owned(), "rustkube_proxy".to_owned()),
+            ("inet".to_owned(), "rustkube_netpol".to_owned()),
+            ("ip".to_owned(), "nat".to_owned()),
+            ("inet".to_owned(), "kube-proxy".to_owned()),
+            ("ip".to_owned(), "cni_plugins_masquerade".to_owned()),
+        ],
+        nft_unprobed: vec![],
+        owned_routes: vec![],
+        hostport: vec![],
+        existing: vec![
+            pb("/usr/local/bin/rustkube"),
+            pb("/etc/rustkube"),
+            pb("/var/lib/rustkube"),
+            pb("/run/rustkube"),
+            pb("/sys/fs/bpf/rustkube-proxy"),
+            pb("/var/lib/rancher"),
+        ],
+        aliases: vec![pb("/usr/local/bin/rustkube-uninstall.sh")],
+        data_dirs_with_state: vec![pb("/var/lib/rustkube")],
+    };
+    (layout, scan)
 }
 
 fn rendered(p: &Plan) -> Vec<String> {
@@ -13,6 +78,206 @@ fn rendered(p: &Plan) -> Vec<String> {
         .iter()
         .map(|s| format!("{} {}", s.action(), s.target()))
         .collect()
+}
+
+#[test]
+fn full_plan_is_ordered_and_never_touches_k3s() {
+    let (layout, scan) = busy_host();
+    let p = plan(&layout, &scan, Options::default());
+    let cid = "ab".repeat(32);
+    assert_eq!(
+        rendered(&p),
+        [
+            "stop-unit rustkube.service".to_owned(),
+            "disable-unit rustkube.service".to_owned(),
+            "stop-processes /usr/local/bin/rustkube (any left after the unit stop)".to_owned(),
+            "kill-cgroup /sys/fs/cgroup/rustkube".to_owned(),
+            format!("cni-del rustkube/{cid}/eth0 (/var/lib/rustkube/cni/results)"),
+            // Deepest first; the stacked layer twice; the data dir's own
+            // mount (a user's filesystem) stays.
+            "unmount /var/lib/rustkube/kubelet/pods/u1/volumes/kubernetes.io~empty-dir/t"
+                .to_owned(),
+            "unmount /var/lib/rustkube/kubelet/pods/u1/volumes/kubernetes.io~empty-dir/t"
+                .to_owned(),
+            "unmount /var/lib/rustkube/cni/netns/cni-1".to_owned(),
+            "unmount /run/rustkube/netns/sb1".to_owned(),
+            "remove-cgroup /sys/fs/cgroup/rustkube/rk-managed-10-ab/pod-u1/c1".to_owned(),
+            "remove-cgroup /sys/fs/cgroup/rustkube/rk-managed-10-ab/pod-u1".to_owned(),
+            "remove-cgroup /sys/fs/cgroup/rustkube/rk-managed-10-ab".to_owned(),
+            "remove-cgroup /sys/fs/cgroup/rustkube".to_owned(),
+            "delete-link veth1234abcd".to_owned(),
+            "delete-nft-table inet rustkube_proxy".to_owned(),
+            "delete-nft-table inet rustkube_netpol".to_owned(),
+            "remove-tree /sys/fs/bpf/rustkube-proxy".to_owned(),
+            "remove-tree /run/rustkube".to_owned(),
+            "remove-tree /var/lib/rustkube".to_owned(),
+            "remove-tree /etc/rustkube".to_owned(),
+            "remove-file /etc/systemd/system/rustkube.service".to_owned(),
+            "daemon-reload systemd".to_owned(),
+            "remove-file /usr/local/bin/rustkube-uninstall.sh".to_owned(),
+            "remove-file /usr/local/bin/rustkube".to_owned(),
+        ]
+    );
+    let all = rendered(&p).join("\n");
+    for k3s in [
+        "k3s",
+        "rancher",
+        "/var/lib/kubelet",
+        "cni0",
+        "flannel",
+        "vethk3s",
+        " nat",
+        "inet kube-proxy",
+        "cni_plugins",
+    ] {
+        assert!(!all.contains(k3s), "plan touches {k3s}:\n{all}");
+    }
+    assert!(render_plan(&p).contains("kill-cgroup"));
+}
+
+#[test]
+fn keep_data_keeps_data_and_config_but_still_stops_and_unmounts() {
+    let (layout, scan) = busy_host();
+    let p = plan(&layout, &scan, Options { keep_data: true });
+    let r = rendered(&p).join("\n");
+    assert!(!r.contains("remove-tree /var/lib/rustkube"), "{r}");
+    assert!(!r.contains("remove-tree /etc/rustkube"), "{r}");
+    assert!(
+        r.contains("unmount /var/lib/rustkube/cni/netns/cni-1"),
+        "{r}"
+    );
+    assert!(r.contains("kill-cgroup /sys/fs/cgroup/rustkube"), "{r}");
+    assert!(r.contains("remove-tree /run/rustkube"), "{r}");
+    assert!(r.contains("remove-file /usr/local/bin/rustkube"), "{r}");
+    let kept: Vec<&str> = p.kept.iter().map(|k| k.what.as_str()).collect();
+    assert_eq!(kept, ["/var/lib/rustkube", "/etc/rustkube"]);
+}
+
+#[test]
+fn configured_paths_into_k3s_or_system_dirs_are_kept_not_removed() {
+    let (mut layout, mut scan) = busy_host();
+    // A config.yaml pointing the data dir at K3s' tree or at /var/lib,
+    // and the runtime cgroup parent at the cgroup root.
+    layout.data_dirs = vec![pb("/var/lib/rancher/k3s/rk"), pb("/var/lib")];
+    layout.cgroup_parents = vec![pb("/sys/fs/cgroup")];
+    scan.existing
+        .extend([pb("/var/lib/rancher/k3s/rk"), pb("/var/lib")]);
+    scan.mounts.push(pb("/var/lib/rancher/k3s/rk/m"));
+    let p = plan(&layout, &scan, Options::default());
+    let r = rendered(&p).join("\n");
+    assert!(!r.contains("rancher"), "{r}");
+    assert!(!r.contains("remove-tree /var/lib\n"), "{r}");
+    assert!(!r.contains("kill-cgroup"), "{r}");
+    assert!(!r.contains("remove-cgroup"), "{r}");
+    let kept: Vec<&str> = p.kept.iter().map(|k| k.what.as_str()).collect();
+    assert!(kept.contains(&"/var/lib/rancher/k3s/rk"), "{kept:?}");
+    assert!(kept.contains(&"/var/lib"), "{kept:?}");
+    assert!(kept.contains(&"/sys/fs/cgroup"), "{kept:?}");
+    // Mounts below /var/lib other than K3s' / kubelet's are ours only
+    // because /var/lib was (mis)configured: still never K3s'.
+    assert!(!r.contains("/var/lib/kubelet"), "{r}");
+}
+
+#[test]
+fn configured_data_dir_is_removed_only_with_rustkube_state() {
+    let (mut layout, mut scan) = busy_host();
+    layout.data_dirs.push(pb("/home/me"));
+    layout.data_dirs.push(pb("/srv/rk"));
+    scan.existing.extend([pb("/home/me"), pb("/srv/rk")]);
+    scan.data_dirs_with_state = vec![pb("/srv/rk")];
+    let p = plan(&layout, &scan, Options::default());
+    let r = rendered(&p).join("\n");
+    assert!(r.contains("remove-tree /srv/rk"), "{r}");
+    assert!(!r.contains("/home/me"), "{r}");
+    assert!(p.kept.iter().any(|k| k.what == "/home/me"), "{:?}", p.kept);
+    // The default data dir needs no marker.
+    assert!(r.contains("remove-tree /var/lib/rustkube"), "{r}");
+}
+
+#[test]
+fn shared_cgroup_parent_only_loses_its_rk_managed_children() {
+    let (mut layout, mut scan) = busy_host();
+    layout.cgroup_parents = vec![pb("/sys/fs/cgroup/kubepods.slice")];
+    scan.cgroups = vec![
+        pb("/sys/fs/cgroup/kubepods.slice"),
+        pb("/sys/fs/cgroup/kubepods.slice/burstable"),
+        pb("/sys/fs/cgroup/kubepods.slice/rk-managed-7-01"),
+        pb("/sys/fs/cgroup/kubepods.slice/rk-managed-7-01/p"),
+    ];
+    let p = plan(&layout, &scan, Options::default());
+    let r = rendered(&p);
+    let cg: Vec<&String> = r.iter().filter(|s| s.contains("cgroup")).collect();
+    assert_eq!(
+        cg,
+        [
+            "kill-cgroup /sys/fs/cgroup/kubepods.slice/rk-managed-7-01",
+            "remove-cgroup /sys/fs/cgroup/kubepods.slice/rk-managed-7-01/p",
+            "remove-cgroup /sys/fs/cgroup/kubepods.slice/rk-managed-7-01",
+        ]
+    );
+}
+
+#[test]
+fn agent_install_stops_agent_before_its_runtime_and_stray_processes() {
+    let layout = Layout::defaults();
+    let scan = Scan {
+        unit_files: vec![
+            service::AGENT_RT_UNIT.to_owned(),
+            service::AGENT_UNIT.to_owned(),
+        ],
+        stray_pids: vec![4242],
+        existing: vec![pb("/var/lib/rustkube-agent"), pb("/usr/local/bin/rustkube")],
+        ..Scan::default()
+    };
+    let p = plan(&layout, &scan, Options::default());
+    assert_eq!(
+        rendered(&p),
+        [
+            "stop-unit rustkube-agent.service",
+            "disable-unit rustkube-agent.service",
+            "stop-unit rustkube-agent-rt.service",
+            "disable-unit rustkube-agent-rt.service",
+            "stop-processes /usr/local/bin/rustkube (pids 4242)",
+            "remove-tree /var/lib/rustkube-agent",
+            "remove-file /etc/systemd/system/rustkube-agent.service",
+            "remove-file /etc/systemd/system/rustkube-agent-rt.service",
+            "daemon-reload systemd",
+            "remove-file /usr/local/bin/rustkube",
+        ]
+    );
+}
+
+#[test]
+fn pod_network_routes_and_podnet_table_are_removed() {
+    let mut scan = Scan {
+        nft_tables: vec![
+            ("ip".to_owned(), "nat".to_owned()),
+            ("ip".to_owned(), "rustkube_podnet".to_owned()),
+        ],
+        owned_routes: vec![
+            ("10.42.2.0".parse().unwrap(), 24),
+            ("10.42.1.0".parse().unwrap(), 24),
+        ],
+        ..Scan::default()
+    };
+    let p = plan(&Layout::defaults(), &scan, Options::default());
+    assert_eq!(
+        rendered(&p),
+        [
+            "delete-route 10.42.1.0/24 proto 82",
+            "delete-route 10.42.2.0/24 proto 82",
+            "delete-nft-table ip rustkube_podnet",
+        ]
+    );
+    // No `nft` CLI: the unlistable table is deleted unconditionally,
+    // once even when it was also listed.
+    scan.owned_routes.clear();
+    scan.nft_unprobed = vec![
+        ("ip".to_owned(), "rustkube_podnet".to_owned()),
+        ("ip".to_owned(), "nat".to_owned()),
+    ];
+    let p = plan(&Layout::defaults(), &scan, Options::default());
+    assert_eq!(rendered(&p), ["delete-nft-table ip rustkube_podnet"]);
 }
 
 /// `iptables-save` of a host running RustKube (two leaked mappings, one
@@ -101,6 +366,17 @@ fn cni_network_is_the_default_conflist_name() {
         .filter_map(|p| p.get("type").and_then(serde_json::Value::as_str))
         .collect();
     assert!(plugins.contains(&"portmap"), "{plugins:?}");
+}
+
+#[test]
+fn cni_journals_are_scanned_where_the_runtime_writes_them() {
+    assert_eq!(
+        scan::cni_journal_dirs(Path::new("/var/lib/rustkube")),
+        [
+            pb("/var/lib/rustkube/cni"),
+            pb("/var/lib/rustkube/cni/results")
+        ]
+    );
 }
 
 #[test]

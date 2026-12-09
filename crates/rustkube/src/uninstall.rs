@@ -2,6 +2,7 @@
 //! removes everything a RustKube install put on this Linux host.
 
 pub mod planner;
+pub mod scan;
 
 pub use planner::*;
 
