@@ -6841,8 +6841,10 @@ mod tests {
     #[test]
     fn a_malformed_receipt_is_not_an_absent_one() {
         let dir = tempfile::tempdir().unwrap();
-        let run = prepare_run_dir(dir.path()).unwrap();
-        let path = dir.path().join(ANCHOR_STATE_FILE);
+        // A fresh run dir (created 0700): an existing 0755 one is refused.
+        let run_path = dir.path().join("run");
+        let run = prepare_run_dir(&run_path).unwrap();
+        let path = run_path.join(ANCHOR_STATE_FILE);
         assert!(matches!(
             read_receipt(&run, ANCHOR_STATE_FILE, AnchorRecord::decode),
             Ok(None)
