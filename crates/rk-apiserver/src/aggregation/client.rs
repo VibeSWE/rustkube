@@ -338,7 +338,15 @@ mod tests {
     /// R4 P1-7: under a short overall dial timeout (200ms for two
     /// endpoints) a stalled first endpoint gets only its fair share (100ms,
     /// not a 250ms floor eating the whole deadline), so the healthy second
-    /// endpoint is still dialed and connected within the 200ms.
+    /// endpoint is still dialed and connected.
+    ///
+    /// F-135: the contract is pinned by order and outcome, not by a
+    /// wall-clock upper bound (which flaked at 260-289ms on loaded CI).
+    /// If the stalled endpoint could eat the whole 200ms, nothing would be
+    /// left for the second dial and `connect_any` would fail. So success,
+    /// plus proof that the stall was dialed first and held for at least its
+    /// share, is the whole contract. Timers never fire early, so the lower
+    /// bound is load-independent.
     #[tokio::test]
     async fn a_short_dial_timeout_still_fails_over_to_a_healthy_endpoint() {
         let (server, healthy, tls) = healthy_tls_server().await;
@@ -364,10 +372,12 @@ mod tests {
         let up = up.unwrap_or_else(|e| panic!("no failover within {total:?} ({took:?}): {e}"));
         assert_eq!(up.authority, format!("api.ns.svc:{healthy}"));
         assert!(!up.is_h2());
-        // The connect itself is bounded by the 200ms deadline (plus timer
-        // slack); the stalled endpoint used only its 100ms share.
+        // Order: the stalled endpoint was dialed first (its TCP connect sits
+        // in the listener backlog) and held for at least its 100ms share
+        // before failover.
+        let first = tokio::time::timeout(Duration::from_secs(5), stall.accept()).await;
+        assert!(matches!(first, Ok(Ok(_))), "stalled endpoint never dialed");
         assert!(took >= Duration::from_millis(100), "{took:?}");
-        assert!(took < total + Duration::from_millis(50), "{took:?}");
         drop(up);
         drop(stall);
         server.abort();
