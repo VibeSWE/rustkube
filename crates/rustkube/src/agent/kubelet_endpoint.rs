@@ -529,6 +529,24 @@ pub fn ca_file_ders(path: &Path) -> Result<Vec<Vec<u8>>, AgentError> {
 /// An unreadable CA, no certificate, or a source that pins no CA (WebPKI
 /// roots / insecure): no serving certificate could be verified.
 pub(super) fn serving_ca_ders(src: &BootstrapSource) -> Result<Vec<Vec<u8>>, AgentError> {
+    pinned_ca_ders(src)?.ok_or_else(|| {
+        agent_err(
+            "the credential pins no cluster CA: the kubelet serving certificate cannot be \
+             verified",
+        )
+    })
+}
+
+/// The ONE loader of the cluster CA the credential pins (F-160): the API
+/// server balancer's probes and every agent API client trust exactly these
+/// certificates, read once under [`MAX_CERT_FILE_BYTES`]
+/// ([`super::server_lb::ApiRoute::apply`] hands them to the clients, which
+/// never re-read the file under another bound). `None`: the credential pins
+/// no CA (WebPKI roots / insecure).
+///
+/// # Errors
+/// An unreadable, oversized or invalid CA: never a silent fallback.
+pub(super) fn pinned_ca_ders(src: &BootstrapSource) -> Result<Option<Vec<Vec<u8>>>, AgentError> {
     let trust = match src {
         BootstrapSource::Token { ca_cert, .. } => CaTrust::File(ca_cert.clone()),
         BootstrapSource::Kubeconfig(p) | BootstrapSource::NodeKubeconfig(p) => {
@@ -539,16 +557,11 @@ pub(super) fn serving_ca_ders(src: &BootstrapSource) -> Result<Vec<Vec<u8>>, Age
     };
     let raw = match trust {
         CaTrust::Pem(pem) => pem,
-        CaTrust::Der(ders) => return non_empty(ders),
+        CaTrust::Der(ders) => return non_empty(ders).map(Some),
         CaTrust::File(path) => read_ca_file(&path)?,
-        CaTrust::WebPkiRoots | CaTrust::InsecureSkipVerify => {
-            return Err(agent_err(
-                "the credential pins no cluster CA: the kubelet serving certificate cannot be \
-                 verified",
-            ));
-        }
+        CaTrust::WebPkiRoots | CaTrust::InsecureSkipVerify => return Ok(None),
     };
-    ca_ders(raw)
+    ca_ders(raw).map(Some)
 }
 
 /// Certificates of a PEM bundle or a single raw DER certificate.

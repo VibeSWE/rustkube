@@ -3255,20 +3255,31 @@ async fn start_api_route(cfg: &AgentConfig) -> Result<Option<server_lb::ApiRoute
             vec![url]
         }
     };
+    // F-160: the CA is loaded ONCE, and a load failure fails enrollment:
+    // never a silent fallback to a direct, unprobed seed.
     let src = cfg.bootstrap.clone();
-    let cas = match blocking(move || kubelet_endpoint::serving_ca_ders(&src)).await {
-        Ok(cas) => cas,
-        Err(e) => {
-            rustkube_server_single::log::warn(
-                "api-lb",
-                "disabled",
-                format!(
-                    "{e}: connecting to {} directly, without failover",
-                    servers.join(",")
-                ),
-            );
-            return Ok(None);
+    let cas = blocking(move || kubelet_endpoint::pinned_ca_ders(&src))
+        .await
+        .map_err(|e| {
+            agent_err(format!(
+                "API server failover needs the pinned cluster CA: {e}"
+            ))
+        })?;
+    let Some(cas) = cas else {
+        if servers.len() > 1 {
+            return Err(agent_err(
+                "several --server URLs need a pinned cluster CA (--ca-cert)",
+            ));
         }
+        rustkube_server_single::log::warn(
+            "api-lb",
+            "disabled",
+            format!(
+                "the credential pins no cluster CA: connecting to {} directly, without failover",
+                servers.join(",")
+            ),
+        );
+        return Ok(None);
     };
     Box::pin(server_lb::ApiRoute::start(&servers, &cas))
         .await
@@ -3590,6 +3601,58 @@ mod tests {
         let (_fd, got) = open_pki_dir(&fresh).expect("open_pki_dir");
         assert_eq!(got, fresh.join("pki"));
         drop(std::fs::remove_dir_all(&base));
+    }
+
+    /// F-160: a CA the balancer cannot load fails enrollment; the agent never
+    /// silently falls back to a direct, unprobed seed. That covers an
+    /// oversized bundle (over the agent's bound, but under the API client's
+    /// own 512 KiB) and a missing file. With a usable CA, the clients trust
+    /// exactly the certificates the probes verify against.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_route_fails_closed_without_a_usable_pinned_ca() {
+        let dir = scratch("api-route-ca");
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .expect("ca");
+        let cfg = |ca_cert: PathBuf| {
+            AgentConfig::new(
+                BootstrapSource::Token {
+                    server: "https://127.0.0.1:1".to_owned(),
+                    ca_cert,
+                    token: Zeroizing::new("abcdef.0123456789abcdef".to_owned()),
+                },
+                "w",
+            )
+        };
+        let big = dir.join("big-ca.crt");
+        let mut pem = ca.cert_pem().to_owned();
+        while u64::try_from(pem.len()).unwrap() <= MAX_CERT_FILE_BYTES {
+            pem.push_str("# padding outside any PEM block\n");
+        }
+        std::fs::write(&big, &pem).expect("write");
+        for bad in [big, dir.join("missing.crt")] {
+            let got = Box::pin(start_api_route(&cfg(bad.clone()))).await;
+            assert!(got.is_err(), "{}: {got:?}", bad.display());
+        }
+        let good = dir.join("ca.crt");
+        std::fs::write(&good, ca.cert_pem()).expect("write");
+        let route = Box::pin(start_api_route(&cfg(good)))
+            .await
+            .expect("route")
+            .expect("a pinned CA starts the balancer");
+        let client = route.apply(
+            RemoteClientConfig::new("https://192.0.2.1:6443")
+                .expect("url")
+                .with_ca_file("/nonexistent/ca.crt"),
+        );
+        assert!(
+            matches!(&client.ca_trust, CaTrust::Der(d) if *d == vec![ca.cert_der().to_vec()]),
+            "{:?}",
+            client.ca_trust
+        );
+        let _cleanup = std::fs::remove_dir_all(&dir);
     }
 
     /// A fresh per-test directory under the system temp dir.
