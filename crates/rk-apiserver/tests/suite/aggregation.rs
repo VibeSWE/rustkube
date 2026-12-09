@@ -224,12 +224,32 @@ fn full(b: impl Into<Bytes>) -> ExtBody {
 }
 
 fn json_resp(code: u16, v: &Value) -> Response<ExtBody> {
+    json_bytes_resp(code, serde_json::to_vec(v).unwrap())
+}
+
+fn json_bytes_resp(code: u16, body: impl Into<Bytes>) -> Response<ExtBody> {
     Response::builder()
         .status(code)
         .header("content-type", "application/json")
         .header("cache-control", "no-cache, private")
-        .body(full(serde_json::to_vec(v).unwrap()))
+        .body(full(body))
         .unwrap()
+}
+
+/// The over-limit (33 MiB) Wardle discovery document, encoded ONCE and
+/// shared (`Bytes` clones are refcounted). Encoding it inside the handler put
+/// a debug-build `serde_json` pass over 33 MiB in front of the response
+/// headers, racing the proxy's 3 s discovery header timeout: on loaded CI
+/// runners the test saw `504` instead of the size-cap `503` (~1 in 5 Colab
+/// runs since 2026-12-06). The test pre-warms it before enabling `huge`.
+fn huge_wardle_discovery() -> Bytes {
+    static HUGE: std::sync::OnceLock<Bytes> = std::sync::OnceLock::new();
+    HUGE.get_or_init(|| {
+        let mut d = wardle_discovery();
+        d["padding"] = json!("x".repeat(33 * 1024 * 1024));
+        Bytes::from(serde_json::to_vec(&d).unwrap())
+    })
+    .clone()
 }
 
 fn status(code: u16, reason: &str, msg: &str) -> Response<ExtBody> {
@@ -380,9 +400,7 @@ impl ExtState {
                 json_resp(200, &wardle_discovery())
             }
             (Flavor::Wardle, "GET", WARDLE_GV) if huge => {
-                let mut d = wardle_discovery();
-                d["padding"] = json!("x".repeat(33 * 1024 * 1024));
-                json_resp(200, &d)
+                json_bytes_resp(200, huge_wardle_discovery())
             }
             (Flavor::Wardle, "GET", WARDLE_GV) => json_resp(200, &wardle_discovery()),
             (Flavor::Keda, "GET", METRICS_GV) => json_resp(200, &metrics_discovery()),
@@ -1964,6 +1982,8 @@ async fn proxy_apf_timeouts_concurrency_and_bounded_discovery() {
     // Client-facing discovery is capped like the controller's fetches.
     let (code, _) = rig.call("admin", "GET", WARDLE_GV, &Value::Null).await;
     assert_eq!(code, StatusCode::OK);
+    // Encode the 33 MiB document outside the proxy's header timeout.
+    let _warm = huge_wardle_discovery();
     ext.state
         .huge_discovery
         .store(true, std::sync::atomic::Ordering::SeqCst);
