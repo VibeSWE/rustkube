@@ -12,6 +12,8 @@ RC-verified RustKube binaries run the identical workload. Each node is captured 
 | `three-k3s` | 3 systemd-nspawn nodes `rkn1..3` on one VM | 3 K3s servers, embedded etcd (`--cluster-init` + 2 joins) |
 | `three-rustkube` | same nspawn venue | 3 HA voters `server --ha-cluster --disable-agent` + `rustkube agent` + `rustkube-rt` per node |
 
+Both `three-*` modes end with the same idle probe and write `three-node-measurement.json` (see below).
+
 Files:
 * `orchestrate.sh` runs on the workstation. It creates the VM, pushes the stage, launches the run detached
   and polls in 3500 s windows. It pulls `rkvenue-<mode>.tgz` back and always deletes the VM. Exit codes:
@@ -38,17 +40,43 @@ Workload, identical on both systems:
   no DNS or add-ons. Both sides run their service proxy and CNI.
 * `kernel.sched_schedstats=1` is set on both systems, so measure.py's wakeups come from real `nr_wakeups`.
 
-`three-node-measurement.json` (`rustkube.three-node-measurement/v1`, three-rustkube only) is built from
-these sources:
-* `pss_mib`: measure.py `by_role.control_plane.pss_bytes`, from exact smaps_rollup (voter plus agent).
-* `idle_wakeups_per_s`: after the workload stops and `SETTLE` seconds pass, schedstat `nr_wakeups` summed
-  over every task of each node's control-plane processes, over `IDLE_WINDOW` seconds. The window is
-  retried if a task exits; the run fails after 3 tries.
+`three-node-measurement.json` (`rustkube.three-node-measurement/v2`) is written by BOTH 3-node modes, with
+`target` `rustkube` or `k3s`. The idle probe runs identically in `three-k3s` and `three-rustkube`: after the
+workload stops and `SETTLE` seconds pass, over `IDLE_WINDOW` seconds, with the `PODS` pause pods still running.
+Each file records the venue facts (`vm_type`, `cpu_model`, `vcpus`, `kernel`, ...), the workload parameters, the
+scope and the bpftool used. Sources:
+* Scope (F-095 ruling 2026-12-09, venue.py `SCOPE_DOC` / `scope_role`). Only control-plane processes count, like
+  for like:
+  * RustKube: the voter `rustkube-server-single server` (raft, apiserver, controllers) **plus** the
+    `rustkube agent`. In this venue the agent (the kubelet role) runs out of process. K3s's server process runs
+    its kubelet in-process, so leaving the agent out would flatter RustKube. `rustkube-rt`, `rustkube-anchor`,
+    `rustkube-launch`, shims and pods are excluded.
+  * K3s: the `k3s server` process only (comm `k3s-server`, or comm/argv0 `k3s` with argv[1] `server`).
+    containerd, `containerd-shim*` and pods are excluded.
+  Roles are matched on comm and argv. Exactly one process per role per node is required, otherwise the run fails.
+* `pss_mib`: measure.py `by_role.control_plane.pss_bytes`, from exact smaps_rollup.
+* `idle_wakeups_per_s`: schedstat `nr_wakeups` summed over every task of the scope processes. The window is
+  retried if a task exits; the run fails after 3 tries. `wakeup_breakdown` splits it per process and per thread.
 * `sched_yield`: an `strace -c -f` count over a separate window. strace writes no summary when there were
   zero calls, so 0 is accepted only when every task showed strace as its `TracerPid`.
-* `bpf_maps_mib`: `bpftool -j map show` `bytes_memlock` of maps owned by the node's processes. This needs
-  bpftool skeleton (pid) support, otherwise the run FAILS. If bpftool is absent, the value is 0 and the
-  `method` field says it was NOT measured.
+* `bpf_maps_mib` (F-095 ruling 2: "not measured" is never written). `run-venue.sh` looks for a working
+  bpftool in this order, and `bpftool version` must really run:
+  a) on PATH or in `/usr/lib/linux-tools*/`, then after `apt-get install linux-tools-$(uname -r)`, then
+     `linux-tools-gcp`;
+  b) the pinned static release `libbpf/bpftool` v7.8.1. Its tarball sha256 comes from the release's published
+     `.sha256sum` asset. A mismatch fails the run.
+  c) none: no bpftool.
+  `bpftool.json` records the source, version and sha256. Method c always runs as well, as a cross-check: it sums
+  `memlock:` over every `bpf-map` fd in `/proc/<pid>/fdinfo` of the scope pids, plus the maps pinned under
+  `/sys/fs/bpf` (host and the node's view). Pinned maps are opened with raw `bpf(BPF_OBJ_GET)`. If a pinned
+  object's memlock cannot be read, the run fails. With bpftool (maps owned by the scope pids, or pinned) the
+  value is the larger of the two. Without bpftool it is method c. A config that loads no maps yields a measured
+  0, and `nodes[].bpf.method` says so. If both fail, the probe fails.
+
+The rc2 gate (F-095) compares the two files. `package_rc.py three-node --measurement <rk>
+--baseline-measurement <k3s>` refuses a pair from a different venue (`vm_type`, `cpu_model`, `vcpus`,
+`kernel`) or with different pods, settle or window. For every node pair, matched by sorted node name, RustKube
+idle wakeups/s must be <= K3s's. The ADR-024 `< 6/s` goal is reported (`adr_goal_6_per_s_met`) but does not block.
 
 Any metric that cannot be measured fails the run. No value is guessed.
 
