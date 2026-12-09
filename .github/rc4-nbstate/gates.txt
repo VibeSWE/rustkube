@@ -1,0 +1,4 @@
+conformance-70: READY | conformance-100: 1 of 2: confirm with a second full run on e595dd11 (nightly.sh --sha e595dd11)
+last full runs:
+  2026-12-08 47501ab1 438/462 regressions=0
+  2026-12-09 e595dd11 462/462 regressions=0

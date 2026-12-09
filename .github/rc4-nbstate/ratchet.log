@@ -1,0 +1,3 @@
+2026-12-08	47501ab1	438/462	regressions=0	new=438	mode=full	status=complete	dir=2026-12-08-47501ab1-2n	qualifying=1
+2026-12-09	e595dd11	1/partial	regressions=0	new=1	mode=partial(2n-focus)	status=complete	dir=2026-12-09-e595dd11-2n	qualifying=1
+2026-12-09	e595dd11	462/462	regressions=0	new=24	mode=full	status=complete	dir=2026-12-09-e595dd11-2n-1324	qualifying=1

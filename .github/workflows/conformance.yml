@@ -143,6 +143,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/rc4"
           cp "$RC_MANIFEST_IN_REPO" "$RUNNER_TEMP/rc4/manifest.json"
           echo "RK_RC_MANIFEST=$RUNNER_TEMP/rc4/manifest.json" >> "$GITHUB_ENV"
+          # The nightly state run A left on its venue (retired pass-ledger, the serial R1 pass of the
+          # timing-sensitive spec on e595dd11, ratchet/gates, and run A's META + results), so this run
+          # is analyzed and gated exactly as a second run on that venue would be (no baseline-empty).
+          mkdir -p "$RK_NIGHTLY_HOME/nightly"
+          cp -a .github/rc4-nbstate/. "$RK_NIGHTLY_HOME/nightly/"
+          ls -la "$RK_NIGHTLY_HOME/nightly"
           git checkout -q --detach "$RC_COMMIT"
           git rev-parse HEAD
 
