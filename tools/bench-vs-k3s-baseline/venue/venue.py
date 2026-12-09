@@ -19,17 +19,35 @@ create, get, label-selected list and delete (2 writes + 2 reads), at a fixed rat
 run fails if a node drops below 90 % of the rate or above 1 % failed operations. compare_baseline needs
 equivalent observed write throughput on both sides, within 10 %.
 
-three-node-measurement.json (`rustkube.three-node-measurement/v1`, three-rustkube only; `idle-probe`,
-`three-node-file`, `validate-three-node`) sources:
-  * pss_mib: measure.py by_role.control_plane.pss_bytes, from exact smaps_rollup (voter plus agent).
-  * idle_wakeups_per_s: after the workload stops and SETTLE seconds pass, schedstat nr_wakeups summed over every
-    task of each node's control-plane processes, over IDLE_WINDOW seconds. The window is retried if a task
-    exits; the run fails after 3 tries.
+three-node-measurement.json (`rustkube.three-node-measurement/v2`; `idle-probe`, `three-node-file`,
+`validate-three-node`) is written by BOTH 3-node modes, with `target` rustkube or k3s. The idle probe runs
+identically in three-k3s and three-rustkube: after the workload stops and SETTLE seconds pass, over IDLE_WINDOW
+seconds, with the PODS pause pods still running. Each file records the venue facts (VENUE_KEYS: vm_type,
+cpu_model, vcpus, kernel, ...), the workload parameters, the scope and the bpftool used. Sources:
+  * Scope (F-095 ruling 2026-12-09; SCOPE_DOC, scope_role and the comment above them): only control-plane
+    processes count, like for like: the RustKube voter `rustkube-server-single server` PLUS the out-of-process
+    `rustkube agent` (K3s runs its kubelet in-process) vs the `k3s server` process only. Roles are matched on
+    comm and argv; exactly one process per role per node is required, otherwise the run fails.
+  * pss_mib: measure.py by_role.control_plane.pss_bytes, from exact smaps_rollup.
+  * idle_wakeups_per_s: schedstat nr_wakeups summed over every task of the scope processes. The window is
+    retried if a task exits; the run fails after 3 tries. `wakeup_breakdown` splits it per process and thread.
   * sched_yield: an `strace -c -f` count over a separate window. strace writes no summary when there were zero
     calls, so 0 is accepted only when every task showed strace as its TracerPid.
-  * bpf_maps_mib: `bpftool -j map show` bytes_memlock of maps owned by the node's processes. This needs bpftool
-    skeleton (pid) support, otherwise the run FAILS. If bpftool is absent, the value is 0 and the `method`
-    field says it was NOT measured.
+  * bpf_maps_mib (F-095 ruling 2: "not measured" is never written). run-venue.sh looks for a bpftool whose
+    `bpftool version` really runs, in this order: a) on PATH or in /usr/lib/linux-tools*/, then after
+    `apt-get install linux-tools-$(uname -r)`, then linux-tools-gcp; b) the pinned static release
+    libbpf/bpftool v7.8.1, its tarball sha256 taken from the release's published .sha256sum asset (a mismatch
+    fails the run); c) none. bpftool.json records source, version and sha256. Method c always runs as well, as
+    a cross-check: it sums `memlock:` over every bpf-map fd in /proc/<pid>/fdinfo of the scope pids, plus the
+    maps pinned under /sys/fs/bpf (host and the node's view), opened with raw bpf(BPF_OBJ_GET); an unreadable
+    pinned memlock fails the run. With bpftool (maps owned by the scope pids, or pinned) the value is the
+    larger of the two, without bpftool it is method c. A config that loads no maps yields a measured 0, and
+    nodes[].bpf.method says so. If both fail, the probe fails.
+
+The rc2 gate (F-095) compares the two files: `package_rc.py three-node --measurement <rk>
+--baseline-measurement <k3s>` refuses a pair from a different venue (vm_type, cpu_model, vcpus, kernel) or with
+different pods, settle or window. For every node pair, matched by sorted node name, RustKube idle wakeups/s must
+be <= K3s's. The ADR-024 `< 6/s` goal is reported (adr_goal_6_per_s_met) but does not block.
 """
 
 from __future__ import annotations
@@ -37,6 +55,7 @@ from __future__ import annotations
 import argparse
 import base64
 import datetime
+import glob
 import hashlib
 import http.client
 import importlib.util
@@ -46,11 +65,14 @@ import os
 import platform
 import re
 import shlex
+import shutil
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -64,6 +86,8 @@ TOOLS = HERE.parents[1]
 MIB = 1024 * 1024
 MODES = ("single-k3s", "single-rustkube", "three-k3s", "three-rustkube")
 K3S_VERSION_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[0-9]+$")
+# Informational A/B env for the rustkube-server-single unit (e.g. MALLOC_ARENA_MAX=2); never gate evidence.
+SERVER_ENV_RE = re.compile(r"[A-Z_][A-Z0-9_]{0,63}=[A-Za-z0-9._:/,-]{0,256}")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 DURATION_RE = re.compile(r"^([0-9]+)(s|m|h)$")
@@ -71,11 +95,37 @@ RK_BINS = ("rustkube-server-single", "rustkube", "rustkube-anchor", "rustkube-rt
 CNI_URL = "https://github.com/containernetworking/plugins/releases/download/v1.9.0/cni-plugins-linux-amd64-v1.9.0.tgz"
 CNI_SHA256 = "58c03705426e929658f45a851df15a86d06ef680cacbf3f2dc127731ca265c28"
 PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
-# measure.py RUSTKUBE_CONTROL_NAMES as seen in /proc/<pid>/comm (15-char truncation of rustkube-server-single).
-RK_CONTROL_COMMS = frozenset({"rustkube-server", "rustkube"})
+# F-095 ruling (2026-12-09) idle-probe SCOPE = the control-plane process(es) of each system, like for like:
+#  * RustKube: the voter `rustkube-server-single server` (raft + apiserver + controllers) PLUS the `rustkube agent`.
+#    In the 3-node venue the agent (kubelet role) runs out of process; K3s's server process runs its kubelet
+#    in-process, so leaving the agent out would flatter RustKube. rustkube-rt, rustkube-anchor, rustkube-launch,
+#    shims and pod processes are excluded.
+#  * K3s: the `k3s server` process only (/proc comm "k3s-server" after its re-exec; measure.py
+#    K3S_CONTROL_NAMES). containerd, containerd-shim* and pod processes are excluded.
+# Roles come from /proc comm (15-char truncated: "rustkube-server") AND argv (subcommand), so a multicall
+# `rustkube rt ...` or a renamed process never slips into the scope. Exactly one process per role per node.
 RK_VOTER_COMM = "rustkube-server"
+SCOPE_ROLES = {"rustkube": ("voter", "agent"), "k3s": ("server",)}
+SCOPE_DOC = {
+    "rustkube": ("rustkube-server-single server (voter: raft + apiserver + controllers) + rustkube agent (out-of-process "
+                 "kubelet role); excludes rustkube-rt, rustkube-anchor, rustkube-launch, shims and pod processes"),
+    "k3s": ("k3s server (apiserver + controllers + embedded etcd + in-process kubelet/agent); excludes containerd, "
+            "containerd-shim* and pod processes"),
+}
 NSPAWN_CGROUP_RE = re.compile(r"/systemd-nspawn@([A-Za-z0-9_.-]+)\.service(?:/|$)")
-THREE_NODE_SCHEMA = "rustkube.three-node-measurement/v1"
+# v2 (F-095): one file per system (target rustkube | k3s) from the same venue, carrying venue facts, the idle
+# workload parameters, the scope, the per-process/thread wakeup breakdown and the BPF method per node.
+THREE_NODE_SCHEMA = "rustkube.three-node-measurement/v2"
+VENUE_KEYS = ("vm_type", "cpu_model", "vcpus", "kernel", "mem_total_bytes", "os", "arch", "dmi_product")
+# Static bpftool fallback (F-095 ruling 2 b). The sha256 is of the release tarball and was taken from the
+# release's own published checksum asset bpftool-v7.8.1-amd64.tar.gz.sha256sum (it equals the GitHub asset
+# digest); fetched 2026-12-08. A mismatch at download time fails the run (never an unverified binary).
+BPFTOOL_RELEASE = "v7.8.1"
+BPFTOOL_URL = "https://github.com/libbpf/bpftool/releases/download/v7.8.1/bpftool-v7.8.1-amd64.tar.gz"
+BPFTOOL_SHA256 = "112026bbdf48d0d00ccfc4926e59878d47943f97c197f959f110abe29c898ddc"
+BPFTOOL_GLOBS = ("/usr/lib/linux-tools-*/bpftool", "/usr/lib/linux-tools*/*/bpftool")
+BPFTOOL_VERSION_RE = re.compile(r"^bpftool v[0-9]")
+BPF_MAP_LINK = "anon_inode:bpf-map"
 MAX_DOWNLOAD = 512 * MIB
 
 
@@ -149,6 +199,11 @@ def check_params(p: dict[str, str]) -> list[str]:
         errs.append("VM_TYPE missing/invalid")
     if not HEX40.match(p.get("TOOLS_COMMIT", "")):
         errs.append("TOOLS_COMMIT must be the 40-hex commit the tools were archived from")
+    env = p.get("SERVER_ENV", "")
+    if env and not SERVER_ENV_RE.fullmatch(env):
+        errs.append(f"SERVER_ENV {env!r} is not one KEY=VALUE (A-Z0-9_ key, plain value)")
+    if env and not str(p.get("MODE", "")).endswith("-rustkube"):
+        errs.append("SERVER_ENV is for RustKube modes only (informational A/B runs)")
     return errs
 
 
@@ -466,18 +521,6 @@ def wakeup_delta(t0: dict[int, int], t1: dict[int, int]) -> tuple[int, list[int]
     return total, vanished
 
 
-def bpf_memlock_for_pids(maps: Any, pids: set[int]) -> tuple[int, int]:
-    need(isinstance(maps, list), "bpftool map show JSON is not a list")
-    total = count = 0
-    for m in maps:
-        owners = {p.get("pid") for p in (m.get("pids") or []) if isinstance(p, dict)}
-        if owners & pids:
-            mem = m.get("bytes_memlock")
-            need(isinstance(mem, int) and not isinstance(mem, bool) and mem >= 0, f"map {m.get('id')}: no bytes_memlock")
-            total, count = total + mem, count + 1
-    return total, count
-
-
 def _read(path: str) -> str:
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -486,23 +529,55 @@ def _read(path: str) -> str:
         return ""
 
 
-def machine_pids(proc: str = "/proc") -> dict[str, dict[str, set[int]]]:
-    """{machine: {"control": pids, "all": pids}} for every process inside a systemd-nspawn@ machine."""
-    out: dict[str, dict[str, set[int]]] = {}
+def _argv(cmdline: str) -> list[str]:
+    return [a for a in cmdline.split("\0") if a]
+
+
+def scope_role(target: str, comm: str, argv: list[str]) -> str | None:
+    """The F-095 scope role of one process (see SCOPE_DOC), or None when it is outside the scope."""
+    base = os.path.basename(argv[0]) if argv else ""
+    sub = argv[1] if len(argv) > 1 else ""
+    if target == "rustkube":
+        # `rustkube server` is the single-binary spelling of the same voter (old names stay aliases).
+        if (comm in (RK_VOTER_COMM, "rustkube") or base in ("rustkube-server-single", "rustkube")) and sub == "server":
+            return "voter"
+        if (comm == "rustkube" or base == "rustkube") and sub == "agent":
+            return "agent"
+        return None
+    need(target == "k3s", f"unknown target {target!r}")
+    if comm.startswith("containerd") or base.startswith("containerd"):
+        return None
+    # K3s re-execs itself as `k3s-server` (comm) and may rewrite its argv to `k3s server`.
+    if comm == "k3s-server" or ((comm == "k3s" or base in ("k3s", "k3s-server")) and sub == "server"):
+        return "server"
+    return None
+
+
+def machine_pids(target: str, proc: str = "/proc") -> dict[str, dict[str, Any]]:
+    """{machine: {"scope": pids, "roles": {role: pids}, "all": pids}} for every systemd-nspawn@ machine."""
+    out: dict[str, dict[str, Any]] = {}
     for d in os.listdir(proc):
         if not d.isdigit():
             continue
         m = machine_of_cgroup(_read(f"{proc}/{d}/cgroup"))
         if m is None:
             continue
-        e = out.setdefault(m, {"control": set(), "voter": set(), "all": set()})
+        e = out.setdefault(m, {"scope": set(), "roles": {r: set() for r in SCOPE_ROLES[target]}, "all": set()})
         e["all"].add(int(d))
-        comm = _read(f"{proc}/{d}/comm").strip()
-        if comm in RK_CONTROL_COMMS:
-            e["control"].add(int(d))
-        if comm == RK_VOTER_COMM:
-            e["voter"].add(int(d))
+        role = scope_role(target, _read(f"{proc}/{d}/comm").strip(), _argv(_read(f"{proc}/{d}/cmdline")))
+        if role is not None:
+            e["roles"][role].add(int(d))
+            e["scope"].add(int(d))
     return out
+
+
+def check_scope(target: str, machines: list[str], found: dict[str, dict[str, Any]]) -> None:
+    for m in machines:
+        e = found.get(m)
+        need(e is not None, f"{m}: no processes found in systemd-nspawn@{m}.service")
+        for role in SCOPE_ROLES[target]:
+            n = len(e["roles"][role])
+            need(n == 1, f"{m}: expected exactly one {target} {role} process in the idle-probe scope, found {n}")
 
 
 def task_wakeups(pids: set[int]) -> dict[int, int]:
@@ -515,38 +590,297 @@ def task_wakeups(pids: set[int]) -> dict[int, int]:
     return out
 
 
-def idle_probe(machines: list[str], window: int) -> dict[str, Any]:
+def wakeup_breakdown(pids: set[int], t0: dict[int, int], t1: dict[int, int], window: int,
+                     proc: str = "/proc", top: int = 8) -> dict[str, Any]:
+    """Attribution of one window's scope wakeups: per process (comm) and the busiest threads (comm), so a
+    node total can be split into e.g. voter / agent. Carried into the three-node evidence for both systems."""
+    by_proc: dict[str, float] = {}
+    threads: list[tuple[float, str]] = []
+    for pid in sorted(pids):
+        pcomm = _read(f"{proc}/{pid}/comm").strip() or f"pid{pid}"
+        try:
+            tids = os.listdir(f"{proc}/{pid}/task")
+        except OSError:
+            continue
+        for t in tids:
+            tid = int(t)
+            if tid not in t0 or tid not in t1:
+                continue
+            rate = (t1[tid] - t0[tid]) / window
+            by_proc[pcomm] = by_proc.get(pcomm, 0.0) + rate
+            tcomm = _read(f"{proc}/{pid}/task/{t}/comm").strip() or f"tid{tid}"
+            threads.append((rate, f"{pcomm}/{tcomm}"))
+    threads.sort(key=lambda x: (-x[0], x[1]))
+    return {"per_process_per_s": {k: round(v, 3) for k, v in sorted(by_proc.items())},
+            "top_threads_per_s": [[name, round(r, 3)] for r, name in threads[:top]]}
+
+
+# --------------------------------------------------------------------------- BPF maps (F-095 ruling 2)
+def bpftool_version(path: str, run: Any = subprocess.run) -> str | None:
+    """First line of `<path> version` when the binary really runs (the Ubuntu /usr/sbin/bpftool wrapper exists
+    without a kernel-matched binary and exits non-zero), else None."""
+    try:
+        r = run([path, "version"], capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    first = (r.stdout or "").strip().splitlines()[:1]
+    return first[0] if r.returncode == 0 and first and BPFTOOL_VERSION_RE.match(first[0]) else None
+
+
+def extract_bpftool(tgz: Path, dest_dir: Path) -> Path:
+    """The single regular `bpftool` file of the (already sha256-verified) release tarball, written 0755."""
+    with tarfile.open(tgz, "r:gz") as tf:
+        cands = [ti for ti in tf.getmembers() if ti.isreg() and os.path.basename(ti.name) == "bpftool"]
+        need(len(cands) == 1, f"{tgz.name}: expected exactly one regular 'bpftool' member, found {len(cands)}")
+        need(0 < cands[0].size <= 64 * MIB, f"{tgz.name}: implausible bpftool size {cands[0].size}")
+        f = tf.extractfile(cands[0])
+        need(f is not None, f"{tgz.name}: cannot read the bpftool member")
+        data = f.read()
+    out = dest_dir / "bpftool"
+    out.write_bytes(data)
+    os.chmod(out, 0o755)
+    return out
+
+
+def locate_bpftool(allow_download: bool, dest_dir: Path, run: Any = subprocess.run, which: Any = shutil.which,
+                   globber: Any = glob.glob, fetch: Any = None) -> dict[str, Any]:
+    """F-095 ruling 2 a) / b): a working bpftool, preferring (1) the one on PATH, (2) a binary inside the kernel's
+    linux-tools dirs (the image ships linux-tools-<kernel> while the wrapper on PATH may not find it), (3) the pinned
+    static release (only with allow_download; sha256 verified, a mismatch raises = fail closed). Returns
+    {"available": False, "attempts": [...]} when none works: the idle probe then uses method c (fdinfo)."""
+    attempts: list[str] = []
+    kernel = platform.release()
+    local: list[tuple[str, str]] = []
+    on_path = which("bpftool")
+    if on_path:
+        local.append(("path", on_path))
+    found = sorted({p for g in BPFTOOL_GLOBS for p in globber(g)}, key=lambda p: (kernel not in p, p))
+    local += [("linux-tools-dir", p) for p in found]
+    for source, path in local:
+        ver = bpftool_version(path, run)
+        attempts.append(f"{source} {path}: {'OK ' + ver if ver else 'does not run'}")
+        if ver:
+            return {"available": True, "source": source, "path": path, "version": ver,
+                    "sha256": sha256_file(Path(path)), "attempts": attempts}
+    if not allow_download:
+        return {"available": False, "attempts": attempts}
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    tgz = dest_dir / f"bpftool-{BPFTOOL_RELEASE}-amd64.tar.gz"
+    try:
+        (fetch or fetch_pinned)(BPFTOOL_URL, BPFTOOL_SHA256, tgz)  # VenueError on sha256 mismatch: propagates
+    except OSError as exc:  # network: fall through to method c
+        attempts.append(f"static {BPFTOOL_URL}: download failed: {exc}")
+        return {"available": False, "attempts": attempts}
+    path = extract_bpftool(tgz, dest_dir)
+    ver = bpftool_version(str(path), run)
+    attempts.append(f"static {BPFTOOL_RELEASE}: {'OK ' + ver if ver else 'does not run'}")
+    if not ver:
+        return {"available": False, "attempts": attempts}
+    return {"available": True, "source": "static-github", "path": str(path), "version": ver,
+            "sha256": sha256_file(path), "release": BPFTOOL_RELEASE, "url": BPFTOOL_URL,
+            "tarball_sha256": BPFTOOL_SHA256, "attempts": attempts}
+
+
+def bpf_memlock_for_pids(maps: Any, pids: set[int]) -> dict[int, int]:
+    """{map id: bytes_memlock} of `bpftool -j -f map show` maps owned by `pids` or pinned on a bpffs."""
+    need(isinstance(maps, list), "bpftool map show JSON is not a list")
+    out: dict[int, int] = {}
+    for m in maps:
+        owners = {p.get("pid") for p in (m.get("pids") or []) if isinstance(p, dict)}
+        if owners & pids or m.get("pinned"):
+            mem = m.get("bytes_memlock")
+            need(isinstance(mem, int) and not isinstance(mem, bool) and mem >= 0, f"map {m.get('id')}: no bytes_memlock")
+            out[int(m.get("id", -1))] = mem
+    return out
+
+
+def parse_fdinfo_map(text: str) -> tuple[int | None, int | None]:
+    """(map_id, memlock bytes) of a bpf-map fd's /proc/<pid>/fdinfo/<fd>."""
+    vals: dict[str, int] = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition(":")
+        if sep and k.strip() in ("map_id", "memlock") and v.strip().isdigit():
+            vals[k.strip()] = int(v.strip())
+    return vals.get("map_id"), vals.get("memlock")
+
+
+def _merge_map(out: dict[int, int], mid: int, mem: int, where: str) -> None:
+    need(out.get(mid, mem) == mem, f"{where}: map {mid} reports two different memlock values")
+    out[mid] = mem
+
+
+def fd_bpf_maps(pids: set[int], proc: str = "/proc") -> dict[int, int]:
+    """{map id: memlock} over every bpf-map fd of `pids` (method c; maps shared by fds are counted once)."""
+    out: dict[int, int] = {}
+    for pid in sorted(pids):
+        try:
+            fds = os.listdir(f"{proc}/{pid}/fd")
+        except OSError as exc:
+            raise VenueError(f"cannot list /proc/{pid}/fd: {exc}") from exc
+        for fd in fds:
+            try:
+                link = os.readlink(f"{proc}/{pid}/fd/{fd}")
+            except OSError:
+                continue  # fd closed between listdir and readlink
+            if link != BPF_MAP_LINK:
+                continue
+            mid, mem = parse_fdinfo_map(_read(f"{proc}/{pid}/fdinfo/{fd}"))
+            need(mid is not None and mem is not None, f"/proc/{pid}/fdinfo/{fd}: bpf-map without map_id/memlock")
+            _merge_map(out, mid, mem, f"pid {pid}")
+    return out
+
+
+BPF_OBJ_GET = 7
+BPF_SYSCALL_NR = {"x86_64": 321, "aarch64": 280}
+
+
+def bpf_obj_get_info(path: str) -> tuple[str, int | None, int | None]:
+    """(kind, map_id, memlock) of a pinned bpffs object via the raw bpf(BPF_OBJ_GET) syscall (no bpftool):
+    kind is "map" or "other". Raises OSError when the object cannot be opened."""
+    import ctypes
+    nr = BPF_SYSCALL_NR.get(platform.machine())
+    if nr is None:
+        raise OSError(38, f"no bpf syscall number for {platform.machine()}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    cpath = ctypes.create_string_buffer(os.fsencode(path))
+    attr = ctypes.create_string_buffer(24)  # union bpf_attr, BPF_OBJ_GET: u64 pathname, u32 bpf_fd, u32 file_flags, s32 path_fd
+    struct.pack_into("=QIIi", attr, 0, ctypes.addressof(cpath), 0, 0, 0)
+    fd = libc.syscall(ctypes.c_long(nr), ctypes.c_int(BPF_OBJ_GET), attr, ctypes.c_uint(24))
+    if fd < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, f"bpf(BPF_OBJ_GET, {path}): {os.strerror(err)}")
+    try:
+        if os.readlink(f"/proc/self/fd/{fd}") != BPF_MAP_LINK:
+            return "other", None, None
+        mid, mem = parse_fdinfo_map(_read(f"/proc/self/fdinfo/{fd}"))
+        return "map", mid, mem
+    finally:
+        os.close(fd)
+
+
+def pinned_bpf_maps(roots: list[str], obj_get: Any = bpf_obj_get_info) -> tuple[dict[int, int], int]:
+    """({map id: memlock}, other pinned objects) under the bpffs roots. A pinned object whose memlock cannot be
+    obtained without bpftool is an explicit failure (F-095 ruling 2 c)."""
+    maps: dict[int, int] = {}
+    other = 0
+    seen: set[tuple[int, int]] = set()  # the host bpffs and a node's view of it can be the same mount
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, _dirs, files in os.walk(root):
+            for f in sorted(files):
+                path = os.path.join(dirpath, f)
+                try:
+                    st = os.stat(path)
+                except OSError as exc:
+                    raise VenueError(f"pinned BPF object {path}: {exc}") from exc
+                if (st.st_dev, st.st_ino) in seen:
+                    continue
+                seen.add((st.st_dev, st.st_ino))
+                try:
+                    kind, mid, mem = obj_get(path)
+                except OSError as exc:
+                    raise VenueError(f"pinned BPF object {path}: memlock not obtainable without bpftool ({exc})") from exc
+                if kind != "map":
+                    other += 1
+                    continue
+                need(mid is not None and mem is not None, f"pinned BPF map {path}: no map_id/memlock in fdinfo")
+                _merge_map(maps, mid, mem, path)
+    return maps, other
+
+
+def bpf_node_measure(scope_pids: set[int], bpffs_roots: list[str], bpftool_maps: Any, bpftool_desc: str,
+                     proc: str = "/proc", obj_get: Any = bpf_obj_get_info) -> dict[str, Any]:
+    """BPF-map memlock of one node's scope processes + pinned maps. Primary: bpftool (a/b) when it ran; method c
+    (fdinfo memlock + pinned maps, no bpftool) always runs as the cross-check and is the value without bpftool.
+    With both, the reported value is the larger (conservative). Neither => VenueError: never a silent 0."""
+    errors: list[str] = []
+    c: dict[int, int] | None = None
+    pinned_maps = pinned_other = 0
+    try:
+        fdm = fd_bpf_maps(scope_pids, proc)
+        pm, pinned_other = pinned_bpf_maps(bpffs_roots, obj_get)
+        c = dict(fdm)
+        for mid, mem in pm.items():
+            _merge_map(c, mid, mem, "pinned vs fd")
+        pinned_maps = len(pm)
+    except VenueError as exc:
+        errors.append(f"fdinfo: {exc}")
+    b: dict[int, int] | None = None
+    if bpftool_maps is not None:
+        try:
+            b = bpf_memlock_for_pids(bpftool_maps, scope_pids)
+        except (VenueError, ValueError, TypeError) as exc:
+            errors.append(f"bpftool: {exc}")
+    need(b is not None or c is not None, "BPF maps unmeasurable (bpftool and fdinfo both failed): " + "; ".join(errors))
+    cb = sum(c.values()) if c is not None else None
+    bb = sum(b.values()) if b is not None else None
+    total = max(v for v in (bb, cb) if v is not None)
+    count = max(len(x) for x in (b, c) if x is not None)
+    if b is not None and c is not None:
+        method = (f"{bpftool_desc}: bytes_memlock of maps owned by the scope pids or pinned, cross-checked by "
+                  f"/proc fdinfo memlock + bpffs pinned maps (method c); value = max of both")
+    elif b is not None:
+        method = f"{bpftool_desc}: bytes_memlock of maps owned by the scope pids or pinned (fdinfo cross-check failed)"
+    else:
+        method = "method c (no working bpftool): /proc/<pid>/fdinfo memlock of every bpf-map fd of the scope pids + bpffs pinned maps via bpf(BPF_OBJ_GET)"
+    if count == 0:
+        method += "; no BPF maps loaded by the scope processes and none pinned: 0 is a measured value"
+    return {"bytes": total, "map_count": count, "bpftool_bytes": bb, "fdinfo_bytes": cb, "pinned_maps": pinned_maps,
+            "pinned_other_objects": pinned_other, "method": method, "errors": errors}
+
+
+def bpftool_maps_json(info: dict[str, Any]) -> tuple[Any, str]:
+    """(`bpftool -j -f map show` JSON or None, description) for the located bpftool (bpftool-locate output)."""
+    if not info.get("available"):
+        return None, "no working bpftool"
+    path = str(info["path"])
+    desc = f"bpftool {info.get('version')} ({info.get('source')}, sha256 {info.get('sha256')})"
+    try:
+        ver = json.loads(subprocess.run([path, "-j", "version"], capture_output=True, text=True, timeout=30,
+                                        check=True).stdout)
+        if (ver.get("features") or {}).get("skeletons") is not True:
+            return None, desc + " lacks skeleton (pid attribution) support"
+        maps = json.loads(subprocess.run([path, "-j", "-f", "map", "show"], capture_output=True, text=True,
+                                         timeout=60, check=True).stdout or "[]")
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+        return None, f"{desc} failed: {exc}"
+    return maps, desc
+
+
+# --------------------------------------------------------------------------- idle probe
+def idle_probe(target: str, machines: list[str], window: int, bpftool_info: dict[str, Any]) -> dict[str, Any]:
     need(_read("/proc/sys/kernel/sched_schedstats").strip() == "1",
          "kernel.sched_schedstats is not 1: nr_wakeups would not count (run-venue.sh enables it at start)")
-    found = machine_pids()
-    res: dict[str, Any] = {"window_s": window, "nodes": {}}
-    for m in machines:
-        e = found.get(m)
-        need(e is not None and len(e["voter"]) == 1 and e["control"], f"{m}: expected one rustkube voter + control processes")
-    # 1) wakeups: nr_wakeups summed over every task of the control-plane processes, one shared window
+    found = machine_pids(target)
+    check_scope(target, machines, found)
+    res: dict[str, Any] = {"target": target, "scope": SCOPE_DOC[target], "window_s": window, "nodes": {}}
+    scope = {m: found[m]["scope"] for m in machines}
+    # 1) wakeups: nr_wakeups summed over every task of the scope processes, one shared window
     for attempt in range(3):
-        t0 = {m: task_wakeups(found[m]["control"]) for m in machines}
+        t0 = {m: task_wakeups(scope[m]) for m in machines}
         time.sleep(window)
-        t1 = {m: task_wakeups(found[m]["control"]) for m in machines}
+        t1 = {m: task_wakeups(scope[m]) for m in machines}
         deltas = {m: wakeup_delta(t0[m], t1[m]) for m in machines}
         if not any(v for _d, v in deltas.values()):
             break
-        need(attempt < 2, f"control-plane tasks kept exiting inside the wakeup window: {deltas}")
+        need(attempt < 2, f"scope tasks kept exiting inside the wakeup window: {deltas}")
     for m in machines:
-        res["nodes"][m] = {"control_pids": sorted(found[m]["control"]),
-                           "idle_wakeups_per_s": round(deltas[m][0] / window, 3)}
+        res["nodes"][m] = {"scope_pids": {r: sorted(p) for r, p in sorted(found[m]["roles"].items())},
+                           "idle_wakeups_per_s": round(deltas[m][0] / window, 3),
+                           "breakdown": wakeup_breakdown(scope[m], t0[m], t1[m], window)}
     # 2) sched_yield: strace -c on the same processes (separate window: ptrace stops would inflate wakeups)
     procs = {}
     with tempfile.TemporaryDirectory() as td:
         for m in machines:
             args = ["strace", "-c", "-f", "-q", "-e", "trace=sched_yield", "-o", f"{td}/{m}"]
-            for pid in sorted(found[m]["control"]):
+            for pid in sorted(scope[m]):
                 args += ["-p", str(pid)]
             procs[m] = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         time.sleep(3)
         attached = {}
         for m, p in procs.items():  # kernel-level proof that EVERY task is traced by this strace
-            tids = [(pid, t) for pid in found[m]["control"] for t in os.listdir(f"/proc/{pid}/task")]
+            tids = [(pid, t) for pid in scope[m] for t in os.listdir(f"/proc/{pid}/task")]
             attached[m] = bool(tids) and all(tracer_pid(_read(f"/proc/{pid}/task/{t}/status")) == p.pid
                                              for pid, t in tids)
         time.sleep(window)
@@ -556,25 +890,13 @@ def idle_probe(machines: list[str], window: int) -> dict[str, Any]:
             _out, err = p.communicate(timeout=60)
             res["nodes"][m]["sched_yield"] = parse_strace_count(_read(f"{td}/{m}") + (err or ""), attached[m])
             res["nodes"][m]["strace_attach_verified"] = attached[m]
-    # 3) BPF maps owned by any process of the node (bpftool needs pid attribution = skeleton support)
-    try:
-        ver = json.loads(subprocess.run(["bpftool", "-j", "version"], capture_output=True, text=True,
-                                        timeout=30, check=True).stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        ver = None
-    if ver is None:
-        res["bpf_method"] = "bpftool unavailable on the VM: bpf_maps_mib reported as 0 (NOT measured)"
-        for m in machines:
-            res["nodes"][m]["bpf_maps_mib"] = 0.0
-    else:
-        need((ver.get("features") or {}).get("skeletons") is True,
-             "bpftool lacks skeleton (pid attribution) support: per-node BPF memory cannot be attributed")
-        maps = json.loads(subprocess.run(["bpftool", "-j", "map", "show"], capture_output=True, text=True,
-                                         timeout=60, check=True).stdout or "[]")
-        res["bpf_method"] = "bpftool -j map show: bytes_memlock of maps whose owner pids are in the node's machine cgroup"
-        for m in machines:
-            b, n = bpf_memlock_for_pids(maps, found[m]["all"])
-            res["nodes"][m].update(bpf_maps_mib=round(b / MIB, 4), bpf_map_count=n)
+    # 3) BPF maps of the scope processes + pinned maps (host bpffs and the node's own view of it)
+    maps, desc = bpftool_maps_json(bpftool_info)
+    res["bpftool"] = {k: bpftool_info.get(k) for k in ("available", "source", "version", "sha256", "release",
+                                                       "tarball_sha256") if k in bpftool_info}
+    for m in machines:
+        roots = ["/sys/fs/bpf"] + [f"/proc/{p}/root/sys/fs/bpf" for p in sorted(scope[m])]
+        res["nodes"][m]["bpf"] = bpf_node_measure(scope[m], roots, maps, desc)
     return res
 
 
@@ -583,21 +905,47 @@ def _num(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+def _bpf_method_ok(v: Any) -> bool:
+    return isinstance(v, str) and bool(v.strip()) and "not measured" not in v.lower()
+
+
 def validate_three_node(doc: Any) -> list[str]:
     errs: list[str] = []
     if not isinstance(doc, dict):
         return ["not a JSON object"]
-    want = {"schema", "commit", "binaries", "nodes", "captured_at", "method"}
+    want = {"schema", "target", "commit", "k3s_version", "binaries", "venue", "workload", "scope", "bpftool",
+            "nodes", "captured_at", "method"}
     if set(doc) != want:
         errs.append(f"keys {sorted(doc)} != {sorted(want)}")
     if doc.get("schema") != THREE_NODE_SCHEMA:
         errs.append(f"schema must be {THREE_NODE_SCHEMA}")
-    if not (isinstance(doc.get("commit"), str) and HEX40.match(doc["commit"])):
-        errs.append("commit must be 40-hex")
+    target = doc.get("target")
     bins = doc.get("binaries")
-    if not (isinstance(bins, dict) and "rustkube-server-single" in bins
-            and all(isinstance(k, str) and isinstance(v, str) and HEX64.match(v) for k, v in bins.items())):
-        errs.append("binaries must map names (incl. rustkube-server-single) to sha256 hex")
+    main_bin = {"rustkube": "rustkube-server-single", "k3s": "k3s"}.get(target)  # type: ignore[arg-type]
+    if main_bin is None:
+        errs.append("target must be rustkube or k3s")
+    elif not (isinstance(bins, dict) and main_bin in bins
+              and all(isinstance(k, str) and isinstance(v, str) and HEX64.match(v) for k, v in bins.items())):
+        errs.append(f"binaries must map names (incl. {main_bin}) to sha256 hex")
+    if target == "rustkube" and not (isinstance(doc.get("commit"), str) and HEX40.match(doc["commit"])
+                                     and doc.get("k3s_version") is None):
+        errs.append("rustkube: commit must be 40-hex and k3s_version null")
+    if target == "k3s" and not (doc.get("commit") is None and isinstance(doc.get("k3s_version"), str)
+                                and K3S_VERSION_RE.match(doc["k3s_version"])):
+        errs.append("k3s: commit must be null and k3s_version vX.Y.Z+k3sN")
+    venue = doc.get("venue")
+    if not (isinstance(venue, dict) and set(venue) == set(VENUE_KEYS) and isinstance(venue.get("vm_type"), str)
+            and isinstance(venue.get("vcpus"), int) and not isinstance(venue.get("vcpus"), bool)):
+        errs.append(f"venue must hold {list(VENUE_KEYS)} (vm_type string, vcpus int)")
+    wl = doc.get("workload")
+    ints = ("pods_per_node", "settle_s", "idle_window_s")
+    if not (isinstance(wl, dict) and set(wl) == {*ints, "workload_stopped"} and wl.get("workload_stopped") is True
+            and all(isinstance(wl.get(k), int) and not isinstance(wl.get(k), bool) and wl[k] > 0 for k in ints)):
+        errs.append("workload must be {pods_per_node, settle_s, idle_window_s > 0, workload_stopped: true}")
+    if target in SCOPE_DOC and doc.get("scope") != SCOPE_DOC[target]:
+        errs.append("scope must be the F-095 scope of the target")
+    if not isinstance(doc.get("bpftool"), dict):
+        errs.append("bpftool must be an object")
     for k in ("captured_at", "method"):
         if not (isinstance(doc.get(k), str) and doc[k].strip()):
             errs.append(f"{k} must be a non-empty string")
@@ -605,8 +953,9 @@ def validate_three_node(doc: Any) -> list[str]:
     if not (isinstance(nodes, list) and len(nodes) == 3):
         return errs + ["nodes must be a list of exactly 3"]
     names = set()
+    node_keys = {"node", "pss_mib", "bpf_maps_mib", "bpf", "idle_wakeups_per_s", "wakeup_breakdown", "sched_yield"}
     for i, n in enumerate(nodes):
-        if not isinstance(n, dict) or set(n) != {"node", "pss_mib", "bpf_maps_mib", "idle_wakeups_per_s", "sched_yield"}:
+        if not isinstance(n, dict) or set(n) != node_keys:
             errs.append(f"node #{i}: wrong keys")
             continue
         if not (isinstance(n["node"], str) and n["node"]):
@@ -619,39 +968,59 @@ def validate_three_node(doc: Any) -> list[str]:
                 errs.append(f"node #{i}: {k} must be a finite number >= 0")
         if not (isinstance(n["sched_yield"], int) and not isinstance(n["sched_yield"], bool) and n["sched_yield"] >= 0):
             errs.append(f"node #{i}: sched_yield must be an int >= 0")
+        if not (isinstance(n["bpf"], dict) and _bpf_method_ok(n["bpf"].get("method"))):
+            errs.append(f"node #{i}: bpf.method must name a real measurement method (a 'not measured' marker is refused)")
+        wb = n["wakeup_breakdown"]
+        if not (isinstance(wb, dict) and isinstance(wb.get("per_process_per_s"), dict)
+                and isinstance(wb.get("top_threads_per_s"), list)):
+            errs.append(f"node #{i}: wakeup_breakdown must hold per_process_per_s and top_threads_per_s")
     if len(names) != 3:
         errs.append("node names must be distinct")
     return errs
 
 
-def control_plane_pss_mib(report: Any) -> float:
+def control_plane_pss_mib(report: Any, target: str = "rustkube") -> float:
     mem = (((report or {}).get("summary") or {}).get("memory_process") or {})
     pss = ((mem.get("by_role") or {}).get("control_plane") or {}).get("pss_bytes")
     need(_num(pss) and pss > 0, "measure.py report has no control-plane PSS")
     need(mem.get("pss_approximate") is not True, "measure.py control-plane PSS is approximate (no smaps_rollup)")
-    need((report.get("target") or {}).get("detected") == "rustkube", "report is not a rustkube capture")
+    need((report.get("target") or {}).get("detected") == target, f"report is not a {target} capture")
     return float(pss) / MIB
 
 
-def build_three_node(rc: dict[str, Any], idle: dict[str, Any], reports: dict[str, Any]) -> dict[str, Any]:
+def build_three_node(target: str, sysv: dict[str, Any], idle: dict[str, Any], reports: dict[str, Any],
+                     facts: dict[str, Any], pods: int, settle: int) -> dict[str, Any]:
+    """`sysv` is rc-verify.json (rustkube) or k3s-verify.json (k3s); `facts` is venue-facts.json."""
+    need(idle.get("target") == target, f"idle probe target {idle.get('target')!r} is not {target!r}")
     need(sorted(reports) == sorted(idle.get("nodes", {})) and len(reports) == 3, "reports and idle probe cover different nodes")
     nodes = []
     for name in sorted(reports):
         hn = ((reports[name].get("host") or {}).get("hostname") or "").split(".")[0]
         need(hn == name, f"report for {name} was captured on host {hn!r}")
         i = idle["nodes"][name]
-        nodes.append({"node": name, "pss_mib": round(control_plane_pss_mib(reports[name]), 3),
-                      "bpf_maps_mib": float(i["bpf_maps_mib"]), "idle_wakeups_per_s": float(i["idle_wakeups_per_s"]),
+        bpf = dict(i["bpf"])
+        nodes.append({"node": name, "pss_mib": round(control_plane_pss_mib(reports[name], target), 3),
+                      "bpf_maps_mib": round(bpf["bytes"] / MIB, 4), "bpf": bpf,
+                      "idle_wakeups_per_s": float(i["idle_wakeups_per_s"]), "wakeup_breakdown": i["breakdown"],
                       "sched_yield": int(i["sched_yield"])})
-    doc = {"schema": THREE_NODE_SCHEMA, "commit": rc["commit"],
-           "binaries": {k: v["sha256"] for k, v in sorted(rc["binaries"].items())},
-           "nodes": nodes, "captured_at": utc_now(),
-           "method": ("3 HA voters (rustkube-server-single server --ha-cluster) + rustkube agent, one systemd-nspawn "
-                      "node each on one privileged gboat VM; pss_mib = measure.py summary by_role.control_plane.pss_bytes "
-                      "(smaps_rollup, voter + agent) under the paced workload; idle (workload stopped, pods running): "
-                      f"idle_wakeups_per_s = schedstat nr_wakeups summed over every task of the control-plane processes "
-                      f"over {idle['window_s']} s; sched_yield = strace -c -f count over a separate {idle['window_s']} s "
-                      f"window; {idle['bpf_method']}")}
+    if target == "rustkube":
+        commit, k3s_version = sysv["commit"], None
+        binaries = {k: v["sha256"] for k, v in sorted(sysv["binaries"].items())}
+        topo = "3 HA voters (rustkube-server-single server --ha-cluster) + rustkube agent + rustkube-rt"
+    else:
+        commit, k3s_version, binaries = None, sysv["version"], {"k3s": sysv["sha256"]}
+        topo = "3 K3s servers (embedded etcd)"
+    doc = {"schema": THREE_NODE_SCHEMA, "target": target, "commit": commit, "k3s_version": k3s_version,
+           "binaries": binaries, "venue": {k: facts.get(k) for k in VENUE_KEYS},
+           "workload": {"pods_per_node": pods, "settle_s": settle, "idle_window_s": idle["window_s"],
+                        "workload_stopped": True},
+           "scope": idle["scope"], "bpftool": idle.get("bpftool") or {}, "nodes": nodes, "captured_at": utc_now(),
+           "method": (f"{topo}, one systemd-nspawn node each on one privileged gboat VM; pss_mib = measure.py "
+                      "summary by_role.control_plane.pss_bytes (smaps_rollup) under the paced workload; idle "
+                      f"(workload stopped, {pods} pause pods/node running, {settle} s settle): idle_wakeups_per_s = "
+                      "schedstat nr_wakeups summed over every task of the F-095 scope processes "
+                      f"({idle['scope']}) over {idle['window_s']} s; sched_yield = strace -c -f count over a separate "
+                      f"{idle['window_s']} s window; bpf_maps_mib per node: see nodes[].bpf.method")}
     errs = validate_three_node(doc)
     need(not errs, "three-node measurement invalid: " + "; ".join(errs))
     return doc
@@ -692,8 +1061,12 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("cni-conf"); s.add_argument("--subnet", required=True); s.add_argument("--ipam-dir", required=True)
     s = sub.add_parser("workload"); s.add_argument("--endpoint", action="append", required=True, help="NAME=KUBECONFIG[@https://IP:PORT]")
     s.add_argument("--rate", type=float, required=True); s.add_argument("--max-seconds", type=float, required=True); s.add_argument("--out", required=True)
-    s = sub.add_parser("idle-probe"); s.add_argument("--machines", required=True); s.add_argument("--window", type=int, required=True); s.add_argument("--out", required=True)
-    s = sub.add_parser("three-node-file"); s.add_argument("--rc-verify", required=True); s.add_argument("--idle", required=True)
+    s = sub.add_parser("bpftool-locate"); s.add_argument("--local-only", action="store_true"); s.add_argument("--dest-dir", required=True); s.add_argument("--out", required=True)
+    s = sub.add_parser("idle-probe"); s.add_argument("--target", choices=("rustkube", "k3s"), required=True); s.add_argument("--machines", required=True)
+    s.add_argument("--window", type=int, required=True); s.add_argument("--bpftool", required=True, help="bpftool-locate output"); s.add_argument("--out", required=True)
+    s = sub.add_parser("three-node-file"); s.add_argument("--target", choices=("rustkube", "k3s"), required=True)
+    s.add_argument("--verify", required=True, help="rc-verify.json (rustkube) | k3s-verify.json (k3s)"); s.add_argument("--idle", required=True)
+    s.add_argument("--facts", required=True, help="venue-facts.json"); s.add_argument("--pods", type=int, required=True); s.add_argument("--settle", type=int, required=True)
     s.add_argument("--report", action="append", required=True, help="NODE=measure.py report"); s.add_argument("--out", required=True)
     sub.add_parser("validate-three-node").add_argument("file")
     s = sub.add_parser("facts"); s.add_argument("--mode", required=True); s.add_argument("--vm-type", required=True)
@@ -735,16 +1108,23 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "workload":
             need(0.5 <= a.rate <= 50, "rate outside [0.5, 50]")
             return run_workload(a.endpoint, a.rate, a.max_seconds, Path(a.out))
+        elif a.cmd == "bpftool-locate":
+            info = locate_bpftool(not a.local_only, Path(a.dest_dir))
+            _dump(info, a.out)
+            for line in info["attempts"]:
+                print(f"bpftool-locate: {line}", file=sys.stderr)
+            return 0 if info["available"] else 3  # 3: none works -> idle probe uses method c
         elif a.cmd == "idle-probe":
             machines = a.machines.split(",")
             need(len(machines) == 3 and len(set(machines)) == 3, "idle-probe needs 3 distinct machines")
-            _dump(idle_probe(machines, a.window), a.out)
+            _dump(idle_probe(a.target, machines, a.window, json.loads(Path(a.bpftool).read_text())), a.out)
         elif a.cmd == "three-node-file":
             reports = {}
             for spec in a.report:
                 node, _, path = spec.partition("=")
                 reports[node] = json.loads(Path(path).read_text())
-            doc = build_three_node(json.loads(Path(a.rc_verify).read_text()), json.loads(Path(a.idle).read_text()), reports)
+            doc = build_three_node(a.target, json.loads(Path(a.verify).read_text()), json.loads(Path(a.idle).read_text()),
+                                   reports, json.loads(Path(a.facts).read_text()), a.pods, a.settle)
             _dump(doc, a.out)
         elif a.cmd == "validate-three-node":
             errs = validate_three_node(json.loads(Path(a.file).read_text()))
@@ -753,7 +1133,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if errs else 0
         elif a.cmd == "facts":
             _dump(venue_facts(a.mode, a.vm_type, Path(a.measure_py), a.tools_commit), a.out)
-    except (VenueError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+    except (VenueError, OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
         print(f"venue.py {a.cmd}: FAIL: {exc}", file=sys.stderr)
         return 1
     return 0

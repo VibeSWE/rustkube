@@ -10,6 +10,8 @@
 #   --duration 30m --interval 30s --pods-per-node 10 --rate 10 --warmup 60 --settle 60 --idle-window 60
 #   --k3s-version v1.37.2+k3s1 --tools-rev HEAD --repo <this checkout> --ttl 10800 --name-suffix a1
 #   --vm-type large --image rustkube-dev-v10-h
+#   --server-env KEY=VAL (one per run, RustKube modes only): INFORMATIONAL A/B runs (e.g. MALLOC_ARENA_MAX=2)
+#     set in the rustkube-server-single unit env; RESULT says EXPERIMENT and the run is never gate evidence.
 # Exit: 0 OK, 1 FAIL, 2 INCOMPLETE (preempted / no result), 64 usage.
 # Result: OUT/rkvenue-<mode>.tgz, unpacked into OUT/rkvenue-out (RESULT, reports/, logs/, commands.txt, ...).
 # compare_baseline inputs after a three-k3s and a three-rustkube run:
@@ -21,7 +23,7 @@ set -euo pipefail
 script_dir=$(cd "$(dirname "$0")" && pwd)
 MODE="" OUT="" RC="" BIN_DIR="" DURATION=30m INTERVAL=30s PODS=10 RATE=10 WARMUP=60 SETTLE=60 IDLE_WINDOW=60
 K3S_VERSION=v1.37.2+k3s1 TOOLS_REV=HEAD REPO=$(cd "$script_dir/../../.." && pwd) TTL=10800 SUFFIX=a1
-VM_TYPE=large IMAGE=rustkube-dev-v10-h
+VM_TYPE=large IMAGE=rustkube-dev-v10-h SERVER_ENV=""
 usage() { awk 'NR > 1 && !/^#/ {exit} NR > 1 {sub(/^# ?/, ""); print}' "$0" >&2; exit 64; }
 while [ $# -gt 0 ]; do
   [ $# -ge 2 ] || usage
@@ -30,6 +32,7 @@ while [ $# -gt 0 ]; do
     --interval) INTERVAL=$2 ;; --pods-per-node) PODS=$2 ;; --rate) RATE=$2 ;; --warmup) WARMUP=$2 ;;
     --settle) SETTLE=$2 ;; --idle-window) IDLE_WINDOW=$2 ;; --k3s-version) K3S_VERSION=$2 ;; --tools-rev) TOOLS_REV=$2 ;;
     --repo) REPO=$2 ;; --ttl) TTL=$2 ;; --name-suffix) SUFFIX=$2 ;; --vm-type) VM_TYPE=$2 ;; --image) IMAGE=$2 ;;
+    --server-env) [ -z "$SERVER_ENV" ] || { echo "one --server-env per experiment" >&2; exit 64; }; SERVER_ENV=$2 ;;
     *) echo "unknown option $1" >&2; usage ;;
   esac
   shift 2
@@ -57,7 +60,7 @@ trap 'exit 130' INT TERM HUP
 
 git -C "$REPO" archive "$TOOLS_COMMIT" tools | tar -x -C "$STAGE"
 [ -f "$STAGE/tools/bench-vs-k3s-baseline/venue/run-venue.sh" ] || { echo "tools at $TOOLS_COMMIT lack the venue driver (commit it first)" >&2; exit 64; }
-for k in MODE DURATION INTERVAL PODS RATE WARMUP SETTLE IDLE_WINDOW K3S_VERSION VM_TYPE TOOLS_COMMIT; do
+for k in MODE DURATION INTERVAL PODS RATE WARMUP SETTLE IDLE_WINDOW K3S_VERSION VM_TYPE TOOLS_COMMIT SERVER_ENV; do
   printf '%s=%q\n' "$k" "${!k}"
 done >"$STAGE/params.env"
 V=$STAGE/tools/bench-vs-k3s-baseline/venue
