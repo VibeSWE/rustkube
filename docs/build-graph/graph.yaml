@@ -1033,6 +1033,7 @@
   evidence:
   - "2026-12-07T15:03:17Z: started 7-day (168h) continuous live read-only shadow soak (rk-shadow-controllers-soak7d.service, CPUQuota=50%, MemoryMax=512M, 30m health timer) against isolated test K3s v1.37.2+k3s1 using t3/wave5-batch @ 3e6dad9f release rustkube (sha256 0b3651ea98eb093bd313c893860abc8df47ae6c2f588ada4db0ad842ffa4cf74; initial 12.6 MiB RSS, --rbac-preflight required, prior 20s live proof zero-diff 0 writes); flip due 2026-12-14T15:03:17Z."
   - "2026-12-07 (user decision): running soak started 2026-12-07T15:03:17Z now flips due 2026-12-08T15:03:17Z (the rk-shadow-controllers-soak7d service can keep running; the 24h point is the gate)."
+  - '2026-12-09 rk-shadow-controllers-soak7d (3e6dad9f) INTERRUPTED at ~54.5h by the same venue restart. It was a transient unit, so its end-of-run shadow diff report (under /tmp) is lost. RustKube RSS 17.2 MB at 24h (0 restarts) and 17.4 MB at the last sample (21:30Z). There is no per-controller diff report, so the zero-semantic-diff and diff-report criteria are not evidenced and the node stays todo. A restart needs the supervisor''s OK. Source: ~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md.'
 - id: k3s-interop-dogfood
   kind: milestone
   title: RustKube components dogfooded inside the K3s cluster
@@ -1856,6 +1857,8 @@
   proposed_by:
   - fable
   notes: 'Extra milestone carrying the roadmap''s Phase 1 memory exit gate. 48h soak started 2026-12-07T22:54Z (keep todo until 2026-12-09T22:54Z) on release 6684ec6f (rustkube-server-single sha256: 09fc8a5f..., --single-node --no-local-csi --spawn-runtime --proxy-mode nftables --wal-fdatasync, 10 real workload pods + ClusterIP verified). Measured baseline: idle RSS 50.78 MiB (<= 90 MiB), incremental RAM per pod +0.334 MiB/pod (< 1 MiB/pod over +20 cached pods).'
+  evidence:
+  - '2026-12-09 rk-single-node-dogfood48h on 6684ec6f (started 2026-12-07T22:53:55Z) INTERRUPTED at ~46.9h by a venue restart (session-wide Lima restart ~21:50-21:56Z; the watchdog rebooted the test node), ~1.1h short of 48h. Not a product failure, but NOT a completed 48h soak, so the node stays todo. Before the interruption: 97 health samples, 0 unclean (active, nrestarts 0, 10/10 pods ready, 0 pod restarts). Server RSS: idle baseline 46.1 MB, loaded 99.0 MB, 122.9 MB at ~11h, 124.6 MB at ~47h (+1.7 MB over the last 36h, near flat but not proven flat). The unit is stopped and disabled. Source: ~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md.'
 - id: rk-api-groups-rest
   kind: crate
   title: Remaining API groups (batch, autoscaling, policy, networking, storage, apiextensions, admissionregistration, resource, ...)
