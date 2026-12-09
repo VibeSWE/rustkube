@@ -1,0 +1,385 @@
+use rk_cni::overlay::{LinkDetails, NTF_SELF, NUD_NOARP, VxlanInfo};
+
+use super::*;
+
+fn ip(s: &str) -> Ipv4Addr {
+    s.parse().unwrap()
+}
+
+fn cidr(s: &str) -> Ipv4Cidr {
+    s.parse().unwrap()
+}
+
+#[test]
+fn backend_and_settings_flags_parse_strictly() {
+    assert_eq!("auto".parse(), Ok(PodNetworkBackend::Auto));
+    assert_eq!("vxlan".parse(), Ok(PodNetworkBackend::Vxlan));
+    assert_eq!("host-gw".parse(), Ok(PodNetworkBackend::HostGw));
+    assert!("wireguard".parse::<PodNetworkBackend>().is_err());
+    assert_eq!(PodNetworkBackend::default(), PodNetworkBackend::HostGw);
+    assert!(PodNetworkBackend::Auto.uses_overlay() && !PodNetworkBackend::HostGw.uses_overlay());
+    assert_eq!(parse_vni("4096"), Ok(4096));
+    assert!(parse_vni("0").is_err() && parse_vni("16777216").is_err() && parse_vni("x").is_err());
+    assert_eq!(parse_port("8473"), Ok(8473));
+    assert!(parse_port("0").is_err() && parse_port("70000").is_err());
+    assert_eq!(parse_device("rk.vx2"), Ok("rk.vx2".to_owned()));
+    for bad in ["", "sixteen-chars-xx", "a/b", "a b", "a:b", ".."] {
+        assert!(parse_device(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!(
+        VxlanSettings::default(),
+        VxlanSettings {
+            device: "rk.vxlan".to_owned(),
+            vni: 1,
+            port: 8472
+        }
+    );
+}
+
+#[test]
+fn vtep_mac_is_local_unicast_stable_and_round_trips() {
+    let m = vtep_mac(ip("192.0.2.2"));
+    assert_eq!(m, [0x0e, 0x6b, 192, 0, 2, 2]);
+    assert_eq!(m[0] & 0b11, 0b10, "locally administered unicast");
+    assert_eq!(vtep_mac(ip("192.0.2.2")), m);
+    assert_ne!(vtep_mac(ip("192.0.2.3")), m);
+    assert_eq!(format_mac(m), "0e:6b:c0:a8:0a:02");
+    assert_eq!(parse_mac("0E:6B:C0:A8:0A:02"), Some(m));
+    for bad in [
+        "",
+        "0e:6b:c0:a8:0a",
+        "0e:6b:c0:a8:0a:02:00",
+        "01:00:5e:00:00:01",
+        "00:00:00:00:00:00",
+        "0e:6b:c0:a8:0a:2",
+    ] {
+        assert_eq!(parse_mac(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn overlay_mtu_subtracts_the_vxlan_header_and_clamps_tailscale() {
+    assert_eq!(overlay_mtu("eth0", 1500), 1450);
+    assert_eq!(overlay_mtu("eth0", 9000), 8950);
+    assert_eq!(overlay_mtu("tailscale0", 1280), 1230);
+    assert_eq!(overlay_mtu("tailscale0", 1500), 1230);
+    assert_eq!(overlay_mtu("tiny", 300), 576);
+}
+
+fn vxlan_link(
+    name: &str,
+    index: u32,
+    vni: u32,
+    port: u16,
+    local: &str,
+    mac: MacAddr,
+) -> LinkDetails {
+    LinkDetails {
+        index,
+        flags: 1,
+        name: name.to_owned(),
+        mtu: Some(1450),
+        mac: Some(mac),
+        kind: Some("vxlan".to_owned()),
+        vxlan: Some(VxlanInfo {
+            vni: Some(vni),
+            port: Some(port),
+            local: Some(ip(local)),
+            underlay_index: Some(2),
+            learning: Some(false),
+        }),
+    }
+}
+
+#[test]
+fn device_plan_creates_adopts_recreates_and_refuses() {
+    let s = VxlanSettings::default();
+    let want = DeviceWant {
+        settings: &s,
+        local: ip("192.0.2.2"),
+        underlay_index: 2,
+        mtu: 1450,
+    };
+    let mac = vtep_mac(want.local);
+    assert_eq!(plan_device(&want, &[]), DevicePlan::Create);
+    let ours = vxlan_link("rk.vxlan", 7, 1, 8472, "192.0.2.2", mac);
+    assert_eq!(
+        plan_device(&want, std::slice::from_ref(&ours)),
+        DevicePlan::Keep(7)
+    );
+    assert!(is_owned_device(&ours, "rk.vxlan"));
+    // The node's address moved: recreate.
+    let moved = vxlan_link("rk.vxlan", 7, 1, 8472, "192.0.2.9", mac);
+    assert_eq!(plan_device(&want, &[moved]), DevicePlan::Recreate(7));
+    let mut mtu = ours.clone();
+    mtu.mtu = Some(1500);
+    assert_eq!(plan_device(&want, &[mtu]), DevicePlan::Recreate(7));
+    // K3s Flannel holds VNI 1 / 8472.
+    let flannel = vxlan_link("flannel.1", 4, 1, 8472, "192.0.2.2", [2, 0, 0, 0, 0, 1]);
+    let DevicePlan::Refuse(msg) = plan_device(&want, std::slice::from_ref(&flannel)) else {
+        panic!("flannel.1 must be refused");
+    };
+    assert!(
+        msg.contains("flannel.1") && msg.contains("--vxlan-port"),
+        "{msg}"
+    );
+    assert!(!is_owned_device(&flannel, "flannel.1"));
+    // Another VNI on the same port is fine.
+    let other = vxlan_link(
+        "flannel.1",
+        4,
+        4096,
+        8472,
+        "192.0.2.2",
+        [2, 0, 0, 0, 0, 1],
+    );
+    assert_eq!(plan_device(&want, &[other]), DevicePlan::Create);
+    // Something else under our name is never taken over.
+    let dummy = LinkDetails {
+        index: 9,
+        flags: 1,
+        name: "rk.vxlan".to_owned(),
+        mtu: Some(1500),
+        mac: Some(vtep_mac(want.local)),
+        kind: Some("dummy".to_owned()),
+        vxlan: None,
+    };
+    assert!(matches!(
+        plan_device(&want, std::slice::from_ref(&dummy)),
+        DevicePlan::Refuse(_)
+    ));
+    assert!(!is_owned_device(&dummy, "rk.vxlan"));
+    assert_eq!(want.spec().mac, mac);
+}
+
+fn peer(name: &str, cidr_s: &str, node: &str) -> OverlayPeer {
+    let c = cidr(cidr_s);
+    OverlayPeer {
+        dst: c.addr,
+        dst_len: c.prefix,
+        node_ip: ip(node),
+        mac: vtep_mac(ip(node)),
+        name: name.to_owned(),
+    }
+}
+
+fn neigh(family: u8, ifindex: u32, dst: &str, mac: MacAddr, state: u16) -> KernelNeigh {
+    KernelNeigh {
+        family,
+        ifindex,
+        state,
+        flags: if family == AF_BRIDGE { NTF_SELF } else { 0 },
+        dst: Some(IpAddr::V4(ip(dst))),
+        lladdr: Some(mac),
+    }
+}
+
+fn table_route(table: u32, proto: u8, dst: &str, gw: &str, oif: u32) -> HostRoute {
+    HostRoute {
+        table,
+        protocol: proto,
+        route_type: 1,
+        dst: Some(ip(dst)),
+        dst_len: 32,
+        gateway: Some(ip(gw)),
+        oif: Some(oif),
+        onlink: true,
+        prefsrc: None,
+    }
+}
+
+fn rule(src: &str, len: u8, prio: u32, table: u32, proto: Option<u8>) -> KernelRule {
+    KernelRule {
+        family: AF_INET,
+        src_len: len,
+        dst_len: 0,
+        action: FR_ACT_TO_TBL,
+        table,
+        src: Some(ip(src)),
+        priority: Some(prio),
+        protocol: proto,
+    }
+}
+
+fn kernel<'a>(
+    neighs: &'a [KernelNeigh],
+    fdb: &'a [KernelNeigh],
+    routes: &'a [HostRoute],
+    rules: &'a [KernelRule],
+) -> OverlayKernel<'a> {
+    OverlayKernel {
+        neighs,
+        fdb,
+        routes,
+        rules,
+    }
+}
+
+#[test]
+fn overlay_diff_converges_and_touches_only_owned_entries() {
+    const DEV: u32 = 3;
+    let own = Some(cidr("10.244.0.0/24"));
+    let peers = [
+        peer("b", "10.244.1.0/24", "198.51.100.3"),
+        peer("c", "10.244.2.0/24", "203.0.113.4"),
+    ];
+    // Fresh device: everything installed.
+    let d = diff_overlay(&peers, Some(DEV), own, &OverlayKernel::default(), 82);
+    assert_eq!(d.neigh_set.len(), 2);
+    assert_eq!(
+        d.fdb_set,
+        [
+            (peers[0].mac, peers[0].node_ip),
+            (peers[1].mac, peers[1].node_ip)
+        ]
+    );
+    assert_eq!(d.reply_set, [ip("198.51.100.3"), ip("203.0.113.4")]);
+    assert_eq!(d.rule_add, Some(reply_rule(cidr("10.244.0.0/24"))));
+    assert!(
+        d.neigh_del.is_empty()
+            && d.fdb_del.is_empty()
+            && d.reply_del.is_empty()
+            && d.rule_del.is_empty()
+    );
+
+    // Converged kernel (plus foreign state that must survive) -> no-op.
+    let perm = NUD_PERMANENT;
+    let mut neighs = vec![
+        neigh(AF_INET, DEV, "198.51.100.3", peers[0].mac, perm),
+        neigh(AF_INET, DEV, "203.0.113.4", peers[1].mac, perm),
+        // Someone else's device.
+        neigh(AF_INET, 2, "192.0.2.1", [2, 1, 1, 1, 1, 1], 2),
+        // A transient entry on ours.
+        neigh(AF_INET, DEV, "10.9.9.9", [0; 6], 0x20),
+    ];
+    let mut fdb = vec![
+        neigh(
+            AF_BRIDGE,
+            DEV,
+            "198.51.100.3",
+            peers[0].mac,
+            perm | NUD_NOARP,
+        ),
+        neigh(
+            AF_BRIDGE,
+            DEV,
+            "203.0.113.4",
+            peers[1].mac,
+            perm | NUD_NOARP,
+        ),
+        neigh(AF_BRIDGE, 4, "203.0.113.50", [2, 2, 2, 2, 2, 2], perm),
+    ];
+    let mut routes = vec![
+        table_route(82, 82, "198.51.100.3", "198.51.100.3", DEV),
+        table_route(82, 82, "203.0.113.4", "203.0.113.4", DEV),
+        // Foreign table-82 route and a main-table route: untouched.
+        table_route(82, 4, "198.51.100.99", "198.51.100.99", DEV),
+        table_route(254, 82, "10.244.1.0", "198.51.100.3", DEV),
+    ];
+    let mut rules = vec![
+        rule("10.244.0.0", 24, 82, 82, Some(82)),
+        // Same table, other priority: not ours.
+        rule("10.244.0.0", 24, 100, 82, Some(82)),
+        rule("0.0.0.0", 0, 32766, 254, Some(2)),
+    ];
+    let d = diff_overlay(
+        &peers,
+        Some(DEV),
+        own,
+        &kernel(&neighs, &fdb, &routes, &rules),
+        82,
+    );
+    assert!(d.is_empty(), "{d:?}");
+
+    // Peer c left, b changed its MAC, an old pod CIDR rule lingers.
+    let b2 = OverlayPeer {
+        mac: [0x0e, 0x6b, 1, 2, 3, 4],
+        ..peers[0].clone()
+    };
+    rules.push(rule("10.244.7.0", 24, 82, 82, None));
+    let d = diff_overlay(
+        std::slice::from_ref(&b2),
+        Some(DEV),
+        own,
+        &kernel(&neighs, &fdb, &routes, &rules),
+        82,
+    );
+    assert_eq!(d.neigh_set, [(b2.node_ip, b2.mac)]);
+    assert_eq!(d.neigh_del, [(ip("203.0.113.4"), peers[1].mac)]);
+    assert_eq!(d.fdb_set, [(b2.mac, b2.node_ip)]);
+    assert_eq!(
+        d.fdb_del,
+        [
+            (peers[0].mac, peers[0].node_ip),
+            (peers[1].mac, peers[1].node_ip)
+        ]
+    );
+    assert!(d.reply_set.is_empty());
+    assert_eq!(d.reply_del, [(ip("203.0.113.4"), 32)]);
+    assert_eq!(d.rule_add, None);
+    assert_eq!(d.rule_del, [reply_rule(cidr("10.244.7.0/24"))]);
+
+    // No pods on this node (route-only): no reply path at all.
+    let d = diff_overlay(
+        &peers,
+        Some(DEV),
+        None,
+        &kernel(&neighs, &fdb, &routes, &rules),
+        82,
+    );
+    assert!(d.reply_set.is_empty() && d.rule_add.is_none());
+    assert_eq!(d.reply_del.len(), 2);
+    assert_eq!(d.rule_del.len(), 2);
+
+    // Teardown (no device): owned rules and reply routes only.
+    neighs.clear();
+    fdb.clear();
+    routes.truncate(3);
+    let d = diff_overlay(
+        &peers,
+        None,
+        own,
+        &kernel(&neighs, &fdb, &routes, &rules),
+        82,
+    );
+    assert!(d.neigh_set.is_empty() && d.fdb_set.is_empty() && d.reply_set.is_empty());
+    assert_eq!(
+        d.reply_del,
+        [(ip("198.51.100.3"), 32), (ip("203.0.113.4"), 32)]
+    );
+    assert_eq!(d.rule_del.len(), 2);
+}
+
+#[test]
+fn underlay_is_the_device_holding_the_node_address() {
+    let routes = [
+        HostRoute {
+            table: RT_TABLE_LOCAL,
+            protocol: 2,
+            route_type: RTN_LOCAL,
+            dst: Some(ip("192.0.2.2")),
+            dst_len: 32,
+            gateway: None,
+            oif: Some(2),
+            onlink: false,
+            prefsrc: None,
+        },
+        table_route(254, 2, "192.0.2.0", "192.0.2.1", 5),
+    ];
+    assert_eq!(underlay_index(ip("192.0.2.2"), &routes), Some(2));
+    assert_eq!(underlay_index(ip("192.0.2.3"), &routes), None);
+}
+
+#[test]
+fn annotation_patch_publishes_and_removes() {
+    let p = annotation_patch(PodNetworkBackend::Auto, Some(vtep_mac(ip("10.0.0.1"))));
+    let v: serde_json::Value = serde_json::from_str(&p).unwrap();
+    assert_eq!(
+        v["metadata"]["annotations"][ANNOTATION_VTEP_MAC],
+        "0e:6b:0a:00:00:01"
+    );
+    assert_eq!(v["metadata"]["annotations"][ANNOTATION_BACKEND], "auto");
+    let v: serde_json::Value =
+        serde_json::from_str(&annotation_patch(PodNetworkBackend::HostGw, None)).unwrap();
+    assert!(v["metadata"]["annotations"][ANNOTATION_VTEP_MAC].is_null());
+}
