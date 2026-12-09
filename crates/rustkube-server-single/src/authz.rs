@@ -2543,6 +2543,20 @@ impl AgentJoinAuthorizer {
                     && matches!(verb, "create" | "update" | "patch")
             }
             ("", "nodes", "") => user.name == CSR_CONTROLLER_USER && verb == "get",
+            // Every joined node reads the published worker settings
+            // (`crate::node_config`, F-124): `get` of that one object only.
+            ("", "configmaps", "")
+                if verb == "get"
+                    && attrs.request.namespace == crate::node_config::NAMESPACE
+                    && res.name == crate::node_config::NAME
+                    && user.name.starts_with(NODE_USER_PREFIX)
+                    && user
+                        .groups
+                        .iter()
+                        .any(|g| g == rk_client_api::GROUP_SYSTEM_NODES) =>
+            {
+                true
+            }
             ("", "configmaps", "") => {
                 user.name == CSR_CONTROLLER_USER
                     && attrs.request.namespace == rk_controller_manager::csr::CLAIM_NAMESPACE
@@ -3846,6 +3860,53 @@ mod tests {
         ] {
             assert_eq!(
                 authz.decide(&denied),
+                RbacDecision::NoOpinion,
+                "unexpected allow for {denied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_join_lets_nodes_get_only_the_published_node_config() {
+        let nodes = vec!["system:nodes".to_owned(), "system:authenticated".to_owned()];
+        let authenticated = vec!["system:authenticated".to_owned()];
+        let bootstrappers = vec![rk_authn::GROUP_SYSTEM_BOOTSTRAPPERS.to_owned()];
+        let node = UserInfo::new("system:node:w1", &nodes);
+        let not_node = UserInfo::new("system:node:w1", &authenticated);
+        let bootstrapper = UserInfo::new("system:bootstrap:abcdef", &bootstrappers);
+        let mk = |user: UserInfo<'_>,
+                  verb: &'static str,
+                  namespace: &'static str,
+                  name: &'static str| {
+            Attributes::new(AuthzRequest {
+                user,
+                verb,
+                namespace,
+                target: Target::Resource(ResourceAttrs {
+                    group: "",
+                    resource: "configmaps",
+                    subresource: "",
+                    name,
+                }),
+            })
+        };
+        let ns = crate::node_config::NAMESPACE;
+        let name = crate::node_config::NAME;
+        assert_eq!(
+            AgentJoinAuthorizer.decide(&mk(node, "get", ns, name)),
+            RbacDecision::Allow
+        );
+        for denied in [
+            mk(node, "list", ns, ""),
+            mk(node, "watch", ns, name),
+            mk(node, "update", ns, name),
+            mk(node, "get", ns, "coredns"),
+            mk(node, "get", "default", name),
+            mk(not_node, "get", ns, name),
+            mk(bootstrapper, "get", ns, name),
+        ] {
+            assert_eq!(
+                AgentJoinAuthorizer.decide(&denied),
                 RbacDecision::NoOpinion,
                 "unexpected allow for {denied:?}"
             );

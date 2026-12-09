@@ -85,10 +85,12 @@ pub(crate) fn is_addon_cluster_object(resource: &str, name: &str) -> bool {
     CLUSTER_OBJECTS.contains(&(resource, name))
 }
 
-/// `true` when `(resource, name)` is a namespaced add-on object.
+/// `true` when `(resource, name)` is a namespaced add-on object, or the
+/// worker settings ConfigMap ([`crate::node_config`]) written alongside it.
 #[must_use]
 pub(crate) fn is_addon_object(resource: &str, name: &str) -> bool {
     NAMESPACED_OBJECTS.contains(&(resource, name))
+        || (resource, name) == ("configmaps", crate::node_config::NAME)
 }
 
 /// One manifest object, ready to create.
@@ -175,7 +177,34 @@ where
         .map_err(|e| e.with_code(ErrorCode::CorednsAddonFailed))
 }
 
-/// One controller-manager term's reconcile: [`ensure`] as `system:rk-bootstrap`
+/// The objects one controller-manager term writes: [`crate::node_config`]
+/// when its own `per_leader_term` (also with `--no-coredns`), then the
+/// add-on unless `--no-coredns` / `--no-controllers`.
+async fn ensure_for_term<C>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &ServerConfig,
+) -> Result<(), ServerError>
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    if crate::node_config::per_leader_term(cfg) {
+        crate::node_config::ensure(client, ctx, cfg).await?;
+    }
+    if cfg.coredns && cfg.enable_controllers {
+        ensure(client, ctx, cfg).await?;
+    }
+    Ok(())
+}
+
+/// `true` when an HA controller-manager term has anything to write
+/// ([`reconcile_for_term`]).
+#[must_use]
+pub(crate) fn term_reconcile_needed(cfg: &ServerConfig) -> bool {
+    per_leader_term(cfg) || crate::node_config::per_leader_term(cfg)
+}
+
+/// One controller-manager term's reconcile: [`ensure_for_term`] as `system:rk-bootstrap`
 /// through `client` (the Lease-fenced private add-on loopback), retried with
 /// backoff until it succeeds once or `shutdown` (the term ends) fires.
 /// Returns `true` once every object exists.
@@ -193,7 +222,7 @@ where
         let res = tokio::select! {
             biased;
             () = shutdown.cancelled() => return false,
-            r = Box::pin(ensure(&client, &ctx, &cfg)) => r,
+            r = Box::pin(ensure_for_term(&client, &ctx, &cfg)) => r,
         };
         match res {
             Ok(()) => {
@@ -533,7 +562,9 @@ mod tests {
             rk_apiserver::ApiPipeline::new(store)
                 .with_authorizer(crate::authz::CorednsAddonAuthorizer),
         ));
-        let cfg = ServerConfig::new("/var/lib/rustkube");
+        let mut cfg = ServerConfig::new("/var/lib/rustkube");
+        cfg.ha = Some(crate::config::HaClusterConfig::default());
+        cfg.disable_agent = true;
         let ctl = ShutdownController::new();
         assert!(reconcile_for_term(scoped.clone(), cfg.clone(), ctl.signal()).await);
 
@@ -548,6 +579,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(svc.0.spec.cluster_ip, cfg.cluster_dns_ip().to_string());
+        // The worker settings (F-124) through the same scoped authorizer.
+        let node_cfg = admin
+            .get_typed::<Kube<ConfigMap>>(&actx, ks(), crate::node_config::NAME, &opts)
+            .await
+            .unwrap();
+        let published = crate::node_config::NodeClusterConfig::from_data(
+            &node_cfg.0.data.clone().unwrap_or_default(),
+        );
+        assert_eq!(
+            published,
+            crate::node_config::NodeClusterConfig::from_server(&cfg)
+        );
         let cr = admin
             .get_typed::<ClusterRoleObj>(&actx, NamespaceScope::Cluster, "system:coredns", &opts)
             .await
@@ -580,6 +623,14 @@ mod tests {
         assert_eq!(
             cr2.0.metadata.resource_version,
             cr.0.metadata.resource_version
+        );
+        let node_cfg2 = admin
+            .get_typed::<Kube<ConfigMap>>(&actx, ks(), crate::node_config::NAME, &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            node_cfg2.0.metadata.resource_version,
+            node_cfg.0.metadata.resource_version
         );
     }
 
