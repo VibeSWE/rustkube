@@ -48,7 +48,9 @@ use hyper::body::Incoming;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
-use rk_raft_store::ha::identity::{VoterIdentity, read_voter_identity, write_voter_identity};
+use rk_raft_store::ha::identity::{
+    VOTER_ID_FILE, VoterIdentity, read_voter_identity, write_voter_identity,
+};
 use rk_raft_store::ha::tls::{TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name};
 use rk_raft_store::ha::{
     HaConfig, HaRaftStore, HaStatus, HaStoreConfig, NodeConfig, NodeId, RaftObservation,
@@ -666,9 +668,18 @@ fn apply_raft_timing(node: &mut NodeConfig, election_ticks: u32) {
 /// F-100: the store records which member of which cluster it is (an offline save
 /// counts each member once); never open it as another one. Returns this voter's
 /// identity and whether the store already records it.
+///
+/// F-120 legacy rule: a store that records no identity is adopted only when it holds
+/// no replica state yet ([`replica_state_entry`]) or is a pending offline seed made for
+/// this voter (`seeded_for_me`, checked by [`crate::restore_gate::check_ha_seed`]).
+/// Since F-120 the identity is durable before any replica state is created, so state
+/// without one comes from an older release (or a deleted file): the server never
+/// guesses which member that store is and refuses it until the operator records it
+/// offline (`rustkube ctl snapshot voter-id`).
 fn check_voter_identity(
     cfg: &HaVoterConfig,
     ha_dir: &Path,
+    seeded_for_me: bool,
 ) -> Result<(VoterIdentity, bool), ServerError> {
     let me = VoterIdentity {
         node_id: cfg.node_id,
@@ -677,7 +688,23 @@ fn check_voter_identity(
     let recorded = read_voter_identity(ha_dir)
         .map_err(|e| err_storage(format!("read HA voter identity: {e}")))?;
     match recorded {
-        None => Ok((me, false)),
+        None if seeded_for_me => Ok((me, false)),
+        None => match replica_state_entry(ha_dir)? {
+            None => Ok((me, false)),
+            Some(entry) => Err(err_config(format!(
+                "refusing to start HA voter {} of cluster {:016x} on {}: its store holds \
+                 replica state ({entry}) but records no member identity ({VOTER_ID_FILE}, \
+                 written before the first open since rc3), so it may be a copy of another \
+                 voter; if it is this voter's own store, record that once while the voter is \
+                 stopped with `rustkube ctl snapshot voter-id {} --voter-id {} --cluster-token <the \
+                 --cluster-id value>`; nothing was written",
+                me.node_id,
+                me.cluster_id,
+                cfg.data_dir.display(),
+                cfg.data_dir.display(),
+                me.node_id
+            ))),
+        },
         Some(id) if id == me => Ok((me, true)),
         Some(id) => Err(err_config(format!(
             "refusing to start HA voter {} of cluster {:016x} on {}: its store belongs to \
@@ -689,6 +716,40 @@ fn check_voter_identity(
             id.cluster_id
         ))),
     }
+}
+
+/// F-120: the first entry of the replica store `ha_dir` that is replica state:
+/// anything but the identity file, its temp file and empty `wal/` / `checkpoints/`
+/// directories. `None` for a missing or stateless store.
+fn replica_state_entry(ha_dir: &Path) -> Result<Option<String>, ServerError> {
+    let inspect =
+        |e: std::io::Error| err_storage(format!("inspect HA store {}: {e}", ha_dir.display()));
+    let entries = match fs::read_dir(ha_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(inspect(e)),
+    };
+    let tmp = format!(".{VOTER_ID_FILE}.tmp");
+    for entry in entries {
+        let entry = entry.map_err(inspect)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == VOTER_ID_FILE || name == tmp {
+            continue;
+        }
+        let is_dir = entry.file_type().map_err(inspect)?.is_dir();
+        if is_dir && (name == "wal" || name == "checkpoints") {
+            if fs::read_dir(entry.path())
+                .map_err(inspect)?
+                .next()
+                .is_none()
+            {
+                continue;
+            }
+            return Ok(Some(format!("a non-empty {name}/")));
+        }
+        return Ok(Some(name));
+    }
+    Ok(None)
 }
 
 fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, ServerError> {
@@ -703,11 +764,7 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
         cfg.node_id,
     )?;
     let ha_dir = cfg.ha_dir();
-    let (me, recorded) = check_voter_identity(cfg, &ha_dir)?;
-    ensure_private_dir(&cfg.data_dir)?;
-    ensure_private_dir(&ha_dir)?;
-    ensure_private_dir(&ha_dir.join("wal"))?;
-    ensure_private_dir(&ha_dir.join("checkpoints"))?;
+    let (me, recorded) = check_voter_identity(cfg, &ha_dir, seeded.is_some_and(|g| g.pending))?;
     let configured_geo = Geometry {
         segment_len: cfg.wal.segment_bytes,
         slots: cfg.wal.slots,
@@ -736,6 +793,18 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
     let raft_addr = listener
         .local_addr()
         .map_err(|e| err_io(format!("raft listener address: {e}")))?;
+
+    ensure_private_dir(&cfg.data_dir)?;
+    ensure_private_dir(&ha_dir)?;
+    // F-120: this voter's identity is durable before any replica state exists and
+    // before the transport starts (the first start's votes are cast as `me`), after
+    // the read-only preflight (seed, identity, geometry sidecar, TLS identity, listener).
+    if !recorded {
+        write_voter_identity(&ha_dir, &me)
+            .map_err(|e| err_storage(format!("write HA voter identity: {e}")))?;
+    }
+    ensure_private_dir(&ha_dir.join("wal"))?;
+    ensure_private_dir(&ha_dir.join("checkpoints"))?;
 
     let mut wal_cfg = LinuxStoreConfig::new(ha_dir.join("wal"));
     wal_cfg.geometry = configured_geo;
@@ -793,12 +862,6 @@ fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, 
         if let Err(e) = write_res {
             store.shutdown();
             return Err(e);
-        }
-    }
-    if !recorded {
-        if let Err(e) = write_voter_identity(&ha_dir, &me) {
-            store.shutdown();
-            return Err(err_storage(format!("write HA voter identity: {e}")));
         }
     }
     if seeded.is_some_and(|g| g.pending) {
@@ -1889,5 +1952,202 @@ mod tests {
             })
         );
         store2.shutdown();
+    }
+
+    /// Every file under `dir` with its bytes, plus every directory (`None`).
+    fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                if path.is_dir() {
+                    out.insert(rel, None);
+                    walk(root, &path, out);
+                } else {
+                    out.insert(rel, Some(std::fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for (rel, bytes) in tree(from) {
+            match bytes {
+                None => std::fs::create_dir_all(to.join(rel)).unwrap(),
+                Some(b) => std::fs::write(to.join(rel), b).unwrap(),
+            }
+        }
+    }
+
+    /// F-118 (Savant S-20): a copied or reassigned voter data dir is refused
+    /// by the server before anything is written. Deleting
+    /// `check_voter_identity` (or its call in `open_replica`) fails this test.
+    #[test]
+    fn f118_voter_refuses_a_data_dir_recorded_for_another_voter_or_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let pki_dir = dir.path().join("pki");
+        write_ha_pki(&pki_dir, &[1, 2], DEFAULT_RAFT_DNS_SUFFIX).unwrap();
+        let mut voter1 = HaVoterConfig {
+            data_dir: dir.path().join("voter1"),
+            node_id: 1,
+            initial_cluster: BTreeMap::from([
+                (1, "127.0.0.1:0".parse().unwrap()),
+                (2, "127.0.0.1:0".parse().unwrap()),
+            ]),
+            raft_bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            tls_dir: Some(pki_dir),
+            ..HaVoterConfig::default()
+        };
+        voter1.wal.slots = 4;
+        voter1.wal.segment_bytes = 1 << 20;
+        voter1.wal.allow_volatile = true;
+        let stalls = Arc::new(AtomicU64::new(0));
+
+        // The first open records which voter of which cluster the store is.
+        let (store, _) = open_ha_replica_store(&voter1, &stalls).unwrap();
+        store.shutdown();
+        let mine = VoterIdentity {
+            node_id: 1,
+            cluster_id: voter1.cluster_id(),
+        };
+        assert_eq!(read_voter_identity(&voter1.ha_dir()).unwrap(), Some(mine));
+
+        // Voter 2 started on a copy of voter 1's dir.
+        let copied = dir.path().join("voter2");
+        copy_tree(&voter1.data_dir, &copied);
+        let voter2 = HaVoterConfig {
+            data_dir: copied.clone(),
+            node_id: 2,
+            ..voter1.clone()
+        };
+        // Voter 1 of another cluster started on a copy of the same dir.
+        let foreign = HaVoterConfig {
+            node_id: 1,
+            cluster_token: "another-cluster".to_owned(),
+            ..voter2.clone()
+        };
+        assert_ne!(foreign.cluster_id(), voter1.cluster_id());
+        let before = tree(&copied);
+        for (cfg, who) in [(&voter2, "voter 2"), (&foreign, "another cluster")] {
+            let Err(err) = open_ha_replica_store(cfg, &stalls) else {
+                panic!("{who}: opened a store recorded for voter 1");
+            };
+            assert_eq!(err.kind(), crate::ErrorKind::Config, "{who}: {err}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!(
+                    "belongs to voter 1 of cluster {:016x}",
+                    mine.cluster_id
+                )),
+                "{who}: {msg}"
+            );
+            assert!(msg.contains("nothing was written"), "{who}: {msg}");
+            assert!(tree(&copied) == before, "{who}: the refused open wrote");
+        }
+
+        // Its own voter still opens it.
+        let (store, _) = open_ha_replica_store(&voter1, &stalls).unwrap();
+        store.shutdown();
+        assert_eq!(read_voter_identity(&voter1.ha_dir()).unwrap(), Some(mine));
+    }
+
+    fn f120_voter(dir: &Path, node_id: NodeId) -> HaVoterConfig {
+        let pki_dir = dir.join("pki");
+        if !pki_dir.exists() {
+            write_ha_pki(&pki_dir, &[1, 2], DEFAULT_RAFT_DNS_SUFFIX).unwrap();
+        }
+        let mut cfg = HaVoterConfig {
+            data_dir: dir.join("voter"),
+            node_id,
+            initial_cluster: BTreeMap::from([
+                (1, "127.0.0.1:0".parse().unwrap()),
+                (2, "127.0.0.1:0".parse().unwrap()),
+            ]),
+            raft_bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            tls_dir: Some(pki_dir),
+            ..HaVoterConfig::default()
+        };
+        cfg.wal.slots = 4;
+        cfg.wal.segment_bytes = 1 << 20;
+        cfg.wal.allow_volatile = true;
+        cfg
+    }
+
+    /// F-120 (b): the identity is durable before the replica opens (before any WAL
+    /// state and before the transport starts), not after: a first start that fails
+    /// opening its WAL has already recorded it, so no vote is ever cast under an
+    /// unrecorded identity.
+    #[test]
+    fn f120_identity_is_recorded_before_the_replica_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = f120_voter(dir.path(), 1);
+        cfg.wal.slots = 1; // refused by the WAL's geometry check at open
+        let stalls = Arc::new(AtomicU64::new(0));
+        let Err(err) = open_ha_replica_store(&cfg, &stalls) else {
+            panic!("a 1-slot WAL opened");
+        };
+        assert!(err.to_string().contains("open HA WAL"), "{err}");
+        let me = VoterIdentity {
+            node_id: 1,
+            cluster_id: cfg.cluster_id(),
+        };
+        assert_eq!(read_voter_identity(&cfg.ha_dir()).unwrap(), Some(me));
+        // The recorded identity binds the dir from then on.
+        let other = f120_voter(dir.path(), 2);
+        let Err(err) = open_ha_replica_store(&other, &stalls) else {
+            panic!("voter 2 opened voter 1's dir");
+        };
+        assert!(err.to_string().contains("belongs to voter 1"), "{err}");
+        cfg.wal.slots = 4;
+        let (store, _) = open_ha_replica_store(&cfg, &stalls).unwrap();
+        store.shutdown();
+    }
+
+    /// F-120 (a): a store holding replica state without an identity (an older
+    /// release's, or a deleted file) is never adopted by whichever `--node-id` starts
+    /// on it; it opens again once its identity is recorded (what `ctl snapshot
+    /// voter-id` writes). A store with no state yet is still adopted.
+    #[test]
+    fn f120_legacy_store_without_identity_is_refused_until_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let voter1 = f120_voter(dir.path(), 1);
+        let stalls = Arc::new(AtomicU64::new(0));
+        let ha_dir = voter1.ha_dir();
+        // Empty `wal/` and `checkpoints/` are no state: adopted.
+        std::fs::create_dir_all(ha_dir.join("wal")).unwrap();
+        std::fs::create_dir_all(ha_dir.join("checkpoints")).unwrap();
+        let (store, _) = open_ha_replica_store(&voter1, &stalls).unwrap();
+        store.shutdown();
+        let mine = read_voter_identity(&ha_dir).unwrap().unwrap();
+        assert_eq!(mine.node_id, 1);
+
+        // The pre-F-100 layout: the same state, no identity.
+        std::fs::remove_file(ha_dir.join(VOTER_ID_FILE)).unwrap();
+        let before = tree(&voter1.data_dir);
+        let voter2 = f120_voter(dir.path(), 2);
+        for (cfg, who) in [(&voter1, "voter 1"), (&voter2, "voter 2")] {
+            let Err(err) = open_ha_replica_store(cfg, &stalls) else {
+                panic!("{who} adopted a legacy store");
+            };
+            assert_eq!(err.kind(), crate::ErrorKind::Config, "{who}: {err}");
+            let msg = err.to_string();
+            assert!(msg.contains("records no member identity"), "{who}: {msg}");
+            assert!(msg.contains("ctl snapshot voter-id"), "{who}: {msg}");
+            assert!(
+                tree(&voter1.data_dir) == before,
+                "{who}: the refused open wrote"
+            );
+        }
+        assert!(replica_state_entry(&ha_dir).unwrap().is_some());
+
+        // Recorded offline: its own voter opens it, another one still does not.
+        write_voter_identity(&ha_dir, &mine).unwrap();
+        assert!(open_ha_replica_store(&voter2, &stalls).is_err());
+        let (store, _) = open_ha_replica_store(&voter1, &stalls).unwrap();
+        store.shutdown();
     }
 }

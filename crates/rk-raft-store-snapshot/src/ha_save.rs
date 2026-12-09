@@ -34,7 +34,9 @@
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
-use rk_raft_store::ha::identity::{VOTER_ID_FILE, VoterIdentity, read_voter_identity};
+use rk_raft_store::ha::identity::{
+    VOTER_ID_FILE, VoterIdentity, read_voter_identity, write_voter_identity,
+};
 use rk_raft_store::ha::offline::{
     OfflineError, OfflineFailure, OfflineVoter, check_distinct_members, recover_committed,
 };
@@ -170,8 +172,10 @@ pub fn save_ha_data_dirs(
                 ErrorKind::Refused,
                 format!(
                     "HA voter `{}` records no member identity ({VOTER_ID_FILE}, written on \
-                     every voter start since rc3): start each voter once with this release \
-                     before a cold save, so copies of one voter cannot count as votes",
+                     every voter's first start since rc3): record it once with `rustkube ctl \
+                     snapshot voter-id {} --voter-id N --cluster-token T` before a cold \
+                     save, so copies of one voter cannot count as votes",
+                    dir.display(),
                     dir.display()
                 ),
             ));
@@ -229,6 +233,76 @@ pub fn save_ha_data_dirs(
         &identity,
         opts,
     )
+}
+
+/// F-120: records which member of which cluster the stopped HA voter in `data_dir` is,
+/// for a store written before [`VOTER_ID_FILE`] existed: the server never guesses that
+/// (a copied directory would start as another member and its votes count twice), so
+/// it refuses such a store until this records it once.
+///
+/// Verified offline against the store's own evidence, as a cold save checks it: an
+/// established voter (assigned lineage) whose newest snapshot, if any, belongs to
+/// `id.cluster_id`, with `id.node_id` a voter of that snapshot's membership or of a
+/// membership change logged above it. Holds the data dir's and the WAL's locks (a
+/// running voter is refused). Recording the identity the store already has is a no-op.
+///
+/// # Errors
+///
+/// [`ErrorKind::Refused`] (nothing written) for a missing, single-node or running data
+/// dir, a store that records another identity, or evidence that contradicts `id`;
+/// [`ErrorKind::Store`] / [`ErrorKind::Io`] for read or write failures.
+pub fn record_voter_identity(
+    data_dir: &Path,
+    id: VoterIdentity,
+    allow_volatile: bool,
+) -> Result<()> {
+    let src = SourceDir::open(data_dir)?;
+    let layout = detect_layout(&src)?;
+    if layout == StoreLayout::Single {
+        return Err(err(
+            ErrorKind::Refused,
+            format!(
+                "`{}` holds a single-node store, not an HA voter",
+                data_dir.display()
+            ),
+        ));
+    }
+    let fd = src
+        .fd
+        .try_clone()
+        .map_err(|e| crate::error::io_err("duplicate data dir fd", data_dir, e))?;
+    let locks = DataDirLocks::lock_pinned(vec![(fd, data_dir.to_path_buf())])?;
+    let hopts = HaSaveOptions {
+        allow_volatile,
+        ..HaSaveOptions::new(Revision(0))
+    };
+    let (voter, wal, recorded, _) = load_voter(&src, layout, &hopts)?;
+    match recorded {
+        Some(r) if r == id => return Ok(()),
+        Some(r) => {
+            return Err(err(
+                ErrorKind::Refused,
+                format!(
+                    "HA voter `{}` already records voter {} of cluster {:016x}: nothing written",
+                    data_dir.display(),
+                    r.node_id,
+                    r.cluster_id
+                ),
+            ));
+        }
+        None => {}
+    }
+    check_distinct_members(
+        core::slice::from_ref(&voter),
+        &[id.node_id],
+        Some(id.cluster_id),
+    )
+    .map_err(|e| voter_err(data_dir, &e))?;
+    let store_dir = layout.base_path(data_dir);
+    write_voter_identity(&store_dir, &id)
+        .map_err(|e| crate::error::io_err("write HA voter identity in", &store_dir, e))?;
+    drop((wal, locks));
+    Ok(())
 }
 
 /// One loaded voter: its state, its WAL store (holding the WAL directory's `flock`),
