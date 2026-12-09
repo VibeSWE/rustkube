@@ -3482,8 +3482,7 @@
   title: Conformance runnable again (conformance pause / rc3 gate cleared)
   phase: 3
   track: test
-  status: blocked
-  blocked_reason: Waits for the conformance pause / rc3 gate to clear; only the supervisor flips this to done (no work item).
+  status: done
   depends_on: []
   soft_after: []
   deliverable: The conformance pause is lifted and the rc3 gate has cleared, so conformance runs are scheduled again.
@@ -3495,6 +3494,8 @@
   proposed_by:
   - supervisor
   notes: 'Gate node for the 2026-12-09 triage-584cc5de items: flip to done only when the supervisor records that conformance is runnable again. Read-only code triage on main 584cc5de, re-checked on t3/wave5-batch 0dbb7fb5 (nothing run); user request relayed 2026-12-09.'
+  evidence:
+  - 'Supervisor declared the gate cleared 2026-12-09: conformance runs again. GHA certified-conformance mode 462/462 (run 48293314442, non-RC aa629825); rc4 e595dd11 qualifying pair 462/462 x2 (run A two-node nspawn + GHA 48334385712).'
 - id: triage-584cc5de-review
   kind: ops
   title: Review pass over the triage-584cc5de pending items before scheduling
