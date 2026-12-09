@@ -6603,7 +6603,8 @@ mod tests {
             }),
             ("boot id unreadable", |c| c.boot = None),
         ];
-        let sockets: [(&str, fn() -> SocketProbe); 3] = [
+        type Probe = fn() -> SocketProbe;
+        let sockets: [(&str, Probe); 3] = [
             ("live", || SocketProbe::Live { pid: 101, uid: 0 }),
             ("missing", || SocketProbe::Missing),
             ("stale", || SocketProbe::Stale),
