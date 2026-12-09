@@ -3669,8 +3669,17 @@ mod tests {
         assert!(e.contains(crate::token::JOIN_TOKEN_ENV), "{e}");
         let e = with_env(&["--node-name", "w1"], Some(&bad_tok)).unwrap_err();
         assert!(!e.contains("0123456789"), "{e}");
-        // A joined data dir (pinned CA + client certificate) restarts
-        // without the token, on the stored CA; half a join still needs it.
+    }
+
+    /// A joined data dir (pinned CA + client certificate) restarts with
+    /// `--join` and no token, on the stored CA; half a join still needs it.
+    #[test]
+    fn join_without_token_restarts_on_stored_credentials() {
+        let with = |extra: &[&str]| {
+            let mut a = vec!["--join", "https://10.0.0.5:6443", "--fake-runtime"];
+            a.extend_from_slice(extra);
+            parse_args_with_env(&args(&a), |_| None)
+        };
         let dir = std::env::temp_dir().join(format!("rk-join-restart-{}", std::process::id()));
         let pki = dir.join("pki");
         std::fs::create_dir_all(&pki).unwrap();
