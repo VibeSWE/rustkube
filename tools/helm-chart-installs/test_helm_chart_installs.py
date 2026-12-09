@@ -3565,7 +3565,7 @@ class RealCluster(Cluster):
         )  # fmt: skip
         # Pods reach the API server through the `kubernetes` Service: listen on every address.
         self.spawn("0.0.0.0", [
-            "--spawn-runtime",
+            "--spawn-runtime", "--stop-runtime-on-exit",
             "--no-coredns",  # the gate creates its own CoreDNS (UID-checked)
             "--node-ip", host_ipv4,
             "--pod-cidr", cds.DEFAULT_POD_CIDR,

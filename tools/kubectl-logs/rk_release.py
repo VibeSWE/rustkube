@@ -605,7 +605,7 @@ def server_argv(
         argv += ["--fake-runtime", "--no-proxy"]
     else:
         argv += [
-            "--spawn-runtime", "--no-proxy",
+            "--spawn-runtime", "--stop-runtime-on-exit", "--no-proxy",
             "--pod-cidr", POD_CIDR,
             "--runtime-socket", str(real.rt_socket),
             "--runtime-bin-dir", str(real.runtime_bin_dir),

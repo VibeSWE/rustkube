@@ -167,7 +167,7 @@ if ! three; then
     stage_rk_root "" 10.244.0.0/24
     install -d -m 0700 /var/lib/rkbench/data /run/rkbench-rt && mkdir -p /sys/fs/cgroup/rkbench
     run systemd-run --unit=rkbench-rk --property=Delegate=yes "${SETENV[@]}" -- /opt/rkbench/bin/rustkube-server-single server \
-      --single-node --spawn-runtime "${NO_DNS[@]}" --data-dir /var/lib/rkbench/data --bind-addr 127.0.0.1:6443 --node-name "$NODE" \
+      --single-node --spawn-runtime --stop-runtime-on-exit "${NO_DNS[@]}" --data-dir /var/lib/rkbench/data --bind-addr 127.0.0.1:6443 --node-name "$NODE" \
       --node-ip "$IP" --pod-cidr 10.244.0.0/16 --runtime-socket /run/rkbench-rt/rt.sock --runtime-bin-dir /opt/rkbench/bin \
       --rt-cgroup-parent /sys/fs/cgroup/rkbench --cni-conf-dir /var/lib/rkbench-cni/net.d --cni-bin-dir /opt/rkbench/cni
     KC=/var/lib/rkbench/data/admin.kubeconfig

@@ -1555,7 +1555,7 @@ class RealServer(Server):
         cni_bin = cds.ensure_cni_plugins(self.run_dir, pathlib.Path(self.args.cni_bin_dir) if self.args.cni_bin_dir else None)
         cni_conf, _ = cds.write_cni_config(self.run_dir)
         return [
-            "--spawn-runtime", "--no-proxy",
+            "--spawn-runtime", "--stop-runtime-on-exit", "--no-proxy",
             "--node-ip", cds.detect_host_ipv4(),
             "--pod-cidr", cds.DEFAULT_POD_CIDR,
             "--runtime-socket", os.path.join(rt_dir.path, "rt.sock"),

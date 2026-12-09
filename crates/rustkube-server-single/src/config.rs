@@ -239,9 +239,17 @@ impl Default for CniSettings {
     }
 }
 
-/// `--spawn-runtime`: the server launches (and on shutdown stops) its own
-/// `rustkube-anchor -- rustkube-rt` pair instead of connecting to an
-/// externally supervised one, so one command brings up the whole node.
+/// `--spawn-runtime`: the server launches its own `rustkube-anchor --
+/// rustkube-rt` pair instead of connecting to an externally supervised one,
+/// so one command brings up the whole node.
+///
+/// The runtime outlives the server process: a stop **detaches** from it
+/// (pods keep running, the recovery record stays) and the next start
+/// **adopts** it after verifying it is the very runtime this run dir
+/// recorded (see [`crate::managed_rt`]), so a restart or a binary upgrade
+/// never restarts workloads. [`Self::stop_on_exit`]
+/// (`--stop-runtime-on-exit`) restores the full stop: every pod torn down
+/// (CNI `DEL`, sandbox removal), then the anchor, rt and owned subtree.
 ///
 /// The anchor is started with `--socket <name>` (abstract `AF_UNIX`) and
 /// `rustkube-rt --anchor <name> --run-dir <socket dir> --launch
@@ -258,6 +266,9 @@ pub struct ManagedRuntime {
     /// `rk-managed-<pid>-<nonce>` subtree for `rustkube-rt`'s pod leaves
     /// (the parent itself and its other children are never touched).
     pub cgroup_parent: PathBuf,
+    /// `--stop-runtime-on-exit`: on shutdown, tear every pod down and stop
+    /// the runtime (uninstall / maintenance) instead of detaching from it.
+    pub stop_on_exit: bool,
 }
 
 impl Default for ManagedRuntime {
@@ -265,6 +276,7 @@ impl Default for ManagedRuntime {
         Self {
             bin_dir: None,
             cgroup_parent: PathBuf::from(DEFAULT_RT_CGROUP_PARENT),
+            stop_on_exit: false,
         }
     }
 }
@@ -878,6 +890,17 @@ impl ServerConfig {
             },
             ..rk_controller_manager::csr::CsrControllerConfig::default()
         })
+    }
+
+    /// `true` when a stop of this server tears every pod's runtime state
+    /// down before stopping the server-owned runtime: `--spawn-runtime`
+    /// with `--stop-runtime-on-exit`. By default the managed runtime is
+    /// detached from (pods keep running) and the next start adopts it.
+    #[must_use]
+    pub fn tears_down_pods_on_stop(&self) -> bool {
+        self.managed_runtime
+            .as_ref()
+            .is_some_and(|m| m.stop_on_exit)
     }
 
     /// This node's socket-LB bpffs pin directory

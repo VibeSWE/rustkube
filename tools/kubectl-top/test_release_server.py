@@ -549,7 +549,7 @@ def server_cmd(bin_dir: Path, workdir: Path, run_dir: Path, rt_cgroup_parent: Pa
     (never `--fake-runtime`), opting in to the built-in `metrics.k8s.io/v1beta1`
     (`--enable-metrics-api`; the server's default is off)."""
     return [
-        str(bin_dir / "rustkube-server-single"), "server", "--single-node", "--spawn-runtime", "--no-proxy",
+        str(bin_dir / "rustkube-server-single"), "server", "--single-node", "--spawn-runtime", "--stop-runtime-on-exit", "--no-proxy",
         "--enable-metrics-api",
         "--data-dir", str(workdir / "data"),
         "--bind-addr", f"127.0.0.1:{api_port}", "--advertise-host", "127.0.0.1",

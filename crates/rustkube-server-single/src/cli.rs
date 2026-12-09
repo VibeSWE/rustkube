@@ -163,10 +163,12 @@ Options:
   --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
                                --spawn-runtime its directory must be a dedicated 0700 dir
   --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
-  --spawn-runtime              Start and own rustkube-anchor + rustkube-rt (stopped, with
-                               every container, on shutdown); the default unless
+  --spawn-runtime              Start and own rustkube-anchor + rustkube-rt; the default unless
                                --runtime-socket, --fake-runtime or --cri-endpoint is given
-                               (--spawn-runtime=false to use an external runtime)
+                               (--spawn-runtime=false to use an external runtime). A stop
+                               detaches: pods keep running and the next start adopts them
+  --stop-runtime-on-exit       With --spawn-runtime: on shutdown tear every pod down and stop
+                               the runtime instead of detaching (uninstall / maintenance)
   --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
   --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); with
                                --spawn-runtime the server creates and owns
@@ -1191,6 +1193,7 @@ where
         .collect();
     let mut state = ParseState::new();
     let mut spawn_runtime = false;
+    let mut stop_runtime_on_exit = false;
     // Flags given explicitly, so quick-start defaults never override them.
     let mut seen: Vec<&str> = Vec::new();
     let mut no_metrics = false;
@@ -1239,6 +1242,7 @@ where
             "--no-default-cni" => default_cni = !switch()?,
             "--fake-runtime" => state.fake_runtime = switch()?,
             "--spawn-runtime" => spawn_runtime = switch()?,
+            "--stop-runtime-on-exit" => stop_runtime_on_exit = switch()?,
             "--wal-fdatasync" => {
                 state.cfg.wal.sync = if switch()? {
                     WalSync::Fdatasync
@@ -1264,7 +1268,10 @@ where
     apply_quickstart_defaults(&mut state, &seen, &mut spawn_runtime, reseal);
     // An explicit `--cni-conf-dir` already cleared it.
     state.cfg.cni.default_config &= default_cni;
-    let cmd = finalize_server_state(state, no_metrics, spawn_runtime)?;
+    let mut cmd = finalize_server_state(state, no_metrics, spawn_runtime)?;
+    if stop_runtime_on_exit {
+        apply_stop_runtime_on_exit(&mut cmd)?;
+    }
     if reseal {
         return into_reseal(cmd, spawn_runtime);
     }
@@ -1293,6 +1300,24 @@ fn flag_value(
             err_unknown_flag(flag)
         }
     })
+}
+
+/// `--stop-runtime-on-exit`: only meaningful for the server-owned runtime
+/// (`--spawn-runtime`, explicit or the quick-start default).
+fn apply_stop_runtime_on_exit(cmd: &mut Command) -> Result<(), ServerError> {
+    match cmd {
+        Command::RunSingleNode(cfg) => match cfg.managed_runtime.as_mut() {
+            Some(m) => {
+                m.stop_on_exit = true;
+                Ok(())
+            }
+            None => Err(err_config(
+                "--stop-runtime-on-exit requires the server-owned runtime (--spawn-runtime); an \
+                 external --runtime-socket runtime is never stopped by the server",
+            )),
+        },
+        _ => Ok(()),
+    }
 }
 
 /// `--reseal-encryption-marker`: a single-node config with KMS becomes the reseal command.
@@ -2062,6 +2087,50 @@ mod tests {
         assert_ne!(cfg.wal.sync, WalSync::Fdatasync);
     }
 
+    /// Item 1: a stop detaches from the server-owned runtime by default;
+    /// `--stop-runtime-on-exit` (flag or config key) restores the full stop
+    /// and is refused without a server-owned runtime.
+    #[test]
+    fn stop_runtime_on_exit_selects_the_full_stop() {
+        let stop_on_exit = |args: &[&str]| match parse_args(args.iter().copied()) {
+            Ok(Command::RunSingleNode(c)) => (
+                c.managed_runtime.as_ref().map(|m| m.stop_on_exit),
+                c.tears_down_pods_on_stop(),
+            ),
+            other => panic!("expected RunSingleNode, got {other:?}"),
+        };
+        assert_eq!(stop_on_exit(&["server"]), (Some(false), false));
+        assert_eq!(
+            stop_on_exit(&["server", "--stop-runtime-on-exit"]),
+            (Some(true), true)
+        );
+        assert_eq!(
+            stop_on_exit(&["server", "--spawn-runtime", "--stop-runtime-on-exit=true"]),
+            (Some(true), true)
+        );
+        assert_eq!(
+            stop_on_exit(&["server", "--stop-runtime-on-exit=false"]),
+            (Some(false), false)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("rk.yaml");
+        std::fs::write(&f, "stop-runtime-on-exit: true\n").unwrap();
+        let conf = format!("--config={}", f.display());
+        assert_eq!(stop_on_exit(&["server", conf.as_str()]), (Some(true), true));
+        let err = parse_args([
+            "server",
+            "--runtime-socket",
+            "/run/ext/rt.sock",
+            "--stop-runtime-on-exit",
+        ])
+        .unwrap_err();
+        assert!(
+            err.message().contains("requires the server-owned runtime"),
+            "{err}"
+        );
+        assert!(USAGE.contains("--stop-runtime-on-exit"));
+    }
+
     #[test]
     fn parses_real_runtime_cni_and_registry_flags() {
         let cmd = parse_args([
@@ -2096,6 +2165,7 @@ mod tests {
             Some(ManagedRuntime {
                 bin_dir: Some(PathBuf::from("/opt/rk/bin")),
                 cgroup_parent: PathBuf::from("/sys/fs/cgroup/rk"),
+                stop_on_exit: false,
             })
         );
         assert_eq!(cfg.cni.conf_dir, PathBuf::from("/etc/rk/cni"));

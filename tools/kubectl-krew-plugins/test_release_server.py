@@ -2828,7 +2828,7 @@ def run_node_local(args: argparse.Namespace) -> int:
             cd.build_busybox_oci_layout(pathlib.Path(busybox), pathlib.Path(workdir / "busybox-oci"))
             registry, reg_port, _ = cd.start_local_oci_registry(pathlib.Path(workdir / "busybox-oci"))
             extra = [
-                "--spawn-runtime",
+                "--spawn-runtime", "--stop-runtime-on-exit",
                 "--pod-cidr",
                 cd.DEFAULT_POD_CIDR,
                 "--runtime-socket",
