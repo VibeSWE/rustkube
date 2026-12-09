@@ -23,7 +23,10 @@
 //! server against that CA. The pin is checked on EVERY start: a restart
 //! whose stored CA already has the pinned hash ([`stored_ca_matches`])
 //! skips only the network fetch; otherwise discovery runs again, and a
-//! mismatch is a hard failure.
+//! mismatch is a hard failure. A data dir whose stored CA is ANOTHER
+//! cluster's while it holds node credentials is refused before anything is
+//! written ([`ensure_cluster_ca`], `agent.join.other-cluster`); credentials
+//! are never deleted automatically.
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::path::Path;
@@ -258,6 +261,63 @@ pub fn stored_ca_matches(ca_file: &Path, pin: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// `true` when `<data_dir>/pki` holds a node credential (client or
+/// serving certificate): the data dir has joined a cluster.
+#[must_use]
+pub fn has_node_credentials(data_dir: &Path) -> bool {
+    let pki = data_dir.join("pki");
+    [
+        super::CLIENT_CERT_FILE,
+        super::kubelet_endpoint::SERVING_CERT_FILE,
+    ]
+    .iter()
+    .any(|f| pki.join(f).symlink_metadata().is_ok())
+}
+
+/// Makes `ca_file` (`<data_dir>/pki/`[`DISCOVERED_CA_FILE`]) the CA pinned
+/// by `pin`: a stored CA with that hash is kept (no network); a stored CA of
+/// ANOTHER cluster next to node credentials ([`has_node_credentials`]) is
+/// refused before anything is written; otherwise the CA is discovered
+/// ([`discover_cluster_ca`]).
+///
+/// # Errors
+/// `agent.join.other-cluster`, or a discovery failure.
+pub fn ensure_cluster_ca(
+    server: &str,
+    ca_file: &Path,
+    pin: &str,
+    data_dir: &Path,
+) -> Result<(), AgentError> {
+    if stored_ca_matches(ca_file, pin) {
+        return Ok(());
+    }
+    if ca_file.symlink_metadata().is_ok() && has_node_credentials(data_dir) {
+        let stored = std::fs::read_to_string(ca_file)
+            .ok()
+            .and_then(|t| rk_authn::decode_pem_all(&t, "CERTIFICATE").ok())
+            .and_then(|ders| {
+                ders.first()
+                    .and_then(|d| crate::token::ca_spki_hash(d.as_slice()))
+            })
+            .unwrap_or_else(|| "unreadable".to_owned());
+        let dir = data_dir.display();
+        return Err(join_err(
+            "agent.join.other-cluster",
+            &format!(
+                "{dir} belongs to another cluster (CA hash {stored}); the join token pins CA \
+                 hash {pin}"
+            ),
+            "this data dir holds node credentials issued by another cluster's CA, which this \
+             cluster rejects",
+            &format!(
+                "to join this cluster, stop the agent and remove {dir} (or use a fresh \
+                 --data-dir); to rejoin the old cluster, use a token of that cluster"
+            ),
+        ));
+    }
+    discover_cluster_ca(server, pin, data_dir).map(drop)
 }
 
 /// Fetches `server`'s presented chain over an untrusted TLS handshake.
@@ -527,6 +587,43 @@ mod tests {
             &rk_authn::sha256_hex(ca.cert_der())
         ));
         srv.join().unwrap();
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// A data dir that joined cluster X is never re-pinned to cluster Y:
+    /// refused before anything is written (no network), nothing deleted.
+    #[test]
+    fn rejoining_another_cluster_is_refused_untouched() {
+        let (x, y) = (ca(), ca());
+        let dir = std::env::temp_dir().join(format!("rk-join-other-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        let pki = dir.join("pki");
+        std::fs::create_dir_all(&pki).unwrap();
+        let ca_file = pki.join(DISCOVERED_CA_FILE);
+        let x_pem = rk_authn::encode_pem("CERTIFICATE", x.cert_der());
+        std::fs::write(&ca_file, &x_pem).unwrap();
+        // Nothing listens there: reaching the network would fail differently.
+        let url = "https://127.0.0.1:1";
+        let (pin_x, pin_y) = (spki(x.cert_der()), spki(y.cert_der()));
+        // No node credentials yet: discovery may re-pin (and fails offline).
+        assert!(!has_node_credentials(&dir));
+        let e = ensure_cluster_ca(url, &ca_file, &pin_y, &dir).unwrap_err();
+        assert!(e.to_string().contains("agent.join.unreachable"), "{e}");
+        for cred in [super::super::CLIENT_CERT_FILE, "kubelet-server-current.pem"] {
+            std::fs::write(pki.join(cred), "x").unwrap();
+            assert!(has_node_credentials(&dir));
+            let e = ensure_cluster_ca(url, &ca_file, &pin_y, &dir)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("agent.join.other-cluster"), "{e}");
+            assert!(e.contains(&pin_x) && e.contains(&pin_y), "{e}");
+            assert!(e.contains("remove") && e.contains("--data-dir"), "{e}");
+            assert_eq!(std::fs::read_to_string(&ca_file).unwrap(), x_pem);
+            assert!(pki.join(cred).exists(), "credentials are never deleted");
+            // The SAME cluster restarts offline on its stored CA.
+            ensure_cluster_ca(url, &ca_file, &pin_x, &dir).unwrap();
+            std::fs::remove_file(pki.join(cred)).unwrap();
+        }
         drop(std::fs::remove_dir_all(&dir));
     }
 }

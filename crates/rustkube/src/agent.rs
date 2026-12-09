@@ -21,7 +21,8 @@
 //! writes it to `<data-dir>/pki/ca.crt`, then runs exactly like `--server
 //! URL --ca-cert <that file> --bootstrap-token <id>.<secret>`. On a restart
 //! whose stored CA already matches the pin, the network discovery is
-//! skipped (and the token is only used if the node has no credentials).
+//! skipped (and the token is only used if the node has no credentials); a
+//! data dir of another cluster is refused (see [`join`]).
 //! `--node-name` defaults to this host's name (the server's quick-start
 //! rule) in every mode.
 //!
@@ -2946,7 +2947,8 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     cfg.validate()?;
     // `--join`: pin + store the cluster CA before anything connects with
     // it. The pin is checked on EVERY start; only the network discovery is
-    // skipped when the stored CA already is the pinned one.
+    // skipped when the stored CA already is the pinned one, and another
+    // cluster's data dir is refused untouched.
     if let (
         Some(pin),
         BootstrapSource::Token {
@@ -2954,10 +2956,9 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
         },
     ) = (&cfg.ca_pin, &cfg.bootstrap)
     {
-        if !join::stored_ca_matches(ca_cert, pin) {
-            let (server, pin, dir) = (server.clone(), pin.clone(), cfg.data_dir.clone());
-            blocking(move || join::discover_cluster_ca(&server, &pin, &dir).map(drop)).await?;
-        }
+        let (server, ca, pin) = (server.clone(), ca_cert.clone(), pin.clone());
+        let dir = cfg.data_dir.clone();
+        blocking(move || join::ensure_cluster_ca(&server, &ca, &pin, &dir)).await?;
     }
     // `renew_now`: `None` = static credential (no rotator).
     let (client, info, cert_path, renew_now) = match &cfg.bootstrap {
