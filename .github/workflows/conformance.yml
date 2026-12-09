@@ -1,32 +1,23 @@
-# Upstream v1.37.3 [Conformance] suite (462 specs) on a two-node RustKube cluster, on a free
-# GitHub-hosted runner (public repo). Same venue and harness as the gboat runs: two systemd-nspawn
-# nodes (tools/nightly-conformance/setup-nspawn.sh) driven by tools/nightly-conformance/nightly-2n.sh.
+# rc4 run B (branch-only variant of conformance.yml, never merged): the qualifying second full
+# 462 run for rc4 on a free GitHub-hosted runner, against the rc4 RC BYTES.
 #
-# Results (summary.md, results.tsv, junit_01.xml, ginkgo log) are uploaded as the
-# `conformance-<sha8>` artifact and the summary is written to the job page. A run here is an
-# ITERATION run (no RC manifest): it never updates conformance/ledger.toml or the gates, and it is
-# not a CNCF submission by itself.
+# The build job REPRODUCES the rc4 `rustkube` binary from e595dd11 the way the RC builder made it:
+# release profile (fat LTO, CGU 1, opt s, panic abort, strip), rustc 1.100.1 with its bundled LLD,
+# Ubuntu 24.04 gcc for the C deps, CARGO_HOME=/root/.cargo (registry paths are embedded in panic
+# locations), CARGO_INCREMENTAL=0, no RUSTFLAGS. It then FAILS unless the sha256 equals the one in
+# .github/rc4-manifest.json (the rc4 manifest, verbatim). The conformance job runs nightly-2n.sh
+# with RK_RC_MANIFEST set, so the harness itself re-verifies the digests (policy 19) and refuses on
+# a mismatch. Harness, ledger and suite are e595dd11's (the parent commit); only this file and the
+# manifest copy differ.
 name: Conformance (two-node)
 
 on:
   workflow_dispatch:
     inputs:
-      profile:
-        description: "Cargo profile for the rustkube binary (gate = fast thin-LTO; release = fat LTO, slow)"
-        type: choice
-        options: [gate, release]
-        default: gate
-      focus:
-        description: "Optional ginkgo focus regex for a partial run (empty = all 462 [Conformance] specs)"
-        type: string
-        default: ""
       procs:
         description: "ginkgo --procs for the parallel-safe specs ([Serial] specs always run alone)"
         type: string
         default: "4"
-  schedule:
-    # Weekly, Sunday 06:00 UTC (scheduled runs use the default branch).
-    - cron: "0 6 * * 0"
 
 permissions:
   contents: read
@@ -36,66 +27,83 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CARGO_TERM_COLOR: always
+  RC_COMMIT: e595dd11d0daca21110b43af95893dcbac0667a3
+  RC_MANIFEST_IN_REPO: .github/rc4-manifest.json
 
 jobs:
-  # Skips the whole run (instead of failing after a 30-min build) on a ref that predates the
-  # two-node harness, e.g. a scheduled run on main before the wave5 tooling is merged there.
-  preflight:
-    name: Harness present?
-    runs-on: ubuntu-latest
-    outputs:
-      ok: ${{ steps.check.outputs.ok }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: check
-        run: |
-          ok=true
-          for f in tools/nightly-conformance/nightly-2n.sh tools/nightly-conformance/setup-nspawn.sh tools/two-node-cluster/run.sh conformance/ledger.toml; do
-            [ -e "$f" ] || { echo "::notice::$f missing on ${GITHUB_REF_NAME}: skipping conformance (run it on a ref that has the two-node harness)"; ok=false; }
-          done
-          echo "ok=$ok" >> "$GITHUB_OUTPUT"
-
   build:
-    name: Build rustkube (${{ inputs.profile || 'gate' }})
-    needs: preflight
-    if: needs.preflight.outputs.ok == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      PROFILE: ${{ inputs.profile || 'gate' }}
+    name: Reproduce the rc4 rustkube bytes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
     steps:
       - name: Free runner disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          df -h /
+          df -h /; nproc; free -g
 
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
         with:
-          key: conformance-${{ env.PROFILE }}
-          cache-targets: ${{ env.PROFILE == 'gate' }}
+          fetch-depth: 0
 
-      - name: Build the single binary
-        run: cargo build --locked --profile "$PROFILE" -p rustkube --bin rustkube
+      - name: Check out the RC source (e595dd11)
+        run: |
+          set -euo pipefail
+          cp "$RC_MANIFEST_IN_REPO" "$RUNNER_TEMP/rc4-manifest.json"   # not in the RC tree
+          git checkout -q --detach "$RC_COMMIT"
+          git rev-parse HEAD
+          test -z "$(git status --porcelain)"
+
+      - name: Install rustc 1.100.1 as root (CARGO_HOME=/root/.cargo, like the RC builder)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain 1.100.1
+          sudo -H /root/.cargo/bin/rustc -vV
+          gcc --version | head -1; protoc --version
+
+      - name: Build (release, --locked, as root with a clean env)
+        run: |
+          set -euo pipefail
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          sudo chown -R "$(id -u):$(id -g)" target
+
+      - name: Require the rc4 manifest digest
+        run: |
+          set -euo pipefail
+          want=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binaries"]["rustkube"]["sha256"])' "$RUNNER_TEMP/rc4-manifest.json")
+          got=$(sha256sum target/release/rustkube | cut -c1-64)
+          echo "manifest $want"; echo "built    $got"
+          readelf -p .comment target/release/rustkube || true
+          if [ "$got" != "$want" ]; then
+            echo "::error::NOT REPRODUCIBLE: built $got, rc4 manifest $want"
+            echo "NOT REPRODUCIBLE: built \`$got\`, rc4 manifest \`$want\`" >> "$GITHUB_STEP_SUMMARY"
+            cp target/release/rustkube rustkube.nonrepro
+            exit 1
+          fi
+          echo "REPRODUCED rc4 rustkube \`$got\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the non-reproducible binary for diffing
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustkube-nonrepro
+          path: rustkube.nonrepro
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Stage the multicall layout (rustkube + 4 alias symlinks + SHA256SUMS)
         run: |
           set -euo pipefail
           S=stage/bin; mkdir -p "$S"
-          install -m 0755 "target/$PROFILE/rustkube" "$S/rustkube"
+          install -m 0755 target/release/rustkube "$S/rustkube"
           h=$(sha256sum "$S/rustkube" | cut -c1-64)
           for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -s rustkube "$S/$a"; done
           ( cd "$S"
             for n in rustkube-server-single rustkube rustkube-anchor rustkube-rt rustkube-launch; do echo "$h  $n"; done > SHA256SUMS
             sha256sum -c --quiet SHA256SUMS )
-          # upload-artifact does not keep symlinks, so ship a tarball.
           tar -C stage -cJf rk-bin.tar.xz bin
           ls -l "$S" rk-bin.tar.xz
 
@@ -107,15 +115,15 @@ jobs:
           retention-days: 7
 
   conformance:
-    name: Conformance (2 nspawn nodes)
+    name: Conformance (2 nspawn nodes, RK_RC_MANIFEST=rc4)
     needs: build
-    runs-on: ubuntu-latest
-    # nightly-2n.sh caps the main ginkgo run at 225 min plus <= 40 min for the informational re-run.
+    runs-on: ubuntu-24.04
     timeout-minutes: 345
     env:
-      RK_NIGHTLY_GUARD: "0"     # no K3s on this runner, so the homelab load guard does not apply
-      RK_2N_IFACE: host0        # nspawn node interface
+      RK_NIGHTLY_GUARD: "0"
+      RK_2N_IFACE: host0
       RK_2N_DEBUG_CAPTURE: "1"
+      RK_2N_MVCC_STATS_SECS: "10"
     steps:
       - name: Free runner disk and stop Docker
         run: |
@@ -126,33 +134,47 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check out the RC harness (e595dd11) and place the manifest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rc4"
+          cp "$RC_MANIFEST_IN_REPO" "$RUNNER_TEMP/rc4/manifest.json"
+          echo "RK_RC_MANIFEST=$RUNNER_TEMP/rc4/manifest.json" >> "$GITHUB_ENV"
+          git checkout -q --detach "$RC_COMMIT"
+          git rev-parse HEAD
 
       - name: Download binaries
         uses: actions/download-artifact@v4
         with:
           name: rk-bin-${{ github.sha }}
+          path: ${{ runner.temp }}/dl
 
       - name: Unpack binaries
         run: |
           mkdir -p "$RUNNER_TEMP/rk"
-          tar -C "$RUNNER_TEMP/rk" -xJf rk-bin.tar.xz
+          tar -C "$RUNNER_TEMP/rk" -xJf "$RUNNER_TEMP/dl/rk-bin.tar.xz"
           cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l
+
+      - name: CPU_PREFLIGHT (cpu controller delegated, /proc/sys writable)
+        run: |
+          cat /sys/fs/cgroup/cgroup.subtree_control
+          grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control
 
       - name: Boot the two nspawn nodes (rkA server, rkB agent)
         env:
           RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
-        # sudo -E is ignored on GitHub runners (env_reset), so pass the variable explicitly.
         run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
 
-      - name: Run the conformance suite
+      - name: Run the full qualifying suite
         env:
-          FOCUS: ${{ inputs.focus }}
           PROCS: ${{ inputs.procs || '4' }}
         run: |
           set -uo pipefail
-          args=(--server-node rkA --agent-node rkB --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$GITHUB_SHA" --procs "$PROCS")
-          [ -z "$FOCUS" ] || args+=(--focus "$FOCUS")
-          bash tools/nightly-conformance/nightly-2n.sh "${args[@]}"
+          bash tools/nightly-conformance/nightly-2n.sh --server-node rkA --agent-node rkB \
+            --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$RC_COMMIT" --procs "$PROCS"
           rc=$?
           echo "nightly-2n.sh exit $rc (0 ok, 1 regressions vs ledger, 4 setup, 6 INCOMPLETE)"
           exit $rc
@@ -165,8 +187,7 @@ jobs:
           [ -n "$OUT" ] || { echo "no run directory"; exit 0; }
           mkdir -p results
           cp -rL "$OUT"/. results/ 2>/dev/null || true
-          # CNCF-style names alongside the harness output (the submission itself should still come from
-          # a hydrophone/sonobuoy run with PRODUCT.yaml + README.md).
+          cp "$RUNNER_TEMP/rc4/results.jsonl" results/rc4-results.jsonl 2>/dev/null || true
           [ -s results/full/ginkgo.log ] && cp results/full/ginkgo.log results/e2e.log
           [ -s results/full/junit_01.xml ] && cp results/full/junit_01.xml results/junit_01.xml
           if [ -s results/summary.md ]; then cat results/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
@@ -176,7 +197,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: conformance-${{ github.sha }}
+          name: conformance-rc4-runb
           path: results/
           if-no-files-found: warn
           retention-days: 90
