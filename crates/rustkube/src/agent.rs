@@ -134,6 +134,7 @@ use zeroize::Zeroizing;
 pub mod cluster_settings;
 pub mod default_network;
 pub mod kubelet_endpoint;
+pub mod node_ip;
 
 use kubelet_endpoint::EndpointState;
 
@@ -153,7 +154,8 @@ options:
                                   system:node:<NAME> client certificate (no TLS
                                   bootstrap, no rotation; e.g. K3s / kubeadm)
   --node-name <NAME>              Node name (identity system:node:<NAME>)
-  --node-ip <IP>                  Node InternalIP (default: 127.0.0.1)
+  --node-ip <IP>                  Node InternalIP (default: this host's source address toward
+                                  the API server, so peers can route to its pods)
   --kubelet-port <PORT>           kubelet HTTPS endpoint port on the node IP (logs, exec,
                                   attach, port-forward, stats; default: 0 = an ephemeral
                                   port); the bound port is published in the Node's
@@ -366,6 +368,10 @@ pub struct AgentConfig {
     pub node_name: String,
     /// Node `InternalIP`.
     pub node_ip: String,
+    /// Replace [`Self::node_ip`] at start with the source address toward
+    /// the API server ([`node_ip`], F-125): set by the command line when
+    /// `--node-ip` is not given.
+    pub node_ip_auto: bool,
     /// Kubelet endpoint port on [`Self::node_ip`] (`0`: an ephemeral port;
     /// the bound one is published, see [`kubelet_endpoint`]); `None`:
     /// [`kubelet_endpoint::DEFAULT_KUBELET_PORT`] in bootstrap-token mode,
@@ -418,6 +424,7 @@ impl AgentConfig {
             bootstrap,
             node_name: node_name.into(),
             node_ip: "127.0.0.1".to_owned(),
+            node_ip_auto: false,
             kubelet_port: None,
             client_ca_file: None,
             data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
@@ -790,6 +797,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     if f.fake && (f.socket.is_some() || f.cgroup_parent.is_some()) {
         return Err("--fake-runtime excludes --runtime-socket and --cgroup-parent".to_owned());
     }
+    cfg.node_ip_auto = f.node_ip.is_none();
     if let Some(ip) = f.node_ip {
         cfg.node_ip = ip;
     }
@@ -2906,6 +2914,16 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
                 cfg.cluster_dns.join(","),
                 cfg.cluster_domain
             ),
+        );
+    }
+    if cfg.node_ip_auto {
+        let url = client.server_url().to_owned();
+        let ip = blocking(move || node_ip::toward(&url).map_err(agent_err)).await?;
+        cfg.node_ip = ip.to_string();
+        rustkube_server_single::log::info(
+            "agent",
+            "node_ip",
+            format!("node_ip={ip} source=route-to-api-server"),
         );
     }
     let status = Arc::new(RotationStatus::default());
