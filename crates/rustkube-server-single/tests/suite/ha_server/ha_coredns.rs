@@ -133,33 +133,23 @@ fn deployment_creates(hs: &[Voter]) -> usize {
         .count()
 }
 
-/// `true` once any voter's audit ring holds the add-on's successful write of
-/// `resource`/`name` (a `POST` create or the named create-on-update `PUT`),
-/// recorded after the write was acknowledged.
+/// Polls `path` through voter `h` until it is served (`200`), bounded.
 ///
 /// F-172: the add-on objects are created CONCURRENTLY (one task each,
 /// `coredns::ensure`), so seeing the Deployment says nothing about the
-/// ClusterRole or the Service; only their own acknowledged writes do. After
-/// one, a GET through ANY voter must see the object (linearizable read).
-fn acked_write(hs: &[Voter], resource: &str, name: &str) -> bool {
-    hs.iter().any(|h| {
-        h.audit().any(|r| {
-            matches!(r.verb.as_str(), "create" | "update")
-                && r.resource == resource
-                && r.name == name
-                && r.username == "system:rk-bootstrap"
-                && matches!(r.status_code, 200 | 201)
-        })
-    })
-}
-
-/// Waits (bounded) for [`acked_write`].
-async fn until_acked(hs: &[Voter], resource: &str, name: &str) {
+/// ClusterRole or the Service having been written yet; wait for each object
+/// itself. (A follower GET never lags an ACKNOWLEDGED write:
+/// `ha_follower_gets_never_lag_an_earlier_acknowledged_write`.)
+async fn until_served(h: &Voter, path: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !acked_write(hs, resource, name) {
+    loop {
+        let (code, body) = get(h, path).await;
+        if code == 200 {
+            return body;
+        }
         assert!(
             Instant::now() < deadline,
-            "{resource}/{name} write never acknowledged"
+            "{path} never served ({code}): {body}"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -222,19 +212,14 @@ async fn ha_elected_controller_manager_reconciles_coredns_once_and_on_takeover()
 
     let dep = until_present(&hs[0], "", "first term").await;
     let uid = dep["metadata"]["uid"].as_str().unwrap().to_owned();
-    // F-172: each object only after its own acknowledged write; then any
-    // voter must serve it at once.
-    until_acked(&hs, "services", "kube-dns").await;
-    until_acked(&hs, "clusterroles", "system:coredns").await;
-    let (code, svc) = get(&hs[1], SVC).await;
-    assert_eq!(code, 200, "{svc}");
+    // F-172: created concurrently with the Deployment; wait for each object.
+    let svc = until_served(&hs[1], SVC).await;
     assert_eq!(
         svc["spec"]["clusterIP"], "10.96.0.10",
         "--cluster-dns default"
     );
     assert_eq!(svc["metadata"]["labels"]["rustkube.io/addon"], "coredns");
-    let (code, role) = get(&hs[2], ROLE).await;
-    assert_eq!(code, 200, "{role}");
+    let _role = until_served(&hs[2], ROLE).await;
     assert_eq!(deployment_creates(&hs), 1, "exactly one voter created it");
 
     // Takeover with the add-on present: re-checked, left alone.
