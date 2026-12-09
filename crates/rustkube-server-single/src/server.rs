@@ -1257,8 +1257,8 @@ where
     // EndpointSlices, maintained by the in-process EndpointSlice
     // controller under its own least-privilege identity
     // (`system:controller:endpointslice-controller`, see
-    // `AgentJoinAuthorizer`).
-    if config.agent_join.is_some() {
+    // `AgentJoinAuthorizer`); the core manager then runs none (F-113).
+    if runs_standalone_endpointslice(&config) {
         let es_loopback = loopback.clone();
         let es_sig = bg_shutdown.signal();
         bg_tasks.push(tokio::spawn(async move {
@@ -2876,6 +2876,58 @@ where
 /// Concurrent EndpointSlice syncs of agent-join mode.
 pub(crate) const ENDPOINTSLICE_WORKERS: usize = 2;
 
+/// Every `rk-controller-manager` controller the in-process core manager runs
+/// for `config` ([`start_core_controllers`], single-node and HA alike, when
+/// `enable_controllers`): [`CORE_CONTROLLERS`], the REST controllers and the
+/// StorageVersionMigrator, except EndpointSlice in agent-join mode, which
+/// [`standalone_controllers`] owns there.
+pub(crate) fn core_manager_controllers(
+    config: &ServerConfig,
+) -> Vec<rk_controller_manager::ControllerName> {
+    use rk_controller_manager::ControllerName;
+    let standalone = standalone_controllers(config);
+    CORE_CONTROLLERS
+        .into_iter()
+        .chain(crate::authz::REST_CONTROLLERS)
+        .chain([ControllerName::StorageVersionMigrator])
+        .filter(|c| !standalone.contains(c))
+        .collect()
+}
+
+/// The `rk-controller-manager` controllers the server runs itself, outside
+/// the core manager, for `config` (single-node and HA alike): the
+/// default-ServiceAccount and ResourceClaim controllers always, and in
+/// agent-join mode (workers' `rk-proxy` programs Services from
+/// EndpointSlices) the EndpointSlice controller under its own
+/// least-privilege identity, statically authorized by `AgentJoinAuthorizer`
+/// so slices stay current even while a degraded boot holds the core manager
+/// back.
+///
+/// F-113 (rc2 conformance 461/462, `endpointslice.go:776`): agent-join mode
+/// used to run this EndpointSlice controller next to the core manager's own,
+/// and both re-created a deleted slice (`generateName`, no conflict),
+/// publishing two slices for one Pod. Each controller runs exactly once
+/// (`f113_every_controller_runs_exactly_once_in_every_mode`).
+pub(crate) fn standalone_controllers(
+    config: &ServerConfig,
+) -> Vec<rk_controller_manager::ControllerName> {
+    use rk_controller_manager::ControllerName;
+    let mut out = vec![
+        ControllerName::ServiceAccount,
+        ControllerName::ResourceClaim,
+    ];
+    if config.agent_join.is_some() {
+        out.push(ControllerName::EndpointSlice);
+    }
+    out
+}
+
+/// Whether the server starts its standalone EndpointSlice controller
+/// ([`standalone_controllers`]).
+pub(crate) fn runs_standalone_endpointslice(config: &ServerConfig) -> bool {
+    standalone_controllers(config).contains(&rk_controller_manager::ControllerName::EndpointSlice)
+}
+
 /// Spawns the long-running DRA ResourceClaim lifecycle controller.
 fn spawn_resourceclaim_controller<S>(
     loopback: &AuditingLoopback<S>,
@@ -4038,11 +4090,8 @@ where
     let cfg = ControllerManagerConfig {
         // NEVER `ServiceAccount`: `run_default_sa_controller` is the single
         // owner of `default` ServiceAccounts (see `CORE_CONTROLLERS`).
-        controllers: CORE_CONTROLLERS
-            .into_iter()
-            .chain(crate::authz::REST_CONTROLLERS)
-            .chain([ControllerName::StorageVersionMigrator])
-            .collect(),
+        // F-113: never a controller the server also runs standalone.
+        controllers: core_manager_controllers(config),
         root_ca_pem: Some(root_ca_pem.to_owned()),
         request: RequestContext::new(controller_manager_identity())
             .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
@@ -4667,6 +4716,57 @@ mod node_lifecycle_config_tests {
             node_lifecycle_config(&c).grace_period,
             MIN_CONTROLLER_NODE_LEASE_GRACE
         );
+    }
+}
+
+#[cfg(test)]
+mod controller_set_tests {
+    use super::*;
+    use crate::config::AgentJoin;
+    use rk_controller_manager::ControllerName;
+
+    /// F-113 (rc2 conformance 461/462, `endpointslice.go:776`): single-node,
+    /// agent-join and HA (whose lease terms start the same two sets) run
+    /// every `rk-controller-manager` controller at most once, and exactly
+    /// one EndpointSlice controller whenever any runs.
+    #[test]
+    fn f113_every_controller_runs_exactly_once_in_every_mode() {
+        // The shipped default runs the core manager.
+        let mut base = ServerConfig::for_tests("/tmp/x");
+        base.enable_controllers = ServerConfig::new("/tmp/x").enable_controllers;
+        assert!(base.enable_controllers);
+        let mut join = base.clone();
+        join.agent_join = Some(AgentJoin::default());
+        let mut join_no_ctrl = join.clone();
+        join_no_ctrl.enable_controllers = false;
+        let mut no_ctrl = base.clone();
+        no_ctrl.enable_controllers = false;
+        for (mode, cfg, slices) in [
+            ("single-node", &base, true),
+            ("agent-join", &join, true),
+            ("agent-join --no-controllers", &join_no_ctrl, true),
+            ("single-node --no-controllers", &no_ctrl, false),
+        ] {
+            let mut running = standalone_controllers(cfg);
+            if cfg.enable_controllers {
+                running.extend(core_manager_controllers(cfg));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for c in &running {
+                assert!(seen.insert(c.as_str()), "{mode}: {c:?} started twice");
+            }
+            assert_eq!(
+                seen.contains(ControllerName::EndpointSlice.as_str()),
+                slices,
+                "{mode}: EndpointSlice controllers"
+            );
+        }
+        // Agent-join keeps the least-privilege controller; elsewhere the
+        // core manager owns EndpointSlices.
+        assert!(runs_standalone_endpointslice(&join));
+        assert!(!core_manager_controllers(&join).contains(&ControllerName::EndpointSlice));
+        assert!(!runs_standalone_endpointslice(&base));
+        assert!(core_manager_controllers(&base).contains(&ControllerName::EndpointSlice));
     }
 }
 

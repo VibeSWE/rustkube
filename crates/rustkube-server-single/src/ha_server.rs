@@ -76,7 +76,7 @@ use crate::lease_fence::LeaseFencedClient;
 use crate::server::{
     ComponentHealthTracker, ComponentTaskGuard, ENDPOINTSLICE_WORKERS,
     default_service_cidr_reconciler_loopback, kubernetes_service_endpoints_loopback,
-    run_flowcontrol, start_core_controllers,
+    run_flowcontrol, runs_standalone_endpointslice, start_core_controllers,
 };
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
 use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_marker};
@@ -893,7 +893,8 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         ));
     }
 
-    if args.config.agent_join.is_some() {
+    // F-113: the term's core manager then runs no EndpointSlice controller.
+    if runs_standalone_endpointslice(&args.config) {
         term_tasks.spawn(run_endpointslice_controller(
             fenced.clone(),
             RequestContext::new(endpointslice_controller_identity())
