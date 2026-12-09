@@ -207,12 +207,28 @@ class PinsTest(unittest.TestCase):
         self.assertIn(f"KT_SHA256={kt}", kind)
         self.assertIn(f"KUBECTL_SHA256={kubectl}", kind)
 
+    def test_kind_script_refuses_an_empty_focus(self):
+        # An empty ginkgo --focus selects all 3,206 specs (the first smoke run did exactly that).
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            empty = os.path.join(d, "s00.focus")
+            open(empty, "w").close()
+            r = subprocess.run(["bash", os.path.join(HERE, "run-upstream-kind.sh"), "--focus-file", empty,
+                                "--out", os.path.join(d, "out")], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
+            body = f.read()
+        # the focus is read once, before the run cds into --out (a relative path would read nothing)
+        self.assertEqual(body.count('$(cat "$FOCUS_FILE")'), 1)
+        self.assertLess(body.index('FOCUS=$(cat "$FOCUS_FILE")'), body.index('cd "$OUT"'))
+
     def test_workflow_wires_the_tools(self):
         with open(WORKFLOW) as f:
             wf = f.read()
         for needle in ("tools/e2e-extended/plan.py", "tools/e2e-extended/compare.py",
                        "tools/e2e-extended/run-upstream-kind.sh", "--verify-e2e", "nightly-2n.sh",
-                       "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33"):
+                       "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33",
+                       "empty focus"):
             self.assertIn(needle, wf)
 
 

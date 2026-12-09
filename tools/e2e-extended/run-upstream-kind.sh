@@ -29,6 +29,10 @@ while [ $# -gt 0 ]; do
 done
 [ -s "$FOCUS_FILE" ] && [ -n "$OUT" ] || { echo "need --focus-file <non-empty file> and --out <dir>"; exit 2; }
 [[ "$PROCS" =~ ^[1-9][0-9]?$ ]] && [[ "$TM" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "bad --procs/--timeout-min"; exit 2; }
+# Read the focus now (the run below cds into --out, so a relative path would read nothing), and never
+# run with an empty focus: ginkgo would then run all 3,206 specs.
+FOCUS=$(cat "$FOCUS_FILE")
+[ -n "$FOCUS" ] || { echo "empty focus in $FOCUS_FILE"; exit 2; }
 W=${RUNNER_TEMP:-/tmp}/rk-ext-up
 mkdir -p "$W/dl" "$W/bin" "$W/kt" "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -77,7 +81,7 @@ say "$(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; running ginkgo (procs=
 
 rc=0
 ( cd "$OUT" && HOME=${HOME:-/tmp} timeout -k 120 $((TM + 5))m "$T/ginkgo" --procs="$PROCS" --timeout="${TM}m" \
-    --no-color --poll-progress-after=20m --focus="$(cat "$FOCUS_FILE")" "$T/e2e.test" -- \
+    --no-color --poll-progress-after=20m --focus="$FOCUS" "$T/e2e.test" -- \
     --kubeconfig="$KC" --provider=skeleton --kubectl-path="$W/bin/kubectl" \
     --report-dir="$OUT" --e2e-output-dir="$OUT" --allowed-not-ready-nodes=0 ) > "$OUT/ginkgo.log" 2>&1 || rc=$?
 echo "EXIT=$rc" >> "$OUT/ginkgo.log"
