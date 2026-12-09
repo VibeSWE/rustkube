@@ -50,6 +50,8 @@
 //! kubelet volume directories itself, fd-confined below the pinned log root
 //! and pods directory — what the OpenTelemetry `kubeletstats` receiver reads.
 
+pub mod cluster;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
