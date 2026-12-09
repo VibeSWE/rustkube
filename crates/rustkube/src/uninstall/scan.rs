@@ -128,7 +128,8 @@ pub fn stray_pids(bin: &Path, runtime_cgroups: &[PathBuf]) -> Vec<u32> {
             std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| is_exe(&exe, bin))
         })
         .filter(|&pid| {
-            !std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|cg| in_our_unit(&cg))
+            let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+            !in_our_unit(&cg) && !in_cgroups(&cg, runtime_cgroups)
         })
         .collect();
     out.sort_unstable();
