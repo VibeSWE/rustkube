@@ -207,10 +207,6 @@ HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-clus
                                HA controller/scheduler Lease retry period ms (default: 2000)
   --client-bind-addr <ADDR>    (`--ha-voter` only) Loopback-only HTTP KV API (default: 127.0.0.1:2379)
   --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
-  --fault-wal-stall-file <PATH>
-                               Chaos hook: durable WAL writes block while PATH exists
-  --fault-rbac-publish-delay-ms <N>
-                               Chaos hook: HA RBAC syncer publishes snapshots N ms late
   --config <FILE>              Read flags from a YAML file (keys are flag names without --;
                                default: RUSTKUBE_CONFIG, else /etc/rustkube/config.yaml if
                                present); command-line flags override it
