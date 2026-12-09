@@ -61,6 +61,15 @@ usage:
       --skip-rejects                export despite non-mandatory rejects (mandatory rejects always fail)
   -o, --output text|json            output format (default text)
 
+  Interrupted export (killed, out of space, power loss): the previous pair, or
+  the new complete pair, stays published; nothing half-written is ever named
+  by <FILE>. Re-run the same command. A run interrupted before <FILE> was
+  linked never exposed a database, so a plain retry finishes it even though
+  encrypted output differs on every run (fresh nonces); only a database link
+  whose manifest link is missing needs identical content or --force. Run
+  verify-export on the result before handing it to K3s. One export per
+  destination at a time (a second one is refused, exit 4).
+
   verify-export runs the restore-prep integrity check (manifest schema + exported_keys,
   byte length, whole-file SHA-256, 32-byte bbolt trailer, bbolt structure, live key
   count, revisions, Secrets and encrypted-resource prefixes, Event leases) before passing <SNAPSHOT> to K3s cluster-reset.

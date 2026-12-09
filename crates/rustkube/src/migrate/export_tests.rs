@@ -1135,3 +1135,17 @@ fn prune_keeps_every_generation_unless_current_names_the_verified_one() {
     assert!(!root.join(".rk-export-link-x.tmp").exists());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// F-115: the publication fault hook is honored only with the test-only
+/// `export-fault-hook` feature; without it every value is ignored.
+#[test]
+fn publish_fault_hook_needs_the_test_feature() {
+    use crate::migrate::export_manifest::PublishStage;
+
+    for v in ["generation-written", "switched", "manifest-linked"] {
+        assert_eq!(PublishStage::parse_hook(false, Some(v)), None, "{v}");
+        assert!(PublishStage::parse_hook(true, Some(v)).is_some(), "{v}");
+    }
+    assert_eq!(PublishStage::parse_hook(true, Some("bogus")), None);
+    assert_eq!(PublishStage::parse_hook(true, None), None);
+}

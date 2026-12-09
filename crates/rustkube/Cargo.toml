@@ -67,7 +67,16 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 zeroize = "1"
 
+[features]
+# F-115: honor the `RK_TEST_EXPORT_PUBLISH_FAULT` publication fault hook of
+# `migrate export-snapshot`. Test builds only (enabled through the self
+# dev-dependency below); a shipped binary never reads the variable.
+export-fault-hook = []
+
 [dev-dependencies]
+# The shipped-binary publication tests (`CARGO_BIN_EXE_rustkube`) need the
+# fault hook; dev-dependency features never reach a release build.
+rustkube = { path = ".", features = ["export-fault-hook"] }
 rk-api-coordination.workspace = true
 rk-api-discovery.workspace = true
 # `MockClient`: the serving-CSR wait's transient-error / 404 handling.
