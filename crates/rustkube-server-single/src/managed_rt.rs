@@ -3095,9 +3095,9 @@ impl ManagedRuntime {
                 anchor,
                 socket.clone(),
                 cgroup,
-                run,
-                run_lock,
+                (run, run_lock),
                 &record,
+                &notes,
             ));
         }
         check_socket_path_free(socket)?;
@@ -3208,20 +3208,26 @@ impl ManagedRuntime {
     }
 
     /// The adopted runtime of a previous instance (see [`Self::spawn`]).
+    /// `notes`: what the adoption did first (e.g. it waited for the
+    /// anchor's rt respawn, F-128), reported after the adoption line.
     fn adopted(
         anchor_fd: PidWatch,
         socket: PathBuf,
         cgroup: OwnedCgroup,
-        run_dir: RunDir,
-        run_lock: File,
+        (run_dir, run_lock): (RunDir, File),
         record: &RecoveryRecord,
+        notes: &[String],
     ) -> Self {
-        let recovery = format!(
+        let mut recovery = format!(
             "adopted the running runtime of a previous instance: rustkube-anchor pid {} keeps \
              its pods in {}",
             anchor_fd.pid,
             cgroup.path().display()
         );
+        for n in notes {
+            recovery.push_str("; ");
+            recovery.push_str(n);
+        }
         Self {
             anchor: AnchorProc::Adopted,
             anchor_fd,
