@@ -2132,11 +2132,22 @@ fn write_state(run: &RunDir, tmp: &str, name: &str, body: &str) -> Result<(), Se
 /// `<run-dir>/<name>` (at most [`RECORD_MAX`] bytes), `None` when missing.
 fn read_state(run: &RunDir, name: &str) -> Result<Option<String>, ServerError> {
     let path = run.path.join(name);
+    read_state_bytes(run, name)?
+        .map(|raw| {
+            String::from_utf8(raw).map_err(|e| err_server(format!("read {}: {e}", path.display())))
+        })
+        .transpose()
+}
+
+/// [`read_state`]'s raw bytes, before any UTF-8 check: an undecodable
+/// record READ fine ([`read_receipt`] calls it malformed, F-159).
+fn read_state_bytes(run: &RunDir, name: &str) -> Result<Option<Vec<u8>>, ServerError> {
+    let path = run.path.join(name);
     match run.open_file(name, OFlags::RDONLY, 0) {
         Ok(f) => {
-            let mut raw = String::new();
+            let mut raw = Vec::new();
             f.take(RECORD_MAX)
-                .read_to_string(&mut raw)
+                .read_to_end(&mut raw)
                 .map_err(|e| err_server(format!("read {}: {e}", path.display())))?;
             Ok(Some(raw))
         }
@@ -2461,6 +2472,12 @@ enum AdoptDecision {
     /// [`Self::Unavailable`], and startup is refused with the records and the
     /// owned subtree preserved when it stays unresolved.
     Unresolved(String),
+    /// F-159: one of this run dir's records exists and READS fine but is not
+    /// a recognised managed-runtime record (empty, truncated, not UTF-8,
+    /// garbage). Exactly as [`Self::Unresolved`] — retried, then refused with
+    /// both records and the owned subtree untouched — only the operator's
+    /// hint differs: the file is readable, it is the record that is bad.
+    Malformed(String),
 }
 
 impl AdoptDecision {
@@ -2471,7 +2488,8 @@ impl AdoptDecision {
             Self::StopStale(why)
             | Self::Fallback(why)
             | Self::Unavailable(why)
-            | Self::Unresolved(why) => why,
+            | Self::Unresolved(why)
+            | Self::Malformed(why) => why,
         }
     }
 }
@@ -2810,21 +2828,32 @@ fn read_receipt<T>(
     run: &RunDir,
     name: &str,
     decode: fn(&str) -> Option<T>,
-) -> Result<Option<T>, String> {
+) -> Result<Option<T>, AdoptDecision> {
     let path = run.path.join(name);
-    match read_state(run, name) {
-        Ok(None) => Ok(None),
-        Ok(Some(raw)) => decode(&raw).map(Some).ok_or_else(|| {
-            format!(
-                "{} exists but is not a recognised managed-runtime record ({} bytes{}); it was \
-                 left untouched. If no rustkube-anchor of this run dir is running (pgrep -a \
-                 rustkube-anchor), move it aside and start the server again",
-                path.display(),
-                raw.len(),
-                if raw.is_empty() { ", empty" } else { "" }
-            )
-        }),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+    let raw = match read_state_bytes(run, name) {
+        Ok(None) => return Ok(None),
+        Ok(Some(raw)) => raw,
+        Err(e) => {
+            return Err(AdoptDecision::Unresolved(format!(
+                "{}: {e}",
+                path.display()
+            )));
+        }
+    };
+    let len = raw.len();
+    match std::str::from_utf8(&raw).map(decode) {
+        Ok(Some(rec)) => Ok(Some(rec)),
+        bad => Err(AdoptDecision::Malformed(format!(
+            "{} exists but is not a recognised managed-runtime record ({len} bytes{}); it was \
+             left untouched. If no rustkube-anchor of this run dir is running (pgrep -a \
+             rustkube-anchor), move it aside and start the server again",
+            path.display(),
+            match bad {
+                _ if len == 0 => ", empty",
+                Err(_) => ", not UTF-8",
+                Ok(_) => "",
+            }
+        ))),
     }
 }
 
@@ -2848,11 +2877,11 @@ fn assess_adoption(
                 None,
             );
         }
-        Err(why) => return (AdoptDecision::Unresolved(why), None),
+        Err(d) => return (d, None),
     };
     let record = match read_receipt(run, OWNED_CGROUP_STATE_FILE, RecoveryRecord::decode) {
         Ok(r) => r,
-        Err(why) => return (AdoptDecision::Unresolved(why), None),
+        Err(d) => return (d, None),
     };
     let boot = boot_id();
     #[cfg(test)]
@@ -2945,7 +2974,8 @@ fn adopt_wait() -> Duration {
 }
 
 /// The startup refusal once [`ADOPT_WAIT`] passed with the recorded runtime
-/// still [`AdoptDecision::Unavailable`] or [`AdoptDecision::Unresolved`]:
+/// still [`AdoptDecision::Unavailable`], [`AdoptDecision::Unresolved`] or
+/// [`AdoptDecision::Malformed`]:
 /// nothing was signalled, unlinked or retired.
 #[cold]
 #[inline(never)]
@@ -2969,6 +2999,15 @@ fn refuse_unresolved(
             wait.as_secs(),
             data_dir.join(RT_LOG_FILE).display(),
             socket.display()
+        ));
+    }
+    if let AdoptDecision::Malformed(why) = d {
+        return err_server(format!(
+            "the previous managed runtime's records in {} cannot be trusted: {why}. Refusing to \
+             start WITHOUT touching it: its records ({ANCHOR_STATE_FILE}, \
+             {OWNED_CGROUP_STATE_FILE}) and its owned cgroup subtree, with any pods in it, are \
+             preserved",
+            run.display()
         ));
     }
     let why = d.reason();
@@ -3030,7 +3069,12 @@ fn adopt_or_stop_recorded(
                 }
                 return Ok(Some(rec));
             }
-            (d @ (AdoptDecision::Unavailable(_) | AdoptDecision::Unresolved(_)), recorded) => {
+            (
+                d @ (AdoptDecision::Unavailable(_)
+                | AdoptDecision::Unresolved(_)
+                | AdoptDecision::Malformed(_)),
+                recorded,
+            ) => {
                 let now = Instant::now();
                 if now >= deadline {
                     return Err(refuse_unresolved(
@@ -6892,17 +6936,34 @@ mod tests {
             Ok(Some(_))
         ));
         let half = body.len() / 2;
-        for (what, bytes) in [
-            ("empty", Vec::new()),
-            ("truncated", body.as_bytes().get(..half).unwrap().to_vec()),
-            ("garbage", b"garbage\n".to_vec()),
-            ("not UTF-8", vec![0xff, 0xfe, 0x00, 0x80]),
-            ("magic only", format!("{ANCHOR_MAGIC}\n").into_bytes()),
+        // F-159 follow-up: a readable record is MALFORMED (never "unreadable")
+        // whatever is wrong with its bytes, invalid UTF-8 included.
+        for (what, bytes, tag) in [
+            ("empty", Vec::new(), "(0 bytes, empty)"),
+            (
+                "truncated",
+                body.as_bytes().get(..half).unwrap().to_vec(),
+                "bytes)",
+            ),
+            ("garbage", b"garbage\n".to_vec(), "(8 bytes)"),
+            (
+                "not UTF-8",
+                vec![0xff, 0xfe, 0x00, 0x80],
+                "(4 bytes, not UTF-8)",
+            ),
+            (
+                "magic only",
+                format!("{ANCHOR_MAGIC}\n").into_bytes(),
+                "bytes)",
+            ),
         ] {
             std::fs::write(&path, &bytes).unwrap();
             let got = read_receipt(&run, ANCHOR_STATE_FILE, AnchorRecord::decode);
             assert!(
-                matches!(&got, Err(why) if why.contains(ANCHOR_STATE_FILE)),
+                matches!(&got, Err(AdoptDecision::Malformed(why))
+                    if why.contains(ANCHOR_STATE_FILE)
+                        && why.contains("is not a recognised managed-runtime record")
+                        && why.contains(tag)),
                 "{what}: {got:?}"
             );
             assert_eq!(std::fs::read(&path).unwrap(), bytes, "{what}: untouched");
@@ -7278,13 +7339,20 @@ mod tests {
                     ManagedRuntime::spawn(&cfg, &managed)
                 })
                 .unwrap_err();
+                // F-159 follow-up: every malformation (invalid UTF-8 too) is
+                // reported as a bad RECORD, never with the "make … readable
+                // (hidepid=)" hint of an unreadable fact.
+                let msg = err.message();
                 assert!(
-                    err.message().contains("could not establish")
-                        && err
-                            .message()
-                            .contains("Refusing to start WITHOUT touching it"),
+                    msg.contains("is not a recognised managed-runtime record")
+                        && msg.contains("Refusing to start WITHOUT touching it")
+                        && !msg.contains("readable")
+                        && !msg.contains("hidepid"),
                     "{what}: {err}"
                 );
+                if bytes.first() == Some(&0xff) {
+                    assert!(msg.contains("not UTF-8"), "{what}: {err}");
+                }
                 assert_eq!(
                     &std::fs::read(run.join(name)).unwrap(),
                     bytes,
