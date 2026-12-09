@@ -4921,6 +4921,7 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
             write_conflist: true,
             routes: false,
             masquerade: Masquerade::Off,
+            pod_network: None,
             component: "rustkube-agent",
         },
         net.signal(),

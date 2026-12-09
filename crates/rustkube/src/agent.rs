@@ -408,6 +408,9 @@ pub struct AgentConfig {
     pub cluster_domain: String,
     /// `--cluster-domain` was given: kept over the published domain.
     pub cluster_domain_explicit: bool,
+    /// The control plane's pod network policy (published, [`cluster_settings`]):
+    /// every Node podCIDR the default pod network routes must fit it (F-126).
+    pub pod_network: Option<rustkube_server_single::node_ipam::NodeCidrPolicy>,
     /// Fill unset cluster settings from the control plane after enrollment
     /// ([`cluster_settings`], F-124): set by the command line for a real
     /// runtime joining a RustKube control plane (not `--kubeconfig`).
@@ -440,6 +443,7 @@ impl AgentConfig {
             cluster_dns: Vec::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             cluster_domain_explicit: false,
+            pod_network: None,
             cluster_settings_from_server: false,
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
         }

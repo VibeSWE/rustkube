@@ -25,10 +25,12 @@ pub const WAIT: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_secs(2);
 const LOG_EVERY: u32 = 8;
 
-/// `true` when `cfg` still needs a published setting.
+/// `true` when `cfg` still needs a published setting: a DNS flag left out,
+/// or the default pod network (which needs the trusted pod network policy).
 #[must_use]
 pub fn needed(cfg: &AgentConfig) -> bool {
-    cfg.cluster_settings_from_server && (cfg.cluster_dns.is_empty() || !cfg.cluster_domain_explicit)
+    cfg.cluster_settings_from_server
+        && (cfg.cluster_dns.is_empty() || !cfg.cluster_domain_explicit || cfg.default_cni)
 }
 
 /// Reads the published settings, waiting up to `wait` for them to appear.
@@ -92,6 +94,7 @@ pub fn apply(cfg: &mut AgentConfig, s: &NodeClusterConfig) {
     if !cfg.cluster_domain_explicit {
         cfg.cluster_domain.clone_from(&s.cluster_domain);
     }
+    cfg.pod_network = s.pod_network();
 }
 
 #[cfg(test)]
@@ -146,14 +149,24 @@ mod tests {
 
     #[test]
     fn explicit_flags_win_over_the_published_settings() {
-        let mut cfg = parse(&[
+        let both = [
             "--cluster-dns",
             "10.96.0.53",
             "--cluster-domain",
             "example.org",
-        ]);
-        assert!(!needed(&cfg), "nothing left to fetch");
+        ];
+        let mut no_cni = both.to_vec();
+        no_cni.push("--no-default-cni");
+        assert!(!needed(&parse(&no_cni)), "nothing left to fetch");
+        // The default pod network still needs the published pod network.
+        let mut cfg = parse(&both);
+        assert!(needed(&cfg));
         apply(&mut cfg, &published());
+        let net = cfg.pod_network.unwrap_or_else(|| panic!("no pod network"));
+        assert_eq!(
+            (net.cluster.to_string(), net.mask),
+            ("10.42.0.0/16".to_owned(), 24)
+        );
         assert_eq!(cfg.cluster_dns, ["10.96.0.53"]);
         assert_eq!(cfg.cluster_domain, "example.org");
 

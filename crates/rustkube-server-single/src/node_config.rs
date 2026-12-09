@@ -122,6 +122,13 @@ impl NodeClusterConfig {
         })
     }
 
+    /// The pod network policy ([`crate::node_ipam::NodeCidrPolicy`]) every
+    /// Node's `spec.podCIDR` must fit.
+    #[must_use]
+    pub fn pod_network(&self) -> Option<crate::node_ipam::NodeCidrPolicy> {
+        crate::node_ipam::NodeCidrPolicy::new(self.cluster_cidr, self.node_cidr_mask_size).ok()
+    }
+
     /// The ConfigMap to publish.
     #[must_use]
     pub fn object(&self) -> Kube<ConfigMap> {
