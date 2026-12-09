@@ -38,7 +38,8 @@ use rk_scheduler::{
 };
 use rk_store_api::KvStore;
 use rk_wal::{
-    Geometry, LinuxStoreConfig, MemStore, ProbeConfig, ProbeOutcome, SyncChoice, SyncMode,
+    CacheMiss, CacheOutcome, CacheWrite, CheckFailure, Geometry, LinuxStoreConfig, MemStore,
+    ProbeConfig, ProbeOutcome, SyncChoice, SyncMode,
 };
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
@@ -2775,14 +2776,21 @@ fn open_storage_inner(
 
 /// `key=value` detail of the `storage wal_opened` log line: the WAL filesystem, the
 /// durability mode in force and whether the start-up probe chose it (`source=probe`, with
-/// each probed mode's single-writer p50/p99 in microseconds) or it was fixed by
-/// `--wal-fdatasync` (`source=fixed`), plus NOCOW state and what recovery replayed.
+/// each probed mode's single-writer p50/p99 in microseconds), the pick persisted for this
+/// storage identity was reused after this start's coherency check passed (`source=cache`,
+/// `cache=hit`), or it was fixed by `--wal-fdatasync` (`source=fixed`); on a probe, why the
+/// cache was not used (`cache=miss:<reason>`) and whether the new pick was persisted; plus
+/// NOCOW state and what recovery replayed.
 fn wal_open_detail(report: &OpenReport) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(256);
     if let Some(ws) = &report.wal_store {
         let mode = ws.mode.map_or("none", SyncMode::label);
-        let source = if ws.probe.is_some() { "probe" } else { "fixed" };
+        let source = match (&ws.probe, ws.cache) {
+            (Some(_), _) => "probe",
+            (None, CacheOutcome::Hit { .. }) => "cache",
+            (None, _) => "fixed",
+        };
         let _ignored = write!(
             out,
             "fs={} mode={mode} source={source} nocow={} segments_nocow={} created_slots={} ",
@@ -2816,6 +2824,7 @@ fn wal_open_detail(report: &OpenReport) -> String {
             }
             out.push(' ');
         }
+        wal_cache_detail(&mut out, ws.cache, ws.cache_write);
     }
     let checkpoint = report
         .checkpoint_index
@@ -2826,6 +2835,43 @@ fn wal_open_detail(report: &OpenReport) -> String {
         report.replayed_entries, report.last_replayed_index, report.term
     );
     out
+}
+
+/// `cache=…` fields of [`wal_open_detail`] (nothing when the cache was not consulted).
+fn wal_cache_detail(out: &mut String, cache: CacheOutcome, write: CacheWrite) {
+    use std::fmt::Write as _;
+    let _ignored = match cache {
+        CacheOutcome::NotUsed => return,
+        CacheOutcome::Hit {
+            cached_p50,
+            check_p50,
+        } => write!(
+            out,
+            "cache=hit cached_p50_us={} check_p50_us={} ",
+            cached_p50 / 1_000,
+            check_p50 / 1_000
+        ),
+        CacheOutcome::Miss(miss) => {
+            let _ignored = write!(out, "cache=miss:{}", miss.label());
+            let _ignored = match miss {
+                CacheMiss::Stale(field) => write!(out, ":{}", field.label()),
+                CacheMiss::Unreadable(errno) => write!(out, "(errno={errno})"),
+                CacheMiss::CheckFailed(CheckFailure::OpenRejected(errno)) => {
+                    write!(out, ":open_rejected(errno={errno})")
+                }
+                CacheMiss::CheckFailed(CheckFailure::WriteRejected(errno)) => {
+                    write!(out, ":write_rejected(errno={errno})")
+                }
+                CacheMiss::CheckFailed(CheckFailure::VerifyFailed) => write!(out, ":verify_failed"),
+                CacheMiss::Absent | CacheMiss::Corrupt | CacheMiss::Refresh => Ok(()),
+            };
+            match write {
+                CacheWrite::Stored => write!(out, " cache_write=stored "),
+                CacheWrite::Failed(errno) => write!(out, " cache_write=failed(errno={errno}) "),
+                CacheWrite::NotAttempted => write!(out, " "),
+            }
+        }
+    };
 }
 
 async fn cleanup_listeners<S>(api_https: HttpsHandle, metrics_https: Option<HttpsHandle>, store: S)
@@ -5061,6 +5107,8 @@ mod wal_open_log_tests {
             segments_nocow: EffectiveNocow::On,
             mode: Some(mode),
             probe,
+            cache: CacheOutcome::NotUsed,
+            cache_write: CacheWrite::NotAttempted,
             created_slots: 4,
             stale_probes_removed: 0,
         }
@@ -5117,6 +5165,69 @@ mod wal_open_log_tests {
         );
         assert!(!line.contains("probe="), "{line}");
         assert!(line.ends_with(&format!("term={}", report.term)), "{line}");
+    }
+
+    #[test]
+    fn cached_open_logs_source_cache_and_the_check() {
+        let mut report = mem_open_report();
+        let mut ws = store_report(None, SyncMode::DirectFdatasync);
+        ws.cache = CacheOutcome::Hit {
+            cached_p50: 772_000,
+            check_p50: 801_000,
+        };
+        report.wal_store = Some(ws);
+        let line = wal_open_detail(&report);
+        assert!(
+            line.starts_with(
+                "fs=btrfs mode=direct+fdatasync source=cache nocow=set segments_nocow=on \
+                 created_slots=4 cache=hit cached_p50_us=772 check_p50_us=801 checkpoint=none "
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("probe="), "{line}");
+    }
+
+    #[test]
+    fn cache_miss_logs_why_and_whether_the_new_pick_was_stored() {
+        let probe = ProbeReport {
+            fs: FsKind::Btrfs,
+            results: vec![(
+                SyncMode::BufferedFdatasync,
+                ProbeOutcome::Durable(lat(747, 1_682)),
+            )],
+            selected: SyncMode::BufferedFdatasync,
+        };
+        let cases = [
+            (
+                CacheMiss::Stale(rk_wal::IdentityField::Kernel),
+                CacheWrite::Stored,
+                "cache=miss:stale:kernel cache_write=stored checkpoint=",
+            ),
+            (
+                CacheMiss::CheckFailed(CheckFailure::VerifyFailed),
+                CacheWrite::Stored,
+                "cache=miss:check_failed:verify_failed cache_write=stored checkpoint=",
+            ),
+            (
+                CacheMiss::Absent,
+                CacheWrite::Failed(28),
+                "cache=miss:absent cache_write=failed(errno=28) checkpoint=",
+            ),
+        ];
+        for (miss, write, want) in cases {
+            let mut report = mem_open_report();
+            let mut ws = store_report(Some(probe.clone()), SyncMode::BufferedFdatasync);
+            ws.cache = CacheOutcome::Miss(miss);
+            ws.cache_write = write;
+            report.wal_store = Some(ws);
+            let line = wal_open_detail(&report);
+            assert!(line.contains(" source=probe "), "{line}");
+            assert!(
+                line.contains(&format!("buffered+fdatasync:p50_us=747,p99_us=1682 {want}")),
+                "{line}"
+            );
+            assert!(!line.contains('\n'), "{line}");
+        }
     }
 
     #[test]
