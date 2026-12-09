@@ -85,6 +85,7 @@ mod gc_monitor;
 pub mod manager;
 pub mod namespace;
 pub mod podautoscaler;
+pub mod podgc;
 pub mod registry;
 pub mod replicaset;
 pub mod resource;
@@ -118,6 +119,7 @@ pub use manager::{
     default_holder_identity,
 };
 pub use namespace::NamespaceController;
+pub use podgc::{PodGcConfig, PodGcController};
 pub use registry::{
     DiscoveryFuture, DiscoverySource, RegisterHookGuard, ResourceInfo, ResourceRegistry,
     ScaleLookup,

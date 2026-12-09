@@ -11,7 +11,12 @@
 #          Cargo.lock at the RC commit), <out>/SHA256SUMS, <out>/package.json (artifact_digest)
 #   tools/release-artifact-qualify/run.sh --package-rc conformance --rc <m> --run-dir <nightly run dir> --out <json>
 #   tools/release-artifact-qualify/run.sh --package-rc chaos --rc <m> --report <crash-powerloss report> --out <json>
-#   tools/release-artifact-qualify/run.sh --package-rc three-node --rc <m> --measurement <3-node json> --out <json>
+#   tools/release-artifact-qualify/run.sh --package-rc three-node --rc <m> \
+#       --measurement <three-rustkube>/rkvenue-out/three-node-measurement.json \
+#       --baseline-measurement <three-k3s>/rkvenue-out/three-node-measurement.json --out <json>
+#       (both from tools/bench-vs-k3s-baseline/venue, same venue/pods/settle/window, else refused.
+#        F-095 ruling 2026-12-09: hard gate per node RustKube idle wakeups/s <= K3s, same scope; the
+#        ADR-024 < 6/s goal is reported as adr_goal_6_per_s_met and does not block)
 #       (exit 0 = written + pass, 1 = written but result fail, 2 = refused: input not bound to the RC)
 #   2. Qualify:
 #   tools/release-artifact-qualify/run.sh (--tarball <release.tar[.gz|.xz]> | --bin-dir <release-dir>) \
@@ -19,6 +24,10 @@
 #       --three-node-evidence <json> [--pgo-provenance <json>] [--rc <rc>/manifest.json] \
 #       [--report-out report.json] [--write-sha256sums <release-dir>/SHA256SUMS] \
 #       [--expect-artifact-digest <hex>] [--no-smoke] [--max-cold-start-ms N] [--max-idle-rss-kib N]
+#   Multicall RCs (manifest multicall_aliases): the tarball holds ONE rustkube ELF + SHA256SUMS (+ rk-shadow-mirror)
+#   and `<alias> -> rustkube` symlinks (aliases are not in SHA256SUMS); rc1-style 5-binary RCs are unchanged.
+#   The multicall rustkube size is INFORMATIONAL vs the 48 MiB reference (user decision 2026-12-08: size cap removed
+#   for now) but it is still fully ELF-checked; rc1-style RCs keep the size gate.
 #   counts_for_gate=true requires the tarball, SBOM and the conformance, chaos and three-node evidence,
 #   all bound to artifact_digest (with --rc the SBOM must also declare rustkube:commit = RC commit).
 #   PGO is optional (supervisor ruling 2026-12-08): absent -> report "pgo": "none" and the run can still

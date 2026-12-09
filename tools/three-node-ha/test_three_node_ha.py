@@ -1130,6 +1130,14 @@ def run_leader_kills(args: argparse.Namespace, report: dict[str, Any]) -> None:
     check(wanted >= MIN_LEADER_KILLS, f"--leader-kills must be >= {MIN_LEADER_KILLS}")
     bin_dir = Path(args.bin_dir or os.environ.get("RK_THREE_NODE_HA_BIN_DIR") or REPO_ROOT / "target" / "release")
     binary = bin_dir / "rustkube-server-single"
+    if getattr(args, "rc", None):
+        # Same RC binding as the main gate: the exact manifest server binary (an alias of the multicall exe on rc2+),
+        # verified before anything runs, so the recorded verdict is tied to the artifact that was measured.
+        try:
+            rc_info = _load_rc_hook().verify_rc(args.rc, bin_dir, ["rustkube-server-single"])
+        except Exception as exc:
+            raise GateError(f"RC manifest verification failed: {exc}") from exc
+        report["rc"] = {k: rc_info[k] for k in ("rc_id", "commit", "branch", "profile", "manifest_sha256", "verified_binaries")}
     check(binary.is_file() and os.access(binary, os.X_OK), f"missing executable release binary: {binary}")
     report.update({"mode": "leader-kills", "binary": str(binary), "budget_s": FAILOVER_BUDGET_S})
     rounds: list[dict[str, Any]] = []
@@ -1262,6 +1270,10 @@ def main(argv: list[str] | None = None) -> int:
     except GateError as e:
         report["ok"] = False
         report["error"] = str(e)
+    if getattr(args, "rc", None) and not report.get("rc") and report.get("ok"):
+        # --rc was asked for but the run never bound to the manifest: never a silent unrecorded "PASS" (exit 0).
+        report["ok"] = False
+        report["error"] = "--rc given but the run did not verify the RC manifest binaries; nothing recorded"
     text = json.dumps(report, indent=2, sort_keys=True, default=str)
     if args.report_out:
         Path(args.report_out).write_text(text + "\n")

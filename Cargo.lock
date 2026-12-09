@@ -1954,6 +1954,7 @@ dependencies = [
  "rk-authn",
  "rk-client-api",
  "rk-controller-runtime",
+ "rk-event-record",
  "rk-informer",
  "rk-meta-soa",
  "rk-scheduler",
@@ -2110,6 +2111,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-event-record"
+version = "0.0.1"
+dependencies = [
+ "rk-api-core",
+ "rk-api-meta",
+]
+
+[[package]]
 name = "rk-informer"
 version = "0.0.1"
 dependencies = [
@@ -2137,6 +2146,7 @@ dependencies = [
  "rk-authn",
  "rk-client-api",
  "rk-cni",
+ "rk-event-record",
  "rk-informer",
  "rk-mount",
  "rk-projected",

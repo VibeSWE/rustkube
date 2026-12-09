@@ -25,6 +25,7 @@ rk-api-storage.workspace = true
 rk-authn.workspace = true
 rk-client-api.workspace = true
 rk-cni.workspace = true
+rk-event-record.workspace = true
 rk-informer.workspace = true
 rk-mount.workspace = true
 rk-projected.workspace = true
