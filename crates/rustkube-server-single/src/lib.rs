@@ -63,6 +63,8 @@ pub mod log;
 #[cfg(unix)]
 pub mod managed_rt;
 pub mod mvcc_stats;
+#[cfg(target_os = "linux")]
+pub mod netpol_addon;
 pub mod node_config;
 pub mod node_graph;
 pub mod node_ipam;

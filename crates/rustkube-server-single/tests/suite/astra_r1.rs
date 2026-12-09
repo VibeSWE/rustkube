@@ -2021,3 +2021,46 @@ async fn p2_9_cancellable_startup_drains_and_releases_wal_lock() {
     let handle = SingleNodeServer::start(ok_cfg).await.unwrap();
     handle.shutdown().await.unwrap();
 }
+
+async fn netpol_node_grant_exists(kubeconfig: &std::path::Path) -> bool {
+    let remote = RemoteClient::from_kubeconfig_file(kubeconfig).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+    match remote
+        .get_typed::<CrbObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            rustkube_server_single::authz::ROLE_NETWORK_POLICY_AGENT,
+            &GetOptions::default(),
+        )
+        .await
+    {
+        Ok(_) => true,
+        Err(e) if e.is_not_found() => false,
+        Err(e) => panic!("get netpol binding: {e}"),
+    }
+}
+
+/// The node-wide NetworkPolicy read grant (cluster-wide Pods/Namespaces for
+/// every node identity) exists only while the server runs
+/// `--network-policy=native`, and switching back to `off` removes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn netpol_node_grant_follows_network_policy_mode() {
+    let dir = TempDir::new().unwrap();
+    let start = |mode| {
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.storage = StorageMode::Durable;
+        cfg.network_policy = mode;
+        SingleNodeServer::start(cfg)
+    };
+    let mut seen = Vec::new();
+    for mode in [
+        rk_proxy::NetworkPolicyMode::Off,
+        rk_proxy::NetworkPolicyMode::Native,
+        rk_proxy::NetworkPolicyMode::Off,
+    ] {
+        let handle = start(mode).await.unwrap();
+        seen.push(netpol_node_grant_exists(handle.kubeconfig_path()).await);
+        handle.shutdown().await.unwrap();
+    }
+    assert_eq!(seen, [false, true, false]);
+}
