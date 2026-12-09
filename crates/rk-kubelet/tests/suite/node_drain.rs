@@ -209,3 +209,93 @@ async fn a_host_shutdown_overrides_a_drain() {
     assert_eq!(cordon(&h), (false, false));
     h.kubelet.shutdown().await;
 }
+
+/// `PrepareForSleep(true)` (a lid close): the node drains and cordons
+/// itself, stays `Ready`, and releases the lock so the host can suspend;
+/// `PrepareForSleep(false)` rejoins and re-takes the lock.
+#[tokio::test(start_paused = true)]
+async fn sleep_drains_and_releases_the_lock_then_resume_rejoins() {
+    let mut c = config();
+    c.node_shutdown = budget();
+    let h = Harness::start_with(c).await;
+    h.create_pod(&pod("web", vec![container("web")]));
+    ready(&h, "web").await;
+    let (source, _shutdown_tx) = ChannelShutdownSource::pair();
+    let inhibits = source.inhibit_count();
+    let (source, sleep_tx) = source.with_sleep();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), false)
+        .expect("enabled");
+    wait_until("armed", Duration::from_secs(60), || {
+        matches!(handle.phase(), NodeShutdownPhase::Armed(_))
+    })
+    .await;
+    assert!(handle.lock().is_held());
+
+    sleep_tx.send(true).await.expect("sleep");
+    wait_until("lock released", Duration::from_secs(60), || {
+        !handle.lock().is_held()
+    })
+    .await;
+    assert!(
+        matches!(handle.phase(), NodeShutdownPhase::Armed(ref d) if d.starts_with("sleeping")),
+        "{:?}",
+        handle.phase()
+    );
+    assert!(!handle.started(), "a sleep is not a shutdown");
+    assert_drained(&h.pod("web").expect("web"));
+    assert_eq!(cordon(&h), (true, true));
+    assert_eq!(h.kubelet.leave_mode(), Some(LeaveMode::Drain));
+    assert_eq!(node_ready(&h).map(|(s, _)| s).as_deref(), Some("True"));
+
+    sleep_tx.send(false).await.expect("resume");
+    wait_until("re-armed", Duration::from_secs(60), || {
+        handle.lock().is_held()
+    })
+    .await;
+    assert_eq!(inhibits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        matches!(handle.phase(), NodeShutdownPhase::Armed(ref d) if !d.starts_with("sleeping"))
+    );
+    assert_eq!(h.kubelet.leave_mode(), None);
+    wait_until("uncordoned", Duration::from_secs(30), || {
+        cordon(&h) == (false, false)
+    })
+    .await;
+    h.create_pod(&pod("after", vec![container("after")]));
+    ready(&h, "after").await;
+    h.kubelet.shutdown().await;
+}
+
+/// A node drained on purpose before the lid closed stays drained after the
+/// resume (only `rustkube agent rejoin` brings it back).
+#[tokio::test(start_paused = true)]
+async fn a_manual_drain_survives_a_sleep() {
+    let mut c = config();
+    c.node_shutdown = budget();
+    let h = Harness::start_with(c).await;
+    let (source, _shutdown_tx) = ChannelShutdownSource::pair();
+    let (source, sleep_tx) = source.with_sleep();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), false)
+        .expect("enabled");
+    wait_until("armed", Duration::from_secs(60), || handle.lock().is_held()).await;
+    let _drained = h.kubelet.drain(&budget()).await.expect("drain");
+    sleep_tx.send(true).await.expect("sleep");
+    wait_until("lock released", Duration::from_secs(60), || {
+        !handle.lock().is_held()
+    })
+    .await;
+    sleep_tx.send(false).await.expect("resume");
+    wait_until("re-armed", Duration::from_secs(60), || {
+        handle.lock().is_held()
+    })
+    .await;
+    assert_eq!(h.kubelet.leave_mode(), Some(LeaveMode::Drain));
+    assert_eq!(cordon(&h), (true, true));
+    let back = h.kubelet.rejoin().await.expect("rejoin");
+    assert!(back.was_draining);
+    h.kubelet.shutdown().await;
+}

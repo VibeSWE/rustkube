@@ -599,6 +599,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             phase,
             groups,
             release_after_drain,
+            asleep: None,
         };
         self.spawn(Box::pin(manager.run()));
         Some(handle)
