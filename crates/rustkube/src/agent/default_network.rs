@@ -215,4 +215,41 @@ mod tests {
         assert!(!parse(&["--no-default-cni"]));
         assert!(!parse(&["--cni-conf-dir", "/etc/cni/net.d"]));
     }
+
+    #[test]
+    fn pod_network_backend_flags() {
+        use rustkube_server_single::pod_overlay::PodNetworkBackend;
+        let parse = |extra: &[&str]| {
+            let mut a: Vec<String> = [
+                "--kubeconfig",
+                "/etc/rk/node.kubeconfig",
+                "--node-name",
+                "w1",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+            a.extend(extra.iter().map(|s| (*s).to_owned()));
+            parse_args(&a).map(|c| match c {
+                AgentCommand::Run(cfg) => cfg.pod_overlay,
+                other => panic!("unexpected parse result: {other:?}"),
+            })
+        };
+        assert_eq!(parse(&[]).unwrap().backend, PodNetworkBackend::HostGw);
+        let n = parse(&[
+            "--pod-network-backend",
+            "vxlan",
+            "--vxlan-port=8473",
+            "--vxlan-vni",
+            "9",
+        ])
+        .unwrap();
+        assert_eq!(n.backend, PodNetworkBackend::Vxlan);
+        assert_eq!(
+            (n.vxlan.port, n.vxlan.vni, n.vxlan.device.as_str()),
+            (8473, 9, "rk.vxlan")
+        );
+        assert!(parse(&["--pod-network-backend", "flannel"]).is_err());
+        assert!(parse(&["--vxlan-vni", "0"]).is_err());
+    }
 }
