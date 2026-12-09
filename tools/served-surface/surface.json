@@ -1963,5 +1963,31 @@
       "*": "rk-controllers-rest"
     }
   },
+  "addons": {
+    "metrics.k8s.io/v1beta1": {
+      "reason": "RustKube add-on, not upstream kube-apiserver: the built-in metrics API (kubectl top, HPA resource metrics; on by default, --no-metrics-api turns it off). Upstream (and K3s) serve this group-version only through an aggregated metrics-server APIService, which takes it over from the built-in while it exists. The discovery shape is metrics-server's.",
+      "preferredVersion": "v1beta1",
+      "resources": {
+        "nodes": {
+          "kind": "NodeMetrics",
+          "namespaced": false,
+          "singularName": "",
+          "verbs": [
+            "get",
+            "list"
+          ]
+        },
+        "pods": {
+          "kind": "PodMetrics",
+          "namespaced": true,
+          "singularName": "",
+          "verbs": [
+            "get",
+            "list"
+          ]
+        }
+      }
+    }
+  },
   "missing": []
 }

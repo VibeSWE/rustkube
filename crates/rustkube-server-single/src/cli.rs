@@ -145,8 +145,8 @@ Options:
   --proxy-bpf-pin-root <PATH>  Absolute bpffs root for hybrid socket-LB pins (default:
                                /sys/fs/bpf/rustkube-proxy; node dir = <PATH>/<encoded node>)
   --enable-metrics-api         Serve the built-in metrics.k8s.io/v1beta1 (kubectl top) from
-                               the local node (default: off; use metrics-server instead)
-  --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1 (default)
+                               the local node (default: on; yields to a metrics-server APIService)
+  --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1
   --no-aggregation             Do not serve apiregistration.k8s.io APIServices (no aggregated
                                extension API servers; built-in groups stay served)
   --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
@@ -2326,7 +2326,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_api_is_opt_in() {
+    fn metrics_api_is_on_by_default_and_no_metrics_api_turns_it_off() {
         let parse = |extra: &[&str]| {
             let mut v = vec!["server", "--single-node", "--fake-runtime"];
             v.extend_from_slice(extra);
@@ -2335,8 +2335,9 @@ mod tests {
                 _ => panic!("expected RunSingleNode"),
             }
         };
-        assert!(!parse(&[]), "built-in metrics.k8s.io is off by default");
-        assert!(!ServerConfig::new(DEFAULT_DATA_DIR).enable_metrics_api);
+        assert!(parse(&[]), "built-in metrics.k8s.io is on by default");
+        assert!(ServerConfig::new(DEFAULT_DATA_DIR).enable_metrics_api);
+        // `--enable-metrics-api` stays accepted (the release gates pass it).
         assert!(parse(&["--enable-metrics-api"]));
         assert!(parse(&["--enable-metrics-api=true"]));
         assert!(!parse(&[
@@ -2344,8 +2345,36 @@ mod tests {
             "--enable-metrics-api=false"
         ]));
         assert!(!parse(&["--no-metrics-api"]));
+        assert!(!parse(&["--no-metrics-api=true"]));
+        assert!(parse(&["--no-metrics-api=false"]));
+        assert!(!parse(&["--disable", "metrics-api"]));
+        // Last wins.
         assert!(!parse(&["--enable-metrics-api", "--no-metrics-api"]));
         assert!(parse(&["--no-metrics-api", "--enable-metrics-api"]));
+    }
+
+    #[test]
+    fn metrics_api_yaml_config_parity() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let parse = |yaml: &str, extra: &[&str]| {
+            let path = dir.path().join("config.yaml");
+            std::fs::write(&path, yaml).unwrap();
+            let path = path.to_str().unwrap().to_owned();
+            let mut v = vec!["server", "--config", path.as_str(), "--fake-runtime"];
+            v.extend_from_slice(extra);
+            match parse_args(v).unwrap() {
+                Command::RunSingleNode(cfg) => cfg.enable_metrics_api,
+                _ => panic!("expected RunSingleNode"),
+            }
+        };
+        assert!(parse("single-node: true\n", &[]));
+        assert!(!parse("no-metrics-api: true\n", &[]));
+        assert!(!parse("enable-metrics-api: false\n", &[]));
+        assert!(parse("enable-metrics-api: true\n", &[]));
+        assert!(!parse("disable:\n  - metrics-api\n", &[]));
+        // The command line comes after the file, so it wins.
+        assert!(parse("no-metrics-api: true\n", &["--enable-metrics-api"]));
+        assert!(!parse("enable-metrics-api: true\n", &["--no-metrics-api"]));
     }
 
     #[test]

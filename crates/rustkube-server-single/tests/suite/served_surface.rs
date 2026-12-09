@@ -23,9 +23,12 @@
 //!   its owner is not `done`;
 //! * a resource that is served but still listed in `missing` fails: the
 //!   change that starts serving it deletes its line in the same commit;
-//! * nothing outside the upstream surface is served.
+//! * nothing outside the upstream surface is served, except an `addons`
+//!   group-version (the built-in `metrics.k8s.io/v1beta1`, on by default:
+//!   upstream and K3s serve it via an aggregated metrics-server): absent, or
+//!   served exactly with its recorded resources and its `/apis` group.
 //!
-//! There is no ledger of exceptions.
+//! There is no ledger of exceptions for upstream resources.
 //!
 //! `missing` is never merged by hand: with `RK_SERVED_SURFACE_OUT=<file>` the
 //! test writes the served snapshot it fetched (before comparing), and
@@ -334,7 +337,55 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
             }
         }
     }
+    let addons = fixture.get("addons").and_then(Value::as_object);
+    for (gv, addon) in addons.into_iter().flatten() {
+        let group = gv.split_once('/').map(|(g, _)| g);
+        let upstream_group = upstream["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| Some(g["name"].as_str().unwrap()) == group);
+        if group.is_none() || up_res.contains_key(gv) || upstream_group {
+            failures.push(format!("addon {gv}: overlaps the upstream surface"));
+        }
+        if addon["reason"].as_str().is_none_or(|r| r.trim().is_empty()) {
+            failures.push(format!("addon {gv}: needs a non-empty `reason`"));
+        }
+    }
+    let mut served_addons = Vec::new();
     for (gv, rs) in served_res {
+        if let Some(addon) = addons
+            .and_then(|a| a.get(gv))
+            .filter(|_| !up_res.contains_key(gv))
+        {
+            // An expected RustKube add-on: served exactly as recorded.
+            let want = addon["resources"].as_object().unwrap();
+            let got = rs.as_object().unwrap();
+            let names: BTreeSet<&String> = want.keys().chain(got.keys()).collect();
+            for name in names {
+                match (want.get(name), got.get(name)) {
+                    (None, _) => failures.push(format!(
+                        "{gv}/{name}: served but not a resource of the {gv} add-on"
+                    )),
+                    (Some(_), None) => {
+                        failures.push(format!("{gv}/{name}: the {gv} add-on is served without it"))
+                    }
+                    (Some(w), Some(g)) => {
+                        for f in COMPARED {
+                            if w.get(f) != g.get(f) {
+                                failures.push(format!(
+                                    "{gv}/{name}: {f} differs from the {gv} add-on: served {}, recorded {}",
+                                    g.get(f).unwrap_or(&Value::Null),
+                                    w.get(f).unwrap_or(&Value::Null),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            served_addons.push((gv.as_str(), addon));
+            continue;
+        }
         for name in rs.as_object().unwrap().keys() {
             if up_res.get(gv).and_then(|m| m.get(name)).is_none() {
                 failures.push(format!(
@@ -383,6 +434,18 @@ fn compare(fixture: &Value, served: &Value, statuses: &BTreeMap<String, String>)
             name.to_owned(),
             json!({ "name": name, "versions": versions, "preferredVersion": preferred }),
         );
+    }
+    for (gv, addon) in served_addons {
+        let Some((group, version)) = gv.split_once('/') else {
+            continue;
+        };
+        let entry = want_groups.entry(group.to_owned()).or_insert_with(|| {
+            json!({ "name": group, "versions": [], "preferredVersion": addon["preferredVersion"] })
+        });
+        entry["versions"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(version));
     }
     let got_groups: BTreeMap<String, Value> = served["groups"]
         .as_array()
@@ -487,6 +550,37 @@ async fn served_surface_matches_upstream_for_done_nodes() {
     assert_eq!(
         compare(&fixture, &unknown, &statuses),
         ["v1/widgets: served but not part of the upstream \"v1.37.3\" surface"]
+    );
+    // The built-in metrics API is the expected add-on (on by default):
+    // served exactly as recorded; absent (`--no-metrics-api`) also passes;
+    // a different shape or an extra resource fails.
+    assert!(
+        served["resources"].get("metrics.k8s.io/v1beta1").is_some(),
+        "the built-in metrics.k8s.io/v1beta1 is served by default"
+    );
+    let mut off = served.clone();
+    off["resources"]
+        .as_object_mut()
+        .unwrap()
+        .remove("metrics.k8s.io/v1beta1");
+    off["groups"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|g| g["name"] != "metrics.k8s.io");
+    assert_eq!(compare(&fixture, &off, &statuses), [] as [&str; 0]);
+    let mut reshaped = served.clone();
+    reshaped["resources"]["metrics.k8s.io/v1beta1"]["pods"]["verbs"] = json!(["get"]);
+    reshaped["resources"]["metrics.k8s.io/v1beta1"]["widgets"] = json!({});
+    let f = compare(&fixture, &reshaped, &statuses);
+    assert_eq!(f.len(), 2, "{f:?}");
+    assert!(
+        f.iter()
+            .any(|m| m.starts_with("metrics.k8s.io/v1beta1/pods: verbs differs from the")),
+        "{f:?}"
+    );
+    assert!(
+        f.contains(&"metrics.k8s.io/v1beta1/widgets: served but not a resource of the metrics.k8s.io/v1beta1 add-on".to_owned()),
+        "{f:?}"
     );
     // (b) + (c) on every resource still listed as missing: serving it
     // without deleting its line fails, and so does marking its owner done.

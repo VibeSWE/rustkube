@@ -15,7 +15,7 @@
 # Then the shipped-server stage (`test_release_server.py`, the definition of
 # done): the RELEASE `rustkube-server-single server --single-node
 # --spawn-runtime --enable-metrics-api` binary (the built-in metrics API is
-# opt-in; default off) with its REAL runtime (rustkube-anchor / -rt /
+# on by default; the flag is passed explicitly) with its REAL runtime (rustkube-anchor / -rt /
 # -launch, real busybox containers in real cgroups, stock CNI) inside private
 # net + mount namespaces, as root: its built-in `metrics.k8s.io/v1beta1`
 # reads the containers' cgroup v2 counters and every `kubectl top node` /
