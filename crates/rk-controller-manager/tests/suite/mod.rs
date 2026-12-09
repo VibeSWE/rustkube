@@ -66,8 +66,21 @@ const PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBfake\n-----END CERTIFICATE--
 // helpers
 // ---------------------------------------------------------------------------
 
-async fn eventually(server: &FakeServer, ns: &str, what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+async fn eventually(server: &FakeServer, ns: &str, what: &str, f: impl FnMut() -> bool) {
+    eventually_within(server, ns, what, Duration::from_secs(20), f).await;
+}
+
+/// [`eventually`] with an explicit budget, for bulk tests whose healthy
+/// runtime on a loaded debug-build runner approaches the default 20 s
+/// (F-136: the 1000-pod suspended-Job drain passes in 20-42 s total).
+async fn eventually_within(
+    server: &FakeServer,
+    ns: &str,
+    what: &str,
+    budget: Duration,
+    mut f: impl FnMut() -> bool,
+) {
+    let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
         if f() {
             return;
