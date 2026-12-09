@@ -1,0 +1,923 @@
+//! The default pod network of a node that uses the server-written CNI
+//! config ([`crate::default_cni`]): the server's own node and every
+//! `rustkube agent` worker without a user-supplied CNI config.
+//!
+//! [`run`] watches the Nodes and
+//! 1. (workers) waits for its own Node's `spec.podCIDR` (assigned by the
+//!    node controller, [`crate::node_ipam`]) and writes the default conflist
+//!    over it (ptp + host-local + portmap): until then the kubelet reports
+//!    `NetworkReady=false` and the Node stays `NotReady`;
+//! 2. (host-gw) keeps one main-table route `<peer podCIDR> via <peer
+//!    InternalIP>` per other Node, tagged [`RTPROT_RUSTKUBE`] so only these
+//!    routes are ever replaced or deleted ([`diff_routes`]). A peer whose
+//!    InternalIP is not on a directly connected subnet ([`on_link`]) gets no
+//!    (broken) route; the problem is logged and posted as a Warning Event on
+//!    this Node ([`REASON_POD_NETWORK_UNROUTABLE`]): the default pod network
+//!    needs all nodes on one L2 segment, otherwise use `--cni-conf-dir` with
+//!    a multi-node CNI.
+//!
+//! A user-supplied CNI config always wins: then this never runs (no config,
+//! no routes).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use rk_api_core::Node;
+use rk_client_api::{Identity, RequestContext, RkClient};
+use rk_informer::{
+    InformerConfig, OverflowPolicy, SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
+};
+use rk_kubelet::api::NodeObj;
+
+use crate::config::Ipv4Cidr;
+use crate::default_cni::{WriteOutcome, conf_dir, render, write_owned};
+use crate::log;
+use crate::node_ipam::{parse_pod_cidr, post_node_event};
+
+/// `rtm_protocol` of the routes this module owns (`ip route ... proto 82`;
+/// unused by the well-known routing daemons of `/etc/iproute2/rt_protos`).
+pub const RTPROT_RUSTKUBE: u8 = 82;
+/// Event reason: a peer's pod CIDR cannot be routed from this node.
+pub const REASON_POD_NETWORK_UNROUTABLE: &str = "DefaultPodNetworkUnroutable";
+/// Main routing table.
+pub const RT_TABLE_MAIN: u32 = 254;
+/// Local routing table (this host's own addresses).
+pub const RT_TABLE_LOCAL: u32 = 255;
+const RTN_UNICAST: u8 = 1;
+const RTN_LOCAL: u8 = 2;
+const AF_INET: u8 = 2;
+/// Re-check routes this often even without a Node change (link changes,
+/// routes deleted by hand).
+const RESYNC: Duration = Duration::from_secs(30);
+const RETRY: Duration = Duration::from_secs(5);
+
+/// One IPv4 kernel route (the fields route reconciliation reads).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostRoute {
+    /// Routing table.
+    pub table: u32,
+    /// `rtm_protocol`.
+    pub protocol: u8,
+    /// `rtm_type` (`1` unicast, `2` local).
+    pub route_type: u8,
+    /// Destination network (`None`: default route).
+    pub dst: Option<Ipv4Addr>,
+    /// Destination prefix length.
+    pub dst_len: u8,
+    /// Next hop.
+    pub gateway: Option<Ipv4Addr>,
+}
+
+impl HostRoute {
+    fn contains(&self, ip: Ipv4Addr) -> bool {
+        let net = self.dst.map_or(0, u32::from);
+        let mask = if self.dst_len == 0 {
+            0
+        } else {
+            u32::MAX << (32 - u32::from(self.dst_len.min(32)))
+        };
+        u32::from(ip) & mask == net & mask
+    }
+
+    fn from_kernel(r: &rk_cni::KernelRoute) -> Option<Self> {
+        if r.family != AF_INET {
+            return None;
+        }
+        let v4 = |ip: Option<IpAddr>| match ip {
+            Some(IpAddr::V4(a)) => Some(a),
+            _ => None,
+        };
+        Some(Self {
+            table: r.table,
+            protocol: r.protocol,
+            route_type: r.route_type,
+            dst: v4(r.dst),
+            dst_len: r.dst_len,
+            gateway: v4(r.gateway),
+        })
+    }
+}
+
+/// How this host reaches an address ([`on_link`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OnLink {
+    /// On a directly connected subnet: usable as a next hop.
+    Direct,
+    /// One of this host's own addresses.
+    Local,
+    /// Only through this router.
+    Gateway(Ipv4Addr),
+    /// No route at all.
+    Unreachable,
+}
+
+/// Whether `ip` is a valid host-gw next hop given the host's routes: the
+/// longest main-table unicast match must be a connected (gateway-less,
+/// non-default) route. Routes tagged `own_protocol` are ignored.
+#[must_use]
+pub fn on_link(ip: Ipv4Addr, routes: &[HostRoute], own_protocol: u8) -> OnLink {
+    if routes.iter().any(|r| {
+        r.table == RT_TABLE_LOCAL
+            && r.route_type == RTN_LOCAL
+            && r.dst == Some(ip)
+            && r.dst_len == 32
+    }) {
+        return OnLink::Local;
+    }
+    let best = routes
+        .iter()
+        .filter(|r| {
+            r.table == RT_TABLE_MAIN
+                && r.route_type == RTN_UNICAST
+                && r.protocol != own_protocol
+                && r.contains(ip)
+        })
+        .max_by_key(|r| r.dst_len);
+    match best {
+        None => OnLink::Unreachable,
+        Some(r) => match r.gateway {
+            Some(gw) => OnLink::Gateway(gw),
+            None if r.dst_len > 0 => OnLink::Direct,
+            None => OnLink::Unreachable,
+        },
+    }
+}
+
+/// Another Node as the route reconciler sees it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PeerNode {
+    /// Node name.
+    pub name: String,
+    /// `spec.podCIDR` (empty: not assigned yet).
+    pub pod_cidr: String,
+    /// First IPv4 `InternalIP`.
+    pub internal_ip: Option<Ipv4Addr>,
+}
+
+impl PeerNode {
+    /// From a Node object.
+    #[must_use]
+    pub fn from_node(n: &Node) -> Self {
+        let internal_ip = n
+            .status
+            .addresses
+            .iter()
+            .filter(|a| a.type_ == "InternalIP")
+            .find_map(|a| a.address.parse::<Ipv4Addr>().ok());
+        Self {
+            name: n.metadata.name.clone(),
+            pod_cidr: n.spec.pod_cidr.clone(),
+            internal_ip,
+        }
+    }
+}
+
+/// A host-gw route: `dst via via`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct GatewayRoute {
+    /// Peer pod CIDR network address.
+    pub dst: Ipv4Addr,
+    /// Peer pod CIDR prefix length.
+    pub dst_len: u8,
+    /// Peer `InternalIP`.
+    pub via: Ipv4Addr,
+}
+
+/// Desired host-gw routes from this node (`own`) to `peers`, plus one
+/// `(peer, message)` per peer that cannot be routed. Peers without a
+/// podCIDR yet are skipped silently.
+#[must_use]
+pub fn desired_routes(
+    own: &str,
+    own_cidr: Option<Ipv4Cidr>,
+    peers: &[PeerNode],
+    routes: &[HostRoute],
+) -> (Vec<GatewayRoute>, Vec<(String, String)>) {
+    let mut want = Vec::new();
+    let mut problems = Vec::new();
+    for p in peers {
+        if p.name == own || p.pod_cidr.is_empty() {
+            continue;
+        }
+        let Some(cidr) = parse_pod_cidr(&p.pod_cidr) else {
+            problems.push((
+                p.name.clone(),
+                format!(
+                    "peer node {} has spec.podCIDR {:?}, not an IPv4 CIDR: the default pod \
+                     network routes IPv4 only",
+                    p.name, p.pod_cidr
+                ),
+            ));
+            continue;
+        };
+        if own_cidr.is_some_and(|o| o.contains_cidr(cidr) || cidr.contains_cidr(o)) {
+            problems.push((
+                p.name.clone(),
+                format!(
+                    "peer node {} spec.podCIDR {cidr} overlaps this node's podCIDR: not routed",
+                    p.name
+                ),
+            ));
+            continue;
+        }
+        let Some(ip) = p.internal_ip else {
+            problems.push((
+                p.name.clone(),
+                format!(
+                    "peer node {} has no IPv4 InternalIP: its pods ({cidr}) are unreachable from \
+                     this node",
+                    p.name
+                ),
+            ));
+            continue;
+        };
+        let detail = match on_link(ip, routes, RTPROT_RUSTKUBE) {
+            OnLink::Direct => {
+                want.push(GatewayRoute {
+                    dst: cidr.addr,
+                    dst_len: cidr.prefix,
+                    via: ip,
+                });
+                continue;
+            }
+            OnLink::Local => format!("{ip} is an address of this host"),
+            OnLink::Gateway(gw) => format!("{ip} is only reachable through router {gw}"),
+            OnLink::Unreachable => format!("there is no route to {ip}"),
+        };
+        problems.push((
+            p.name.clone(),
+            format!(
+                "default pod network: cannot route peer node {}'s pods ({cidr}): {detail}. The \
+                 default pod network (host-gw) needs all nodes on one L2 segment; use \
+                 --cni-conf-dir with a multi-node CNI (e.g. an overlay) instead",
+                p.name
+            ),
+        ));
+    }
+    want.sort_unstable();
+    (want, problems)
+}
+
+/// Kernel changes that make the owned routes equal `desired`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RouteDiff {
+    /// Install or replace (`NLM_F_REPLACE` swaps an owned route in place).
+    pub install: Vec<GatewayRoute>,
+    /// Owned routes to delete (their destination is no longer wanted).
+    pub remove: Vec<(Ipv4Addr, u8)>,
+    /// Desired routes left alone because a route someone else installed
+    /// for that destination points elsewhere: `(wanted, existing via)`.
+    pub foreign: Vec<(GatewayRoute, Option<Ipv4Addr>)>,
+}
+
+/// Diffs `desired` against the host's main-table IPv4 routes; only routes
+/// tagged `own_protocol` are ever replaced or removed. A foreign route to
+/// the same destination via the same next hop already satisfies a wish.
+#[must_use]
+pub fn diff_routes(desired: &[GatewayRoute], routes: &[HostRoute], own_protocol: u8) -> RouteDiff {
+    let main = |r: &&HostRoute| r.table == RT_TABLE_MAIN && r.dst.is_some();
+    let owned: BTreeMap<(Ipv4Addr, u8), Option<Ipv4Addr>> = routes
+        .iter()
+        .filter(main)
+        .filter(|r| r.protocol == own_protocol)
+        .filter_map(|r| Some(((r.dst?, r.dst_len), r.gateway)))
+        .collect();
+    let foreign: BTreeMap<(Ipv4Addr, u8), Option<Ipv4Addr>> = routes
+        .iter()
+        .filter(main)
+        .filter(|r| r.protocol != own_protocol)
+        .filter_map(|r| Some(((r.dst?, r.dst_len), r.gateway)))
+        .collect();
+    let wanted: BTreeSet<(Ipv4Addr, u8)> = desired.iter().map(|d| (d.dst, d.dst_len)).collect();
+    let mut diff = RouteDiff::default();
+    for d in desired {
+        let key = (d.dst, d.dst_len);
+        if owned.get(&key) == Some(&Some(d.via)) {
+            continue;
+        }
+        match foreign.get(&key) {
+            Some(gw) if *gw == Some(d.via) && !owned.contains_key(&key) => {}
+            Some(gw) if !owned.contains_key(&key) => diff.foreign.push((*d, *gw)),
+            _ => diff.install.push(*d),
+        }
+    }
+    diff.remove = owned
+        .keys()
+        .filter(|k| !wanted.contains(k))
+        .copied()
+        .collect();
+    diff
+}
+
+/// What [`run`] does on this node.
+#[derive(Clone, Debug)]
+pub struct NodeNetworkConfig {
+    /// This node's Node name.
+    pub node_name: String,
+    /// Its state root (`<data-dir>/cni/net.d` gets the conflist,
+    /// `<data-dir>/cni/ipam` the host-local leases).
+    pub data_dir: PathBuf,
+    /// Write the default conflist over the Node's podCIDR once assigned
+    /// (workers; the server writes its own before its kubelet starts).
+    pub write_conflist: bool,
+    /// Reconcile host-gw routes to the other Nodes.
+    pub routes: bool,
+    /// Event source component.
+    pub component: &'static str,
+}
+
+/// A request context as `system:node:<name>` (what a node's informer and
+/// Events use over an authorizing loopback; a remote mTLS client ignores it).
+#[must_use]
+pub fn node_context(node_name: &str) -> RequestContext {
+    RequestContext::new(
+        Identity::node(node_name)
+            .unwrap_or_else(|_| Identity::new(format!("system:node:{node_name}"))),
+    )
+}
+
+/// What one blocking [`apply`] pass did.
+#[derive(Debug, Default)]
+struct Applied {
+    conflist: Option<Result<WriteOutcome, String>>,
+    problems: Vec<(String, String)>,
+    errors: Vec<String>,
+    changed: usize,
+}
+
+/// Writes the conflist (when due) and reconciles the routes (blocking:
+/// filesystem + netlink).
+fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied {
+    let mut out = Applied::default();
+    let own = parse_pod_cidr(own_cidr);
+    if cfg.write_conflist && !own_cidr.is_empty() {
+        out.conflist = Some(match own {
+            Some(_) => write_owned(&conf_dir(&cfg.data_dir), &render(&cfg.data_dir, own_cidr))
+                .map_err(|e| e.to_string()),
+            None => Err(format!(
+                "spec.podCIDR {own_cidr:?} is not an IPv4 CIDR: the default pod network is IPv4 \
+                 only"
+            )),
+        });
+    }
+    if !cfg.routes {
+        return out;
+    }
+    let routes: Vec<HostRoute> = match rk_cni::host_routes::list_host_routes() {
+        Ok(r) => r.iter().filter_map(HostRoute::from_kernel).collect(),
+        Err(e) => {
+            out.errors.push(format!("list routes: {e}"));
+            return out;
+        }
+    };
+    let (want, problems) = desired_routes(&cfg.node_name, own, peers, &routes);
+    out.problems = problems;
+    let diff = diff_routes(&want, &routes, RTPROT_RUSTKUBE);
+    for (d, gw) in &diff.foreign {
+        out.errors.push(format!(
+            "route {}/{} already exists via {} (not installed by rustkube): left alone, so pods \
+             behind {} may be unreachable",
+            d.dst,
+            d.dst_len,
+            gw.map_or_else(|| "a device".to_owned(), |g| format!("router {g}")),
+            d.via
+        ));
+    }
+    for r in &diff.install {
+        match rk_cni::host_routes::replace_ipv4_owned_route(
+            r.dst,
+            r.dst_len,
+            r.via,
+            RTPROT_RUSTKUBE,
+        ) {
+            Ok(()) => out.changed += 1,
+            Err(e) => out
+                .errors
+                .push(format!("route {}/{} via {}: {e}", r.dst, r.dst_len, r.via)),
+        }
+    }
+    for (dst, len) in &diff.remove {
+        match rk_cni::host_routes::delete_ipv4_owned_route(*dst, *len, RTPROT_RUSTKUBE) {
+            Ok(()) => out.changed += 1,
+            Err(e) => out.errors.push(format!("delete route {dst}/{len}: {e}")),
+        }
+    }
+    out
+}
+
+/// Dedups log lines / Events across passes.
+#[derive(Default)]
+struct Reported {
+    waiting: bool,
+    conflist: Option<String>,
+    problems: BTreeSet<(String, String)>,
+    errors: BTreeSet<String>,
+}
+
+/// Runs the default pod network of `cfg.node_name` until `shutdown`
+/// (retrying the Node watch every few seconds while it fails).
+pub async fn run<C>(client: C, cfg: NodeNetworkConfig, mut shutdown: ShutdownSignal)
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let ctx = node_context(&cfg.node_name);
+    log::info(
+        "node-network",
+        "started",
+        format!(
+            "node={} conflist={} routes={}",
+            log::quote_value(&cfg.node_name),
+            cfg.write_conflist,
+            cfg.routes
+        ),
+    );
+    let mut reported = Reported::default();
+    loop {
+        if let Err(e) = Box::pin(watch_once(
+            &client,
+            &ctx,
+            &cfg,
+            &mut reported,
+            &mut shutdown,
+        ))
+        .await
+        {
+            log::warn(
+                "node-network",
+                "watch_failed",
+                format!("error={}", log::quote_value(&e)),
+            );
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            () = tokio::time::sleep(RETRY) => {}
+        }
+    }
+    log::info("node-network", "stopped", "");
+}
+
+/// One Node watch: `Ok` on shutdown, `Err` when the watch broke.
+#[allow(clippy::cognitive_complexity)]
+async fn watch_once<C>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &NodeNetworkConfig,
+    reported: &mut Reported,
+    shutdown: &mut ShutdownSignal,
+) -> Result<(), String>
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let factory = SharedInformerFactory::with_default_config(
+        client.clone(),
+        InformerConfig::new().with_request_context(ctx.clone()),
+    );
+    let inf = factory
+        .informer::<NodeObj>()
+        .map_err(|e| format!("node informer: {e}"))?;
+    let mut sub = inf
+        .subscribe(
+            SubscriptionConfig::new(64)
+                .with_overflow_policy(OverflowPolicy::Wait)
+                .with_initial_snapshot(false),
+        )
+        .map_err(|e| format!("subscribe nodes: {e}"))?;
+    let handle = factory
+        .start()
+        .map_err(|e| format!("start informer: {e}"))?;
+    let synced = tokio::select! {
+        () = shutdown.cancelled() => None,
+        res = handle.wait_for_cache_sync() => Some(res.is_ok()),
+    };
+    match synced {
+        None => {
+            handle.shutdown_and_join().await;
+            return Ok(());
+        }
+        Some(false) => {
+            handle.shutdown_and_join().await;
+            return Err("node cache sync failed".to_owned());
+        }
+        Some(true) => {}
+    }
+    let mut resync = tokio::time::interval_at(tokio::time::Instant::now() + RESYNC, RESYNC);
+    resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Node heartbeats do not change the projection: only a podCIDR or
+    // InternalIP change (or the periodic resync) triggers a pass.
+    let mut last: Option<(String, Vec<PeerNode>)> = None;
+    let mut force = true;
+    let result = loop {
+        let mut peers: Vec<PeerNode> = inf
+            .lister()
+            .snapshot()
+            .list_all()
+            .iter()
+            .map(|n| PeerNode::from_node(&n.0))
+            .collect();
+        peers.sort_by(|a, b| a.name.cmp(&b.name));
+        let own_cidr = peers
+            .iter()
+            .find(|p| p.name == cfg.node_name)
+            .map(|p| p.pod_cidr.clone())
+            .unwrap_or_default();
+        let unchanged = last
+            .as_ref()
+            .is_some_and(|(c, p)| *c == own_cidr && *p == peers);
+        if force || !unchanged {
+            last = Some((own_cidr.clone(), peers.clone()));
+            let job_cfg = cfg.clone();
+            let job_cidr = own_cidr.clone();
+            let applied =
+                tokio::task::spawn_blocking(move || apply(&job_cfg, &job_cidr, &peers)).await;
+            match applied {
+                Ok(a) => Box::pin(report(client, ctx, cfg, &own_cidr, a, reported)).await,
+                Err(e) => log::warn(
+                    "node-network",
+                    "apply_failed",
+                    format!("error={}", log::quote_value(&e.to_string())),
+                ),
+            }
+        }
+        force = false;
+        tokio::select! {
+            () = shutdown.cancelled() => break Ok(()),
+            ev = sub.recv() => if ev.is_none() {
+                break Err("node watch closed".to_owned());
+            },
+            _ = resync.tick() => force = true,
+        }
+    };
+    handle.shutdown_and_join().await;
+    result
+}
+
+/// Logs (and posts Events for) what changed since the last pass.
+#[allow(clippy::cognitive_complexity)]
+async fn report<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &NodeNetworkConfig,
+    own_cidr: &str,
+    a: Applied,
+    reported: &mut Reported,
+) {
+    let node = log::quote_value(&cfg.node_name);
+    if cfg.write_conflist && own_cidr.is_empty() && !reported.waiting {
+        reported.waiting = true;
+        log::info(
+            "node-network",
+            "waiting_for_pod_cidr",
+            format!("node={node} (assigned by the control plane's node controller)"),
+        );
+    }
+    if let Some(res) = a.conflist {
+        let line = match &res {
+            Ok(o) => format!("{o:?}"),
+            Err(e) => e.clone(),
+        };
+        if reported.conflist.as_deref() != Some(line.as_str()) {
+            match res {
+                Ok(o) => log::info(
+                    "cni",
+                    "default_config",
+                    format!(
+                        "dir={} outcome={o:?} pod_cidr={own_cidr}",
+                        log::quote_value(&conf_dir(&cfg.data_dir).display().to_string())
+                    ),
+                ),
+                Err(e) => log::error(
+                    "cni",
+                    "default_config_failed",
+                    format!("node={node} error={}", log::quote_value(&e)),
+                ),
+            }
+            reported.conflist = Some(line);
+        }
+    }
+    if a.changed > 0 {
+        log::info(
+            "node-network",
+            "routes_synced",
+            format!("node={node} changed={}", a.changed),
+        );
+    }
+    let errors: BTreeSet<String> = a.errors.into_iter().collect();
+    for e in errors.difference(&reported.errors) {
+        log::warn(
+            "node-network",
+            "route_error",
+            format!("node={node} error={}", log::quote_value(e)),
+        );
+    }
+    reported.errors = errors;
+    let problems: BTreeSet<(String, String)> = a.problems.into_iter().collect();
+    for (peer, msg) in problems.difference(&reported.problems) {
+        log::warn(
+            "node-network",
+            REASON_POD_NETWORK_UNROUTABLE,
+            format!(
+                "node={node} peer={} message={}",
+                log::quote_value(peer),
+                log::quote_value(msg)
+            ),
+        );
+        Box::pin(post_node_event(
+            client,
+            ctx,
+            &cfg.node_name,
+            cfg.component,
+            REASON_POD_NETWORK_UNROUTABLE,
+            msg.clone(),
+        ))
+        .await;
+    }
+    reported.problems = problems;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> Ipv4Addr {
+        s.parse().unwrap_or_else(|e| panic!("{s}: {e}"))
+    }
+
+    fn route(table: u32, proto: u8, ty: u8, dst: &str, gw: Option<&str>) -> HostRoute {
+        let (net, len) = dst.split_once('/').unwrap_or((dst, "32"));
+        HostRoute {
+            table,
+            protocol: proto,
+            route_type: ty,
+            dst: (len != "0").then(|| ip(net)),
+            dst_len: len.parse().unwrap_or(32),
+            gateway: gw.map(ip),
+        }
+    }
+
+    /// A host on 192.0.2.10/24 with a default route via 192.0.2.1, a
+    /// second NIC on 10.0.0.0/16 and a route to 203.0.113.0/24 via a router.
+    fn host() -> Vec<HostRoute> {
+        vec![
+            route(
+                RT_TABLE_MAIN,
+                4,
+                RTN_UNICAST,
+                "0.0.0.0/0",
+                Some("192.0.2.1"),
+            ),
+            route(RT_TABLE_MAIN, 2, RTN_UNICAST, "192.0.2.0/24", None),
+            route(RT_TABLE_MAIN, 2, RTN_UNICAST, "10.0.0.0/16", None),
+            route(
+                RT_TABLE_MAIN,
+                4,
+                RTN_UNICAST,
+                "203.0.113.0/24",
+                Some("192.0.2.254"),
+            ),
+            route(RT_TABLE_LOCAL, 2, RTN_LOCAL, "192.0.2.10/32", None),
+            route(RT_TABLE_LOCAL, 2, RTN_LOCAL, "127.0.0.1/32", None),
+            // Our own pod route must never make a peer look on-link.
+            route(
+                RT_TABLE_MAIN,
+                RTPROT_RUSTKUBE,
+                RTN_UNICAST,
+                "203.0.113.128/25",
+                Some("192.0.2.11"),
+            ),
+            // Another table (e.g. a VPN's) is not the main table.
+            route(52, 3, RTN_UNICAST, "198.51.100.7/32", None),
+        ]
+    }
+
+    #[test]
+    fn on_link_requires_a_connected_longest_match_in_the_main_table() {
+        let rt = host();
+        assert_eq!(
+            on_link(ip("192.0.2.11"), &rt, RTPROT_RUSTKUBE),
+            OnLink::Direct
+        );
+        assert_eq!(
+            on_link(ip("10.0.200.3"), &rt, RTPROT_RUSTKUBE),
+            OnLink::Direct
+        );
+        assert_eq!(
+            on_link(ip("192.0.2.10"), &rt, RTPROT_RUSTKUBE),
+            OnLink::Local
+        );
+        assert_eq!(
+            on_link(ip("203.0.113.130"), &rt, RTPROT_RUSTKUBE),
+            OnLink::Gateway(ip("192.0.2.254"))
+        );
+        assert_eq!(
+            on_link(ip("198.51.100.7"), &rt, RTPROT_RUSTKUBE),
+            OnLink::Gateway(ip("192.0.2.1"))
+        );
+        assert_eq!(
+            on_link(ip("8.8.8.8"), &[], RTPROT_RUSTKUBE),
+            OnLink::Unreachable
+        );
+    }
+
+    fn peer(name: &str, cidr: &str, addr: Option<&str>) -> PeerNode {
+        PeerNode {
+            name: name.to_owned(),
+            pod_cidr: cidr.to_owned(),
+            internal_ip: addr.map(ip),
+        }
+    }
+
+    #[test]
+    fn desired_routes_skip_self_and_flag_unroutable_peers() {
+        let own = parse_pod_cidr("10.244.0.0/24");
+        let peers = [
+            peer("me", "10.244.0.0/24", Some("192.0.2.10")),
+            peer("w1", "10.244.1.0/24", Some("192.0.2.11")),
+            peer("w2", "10.244.2.0/24", Some("10.0.3.4")),
+            peer("pending", "", Some("192.0.2.12")),
+            peer("far", "10.244.3.0/24", Some("203.0.113.9")),
+            peer("noip", "10.244.4.0/24", None),
+            peer("dup", "10.244.5.0/24", Some("192.0.2.10")),
+            peer("v6", "fd00::/64", Some("192.0.2.13")),
+            peer("overlap", "10.244.0.0/16", Some("192.0.2.14")),
+        ];
+        let (want, problems) = desired_routes("me", own, &peers, &host());
+        assert_eq!(
+            want,
+            vec![
+                GatewayRoute {
+                    dst: ip("10.244.1.0"),
+                    dst_len: 24,
+                    via: ip("192.0.2.11")
+                },
+                GatewayRoute {
+                    dst: ip("10.244.2.0"),
+                    dst_len: 24,
+                    via: ip("10.0.3.4")
+                },
+            ]
+        );
+        let flagged: Vec<&str> = problems.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(flagged, ["far", "noip", "dup", "v6", "overlap"]);
+        let far = problems
+            .first()
+            .map(|(_, m)| m.as_str())
+            .unwrap_or_default();
+        assert!(
+            far.contains("one L2 segment") && far.contains("--cni-conf-dir"),
+            "{far}"
+        );
+        assert!(far.contains("router 192.0.2.254"), "{far}");
+    }
+
+    #[test]
+    fn diff_touches_only_owned_routes_and_respects_foreign_ones() {
+        let want = vec![
+            GatewayRoute {
+                dst: ip("10.244.1.0"),
+                dst_len: 24,
+                via: ip("192.0.2.11"),
+            },
+            GatewayRoute {
+                dst: ip("10.244.2.0"),
+                dst_len: 24,
+                via: ip("192.0.2.12"),
+            },
+            GatewayRoute {
+                dst: ip("10.244.3.0"),
+                dst_len: 24,
+                via: ip("192.0.2.13"),
+            },
+            GatewayRoute {
+                dst: ip("10.244.4.0"),
+                dst_len: 24,
+                via: ip("192.0.2.14"),
+            },
+            GatewayRoute {
+                dst: ip("10.244.6.0"),
+                dst_len: 24,
+                via: ip("192.0.2.16"),
+            },
+        ];
+        let o = RTPROT_RUSTKUBE;
+        let rt = vec![
+            // Up to date.
+            route(
+                RT_TABLE_MAIN,
+                o,
+                RTN_UNICAST,
+                "10.244.1.0/24",
+                Some("192.0.2.11"),
+            ),
+            // Peer moved: replaced in place.
+            route(
+                RT_TABLE_MAIN,
+                o,
+                RTN_UNICAST,
+                "10.244.2.0/24",
+                Some("192.0.2.99"),
+            ),
+            // Hand-added equivalent route: satisfied, left alone.
+            route(
+                RT_TABLE_MAIN,
+                3,
+                RTN_UNICAST,
+                "10.244.3.0/24",
+                Some("192.0.2.13"),
+            ),
+            // Someone else's conflicting route: never replaced.
+            route(
+                RT_TABLE_MAIN,
+                3,
+                RTN_UNICAST,
+                "10.244.4.0/24",
+                Some("192.0.2.200"),
+            ),
+            // Node gone: removed.
+            route(
+                RT_TABLE_MAIN,
+                o,
+                RTN_UNICAST,
+                "10.244.5.0/24",
+                Some("192.0.2.15"),
+            ),
+            // Not ours, not wanted: untouched.
+            route(
+                RT_TABLE_MAIN,
+                3,
+                RTN_UNICAST,
+                "10.99.0.0/24",
+                Some("192.0.2.1"),
+            ),
+            // Ours but another table: ignored.
+            route(100, o, RTN_UNICAST, "10.244.7.0/24", Some("192.0.2.17")),
+        ];
+        let d = diff_routes(&want, &rt, o);
+        assert_eq!(
+            d.install,
+            vec![
+                GatewayRoute {
+                    dst: ip("10.244.2.0"),
+                    dst_len: 24,
+                    via: ip("192.0.2.12")
+                },
+                GatewayRoute {
+                    dst: ip("10.244.6.0"),
+                    dst_len: 24,
+                    via: ip("192.0.2.16")
+                },
+            ]
+        );
+        assert_eq!(d.remove, vec![(ip("10.244.5.0"), 24)]);
+        assert_eq!(
+            d.foreign,
+            vec![(
+                GatewayRoute {
+                    dst: ip("10.244.4.0"),
+                    dst_len: 24,
+                    via: ip("192.0.2.14")
+                },
+                Some(ip("192.0.2.200"))
+            )]
+        );
+        // Converged: nothing to do; everything owned and unwanted goes.
+        let done = vec![route(
+            RT_TABLE_MAIN,
+            o,
+            RTN_UNICAST,
+            "10.244.1.0/24",
+            Some("192.0.2.11"),
+        )];
+        assert_eq!(diff_routes(&want[..1], &done, o), RouteDiff::default());
+        assert_eq!(
+            diff_routes(&[], &done, o).remove,
+            vec![(ip("10.244.1.0"), 24)]
+        );
+    }
+
+    #[test]
+    fn peer_node_reads_the_first_ipv4_internal_ip() {
+        let mut n = Node::default();
+        n.metadata.name = "w".to_owned();
+        n.spec.pod_cidr = "10.244.1.0/24".to_owned();
+        n.status.addresses = vec![
+            rk_api_core::NodeAddress {
+                type_: "Hostname".to_owned(),
+                address: "w".to_owned(),
+            },
+            rk_api_core::NodeAddress {
+                type_: "InternalIP".to_owned(),
+                address: "fd00::5".to_owned(),
+            },
+            rk_api_core::NodeAddress {
+                type_: "InternalIP".to_owned(),
+                address: "192.0.2.11".to_owned(),
+            },
+        ];
+        assert_eq!(
+            PeerNode::from_node(&n),
+            peer("w", "10.244.1.0/24", Some("192.0.2.11"))
+        );
+    }
+}
