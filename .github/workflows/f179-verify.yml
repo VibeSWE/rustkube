@@ -44,9 +44,9 @@ jobs:
 
       - name: repro - the F-179 test fails before the fix
         run: |
-          set -uo pipefail
+          set -euo pipefail
           git checkout -q 5f6958c03
-          cargo test --locked -p rustkube-server-single --lib -- f179_ 2>&1 | tee repro.txt
+          cargo test --locked -p rustkube-server-single --lib -- f179_ 2>&1 | tee repro.txt || true
           grep -F 'f179_cancel_after_the_drained_stop_ends_the_wait ... FAILED' repro.txt
           grep -F 'a cancelled host shutdown left the stopped server waiting for SIGTERM' repro.txt
           git checkout -q 7763439c0
