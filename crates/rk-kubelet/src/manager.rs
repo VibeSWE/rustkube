@@ -130,7 +130,9 @@ fn dispatch<E: KubeletEnv>(sh: &Arc<Shared<E>>, ev: &InformerEvent<PodObj>) {
 
 /// Upstream `ActivePodsFunc`: admitted pods that have not terminated, paired
 /// with the trusted [`PodSource`] assigned at ingestion.
-fn active_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<crate::eviction::SourcedPod<Arc<PodObj>>> {
+pub(crate) fn active_pods<E: KubeletEnv>(
+    sh: &Shared<E>,
+) -> Vec<crate::eviction::SourcedPod<Arc<PodObj>>> {
     lock(&sh.senders)
         .iter()
         .filter(|(uid, _)| sh.registry.stage(uid) == Some(WorkerStage::Syncing))
@@ -484,6 +486,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             volumes_changed: tokio::sync::Notify::new(),
             sweep_lock: tokio::sync::Mutex::new(()),
             image_gc_gate: tokio::sync::RwLock::new(()),
+            node_shutdown: crate::node_shutdown::ShutdownGate::default(),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
             deps,
@@ -523,6 +526,37 @@ impl<E: KubeletEnv> Kubelet<E> {
     #[must_use]
     pub fn userns(&self) -> &crate::userns::UserNsManager {
         &self.shared.userns
+    }
+
+    /// Arms graceful node shutdown ([`crate::node_shutdown`]) over `source`
+    /// when [`KubeletConfig::node_shutdown`] enables it (`None` otherwise).
+    /// Call after [`Self::start`]; the manager task stops with
+    /// [`Self::shutdown`]. With `release_after_drain == false` the inhibitor
+    /// lock outlives the drain: the embedder releases it
+    /// ([`crate::node_shutdown::NodeShutdownHandle::lock`]) once it has
+    /// stopped everything else the host must not kill (or exits).
+    pub fn start_node_shutdown(
+        &self,
+        source: Box<dyn crate::node_shutdown::ShutdownSource>,
+        release_after_drain: bool,
+    ) -> Option<crate::node_shutdown::NodeShutdownHandle> {
+        let groups = self.shared.config.node_shutdown.groups();
+        if groups.is_empty() {
+            return None;
+        }
+        let lock = crate::node_shutdown::InhibitLock::default();
+        let (phase, handle) = crate::node_shutdown::channel(&lock);
+        let manager = crate::node_shutdown::Manager {
+            sh: Arc::clone(&self.shared),
+            health: Arc::clone(&self.health),
+            source,
+            lock,
+            phase,
+            groups,
+            release_after_drain,
+        };
+        self.spawn(Box::pin(manager.run()));
+        Some(handle)
     }
 
     /// Node health inputs (runtime / network readiness, pressure).

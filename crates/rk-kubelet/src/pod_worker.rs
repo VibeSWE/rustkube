@@ -650,6 +650,8 @@ struct PodState {
     resize_in_progress: Option<v1::PodCondition>,
     /// The eviction manager evicted this pod.
     evicted: Option<EvictionRequest>,
+    /// Terminated for a graceful node shutdown, with this grace.
+    node_shutdown_grace: Option<Duration>,
     /// Ephemeral container name → container id whose pid namespace it joins.
     pid_targets: HashMap<String, String>,
     /// Ephemeral containers already warned about an unsupported target.
@@ -855,13 +857,21 @@ impl<E: KubeletEnv> Worker<E> {
         if self.should_terminate() {
             return;
         }
-        let verdict = match self
-            .sh
-            .eviction
-            .admit_with_source(&self.api_pod, self.source)
-        {
-            Ok(()) => self.sh.alloc.add_pod(&self.api_pod),
-            Err(r) => Err(AdmitError::Rejected(r)),
+        let verdict = if self.sh.node_shutdown.is_active() {
+            // Upstream `nodeshutdown` admit handler.
+            Err(AdmitError::Rejected(crate::allocation::Rejection {
+                reason: crate::node_shutdown::ADMIT_REASON.to_owned(),
+                message: crate::node_shutdown::ADMIT_MESSAGE.to_owned(),
+            }))
+        } else {
+            match self
+                .sh
+                .eviction
+                .admit_with_source(&self.api_pod, self.source)
+            {
+                Ok(()) => self.sh.alloc.add_pod(&self.api_pod),
+                Err(r) => Err(AdmitError::Rejected(r)),
+            }
         };
         match verdict {
             Ok(alloc) => {
@@ -908,7 +918,8 @@ impl<E: KubeletEnv> Worker<E> {
     /// performing destructive teardown, so a kubelet restart mid-teardown
     /// resumes termination rather than restarting the pod.
     async fn check_eviction(&mut self) {
-        if self.st.evicted.is_some() || self.st.terminal {
+        self.check_node_shutdown();
+        if self.st.evicted.is_some() || self.st.terminal || self.st.node_shutdown_grace.is_some() {
             return;
         }
         let Some(req) = self.sh.eviction.peek_request(&self.uid) else {
@@ -935,6 +946,34 @@ impl<E: KubeletEnv> Worker<E> {
         .await;
         self.st.failed = Some((crate::eviction::REASON.to_owned(), req.message.clone()));
         self.st.evicted = Some(req);
+    }
+
+    /// Picks up a graceful-node-shutdown termination (upstream
+    /// `nodeshutdown` `killPodFunc`): `Failed` / `Terminated` with a
+    /// `DisruptionTarget`, killed with the group-capped grace.
+    fn check_node_shutdown(&mut self) {
+        if self.st.node_shutdown_grace.is_some() || self.st.evicted.is_some() || self.st.terminal {
+            return;
+        }
+        let Some(grace) = self.sh.node_shutdown.take_kill(&self.uid) else {
+            return;
+        };
+        self.st.failed = Some((
+            crate::node_shutdown::POD_REASON.to_owned(),
+            crate::node_shutdown::POD_MESSAGE.to_owned(),
+        ));
+        self.st.node_shutdown_grace = Some(grace);
+    }
+
+    /// The kubelet-initiated disruption of this pod (eviction or node
+    /// shutdown): its `DisruptionTarget` message and kill grace.
+    fn kubelet_disruption(&self) -> Option<(&str, Duration)> {
+        if let Some(ev) = &self.st.evicted {
+            return Some((ev.message.as_str(), ev.grace));
+        }
+        self.st
+            .node_shutdown_grace
+            .map(|g| (crate::node_shutdown::POD_MESSAGE, g))
     }
 
     fn should_terminate(&self) -> bool {
@@ -4712,7 +4751,7 @@ impl<E: KubeletEnv> Worker<E> {
 
     async fn write_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
         self.st.term_pending = false;
-        let groups = if self.st.sandbox_attempted || self.st.evicted.is_some() {
+        let groups = if self.st.sandbox_attempted || self.kubelet_disruption().is_some() {
             self.containers().await?
         } else {
             HashMap::new()
@@ -4770,13 +4809,14 @@ impl<E: KubeletEnv> Worker<E> {
         input
             .owned_conditions
             .extend(self.st.resize_in_progress.iter().cloned());
-        if let Some(ev) = &self.st.evicted {
-            // Upstream `evictPod`: `DisruptionTarget` / `TerminationByKubelet`.
+        if let Some((message, _)) = self.kubelet_disruption() {
+            // Upstream `evictPod` / node shutdown: `DisruptionTarget` /
+            // `TerminationByKubelet`.
             input.owned_conditions.push(v1::PodCondition {
                 type_: "DisruptionTarget".to_owned(),
                 status: "True".to_owned(),
                 reason: "TerminationByKubelet".to_owned(),
-                message: ev.message.clone(),
+                message: message.to_owned(),
                 ..v1::PodCondition::default()
             });
         }
@@ -4792,7 +4832,7 @@ impl<E: KubeletEnv> Worker<E> {
             // `write_terminating_status`).
             return Ok(status);
         }
-        let owns_disruption = self.st.evicted.is_some();
+        let owns_disruption = self.kubelet_disruption().is_some();
         if let crate::status::StatusWrite::Gone = self
             .sh
             .status
@@ -4863,9 +4903,9 @@ impl<E: KubeletEnv> Worker<E> {
     async fn cleanup(&mut self, first: bool) -> bool {
         let pod = Arc::clone(&self.pod);
         let mut ok = true;
-        let grace = match (&self.st.evicted, first) {
-            // Upstream `evictPod`: the eviction's grace period override.
-            (Some(ev), true) => ev.grace,
+        let grace = match (self.kubelet_disruption(), first) {
+            // Upstream `evictPod` / node shutdown: the grace period override.
+            (Some((_, g)), true) => g,
             (None, true) => pod_grace(&pod),
             (_, false) => defaults::MIN_SIDECAR_GRACE,
         };
