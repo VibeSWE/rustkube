@@ -280,7 +280,7 @@ fn pagination_is_snapshot_consistent_under_writes() {
         put(&s, &format!("/ns/{i:02}x"), "late");
     }
     let mut all = keys(&p1.page.entries);
-    let mut after = p1.page.continue_after.clone();
+    let mut after = p1.page.continue_after;
     let mut expected_remaining = 40;
     while let Some(a) = after {
         let p = s
@@ -425,8 +425,8 @@ fn expired_continuation_is_410_at_head_and_older_revisions() {
     assert_eq!(head, s.current_revision());
     // Both continuations work while the leases are live (and renew them).
     clock.0.store(60, Ordering::SeqCst);
-    let c_old = p_old.page.continue_after.clone().unwrap();
-    let c_head = p_head.page.continue_after.clone().unwrap();
+    let c_old = p_old.page.continue_after.unwrap();
+    let c_head = p_head.page.continue_after.unwrap();
     assert_eq!(
         keys(
             &s.list_page_counted(b"/t/", Some(&c_old), 2, Some(old))

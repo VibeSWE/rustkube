@@ -40,6 +40,9 @@
 //!    ([`crate::ImageStore::commit_layer_with_meta`]) `syncfs`es the fd the
 //!    guard pinned before this unpack wrote anything.
 
+// Untrusted tar input: every index must be a checked `get` or carry `// BCE:`.
+#![deny(clippy::indexing_slicing)]
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;

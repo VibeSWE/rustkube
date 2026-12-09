@@ -590,13 +590,18 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
                 _ => continue,
             };
             if start < i {
-                self.push_str(&s[start..i])?;
+                // Splits happen only at ASCII bytes, so `start..i` is on char boundaries.
+                let run = s.get(start..i);
+                debug_assert!(run.is_some(), "escape split off a char boundary");
+                self.push_str(run.unwrap_or_default())?;
             }
             self.push_str(esc)?;
             start = i + 1;
         }
         if start < bytes.len() {
-            self.push_str(&s[start..])?;
+            let tail = s.get(start..);
+            debug_assert!(tail.is_some(), "escape split off a char boundary");
+            self.push_str(tail.unwrap_or_default())?;
         }
         Ok(())
     }
@@ -612,13 +617,18 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
                 _ => continue,
             };
             if start < i {
-                self.push_str(&s[start..i])?;
+                // Splits happen only at ASCII bytes, so `start..i` is on char boundaries.
+                let run = s.get(start..i);
+                debug_assert!(run.is_some(), "escape split off a char boundary");
+                self.push_str(run.unwrap_or_default())?;
             }
             self.push_str(esc)?;
             start = i + 1;
         }
         if start < bytes.len() {
-            self.push_str(&s[start..])?;
+            let tail = s.get(start..);
+            debug_assert!(tail.is_some(), "escape split off a char boundary");
+            self.push_str(tail.unwrap_or_default())?;
         }
         Ok(())
     }
