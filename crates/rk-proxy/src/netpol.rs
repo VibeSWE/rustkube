@@ -50,17 +50,22 @@ use crate::resources::{NamespaceResource, NetworkPolicyResource, PodResource};
 
 /// `--network-policy` / YAML `network-policy`.
 ///
-/// The default stays [`Self::Off`] until the native data plane has passed the
-/// real-kernel, real-CNI end-to-end gate; flipping it is a one-line change.
-/// `native` enforces pod-to-pod traffic only; pod-to-own-node traffic is not
+/// The default is [`Self::Native`] (the data plane passed the real-kernel,
+/// real-CNI end-to-end gate). With an enforcing CNI (Cilium, Calico) choose
+/// `off`; both enforcing is harmless but double work. On the server, `native`
+/// also keeps a node-wide read grant (`system:nodes` may list and watch Pods,
+/// Namespaces and NetworkPolicies cluster-wide, for joined agents), reconciled
+/// like upstream's auto-updated bootstrap RBAC; the supported way to drop it
+/// is `off`, which removes it (an administrator's `autoupdate: "false"` on it
+/// is also honoured). `native` enforces pod-to-pod traffic only; pod-to-own-node traffic is not
 /// filtered (see the module docs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetworkPolicyMode {
     /// Enforce NetworkPolicies with the built-in nftables data plane.
+    #[default]
     Native,
     /// Do not enforce (an external CNI such as Cilium or Calico does); a
     /// table left by an earlier native run is removed at startup.
-    #[default]
     Off,
 }
 
@@ -570,7 +575,7 @@ mod tests {
             Some(NetworkPolicyMode::Off)
         );
         assert_eq!(NetworkPolicyMode::parse("on"), None);
-        assert_eq!(NetworkPolicyMode::default().as_str(), "off");
+        assert_eq!(NetworkPolicyMode::default().as_str(), "native");
     }
 
     #[test]

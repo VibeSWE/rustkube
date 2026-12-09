@@ -2527,10 +2527,9 @@ fn network_policies_refuse_an_unenforced_target() {
     );
     let without = write_fixture(&root, "without.json", &bundle(vec![ns, cm]));
 
-    // `off` (also the default) with a policy in the source: refused,
-    // reported, nothing written.
+    // `off` with a policy in the source: refused, reported, nothing written.
     let dd = root.join("off");
-    let (code, v, _) = import(&[s(&with), "--data-dir", s(&dd)]);
+    let (code, v, _) = import(&[s(&with), "--data-dir", s(&dd), "--network-policy", "off"]);
     assert_eq!(code, 4, "{v}");
     assert_eq!(v["error"]["kind"], "refused", "{v}");
     assert_eq!(v["network_policies"], 1, "{v}");
@@ -2549,10 +2548,15 @@ fn network_policies_refuse_an_unenforced_target() {
     let (code, v, _) = import(&[s(&with), "--precheck", "--network-policy", "off"]);
     assert_eq!((code, &v["error"]["kind"]), (4, &json!("refused")), "{v}");
 
-    // The native enforcer or an acknowledged external one imports it.
-    for mode in ["native", "external"] {
+    // The native enforcer (also the default, as on the server) or an
+    // acknowledged external one imports it.
+    for mode in ["", "native", "external"] {
         let dd = root.join(format!("ok-{mode}"));
-        let (code, v, _) = import(&[s(&with), "--data-dir", s(&dd), "--network-policy", mode]);
+        let mut args = vec![s(&with), "--data-dir", s(&dd)];
+        if !mode.is_empty() {
+            args.extend(["--network-policy", mode]);
+        }
+        let (code, v, _) = import(&args);
         assert_eq!(code, 0, "{mode}: {v}");
         assert_eq!(v["network_policies"], 1, "{v}");
         assert!(
@@ -2564,7 +2568,14 @@ fn network_policies_refuse_an_unenforced_target() {
 
     // `off` without any policy is fine; an unknown mode is a usage error.
     let dd = root.join("none");
-    let (code, v, _) = import(&[s(&without), "--data-dir", s(&dd), "--dry-run"]);
+    let (code, v, _) = import(&[
+        s(&without),
+        "--data-dir",
+        s(&dd),
+        "--dry-run",
+        "--network-policy",
+        "off",
+    ]);
     assert_eq!((code, &v["network_policies"]), (0, &json!(0)), "{v}");
     let o = cli(&[
         "migrate",
