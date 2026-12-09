@@ -135,6 +135,7 @@ pub mod cluster_settings;
 pub mod default_network;
 pub mod kubelet_endpoint;
 pub mod node_ip;
+pub mod server_lb;
 
 use kubelet_endpoint::EndpointState;
 
@@ -145,7 +146,11 @@ usage: rustkube agent [OPTIONS]
 Joins this host to a RustKube control plane as a worker node.
 
 options:
-  --server <URL>                  control-plane API URL (https://HOST:PORT)
+  --server <URL>[,<URL>...]       control-plane API URL(s) (https://HOST:PORT);
+                                  repeatable. The agent fails over between them
+                                  and the API servers the cluster publishes,
+                                  using only servers with a certificate from
+                                  the cluster CA
   --ca-cert <PATH>                cluster CA certificate (PEM)
   --bootstrap-token <ID.SECRET>   kubelet TLS bootstrap token
   --bootstrap-kubeconfig <PATH>   kubeconfig with server, CA and bootstrap token
@@ -417,6 +422,9 @@ pub struct AgentConfig {
     pub cluster_settings_from_server: bool,
     /// Host `resolv.conf` (`--resolv-conf`).
     pub resolv_conf: PathBuf,
+    /// API servers after the first `--server` (repeated or comma-separated
+    /// `--server`): failover endpoints of the [`server_lb`] balancer (F-153).
+    pub fallback_servers: Vec<String>,
 }
 
 impl AgentConfig {
@@ -446,6 +454,7 @@ impl AgentConfig {
             pod_network: None,
             cluster_settings_from_server: false,
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
+            fallback_servers: Vec::new(),
         }
     }
 
@@ -517,9 +526,11 @@ impl AgentConfig {
             return Err(agent_err("--cert-expiration-secs must be >= 600"));
         }
         if let BootstrapSource::Token { server, .. } = &self.bootstrap {
-            if !server.starts_with("https://") {
-                return Err(agent_err("--server must be an https:// URL"));
+            for s in core::iter::once(server).chain(&self.fallback_servers) {
+                server_lb::split_url(s)?;
             }
+        } else if !self.fallback_servers.is_empty() {
+            return Err(agent_err("several --server URLs need --bootstrap-token"));
         }
         for t in &self.taints {
             validate_taint(t).map_err(agent_err)?;
@@ -546,7 +557,7 @@ pub enum AgentCommand {
 /// A usage message.
 #[allow(clippy::too_many_lines)]
 pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
-    let mut server = None;
+    let mut servers: Vec<String> = Vec::new();
     let mut ca_cert = None;
     let mut token = None;
     let mut kubeconfig = None;
@@ -618,7 +629,17 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
         };
         match flag {
-            "--server" => server = Some(value),
+            "--server" => {
+                for s in value.split(',') {
+                    let s = s.trim();
+                    if s.is_empty() {
+                        return Err(format!("empty URL in --server {value:?}"));
+                    }
+                    if !servers.iter().any(|known| known == s) {
+                        servers.push(s.to_owned());
+                    }
+                }
+            }
             "--ca-cert" => ca_cert = Some(PathBuf::from(value)),
             "--bootstrap-token" => token = Some(Zeroizing::new(value)),
             "--bootstrap-kubeconfig" => kubeconfig = Some(PathBuf::from(value)),
@@ -685,7 +706,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         i += 1;
     }
     if let Some(k) = node_kubeconfig {
-        if kubeconfig.is_some() || server.is_some() || ca_cert.is_some() || token.is_some() {
+        if kubeconfig.is_some() || !servers.is_empty() || ca_cert.is_some() || token.is_some() {
             return Err(
                 "--kubeconfig excludes --bootstrap-kubeconfig/--server/--ca-cert/--bootstrap-token"
                     .to_owned(),
@@ -724,7 +745,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         )?;
         return Ok(AgentCommand::Run(Box::new(cfg)));
     }
-    let bootstrap = match (kubeconfig, server, ca_cert, token) {
+    let mut servers = servers.into_iter();
+    let bootstrap = match (kubeconfig, servers.next(), ca_cert, token) {
         (Some(k), None, None, None) => BootstrapSource::Kubeconfig(k),
         (None, Some(server), Some(ca_cert), Some(token)) => BootstrapSource::Token {
             server,
@@ -746,6 +768,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     };
     let node_name = node_name.ok_or("missing --node-name")?;
     let mut cfg = AgentConfig::new(bootstrap, node_name);
+    cfg.fallback_servers = servers.collect();
     if let Some(f) = fraction {
         cfg.rotation_fraction = f;
     }
@@ -1709,7 +1732,10 @@ fn combined_pem(cert_pem: &str, key_pem: &str) -> Zeroizing<String> {
     combined
 }
 
-fn bootstrap_client(src: &BootstrapSource) -> Result<RemoteClient, AgentError> {
+fn bootstrap_client(
+    src: &BootstrapSource,
+    route: Option<&server_lb::ApiRoute>,
+) -> Result<RemoteClient, AgentError> {
     let cfg = match src {
         BootstrapSource::Token {
             server,
@@ -1723,11 +1749,19 @@ fn bootstrap_client(src: &BootstrapSource) -> Result<RemoteClient, AgentError> {
             .map_err(|e| agent_err(format!("--bootstrap-kubeconfig: {e}")))?,
         BootstrapSource::NodeKubeconfig(_) => return Err(static_credential_has_no_bootstrap()),
     };
+    let cfg = match route {
+        Some(r) => r.apply(cfg),
+        None => cfg,
+    };
     RemoteClient::from_config(cfg.with_user_agent("rustkube-agent/bootstrap"))
         .map_err(|e| agent_err(format!("bootstrap client: {e}")))
 }
 
-fn mtls_client(src: &BootstrapSource, cert_path: &Path) -> Result<RemoteClient, AgentError> {
+fn mtls_client(
+    src: &BootstrapSource,
+    cert_path: &Path,
+    route: Option<&server_lb::ApiRoute>,
+) -> Result<RemoteClient, AgentError> {
     let base = match src {
         BootstrapSource::Token {
             server, ca_cert, ..
@@ -1741,6 +1775,10 @@ fn mtls_client(src: &BootstrapSource, cert_path: &Path) -> Result<RemoteClient, 
             c
         }
         BootstrapSource::NodeKubeconfig(_) => return Err(static_credential_has_no_bootstrap()),
+    };
+    let base = match route {
+        Some(r) => r.apply(base),
+        None => base,
     };
     let cfg = base
         // Private: the initial load and EVERY reload refuse a symlink, a
@@ -2248,6 +2286,8 @@ pub struct AgentHandle {
     /// The default pod network task ([`default_network`]; `None`: a user
     /// CNI config or the in-memory runtime).
     network: Option<JoinHandle<()>>,
+    /// The API server balancer every client goes through (dropped last).
+    _route: Option<server_lb::ApiRoute>,
 }
 
 impl core::fmt::Debug for AgentHandle {
@@ -2896,6 +2936,7 @@ async fn start_proxy(
 /// Invalid configuration, bootstrap/CSR failure, or kubelet start failure.
 pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     cfg.validate()?;
+    let route = Box::pin(start_api_route(&cfg)).await?;
     // `renew_now`: `None` = static credential (no rotator).
     let (client, info, cert_path, renew_now) = match &cfg.bootstrap {
         BootstrapSource::NodeKubeconfig(path) => {
@@ -2903,7 +2944,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             (client, info, path.clone(), None)
         }
         BootstrapSource::Token { .. } | BootstrapSource::Kubeconfig(_) => {
-            let (client, info, renew_now) = Box::pin(enrolled_client(&cfg)).await?;
+            let (client, info, renew_now) = Box::pin(enrolled_client(&cfg, route.as_ref())).await?;
             (client, info, cfg.client_cert_path(), Some(renew_now))
         }
     };
@@ -2921,7 +2962,10 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         );
     }
     if cfg.node_ip_auto {
-        let url = client.server_url().to_owned();
+        // The route toward the first `--server`, not the loopback balancer.
+        let url = route
+            .as_ref()
+            .map_or_else(|| client.server_url().to_owned(), |r| r.origin().to_owned());
         let ip = blocking(move || node_ip::toward(&url).map_err(agent_err)).await?;
         cfg.node_ip = ip.to_string();
         rustkube_server_single::log::info(
@@ -2968,6 +3012,9 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         AgentKubelet::build(&cfg, client.clone(), published_port, net.as_ref())?;
     kubelet.start().await?;
     let bg = ShutdownController::new();
+    if let Some(r) = &route {
+        r.learn_from(client.clone(), bg.signal());
+    }
     let (endpoint, endpoint_state) = start_endpoint(
         &cfg, node_ip, plan, listener, &client, &kubelet, runtime, &bg,
     )
@@ -3011,7 +3058,52 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         endpoint,
         endpoint_state,
         network,
+        _route: route,
     })
+}
+
+/// Starts the [`server_lb`] balancer (F-153) for a bootstrap-token or
+/// bootstrap-kubeconfig agent whose credential pins the cluster CA; `None`
+/// (direct connection) for a static `--kubeconfig` node credential (K3s /
+/// kubeadm) or a credential without a pinned CA.
+async fn start_api_route(cfg: &AgentConfig) -> Result<Option<server_lb::ApiRoute>, AgentError> {
+    let servers = match &cfg.bootstrap {
+        BootstrapSource::NodeKubeconfig(_) => return Ok(None),
+        BootstrapSource::Token { server, .. } => core::iter::once(server.clone())
+            .chain(cfg.fallback_servers.iter().cloned())
+            .collect::<Vec<_>>(),
+        BootstrapSource::Kubeconfig(path) => {
+            let path = path.clone();
+            let url = blocking(move || {
+                RemoteClientConfig::from_kubeconfig_file(&path)
+                    .map(|c| c.server_url)
+                    .map_err(|e| agent_err(format!("--bootstrap-kubeconfig: {e}")))
+            })
+            .await?;
+            if !url.starts_with("https://") {
+                return Ok(None);
+            }
+            vec![url]
+        }
+    };
+    let src = cfg.bootstrap.clone();
+    let cas = match blocking(move || kubelet_endpoint::serving_ca_ders(&src)).await {
+        Ok(cas) => cas,
+        Err(e) => {
+            rustkube_server_single::log::warn(
+                "api-lb",
+                "disabled",
+                format!(
+                    "{e}: connecting to {} directly, without failover",
+                    servers.join(",")
+                ),
+            );
+            return Ok(None);
+        }
+    };
+    Box::pin(server_lb::ApiRoute::start(&servers, &cas))
+        .await
+        .map(Some)
 }
 
 /// Starts the kubelet endpoint task on the reserved `listener` (see
@@ -3079,7 +3171,10 @@ async fn start_endpoint(
 /// TLS bootstrap (or reuse of the on-disk certificate) and the rotating
 /// mTLS client. The flag is `true` when the rotator must renew right away
 /// (a pending renewal to resume, or a nearly expired certificate).
-async fn enrolled_client(cfg: &AgentConfig) -> Result<(RemoteClient, CertInfo, bool), AgentError> {
+async fn enrolled_client(
+    cfg: &AgentConfig,
+    route: Option<&server_lb::ApiRoute>,
+) -> Result<(RemoteClient, CertInfo, bool), AgentError> {
     let cert_path = cfg.client_cert_path();
     let existing = {
         let (dir, node) = (cfg.data_dir.clone(), cfg.node_name.clone());
@@ -3090,7 +3185,7 @@ async fn enrolled_client(cfg: &AgentConfig) -> Result<(RemoteClient, CertInfo, b
         // No usable certificate: bootstrap (resuming a pending bootstrap
         // OR renewal enrollment with its exact CSR name and key).
         None => {
-            let boot = bootstrap_client(&cfg.bootstrap)?;
+            let boot = bootstrap_client(&cfg.bootstrap, route)?;
             Box::pin(bootstrap_client_certificate(
                 &boot,
                 &cfg.data_dir,
@@ -3110,7 +3205,7 @@ async fn enrolled_client(cfg: &AgentConfig) -> Result<(RemoteClient, CertInfo, b
             .await?
             .is_some()
     };
-    let client = mtls_client(&cfg.bootstrap, &cert_path)?;
+    let client = mtls_client(&cfg.bootstrap, &cert_path, route)?;
     // A still-valid certificate with a pending renewal resumes that renewal
     // (over mTLS) right away.
     let renew_now = resume_pending || renew_immediately(&info, unix_now());
@@ -3445,6 +3540,62 @@ mod tests {
         assert!((cfg.rotation_fraction - 0.5).abs() < f64::EPSILON);
         assert!(!cfg.proxy.is_enabled(), "fake runtime defaults to no proxy");
         assert!(!format!("{cfg:?}").contains("0123456789abcdef"));
+    }
+
+    /// Several API servers (F-153): repeated and comma-separated `--server`
+    /// keep their order (the first is preferred), duplicates collapse, and
+    /// every URL must be `https://`.
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn parses_several_servers_in_order() {
+        let parse = |servers: &[&str]| {
+            let mut a = vec![
+                "--ca-cert",
+                "c",
+                "--bootstrap-token",
+                "a.b",
+                "--node-name",
+                "w",
+            ];
+            for s in servers {
+                a.extend_from_slice(&["--server", s]);
+            }
+            parse_args(&args(&a)).and_then(|c| match c {
+                AgentCommand::Run(cfg) => cfg.validate().map(|()| cfg).map_err(|e| e.to_string()),
+                AgentCommand::Help => Err("help".to_owned()),
+            })
+        };
+        let cfg = parse(&[
+            "https://192.0.2.1:6443,https://192.0.2.2:6443",
+            "https://192.0.2.3:6443",
+        ])
+        .expect("several servers");
+        let BootstrapSource::Token { server, .. } = &cfg.bootstrap else {
+            unreachable!("token bootstrap");
+        };
+        assert_eq!(server, "https://192.0.2.1:6443");
+        assert_eq!(
+            cfg.fallback_servers,
+            ["https://192.0.2.2:6443", "https://192.0.2.3:6443"]
+        );
+        let one = parse(&["https://192.0.2.1:6443", "https://192.0.2.1:6443"]).expect("dup");
+        assert!(one.fallback_servers.is_empty());
+        for bad in [
+            &["https://192.0.2.1:6443,http://192.0.2.2:6443"][..],
+            &["https://192.0.2.1:6443,"][..],
+            &["http://192.0.2.1:6443"][..],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        let kc = parse_args(&args(&[
+            "--bootstrap-kubeconfig",
+            "k",
+            "--server",
+            "https://192.0.2.1:6443",
+            "--node-name",
+            "w",
+        ]));
+        assert!(kc.is_err(), "--bootstrap-kubeconfig excludes --server");
     }
 
     #[test]
