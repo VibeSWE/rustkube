@@ -15,17 +15,21 @@
 //! identical event PATCHes the already-sent event's `count` / `lastTimestamp`
 //! instead of creating another (recreating it if it was deleted meanwhile), and many
 //! similar messages for one object and reason fold into one
-//! `(combined from similar events): …` event. Upstream's spam filter is not applied.
+//! `(combined from similar events): …` event. Upstream's spam filter applies too:
+//! one source may send 25 events about one object and type, then one per 5 minutes
+//! of the kubelet clock; a skipped event is neither created nor patched, but still
+//! counts toward the `count` of the next one that gets through.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_client_api::{
     ClientError, CreateOptions, NamespaceScope, PatchBody, PatchOptions, PatchType, RequestContext,
     RkClient,
 };
-use rk_event_record::{CorrelatedEvent, EventCorrelator};
+use rk_event_record::{CorrelatedEvent, CorrelatorOptions, EventCorrelator, PassiveClock};
 
 use crate::api::{Typed, system_time_ns, to_time};
 use crate::clock::SharedClock;
@@ -163,11 +167,14 @@ impl<C: RkClient> EventRecorder<C> {
             client,
             ctx,
             host: host.to_owned(),
-            clock,
             seq: AtomicU64::new(0),
             sent: AtomicU64::new(0),
             failed: AtomicU64::new(0),
-            correlator: Mutex::new(EventCorrelator::new()),
+            correlator: Mutex::new(EventCorrelator::with_options(CorrelatorOptions {
+                clock: Some(Arc::new(SpamClock(Arc::clone(&clock)))),
+                ..CorrelatorOptions::default()
+            })),
+            clock,
         }
     }
 
@@ -234,15 +241,19 @@ impl<C: RkClient> EventRecorder<C> {
     }
 
     /// Records an event (errors are counted, never propagated). A repeat of an
-    /// event already sent updates that event instead (module docs), like upstream's
-    /// `recordToSink` (`client-go/tools/record/event.go`).
+    /// event already sent updates that event instead, and one the spam filter skips
+    /// is not sent at all (module docs), like upstream's `recordToSink`
+    /// (`client-go/tools/record/event.go`).
     pub async fn record(&self, target: &EventTarget, ty: EventType, reason: &str, message: &str) {
         let ev = self.build(target, ty, reason, message);
-        let CorrelatedEvent {
+        let Some(CorrelatedEvent {
             key,
             mut event,
             patch,
-        } = self.correlator().correlate(ev);
+        }) = self.correlator().correlate(ev)
+        else {
+            return;
+        };
         let saved = match patch {
             None => Box::pin(self.create(event)).await,
             Some(bytes) => {
@@ -284,6 +295,22 @@ impl<C: RkClient> EventRecorder<C> {
             .create_typed(&self.ctx, &Typed(ev), &CreateOptions::default())
             .await
             .map(|saved| saved.0)
+    }
+}
+
+/// The event correlator's spam-filter clock: the kubelet clock (virtual in tests),
+/// read as time since the Unix epoch.
+struct SpamClock(SharedClock);
+
+impl core::fmt::Debug for SpamClock {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SpamClock")
+    }
+}
+
+impl PassiveClock for SpamClock {
+    fn now(&self) -> Duration {
+        Duration::from_nanos(system_time_ns(self.0.now()))
     }
 }
 
@@ -462,13 +489,14 @@ mod tests {
     const BACK_OFF: &str = "Back-off restarting failed container app in pod stuck_team-a(u1)";
 
     /// One crash-looping pod used to leave one `count: 1` Event per back-off.
+    /// (Five minutes apart, so the spam filter's refill lets every one through.)
     #[tokio::test]
     async fn identical_repeats_update_one_event_instead_of_creating_more() {
         let r = rig();
         let first = r.clock.now();
         for _ in 0..63 {
             r.back_off("spec.containers{app}", BACK_OFF).await;
-            r.clock.advance(Duration::from_secs(1));
+            r.clock.advance(Duration::from_secs(300));
         }
         let evs = r.events();
         assert_eq!(evs.len(), 1, "{evs:?}");
@@ -476,11 +504,56 @@ mod tests {
         assert_eq!(ev.count, 63);
         assert_eq!(ev.message, BACK_OFF);
         assert_eq!(ev.first_timestamp, to_time(first));
-        assert_eq!(ev.last_timestamp, to_time(first + Duration::from_secs(62)));
+        assert_eq!(
+            ev.last_timestamp,
+            to_time(first + Duration::from_secs(62 * 300))
+        );
         assert_eq!(validate_legacy_event(ev), Ok(()));
         assert_eq!(r.api.count(FakeVerb::Create, "events"), 1);
         assert_eq!(r.api.count(FakeVerb::Patch, "events"), 62);
         assert_eq!(r.rec.counters(), (63, 0));
+    }
+
+    /// Upstream's spam filter: 25 events per source, object and type, then one per
+    /// 5 minutes; a skipped one is not sent but still counted.
+    #[tokio::test]
+    async fn past_a_burst_of_25_events_are_skipped_until_a_token_refills() {
+        let r = rig();
+        for _ in 0..30 {
+            r.back_off("spec.containers{app}", BACK_OFF).await;
+            r.clock.advance(Duration::from_secs(1));
+        }
+        assert_eq!(r.api.count(FakeVerb::Create, "events"), 1);
+        assert_eq!(
+            r.api.count(FakeVerb::Patch, "events"),
+            24,
+            "25 sent, 5 skipped"
+        );
+        assert_eq!(r.events()[0].count, 25);
+        assert_eq!(r.rec.counters(), (25, 0));
+        // Another reason or container of the same pod shares the Warning bucket...
+        r.back_off("spec.containers{side}", "another message").await;
+        assert_eq!(r.events().len(), 1);
+        // ...but a Normal event has its own.
+        r.rec
+            .record(
+                &EventTarget::pod(&r.pod, "spec.containers{app}"),
+                EventType::Normal,
+                reason::PULLED,
+                "pulled",
+            )
+            .await;
+        assert_eq!(r.events().len(), 2);
+        // A refilled token sends the next repeat with every observation counted.
+        r.clock.advance(Duration::from_secs(300));
+        r.back_off("spec.containers{app}", BACK_OFF).await;
+        let ev = r
+            .events()
+            .into_iter()
+            .find(|e| e.message == BACK_OFF)
+            .expect("back-off event");
+        assert_eq!(ev.count, 31);
+        assert_eq!(r.rec.counters(), (27, 0));
     }
 
     #[tokio::test]

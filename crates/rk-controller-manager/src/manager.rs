@@ -109,8 +109,8 @@ use crate::storage::{
 };
 use crate::storageversionmigrator::StorageVersionMigrator;
 use crate::util::{
-    ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventCorrelator, EventRecorder,
-    EventSourceObjectSpamFilter, RecordedEvent, is_not_found,
+    ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder, RecordedEvent,
+    event_correlator, is_not_found,
 };
 use crate::workloads::disruption::DEFAULT_DELETION_TIMEOUT;
 use crate::workloads::nodelifecycle::NODE_LEASE_NAMESPACE;
@@ -1440,8 +1440,9 @@ where
 
 /// Drains the bounded asynchronous Event queue into `sink` until `stop` fires
 /// or every sender is dropped, deduplicating repeated identical events into a
-/// single server-side `Event` via [`EventCorrelator`] (`client-go/tools/record`
-/// `event.go:294-352`, `events_cache.go:327-387`). Cancels any in-flight Event
+/// single server-side `Event` via [`EventCorrelator`](crate::util::EventCorrelator)
+/// (`client-go/tools/record` `event.go:294-352`, `events_cache.go:327-387`), and
+/// dropping what its spam filter skips. Cancels any in-flight Event
 /// write promptly when `stop` fires so a slow or hanging Event sink never
 /// stalls manager shutdown.
 async fn run_event_recorder<S: WriteSink>(
@@ -1453,8 +1454,7 @@ async fn run_event_recorder<S: WriteSink>(
 ) {
     let create_opts = CreateOptions::default();
     let patch_opts = PatchOptions::default();
-    let mut spam_filter = EventSourceObjectSpamFilter::new();
-    let mut correlator = EventCorrelator::new();
+    let mut correlator = event_correlator(&clock);
     loop {
         tokio::select! {
             biased;
@@ -1462,14 +1462,13 @@ async fn run_event_recorder<S: WriteSink>(
             maybe_ev = rx.recv() => {
                 let Some(rec) = maybe_ev else { return; };
                 let req = rec.request.as_ref().unwrap_or(&request);
-                // Upstream `client-go/tools/record/events_cache.go:514-518`:
-                // aggregate and observe/count the event BEFORE checking the
-                // spam filter so suppressed observations still advance the
-                // cached count when tokens later refill.
-                let mut correlated = correlator.correlate(rec.event.0);
-                if spam_filter.filter(&correlated.event, clock.now_monotonic()) {
+                // Upstream `client-go/tools/record/events_cache.go:509-520`: the
+                // correlator aggregates and counts the event BEFORE its spam filter,
+                // so suppressed observations still advance the cached count when
+                // tokens later refill; `None` is upstream's `Skip`.
+                let Some(mut correlated) = correlator.correlate(rec.event.0) else {
                     continue;
-                }
+                };
                 let saved = if let Some(patch_bytes) = correlated.patch {
                     let ns = NamespaceScope::namespaced(correlated.event.metadata.namespace.clone());
                     let name = correlated.event.metadata.name.clone();
