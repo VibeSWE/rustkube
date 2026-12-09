@@ -17,9 +17,9 @@ use std::cell::Cell;
 
 use rk_proxy_nft::{
     BaseChainHook, CutoverGroup, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING,
-    NF_INET_PRE_ROUTING, NFPROTO_INET, NftBatch, NftExpr, NftOp, NftTransaction, SetElem,
-    SetElemData, SetSpec, decode_batch_headers, pack_op_groups_into_batches, pack_ops_into_batches,
-    split_transaction_into_batches,
+    NF_INET_PRE_ROUTING, NFNL_SUBSYS_NFTABLES, NFPROTO_INET, NFT_MSG_NEWSET, NftBatch, NftExpr,
+    NftOp, NftTransaction, SetElem, SetElemData, SetSpec, decode_batch_headers,
+    pack_op_groups_into_batches, pack_ops_into_batches, split_transaction_into_batches,
 };
 
 /// Counts this thread's allocations (thread-local, so the other tests in this
@@ -76,13 +76,24 @@ fn count_allocs<R>(f: impl FnOnce() -> R) -> (usize, R) {
 
 /// FNV-1a over every frame's `(msg_type, flags, payload)`; sequence numbers are
 /// process-global and deliberately excluded so the digest is reproducible.
+///
+/// `NFTA_SET_ID` is process-global too (`NEXT_SET_ID`), so under `cargo test`
+/// (one process, the tests of this binary in parallel) its value depends on
+/// which tests encoded sets first. Each `NEWSET` frame's 1-based ordinal is
+/// hashed in its place. In a fresh process (nextest, or this test alone) the
+/// real IDs are exactly `1..=n` in frame order, so the pinned digests are
+/// unchanged.
 fn stable_digest(wire: &[u8]) -> u64 {
+    const NEWSET: u16 = (NFNL_SUBSYS_NFTABLES << 8) | NFT_MSG_NEWSET;
+    const NFTA_SET_ID: u16 = 10;
+    const NLA_TYPE_MASK: u16 = 0x3fff;
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     let mut mix = |byte: u8| {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     };
     let mut offset = 0usize;
+    let mut set_ordinal = 0u32;
     for frame in decode_batch_headers(wire).unwrap() {
         let len = frame.len as usize;
         for byte in frame.msg_type.to_ne_bytes() {
@@ -91,7 +102,24 @@ fn stable_digest(wire: &[u8]) -> u64 {
         for byte in frame.flags.to_ne_bytes() {
             mix(byte);
         }
-        for &byte in &wire[offset + 16..offset + len] {
+        let mut payload = wire[offset + 16..offset + len].to_vec();
+        if frame.msg_type == NEWSET {
+            set_ordinal += 1;
+            // `nfgenmsg` (4 B), then 4-byte-aligned attributes.
+            let mut at = 4usize;
+            while at + 4 <= payload.len() {
+                let nla_len = usize::from(u16::from_ne_bytes([payload[at], payload[at + 1]]));
+                let nla_type = u16::from_ne_bytes([payload[at + 2], payload[at + 3]]);
+                if nla_len < 4 {
+                    break;
+                }
+                if nla_type & NLA_TYPE_MASK == NFTA_SET_ID && nla_len == 8 {
+                    payload[at + 4..at + 8].copy_from_slice(&set_ordinal.to_be_bytes());
+                }
+                at += (nla_len + 3) & !3;
+            }
+        }
+        for byte in payload {
             mix(byte);
         }
         offset += (len + 3) & !3;
