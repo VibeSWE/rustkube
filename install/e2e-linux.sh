@@ -144,6 +144,13 @@ pod_serves() {
   fi
 }
 
+container_started() {
+  kubectl get pods -l app=rk-e2e \
+    -o jsonpath='{.items[0].metadata.uid}/{.items[0].status.containerStatuses[0].state.running.startedAt}'
+}
+
+same_container() { [ -n "$1" ] && [ "$(container_started)" = "$1" ]; }
+
 no_restarts_for() {
   sleep "$1"
   unit_active && [ "$(systemctl show -p NRestarts --value rustkube.service)" = 0 ]
@@ -187,6 +194,9 @@ check "one rk-managed cgroup" test "$(managed_cgroups)" -eq 1
 check "rustkube_* nft table exists" test "$(nft_rk_tables)" -ge 1
 
 phase "reinstall / upgrade ($BIN2)"
+DETACH=0
+"$RK" features | grep -qx 'runtime-detach-adopt=true' && DETACH=1
+START_BEFORE=$(container_started)
 check "install.sh (upgrade) exits 0" sh "$HERE/install.sh" --binary "$BIN2" --wait 300
 check "rustkube.service active after upgrade" unit_active
 check "node Ready after upgrade" node_ready
@@ -194,6 +204,11 @@ check "deployment rolled out after upgrade" rolled_out
 check "pod serves after upgrade" pod_serves
 check "exactly one rk-managed cgroup after restart" test "$(managed_cgroups)" -eq 1
 check "no restart loop for 20s (no orphan runtime refusal)" no_restarts_for 20
+if [ "$DETACH" = 1 ]; then
+  check "detach-adopt: the container survived the upgrade" same_container "$START_BEFORE"
+else
+  echo "note: binary has no runtime-detach-adopt: the upgrade restarted the pods (expected)"
+fi
 
 if [ "$KEEP_DATA_PHASE" = 1 ]; then
   phase "uninstall --keep-data, reinstall resumes the cluster"

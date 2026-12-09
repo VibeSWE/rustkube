@@ -9,17 +9,57 @@
 //! The generated systemd unit ([`crate::service`]) picks its `KillMode`
 //! from [`RUNTIME_DETACH_ADOPT`] of the same binary, so a unit is never
 //! written with `KillMode=process` for a binary that cannot adopt the pods
-//! a previous instance left running.
+//! a previous instance left running. That capability is read at compile
+//! time from the server's own usage text (`--stop-runtime-on-exit`).
 
 use std::io::Write;
 
 use crate::json;
 
-/// `true` once a normal server stop leaves pods running and the next
-/// start adopts them (branch `t3/rt-detach-adopt`). That branch flips this
-/// constant in the same change that implements it; until then a stop or
-/// crash must take the whole runtime down (`KillMode=control-group`).
-pub const RUNTIME_DETACH_ADOPT: bool = false;
+/// The server flag that exists exactly when a normal stop detaches from
+/// the server-owned runtime (pods keep running, the next start adopts them)
+/// and only this flag restores the full stop (branch `t3/rt-detach-adopt`).
+pub const STOP_RUNTIME_ON_EXIT_FLAG: &str = "--stop-runtime-on-exit";
+
+/// `true` when this binary's server detaches on stop and adopts on start:
+/// probed at compile time from the server's own `--help` text, so it can
+/// never disagree with the server linked into the same binary.
+pub const RUNTIME_DETACH_ADOPT: bool = contains(
+    rustkube_server_single::cli::USAGE.as_bytes(),
+    STOP_RUNTIME_ON_EXIT_FLAG.as_bytes(),
+);
+
+/// `true` when `hay` starts with `needle` (`const`).
+const fn starts_with(hay: &[u8], needle: &[u8]) -> bool {
+    let (mut h, mut n) = (hay, needle);
+    loop {
+        match (n.split_first(), h.split_first()) {
+            (None, _) => return true,
+            (Some(_), None) => return false,
+            (Some((a, n_rest)), Some((b, h_rest))) => {
+                if *a != *b {
+                    return false;
+                }
+                n = n_rest;
+                h = h_rest;
+            }
+        }
+    }
+}
+
+/// `true` when `needle` occurs in `hay` (`const`).
+const fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    let mut h = hay;
+    loop {
+        if starts_with(h, needle) {
+            return true;
+        }
+        match h.split_first() {
+            Some((_, rest)) => h = rest,
+            None => return false,
+        }
+    }
+}
 
 /// Every reported feature, in output order.
 pub const FEATURES: [(&str, bool); 4] = [
@@ -121,6 +161,24 @@ mod tests {
         assert!(text.contains("sd-notify=false\n"));
         assert!(enabled("uninstall"));
         assert!(!enabled("no-such-feature"));
+    }
+
+    #[test]
+    fn detach_adopt_is_probed_from_the_server_usage() {
+        assert_eq!(
+            RUNTIME_DETACH_ADOPT,
+            rustkube_server_single::cli::USAGE.contains(STOP_RUNTIME_ON_EXIT_FLAG)
+        );
+        assert!(contains(
+            b"ab --stop-runtime-on-exit x",
+            b"--stop-runtime-on-exit"
+        ));
+        assert!(contains(b"abc", b""));
+        assert!(!contains(
+            b"--stop-runtime-on-exi",
+            b"--stop-runtime-on-exit"
+        ));
+        assert!(!contains(b"", b"x"));
     }
 
     #[test]
