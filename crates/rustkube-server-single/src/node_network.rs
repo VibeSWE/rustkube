@@ -89,6 +89,12 @@ pub struct HostRoute {
     pub dst_len: u8,
     /// Next hop.
     pub gateway: Option<Ipv4Addr>,
+    /// Output interface.
+    pub oif: Option<u32>,
+    /// `RTNH_F_ONLINK`.
+    pub onlink: bool,
+    /// Preferred source.
+    pub prefsrc: Option<Ipv4Addr>,
 }
 
 impl HostRoute {
@@ -102,7 +108,9 @@ impl HostRoute {
         u32::from(ip) & mask == net & mask
     }
 
-    fn from_kernel(r: &rk_cni::KernelRoute) -> Option<Self> {
+    /// From a kernel route (IPv4 only).
+    #[must_use]
+    pub fn from_kernel(r: &rk_cni::KernelRoute) -> Option<Self> {
         if r.family != AF_INET {
             return None;
         }
@@ -117,6 +125,9 @@ impl HostRoute {
             dst: v4(r.dst),
             dst_len: r.dst_len,
             gateway: v4(r.gateway),
+            oif: r.oif,
+            onlink: r.flags & rk_cni::overlay::RTNH_F_ONLINK != 0,
+            prefsrc: v4(r.prefsrc),
         })
     }
 }
@@ -847,6 +858,9 @@ mod tests {
             dst: (len != "0").then(|| ip(net)),
             dst_len: len.parse().unwrap_or(32),
             gateway: gw.map(ip),
+            oif: None,
+            onlink: false,
+            prefsrc: None,
         }
     }
 
