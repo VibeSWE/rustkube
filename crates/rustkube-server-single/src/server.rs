@@ -1542,6 +1542,20 @@ where
             // controller recorded every existing Node (its own podCIDR on
             // a restart; the first free block on a fresh cluster).
             let local_pod_cidr = node_ipam.allocate(&config.node_name);
+            // F-131: a pre-IPAM install's Node holds the whole pod CIDR; it
+            // keeps working, but no other node can join until it is
+            // re-registered with one block.
+            if let Some(steps) = node_ipam.with(|a| a.multi_block_hint(&config.node_name)) {
+                log::warn(
+                    "node-ipam",
+                    "multi_block_pod_cidr",
+                    format!(
+                        "node={} steps={}",
+                        log::quote_value(&config.node_name),
+                        log::quote_value(&steps)
+                    ),
+                );
+            }
             if local_pod_cidr.is_none() {
                 let e = err_config(format!(
                     "no free /{} pod CIDR block left in --pod-cidr {} for node {:?}: delete \

@@ -14,6 +14,15 @@
 //! are queued as [`IpamReport`]s (logged and posted as Node Events by the
 //! controller loop), never silently fixed: `spec.podCIDR` is set-once.
 //!
+//! F-131: a Node holding more than one block (a release before node IPAM
+//! stored the whole cluster pod CIDR on the server's own Node) is never
+//! narrowed or reassigned here: `spec.podCIDR` is set-once and its pods may
+//! hold addresses anywhere in it. Expansion is refused instead: nodes
+//! that find no free block get a `CIDRNotAvailable` report naming the
+//! holder and the workload-safe steps to re-register it with one block
+//! ([`legacy_pod_cidr_steps`]), and the server logs the same at start
+//! ([`NodeCidrAllocator::multi_block_hint`]).
+//!
 //! The server's own Node claims its block synchronously after the
 //! controller's initial pass ([`SharedIpam::allocate`]), so on a fresh
 //! cluster it is the first block (`10.244.0.0/24`), where the old
@@ -244,14 +253,23 @@ impl NodeCidrAllocator {
             return Some(h.cidr.clone());
         }
         let Some(idx) = self.lowest_free() else {
-            let msg = format!(
-                "no free /{} block left in the cluster pod CIDR {} ({} blocks): delete unused \
-                 Nodes or restart the control plane with a larger --pod-cidr or a longer \
-                 --node-cidr-mask-size",
-                self.policy.mask,
-                self.policy.cluster,
-                self.policy.blocks()
-            );
+            let msg = if let Some((holder, cidr)) = self.multi_block_holder(node) {
+                format!(
+                    "no free /{} block left in the cluster pod CIDR {}: {}",
+                    self.policy.mask,
+                    self.policy.cluster,
+                    legacy_pod_cidr_steps(holder, cidr, self.policy)
+                )
+            } else {
+                format!(
+                    "no free /{} block left in the cluster pod CIDR {} ({} blocks): delete \
+                     unused Nodes or restart the control plane with a larger --pod-cidr or a \
+                     longer --node-cidr-mask-size",
+                    self.policy.mask,
+                    self.policy.cluster,
+                    self.policy.blocks()
+                )
+            };
             self.report(node, REASON_CIDR_NOT_AVAILABLE, msg);
             return None;
         };
@@ -271,6 +289,23 @@ impl NodeCidrAllocator {
     pub fn release(&mut self, node: &str) {
         self.held.remove(node);
         self.reported.remove(node);
+    }
+
+    /// F-131: the steps to free `node`'s multi-block `spec.podCIDR`
+    /// (`None`: it holds at most one block, or nothing).
+    #[must_use]
+    pub fn multi_block_hint(&self, node: &str) -> Option<String> {
+        let h = self.held.get(node)?;
+        let (s, e) = h.span?;
+        (e > s).then(|| legacy_pod_cidr_steps(node, &h.cidr, self.policy))
+    }
+
+    /// The first other Node (by name) holding more than one block.
+    fn multi_block_holder(&self, except: &str) -> Option<(&str, &str)> {
+        self.held
+            .iter()
+            .find(|(n, h)| n.as_str() != except && h.span.is_some_and(|(s, e)| e > s))
+            .map(|(n, h)| (n.as_str(), h.cidr.as_str()))
     }
 
     fn lowest_free(&self) -> Option<u32> {
@@ -311,6 +346,31 @@ impl NodeCidrAllocator {
     pub fn take_reports(&mut self) -> Vec<IpamReport> {
         core::mem::take(&mut self.reports)
     }
+}
+
+/// F-131: why `holder`'s multi-block `spec.podCIDR` `cidr` blocks new
+/// nodes, and the workload-safe way to re-register it with one block.
+///
+/// `spec.podCIDR` is set-once and a running kubelet re-registers a deleted
+/// Node from its own (stale) configuration, so the Node is deleted while no
+/// kubelet runs on it (`--disable-agent`), and only after its pods are gone
+/// (none may keep an address of the old range).
+#[must_use]
+pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -> String {
+    format!(
+        "node {holder} holds spec.podCIDR {cidr}, more than one /{mask} block of {cluster} \
+         (assigned by a release before per-node pod CIDRs); a podCIDR cannot change in place, \
+         so no block is free for new nodes. To re-register {holder} with one block without \
+         losing workloads: (1) `kubectl drain {holder} --ignore-daemonsets \
+         --delete-emptydir-data`, then `kubectl delete pods -A --field-selector \
+         spec.nodeName={holder}` and wait until none are left; (2) restart its rustkube server \
+         once with --disable-agent (an agent: stop it) and run `kubectl delete node {holder}`; \
+         (3) start it again normally (an agent: without --pod-cidr): it re-registers with one \
+         block and drained workloads are scheduled again. Waiting nodes then get their blocks \
+         automatically",
+        mask = policy.mask,
+        cluster = policy.cluster,
+    )
 }
 
 /// A [`NodeCidrAllocator`] shared by the node controller and the server's
@@ -464,6 +524,56 @@ mod tests {
         a.release("a");
         assert_eq!(a.allocate("c").as_deref(), Some("10.244.0.0/24"));
         assert_eq!(a.allocate("a"), None);
+    }
+
+    #[test]
+    fn a_pre_ipam_node_holding_the_whole_pool_refuses_expansion_with_safe_steps() {
+        // F-131: an rc2 server stored the cluster CIDR on its own Node.
+        let mut a = alloc("10.244.0.0/16", 24);
+        assert_eq!(a.observe("cp", "10.244.0.0/16"), Observe::Held);
+        // Kept as is (set-once; its pods may use any address of it).
+        assert_eq!(a.allocate("cp").as_deref(), Some("10.244.0.0/16"));
+        let hint = a
+            .multi_block_hint("cp")
+            .unwrap_or_else(|| panic!("no hint"));
+        for want in [
+            "node cp holds spec.podCIDR 10.244.0.0/16",
+            "kubectl drain cp",
+            "spec.nodeName=cp",
+            "--disable-agent",
+            "kubectl delete node cp",
+        ] {
+            assert!(hint.contains(want), "{want:?} missing: {hint}");
+        }
+        // A joining worker finds no block, and its report names the holder
+        // and the steps instead of "use a larger --pod-cidr".
+        assert_eq!(a.allocate("w1"), None);
+        let reports = a.take_reports();
+        let [r] = reports.as_slice() else {
+            panic!("{reports:?}");
+        };
+        assert_eq!(
+            (r.node.as_str(), r.reason),
+            ("w1", REASON_CIDR_NOT_AVAILABLE)
+        );
+        assert!(r.message.contains(&hint), "{}", r.message);
+        assert!(!r.message.contains("larger --pod-cidr"), "{}", r.message);
+        // After the steps: re-registered with one block, workers get theirs.
+        a.release("cp");
+        assert_eq!(a.allocate("w1").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.allocate("cp").as_deref(), Some("10.244.1.0/24"));
+        assert_eq!(a.multi_block_hint("cp"), None);
+        assert_eq!(a.multi_block_hint("w1"), None);
+        assert_eq!(a.multi_block_hint("absent"), None);
+        // Plain exhaustion keeps the plain advice.
+        let mut b = alloc("10.244.0.0/24", 24);
+        assert_eq!(b.allocate("a").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(b.allocate("b"), None);
+        assert!(
+            b.take_reports()
+                .first()
+                .is_some_and(|r| r.message.contains("larger --pod-cidr"))
+        );
     }
 
     #[test]
