@@ -87,6 +87,7 @@ rk-client-api = { workspace = true, features = ["testutil"] }
 rk-wal.workspace = true
 # `pty`: the fake rt runs `ctl exec -t` commands on a real pseudo-terminal.
 rustix = { workspace = true, features = ["pty"] }
+tempfile = "3.27"
 tokio = { workspace = true, features = ["io-util", "net"] }
 
 [lints]
