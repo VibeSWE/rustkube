@@ -6,7 +6,8 @@
 //!
 //! 1. **scan** ([`scan::scan`], impure, read-only): unit files, mounts,
 //!    cgroups, CNI attachments recorded in RustKube's own CNI journals,
-//!    `rustkube_*` nf_tables tables, stray processes of the installed
+//!    `rustkube_*` nf_tables tables, host-gw pod network routes (`proto
+//!    82`), stray processes of the installed
 //!    binary, and which install paths exist;
 //! 2. **plan** ([`plan`], a pure function of [`Layout`], [`Scan`] and
 //!    [`Options`]): the ordered [`Step`]s — `--dry-run` prints exactly this
@@ -25,7 +26,9 @@
 //! everything below the data / run dirs **deepest first** (netns pins,
 //! erofs / overlay / tmpfs, volume binds) → remove the cgroups deepest first
 //! → delete leftover host interfaces the journals name → delete the
-//! `rustkube_*` nf_tables tables (proxy, `inet rustkube_netpol`) → remove
+//! host-gw pod network routes (main table, `proto 82` only) → delete the
+//! `rustkube_*` nf_tables tables (proxy, `inet rustkube_netpol`,
+//! `ip rustkube_podnet` pod egress masquerade) → remove
 //! the socket-LB bpffs pins → remove the run dir, data dirs and
 //! `/etc/rustkube` → remove the unit files, `daemon-reload` → remove the
 //! binary's aliases and the binary itself.
@@ -34,6 +37,7 @@
 //! `/var/lib/rancher`, `/etc/rancher`, `/run/k3s`, `/var/lib/kubelet`,
 //! `/var/lib/cni`, `/etc/cni`, `/opt/cni`, any unit other than RustKube's
 //! own three, any interface the RustKube CNI journals do not name, any
+//! route without RustKube's `proto 82`, any
 //! nf_tables table not named `rustkube_*`, and any cgroup outside a
 //! `rustkube*`-named runtime cgroup parent (only its `rk-managed-*` children
 //! otherwise). A directory is removed without crossing into another
@@ -92,10 +96,19 @@ pub const UNINSTALL_SCRIPT: &str = "rustkube-uninstall.sh";
 pub const UNINSTALL_SCRIPT_MARKER: &str = "# rustkube-uninstall.sh: installed by RustKube";
 
 /// nf_tables tables RustKube creates are all named with this prefix
-/// (`inet rustkube_proxy`, `inet rustkube_netpol`).
+/// (`inet rustkube_proxy`, `inet rustkube_netpol`, `ip rustkube_podnet`).
 pub const NFT_TABLE_PREFIX: &str = "rustkube_";
-/// The `inet` tables probed over netlink even when no `nft` CLI exists.
-pub const KNOWN_NFT_TABLES: [&str; 2] = ["rustkube_proxy", "rustkube_netpol"];
+/// RustKube's tables as `(family, name)`, used when no `nft` CLI exists:
+/// the `inet` ones are probed over netlink, the others (which RustKube's
+/// netlink client cannot list) are deleted unconditionally (idempotent).
+pub const KNOWN_NFT_TABLES: [(&str, &str); 3] = [
+    ("inet", "rustkube_proxy"),
+    ("inet", "rustkube_netpol"),
+    ("ip", "rustkube_podnet"),
+];
+/// `rtm_protocol` of the host-gw pod network routes (`ip route … proto
+/// 82`): only routes carrying it are ever deleted.
+pub const OWNED_ROUTE_PROTOCOL: u8 = rustkube_server_single::node_network::RTPROT_RUSTKUBE;
 
 /// The cgroup v2 mount.
 pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -274,6 +287,13 @@ pub enum Step {
     RemoveCgroup(PathBuf),
     /// Delete a host network interface.
     DeleteLink(String),
+    /// Delete a main-table IPv4 route tagged [`OWNED_ROUTE_PROTOCOL`].
+    DeleteRoute {
+        /// Destination network.
+        dst: std::net::Ipv4Addr,
+        /// Destination prefix length.
+        prefix: u8,
+    },
     /// Delete an nf_tables table.
     DeleteNftTable {
         /// Family (`inet`, `ip`, `ip6`, …).
@@ -302,6 +322,7 @@ impl Step {
             Self::Unmount(_) => "unmount",
             Self::RemoveCgroup(_) => "remove-cgroup",
             Self::DeleteLink(_) => "delete-link",
+            Self::DeleteRoute { .. } => "delete-route",
             Self::DeleteNftTable { .. } => "delete-nft-table",
             Self::RemoveTree(_) => "remove-tree",
             Self::RemoveFile(_) => "remove-file",
@@ -333,6 +354,9 @@ impl Step {
                 a.ifname,
                 a.state_dir.display()
             ),
+            Self::DeleteRoute { dst, prefix } => {
+                format!("{dst}/{prefix} proto {OWNED_ROUTE_PROTOCOL}")
+            }
             Self::DeleteNftTable { family, name } => format!("{family} {name}"),
             Self::DaemonReload => "systemd".to_owned(),
         }
@@ -521,13 +545,24 @@ fn plan_runtime(layout: &Layout, scan: &Scan, p: &mut Plan) {
     for l in links {
         p.steps.push(Step::DeleteLink(l.clone()));
     }
-    for (family, name) in &scan.nft_tables {
-        if name.starts_with(NFT_TABLE_PREFIX) {
-            p.steps.push(Step::DeleteNftTable {
-                family: family.clone(),
-                name: name.clone(),
-            });
+    // Host-gw pod network routes (the scan keeps only our protocol's).
+    let mut routes = scan.owned_routes.clone();
+    routes.sort_unstable();
+    routes.dedup();
+    for (dst, prefix) in routes {
+        p.steps.push(Step::DeleteRoute { dst, prefix });
+    }
+    let mut tables: Vec<&(String, String)> = Vec::new();
+    for t in scan.nft_tables.iter().chain(&scan.nft_unprobed) {
+        if t.1.starts_with(NFT_TABLE_PREFIX) && !tables.contains(&t) {
+            tables.push(t);
         }
+    }
+    for (family, name) in tables {
+        p.steps.push(Step::DeleteNftTable {
+            family: family.clone(),
+            name: name.clone(),
+        });
     }
 }
 
@@ -720,7 +755,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         return report(out, err, as_json, true, &pl, None, &[], &warnings);
     }
     let results = exec::execute(&layout, &pl.steps, err, as_json);
-    let (after, _) = scan::scan(&layout);
+    let (mut after, _) = scan::scan(&layout);
+    // Tables nothing can list were deleted unconditionally above; a failed
+    // delete is already a failed step, so they are never "left behind".
+    after.nft_unprobed.clear();
     let left: Vec<Step> = plan(&layout, &after, opts)
         .steps
         .into_iter()
@@ -878,6 +916,8 @@ mod tests {
                 ("inet".to_owned(), "kube-proxy".to_owned()),
                 ("ip".to_owned(), "cni_plugins_masquerade".to_owned()),
             ],
+            nft_unprobed: vec![],
+            owned_routes: vec![],
             existing: vec![
                 pb("/usr/local/bin/rustkube"),
                 pb("/etc/rustkube"),
@@ -1063,6 +1103,51 @@ mod tests {
                 "daemon-reload systemd",
                 "remove-file /usr/local/bin/rustkube",
             ]
+        );
+    }
+
+    #[test]
+    fn pod_network_routes_and_podnet_table_are_removed() {
+        let mut scan = Scan {
+            nft_tables: vec![
+                ("ip".to_owned(), "nat".to_owned()),
+                ("ip".to_owned(), "rustkube_podnet".to_owned()),
+            ],
+            owned_routes: vec![
+                ("10.42.2.0".parse().unwrap(), 24),
+                ("10.42.1.0".parse().unwrap(), 24),
+            ],
+            ..Scan::default()
+        };
+        let p = plan(&Layout::defaults(), &scan, Options::default());
+        assert_eq!(
+            rendered(&p),
+            [
+                "delete-route 10.42.1.0/24 proto 82",
+                "delete-route 10.42.2.0/24 proto 82",
+                "delete-nft-table ip rustkube_podnet",
+            ]
+        );
+        // No `nft` CLI: the unlistable table is deleted unconditionally,
+        // once even when it was also listed.
+        scan.owned_routes.clear();
+        scan.nft_unprobed = vec![
+            ("ip".to_owned(), "rustkube_podnet".to_owned()),
+            ("ip".to_owned(), "nat".to_owned()),
+        ];
+        let p = plan(&Layout::defaults(), &scan, Options::default());
+        assert_eq!(rendered(&p), ["delete-nft-table ip rustkube_podnet"]);
+    }
+
+    #[test]
+    fn known_tables_and_route_protocol_match_their_owners() {
+        let known: Vec<(&str, &str)> = KNOWN_NFT_TABLES.to_vec();
+        assert!(known.contains(&("inet", rk_proxy::rk_proxy_nft::RUSTKUBE_TABLE)));
+        assert!(known.contains(&("ip", rustkube_server_single::pod_masq::TABLE)));
+        assert!(known.iter().all(|(_, n)| n.starts_with(NFT_TABLE_PREFIX)));
+        assert_eq!(
+            OWNED_ROUTE_PROTOCOL,
+            rustkube_server_single::node_network::RTPROT_RUSTKUBE
         );
     }
 

@@ -4,8 +4,11 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use std::net::{IpAddr, Ipv4Addr};
+
 use super::{
-    BIN_ALIASES, CniAttachment, KNOWN_NFT_TABLES, Layout, UNINSTALL_SCRIPT, UNINSTALL_SCRIPT_MARKER,
+    BIN_ALIASES, CniAttachment, KNOWN_NFT_TABLES, Layout, OWNED_ROUTE_PROTOCOL, UNINSTALL_SCRIPT,
+    UNINSTALL_SCRIPT_MARKER,
 };
 use crate::service;
 
@@ -29,6 +32,12 @@ pub struct Scan {
     pub links: Vec<String>,
     /// nf_tables tables as `(family, name)`.
     pub nft_tables: Vec<(String, String)>,
+    /// RustKube tables that could not be listed (no `nft` CLI and a family
+    /// the netlink probe cannot dump): deleted unconditionally.
+    pub nft_unprobed: Vec<(String, String)>,
+    /// Main-table IPv4 routes tagged [`OWNED_ROUTE_PROTOCOL`] as
+    /// `(dst, prefix)`.
+    pub owned_routes: Vec<(Ipv4Addr, u8)>,
     /// Layout paths that exist.
     pub existing: Vec<PathBuf>,
     /// The binary's aliases in its directory that are verifiably ours.
@@ -69,7 +78,16 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
             .collect();
         s.links.sort();
     }
-    s.nft_tables = nft_tables(&mut warnings);
+    s.nft_tables = nft_tables(&mut s.nft_unprobed, &mut warnings);
+    match rk_cni::host_routes::list_host_routes() {
+        Ok(routes) => {
+            s.owned_routes = routes
+                .iter()
+                .filter_map(|r| owned_route(r.family, r.table, r.protocol, r.dst, r.dst_len))
+                .collect();
+        }
+        Err(e) => warnings.push(format!("routes not readable: {e}")),
+    }
     let candidates = [&layout.bin, &layout.etc_dir]
         .into_iter()
         .chain(&layout.data_dirs)
@@ -258,9 +276,36 @@ fn scan_cni(state_dir: &Path, out: &mut Vec<CniAttachment>, warnings: &mut Vec<S
     }
 }
 
+/// `(dst, prefix)` when a kernel route is a main-table IPv4 route tagged
+/// [`OWNED_ROUTE_PROTOCOL`] (the host-gw pod network); every other route,
+/// whoever owns it, is `None`.
+#[must_use]
+pub fn owned_route(
+    family: u8,
+    table: u32,
+    protocol: u8,
+    dst: Option<IpAddr>,
+    dst_len: u8,
+) -> Option<(Ipv4Addr, u8)> {
+    const AF_INET: u8 = 2;
+    const RT_TABLE_MAIN: u32 = 254;
+    match dst {
+        Some(IpAddr::V4(d))
+            if family == AF_INET && table == RT_TABLE_MAIN && protocol == OWNED_ROUTE_PROTOCOL =>
+        {
+            Some((d, dst_len))
+        }
+        _ => None,
+    }
+}
+
 /// nf_tables tables: from `nft list tables` when the CLI works, else the
-/// [`KNOWN_NFT_TABLES`] probed over netlink (`inet`).
-fn nft_tables(warnings: &mut Vec<String>) -> Vec<(String, String)> {
+/// `inet` [`KNOWN_NFT_TABLES`] probed over netlink; the other known tables
+/// then go to `unprobed`.
+fn nft_tables(
+    unprobed: &mut Vec<(String, String)>,
+    warnings: &mut Vec<String>,
+) -> Vec<(String, String)> {
     let cli = Command::new("nft")
         .args(["list", "tables"])
         .stdin(Stdio::null())
@@ -279,16 +324,22 @@ fn nft_tables(warnings: &mut Vec<String>) -> Vec<(String, String)> {
             return Vec::new();
         }
     };
-    KNOWN_NFT_TABLES
-        .iter()
-        .filter(|t| {
-            matches!(
-                backend.probe_table_owner(t),
-                Ok(TableOwnerProbe::Present { .. })
-            )
-        })
-        .map(|t| ("inet".to_owned(), (*t).to_owned()))
-        .collect()
+    let mut found = Vec::new();
+    for (family, name) in KNOWN_NFT_TABLES {
+        let t = (family.to_owned(), name.to_owned());
+        if family != "inet" {
+            warnings.push(format!(
+                "no `nft` CLI: table {family} {name} cannot be listed, deleting it unconditionally"
+            ));
+            unprobed.push(t);
+        } else if matches!(
+            backend.probe_table_owner(name),
+            Ok(TableOwnerProbe::Present { .. })
+        ) {
+            found.push(t);
+        }
+    }
+    found
 }
 
 /// `(family, name)` of each `table FAMILY NAME` line of `nft list tables`.
@@ -347,6 +398,29 @@ pub fn our_aliases(bin: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_main_table_ipv4_routes_with_our_protocol_are_owned() {
+        let route = |family: u8, table: u32, protocol: u8, dst: Option<&str>, len: u8| {
+            owned_route(
+                family,
+                table,
+                protocol,
+                dst.map(|d| d.parse().unwrap()),
+                len,
+            )
+        };
+        let routes = [
+            route(2, 254, OWNED_ROUTE_PROTOCOL, Some("10.42.1.0"), 24),
+            route(2, 254, 4, Some("10.43.0.0"), 16), // static (K3s, user)
+            route(2, 254, 2, Some("192.0.2.0"), 24), // kernel
+            route(2, 100, OWNED_ROUTE_PROTOCOL, Some("10.42.5.0"), 24),
+            route(10, 254, OWNED_ROUTE_PROTOCOL, Some("fd00::"), 64),
+            route(2, 254, OWNED_ROUTE_PROTOCOL, None, 0),
+        ];
+        let owned: Vec<(Ipv4Addr, u8)> = routes.into_iter().flatten().collect();
+        assert_eq!(owned, [("10.42.1.0".parse::<Ipv4Addr>().unwrap(), 24)]);
+    }
 
     #[test]
     fn mountinfo_mount_points_are_decoded_in_order() {
