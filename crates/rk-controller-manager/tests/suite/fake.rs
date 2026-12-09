@@ -296,6 +296,11 @@ struct KindStore {
     /// being delivered (a lagging informer: the server state moves on, the
     /// caches do not); released in order by `release_watch_events`.
     held: Option<Vec<HeldEvent>>,
+    /// While `Some((version, queue))`, watch events of the kind reach every
+    /// OTHER version's watchers at once but are queued for `version`'s
+    /// (one version's monitor lags another's); released in order by
+    /// `release_version_watch_events`.
+    held_version: Option<(String, Vec<HeldEvent>)>,
 }
 
 /// A held watch event: `(rv, kind, namespace, body, malformed)`.
@@ -325,6 +330,7 @@ impl KindStore {
             not_found_continue: false,
             scripted_lists: VecDeque::new(),
             held: None,
+            held_version: None,
         }
     }
 }
@@ -824,6 +830,30 @@ impl FakeServer {
     pub(crate) fn hold_watch_events(&self, group: &str, resource: &str) {
         self.with_kind(group, resource, |ks| {
             ks.held.get_or_insert_with(Vec::new);
+        });
+    }
+
+    /// Holds the watch events of `group/resource` for watchers of
+    /// `version` only (every other version's watchers stay current) until
+    /// [`Self::release_version_watch_events`].
+    pub(crate) fn hold_version_watch_events(&self, group: &str, version: &str, resource: &str) {
+        self.with_kind(group, resource, |ks| {
+            ks.held_version = Some((version.to_owned(), Vec::new()));
+        });
+    }
+
+    /// Delivers the version-held watch events in order and stops holding.
+    pub(crate) fn release_version_watch_events(&self, group: &str, resource: &str) {
+        self.with_kind(group, resource, |ks| {
+            if let Some((version, q)) = ks.held_version.take() {
+                for (rv, ev, ns, body, malformed) in q {
+                    Self::deliver_to(
+                        &mut ks.watchers,
+                        |v| v == version,
+                        (rv, ev, &ns, &body, malformed),
+                    );
+                }
+            }
         });
     }
 
@@ -1956,9 +1986,18 @@ impl FakeServer {
         };
         let ns = obj.meta().namespace.clone();
         let malformed = ks.codec_watch.contains(&name);
-        match ks.held.as_mut() {
-            Some(q) => q.push((rv, ev, ns.clone(), body.clone(), malformed)),
-            None => Self::deliver(&mut ks.watchers, rv, ev, &ns, &body, malformed),
+        match (ks.held.as_mut(), ks.held_version.as_mut()) {
+            (Some(q), _) => q.push((rv, ev, ns.clone(), body.clone(), malformed)),
+            (None, Some((held, q))) => {
+                let held = held.as_str();
+                Self::deliver_to(
+                    &mut ks.watchers,
+                    |v| v != held,
+                    (rv, ev, &ns, &body, malformed),
+                );
+                q.push((rv, ev, ns.clone(), body.clone(), malformed));
+            }
+            (None, None) => Self::deliver(&mut ks.watchers, rv, ev, &ns, &body, malformed),
         }
         ks.events.push((rv, ev, ns, name, body));
     }
@@ -1971,8 +2010,17 @@ impl FakeServer {
         body: &EncodedBody,
         malformed: bool,
     ) {
-        watchers.retain(|(filter, _, h)| {
-            if filter.as_ref().is_some_and(|f| *f != ns) {
+        Self::deliver_to(watchers, |_| true, (rv, ev, ns, body, malformed));
+    }
+
+    /// [`Self::deliver`] to the watchers whose version passes `version_ok`.
+    fn deliver_to(
+        watchers: &mut Vec<Watcher>,
+        version_ok: impl Fn(&str) -> bool,
+        (rv, ev, ns, body, malformed): (u64, u8, &str, &EncodedBody, bool),
+    ) {
+        watchers.retain(|(filter, version, h)| {
+            if !version_ok(version) || filter.as_ref().is_some_and(|f| *f != ns) {
                 return true;
             }
             if malformed {
