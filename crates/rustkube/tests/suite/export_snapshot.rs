@@ -1006,7 +1006,12 @@ fn cli_negative_tampered_and_partial_exports_refused() {
 
 /// Independent AES-CBC decryption with `openssl enc` (falls back to RustCrypto
 /// only when no `openssl` binary is installed).
-fn independent_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8], dir: &std::path::Path) -> Vec<u8> {
+pub(super) fn independent_cbc_decrypt(
+    key: &[u8],
+    iv: &[u8],
+    ct: &[u8],
+    dir: &std::path::Path,
+) -> Vec<u8> {
     let hex = rk_raft_store_snapshot::hex;
     let ct_path = dir.join("ct.bin");
     fs::write(&ct_path, ct).unwrap();
@@ -1026,11 +1031,16 @@ fn independent_cbc_decrypt(key: &[u8], iv: &[u8], ct: &[u8], dir: &std::path::Pa
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             use cbc::cipher::{BlockDecryptMut as _, KeyIvInit as _, block_padding::Pkcs7};
-            assert_eq!(key.len(), 16);
-            cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv)
-                .unwrap()
-                .decrypt_padded_vec_mut::<Pkcs7>(ct)
-                .expect("decrypt with the intended key")
+            match key.len() {
+                16 => cbc::Decryptor::<aes::Aes128>::new_from_slices(key, iv)
+                    .unwrap()
+                    .decrypt_padded_vec_mut::<Pkcs7>(ct),
+                32 => cbc::Decryptor::<aes::Aes256>::new_from_slices(key, iv)
+                    .unwrap()
+                    .decrypt_padded_vec_mut::<Pkcs7>(ct),
+                n => panic!("unsupported AES key length {n}"),
+            }
+            .expect("decrypt with the intended key")
         }
         Err(e) => panic!("spawn openssl: {e}"),
     }

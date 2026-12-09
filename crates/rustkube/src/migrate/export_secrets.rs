@@ -164,9 +164,9 @@ impl K3sSecretTarget {
     /// Parses a K3s `EncryptionConfiguration` JSON file (`apiserver.config.k8s.io/v1`)
     /// and returns its `secrets` write provider ([`Self::parse_k3s_config_json`]).
     pub fn from_k3s_config_file(path: &Path) -> Result<Self, Error> {
-        K3sEncryptionConfig::from_file(path)?
+        Ok(K3sEncryptionConfig::from_file(path)?
             .secrets_target()
-            .cloned()
+            .clone())
     }
 
     /// Builds a target from explicit `--target-provider` + optional
@@ -233,12 +233,13 @@ impl K3sSecretTarget {
 
     /// Parses a K3s `EncryptionConfiguration` JSON payload and returns the
     /// write provider of the first rule selecting core `secrets` (see
-    /// [`K3sEncryptionConfig`]). Fails closed if the configuration is invalid
-    /// or unsupported, or if no rule selects `secrets`.
+    /// [`K3sEncryptionConfig`]), or `identity` if no rule selects them (F-101,
+    /// upstream default). Fails closed if the configuration is invalid or
+    /// unsupported.
     pub fn parse_k3s_config_json(bytes: &[u8]) -> Result<Self, Error> {
-        K3sEncryptionConfig::parse_json(bytes)?
+        Ok(K3sEncryptionConfig::parse_json(bytes)?
             .secrets_target()
-            .cloned()
+            .clone())
     }
 
     /// Parses one `providers[]` element (exactly one provider) as a write
@@ -619,19 +620,27 @@ impl K3sEncryptionConfig {
             .map(|r| &r.write)
     }
 
-    /// The write provider for core `secrets`. A configuration that selects no
-    /// rule for Secrets fails closed (pass `--target-provider identity` for a
-    /// target with Secrets encryption disabled) rather than silently writing
-    /// plaintext Secrets.
-    pub fn secrets_target(&self) -> Result<&K3sSecretTarget, Error> {
-        self.resolve("", "secrets").ok_or_else(|| {
-            Error::new(
-                ErrorKind::Refused,
-                "K3s EncryptionConfiguration has no rule matching `secrets`; pass --target-provider identity if target K3s has secrets encryption disabled",
-            )
-        })
+    /// The write provider for core `secrets` under this configuration (F-101,
+    /// Astra rc2 #4): the first rule selecting them, else the default
+    /// `identity` transformer, exactly like the target `kube-apiserver` (a
+    /// resource no rule lists is stored unencrypted). The configuration stays
+    /// authoritative for EVERY resource, so a ConfigMap-only rule set keeps
+    /// encrypting ConfigMaps while Secrets are written as K3s itself would
+    /// store them; see [`Self::selects_secrets`] to tell the two apart.
+    #[must_use]
+    pub fn secrets_target(&self) -> &K3sSecretTarget {
+        self.resolve("", "secrets").unwrap_or(&IDENTITY_TARGET)
+    }
+
+    /// Whether some rule selects core `secrets` (`false` = default identity).
+    #[must_use]
+    pub fn selects_secrets(&self) -> bool {
+        self.resolve("", "secrets").is_some()
     }
 }
+
+/// The upstream default transformer for a resource no rule selects.
+static IDENTITY_TARGET: K3sSecretTarget = K3sSecretTarget::Identity;
 
 fn aes_gcm_key(key: &[u8]) -> Result<LessSafeKey, String> {
     let alg = match key.len() {
@@ -681,14 +690,15 @@ impl SecretPipeline {
 
     /// Builds a pipeline whose targets come from a whole K3s
     /// [`K3sEncryptionConfig`]: Secrets and every other exported resource are
-    /// written with the first rule selecting them (F-048).
+    /// written with the first rule selecting them (F-048), or identity when
+    /// no rule does (F-101).
     pub fn with_encryption_config(
         kms_cfg: Option<&KmsConfig>,
         config: K3sEncryptionConfig,
     ) -> Result<Self, Error> {
         Ok(Self {
             kms: Self::kms(kms_cfg)?,
-            target: config.secrets_target()?.clone(),
+            target: config.secrets_target().clone(),
             config: Some(config),
         })
     }
@@ -1479,7 +1489,9 @@ mod tests {
             ErrorKind::Corrupt
         );
 
-        // Config without any rule matching `secrets` fails closed instead of guessing identity.
+        // F-101: a config without any rule matching `secrets` stores them with
+        // the upstream default `identity` transformer (never a refusal that
+        // pushes the operator to drop the config).
         let no_secrets_rule = serde_json::json!({
             "apiVersion": "apiserver.config.k8s.io/v1",
             "kind": "EncryptionConfiguration",
@@ -1488,12 +1500,11 @@ mod tests {
                 "providers": [{ "identity": {} }]
             }]
         });
-        assert_eq!(
+        assert!(matches!(
             K3sSecretTarget::parse_k3s_config_json(&serde_json::to_vec(&no_secrets_rule).unwrap())
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Refused
-        );
+                .unwrap(),
+            K3sSecretTarget::Identity
+        ));
 
         // Unsupported explicit `--target-provider` refused.
         assert_eq!(
@@ -1719,7 +1730,7 @@ mod tests {
             mode(&c, "example.com", "gadgets").as_deref(),
             Some("identity")
         );
-        assert_eq!(c.secrets_target().unwrap().mode_name(), "aescbc:v1:cbc");
+        assert_eq!(c.secrets_target().mode_name(), "aescbc:v1:cbc");
 
         // An exact resource repeated later never overrides the first rule.
         let dup = enc_config(&serde_json::json!([
@@ -1737,16 +1748,17 @@ mod tests {
             mode(&dup, "", "secrets").as_deref(),
             Some("aescbc:v1:second")
         );
-        // No rule: plaintext (upstream identity), and no Secrets rule refuses.
+        // No rule: plaintext (upstream identity), Secrets included (F-101):
+        // the `*.secrets` decoy selects the API group `secrets`, never core
+        // Secrets, so they fall back to the default identity transformer.
         assert_eq!(mode(&dup, "apps", "deployments"), None);
+        assert!(dup.selects_secrets());
         let only_decoy = enc_config(&serde_json::json!([
             { "resources": ["*.secrets"], "providers": [{ "identity": {} }] }
         ]))
         .unwrap();
-        assert_eq!(
-            only_decoy.secrets_target().unwrap_err().kind(),
-            ErrorKind::Refused
-        );
+        assert!(!only_decoy.selects_secrets());
+        assert_eq!(only_decoy.secrets_target().mode_name(), "identity");
     }
 
     /// F-048: configurations the target refuses (masked rules, `*`,
