@@ -126,6 +126,7 @@ impl HistoryBudget {
 /// Seconds since the process' first overflow (`0` = never warned).
 static LAST_RING_WARN: AtomicU64 = AtomicU64::new(0);
 static LAST_LEASE_WARN: AtomicU64 = AtomicU64::new(0);
+static LAST_RETAINED_WARN: AtomicU64 = AtomicU64::new(0);
 
 fn warn_due(last: &AtomicU64) -> bool {
     static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -164,6 +165,25 @@ fn on_overflow(o: Overflow) {
                         "evicted the continue lease at rv {} ({capacity} concurrent paginations); \
                          its next page gets 410",
                         rev.get()
+                    ),
+                );
+            }
+        }
+        Overflow::RetainedHistory {
+            rev,
+            retained,
+            budget,
+        } => {
+            if warn_due(&LAST_RETAINED_WARN) {
+                log::warn(
+                    "mvcc-history",
+                    "retained-budget",
+                    format!(
+                        "released the snapshot pinned at rv {}: {}MiB of history kept past the \
+                         ring exceeds {}MiB; its continue gets 410, its WatchList cursors 503",
+                        rev.get(),
+                        retained >> 20,
+                        budget >> 20
                     ),
                 );
             }

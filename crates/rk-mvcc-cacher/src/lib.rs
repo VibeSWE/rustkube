@@ -31,7 +31,7 @@ mod watch;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::task::Waker;
 use std::time::Instant;
@@ -90,12 +90,17 @@ pub struct MvccConfig {
     ///
     /// The bound exists to cap retained historical CoW trees, and every cursor
     /// opened at the same head revision shares one `Arc<Snapshot>`, so admission
-    /// counts distinct pinned revisions, not cursors: any number of cursors may
-    /// join a revision that is already pinned (per-cursor state is the same
-    /// bounded queue a plain watch has). A `watch_list` that would pin a new
+    /// counts distinct pinned revisions here; cursors are bounded separately by
+    /// [`Self::max_watchlist_cursors`]. A `watch_list` that would pin a new
     /// revision beyond this bound fails with a retryable
     /// [`StoreError::Transient`] (`503`) until one revision is released.
     pub max_watchlist_snapshots: usize,
+    /// Maximum WatchList cursors concurrently streaming initial events, across
+    /// all revisions (`0` = unbounded). F-106: each holds per-cursor state (its
+    /// slot and at most one batch of buffered initial entries) until its initial
+    /// stream ends, it fails or it is dropped; past the bound `watch_list` fails
+    /// with a retryable [`StoreError::Transient`] (`503`).
+    pub max_watchlist_cursors: usize,
     /// Minimum age (clock nanoseconds) of a delta before the soft ring budget
     /// (`ring_max_events` / `ring_max_bytes`) may evict it (F-075, `0` = none).
     pub ring_min_age_ns: u64,
@@ -103,6 +108,17 @@ pub struct MvccConfig {
     pub ring_hard_max_events: usize,
     /// Hard ring byte budget, enforced regardless of age (`0` = the soft one).
     pub ring_hard_max_bytes: usize,
+    /// Budget for history that left the ring but is still kept alive by a
+    /// pinned snapshot (`continue` leases and WatchList initial snapshots),
+    /// charged like the ring (`0` = unbounded). F-106: past it the oldest
+    /// pinned revision is released (its continuation gets `410`, its WatchList
+    /// cursors a retryable `503`), checked on every write that evicts history,
+    /// so it never stays over budget past that write.
+    pub retained_history_max_bytes: usize,
+    /// Budget for live watch events queued across all watchers (`0` =
+    /// unbounded). F-106: a watcher whose next event would exceed it overflows
+    /// (retryable, like a full queue); the writer never waits.
+    pub watch_buffer_max_bytes: usize,
 }
 
 impl Default for MvccConfig {
@@ -114,9 +130,12 @@ impl Default for MvccConfig {
             pin_capacity: 64,
             pin_ttl_ns: 300 * 1_000_000_000,
             max_watchlist_snapshots: 64,
+            max_watchlist_cursors: 0,
             ring_min_age_ns: 0,
             ring_hard_max_events: 0,
             ring_hard_max_bytes: 0,
+            retained_history_max_bytes: 0,
+            watch_buffer_max_bytes: 0,
         }
     }
 }
@@ -126,6 +145,9 @@ impl MvccConfig {
     /// only evicted past the hard budget (512 MiB / 1 Mi events, metered), so a
     /// watch, historical read or `continue` from a revision committed within the
     /// last 75 s never gets `410` while memory stays bounded; 256 `continue` leases.
+    /// F-106: history kept alive past the ring by pinned snapshots and queued
+    /// watch events are each bounded at 256 MiB, WatchList initial streams at
+    /// 4096 concurrent cursors.
     #[must_use]
     pub const fn production() -> Self {
         MvccConfig {
@@ -135,9 +157,12 @@ impl MvccConfig {
             pin_capacity: 256,
             pin_ttl_ns: 300 * 1_000_000_000,
             max_watchlist_snapshots: 64,
+            max_watchlist_cursors: 4096,
             ring_min_age_ns: 75 * 1_000_000_000,
             ring_hard_max_events: 1 << 20,
             ring_hard_max_bytes: 512 << 20,
+            retained_history_max_bytes: 256 << 20,
+            watch_buffer_max_bytes: 256 << 20,
         }
     }
 
@@ -172,6 +197,17 @@ pub enum Overflow {
         rev: Revision,
         /// The lease capacity ([`MvccConfig::pin_capacity`]).
         capacity: usize,
+    },
+    /// The snapshot pinned at `rev` (`continue` leases, WatchList cursors) was
+    /// released because history it kept alive past the ring (`retained` bytes)
+    /// exceeded `budget` ([`MvccConfig::retained_history_max_bytes`], F-106).
+    RetainedHistory {
+        /// The released revision.
+        rev: Revision,
+        /// Retained bytes when it was released.
+        retained: usize,
+        /// The budget.
+        budget: usize,
     },
 }
 
@@ -289,6 +325,14 @@ pub struct MvccStats {
     pub ring_forced_evictions: u64,
     /// `continue` leases evicted at the lease capacity.
     pub lease_capacity_evictions: u64,
+    /// History bytes kept alive past the ring by pinned snapshots (bounded by
+    /// [`MvccConfig::retained_history_max_bytes`]).
+    pub retained_history_bytes: usize,
+    /// Pinned revisions released over that budget (cumulative).
+    pub retained_history_releases: u64,
+    /// Live watch-event bytes queued across all watchers (bounded by
+    /// [`MvccConfig::watch_buffer_max_bytes`]).
+    pub watch_buffer_bytes: usize,
     /// Rows in the secondary index.
     pub index_rows: usize,
     /// Live interned symbols in the secondary index.
@@ -508,10 +552,71 @@ impl PinTable {
         self.pins.retain(|p| p.rev >= floor || p.snap.is_some());
     }
 
+    /// Oldest revision an active lease holds a snapshot of.
+    fn oldest_snapshot(&mut self, now: u64) -> Option<u64> {
+        self.expire(now);
+        self.pins
+            .iter()
+            .filter(|p| p.snap.is_some())
+            .map(|p| p.rev)
+            .min()
+    }
+
+    /// Revoke every snapshot-holding lease on `rev` (F-106); returned so the
+    /// caller drops them (and their trees) after releasing this lock.
+    fn revoke_snapshots(&mut self, rev: u64) -> Vec<Pin> {
+        let mut gone = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.pins.len());
+        for p in self.pins.drain(..) {
+            if p.rev == rev && p.snap.is_some() {
+                gone.push(p);
+            } else {
+                kept.push_back(p);
+            }
+        }
+        self.pins = kept;
+        gone
+    }
+
     /// `true` when an active lease on `rev` holds its own snapshot.
     fn has_snapshot(&mut self, rev: u64, now: u64) -> bool {
         self.expire(now);
         self.pins.iter().any(|p| p.rev == rev && p.snap.is_some())
+    }
+}
+
+/// History that left the ring while an older snapshot was pinned (F-106).
+///
+/// One entry per eviction: `(floor, bytes)` = the charged bytes of every delta
+/// at or below the new `floor` that left the ring then. A pinned snapshot older
+/// than `floor` may still hold their superseded values, so the entry counts
+/// until the oldest pinned revision reaches `floor` (conservative: the whole
+/// eviction is charged as soon as any older pin exists).
+#[derive(Debug, Default)]
+struct RetainedLedger {
+    entries: VecDeque<(u64, usize)>,
+    /// Sum of `entries`' bytes.
+    bytes: usize,
+    /// The ring's cumulative [`DeltaRing::evicted_bytes`] already accounted.
+    seen_evicted: u64,
+    /// Pinned revisions released over budget (cumulative).
+    releases: u64,
+}
+
+impl RetainedLedger {
+    /// Drop the entries no pin can hold any more (`oldest`: the oldest pinned
+    /// revision, `None` = no pin).
+    fn release(&mut self, oldest: Option<u64>) {
+        while let Some(&(floor, bytes)) = self.entries.front() {
+            if oldest.is_some_and(|o| o < floor) {
+                break;
+            }
+            self.entries.pop_front();
+            self.bytes -= bytes;
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 64 {
+            self.entries = VecDeque::new();
+        }
     }
 }
 
@@ -534,6 +639,11 @@ pub(crate) struct Core {
     /// WatchList cursors currently holding an initial-events snapshot, by the
     /// revision they pin.
     pub(crate) watchlists: Mutex<watch::WatchlistPins>,
+    /// History kept alive past the ring by pinned snapshots (F-106; leaf lock,
+    /// taken after `pins` / `watchlists` are released).
+    retained: Mutex<RetainedLedger>,
+    /// Live watch-event bytes queued across all watchers (F-106).
+    pub(crate) watch_bytes: Arc<AtomicUsize>,
     /// Set once by [`MvccCacher::close_watches`]: new watches are refused.
     watches_closed: AtomicBool,
     /// Head revision whose watch fan-out has completed.
@@ -555,6 +665,68 @@ pub(crate) struct Core {
     /// *before* its watch fan-out (writer lock held; must not take `hub`/`writer`).
     #[cfg(test)]
     pub(crate) before_fanout: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl Core {
+    /// Oldest revision any snapshot is pinned at (`continue` lease or WatchList).
+    fn oldest_pin(&self) -> Option<u64> {
+        let now = self.clock.now_monotonic_ns();
+        let lease = lock(&self.pins).oldest_snapshot(now);
+        let wl = lock(&self.watchlists).oldest_held();
+        match (lease, wl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// History bytes currently kept alive past the ring by pinned snapshots.
+    fn retained_bytes(&self) -> usize {
+        let oldest = self.oldest_pin();
+        let mut l = lock(&self.retained);
+        l.release(oldest);
+        l.bytes
+    }
+
+    /// Account history that left the ring (cumulative `evicted` bytes; the new
+    /// `floor`) and keep pinned snapshots within budget, releasing the oldest
+    /// pinned revision until they are (F-106). Writer lock held.
+    fn note_history_evicted(&self, floor: u64, evicted: u64) {
+        let oldest = self.oldest_pin();
+        {
+            let mut l = lock(&self.retained);
+            let fresh = evicted.saturating_sub(l.seen_evicted);
+            l.seen_evicted = evicted;
+            if fresh > 0 && oldest.is_some_and(|o| o < floor) {
+                let bytes = usize::try_from(fresh).unwrap_or(usize::MAX);
+                l.entries.push_back((floor, bytes));
+                l.bytes = l.bytes.saturating_add(bytes);
+            }
+        }
+        let budget = self.cfg.retained_history_max_bytes;
+        if budget == 0 {
+            return;
+        }
+        loop {
+            let oldest = self.oldest_pin();
+            let retained = {
+                let mut l = lock(&self.retained);
+                l.release(oldest);
+                l.bytes
+            };
+            let Some(rev) = oldest.filter(|_| retained > budget) else {
+                return;
+            };
+            let leases = lock(&self.pins).revoke_snapshots(rev);
+            let snap = lock(&self.watchlists).revoke(rev);
+            lock(&self.retained).releases += 1;
+            drop((leases, snap));
+            report_overflow(Overflow::RetainedHistory {
+                rev: Revision(rev),
+                retained,
+                budget,
+            });
+        }
+    }
 }
 
 impl std::fmt::Debug for Core {
@@ -675,16 +847,22 @@ impl MvccCacherBuilder {
         let head = Arc::new(Snapshot { rev, tree });
         let index =
             built_index.or_else(|| self.index.map(|(specs, ex)| SecondaryIndex::new(specs, ex)));
+        let watch_bytes = Arc::new(AtomicUsize::new(0));
         MvccCacher {
             core: Arc::new(Core {
                 cfg,
                 writer: Mutex::new(WriterState::default()),
                 current: RwLock::new(head),
                 ring: RwLock::new(DeltaRing::with_limits(rev, cfg.ring_limits())),
-                hub: Mutex::new(watch::Registry::default()),
+                hub: Mutex::new(watch::Registry::with_budget(
+                    cfg.watch_buffer_max_bytes,
+                    Arc::clone(&watch_bytes),
+                )),
                 pins: Mutex::new(PinTable::default()),
                 index: index.map(RwLock::new),
                 watchlists: Mutex::new(watch::WatchlistPins::default()),
+                retained: Mutex::new(RetainedLedger::default()),
+                watch_bytes,
                 watches_closed: AtomicBool::new(false),
                 rev: AtomicU64::new(rev),
                 floor: AtomicU64::new(rev),
@@ -759,15 +937,20 @@ impl MvccCacher {
     fn push_history(&self, push: impl FnOnce(&mut DeltaRing, u64) -> u64) {
         let core = &*self.core;
         let now = self.now();
-        let (floor, forced) = {
+        let (floor, forced, evicted) = {
             let mut ring = write(&core.ring);
             let before = ring.forced_evictions();
             let floor = push(&mut ring, now);
-            (floor, ring.forced_evictions().saturating_sub(before))
+            (
+                floor,
+                ring.forced_evictions().saturating_sub(before),
+                ring.evicted_bytes(),
+            )
         };
         let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
         if floor > prev_floor {
             lock(&core.pins).prune_overlay_below(floor);
+            core.note_history_evicted(floor, evicted);
         }
         if forced > 0 {
             report_overflow(Overflow::RingForced {
@@ -790,6 +973,10 @@ impl MvccCacher {
             let wl = lock(&self.core.watchlists);
             (wl.cursors(), wl.revisions())
         };
+        // Before the literal below: its `lock(&self.core.pins)` temporary lives
+        // to the end of the function, and this takes `pins` too.
+        let retained_history_bytes = self.core.retained_bytes();
+        let retained_history_releases = lock(&self.core.retained).releases;
         MvccStats {
             rev: Revision(snap.rev),
             compacted: Revision(self.core.floor.load(Ordering::Acquire)),
@@ -811,6 +998,9 @@ impl MvccCacher {
             history_deltas_examined: self.core.history_examined.load(Ordering::Relaxed),
             ring_forced_evictions,
             lease_capacity_evictions: lock(&self.core.pins).capacity_evictions,
+            retained_history_bytes,
+            retained_history_releases,
+            watch_buffer_bytes: self.core.watch_bytes.load(Ordering::Relaxed),
             index_rows: self.core.index.as_ref().map_or(0, |ix| read(ix).rows()),
             index_symbols: self.core.index.as_ref().map_or(0, |ix| read(ix).symbols()),
         }
@@ -1063,9 +1253,14 @@ impl MvccCacher {
     pub fn compact_sync(&self, rev: Revision) -> Revision {
         let core = &*self.core;
         let _w = lock(&core.writer);
-        let floor = write(&core.ring).compact(rev.get());
+        let (floor, evicted) = {
+            let mut ring = write(&core.ring);
+            let floor = ring.compact(rev.get());
+            (floor, ring.evicted_bytes())
+        };
         core.floor.store(floor, Ordering::Release);
         lock(&core.pins).prune_below(floor);
+        core.note_history_evicted(floor, evicted);
         Revision(floor)
     }
 
@@ -1529,7 +1724,7 @@ impl MvccCacher {
             return Err(StoreError::Transient("watch closed: store shut down"));
         }
         let snap = read(&self.core.current).clone();
-        MvccWatch::watch_list_locked(&self.core, snap, prefixes, opts)
+        MvccWatch::watch_list_locked(&self.core, &snap, prefixes, opts)
     }
 
     fn default_watch_options(&self) -> WatchOptions {

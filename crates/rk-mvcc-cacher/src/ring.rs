@@ -87,6 +87,16 @@ impl Delta {
             .checked_add(self.key.len())?
             .checked_add(self.prev.as_ref().map_or(0, |p| p.value.len()))
     }
+
+    /// Bytes a queued copy of this delta can keep alive once the ring and the
+    /// tree no longer share them (F-106 watch-buffer budget): key, both values
+    /// and the fixed overhead.
+    pub(crate) fn queued_charge(&self) -> usize {
+        DELTA_OVERHEAD_BYTES
+            .saturating_add(self.key.len())
+            .saturating_add(self.prev.as_ref().map_or(0, |p| p.value.len()))
+            .saturating_add(self.cur.as_ref().map_or(0, |c| c.value.len()))
+    }
 }
 
 /// One per-key index entry: the revision touching the key and the offset of the
@@ -178,6 +188,10 @@ pub struct DeltaRing {
     min_age_ns: u64,
     /// Revisions the hard budget evicted while younger than `min_age_ns`.
     forced: u64,
+    /// Charged bytes of history that left the ring (evicted, compacted, or too
+    /// large to retain at all; cumulative). F-106: what pinned snapshots may still
+    /// keep alive beyond the ring's own budget.
+    evicted_bytes: u64,
     /// Most keys ever indexed at once (test introspection of transient growth).
     #[cfg(test)]
     peak_indexed_keys: usize,
@@ -218,6 +232,7 @@ impl DeltaRing {
             hard_max_bytes: l.hard_max_bytes.max(l.max_bytes),
             min_age_ns: l.min_age_ns,
             forced: 0,
+            evicted_bytes: 0,
             #[cfg(test)]
             peak_indexed_keys: 0,
         }
@@ -252,6 +267,18 @@ impl DeltaRing {
     /// (cumulative; F-075 overflow metric).
     pub fn forced_evictions(&self) -> u64 {
         self.forced
+    }
+
+    /// Charged bytes of history that left the ring (cumulative): evicted over
+    /// budget, compacted, or never retained because one entry alone exceeded
+    /// the hard budget.
+    pub fn evicted_bytes(&self) -> u64 {
+        self.evicted_bytes
+    }
+
+    fn note_evicted(&mut self, bytes: Option<usize>) {
+        let b = bytes.map_or(u64::MAX, |b| u64::try_from(b).unwrap_or(u64::MAX));
+        self.evicted_bytes = self.evicted_bytes.saturating_add(b);
     }
 
     /// Append the delta for revision `head + 1`, evicting (and implicitly compacting)
@@ -301,6 +328,7 @@ impl DeltaRing {
         let rev = entry.rev();
         let len = entry.len();
         let Some(charge) = entry.checked_charge() else {
+            self.note_evicted(None);
             self.evict_all_through(rev, now_ns);
             return self.floor;
         };
@@ -309,6 +337,7 @@ impl DeltaRing {
         // so drop all history and advance the floor to its revision (floor == head)
         // without ever indexing its keys.
         if len > self.hard_max_events || charge > self.hard_max_bytes {
+            self.note_evicted(Some(charge));
             self.evict_all_through(rev, now_ns);
             return self.floor;
         }
@@ -370,6 +399,7 @@ impl DeltaRing {
             .forced
             .saturating_add(u64::try_from(young).unwrap_or(u64::MAX))
             .saturating_add(u64::from(min_age > 0));
+        self.note_evicted(Some(self.charged));
         self.deltas.clear();
         self.deltas.shrink_to(64);
         self.times.clear();
@@ -395,7 +425,9 @@ impl DeltaRing {
     fn evict_front(&mut self) {
         if let Some(entry) = self.deltas.pop_front() {
             self.times.pop_front();
-            self.charged -= entry.checked_charge().unwrap_or(0);
+            let charge = entry.checked_charge().unwrap_or(0);
+            self.note_evicted(Some(charge));
+            self.charged -= charge;
             self.events -= entry.len();
             let rev = entry.rev();
             for d in entry.as_slice() {
