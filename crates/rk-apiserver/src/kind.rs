@@ -444,6 +444,13 @@ pub trait ApiKind:
         None
     }
 
+    /// Read-only `APIService` view (`APIService` only): a create of an
+    /// external `v1beta1.metrics.k8s.io` replaces the local built-in one
+    /// ([`crate::aggregation::builtin_metrics_takeover`]).
+    fn api_service(&self) -> Option<&APIService> {
+        None
+    }
+
     /// `DefaultGarbageCollectionPolicy`
     /// (`k8s.io/apiserver/pkg/registry/rest/delete.go`):
     /// * `core/v1` `ReplicationController` (`pkg/registry/core/replicationcontroller/strategy.go:60-72`)
@@ -5017,6 +5024,10 @@ api_kind!(APIService, rk_api_apiregistration::APIServiceList, APISERVICES {
 
     fn adopt_status(&mut self, new: &Self) {
         self.status.clone_from(&new.status);
+    }
+
+    fn api_service(&self) -> Option<&APIService> {
+        Some(self)
     }
 
     /// `apiServerStrategy.PrepareForCreate`: the status is reset, and a

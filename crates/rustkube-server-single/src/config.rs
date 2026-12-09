@@ -521,12 +521,20 @@ pub struct ServerConfig {
     pub enable_proxy: bool,
     /// Serve the built-in `metrics.k8s.io/v1beta1` (`NodeMetrics` /
     /// `PodMetrics` of the local node, [`crate::node_metrics`]). Default
-    /// **off** (opt in with `--enable-metrics-api`): the group is then absent
-    /// from discovery / OpenAPI (the served surface matches upstream
-    /// kube-apiserver) and no local `onstart` `v1beta1.metrics.k8s.io`
-    /// APIService exists, so an external metrics-server `APIService` is
-    /// served purely through the aggregation layer. `--no-metrics-api`
-    /// forces it off (last wins).
+    /// **on** (`kubectl top` works out of the box); `--no-metrics-api` (or
+    /// `--disable metrics-api`, or `no-metrics-api: true` in the YAML
+    /// config) turns it off, `--enable-metrics-api` is the accepted no-op
+    /// default (last wins).
+    ///
+    /// The built-in is registered as the local automanaged `onstart`
+    /// `v1beta1.metrics.k8s.io` APIService and always steps aside for an
+    /// external one (metrics-server, e.g. a cluster migrated from K3s): a
+    /// create of a `spec.service` APIService atomically replaces the local
+    /// one, a stored external one is never taken back, and deleting it hands
+    /// the group back to the built-in on the next aggregation pass
+    /// (`rk_apiserver::aggregation`). Off, the group is absent from
+    /// discovery / OpenAPI and a local `onstart` one left by an earlier run
+    /// is pruned at startup.
     pub enable_metrics_api: bool,
     /// `rk-proxy` dataplane mode (`--proxy-mode`): nftables-only (default) or
     /// `hybrid` (cgroup socket-LB fast path on top of nftables, degrading to
@@ -926,7 +934,7 @@ impl ServerConfig {
             coredns: true,
             hpa_metrics: None,
             enable_proxy: true,
-            enable_metrics_api: false,
+            enable_metrics_api: true,
             proxy_mode: rk_proxy::ProxyMode::Nftables,
             proxy_bpf_pin_root: PathBuf::from(rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT),
             runtime: RuntimeMode::Rt {

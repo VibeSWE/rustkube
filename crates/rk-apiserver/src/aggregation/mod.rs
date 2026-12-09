@@ -17,6 +17,22 @@
 //!   CRDs are recovered first, and every prune carries `uid` +
 //!   `resourceVersion` preconditions, so a recreated or relabeled object is
 //!   never deleted on a stale listing).
+//! * **Built-in metrics yields to an external one** ([`BUILTIN_METRICS_API_SERVICE`]):
+//!   the built-in `metrics.k8s.io/v1beta1` is `onstart` too, but reconciled
+//!   on EVERY pass while it is enabled. Whenever an external
+//!   `v1beta1.metrics.k8s.io` (`spec.service` set: metrics-server, e.g. one
+//!   a K3s cluster brought along) is stored it owns the group — proxied,
+//!   probed `Available`, never taken back; a CREATE of one (`kubectl
+//!   create`, Helm, an add-on manager) atomically replaces the local one
+//!   at the revision it was read at instead of failing `409 AlreadyExists`
+//!   ([`builtin_metrics_takeover`]); and once it is deleted the next pass
+//!   recreates the local one (each server kicks its controller after its
+//!   own `APIService` writes, and the live watch kicks it on a delete of
+//!   that name made elsewhere). Every write is a revision-checked CAS, so a
+//!   create racing the controller's recreate ends with exactly one owner
+//!   and the loser re-reads. With the built-in disabled, a local `onstart`
+//!   one left by an earlier run is pruned once per process (upstream
+//!   `autoregister` prunes stale `onstart` registrations at startup).
 //! * **Availability** (upstream `AvailableConditionController`, run by
 //!   [`ApiPipeline::reconcile_aggregation`] — on demand, after every
 //!   `APIService` write and periodically from the server's background
@@ -178,6 +194,12 @@ const PUBLISH_EPOCH_RETRIES: usize = 8;
 /// `APIService` (re-read and re-applied each time); a built-in one still
 /// unrepaired after them fails the local bootstrap (readiness waits).
 const LOCAL_REPAIR_CONFLICT_RETRIES: usize = 8;
+/// Name of the built-in `metrics.k8s.io/v1beta1` `APIService`
+/// (`<version>.<group>`).
+pub const BUILTIN_METRICS_API_SERVICE: &str = "v1beta1.metrics.k8s.io";
+/// Bounded CAS attempts of a create replacing the local built-in metrics
+/// `APIService` ([`builtin_metrics_takeover`]).
+pub(crate) const BUILTIN_TAKEOVER_ATTEMPTS: usize = 4;
 /// First pause after a failed controller pass (doubled per consecutive
 /// failure, capped at [`AggregationConfig::resync_interval`]).
 const CONTROLLER_RETRY_BASE: Duration = Duration::from_millis(250);
@@ -1566,7 +1588,11 @@ where
                 let builtin = metrics || is_builtin_gv(&g.name, &v.version);
                 let name = required_name(&g.name, &v.version);
                 desired.insert(name.clone());
-                if builtin && seeded.contains(&name) {
+                // `onstart`: synced once per process — except the built-in
+                // metrics API, reconciled every pass so it comes back once
+                // an external owner is deleted (and steps aside while one
+                // is stored, see `sync_local_api_service`).
+                if builtin && !metrics && seeded.contains(&name) {
                     continue;
                 }
                 let spec = APIServiceSpec {
@@ -1601,14 +1627,23 @@ where
                 }
             }
         }
+        // The built-in metrics API disabled: a local `onstart` one an
+        // earlier run registered is pruned once per process (like upstream
+        // `autoregister` at startup); an external or user-owned one stays.
+        let prune_metrics = !desired.contains(BUILTIN_METRICS_API_SERVICE)
+            && !seeded.contains(BUILTIN_METRICS_API_SERVICE);
         let stale: Vec<&APIService> = existing
             .iter()
             .filter(|(name, cur)| {
-                automanaged(cur) == Some(AUTOMANAGED_TRUE) && !desired.contains(*name)
+                (automanaged(cur) == Some(AUTOMANAGED_TRUE) && !desired.contains(*name))
+                    || (prune_metrics && is_builtin_metrics_local(cur))
             })
             .map(|(_, cur)| cur)
             .collect();
         let pruned = Box::pin(self.prune_api_services(&stale, &w)).await;
+        if prune_metrics && pruned.is_ok() {
+            st.mark_onstart_seeded(BUILTIN_METRICS_API_SERVICE.to_owned());
+        }
         first_err.map_or(pruned, Err)
     }
 
@@ -1681,6 +1716,27 @@ where
                 Err(e) => return Err(e),
             }
         }
+    }
+
+    /// The storage revision of the stored local built-in metrics
+    /// `APIService` ([`is_builtin_metrics_local`]); `None` when it is absent
+    /// or anything else (external, user-owned).
+    pub(crate) async fn builtin_metrics_local_rev(&self) -> ApiResult<Option<Revision>> {
+        let Some((_, entry)) = self
+            .fetch_entry::<APIService>("", BUILTIN_METRICS_API_SERVICE)
+            .await
+            .map_err(|e| {
+                ApiError::store(
+                    crate::pipeline::qr::<APIService>(),
+                    BUILTIN_METRICS_API_SERVICE,
+                    &e,
+                )
+            })?
+        else {
+            return Ok(None);
+        };
+        let cur = crate::pipeline::decode_stored::<APIService>(&entry)?;
+        Ok(is_builtin_metrics_local(&cur).then_some(entry.mod_rev))
     }
 
     /// Deletes each stale automanaged `APIService` of a listing — only the
@@ -2190,6 +2246,7 @@ where
     /// returns.
     async fn watch_api_services(&self, st: &AggregationState) {
         let prefix = registry::APISERVICES.prefix.as_bytes();
+        let metrics_key = registry::APISERVICES.key("", BUILTIN_METRICS_API_SERVICE);
         loop {
             let from = Revision(st.published_rev());
             let mut cursor = match self.store.subscribe(prefix, from) {
@@ -2213,6 +2270,17 @@ where
                         let rev = ev.rev().get();
                         st.invalidate_unpublished(rev);
                         st.observed_rev.send_modify(|r| *r = (*r).max(rev));
+                        // An external metrics `APIService` deleted (through
+                        // any server): hand the group back to the built-in
+                        // now, not at the next resync. Never one of this
+                        // controller's own writes (they are puts).
+                        if let WatchEvent::Deleted { prev, .. } = &ev {
+                            if self.metrics_api.is_some()
+                                && prev.key.as_ref() == metrics_key.as_bytes()
+                            {
+                                st.kick.notify_one();
+                            }
+                        }
                     }
                     Err(_) => {
                         // Compacted or closed: events may have been missed.
@@ -2328,6 +2396,24 @@ fn keep_first_error(first: &mut Option<ApiError>, r: ApiResult<bool>) -> bool {
         }
         false
     })
+}
+
+/// Whether a create of `a` is an external `v1beta1.metrics.k8s.io`
+/// (`spec.service` set) that replaces a stored local built-in one in place
+/// ([`is_builtin_metrics_local`]) instead of failing `409 AlreadyExists`:
+/// the built-in steps aside for metrics-server however it is installed.
+pub(crate) fn builtin_metrics_takeover(a: &APIService) -> bool {
+    a.metadata.name == BUILTIN_METRICS_API_SERVICE && a.spec.service.is_some()
+}
+
+/// Whether `a` is the local built-in metrics `APIService` this server
+/// registers (automanaged `onstart`, no `spec.service`): the one object an
+/// external create may replace. A user-owned (relabeled) or external one is
+/// never replaced.
+pub(crate) fn is_builtin_metrics_local(a: &APIService) -> bool {
+    a.metadata.name == BUILTIN_METRICS_API_SERVICE
+        && automanaged(a) == Some(AUTOMANAGED_ON_START)
+        && a.spec.service.is_none()
 }
 
 /// The automanaged label value of `a`.
@@ -2747,6 +2833,164 @@ mod tests {
         let created = Box::pin(p.create::<APIService>("", l, &w)).await.unwrap();
         let c = available_condition(&created).unwrap();
         assert_eq!((c.status.as_str(), c.reason.as_str()), ("True", "Local"));
+    }
+
+    /// The external metrics-server `v1beta1.metrics.k8s.io` of a stock
+    /// manifest / Helm chart (`spec.service` set, its own labels).
+    fn external_metrics_api_service() -> APIService {
+        let mut a = APIService::default();
+        a.metadata.name = BUILTIN_METRICS_API_SERVICE.to_owned();
+        a.metadata.labels = Some(BTreeMap::from([(
+            "k8s-app".to_owned(),
+            "metrics-server".to_owned(),
+        )]));
+        a.spec.group = crate::metrics_api::GROUP.to_owned();
+        a.spec.version = crate::metrics_api::VERSION.to_owned();
+        a.spec.group_priority_minimum = 100;
+        a.spec.version_priority = 100;
+        a.spec.insecure_skip_tls_verify = true;
+        a.spec.service = Some(Box::new(rk_api_apiregistration::ServiceReference {
+            namespace: "kube-system".to_owned(),
+            name: "metrics-server".to_owned(),
+            port: Some(443),
+        }));
+        a
+    }
+
+    /// The built-in metrics API steps aside for an external
+    /// `v1beta1.metrics.k8s.io` and comes back when it is deleted — a
+    /// reconcile loop, not a startup check: a CREATE (Helm / `kubectl
+    /// create`) replaces the local `onstart` one in place, later passes
+    /// never take it back, a second create is `409`, a user-owned local one
+    /// is never replaced, and deleting the external one restores the local
+    /// one on the next pass. Disabled, a stale local one is pruned once.
+    #[tokio::test]
+    async fn builtin_metrics_yields_to_an_external_api_service_and_comes_back() {
+        assert_eq!(
+            BUILTIN_METRICS_API_SERVICE,
+            required_name(crate::metrics_api::GROUP, crate::metrics_api::VERSION)
+        );
+        let kv = rk_mvcc_cacher::MvccCacher::new();
+        let metrics = Arc::new(rk_metrics_api::MetricsApi::new(
+            rk_metrics_api::MetricsConfig::default(),
+        ));
+        let p = ApiPipeline::new(kv.clone())
+            .with_aggregation(AggregationConfig::generate("").unwrap())
+            .with_metrics_api(Arc::clone(&metrics));
+        let id = controller_identity();
+        let w = WriteOpts::new(&id, false);
+        let get = || async {
+            p.lookup::<APIService>("", BUILTIN_METRICS_API_SERVICE)
+                .await
+                .unwrap()
+        };
+        p.reconcile_aggregation().await.unwrap();
+        let local = get().await.unwrap();
+        assert!(is_builtin_metrics_local(&local) && is_available(&local));
+        assert!(p.builtin_metrics_local_rev().await.unwrap().is_some());
+
+        // A dry-run create of the external one is admitted too.
+        let dry = WriteOpts::new(&id, true);
+        Box::pin(p.create::<APIService>("", external_metrics_api_service(), &dry))
+            .await
+            .unwrap();
+        assert_eq!(get().await.unwrap().metadata.uid, local.metadata.uid);
+
+        // Takeover by CREATE: a new object (new uid, the external labels and
+        // spec, no `Local` availability), never taken back by later passes.
+        let ext = Box::pin(p.create::<APIService>("", external_metrics_api_service(), &w))
+            .await
+            .unwrap();
+        assert_ne!(ext.metadata.uid, local.metadata.uid);
+        assert_eq!(automanaged(&ext), None);
+        assert!(!is_available(&ext));
+        for _ in 0..2 {
+            Box::pin(p.reconcile_local(p.aggregation.as_deref().unwrap()))
+                .await
+                .unwrap();
+            let cur = get().await.unwrap();
+            assert_eq!(cur.metadata.uid, ext.metadata.uid);
+            assert!(cur.spec.service.is_some());
+        }
+        assert!(p.builtin_metrics_local_rev().await.unwrap().is_none());
+        assert!(routed(&p, "/apis/metrics.k8s.io/v1beta1/nodes").is_some());
+        // An external one is never replaced by another create.
+        let again = Box::pin(p.create::<APIService>("", external_metrics_api_service(), &w))
+            .await
+            .unwrap_err();
+        assert_eq!(again.code(), 409);
+
+        // Deleted: the next pass restores the local built-in.
+        Box::pin(p.delete::<APIService>(
+            "",
+            BUILTIN_METRICS_API_SERVICE,
+            &DeleteOptions::default(),
+            &w,
+        ))
+        .await
+        .unwrap();
+        Box::pin(p.reconcile_local(p.aggregation.as_deref().unwrap()))
+            .await
+            .unwrap();
+        let back = get().await.unwrap();
+        assert!(is_builtin_metrics_local(&back) && is_available(&back));
+        assert_ne!(back.metadata.uid, ext.metadata.uid);
+        assert!(routed(&p, "/apis/metrics.k8s.io/v1beta1/nodes").is_none());
+
+        // A user-owned local one (label dropped) is never replaced.
+        let mut owned = back.clone();
+        owned.metadata.labels = None;
+        Box::pin(p.update::<APIService>(
+            "",
+            BUILTIN_METRICS_API_SERVICE,
+            owned,
+            UpdateMode::Main,
+            &w,
+        ))
+        .await
+        .unwrap();
+        let refused = Box::pin(p.create::<APIService>("", external_metrics_api_service(), &w))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), 409);
+        // Relabeled back, it is the built-in again (and replaceable).
+        let mut relabeled = get().await.unwrap();
+        relabeled.metadata.labels = Some(BTreeMap::from([(
+            AUTOMANAGED_LABEL.to_owned(),
+            AUTOMANAGED_ON_START.to_owned(),
+        )]));
+        Box::pin(p.update::<APIService>(
+            "",
+            BUILTIN_METRICS_API_SERVICE,
+            relabeled,
+            UpdateMode::Main,
+            &w,
+        ))
+        .await
+        .unwrap();
+
+        // The same storage under a server with the built-in disabled: the
+        // stale local one is pruned once; an external one would stay.
+        let off =
+            ApiPipeline::new(kv.clone()).with_aggregation(AggregationConfig::generate("").unwrap());
+        off.reconcile_aggregation().await.unwrap();
+        assert!(
+            off.lookup::<APIService>("", BUILTIN_METRICS_API_SERVICE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        Box::pin(off.create::<APIService>("", external_metrics_api_service(), &w))
+            .await
+            .unwrap();
+        // The remote probe may mark it unavailable (no Service): irrelevant here.
+        let _probed = off.reconcile_aggregation().await;
+        assert!(
+            off.lookup::<APIService>("", BUILTIN_METRICS_API_SERVICE)
+                .await
+                .unwrap()
+                .is_some_and(|a| a.spec.service.is_some())
+        );
     }
 
     /// P1-4: an `APIService` persisted before this pipeline existed owns its

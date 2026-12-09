@@ -546,8 +546,8 @@ def cni_conflist(ipam_dir: Path) -> dict:
 def server_cmd(bin_dir: Path, workdir: Path, run_dir: Path, rt_cgroup_parent: Path, cni_conf: Path,
                cni_bin: Path, registry: str, api_port: int, metrics_port: int) -> list[str]:
     """`rustkube-server-single server --single-node` with its own real runtime
-    (never `--fake-runtime`), opting in to the built-in `metrics.k8s.io/v1beta1`
-    (`--enable-metrics-api`; the server's default is off)."""
+    (never `--fake-runtime`), serving the built-in `metrics.k8s.io/v1beta1`
+    (`--enable-metrics-api`: the server's default, passed explicitly)."""
     return [
         str(bin_dir / "rustkube-server-single"), "server", "--single-node", "--spawn-runtime", "--no-proxy",
         "--enable-metrics-api",

@@ -21,7 +21,7 @@
 //!   base `O`, ours `A` and theirs `B` is `(A ∩ B) ∪ (A − O) ∪ (B − O)` — a
 //!   key either side deleted (it serves it now) is gone, a key either side
 //!   added (a deliberate reopen) is kept. Everything above `missing`
-//!   (`upstream`, `owners`) is merged as text (`git merge-file`), so a real
+//!   (`upstream`, `owners`, `addons`) is merged as text (`git merge-file`), so a real
 //!   conflict there still stops the merge.
 //! * **Canonical bytes.** The output is byte-identical to Python's
 //!   `json.dumps(doc, indent=2) + "\n"` (`tools/served-surface/surface.py`
@@ -88,9 +88,13 @@ fn parse(text: &str, what: &str) -> Result<Parsed, String> {
         .ok_or_else(|| format!("{what}: top level is not an object"))?;
     let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
     keys.sort_unstable();
-    if keys != ["missing", "owners", "upstream"] {
+    // `addons` (the expected RustKube add-on group-versions, e.g. the
+    // built-in `metrics.k8s.io/v1beta1`) is optional and kept verbatim.
+    if keys != ["missing", "owners", "upstream"]
+        && keys != ["addons", "missing", "owners", "upstream"]
+    {
         return Err(format!(
-            "{what}: top-level keys must be exactly `upstream`, `owners`, `missing` (got {keys:?})"
+            "{what}: top-level keys must be exactly `upstream`, `owners`, optional `addons`, `missing` (got {keys:?})"
         ));
     }
     let missing = obj
@@ -185,9 +189,10 @@ pub fn regen(text: &str, served: Option<&BTreeSet<String>>) -> Result<String, St
     let after: Value = serde_json::from_str(&out).map_err(|e| format!("regenerated JSON: {e}"))?;
     if before.get("upstream") != after.get("upstream")
         || before.get("owners") != after.get("owners")
+        || before.get("addons") != after.get("addons")
     {
         return Err(format!(
-            "{SURFACE_PATH}: regeneration changed `upstream`/`owners` (bug)"
+            "{SURFACE_PATH}: regeneration changed `upstream`/`owners`/`addons` (bug)"
         ));
     }
     Ok(out)
@@ -660,6 +665,27 @@ mod tests {
             "<<<<<<< ours\n    \"v1/pods/log\"\n=======\n>>>>>>> theirs\n",
         );
         assert!(regen(&conflicted, None).unwrap_err().contains("--resolve"));
+    }
+
+    #[test]
+    fn an_addons_section_is_kept_verbatim_and_other_keys_are_refused() {
+        let t = fixture(&["v1/pods/log"], "n").replace(
+            "  \"owners\": {",
+            "  \"addons\": {\n    \"metrics.k8s.io/v1beta1\": {\n      \"reason\": \"r\"\n    }\n  },\n  \"owners\": {",
+        );
+        let served: BTreeSet<String> = ["v1/pods/log", "metrics.k8s.io/v1beta1/nodes"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let out = regen(&t, Some(&served)).unwrap();
+        assert!(out.contains("\"addons\": {\n    \"metrics.k8s.io/v1beta1\""));
+        assert!(missing_of(&out).is_empty());
+        let other = t.replace("\"addons\"", "\"ledger\"");
+        assert!(
+            regen(&other, None)
+                .unwrap_err()
+                .contains("optional `addons`")
+        );
     }
 
     #[test]

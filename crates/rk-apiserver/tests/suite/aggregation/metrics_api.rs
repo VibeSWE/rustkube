@@ -1160,7 +1160,9 @@ async fn metrics_server_apiservice_takes_over_and_falls_back() {
     assert_eq!(rig.available(APISERVICE).await.1, "Local");
     assert_local(&rig, &local_op).await;
 
-    // Taken over again, then deleted: the built-in serves again.
+    // Taken over again, then deleted: the built-in serves again, and its
+    // local `onstart` APIService is registered again (a reconcile loop,
+    // not a once-per-process seed).
     let a = take_over(rig.get_api_service(APISERVICE).await, rig.ext_ca_bundle());
     rig.admin("PUT", &format!("{APISERVICES}/{APISERVICE}"), &a)
         .await;
@@ -1174,6 +1176,29 @@ async fn metrics_server_apiservice_takes_over_and_falls_back() {
     .await;
     rig.reconcile().await;
     assert_local(&rig, &local_op).await;
+    let back = rig.get_api_service(APISERVICE).await;
+    assert_eq!(
+        back["metadata"]["labels"]["kube-aggregator.kubernetes.io/automanaged"],
+        "onstart",
+        "{back}"
+    );
+    assert!(back["spec"].get("service").is_none_or(Value::is_null), "{back}");
+    assert_eq!(rig.available(APISERVICE).await.1, "Local");
+
+    // A stock metrics-server CREATE (Helm / `kubectl create`) over the
+    // local one: `201`, never `409 AlreadyExists`, and it is proxied.
+    let mut created = take_over(back, rig.ext_ca_bundle());
+    let obj = created.as_object_mut().unwrap();
+    obj["metadata"] = json!({
+        "name": APISERVICE,
+        "labels": {"k8s-app": "metrics-server"},
+    });
+    obj.remove("status");
+    rig.admin("POST", APISERVICES, &created).await;
+    rig.reconcile().await;
+    let (st, reason, msg) = rig.available(APISERVICE).await;
+    assert_eq!((st.as_str(), reason.as_str()), ("True", "Passed"), "{msg}");
+    assert_remote(&rig, &ext).await;
 }
 
 /// Whether `a` (an `APIService` JSON) carries an `Available` condition with
