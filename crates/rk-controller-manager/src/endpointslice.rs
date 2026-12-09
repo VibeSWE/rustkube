@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_core::{Node, ObjectReference, Pod, Service, ServicePort};
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
-use rk_client_api::{CreateOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, ListOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -343,8 +343,22 @@ pub fn is_managed_slice(slice: &EndpointSlice) -> bool {
 
 /// Consecutive stale-cache syncs of one Service after which [`SliceTracker`]
 /// stops waiting for its informer (about 20 s of rate-limited requeues), so a
-/// write whose watch event never arrives cannot wedge the Service.
+/// write whose watch event never arrives cannot wedge the Service. F-133: the
+/// count proves nothing about the cache, so that sync reads the Service's
+/// slices from the API server instead ([`CacheView::Unproven`]).
 const MAX_STALE_SYNCS: u32 = 12;
+
+/// What [`SliceTracker::view`] says about the informer's slices of a Service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheView {
+    /// The cache shows every write of this controller: sync from it.
+    Fresh,
+    /// The cache predates one of this controller's writes: retry later.
+    Stale,
+    /// Still stale after [`MAX_STALE_SYNCS`] retries: sync from an
+    /// authoritative list instead (never from this cache, F-133).
+    Unproven,
+}
 
 /// This controller's own slice writes for one Service, not yet seen in the cache.
 #[derive(Debug, Default)]
@@ -411,18 +425,45 @@ impl SliceTracker {
         });
     }
 
+    /// F-133: an authoritative list of `key`'s slices replaced the cache for
+    /// one sync. The cache must show exactly those (at least at their listed
+    /// revisions) before a later sync trusts it again, so its stale absence
+    /// can never re-create one of them; earlier writes the list supersedes are
+    /// dropped and the stale count restarts.
+    fn track_listed(&self, key: &ObjectKey, listed: &[Arc<SliceObj>]) {
+        self.with(|m| {
+            let slices: BTreeMap<String, Option<u64>> = listed
+                .iter()
+                .filter(|s| !s.metadata.uid.is_empty())
+                .filter_map(|s| Some((s.metadata.uid.clone(), Some(slice_rv(s)?))))
+                .collect();
+            if slices.is_empty() {
+                m.remove(key);
+            } else {
+                m.insert(
+                    key.clone(),
+                    TrackedService {
+                        slices,
+                        stale_syncs: 0,
+                    },
+                );
+            }
+        });
+    }
+
     /// Drops everything tracked for `key` (its Service is gone).
     fn forget(&self, key: &ObjectKey) {
         self.with(|m| m.remove(key));
     }
 
-    /// `true` while `cached` (the informer's slices of `key`) predates one of
-    /// this controller's own writes. Writes the cache already shows are
-    /// pruned.
-    fn is_stale(&self, key: &ObjectKey, cached: &[Arc<SliceObj>]) -> bool {
+    /// Whether `cached` (the informer's slices of `key`) shows this
+    /// controller's own writes. Writes the cache already shows are pruned; the
+    /// rest stay tracked (also when [`CacheView::Unproven`]: the caller then
+    /// syncs from an authoritative list and [`Self::track_listed`]s it).
+    fn view(&self, key: &ObjectKey, cached: &[Arc<SliceObj>]) -> CacheView {
         self.with(|m| {
             let Some(t) = m.get_mut(key) else {
-                return false;
+                return CacheView::Fresh;
             };
             let mut stale = false;
             t.slices.retain(|uid, wrote| {
@@ -438,14 +479,13 @@ impl SliceTracker {
             });
             if !stale {
                 m.remove(key);
-                return false;
+                return CacheView::Fresh;
             }
             t.stale_syncs += 1;
             if t.stale_syncs > MAX_STALE_SYNCS {
-                m.remove(key);
-                return false;
+                return CacheView::Unproven;
             }
-            true
+            CacheView::Stale
         })
     }
 }
@@ -613,6 +653,35 @@ where
         Ok(ctrl)
     }
 
+    /// The Service's managed slices as the API server holds them now (a
+    /// consistent list, F-133).
+    async fn live_slices(&self, key: &ObjectKey) -> Result<Vec<Arc<SliceObj>>, ControllerError> {
+        let opts = ListOptions {
+            label_selector: format!(
+                "{MANAGED_BY_LABEL}={MANAGED_BY_VALUE},{SERVICE_NAME_LABEL}={}",
+                key.name()
+            ),
+            ..ListOptions::default()
+        };
+        let list = self
+            .ctx
+            .client
+            .list_typed::<SliceObj>(
+                &self.ctx.request,
+                NamespaceScope::namespaced(key.namespace().to_owned()),
+                &opts,
+            )
+            .await?;
+        Ok(list
+            .items
+            .into_iter()
+            .filter(|s| {
+                is_managed_slice(s) && s.metadata.label(SERVICE_NAME_LABEL) == Some(key.name())
+            })
+            .map(Arc::new)
+            .collect())
+    }
+
     fn existing_slices(&self, ns: &str, svc_name: &str) -> Vec<Arc<SliceObj>> {
         self.slice_lister
             .list_namespace(ns)
@@ -682,11 +751,20 @@ where
             }
             return Ok(action);
         };
-        if self.tracker.is_stale(key, &existing) {
+        let existing = match self.tracker.view(key, &existing) {
+            CacheView::Fresh => existing,
             // Upstream `NewStaleInformerCache`: retry (rate-limited) once the
             // informer shows this controller's own last writes.
-            return Ok(ReconcileAction::Requeue);
-        }
+            CacheView::Stale => return Ok(ReconcileAction::Requeue),
+            // F-133: a cache that never caught up is never proof that a slice
+            // is missing; this sync works from the API server's current list
+            // (a failed list retries, creating nothing).
+            CacheView::Unproven => {
+                let live = self.live_slices(key).await?;
+                self.tracker.track_listed(key, &live);
+                live
+            }
+        };
         let pods = self.pod_lister.list_namespace(key.namespace());
         let node_lister = &self.node_lister;
         let node_of = |name: &str| -> Option<Arc<NodeObj>> {
@@ -1045,59 +1123,90 @@ mod tests {
     /// F-113: a sync never acts on a cache that predates the controller's
     /// own creates, updates or deletes; writes the cache shows (or whose
     /// deletion the informer observed) stop counting, and a write whose
-    /// event never arrives stops blocking after [`MAX_STALE_SYNCS`].
+    /// event never arrives stops blocking after [`MAX_STALE_SYNCS`] (then an
+    /// authoritative list decides, F-133).
     #[test]
     fn f113_tracker_waits_for_the_cache_to_show_its_own_writes() {
         let t = SliceTracker::default();
         let key = ObjectKey::namespaced("default", "web");
         let (a, b) = (tracked_slice("a", "10"), tracked_slice("b", "11"));
-        assert!(!t.is_stale(&key, &[]), "nothing written yet");
+        assert_eq!(t.view(&key, &[]), CacheView::Fresh, "nothing written yet");
 
         t.wrote(&key, &a);
         t.wrote(&key, &b);
-        assert!(t.is_stale(&key, &[]), "own creates not cached yet");
-        assert!(
-            t.is_stale(&key, &[Arc::clone(&a)]),
+        assert_eq!(
+            t.view(&key, &[]),
+            CacheView::Stale,
+            "own creates not cached yet"
+        );
+        assert_eq!(
+            t.view(&key, &[Arc::clone(&a)]),
+            CacheView::Stale,
             "one create still missing"
         );
-        assert!(!t.is_stale(&key, &[Arc::clone(&a), Arc::clone(&b)]));
-        assert!(!t.is_stale(&key, &[]), "shown writes are pruned");
+        assert_eq!(
+            t.view(&key, &[Arc::clone(&a), Arc::clone(&b)]),
+            CacheView::Fresh
+        );
+        assert_eq!(
+            t.view(&key, &[]),
+            CacheView::Fresh,
+            "shown writes are pruned"
+        );
 
         let b12 = tracked_slice("b", "12");
         t.wrote(&key, &b12);
-        assert!(
-            t.is_stale(&key, &[Arc::clone(&b)]),
+        assert_eq!(
+            t.view(&key, &[Arc::clone(&b)]),
+            CacheView::Stale,
             "cache older than the update"
         );
-        assert!(!t.is_stale(&key, &[Arc::clone(&b12)]));
+        assert_eq!(t.view(&key, &[Arc::clone(&b12)]), CacheView::Fresh);
 
         t.deleted(&key, &a);
-        assert!(
-            t.is_stale(&key, &[Arc::clone(&a)]),
+        assert_eq!(
+            t.view(&key, &[Arc::clone(&a)]),
+            CacheView::Stale,
             "own delete not cached yet"
         );
-        assert!(!t.is_stale(&key, &[]));
+        assert_eq!(t.view(&key, &[]), CacheView::Fresh);
 
         let c = tracked_slice("c", "20");
         t.wrote(&key, &c);
         t.observed_deletion(&c);
-        assert!(
-            !t.is_stale(&key, &[]),
+        assert_eq!(
+            t.view(&key, &[]),
+            CacheView::Fresh,
             "created then deleted before any sync"
         );
 
+        // F-133: a lost watch event never wedges the Service, and the retry
+        // limit is never taken as proof that the cache is current.
         t.wrote(&key, &tracked_slice("d", "30"));
         for _ in 0..MAX_STALE_SYNCS {
-            assert!(t.is_stale(&key, &[]));
+            assert_eq!(t.view(&key, &[]), CacheView::Stale);
         }
-        assert!(
-            !t.is_stale(&key, &[]),
-            "a lost watch event never wedges the Service"
+        assert_eq!(t.view(&key, &[]), CacheView::Unproven);
+        assert_eq!(
+            t.view(&key, &[]),
+            CacheView::Unproven,
+            "the write stays tracked until an authoritative list replaced the cache"
         );
+        // The listed slices replace it: the still-empty cache stays untrusted.
+        let d = tracked_slice("d", "31");
+        t.track_listed(&key, &[Arc::clone(&d)]);
+        assert_eq!(t.view(&key, &[]), CacheView::Stale);
+        assert_eq!(t.view(&key, &[Arc::clone(&d)]), CacheView::Fresh);
+        t.track_listed(&key, &[]);
+        assert_eq!(t.view(&key, &[]), CacheView::Fresh, "nothing listed");
 
         t.wrote(&key, &c);
         t.forget(&key);
-        assert!(!t.is_stale(&key, &[]), "a deleted Service drops its writes");
+        assert_eq!(
+            t.view(&key, &[]),
+            CacheView::Fresh,
+            "a deleted Service drops its writes"
+        );
     }
 
     #[test]
