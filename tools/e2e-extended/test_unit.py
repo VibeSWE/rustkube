@@ -207,6 +207,19 @@ class PinsTest(unittest.TestCase):
         self.assertIn(f"KT_SHA256={kt}", kind)
         self.assertIn(f"KUBECTL_SHA256={kubectl}", kind)
 
+    def test_both_two_node_paths_pass_num_nodes_2(self):
+        # F-178: with --num-nodes unset, upstream sets NumNodes only in ginkgo proc 1, so on procs 2..N
+        # node-count-gated specs skip ("Requires at least 2 nodes (not -1)"). Both the RustKube harness and
+        # the kind reference are exactly two nodes and must pass the same e2e.test flags.
+        with open(os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh")) as f:
+            rk = f.read()
+        with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
+            kind = f.read()
+        flags = "--allowed-not-ready-nodes=0 --num-nodes=2"
+        self.assertEqual(rk.count(flags + ' "${X[@]}"'), 1)  # before the opt-in extras, so they can override
+        self.assertEqual(kind.count(flags + " )"), 1)
+        self.assertIn("meta E2E_NUM_NODES 2", rk)
+
     def test_kind_script_refuses_an_empty_focus(self):
         # An empty ginkgo --focus selects all 3,206 specs (the first smoke run did exactly that).
         import subprocess
