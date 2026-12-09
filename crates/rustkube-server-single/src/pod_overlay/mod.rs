@@ -23,7 +23,7 @@
 //!
 //! In `auto` a peer on a directly connected subnet keeps the host-gw route;
 //! only off-link peers go through the overlay. `host-gw` removes every
-//! overlay entry and the device.
+//! overlay entry and the device ([`teardown`]).
 //!
 //! The device is only ever adopted by name and kind: a non-`vxlan` link of
 //! that name, or another `vxlan` device on the same VNI and port (K3s
@@ -40,6 +40,10 @@ use rk_cni::overlay::{
 
 use crate::config::Ipv4Cidr;
 use crate::node_network::HostRoute;
+
+mod kernel;
+
+pub use kernel::*;
 
 /// Default overlay device name.
 pub const DEFAULT_DEVICE: &str = "rk.vxlan";
