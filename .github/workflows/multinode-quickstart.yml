@@ -249,11 +249,13 @@ jobs:
           set -uo pipefail
           mkdir -p results
           R="$KIT/f104-proof-report.txt"
-          checks=$(grep -c '^CHECK ' "$R" 2>/dev/null); checks=${checks:-0}
-          fails=$(grep -c '^CHECK [^ ]* FAIL' "$R" 2>/dev/null); fails=${fails:-0}
+          # `grep -c` exits 1 on zero matches: under the step's `bash -e` a clean run (0 FAIL lines)
+          # would abort here, before META is written.
+          checks=$(grep -c '^CHECK ' "$R" 2>/dev/null || true); checks=${checks:-0}
+          fails=$(grep -c '^CHECK [^ ]* FAIL' "$R" 2>/dev/null || true); fails=${fails:-0}
           why=()
           grep -qE '^F104_PROOF_RESULT PASS fails=0( |$)' "$R" 2>/dev/null || why+=("F104_PROOF_RESULT not 'PASS fails=0'")
-          ct=$(grep -oE '^CHECKS total=[0-9]+ expected=[0-9]+$' "$R" 2>/dev/null | tail -n 1)
+          ct=$(grep -oE '^CHECKS total=[0-9]+ expected=[0-9]+$' "$R" 2>/dev/null | tail -n 1 || true)
           ct_total=$(echo "$ct" | sed -nE 's/^CHECKS total=([0-9]+) .*/\1/p'); ct_exp=$(echo "$ct" | sed -nE 's/.* expected=([0-9]+)$/\1/p')
           if [ -z "$ct" ]; then why+=("no 'CHECKS total=N expected=M' line")
           else
