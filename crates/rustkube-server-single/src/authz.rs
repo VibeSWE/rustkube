@@ -2180,7 +2180,8 @@ impl Drop for BootstrapActiveGuard<'_> {
 /// [`AuthorizerSet::external`], which never contains it. Even there it is
 /// active ONLY while a [`BootstrapActiveGuard`] is alive. Never grants
 /// `system:masters` or access to Pods, Secrets, or Nodes; ConfigMaps,
-/// Services and Deployments only by name for the CoreDNS add-on.
+/// Services and Deployments only by name for the CoreDNS add-on, plus
+/// `update` of the worker settings ConfigMap (F-156).
 struct BootstrapPhaseAuthorizer {
     gate: BootstrapPhaseGate,
 }
@@ -2207,7 +2208,13 @@ impl BootstrapPhaseAuthorizer {
             )
             && ((verb == "create" && res.name.is_empty())
                 || (matches!(verb, "create" | "get")
-                    && crate::coredns::is_addon_object(res.resource, res.name)))
+                    && crate::coredns::is_addon_object(res.resource, res.name))
+                // F-156: the worker settings are this server's (F-139):
+                // `node_config::ensure` rewrites a differing or legacy object
+                // at startup. Update of that one object only.
+                || (verb == "update"
+                    && res.resource == "configmaps"
+                    && res.name == crate::node_config::NAME))
         {
             return true;
         }
@@ -3847,6 +3854,9 @@ mod tests {
             ("get", "apps", "deployments", "coredns"),
             ("create", "", "services", ""),
             ("get", "", "services", "kube-dns"),
+            // F-156: a standalone restart rewrites the worker settings.
+            ("get", "", "configmaps", crate::node_config::NAME),
+            ("update", "", "configmaps", crate::node_config::NAME),
         ] {
             assert_eq!(
                 authz.decide(&mk(verb, group, resource, "kube-system", name)),
@@ -3860,6 +3870,28 @@ mod tests {
             mk("get", "", "configmaps", "kube-system", ""),
             mk("update", "", "configmaps", "kube-system", "coredns"),
             mk("update", "apps", "deployments", "kube-system", "coredns"),
+            mk("update", "", "configmaps", "kube-system", "other"),
+            mk(
+                "update",
+                "",
+                "configmaps",
+                "default",
+                crate::node_config::NAME,
+            ),
+            mk(
+                "patch",
+                "",
+                "configmaps",
+                "kube-system",
+                crate::node_config::NAME,
+            ),
+            mk(
+                "delete",
+                "",
+                "configmaps",
+                "kube-system",
+                crate::node_config::NAME,
+            ),
             mk("create", "", "secrets", "kube-system", ""),
             mk("create", "", "pods", "kube-system", ""),
         ] {

@@ -1285,6 +1285,72 @@ async fn node_config_is_published_and_readable_only_by_nodes() {
     server.shutdown().await.unwrap();
 }
 
+/// F-156: a standalone restart rewrites a persisted legacy node config
+/// (rc4 format: an un-normalized domain, no label) and republishes a changed
+/// `--cluster-domain` through the PRODUCTION bootstrap authorizer. Before
+/// the fix, startup failed with a 403 for `system:rk-bootstrap` updating the
+/// object (exit 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_config_is_rewritten_on_restart_from_legacy_data_or_changed_flags() {
+    use rustkube_server_single::node_config::{KEY_CLUSTER_DOMAIN, LABEL, NAME, NAMESPACE};
+
+    let dir = test_dir("nodecfg-restart");
+    let mut config = join_config(&dir, vec![TOKEN.to_owned()]);
+    "k8s.example".clone_into(&mut config.cluster_domain);
+    let scope = || NamespaceScope::Namespaced(NAMESPACE.to_owned());
+    let published = |server: &ServerHandle| {
+        let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+        async move {
+            admin
+                .get_typed::<Kube<ConfigMap>>(&ctx(), scope(), NAME, &GetOptions::default())
+                .await
+                .unwrap()
+        }
+    };
+    let domain = |cm: &Kube<ConfigMap>| {
+        cm.0.data
+            .as_ref()
+            .and_then(|d| d.get(KEY_CLUSTER_DOMAIN))
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    // 1. First start publishes; the object is then put back in rc4 format.
+    let server = Box::pin(SingleNodeServer::start(config.clone()))
+        .await
+        .unwrap();
+    let mut cm = published(&server).await;
+    assert_eq!(domain(&cm), "k8s.example");
+    cm.0.data
+        .get_or_insert_with(BTreeMap::new)
+        .insert(KEY_CLUSTER_DOMAIN.to_owned(), "K8s.Example.".to_owned());
+    cm.0.metadata.labels = None;
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    admin
+        .update_typed(&ctx(), &cm, &UpdateOptions::default())
+        .await
+        .unwrap();
+    server.shutdown().await.unwrap();
+
+    // 2. Unchanged flags on the legacy object: normalized and relabelled.
+    let server = Box::pin(SingleNodeServer::start(config.clone()))
+        .await
+        .expect("restart on a legacy node config");
+    let cm = published(&server).await;
+    assert_eq!(domain(&cm), "k8s.example");
+    let label = cm.0.metadata.labels.as_ref().and_then(|l| l.get(LABEL.0));
+    assert_eq!(label.map(String::as_str), Some(LABEL.1));
+    server.shutdown().await.unwrap();
+
+    // 3. A changed --cluster-domain is republished.
+    "rk.test".clone_into(&mut config.cluster_domain);
+    let server = Box::pin(SingleNodeServer::start(config))
+        .await
+        .expect("restart with a changed cluster domain");
+    assert_eq!(domain(&published(&server).await), "rk.test");
+    server.shutdown().await.unwrap();
+}
+
 async fn operator_issued(
     admin: &RemoteClient,
     name: &str,
