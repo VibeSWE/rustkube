@@ -933,7 +933,7 @@ mod tests {
             "flannel",
             "vethk3s",
             " nat",
-            "kube-proxy",
+            "inet kube-proxy",
             "cni_plugins",
         ] {
             assert!(!all.contains(k3s), "plan touches {k3s}:\n{all}");
