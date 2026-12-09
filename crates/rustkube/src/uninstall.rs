@@ -15,7 +15,10 @@
 //!    rescan: whatever a fresh plan would still remove is reported as left
 //!    behind and the exit code is `1`.
 //!
-//! Order: stop + disable the units → stop stray `rustkube` processes →
+//! Order: stop + disable the units → stop every process still running the
+//! binary (a detach-adopt server's unit stop leaves its anchor / rt and pods
+//! running: this is uninstall's `--stop-runtime-on-exit`-equivalent full
+//! stop) →
 //! `cgroup.kill` the runtime cgroups (every pod and container) → CNI `DEL`
 //! of every attachment RustKube's journals record (veth, IPAM lease,
 //! iptables masquerade / hostport rules, by the plugins themselves) → unmount
@@ -311,6 +314,9 @@ impl Step {
     pub fn target(&self) -> String {
         match self {
             Self::StopUnit(u) | Self::DisableUnit(u) | Self::DeleteLink(u) => u.clone(),
+            Self::StopProcesses { exe, pids } if pids.is_empty() => {
+                format!("{} (any left after the unit stop)", exe.display())
+            }
             Self::StopProcesses { exe, pids } => {
                 let pids: Vec<String> = pids.iter().map(u32::to_string).collect();
                 format!("{} (pids {})", exe.display(), pids.join(","))
@@ -433,7 +439,13 @@ fn plan_units_and_processes(layout: &Layout, scan: &Scan, p: &mut Plan) {
             p.steps.push(Step::DisableUnit(unit.to_owned()));
         }
     }
-    if !scan.stray_pids.is_empty() {
+    // The full stop (`--stop-runtime-on-exit` semantics): a unit stop of a
+    // detach-adopt binary (`KillMode=process`) leaves the anchor / rt (and
+    // with them every pod) running, so whatever still runs this executable
+    // after the unit stops is stopped here, then the cgroup kill below takes
+    // every pod. With `KillMode=control-group` this finds nothing.
+    let stops_a_unit = p.steps.iter().any(|s| matches!(s, Step::StopUnit(_)));
+    if stops_a_unit || !scan.stray_pids.is_empty() {
         p.steps.push(Step::StopProcesses {
             exe: layout.bin.clone(),
             pids: scan.stray_pids.clone(),
@@ -897,6 +909,7 @@ mod tests {
             [
                 "stop-unit rustkube.service".to_owned(),
                 "disable-unit rustkube.service".to_owned(),
+                "stop-processes /usr/local/bin/rustkube (any left after the unit stop)".to_owned(),
                 "kill-cgroup /sys/fs/cgroup/rustkube".to_owned(),
                 format!("cni-del rustkube/{cid}/eth0 (/var/lib/rustkube/cni/results)"),
                 // Deepest first; the stacked layer twice; the data dir's own
@@ -1058,6 +1071,8 @@ mod tests {
         let p = plan(&Layout::defaults(), &Scan::default(), Options::default());
         assert!(p.steps.is_empty());
         assert!(render_plan(&p).contains("not installed"));
+        // No unit and no process: no stop-processes step either.
+        assert!(!rendered(&p).iter().any(|s| s.starts_with("stop-processes")));
         // Housekeeping alone is never "left behind".
         assert!(Step::DaemonReload.is_housekeeping());
         assert!(!Step::RemoveFile(pb("/x")).is_housekeeping());
