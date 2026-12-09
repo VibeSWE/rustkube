@@ -4937,27 +4937,28 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
     eventually("node-a Ready", WAIT, || node_ready(&admin, "node-a")).await;
 
     // The worker's default network, as `rustkube agent` runs it.
+    let net_cfg = |data: &Path| NodeNetworkConfig {
+        node_name: "node-a".to_owned(),
+        data_dir: data.to_path_buf(),
+        conflist: ConflistMode::Follow,
+        routes: false,
+        masquerade: Masquerade::Off,
+        // F-141: the conflist is written only for one node block of
+        // the trusted policy (the server's default 10.244.0.0/16, /24).
+        pod_network: Some(
+            rustkube_server_single::node_ipam::NodeCidrPolicy::new(
+                "10.244.0.0/16".parse().unwrap(),
+                24,
+            )
+            .unwrap(),
+        ),
+        component: "rustkube-agent",
+    };
     let data = dir.join("node-a-net");
     let net = ShutdownController::new();
     let task = tokio::spawn(Box::pin(run_node_network(
         a.client().clone(),
-        NodeNetworkConfig {
-            node_name: "node-a".to_owned(),
-            data_dir: data.clone(),
-            conflist: ConflistMode::Follow,
-            routes: false,
-            masquerade: Masquerade::Off,
-            // F-141: the conflist is written only for one node block of
-            // the trusted policy (the server's default 10.244.0.0/16, /24).
-            pod_network: Some(
-                rustkube_server_single::node_ipam::NodeCidrPolicy::new(
-                    "10.244.0.0/16".parse().unwrap(),
-                    24,
-                )
-                .unwrap(),
-            ),
-            component: "rustkube-agent",
-        },
+        net_cfg(&data),
         net.signal(),
     )));
     let conflist = data.join("cni/net.d/10-rustkube.conflist");
@@ -5022,6 +5023,24 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
         Some("10.244.2.0/24")
     );
 
+    // F-158: a network pass that finds its Node deleted (an empty range)
+    // quiesces too; before F-158 it skipped the pass and the stale
+    // conflist kept handing out node-a's block. (Its own task over the
+    // admin client outlives node-a's agent.)
+    let data2 = dir.join("node-a-net2");
+    let conflist2 = data2.join("cni/net.d/10-rustkube.conflist");
+    let net2 = ShutdownController::new();
+    let task2 = tokio::spawn(Box::pin(run_node_network(
+        admin.clone(),
+        net_cfg(&data2),
+        net2.signal(),
+    )));
+    eventually("node-a conflist (second network task)", WAIT, || {
+        let p = conflist2.clone();
+        async move { p.exists().then_some(()) }
+    })
+    .await;
+
     // No reuse while node-a exists; its block is free once it is deleted.
     assert!(a.shutdown().await.is_none());
     admin
@@ -5040,6 +5059,13 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
             .then_some(())
     })
     .await;
+    eventually("node-a quiesced once its Node was deleted", WAIT, || {
+        let p = conflist2.clone();
+        async move { (!p.exists()).then_some(()) }
+    })
+    .await;
+    net2.shutdown();
+    task2.await.unwrap();
     let mut cfg_c = agent_config(&url, &ca, "node-c", &dir, "unused", 0.7);
     cfg_c.pod_cidr = None;
     let c = Box::pin(start_agent(cfg_c)).await.unwrap();
