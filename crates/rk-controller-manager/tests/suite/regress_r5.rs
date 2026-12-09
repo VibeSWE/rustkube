@@ -298,6 +298,13 @@ async fn r5_p2_8_orphaning_owner_on_retired_version_is_released() {
     .await;
     let hits = server.unserved_hits.load(Ordering::SeqCst);
     server.fail_version_reads("example.com", "v1", "widgets");
+    // F-176: the GC addresses a node through its NEWEST observation. Were
+    // the deletion delivered through `v2` first, the orphan worker would
+    // (correctly) read and release the owner through `v2` and the `v1` 404
+    // this test is about would never happen (the wait below then timed out
+    // at 20 s on a loaded runner). Holding `v2`'s watch makes `v1` observe
+    // the deletion first, deterministically.
+    server.hold_version_watch_events("example.com", "v2", "widgets");
     delete_widget(&server, "v2", ns, "w", "Orphan").await;
     // The orphan worker reads the owner through retired `v1` (404) BEFORE
     // the v1 monitor notices the retirement.
@@ -305,6 +312,7 @@ async fn r5_p2_8_orphaning_owner_on_retired_version_is_released() {
         server.unserved_hits.load(Ordering::SeqCst) > hits
     })
     .await;
+    server.release_version_watch_events("example.com", "widgets");
     tokio::time::sleep(Duration::from_millis(300)).await;
     server.unserve_version("example.com", "v1", "widgets");
     eventually(&server, ns, "orphaning owner released", || {
