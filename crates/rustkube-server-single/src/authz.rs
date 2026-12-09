@@ -3307,13 +3307,13 @@ impl ApiserverAuthorizer for DefaultServiceCidrReconcilerAuthorizer {
     }
 }
 
-/// Narrowly scoped internal authorizer for the HA Lease-takeover reconciler of
-/// the apiserver's own `default/kubernetes` Service endpoints
-/// ([`crate::bootstrap::reconcile_kubernetes_service_endpoints`]).
+/// Narrowly scoped internal authorizer for the apiserver's own
+/// `default/kubernetes` Service and backends: the HA Lease-term Service
+/// reconciler ([`crate::bootstrap::reconcile_kubernetes_service`]) and every
+/// HA voter's lease endpoint reconciler ([`crate::apiserver_leases`]).
 ///
-/// Wired ONLY into the private in-process loopback the active
-/// `kube-controller-manager` Lease holder uses (wrapped in a Lease-term fence)
-/// — never into [`AuthorizerSet::external`], any HTTPS listener, or
+/// Wired ONLY into those private in-process loopbacks (the term's is wrapped
+/// in a Lease-term fence) — never into [`AuthorizerSet::external`], any HTTPS listener, or
 /// [`crate::ServerHandle`]. Grants `system:rk-bootstrap` EXCLUSIVELY:
 /// `get`/`create`/`update` on core `services` and `endpoints` named
 /// `default/kubernetes`, and `get`/`create`/`update`/`delete` on
