@@ -132,6 +132,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 pub mod cluster_settings;
+pub mod control;
 pub mod default_network;
 pub mod kubelet_endpoint;
 pub mod node_ip;
