@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import gzip
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -20,6 +21,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -82,7 +84,8 @@ class RcFixture(unittest.TestCase):
         subprocess.run(g + ["commit", "-q", "-m", "lock"], check=True, env=env)
         return subprocess.run(g + ["rev-parse", "HEAD"], check=True, env=env, capture_output=True, text=True).stdout.strip()
 
-    def make_rc(self, *, names: tuple[str, ...] = RC_BINARIES, rc_id: str = "rc9") -> pathlib.Path:
+    def make_rc(self, *, names: tuple[str, ...] = RC_BINARIES, rc_id: str = "rc9",
+                aliases: tuple[str, ...] | None = None) -> pathlib.Path:
         rc_dir = self.tmp / "rk-rc" / rc_id
         (rc_dir / "bin").mkdir(parents=True)
         bins = {}
@@ -96,6 +99,10 @@ class RcFixture(unittest.TestCase):
                     "created_at": "2026-12-08T00:00:00Z", "builder": "colab", "profile": "release",
                     "cargo_profile": {"lto": "fat", "codegen_units": 1}, "binaries": bins,
                     "results_file": "results.jsonl"}
+        if aliases is not None:  # multicall RC (rc.py stage layout: `<alias> -> rustkube` next to the exe)
+            manifest["multicall_aliases"] = list(aliases)
+            for a in aliases:
+                os.symlink("rustkube", rc_dir / "bin" / a)
         (rc_dir / "manifest.json").write_text(json.dumps(manifest))
         (rc_dir / "results.jsonl").write_text("")
         return rc_dir / "manifest.json"
@@ -104,7 +111,7 @@ class RcFixture(unittest.TestCase):
         return json.loads(self.rc.read_text())
 
     def sha(self, name: str) -> str:
-        return self.manifest()["binaries"][name]["sha256"]
+        return pk.rc_sha256(self.manifest(), name)
 
     def run_pk(self, *argv: str) -> tuple[int, dict]:
         out, err = io.StringIO(), io.StringIO()
@@ -138,20 +145,37 @@ class RcFixture(unittest.TestCase):
         p.write_text(json.dumps(rep))
         return p
 
-    def measurement(self, **over) -> pathlib.Path:
-        node = {"pss_mib": 60.0, "bpf_maps_mib": 1.0, "idle_wakeups_per_s": 2.0, "sched_yield": 0}
-        doc = {"schema": pk.MEASUREMENT_SCHEMA, "commit": self.commit,
-               "binaries": {"rustkube-server-single": self.sha("rustkube-server-single")},
-               "nodes": [{"node": f"n{i}", **node} for i in range(3)], "captured_at": "2026-12-08T00:00:00Z"}
+    @staticmethod
+    def m3_node(name: str, wk: float = 2.0, **over) -> dict:
+        return {"node": name, "pss_mib": 60.0, "bpf_maps_mib": 1.0, "idle_wakeups_per_s": wk, "sched_yield": 0,
+                "bpf": {"bytes": 1 << 20, "method": "method c (no working bpftool): /proc/<pid>/fdinfo memlock ..."},
+                "wakeup_breakdown": {"per_process_per_s": {"voter": wk * 0.75, "agent": wk * 0.25},
+                                     "top_threads_per_s": [["voter/raft", wk / 2]]}, **over}
+
+    def measurement(self, system: str = "rustkube", **over) -> pathlib.Path:
+        rk = system == "rustkube"
+        doc = {"schema": pk.MEASUREMENT_SCHEMA, "target": system, "commit": self.commit if rk else None,
+               "k3s_version": None if rk else "v1.37.2+k3s1",
+               "binaries": {"rustkube-server-single": self.sha("rustkube-server-single")} if rk else {"k3s": "c" * 64},
+               "venue": {"vm_type": "large", "cpu_model": "AMD EPYC 7B13", "vcpus": 8, "kernel": "7.0.0-1018-gcp",
+                         "mem_total_bytes": 1 << 34, "os": "Ubuntu 24.04", "arch": "x86_64", "dmi_product": None},
+               "workload": {"pods_per_node": 10, "settle_s": 60, "idle_window_s": 60, "workload_stopped": True},
+               "scope": "voter + agent" if rk else "k3s server", "bpftool": {"available": False},
+               "nodes": [self.m3_node(f"rkn{i}", 2.0 if rk else 200.0) for i in (1, 2, 3)],
+               "captured_at": "2026-12-08T00:00:00Z", "method": "venue"}
         doc.update(over)
         p = pathlib.Path(tempfile.mkstemp(prefix="m3-", suffix=".json", dir=self.tmp)[1])
         p.write_text(json.dumps(doc))
         return p
 
-    def emit(self, cmd: str, flag: str, src: pathlib.Path) -> tuple[int, dict, pathlib.Path]:
+    def emit(self, cmd: str, flag: str, src: pathlib.Path, *extra: str) -> tuple[int, dict, pathlib.Path]:
         out = self.tmp / f"{cmd}-{src.name}.evidence.json"
-        code, summary = self.run_pk(cmd, "--rc", str(self.rc), flag, str(src), "--out", str(out))
+        code, summary = self.run_pk(cmd, "--rc", str(self.rc), flag, str(src), *extra, "--out", str(out))
         return code, summary, out
+
+    def three(self, rk: dict | None = None, k3s: dict | None = None) -> tuple[int, dict, pathlib.Path]:
+        return self.emit("three-node", "--measurement", self.measurement(**(rk or {})),
+                         "--baseline-measurement", str(self.measurement("k3s", **(k3s or {}))))
 
 
 class PackageTests(RcFixture):
@@ -159,10 +183,11 @@ class PackageTests(RcFixture):
         code, summary = self.package()
         self.assertEqual(code, 0, summary)
         ev = {}
-        for cmd, flag, src in (("conformance", "--run-dir", self.conformance_run()),
-                               ("chaos", "--report", self.chaos_report()),
-                               ("three-node", "--measurement", self.measurement())):
-            c, s, out = self.emit(cmd, flag, src)
+        for cmd, flag, src, extra in (("conformance", "--run-dir", self.conformance_run(), ()),
+                                      ("chaos", "--report", self.chaos_report(), ()),
+                                      ("three-node", "--measurement", self.measurement(),
+                                       ("--baseline-measurement", str(self.measurement("k3s"))))):
+            c, s, out = self.emit(cmd, flag, src, *extra)
             self.assertEqual((c, s["result"], s["artifact_digest"]), (0, "pass", summary["artifact_digest"]), s)
             ev[cmd] = out
         report = self.tmp / "report.json"
@@ -318,31 +343,177 @@ class EvidenceTests(RcFixture):
                 self.assertFalse(out.exists())
 
     def test_three_node_pass_and_budget_fail(self) -> None:
-        code, s, out = self.emit("three-node", "--measurement", self.measurement())
+        code, s, out = self.three()
         doc = self.doc(out)
         self.assertEqual((code, doc["result"], len(doc["nodes"])), (0, "pass", 3))
         self.assertEqual(qa.verify_evidence("three-node-efficiency", doc, pk.artifact_digest(self.manifest())), [])
-        hot = [{"node": f"n{i}", "pss_mib": 150.0, "bpf_maps_mib": 1.0, "idle_wakeups_per_s": 2.0, "sched_yield": 0}
-               for i in range(3)]
-        code, s, out = self.emit("three-node", "--measurement", self.measurement(nodes=hot))
+        n0 = doc["nodes"][0]
+        self.assertEqual((n0["node"], n0["k3s_node"], n0["idle_wakeups_per_s"], n0["k3s_idle_wakeups_per_s"]),
+                         ("rkn1", "rkn1", 2.0, 200.0))
+        self.assertEqual(n0["wakeup_breakdown"]["per_process_per_s"], {"voter": 1.5, "agent": 0.5})
+        self.assertEqual(n0["k3s_wakeup_breakdown"]["per_process_per_s"], {"voter": 150.0, "agent": 50.0})
+        self.assertTrue(n0["bpf_method"].startswith("method c"))
+        self.assertEqual(doc["notes"], [qa.IDLE_WAKEUPS_RULING])
+        self.assertIn("F-095 ruling 2026-12-09: rc2 hard gate RK<=K3s same-scope; <6/s ADR goal tracked post-rc2",
+                      doc["notes"])
+        self.assertEqual(set(doc["sources"]), {"measurement", "baseline_measurement"})
+        self.assertEqual((doc["idle_wakeups_gate"]["adr_goal_6_per_s_met"], doc["idle_wakeups_gate"]["adr_goal_blocks"]),
+                         (True, False))
+        hot = [self.m3_node(f"rkn{i}", pss_mib=150.0) for i in (1, 2, 3)]
+        code, s, out = self.three(rk={"nodes": hot})
         doc = self.doc(out)
         self.assertEqual((code, doc["result"]), (1, "fail"))
         self.assertTrue(doc["budget_problems"])
 
+    def test_three_node_rk_above_k3s_fails_and_adr_goal_never_blocks(self) -> None:
+        nodes = [self.m3_node("rkn1", 177.0), self.m3_node("rkn2", 201.0), self.m3_node("rkn3", 2.0)]
+        code, s, out = self.three(rk={"nodes": nodes})
+        doc = self.doc(out)
+        self.assertEqual((code, doc["result"]), (1, "fail"))
+        self.assertEqual(len(doc["budget_problems"]), 1)
+        self.assertIn("node 1 idle wakeups 201.0/s > same-venue K3s 200.0/s", doc["budget_problems"][0])
+        # Above the ADR-024 6/s goal but <= K3s on every node: pass, the goal is only reported.
+        code, s, out = self.three(rk={"nodes": [self.m3_node(f"rkn{i}", 177.0) for i in (1, 2, 3)]})
+        doc = self.doc(out)
+        self.assertEqual((code, doc["result"], doc["idle_wakeups_gate"]["adr_goal_6_per_s_met"]), (0, "pass", False))
+        self.assertEqual([n["adr_goal_6_per_s_met"] for n in doc["nodes"]], [False] * 3)
+
+    def test_three_node_pairs_by_sorted_node_name(self) -> None:
+        rk = [self.m3_node("rkn3", 3.0), self.m3_node("rkn1", 1.0), self.m3_node("rkn2", 2.0)]
+        k3s = [self.m3_node("rkn2", 20.0), self.m3_node("rkn3", 30.0), self.m3_node("rkn1", 10.0)]
+        code, s, out = self.three(rk={"nodes": rk}, k3s={"nodes": k3s})
+        doc = self.doc(out)
+        self.assertEqual(code, 0, doc.get("budget_problems"))
+        self.assertEqual([(n["node"], n["idle_wakeups_per_s"], n["k3s_node"], n["k3s_idle_wakeups_per_s"]) for n in doc["nodes"]],
+                         [("rkn1", 1.0, "rkn1", 10.0), ("rkn2", 2.0, "rkn2", 20.0), ("rkn3", 3.0, "rkn3", 30.0)])
+
     def test_three_node_unbound_or_malformed_is_refused(self) -> None:
-        node = {"pss_mib": 60.0, "bpf_maps_mib": 1.0, "idle_wakeups_per_s": 2.0, "sched_yield": 0}
-        three = [{"node": f"n{i}", **node} for i in range(3)]
+        three = [self.m3_node(f"n{i}") for i in range(3)]
+        not_measured = {**three[0], "bpf": {"method": "bpftool unavailable on the VM: bpf_maps_mib reported as 0 (NOT measured)"}}
         for over in ({"commit": "f" * 40}, {"binaries": {"rustkube-server-single": "0" * 64}},
                      {"binaries": {"rustkube-rt": self.sha("rustkube-rt")}},
                      {"binaries": {"rustkube-server-single": self.sha("rustkube-server-single"), "nope": "0" * 64}},
-                     {"schema": "x/v1"}, {"nodes": three[:2]}, {"nodes": three + three[:1]},
+                     {"schema": "rustkube.three-node-measurement/v1"}, {"target": "k3s"},
+                     {"nodes": three[:2]}, {"nodes": three + three[:1]},
                      {"nodes": [three[0]] * 3}, {"nodes": [{**three[0], "pss_mib": -1}, *three[1:]]},
                      {"nodes": [{**three[0], "sched_yield": 0.5}, *three[1:]]},
-                     {"nodes": [{"pss_mib": 1}, *three[1:]]}):
+                     {"nodes": [{"pss_mib": 1}, *three[1:]]},
+                     {"nodes": [not_measured, *three[1:]]},
+                     {"nodes": [{**three[0], "bpf": None}, *three[1:]]},
+                     {"nodes": [{**three[0], "wakeup_breakdown": None}, *three[1:]]}):
             with self.subTest(over=str(over)[:60]):
-                code, err, out = self.emit("three-node", "--measurement", self.measurement(**over))
+                code, err, out = self.three(rk=over)
                 self.assertEqual(code, 2, err)
                 self.assertFalse(out.exists())
+
+    def test_three_node_baseline_from_another_venue_or_workload_is_refused(self) -> None:
+        base = json.loads(self.measurement("k3s").read_text())
+        venue, wl = base["venue"], base["workload"]
+        for over in ({"target": "rustkube"}, {"schema": "rustkube.three-node-measurement/v1"},
+                     {"venue": {**venue, "vm_type": "xlarge"}}, {"venue": {**venue, "cpu_model": "Intel Xeon"}},
+                     {"venue": {**venue, "vcpus": 16}}, {"venue": {**venue, "kernel": "6.8.0-1015-gcp"}},
+                     {"venue": None},
+                     {"workload": {**wl, "pods_per_node": 20}}, {"workload": {**wl, "idle_window_s": 120}},
+                     {"workload": {**wl, "settle_s": 30}}, {"workload": {**wl, "workload_stopped": False}},
+                     {"binaries": {}}, {"binaries": {"k3s": "xyz"}},
+                     {"nodes": [self.m3_node("rkn1", 200.0)] * 3},
+                     {"nodes": [{**self.m3_node("rkn1", 200.0), "bpf": {"method": "NOT measured"}},
+                                self.m3_node("rkn2", 200.0), self.m3_node("rkn3", 200.0)]}):
+            with self.subTest(over=str(over)[:60]):
+                code, err, out = self.three(k3s=over)
+                self.assertEqual(code, 2, err)
+                self.assertFalse(out.exists())
+        # The same workload mismatch on the RustKube side is refused too (it is a pairwise check).
+        code, err, out = self.three(rk={"workload": {**wl, "workload_stopped": False}})
+        self.assertEqual(code, 2, err)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):  # baseline is required
+            pk.main(["three-node", "--rc", str(self.rc), "--measurement", str(self.measurement()),
+                     "--out", str(self.tmp / "x.json")])
+
+
+MULTICALL_BINARIES = ("rustkube", "rk-shadow-mirror")
+
+
+class MulticallPackageTests(RcFixture):
+    """Multicall RC: ONE rustkube exe + alias symlinks; aliases never in SHA256SUMS; evidence binds via the alias."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.rc = self.make_rc(names=MULTICALL_BINARIES, rc_id="rc10", aliases=qa.MULTICALL_ALIASES)
+
+    def qualify(self, *args: str) -> tuple[int, dict]:
+        # The REAL rc hook from the repo (mutation copies of qualify_artifact.py live outside tools/).
+        spec = importlib.util.spec_from_file_location("rk_rc_hook_t", pk.REPO_ROOT / "tools" / "release-candidate" / "hook.py")
+        hook = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hook)  # type: ignore[union-attr]
+        report = self.tmp / "report.json"
+        with mock.patch.object(qa, "_load_rc_hook", return_value=hook):
+            rc = qa.main([*args, "--rc", str(self.rc), "--report-out", str(report)], runner=tu.version_runner(),
+                         smoke_runner=pass_smoke)
+        return rc, json.loads(report.read_text())
+
+    def test_multicall_end_to_end_package_evidence_and_qualify(self) -> None:
+        code, summary = self.package()
+        self.assertEqual(code, 0, summary)
+        self.assertEqual(summary["multicall_aliases"], sorted(qa.MULTICALL_ALIASES))
+        with tarfile.open(summary["tarball"]) as tf:
+            members = {m.name.split("/", 1)[1]: m for m in tf.getmembers() if "/" in m.name}
+        self.assertEqual(sorted(n for n, m in members.items() if m.isreg()), ["SHA256SUMS", "rk-shadow-mirror", "rustkube"])
+        self.assertEqual({n: m.linkname for n, m in members.items() if m.issym()},
+                         {a: "rustkube" for a in qa.MULTICALL_ALIASES})
+        sums = (self.tmp / "out" / "SHA256SUMS").read_text()
+        self.assertEqual(sorted(qa.parse_manifest(sums)), ["rk-shadow-mirror", "rustkube"])  # no alias entries
+        self.assertEqual(summary["artifact_digest"], hashlib.sha256(sums.encode()).hexdigest())
+        ev = {}
+        for cmd, flag, src, extra in (("conformance", "--run-dir", self.conformance_run(), ()),
+                                      ("chaos", "--report", self.chaos_report(), ()),
+                                      ("three-node", "--measurement", self.measurement(),
+                                       ("--baseline-measurement", str(self.measurement("k3s"))))):
+            c, s, out = self.emit(cmd, flag, src, *extra)
+            self.assertEqual((c, s["result"]), (0, "pass"), s)
+            ev[cmd] = out
+        rc, rep = self.qualify("--tarball", summary["tarball"], "--sbom", summary["sbom"],
+                               "--conformance-evidence", str(ev["conformance"]), "--chaos-evidence", str(ev["chaos"]),
+                               "--three-node-evidence", str(ev["three-node"]))
+        self.assertEqual((rc, rep["verdict"], rep["counts_for_gate"], rep["layout"]), (0, "PASS", True, "multicall"),
+                         rep["failures"])
+        self.assertEqual(rep["rc"]["multicall_aliases"], list(qa.MULTICALL_ALIASES))
+        self.assertEqual(rep["gates"]["inventory"]["budgets"]["agent"]["status"], "not-applicable")
+        self.assertEqual(rep["gates"]["smoke"]["role_memory"]["rt"]["measured"], False)
+        # The chaos report must have run the server alias, i.e. the rustkube exe itself.
+        self.assertEqual(self.sha("rustkube-server-single"), self.sha("rustkube"))
+        bad = self.chaos_report(binary={"path": "/x", "sha256": self.sha("rk-shadow-mirror")})
+        self.assertEqual(self.emit("chaos", "--report", bad)[0], 2)
+
+    def test_undeclared_alias_with_rc_fails(self) -> None:
+        self.rc = self.make_rc(names=MULTICALL_BINARIES, rc_id="rc11", aliases=("rustkube-server-single",))
+        bin_dir = self.rc.parent / "bin"
+        os.symlink("rustkube", bin_dir / "rustkube-rt")  # present, but the manifest does not declare it
+        rc, rep = self.qualify("--bin-dir", str(bin_dir), "--no-smoke")
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+        self.assertIn(("alias-undeclared", "rustkube-rt"), {(f["code"], f["binary"]) for f in rep["failures"]})
+
+    def test_multicall_manifest_missing_rustkube_is_refused(self) -> None:
+        m = self.manifest()
+        m["binaries"].pop("rustkube")
+        self.rc.write_text(json.dumps(m))
+        code, err = self.package()
+        self.assertEqual(code, 2, err)
+        self.assertFalse((self.tmp / "out").exists())
+        rc, rep = self.qualify("--bin-dir", str(self.rc.parent / "bin"), "--no-smoke")
+        self.assertEqual((rc, rep["verdict"]), (1, "FAIL"))
+        self.assertIn("rc-mismatch", {f["code"] for f in rep["failures"]})
+
+    def test_aliases_without_the_exe_are_refused(self) -> None:
+        with self.assertRaises(pk.PackageError):
+            pk.build_tarball("rc10", {"rk-shadow-mirror": b"x"}, 0, ["rustkube-rt"])
+
+    def test_pre_multicall_tarball_has_no_links(self) -> None:
+        self.rc = self.make_rc(rc_id="rc1")  # rc1-style: 5 separate binaries + rk-shadow-mirror
+        code, summary = self.package("out1")
+        self.assertEqual((code, summary["multicall_aliases"]), (0, []))
+        with tarfile.open(summary["tarball"]) as tf:
+            self.assertFalse(any(m.issym() or m.islnk() for m in tf.getmembers()))
 
 
 if __name__ == "__main__":
