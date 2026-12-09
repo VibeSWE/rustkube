@@ -2537,18 +2537,77 @@ fn detach_decision(
     }
 }
 
-/// Creates the kubelet-owned directory `dir` (and missing parents) with an
-/// explicit `0755`, never the inherited default `0777 & !umask`: under a
-/// permissive umask such as `002` (a rootless or developer kubelet) plain
-/// `create_dir_all` makes them group-writable, and the kubelet-private walk
-/// ([`crate::runtime::check_private_path`]) then rightly refuses every path
-/// beneath them (e.g. termination-message files).
+/// Mode of the kubelet's shared (traversable) directories: the pods root,
+/// pod directories and their `volumes` / plugin subtrees. Private ones are
+/// `0700` ([`crate::runtime::PrivateDir`]).
+pub(crate) const KUBELET_DIR_MODE: u32 = 0o755;
+
+/// Gives a directory THIS call just created its exact `mode` through the
+/// descriptor opened on it: `mkdir` applies the process umask, so `0755`
+/// would come out `0775` under `0002` (group-writable: the kubelet-private
+/// walk then refuses every path beneath it), `0750` under `0027` or `0700`
+/// under `0077` (workloads lose traversal). The directory is created with
+/// `mode` first, so it never carries more than `mode` in between; a
+/// pre-existing directory (EEXIST) is never re-moded.
+fn set_created_dir_mode(
+    fd: impl rk_mount::rustix::fd::AsFd,
+    mode: u32,
+) -> rk_mount::rustix::io::Result<()> {
+    rk_mount::rustix::fs::fchmod(fd, rk_mount::rustix::fs::Mode::from_raw_mode(mode))
+}
+
+/// Creates the kubelet-owned directory `dir` and its missing parents, each
+/// newly created one with exactly [`KUBELET_DIR_MODE`] whatever the process
+/// umask ([`set_created_dir_mode`]). The existing prefix is resolved like
+/// `create_dir_all` does; every new component is then made `mkdirat` +
+/// `openat(O_NOFOLLOW)` relative to its parent's descriptor. Existing
+/// directories keep their mode.
 pub(crate) fn create_kubelet_dirs(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(dir)
+    use rk_mount::rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+    use rk_mount::rustix::io::Errno;
+    let mut missing = Vec::new();
+    let mut existing = dir;
+    loop {
+        match std::fs::metadata(existing) {
+            Ok(m) if m.is_dir() => break,
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} is not a directory", existing.display()),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
+                    return Err(e);
+                };
+                missing.push(name);
+                existing = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut cur = openat(CWD, existing, dir_flags, Mode::empty())?;
+    for name in missing.iter().rev() {
+        let created = match mkdirat(&cur, *name, Mode::from_raw_mode(KUBELET_DIR_MODE)) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
+            Err(e) => return Err(e.into()),
+        };
+        let next = openat(&cur, *name, dir_flags | OFlags::NOFOLLOW, Mode::empty())?;
+        if created {
+            set_created_dir_mode(&next, KUBELET_DIR_MODE)?;
+        }
+        cur = next;
+    }
+    Ok(())
 }
 
 /// The configured pods root (the trust anchor every pod directory is
@@ -2590,9 +2649,10 @@ fn child_dir(
     use rk_mount::rustix::io::Errno;
     rk_projected::validate_volume_name(name)
         .map_err(|e| err(ErrorKind::Volume, format!("directory {name:?}: {e}")))?;
+    let mut created = None;
     if let Some(mode) = create {
         match mkdirat(parent, name, Mode::from_raw_mode(mode)) {
-            Ok(()) => {}
+            Ok(()) => created = Some(mode),
             Err(e) if e == Errno::EXIST => {}
             Err(e) => {
                 return Err(err(ErrorKind::Volume, format!("mkdir {name}: {e}")));
@@ -2607,7 +2667,13 @@ fn child_dir(
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC
     };
     match openat(parent, name, flags, Mode::empty()) {
-        Ok(fd) => Ok(Some(std::fs::File::from(fd))),
+        Ok(fd) => {
+            if let Some(mode) = created {
+                set_created_dir_mode(&fd, mode)
+                    .map_err(|e| err(ErrorKind::Volume, format!("chmod {name}: {e}")))?;
+            }
+            Ok(Some(std::fs::File::from(fd)))
+        }
         Err(e) if e == Errno::NOENT && create.is_none() => Ok(None),
         Err(e) => Err(err(ErrorKind::Volume, format!("open {name}: {e}"))),
     }
@@ -3726,14 +3792,19 @@ impl VolumeManager for HostVolumeManager {
         let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let pods = openat(CWD, &self.pods_dir, dir_flags, Mode::empty())
             .map_err(|e| vol_err("open pods dir for", &e))?;
-        match mkdirat(&pods, pod_uid, Mode::from_raw_mode(0o755)) {
-            Ok(()) | Err(Errno::EXIST) => {}
+        let created = match mkdirat(&pods, pod_uid, Mode::from_raw_mode(KUBELET_DIR_MODE)) {
+            Ok(()) => true,
+            Err(Errno::EXIST) => false,
             Err(e) => return Err(vol_err("mkdir pod dir for", &e)),
-        }
+        };
         let pod_dir = std::fs::File::from(
             openat(&pods, pod_uid, dir_flags, Mode::empty())
                 .map_err(|e| vol_err("open pod dir for", &e))?,
         );
+        if created {
+            set_created_dir_mode(&pod_dir, KUBELET_DIR_MODE)
+                .map_err(|e| vol_err("chmod pod dir for", &e))?;
+        }
         let final_path = self.pods_dir.join(pod_uid).join(name);
 
         // Unchanged content: keep the existing inode (and so the identity a
@@ -4598,80 +4669,156 @@ mod lock_tests {
 mod managed_tests {
     use super::*;
 
-    /// Env var that turns [`kubelet_dirs_ignore_a_permissive_umask`] into
-    /// its child half (the umask is process-wide, so it runs alone in a
-    /// re-executed test binary and never races other tests' file modes).
+    /// Env var that turns [`kubelet_dirs_keep_exact_modes_under_any_umask`]
+    /// into its child half, carrying the octal umask to apply (the umask is
+    /// process-wide, so each runs alone in a re-executed test binary and
+    /// never races other tests' file modes).
     const UMASK_CHILD_ENV: &str = "RK_KUBELET_UMASK_CHILD";
     const UMASK_CHILD_OK: &str = "rk-kubelet-umask-child-ok";
+    /// Permissive (group-writable), group-only and owner-only service umasks.
+    const UMASKS: [u32; 3] = [0o002, 0o027, 0o077];
 
-    /// F-082: under a permissive umask (`002`) the kubelet still creates its
-    /// pods root and pod directories `0755` and the termination-log dir
-    /// `0700`, so termination-message files keep working — never the
-    /// group-writable modes plain `create_dir_all` inherits.
+    /// F-082 / F-107: every directory the kubelet creates gets its exact
+    /// mode whatever the service umask — shared ones `0755` (never `0775`
+    /// under `0002`, `0750` under `0027` or `0700` under `0077`), private
+    /// ones `0700`, the image-volume base `0555` — checked per created
+    /// component in one child process per umask; a pre-existing directory
+    /// is never re-moded. The child always builds a real fixture: it can
+    /// only pass by checking modes.
     #[test]
-    fn kubelet_dirs_ignore_a_permissive_umask() {
+    fn kubelet_dirs_keep_exact_modes_under_any_umask() {
         use std::os::unix::fs::PermissionsExt as _;
-        if std::env::var_os(UMASK_CHILD_ENV).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                .args([
-                    "volumes::managed_tests::kubelet_dirs_ignore_a_permissive_umask",
-                    "--exact",
-                    "--nocapture",
-                    "--test-threads=1",
-                ])
-                .env(UMASK_CHILD_ENV, "1")
-                .output()
-                .expect("run the umask child");
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(out.status.success(), "umask child failed: {text}");
-            assert!(
-                text.contains(UMASK_CHILD_OK),
-                "umask child never ran: {text}"
-            );
-            return;
-        }
-        let _old =
-            rk_mount::rustix::process::umask(rk_mount::rustix::fs::Mode::from_raw_mode(0o002));
-        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o7777;
-        let Some(base) = crate::runtime::private_test_tmp("rk-kubelet-umask") else {
-            println!("{UMASK_CHILD_OK}");
+        let Some(umask) = std::env::var(UMASK_CHILD_ENV)
+            .ok()
+            .and_then(|v| u32::from_str_radix(&v, 8).ok())
+        else {
+            for umask in UMASKS {
+                let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args([
+                        "volumes::managed_tests::kubelet_dirs_keep_exact_modes_under_any_umask",
+                        "--exact",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(UMASK_CHILD_ENV, format!("{umask:04o}"))
+                    .output()
+                    .expect("run the umask child");
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    out.status.success(),
+                    "umask {umask:04o} child failed: {text}"
+                );
+                let token = format!("{UMASK_CHILD_OK} umask={umask:04o}");
+                assert!(
+                    text.contains(&token),
+                    "umask {umask:04o} child never ran: {text}"
+                );
+            }
             return;
         };
-        // The umask is in effect: an ordinary mkdir is group-writable.
+        let _old =
+            rk_mount::rustix::process::umask(rk_mount::rustix::fs::Mode::from_raw_mode(umask));
+        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o7777;
+        let chmod = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!(
+            "rk-kubelet-umask-{umask:04o}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&base).expect("fixture dir");
+        chmod(&base, 0o755);
+        // The umask is in effect.
         let plain = base.join("plain");
-        std::fs::create_dir_all(&plain).expect("mkdir");
-        assert_eq!(mode(&plain), 0o775, "umask 002 not in effect");
-        let root = base.join("root");
-        let mgr = HostVolumeManager::new(&root, false);
-        let (path, _handle) = mgr
-            .create_termination_log("pod-u", "app.0")
-            .expect("termination log under umask 002")
-            .expect("supported");
-        let pods = root.join("pods");
-        let pod = pods.join("pod-u");
-        assert_eq!(mode(&pods), 0o755, "pods root");
-        assert_eq!(mode(&pod), 0o755, "pod dir");
+        std::fs::create_dir(&plain).expect("mkdir");
         assert_eq!(
-            mode(&pod.join("termination-log")),
-            0o700,
-            "termination-log dir"
+            mode(&plain),
+            0o777 & !umask,
+            "umask {umask:04o} not in effect"
         );
-        assert_eq!(mode(&path), 0o666, "termination-message file");
+
+        // `create_kubelet_dirs`: every new component exactly 0755.
+        create_kubelet_dirs(&base.join("k/a/b")).expect("kubelet dirs");
+        for c in ["k", "k/a", "k/a/b"] {
+            assert_eq!(
+                mode(&base.join(c)),
+                KUBELET_DIR_MODE,
+                "{c} under umask {umask:04o}"
+            );
+        }
+        // A pre-existing directory keeps its mode; only the new child is set.
+        let pre = base.join("pre");
+        std::fs::create_dir(&pre).expect("mkdir");
+        chmod(&pre, 0o711);
+        create_kubelet_dirs(&pre.join("x")).expect("kubelet dirs");
+        assert_eq!(mode(&pre), 0o711, "pre-existing dir re-moded");
+        assert_eq!(mode(&pre.join("x")), KUBELET_DIR_MODE);
+
+        // `ensure_child_dir`: the requested exact mode, shared and private.
+        let parent = std::fs::File::open(&base).expect("open fixture");
+        let _shared = ensure_child_dir(&parent, "shared", KUBELET_DIR_MODE).expect("shared");
+        let _private = ensure_child_dir(&parent, "private", 0o700).expect("private");
         assert_eq!(
-            mgr.read_termination_log(
-                "pod-u",
-                "app.0",
-                crate::termination::MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH
-            )
-            .expect("readable"),
-            Some(Vec::new())
+            mode(&base.join("shared")),
+            KUBELET_DIR_MODE,
+            "umask {umask:04o}"
         );
+        assert_eq!(mode(&base.join("private")), 0o700, "umask {umask:04o}");
+
+        // Image-volume base layer: exactly 0555.
+        let _layer = crate::image_volume::open_image_volume_base(&parent).expect("base layer");
+        assert_eq!(
+            mode(&base.join(crate::image_volume::IMAGE_VOLUME_BASE_DIR)),
+            0o555,
+            "umask {umask:04o}"
+        );
+
+        // The manager's own pods root / pod dir / termination-log dir, and a
+        // termination file that reads back through the private walk (only
+        // where the host's temp dir ancestry is kubelet-trustworthy).
+        if let Some(trusted) = crate::runtime::private_test_tmp("rk-kubelet-umask-mgr") {
+            let root = trusted.join("root");
+            let mgr = HostVolumeManager::new(&root, false);
+            let (path, _handle) = mgr
+                .create_termination_log("pod-u", "app.0")
+                .expect("termination log")
+                .expect("supported");
+            let pods = root.join("pods");
+            let pod = pods.join("pod-u");
+            for d in [&root, &pods, &pod] {
+                assert_eq!(
+                    mode(d),
+                    KUBELET_DIR_MODE,
+                    "{} under umask {umask:04o}",
+                    d.display()
+                );
+            }
+            assert_eq!(
+                mode(&pod.join("termination-log")),
+                0o700,
+                "termination-log dir"
+            );
+            assert_eq!(mode(&path), 0o666, "termination-message file");
+            assert_eq!(
+                mgr.read_termination_log(
+                    "pod-u",
+                    "app.0",
+                    crate::termination::MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH
+                )
+                .expect("readable"),
+                Some(Vec::new())
+            );
+            let _cleanup = std::fs::remove_dir_all(&trusted).is_err();
+        }
         let _cleanup = std::fs::remove_dir_all(&base).is_err();
-        println!("{UMASK_CHILD_OK}");
+        println!("{UMASK_CHILD_OK} umask={umask:04o}");
     }
 
     /// Astra R3 P1-6: only volumes the kubelet materialised itself are
