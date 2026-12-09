@@ -84,6 +84,11 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 one, without this flag) is restored and listed as pending:
                                 its node's local.csi.rustkube.io serves it only from its
                                 own record of that volume at that path
+      --network-policy M        who enforces the imported NetworkPolicies on the target:
+                                native (the server's own enforcer) | external (an
+                                enforcing CNI such as Cilium or Calico) | off (default,
+                                like the server); `off` with NetworkPolicies in the
+                                source is refused (4)
       --unsafe-allow-volatile   permit a tmpfs data dir (tests only)
   -o, --output text|json        output format (default text)
 
@@ -108,7 +113,63 @@ const IMPORT: Spec = &[
     ("--skip-rejects", &[], false),
     ("--node-name", &[], true),
     ("--unsafe-allow-volatile", &[], false),
+    (FLAG_NETWORK_POLICY, &[], true),
 ];
+
+/// `--network-policy native|external|off`: who will enforce the source's
+/// NetworkPolicies once the imported data dir is served.
+pub const FLAG_NETWORK_POLICY: &str = "--network-policy";
+
+/// The registry resource the NetworkPolicy preflight counts.
+pub const NETWORK_POLICY_RESOURCE: &str = "networkpolicies.networking.k8s.io";
+
+/// Who enforces NetworkPolicy on the target cluster (`--network-policy`).
+///
+/// The cutover preflight refuses ([`ErrorKind::Refused`]) to import a source holding
+/// NetworkPolicies when the target is [`Self::Off`]: those objects would be served
+/// but silently unenforced, which fails *open* (every isolated pod becomes
+/// reachable). The default mirrors `rustkube-server-single`'s (`off` until the
+/// native enforcer passes its end-to-end gate), so a source holding policies needs
+/// an explicit choice: [`Self::Native`] (the server's `--network-policy=native`,
+/// which itself fails closed when it cannot program the kernel) or
+/// [`Self::External`] (an enforcing CNI).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkPolicyTarget {
+    /// The server's native enforcer.
+    Native,
+    /// An enforcing CNI (Cilium, Calico, …) the operator vouches for.
+    External,
+    /// Nothing enforces NetworkPolicy (default, as on the server).
+    #[default]
+    Off,
+}
+
+impl NetworkPolicyTarget {
+    /// Parses a `--network-policy` value.
+    ///
+    /// # Errors
+    /// An unknown value.
+    pub fn parse(v: &str) -> Result<Self, String> {
+        match v {
+            "native" => Ok(Self::Native),
+            "external" => Ok(Self::External),
+            "off" => Ok(Self::Off),
+            _ => Err(format!(
+                "{FLAG_NETWORK_POLICY} must be native, external or off (got `{v}`)"
+            )),
+        }
+    }
+
+    /// Stable name (as parsed).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::External => "external",
+            Self::Off => "off",
+        }
+    }
+}
 
 /// Failure category (stable exit codes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,6 +285,17 @@ pub struct Options {
     /// F-077: the node this import runs on (`--node-name`); see
     /// [`plan::plan_on_node`].
     pub node_name: Option<String>,
+    /// Who enforces the imported NetworkPolicies (cutover preflight).
+    pub network_policy: NetworkPolicyTarget,
+}
+
+/// Imported NetworkPolicy objects in a report.
+#[must_use]
+pub fn network_policy_count(r: &plan::Report) -> u64 {
+    r.resources
+        .get(NETWORK_POLICY_RESOURCE)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Reads, plans and (unless `dry_run` or `precheck`) installs `source_path` into
@@ -279,6 +351,19 @@ pub fn import(
             format!(
                 "{n} PersistentVolume(s) failed local-path adoption precheck (must be Retain and \
                  adoptable before cutover); nothing was written"
+            ),
+        );
+        return Err((e, Some(Box::new(outcome))));
+    }
+    let policies = network_policy_count(&outcome.plan.report);
+    if policies > 0 && opts.network_policy == NetworkPolicyTarget::Off {
+        let e = Error::new(
+            ErrorKind::Refused,
+            format!(
+                "{policies} NetworkPolicy object(s) would be served unenforced with \
+                 {FLAG_NETWORK_POLICY}=off (every isolated pod would become reachable); \
+                 use native (the server's enforcer) or external (an enforcing CNI); \
+                 nothing was written"
             ),
         );
         return Err((e, Some(Box::new(outcome))));
@@ -340,6 +425,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         data_dir: &data_dir,
         as_json: p.json,
         precheck: opts.precheck,
+        network_policy: opts.network_policy,
     };
     let code = match import(&file, &data_dir, &opts) {
         Ok(o) => print_outcome(out, &ctx, &o, None).map(|()| 0),
@@ -378,6 +464,11 @@ fn options(p: &Parsed) -> Result<(Options, PathBuf), String> {
             Some("") => return Err("--node-name must not be empty".to_owned()),
             n => n.map(str::to_owned),
         },
+        network_policy: p
+            .get(FLAG_NETWORK_POLICY)
+            .map(NetworkPolicyTarget::parse)
+            .transpose()?
+            .unwrap_or_default(),
     };
     Ok((opts, data_dir))
 }
@@ -402,6 +493,50 @@ fn converted_ctbs_json(items: &[plan::ConvertedClusterTrustBundle]) -> String {
             .str("from_version", &c.from_version)
             .finish()
     }))
+}
+
+fn helm_charts_json(items: &[plan::HelmChartItem]) -> String {
+    json::array(items.iter().map(|h| {
+        Obj::new()
+            .str("kind", &h.kind)
+            .str("namespace", &h.namespace)
+            .str("name", &h.name)
+            .str("chart", &h.chart)
+            .str("version", &h.version)
+            .str("repo", &h.repo)
+            .finish()
+    }))
+}
+
+/// The cutover warning for imported K3s Helm controller objects (exit code
+/// unchanged).
+pub const HELM_CHART_WARNING: &str = "nothing processes helm.cattle.io HelmChart/HelmChartConfig \
+objects after cutover: installed releases keep running, but upgrades through HelmChart stop; \
+upgrade them with `helm` directly";
+
+fn write_helm_charts(out: &mut dyn Write, charts: &[plan::HelmChartItem]) -> std::io::Result<()> {
+    if charts.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "  WARNING: {} K3s Helm object(s): {HELM_CHART_WARNING}",
+        charts.len()
+    )?;
+    for h in charts {
+        write!(out, "    {} {}/{}", h.kind, h.namespace, h.name)?;
+        for (k, v) in [
+            ("chart", &h.chart),
+            ("version", &h.version),
+            ("repo", &h.repo),
+        ] {
+            if !v.is_empty() {
+                write!(out, " {k}={v}")?;
+            }
+        }
+        writeln!(out)?;
+    }
+    Ok(())
 }
 
 fn pv_issues_json(items: &[plan::PvAdoptionIssue]) -> String {
@@ -487,6 +622,7 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             written.is_some_and(|w| w.previous_identical),
         )
         .raw("resources", &res.finish())
+        .num("network_policies", network_policy_count(r))
         .raw(
             "crd_names",
             &json::array(r.crds.iter().map(|c| json::string(c))),
@@ -502,6 +638,7 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .raw("skipped_keys", &items_json(&r.skipped, false))
         .raw("rejects", &items_json(&r.rejects, true))
         .raw("pv_adoption_issues", &pv_issues_json(&r.pv_adoption_issues))
+        .raw("helm_charts", &helm_charts_json(&r.helm_charts))
         .raw(
             "restored_exported_pvs",
             &json::array(r.restored_exported_pvs.iter().map(|n| json::string(n))),
@@ -518,6 +655,7 @@ struct OutputCtx<'a> {
     data_dir: &'a Path,
     as_json: bool,
     precheck: bool,
+    network_policy: NetworkPolicyTarget,
 }
 
 fn write_converted_ctbs(
@@ -605,6 +743,14 @@ fn print_outcome(
             }
         }
     }
+    let policies = network_policy_count(r);
+    if policies > 0 {
+        writeln!(
+            out,
+            "  network policies: {policies} (enforcer: {FLAG_NETWORK_POLICY}={})",
+            ctx.network_policy.name()
+        )?;
+    }
     writeln!(
         out,
         "  revisions: source head {} -> store head {} (offset {}), compaction floor {}",
@@ -629,6 +775,7 @@ fn print_outcome(
             writeln!(out, "  REJECTED {}: {}", i.key, i.reason)?;
         }
     }
+    write_helm_charts(out, &r.helm_charts)?;
     for pv in &r.restored_exported_pvs {
         writeln!(
             out,
