@@ -21,8 +21,8 @@ use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
 use super::*;
 use crate::migrate::export_bolt::SHA_TRAILER_LEN;
 use crate::migrate::export_convert::{
-    LOCAL_CSI_FINALIZER, LOCAL_CSI_ORIGIN_ATTR, LOCAL_CSI_PATH_ATTR, LOCAL_PATH_PROVISIONER,
-    PROVISIONED_BY_ANNOTATION, storage_opts,
+    LOCAL_CSI_DRIVER, LOCAL_CSI_FINALIZER, LOCAL_CSI_ORIGIN_ATTR, LOCAL_CSI_PATH_ATTR,
+    LOCAL_PATH_PROVISIONER, PROVISIONED_BY_ANNOTATION, storage_opts,
 };
 
 fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
