@@ -369,7 +369,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
 # rk-stream: pure-Rust raw inflate for SPDY preset-dictionary header blocks
 # (outbound header blocks are stored-block zlib, so no deflate state at all).
-miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 # rk-schema: pre-compiled OpenAPI v3 `pattern` regular expressions (already in Cargo.lock).
 regex = "1.13"
 # Library code only needs I/O traits + bounded channels; runtimes are chosen by binaries.

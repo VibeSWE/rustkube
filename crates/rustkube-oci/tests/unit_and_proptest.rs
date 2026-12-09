@@ -975,6 +975,195 @@ fn multi_frame_zstd_with_skippable_frame_extracts_all_frames_and_matches_diff_id
     drop(std::fs::remove_dir_all(&work));
 }
 
+// ----------------------------------------------------------------------------
+// zstd dedup: `.tar+zstd` layers decode through libzstd (`zstd` crate, shared
+// with rk-raft-store snapshots) instead of `ruzstd`. Decode-only: no stored
+// format changes; every decoded byte still passes `diff_id` and the byte cap.
+// ----------------------------------------------------------------------------
+
+/// Frozen `.tar+zstd` layer produced by an independent encoder (`zstd` CLI
+/// v1.5.7, `-19 --check`): two compressed frames with content checksums and a
+/// skippable frame (magic `0x184D2A53`) between them, over a 10240-byte USTAR
+/// tar of `a.txt` (`"rustkube-zstd-fixture\n"` x64) and `b.bin` (`0..=255` x4).
+/// Any decoder change must still yield exactly [`ZSTD_CLI_FIXTURE_DIFF_ID`].
+#[rustfmt::skip]
+const ZSTD_CLI_FIXTURE: [u8; 463] = [
+    0x28, 0xb5, 0x2f, 0xfd, 0x64, 0x00, 0x05, 0x65, 0x02, 0x00, 0x52, 0x03, 0x0c, 0x12, 0xa0, 0xbb,
+    0x01, 0xe8, 0x12, 0xcf, 0x20, 0xdb, 0x56, 0xd5, 0x6e, 0xe7, 0xf7, 0x71, 0xc0, 0x79, 0x38, 0x05,
+    0x20, 0x6d, 0xb3, 0x5b, 0x4a, 0x20, 0x6e, 0x4f, 0xa4, 0xd3, 0x8c, 0x5b, 0xef, 0x11, 0xbf, 0x86,
+    0x5b, 0x1f, 0xc3, 0x93, 0x14, 0x55, 0x82, 0xcf, 0x54, 0x3c, 0x3b, 0x1e, 0x26, 0x09, 0x00, 0xce,
+    0xe7, 0xac, 0xda, 0x1c, 0x50, 0x07, 0xe0, 0x12, 0xef, 0x84, 0xe1, 0xc5, 0x45, 0x17, 0x05, 0x30,
+    0x28, 0x00, 0xd8, 0x4e, 0x00, 0x0e, 0xc9, 0x5a, 0xeb, 0xa3, 0x53, 0x2a, 0x4d, 0x18, 0x05, 0x00,
+    0x00, 0x00, 0x6d, 0x65, 0x74, 0x61, 0x21, 0x28, 0xb5, 0x2f, 0xfd, 0x64, 0x00, 0x21, 0xd5, 0x0a,
+    0x00, 0x14, 0x13, 0x64, 0x2d, 0x66, 0x69, 0x78, 0x74, 0x75, 0x72, 0x65, 0x0a, 0x72, 0x75, 0x73,
+    0x74, 0x6b, 0x75, 0x62, 0x65, 0x2d, 0x7a, 0x73, 0x74, 0x00, 0x62, 0x2e, 0x62, 0x69, 0x6e, 0x00,
+    0x30, 0x36, 0x34, 0x34, 0x00, 0x30, 0x32, 0x36, 0x36, 0x35, 0x30, 0x00, 0x20, 0x30, 0x00, 0x61,
+    0x72, 0x00, 0x30, 0x30, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+    0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+    0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b,
+    0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b,
+    0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b,
+    0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b,
+    0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b,
+    0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b,
+    0x7c, 0x7d, 0x7e, 0x7f, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b,
+    0x8c, 0x8d, 0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b,
+    0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab,
+    0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb,
+    0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb,
+    0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb,
+    0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb,
+    0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb,
+    0xfc, 0xfd, 0xfe, 0xff, 0x0d, 0x00, 0xfc, 0x09, 0x3d, 0xf8, 0xfb, 0x1b, 0x58, 0x95, 0xa4, 0x3b,
+    0xaa, 0x32, 0x29, 0x00, 0x00, 0x2e, 0xf1, 0x4e, 0x18, 0x2f, 0xef, 0xad, 0xa0, 0x00, 0x06, 0x05,
+    0x00, 0x5b, 0x30, 0x41, 0xee, 0xa6, 0xc2, 0x59, 0xaa, 0xb3, 0x09, 0x67, 0x13, 0xb1, 0xed,
+];
+
+const ZSTD_CLI_FIXTURE_DIFF_ID: &str =
+    "sha256:7ce19f51d86dec3ebb854efbf8c88615f50809ce5a126d8b7a1f9347a9708f0e";
+
+fn unpack_zstd_blob(
+    label: &str,
+    blob: &[u8],
+    diff_id: Option<Digest>,
+    options: &UnpackOptions,
+) -> (PathBuf, rustkube_oci::Result<rustkube_oci::UnpackStats>) {
+    let work = make_temp_dir(label);
+    let path = work.join("layer.tar.zst");
+    std::fs::write(&path, blob).unwrap();
+    let out = work.join("unpacked");
+    std::fs::create_dir_all(&out).unwrap();
+    let res = unpack_layer_file(&path, LayerCompression::Zstd, diff_id, &out, options);
+    (work, res)
+}
+
+#[test]
+fn zstd_cli_fixture_decodes_to_its_frozen_diff_id() {
+    let diff_id = Digest::parse(ZSTD_CLI_FIXTURE_DIFF_ID).unwrap();
+    let (work, res) = unpack_zstd_blob(
+        "zstd-cli-fixture",
+        &ZSTD_CLI_FIXTURE,
+        Some(diff_id),
+        &UnpackOptions::default(),
+    );
+    let stats = res.unwrap();
+    assert_eq!(stats.files_extracted, 2);
+    assert_eq!(stats.uncompressed_bytes, 10240);
+    let out = work.join("unpacked");
+    assert_eq!(
+        std::fs::read(out.join("a.txt")).unwrap(),
+        b"rustkube-zstd-fixture\n".repeat(64)
+    );
+    let b: Vec<u8> = (0..4).flat_map(|_| 0u8..=255).collect();
+    assert_eq!(std::fs::read(out.join("b.bin")).unwrap(), b);
+    drop(std::fs::remove_dir_all(&work));
+}
+
+#[test]
+fn zstd_fixture_corruption_and_truncation_fail_closed() {
+    let diff_id = Digest::parse(ZSTD_CLI_FIXTURE_DIFF_ID).unwrap();
+    // Truncated inside a frame: `incomplete frame`, never a silent short layer.
+    for cut in [ZSTD_CLI_FIXTURE.len() - 1, ZSTD_CLI_FIXTURE.len() - 5, 20] {
+        let (work, res) = unpack_zstd_blob(
+            "zstd-trunc",
+            &ZSTD_CLI_FIXTURE[..cut],
+            Some(diff_id),
+            &UnpackOptions::default(),
+        );
+        assert!(res.is_err(), "truncated at {cut} must fail");
+        drop(std::fs::remove_dir_all(&work));
+    }
+    // A flipped payload byte trips the frame checksum or the `diff_id`.
+    let mut bad = ZSTD_CLI_FIXTURE;
+    bad[100] ^= 0x40;
+    let (work, res) = unpack_zstd_blob("zstd-flip", &bad, Some(diff_id), &UnpackOptions::default());
+    assert!(res.is_err());
+    drop(std::fs::remove_dir_all(&work));
+}
+
+#[test]
+fn zstd_rejects_empty_and_mislabelled_layers_as_invalid_tar() {
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(b"not zstd").unwrap();
+    let gz = gz.finish().unwrap();
+    for (label, blob) in [("zstd-empty", Vec::new()), ("zstd-gzip", gz)] {
+        let (work, res) = unpack_zstd_blob(label, &blob, None, &UnpackOptions::default());
+        let err = res.unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::InvalidTar { .. }),
+            "{label}: {err:?}"
+        );
+        drop(std::fs::remove_dir_all(&work));
+    }
+}
+
+#[test]
+fn zstd_window_above_128_mib_is_refused_before_allocating_it() {
+    // Frame header without Single_Segment: Window_Descriptor 0x90 = 2^(10+18)
+    // = 256 MiB window, then one empty last raw block.
+    let blob = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x90, 0x01, 0x00, 0x00];
+    let (work, res) = unpack_zstd_blob("zstd-window", &blob, None, &UnpackOptions::default());
+    assert!(res.is_err());
+    drop(std::fs::remove_dir_all(&work));
+}
+
+#[test]
+fn zstd_bomb_is_stopped_by_the_unpacked_byte_cap() {
+    let mut tb = TarBuilder::new();
+    tb.add_file("zeros.bin", 0o644, &vec![0u8; 4 << 20]);
+    let blob = zstd::bulk::compress(&tb.finish(), 3).unwrap();
+    assert!(
+        blob.len() < 64 * 1024,
+        "4 MiB of zeros compresses to {}",
+        blob.len()
+    );
+    let options = UnpackOptions {
+        max_unpacked_bytes: 1 << 20,
+        ..UnpackOptions::default()
+    };
+    let (work, res) = unpack_zstd_blob("zstd-bomb", &blob, None, &options);
+    let err = res.unwrap_err();
+    assert!(
+        matches!(err.kind(), ErrorKind::SizeLimitExceeded { .. }),
+        "{err:?}"
+    );
+    drop(std::fs::remove_dir_all(&work));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// libzstd output at any level, split into any number of frames, with
+    /// skippable frames interleaved, unpacks to the same tar `diff_id`.
+    #[test]
+    fn zstd_multi_frame_round_trip_any_level(
+        payload in proptest::collection::vec(any::<u8>(), 0..8192),
+        level in 1i32..=19,
+        splits in proptest::collection::vec(0usize..12_000, 0..4),
+    ) {
+        let mut tb = TarBuilder::new();
+        tb.add_file("p.bin", 0o644, &payload);
+        let raw = tb.finish();
+        let diff_id = Digest::sha256(&raw);
+        let mut cuts: Vec<usize> = splits.iter().map(|&c| c % (raw.len() + 1)).collect();
+        cuts.push(0);
+        cuts.push(raw.len());
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut blob = Vec::new();
+        for w in cuts.windows(2) {
+            blob.extend_from_slice(&zstd::bulk::compress(&raw[w[0]..w[1]], level).unwrap());
+            blob.extend_from_slice(&encode_zstd_skippable_frame(b"toc"));
+        }
+        let (work, res) =
+            unpack_zstd_blob("zstd-prop", &blob, Some(diff_id), &UnpackOptions::default());
+        let stats = res.unwrap();
+        prop_assert_eq!(stats.uncompressed_bytes, raw.len() as u64);
+        prop_assert_eq!(std::fs::read(work.join("unpacked/p.bin")).unwrap(), payload);
+        drop(std::fs::remove_dir_all(&work));
+    }
+}
+
 #[test]
 fn readonly_file_and_dir_preserve_user_xattr_unprivileged() {
     let mut tb = TarBuilder::new();
