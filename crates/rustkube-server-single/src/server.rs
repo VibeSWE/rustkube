@@ -285,6 +285,17 @@ where
         }
     }
 
+    /// [`ServerHandle::arm_fake_node_shutdown`].
+    fn arm_fake_node_shutdown(
+        &self,
+        source: Box<dyn rk_kubelet::node_shutdown::ShutdownSource>,
+    ) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        match self {
+            Self::Fake(k, _) => k.start_node_shutdown(source, true),
+            _ => None,
+        }
+    }
+
     fn fake_handles(&self) -> Option<&FakeKubeletHandles> {
         if let Self::Fake(_, h) = self {
             Some(h)
@@ -1981,6 +1992,21 @@ where
     #[must_use]
     pub fn node_shutdown(&self) -> Option<&rk_kubelet::node_shutdown::NodeShutdownHandle> {
         self.node_shutdown.as_ref()
+    }
+
+    /// Arms graceful node shutdown on a FAKE-runtime kubelet with a
+    /// caller-driven `source` (tests announce `PrepareForShutdown` through a
+    /// [`rk_kubelet::node_shutdown::ChannelShutdownSource`] instead of
+    /// logind). `None` for real runtimes (they arm logind at start), without
+    /// a kubelet, or when the configured grace period is zero.
+    #[must_use]
+    pub fn arm_fake_node_shutdown(
+        &self,
+        source: Box<dyn rk_kubelet::node_shutdown::ShutdownSource>,
+    ) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
+        self.kubelet
+            .as_deref()
+            .and_then(|k| k.arm_fake_node_shutdown(source))
     }
 
     /// [`Self::shutdown`] that also tears every pod's runtime state down

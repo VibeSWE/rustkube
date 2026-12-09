@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_kubelet::node_shutdown::{
-    ADMIT_REASON, ChannelShutdownSource, EVENT_UNAVAILABLE, NOT_READY_MESSAGE, NodeShutdownConfig,
-    NodeShutdownHandle, NodeShutdownPhase, POD_MESSAGE, POD_REASON, SYSTEM_CRITICAL_PRIORITY,
+    ADMIT_MESSAGE, ADMIT_REASON, ChannelShutdownSource, EVENT_UNAVAILABLE, NOT_READY_MESSAGE,
+    NodeShutdownConfig, NodeShutdownHandle, NodeShutdownPhase, POD_MESSAGE, POD_REASON,
+    SYSTEM_CRITICAL_PRIORITY,
 };
 
 use crate::harness::{Harness, NODE, condition, config, container, pod, wait_until};
@@ -133,7 +134,13 @@ async fn prepare_for_shutdown_drains_regular_then_critical_pods_and_cancel_rearm
     })
     .await;
     let late = h.pod("late").expect("late");
-    assert_eq!(late.status.reason, ADMIT_REASON);
+    assert_eq!(
+        (late.status.reason.as_str(), late.status.message.as_str()),
+        (
+            ADMIT_REASON,
+            format!("Pod was rejected: {ADMIT_MESSAGE}").as_str()
+        )
+    );
     let sandbox = format!("create_sandbox {}", late.metadata.uid);
     assert!(h.ops_matching(&sandbox).is_empty(), "{:?}", h.rt.op_names());
 

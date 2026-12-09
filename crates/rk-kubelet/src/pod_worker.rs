@@ -1036,13 +1036,24 @@ impl<E: KubeletEnv> Worker<E> {
         // copy taken at spawn time is stale.
         self.refresh();
         if !self.should_terminate() {
-            let rejected = admit_pod(&self.pod)
-                .map_err(|(why, msg)| (why, msg.to_owned()))
-                .and_then(|()| {
-                    // Upstream `sysctl.patternAllowlist` admit handler.
-                    crate::sysctl::admit(&self.pod, &self.sh.config.allowed_unsafe_sysctls)
-                        .map_err(|msg| (crate::sysctl::FORBIDDEN_REASON, msg))
-                });
+            // Upstream `nodeshutdown` admit handler → `rejectPod`: a pod that
+            // arrives while the node shuts down is reported `Failed` /
+            // `NodeShutdown` straight away. It never started, so nothing
+            // waits for the runtime (busy stopping the drained pods) before
+            // its status is written.
+            let first = if self.sh.node_shutdown.is_active() {
+                Err((
+                    crate::node_shutdown::ADMIT_REASON,
+                    crate::node_shutdown::ADMIT_MESSAGE.to_owned(),
+                ))
+            } else {
+                admit_pod(&self.pod).map_err(|(why, msg)| (why, msg.to_owned()))
+            };
+            let rejected = first.and_then(|()| {
+                // Upstream `sysctl.patternAllowlist` admit handler.
+                crate::sysctl::admit(&self.pod, &self.sh.config.allowed_unsafe_sysctls)
+                    .map_err(|msg| (crate::sysctl::FORBIDDEN_REASON, msg))
+            });
             if let Err((why, msg)) = rejected {
                 Box::pin(self.handle_os_rejection(why, &msg)).await;
                 return;
