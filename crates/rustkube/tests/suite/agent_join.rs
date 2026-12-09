@@ -1221,6 +1221,61 @@ async fn bootstrap_tokens_cannot_claim_existing_nodes_and_renewal_needs_no_token
 /// An operator (cluster-admin, no bootstrap token) requests a 600 s
 /// kubelet client certificate for `node` as CSR `name` and approves it; the
 /// background controller issues (and claims) it. Returns cert + key PEM.
+/// F-124: an agent-join server publishes the worker cluster settings at
+/// startup; a joined node may `get` exactly that object (nothing else in
+/// `kube-system`, no `list`), a bootstrap token may not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_config_is_published_and_readable_only_by_nodes() {
+    use rustkube::agent::cluster_settings;
+    use rustkube_server_single::node_config::{NAME, NAMESPACE, NodeClusterConfig};
+
+    let dir = test_dir("nodecfg");
+    let mut config = join_config(&dir, vec![TOKEN.to_owned()]);
+    config.cluster_dns = Some("10.96.0.53".parse().unwrap());
+    "rk.test".clone_into(&mut config.cluster_domain);
+    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let scope = || NamespaceScope::Namespaced(NAMESPACE.to_owned());
+    let opts = GetOptions::default();
+
+    let cm = admin
+        .get_typed::<Kube<ConfigMap>>(&as_node("node-a"), scope(), NAME, &opts)
+        .await
+        .unwrap();
+    let published = NodeClusterConfig::from_data(&cm.0.data.unwrap_or_default()).unwrap();
+    assert_eq!(published.cluster_dns.to_string(), "10.96.0.53");
+    assert_eq!(published.cluster_domain, "rk.test");
+    assert_eq!(published.cluster_cidr.to_string(), "10.244.0.0/16");
+
+    assert_forbidden(
+        "node reading another kube-system ConfigMap",
+        admin
+            .get_typed::<Kube<ConfigMap>>(&as_node("node-a"), scope(), "coredns", &opts)
+            .await,
+    );
+    assert_forbidden(
+        "node listing kube-system ConfigMaps",
+        admin
+            .list_typed::<Kube<ConfigMap>>(&as_node("node-a"), scope(), &ListOptions::default())
+            .await,
+    );
+    let boot = bootstrap_client(server.server_url(), &ca, TOKEN);
+    assert_forbidden(
+        "bootstrap token reading the node config",
+        boot.get_typed::<Kube<ConfigMap>>(&ctx(), scope(), NAME, &opts)
+            .await,
+    );
+    // The agent's reader refuses a server that does not share the settings.
+    let err = Box::pin(cluster_settings::fetch(&boot, Duration::from_secs(5)))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--cluster-dns"), "{err}");
+    server.shutdown().await.unwrap();
+}
+
 async fn operator_issued(
     admin: &RemoteClient,
     name: &str,

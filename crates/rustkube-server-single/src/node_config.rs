@@ -1,0 +1,291 @@
+//! Cluster settings a joined worker needs and cannot know on its own,
+//! published by the control plane as `ConfigMap kube-system/`[`NAME`]
+//! (F-124): the cluster DNS Service IP (`--cluster-dns`), the cluster domain
+//! (`--cluster-domain`), and the pod network with its per-Node block size
+//! (`--pod-cidr`, `--node-cidr-mask-size`).
+//!
+//! `rustkube agent` reads it with its node credentials after enrollment
+//! (the agent-join authorizer grants every `system:node:*` exactly `get` on
+//! this one object) and uses it for any setting not given on its command
+//! line, so a worker started without `--cluster-dns` still gives
+//! `ClusterFirst` pods the cluster resolver.
+//!
+//! Written like the CoreDNS add-on ([`crate::coredns`]): create-if-absent at
+//! startup on a single-node server with agent join, and by the elected
+//! `kube-controller-manager` Lease holder on every term of an HA control
+//! plane; it is published even with `--no-coredns` (a user-deployed DNS
+//! serves the same `--cluster-dns` IP). An existing object is never
+//! overwritten: delete it to republish the current flags.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use rk_api_core::ConfigMap;
+use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
+use rk_controller_manager::Kube;
+
+use crate::bootstrap::create_if_absent;
+use crate::config::{Ipv4Cidr, ServerConfig};
+use crate::error::{ErrorCode, ServerError, err_bootstrap};
+
+/// Namespace of [`NAME`].
+pub const NAMESPACE: &str = "kube-system";
+/// The published ConfigMap's name.
+pub const NAME: &str = "rustkube-node-config";
+/// Key: the cluster DNS Service IP.
+pub const KEY_CLUSTER_DNS: &str = "clusterDNS";
+/// Key: the cluster DNS domain.
+pub const KEY_CLUSTER_DOMAIN: &str = "clusterDomain";
+/// Key: the cluster pod network (every Node's `spec.podCIDR` is a block of it).
+pub const KEY_CLUSTER_CIDR: &str = "clusterCIDR";
+/// Key: the prefix length of each Node's pod CIDR block.
+pub const KEY_NODE_CIDR_MASK_SIZE: &str = "nodeCIDRMaskSize";
+/// Label stamped on the published object.
+pub const LABEL: (&str, &str) = ("rustkube.io/addon", "node-config");
+
+/// The settings carried by [`NAME`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NodeClusterConfig {
+    /// Cluster DNS Service IP.
+    pub cluster_dns: IpAddr,
+    /// Cluster DNS domain (e.g. `cluster.local`).
+    pub cluster_domain: String,
+    /// Cluster pod network.
+    pub cluster_cidr: Ipv4Cidr,
+    /// Prefix length of each Node's block of [`Self::cluster_cidr`].
+    pub node_cidr_mask_size: u8,
+}
+
+impl NodeClusterConfig {
+    /// The settings of a server started with `cfg`.
+    ///
+    /// # Errors
+    /// The `--node-cidr-mask-size` / `--pod-cidr` mismatch message.
+    pub fn from_server(cfg: &ServerConfig) -> Result<Self, String> {
+        let policy = cfg.node_cidr_policy()?;
+        Ok(Self {
+            cluster_dns: cfg.cluster_dns_ip(),
+            cluster_domain: cfg.cluster_domain.clone(),
+            cluster_cidr: cfg.pod_cidr,
+            node_cidr_mask_size: policy.mask,
+        })
+    }
+
+    /// The ConfigMap `data`.
+    #[must_use]
+    pub fn to_data(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (KEY_CLUSTER_DNS.to_owned(), self.cluster_dns.to_string()),
+            (KEY_CLUSTER_DOMAIN.to_owned(), self.cluster_domain.clone()),
+            (KEY_CLUSTER_CIDR.to_owned(), self.cluster_cidr.to_string()),
+            (
+                KEY_NODE_CIDR_MASK_SIZE.to_owned(),
+                self.node_cidr_mask_size.to_string(),
+            ),
+        ])
+    }
+
+    /// Parses the ConfigMap `data` (every key required, each validated).
+    ///
+    /// # Errors
+    /// A message naming the missing or invalid key.
+    pub fn from_data(data: &BTreeMap<String, String>) -> Result<Self, String> {
+        let get = |k: &str| {
+            data.get(k)
+                .map(|v| v.trim())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("{NAMESPACE}/{NAME}: missing {k}"))
+        };
+        let bad = |k: &str, v: &str| format!("{NAMESPACE}/{NAME}: invalid {k} {v:?}");
+        let dns = get(KEY_CLUSTER_DNS)?;
+        let cluster_dns: IpAddr = dns.parse().map_err(|_| bad(KEY_CLUSTER_DNS, dns))?;
+        if cluster_dns.is_unspecified() || cluster_dns.is_loopback() || cluster_dns.is_multicast() {
+            return Err(bad(KEY_CLUSTER_DNS, dns));
+        }
+        let domain = get(KEY_CLUSTER_DOMAIN)?;
+        if !valid_domain(domain) {
+            return Err(bad(KEY_CLUSTER_DOMAIN, domain));
+        }
+        let cidr = get(KEY_CLUSTER_CIDR)?;
+        let cluster_cidr: Ipv4Cidr = cidr.parse().map_err(|_| bad(KEY_CLUSTER_CIDR, cidr))?;
+        let mask = get(KEY_NODE_CIDR_MASK_SIZE)?;
+        let node_cidr_mask_size: u8 = mask
+            .parse()
+            .ok()
+            .filter(|&m| crate::node_ipam::NodeCidrPolicy::new(cluster_cidr, m).is_ok())
+            .ok_or_else(|| bad(KEY_NODE_CIDR_MASK_SIZE, mask))?;
+        Ok(Self {
+            cluster_dns,
+            cluster_domain: domain.to_owned(),
+            cluster_cidr,
+            node_cidr_mask_size,
+        })
+    }
+
+    /// The ConfigMap to publish.
+    #[must_use]
+    pub fn object(&self) -> Kube<ConfigMap> {
+        let mut cm = ConfigMap::default();
+        NAMESPACE.clone_into(&mut cm.metadata.namespace);
+        NAME.clone_into(&mut cm.metadata.name);
+        cm.metadata.labels = Some(BTreeMap::from([(LABEL.0.to_owned(), LABEL.1.to_owned())]));
+        cm.data = Some(self.to_data());
+        Kube::new(cm)
+    }
+}
+
+/// A lowercase DNS name of dot-separated RFC 1123 labels (what kubelet
+/// `--cluster-domain` accepts for the pod search path).
+fn valid_domain(d: &str) -> bool {
+    d.len() <= 253
+        && d.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
+/// `true` when a single-node server publishes [`NAME`] at startup: workers
+/// can join it (`--enable-agent-join` / bootstrap tokens).
+#[must_use]
+pub(crate) fn at_bootstrap(cfg: &ServerConfig) -> bool {
+    cfg.agent_join.is_some() && cfg.ha.is_none()
+}
+
+/// `true` when the elected HA controller manager publishes [`NAME`] on
+/// every term.
+#[must_use]
+pub(crate) fn per_leader_term(cfg: &ServerConfig) -> bool {
+    cfg.ha.is_some() && cfg.enable_controllers
+}
+
+/// Creates [`NAME`] from `cfg` when absent; an existing object is left as
+/// it is (a warning names any difference from this server's flags).
+///
+/// # Errors
+/// [`ServerError`] (`startup.coredns-addon-failed`) when the read or the
+/// create fails.
+pub(crate) async fn ensure<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &ServerConfig,
+) -> Result<(), ServerError> {
+    let want = NodeClusterConfig::from_server(cfg).map_err(config_err)?;
+    let scope = NamespaceScope::Namespaced(NAMESPACE.to_owned());
+    match client
+        .get_typed::<Kube<ConfigMap>>(ctx, scope, NAME, &GetOptions::default())
+        .await
+    {
+        Ok(have) => {
+            let data = have.0.data.unwrap_or_default();
+            if NodeClusterConfig::from_data(&data).as_ref() != Ok(&want) {
+                crate::log::warn(
+                    "node-config",
+                    "differs",
+                    format!(
+                        "{NAMESPACE}/{NAME} differs from this server's flags; workers use the \
+                         stored object (delete it to republish)"
+                    ),
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.is_not_found() => {
+            create_if_absent(client, ctx, &want.object(), &format!("ConfigMap/{NAME}"))
+                .await
+                .map_err(|e| e.with_code(ErrorCode::CorednsAddonFailed))
+        }
+        Err(e) => Err(config_err(format!("get {NAMESPACE}/{NAME}: {e}"))),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn config_err(msg: impl Into<String>) -> ServerError {
+    err_bootstrap(format!("node config: {}", msg.into())).with_code(ErrorCode::CorednsAddonFailed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_the_server_flags() {
+        let mut cfg = ServerConfig::new("/var/lib/rustkube");
+        let c = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(c.cluster_dns.to_string(), "10.96.0.10");
+        assert_eq!(c.cluster_domain, "cluster.local");
+        assert_eq!(c.cluster_cidr.to_string(), "10.244.0.0/16");
+        assert_eq!(c.node_cidr_mask_size, 24);
+        assert_eq!(NodeClusterConfig::from_data(&c.to_data()), Ok(c.clone()));
+
+        cfg.cluster_dns = Some("10.43.0.53".parse().unwrap_or_else(|e| panic!("{e}")));
+        "rk.internal".clone_into(&mut cfg.cluster_domain);
+        let c = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
+        let obj = c.object();
+        assert_eq!(obj.0.metadata.namespace, NAMESPACE);
+        assert_eq!(obj.0.metadata.name, NAME);
+        let data = obj.0.data.unwrap_or_default();
+        assert_eq!(
+            data.get(KEY_CLUSTER_DNS).map(String::as_str),
+            Some("10.43.0.53")
+        );
+        assert_eq!(
+            data.get(KEY_CLUSTER_DOMAIN).map(String::as_str),
+            Some("rk.internal")
+        );
+        assert_eq!(NodeClusterConfig::from_data(&data), Ok(c));
+    }
+
+    #[test]
+    fn from_data_rejects_missing_or_invalid_values() {
+        let good = NodeClusterConfig::from_server(&ServerConfig::new("/x"))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .to_data();
+        for key in [
+            KEY_CLUSTER_DNS,
+            KEY_CLUSTER_DOMAIN,
+            KEY_CLUSTER_CIDR,
+            KEY_NODE_CIDR_MASK_SIZE,
+        ] {
+            let mut d = good.clone();
+            d.remove(key);
+            let e = NodeClusterConfig::from_data(&d).expect_err(key);
+            assert!(e.contains(key), "{e}");
+        }
+        for (key, v) in [
+            (KEY_CLUSTER_DNS, "kube-dns"),
+            (KEY_CLUSTER_DNS, "0.0.0.0"),
+            (KEY_CLUSTER_DNS, "127.0.0.1"),
+            (KEY_CLUSTER_DOMAIN, "Bad_Domain"),
+            (KEY_CLUSTER_DOMAIN, "a\nnameserver 1.1.1.1"),
+            (KEY_CLUSTER_DOMAIN, "a..b"),
+            (KEY_CLUSTER_CIDR, "10.244.0.0"),
+            (KEY_NODE_CIDR_MASK_SIZE, "8"),
+            (KEY_NODE_CIDR_MASK_SIZE, "31"),
+        ] {
+            let mut d = good.clone();
+            d.insert(key.to_owned(), v.to_owned());
+            assert!(NodeClusterConfig::from_data(&d).is_err(), "{key}={v:?}");
+        }
+    }
+
+    #[test]
+    fn published_where_workers_can_join() {
+        use crate::config::{AgentJoin, HaClusterConfig};
+
+        let mut cfg = ServerConfig::new("/var/lib/rustkube");
+        assert!(!at_bootstrap(&cfg) && !per_leader_term(&cfg), "no workers");
+        cfg.agent_join = Some(AgentJoin::default());
+        assert!(at_bootstrap(&cfg) && !per_leader_term(&cfg));
+        cfg.coredns = false;
+        assert!(at_bootstrap(&cfg), "--no-coredns still publishes");
+        cfg.ha = Some(HaClusterConfig::default());
+        assert!(!at_bootstrap(&cfg) && per_leader_term(&cfg));
+        cfg.enable_controllers = false;
+        assert!(!per_leader_term(&cfg));
+    }
+}

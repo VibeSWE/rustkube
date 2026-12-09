@@ -644,7 +644,7 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     let cm_args = Arc::new(ControllerTermArgs {
         endpoints_loopback: kubernetes_service_endpoints_loopback(&store, service_alloc, &audit),
         cidr_loopback: default_service_cidr_reconciler_loopback(&store, &audit),
-        coredns_loopback: crate::coredns::per_leader_term(&config)
+        coredns_loopback: crate::coredns::term_reconcile_needed(&config)
             .then(|| coredns_addon_loopback(&store, service_alloc, &audit)),
         pipeline: Arc::clone(&pipeline),
         config,
@@ -767,8 +767,8 @@ struct ControllerTermArgs {
     /// (see `DefaultServiceCidrReconcilerAuthorizer`).
     cidr_loopback: AuditingLoopback<ServerStore>,
     /// Private loopback authorized ONLY for the CoreDNS add-on objects (see
-    /// `CorednsAddonAuthorizer`); `None` unless
-    /// [`crate::coredns::per_leader_term`].
+    /// `CorednsAddonAuthorizer`) and the worker settings ConfigMap; `None`
+    /// unless [`crate::coredns::term_reconcile_needed`].
     coredns_loopback: Option<AuditingLoopback<ServerStore>>,
     component_health: Arc<ComponentHealthTracker>,
     root_ca_pem: String,
