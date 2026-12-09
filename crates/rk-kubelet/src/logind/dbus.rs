@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use super::{BUS, BUS_PATH, CALL_TIMEOUT};
 
-const METHOD_CALL: u8 = 1;
-const METHOD_RETURN: u8 = 2;
-const ERROR: u8 = 3;
+pub(super) const METHOD_CALL: u8 = 1;
+pub(super) const METHOD_RETURN: u8 = 2;
+pub(super) const ERROR: u8 = 3;
 pub(super) const SIGNAL: u8 = 4;
 
 const F_PATH: u8 = 1;
@@ -86,7 +86,7 @@ pub(super) enum Arg<'a> {
 
 /// A header field.
 #[derive(Clone, Copy, Debug)]
-enum Field<'a> {
+pub(super) enum Field<'a> {
     Path(&'a str),
     Interface(&'a str),
     Member(&'a str),
@@ -100,7 +100,7 @@ enum Field<'a> {
     UnixFds(u32),
 }
 
-fn encode(kind: u8, serial: u32, fields: &[Field<'_>], args: &[Arg<'_>]) -> Vec<u8> {
+pub(super) fn encode(kind: u8, serial: u32, fields: &[Field<'_>], args: &[Arg<'_>]) -> Vec<u8> {
     let mut body = Enc::default();
     let mut sig = String::new();
     for a in args {
@@ -240,7 +240,7 @@ impl<'a> Rd<'a> {
 #[derive(Debug, Default)]
 pub(super) struct Message {
     pub(super) kind: u8,
-    reply_serial: Option<u32>,
+    pub(super) reply_serial: Option<u32>,
     pub(super) path: String,
     pub(super) interface: String,
     pub(super) member: String,
@@ -248,7 +248,7 @@ pub(super) struct Message {
     pub(super) sender: String,
     pub(super) signature: String,
     unix_fds: u32,
-    body: Vec<u8>,
+    pub(super) body: Vec<u8>,
     le: bool,
     pub(super) fds: Vec<OwnedFd>,
 }
@@ -275,7 +275,7 @@ fn prefix(buf: &[u8]) -> Result<Option<(bool, usize, usize)>, String> {
 }
 
 /// Length of the first complete message in `buf` (`None`: need more bytes).
-fn frame_len(buf: &[u8]) -> Result<Option<usize>, String> {
+pub(super) fn frame_len(buf: &[u8]) -> Result<Option<usize>, String> {
     let Some((_, body, fields)) = prefix(buf)? else {
         return Ok(None);
     };
@@ -288,7 +288,7 @@ fn frame_len(buf: &[u8]) -> Result<Option<usize>, String> {
     Ok((buf.len() >= total).then_some(total))
 }
 
-fn decode(frame: &[u8]) -> Result<Message, String> {
+pub(super) fn decode(frame: &[u8]) -> Result<Message, String> {
     let (le, body_len, fields_len) = prefix(frame)?.ok_or_else(short)?;
     let mut r = Rd {
         b: frame,
@@ -365,7 +365,7 @@ impl Message {
         }
         r.u64()
     }
-    fn error_text(&self) -> String {
+    pub(super) fn error_text(&self) -> String {
         format!(
             "{}: {}",
             self.error_name,
@@ -378,7 +378,7 @@ impl Message {
 // connection
 // ---------------------------------------------------------------------------
 
-fn uid_hex(uid: u32) -> String {
+pub(super) fn uid_hex(uid: u32) -> String {
     let mut hex = String::new();
     for b in uid.to_string().bytes() {
         hex.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
@@ -396,10 +396,10 @@ pub(super) fn is_timeout(e: &io::Error) -> bool {
 
 pub(super) struct Conn {
     pub(super) sock: UnixStream,
-    buf: Vec<u8>,
-    fds: VecDeque<OwnedFd>,
-    serial: u32,
-    pending: VecDeque<Message>,
+    pub(super) buf: Vec<u8>,
+    pub(super) fds: VecDeque<OwnedFd>,
+    pub(super) serial: u32,
+    pub(super) pending: VecDeque<Message>,
 }
 
 impl Conn {
@@ -410,7 +410,7 @@ impl Conn {
     }
 
     /// SASL `EXTERNAL` + fd passing, then `Hello`.
-    fn handshake(sock: UnixStream) -> Result<Self, String> {
+    pub(super) fn handshake(sock: UnixStream) -> Result<Self, String> {
         let io = |e: io::Error| format!("D-Bus authentication: {e}");
         sock.set_read_timeout(Some(CALL_TIMEOUT)).map_err(io)?;
         sock.set_write_timeout(Some(CALL_TIMEOUT)).map_err(io)?;
@@ -437,7 +437,7 @@ impl Conn {
         Ok(c)
     }
 
-    fn send_line(&mut self, l: &str) -> Result<(), String> {
+    pub(super) fn send_line(&mut self, l: &str) -> Result<(), String> {
         let mut out = l.as_bytes().to_vec();
         out.extend_from_slice(b"\r\n");
         (&self.sock)
@@ -445,7 +445,7 @@ impl Conn {
             .map_err(|e| format!("D-Bus authentication: {e}"))
     }
 
-    fn line(&mut self) -> Result<String, String> {
+    pub(super) fn line(&mut self) -> Result<String, String> {
         let mut out = Vec::new();
         let mut b = [0_u8; 1];
         while !out.ends_with(b"\r\n") {
@@ -489,7 +489,7 @@ impl Conn {
     }
 
     /// The next message off the socket (never the queue).
-    fn read_frame(&mut self) -> io::Result<Message> {
+    pub(super) fn read_frame(&mut self) -> io::Result<Message> {
         let bad = |e: String| io::Error::new(io::ErrorKind::InvalidData, e);
         loop {
             if let Some(n) = frame_len(&self.buf).map_err(bad)? {
