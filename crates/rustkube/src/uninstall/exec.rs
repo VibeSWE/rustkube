@@ -92,7 +92,8 @@ fn alive(pid: u32) -> bool {
 fn signal_all(pids: &[u32], sig: Signal) {
     for &pid in pids {
         if let Some(p) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
-            drop(rustix::process::kill_process(p, sig));
+            // Best effort: the process may already be gone.
+            let _gone = rustix::process::kill_process(p, sig);
         }
     }
 }
