@@ -167,7 +167,17 @@ async fn a_pod_bound_mid_drain_is_rejected_at_once_through_the_shipped_path() {
     tokio::time::timeout(Duration::from_secs(60), ns.drained())
         .await
         .expect("drained");
-    let draining = get_pod(&remote, "draining").await.expect("draining");
+    // The SIGTERM-ignoring container is SIGKILLed exactly at the group grace,
+    // which is also the drain's deadline: its terminal status may land just
+    // after `Drained`.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let draining = loop {
+        let p = get_pod(&remote, "draining").await.expect("draining");
+        if p.status.phase == "Failed" || Instant::now() >= deadline {
+            break p;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!(
         (
             draining.status.phase.as_str(),
