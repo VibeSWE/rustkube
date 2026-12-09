@@ -141,7 +141,8 @@ jobs:
       - name: Boot the two nspawn nodes (rkA server, rkB agent)
         env:
           RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
-        run: sudo -E bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
+        # sudo -E is ignored on GitHub runners (env_reset), so pass the variable explicitly.
+        run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
 
       - name: Run the conformance suite
         env:
