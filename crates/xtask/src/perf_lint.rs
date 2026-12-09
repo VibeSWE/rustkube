@@ -95,7 +95,8 @@ pub enum PerfRuleId {
     MissedIntNiche,
     /// Struct in a hot crate with `>= 3` separate `bool` fields (pack into bitflags).
     UnpackedBoolFields,
-    /// `pub struct` in a hot crate lacking a compile-time `size_of::<Name>()` guard.
+    /// Non-unit struct (any visibility: `pub`, `pub(crate)`, private) in a hot crate
+    /// lacking a compile-time `size_of::<Name>()` guard in the same file.
     MissingSizeAssert,
     /// `tokio::sync::{Mutex, RwLock}` usage without `// PERF-ALLOW(tokio-sync-lock): <reason>`.
     TokioSyncLock,
@@ -2722,15 +2723,20 @@ fn check_structs(ctx: &mut FileCtx<'_>) {
             }
         }
 
-        // Check `[pub[(...)]] struct <Name>`
-        let mut is_pub = false;
+        // Check `[pub[(...)]] struct <Name>`. Every visibility is hot state:
+        // `pub(crate)` / private kernels (`Reader`, `PathStack`, `Seen`) sit on
+        // the same hot paths as the public API.
+        let mut vis = "";
         let mut s = cur;
         if tokens.get(s).is_some_and(|t| t.text == "pub") {
-            is_pub = true;
+            vis = "pub ";
             s += 1;
             if tokens.get(s).is_some_and(|t| t.kind == TokKind::OpenParen) {
-                // `pub(crate)` / `pub(super)` is not public API
-                is_pub = false;
+                vis = match tokens.get(s + 1).map(|t| t.text.as_str()) {
+                    Some("crate") => "pub(crate) ",
+                    Some("super") => "pub(super) ",
+                    _ => "pub(in ..) ",
+                };
                 if let Some(close) = matching[s] {
                     s = close + 1;
                 }
@@ -2762,13 +2768,13 @@ fn check_structs(ctx: &mut FileCtx<'_>) {
 
             let is_unit = tokens.get(body_idx).is_some_and(|t| t.text == ";");
 
-            if ctx.krate.is_hot && is_pub && !is_unit && !file_has_size_assert(tokens, name) {
+            if ctx.krate.is_hot && !is_unit && !file_has_size_assert(tokens, name) {
                 ctx.emit(
                     PerfRuleId::MissingSizeAssert,
                     struct_line,
                     Some(anchor),
                     format!(
-                        "`pub struct {name}` in hot crate lacks a compile-time `const _: () = assert!(...size_of::<{name}>()...)` layout guard"
+                        "`{vis}struct {name}` in hot crate lacks a compile-time `const _: () = assert!(...size_of::<{name}>()...)` layout guard"
                     ),
                 );
             }

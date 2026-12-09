@@ -876,13 +876,41 @@ fn rule_missing_size_assert() {
         PerfRuleId::MissingSizeAssert
     ));
 
-    // Negative: unit struct, private struct, or cold crate
+    // Positive: `pub(crate)`, `pub(super)`, and private hot state (e.g. rk-wire's
+    // `Reader` / `PathStack` / `Seen`) need the same guard as `pub` structs.
+    for src in [
+        "pub(crate) struct Reader<'a> { buf: &'a [u8], pos: usize }\n",
+        "pub(super) struct Hand(u64, u64);\n",
+        "struct PathStack { depth: u32 }\n",
+    ] {
+        let findings = lint(src, &hot_crate());
+        assert!(
+            has_rule(&findings, PerfRuleId::MissingSizeAssert),
+            "{src}: {findings:?}"
+        );
+    }
+    let crate_msg = lint("pub(crate) struct Seen { a: u64 }\n", &hot_crate());
+    assert!(
+        crate_msg
+            .iter()
+            .any(|f| f.message.contains("`pub(crate) struct Seen`")),
+        "{crate_msg:?}"
+    );
+    assert!(!has_rule(
+        &lint(
+            "pub(crate) struct Seen { a: u64 }\nconst _: () = assert!(size_of::<Seen>() <= 8);\n",
+            &hot_crate()
+        ),
+        PerfRuleId::MissingSizeAssert
+    ));
+
+    // Negative: unit struct or cold crate
     assert!(!has_rule(
         &lint("pub struct Marker;\n", &hot_crate()),
         PerfRuleId::MissingSizeAssert
     ));
     assert!(!has_rule(
-        &lint("struct Private { x: u64 }\n", &hot_crate()),
+        &lint("struct Private;\n", &hot_crate()),
         PerfRuleId::MissingSizeAssert
     ));
     assert!(!has_rule(
