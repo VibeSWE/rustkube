@@ -37,6 +37,7 @@
 //!   * `agents-md-line-budget`
 //!   * `fast-polling-timer`
 //!   * `spawn-in-loop`
+//!   * `timeout-in-loop`
 //!   * `unbounded-os-thread-stack`
 //!   * `large-enum-allow-without-size-assert`
 //!   * `bytes-slice-retention`
@@ -123,6 +124,9 @@ pub enum PerfRuleId {
     FastPollingTimer,
     /// `tokio::spawn(` inside a `for`/`while`/`loop` body.
     SpawnInLoop,
+    /// `.set_read_timeout(` / `.set_write_timeout(` inside a loop body (one
+    /// `setsockopt` syscall per iteration instead of once per socket).
+    TimeoutInLoop,
     /// Bare `std::thread::spawn` / `thread::spawn` without explicit `.stack_size(...)` via `thread::Builder`.
     UnboundedOsThreadStack,
     /// `#[allow(clippy::large_enum_variant)]` (or `expect`) whose enum has no
@@ -171,6 +175,7 @@ impl PerfRuleId {
             Self::VecFrontShift => "vec-front-shift",
             Self::FastPollingTimer => "fast-polling-timer",
             Self::SpawnInLoop => "spawn-in-loop",
+            Self::TimeoutInLoop => "timeout-in-loop",
             Self::UnboundedOsThreadStack => "unbounded-os-thread-stack",
             Self::LargeEnumAllowWithoutSizeAssert => "large-enum-allow-without-size-assert",
             Self::BytesSliceRetention => "bytes-slice-retention",
@@ -210,6 +215,7 @@ impl PerfRuleId {
             | Self::AgentsMdLineBudget
             | Self::FastPollingTimer
             | Self::SpawnInLoop
+            | Self::TimeoutInLoop
             | Self::UnboundedOsThreadStack
             | Self::LargeEnumAllowWithoutSizeAssert
             | Self::BytesSliceRetention
@@ -3255,6 +3261,8 @@ fn check_loops(ctx: &mut FileCtx<'_>) {
 
                 // System Rule 6: `spawn-in-loop` (all crates, advisory WARN)
                 check_spawn_in_loop_body(ctx, loop_line, body_open, body_close);
+                // System Rule 6d: `timeout-in-loop` (all crates, advisory WARN)
+                check_timeout_in_loop_body(ctx, loop_line, body_open, body_close);
 
                 if ctx.krate.is_hot {
                     // Rule 1b: `unhoisted-multi-index-loop` for `for <var> in 0..`
@@ -3315,6 +3323,59 @@ fn check_spawn_in_loop_body(
             );
             i += advance;
             continue;
+        }
+        i += 1;
+    }
+}
+
+/// Flags per-iteration socket timeout syscalls. Nested loops are skipped here and
+/// reported by their own outer-pass visit, mirroring [`check_spawn_in_loop_body`].
+fn check_timeout_in_loop_body(
+    ctx: &mut FileCtx<'_>,
+    loop_line: usize,
+    body_open: usize,
+    body_close: usize,
+) {
+    let tokens = &ctx.lexed.tokens;
+    let matching = &ctx.lexed.matching;
+    let mut i = body_open + 1;
+
+    while i < body_close {
+        if ctx.lexed.in_test[i] {
+            i += 1;
+            continue;
+        }
+        if tokens[i].kind == TokKind::Ident
+            && matches!(tokens[i].text.as_str(), "for" | "while" | "loop")
+            && !(tokens[i].text == "for" && is_impl_or_hrtb_for(tokens, i))
+        {
+            if let Some(nested_open) = find_loop_body_open(tokens, matching, i) {
+                if let Some(nested_close) = matching[nested_open] {
+                    i = nested_close + 1;
+                    continue;
+                }
+            }
+        }
+        if tokens[i].kind == TokKind::Ident
+            && matches!(
+                tokens[i].text.as_str(),
+                "set_read_timeout" | "set_write_timeout"
+            )
+            && i > 0
+            && tokens[i - 1].text == "."
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.kind == TokKind::OpenParen)
+        {
+            ctx.emit(
+                PerfRuleId::TimeoutInLoop,
+                tokens[i].line,
+                Some(loop_line),
+                format!(
+                    "`.{}(...)` inside a loop issues one `setsockopt` syscall per iteration; set the timeout once per socket before the loop (or only when the deadline changes), or justify with `// PERF-ALLOW(timeout-in-loop): <reason>`",
+                    tokens[i].text
+                ),
+            );
         }
         i += 1;
     }
@@ -5779,6 +5840,65 @@ mod tests {
         assert!(!has(
             &lint(
                 "// PERF-ALLOW(large-enum-allow-without-size-assert): generated decoder state\n#[allow(clippy::large_enum_variant)]\nenum E { A([u8; 512]), B }\n"
+            ),
+            rule
+        ));
+    }
+
+    #[test]
+    fn timeout_in_loop_rule() {
+        let rule = PerfRuleId::TimeoutInLoop;
+        assert_eq!(rule.severity(), Severity::Warn);
+        assert_eq!(rule.as_str(), "timeout-in-loop");
+        let cold = meta("rk-cold", false);
+        let path = Path::new("src/lib.rs");
+        let lint = |src: &str| lint_source_snippet(src, &cold, path);
+
+        // Positive: read and write timeouts in `for` / `loop` / `while` bodies.
+        let f = lint(
+            "fn f(s: &TcpStream, d: Duration) {\n    loop {\n        s.set_read_timeout(Some(d)).ok();\n    }\n}\n",
+        );
+        assert!(f.iter().any(|x| x.rule == rule && x.line == 3), "{f:?}");
+        assert!(has(
+            &lint("fn f(ss: &[TcpStream]) { for s in ss { s.set_write_timeout(None).ok(); } }"),
+            rule
+        ));
+        assert!(has(
+            &lint("fn f(s: &UdpSocket) { while go() { let _ = s.set_read_timeout(dl()); } }"),
+            rule
+        ));
+        // Positive: nested loop is reported once, by its own visit.
+        let nested = lint(
+            "fn f(s: &TcpStream) { loop { for _ in 0..2 { s.set_read_timeout(None).ok(); } } }",
+        );
+        assert_eq!(
+            nested.iter().filter(|x| x.rule == rule).count(),
+            1,
+            "{nested:?}"
+        );
+
+        // Negative: set once before the loop; definitions / paths; test code; PERF-ALLOW.
+        assert!(!has(
+            &lint(
+                "fn f(s: &TcpStream) { s.set_read_timeout(None).ok(); loop { s.read(&mut []).ok(); } }"
+            ),
+            rule
+        ));
+        assert!(!has(
+            &lint(
+                "impl S { fn set_read_timeout(&self) {} }\nfn g() { loop { let f = TcpStream::set_read_timeout; } }"
+            ),
+            rule
+        ));
+        assert!(!has(
+            &lint(
+                "#[cfg(test)]\nmod t { fn f(s: &TcpStream) { loop { s.set_read_timeout(None).ok(); } } }"
+            ),
+            rule
+        ));
+        assert!(!has(
+            &lint(
+                "fn f(s: &TcpStream) {\n    loop {\n        // PERF-ALLOW(timeout-in-loop): deadline shrinks every read\n        s.set_read_timeout(dl()).ok();\n    }\n}\n"
             ),
             rule
         ));

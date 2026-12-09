@@ -10,6 +10,7 @@ pub const HOT_WARN_BASELINE: &[(&str, &str, usize)] = &[
     ("rk-cel", "missed-int-niche", 2),
     ("rk-cel", "missing-size-assert", 30),
     ("rk-dns-wire", "missing-size-assert", 18),
+    ("rk-dns-wire", "timeout-in-loop", 4),
     ("rk-dyndoc", "inline-cold-error-format", 12),
     ("rk-dyndoc", "missed-int-niche", 1),
     ("rk-dyndoc", "missing-size-assert", 9),
