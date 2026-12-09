@@ -44,9 +44,14 @@ const PROBE_QUEUE: usize = 1024;
 /// needed, `SIGKILL`) the runtime.
 pub const SHUTDOWN_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Upper bound on the node `Shutdown` event write of
-/// [`Kubelet::graceful_shutdown`] (the API may already be unreachable).
+/// Upper bound on the node `Shutdown` / `Draining` event write of
+/// [`Kubelet::graceful_shutdown`] / [`Kubelet::drain`] (the API may already
+/// be unreachable).
 const SHUTDOWN_EVENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound on one inline drain-cordon write ([`Kubelet::drain`] /
+/// [`Kubelet::rejoin`]); a pending cordon is retried by the node-status loop.
+pub const CORDON_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `list_sandboxes`, bounded by [`SHUTDOWN_RUNTIME_PROBE_TIMEOUT`] (a timeout
 /// is an error, i.e. "runtime unreachable").
@@ -478,7 +483,9 @@ impl<E: KubeletEnv> Kubelet<E> {
                 Arc::clone(&checkpoints),
             )?,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
-            node_shutdown: AtomicBool::new(false),
+            leave_mode: std::sync::atomic::AtomicU8::new(0),
+            cordon: Mutex::new(None),
+            cordon_lock: tokio::sync::Mutex::new(()),
             userns: crate::userns::UserNsManager::new(
                 config.resources.pods,
                 Arc::clone(&checkpoints),
@@ -762,26 +769,140 @@ impl<E: KubeletEnv> Kubelet<E> {
         &self,
         periods: crate::node_shutdown::ShutdownGracePeriods,
     ) -> crate::node_shutdown::NodeShutdownReport {
+        Box::pin(self.leave(periods, crate::node_shutdown::LeaveMode::Shutdown)).await
+    }
+
+    /// Drain while staying connected ([`crate::node_shutdown`], "Drain"):
+    /// the node cordons itself (`spec.unschedulable` +
+    /// [`crate::node_shutdown::DRAINED_ANNOTATION`]; written inline for at
+    /// most [`CORDON_WRITE_TIMEOUT`], then retried by the node-status loop),
+    /// stays `Ready`, rejects new pods and terminates the running ones
+    /// exactly like [`Self::graceful_shutdown`]. Undone by [`Self::rejoin`].
+    /// During a shutdown it changes nothing but re-runs the kill pass.
+    pub async fn drain(
+        &self,
+        periods: crate::node_shutdown::ShutdownGracePeriods,
+    ) -> crate::node_shutdown::NodeShutdownReport {
+        Box::pin(self.leave(periods, crate::node_shutdown::LeaveMode::Drain)).await
+    }
+
+    /// Ends a drain: admission reopens, kills queued but not yet taken by a
+    /// worker are dropped, and the node's own drain cordon is lifted
+    /// (inline for at most [`CORDON_WRITE_TIMEOUT`], then retried by the
+    /// node-status loop; an operator's cordon is left alone). Also lifts a
+    /// cordon left by a drain of an earlier kubelet process.
+    ///
+    /// # Errors
+    /// The node is shutting down ([`Self::graceful_shutdown`]): there is no
+    /// way back for this kubelet.
+    pub async fn rejoin(&self) -> Result<crate::node_shutdown::RejoinReport> {
+        use crate::node_shutdown::LeaveMode;
         let sh = &self.shared;
-        // Admission first, so no pod can become active after the snapshot
-        // below without being rejected.
-        sh.node_shutdown.store(true, Ordering::Release);
-        self.health.set_shutting_down(true);
+        let drain = LeaveMode::to_u8(Some(LeaveMode::Drain));
+        let was_draining = match sh.leave_mode() {
+            Some(LeaveMode::Shutdown) => {
+                return Err(err(
+                    ErrorKind::Invalid,
+                    "the node is shutting down; it rejoins when its agent restarts",
+                ));
+            }
+            Some(LeaveMode::Drain) => sh
+                .leave_mode
+                .compare_exchange(drain, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            None => false,
+        };
+        let cancelled = sh.eviction.cancel_node_shutdown_requests();
+        set_cordon_intent(sh, false);
+        let cordon = bounded_cordon(sh).await;
         let node = &sh.config.node_name;
-        // Best effort and bounded: a node leaving the network must not spend
-        // its grace budget on an API write that can not succeed.
-        let msg = format!(
-            "Shutdown manager detected shutdown event, terminating pods within {:?}",
-            periods.total
-        );
+        let msg = "Node rejoined: admitting pods again";
         let target = EventTarget::node(node, node);
         let event = sh
             .recorder
-            .record(&target, EventType::Normal, "Shutdown", &msg);
+            .record(&target, EventType::Normal, "Rejoined", msg);
         let _timed_out = tokio::time::timeout(SHUTDOWN_EVENT_TIMEOUT, Box::pin(event))
             .await
             .is_err();
+        Ok(crate::node_shutdown::RejoinReport {
+            was_draining,
+            cancelled,
+            cordon,
+        })
+    }
+
+    /// The leave in effect ([`Self::graceful_shutdown`] / [`Self::drain`]).
+    #[must_use]
+    pub fn leave_mode(&self) -> Option<crate::node_shutdown::LeaveMode> {
+        self.shared.leave_mode()
+    }
+
+    /// The drain / rejoin cordon: `(drained, state)` of the latest intent
+    /// (`None`: this kubelet never drained or rejoined).
+    #[must_use]
+    pub fn cordon_state(&self) -> Option<(bool, crate::node_shutdown::CordonState)> {
+        lock(&self.shared.cordon).map(|c| (c.drained, c.state))
+    }
+
+    async fn leave(
+        &self,
+        periods: crate::node_shutdown::ShutdownGracePeriods,
+        mode: crate::node_shutdown::LeaveMode,
+    ) -> crate::node_shutdown::NodeShutdownReport {
+        use crate::node_shutdown::LeaveMode;
+        let sh = &self.shared;
+        // Admission first, so no pod can become active after the snapshot
+        // below without being rejected. A shutdown overrides a drain; a
+        // drain never downgrades a shutdown.
+        match mode {
+            LeaveMode::Shutdown => sh
+                .leave_mode
+                .store(LeaveMode::to_u8(Some(mode)), Ordering::Release),
+            LeaveMode::Drain => {
+                let _already_shutting_down = sh
+                    .leave_mode
+                    .compare_exchange(
+                        0,
+                        LeaveMode::to_u8(Some(mode)),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_err();
+            }
+        }
+        let effective = sh.leave_mode().unwrap_or(mode);
         let mut report = crate::node_shutdown::NodeShutdownReport::default();
+        let (reason, msg) = match effective {
+            LeaveMode::Shutdown => {
+                self.health.set_shutting_down(true);
+                (
+                    "Shutdown",
+                    format!(
+                        "Shutdown manager detected shutdown event, terminating pods within {:?}",
+                        periods.total
+                    ),
+                )
+            }
+            LeaveMode::Drain => {
+                set_cordon_intent(sh, true);
+                report.cordon = Some(bounded_cordon(sh).await);
+                (
+                    "Draining",
+                    format!(
+                        "Node draining: cordoned, terminating pods within {:?}",
+                        periods.total
+                    ),
+                )
+            }
+        };
+        let node = &sh.config.node_name;
+        // Best effort and bounded: a node leaving the network must not spend
+        // its grace budget on an API write that can not succeed.
+        let target = EventTarget::node(node, node);
+        let event = sh.recorder.record(&target, EventType::Normal, reason, &msg);
+        let _timed_out = tokio::time::timeout(SHUTDOWN_EVENT_TIMEOUT, Box::pin(event))
+            .await
+            .is_err();
         let mut requested: HashSet<String> = HashSet::new();
         for idx in 0..2 {
             // Re-read the active pods per group: a pod admitted just before
@@ -805,7 +926,10 @@ impl<E: KubeletEnv> Kubelet<E> {
                 g
             };
             for kill in &group.kills {
-                if sh.eviction.request_node_shutdown(&kill.uid, kill.grace) {
+                if sh
+                    .eviction
+                    .request_node_shutdown(&kill.uid, kill.grace, effective.pod_message())
+                {
                     report.requested += 1;
                 }
                 requested.insert(kill.uid.clone());
@@ -1643,6 +1767,59 @@ async fn lease_loop<E: KubeletEnv>(
 /// ([`crate::runtime::PodRuntime::runtime_ready`], by default `ListSandboxes`;
 /// an optional `RuntimeClass` backend being down never fails it), the pod
 /// network reports a configured default network.
+/// Records a new drain-cordon intent (pending until written).
+fn set_cordon_intent<E: KubeletEnv>(sh: &Shared<E>, drained: bool) {
+    let mut c = lock(&sh.cordon);
+    let generation = c.map_or(0, |c| c.generation.wrapping_add(1));
+    *c = Some(crate::context::CordonIntent {
+        generation,
+        drained,
+        state: crate::node_shutdown::CordonState::Pending,
+    });
+}
+
+/// Writes the pending drain-cordon intent (if any) once; `None` when there
+/// is no intent. Serialised by `cordon_lock`, and the intent is re-read
+/// under it, so the last intent is the one that ends up on the Node.
+async fn reconcile_cordon<E: KubeletEnv>(
+    sh: &Shared<E>,
+) -> Option<crate::node_shutdown::CordonState> {
+    use crate::node_shutdown::{CordonChange, CordonState};
+    let _serial = sh.cordon_lock.lock().await;
+    let intent = (*lock(&sh.cordon))?;
+    if intent.state != CordonState::Pending {
+        return Some(intent.state);
+    }
+    let written = crate::node::write_cordon(
+        &*sh.deps.client,
+        &sh.ctx,
+        &sh.config.node_name,
+        intent.drained,
+    )
+    .await;
+    let state = match written {
+        Ok(CordonChange::Changed | CordonChange::Unchanged) => CordonState::Done,
+        Ok(CordonChange::Foreign) => CordonState::Foreign,
+        Err(_) => CordonState::Pending,
+    };
+    if let Some(cur) = lock(&sh.cordon).as_mut() {
+        if cur.generation == intent.generation {
+            cur.state = state;
+        }
+    }
+    Some(state)
+}
+
+/// [`reconcile_cordon`] bounded by [`CORDON_WRITE_TIMEOUT`] (`Pending` on
+/// timeout: the node-status loop retries).
+async fn bounded_cordon<E: KubeletEnv>(sh: &Shared<E>) -> crate::node_shutdown::CordonState {
+    tokio::time::timeout(CORDON_WRITE_TIMEOUT, reconcile_cordon(sh))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
 async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
     let runtime_ok = sh.deps.runtime.runtime_ready().await;
     health.set_runtime_ready(runtime_ok);
@@ -1661,6 +1838,9 @@ async fn node_status_loop<E: KubeletEnv>(
     let mut reporter = NodeStatusReporter::default();
     loop {
         check_health(&sh, &health).await;
+        // A drain / rejoin cordon that could not be written yet (offline,
+        // or right after resume before the network is back).
+        let _cordon = bounded_cordon(&sh).await;
         let snap = health.snapshot();
         let in_use = sh.deps.volumes.volumes_in_use();
         let out = reporter

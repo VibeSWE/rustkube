@@ -19,6 +19,7 @@
 
 #![allow(clippy::print_stderr)] // netns test progress / skip diagnostics
 
+mod drain;
 mod endpoint;
 mod proxy_restart;
 

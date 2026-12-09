@@ -275,9 +275,14 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) alloc: crate::allocation::AllocationManager,
     /// Node-pressure eviction (also carries graceful-node-shutdown kills).
     pub(crate) eviction: crate::eviction::EvictionManager,
-    /// Set once a graceful node shutdown started ([`crate::node_shutdown`]):
-    /// new pods are rejected at admission.
-    pub(crate) node_shutdown: std::sync::atomic::AtomicBool,
+    /// [`crate::node_shutdown::LeaveMode`] in effect (encoded, `0` = none):
+    /// new pods are rejected at admission while set.
+    pub(crate) leave_mode: std::sync::atomic::AtomicU8,
+    /// The drain cordon this node wants on its Node object (`None`: no
+    /// opinion), retried by the node-status loop while pending.
+    pub(crate) cordon: Mutex<Option<CordonIntent>>,
+    /// Serialises cordon writes (each re-reads [`Self::cordon`] under it).
+    pub(crate) cordon_lock: tokio::sync::Mutex<()>,
     /// `hostUsers: false` ID ranges.
     pub(crate) userns: crate::userns::UserNsManager,
     pub(crate) shutdown: watch::Receiver<bool>,
@@ -305,7 +310,26 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) unknown_network_mode_skips: AtomicU64,
 }
 
+/// Desired drain cordon ([`crate::node_shutdown::apply_cordon`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CordonIntent {
+    /// Bumped on every new intent: a write finishing for an older one never
+    /// overwrites the newer one's state.
+    pub(crate) generation: u64,
+    /// `true`: cordoned by the drain; `false`: lifted by the rejoin.
+    pub(crate) drained: bool,
+    /// Where the write stands.
+    pub(crate) state: crate::node_shutdown::CordonState,
+}
+
 impl<E: KubeletEnv> Shared<E> {
+    /// The leave mode in effect.
+    pub(crate) fn leave_mode(&self) -> Option<crate::node_shutdown::LeaveMode> {
+        crate::node_shutdown::LeaveMode::from_u8(
+            self.leave_mode.load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
     /// `true` while `uid` is being reaped as an orphan.
     pub(crate) fn is_reaping(&self, uid: &str) -> bool {
         self.reaping
