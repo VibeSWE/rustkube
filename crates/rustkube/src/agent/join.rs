@@ -27,6 +27,11 @@
 //! cluster's while it holds node credentials is refused before anything is
 //! written ([`ensure_cluster_ca`], `agent.join.other-cluster`); credentials
 //! are never deleted automatically.
+//!
+//! A joined node restarts WITHOUT the token (systemd unit, reboot: the
+//! token expires after 24 h anyway): `--join URL` alone runs on the stored
+//! credentials, trusting the CA pinned at the first join
+//! ([`has_stored_join`]).
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::path::Path;
@@ -276,6 +281,17 @@ pub fn has_node_credentials(data_dir: &Path) -> bool {
     .any(|f| pki.join(f).symlink_metadata().is_ok())
 }
 
+/// `true` when `<data_dir>` holds a completed join: the pinned CA
+/// ([`DISCOVERED_CA_FILE`]) and the node client certificate. `--join`
+/// without a token then restarts on them.
+#[must_use]
+pub fn has_stored_join(data_dir: &Path) -> bool {
+    let pki = data_dir.join("pki");
+    [DISCOVERED_CA_FILE, super::CLIENT_CERT_FILE]
+        .iter()
+        .all(|f| pki.join(f).symlink_metadata().is_ok())
+}
+
 /// Makes `ca_file` (`<data_dir>/pki/`[`DISCOVERED_CA_FILE`]) the CA pinned
 /// by `pin`: a stored CA with that hash is kept (no network); a stored CA of
 /// ANOTHER cluster next to node credentials ([`has_node_credentials`]) is
@@ -318,6 +334,25 @@ pub fn ensure_cluster_ca(
         ));
     }
     discover_cluster_ca(server, pin, data_dir).map(drop)
+}
+
+/// `--join` without a token whose stored client certificate is no longer
+/// usable (expired, or for another node name).
+#[cold]
+#[inline(never)]
+#[must_use]
+pub fn needs_token(data_dir: &Path) -> AgentError {
+    join_err(
+        "agent.join.needs-token",
+        &format!(
+            "{}/pki holds no usable node client certificate and no join token was given",
+            data_dir.display()
+        ),
+        "a restart without the join token reuses the node's own certificate, which is expired \
+         or for another --node-name",
+        "run `rustkube token create` on the control plane and use the command it prints (with \
+         the same --data-dir)",
+    )
 }
 
 /// Fetches `server`'s presented chain over an untrusted TLS handshake.
@@ -606,7 +641,7 @@ mod tests {
         let url = "https://127.0.0.1:1";
         let (pin_x, pin_y) = (spki(x.cert_der()), spki(y.cert_der()));
         // No node credentials yet: discovery may re-pin (and fails offline).
-        assert!(!has_node_credentials(&dir));
+        assert!(!has_node_credentials(&dir) && !has_stored_join(&dir));
         let e = ensure_cluster_ca(url, &ca_file, &pin_y, &dir).unwrap_err();
         assert!(e.to_string().contains("agent.join.unreachable"), "{e}");
         for cred in [super::super::CLIENT_CERT_FILE, "kubelet-server-current.pem"] {
@@ -624,6 +659,17 @@ mod tests {
             ensure_cluster_ca(url, &ca_file, &pin_x, &dir).unwrap();
             std::fs::remove_file(pki.join(cred)).unwrap();
         }
+        std::fs::write(pki.join(super::super::CLIENT_CERT_FILE), "x").unwrap();
+        assert!(has_stored_join(&dir));
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn missing_token_error_says_what_to_do() {
+        let e = needs_token(Path::new("/d")).to_string();
+        assert!(
+            e.contains("agent.join.needs-token") && e.contains("/d/pki"),
+            "{e}"
+        );
     }
 }

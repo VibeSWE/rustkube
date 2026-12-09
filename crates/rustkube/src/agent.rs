@@ -22,6 +22,7 @@
 //! URL --ca-cert <that file> --bootstrap-token <id>.<secret>`. On a restart
 //! whose stored CA already matches the pin, the network discovery is
 //! skipped (and the token is only used if the node has no credentials); a
+//! restart WITHOUT the token runs on the stored CA and credentials, and a
 //! data dir of another cluster is refused (see [`join`]).
 //! `--node-name` defaults to this host's name (the server's quick-start
 //! rule) in every mode.
@@ -162,7 +163,9 @@ options:
   --join <URL>                    control-plane URL from `rustkube token create`; the join
                                   token (K10HASH::ID.SECRET: pins the cluster CA by hash,
                                   then TLS-bootstraps with ID.SECRET) comes from
-                                  $RUSTKUBE_JOIN_TOKEN, --token-file or --token
+                                  $RUSTKUBE_JOIN_TOKEN, --token-file or --token; a node
+                                  that already joined restarts without it, on the CA and
+                                  credentials stored in <data-dir>/pki
   --token-file <PATH>             read the join token from PATH (keeps it off argv)
   --token <K10HASH::ID.SECRET>    the join token on the command line (visible in ps)
   --server <URL>                  control-plane API URL (https://HOST:PORT)
@@ -711,32 +714,16 @@ pub fn parse_args_with_env(
     }
     let mut pin = None;
     if joining {
-        let env_name = crate::token::JOIN_TOKEN_ENV;
-        let raw = match (join_token, join_token_file) {
-            (Some(t), None) => t,
-            (None, Some(f)) => Zeroizing::new(
-                std::fs::read_to_string(&f)
-                    .map_err(|e| format!("--token-file {}: {e}", f.display()))?
-                    .trim()
-                    .to_owned(),
-            ),
-            (None, None) => Zeroizing::new(env(env_name).unwrap_or_default().trim().to_owned()),
-            (Some(_), Some(_)) => {
-                return Err("--token and --token-file exclude each other".to_owned());
-            }
-        };
-        if raw.is_empty() {
-            return Err(format!(
-                "--join needs the join token: run the command `rustkube token create` printed \
-                 ({env_name}=K10… rustkube agent --join URL), or pass --token-file PATH"
-            ));
-        }
-        let parsed = crate::token::JoinToken::parse(&raw)?;
+        let raw = join_token_value(join_token, join_token_file, &env)?;
+        let dir = data_dir
+            .as_deref()
+            .unwrap_or(Path::new(DEFAULT_AGENT_DATA_DIR));
+        let (t, p) = join_credentials(raw, join_url.is_some(), dir)?;
+        token = Some(t);
+        pin = p;
         server = Some(join_url.ok_or("--token needs --join URL")?);
         // Placeholder: the discovered CA's path under the final --data-dir.
         ca_cert = Some(PathBuf::new());
-        token = Some(parsed.token);
-        pin = Some(parsed.ca_hash);
     }
     if let Some(k) = node_kubeconfig {
         if kubeconfig.is_some() || server.is_some() || ca_cert.is_some() || token.is_some() {
@@ -825,11 +812,62 @@ pub fn parse_args_with_env(
             resolv_conf,
         },
     )?;
-    if let (Some(hash), BootstrapSource::Token { ca_cert, .. }) = (pin, &mut cfg.bootstrap) {
+    if let (true, BootstrapSource::Token { ca_cert, .. }) = (joining, &mut cfg.bootstrap) {
         *ca_cert = cfg.data_dir.join("pki").join(join::DISCOVERED_CA_FILE);
-        cfg.ca_pin = Some(hash);
+        cfg.ca_pin = pin;
     }
     Ok(AgentCommand::Run(Box::new(cfg)))
+}
+
+/// The `--join` token from `--token`, `--token-file` or
+/// [`crate::token::JOIN_TOKEN_ENV`], trimmed (empty when none is given).
+fn join_token_value(
+    flag: Option<Zeroizing<String>>,
+    file: Option<PathBuf>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<Zeroizing<String>, String> {
+    match (flag, file) {
+        (Some(t), None) => Ok(t),
+        (None, Some(f)) => Ok(Zeroizing::new(
+            std::fs::read_to_string(&f)
+                .map_err(|e| format!("--token-file {}: {e}", f.display()))?
+                .trim()
+                .to_owned(),
+        )),
+        (None, None) => Ok(Zeroizing::new(
+            env(crate::token::JOIN_TOKEN_ENV)
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+        )),
+        (Some(_), Some(_)) => Err("--token and --token-file exclude each other".to_owned()),
+    }
+}
+
+/// The bootstrap token and CA pin of `--join` with token `raw`. Without a
+/// token, a data dir holding a completed join ([`join::has_stored_join`])
+/// restarts on its stored credentials, trusting the CA pinned at the first
+/// join: an empty token and no pin (an empty token never bootstraps, see
+/// [`join::needs_token`]).
+fn join_credentials(
+    raw: Zeroizing<String>,
+    has_url: bool,
+    dir: &Path,
+) -> Result<(Zeroizing<String>, Option<String>), String> {
+    if !raw.is_empty() {
+        let parsed = crate::token::JoinToken::parse(&raw)?;
+        return Ok((parsed.token, Some(parsed.ca_hash)));
+    }
+    if has_url && join::has_stored_join(dir) {
+        return Ok((raw, None));
+    }
+    Err(format!(
+        "--join needs the join token: run the command `rustkube token create` printed \
+         ({}=K10… rustkube agent --join URL), or pass --token-file PATH (a node that \
+         already joined restarts without it, but {}/pki holds no join)",
+        crate::token::JOIN_TOKEN_ENV,
+        dir.display()
+    ))
 }
 
 /// `--node-name`, else this host's name (the server's quick-start rule).
@@ -3127,6 +3165,12 @@ async fn enrolled_client(cfg: &AgentConfig) -> Result<(RemoteClient, CertInfo, b
         // No usable certificate: bootstrap (resuming a pending bootstrap
         // OR renewal enrollment with its exact CSR name and key).
         None => {
+            if let BootstrapSource::Token { token, .. } = &cfg.bootstrap {
+                if token.is_empty() {
+                    // `--join` restart without a token (see `parse_args`).
+                    return Err(join::needs_token(&cfg.data_dir));
+                }
+            }
             let boot = bootstrap_client(&cfg.bootstrap)?;
             Box::pin(bootstrap_client_certificate(
                 &boot,
@@ -3588,6 +3632,35 @@ mod tests {
         assert!(e.contains(crate::token::JOIN_TOKEN_ENV), "{e}");
         let e = with_env(&["--node-name", "w1"], Some(&bad_tok)).unwrap_err();
         assert!(!e.contains("0123456789"), "{e}");
+        // A joined data dir (pinned CA + client certificate) restarts
+        // without the token, on the stored CA; half a join still needs it.
+        let dir = std::env::temp_dir().join(format!("rk-join-restart-{}", std::process::id()));
+        let pki = dir.join("pki");
+        std::fs::create_dir_all(&pki).unwrap();
+        std::fs::write(pki.join(join::DISCOVERED_CA_FILE), "ca").unwrap();
+        let restart = ["--node-name", "w1", "--data-dir", dir.to_str().unwrap()];
+        let e = with(&restart).unwrap_err();
+        assert!(e.contains(crate::token::JOIN_TOKEN_ENV), "{e}");
+        std::fs::write(pki.join(CLIENT_CERT_FILE), "cert").unwrap();
+        let Ok(AgentCommand::Run(cfg)) = with(&restart) else {
+            panic!("a joined node restarts without the token");
+        };
+        drop(std::fs::remove_dir_all(&dir));
+        assert!(
+            cfg.ca_pin.is_none(),
+            "trusts the CA pinned at the first join"
+        );
+        let BootstrapSource::Token {
+            server,
+            ca_cert,
+            token,
+        } = &cfg.bootstrap
+        else {
+            panic!("join is token bootstrap");
+        };
+        assert_eq!(server, "https://10.0.0.5:6443");
+        assert_eq!(ca_cert, &pki.join(join::DISCOVERED_CA_FILE));
+        assert!(token.is_empty());
     }
 
     #[test]

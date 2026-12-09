@@ -2,9 +2,10 @@
 //! mode with NO static tokens: `rustkube token create` prints the command,
 //! that exact command (`RUSTKUBE_JOIN_TOKEN=K10… rustkube agent --join …`,
 //! the secret never in argv) joins a worker that runs a scheduled Pod; then
-//! `token list` never shows the secret, `token delete` revokes it live (and
-//! the joined node still restarts on its own credentials), expired /
-//! signing-only token Secrets never authenticate, a wrong CA hash is a hard
+//! `token list` never shows the secret, `token delete` revokes it live (the
+//! joined node still restarts on its own credentials, with or without the
+//! token), expired / signing-only token Secrets never authenticate, a
+//! fresh node without a token is told how to get one, a wrong CA hash is a hard
 //! failure, and against a server without agent join `token create` fails
 //! and leaves no dormant token Secret behind.
 
@@ -99,7 +100,13 @@ fn join_args(cmd: &str, node: &str, dir: &Path) -> (String, Vec<String>) {
 }
 
 fn agent_cfg((env, words): &(String, Vec<String>)) -> AgentConfig {
-    let lookup = |k: &str| (k == JOIN_TOKEN_ENV).then(|| env.clone());
+    agent_cfg_env(words, Some(env))
+}
+
+/// The agent config of `words` with `env` as [`JOIN_TOKEN_ENV`] (`None`:
+/// unset, as on a restart by a systemd unit).
+fn agent_cfg_env(words: &[String], env: Option<&str>) -> AgentConfig {
+    let lookup = |k: &str| env.filter(|_| k == JOIN_TOKEN_ENV).map(str::to_owned);
     let Ok(AgentCommand::Run(cfg)) = parse_args_with_env(words, lookup) else {
         panic!("the printed join command must parse");
     };
@@ -184,13 +191,26 @@ async fn token_create_then_join_is_two_commands() {
     })
     .await;
     // The joined node restarts with the same command on its own
-    // credentials and stored CA: the revoked token is no longer needed.
+    // credentials and stored CA: the revoked token is no longer needed...
     assert!(agent.shutdown().await.is_none());
     let agent = Box::pin(start_agent(agent_cfg(&joined))).await.unwrap();
     eventually("joined-1 Ready after restart", WAIT, || {
         node_ready(&admin, "joined-1")
     })
     .await;
+    // ...nor given at all (a systemd unit or reboot without the token).
+    assert!(agent.shutdown().await.is_none());
+    let agent = Box::pin(start_agent(agent_cfg_env(&joined.1, None)))
+        .await
+        .unwrap();
+    eventually("joined-1 Ready after a token-less restart", WAIT, || {
+        node_ready(&admin, "joined-1")
+    })
+    .await;
+    // A fresh node without any token is a usage error.
+    let words = join_args(&cmd, "joined-4", &dir).1;
+    let e = parse_args_with_env(&words, |_| None).unwrap_err();
+    assert!(e.contains(JOIN_TOKEN_ENV), "{e}");
 
     // 6. Expired and signing-only Secrets never authenticate (checked once a
     //    later valid Secret proves the watch has seen them).
