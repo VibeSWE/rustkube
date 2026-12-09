@@ -16,7 +16,9 @@
 # proof job then runs the harness at this workflow's commit on those bytes and writes META (SHA, HARNESS_REF,
 # RUSTC, RUN_URL, ...) and SHA256SUMS next to the report. Its verdict (also the job result) is PASS only when
 # BIN_HASH and INSTALLED_BYTES pass, F104_PROOF_RESULT is "PASS fails=0", no CHECK failed, F109_RUNTIME_INODE
-# passed, and proof.sh's "CHECKS total=N expected=M" has N == M >= rc_expected_checks (fail closed when fewer).
+# passed, all five AGENT_FAILOVER_* checks (READY, POD_STATUS, LOGGED, PRIMARY_DOWN, ALT_VOTER) are present and
+# PASS (F-168: RC_MODE=1 makes proof.sh run them unconditionally), and proof.sh's "CHECKS total=N expected=M" has
+# N == M >= rc_expected_checks (49; fail closed when fewer).
 # The verifier records it with rc.py record.
 name: Multi-node quick-start (no-flags workers)
 
@@ -55,7 +57,11 @@ on:
       rc_expected_checks:
         description: "RC mode: the kit's expected CHECK count (fail closed unless proof.sh's own CHECKS line matches and is at least this)"
         type: string
-        default: "44"
+        default: "49"
+      test_restart_primary:
+        description: "SELF-TEST ONLY (F-168 negative control): restart the stopped primary voter mid failover window; forces VERDICT=FAIL, never record"
+        type: boolean
+        default: false
   push:
     branches: ["t3/quickstart-smoke*"]
 
@@ -73,7 +79,8 @@ env:
   RC_ID: ${{ inputs.rc_id }}
   RC_MANIFEST_SHA256: ${{ inputs.rc_manifest_sha256 }}
   RC_RUSTC: ${{ inputs.rc_rustc || '1.100.1' }}
-  RC_EXPECTED_CHECKS: ${{ inputs.rc_expected_checks || '44' }}
+  RC_EXPECTED_CHECKS: ${{ inputs.rc_expected_checks || '49' }}
+  RK_F168_TEST_RESTART_PRIMARY: ${{ inputs.test_restart_primary && '1' || '' }}
 
 jobs:
   build:
@@ -227,8 +234,11 @@ jobs:
         run: |
           set -euo pipefail
           [ -z "$RC_RUSTC_SEEN" ] || export RUSTC="$RC_RUSTC_SEEN"
+          if [ "$RK_F168_TEST_RESTART_PRIMARY" = 1 ]; then echo "::warning::F-168 self-test knob: the primary restarts mid window (never record this run)"; else unset RK_F168_TEST_RESTART_PRIMARY; fi
           if [ -n "$RC_COMMIT" ]; then
-            export RC_SHA="$RC_COMMIT" RC_BIN_SHA256="$RC_SHA256" HARNESS_SHA="$GITHUB_SHA"
+            # RC_MODE=1: proof.sh runs the agent-failover checks unconditionally (no --help detection) and
+            # reports them FAIL when the agent cannot fail over (F-168).
+            export RC_MODE=1 RC_SHA="$RC_COMMIT" RC_BIN_SHA256="$RC_SHA256" HARNESS_SHA="$GITHUB_SHA"
             [ -n "$RC_ID" ] || unset RC_ID
             [ -n "$RC_MANIFEST_SHA256" ] || unset RC_MANIFEST_SHA256
           else
@@ -249,11 +259,13 @@ jobs:
           set -uo pipefail
           mkdir -p results
           R="$KIT/f104-proof-report.txt"
-          checks=$(grep -c '^CHECK ' "$R" 2>/dev/null); checks=${checks:-0}
-          fails=$(grep -c '^CHECK [^ ]* FAIL' "$R" 2>/dev/null); fails=${fails:-0}
+          # `grep -c` exits 1 on zero matches: under the step's `bash -e` a clean run (0 FAIL lines)
+          # would abort here, before META is written. (ebb94d89; lost in the 2e342b1e landing, restored.)
+          checks=$(grep -c '^CHECK ' "$R" 2>/dev/null || true); checks=${checks:-0}
+          fails=$(grep -c '^CHECK [^ ]* FAIL' "$R" 2>/dev/null || true); fails=${fails:-0}
           why=()
           grep -qE '^F104_PROOF_RESULT PASS fails=0( |$)' "$R" 2>/dev/null || why+=("F104_PROOF_RESULT not 'PASS fails=0'")
-          ct=$(grep -oE '^CHECKS total=[0-9]+ expected=[0-9]+$' "$R" 2>/dev/null | tail -n 1)
+          ct=$(grep -oE '^CHECKS total=[0-9]+ expected=[0-9]+$' "$R" 2>/dev/null | tail -n 1 || true)
           ct_total=$(echo "$ct" | sed -nE 's/^CHECKS total=([0-9]+) .*/\1/p'); ct_exp=$(echo "$ct" | sed -nE 's/.* expected=([0-9]+)$/\1/p')
           if [ -z "$ct" ]; then why+=("no 'CHECKS total=N expected=M' line")
           else
@@ -265,8 +277,14 @@ jobs:
           grep -q '^CHECK BIN_HASH PASS' "$R" 2>/dev/null || why+=("BIN_HASH not PASS")
           grep -q '^CHECK F109_RUNTIME_INODE PASS' "$R" 2>/dev/null || why+=("F109_RUNTIME_INODE not PASS")
           grep -q '^CHECK INSTALLED_BYTES PASS' "$R" 2>/dev/null || why+=("INSTALLED_BYTES not PASS")
+          # F-168: every agent-failover check must be present by name and PASS (absent = FAIL).
+          for c in AGENT_FAILOVER_READY AGENT_FAILOVER_POD_STATUS AGENT_FAILOVER_LOGGED AGENT_FAILOVER_PRIMARY_DOWN AGENT_FAILOVER_ALT_VOTER; do
+            grep -q "^CHECK $c PASS" "$R" 2>/dev/null || why+=("$c not PASS")
+          done
           bin=$(sha256sum "$KIT/bin/rustkube" | cut -c1-64)
           [ "$bin" = "$RC_SHA256" ] || why+=("installed rustkube $bin != RC $RC_SHA256")
+          # The F-168 negative-control knob makes the run a self-test: it can never count.
+          [ "$RK_F168_TEST_RESTART_PRIMARY" != 1 ] || why+=("SELF-TEST knob test_restart_primary set: never record")
           verdict=PASS; [ ${#why[@]} = 0 ] || verdict=FAIL
           ( cd "$KIT/bin" && sha256sum rustkube ) > results/SHA256SUMS   # kit bytes; logs/SHA256SUMS = per-node installed
           {
@@ -283,6 +301,7 @@ jobs:
             echo "CHECKS=$checks"
             echo "KIT_CHECKS_LINE=${ct:-none}"
             echo "EXPECTED_CHECKS=$RC_EXPECTED_CHECKS"
+            [ "$RK_F168_TEST_RESTART_PRIMARY" != 1 ] || echo "TEST_KNOB=restart_primary_mid_window (self-test, never record)"
             echo "CHECK_FAILS=$fails"
             echo "HARNESS_NOTES=proof.sh auto-approves kubelet serving CSRs (F-152) as harness behaviour"
             echo "VERDICT=$verdict"
