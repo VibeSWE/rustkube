@@ -1,0 +1,102 @@
+# F-115 real-binary negative check: a non-test build of `rustkube` (no `export-fault-hook`
+# feature) must IGNORE RK_TEST_EXPORT_PUBLISH_FAULT. For every fault stage the encrypted
+# `migrate export-snapshot` must still finish (exit 0), publish exactly one generation and
+# pass `verify-export`. Branch-only iteration check (gate profile); runs on a push to a
+# `t3/a2-f115-live-check*` branch because the file is not on the default branch.
+name: F-115 fault hook ignored (real binary)
+
+on:
+  push:
+    branches: ["t3/a2-f115-live-check*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  negative:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f115-negative
+
+      - name: Build the single binary (gate profile, default features)
+        run: cargo build --locked --profile gate -p rustkube --bin rustkube
+
+      - name: Seed a single-node store and save an RKSNAP
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/f115"; mkdir -p "$W"; echo "W=$W" >> "$GITHUB_ENV"
+          B="$PWD/target/gate/rustkube"; echo "B=$B" >> "$GITHUB_ENV"
+          umask 077
+          head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$W/kek"; echo >> "$W/kek"
+          head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$W/target.key"
+          "$B" server --single-node --data-dir "$W/data" --bind-addr 127.0.0.1:16443 \
+            --no-metrics --node-name f115 --fake-runtime --no-proxy --wal-fdatasync \
+            --kms-key-file "$W/kek" > "$W/server.log" 2>&1 &
+          pid=$!
+          ok=0; code=000
+          for _ in $(seq 1 120); do
+            code=$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:16443/readyz || true)
+            [ "$code" = 200 ] && { ok=1; break; }
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          # /readyz may need credentials: a live server answering 401/403 still bootstrapped.
+          if [ "$ok" = 0 ] && kill -0 "$pid" 2>/dev/null && [ "$code" != 000 ]; then ok=1; sleep 10; fi
+          echo "readyz last HTTP $code"
+          kill -TERM "$pid"; wait "$pid" || true
+          [ "$ok" = 1 ] || { tail -40 "$W/server.log"; echo "::error::server never came up"; exit 1; }
+          "$B" ctl snapshot save "$W/s.rksnap" --data-dir "$W/data"
+          ls -l "$W"
+
+      - name: Export with every fault stage set (hook must be ignored)
+        run: |
+          set -uo pipefail
+          fail=0
+          for stage in generation-written switched manifest-linked; do
+            o="$W/out-$stage"; mkdir -p "$o"
+            RK_TEST_EXPORT_PUBLISH_FAULT="$stage" "$B" migrate export-snapshot "$W/s.rksnap" \
+              --out "$o/k3s.db" --fence-rev 1 --kms-key-file "$W/kek" \
+              --target-provider secretbox --target-key-file "$W/target.key" --target-key-encoding hex \
+              > "$o/export.log" 2>&1
+            rc=$?
+            "$B" migrate verify-export "$o/k3s.db" > "$o/verify.log" 2>&1
+            vrc=$?
+            gens=$(find "$o/k3s.db.d" -maxdepth 1 -name 'gen-*' | wc -l)
+            links=$([ -L "$o/k3s.db" ] && [ -L "$o/k3s.db.manifest.json" ] && echo both || echo missing)
+            echo "stage=$stage export_rc=$rc verify_rc=$vrc generations=$gens links=$links"
+            if [ "$rc" != 0 ] || [ "$vrc" != 0 ] || [ "$gens" != 1 ] || [ "$links" != both ]; then
+              fail=1; echo "::error::stage $stage: the hook was honored or the export failed"
+              cat "$o/export.log" "$o/verify.log"
+            fi
+            grep -i 'fault injection' "$o/export.log" && { fail=1; echo "::error::fault injection text in $stage"; }
+          done
+          {
+            echo "### F-115 real-binary negative"
+            echo "commit \`$(git rev-parse HEAD)\`, gate profile, default features"
+            [ "$fail" = 0 ] && echo "PASS: all 3 fault stages ignored; export published + verified" || echo "FAIL"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$fail"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: f115-negative-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/f115/server.log
+            ${{ runner.temp }}/f115/out-*/*.log
+          retention-days: 7
