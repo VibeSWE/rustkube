@@ -69,19 +69,19 @@ pub enum Command {
     Version,
 }
 
-/// Usage summary printed for `--help`.
 /// Quick-start lines printed above [`USAGE`] by `--help`.
 pub const QUICKSTART: &str = "\
 Quick start (as root):
   rustkube server                      one machine: API, controllers, kubelet and runtime
   rustkube server --no-agent           control plane only (no kubelet / pods on this host)
-  rustkube server --fake-runtime        try the API without root (state under
+  rustkube server --fake-runtime       try the API without root (state under
                                        ~/.local/share/rustkube; pods never really run)
   then run the `next:` line it prints once ready
 Common: --data-dir, --node-name, --node-ip, --pod-cidr, --disable <LIST>, --error-format json
 
 ";
 
+/// Usage summary printed for `--help`.
 pub const USAGE: &str = "\
 Usage: rustkube-server-single server [--single-node] [OPTIONS]
        rustkube-server-single server --disable-agent [OPTIONS]
@@ -104,11 +104,13 @@ Options:
                                (mandatory with --ha-cluster)
   --no-agent                   Same as --disable-agent
   --disable <LIST>             Turn off built-in components, comma-separated / repeatable:
-                               agent, proxy, controllers, metrics, metrics-api, csi, aggregation
+                               agent, proxy, controllers, metrics, metrics-api, csi, aggregation,
+                               coredns, default-cni
   --data-dir <PATH>            Data root (default: /var/lib/rustkube as root, else
                                ~/.local/share/rustkube)
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
-  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 127.0.0.1:6443)
+  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
+                               a real runtime so pods reach the API, else 127.0.0.1:6443)
   --advertise-host <HOST>      Host written into admin.kubeconfig server URL
   --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
   --no-metrics                 Disable dedicated metrics listener
@@ -395,7 +397,7 @@ fn err_unknown_flag(flag: &str) -> ServerError {
 }
 
 /// Components `--disable` can turn off.
-pub const DISABLE_ITEMS: [&str; 7] = [
+pub const DISABLE_ITEMS: [&str; 9] = [
     "agent",
     "proxy",
     "controllers",
@@ -403,6 +405,8 @@ pub const DISABLE_ITEMS: [&str; 7] = [
     "metrics-api",
     "csi",
     "aggregation",
+    "coredns",
+    "default-cni",
 ];
 
 /// Applies one `--disable` item.
@@ -416,6 +420,8 @@ fn apply_disable(state: &mut ParseState, item: &str) -> Result<(), ServerError> 
         "metrics-api" => cfg.enable_metrics_api = false,
         "csi" => cfg.local_csi = false,
         "aggregation" => cfg.enable_aggregation = false,
+        "coredns" => cfg.coredns = false,
+        "default-cni" => cfg.cni.default_config = false,
         other => {
             let near = DISABLE_ITEMS
                 .iter()
@@ -451,7 +457,7 @@ fn apply_quickstart_defaults(
         }
     }
     let ha_mode = state.ha_cluster || state.ha_touched;
-    if !state.single_node && !ha_mode && !state.cfg.disable_agent {
+    if !state.single_node && !ha_mode && !state.cfg.disable_agent && !given("--single-node") {
         state.single_node = true;
     }
     let real_node = !state.cfg.disable_agent && !state.fake_runtime;
@@ -471,7 +477,18 @@ fn apply_quickstart_defaults(
             state.cfg.node_ip = ip;
         }
     }
+    // Pods reach the API through the `kubernetes` Service, whose endpoint is
+    // this node's IP: a loopback-only listener would leave it empty and
+    // in-cluster clients (CoreDNS first) could never sync. Like k3s, a real
+    // node listens on all interfaces; admin.kubeconfig still uses 127.0.0.1.
+    if !given("--bind-addr") {
+        state.cfg.bind_addr = QUICKSTART_BIND_ADDR;
+    }
 }
+
+/// API listen address of a real node when `--bind-addr` is not given.
+const QUICKSTART_BIND_ADDR: SocketAddr =
+    SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 6443);
 
 /// For a non-root user, `$XDG_DATA_HOME/rustkube` (else
 /// `~/.local/share/rustkube`) instead of the root-only default data dir.
@@ -852,6 +869,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         || apply_ha_cluster_flag(state, flag, &value)?
         || apply_eviction_flag(&mut state.eviction, flag, &value)?
         || apply_node_resource_flag(state, flag, &value)?
+        || apply_ux_flag(state, flag, &value)?
     {
         return Ok(());
     }
@@ -951,6 +969,15 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<u32>()
                 .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
         }
+        other => return Err(err_unknown_flag(other)),
+    }
+    Ok(())
+}
+
+/// Quick-start / diagnostics value flags (`--disable`, `--error-format`);
+/// `false` when `flag` is neither.
+fn apply_ux_flag(state: &mut ParseState, flag: &str, value: &str) -> Result<bool, ServerError> {
+    match flag {
         "--disable" => {
             for item in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
                 apply_disable(state, item)?;
@@ -958,15 +985,15 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         }
         "--error-format" => {
             // Consumed by `diagnose::OutputOptions::scan` before parsing.
-            if !matches!(value.as_str(), "text" | "json") {
+            if !matches!(value, "text" | "json") {
                 return Err(err_config(format!(
                     "invalid --error-format {value:?} (expected `text` or `json`)"
                 )));
             }
         }
-        other => return Err(err_unknown_flag(other)),
+        _ => return Ok(false),
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Parses a non-negative duration: `0`, bare seconds (`300`), or one or more
@@ -1217,22 +1244,7 @@ where
                 }
             }
             _ => {
-                let value = match inline_val {
-                    Some(v) => v.to_owned(),
-                    None => {
-                        i += 1;
-                        items.get(i).cloned().ok_or_else(|| {
-                            if is_known_flag(flag) {
-                                err_config(format!(
-                                    "missing value for {flag} (write `{flag} VALUE` or `{flag}=VALUE`)"
-                                ))
-                                .with_code(ErrorCode::MissingFlagValue)
-                            } else {
-                                err_unknown_flag(flag)
-                            }
-                        })?
-                    }
-                };
+                let value = flag_value(&items, &mut i, flag, inline_val)?;
                 apply_flag(&mut state, flag, value)?;
             }
         }
@@ -1243,22 +1255,52 @@ where
     // An explicit `--cni-conf-dir` already cleared it.
     state.cfg.cni.default_config &= default_cni;
     let cmd = finalize_server_state(state, no_metrics, spawn_runtime)?;
-    match cmd {
-        Command::RunSingleNode(cfg) if reseal => {
-            if cfg.kms.is_none() {
-                return Err(err_config(
-                    "--reseal-encryption-marker requires the cluster's KMS configuration (--kms-key-file / --kms-socket / --kms-config) with the NEW write key",
-                ));
-            }
-            if spawn_runtime {
-                return Err(err_config(
-                    "--reseal-encryption-marker never starts a runtime; drop --spawn-runtime",
-                ));
-            }
-            Ok(Command::ResealEncryptionMarker(cfg))
-        }
-        other => Ok(other),
+    if reseal {
+        return into_reseal(cmd, spawn_runtime);
     }
+    Ok(cmd)
+}
+
+/// The value of a value-taking `flag`: `inline_val` (`--flag=V`) or the next
+/// item (advancing `i`); a missing value names the flag, or says it is unknown.
+fn flag_value(
+    items: &[String],
+    i: &mut usize,
+    flag: &str,
+    inline_val: Option<&str>,
+) -> Result<String, ServerError> {
+    if let Some(v) = inline_val {
+        return Ok(v.to_owned());
+    }
+    *i += 1;
+    items.get(*i).cloned().ok_or_else(|| {
+        if is_known_flag(flag) {
+            err_config(format!(
+                "missing value for {flag} (write `{flag} VALUE` or `{flag}=VALUE`)"
+            ))
+            .with_code(ErrorCode::MissingFlagValue)
+        } else {
+            err_unknown_flag(flag)
+        }
+    })
+}
+
+/// `--reseal-encryption-marker`: a single-node config with KMS becomes the reseal command.
+fn into_reseal(cmd: Command, spawn_runtime: bool) -> Result<Command, ServerError> {
+    let Command::RunSingleNode(cfg) = cmd else {
+        return Ok(cmd);
+    };
+    if cfg.kms.is_none() {
+        return Err(err_config(
+            "--reseal-encryption-marker requires the cluster's KMS configuration (--kms-key-file / --kms-socket / --kms-config) with the NEW write key",
+        ));
+    }
+    if spawn_runtime {
+        return Err(err_config(
+            "--reseal-encryption-marker never starts a runtime; drop --spawn-runtime",
+        ));
+    }
+    Ok(Command::ResealEncryptionMarker(cfg))
 }
 
 fn finalize_server_state(
@@ -1274,6 +1316,13 @@ fn finalize_server_state(
         return Err(err_config(
             "--single-node and HA cluster flags (--ha-cluster / --node-id / --initial-cluster) are mutually exclusive",
         ));
+    }
+    // Only an explicit `--single-node=false` gets here without a mode.
+    if !state.single_node && !ha_mode && !state.cfg.disable_agent {
+        return Err(err_config(
+            "`--single-node=false` leaves `server` without a mode: drop it (one node is the default), or use `--no-agent` / `--ha-cluster` (with `--node-id` + `--initial-cluster`)",
+        )
+        .with_code(ErrorCode::MissingMode));
     }
     if ha_mode {
         if !state.wal_slots_explicit {
@@ -2155,10 +2204,16 @@ mod tests {
             cfg.managed_runtime.map(|m| m.cgroup_parent),
             Some(PathBuf::from("/sys/fs/cgroup/custom/rt"))
         );
-        // Relative or `..` paths are refused.
+        // Relative or `..` paths are refused for an external runtime (a
+        // managed runtime takes a subtree name instead).
         for bad in ["custom/rt", "/sys/fs/cgroup/../rt", "../rt"] {
-            let err =
-                parse_args(["server", "--single-node", "--rt-cgroup-parent", bad]).unwrap_err();
+            let err = parse_args([
+                "server",
+                "--runtime-socket=/run/ext/rt.sock",
+                "--rt-cgroup-parent",
+                bad,
+            ])
+            .unwrap_err();
             assert!(err.message().contains("--rt-cgroup-parent"), "{bad}: {err}");
         }
     }
@@ -2305,11 +2360,14 @@ mod tests {
         };
         assert!(!cfg.disable_agent);
         assert!(cfg.managed_runtime.is_some());
-        // Sandboxes keep the historical node identity.
+        // Pods must reach the API through the `kubernetes` Service.
+        assert_eq!(cfg.bind_addr, QUICKSTART_BIND_ADDR);
+        // Sandboxes keep the historical node identity and loopback listener.
         let Command::RunSingleNode(cfg) = parse_args(["server", "--fake-runtime"]).unwrap() else {
             panic!("expected RunSingleNode");
         };
         assert!(cfg.managed_runtime.is_none());
+        assert_eq!(cfg.bind_addr, crate::config::DEFAULT_BIND_ADDR);
         assert_eq!(cfg.node_name, crate::config::DEFAULT_NODE_NAME);
         assert_eq!(cfg.node_ip, IpAddr::from([127, 0, 0, 1]));
         // Explicit flags always win over the defaults.
@@ -2320,6 +2378,12 @@ mod tests {
         };
         assert_eq!(cfg.node_name, "n1");
         assert_eq!(cfg.node_ip, IpAddr::from([10, 0, 0, 9]));
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--bind-addr", "127.0.0.1:7443"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.bind_addr, "127.0.0.1:7443".parse().unwrap());
         // Reseal never starts a runtime, so no default --spawn-runtime.
         assert!(
             parse_args([
@@ -2345,7 +2409,13 @@ mod tests {
             panic!("expected RunSingleNode");
         };
         assert!(!cfg.enable_proxy && !cfg.local_csi && cfg.metrics_bind_addr.is_none());
-        assert!(cfg.enable_controllers);
+        assert!(cfg.enable_controllers && cfg.coredns && cfg.cni.default_config);
+        let Command::RunSingleNode(cfg) =
+            parse_args(["server", "--disable=coredns,default-cni", "--fake-runtime"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!cfg.coredns && !cfg.cni.default_config);
         let Command::RunSingleNode(cfg) = parse_args(["server", "--no-agent"]).unwrap() else {
             panic!("expected RunSingleNode");
         };
@@ -2396,7 +2466,8 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::UnknownFlag);
         assert!(!err.message().contains("did you mean"), "{}", err.message());
         assert_eq!(suggest_flag("--data-di"), Some("--data-dir"));
-        assert_eq!(suggest_flag("--bind-adress"), Some("--bind-addr"));
+        // Within the typo budget (len / 4): "--bind-adress" is 4 edits away.
+        assert_eq!(suggest_flag("--bind-addres"), Some("--bind-addr"));
     }
 
     #[test]

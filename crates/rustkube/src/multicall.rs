@@ -92,7 +92,6 @@ pub fn role(args: &[OsString]) -> Option<(Role, usize)> {
 
 /// Runs `role` with `args` (including argv\[0\] and the `skip` leading
 /// arguments [`role`] returned).
-#[must_use]
 pub fn run_role(role: Role, skip: usize, args: Vec<OsString>) -> ExitCode {
     let rest: Vec<OsString> = args.into_iter().skip(skip).collect();
     match role {

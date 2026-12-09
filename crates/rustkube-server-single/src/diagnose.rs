@@ -323,13 +323,16 @@ fn explain(code: ErrorCode, ctx: &Context<'_>) -> Diagnosis {
         ),
         ErrorCode::MissingMode => (
             "`server` needs to know what kind of node to run".into(),
-            "one machine running everything: `server --single-node --spawn-runtime`; control plane only: `server --disable-agent`".into(),
-            &["--single-node", "--spawn-runtime"],
+            "one machine running everything: plain `server` (drop `--single-node=false`); control plane only: `server --no-agent`".into(),
+            &["--no-agent"],
             EXIT_USAGE,
         ),
         ErrorCode::NeedsNetAdmin => (
             "the in-process Service proxy programs nftables, which needs root or CAP_NET_ADMIN".into(),
-            format!("{SUDO_FIX}, or start without the Service proxy: --no-proxy"),
+            format!(
+                "{SUDO_FIX}; with root but no CAP_NET_ADMIN (a container), start without the \
+                 Service proxy: --no-proxy; to try the API without root: --fake-runtime"
+            ),
             &["--no-proxy"],
             EXIT_ENVIRONMENT,
         ),

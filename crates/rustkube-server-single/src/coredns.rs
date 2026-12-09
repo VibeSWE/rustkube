@@ -10,7 +10,10 @@
 
 use rk_api_apps::Deployment;
 use rk_api_core::{ConfigMap, Service, ServiceAccount};
-use rk_client_api::{ContentFormat, EncodedBody, RequestContext, ResourceObject, RkClient};
+use rk_client_api::{
+    ContentFormat, EncodedBody, GetOptions, NamespaceScope, RequestContext, ResourceObject,
+    RkClient,
+};
 use rk_controller_manager::Kube;
 use serde_json::Value;
 use tokio::task::JoinSet;
@@ -104,8 +107,8 @@ pub(crate) fn items(cfg: &ServerConfig) -> Result<Vec<Item>, ServerError> {
     Ok(out)
 }
 
-/// Creates every absent add-on object (concurrently; existing ones are
-/// left exactly as they are).
+/// Creates every absent add-on object (concurrently; an existing one is
+/// left exactly as it is, never re-created or updated).
 ///
 /// # Errors
 /// [`ServerError`] (`startup.coredns-addon-failed`) when a create fails for
@@ -156,7 +159,21 @@ async fn create_decoded<C: RkClient, T: ResourceObject>(
     label: &str,
 ) -> Result<(), ServerError> {
     let obj = decode::<T>(item)?;
-    create_if_absent(c, ctx, &obj, label).await
+    // Look first: a re-create of `kube-dns` fails on its taken ClusterIP
+    // (422) before the apiserver reports `AlreadyExists`.
+    let scope = if T::is_namespaced() {
+        NamespaceScope::Namespaced(obj.metadata().namespace.clone())
+    } else {
+        NamespaceScope::Cluster
+    };
+    match c
+        .get_typed::<T>(ctx, scope, &item.name, &GetOptions::default())
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if e.is_not_found() => create_if_absent(c, ctx, &obj, label).await,
+        Err(e) => Err(addon_err(format!("get {label}: {e}"))),
+    }
 }
 
 #[cold]
@@ -255,6 +272,71 @@ mod tests {
         assert!(
             MANIFEST.contains(&format!("\"{image}\"")),
             "manifest image != coredns-stock {image}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_is_create_if_absent_and_keeps_user_edits_across_restarts() {
+        use std::sync::Arc;
+
+        use rk_api_core::Namespace;
+        use rk_client_api::{CreateOptions, Identity, UpdateOptions};
+        use rk_raft_store::{MemCheckpointStore, RaftConfig, RaftStore};
+        use rk_wal::{Geometry, MemStore};
+
+        let geo = Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let (store, _) = RaftStore::open(
+            MemStore::new(geo).unwrap(),
+            MemCheckpointStore::default(),
+            RaftConfig::default(),
+        )
+        .unwrap();
+        let client =
+            rk_apiserver::LoopbackClient::new(Arc::new(rk_apiserver::ApiPipeline::new(store)));
+        let ctx = RequestContext::new(Identity::apiserver());
+        let mut ns = Namespace::default();
+        "kube-system".clone_into(&mut ns.metadata.name);
+        client
+            .create_typed(&ctx, &Kube::new(ns), &CreateOptions::default())
+            .await
+            .unwrap();
+        let cfg = ServerConfig::new("/var/lib/rustkube");
+        ensure(&client, &ctx, &cfg).await.unwrap();
+
+        // A user edit, then a "restart": nothing is re-created or overwritten.
+        let kube_system = || NamespaceScope::Namespaced("kube-system".to_owned());
+        let get_opts = GetOptions::default();
+        let get_cm =
+            || client.get_typed::<Kube<ConfigMap>>(&ctx, kube_system(), "coredns", &get_opts);
+        let mut cm = get_cm().await.unwrap();
+        let data = cm.0.data.get_or_insert_with(Default::default);
+        data.insert("Corefile".to_owned(), ".:53 { whoami }\n".to_owned());
+        client
+            .update_typed(&ctx, &cm, &UpdateOptions::default())
+            .await
+            .unwrap();
+        let svc_uid = |s: Kube<Service>| s.0.metadata.uid;
+        let get_svc =
+            || client.get_typed::<Kube<Service>>(&ctx, kube_system(), "kube-dns", &get_opts);
+        let uid_before = svc_uid(get_svc().await.unwrap());
+        ensure(&client, &ctx, &cfg).await.unwrap();
+        let cm = get_cm().await.unwrap();
+        let corefile = cm.0.data.and_then(|d| d.get("Corefile").cloned());
+        assert_eq!(corefile.as_deref(), Some(".:53 { whoami }\n"));
+        assert_eq!(svc_uid(get_svc().await.unwrap()), uid_before);
+        let svc = get_svc().await.unwrap();
+        assert_eq!(svc.0.spec.cluster_ip, "10.96.0.10");
+        assert_eq!(
+            svc.0
+                .metadata
+                .labels
+                .unwrap_or_default()
+                .get(ADDON_LABEL.0)
+                .map(String::as_str),
+            Some(ADDON_LABEL.1)
         );
     }
 

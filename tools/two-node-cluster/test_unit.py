@@ -243,7 +243,11 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
     def test_runtime_flags(self):
         argv = t.rt_argv(plan())
         sep = argv.index("--")
-        anchor_known = source_flags(REPO / "crates/rustkube-anchor/src/bin/rustkube-anchor.rs", stop_at_tests=False)
+        # The anchor's flags live in its library CLI since the single `rustkube`
+        # executable (the bin is a thin wrapper); fall back to the bin on older trees.
+        anchor_cli = REPO / "crates/rustkube-anchor/src/cli.rs"
+        anchor_src = anchor_cli if anchor_cli.exists() else REPO / "crates/rustkube-anchor/src/bin/rustkube-anchor.rs"
+        anchor_known = source_flags(anchor_src, stop_at_tests=False)
         rt_known = source_flags(REPO / "crates/rustkube-rt/src/rt.rs")
         self.assertEqual(set(flags_of(argv[:sep])) - anchor_known, set())
         self.assertEqual(set(flags_of(argv[sep + 1 :])) - rt_known, set())
@@ -251,6 +255,8 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
 
     def test_server_single_has_no_agent_subcommand(self):
         main_rs = (REPO / "crates/rustkube-server-single/src/cli.rs").read_text(encoding="utf-8")
+        # `--disable agent` (apply_disable) is a component switch, not a subcommand.
+        main_rs = re.sub(r"\nfn apply_disable\(.*?\n}\n", "\n", main_rs, flags=re.S)
         self.assertNotIn('"agent" =>', main_rs, "rustkube-server-single grew `agent`: the harness uses `rustkube agent`")
         self.assertEqual(t.agent_argv(plan())[:2], ["/opt/rk/bin/rustkube", "agent"])
 
