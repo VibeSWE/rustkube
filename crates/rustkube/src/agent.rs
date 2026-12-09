@@ -3017,8 +3017,10 @@ async fn resolve_from_server(
         )));
     }
     if cfg.node_ip_auto {
-        let url = api_origin(route, client);
-        let ip = blocking(move || node_ip::toward(&url, managed).map_err(agent_err)).await?;
+        // F-162: every verified API server, not just the first seed.
+        let ip = node_ip::detect(route, client.server_url(), managed)
+            .await
+            .map_err(agent_err)?;
         cfg.node_ip = ip.to_string();
         rustkube_server_single::log::info(
             "agent",
@@ -3151,12 +3153,6 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         network,
         _route: route,
     })
-}
-
-/// The first API server URL (`--node-ip` autodetection routes toward it),
-/// not the loopback balancer's.
-fn api_origin(route: Option<&server_lb::ApiRoute>, client: &RemoteClient) -> String {
-    route.map_or_else(|| client.server_url().to_owned(), |r| r.origin().to_owned())
 }
 
 /// Starts the [`server_lb`] balancer (F-153) for a bootstrap-token or
