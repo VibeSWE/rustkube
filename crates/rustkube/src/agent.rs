@@ -658,12 +658,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 }
             }
             "--cluster-domain" => {
-                let d = value.trim().trim_end_matches('.').to_owned();
-                if !is_dns_subdomain(&d) {
-                    return Err(format!(
-                        "--cluster-domain {value:?} is not a lowercase RFC 1123 subdomain"
-                    ));
-                }
+                // F-138: the server's rule and spelling (lowercase, no
+                // trailing dot), shared with the published node config.
+                let d = rk_kubelet::dns::normalize_cluster_domain(&value).ok_or_else(|| {
+                    format!("--cluster-domain {value:?} is not a valid DNS domain")
+                })?;
                 cluster_domain = Some(d);
             }
             "--resolv-conf" => resolv_conf = Some(PathBuf::from(value)),
@@ -3502,6 +3501,16 @@ mod tests {
         };
         assert_eq!(cfg.cluster_dns, ["10.248.0.10", "fd00::a", "10.248.0.11"]);
         assert_eq!(cfg.cluster_domain, "example.internal");
+        // F-138: every spelling the server accepts, normalized like it.
+        for (given, want) in [
+            ("K8s.Example.", "k8s.example"),
+            ("corp_zone.local", "corp_zone.local"),
+        ] {
+            match parse(&["--cluster-domain", given]) {
+                Ok(AgentCommand::Run(c)) => assert_eq!(c.cluster_domain, want),
+                other => unreachable!("{given}: {other:?}"),
+            }
+        }
         assert_eq!(
             cfg.resolv_conf,
             PathBuf::from("/run/systemd/resolve/resolv.conf")
@@ -3509,7 +3518,8 @@ mod tests {
         for bad in [
             &["--cluster-dns", "kube-dns"][..],
             &["--cluster-dns", "10.0.0.1;nameserver 1.1.1.1"][..],
-            &["--cluster-domain", "Bad_Domain"][..],
+            &["--cluster-domain", "-bad.example"][..],
+            &["--cluster-domain", "bad..example"][..],
             &["--cluster-domain", "a\nnameserver 1.1.1.1"][..],
         ] {
             assert!(parse(bad).is_err(), "{bad:?} must be refused");

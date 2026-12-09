@@ -933,7 +933,11 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .map_err(|e| err_config(format!("invalid --cluster-dns {value:?}: {e}")))?;
             state.cfg.cluster_dns = Some(ip);
         }
-        "--cluster-domain" => state.cfg.cluster_domain = value,
+        "--cluster-domain" => {
+            // F-138: one spelling everywhere (validated in `ServerConfig::validate`).
+            state.cfg.cluster_domain =
+                rk_kubelet::dns::normalize_cluster_domain(&value).unwrap_or(value);
+        }
         "--resolv-conf" => state.cfg.resolv_conf = PathBuf::from(value),
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
