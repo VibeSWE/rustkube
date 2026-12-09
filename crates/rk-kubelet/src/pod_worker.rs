@@ -857,9 +857,10 @@ impl<E: KubeletEnv> Worker<E> {
             return;
         }
         // Upstream admit handlers: the node-shutdown handler rejects every
-        // new pod while the node is leaving, before the pressure check.
-        let shutting_down = self.sh.node_shutdown.load(Ordering::Acquire);
-        let verdict = match crate::node_shutdown::admit(shutting_down).and_then(|()| {
+        // new pod while the node is shutting down / draining, before the
+        // pressure check.
+        let leaving = self.sh.leave_mode();
+        let verdict = match crate::node_shutdown::admit(leaving).and_then(|()| {
             self.sh
                 .eviction
                 .admit_with_source(&self.api_pod, self.source)

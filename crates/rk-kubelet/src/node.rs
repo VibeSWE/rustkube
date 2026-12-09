@@ -456,6 +456,47 @@ pub async fn register_node<C: RkClient>(
     ))
 }
 
+/// Writes this node's drain cordon ([`crate::node_shutdown::apply_cordon`]):
+/// `GET` + optimistic `PUT`, retried on conflict.
+///
+/// # Errors
+/// API errors (including the Node being gone) or repeated conflicts.
+pub async fn write_cordon<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node_name: &str,
+    drained: bool,
+) -> Result<crate::node_shutdown::CordonChange> {
+    use crate::node_shutdown::{CordonChange, apply_cordon};
+    for _ in 0..5 {
+        let mut node = client
+            .get_typed::<NodeObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                node_name,
+                &GetOptions::default(),
+            )
+            .await
+            .map_err(|e| Error::api("get node", e))?;
+        let change = apply_cordon(&mut node.0, drained);
+        if change != CordonChange::Changed {
+            return Ok(change);
+        }
+        match client
+            .update_typed(ctx, &node, &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => return Ok(CordonChange::Changed),
+            Err(e) if e.is_conflict() => {}
+            Err(e) => return Err(Error::api("update node cordon", e)),
+        }
+    }
+    Err(crate::error::err(
+        crate::error::ErrorKind::Api,
+        "node cordon: too many conflicts",
+    ))
+}
+
 /// `Ok(None)` when the node vanished (caller re-creates it).
 async fn adopt_node<C: RkClient>(
     client: &C,

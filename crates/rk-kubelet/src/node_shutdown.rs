@@ -28,11 +28,29 @@
 //! mid-leave never restarts those pods when it comes back — it finishes the
 //! termination and publishes the terminal status on rejoin.
 //!
+//! # Drain ("leave but stay connected")
+//!
+//! [`crate::Kubelet::drain`] runs the same kill pass in [`LeaveMode::Drain`]
+//! for a node that is about to go away for a while (lid close / suspend, or
+//! being carried off) but keeps its agent: instead of reporting
+//! `Ready=False`, the node **cordons itself** (`spec.unschedulable`, see
+//! [`apply_cordon`]) and stays `Ready`, its Lease keeps renewing, and new
+//! pods are rejected (`NodeShutdown`, "the node is draining."). Pods end
+//! `Failed` / `Terminated` with [`NODE_DRAIN_MESSAGE`].
+//! [`crate::Kubelet::rejoin`] reverses it: admission reopens, pending kills
+//! that no worker picked up yet are dropped, and the cordon is lifted — but
+//! only one this node set itself ([`DRAINED_ANNOTATION`]); an operator's
+//! `kubectl cordon` is never undone. The cordon write is retried by the
+//! node-status loop until it lands, so a drain / rejoin issued offline (or
+//! right after resume, before Wi-Fi is back) still converges.
+//!
 //! State invariants:
 //!
-//! * the shutdown flag only goes `false → true` for the lifetime of a
-//!   [`crate::Kubelet`]; a restarted kubelet (the node rejoining) starts
-//!   `Ready` again;
+//! * [`LeaveMode::Shutdown`] only goes on for the lifetime of a
+//!   [`crate::Kubelet`] (no rejoin out of it); a restarted kubelet (the node
+//!   rejoining) starts `Ready` again; [`LeaveMode::Drain`] is cleared by
+//!   [`crate::Kubelet::rejoin`], and its cordon outlives a kubelet restart
+//!   (it lives on the Node object) until that rejoin;
 //! * the whole run is bounded by [`ShutdownGracePeriods::total`] (each group
 //!   waits at most its own period); a pod whose cleanup did not finish in
 //!   time (e.g. the API is already unreachable, so its terminal status can
@@ -60,6 +78,151 @@ pub const NODE_SHUTDOWN_NOT_ADMITTED_MESSAGE: &str = "the node is shutting down.
 /// `Ready` condition message while shutting down (upstream
 /// `ShutdownStatus()` error text).
 pub const NODE_SHUTTING_DOWN_READY_MESSAGE: &str = "node is shutting down";
+
+/// `status.message` and `DisruptionTarget` message of a pod terminated by a
+/// [`LeaveMode::Drain`].
+pub const NODE_DRAIN_MESSAGE: &str = "Pod was terminated because the node is draining.";
+/// Admission rejection message while draining (after "Pod was rejected: ").
+pub const NODE_DRAIN_NOT_ADMITTED_MESSAGE: &str = "the node is draining.";
+/// Node annotation marking a cordon this node's agent set by draining (and
+/// so may lift on rejoin). Absent on an operator's `kubectl cordon`.
+pub const DRAINED_ANNOTATION: &str = "rustkube.io/agent-drained";
+
+/// Why the node terminates its pods.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum LeaveMode {
+    /// The node (or its agent) is going down: `Ready=False`, no way back
+    /// for this kubelet process.
+    Shutdown,
+    /// The node stays connected but cordoned until
+    /// [`crate::Kubelet::rejoin`].
+    Drain,
+}
+
+impl LeaveMode {
+    /// Terminated pods' `status.message`.
+    #[must_use]
+    pub const fn pod_message(self) -> &'static str {
+        match self {
+            Self::Shutdown => NODE_SHUTDOWN_MESSAGE,
+            Self::Drain => NODE_DRAIN_MESSAGE,
+        }
+    }
+
+    /// Admission rejection message.
+    #[must_use]
+    pub const fn not_admitted_message(self) -> &'static str {
+        match self {
+            Self::Shutdown => NODE_SHUTDOWN_NOT_ADMITTED_MESSAGE,
+            Self::Drain => NODE_DRAIN_NOT_ADMITTED_MESSAGE,
+        }
+    }
+
+    /// Lowercase name (`shutdown` / `drain`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::Drain => "drain",
+        }
+    }
+
+    pub(crate) const fn to_u8(mode: Option<Self>) -> u8 {
+        match mode {
+            None => 0,
+            Some(Self::Shutdown) => 1,
+            Some(Self::Drain) => 2,
+        }
+    }
+
+    pub(crate) const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Shutdown),
+            2 => Some(Self::Drain),
+            _ => None,
+        }
+    }
+}
+
+/// What [`apply_cordon`] did to a Node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CordonChange {
+    /// The node object was changed (needs writing).
+    Changed,
+    /// Already in the wanted state.
+    Unchanged,
+    /// Cordoned by someone else (no [`DRAINED_ANNOTATION`]): left alone —
+    /// a drain does not claim it, a rejoin does not lift it.
+    Foreign,
+}
+
+/// Where the cordon of a drain / rejoin stands.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CordonState {
+    /// Written (or already so) on the Node.
+    Done,
+    /// The node was cordoned by someone else; left as it is.
+    Foreign,
+    /// Not written yet (API unreachable or slow): the node-status loop keeps
+    /// retrying it.
+    #[default]
+    Pending,
+}
+
+/// Sets (`drained`) or lifts the node's own drain cordon on `node`.
+///
+/// * drain: an uncordoned node gets `spec.unschedulable` and
+///   [`DRAINED_ANNOTATION`]; a node cordoned without the annotation is
+///   [`CordonChange::Foreign`] (not claimed);
+/// * rejoin: only a cordon carrying [`DRAINED_ANNOTATION`] is lifted (and
+///   the annotation removed); a foreign cordon is left alone.
+pub fn apply_cordon(node: &mut v1::Node, drained: bool) -> CordonChange {
+    let ours = node
+        .metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key(DRAINED_ANNOTATION));
+    if drained {
+        if ours && node.spec.unschedulable {
+            return CordonChange::Unchanged;
+        }
+        if node.spec.unschedulable {
+            return CordonChange::Foreign;
+        }
+        node.spec.unschedulable = true;
+        node.metadata
+            .annotations
+            .get_or_insert_with(Default::default)
+            .insert(DRAINED_ANNOTATION.to_owned(), "true".to_owned());
+        return CordonChange::Changed;
+    }
+    if !ours {
+        return if node.spec.unschedulable {
+            CordonChange::Foreign
+        } else {
+            CordonChange::Unchanged
+        };
+    }
+    node.spec.unschedulable = false;
+    if let Some(a) = node.metadata.annotations.as_mut() {
+        a.remove(DRAINED_ANNOTATION);
+        if a.is_empty() {
+            node.metadata.annotations = None;
+        }
+    }
+    CordonChange::Changed
+}
+
+/// Outcome of [`crate::Kubelet::rejoin`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RejoinReport {
+    /// Whether the node was draining (or drained) before.
+    pub was_draining: bool,
+    /// Queued kills dropped before any worker picked them up.
+    pub cancelled: usize,
+    /// The uncordon.
+    pub cordon: CordonState,
+}
 
 /// Upstream `shutdownGracePeriod` / `shutdownGracePeriodCriticalPods`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -121,6 +284,8 @@ pub struct NodeShutdownReport {
     pub terminated: usize,
     /// UIDs still cleaning up when their group's period elapsed.
     pub timed_out: Vec<String>,
+    /// The cordon ([`LeaveMode::Drain`] only; `None` for a shutdown).
+    pub cordon: Option<CordonState>,
 }
 
 /// Whether `pod` belongs to the critical group (upstream groups by
@@ -174,18 +339,18 @@ pub fn plan_groups<'a>(
 }
 
 /// Upstream nodeshutdown `Admit`: every new pod is rejected while the node
-/// is shutting down.
+/// is shutting down or draining.
 ///
 /// # Errors
-/// The rejection (`reason: NodeShutdown`) when `shutting_down`.
-pub fn admit(shutting_down: bool) -> Result<(), Rejection> {
-    if shutting_down {
-        return Err(Rejection {
+/// The rejection (`reason: NodeShutdown`) while `mode` is set.
+pub fn admit(mode: Option<LeaveMode>) -> Result<(), Rejection> {
+    match mode {
+        None => Ok(()),
+        Some(m) => Err(Rejection {
             reason: NODE_SHUTDOWN_NOT_ADMITTED_REASON.to_owned(),
-            message: NODE_SHUTDOWN_NOT_ADMITTED_MESSAGE.to_owned(),
-        });
+            message: m.not_admitted_message().to_owned(),
+        }),
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -267,10 +432,54 @@ mod tests {
     }
 
     #[test]
-    fn admission_rejects_only_while_shutting_down() {
-        assert!(admit(false).is_ok());
-        let r = admit(true).unwrap_err();
+    fn admission_rejects_only_while_leaving() {
+        assert!(admit(None).is_ok());
+        let r = admit(Some(LeaveMode::Shutdown)).unwrap_err();
         assert_eq!(r.reason, "NodeShutdown");
         assert_eq!(r.message, "the node is shutting down.");
+        let r = admit(Some(LeaveMode::Drain)).unwrap_err();
+        assert_eq!(r.reason, "NodeShutdown");
+        assert_eq!(r.message, "the node is draining.");
+        for m in [None, Some(LeaveMode::Shutdown), Some(LeaveMode::Drain)] {
+            assert_eq!(LeaveMode::from_u8(LeaveMode::to_u8(m)), m);
+        }
+    }
+
+    fn annotated(node: &v1::Node) -> bool {
+        node.metadata
+            .annotations
+            .as_ref()
+            .is_some_and(|a| a.get(DRAINED_ANNOTATION).map(String::as_str) == Some("true"))
+    }
+
+    /// The drain cordon is owned through the annotation: set and lifted by
+    /// the node itself, idempotent, and an operator's cordon is neither
+    /// claimed by a drain nor lifted by a rejoin.
+    #[test]
+    fn cordon_is_only_lifted_when_the_drain_set_it() {
+        let mut n = v1::Node::default();
+        assert_eq!(apply_cordon(&mut n, false), CordonChange::Unchanged);
+        assert_eq!(apply_cordon(&mut n, true), CordonChange::Changed);
+        assert!(n.spec.unschedulable && annotated(&n));
+        assert_eq!(apply_cordon(&mut n, true), CordonChange::Unchanged);
+        assert_eq!(apply_cordon(&mut n, false), CordonChange::Changed);
+        assert!(!n.spec.unschedulable && n.metadata.annotations.is_none());
+
+        // `kubectl cordon` by an operator.
+        let mut op = v1::Node::default();
+        op.spec.unschedulable = true;
+        op.metadata.annotations = Some([("team".to_owned(), "x".to_owned())].into());
+        assert_eq!(apply_cordon(&mut op, true), CordonChange::Foreign);
+        assert!(!annotated(&op));
+        assert_eq!(apply_cordon(&mut op, false), CordonChange::Foreign);
+        assert!(op.spec.unschedulable, "operator cordon kept");
+
+        // The operator uncordoned a drained node meanwhile: rejoin only
+        // drops the stale annotation.
+        let mut n = v1::Node::default();
+        assert_eq!(apply_cordon(&mut n, true), CordonChange::Changed);
+        n.spec.unschedulable = false;
+        assert_eq!(apply_cordon(&mut n, false), CordonChange::Changed);
+        assert!(!n.spec.unschedulable && n.metadata.annotations.is_none());
     }
 }
