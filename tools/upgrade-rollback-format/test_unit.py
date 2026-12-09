@@ -1015,5 +1015,18 @@ class LegacyVoterIdTest(unittest.TestCase):
                 b.chmod(0o755)
                 self.assertIs(tmq.supports_voter_id(b), want, name)
 
+class NReadsV3Test(unittest.TestCase):
+    """F-149: a v3-capable N (rc2) is a supported N; the mode is explicit and documented."""
+
+    def test_flag_parses_and_defaults_off(self) -> None:
+        base = ["--bin-dir-n", "/n", "--bin-dir-n1", "/n1"]
+        self.assertFalse(tmq.parse_args(base).n_reads_v3)
+        self.assertTrue(tmq.parse_args(base + ["--n-reads-v3"]).n_reads_v3)
+
+    def test_pre_v3_rolling_upgrade_is_documented_unsupported(self) -> None:
+        doc = tmq.__doc__ or ""
+        self.assertIn("--n-reads-v3", doc)
+        self.assertIn("upgraded offline", doc)
+
 if __name__ == "__main__":
     unittest.main()

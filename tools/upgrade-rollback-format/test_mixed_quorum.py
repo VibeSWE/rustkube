@@ -38,6 +38,14 @@ clean refusal or every member v3-capable, no follower stopped), a v3 segment was
 leader loss and downgrade, and the WAL was durable (no `--allow-volatile-wal`). Feed it to
 `test_upgrade_rollback.py --mixed-quorum-report` to lift the single-node disqualification.
 
+N that already reads WAL v3 (F-149, `--n-reads-v3`, e.g. rc2 -> rc4 -> rc2): an N voter must
+SERVE every acknowledged write from a v3 store instead of refusing it (p1c, p4), which crosses
+the v3 record boundary in both directions with every acknowledged write checked. A pre-v3 N
+(before large frames) is not a supported rolling-upgrade source: an N+1 follower of a pre-v3
+leader replicates but never turns ready (its read barrier fails), so a pre-v3 cluster is
+upgraded offline (stop every voter, start every voter on N+1); no pre-v3 HA release was ever
+deployed.
+
 Upgrade step (F-118/F-120, F-150): an N+1 that refuses a pre-rc3 HA store with no
 `ha/rk-voter-id` gets it recorded once, while the voter is stopped, with
 `rustkube ctl snapshot voter-id <dir> --voter-id N --cluster-token rustkube-ha` (the voters'
@@ -426,6 +434,17 @@ class Proof:
         check(tree_digest(q.store(i)) == before, f"N modified the store of voter {i} while refusing it")
         return {"exit_code": rc, "message": q.log_tail(i, 3)}
 
+    def serves_on_n(self, i: int, timeout: float) -> dict[str, Any]:
+        """F-149 (`--n-reads-v3`): starts stopped voter `i` on N over its v3 store; N must
+        rejoin and every acknowledged write must be served by every voter, then it stops
+        cleanly again."""
+        q = self.q
+        q.start(i, "n")
+        q.wait_ready(list(VOTERS), timeout)
+        self.verify("p1c-n-on-v3", list(VOTERS))
+        q.stop_clean(i)
+        return {"served_on_n": True}
+
     def restart(self, i: int, ver: str) -> None:
         self.q.stop_clean(i)
         self.q.start(i, ver)
@@ -478,7 +497,10 @@ class Proof:
         if fi.WAL_FORMAT_VERSION_LARGE in vers.values():
             check(large_p1 == 201,
                   f"p1c: voter {f1} wrote a v3 segment for an unacknowledged write: {large_p1}")
-            refusal = self.refuses_on_n(f1, t)
+            if self.args.n_reads_v3:
+                refusal = self.serves_on_n(f1, t)
+            else:
+                refusal = self.refuses_on_n(f1, t)
         else:
             check(side["magic"] != "HK" and not side["mark_file"],
                   f"p1c: voter {f1} published a design-C sidecar before any v3 segment: {side}")
@@ -593,6 +615,8 @@ class Proof:
             check(tree_digest(q.store(i)) == before[i],
                   f"p4: N modified the store of voter {i} while refusing it")
             downgrade.setdefault("messages", {})[str(i)] = q.log_tail(i, 5)
+        if self.args.n_reads_v3:
+            check(not refused, f"p4: N refused voters {refused} although it reads WAL v3 (F-149)")
         unsafe = [i for i in v3_voters if i not in refused]
         live = [i for i in VOTERS if q.alive(i)]
         if unsafe and 2 * len(live) <= len(VOTERS):
@@ -627,7 +651,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--bin-dir-n", type=pathlib.Path, required=True,
-                   help="dir holding release N rustkube-server-single (no WAL v3)")
+                   help="dir holding release N rustkube-server-single (no WAL v3, unless "
+                        "--n-reads-v3)")
+    p.add_argument("--n-reads-v3", action="store_true",
+                   help="N already reads WAL v3 (F-149): N must serve v3 stores, never refuse them")
     p.add_argument("--bin-dir-n1", type=pathlib.Path, required=True,
                    help="dir holding release N+1 rustkube-server-single (WAL v3)")
     p.add_argument("--work-root", type=pathlib.Path, default=None,
@@ -649,6 +676,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                               "binaries": {k: binary_identity(b) for k, b in bins.items()},
                               "phases_completed": [], "phases": {}, "v3_segment_observed": False,
                               "mixed_large_write_safe": False,
+                              "n_reads_v3": bool(args.n_reads_v3),
                               "findings": []}
     work = pathlib.Path(tempfile.mkdtemp(prefix="rk-mixed-quorum-", dir=args.work_root))
     q = Quorum(bins, work, args)
