@@ -1600,6 +1600,26 @@ where
                 "started",
                 format!("node={}", log::quote_value(&config.node_name)),
             );
+            // Joined workers + the default pod network: route their
+            // podCIDRs via their InternalIPs (`crate::node_network`).
+            if config.agent_join.is_some()
+                && matches!(
+                    crate::default_cni::plan(&config),
+                    crate::default_cni::Plan::Write(_)
+                )
+            {
+                bg_tasks.push(tokio::spawn(crate::node_network::run(
+                    loopback.clone(),
+                    crate::node_network::NodeNetworkConfig {
+                        node_name: config.node_name.clone(),
+                        data_dir: config.data_dir.clone(),
+                        write_conflist: false,
+                        routes: true,
+                        component: "rustkube-server",
+                    },
+                    bg_shutdown.signal(),
+                )));
+            }
             if let Err(e) = Box::pin(wait_node_schedulable(
                 &loopback,
                 &kubelet,
