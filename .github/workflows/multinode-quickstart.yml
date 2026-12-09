@@ -126,6 +126,8 @@ jobs:
           [[ "$RC_RUSTC" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::rc_rustc must be X.Y.Z"; exit 1; }
           [[ "$RC_EXPECTED_CHECKS" =~ ^[1-9][0-9]*$ ]] || { echo "::error::rc_expected_checks must be a positive integer"; exit 1; }
           [ -z "$RC_MANIFEST_SHA256" ] || [[ "$RC_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::rc_manifest_sha256 must be 64 hex"; exit 1; }
+          # Echoed verbatim into results/META (read by rc.py record): no newline may forge a key.
+          [ -z "$RC_ID" ] || [[ "$RC_ID" =~ ^[A-Za-z0-9._-]{1,32}$ ]] || { echo "::error::rc_id must match [A-Za-z0-9._-]{1,32}"; exit 1; }
           [ -z "$WORKER_FLAGS" ] || { echo "::error::worker_flags must be empty in RC mode (the gate is the no-flags proof)"; exit 1; }
           git -c advice.detachedHead=false checkout -q --detach "$RC_COMMIT"
           [ "$(git rev-parse HEAD)" = "$RC_COMMIT" ] && [ -z "$(git status --porcelain)" ]
@@ -275,6 +277,7 @@ jobs:
             echo "BIN_SHA256=$bin"
             echo "HARNESS_REF=$GITHUB_SHA"
             echo "RUSTC=$RC_RUSTC_SEEN"
+            echo "PROFILE=release"
             echo "RUN_URL=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
             echo "VENUE=GitHub Actions ubuntu-24.04, 6 systemd-nspawn nodes (tools/multinode-quickstart/setup-nodes.sh)"
             echo "CHECKS=$checks"
