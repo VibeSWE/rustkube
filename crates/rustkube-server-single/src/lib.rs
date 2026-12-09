@@ -48,6 +48,7 @@ pub mod cri;
 pub mod csi;
 pub mod csi_node_sync;
 pub mod csi_provisioner;
+pub mod diagnose;
 pub mod error;
 pub mod ha_server;
 pub mod ha_voter;
@@ -93,7 +94,7 @@ pub use config::{
     DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, HaClusterConfig, Ipv4Cidr, MAX_EVENT_TTL,
     ManagedRuntime, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
-pub use error::{ErrorKind, ServerError};
+pub use error::{ErrorCode, ErrorKind, ServerError};
 pub use ha_server::{CONTROLLER_MANAGER_LEASE_NAME, SCHEDULER_LEASE_NAME};
 pub use ha_voter::{HaVoter, HaVoterConfig};
 pub use node_proxy::{NodeKubeletSources, node_kubelet_server};
