@@ -80,6 +80,7 @@ pub mod discovery;
 pub mod endpoints;
 pub mod endpointslice;
 pub mod endpointslice_mirroring;
+pub mod ephemeral;
 pub mod gc;
 mod gc_monitor;
 pub mod manager;
@@ -109,6 +110,7 @@ pub use endpointslice::EndpointSliceController;
 pub use endpointslice_mirroring::{
     EndpointSliceMirroringController, EndpointSliceMirroringInformers,
 };
+pub use ephemeral::EphemeralVolumeController;
 pub use gc::{
     DEFAULT_IGNORED_RESOURCES, DependencyGraph, GarbageCollector, GcKey, GcState, GcStats,
     default_ignored_resources, is_ignored_resource,
