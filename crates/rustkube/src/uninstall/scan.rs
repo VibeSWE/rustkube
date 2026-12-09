@@ -1,0 +1,460 @@
+//! Read-only host scan for [`super::plan`]: never changes anything.
+
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use super::{
+    BIN_ALIASES, CniAttachment, KNOWN_NFT_TABLES, Layout, UNINSTALL_SCRIPT, UNINSTALL_SCRIPT_MARKER,
+};
+use crate::service;
+
+/// What the scan found (input of the pure [`super::plan`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Scan {
+    /// RustKube unit names whose unit file exists in the unit dir.
+    pub unit_files: Vec<String>,
+    /// RustKube unit names systemd reports active / activating.
+    pub active_units: Vec<String>,
+    /// Processes running the installed binary outside RustKube's units.
+    pub stray_pids: Vec<u32>,
+    /// Every mount point, in `/proc/self/mountinfo` order.
+    pub mounts: Vec<PathBuf>,
+    /// Every cgroup dir in the subtrees of the layout's cgroup parents
+    /// (parents included), parents before children.
+    pub cgroups: Vec<PathBuf>,
+    /// Attachments in RustKube's CNI journals.
+    pub cni: Vec<CniAttachment>,
+    /// Existing network interface names.
+    pub links: Vec<String>,
+    /// nf_tables tables as `(family, name)`.
+    pub nft_tables: Vec<(String, String)>,
+    /// Layout paths that exist.
+    pub existing: Vec<PathBuf>,
+    /// The binary's aliases in its directory that are verifiably ours.
+    pub aliases: Vec<PathBuf>,
+    /// Data dirs that hold RustKube state (a `pki/` or `store/` subdir).
+    pub data_dirs_with_state: Vec<PathBuf>,
+}
+
+/// Scans the host for `layout`; the second value lists what could not be
+/// read (the plan is then possibly incomplete).
+#[must_use]
+pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut s = Scan::default();
+    for unit in service::ALL_UNITS {
+        if layout.unit_dir.join(unit).symlink_metadata().is_ok() {
+            s.unit_files.push(unit.to_owned());
+        }
+        if systemd_booted() && unit_active(unit) {
+            s.active_units.push(unit.to_owned());
+        }
+    }
+    s.stray_pids = stray_pids(&layout.bin, &layout.cgroup_parents);
+    match std::fs::read_to_string("/proc/self/mountinfo") {
+        Ok(text) => s.mounts = parse_mountinfo(&text),
+        Err(e) => warnings.push(format!("read /proc/self/mountinfo: {e}")),
+    }
+    for parent in &layout.cgroup_parents {
+        walk_dirs(parent, &mut s.cgroups);
+    }
+    for d in &layout.data_dirs {
+        scan_cni(&d.join("cni").join("results"), &mut s.cni, &mut warnings);
+    }
+    if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+        s.links = rd
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        s.links.sort();
+    }
+    s.nft_tables = nft_tables(&mut warnings);
+    let candidates = [&layout.bin, &layout.etc_dir]
+        .into_iter()
+        .chain(&layout.data_dirs)
+        .chain(&layout.run_dirs)
+        .chain(&layout.bpf_pin_roots);
+    for p in candidates {
+        if p.symlink_metadata().is_ok() && !s.existing.contains(p) {
+            s.existing.push(p.clone());
+        }
+    }
+    s.aliases = our_aliases(&layout.bin);
+    s.data_dirs_with_state = layout
+        .data_dirs
+        .iter()
+        .filter(|d| ["pki", "store"].iter().any(|m| d.join(m).is_dir()))
+        .cloned()
+        .collect();
+    (s, warnings)
+}
+
+/// `true` when systemd is PID 1 (`sd_booted`).
+#[must_use]
+pub fn systemd_booted() -> bool {
+    Path::new("/run/systemd/system").is_dir()
+}
+
+fn unit_active(unit: &str) -> bool {
+    Command::new("systemctl")
+        .args(["is-active", unit])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            matches!(
+                String::from_utf8_lossy(&o.stdout).trim(),
+                "active" | "activating" | "deactivating" | "reloading" | "refreshing"
+            )
+        })
+}
+
+/// PIDs (other than this process) whose executable is `bin` and that run
+/// neither inside one of RustKube's own units (stopping the unit stops
+/// those) nor below one of `runtime_cgroups` (container processes: the
+/// cgroup kill takes those).
+#[must_use]
+pub fn stray_pids(bin: &Path, runtime_cgroups: &[PathBuf]) -> Vec<u32> {
+    let me = std::process::id();
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut out: Vec<u32> = rd
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|&pid| pid != me)
+        .filter(|&pid| {
+            std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| is_exe(&exe, bin))
+        })
+        .filter(|&pid| {
+            !std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|cg| in_our_unit(&cg))
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// `true` when `/proc/<pid>/exe` (`exe`) is `bin`, also after `bin` was
+/// replaced or removed (`<bin> (deleted)`).
+fn is_exe(exe: &Path, bin: &Path) -> bool {
+    exe == bin
+        || exe
+            .to_str()
+            .and_then(|s| s.strip_suffix(" (deleted)"))
+            .is_some_and(|s| Path::new(s) == bin)
+}
+
+/// `true` when a `/proc/<pid>/cgroup` text places it in a RustKube unit.
+fn in_our_unit(cgroup: &str) -> bool {
+    cgroup.lines().any(|l| {
+        let path = l.rsplit(':').next().unwrap_or_default();
+        path.split('/').any(|seg| service::ALL_UNITS.contains(&seg))
+    })
+}
+
+/// `true` when a `/proc/<pid>/cgroup` text places it at or below one of
+/// `roots` (absolute `/sys/fs/cgroup/…` paths).
+fn in_cgroups(cgroup: &str, roots: &[PathBuf]) -> bool {
+    cgroup
+        .lines()
+        .filter_map(|l| l.strip_prefix("0::"))
+        .any(|p| {
+            let abs = Path::new(super::CGROUP_ROOT).join(p.trim().trim_start_matches('/'));
+            roots.iter().any(|r| abs.starts_with(r))
+        })
+}
+
+/// Mount points of a `/proc/<pid>/mountinfo` text, in order, with the
+/// kernel's octal escapes (`\040` …) decoded.
+#[must_use]
+pub fn parse_mountinfo(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(|m| PathBuf::from(unescape_octal(m)))
+        .collect()
+}
+
+fn unescape_octal(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while let Some(&c) = b.get(i) {
+        let oct = b
+            .get(i + 1..i + 4)
+            .filter(|d| c == b'\\' && d.iter().all(|x| (b'0'..=b'7').contains(x)));
+        match oct.and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok()) {
+            Some(v) => {
+                out.push(v);
+                i += 4;
+            }
+            None => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Appends `root` (if it is a directory) and every directory below it,
+/// parents first, never following symlinks.
+fn walk_dirs(root: &Path, out: &mut Vec<PathBuf>) {
+    let is_dir = root.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if !is_dir || out.iter().any(|p| p == root) {
+        return;
+    }
+    out.push(root.to_path_buf());
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut kids: Vec<PathBuf> = rd
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path())
+        .collect();
+    kids.sort();
+    for k in kids {
+        walk_dirs(&k, out);
+    }
+}
+
+fn scan_cni(state_dir: &Path, out: &mut Vec<CniAttachment>, warnings: &mut Vec<String>) {
+    if !state_dir.is_dir() {
+        return;
+    }
+    let journal = rk_cni::ResultJournal::new(state_dir);
+    let lists = [
+        journal.list_committed(),
+        journal.list_pending(),
+        journal.list_deleting(),
+    ];
+    for list in lists {
+        let entries = match list {
+            Ok(e) => e,
+            Err(e) => {
+                warnings.push(format!("read CNI journal {}: {e}", state_dir.display()));
+                continue;
+            }
+        };
+        for e in entries {
+            let dup = out.iter().any(|a| {
+                a.state_dir == state_dir
+                    && a.network == e.network_name
+                    && a.container_id == e.container_id
+                    && a.ifname == e.ifname
+            });
+            if dup {
+                continue;
+            }
+            let host_ifaces = e
+                .result
+                .iter()
+                .flat_map(|r| &r.interfaces)
+                .filter(|i| i.sandbox.is_empty() && !i.name.is_empty())
+                .map(|i| i.name.clone())
+                .collect();
+            out.push(CniAttachment {
+                state_dir: state_dir.to_path_buf(),
+                network: e.network_name,
+                container_id: e.container_id,
+                ifname: e.ifname,
+                host_ifaces,
+            });
+        }
+    }
+}
+
+/// nf_tables tables: from `nft list tables` when the CLI works, else the
+/// [`KNOWN_NFT_TABLES`] probed over netlink (`inet`).
+fn nft_tables(warnings: &mut Vec<String>) -> Vec<(String, String)> {
+    let cli = Command::new("nft")
+        .args(["list", "tables"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    if let Ok(o) = &cli {
+        if o.status.success() {
+            return parse_nft_tables(&String::from_utf8_lossy(&o.stdout));
+        }
+    }
+    use rk_proxy::rk_proxy_nft::{NetlinkNftBackend, NftBackend as _, TableOwnerProbe};
+    let backend = match NetlinkNftBackend::open() {
+        Ok(b) => b,
+        Err(e) => {
+            warnings.push(format!("nf_tables not readable (no `nft`, netlink: {e})"));
+            return Vec::new();
+        }
+    };
+    KNOWN_NFT_TABLES
+        .iter()
+        .filter(|t| {
+            matches!(
+                backend.probe_table_owner(t),
+                Ok(TableOwnerProbe::Present { .. })
+            )
+        })
+        .map(|t| ("inet".to_owned(), (*t).to_owned()))
+        .collect()
+}
+
+/// `(family, name)` of each `table FAMILY NAME` line of `nft list tables`.
+#[must_use]
+pub fn parse_nft_tables(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            match (w.next(), w.next(), w.next()) {
+                (Some("table"), Some(f), Some(n)) => Some((f.to_owned(), n.to_owned())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// [`BIN_ALIASES`] next to `bin` that are links to it (symlink to a file
+/// named `rustkube` / resolving to `bin`, or a hard link), plus our marked
+/// [`UNINSTALL_SCRIPT`].
+#[must_use]
+pub fn our_aliases(bin: &Path) -> Vec<PathBuf> {
+    let Some(dir) = bin.parent() else {
+        return Vec::new();
+    };
+    let bin_id = std::fs::metadata(bin).ok().map(|m| (m.dev(), m.ino()));
+    let mut out = Vec::new();
+    for name in BIN_ALIASES {
+        let p = dir.join(name);
+        let Ok(meta) = p.symlink_metadata() else {
+            continue;
+        };
+        let ours = if meta.file_type().is_symlink() {
+            let target_named = std::fs::read_link(&p)
+                .is_ok_and(|t| t.file_name().is_some_and(|n| n == "rustkube"));
+            let same = std::fs::metadata(&p)
+                .ok()
+                .is_some_and(|m| Some((m.dev(), m.ino())) == bin_id);
+            target_named || same
+        } else {
+            meta.is_file() && Some((meta.dev(), meta.ino())) == bin_id
+        };
+        if ours {
+            out.push(p);
+        }
+    }
+    let script = dir.join(UNINSTALL_SCRIPT);
+    let marked = script.symlink_metadata().is_ok_and(|m| m.is_file())
+        && std::fs::read_to_string(&script)
+            .is_ok_and(|t| t.lines().take(5).any(|l| l == UNINSTALL_SCRIPT_MARKER));
+    if marked {
+        out.push(script);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_mount_points_are_decoded_in_order() {
+        let text = "\
+22 1 0:21 / / rw,relatime shared:1 - btrfs /dev/x rw
+40 22 0:44 / /var/lib/rustkube/cni/netns/cni-1 rw shared:2 - nsfs nsfs rw
+41 22 0:45 / /var/lib/rustkube/kubelet/pods/u/volumes/a\\040b rw - tmpfs tmpfs rw
+";
+        assert_eq!(
+            parse_mountinfo(text),
+            [
+                PathBuf::from("/"),
+                PathBuf::from("/var/lib/rustkube/cni/netns/cni-1"),
+                PathBuf::from("/var/lib/rustkube/kubelet/pods/u/volumes/a b"),
+            ]
+        );
+        assert_eq!(unescape_octal("a\\134b\\0"), "a\\b\\0");
+    }
+
+    #[test]
+    fn nft_list_tables_parsing() {
+        let t = "table inet rustkube_proxy\ntable ip nat\n\ntable inet rustkube_netpol\n";
+        assert_eq!(
+            parse_nft_tables(t),
+            [
+                ("inet".to_owned(), "rustkube_proxy".to_owned()),
+                ("ip".to_owned(), "nat".to_owned()),
+                ("inet".to_owned(), "rustkube_netpol".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn exe_and_unit_matching() {
+        let bin = Path::new("/usr/local/bin/rustkube");
+        assert!(is_exe(Path::new("/usr/local/bin/rustkube"), bin));
+        assert!(is_exe(Path::new("/usr/local/bin/rustkube (deleted)"), bin));
+        assert!(!is_exe(Path::new("/usr/local/bin/k3s"), bin));
+        assert!(in_our_unit("0::/system.slice/rustkube.service\n"));
+        assert!(in_our_unit(
+            "0::/system.slice/rustkube-agent-rt.service/x\n"
+        ));
+        assert!(!in_our_unit(
+            "0::/user.slice/user-1000.slice/session-2.scope\n"
+        ));
+        assert!(!in_our_unit("0::/system.slice/k3s.service\n"));
+        let rt = [PathBuf::from("/sys/fs/cgroup/rustkube")];
+        assert!(in_cgroups("0::/rustkube/rk-managed-1-a/pod/c\n", &rt));
+        assert!(!in_cgroups("0::/rustkube-other/x\n", &rt));
+        assert!(!in_cgroups("0::/user.slice\n", &rt));
+    }
+
+    #[test]
+    fn aliases_are_only_links_to_the_binary_and_the_marked_script() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        let bin = d.join("rustkube");
+        std::fs::write(&bin, b"\x7fELF").unwrap();
+        std::os::unix::fs::symlink("rustkube", d.join("rustkube-ctl")).unwrap();
+        std::fs::hard_link(&bin, d.join("rustkube-rt")).unwrap();
+        // Same name, but somebody else's file / link: kept.
+        std::fs::write(d.join("rustkube-anchor"), b"other").unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", d.join("rustkube-launch")).unwrap();
+        std::fs::write(
+            d.join(UNINSTALL_SCRIPT),
+            format!("#!/bin/sh\n{UNINSTALL_SCRIPT_MARKER}\nexec rustkube uninstall \"$@\"\n"),
+        )
+        .unwrap();
+        let mut got = our_aliases(&bin);
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                d.join("rustkube-ctl"),
+                d.join("rustkube-rt"),
+                d.join(UNINSTALL_SCRIPT),
+            ]
+        );
+        std::fs::write(d.join(UNINSTALL_SCRIPT), "#!/bin/sh\necho mine\n").unwrap();
+        assert!(!our_aliases(&bin).contains(&d.join(UNINSTALL_SCRIPT)));
+    }
+
+    #[test]
+    fn walk_lists_parents_first_without_following_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("rustkube");
+        std::fs::create_dir_all(root.join("rk-managed-1-a/pod/c")).unwrap();
+        std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
+        let mut out = Vec::new();
+        walk_dirs(&root, &mut out);
+        assert_eq!(
+            out,
+            [
+                root.clone(),
+                root.join("rk-managed-1-a"),
+                root.join("rk-managed-1-a/pod"),
+                root.join("rk-managed-1-a/pod/c"),
+            ]
+        );
+        let mut none = Vec::new();
+        walk_dirs(&tmp.path().join("missing"), &mut none);
+        assert!(none.is_empty());
+    }
+}

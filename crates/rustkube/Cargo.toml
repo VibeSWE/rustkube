@@ -74,6 +74,7 @@ rk-client-api = { workspace = true, features = ["testutil"] }
 rk-wal.workspace = true
 # `pty`: the fake rt runs `ctl exec -t` commands on a real pseudo-terminal.
 rustix = { workspace = true, features = ["pty"] }
+tempfile = "3.27"
 tokio = { workspace = true, features = ["io-util", "net"] }
 # The kubelet endpoint e2e (`agent_join::endpoint`) speaks raw verified TLS
 # (handshake / peer-certificate checks, client certificates of other CAs).

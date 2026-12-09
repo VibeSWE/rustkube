@@ -19,6 +19,15 @@ sudo rustkube server
 
 When the node is ready the server prints a `next:` line to run in another shell (`export KUBECONFIG=… && kubectl get nodes`). `rustkube server --help` lists every flag; `--config /etc/rustkube/config.yaml` takes the same flags as YAML; startup problems print a `code`, `cause` and `fix` (`--error-format json` for scripts and agents).
 
+### Install as a service (Linux, systemd)
+```sh
+sudo sh install/install.sh --binary ./rustkube                      # server; re-run to upgrade in place
+sudo sh install/install.sh --binary ./rustkube --enable-agent-join  # server that accepts workers
+sudo RUSTKUBE_JOIN_TOKEN=K10… sh install/install.sh --binary ./rustkube --join https://SERVER:6443  # worker
+sudo rustkube-uninstall.sh            # or: sudo rustkube uninstall [--dry-run] [--keep-data]
+```
+The installer puts the binary in `/usr/local/bin`, writes `/etc/rustkube/config.yaml` (server flags as YAML), and installs the unit the binary generates itself (`rustkube install-service [--print]`); its `KillMode` follows `rustkube features`. `--url URL --sha256 HEX` downloads instead of `--binary` (the checksum is mandatory). `rustkube uninstall` stops every pod and removes the units, mounts, cgroups, CNI interfaces, `rustkube_*` nftables tables, `/etc/rustkube`, the data dirs (kept with `--keep-data`) and the binary; it never touches K3s.
+
 ## Architecture Documentation
 Synthesized from 30 independent architectural RFCs (10 tracks × 3 models: Gemini 4 Neon, Claude Fable 5.2, GPT-6.2 Astra):
 

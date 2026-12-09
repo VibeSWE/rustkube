@@ -17,7 +17,15 @@
 //! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
 //! rustkube scheduler --kubeconfig PATH [--scheduler-name rustkube] [--shadow-default-scheduler] [OPTIONS]
 //! rustkube controller-manager --shadow-read-only --kubeconfig FILE [OPTIONS]
+//! rustkube install-service [--agent --join URL [--token-file PATH]] [--print] [--no-start]
+//! rustkube uninstall [--dry-run] [--keep-data] [--bin PATH] [-o json]
+//! rustkube features [-o json]
 //! ```
+//!
+//! `install-service` writes this binary's systemd unit(s) (see [`service`]),
+//! `uninstall` removes every trace of an install from the host (see
+//! [`uninstall`]: a pure, unit-tested plan; `--dry-run` prints it), and
+//! `features` reports the capabilities units depend on (see [`features`]).
 //!
 //! `ctl pods|ps|logs|exec` inspect the **native runtime** (see [`native`]): the
 //! native `rustkube-rt` runtime exposes no CRI facade by design, so `rustkube ctl pods`,
@@ -76,14 +84,17 @@ use std::io::Write;
 use std::path::Path;
 
 pub mod agent;
+pub mod features;
 pub mod json;
 pub mod migrate;
 pub mod multicall;
 pub mod native;
 pub mod scheduler;
 pub mod server;
+pub mod service;
 pub mod shadow;
 pub mod snapshot;
+pub mod uninstall;
 
 /// Exit code of a usage error.
 pub const EXIT_USAGE: u8 = 2;
@@ -105,6 +116,10 @@ commands:
   agent [OPTIONS]                           join a control plane as a worker node
   scheduler [OPTIONS]                       secondary scheduler + read-only shadow mode
   controller-manager --shadow-read-only …   read-only controller shadow diff against a live cluster
+  install-service [--agent --join URL]      write, enable and start the systemd unit(s) (--print
+                                            to only show them)
+  uninstall [--dry-run] [--keep-data]       remove RustKube from this host (never touches K3s)
+  features [-o json]                        capabilities of this binary (unit KillMode etc.)
 
 run `rustkube ctl snapshot --help`, `rustkube ctl <pods|ps|logs|exec> --help` or
 `rustkube migrate --help` for details.
@@ -159,6 +174,11 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Some((cmd, rest)) if cmd == "migrate" => migrate::run(rest, out, err),
         Some((cmd, rest)) if cmd == "scheduler" => scheduler::run(rest, out, err),
         Some((cmd, rest)) if cmd == "controller-manager" => shadow::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "install-service" => service::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "uninstall" => uninstall::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "features" || cmd == "--features" => {
+            features::run(rest, out, err)
+        }
         Some((h, _)) if h == "-h" || h == "--help" || h == "help" => help(out, USAGE),
         Some((v, _)) if v == "--version" || v == "version" => {
             help(out, concat!("rustkube ", env!("CARGO_PKG_VERSION"), "\n"))
