@@ -105,7 +105,7 @@ jobs:
           CRATES: ${{ matrix.shard.crates }}
           SHARD: ${{ matrix.shard.id }}
         run: |
-          set -uo pipefail
+          set +e -uo pipefail   # GHA runs steps with bash -e; one red crate must not end the shard
           [ "$(id -u)" != 0 ] || { echo "REFUSE: root"; exit 3; }
           [ "$(git rev-parse HEAD)" = "$RC_COMMIT" ] || { echo "HEAD is not $RC_COMMIT"; exit 3; }
           [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "dirty tree"; exit 3; }
@@ -118,7 +118,7 @@ jobs:
           for c in $CRATES; do
             touch "$RUNNER_TEMP/.mark"; sleep 1; t0=$(date +%s)
             cargo nextest run --config-file "$cfg" --locked --no-fail-fast --no-tests=pass -p "$c" > "$OUT/$c.log" 2>&1; rc=$?
-            jf=$(find "$CARGO_TARGET_DIR/nextest" -name rc-crate-junit.xml -newer "$RUNNER_TEMP/.mark" 2>/dev/null | head -n 1)
+            jf=$(find "$CARGO_TARGET_DIR/nextest" "$PWD/target/nextest" -name rc-crate-junit.xml -newer "$RUNNER_TEMP/.mark" 2>/dev/null | head -n 1)
             if [ -n "$jf" ] && [ -s "$jf" ]; then cp "$jf" "$OUT/$c.junit.xml"; js=$(sha256sum "$OUT/$c.junit.xml" | cut -c1-64)
             else js=-; rc="nojunit-$rc"; fi
             printf '%s\t%s\t%s\t%ss\t%s\n' "$c" "$rc" "$js" $(( $(date +%s) - t0 )) "$(date -u +%FT%TZ)" >> "$OUT/status.tsv"
