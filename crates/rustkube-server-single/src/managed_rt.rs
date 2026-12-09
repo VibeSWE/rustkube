@@ -2014,10 +2014,22 @@ fn write_record(run: &RunDir, rec: &RecoveryRecord) -> Result<(), ServerError> {
     )
 }
 
-/// Atomically writes `body` as `<run-dir>/<name>` (`<tmp>` + `fsync` +
-/// `renameat`), all through the pinned run-dir fd.
+/// Atomically AND durably writes `body` as `<run-dir>/<name>` (`<tmp>` +
+/// `fsync` + `renameat` + `fsync` of the run dir), all through the pinned
+/// run-dir fd. F-127: every step must succeed, the directory sync included
+/// — a record that might not survive a crash is reported as an error, never
+/// treated as written.
 fn write_state(run: &RunDir, tmp: &str, name: &str, body: &str) -> Result<(), ServerError> {
     let tmp_path = run.path.join(tmp);
+    #[cfg(test)]
+    {
+        if tests::state_fault(name, tests::StateFault::Write) {
+            return Err(err_server(format!(
+                "write {}: injected I/O error",
+                tmp_path.display()
+            )));
+        }
+    }
     let mut f = run
         .open_file(tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC, 0o600)
         .map_err(|e| err_server(format!("open {}: {e}", tmp_path.display())))?;
@@ -2026,8 +2038,19 @@ fn write_state(run: &RunDir, tmp: &str, name: &str, body: &str) -> Result<(), Se
         .map_err(|e| err_server(format!("write {}: {e}", tmp_path.display())))?;
     rustix::fs::renameat(&run.fd, tmp, &run.fd, name)
         .map_err(|e| err_server(format!("rename {}: {e}", run.path.join(name).display())))?;
-    let _dir_sync = rustix::fs::fsync(&run.fd);
-    Ok(())
+    let synced = rustix::fs::fsync(&run.fd);
+    #[cfg(test)]
+    let synced = if tests::state_fault(name, tests::StateFault::DirSync) {
+        Err(Errno::IO)
+    } else {
+        synced
+    };
+    synced.map_err(|e| {
+        err_server(format!(
+            "fsync {} (making {name} durable): {e}",
+            run.path.display()
+        ))
+    })
 }
 
 /// `<run-dir>/<name>` (at most [`RECORD_MAX`] bytes), `None` when missing.
@@ -2348,6 +2371,26 @@ enum AdoptDecision {
     /// Not adoptable and not provably ours: today's path runs unchanged
     /// (nothing is signalled here).
     Fallback(String),
+    /// F-128: the recorded anchor is verified OURS, but its runtime cannot
+    /// be verified RIGHT NOW: `rt.sock` is missing, stale or busy, rt's
+    /// identity or command line cannot be read, or the subtree cannot be
+    /// opened — e.g. while the anchor respawns a crashed `rustkube-rt`. This
+    /// is no evidence against the runtime: the assessment is retried
+    /// against the pinned anchor ([`adopt_or_stop_recorded`]), and startup
+    /// is refused WITHOUT touching anything when it stays unresolved.
+    Unavailable(String),
+}
+
+/// One adoption fact: verified, positively disproved, or not readable now.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Evidence {
+    /// Read and verified.
+    Yes,
+    /// Read and found different: positive evidence of incompatibility.
+    No,
+    /// Could not be read (a race with an rt respawn, an I/O error): never a
+    /// reason to stop anything.
+    Unknown,
 }
 
 /// One process's identity as read from `/proc` AFTER its pidfd was opened
@@ -2371,8 +2414,9 @@ struct AdoptFacts<'a> {
     anchor_rec: Option<&'a AnchorRecord>,
     /// The configured `--rt-cgroup-parent`.
     cgroup_parent: &'a Path,
-    /// The recorded subtree is still there with its recorded identity.
-    subtree_pinned: bool,
+    /// The recorded subtree is still there with its recorded identity
+    /// (`No`: gone or replaced; `Unknown`: it could not be opened).
+    subtree: Evidence,
     /// This boot's id.
     boot_id: Option<&'a str>,
     /// The pin directory THIS instance's `rk-proxy` loader is handed.
@@ -2388,8 +2432,9 @@ struct AdoptFacts<'a> {
     rt: Option<ProcFacts>,
     /// rt's command line names exactly the run dir, launch binary, log
     /// root, volume root and owned subtree THIS configuration would start
-    /// it with ([`rt_paths_match`]).
-    rt_args_match: bool,
+    /// it with ([`rt_paths_match`]). `Unknown`: unreadable (or rt exited
+    /// while it was read), never a mismatch.
+    rt_args: Evidence,
 }
 
 /// Decides whether the runtime a previous instance of this run dir left
@@ -2400,8 +2445,15 @@ struct AdoptFacts<'a> {
 /// and our euid, `rt.sock` served (`SO_PEERCRED`, our uid) by a live
 /// `rustkube-rt` that is that anchor's child in its group, the same
 /// socket-LB pin directory and the same runtime paths.
+///
+/// F-128: once the anchor is verified ours, ONLY positive evidence of
+/// incompatibility (the recorded subtree gone or replaced, another pin
+/// directory, rt started with other paths) stops it
+/// ([`AdoptDecision::StopStale`]); evidence that is merely unavailable —
+/// `rt.sock` missing / stale / busy, rt or its command line unreadable —
+/// is [`AdoptDecision::Unavailable`].
 fn decide_adoption(f: &AdoptFacts<'_>) -> AdoptDecision {
-    use AdoptDecision::{Adopt, Fallback, StopStale};
+    use AdoptDecision::{Adopt, Fallback, StopStale, Unavailable};
     let Some(a) = f.anchor_rec else {
         return Fallback("no recorded anchor".to_owned());
     };
@@ -2451,33 +2503,51 @@ fn decide_adoption(f: &AdoptFacts<'_>) -> AdoptDecision {
         });
     match f.socket {
         SocketProbe::Live { .. } if our_rt => {}
+        // The peer exited (or could not be read) between the connect and the
+        // pidfd: rt is restarting under the anchor.
+        SocketProbe::Live { uid, .. } if *uid == f.euid && f.rt.is_none() => {
+            return Unavailable("rt.sock's peer exited before it could be verified".to_owned());
+        }
         SocketProbe::Live { .. } => {
             return Fallback(
                 "rt.sock is served by a process that is not the recorded anchor's rustkube-rt"
                     .to_owned(),
             );
         }
-        SocketProbe::Missing | SocketProbe::Stale => {
-            return StopStale(
-                "the recorded anchor's rustkube-rt does not serve rt.sock".to_owned(),
+        SocketProbe::Missing => {
+            return Unavailable("rt.sock is missing (rustkube-rt not serving yet)".to_owned());
+        }
+        SocketProbe::Stale => {
+            return Unavailable(
+                "rt.sock is stale (rustkube-rt exited; the anchor respawns it)".to_owned(),
             );
+        }
+        SocketProbe::Busy => {
+            return Unavailable("rt.sock's backlog is full".to_owned());
         }
         other => return Fallback(format!("rt.sock is not usable ({other:?})")),
     }
-    if !f.subtree_pinned {
-        return StopStale("the recorded owned subtree is gone or replaced".to_owned());
+    match f.subtree {
+        Evidence::Yes => {}
+        Evidence::No => {
+            return StopStale("the recorded owned subtree is gone or replaced".to_owned());
+        }
+        Evidence::Unknown => {
+            return Unavailable("the recorded owned subtree could not be opened".to_owned());
+        }
     }
     if r.socket_lb_pin_dir != *f.pin_dir {
         return StopStale("the node's socket-LB pin directory changed".to_owned());
     }
-    if !f.rt_args_match {
-        return StopStale(
+    match f.rt_args {
+        Evidence::Yes => Adopt,
+        Evidence::No => StopStale(
             "the runtime was started with other paths (data dir, cgroup parent, run dir or \
              binary)"
                 .to_owned(),
-        );
+        ),
+        Evidence::Unknown => Unavailable("rustkube-rt's command line could not be read".to_owned()),
     }
-    Adopt
 }
 
 /// The flags whose values must be identical for an adoption: where rt
@@ -2589,56 +2659,98 @@ fn assess_adoption(
         SocketProbe::Live { pid, .. } => pin_and_identify(*pid),
         _ => None,
     };
-    let cgroup = record.as_ref().and_then(|r| {
-        match OwnedCgroup::open_verified(&r.cgroup_path, r.cgroup_dev, r.cgroup_ino) {
-            Ok(PinOutcome::Pinned(c)) => Some(c),
-            _ => None,
-        }
-    });
-    let rt_args_match = match (&rt, &record) {
+    let (cgroup, subtree) = match record
+        .as_ref()
+        .map(|r| OwnedCgroup::open_verified(&r.cgroup_path, r.cgroup_dev, r.cgroup_ino))
+    {
+        Some(Ok(PinOutcome::Pinned(c))) => (Some(c), Evidence::Yes),
+        Some(Ok(PinOutcome::Gone | PinOutcome::Replaced)) => (None, Evidence::No),
+        Some(Err(_)) | None => (None, Evidence::Unknown),
+    };
+    let rt_args = match (&rt, &record) {
         (Some((w, _)), Some(r)) => {
             let expected = anchor_argv_for(config, &r.cgroup_path, exe, "adopt-check");
-            let actual = proc_cmdline(w.pid);
-            matches!((actual, expected), (Some(a), Ok(e)) if rt_paths_match(&a, &e))
+            // An exited rt (a zombie) has an EMPTY command line: that is
+            // "unreadable", never "other paths".
+            let actual = proc_cmdline(w.pid).filter(|a| !a.is_empty());
+            match (actual, expected) {
+                _ if w.has_exited() => Evidence::Unknown,
+                (Some(a), Ok(e)) if rt_paths_match(&a, &e) => Evidence::Yes,
+                (Some(_), Ok(_)) => Evidence::No,
+                _ => Evidence::Unknown,
+            }
         }
-        _ => false,
+        _ => Evidence::Unknown,
     };
     let facts = AdoptFacts {
         run: (run.dev, run.ino),
         record: record.as_ref(),
         anchor_rec: anchor_rec.as_ref(),
         cgroup_parent: &managed.cgroup_parent,
-        subtree_pinned: cgroup.is_some(),
+        subtree,
         boot_id: boot.as_deref(),
         pin_dir,
         euid,
         anchor: anchor.as_ref().map(|(_, f)| f.clone()),
         socket: &probe,
         rt: rt.as_ref().map(|(_, f)| f.clone()),
-        rt_args_match,
+        rt_args,
     };
     let decision = decide_adoption(&facts);
     let recorded = match (&decision, anchor, record) {
-        (AdoptDecision::Adopt | AdoptDecision::StopStale(_), Some((anchor, _)), Some(record)) => {
-            Some(Recorded {
-                record,
-                anchor,
-                cgroup,
-            })
-        }
+        (
+            AdoptDecision::Adopt | AdoptDecision::StopStale(_) | AdoptDecision::Unavailable(_),
+            Some((anchor, _)),
+            Some(record),
+        ) => Some(Recorded {
+            record,
+            anchor,
+            cgroup,
+        }),
         _ => None,
     };
     (decision, recorded)
 }
 
+/// How long a start waits for a verified anchor's runtime to become
+/// verifiable again ([`AdoptDecision::Unavailable`]): the anchor's longest
+/// respawn backoff (10 s) plus a slow `rustkube-rt` start, with margin.
+pub const ADOPT_WAIT: Duration = Duration::from_secs(45);
+
+/// First re-assessment delay of the [`ADOPT_WAIT`] loop (doubling, capped
+/// at [`ADOPT_RETRY_MAX`]).
+const ADOPT_RETRY_FIRST: Duration = Duration::from_millis(100);
+
+/// Longest delay between two assessments of the [`ADOPT_WAIT`] loop.
+const ADOPT_RETRY_MAX: Duration = Duration::from_secs(1);
+
+/// [`ADOPT_WAIT`], shortened by tests.
+fn adopt_wait() -> Duration {
+    #[cfg(test)]
+    {
+        if let Some(d) = tests::adopt_wait_override() {
+            return d;
+        }
+    }
+    ADOPT_WAIT
+}
+
 /// [`assess_adoption`] acted on: `Some` (with the verified subtree) to
-/// ADOPT; a provably-ours stale anchor is stopped here through pidfds
-/// ([`AdoptDecision::StopStale`]); every other outcome only adds a note and
-/// leaves today's path to run.
+/// ADOPT; a provably-ours anchor with POSITIVE evidence against adopting it
+/// is stopped here through pidfds ([`AdoptDecision::StopStale`]); every
+/// other outcome only adds a note and leaves today's path to run.
+///
+/// F-128: while the verified anchor's runtime is merely unverifiable
+/// ([`AdoptDecision::Unavailable`], e.g. rt is being respawned), the
+/// assessment is repeated with a bounded backoff for up to [`ADOPT_WAIT`],
+/// holding the anchor's pidfd (its exit ends the wait at once). If it stays
+/// unresolved, startup is REFUSED without signalling anything: the anchor,
+/// rt and every pod keep running.
 ///
 /// # Errors
 /// [`ServerError`] when a stale anchor of ours cannot be confirmed stopped
-/// (a second runtime is then never started beside it).
+/// (a second runtime is then never started beside it), or when a verified
+/// anchor's runtime stayed unverifiable for [`ADOPT_WAIT`].
 fn adopt_or_stop_recorded(
     run: &RunDir,
     config: &ServerConfig,
@@ -2648,31 +2760,73 @@ fn adopt_or_stop_recorded(
     pin_dir: &RecordedPinDir,
     notes: &mut Vec<String>,
 ) -> Result<Option<Recorded>, ServerError> {
-    match assess_adoption(run, config, managed, exe, socket, pin_dir) {
-        (AdoptDecision::Adopt, Some(rec)) if rec.cgroup.is_some() => Ok(Some(rec)),
-        (AdoptDecision::StopStale(why), Some(Recorded { anchor, .. })) => {
-            // Provably ours: never left running beside the new runtime.
-            let mut members = Vec::new();
-            kill_adopted_group(&anchor, &mut members, KILL_CONFIRM, Path::new("/proc")).map_err(
-                |e| {
-                    err_server(format!(
-                        "stop the recorded managed runtime (rustkube-anchor pid {}, not \
-                         adoptable: {why}): {e}; refusing to start a second runtime",
-                        anchor.pid
-                    ))
-                },
-            )?;
-            notes.push(format!(
-                "stopped the recorded runtime (rustkube-anchor pid {}): {why}",
-                anchor.pid
-            ));
-            Ok(None)
+    let wait = adopt_wait();
+    let deadline = Instant::now() + wait;
+    let mut delay = ADOPT_RETRY_FIRST;
+    let mut waited_for: Option<String> = None;
+    loop {
+        match assess_adoption(run, config, managed, exe, socket, pin_dir) {
+            (AdoptDecision::Adopt, Some(rec)) if rec.cgroup.is_some() => {
+                if let Some(why) = waited_for {
+                    notes.push(format!(
+                        "waited for the recorded runtime (rustkube-anchor pid {}) to serve \
+                         rt.sock again ({why})",
+                        rec.anchor.pid
+                    ));
+                }
+                return Ok(Some(rec));
+            }
+            (AdoptDecision::Unavailable(why), recorded) => {
+                let pid = recorded.as_ref().map_or(0, |r| r.anchor.pid);
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(err_server(format!(
+                        "the recorded managed runtime (rustkube-anchor pid {pid}) is alive and \
+                         verified ours, but its rustkube-rt could not be verified within {}s: \
+                         {why}. Refusing to start WITHOUT touching it: the runtime and its pods \
+                         keep running. Check {} and the anchor's state; once rustkube-rt serves \
+                         {} again, start the server again. To replace the runtime instead, stop \
+                         it first (kill -TERM -- -{pid}) and then start the server",
+                        wait.as_secs(),
+                        config.data_dir.join(RT_LOG_FILE).display(),
+                        socket.display()
+                    )));
+                }
+                waited_for = Some(why);
+                let step = delay.min(deadline.saturating_duration_since(now));
+                match &recorded {
+                    // Held across the sleep: an anchor exit is seen at once
+                    // (the next assessment then falls back).
+                    Some(r) if r.anchor.has_exited() => {}
+                    // PERF-ALLOW(fast-polling-timer): bounded (ADOPT_WAIT) startup re-assessment
+                    _ => std::thread::sleep(step),
+                }
+                delay = (delay * 2).min(ADOPT_RETRY_MAX);
+            }
+            (AdoptDecision::StopStale(why), Some(Recorded { anchor, .. })) => {
+                // Provably ours and positively not adoptable: never left
+                // running beside the new runtime.
+                let mut members = Vec::new();
+                kill_adopted_group(&anchor, &mut members, KILL_CONFIRM, Path::new("/proc"))
+                    .map_err(|e| {
+                        err_server(format!(
+                            "stop the recorded managed runtime (rustkube-anchor pid {}, not \
+                             adoptable: {why}): {e}; refusing to start a second runtime",
+                            anchor.pid
+                        ))
+                    })?;
+                notes.push(format!(
+                    "stopped the recorded runtime (rustkube-anchor pid {}): {why}",
+                    anchor.pid
+                ));
+                return Ok(None);
+            }
+            (AdoptDecision::Fallback(why), _) if why != "no recorded anchor" => {
+                notes.push(format!("recorded runtime not adopted: {why}"));
+                return Ok(None);
+            }
+            _ => return Ok(None),
         }
-        (AdoptDecision::Fallback(why), _) if why != "no recorded anchor" => {
-            notes.push(format!("recorded runtime not adopted: {why}"));
-            Ok(None)
-        }
-        _ => Ok(None),
     }
 }
 
@@ -2853,13 +3007,45 @@ fn rollback_spawn(
     }
 }
 
+/// F-127: the just-spawned anchor could not be recorded durably. It is
+/// stopped again with its whole group (confirmed), its anchor record is
+/// removed, and [`rollback_spawn`] releases the subtree and recovery record.
+/// Returns the actionable startup error.
+fn rollback_unrecorded(
+    anchor: &mut Child,
+    anchor_pid: i32,
+    cgroup: &OwnedCgroup,
+    run: &RunDir,
+    why: &ServerError,
+) -> ServerError {
+    let stopped = stop_unpinned_anchor(anchor, anchor_pid, KILL_CONFIRM);
+    let unrecorded = run.unlink(ANCHOR_STATE_FILE);
+    let e = err_server(format!(
+        "record the managed runtime for adoption: {why}; without a durable record a later \
+         restart could not adopt it and would refuse its live rt.sock, so the runtime just \
+         started was stopped again. Check that {} is writable and its filesystem healthy \
+         (dmesg), then start the server again",
+        run.path.display()
+    ));
+    let e = match unrecorded {
+        Ok(()) => e,
+        Err(u) => err_server(format!("{e}; {u}")),
+    };
+    rollback_spawn(cgroup, run, stopped, e)
+}
+
 impl ManagedRuntime {
     /// Pins the run dir and takes the run-dir lock. When a previous instance
     /// of this run dir left its runtime running (it detached, crashed, or
     /// was upgraded) and [`decide_adoption`] verifies it, that runtime is
     /// ADOPTED as is — same anchor, rt, owned subtree and pods; nothing is
-    /// spawned. A recorded anchor that is provably ours but not adoptable
-    /// is stopped through pidfds first ([`AdoptDecision::StopStale`]).
+    /// spawned. A recorded anchor that is provably ours but POSITIVELY not
+    /// adoptable is stopped through pidfds first
+    /// ([`AdoptDecision::StopStale`]); one whose runtime is merely not
+    /// verifiable yet (rt respawning) is waited for, and startup is refused
+    /// without touching it when that does not resolve (F-128). The new
+    /// runtime is accepted only once both records are durable (F-127).
+    /// May block for up to [`ADOPT_WAIT`].
     /// Otherwise: verifies the socket path is
     /// free, recovers a crashed previous instance's subtree (only when the
     /// record is bound to this run dir), creates the owned cgroup subtree,
@@ -2909,9 +3095,9 @@ impl ManagedRuntime {
                 anchor,
                 socket.clone(),
                 cgroup,
-                run,
-                run_lock,
+                (run, run_lock),
                 &record,
+                &notes,
             ));
         }
         check_socket_path_free(socket)?;
@@ -2990,10 +3176,21 @@ impl ManagedRuntime {
                 ));
             }
         };
-        // What lets the next start ADOPT this runtime. Not fatal: without
-        // it the next start recovers (as before) instead of adopting.
+        // F-127: what lets the next start ADOPT this runtime. It must be
+        // durable BEFORE the runtime is accepted: after a detach, a start
+        // without it would find a live rt.sock it cannot prove is ours and
+        // refuse to start until someone intervenes by hand. On failure the
+        // fresh runtime (nothing runs in it yet) is stopped again, and
+        // startup fails.
         if let Err(e) = write_anchor_record(&run, &cgroup, &anchor_fd) {
-            notes.push(format!("the next start cannot adopt this runtime: {e}"));
+            drop(anchor_fd);
+            return Err(rollback_unrecorded(
+                &mut anchor,
+                anchor_pid,
+                &cgroup,
+                &run,
+                &e,
+            ));
         }
         let recovery = (!notes.is_empty()).then(|| notes.join("; "));
         Ok(Self {
@@ -3011,20 +3208,26 @@ impl ManagedRuntime {
     }
 
     /// The adopted runtime of a previous instance (see [`Self::spawn`]).
+    /// `notes`: what the adoption did first (e.g. it waited for the
+    /// anchor's rt respawn, F-128), reported after the adoption line.
     fn adopted(
         anchor_fd: PidWatch,
         socket: PathBuf,
         cgroup: OwnedCgroup,
-        run_dir: RunDir,
-        run_lock: File,
+        (run_dir, run_lock): (RunDir, File),
         record: &RecoveryRecord,
+        notes: &[String],
     ) -> Self {
-        let recovery = format!(
+        let mut recovery = format!(
             "adopted the running runtime of a previous instance: rustkube-anchor pid {} keeps \
              its pods in {}",
             anchor_fd.pid,
             cgroup.path().display()
         );
+        for n in notes {
+            recovery.push_str("; ");
+            recovery.push_str(n);
+        }
         Self {
             anchor: AnchorProc::Adopted,
             anchor_fd,
@@ -3503,9 +3706,50 @@ async fn retire_owned_subtree(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     use super::*;
+
+    /// Where [`write_state`] fails on purpose ([`with_state_fault`]).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum StateFault {
+        /// Writing the temporary file fails.
+        Write,
+        /// The run-dir `fsync` after the rename fails.
+        DirSync,
+    }
+
+    thread_local! {
+        static STATE_FAULT: Cell<Option<(&'static str, StateFault)>> = const { Cell::new(None) };
+        static ADOPT_WAIT_OVERRIDE: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    /// `true` when this thread injects `at` into writes of `name`.
+    pub(super) fn state_fault(name: &str, at: StateFault) -> bool {
+        STATE_FAULT.with(|f| f.get().is_some_and(|(n, s)| n == name && s == at))
+    }
+
+    /// [`ADOPT_WAIT`] as set by [`with_adopt_wait`] on this thread.
+    pub(super) fn adopt_wait_override() -> Option<Duration> {
+        ADOPT_WAIT_OVERRIDE.with(Cell::get)
+    }
+
+    /// Runs `f` with writes of `name` failing at `at` (this thread only).
+    fn with_state_fault<T>(name: &'static str, at: StateFault, f: impl FnOnce() -> T) -> T {
+        STATE_FAULT.with(|c| c.set(Some((name, at))));
+        let r = f();
+        STATE_FAULT.with(|c| c.set(None));
+        r
+    }
+
+    /// Runs `f` with [`ADOPT_WAIT`] set to `d` (this thread only).
+    fn with_adopt_wait<T>(d: Duration, f: impl FnOnce() -> T) -> T {
+        ADOPT_WAIT_OVERRIDE.with(|c| c.set(Some(d)));
+        let r = f();
+        ADOPT_WAIT_OVERRIDE.with(|c| c.set(None));
+        r
+    }
 
     fn rt_cfg(socket: &Path) -> ServerConfig {
         let mut cfg = ServerConfig::new("/var/lib/rk");
@@ -4085,7 +4329,7 @@ mod tests {
     /// Writes fake `rustkube-anchor` / `rustkube-rt` (Python, run through an
     /// absolute-path shebang so `comm` is the script name) and an empty
     /// `rustkube-launch`. The fake anchor respawns rt whenever it exits (like
-    /// the real one). The fake rt binds `<run-dir>/rt.sock`, ignores
+    /// the real one), after 50 ms or the seconds in `<bin>/respawn-delay`. The fake rt binds `<run-dir>/rt.sock`, ignores
     /// `SIGTERM` and never exits on anchor EOF (a stalled rt). `None` when no
     /// `python3` is installed.
     pub(crate) fn fake_runtime_bins(dir: &Path) -> Option<PathBuf> {
@@ -4096,9 +4340,12 @@ mod tests {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let anchor = format!(
-            "#!{}\nimport subprocess, sys, time\n\
+            "#!{}\nimport os, subprocess, sys, time\n\
              argv = sys.argv[sys.argv.index('--') + 1:]\n\
-             while True:\n    subprocess.Popen(argv).wait()\n    time.sleep(0.05)\n",
+             delay = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), 'respawn-delay')\n\
+             while True:\n    subprocess.Popen(argv).wait()\n\
+             \x20   try:\n        time.sleep(float(open(delay).read()))\n\
+             \x20   except (OSError, ValueError):\n        time.sleep(0.05)\n",
             py.display()
         );
         let rt = format!(
@@ -5908,8 +6155,8 @@ mod tests {
         anchor: Option<ProcFacts>,
         socket: SocketProbe,
         rt: Option<ProcFacts>,
-        subtree_pinned: bool,
-        rt_args_match: bool,
+        subtree: Evidence,
+        rt_args: Evidence,
     }
 
     const CASE_PARENT: &str = "/sys/fs/cgroup/rk";
@@ -5954,8 +6201,8 @@ mod tests {
             anchor: Some(facts(ANCHOR_COMM, 1, 100, 5000)),
             socket: SocketProbe::Live { pid: 101, uid: 0 },
             rt: Some(facts(RT_COMM, 100, 100, 5001)),
-            subtree_pinned: true,
-            rt_args_match: true,
+            subtree: Evidence::Yes,
+            rt_args: Evidence::Yes,
         }
     }
 
@@ -5965,14 +6212,14 @@ mod tests {
             record: Some(&c.rec),
             anchor_rec: Some(&c.anchor_rec),
             cgroup_parent: Path::new(CASE_PARENT),
-            subtree_pinned: c.subtree_pinned,
+            subtree: c.subtree,
             boot_id: c.boot.as_deref(),
             pin_dir: &c.pin,
             euid: c.euid,
             anchor: c.anchor.clone(),
             socket: &c.socket,
             rt: c.rt.clone(),
-            rt_args_match: c.rt_args_match,
+            rt_args: c.rt_args,
         })
     }
 
@@ -5990,14 +6237,14 @@ mod tests {
             record: Some(&c.rec),
             anchor_rec: None,
             cgroup_parent: Path::new(CASE_PARENT),
-            subtree_pinned: true,
+            subtree: Evidence::Yes,
             boot_id: c.boot.as_deref(),
             pin_dir: &c.pin,
             euid: 0,
             anchor: c.anchor.clone(),
             socket: &c.socket,
             rt: c.rt.clone(),
-            rt_args_match: true,
+            rt_args: Evidence::Yes,
         };
         assert!(is_fallback(&decide_adoption(&f)));
         f.anchor_rec = Some(&c.anchor_rec);
@@ -6082,8 +6329,6 @@ mod tests {
                 SocketProbe::Live { pid: 101, uid: 0 },
                 Some(facts(RT_COMM, 4242, 100, 5001)),
             ),
-            ("peer gone", SocketProbe::Live { pid: 101, uid: 0 }, None),
-            ("backlog full", SocketProbe::Busy, None),
             ("stream listener", SocketProbe::WrongType, None),
             ("unusable", SocketProbe::Unusable("EACCES".to_owned()), None),
         ] {
@@ -6095,22 +6340,14 @@ mod tests {
         }
     }
 
-    /// A VERIFIED anchor of ours that cannot be adopted is stopped (never
-    /// left running beside a second runtime).
+    /// A VERIFIED anchor of ours with POSITIVE evidence against adopting
+    /// it is stopped (never left running beside a second runtime).
     #[test]
     fn a_verified_but_unadoptable_anchor_is_stopped_not_left_running() {
         type Break = fn(&mut AdoptCase);
-        let cases: [(&str, Break); 6] = [
-            ("rt.sock missing", |c| {
-                c.socket = SocketProbe::Missing;
-                c.rt = None;
-            }),
-            ("rt.sock stale", |c| {
-                c.socket = SocketProbe::Stale;
-                c.rt = None;
-            }),
+        let cases: [(&str, Break); 4] = [
             ("owned subtree gone or replaced", |c| {
-                c.subtree_pinned = false;
+                c.subtree = Evidence::No;
             }),
             ("socket-LB pin dir changed", |c| {
                 c.pin = RecordedPinDir::Dir(PathBuf::from("/sys/fs/bpf/rk/node-b"));
@@ -6118,7 +6355,7 @@ mod tests {
             ("legacy pin dir", |c| {
                 c.rec.socket_lb_pin_dir = RecordedPinDir::Legacy;
             }),
-            ("rt started with other paths", |c| c.rt_args_match = false),
+            ("rt started with other paths", |c| c.rt_args = Evidence::No),
         ];
         for (what, brk) in cases {
             let mut c = adopt_case();
@@ -6126,6 +6363,54 @@ mod tests {
             let d = decide(&c);
             assert!(matches!(d, AdoptDecision::StopStale(_)), "{what}: {d:?}");
         }
+    }
+
+    /// F-128: a VERIFIED anchor whose runtime is merely not verifiable right
+    /// now (the anchor is respawning rt, or a fact is unreadable) is never
+    /// stopped: it is waited for ([`adopt_or_stop_recorded`]).
+    #[test]
+    fn unverifiable_runtime_evidence_is_waited_for_never_stopped() {
+        type Break = fn(&mut AdoptCase);
+        let cases: [(&str, Break); 7] = [
+            ("rt.sock missing (respawn window)", |c| {
+                c.socket = SocketProbe::Missing;
+                c.rt = None;
+            }),
+            ("rt.sock stale (rt exited, respawn pending)", |c| {
+                c.socket = SocketProbe::Stale;
+                c.rt = None;
+            }),
+            ("backlog full", |c| {
+                c.socket = SocketProbe::Busy;
+                c.rt = None;
+            }),
+            ("peer exited between connect and pidfd", |c| c.rt = None),
+            ("rt command line unreadable", |c| {
+                c.rt_args = Evidence::Unknown;
+            }),
+            ("owned subtree could not be opened", |c| {
+                c.subtree = Evidence::Unknown;
+            }),
+            ("stale rt.sock and an unreadable command line", |c| {
+                c.rt_args = Evidence::Unknown;
+                c.socket = SocketProbe::Stale;
+                c.rt = None;
+            }),
+        ];
+        for (what, brk) in cases {
+            let mut c = adopt_case();
+            brk(&mut c);
+            let d = decide(&c);
+            assert!(matches!(d, AdoptDecision::Unavailable(_)), "{what}: {d:?}");
+        }
+        // A peer of another uid is positive evidence: never waited for.
+        let mut c = adopt_case();
+        c.socket = SocketProbe::Live {
+            pid: 101,
+            uid: 1000,
+        };
+        c.rt = None;
+        assert!(is_fallback(&decide(&c)), "another uid serves rt.sock");
     }
 
     #[test]
@@ -6365,11 +6650,39 @@ mod tests {
         rustix::process::kill_process(Pid::from_raw(rt_pid).unwrap(), Signal::KILL).unwrap();
     }
 
-    /// The recorded anchor is verified ours but rt.sock is gone: it is
-    /// stopped through pidfds (anchor AND rt), then today's recovery and a
-    /// fresh spawn run.
+    /// Live (non-zombie) fake runtime processes started from `dir`.
+    fn runtime_procs_under(dir: &Path) -> Vec<i32> {
+        let needle = dir.as_os_str().as_encoded_bytes();
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|&pid| {
+                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+                let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+                [ANCHOR_COMM, RT_COMM].contains(&comm.trim())
+                    && cmd.windows(needle.len()).any(|w| w == needle)
+                    && alive(pid)
+            })
+            .collect()
+    }
+
+    /// Waits (bounded) until `pid` is dead (gone or a zombie).
+    async fn until_dead(pid: i32) {
+        for _ in 0..500 {
+            if !alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("pid {pid} still alive");
+    }
+
+    /// F-128: the recorded anchor is verified ours but its rt NEVER serves
+    /// rt.sock again (here: the socket was unlinked under a live rt). The
+    /// start waits, then is REFUSED without signalling anything: anchor, rt,
+    /// subtree and both records are left exactly as they were.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_verified_anchor_without_rt_sock_is_stopped_then_respawned() {
+    async fn a_verified_anchor_whose_rt_never_serves_again_is_refused_untouched() {
         let dir = tempfile::tempdir().unwrap();
         let Some((cfg, managed, rt, run)) = Box::pin(ready_runtime(dir.path())).await else {
             return;
@@ -6380,19 +6693,144 @@ mod tests {
         let _status = rt.detach();
         std::fs::remove_file(run.join("rt.sock")).unwrap();
 
-        let mut fresh = ManagedRuntime::spawn(&cfg, &managed).unwrap();
-        assert!(!fresh.is_adopted());
-        let note = fresh.recovery().unwrap_or_default().to_owned();
-        assert!(note.contains("stopped the recorded runtime"), "{note}");
-        assert!(!alive(anchor) && !alive(rt_pid), "stale runtime stopped");
-        assert!(!owned.exists(), "its subtree was recovered");
-        assert_ne!(i32::try_from(fresh.anchor_pid()).unwrap(), anchor);
-        fresh.wait_ready(Duration::from_secs(10)).await.unwrap();
-        fresh
-            .shutdown_with_grace(Duration::from_millis(300))
+        let started = Instant::now();
+        let err = with_adopt_wait(Duration::from_millis(1500), || {
+            ManagedRuntime::spawn(&cfg, &managed)
+        })
+        .unwrap_err();
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "it waited"
+        );
+        assert!(
+            err.message()
+                .contains("Refusing to start WITHOUT touching it")
+                && err.message().contains(&format!("kill -TERM -- -{anchor}")),
+            "{err}"
+        );
+        assert!(alive(anchor) && alive(rt_pid), "nothing was signalled");
+        assert!(owned.is_dir(), "the subtree is kept");
+        assert!(run.join(OWNED_CGROUP_STATE_FILE).exists());
+        assert!(run.join(ANCHOR_STATE_FILE).exists());
+        kill_group(anchor);
+    }
+
+    /// F-128: a restart DURING the anchor's rt respawn (rt crashed; its
+    /// socket is stale, then missing, until the next generation binds it)
+    /// waits for the respawn and ADOPTS the same anchor with its new rt —
+    /// nothing is stopped, the subtree is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_during_an_rt_respawn_waits_and_adopts_the_new_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((cfg, managed, rt, run)) = Box::pin(ready_runtime(dir.path())).await else {
+            return;
+        };
+        let bin = managed.bin_dir.clone().unwrap();
+        std::fs::write(bin.join("respawn-delay"), "1.5").unwrap();
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let owned = rt.owned_cgroup().to_path_buf();
+        let mut rt_pid = rt.rt_pid().unwrap();
+        let _status = rt.detach();
+        for socket_gone in [false, true] {
+            // rt crashes: the anchor respawns it 1.5 s later. The stale
+            // socket inode stays (or is removed too).
+            rustix::process::kill_process(Pid::from_raw(rt_pid).unwrap(), Signal::KILL).unwrap();
+            until_dead(rt_pid).await;
+            if socket_gone {
+                std::fs::remove_file(run.join("rt.sock")).unwrap();
+            }
+            let mut adopted = with_adopt_wait(Duration::from_secs(20), || {
+                ManagedRuntime::spawn(&cfg, &managed)
+            })
+            .unwrap();
+            assert!(adopted.is_adopted(), "socket gone: {socket_gone}");
+            assert_eq!(i32::try_from(adopted.anchor_pid()).unwrap(), anchor);
+            assert_eq!(adopted.owned_cgroup(), owned.as_path());
+            let note = adopted.recovery().unwrap_or_default().to_owned();
+            assert!(note.contains("waited for the recorded runtime"), "{note}");
+            adopted.wait_ready(Duration::from_secs(10)).await.unwrap();
+            let next = adopted.rt_pid().unwrap();
+            assert_ne!(next, rt_pid, "the respawned generation serves rt.sock");
+            assert!(alive(anchor), "the anchor was never signalled");
+            rt_pid = next;
+            let _status = adopted.detach();
+        }
+        std::fs::remove_file(bin.join("respawn-delay")).unwrap();
+        let last = with_adopt_wait(Duration::from_secs(20), || {
+            ManagedRuntime::spawn(&cfg, &managed)
+        })
+        .unwrap();
+        assert!(last.is_adopted());
+        last.shutdown_with_grace(Duration::from_millis(300))
             .await
             .unwrap();
-        assert!(!run.join(ANCHOR_STATE_FILE).exists());
+        assert!(!alive(anchor) && !alive(rt_pid));
+        assert!(!owned.exists());
+    }
+
+    /// F-127: a runtime is accepted only once BOTH records are durable. An
+    /// anchor record that cannot be written or whose directory sync fails
+    /// fails startup; the runtime just spawned is stopped again (no live
+    /// anchor or rt is left), and its subtree and records are removed, so a
+    /// later start begins from a clean slate.
+    #[test]
+    fn a_runtime_whose_records_cannot_be_made_durable_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(bin) = fake_runtime_bins(dir.path()) else {
+            return;
+        };
+        if boot_id().is_none() {
+            return;
+        }
+        let run = dir.path().join("run/rustkube");
+        let mut cfg = rt_cfg(&run.join("rt.sock"));
+        cfg.data_dir = dir.path().join("data");
+        let parent = dir.path().join("cg");
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: parent.clone(),
+            stop_on_exit: false,
+        };
+        let owned_left = || {
+            std::fs::read_dir(&parent).map_or(0, |d| {
+                d.filter(|e| {
+                    e.as_ref()
+                        .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("rk-managed-"))
+                })
+                .count()
+            })
+        };
+        for (file, fault) in [
+            (ANCHOR_STATE_FILE, StateFault::Write),
+            (ANCHOR_STATE_FILE, StateFault::DirSync),
+            (OWNED_CGROUP_STATE_FILE, StateFault::Write),
+            (OWNED_CGROUP_STATE_FILE, StateFault::DirSync),
+        ] {
+            let what = format!("{file} {fault:?}");
+            let err = with_state_fault(file, fault, || ManagedRuntime::spawn(&cfg, &managed))
+                .unwrap_err();
+            if file == ANCHOR_STATE_FILE {
+                assert!(
+                    err.message()
+                        .contains("record the managed runtime for adoption"),
+                    "{what}: {err}"
+                );
+            }
+            assert_eq!(
+                runtime_procs_under(dir.path()),
+                Vec::<i32>::new(),
+                "{what}: no live runtime left"
+            );
+            assert_eq!(owned_left(), 0, "{what}: subtree removed");
+            assert!(!run.join(OWNED_CGROUP_STATE_FILE).exists(), "{what}");
+            assert!(!run.join(ANCHOR_STATE_FILE).exists(), "{what}");
+        }
+        // Without a fault the same run dir starts (and records) normally.
+        let rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        assert!(run.join(ANCHOR_STATE_FILE).exists());
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let _status = rt.detach();
+        kill_group(anchor);
     }
 
     /// A spawned runtime's shutdown (the full stop) also deletes the anchor
