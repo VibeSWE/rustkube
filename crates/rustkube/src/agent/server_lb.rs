@@ -695,7 +695,7 @@ mod tests {
             order(&shared),
             ["192.0.2.1:1", "192.0.2.2:1", "198.51.100.1:1"]
         );
-        let mut down = a.down.subscribe();
+        let down = a.down.subscribe();
         a.mark_failed(PROBE_FAILS_DOWN, "x");
         assert!(
             a.healthy.load(Ordering::Acquire),

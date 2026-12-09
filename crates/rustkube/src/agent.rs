@@ -2962,10 +2962,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         );
     }
     if cfg.node_ip_auto {
-        // The route toward the first `--server`, not the loopback balancer.
-        let url = route
-            .as_ref()
-            .map_or_else(|| client.server_url().to_owned(), |r| r.origin().to_owned());
+        let url = api_origin(route.as_ref(), &client);
         let ip = blocking(move || node_ip::toward(&url).map_err(agent_err)).await?;
         cfg.node_ip = ip.to_string();
         rustkube_server_single::log::info(
@@ -3060,6 +3057,12 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         network,
         _route: route,
     })
+}
+
+/// The first API server URL (`--node-ip` autodetection routes toward it),
+/// not the loopback balancer's.
+fn api_origin(route: Option<&server_lb::ApiRoute>, client: &RemoteClient) -> String {
+    route.map_or_else(|| client.server_url().to_owned(), |r| r.origin().to_owned())
 }
 
 /// Starts the [`server_lb`] balancer (F-153) for a bootstrap-token or
