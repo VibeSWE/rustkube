@@ -1370,23 +1370,34 @@ impl EvictionManager {
         Some(req)
     }
 
-    /// Queues a graceful-node-shutdown termination of pod `uid` for its
-    /// worker ([`crate::node_shutdown`]). A pending node-pressure eviction of
-    /// the same pod is kept (it already terminates the pod). Returns `true`
-    /// when the shutdown request was queued.
-    pub fn request_node_shutdown(&self, uid: &str, grace: Duration) -> bool {
+    /// Queues a graceful-node-shutdown / drain termination of pod `uid` for
+    /// its worker ([`crate::node_shutdown`]), reported with `message`. A
+    /// pending node-pressure eviction of the same pod is kept (it already
+    /// terminates the pod). Returns `true` when the request was queued.
+    pub fn request_node_shutdown(&self, uid: &str, grace: Duration, message: &str) -> bool {
         match self.lock().requests.entry(uid.to_owned()) {
             Entry::Occupied(_) => false,
             Entry::Vacant(v) => {
                 v.insert(EvictionRequest {
                     uid: uid.to_owned(),
-                    message: crate::node_shutdown::NODE_SHUTDOWN_MESSAGE.to_owned(),
+                    message: message.to_owned(),
                     grace,
                     cause: TerminationCause::NodeShutdown,
                 });
                 true
             }
         }
+    }
+
+    /// Drops every queued node-shutdown / drain termination no worker has
+    /// taken yet (a drain cancelled by a rejoin); returns how many. Kills a
+    /// worker already took (and checkpointed) run to completion.
+    pub fn cancel_node_shutdown_requests(&self) -> usize {
+        let mut st = self.lock();
+        let before = st.requests.len();
+        st.requests
+            .retain(|_, r| r.cause != TerminationCause::NodeShutdown);
+        before - st.requests.len()
     }
 
     /// One housekeeping pass (upstream `synchronize`) at `now` over the
