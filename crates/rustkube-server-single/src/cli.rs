@@ -869,6 +869,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         || apply_ha_cluster_flag(state, flag, &value)?
         || apply_eviction_flag(&mut state.eviction, flag, &value)?
         || apply_node_resource_flag(state, flag, &value)?
+        || apply_ux_flag(state, flag, &value)?
     {
         return Ok(());
     }
@@ -968,6 +969,15 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<u32>()
                 .map_err(|e| err_config(format!("invalid --wal-slots {value:?}: {e}")))?;
         }
+        other => return Err(err_unknown_flag(other)),
+    }
+    Ok(())
+}
+
+/// Quick-start / diagnostics value flags (`--disable`, `--error-format`);
+/// `false` when `flag` is neither.
+fn apply_ux_flag(state: &mut ParseState, flag: &str, value: &str) -> Result<bool, ServerError> {
+    match flag {
         "--disable" => {
             for item in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
                 apply_disable(state, item)?;
@@ -975,15 +985,15 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         }
         "--error-format" => {
             // Consumed by `diagnose::OutputOptions::scan` before parsing.
-            if !matches!(value.as_str(), "text" | "json") {
+            if !matches!(value, "text" | "json") {
                 return Err(err_config(format!(
                     "invalid --error-format {value:?} (expected `text` or `json`)"
                 )));
             }
         }
-        other => return Err(err_unknown_flag(other)),
+        _ => return Ok(false),
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Parses a non-negative duration: `0`, bare seconds (`300`), or one or more
