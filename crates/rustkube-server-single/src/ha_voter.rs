@@ -30,6 +30,11 @@
 //! `--fault-wal-stall-file <PATH>` is a fault-injection hook for chaos tests: while
 //! `<PATH>` exists every durable WAL write of this voter blocks (bounded by
 //! [`MAX_WAL_STALL`]), modelling a stalled NVMe without stopping the process.
+//! F-170 (Astra rc5, accepted P3 by design): it stays in the release binary because
+//! the `test-ha-chaos` gate must qualify on that binary, but it is hidden from
+//! `--help` ([`crate::cli::HIDDEN_FLAGS`]), refused unless `<PATH>` lies inside the
+//! node's data dir (outside its `ha/` store), and announced by a `WARN ha
+//! fault_injection_enabled` line at every start.
 
 use core::convert::Infallible;
 use std::collections::BTreeMap;
@@ -557,6 +562,53 @@ pub fn load_ha_identity(dir: &Path, id: NodeId) -> Result<TlsIdentity, ServerErr
 
 // ------------------------------------------------------------------- WAL stall injector
 
+/// F-170: `--fault-wal-stall-file` is accepted only inside the node's data dir
+/// (lexically, after making both paths absolute; no `.`/`..` components; never the
+/// data dir itself or anything under its `ha/` store), and every start that uses it
+/// logs a loud `WARN` naming the flag as a fault-injection control. Checked before
+/// anything is read or written.
+fn check_fault_wal_stall_file(cfg: &HaVoterConfig) -> Result<(), ServerError> {
+    use std::path::Component;
+    let Some(path) = cfg.fault_wal_stall_file.as_deref() else {
+        return Ok(());
+    };
+    let absolute = |p: &Path| {
+        std::path::absolute(p)
+            .map_err(|e| err_config(format!("--fault-wal-stall-file {}: {e}", p.display())))
+    };
+    let (file, data) = (absolute(path)?, absolute(&cfg.data_dir)?);
+    let dotted = |p: &Path| {
+        p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    };
+    let inside = !dotted(&file)
+        && !dotted(&data)
+        && file != data
+        && file.starts_with(&data)
+        && !file.starts_with(data.join("ha"));
+    if !inside {
+        return Err(err_config(format!(
+            "--fault-wal-stall-file {} refused: this fault-injection control must name a \
+             file inside the data dir {} (not its ha/ store, no `..`)",
+            path.display(),
+            cfg.data_dir.display()
+        )));
+    }
+    crate::log::warn(
+        "ha",
+        "fault_injection_enabled",
+        format!(
+            "flag=--fault-wal-stall-file path={} node_id={}: FAULT-INJECTION CONTROL for chaos \
+             testing; every durable WAL write of this voter blocks (up to {} s) while the file \
+             exists; never set it on a production voter",
+            file.display(),
+            cfg.node_id,
+            MAX_WAL_STALL.as_secs()
+        ),
+    );
+    Ok(())
+}
+
 /// A [`BlockStore`] whose durable writes block while a control file exists
 /// (`--fault-wal-stall-file`); a pass-through when no control file is configured.
 #[derive(Debug)]
@@ -792,6 +844,7 @@ fn replica_state_entry(ha_dir: &Path) -> Result<Option<String>, ServerError> {
 }
 
 fn open_replica(cfg: &HaVoterConfig, stalls: &Arc<AtomicU64>) -> Result<Opened, ServerError> {
+    check_fault_wal_stall_file(cfg)?;
     // F-043: never create an empty `ha/` replica over a restored data dir.
     crate::restore_gate::refuse_restored_for_ha(&cfg.data_dir)?;
     // F-060: a seeded dir opens only as the voter of the cluster it was seeded for, and
@@ -2255,5 +2308,49 @@ mod tests {
             assert!(HaVoter::start(other).await.is_err(), "round {round}");
             assert_eq!(read_voter_identity(&ha_dir).unwrap(), Some(recorded));
         }
+    }
+
+    /// F-170 (accepted P3 by design): the release WAL stall control is hidden from
+    /// `--help`, confined to the node's data dir and announced by a WARN line.
+    #[test]
+    fn f170_wal_stall_control_is_hidden_confined_and_announced() {
+        assert!(!crate::cli::USAGE.contains("--fault-wal-stall-file"));
+        assert!(crate::cli::HIDDEN_FLAGS.contains(&"--fault-wal-stall-file"));
+        let data = std::path::PathBuf::from("/var/lib/rk-f170");
+        let cfg = |stall: Option<&str>| HaVoterConfig {
+            data_dir: data.clone(),
+            node_id: 2,
+            fault_wal_stall_file: stall.map(std::path::PathBuf::from),
+            ..HaVoterConfig::default()
+        };
+        assert!(check_fault_wal_stall_file(&cfg(None)).is_ok());
+        for bad in [
+            "/tmp/stall",
+            "/var/lib/rk-f170",
+            "/var/lib/rk-f170/ha/stall",
+            "/var/lib/rk-f170/../etc/stall",
+            "/var/lib/rk-f170x/stall",
+            "relative-stall",
+        ] {
+            let err = check_fault_wal_stall_file(&cfg(Some(bad))).unwrap_err();
+            assert_eq!(err.kind(), crate::ErrorKind::Config, "{bad}: {err}");
+            assert!(
+                err.to_string().contains("fault-injection control"),
+                "{bad}: {err}"
+            );
+        }
+        let since = crate::log::cursor();
+        check_fault_wal_stall_file(&cfg(Some("/var/lib/rk-f170/wal-stall"))).unwrap();
+        check_fault_wal_stall_file(&cfg(Some("/var/lib/rk-f170/chaos/stall-2"))).unwrap();
+        let warns: Vec<_> = crate::log::entries_since(since)
+            .into_iter()
+            .filter(|e| {
+                e.level == crate::log::LogLevel::Warn
+                    && e.event == "fault_injection_enabled"
+                    && e.detail.contains("flag=--fault-wal-stall-file")
+                    && e.detail.contains("FAULT-INJECTION CONTROL")
+            })
+            .collect();
+        assert!(warns.len() >= 2, "{warns:?}");
     }
 }
