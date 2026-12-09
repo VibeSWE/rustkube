@@ -308,7 +308,12 @@ commit above (`sudo tools/nightly-conformance/setup-nspawn.sh "$USER"`).
 Node A runs the control plane plus a kubelet. As root:
 
 {_argv_block(p.get('server_argv'))}
-Node B runs the container runtime and joins as a worker with a bootstrap token
+The bootstrap token file holds one random `<6 chars>.<16 chars>` token (`[a-z0-9]`). Node B gets the
+server's cluster CA and a bootstrap kubeconfig for that token (server URL, CA, token;
+`bootstrap_kubeconfig` in `tools/two-node-cluster/two_node_cluster.py`). As upstream, the cluster admin
+approves node B's kubelet-serving CSR once node B is Ready.
+
+Node B runs the container runtime and joins as a worker with the bootstrap token
 (`rustkube agent`). As root, first the runtime, then the agent:
 
 {_argv_block(p.get('rt_argv'))}

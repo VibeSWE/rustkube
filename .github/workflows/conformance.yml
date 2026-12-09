@@ -259,7 +259,9 @@ jobs:
         env:
           PV: ${{ inputs.product_version }}
         run: |
-          set -uo pipefail
+          # Actions runs steps with `bash -e`: turn it off so a FAIL verdict (exit 1) still records `packaged`
+          # and the folder is re-verified, attested and uploaded.
+          set +e -uo pipefail
           [ -n "$PV" ] || PV="0.0.1+${GITHUB_SHA::8}"
           venue="GitHub-hosted runner ($ImageOS $ImageVersion, $(nproc) vCPU, kernel $(uname -r)): two systemd-nspawn nodes from tools/nightly-conformance/setup-nspawn.sh"
           bash tools/certify/certify-2n.sh --server-node rkA --agent-node rkB --bin-dir "$RUNNER_TEMP/rk/bin" \

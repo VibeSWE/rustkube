@@ -261,6 +261,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("workflow_dispatch", wf)
         # The weekly schedule never certifies: certify jobs are gated on the dispatch input.
         self.assertIn("inputs.mode == 'certify'", wf)
+        # A FAIL verdict exits 1; under the runner's `bash -e` that would skip recording `packaged`.
+        step = wf.split("id: certify", 1)[1].split("- name:", 1)[0]
+        self.assertIn("set +e", step)
+        self.assertLess(step.index("set +e"), step.index("certify-2n.sh"))
 
 
 if __name__ == "__main__":
