@@ -117,6 +117,8 @@ use rk_kubelet::adapters::{CniNetwork, OciImageService};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::config::TaintSpec;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+use rk_kubelet::node_drain::CordonState;
+use rk_kubelet::node_shutdown::LeaveMode;
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
 use rk_proxy::rk_proxy_nft::{FakeNftBackend, NetlinkNftBackend, NftBackend, TableOwnership};
@@ -143,6 +145,7 @@ use kubelet_endpoint::EndpointState;
 /// Usage of `rustkube agent`.
 pub const USAGE: &str = "\
 usage: rustkube agent [OPTIONS]
+       rustkube agent drain|rejoin|status [OPTIONS]
 
 Joins this host to a RustKube control plane as a worker node.
 
@@ -215,11 +218,26 @@ options:
                                   the part of it kept for critical pods (default: a third)
   --shutdown-grace-period-by-pod-priority <PRIO=SECS,...>
                                   per-priority budgets instead (e.g. 2000000000=10,0=20)
+  --no-drain-on-sleep             keep pods running across a suspend / lid close
+                                  (default: drain before the host sleeps, within the
+                                  shutdown grace period, and rejoin on resume)
   --enable-proxy                  run the rk-proxy nftables Service proxy
                                   (default with a real runtime)
   --disable-proxy                 do not run the Service proxy
                                   (default with --fake-runtime)
   -h, --help                      show this help
+
+commands (talk to the running agent over <data-dir>/agent.sock, root only):
+  drain [--grace <DUR>] [--critical <DUR>]
+                                  leave but stay connected: cordon the node (it stays
+                                  Ready), reject new pods and terminate running ones
+                                  (replaced elsewhere at once); default budget: the
+                                  agent's --shutdown-grace-period*, else 30s
+  rejoin                          end a drain: admit pods again, lift the drain cordon
+                                  (an operator's `kubectl cordon` is kept)
+  status                          leave mode and cordon of the running agent
+  common: --data-dir <PATH> (default /var/lib/rustkube-agent),
+          --if-running (exit 0 when no agent is running)
 ";
 
 /// Default state root.
@@ -441,6 +459,10 @@ pub struct AgentConfig {
     /// see [`rk_kubelet::node_shutdown::DEFAULT_GRACE_PERIOD`]); armed over
     /// systemd-logind with a real runtime only.
     pub node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig,
+    /// Drain before the host sleeps (logind `PrepareForSleep`) and rejoin on
+    /// resume (`--no-drain-on-sleep` turns it off); needs
+    /// [`Self::node_shutdown`] on.
+    pub drain_on_sleep: bool,
 }
 
 impl AgentConfig {
@@ -472,6 +494,7 @@ impl AgentConfig {
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             fallback_servers: Vec::new(),
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
+            drain_on_sleep: true,
         }
     }
 
@@ -602,6 +625,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cluster_cidr = None;
     let mut node_cidr_mask = None;
     let mut shutdown: (Option<Duration>, Option<Duration>, Option<Vec<_>>) = (None, None, None);
+    let mut drain_on_sleep = true;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = match arg.split_once('=') {
@@ -617,6 +641,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--no-default-cni" => {
                 no_default_cni = true;
+                i += 1;
+                continue;
+            }
+            "--no-drain-on-sleep" => {
+                drain_on_sleep = false;
                 i += 1;
                 continue;
             }
@@ -777,6 +806,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         let node_name = node_name.ok_or("missing --node-name")?;
         let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(k), node_name);
         cfg.node_shutdown = node_shutdown;
+        cfg.drain_on_sleep = drain_on_sleep;
         apply_common(
             &mut cfg,
             CommonFlags {
@@ -828,6 +858,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cfg = AgentConfig::new(bootstrap, node_name);
     cfg.fallback_servers = servers.collect();
     cfg.node_shutdown = node_shutdown;
+    cfg.drain_on_sleep = drain_on_sleep;
     if let Some(f) = fraction {
         cfg.rotation_fraction = f;
     }
@@ -2322,21 +2353,56 @@ impl AgentKubelet {
 
     /// Arms graceful node shutdown over systemd-logind (a real runtime only;
     /// the agent's runtime is external, so the kubelet releases the lock
-    /// itself once the pods are drained).
-    fn arm_node_shutdown(&self) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
+    /// itself once the pods are drained); with `sleep` a suspend drains too.
+    fn arm_node_shutdown(
+        &self,
+        sleep: bool,
+    ) -> Option<rk_kubelet::node_shutdown::NodeShutdownHandle> {
         match self {
             Self::Fake(_) => None,
             #[cfg(target_os = "linux")]
             Self::Rt(k) => {
-                let opts =
+                let mut opts =
                     rk_kubelet::logind::LogindOptions::for_budget(k.config().node_shutdown.total());
+                if sleep {
+                    opts.sleep = true;
+                    "Terminating pods before the node shuts down or sleeps"
+                        .clone_into(&mut opts.why);
+                }
                 k.start_node_shutdown(
                     Box::new(rk_kubelet::logind::LogindShutdownSource::new(opts)),
                     true,
                 )
             }
             #[cfg(not(target_os = "linux"))]
-            Self::Rt(_) => None,
+            Self::Rt(_) => {
+                let _ = sleep;
+                None
+            }
+        }
+    }
+
+    async fn drain(
+        &self,
+        budget: &rk_kubelet::node_shutdown::NodeShutdownConfig,
+    ) -> rk_kubelet::Result<rk_kubelet::node_drain::DrainReport> {
+        match self {
+            Self::Fake(k) => Box::pin(k.drain(budget)).await,
+            Self::Rt(k) => Box::pin(k.drain(budget)).await,
+        }
+    }
+
+    async fn rejoin(&self) -> rk_kubelet::Result<rk_kubelet::node_drain::RejoinReport> {
+        match self {
+            Self::Fake(k) => Box::pin(k.rejoin()).await,
+            Self::Rt(k) => Box::pin(k.rejoin()).await,
+        }
+    }
+
+    fn leave_state(&self) -> (Option<LeaveMode>, Option<(bool, CordonState)>) {
+        match self {
+            Self::Fake(k) => (k.leave_mode(), k.cordon_state()),
+            Self::Rt(k) => (k.leave_mode(), k.cordon_state()),
         }
     }
 
@@ -2367,11 +2433,96 @@ impl AgentKubelet {
     }
 }
 
+/// [`control::LeaveOps`] over the agent's kubelet.
+pub struct AgentLeaveOps {
+    node_name: String,
+    client: RemoteClient,
+    kubelet: Arc<AgentKubelet>,
+}
+
+impl core::fmt::Debug for AgentLeaveOps {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AgentLeaveOps")
+            .field("node_name", &self.node_name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Bound on the live Node read of `agent status`.
+const STATUS_NODE_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+impl control::LeaveOps for AgentLeaveOps {
+    fn drain(
+        &self,
+        budget: rk_kubelet::node_shutdown::NodeShutdownConfig,
+    ) -> control::BoxFuture<'_, Result<rk_kubelet::node_drain::DrainReport, String>> {
+        Box::pin(async move { self.kubelet.drain(&budget).await.map_err(|e| e.to_string()) })
+    }
+
+    fn rejoin(
+        &self,
+    ) -> control::BoxFuture<'_, Result<rk_kubelet::node_drain::RejoinReport, String>> {
+        Box::pin(async move { self.kubelet.rejoin().await.map_err(|e| e.to_string()) })
+    }
+
+    fn status(&self) -> control::BoxFuture<'_, String> {
+        Box::pin(async move {
+            let (mode, cordon) = self.kubelet.leave_state();
+            let mode = match mode {
+                None => "none",
+                Some(LeaveMode::Drain) => "drain",
+                Some(LeaveMode::Shutdown) => "shutdown",
+            };
+            let intent = match cordon {
+                None => "none".to_owned(),
+                Some((drained, state)) => format!(
+                    "{} {}",
+                    if drained { "cordon" } else { "uncordon" },
+                    match state {
+                        CordonState::Done => "done",
+                        CordonState::Foreign => "left alone (foreign cordon)",
+                        CordonState::Pending => "pending",
+                    }
+                ),
+            };
+            let ctx = match Identity::node(&self.node_name) {
+                Ok(id) => RequestContext::new(id),
+                Err(e) => return format!("node {}: mode={mode} {intent}; {e}", self.node_name),
+            };
+            let opts = GetOptions::default();
+            let read = self.client.get_typed::<rk_kubelet::api::NodeObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                &self.node_name,
+                &opts,
+            );
+            let live = match tokio::time::timeout(STATUS_NODE_READ_TIMEOUT, read).await {
+                Ok(Ok(n)) => {
+                    let ours = n.0.metadata.annotations.as_ref().is_some_and(|a| {
+                        a.contains_key(rk_kubelet::node_drain::DRAINED_ANNOTATION)
+                    });
+                    match (n.0.spec.unschedulable, ours) {
+                        (false, _) => "schedulable".to_owned(),
+                        (true, true) => "cordoned by an agent drain".to_owned(),
+                        (true, false) => "cordoned (not by this agent)".to_owned(),
+                    }
+                }
+                Ok(Err(e)) => format!("unknown ({e})"),
+                Err(_) => "unknown (API unreachable)".to_owned(),
+            };
+            format!(
+                "node {}: mode={mode}; last cordon intent: {intent}; node is {live}",
+                self.node_name
+            )
+        })
+    }
+}
+
 /// A running agent.
 pub struct AgentHandle {
     node_name: String,
     client: RemoteClient,
-    kubelet: AgentKubelet,
+    kubelet: Arc<AgentKubelet>,
     status: Arc<RotationStatus>,
     trigger: Arc<Notify>,
     cert_path: PathBuf,
@@ -2401,6 +2552,43 @@ impl core::fmt::Debug for AgentHandle {
 }
 
 impl AgentHandle {
+    /// Drain while staying connected ([`rk_kubelet::Kubelet::drain`]): the
+    /// node cordons itself, stays `Ready`, rejects new pods and terminates
+    /// its running pods within `budget`.
+    ///
+    /// # Errors
+    ///
+    /// An invalid budget, or a host shutdown in progress.
+    pub async fn drain(
+        &self,
+        budget: &rk_kubelet::node_shutdown::NodeShutdownConfig,
+    ) -> Result<rk_kubelet::node_drain::DrainReport, String> {
+        Box::pin(self.kubelet.drain(budget))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Ends a drain ([`rk_kubelet::Kubelet::rejoin`]).
+    ///
+    /// # Errors
+    ///
+    /// A host shutdown is in progress.
+    pub async fn rejoin(&self) -> Result<rk_kubelet::node_drain::RejoinReport, String> {
+        Box::pin(self.kubelet.rejoin())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// What the control socket ([`control`]) drives.
+    #[must_use]
+    pub fn leave_ops(&self) -> Arc<AgentLeaveOps> {
+        Arc::new(AgentLeaveOps {
+            node_name: self.node_name.clone(),
+            client: self.client.clone(),
+            kubelet: Arc::clone(&self.kubelet),
+        })
+    }
+
     /// Graceful node shutdown, when armed.
     #[must_use]
     pub fn node_shutdown(&self) -> Option<&rk_kubelet::node_shutdown::NodeShutdownHandle> {
@@ -3204,14 +3392,14 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         }
     };
     let network = default_network::spawn(&cfg, net.as_ref(), &client, bg.signal());
-    let node_shutdown = kubelet.arm_node_shutdown();
+    let node_shutdown = kubelet.arm_node_shutdown(cfg.drain_on_sleep);
     if let Some(ns) = node_shutdown.clone() {
         drop(tokio::spawn(log_node_shutdown(ns)));
     }
     Ok(AgentHandle {
         node_name: cfg.node_name,
         client,
-        kubelet,
+        kubelet: Arc::new(kubelet),
         status,
         trigger,
         cert_path,
@@ -3422,10 +3610,19 @@ async fn enrolled_client(
 
 /// `rustkube agent …` entry point: runs until `SIGINT`/`SIGTERM`.
 pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> u8 {
+    if let Some(cmd @ ("drain" | "rejoin" | "status")) = args.first().map(String::as_str) {
+        return control_command(cmd, args.get(1..).unwrap_or_default(), out, err);
+    }
     let cfg = match parse_args(args) {
         Ok(AgentCommand::Help) => return crate::help(out, USAGE),
         Ok(AgentCommand::Run(cfg)) => *cfg,
         Err(msg) => return crate::usage(err, &msg, USAGE),
+    };
+    let socket = cfg.data_dir.join(control::SOCKET_FILE);
+    let drain_default = if cfg.node_shutdown.enabled() {
+        cfg.node_shutdown.clone()
+    } else {
+        rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default()
     };
     // Soft `RLIMIT_NOFILE` -> hard before the kubelet / proxy open their fds.
     #[cfg(unix)]
@@ -3463,6 +3660,20 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             handle.node_name(),
             handle.cert_path().display()
         ));
+        // `rustkube agent drain|rejoin|status`. A bind failure only loses the
+        // commands, never the node.
+        let control_task = match control::ControlServer::bind(&socket) {
+            Ok(server) => Some(tokio::spawn(
+                server.serve(handle.leave_ops(), drain_default),
+            )),
+            Err(e) => {
+                drop(writeln!(
+                    err,
+                    "rustkube agent: control socket disabled: {e}"
+                ));
+                None
+            }
+        };
         // Supervise the proxy while running: a permanent dataplane failure
         // stops the agent with an error right away. Kubelet endpoint state
         // changes are reported as they happen.
@@ -3484,6 +3695,12 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
                 }
             }
         };
+        if let Some(task) = control_task {
+            // Drops the server (removes the socket file); an in-flight drain
+            // command is cut short, its client gets EOF.
+            task.abort();
+            drop(task.await);
+        }
         if let Some(e) = proxy_failed {
             drop(writeln!(err, "rustkube agent: proxy failed: {e}"));
             drop(handle.shutdown().await);
@@ -3495,6 +3712,122 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
         }
         0
     })
+}
+
+/// Options of the control commands.
+#[derive(Debug, Default)]
+struct ControlArgs {
+    data_dir: Option<PathBuf>,
+    grace: Option<Duration>,
+    critical: Option<Duration>,
+    if_running: bool,
+}
+
+/// Parses `--data-dir`, `--grace`, `--critical`, `--if-running`; `allowed`
+/// lists the flags the command takes.
+fn parse_control_args(args: &[String], allowed: &[&str]) -> Result<ControlArgs, String> {
+    let mut out = ControlArgs::default();
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k, Some(v.to_owned())),
+            _ => (arg.as_str(), None),
+        };
+        if !allowed.contains(&flag) {
+            return Err(format!("unrecognized flag {flag:?}"));
+        }
+        i += 1;
+        if flag == "--if-running" {
+            out.if_running = true;
+            continue;
+        }
+        let value = match inline {
+            Some(v) => v,
+            None => {
+                let v = args
+                    .get(i)
+                    .filter(|v| !v.starts_with("--"))
+                    .ok_or_else(|| format!("missing value for {flag}"))?;
+                i += 1;
+                v.clone()
+            }
+        };
+        let dur =
+            |v: &str| rk_kubelet::node_shutdown::parse_grace(v).map_err(|e| format!("{flag}: {e}"));
+        match flag {
+            "--data-dir" => out.data_dir = Some(PathBuf::from(value)),
+            "--grace" => out.grace = Some(dur(&value)?),
+            "--critical" => out.critical = Some(dur(&value)?),
+            other => return Err(format!("unrecognized flag {other:?}")),
+        }
+    }
+    Ok(out)
+}
+
+/// `rustkube agent drain|rejoin|status`: one request to the running agent.
+fn control_command(
+    cmd: &str,
+    args: &[String],
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> u8 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return crate::help(out, USAGE);
+    }
+    let allowed: &[&str] = if cmd == "drain" {
+        &["--data-dir", "--grace", "--critical", "--if-running"]
+    } else {
+        &["--data-dir", "--if-running"]
+    };
+    let a = match parse_control_args(args, allowed) {
+        Ok(a) => a,
+        Err(msg) => return crate::usage(err, &msg, USAGE),
+    };
+    let req = match cmd {
+        "drain" => match (a.grace, a.critical) {
+            (None, None) => control::Request::Drain(None),
+            (None, Some(_)) => return crate::usage(err, "--critical needs --grace", USAGE),
+            (Some(g), c) => match control::drain_budget(g, c.unwrap_or_default()) {
+                Ok(b) => control::Request::Drain(Some(b)),
+                Err(e) => return crate::usage(err, &format!("--grace: {e}"), USAGE),
+            },
+        },
+        "rejoin" => control::Request::Rejoin,
+        _ => control::Request::Status,
+    };
+    let socket = a
+        .data_dir
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_AGENT_DATA_DIR))
+        .join(control::SOCKET_FILE);
+    match control::request(&socket, &req) {
+        Ok(control::Response::Ok(text)) => {
+            drop(writeln!(out, "{text}"));
+            0
+        }
+        Ok(control::Response::Err(text)) => {
+            drop(writeln!(err, "rustkube agent {cmd}: {text}"));
+            1
+        }
+        Err(control::ClientError::NotRunning) if a.if_running => {
+            drop(writeln!(
+                out,
+                "rustkube agent {cmd}: no agent running; nothing to do"
+            ));
+            0
+        }
+        Err(control::ClientError::NotRunning) => {
+            drop(writeln!(
+                err,
+                "rustkube agent {cmd}: no agent is running on {}",
+                socket.display()
+            ));
+            3
+        }
+        Err(control::ClientError::Io(e)) => {
+            drop(writeln!(err, "rustkube agent {cmd}: {e}"));
+            1
+        }
+    }
 }
 
 /// One line per kubelet endpoint state change (`Pending` is silent).
@@ -3869,6 +4202,75 @@ mod tests {
         );
         assert!(parse(&["--shutdown-grace-period=abc"]).is_err());
         assert!(USAGE.contains("--shutdown-grace-period-critical-pods <DUR>"));
+    }
+
+    /// `--no-drain-on-sleep` (default: drain on sleep) and the control
+    /// commands' flags.
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn parses_drain_on_sleep_and_control_flags() {
+        let base = ["--bootstrap-kubeconfig", "k", "--node-name", "w"];
+        let parse = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            parse_args(&args(&a)).map(|c| match c {
+                AgentCommand::Run(cfg) => cfg.drain_on_sleep,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            })
+        };
+        assert_eq!(parse(&[]), Ok(true));
+        assert_eq!(parse(&["--no-drain-on-sleep"]), Ok(false));
+        assert!(USAGE.contains("--no-drain-on-sleep"));
+
+        let drain = ["--data-dir", "--grace", "--critical", "--if-running"];
+        let a = parse_control_args(
+            &args(&[
+                "--grace=1m",
+                "--critical",
+                "15s",
+                "--data-dir",
+                "/d",
+                "--if-running",
+            ]),
+            &drain,
+        )
+        .expect("drain flags");
+        assert_eq!(
+            (a.grace, a.critical, a.data_dir.as_deref(), a.if_running),
+            (
+                Some(Duration::from_secs(60)),
+                Some(Duration::from_secs(15)),
+                Some(Path::new("/d")),
+                true
+            )
+        );
+        let rejoin = ["--data-dir", "--if-running"];
+        assert!(parse_control_args(&args(&["--grace", "5s"]), &rejoin).is_err());
+        assert!(parse_control_args(&args(&["--grace"]), &drain).is_err());
+        assert!(parse_control_args(&args(&["--grace", "5x"]), &drain).is_err());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let missing = std::env::temp_dir().join("rk-no-agent-here");
+        let dir = missing.to_string_lossy().into_owned();
+        assert_eq!(
+            run(&args(&["status", "--data-dir", &dir]), &mut out, &mut err),
+            3,
+            "no agent running"
+        );
+        assert_eq!(
+            run(
+                &args(&["rejoin", "--if-running", "--data-dir", &dir]),
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert_eq!(
+            run(&args(&["drain", "--critical", "5s"]), &mut out, &mut err),
+            2,
+            "usage error"
+        );
     }
 
     #[test]
