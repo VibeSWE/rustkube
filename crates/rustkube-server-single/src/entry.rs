@@ -19,7 +19,11 @@ fn write_stdout(msg: &str) {
     let _ignored = out.write_all(msg.as_bytes());
 }
 
+/// Every server stderr line goes through [`crate::redact::redact_text`]
+/// (F-108): no credential-bearing URL from argv or a private `--config`
+/// file reaches a journal or log collector.
 fn write_stderr(msg: &str) {
+    let msg = crate::redact::redact_text(msg);
     let mut err = io::stderr().lock();
     let _ignored = err.write_all(msg.as_bytes());
 }

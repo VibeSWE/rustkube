@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{RuntimeMode, ServerConfig, StorageMode};
 use crate::error::{ErrorKind, ServerError};
+use crate::redact::redact_text;
 
 /// Exit code: generic failure.
 pub const EXIT_FAILURE: u8 = 1;
@@ -625,27 +626,31 @@ pub fn render_text(d: &Diagnosis, action: &str) -> String {
     let mut s = String::with_capacity(256);
     let sep = if action.is_empty() { "" } else { ": " };
     // Writing to a `String` never fails.
-    let _infallible = writeln!(s, "{level}: {action}{sep}{}", d.message);
+    let _infallible = writeln!(s, "{level}: {action}{sep}{}", redact_text(&d.message));
     let _infallible = writeln!(s, "  code:  {}", d.code);
     if let Some(c) = &d.cause {
-        let _infallible = writeln!(s, "  cause: {c}");
+        let _infallible = writeln!(s, "  cause: {}", redact_text(c));
     }
     if let Some(f) = &d.fix {
-        let _infallible = writeln!(s, "  fix:   {f}");
+        let _infallible = writeln!(s, "  fix:   {}", redact_text(f));
     }
     s
 }
 
+/// One diagnosis as JSON; every free-text field goes through
+/// [`redact_text`] (F-108: no credential from a private config is echoed).
 fn diag_json(d: &Diagnosis) -> serde_json::Value {
+    let fix_args: Vec<std::borrow::Cow<'_, str>> =
+        d.fix_args.iter().map(|a| redact_text(a)).collect();
     serde_json::json!({
         "kind": d.kind,
         "code": d.code,
         "severity": match d.severity { Severity::Fatal => "error", Severity::Warning => "warning" },
         "exit_code": d.exit_code,
-        "message": d.message,
-        "cause": d.cause,
-        "fix": d.fix,
-        "fix_args": d.fix_args,
+        "message": redact_text(&d.message),
+        "cause": d.cause.as_deref().map(redact_text),
+        "fix": d.fix.as_deref().map(redact_text),
+        "fix_args": fix_args,
     })
 }
 
