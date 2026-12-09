@@ -3530,6 +3530,9 @@ class TestRealRuntimeGateMode(unittest.TestCase):
         b, d = pathlib.Path("/b/rustkube-server-single"), pathlib.Path("/d")
         self.assertIn("--fake-runtime", h.build_server_argv(b, d, 1, []))
         real = h.build_server_argv(b, d, 1, ["--runtime-socket=/run/rustkube/rt.sock"], "real")
+        # The built-in CoreDNS add-on is off in both modes: its pod is not part of the sentinel steady state.
+        self.assertIn("--no-coredns", real)
+        self.assertIn("--no-coredns", h.build_server_argv(b, d, 1, []))
         self.assertNotIn("--fake-runtime", real)
         self.assertIn("--wal-fdatasync", real)
         for bad in ("--spawn-runtime", "--fake-runtime"):
