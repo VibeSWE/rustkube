@@ -876,12 +876,24 @@ mod tests {
         );
         let flagged: Vec<&str> = problems.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(flagged, ["far"]);
-        // Fresh voter: both routes installed, nothing else touched.
+        // `host()` carries a stale owned route (203.0.113.128/25): it is not
+        // wanted, so it goes; foreign routes are never touched.
         let d = diff_routes(&want, &rt, RTPROT_RUSTKUBE);
+        assert_eq!(d.install, want);
+        assert_eq!(d.remove, vec![(ip("203.0.113.128"), 25)], "{d:?}");
+        assert!(d.foreign.is_empty(), "{d:?}");
+        // Fresh voter (no owned routes yet): both routes installed, nothing
+        // else touched.
+        let fresh: Vec<HostRoute> = rt
+            .iter()
+            .filter(|r| r.protocol != RTPROT_RUSTKUBE)
+            .cloned()
+            .collect();
+        let d = diff_routes(&want, &fresh, RTPROT_RUSTKUBE);
         assert_eq!(d.install, want);
         assert!(d.remove.is_empty() && d.foreign.is_empty(), "{d:?}");
         // Worker w1 left: its owned route goes.
-        let mut installed = rt.clone();
+        let mut installed = fresh;
         installed.push(route(
             RT_TABLE_MAIN,
             RTPROT_RUSTKUBE,
