@@ -19,6 +19,8 @@
 //!   `RTAX_MTU=1280` keeping pod `veth` at 1500+GSO/GRO, plus optional
 //!   plugin-config clamping and explicit rejection of `flannel host-gw` over
 //!   L3 TUN interfaces).
+//! * **VXLAN overlay netlink** ([`overlay`]: the `vxlan` device and link dumps),
+//!   byte-for-byte the requests `iproute2` sends.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -36,6 +38,7 @@ pub mod error;
 pub mod journal;
 pub mod mtu;
 pub mod netns;
+pub mod overlay;
 pub mod runtime;
 pub mod types;
 
