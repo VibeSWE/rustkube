@@ -1334,6 +1334,14 @@ struct RtState {
     leaked: BTreeSet<String>,
     /// Remaining injected `start_container` failures per container name.
     fail_starts: HashMap<String, u32>,
+    /// Remaining `start_container` calls per container name that start the
+    /// container but then lose the reply (F-119).
+    lose_start_replies: HashMap<String, u32>,
+    /// `list_containers` failures armed by every lost start reply (the
+    /// runtime is still unreachable right after it).
+    list_outage_after_lost_start: u32,
+    /// `remove_container` refuses a running container (like `rustkube-rt`).
+    refuse_remove_running: bool,
     /// Remaining injected `stop_container` failures per container name
     /// (the container keeps running, like a stuck `SIGKILL`).
     fail_stops: HashMap<String, u32>,
@@ -1553,6 +1561,9 @@ impl FakeRuntime {
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
+                    lose_start_replies: HashMap::new(),
+                    list_outage_after_lost_start: 0,
+                    refuse_remove_running: false,
                     fail_stops: HashMap::new(),
                     list_calls: 0,
                     fail_leaked_listing: 0,
@@ -2002,6 +2013,28 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .fail_starts
             .insert(name.to_owned(), n);
+    }
+
+    /// The next `n` `start_container` calls of containers named `name`
+    /// really start the container (`ContainerStarted` is emitted) but then
+    /// return a [`ErrorKind::Timeout`] error: the reply was lost (adapter
+    /// receive timeout, runtime restart between commit and reply).
+    pub fn lose_start_replies(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .lose_start_replies
+            .insert(name.to_owned(), n);
+    }
+
+    /// Every lost start reply ([`Self::lose_start_replies`]) also fails the
+    /// next `n` `list_containers` calls (the runtime is still restarting).
+    pub fn list_outage_after_lost_start(&self, n: u32) {
+        lock(&self.inner.state).list_outage_after_lost_start = n;
+    }
+
+    /// `remove_container` of a running container fails instead of removing
+    /// it, like `rustkube-rt` (which only removes stopped containers).
+    pub fn refuse_remove_running(&self, on: bool) {
+        lock(&self.inner.state).refuse_remove_running = on;
     }
 
     /// Fails the next `n` `stop_container` calls of running containers
@@ -2834,6 +2867,16 @@ impl PodRuntime for FakeRuntime {
                 if let Some(c) = st.containers.get_mut(id) {
                     c.exit_task = task;
                 }
+                if let Some(n) = st.lose_start_replies.get_mut(&name).filter(|n| **n > 0) {
+                    *n -= 1;
+                    RtInner::op(&mut st, format!("start_reply_lost {name}#{attempt}"));
+                    st.fail_list_containers += st.list_outage_after_lost_start;
+                    drop(st);
+                    return ready(Err(err(
+                        ErrorKind::Timeout,
+                        format!("injected lost start reply for {name:?}"),
+                    )));
+                }
                 return ready(Ok(()));
             }
             Some(_) => Err(rt_err(format!("container {id} is not in Created state"))),
@@ -3036,6 +3079,13 @@ impl PodRuntime for FakeRuntime {
 
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
         let mut st = lock(&self.inner.state);
+        if st.refuse_remove_running && st.containers.get(id).is_some_and(|c| c.info.is_running()) {
+            RtInner::op(&mut st, format!("remove_refused {id}"));
+            drop(st);
+            return ready(Err(rt_err(format!(
+                "container {id} is running; stop it first"
+            ))));
+        }
         if let Some(mut c) = st.containers.remove(id) {
             if let Some(t) = c.exit_task.take() {
                 t.abort();

@@ -913,3 +913,152 @@ async fn pod_deletion_drops_cached_volume_handles_before_teardown() {
     );
     h.kubelet.shutdown().await;
 }
+
+/// F-119: the runtime started the container but the `StartContainer` reply
+/// was lost (adapter receive timeout / runtime restart between commit and
+/// reply). `ops` must show exactly one create and one start of attempt 0.
+fn assert_single_start(h: &Harness, uid: &str, name: &str) {
+    assert_eq!(
+        h.ops_matching(&format!("start_reply_lost {name}#0")).len(),
+        1
+    );
+    assert_eq!(
+        h.ops_matching(&format!("create {name}#")).len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert_eq!(
+        h.ops_matching(&format!("start {name}#")).len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(
+        h.ops_matching(&format!("remove {name}#")).is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    let incs = h.containers_named(uid, name);
+    assert_eq!(incs.len(), 1, "{incs:?}");
+    assert!(
+        incs.iter().all(|c| c.attempt == 0 && c.is_running()),
+        "{incs:?}"
+    );
+}
+
+fn pod_ready(h: &Harness, name: &str) -> bool {
+    h.pod(name)
+        .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+}
+
+/// Answers every exec (probes and hooks) with success.
+fn exec_ok() -> ContainerScript {
+    ContainerScript::default().with_exec(|_| (Duration::ZERO, 0, String::new()))
+}
+
+fn with_post_start(mut c: v1::Container, cmd: &[&str]) -> v1::Container {
+    c.lifecycle = Some(Box::new(v1::Lifecycle {
+        post_start: Some(Box::new(v1::LifecycleHandler {
+            exec: crate::harness::exec_handler(cmd),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    c
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_start_reply_still_probes_and_never_double_starts() {
+    let h = Harness::start().await;
+    h.rt.refuse_remove_running(true);
+    h.rt.lose_start_replies("app", 1);
+    h.rt.script("app", exec_ok());
+    let mut c = with_post_start(container("app"), &["hook"]);
+    c.readiness_probe = Some(crate::harness::exec_probe(&["ready"], 1, 3));
+    let uid = h.create_pod(&pod("web", vec![c])).metadata.uid;
+    wait_until("pod Ready", Duration::from_secs(60), || {
+        pod_ready(&h, "web")
+    })
+    .await;
+    // Stays up: no second instance is ever started.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_single_start(&h, &uid, "app");
+    assert!(
+        !h.ops_matching("exec app ready").is_empty(),
+        "readiness probe ran"
+    );
+    assert!(
+        h.ops_matching("exec app hook").is_empty(),
+        "postStart is not run for a start whose reply was lost: {:?}",
+        h.rt.op_names()
+    );
+    let p = h.pod("web").expect("pod");
+    let s = status_of(&p, "app").expect("status");
+    assert_eq!(s.started, Some(true));
+    assert!(s.ready);
+    assert!(s.state.running.is_some(), "{s:?}");
+    assert_eq!(waiting_reason(&p, "app"), None);
+    assert!(pod_ready(&h, "web"));
+    h.kubelet.shutdown().await;
+}
+
+/// The runtime is still unreachable right after the lost reply: the start
+/// error path cannot see the container running (and the runtime refuses to
+/// remove it), so the next sync confirms the start; liveness probes run.
+#[tokio::test(start_paused = true)]
+async fn lost_start_reply_during_runtime_outage_is_confirmed_by_the_next_sync() {
+    let h = Harness::start().await;
+    h.rt.refuse_remove_running(true);
+    h.rt.lose_start_replies("app", 1);
+    h.rt.list_outage_after_lost_start(1);
+    h.rt.script("app", exec_ok());
+    let mut c = with_post_start(container("app"), &["hook"]);
+    c.liveness_probe = Some(crate::harness::exec_probe(&["live"], 1, 3));
+    let uid = h.create_pod(&pod("web", vec![c])).metadata.uid;
+    wait_until("pod Ready", Duration::from_secs(60), || {
+        pod_ready(&h, "web")
+    })
+    .await;
+    wait_until("liveness probed", Duration::from_secs(10), || {
+        !h.ops_matching("exec app live").is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_single_start(&h, &uid, "app");
+    assert!(
+        !h.ops_matching("remove_refused").is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(
+        h.ops_matching("exec app hook").is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    let p = h.pod("web").expect("pod");
+    assert_eq!(status_of(&p, "app").and_then(|s| s.started), Some(true));
+    assert_eq!(waiting_reason(&p, "app"), None);
+    h.kubelet.shutdown().await;
+}
+
+/// A KEP-753 sidecar whose start reply was lost no longer blocks init: the
+/// app container starts after it.
+#[tokio::test(start_paused = true)]
+async fn lost_sidecar_start_reply_does_not_block_init() {
+    let h = Harness::start().await;
+    h.rt.refuse_remove_running(true);
+    h.rt.lose_start_replies("proxy", 1);
+    h.rt.list_outage_after_lost_start(1);
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.init_containers = vec![sidecar("proxy")];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("pod Ready", Duration::from_secs(60), || {
+        pod_ready(&h, "web")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_single_start(&h, &uid, "proxy");
+    assert_eq!(h.ops_matching("start app#").len(), 1);
+    h.kubelet.shutdown().await;
+}
