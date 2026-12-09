@@ -73,6 +73,13 @@
           "additionalProperties": { "$ref": "#/$defs/binaryRecord" }
         },
         "results_file": { "type": "string", "minLength": 1 },
+        "multicall_aliases": {
+          "description": "Historical names served by the single multicall `rustkube` exe (argv[0] roles); verified as symlinks to, or byte-identical copies of, the pinned `rustkube`.",
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": { "enum": ["rustkube-server-single", "rustkube-anchor", "rustkube-rt", "rustkube-launch"] }
+        },
         "workspace_tests": {
           "description": "F-083 cut criterion: non-root full-workspace nextest on the candidate commit (workspace-test.sh); reds allowed only when registered to an open, owned finding.",
           "type": "object",

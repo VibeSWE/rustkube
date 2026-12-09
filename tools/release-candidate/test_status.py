@@ -45,7 +45,7 @@ def _conf_run(root: Path, manifest: Path, *, passed: int = rc_mod.CONFORMANCE_TO
     (rd / "results.json").write_text(json.dumps(rows))
     sums = []
     for name in ("rustkube-server-single", "rustkube-anchor", "rustkube-rt", "rustkube-launch"):
-        sha = m["binaries"][name]["sha256"]
+        sha = m["binaries"].get(name, m["binaries"]["rustkube"])["sha256"]  # aliases hash to the multicall exe
         if name == "rustkube-server-single" and server_sha:
             sha = server_sha
         sums.append(f"{sha}  {name}")
@@ -135,7 +135,7 @@ class TestStatus(unittest.TestCase):
     def test_negative_rebuilt_manifest_orphans_old_results(self) -> None:
         _record_all_but(self.rc)
         m = json.loads(self.rc.read_text())
-        m["binaries"]["rustkube-server-single"]["sha256"] = "f" * 64
+        m["binaries"]["rustkube"]["sha256"] = "f" * 64
         self.rc.write_text(json.dumps(m))
         st = rc_mod.rc_status(self.rc)
         self.assertFalse(st["qualifies_for_cutover"])

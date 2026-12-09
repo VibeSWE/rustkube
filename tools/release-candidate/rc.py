@@ -35,14 +35,17 @@ DEFAULT_GBOAT_IMAGE = "rustkube-dev-v10-h"
 DEFAULT_GBOAT_ALERT_HOURLY = "0.222"
 
 # Every shipped RustKube binary included in a release-candidate manifest.
+# Single executable (UX stack part 1, 24389d9d; supervisor 2026-12-09): the node ships ONE `rustkube` file whose
+# role comes from argv[0]. rk-shadow-mirror is soak harness tooling, pinned so the shadow-soak gate can verify it.
 SHIPPED_BINARIES: tuple[tuple[str, str, str], ...] = (
-    ("rustkube-server-single", "rustkube-server-single", "rustkube-server-single"),
     ("rustkube", "rustkube", "rustkube"),
-    ("rustkube-rt", "rustkube-rt", "rustkube-rt"),
-    ("rustkube-launch", "rustkube-rt", "rustkube-launch"),
-    ("rustkube-anchor", "rustkube-anchor", "rustkube-anchor"),
     ("rk-shadow-mirror", "rk-shadow-mirror", "rk-shadow-mirror"),
 )
+# Historical binary names: argv[0] aliases of the multicall `rustkube` (rustkube::multicall::Role). A manifest that
+# declares them (`multicall_aliases`) lets a gate stage <alias> as a symlink to `rustkube`, or as a byte-identical copy
+# (tools that dereference symlinks), and still verify against the ONE pinned digest.
+MULTICALL_EXE = "rustkube"
+MULTICALL_ALIASES: tuple[str, ...] = ("rustkube-server-single", "rustkube-anchor", "rustkube-rt", "rustkube-launch")
 
 RC_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -207,6 +210,13 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
     rf = manifest.get("results_file")
     if not isinstance(rf, str) or not rf:
         raise RcError("manifest missing results_file")
+    aliases = manifest.get("multicall_aliases")
+    if aliases is not None:
+        if not isinstance(aliases, list) or not aliases or not all(isinstance(a, str) for a in aliases) \
+                or sorted(set(aliases)) != sorted(aliases) or not set(aliases) <= set(MULTICALL_ALIASES):
+            raise RcError(f"invalid multicall_aliases: {aliases!r}")
+        if MULTICALL_EXE not in bins or set(aliases) & set(bins):
+            raise RcError("multicall_aliases need the `rustkube` binary and must not also be pinned files")
     ws = manifest.get("workspace_tests")
     if ws is not None:
         if not isinstance(ws, dict) or ws.get("commit") != commit or not isinstance(ws.get("runner_euid"), int) \
@@ -249,16 +259,26 @@ def verify_bin_dir(
 
     bins_map: dict[str, dict[str, Any]] = manifest["binaries"]
     targets = list(required_binaries) if required_binaries else sorted(bins_map.keys())
+    if not required_binaries:
+        # Fail closed: an alias name PRESENT in the dir is part of what a gate may run, so it must verify too
+        # (a tampered regular file under `rustkube-server-single` must not hide behind a clean `rustkube`).
+        targets += [a for a in sorted(manifest.get("multicall_aliases") or ())
+                    if (bdir / a).is_symlink() or (bdir / a).exists()]
     if not targets:
         raise RcError("no binaries selected for verification")
 
     errors: list[str] = []
     verified: dict[str, dict[str, Any]] = {}
+    aliases = set(manifest.get("multicall_aliases") or ())
+    alias_of: dict[str, str] = {}
     for name in targets:
-        if name not in bins_map:
+        via = None
+        if name not in bins_map and name in aliases:
+            via = MULTICALL_EXE
+        elif name not in bins_map:
             errors.append(f"binary {name!r} is not listed in RC manifest {manifest['rc_id']!r}")
             continue
-        expected = bins_map[name]
+        expected = bins_map[via or name]
         p = bdir / name
         if not p.exists():
             errors.append(f"missing binary: {p}")
@@ -268,6 +288,17 @@ def verify_bin_dir(
         except OSError as exc:
             errors.append(f"cannot stat {p}: {exc}")
             continue
+        if via is not None and stat.S_ISLNK(st.st_mode):
+            # Only `<alias> -> rustkube` in the same directory: never a link that could point anywhere else.
+            if os.readlink(p) != MULTICALL_EXE:
+                errors.append(f"alias {p} must be a symlink to exactly {MULTICALL_EXE!r} (got {os.readlink(p)!r})")
+                continue
+            p = bdir / MULTICALL_EXE
+            try:
+                st = os.lstat(p)
+            except OSError as exc:
+                errors.append(f"alias {name} target missing: {exc}")
+                continue
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             errors.append(f"binary must be a regular non-symlink file: {p}")
             continue
@@ -286,6 +317,9 @@ def verify_bin_dir(
             )
             continue
         verified[name] = {"sha256": actual_sha, "size_bytes": actual_sz}
+        if via is not None:
+            verified[name]["alias_of"] = via
+            alias_of[name] = via
 
     if errors:
         raise RcError("; ".join(errors))
@@ -299,7 +333,35 @@ def verify_bin_dir(
         "manifest_sha256": manifest_sha,
         "verified_binaries": sorted(verified.keys()),
         "binaries": verified,
+        "aliases": alias_of,
     }
+
+
+def make_alias_links(bin_dir: Path) -> list[str]:
+    """Create `<alias> -> rustkube` symlinks next to the multicall exe (replacing stale alias entries)."""
+    made = []
+    for alias in MULTICALL_ALIASES:
+        p = Path(bin_dir) / alias
+        if p.is_symlink() or p.exists():
+            p.unlink()
+        os.symlink(MULTICALL_EXE, p)
+        made.append(alias)
+    return made
+
+
+def stage_bins(rc_path: Path, out_dir: Path, names: list[str] | None = None) -> dict[str, Any]:
+    """Stage an RC's verified binaries (copied from <rc dir>/bin) plus alias symlinks into out_dir for a gate."""
+    manifest, _ = load_manifest(rc_path)
+    src = Path(rc_path).parent / "bin"
+    files = sorted(manifest["binaries"]) if not names else sorted(set(names) & set(manifest["binaries"]))
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for n in files:
+        shutil.copy2(src / n, out / n)
+    if "multicall_aliases" in manifest:
+        make_alias_links(out)
+    targets = files + sorted(manifest.get("multicall_aliases") or ())
+    return verify_bin_dir(rc_path, out, targets)
 
 
 def resolve_results_path(rc_path: Path, manifest: dict[str, Any]) -> Path:
@@ -681,8 +743,13 @@ def cmd_cut(args: argparse.Namespace) -> int:
     }
     if ws_tests is not None:
         manifest["workspace_tests"] = ws_tests
+    if MULTICALL_EXE in binaries_meta:
+        manifest["multicall_aliases"] = list(MULTICALL_ALIASES)
     validate_manifest(manifest)
     atomic_write_json(manifest_path, manifest, mode=0o600)
+
+    if hash_dir == stage_bin_dir and "multicall_aliases" in manifest:
+        make_alias_links(stage_bin_dir)
 
     results_path = rc_dir / "results.jsonl"
     if not results_path.exists():
@@ -978,11 +1045,14 @@ def conformance_verdicts(rc_path: Path, run_dir: Path) -> dict[str, Any]:
     if meta.get("SHA") != manifest["commit"]:
         raise RcError(f"conformance run commit {meta.get('SHA')!r} is not RC commit {manifest['commit']}")
     sums = _read_sums(sums_p)
-    if "rustkube-server-single" not in sums:
-        raise RcError("conformance SHA256SUMS does not list rustkube-server-single")
+    if "rustkube-server-single" not in sums and not (manifest.get("multicall_aliases") and MULTICALL_EXE in sums):
+        raise RcError("conformance SHA256SUMS does not list the server (rustkube-server-single, or the multicall rustkube)")
+    aliases = set(manifest.get("multicall_aliases") or ())
     verified: list[str] = []
     for name, sha in sorted(sums.items()):
         rec = manifest["binaries"].get(name)
+        if rec is None and name in aliases:
+            rec = manifest["binaries"][MULTICALL_EXE]  # an alias hashes to the one multicall file
         if rec is None:
             raise RcError(f"conformance binary {name!r} is not in RC manifest {manifest['rc_id']!r}")
         if rec["sha256"] != sha:
@@ -1050,6 +1120,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
             raise RcError(f"RC manifest commit {manifest['commit']} is not the commit under test {args.commit}")
     result = verify_bin_dir(Path(args.rc), Path(args.bin_dir), required_binaries=req)
     print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_stage(args: argparse.Namespace) -> int:
+    names = [b.strip() for b in args.binaries.split(",") if b.strip()] if args.binaries else None
+    print(json.dumps(stage_bins(Path(args.rc), Path(args.out), names), indent=2, sort_keys=True))
     return 0
 
 
@@ -1123,6 +1199,11 @@ def build_parser() -> argparse.ArgumentParser:
     rcf.add_argument("--rc", required=True, help="Path to RC manifest.json")
     rcf.add_argument("--run-dir", required=True, help="nightly/<date>-<sha8> dir (META, results.json, SHA256SUMS)")
 
+    st = sub.add_parser("stage", help="Copy an RC's pinned binaries + multicall alias symlinks into a gate bin dir, verified")
+    st.add_argument("--rc", required=True, help="Path to RC manifest.json (binaries come from <rc dir>/bin)")
+    st.add_argument("--out", required=True, help="Destination bin dir")
+    st.add_argument("--binaries", help="Comma-separated pinned files to copy (default: all); aliases always added")
+
     w = sub.add_parser("waive", help="Supervisor only: waive ONE recorded FAIL (by its `status` fails[].id) with a reason")
     w.add_argument("--rc", required=True, help="Path to RC manifest.json")
     w.add_argument("--fail-id", required=True, help="16-hex id of the FAIL entry, from `status` fails[]")
@@ -1145,6 +1226,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(args)
         if args.command == "record-conformance":
             return cmd_record_conformance(args)
+        if args.command == "stage":
+            return cmd_stage(args)
         if args.command == "waive":
             return cmd_waive(args)
         raise RcError(f"unknown command: {args.command!r}")
