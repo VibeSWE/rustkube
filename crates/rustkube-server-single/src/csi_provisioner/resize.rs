@@ -19,7 +19,10 @@
 //! 5. the claim `/status` is finished: when the driver needs no node step,
 //!    `status.capacity.storage` = new size and the resize status / conditions
 //!    are cleared; otherwise `NodeResizePending` + `FileSystemResizePending`
-//!    and the kubelet (`rk_kubelet::volume_expansion`) completes it.
+//!    and the kubelet (`rk_kubelet::volume_expansion`) completes it. The
+//!    success Event says whether the new size is an enforced qgroup limit
+//!    or nominal (a plain directory: the capacity was nominal from
+//!    provisioning on, see [`super::CLASS_DESCRIPTION`]).
 //!
 //! Every write carries the `resourceVersion` it read; a conflict or failure
 //! is retried with backoff and resumes from the recorded
@@ -270,6 +273,20 @@ pub fn mark_failed(
     next
 }
 
+/// The `VolumeResizeSuccessful` message: says whether the new size is an
+/// enforced quota or only nominal (a directory without a qgroup limit).
+#[must_use]
+pub fn success_message(size: &Quantity, quota_enforced: bool) -> String {
+    if quota_enforced {
+        format!("Resize volume succeeded: quota limit raised to {size}")
+    } else {
+        format!(
+            "Resize volume succeeded: capacity {size} is nominal, the volume's backing \
+             directory has no enforced quota"
+        )
+    }
+}
+
 impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
     async fn get_claim(&self, ns: &str, name: &str) -> Result<PersistentVolumeClaim, ClientError> {
         self.client
@@ -439,11 +456,15 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
                 .await;
         }
         self.retries.succeeded(key);
+        let enforced = self
+            .driver
+            .volume(&pv.metadata.name)
+            .is_some_and(|r| r.quota_enforced);
         self.event(
             claim_ref(&live),
             "Normal",
             "VolumeResizeSuccessful",
-            "Resize volume succeeded".to_owned(),
+            success_message(&size, enforced),
         )
         .await;
     }
@@ -620,5 +641,16 @@ mod tests {
         );
         let retry = mark_failed(&marked, Code::Unavailable, "busy", &t);
         assert_eq!(resize_status(&retry), Some(CONTROLLER_RESIZE_IN_PROGRESS));
+    }
+
+    #[test]
+    fn success_event_never_claims_an_unenforced_quota() {
+        assert_eq!(
+            success_message(&q("2Gi"), true),
+            "Resize volume succeeded: quota limit raised to 2Gi"
+        );
+        let nominal = success_message(&q("2Gi"), false);
+        assert!(nominal.contains("2Gi is nominal"), "{nominal}");
+        assert!(!nominal.contains("quota limit raised"), "{nominal}");
     }
 }

@@ -101,6 +101,13 @@ pub const ANN_BETA_STORAGE_CLASS: &str = "volume.beta.kubernetes.io/storage-clas
 /// `Released`/`Delete` PV before `DeleteVolume` is invoked (closes stale-cache
 /// and concurrent `Retain` races).
 pub const ANN_RECLAIM_IN_PROGRESS: &str = rk_apiserver::kind::PV_RECLAIM_IN_PROGRESS_ANNOTATION;
+/// Free-text description annotation of the built-in StorageClasses.
+pub const ANN_DESCRIPTION: &str = "kubernetes.io/description";
+/// What the built-in classes' capacity means (see [`resize`]).
+pub const CLASS_DESCRIPTION: &str = "Node-local volume of the built-in local.csi.rustkube.io driver. \
+On a btrfs data directory with quotas (server running as root) it is a subvolume whose size is \
+an enforced qgroup limit, raised in place by expansion; otherwise it is a plain directory and \
+its requested or expanded capacity is nominal (not enforced).";
 /// `kubernetes.io/hostname` node label.
 pub const LABEL_HOSTNAME: &str = "kubernetes.io/hostname";
 
@@ -183,12 +190,18 @@ pub fn resolve_claim_class<'a>(
 /// exactly like K3s) and [`STORAGE_CLASS_LOCAL_CSI`]
 /// (`local.csi.rustkube.io`); both `Delete` + `WaitForFirstConsumer`, and
 /// both `allowVolumeExpansion: true` (the driver expands online through
-/// [`resize`]; K3s's own `local-path` class cannot be expanded).
+/// [`resize`]; K3s's own `local-path` class cannot be expanded) with a
+/// [`CLASS_DESCRIPTION`] of what that capacity means. Created only when
+/// absent: an existing class, edited or older, is never rewritten.
 #[must_use]
 pub fn default_storage_classes() -> [StorageClass; 2] {
     let mk = |name: &str, provisioner: &str, default: bool| {
-        let annotations =
-            default.then(|| BTreeMap::from([(ANN_DEFAULT_CLASS.to_owned(), "true".to_owned())]));
+        let mut annotations =
+            BTreeMap::from([(ANN_DESCRIPTION.to_owned(), CLASS_DESCRIPTION.to_owned())]);
+        if default {
+            annotations.insert(ANN_DEFAULT_CLASS.to_owned(), "true".to_owned());
+        }
+        let annotations = Some(annotations);
         StorageClass {
             type_meta: rk_api_meta::TypeMeta {
                 api_version: "storage.k8s.io/v1".to_owned(),

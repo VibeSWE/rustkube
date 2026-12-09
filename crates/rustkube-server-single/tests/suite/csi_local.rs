@@ -2465,8 +2465,16 @@ async fn csi_local_expands_a_grown_claim_in_the_server() {
         Some(32 << 20)
     );
     let events = events_for(r, "c-grow").await;
+    let enforced = driver.volume(&pv_name).is_some_and(|v| v.quota_enforced);
+    let honest = if enforced {
+        "quota limit raised to 32Mi"
+    } else {
+        "capacity 32Mi is nominal"
+    };
     assert!(
-        events.iter().any(|e| e.reason == "VolumeResizeSuccessful"),
+        events
+            .iter()
+            .any(|e| e.reason == "VolumeResizeSuccessful" && e.message.contains(honest)),
         "{events:?}"
     );
     let fixed_pv = get::<LcPvObj>(r, &bound(r, "c-fixed").await.0.spec.volume_name)
