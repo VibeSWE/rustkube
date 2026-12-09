@@ -1040,6 +1040,19 @@ where
                 if let Err(why) = gated {
                     return rbac_not_fresh(accept, caller, why);
                 }
+            } else if shared.pipeline.rbac_is_dirty()
+                && !unimpersonated_master(&caller, !imp.is_empty())
+                && !is_health_probe_path(path)
+                && Box::pin(shared.pipeline.ensure_rbac_fresh()).await.is_err()
+            {
+                // F-105 (Astra rc2 #8): a single-node listener has no HA barrier, and
+                // what it authorizes itself before the pipeline's own dirty-RBAC
+                // check (`/metrics` on the API and the metrics listener, impersonation)
+                // must never use the published snapshot while a committed RBAC write
+                // is still unpublished. Same exemptions as the HA `policy_gate`: a
+                // `system:masters` caller that impersonates is gated too, so this
+                // is the unconditional refresh, not `ensure_rbac_fresh_for`.
+                return rbac_not_fresh(accept, caller, RBAC_REFRESHING);
             }
             if !shared.metrics_only && !repair_only {
                 match admission_mutation_gate(
@@ -1287,6 +1300,10 @@ fn admission_mutation_gate(
         AdmissionGate::Refuse
     }
 }
+
+/// F-105: a single-node listener's dirty RBAC snapshot could not be refreshed.
+const RBAC_REFRESHING: &str =
+    "RBAC authorization state is being refreshed after an RBAC write; retry";
 
 /// Why a mutation is refused while the dynamic admission configuration is not
 /// installed (HA bringup) or degraded (F-045) when it is not a break-glass repair
@@ -4072,5 +4089,293 @@ mod tests {
         })
         .await
         .expect("shutdown stores");
+    }
+
+    /// Single-node store whose `list_page` fails on demand: an RBAC write commits, then
+    /// the pipeline's post-commit refresh (and every later one) fails, leaving the
+    /// published RBAC snapshot behind a committed revocation (F-105).
+    #[derive(Clone)]
+    struct FailListStore {
+        inner: rk_raft_store::RaftStore,
+        fail_lists: Arc<AtomicBool>,
+    }
+
+    impl KvStore for FailListStore {
+        type Watch = <rk_raft_store::RaftStore as KvStore>::Watch;
+
+        fn current_revision(&self) -> rk_store_api::Revision {
+            self.inner.current_revision()
+        }
+
+        fn compacted_revision(&self) -> rk_store_api::Revision {
+            self.inner.compacted_revision()
+        }
+
+        async fn read_index(&self) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+            self.inner.read_index().await
+        }
+
+        async fn get(
+            &self,
+            key: &[u8],
+            at: Option<rk_store_api::Revision>,
+        ) -> Result<(Option<rk_store_api::KvEntry>, rk_store_api::Revision), rk_store_api::StoreError>
+        {
+            self.inner.get(key, at).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<rk_store_api::Revision>,
+        ) -> Result<rk_store_api::ListPage, rk_store_api::StoreError> {
+            if self.fail_lists.load(Ordering::Acquire) {
+                return Err(rk_store_api::StoreError::Transient(
+                    "injected transient list failure (F-105 test)",
+                ));
+            }
+            self.inner.list_page(prefix, start_after, limit, at).await
+        }
+
+        async fn txn(
+            &self,
+            req: rk_store_api::TxnRequest,
+        ) -> Result<rk_store_api::TxnOutcome, rk_store_api::StoreError> {
+            self.inner.txn(req).await
+        }
+
+        async fn batch_txn(
+            &self,
+            req: rk_store_api::BatchTxnRequest,
+        ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
+            self.inner.batch_txn(req).await
+        }
+
+        async fn compact(
+            &self,
+            rev: rk_store_api::Revision,
+        ) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+            self.inner.compact(rev).await
+        }
+
+        fn subscribe(
+            &self,
+            prefix: &[u8],
+            from_rev: rk_store_api::Revision,
+        ) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+
+        fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner.watch_list(prefix)
+        }
+
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: rk_store_api::Revision,
+        ) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
+    }
+
+    /// Serves `shared` on a loopback port (test accept loop).
+    async fn serve_test_listener<S>(shared: Arc<Shared<S>>) -> (SocketAddr, JoinHandle<()>)
+    where
+        S: KvStore + 'static,
+        S::Watch: 'static,
+    {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let task = tokio::spawn(async move {
+            while let Ok((stream, peer_addr)) = listener.accept().await {
+                let shared = Arc::clone(&shared);
+                // PERF-ALLOW(spawn-in-loop): test accept loop
+                tokio::spawn(async move {
+                    Box::pin(serve_conn(
+                        TokioIo::new(stream),
+                        peer_addr,
+                        Vec::new(),
+                        shared,
+                    ))
+                    .await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    /// F-105 (Astra rc2 #8): a committed RBAC revocation whose publication failed
+    /// (test-controlled gap between commit and publication) must never let a direct
+    /// `/metrics` scrape on either single-node listener (API and `--metrics-bind-addr`)
+    /// pass on the previously published grant: `503` + `Retry-After: 1` while the
+    /// refresh fails (impersonated scrapes too), `403` once it succeeds. An
+    /// unimpersonated master and health probes stay ungated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn single_node_metrics_scrape_waits_for_a_committed_rbac_revocation() {
+        use rk_api_meta::{DeleteOptions, ObjectMeta};
+        use rk_api_rbac::{ClusterRole, ClusterRoleBinding, PolicyRule, RoleRef, Subject};
+
+        let raft = open_ephemeral_store();
+        let fail_lists = Arc::new(AtomicBool::new(false));
+        let store = FailListStore {
+            inner: raft.clone(),
+            fail_lists: Arc::clone(&fail_lists),
+        };
+        let snapshots = Arc::new(rk_authz::SnapshotStore::new(
+            rk_authz::RbacObjectCache::new().compile(),
+        ));
+        let pipeline = Arc::new(
+            ApiPipeline::new(store)
+                .with_authorizer(crate::authz::ChainAuthorizerAdapter::rbac_only_for_tests(
+                    Arc::clone(&snapshots),
+                ))
+                .with_rbac_snapshot_store(Arc::clone(&snapshots)),
+        );
+        let authz: Arc<dyn Authorizer> = Arc::new(
+            crate::authz::ChainAuthorizerAdapter::rbac_only_for_tests(Arc::clone(&snapshots)),
+        );
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let mut addrs = Vec::new();
+        let mut tasks = Vec::new();
+        // The single-node API listener and its dedicated metrics listener: no HA
+        // barrier (`rbac_fresh: None`), one shared pipeline and authorizer.
+        for metrics_only in [false, true] {
+            let shared = Arc::new(Shared {
+                pipeline: Arc::clone(&pipeline),
+                authn: Arc::new(FixedTokenAuthn),
+                authz: Arc::clone(&authz),
+                audit: Arc::new(AuditSink::new(64, None).expect("audit sink")),
+                rbac_authoritative: Arc::new(AtomicBool::new(true)),
+                rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
+                ha_store: None,
+                rbac_fresh: None,
+                admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
+                metrics_only,
+                node_proxy: None,
+                apf: None,
+                body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+                stop: stop_rx.clone(),
+            });
+            let (addr, task) = serve_test_listener(shared).await;
+            addrs.push(addr);
+            tasks.push(task);
+        }
+
+        let admin = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+        let opts = rk_apiserver::WriteOpts::new(&admin, false);
+        Box::pin(pipeline.create::<ClusterRole>(
+            "",
+            ClusterRole {
+                metadata: ObjectMeta {
+                    name: "f105-metrics".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                rules: Some(vec![PolicyRule {
+                    verbs: Some(vec!["get".to_owned()]),
+                    non_resource_urls: vec!["/metrics".to_owned()],
+                    ..PolicyRule::default()
+                }]),
+                ..ClusterRole::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("clusterrole");
+        Box::pin(pipeline.create::<ClusterRoleBinding>(
+            "",
+            ClusterRoleBinding {
+                metadata: ObjectMeta {
+                    name: "f105-bob-metrics".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                subjects: vec![Subject {
+                    kind: "User".to_owned(),
+                    name: "bob".to_owned(),
+                    namespace: String::new(),
+                    api_group: "rbac.authorization.k8s.io".to_owned(),
+                }],
+                role_ref: RoleRef {
+                    api_group: "rbac.authorization.k8s.io".to_owned(),
+                    kind: "ClusterRole".to_owned(),
+                    name: "f105-metrics".to_owned(),
+                },
+                ..ClusterRoleBinding::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("clusterrolebinding");
+
+        let bob = [("authorization", "Bearer bob-token")];
+        let as_bob = [
+            ("authorization", "Bearer admin"),
+            ("impersonate-user", "bob"),
+        ];
+        let master = [("authorization", "Bearer admin")];
+        for &addr in &addrs {
+            let (code, _, body) = send_h2(addr, "GET", "/metrics", &bob, b"").await;
+            assert_eq!(code, 200, "granted scrape on {addr}: {body}");
+        }
+
+        // The gap: the revocation commits, its publication (and every refresh) fails.
+        fail_lists.store(true, Ordering::Release);
+        let revoked = Box::pin(pipeline.delete::<ClusterRoleBinding>(
+            "",
+            "f105-bob-metrics",
+            &DeleteOptions::default(),
+            &opts,
+        ))
+        .await;
+        assert!(revoked.is_err(), "the post-commit refresh failure surfaces");
+        assert!(
+            pipeline.rbac_is_dirty(),
+            "a committed RBAC write is unpublished"
+        );
+        for &addr in &addrs {
+            for (who, hdrs) in [("bob", &bob[..]), ("admin as bob", &as_bob[..])] {
+                let (code, rh, body) = send_h2(addr, "GET", "/metrics", hdrs, b"").await;
+                assert_eq!(code, 503, "{who} on {addr} used the stale grant: {body}");
+                assert!(body.contains("being refreshed"), "{body}");
+                assert_eq!(
+                    rh.get(http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("1")
+                );
+            }
+            let (code, _, body) = send_h2(addr, "GET", "/metrics", &master, b"").await;
+            assert_eq!(code, 200, "unimpersonated master is not gated: {body}");
+            // The probe skips this gate (the pipeline's own dirty-RBAC
+            // authorizer may still fail closed for a non-master caller).
+            let (code, _, body) = send_h2(addr, "GET", "/livez", &bob, b"").await;
+            assert!(
+                !body.contains("being refreshed"),
+                "health probe is not gated: {code} {body}"
+            );
+        }
+
+        // The store recovers: the next scrape refreshes and enforces the revocation.
+        fail_lists.store(false, Ordering::Release);
+        for &addr in &addrs {
+            let (code, _, body) = send_h2(addr, "GET", "/metrics", &bob, b"").await;
+            assert_eq!(code, 403, "revocation enforced on {addr}: {body}");
+        }
+        assert!(!pipeline.rbac_is_dirty());
+
+        stop_tx.send_replace(Some(Instant::now()));
+        for task in tasks {
+            task.abort();
+            let _joined = task.await;
+        }
+        drop(pipeline);
+        tokio::task::spawn_blocking(move || raft.shutdown())
+            .await
+            .expect("shutdown store");
     }
 }
