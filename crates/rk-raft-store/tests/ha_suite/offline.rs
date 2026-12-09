@@ -7,14 +7,16 @@ use rk_raft_store::Proposal;
 use rk_raft_store::checkpoint::DEFAULT_MAX_CHECKPOINT_BYTES;
 use rk_raft_store::codec::EntryKind;
 use rk_raft_store::ha::log::HaEntry;
-use rk_raft_store::ha::offline::{CommittedState, OfflineFailure, OfflineVoter, recover_committed};
+use rk_raft_store::ha::offline::{
+    CommittedState, OfflineFailure, OfflineVoter, check_distinct_members, recover_committed,
+};
 use rk_raft_store::ha::persist::WalWriter;
 use rk_raft_store::ha::replica::ReqId;
 use rk_raft_store::ha::{Request, Response};
 use rk_store_api::TxnRequest;
 use rk_wal::ChainBreakPolicy;
 
-use crate::sim::{Cluster, ClusterSpec, Disk, call};
+use crate::sim::{CLUSTER, Cluster, ClusterSpec, Disk, call};
 
 const VOTERS: [u64; 3] = [1, 2, 3];
 const MARKER: &str = "/registry/configmaps/default/fence-marker";
@@ -221,4 +223,36 @@ fn conflicting_committed_payloads_fail_closed() {
         .insert(idx, HaEntry::store(term, idx, EntryKind::Noop).unwrap());
     let e = recover_committed(&voters, Some(3)).unwrap_err();
     assert_eq!(e.kind(), OfflineFailure::Unprovable, "{e}");
+}
+
+/// F-100 (Astra rc2 #3): two loads of voter 1's store (a copied backup) are one member.
+/// They must not reach a majority of three, while two distinct members do. A member ID
+/// outside the snapshot's membership, and another cluster's identities, are refused.
+#[test]
+fn copies_of_one_voter_are_one_member() {
+    let mut c = cluster(0xF100_0001, |h| h.checkpoint_every_entries = 0);
+    let mut next = 0;
+    write(&mut c, 0, 8, 16, &mut next);
+    assert!(c.run_until(2_000, Cluster::converged), "{}", c.describe());
+    for id in VOTERS {
+        c.replica_mut(id).unwrap().request_snapshot();
+    }
+    assert!(c.run_until(2_000, |c| VOTERS.iter().all(|&id| {
+        let r = c.replica(id).unwrap();
+        r.latest_snapshot().is_some_and(|b| b.index == r.applied())
+    })));
+    write_marker_and_stop(&mut c, &mut next);
+
+    let copies = load(&mut c, &[1, 1]);
+    let e = check_distinct_members(&copies, &[1, 1], Some(CLUSTER)).unwrap_err();
+    assert_eq!(e.kind(), OfflineFailure::Refused, "{e}");
+    assert!(e.to_string().contains("more than once"), "{e}");
+    let distinct = load(&mut c, &[1, 3]);
+    let e = check_distinct_members(&distinct, &[1, 9], Some(CLUSTER)).unwrap_err();
+    assert!(e.to_string().contains("not a voter"), "{e}");
+    let e = check_distinct_members(&distinct, &[1, 3], Some(CLUSTER + 1)).unwrap_err();
+    assert!(e.to_string().contains("cluster"), "{e}");
+    assert!(check_distinct_members(&distinct, &[1], Some(CLUSTER)).is_err());
+    check_distinct_members(&distinct, &[1, 3], Some(CLUSTER)).unwrap();
+    recover_committed(&distinct, None).unwrap();
 }
