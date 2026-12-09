@@ -54,32 +54,6 @@ fn web_service() -> Service {
     svc
 }
 
-/// Waits until the controller's Pod cache holds both `web` Pods, so the
-/// Service's first sync sees both endpoint groups. A probe Service with the
-/// same selector, synced while the slice watch still flows, publishes both
-/// endpoints only once the Pod informer has both Pods.
-///
-/// Without this, a loaded runner (GitHub Tier-1 `cargo test`) can sync `web`
-/// before `web-2` reaches the cache. With the slice watch held, every later
-/// sync is stale, and the missing slice waits for the retry-limit list:
-/// `MAX_STALE_SYNCS` rate-limited requeues at 5 ms doubling, about 20 s, the
-/// whole `eventually` budget.
-async fn await_pods_cached(server: &FakeServer) {
-    let mut probe = web_service();
-    probe.metadata = meta(NS, "probe");
-    probe.spec.cluster_ip = "10.96.0.114".to_owned();
-    probe.spec.cluster_ips = vec!["10.96.0.114".to_owned()];
-    server.create_obj(probe).await;
-    eventually(server, NS, "the probe Service publishes both Pods", || {
-        slices_for(server, NS, "probe")
-            .iter()
-            .map(|s| s.endpoints.as_ref().map_or(0, Vec::len))
-            .sum::<usize>()
-            == 2
-    })
-    .await;
-}
-
 /// `(slices, endpoints, distinct addresses)` published for Service `web`.
 fn published(server: &FakeServer) -> (usize, usize, usize) {
     let slices = slices_for(server, NS, "web");
@@ -101,7 +75,6 @@ async fn f113_lagging_slice_cache_never_duplicates_the_controllers_own_slices() 
     let h = start(&server, base_config(&[ControllerName::EndpointSlice])).await;
     server.create_obj(web_pod(1, 3000)).await;
     server.create_obj(web_pod(2, 3001)).await;
-    await_pods_cached(&server).await;
 
     // The slice informer lags: the controller's creates reach the server,
     // not its cache.
@@ -166,7 +139,6 @@ async fn f133_retry_limit_reads_the_server_instead_of_duplicating_slices() {
     let h = start(&server, base_config(&[ControllerName::EndpointSlice])).await;
     server.create_obj(web_pod(1, 3000)).await;
     server.create_obj(web_pod(2, 3001)).await;
-    await_pods_cached(&server).await;
     server.hold_watch_events(SLICES.0, SLICES.1);
     server.create_obj(web_service()).await;
     eventually(&server, NS, "one slice per Pod created", || {
