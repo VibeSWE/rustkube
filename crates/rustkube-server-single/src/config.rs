@@ -731,6 +731,10 @@ pub struct ServerConfig {
     /// scheduler, bootstrap, and metrics/healthz while skipping the in-process
     /// kubelet, container runtime, CNI, `rk-proxy`, and local-node registration.
     pub disable_agent: bool,
+    /// `true` when `server` chose control plane only on its own because a non-root user
+    /// gave no node flags (the runtime, CNI and Service proxy need root). Only adds a
+    /// start-up note saying so; behaviour is exactly `--disable-agent`.
+    pub unprivileged_control_plane: bool,
     /// Explicit shared cluster PKI directory (`--pki-dir`; default `<data-dir>/pki`).
     /// Shared across all 3 HA voters so every voter serves HTTPS under the same
     /// cluster CA and verifies the same ServiceAccount signing key (`sa.key`).
@@ -1017,6 +1021,7 @@ impl ServerConfig {
             aggregation_resolver: None,
             psa_exemptions: rk_admission::PodSecurityExemptions::default(),
             disable_agent: false,
+            unprivileged_control_plane: false,
             pki_dir: None,
             kms: None,
             ha: None,

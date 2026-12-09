@@ -71,11 +71,12 @@ pub enum Command {
 
 /// Quick-start lines printed above [`USAGE`] by `--help`.
 pub const QUICKSTART: &str = "\
-Quick start (as root):
-  rustkube server                      one machine: API, controllers, kubelet and runtime
+Quick start:
+  sudo rustkube server                 one machine: API, controllers, kubelet and runtime
+  rustkube server                      without root: control plane only, no node on this
+                                       host (state under ~/.local/share/rustkube)
   rustkube server --no-agent           control plane only (no kubelet / pods on this host)
-  rustkube server --fake-runtime       try the API without root (state under
-                                       ~/.local/share/rustkube; pods never really run)
+  rustkube server --fake-runtime       try the API without root (pods never really run)
   then run the `next:` line it prints once ready
 Common: --data-dir, --node-name, --node-ip, --pod-cidr, --disable <LIST>, --error-format json
 
@@ -465,7 +466,21 @@ fn apply_quickstart_defaults(
     }
     let ha_mode = state.ha_cluster || state.ha_touched;
     if !state.single_node && !ha_mode && !state.cfg.disable_agent && !given("--single-node") {
-        state.single_node = true;
+        let node_choice = state.fake_runtime
+            || state.runtime_socket_set
+            || state.cri_endpoint.is_some()
+            || NODE_CHOICE_FLAGS.iter().any(|f| given(f));
+        if !reseal && !node_choice && !running_as_root() {
+            // A normal user cannot run a node (runtime, CNI and Service proxy need root),
+            // so the bare command runs what it can for real: the control plane, with no
+            // node. Pods stay Pending; nothing pretends to run. An explicit
+            // `--single-node` (or any runtime flag) keeps the node and fails preflight
+            // with its fix hint instead.
+            state.cfg.disable_agent = true;
+            state.cfg.unprivileged_control_plane = true;
+        } else {
+            state.single_node = true;
+        }
     }
     let real_node = !state.cfg.disable_agent && !state.fake_runtime;
     if !real_node || reseal {
@@ -490,6 +505,39 @@ fn apply_quickstart_defaults(
     // node listens on all interfaces; admin.kubeconfig still uses 127.0.0.1.
     if !given("--bind-addr") {
         state.cfg.bind_addr = QUICKSTART_BIND_ADDR;
+    }
+}
+
+/// Flags that choose how this host runs a node; with any of them (or `--single-node`) a
+/// non-root `server` keeps the node instead of defaulting to control plane only.
+const NODE_CHOICE_FLAGS: [&str; 6] = [
+    "--fake-runtime",
+    "--spawn-runtime",
+    "--runtime-socket",
+    "--cri-endpoint",
+    "--runtime-bin-dir",
+    "--rt-cgroup-parent",
+];
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests parse as root unless a test opts into the non-root defaults.
+    static TEST_AS_ROOT: core::cell::Cell<bool> = const { core::cell::Cell::new(true) };
+}
+
+/// Whether the parse applies root defaults (effective uid 0).
+fn running_as_root() -> bool {
+    #[cfg(test)]
+    {
+        TEST_AS_ROOT.with(core::cell::Cell::get)
+    }
+    #[cfg(all(unix, not(test)))]
+    {
+        rustix::process::geteuid().is_root()
+    }
+    #[cfg(all(not(unix), not(test)))]
+    {
+        true
     }
 }
 
@@ -2519,6 +2567,93 @@ mod tests {
                 "/k"
             ])
             .is_ok_and(|c| matches!(c, Command::ResealEncryptionMarker(_)))
+        );
+    }
+
+    /// Runs `f` with the parser's non-root defaults.
+    fn as_user<T>(f: impl FnOnce() -> T) -> T {
+        TEST_AS_ROOT.with(|c| c.set(false));
+        let out = f();
+        TEST_AS_ROOT.with(|c| c.set(true));
+        out
+    }
+
+    #[test]
+    fn non_root_bare_server_runs_the_control_plane_only() {
+        let Command::RunSingleNode(cfg) =
+            as_user(|| parse_args(["server", "--data-dir", "/tmp/rk"])).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.disable_agent, "no node without root");
+        assert!(cfg.unprivileged_control_plane, "the start-up note is shown");
+        assert!(cfg.managed_runtime.is_none(), "no runtime is spawned");
+        assert_eq!(
+            cfg.bind_addr,
+            crate::config::DEFAULT_BIND_ADDR,
+            "loopback API"
+        );
+        // Flags that are not about the node keep the default.
+        let Command::RunSingleNode(cfg) = as_user(|| {
+            parse_args([
+                "server",
+                "--data-dir",
+                "/tmp/rk",
+                "--no-metrics",
+                "--event-ttl",
+                "2h",
+            ])
+        })
+        .unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.disable_agent && cfg.unprivileged_control_plane);
+    }
+
+    #[test]
+    fn non_root_with_an_explicit_node_choice_keeps_the_node() {
+        for args in [
+            &["server", "--single-node"][..],
+            &["server", "--fake-runtime"],
+            &["server", "--spawn-runtime"],
+            &["server", "--runtime-socket", "/run/ext/rt.sock"],
+            // `--cri-endpoint` counts as a node choice too; parsing it needs the
+            // opt-in `cri` feature, so it is not exercised here.
+        ] {
+            let Command::RunSingleNode(cfg) = as_user(|| parse_args(args.iter().copied())).unwrap()
+            else {
+                panic!("expected RunSingleNode for {args:?}");
+            };
+            assert!(!cfg.disable_agent, "{args:?} asks for a node");
+            assert!(!cfg.unprivileged_control_plane, "{args:?}");
+        }
+        // Explicit control plane only: same mode, no note.
+        let Command::RunSingleNode(cfg) = as_user(|| parse_args(["server", "--no-agent"])).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(cfg.disable_agent && !cfg.unprivileged_control_plane);
+        // `--single-node=false` is still a usage error, not a silent mode switch.
+        let err = as_user(|| parse_args(["server", "--single-node=false"])).unwrap_err();
+        assert!(err.to_string().contains("without a mode"), "{err}");
+    }
+
+    #[test]
+    fn root_bare_server_still_runs_a_full_node() {
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert!(!cfg.disable_agent && !cfg.unprivileged_control_plane);
+        assert!(cfg.managed_runtime.is_some());
+    }
+
+    #[test]
+    fn quickstart_names_the_non_root_default() {
+        assert!(QUICKSTART.contains("sudo rustkube server "), "{QUICKSTART}");
+        assert!(
+            QUICKSTART.contains("without root: control plane only"),
+            "{QUICKSTART}"
         );
     }
 

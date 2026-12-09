@@ -293,6 +293,12 @@ fn supervise_anchor(
     })))
 }
 
+/// Printed once ready when a non-root `server` defaulted to control plane only.
+pub(crate) const UNPRIVILEGED_NOTE: &str = "\
+note: not running as root, so this host runs the control plane only: no node, and pods stay Pending until a node joins
+note: for a node on this host run `sudo rustkube server`; `--no-agent` picks control plane only explicitly and hides this note
+";
+
 /// Runs `server --single-node` until SIGINT/SIGTERM (or a managed-runtime
 /// failure) and returns the process exit code.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
@@ -454,6 +460,9 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
         },
         handle.kubeconfig_path().display(),
     ));
+    if diag_cfg.unprivileged_control_plane {
+        write_stdout(UNPRIVILEGED_NOTE);
+    }
     if handle.is_ready() && handle.raft_addr().is_none() {
         write_stdout(&format!(
             "next: export KUBECONFIG={} && kubectl get nodes\n",
