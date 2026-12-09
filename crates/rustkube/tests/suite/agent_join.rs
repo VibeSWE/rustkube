@@ -4930,7 +4930,15 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
             write_conflist: true,
             routes: false,
             masquerade: Masquerade::Off,
-            pod_network: None,
+            // F-141: the conflist is written only for one node block of
+            // the trusted policy (the server's default 10.244.0.0/16, /24).
+            pod_network: Some(
+                rustkube_server_single::node_ipam::NodeCidrPolicy::new(
+                    "10.244.0.0/16".parse().unwrap(),
+                    24,
+                )
+                .unwrap(),
+            ),
             component: "rustkube-agent",
         },
         net.signal(),
