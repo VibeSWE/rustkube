@@ -1,0 +1,79 @@
+# F-170 r3 verify (branch-only, never lands): fmt + xtask ci-fast + clippy for
+# rustkube-server-single in both feature shapes (test build with the self dev-dep's
+# `ha-fault-hooks`, and lib+bin alone = release features), the package unit tests, the
+# two integration tests that drive the test-only RBAC delay hook, and a release-shaped
+# binary check: --help hides every --fault-* flag and the RBAC delay flag is rejected.
+name: F-170 verify
+
+on:
+  push:
+    branches: ["t3/a2-f170-r3-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+          free -g
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f170-verify
+
+      - name: rustfmt
+        run: cargo fmt -p rustkube-server-single -p rk-raft-store -- --check
+
+      - name: xtask ci-fast
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+
+      - name: clippy (all targets, test features)
+        run: cargo clippy --locked -p rustkube-server-single -p rk-raft-store --no-deps --all-targets -- -D warnings
+
+      - name: clippy (lib + bin only, release features)
+        run: cargo clippy --locked -p rustkube-server-single --no-deps --lib --bins -- -D warnings
+
+      - name: unit tests (rustkube-server-single lib, rk-raft-store lib)
+        run: cargo test --locked -p rustkube-server-single -p rk-raft-store --lib
+
+      - name: integration tests driving the test-only RBAC delay hook
+        run: cargo test --locked -p rustkube-server-single --test suite -- ha_lagging_rbac_publisher --test-threads=1
+
+      - name: release-shaped binary hides and rejects the fault controls
+        run: |
+          set -euo pipefail
+          cargo build --locked -p rustkube-server-single --bin rustkube-server-single
+          B=target/debug/rustkube-server-single
+          "$B" --help > help.txt 2>&1 || true
+          wc -l help.txt
+          if grep -n -- '--fault-' help.txt; then echo "fault flag listed in --help"; exit 1; fi
+          set +e
+          "$B" server --ha-cluster --disable-agent --node-id 1 \
+            --initial-cluster 1=127.0.0.1:7101,2=127.0.0.1:7102,3=127.0.0.1:7103 \
+            --fault-rbac-publish-delay-ms 1500 > rbac.txt 2>&1
+          rc=$?
+          set -e
+          cat rbac.txt
+          [ "$rc" -ne 0 ] || { echo "release build accepted --fault-rbac-publish-delay-ms"; exit 1; }
+          grep -F 'unrecognized flag "--fault-rbac-publish-delay-ms"' rbac.txt
