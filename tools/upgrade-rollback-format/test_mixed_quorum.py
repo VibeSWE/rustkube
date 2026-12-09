@@ -35,7 +35,10 @@ different value.
 The report states `last_safe_rollback_point` and `counts_for_gate`, true only when the run
 passed, both binaries differ, every phase ran, the mixed-quorum large write was safe (F-022:
 clean refusal or every member v3-capable, no follower stopped), a v3 segment was observed after
-leader loss and downgrade, and the WAL was durable (no `--allow-volatile-wal`). Feed it to
+leader loss and downgrade, the WAL was durable (no `--allow-volatile-wal`), and both N and
+N+1 verify against their full-release RC manifests (`--rc-n`, `--rc-n1` or `RK_RC_MANIFEST`;
+a mismatch refuses the run, and without both it is an iteration run whatever its verdict,
+e.g. gate-profile CI builds). Feed it to
 `test_upgrade_rollback.py --mixed-quorum-report` to lift the single-node disqualification.
 
 N that already reads WAL v3 (F-149, `--n-reads-v3`, e.g. rc2 -> rc4 -> rc2): an N voter must
@@ -59,6 +62,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import pathlib
@@ -80,6 +84,8 @@ for extra in (HERE, REPO_ROOT / "tools" / "server-ha"):
 
 import format_inspect as fi  # noqa: E402
 import test_server_ha as sh  # noqa: E402
+
+RC_PY = REPO_ROOT / "tools" / "release-candidate" / "rc.py"
 
 GATE = "test-upgrade-rollback-format"
 SCOPE = "mixed-version-quorum"
@@ -141,6 +147,34 @@ def binary_identity(path: pathlib.Path) -> dict[str, str]:
     check(out.returncode == 0, f"{path} --version failed: {(out.stderr or out.stdout).strip()}")
     return {"path": str(path), "version": (out.stdout or out.stderr).strip(),
             "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def _rc_module() -> Any:
+    spec = importlib.util.spec_from_file_location("rk_release_candidate", RC_PY)
+    check(spec is not None and spec.loader is not None, f"cannot load {RC_PY}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def rc_binding(manifest: pathlib.Path | None, bin_dir: pathlib.Path) -> dict[str, Any]:
+    """Policy 18/19: bind one side's binaries to its release-candidate manifest.
+
+    No manifest: an iteration build (`{"verified": False}`), never gate credit. A manifest
+    whose full-release binaries do not match `bin_dir` (or does not pin `BIN_NAME`, the file
+    the voters run) refuses the run, as the nightly harness does.
+    """
+    if manifest is None:
+        return {"verified": False, "reason": "no RC manifest (iteration build)"}
+    rc = _rc_module()
+    try:
+        got = rc.verify_bin_dir(manifest, bin_dir)
+    except rc.RcError as e:
+        raise GateError(f"{bin_dir} does not verify against RC manifest {manifest}: {e}") from e
+    check(BIN_NAME in got.get("verified_binaries", []),
+          f"RC manifest {manifest} does not pin {BIN_NAME}, the binary the voters run")
+    return {"verified": True, "rc_id": got["rc_id"], "commit": got["commit"],
+            "profile": got["profile"], "manifest_sha256": got["manifest_sha256"]}
 
 
 def segment_versions(store: pathlib.Path) -> dict[str, int]:
@@ -219,6 +253,12 @@ def eligibility(report: dict[str, Any], *, volatile_wal: bool) -> tuple[bool, li
         reasons.append("no format-v3 WAL segment observed: the large write path was not exercised")
     if volatile_wal:
         reasons.append("allow-volatile-wal: durable filesystem check disabled")
+    rcs = report.get("rc") if isinstance(report.get("rc"), dict) else {}
+    for k, flag in (("n", "--rc-n"), ("n1", "--rc-n1")):
+        b = rcs.get(k) if isinstance(rcs.get(k), dict) else {}
+        if b.get("verified") is not True or b.get("profile") != "release":
+            reasons.append(f"{k} binaries not verified against a release-profile RC manifest "
+                           f"({flag}): iteration run")
     return not reasons, reasons
 
 
@@ -662,6 +702,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--ready-timeout", type=float, default=60.0)
     p.add_argument("--allow-volatile-wal", action="store_true",
                    help="pass --allow-volatile-wal (tmpfs work root; never counts for the gate)")
+    p.add_argument("--rc-n1", type=pathlib.Path,
+                   default=os.environ.get("RK_RC_MANIFEST") or None,
+                   help="RC manifest.json for N+1 (default: $RK_RC_MANIFEST); without it, and "
+                        "without --rc-n, the run is an iteration run (counts_for_gate=false)")
+    p.add_argument("--rc-n", type=pathlib.Path,
+                   default=os.environ.get("RK_RC_MANIFEST_N") or None,
+                   help="RC manifest.json for N (default: $RK_RC_MANIFEST_N)")
     p.add_argument("--report-out", type=pathlib.Path, default=None)
     p.add_argument("--keep", action="store_true", help="keep the work dir")
     return p.parse_args(argv)
@@ -677,12 +724,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                               "phases_completed": [], "phases": {}, "v3_segment_observed": False,
                               "mixed_large_write_safe": False,
                               "n_reads_v3": bool(args.n_reads_v3),
-                              "findings": []}
+                              "rc": {}, "findings": []}
     work = pathlib.Path(tempfile.mkdtemp(prefix="rk-mixed-quorum-", dir=args.work_root))
     q = Quorum(bins, work, args)
     proof = Proof(q, report, args)
     ok = False
     try:
+        report["rc"] = {"n": rc_binding(args.rc_n, args.bin_dir_n),
+                        "n1": rc_binding(args.rc_n1, args.bin_dir_n1)}
         q.bootstrap()
         proof.run()
         report["result"] = "PASS"

@@ -926,7 +926,8 @@ class MixedQuorumTest(unittest.TestCase):
     def passing(self) -> dict[str, Any]:
         return {"gate": tur.GATE, "scope": tmq.SCOPE, "result": "PASS",
                 "binaries": self.BINS, "phases_completed": list(tmq.REQUIRED_PHASES),
-                "v3_segment_observed": True, "mixed_large_write_safe": True}
+                "v3_segment_observed": True, "mixed_large_write_safe": True,
+                "rc": {k: {"verified": True, "profile": "release"} for k in ("n", "n1")}}
 
     def test_eligibility_requires_every_condition(self) -> None:
         self.assertEqual(tmq.eligibility(self.passing(), volatile_wal=False), (True, []))
@@ -936,6 +937,10 @@ class MixedQuorumTest(unittest.TestCase):
             "no format-v3": {"v3_segment_observed": False},
             "F-022": {"mixed_large_write_safe": False},
             "not PASS": {"result": "FAIL"},
+            "n binaries not verified": {"rc": {"n1": {"verified": True, "profile": "release"}}},
+            "n1 binaries not verified": {"rc": {"n": {"verified": True, "profile": "release"},
+                                                "n1": {"verified": False}}},
+            "iteration run": {"rc": {}},
         }
         for needle, change in cases.items():
             counts, reasons = tmq.eligibility({**self.passing(), **change}, volatile_wal=False)
@@ -944,6 +949,58 @@ class MixedQuorumTest(unittest.TestCase):
         counts, reasons = tmq.eligibility(self.passing(), volatile_wal=True)
         self.assertFalse(counts)
         self.assertTrue(any("allow-volatile-wal" in r for r in reasons))
+
+    def test_gate_profile_ci_report_never_counts(self) -> None:
+        """A PASS from gate-profile CI builds (no RC manifest) must not claim gate credit."""
+        ci = {**self.passing(), "rc": {k: tmq.rc_binding(None, pathlib.Path("/x"))
+                                       for k in ("n", "n1")}}
+        counts, reasons = tmq.eligibility(ci, volatile_wal=False)
+        self.assertFalse(counts)
+        self.assertEqual(sum("iteration run" in r for r in reasons), 2, reasons)
+        argv = ["--bin-dir-n", "/a", "--bin-dir-n1", "/b"]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RK_RC_MANIFEST")}
+        with mock.patch.dict(os.environ, env, clear=True):
+            a = tmq.parse_args(argv)
+            self.assertEqual((a.rc_n, a.rc_n1), (None, None))
+        with mock.patch.dict(os.environ, {"RK_RC_MANIFEST": "/m1.json",
+                                          "RK_RC_MANIFEST_N": "/m0.json"}):
+            a = tmq.parse_args(argv)
+            self.assertEqual((a.rc_n, a.rc_n1), (pathlib.Path("/m0.json"), pathlib.Path("/m1.json")))
+
+    def test_rc_binding_verifies_the_binary_the_voters_run(self) -> None:
+        rc = tmq._rc_module()
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            bins = d / "bin"
+            bins.mkdir()
+            exe = bins / "rustkube"
+            exe.write_bytes(b"#!/bin/sh\necho rk\n")
+            exe.chmod(0o755)
+            (bins / tmq.BIN_NAME).symlink_to("rustkube")
+            sha, size = rc.sha256_file(exe)
+            man = {"schema": rc.SCHEMA_VERSION, "rc_id": "rc9", "commit": "c" * 40,
+                   "branch": "t3/wave5-batch", "builder": "pre-built", "profile": "release",
+                   "cargo_profile": {"lto": "fat", "codegen_units": 1},
+                   "binaries": {"rustkube": {"sha256": sha, "size_bytes": size,
+                                             "package": "rustkube", "bin": "rustkube"}},
+                   "results_file": "results.jsonl", "multicall_aliases": [tmq.BIN_NAME]}
+            path = d / "manifest.json"
+            path.write_text(json.dumps(man))
+            got = tmq.rc_binding(path, bins)
+            self.assertEqual((got["verified"], got["rc_id"], got["profile"]),
+                             (True, "rc9", "release"))
+            self.assertEqual(tmq.eligibility({**self.passing(), "rc": {"n": got, "n1": got}},
+                                             volatile_wal=False), (True, []))
+            exe.write_bytes(b"#!/bin/sh\necho gate build\n")
+            with self.assertRaisesRegex(tmq.GateError, "does not verify"):
+                tmq.rc_binding(path, bins)
+            exe.write_bytes(b"#!/bin/sh\necho rk\n")
+            path.write_text(json.dumps({**man, "multicall_aliases": ["rustkube-rt"]}))
+            with self.assertRaisesRegex(tmq.GateError, "does not pin"):
+                tmq.rc_binding(path, bins)
+            path.write_text(json.dumps({**man, "profile": "gate"}))
+            with self.assertRaisesRegex(tmq.GateError, "release"):
+                tmq.rc_binding(path, bins)
 
     def test_last_safe_rollback_point(self) -> None:
         refused = {"refused": [1, 3], "served_all_acked": False}
