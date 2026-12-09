@@ -35,6 +35,14 @@ from unittest import mock
 HERE = pathlib.Path(__file__).resolve().parent
 # Mutant copies run outside the repo; mutation_check.py points them back at it.
 REPO = pathlib.Path(os.environ.get("RK_QUALIFY_REPO_ROOT") or HERE.parent.parent)
+
+
+def server_single_entry_source() -> str:
+    """rustkube-server-single's command-line source: `src/entry.rs` since the single
+    `rustkube` executable (main.rs is a thin wrapper), `src/main.rs` before."""
+    src = REPO / "crates" / "rustkube-server-single" / "src"
+    entry = src / "entry.rs"
+    return (entry if entry.exists() else src / "main.rs").read_text()
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
@@ -362,7 +370,7 @@ class RepoContractTests(unittest.TestCase):
         self.assertIn(f'"compiler": "{qa.EXPECTED_VERSION_COMPILER}"', src)
 
     def test_version_output_formats_match_sources(self) -> None:
-        main_rs = (REPO / "crates" / "rustkube-server-single" / "src" / "main.rs").read_text()
+        main_rs = server_single_entry_source()
         self.assertIn('"rustkube-server-single {} (kubernetes {})\\n"', main_rs)
         lib_rs = (REPO / "crates" / "rustkube" / "src" / "lib.rs").read_text()
         self.assertIn('concat!("rustkube ", env!("CARGO_PKG_VERSION"), "\\n")', lib_rs)
@@ -414,7 +422,7 @@ class RepoContractTests(unittest.TestCase):
         )
 
     def test_graceful_shutdown_line_matches_server_source(self) -> None:
-        main_rs = (REPO / "crates" / "rustkube-server-single" / "src" / "main.rs").read_text()
+        main_rs = server_single_entry_source()
         self.assertIn(f'write_stdout("{qa.GRACEFUL_SHUTDOWN_LINE}\\n");', main_rs)
         self.assertIn(f'GRACEFUL_SHUTDOWN_LINE = "{qa.GRACEFUL_SHUTDOWN_LINE}"', FAKE_SERVER.read_text())
         # PGO is optional (supervisor ruling 2026-12-08): never part of the required set.
