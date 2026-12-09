@@ -108,7 +108,7 @@ Modes (exactly one):
                      --enable-metrics-api` (stock metrics-server's APIService
                      sets `insecureSkipTLSVerify: true`, which the server
                      dials only when opted in; its built-in metrics API is
-                     opt-in; `--no-metrics-api` here
+                     the default, passed explicitly; `--no-metrics-api` here
                      starts it with `--no-metrics-api` instead) from
                      `--bin-dir` (root, Linux; CNI /
                      nftables helpers shared with tools/coredns-stock/) and
@@ -2984,8 +2984,8 @@ def load_coredns_gate() -> Any:
 
 def metrics_api_flag(no_metrics_api: bool) -> str:
     """The server flag choosing its built-in `metrics.k8s.io/v1beta1`. The
-    server's default is OFF (`--enable-metrics-api` opts in), so the harness
-    always passes one explicitly: `--enable-metrics-api` by default (a native
+    server's default is ON (`--no-metrics-api` turns it off); the harness
+    always passes one explicitly anyway: `--enable-metrics-api` by default (a native
     `v1beta1.metrics.k8s.io` exists, so "native endpoint yields and resumes
     cleanly" is exercised and the run can count for the gate), or
     `--no-metrics-api` under the harness's `--no-metrics-api` (no native

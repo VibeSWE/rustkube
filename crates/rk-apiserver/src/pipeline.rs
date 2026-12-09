@@ -2075,12 +2075,23 @@ impl<S: KvStore> ApiPipeline<S> {
         ApiError::validate_storage_key(&key)?;
         let name = obj.meta().name.clone();
         let legacy = K::DEF.legacy_key(&ns, &name);
+        // An external `v1beta1.metrics.k8s.io` (metrics-server) replaces the
+        // local built-in one in place (cold; `None` for every other create).
+        let takeover = obj
+            .api_service()
+            .is_some_and(crate::aggregation::builtin_metrics_takeover);
+        let takeover = if takeover {
+            Box::pin(self.builtin_metrics_local_rev()).await?
+        } else {
+            None
+        };
         if dry_run {
-            if self
-                .fetch_entry::<K>(&ns, &name)
-                .await
-                .map_err(|e| ApiError::store(qr::<K>(), &name, &e))?
-                .is_some()
+            if takeover.is_none()
+                && self
+                    .fetch_entry::<K>(&ns, &name)
+                    .await
+                    .map_err(|e| ApiError::store(qr::<K>(), &name, &e))?
+                    .is_some()
             {
                 return Err(ApiError::already_exists(qr::<K>(), &name).storage_race());
             }
@@ -2112,10 +2123,16 @@ impl<S: KvStore> ApiPipeline<S> {
                 expect: ExpectRev::Absent,
             });
         }
-        match self
-            .write_with::<K>(&name, &key, expect, self.put_op::<K>(value), &side)
-            .await?
-        {
+        let written = match takeover {
+            None => {
+                self.write_with::<K>(&name, &key, expect, self.put_op::<K>(value), &side)
+                    .await?
+            }
+            Some(rev) => {
+                Box::pin(self.write_builtin_takeover::<K>(&name, &key, rev, &value, &side)).await?
+            }
+        };
+        match written {
             Some(rev) => {
                 let mut out = obj.clone();
                 out.meta_mut().resource_version = rv_string(rev);
@@ -2156,6 +2173,38 @@ impl<S: KvStore> ApiPipeline<S> {
                 Ok(Err(CreateRetry::Realloc))
             }
         }
+    }
+
+    /// The create of an external `v1beta1.metrics.k8s.io` over the local
+    /// built-in one, read at `rev` ([`crate::aggregation::builtin_metrics_takeover`]):
+    /// replaces it only at the exact revision it was read at. A concurrent
+    /// write re-reads it — still the local built-in (e.g. a status write by
+    /// the aggregation controller): retried at its new revision; gone: a
+    /// plain create; external (another owner won the race): the plain
+    /// create fails and the caller answers `409 AlreadyExists`. `None` when
+    /// no attempt committed.
+    #[cold]
+    #[inline(never)]
+    async fn write_builtin_takeover<K: ApiKind>(
+        &self,
+        name: &str,
+        key: &str,
+        rev: Revision,
+        value: &Bytes,
+        side: &[BatchOp],
+    ) -> ApiResult<Option<Revision>> {
+        let mut expect = ExpectRev::Exact(rev);
+        for _ in 0..crate::aggregation::BUILTIN_TAKEOVER_ATTEMPTS {
+            let put = self.put_op::<K>(value.clone());
+            if let Some(done) = self.write_with::<K>(name, key, expect, put, side).await? {
+                return Ok(Some(done));
+            }
+            expect = match Box::pin(self.builtin_metrics_local_rev()).await? {
+                Some(r) => ExpectRev::Exact(r),
+                None => ExpectRev::Absent,
+            };
+        }
+        Ok(None)
     }
 
     // -----------------------------------------------------------------------
