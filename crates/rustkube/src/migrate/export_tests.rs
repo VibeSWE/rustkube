@@ -1194,3 +1194,78 @@ fn prune_names_failed_entries_and_is_idempotent() {
     assert!(root.join("gen-b").is_dir());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// F-169 (Astra rc5): a repair whose directory barrier failed after the link
+/// rename must, on retry, sync again before reporting success, on both the
+/// `--finish-publication` already-linked branch and the export retry that
+/// recovers an existing generation.
+#[test]
+fn repair_retry_after_failed_barrier_syncs_again() {
+    use crate::migrate::export_manifest::{
+        finish_publication, fsync_probe, publish_pair, verify_export_files,
+    };
+
+    let dir = std::env::temp_dir().join(format!("rk-f169-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = read_rksnap_bytes(&sample_rksnap()).unwrap();
+    let e =
+        encode_and_verify(plan_export(&src, &[], &mut SecretPolicy::identity()), false).unwrap();
+    let out = dir.join("x.db");
+    let man = dir.join("x.db.manifest.json");
+    let root = dir.join("x.db.d");
+    publish_pair(&out, &man, &e.bytes, &e.manifest, false, None).unwrap();
+    let generation = root.join(std::fs::read_link(root.join("current")).unwrap());
+    let synced_all = |log: &[std::path::PathBuf]| {
+        [&dir, &root, &generation]
+            .iter()
+            .all(|d| log.iter().any(|l| l == *d))
+    };
+
+    // An older release left the database link without its manifest link.
+    std::fs::remove_file(&man).unwrap();
+    fsync_probe::take_log();
+    fsync_probe::fail_once(&dir);
+    let err = finish_publication(&out, &man).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Io, "{err}");
+    assert!(
+        err.to_string().contains("injected barrier failure"),
+        "{err}"
+    );
+    // The rename happened; only its barrier failed.
+    assert!(std::fs::read_link(&man).is_ok());
+
+    // Retry takes the already-linked branch and must sync again.
+    fsync_probe::take_log();
+    let v = finish_publication(&out, &man).unwrap();
+    assert_eq!(v.manifest.snapshot_sha256, e.manifest.snapshot_sha256);
+    let log = fsync_probe::take_log();
+    assert!(
+        synced_all(&log),
+        "already-linked retry skipped a barrier: {log:?}"
+    );
+
+    // A failing barrier on that branch is reported, never success.
+    fsync_probe::fail_once(&root);
+    assert_eq!(
+        finish_publication(&out, &man).unwrap_err().kind(),
+        ErrorKind::Io
+    );
+
+    // Export retry recovering the same generation (manifest link missing):
+    // also synced before success.
+    std::fs::remove_file(&man).unwrap();
+    fsync_probe::take_log();
+    publish_pair(&out, &man, &e.bytes, &e.manifest, false, None).unwrap();
+    let log = fsync_probe::take_log();
+    assert!(
+        synced_all(&log),
+        "recovered-generation retry skipped a barrier: {log:?}"
+    );
+    assert_eq!(
+        root.join(std::fs::read_link(root.join("current")).unwrap()),
+        generation
+    );
+    verify_export_files(&out, &man).unwrap();
+    drop(std::fs::remove_dir_all(&dir));
+}
