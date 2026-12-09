@@ -3030,6 +3030,74 @@ impl RbacTraitAuthorizer for HealthGatedRbacAuthorizer {
     }
 }
 
+/// Chain name of [`NodeConfigGuard`].
+const NODE_CONFIG_GUARD: &str = "node-config-guard";
+
+/// Deny reason of [`NodeConfigGuard`].
+pub const NODE_CONFIG_GUARD_DENY_REASON: &str =
+    "kube-system/rustkube-node-config is written only by the RustKube control plane";
+
+/// F-157: the worker settings ConfigMap ([`crate::node_config`]), which
+/// workers trust for their host network, is written only by this server:
+/// its `system:rk-bootstrap` publisher (the startup bootstrap loopback, or
+/// the Lease-fenced add-on loopback of an HA term, which has its own
+/// authorizer; never an HTTPS caller) and `system:masters` break-glass
+/// (decided before this guard; the next start or term rewrites the object
+/// from the flags). Every other `create` / `update` / `patch` / `delete` of
+/// that object, and a `deletecollection` of `kube-system` ConfigMaps (which
+/// would include it), is denied, whatever RBAC grants.
+#[derive(Clone, Copy, Debug)]
+struct NodeConfigGuard {
+    /// `system:rk-bootstrap` passes (the internal bootstrap chain only).
+    allow_bootstrap: bool,
+}
+
+impl NodeConfigGuard {
+    fn denies(self, attrs: &Attributes<'_>) -> bool {
+        let Target::Resource(res) = attrs.request.target else {
+            return false;
+        };
+        if !res.group.is_empty()
+            || res.resource != "configmaps"
+            || attrs.request.namespace != crate::node_config::NAMESPACE
+            || (self.allow_bootstrap && attrs.request.user.name == USER_BOOTSTRAP)
+        {
+            return false;
+        }
+        match attrs.request.verb {
+            "deletecollection" => true,
+            "create" | "update" | "patch" | "delete" => res.name == crate::node_config::NAME,
+            _ => false,
+        }
+    }
+}
+
+impl RbacTraitAuthorizer for NodeConfigGuard {
+    fn decide(&self, attrs: &Attributes<'_>) -> RbacDecision {
+        if self.denies(attrs) {
+            RbacDecision::Deny
+        } else {
+            RbacDecision::NoOpinion
+        }
+    }
+
+    fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
+        if self.denies(attrs) {
+            AuthorizerResult {
+                decision: RbacDecision::Deny,
+                reason: NODE_CONFIG_GUARD_DENY_REASON.to_owned(),
+                error: String::new(),
+            }
+        } else {
+            AuthorizerResult::bare(RbacDecision::NoOpinion)
+        }
+    }
+
+    fn rules_for(&self, _user: &rk_authz::Subject<'_>, _ns: &str) -> rk_authz::RuleResolution {
+        rk_authz::RuleResolution::default()
+    }
+}
+
 /// Authorizer chains built by [`build_authorizer`].
 #[derive(Debug)]
 pub struct AuthorizerSet {
@@ -3159,9 +3227,23 @@ where
         reconciled: bootstrap_reconciled,
     });
 
-    let mut external: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> =
-        vec![("node".to_owned(), Arc::clone(&node_authz) as _)];
+    // F-157: right after `system:masters`, before any grant.
+    let mut external: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
+        (
+            NODE_CONFIG_GUARD.to_owned(),
+            Arc::new(NodeConfigGuard {
+                allow_bootstrap: false,
+            }) as _,
+        ),
+        ("node".to_owned(), Arc::clone(&node_authz) as _),
+    ];
     let mut internal: Vec<(String, Arc<dyn RbacTraitAuthorizer>)> = vec![
+        (
+            NODE_CONFIG_GUARD.to_owned(),
+            Arc::new(NodeConfigGuard {
+                allow_bootstrap: true,
+            }) as _,
+        ),
         ("bootstrap".to_owned(), bootstrap_authz as _),
         ("node".to_owned(), node_authz as _),
     ];
@@ -3819,6 +3901,78 @@ mod tests {
                 .iter()
                 .any(|r| r.resources.iter().any(|res| res == "configmaps")),
             "expected configmaps rule in rules_for output: {rules:?}"
+        );
+    }
+
+    /// F-157: only the server writes the worker settings ConfigMap.
+    #[test]
+    fn node_config_guard_denies_every_other_writer() {
+        let mk = |user: &'static str,
+                  verb: &'static str,
+                  namespace: &'static str,
+                  name: &'static str| {
+            let user = UserInfo::new(user, &[]);
+            NodeConfigGuard {
+                allow_bootstrap: true,
+            }
+            .decide(&Attributes::new(AuthzRequest {
+                user,
+                verb,
+                namespace,
+                target: Target::Resource(ResourceAttrs {
+                    group: "",
+                    resource: "configmaps",
+                    subresource: "",
+                    name,
+                }),
+            }))
+        };
+        let name = crate::node_config::NAME;
+        for verb in ["create", "update", "patch", "delete"] {
+            assert_eq!(
+                mk("alice", verb, "kube-system", name),
+                RbacDecision::Deny,
+                "{verb}"
+            );
+            assert_eq!(
+                mk(USER_BOOTSTRAP, verb, "kube-system", name),
+                RbacDecision::NoOpinion,
+                "the internal publisher may {verb}"
+            );
+            assert_eq!(
+                mk("alice", verb, "kube-system", "other"),
+                RbacDecision::NoOpinion
+            );
+            assert_eq!(mk("alice", verb, "default", name), RbacDecision::NoOpinion);
+        }
+        assert_eq!(
+            mk("alice", "deletecollection", "kube-system", ""),
+            RbacDecision::Deny
+        );
+        for verb in ["get", "list", "watch"] {
+            assert_eq!(
+                mk("alice", verb, "kube-system", name),
+                RbacDecision::NoOpinion
+            );
+        }
+        let external = NodeConfigGuard {
+            allow_bootstrap: false,
+        };
+        let attrs = Attributes::new(AuthzRequest {
+            user: UserInfo::new(USER_BOOTSTRAP, &[]),
+            verb: "update",
+            namespace: "kube-system",
+            target: Target::Resource(ResourceAttrs {
+                group: "",
+                resource: "configmaps",
+                subresource: "",
+                name,
+            }),
+        });
+        assert_eq!(
+            external.decide(&attrs),
+            RbacDecision::Deny,
+            "no HTTPS caller writes it, even as system:rk-bootstrap"
         );
     }
 

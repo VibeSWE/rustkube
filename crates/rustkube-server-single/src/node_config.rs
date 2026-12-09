@@ -18,7 +18,9 @@
 //! authoritative: a stored object that differs (an edit, a restore, an
 //! older server's spelling) is overwritten with them on every start / term,
 //! so the policy workers trust is the one the allocator and route planner
-//! use.
+//! use. F-157: only this server writes it (`authz::NodeConfigGuard`: every
+//! other writer except `system:masters` break-glass is denied), and a create
+//! that loses a race re-reads and reconciles the winner.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -179,23 +181,49 @@ pub(crate) async fn ensure<C: RkClient>(
     cfg: &ServerConfig,
 ) -> Result<(), ServerError> {
     let want = NodeClusterConfig::from_server(cfg).map_err(config_err)?;
+    publish(client, ctx, &want, false).await
+}
+
+/// [`ensure`] of `want`. `absent`: start as if the first read found nothing
+/// (the create of a lost race).
+async fn publish<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    want: &NodeClusterConfig,
+    mut absent: bool,
+) -> Result<(), ServerError> {
     let scope = NamespaceScope::Namespaced(NAMESPACE.to_owned());
     let mut attempt = 0;
     loop {
         attempt += 1;
-        let have = match client
-            .get_typed::<Kube<ConfigMap>>(ctx, scope.clone(), NAME, &GetOptions::default())
-            .await
-        {
-            Ok(have) => have,
-            Err(e) if e.is_not_found() => {
-                return create_if_absent(client, ctx, &want.object(), &format!("ConfigMap/{NAME}"))
-                    .await
-                    .map_err(|e| e.with_code(ErrorCode::CorednsAddonFailed));
+        let read = if absent {
+            absent = false;
+            None
+        } else {
+            match client
+                .get_typed::<Kube<ConfigMap>>(ctx, scope.clone(), NAME, &GetOptions::default())
+                .await
+            {
+                Ok(have) => Some(have),
+                Err(e) if e.is_not_found() => None,
+                Err(e) => return Err(config_err(format!("get {NAMESPACE}/{NAME}: {e}"))),
             }
-            Err(e) => return Err(config_err(format!("get {NAMESPACE}/{NAME}: {e}"))),
         };
-        let Some(update) = reconciled(have, &want) else {
+        let Some(have) = read else {
+            if attempt > UPDATE_ATTEMPTS {
+                return Err(config_err(format!(
+                    "{NAMESPACE}/{NAME} disappeared after each create"
+                )));
+            }
+            create_if_absent(client, ctx, &want.object(), &format!("ConfigMap/{NAME}"))
+                .await
+                .map_err(|e| e.with_code(ErrorCode::CorednsAddonFailed))?;
+            // F-157: `AlreadyExists` is success above, but the winner of a
+            // create race may be another writer's: re-read and reconcile it
+            // like any stored object.
+            continue;
+        };
+        let Some(update) = reconciled(have, want) else {
             return Ok(());
         };
         match client
@@ -407,5 +435,68 @@ mod tests {
         assert!(!at_bootstrap(&cfg) && per_leader_term(&cfg));
         cfg.enable_controllers = false;
         assert!(!per_leader_term(&cfg));
+    }
+
+    /// F-157: a create that loses the race to another writer re-reads the
+    /// winner and rewrites it from this server's flags (`AlreadyExists` is
+    /// never taken as "published").
+    #[tokio::test]
+    async fn a_lost_create_race_reconciles_the_winner() {
+        use std::sync::Arc;
+
+        use rk_api_core::Namespace;
+        use rk_client_api::{CreateOptions, Identity};
+
+        let geo = rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let store = rk_raft_store::RaftStore::open(
+            rk_wal::MemStore::new(geo).unwrap(),
+            rk_raft_store::MemCheckpointStore::default(),
+            rk_raft_store::RaftConfig::default(),
+        )
+        .unwrap()
+        .0;
+        let client =
+            rk_apiserver::LoopbackClient::new(Arc::new(rk_apiserver::ApiPipeline::new(store)));
+        let ctx = RequestContext::new(Identity::apiserver());
+        let mut ns = Namespace::default();
+        NAMESPACE.clone_into(&mut ns.metadata.name);
+        client
+            .create_typed(&ctx, &Kube::new(ns), &CreateOptions::default())
+            .await
+            .unwrap();
+        let want = NodeClusterConfig::from_server(&ServerConfig::new("/var/lib/rustkube")).unwrap();
+        let mut racer = want.clone();
+        racer.cluster_cidr = "10.99.0.0/16".parse().unwrap();
+        let mut winner = racer.object();
+        winner.0.metadata.labels = None;
+        client
+            .create_typed(&ctx, &winner, &CreateOptions::default())
+            .await
+            .unwrap();
+
+        publish(&client, &ctx, &want, true).await.unwrap();
+        let stored = client
+            .get_typed::<Kube<ConfigMap>>(
+                &ctx,
+                NamespaceScope::Namespaced(NAMESPACE.to_owned()),
+                NAME,
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            NodeClusterConfig::from_data(&stored.0.data.clone().unwrap_or_default()),
+            Ok(want)
+        );
+        let label = stored
+            .0
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(LABEL.0));
+        assert_eq!(label.map(String::as_str), Some(LABEL.1));
     }
 }
