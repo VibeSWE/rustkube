@@ -5,7 +5,7 @@ Run: python3 -m unittest -v tools/certify/test_unit.py
 Covers: the verdict (exact [Conformance] count, failures, dry-run / suite markers, non-conformance specs,
 e2e.log, Sonobuoy plugin status, server identity), the official `sonobuoy run` argv, PRODUCT.yaml fields,
 README.md reproduction content, tarball member reading, package -> verify round trip and tamper detection,
-and the shell entry point. The privacy / no-markdown scan of this
+the shell entry point, and the conformance workflow's certify mode. The privacy / no-markdown scan of this
 directory runs in tools/nightly-conformance/test_unit.py (PRIVACY_ROOTS)."""
 
 from __future__ import annotations
@@ -250,6 +250,21 @@ class EntryPointTest(unittest.TestCase):
                                  "--results", "/x", "--product-dir", "../evil"]), 2)
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(c.main(["verify", d]), 6)
+
+
+class WorkflowTest(unittest.TestCase):
+    def test_certify_mode_is_manual_attested_and_uploads_the_submission(self) -> None:
+        wf = (REPO / ".github" / "workflows" / "conformance.yml").read_text()
+        for want in ("mode:", "certify", "tools/certify/certify-2n.sh", "actions/attest-build-provenance",
+                     "id-token: write", "attestations: write", "cncf-submission-", "certify.py verify"):
+            self.assertIn(want, wf)
+        self.assertIn("workflow_dispatch", wf)
+        # The weekly schedule never certifies: certify jobs are gated on the dispatch input.
+        self.assertIn("inputs.mode == 'certify'", wf)
+        # A FAIL verdict exits 1; under the runner's `bash -e` that would skip recording `packaged`.
+        step = wf.split("id: certify", 1)[1].split("- name:", 1)[0]
+        self.assertIn("set +e", step)
+        self.assertLess(step.index("set +e"), step.index("certify-2n.sh"))
 
 
 if __name__ == "__main__":
