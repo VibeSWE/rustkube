@@ -41,6 +41,7 @@ use crate::device::{
 use crate::error::{Result, WalErrorKind, err};
 use crate::frame::{BLOCK, BatchBuf, Expect, WalRecordKind, decode_frame, encode_frame};
 use crate::io::AlignedBuf;
+use crate::probe_cache::{CHECK_ITERATIONS, CHECK_WARMUP, ProbeCache};
 use crate::stats::LatencyStats;
 
 /// Name prefix of probe files.
@@ -57,6 +58,9 @@ pub struct ProbeConfig {
     pub tie_tolerance_pct: u64,
     /// Permit a volatile filesystem (in-memory tests only).
     pub allow_volatile: bool,
+    /// Reuse of a persisted pick ([`crate::probe_cache`]); the per-start coherency check
+    /// of a reused mode always runs.
+    pub cache: ProbeCache,
 }
 
 const _: () = assert!(core::mem::size_of::<ProbeConfig>() <= 24);
@@ -71,6 +75,7 @@ impl Default for ProbeConfig {
             iterations: 64,
             tie_tolerance_pct: 15,
             allow_volatile: false,
+            cache: ProbeCache::Use,
         }
     }
 }
@@ -280,6 +285,31 @@ pub fn probe_in_dir(
         results,
         selected,
     })
+}
+
+/// The per-start **coherency check** of one (cached) mode: the same durable-write +
+/// independent read-back validation as one probe step, with [`CHECK_WARMUP`] untimed and
+/// [`CHECK_ITERATIONS`] timed 4 KiB frames, in a fresh private probe file in `dir` (an fd
+/// whose `flock` the caller holds). [`ProbeOutcome::Durable`] means every frame was written
+/// with `mode`'s durability barrier and read back intact.
+pub fn check_mode(
+    dir: BorrowedFd<'_>,
+    fs: FsKind,
+    want_nocow: bool,
+    mode: SyncMode,
+    allow_volatile: bool,
+) -> Result<ProbeOutcome> {
+    let cfg = ProbeConfig {
+        warmup: CHECK_WARMUP,
+        iterations: CHECK_ITERATIONS,
+        allow_volatile,
+        ..ProbeConfig::default()
+    };
+    check_probe_preconditions(fs, &cfg)?;
+    let total = u64::from(cfg.warmup.saturating_add(cfg.iterations)) * BLOCK as u64;
+    let file = ProbeFile::create(dir, total, want_nocow)?;
+    let mut buf = AlignedBuf::zeroed(BLOCK);
+    Ok(probe_one(&file, mode, &cfg, &mut buf))
 }
 
 /// Standalone probe: creates `dir` durably, takes the same non-blocking exclusive `flock` a

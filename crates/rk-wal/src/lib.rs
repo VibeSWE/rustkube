@@ -17,6 +17,7 @@
 //! | 6 recovery stops at the first bad frame; chain break refuses (single) / truncates (HA) | [`recovery`], [`ChainBreakPolicy`] |
 //! | 7 seal on open: never append into a recovered segment | [`WalEngine::open`] (first commit activates a fresh slot) |
 //! | 8 start-up probe, refuse volatile fs / zero iterations / no durable mode | [`probe`], [`SyncChoice::Probe`] |
+//! | (start-up cost) the probe's *timing* pick is persisted per storage identity; its *coherency* check (durable write + independent read-back) still runs on every start before a cached mode is used | [`probe_cache`], [`ProbeCache`] |
 //! | 10 exclusive `flock` before recovery; every segment syscall relative to the locked dir fd with a pinned `(dev, ino)` | [`LinuxDirectStore::open`], [`device::open_segment_at`] |
 //! | 11 recover before mutate; canonical raw-byte names, distinct inodes, exact length, no shrink | [`LinuxDirectStore::open`] / [`BlockStore::prepare_for_writes`] |
 //! | 12 durable directory creation | [`device::create_dir_durable`] |
@@ -113,6 +114,7 @@ pub mod error;
 pub mod frame;
 pub mod io;
 pub mod probe;
+pub mod probe_cache;
 pub mod recovery;
 pub mod stats;
 pub mod wal;
@@ -133,7 +135,12 @@ pub use frame::{
     max_frame_len, max_single_record_len,
 };
 pub use io::{AlignedBuf, BlockStore, Geometry, MemStore};
-pub use probe::{ProbeConfig, ProbeOutcome, ProbeReport, probe_sync_modes, select_mode};
+pub use probe::{
+    ProbeConfig, ProbeOutcome, ProbeReport, check_mode, probe_sync_modes, select_mode,
+};
+pub use probe_cache::{
+    CacheMiss, CacheOutcome, CacheWrite, CheckFailure, IdentityField, ProbeCache,
+};
 pub use recovery::{ChainBreakPolicy, RecoveryReport, SegmentInfo, SlotState, StopReason};
 pub use stats::LatencyStats;
 pub use wal::{CommitStats, SCRATCH_IDLE_ROUNDS, Wal};
