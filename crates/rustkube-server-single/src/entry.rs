@@ -526,24 +526,36 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
     if node_down && node_shutdown.as_ref().is_some_and(|ns| ns.lock().release()) {
         write_stdout("rustkube-server-single node-shutdown: released the logind delay lock\n");
     }
+    let mut ok = true;
     if let Err(e) = res {
         write_stderr(&format!("error: shutdown failed: {e}\n"));
-        return ExitCode::FAILURE;
-    }
-    if failed {
+        ok = false;
+    } else if failed {
         write_stderr("rustkube-server-single stopped after a managed runtime failure\n");
-        return ExitCode::FAILURE;
+        ok = false;
     }
-    if cause == StopCause::NodeShutdown {
-        // Stay up (stopped) until systemd stops this unit as part of the
-        // shutdown: an exit now could have `Restart=always` bring a fresh
-        // server (and runtime) up on a host that is going down.
+    // Once the host announced its shutdown, stay up (stopped) until systemd
+    // stops this unit as part of it, on the failure paths too (S-22): an
+    // exit now could have `Restart=always` bring a fresh server (and
+    // runtime) up on a host that is going down. A cancelled shutdown ends
+    // the wait (F-179): exit non-zero so systemd brings the server back.
+    if cause == StopCause::NodeShutdown || node_down {
         write_stdout(
             "rustkube-server-single stopped for the node shutdown; waiting for SIGTERM \
-             (if the shutdown was cancelled, restart this service)\n",
+             (exits so systemd restarts it if the host cancels the shutdown)\n",
         );
-        let _end = wait_after_node_shutdown(&mut run_sig, host_shutdown).await;
+        let end = wait_after_node_shutdown(&mut run_sig, host_shutdown).await;
         signal_task.abort();
+        if end == AfterNodeShutdown::Cancelled {
+            write_stderr(
+                "rustkube-server-single: the host shutdown was cancelled after the drain; \
+                 exiting so systemd restarts the server and its runtime\n",
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    if !ok {
+        return ExitCode::FAILURE;
     }
     write_stdout("rustkube-server-single stopped\n");
     ExitCode::SUCCESS
@@ -558,15 +570,21 @@ enum AfterNodeShutdown {
     Cancelled,
 }
 
-/// Waits, after the stop for a drained node shutdown, until systemd stops
-/// this unit.
+/// Waits, after the stop for a node shutdown, until systemd stops this unit
+/// or the host cancels the shutdown (`host`, F-179; a SIGTERM wins a tie).
 async fn wait_after_node_shutdown(
     run_sig: &mut rk_informer::ShutdownSignal,
     host: Option<crate::host_shutdown::HostShutdownWatch>,
 ) -> AfterNodeShutdown {
-    let _unused = host;
-    run_sig.cancelled().await;
-    AfterNodeShutdown::Signal
+    let Some(mut host) = host else {
+        run_sig.cancelled().await;
+        return AfterNodeShutdown::Signal;
+    };
+    tokio::select! {
+        biased;
+        () = run_sig.cancelled() => AfterNodeShutdown::Signal,
+        () = host.cancelled() => AfterNodeShutdown::Cancelled,
+    }
 }
 
 /// Why the server stops.
