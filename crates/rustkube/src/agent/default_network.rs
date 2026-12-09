@@ -10,7 +10,9 @@
 //! [`rustkube_server_single::node_network`] waits for this Node's
 //! `spec.podCIDR` (assigned by the control plane's node controller), writes
 //! the default conflist over it and routes every other Node's podCIDR via
-//! its InternalIP (host-gw: all nodes on one L2 segment). Until the conflist
+//! its InternalIP (host-gw: all nodes on one L2 segment; with
+//! `--pod-network-backend=vxlan|auto` through a VXLAN overlay instead,
+//! [`rustkube_server_single::pod_overlay`]). Until the conflist
 //! exists the Node reports `NetworkReady=false`. A user-supplied config
 //! always wins: then neither a config nor routes are written.
 
@@ -111,6 +113,8 @@ pub(super) fn spawn(
             masquerade: Masquerade::Cluster(policy.cluster),
             pod_network: Some(policy),
             component: "rustkube-agent",
+            backend: cfg.pod_overlay.backend,
+            vxlan: cfg.pod_overlay.vxlan.clone(),
         },
         shutdown,
     ))))
