@@ -674,7 +674,8 @@ fn apply_extra_flag(
         "--service-account-issuer" => {
             if cfg.service_account_issuers.iter().any(|v| v == value) {
                 return Some(Err(err_config(format!(
-                    "service-account-issuer {value:?} is already specified"
+                    "service-account-issuer {:?} is already specified",
+                    crate::redact::redact_value(value)
                 ))));
             }
             cfg.service_account_issuers.push(value.to_owned());

@@ -304,15 +304,22 @@ pub fn fnv1a_64_nonzero(bytes: &[u8]) -> u64 {
 pub fn parse_initial_cluster(spec: &str) -> Result<BTreeMap<NodeId, SocketAddr>, ServerError> {
     let mut out = BTreeMap::new();
     for raw in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let shown = crate::redact::redact_value(raw);
         let Some((id, addr)) = raw.split_once('=') else {
             return Err(err_config(format!(
-                "--initial-cluster entry {raw:?} is not `<id>=<host:port>`"
+                "--initial-cluster entry {shown:?} is not `<id>=<host:port>`"
             )));
         };
-        let id: NodeId =
-            id.trim().parse().ok().filter(|id| *id > 0).ok_or_else(|| {
-                err_config(format!("--initial-cluster: invalid node id in {raw:?}"))
-            })?;
+        let id: NodeId = id.trim().parse().ok().filter(|id| *id > 0).ok_or_else(|| {
+            err_config(format!("--initial-cluster: invalid node id in {shown:?}"))
+        })?;
+        // F-108: never resolve (or echo) userinfo; a peer is a bare host:port.
+        if addr.contains(['@', '/', '?']) {
+            return Err(err_config(format!(
+                "--initial-cluster entry {shown:?}: peer must be a bare host:port \
+                 (no scheme, path, or user:password@)"
+            )));
+        }
         let addr = resolve_addr(addr.trim())?;
         if out.insert(id, addr).is_some() {
             return Err(err_config(format!(

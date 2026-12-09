@@ -14,6 +14,7 @@ use rk_raft_store::ha::NodeId;
 
 use crate::error::{ServerError, err_config};
 use crate::ha_voter::{DEFAULT_CLUSTER_TOKEN, DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, MAX_VOTERS};
+use crate::redact::{redact_value, scrub};
 use crate::store::KmsConfig;
 
 /// Default `--bind-addr` (upstream `--secure-port=6443`, loopback only).
@@ -1296,7 +1297,9 @@ impl ServerConfig {
             .find(|r| r.is_empty() || r.contains(['/', ' ', '@']))
         {
             return Err(err_config(format!(
-                "--insecure-registry {bad:?} must be a bare host[:port]"
+                "--insecure-registry {:?} must be a bare host[:port] \
+                 (no scheme, path, or user:password@)",
+                redact_value(bad)
             )));
         }
         if let Some(join) = &self.agent_join {
@@ -1317,11 +1320,16 @@ impl ServerConfig {
         self.validate_wal()?;
         let mut seen_issuers: Vec<&str> = Vec::with_capacity(self.service_account_issuers.len());
         for iss in &self.service_account_issuers {
-            rk_authn::validate_service_account_issuer(iss)
-                .map_err(|e| err_config(format!("--service-account-issuer: {e}")))?;
+            rk_authn::validate_service_account_issuer(iss).map_err(|e| {
+                err_config(format!(
+                    "--service-account-issuer: {}",
+                    scrub(&e.to_string(), iss)
+                ))
+            })?;
             if seen_issuers.contains(&iss.as_str()) {
                 return Err(err_config(format!(
-                    "service-account-issuer {iss:?} is already specified"
+                    "service-account-issuer {:?} is already specified",
+                    redact_value(iss)
                 )));
             }
             seen_issuers.push(iss.as_str());
@@ -1331,8 +1339,12 @@ impl ServerConfig {
             .as_deref()
             .filter(|u| !u.is_empty())
         {
-            rk_authn::validate_jwks_uri(uri)
-                .map_err(|e| err_config(format!("--service-account-jwks-uri: {e}")))?;
+            rk_authn::validate_jwks_uri(uri).map_err(|e| {
+                err_config(format!(
+                    "--service-account-jwks-uri: {}",
+                    scrub(&e.to_string(), uri)
+                ))
+            })?;
         }
         if self.compaction.interval > rk_apiserver::MAX_COMPACTION_DURATION {
             return Err(err_config(
