@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::cli::{Command, USAGE, parse_args};
 use crate::diagnose::{self, Context, HostFacts, OutputOptions};
 #[cfg(unix)]
-use crate::managed_rt::{ManagedRuntime, READY_TIMEOUT};
+use crate::managed_rt::{CpuController, ManagedRuntime, READY_TIMEOUT};
 use crate::store_repair::{StoreDeleteKeyConfig, delete_key};
 use crate::{ControlPlaneServer, ErrorCode, ErrorKind, ServerConfig, ServerError};
 use rk_informer::ShutdownController;
@@ -94,6 +94,16 @@ async fn wait_for_signal() {
     let _ignored = tokio::signal::ctrl_c().await;
 }
 
+/// Fatal unless `--no-preflight` (the preflight's opt-out) was given.
+#[cfg(unix)]
+fn cpu_controller_policy(opts: OutputOptions) -> CpuController {
+    if opts.skip_preflight {
+        CpuController::WarnIfUnavailable
+    } else {
+        CpuController::Require
+    }
+}
+
 /// `--spawn-runtime`: spawns the server-owned `rustkube-anchor` + `rustkube-rt`
 /// and waits for OUR rt to serve `rt.sock` (cancellable by SIGINT/SIGTERM).
 /// `Ok(None)` when the runtime is supervised externally.
@@ -106,8 +116,26 @@ async fn start_managed_runtime(
     let Some(m) = cfg.managed_runtime.as_ref() else {
         return Ok(None);
     };
-    let mut rt = ManagedRuntime::spawn(cfg, m)
+    // A runtime cgroup without the `cpu` controller fails every pod with a
+    // CPU request or limit while the node looks healthy: fatal unless the
+    // host checks were skipped (`--no-preflight`), then reported once here.
+    let mut rt = ManagedRuntime::spawn_with(cfg, m, cpu_controller_policy(opts))
         .map_err(|e| report(&e, "start managed runtime", Some(cfg), opts))?;
+    if let Some(e) = rt.cpu_warning() {
+        let ctx = Context {
+            action: "start managed runtime",
+            cfg: Some(cfg),
+            facts: HostFacts::probe(),
+        };
+        let mut d = diagnose::diagnose(e, &ctx);
+        d.severity = diagnose::Severity::Warning;
+        write_stderr(&diagnose::render(
+            core::slice::from_ref(&d),
+            "start managed runtime",
+            "server",
+            opts,
+        ));
+    }
     // R4 P1-1: what crash recovery of a predecessor did (its subtree and
     // every socket-LB pin directory released).
     if let Some(recovery) = rt.recovery() {
@@ -809,5 +837,20 @@ mod tests {
         assert_eq!(runtime_exit(true, false), RuntimeExit::Stop);
         assert_eq!(runtime_exit(false, true), RuntimeExit::Stop);
         assert_eq!(runtime_exit(true, true), RuntimeExit::Stop);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cpu_controller_is_required_unless_preflight_is_skipped() {
+        let scan = |a: &[&str]| {
+            let a: Vec<String> = a.iter().map(|s| (*s).to_owned()).collect();
+            cpu_controller_policy(OutputOptions::scan(&a, None))
+        };
+        assert_eq!(scan(&["server"]), CpuController::Require);
+        assert_eq!(
+            scan(&["server", "--no-preflight"]),
+            CpuController::WarnIfUnavailable
+        );
+        assert_eq!(scan(&["--no-preflight=false"]), CpuController::Require);
     }
 }

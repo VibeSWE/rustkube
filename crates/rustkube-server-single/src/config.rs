@@ -264,7 +264,12 @@ pub struct ManagedRuntime {
     pub bin_dir: Option<PathBuf>,
     /// Shared cgroup v2 parent under which the server creates its own
     /// `rk-managed-<pid>-<nonce>` subtree for `rustkube-rt`'s pod leaves
-    /// (the parent itself and its other children are never touched).
+    /// (its other children are never touched). The server enables
+    /// `memory`, `pids` and `cpu` in its `cgroup.subtree_control`, and `cpu`
+    /// in its PARENT's when the parent does not hand `cpu` down yet (the
+    /// default parent is the cgroup root; see
+    /// `rustkube_rt::cgroup::delegate_cpu`); startup fails with
+    /// `env.cgroup-cpu-unavailable` when `cpu` cannot be enabled.
     pub cgroup_parent: PathBuf,
     /// `--stop-runtime-on-exit`: on shutdown, tear every pod down and stop
     /// the runtime (uninstall / maintenance) instead of detaching from it.
