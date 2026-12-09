@@ -2634,8 +2634,9 @@ where
     drain_wave(wave3).await?;
 
     // Wave 3a: the built-in CoreDNS add-on, created when absent on every
-    // start (`crate::coredns`; `--no-coredns` opts out).
-    if crate::coredns::enabled(config) {
+    // start (`crate::coredns`; `--no-coredns` opts out). HA: never here — the
+    // elected controller manager reconciles it on every term.
+    if crate::coredns::at_bootstrap(config) {
         crate::coredns::ensure(client, &ctx, config).await?;
     }
 

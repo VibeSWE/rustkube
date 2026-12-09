@@ -51,7 +51,7 @@ use crate::admission_sync::{
 };
 use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
-    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS,
+    AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS, CorednsAddonAuthorizer,
     DefaultServiceCidrReconcilerAuthorizer, KubernetesServiceEndpointsAuthorizer,
     KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
     USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_full,
@@ -3723,6 +3723,30 @@ where
         store,
         service_alloc,
         AuditingAuthorizer::new(KubernetesServiceEndpointsAuthorizer, Arc::clone(audit)),
+        &PodSecurityExemptions::default(),
+        crate::config::DEFAULT_EVENT_TTL,
+    ));
+    pipeline.mark_not_ready();
+    AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))
+}
+
+/// Private internal `Loopback` for the HA controller-manager term's CoreDNS
+/// add-on reconcile ([`crate::coredns::reconcile_for_term`]): authorized
+/// exclusively by [`CorednsAddonAuthorizer`] and never exposed to HTTPS or
+/// [`ServerHandle`] (callers additionally wrap it in a Lease-term fence).
+pub(crate) fn coredns_addon_loopback<S>(
+    store: &S,
+    service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
+    audit: &Arc<AuditSink>,
+) -> AuditingLoopback<S>
+where
+    S: KvStore + Clone + 'static,
+    S::Watch: 'static,
+{
+    let pipeline = Arc::new(new_pipeline(
+        store,
+        service_alloc,
+        AuditingAuthorizer::new(CorednsAddonAuthorizer, Arc::clone(audit)),
         &PodSecurityExemptions::default(),
         crate::config::DEFAULT_EVENT_TTL,
     ));
