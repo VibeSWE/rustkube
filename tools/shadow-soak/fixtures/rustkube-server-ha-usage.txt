@@ -26,7 +26,9 @@ Options:
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
   --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
                                a real runtime so pods reach the API, else 127.0.0.1:6443)
-  --advertise-host <HOST>      Host written into admin.kubeconfig server URL
+  --advertise-host <HOST>      Host written into admin.kubeconfig server URL (default: the
+                               bind IP, else 127.0.0.1; with agent join on all interfaces:
+                               the node IP, so `rustkube token create` prints a reachable URL)
   --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
   --no-metrics                 Disable dedicated metrics listener
   --node-name <NAME>           Kubernetes Node name (default: the host name with a real runtime,
