@@ -106,6 +106,10 @@ const SAR_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`CSR_ISSUE_TIMEOUT`] (it is waited on, never re-submitted, until it is
 /// issued, denied, failed or deleted).
 const SERVING_SLOW_POLL: Duration = Duration::from_secs(5);
+/// F-152: how long a serving CSR may stay pending before the agent says it
+/// waits for an admin (RustKube never auto-approves `kubelet-serving`).
+const SERVING_PENDING_HINT_AFTER: Duration = Duration::from_secs(10);
+const _: () = assert!(SERVING_PENDING_HINT_AFTER.as_secs() < CSR_ISSUE_TIMEOUT.as_secs());
 /// First retry pause after a failed serving-certificate attempt (doubling).
 const SERVING_RETRY_MIN: Duration = Duration::from_secs(1);
 /// Largest retry pause after failed serving-certificate attempts.
@@ -409,7 +413,9 @@ pub async fn await_serving_certificate<C: RkClient>(
     name: &str,
 ) -> Result<String, AgentError> {
     let ctx = enroll_ctx();
-    let fast_until = tokio::time::Instant::now() + CSR_ISSUE_TIMEOUT;
+    let started = tokio::time::Instant::now();
+    let fast_until = started + CSR_ISSUE_TIMEOUT;
+    let mut hinted = false;
     let mut error_pause = CSR_POLL_INTERVAL;
     loop {
         let got: CsrObj = match client
@@ -434,6 +440,18 @@ pub async fn await_serving_certificate<C: RkClient>(
             return String::from_utf8(cert)
                 .map_err(|e| agent_err(format!("serving CSR {name}: not UTF-8: {e}")));
         }
+        if !hinted && started.elapsed() >= SERVING_PENDING_HINT_AFTER {
+            hinted = true;
+            rustkube_server_single::log::warn(
+                "kubelet-endpoint",
+                "serving_csr_pending",
+                format!(
+                    "csr={} hint={}",
+                    rustkube_server_single::log::quote_value(name),
+                    rustkube_server_single::log::quote_value(&pending_hint(name))
+                ),
+            );
+        }
         let pause = if tokio::time::Instant::now() < fast_until {
             CSR_POLL_INTERVAL
         } else {
@@ -441,6 +459,18 @@ pub async fn await_serving_certificate<C: RkClient>(
         };
         tokio::time::sleep(pause).await;
     }
+}
+
+/// F-152: what a pending serving request blocks and the one command that
+/// unblocks it (logged once while [`await_serving_certificate`] waits).
+#[must_use]
+pub fn pending_hint(name: &str) -> String {
+    format!(
+        "serving CSR {name} waits for a cluster admin: until it is approved, kubectl logs / exec \
+         / attach / port-forward for pods on this node fail with \"error dialing backend\". \
+         Check its SANs (`kubectl get csr {name} -o yaml`), then run `kubectl certificate \
+         approve {name}`"
+    )
 }
 
 /// Why a `--bootstrap-kubeconfig` / `--kubeconfig` agent without
@@ -888,6 +918,21 @@ mod tests {
     fn ca() -> rk_authn::ClusterCa {
         rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &SystemClock)
             .expect("ca")
+    }
+
+    /// F-152: a pending serving request names what it blocks and the
+    /// exact approve command.
+    #[test]
+    fn pending_serving_csr_hint_names_the_approve_command() {
+        let h = pending_hint("node-serving-rkd-1a2b");
+        for want in [
+            "kubectl certificate approve node-serving-rkd-1a2b",
+            "kubectl get csr node-serving-rkd-1a2b -o yaml",
+            "kubectl logs / exec",
+            "error dialing backend",
+        ] {
+            assert!(h.contains(want), "{want:?} missing: {h}");
+        }
     }
 
     /// The exact-SAN / subject / EKU / key checks of an issued serving
