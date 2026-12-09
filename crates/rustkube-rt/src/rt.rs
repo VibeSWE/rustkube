@@ -449,6 +449,19 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
             "RK rt cgroup_parent path={} controllers=\"{ctl}\"",
             rt.cfg.cgroup_parent.display()
         );
+        // Reported ONCE here; pods never retry `+cpu` (a CPU-limited pod
+        // then fails with `cgroup::no_cpu_controller`).
+        if !crate::cgroup::has_controller(&ctl, "cpu") {
+            use crate::cgroup::ControlFiles as _;
+            let offered = crate::cgroup::CgroupFs
+                .read(&rt.cfg.cgroup_parent, crate::cgroup::CONTROLLERS)
+                .unwrap_or_default();
+            emit!(
+                "RK rt cgroup_cpu_unavailable path={} offered=\"{}\" effect=\"pods with a CPU request or limit fail\" fix=\"enable cpu in the parent cgroup's cgroup.subtree_control (systemd: Delegate=yes or CPUWeight= on the enclosing unit)\"",
+                rt.cfg.cgroup_parent.display(),
+                offered.trim()
+            );
+        }
     }
     rt.run_dir_fd = Some(run_dir_fd.try_clone()?);
     rt.recover(run_dir_fd.as_fd())?;
