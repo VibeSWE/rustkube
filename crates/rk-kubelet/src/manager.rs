@@ -487,6 +487,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             sweep_lock: tokio::sync::Mutex::new(()),
             image_gc_gate: tokio::sync::RwLock::new(()),
             node_shutdown: crate::node_shutdown::ShutdownGate::default(),
+            drain_cordon: crate::node_drain::CordonSlot::default(),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
             deps,
@@ -526,6 +527,50 @@ impl<E: KubeletEnv> Kubelet<E> {
     #[must_use]
     pub fn userns(&self) -> &crate::userns::UserNsManager {
         &self.shared.userns
+    }
+
+    /// Drains the node while it stays connected ([`crate::node_drain`]):
+    /// self-cordon, admission closed, pods terminated over `budget`'s
+    /// priority groups; the node stays `Ready`. Undone by [`Self::rejoin`].
+    ///
+    /// # Errors
+    ///
+    /// `budget` is off or invalid, or a host shutdown is in progress.
+    pub async fn drain(
+        &self,
+        budget: &crate::node_shutdown::NodeShutdownConfig,
+    ) -> Result<crate::node_drain::DrainReport> {
+        budget
+            .validate()
+            .map_err(|e| err(ErrorKind::Invalid, format!("drain budget: {e}")))?;
+        let groups = budget.groups();
+        if groups.is_empty() {
+            return Err(err(ErrorKind::Invalid, "drain budget: no grace period"));
+        }
+        crate::node_drain::drain(&self.shared, &groups).await
+    }
+
+    /// Ends a drain ([`crate::node_drain`]): admission reopens and the
+    /// node's own cordon is lifted (also one left by an earlier process).
+    ///
+    /// # Errors
+    ///
+    /// A host shutdown is in progress.
+    pub async fn rejoin(&self) -> Result<crate::node_drain::RejoinReport> {
+        crate::node_drain::rejoin(&self.shared).await
+    }
+
+    /// The leave in effect (a drain or a host shutdown).
+    #[must_use]
+    pub fn leave_mode(&self) -> Option<crate::node_shutdown::LeaveMode> {
+        self.shared.node_shutdown.mode()
+    }
+
+    /// The drain / rejoin cordon: `(drained, state)` of the latest intent
+    /// (`None`: this kubelet never drained or rejoined).
+    #[must_use]
+    pub fn cordon_state(&self) -> Option<(bool, crate::node_drain::CordonState)> {
+        self.shared.drain_cordon.state()
     }
 
     /// Arms graceful node shutdown ([`crate::node_shutdown`]) over `source`
@@ -1608,6 +1653,9 @@ async fn node_status_loop<E: KubeletEnv>(
     let mut stop = sh.shutdown.clone();
     let mut reporter = NodeStatusReporter::default();
     loop {
+        // A drain / rejoin cordon that could not be written yet (offline,
+        // or right after a resume before the network is back).
+        let _cordon = crate::node_drain::bounded_cordon(&sh).await;
         check_health(&sh, &health).await;
         let snap = health.snapshot();
         let in_use = sh.deps.volumes.volumes_in_use();

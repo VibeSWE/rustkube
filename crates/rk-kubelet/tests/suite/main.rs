@@ -20,6 +20,7 @@ mod containers;
 mod kubelet_status;
 mod lifecycle;
 mod network;
+mod node_drain;
 mod node_lease;
 mod node_shutdown;
 mod pod_certificate;

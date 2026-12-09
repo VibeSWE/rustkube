@@ -67,6 +67,7 @@ pub mod lifecycle;
 pub mod logind;
 pub mod manager;
 pub mod node;
+pub mod node_drain;
 pub mod node_shutdown;
 pub(crate) mod pod_worker;
 pub mod probes;
