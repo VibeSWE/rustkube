@@ -131,6 +131,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+pub mod cluster_settings;
 pub mod default_network;
 pub mod kubelet_endpoint;
 
@@ -181,11 +182,12 @@ options:
   --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin, then /usr/libexec/cni
                                   and /usr/lib/cni for the default config)
   --cluster-dns <IP>[,<IP>…]      cluster DNS Service IP(s) written into ClusterFirst pods'
-                                  resolv.conf (upstream kubelet --cluster-dns; repeatable).
-                                  Without it ClusterFirst pods fall back to the host's
-                                  resolvers and cannot resolve Service names
-  --cluster-domain <DOMAIN>       cluster DNS domain for pod search paths
-                                  (default: cluster.local)
+                                  resolv.conf (upstream kubelet --cluster-dns; repeatable;
+                                  default: the control plane's --cluster-dns, read from
+                                  kube-system/rustkube-node-config after joining; a
+                                  --kubeconfig node falls back to the host's resolvers)
+  --cluster-domain <DOMAIN>       cluster DNS domain for pod search paths (default: the
+                                  control plane's --cluster-domain, else cluster.local)
   --resolv-conf <PATH>            host resolv.conf for dnsPolicy=Default and the upstream
                                   search suffixes (default: /etc/resolv.conf; on
                                   systemd-resolved hosts /run/systemd/resolve/resolv.conf)
@@ -398,6 +400,12 @@ pub struct AgentConfig {
     pub cluster_dns: Vec<String>,
     /// Cluster DNS domain (`--cluster-domain`).
     pub cluster_domain: String,
+    /// `--cluster-domain` was given: kept over the published domain.
+    pub cluster_domain_explicit: bool,
+    /// Fill unset cluster settings from the control plane after enrollment
+    /// ([`cluster_settings`], F-124): set by the command line for a real
+    /// runtime joining a RustKube control plane (not `--kubeconfig`).
+    pub cluster_settings_from_server: bool,
     /// Host `resolv.conf` (`--resolv-conf`).
     pub resolv_conf: PathBuf,
 }
@@ -424,6 +432,8 @@ impl AgentConfig {
             lease_renew_interval: None,
             cluster_dns: Vec::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
+            cluster_domain_explicit: false,
+            cluster_settings_from_server: false,
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
         }
     }
@@ -792,9 +802,12 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     cfg.taints = f.taints;
     cfg.labels = f.labels;
     cfg.cluster_dns = f.cluster_dns;
+    cfg.cluster_domain_explicit = f.cluster_domain.is_some();
     if let Some(d) = f.cluster_domain {
         cfg.cluster_domain = d;
     }
+    cfg.cluster_settings_from_server =
+        !f.fake && !matches!(cfg.bootstrap, BootstrapSource::NodeKubeconfig(_));
     if let Some(r) = f.resolv_conf {
         cfg.resolv_conf = r;
     }
@@ -2869,7 +2882,7 @@ async fn start_proxy(
 ///
 /// # Errors
 /// Invalid configuration, bootstrap/CSR failure, or kubelet start failure.
-pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
+pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
     cfg.validate()?;
     // `renew_now`: `None` = static credential (no rotator).
     let (client, info, cert_path, renew_now) = match &cfg.bootstrap {
@@ -2882,6 +2895,19 @@ pub async fn start_agent(cfg: AgentConfig) -> Result<AgentHandle, AgentError> {
             (client, info, cfg.client_cert_path(), Some(renew_now))
         }
     };
+    if cluster_settings::needed(&cfg) {
+        let s = Box::pin(cluster_settings::fetch(&client, cluster_settings::WAIT)).await?;
+        cluster_settings::apply(&mut cfg, &s);
+        rustkube_server_single::log::info(
+            "agent",
+            "cluster_settings",
+            format!(
+                "cluster_dns={} cluster_domain={}",
+                cfg.cluster_dns.join(","),
+                cfg.cluster_domain
+            ),
+        );
+    }
     let status = Arc::new(RotationStatus::default());
     status.set(info);
     let trigger = Arc::new(Notify::new());

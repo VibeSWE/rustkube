@@ -25,6 +25,8 @@ ring = "0.17"
 rk-api-authorization.workspace = true
 rk-api-autoscaling.workspace = true
 rk-api-certificates.workspace = true
+# `ConfigMap kube-system/rustkube-node-config` (agent cluster settings, F-124).
+rk-api-core.workspace = true
 rk-api-meta.workspace = true
 rk-apiserver.workspace = true
 rk-authn.workspace = true
@@ -67,7 +69,6 @@ zeroize = "1"
 
 [dev-dependencies]
 rk-api-coordination.workspace = true
-rk-api-core.workspace = true
 rk-api-discovery.workspace = true
 # `MockClient`: the serving-CSR wait's transient-error / 404 handling.
 rk-client-api = { workspace = true, features = ["testutil"] }

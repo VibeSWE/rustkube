@@ -2639,6 +2639,10 @@ where
     if crate::coredns::at_bootstrap(config) {
         crate::coredns::ensure(client, &ctx, config).await?;
     }
+    // The settings joined workers read (`crate::node_config`, F-124).
+    if crate::node_config::at_bootstrap(config) {
+        crate::node_config::ensure(client, &ctx, config).await?;
+    }
 
     if needs_dra_pdb_migration && has_persisted_cluster_roles(store).await? {
         migrate_dra_pdb_controller_rbac(client, &ctx).await?;
