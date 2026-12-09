@@ -133,6 +133,38 @@ fn deployment_creates(hs: &[Voter]) -> usize {
         .count()
 }
 
+/// `true` once any voter's audit ring holds the add-on's successful write of
+/// `resource`/`name` (a `POST` create or the named create-on-update `PUT`),
+/// recorded after the write was acknowledged.
+///
+/// F-172: the add-on objects are created CONCURRENTLY (one task each,
+/// `coredns::ensure`), so seeing the Deployment says nothing about the
+/// ClusterRole or the Service; only their own acknowledged writes do. After
+/// one, a GET through ANY voter must see the object (linearizable read).
+fn acked_write(hs: &[Voter], resource: &str, name: &str) -> bool {
+    hs.iter().any(|h| {
+        h.audit().any(|r| {
+            matches!(r.verb.as_str(), "create" | "update")
+                && r.resource == resource
+                && r.name == name
+                && r.username == "system:rk-bootstrap"
+                && matches!(r.status_code, 200 | 201)
+        })
+    })
+}
+
+/// Waits (bounded) for [`acked_write`].
+async fn until_acked(hs: &[Voter], resource: &str, name: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !acked_write(hs, resource, name) {
+        assert!(
+            Instant::now() < deadline,
+            "{resource}/{name} write never acknowledged"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// `true` once voter `h`'s add-on reconcile looked at the Deployment.
 fn reconcile_checked(h: &Voter) -> bool {
     h.audit().any(|r| {
@@ -190,6 +222,10 @@ async fn ha_elected_controller_manager_reconciles_coredns_once_and_on_takeover()
 
     let dep = until_present(&hs[0], "", "first term").await;
     let uid = dep["metadata"]["uid"].as_str().unwrap().to_owned();
+    // F-172: each object only after its own acknowledged write; then any
+    // voter must serve it at once.
+    until_acked(&hs, "services", "kube-dns").await;
+    until_acked(&hs, "clusterroles", "system:coredns").await;
     let (code, svc) = get(&hs[1], SVC).await;
     assert_eq!(code, 200, "{svc}");
     assert_eq!(
@@ -224,6 +260,60 @@ async fn ha_elected_controller_manager_reconciles_coredns_once_and_on_takeover()
     let _repaired = until_present(&hs[0], &uid, "repair").await;
     assert_eq!(deployment_creates(&hs), 2);
 
+    for h in hs {
+        h.shutdown().await.unwrap();
+    }
+}
+
+/// F-172 repro: write A, then B (each acknowledged before the next), through
+/// one voter; a GET of B through a second voter and then of A through a third
+/// must both be served (`200`): a follower GET without `resourceVersion` is a
+/// linearizable read (ReadIndex barrier), so it never lags a write that was
+/// acknowledged before an object the client already saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ha_follower_gets_never_lag_an_earlier_acknowledged_write() {
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    let root = TempDir::new().unwrap();
+    let hs = Box::pin(boot(root.path(), false)).await;
+    let kc =
+        AdminKubeconfig::parse_yaml(&std::fs::read_to_string(hs[0].kubeconfig_path()).unwrap())
+            .unwrap();
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    for round in 0..20_usize {
+        let writer = round % 3;
+        let (x, y) = ((writer + 1) % 3, (writer + 2) % 3);
+        let names = [format!("f172-a-{round}"), format!("f172-b-{round}")];
+        for name in &names {
+            let cm = serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": name, "namespace": "default"},
+                "data": {"round": round.to_string()},
+            });
+            let (code, _, body) = https_call(
+                hs[writer].local_addr(),
+                "POST",
+                CMS,
+                &kc.ca_cert_pem,
+                creds,
+                None,
+                Some(cm.to_string().as_bytes()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 201, "round {round}: create {name}: {body}");
+        }
+        let [a, b] = &names;
+        let (code, body) = get(&hs[x], &format!("{CMS}/{b}")).await;
+        assert_eq!(code, 200, "round {round}: B via voter {}: {body}", x + 1);
+        let (code, body) = get(&hs[y], &format!("{CMS}/{a}")).await;
+        assert_eq!(
+            code,
+            200,
+            "round {round}: A via voter {} after B was seen: {body}",
+            y + 1
+        );
+    }
     for h in hs {
         h.shutdown().await.unwrap();
     }
