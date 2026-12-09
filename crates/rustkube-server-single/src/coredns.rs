@@ -1,20 +1,26 @@
 //! Built-in CoreDNS add-on: the stock objects the conformance tooling
 //! deploys (`tools/nightly-conformance/coredns.json`, the same pinned
 //! `registry.k8s.io/coredns/coredns` image as `tools/coredns-stock`),
-//! created in `kube-system` by bootstrap when absent.
+//! created in `kube-system` when absent: by startup bootstrap on a
+//! single-node server ([`at_bootstrap`]), and by the elected
+//! `kube-controller-manager` Lease holder at the start of every term on an HA
+//! control plane ([`per_leader_term`], [`reconcile_for_term`]), so exactly one
+//! voter writes it and a voter that takes over later repairs a missing one.
 //!
 //! Create-if-absent only: an object a user changed is never overwritten or
-//! "fixed"; like K3s, a deleted one comes back on the next start. Every
-//! object carries [`ADDON_LABEL`]. The `kube-dns` Service's ClusterIP is
-//! `--cluster-dns`, the Corefile's zone `--cluster-domain`. Opt out with `--no-coredns` ([`ServerConfig::coredns`]).
+//! "fixed"; like K3s, a deleted one comes back on the next start (HA: the next
+//! controller-manager term). Every object carries [`ADDON_LABEL`]. The
+//! `kube-dns` Service's ClusterIP is `--cluster-dns`, the Corefile's zone
+//! `--cluster-domain`. Opt out with `--no-coredns` ([`ServerConfig::coredns`]).
 
 use rk_api_apps::Deployment;
 use rk_api_core::{ConfigMap, Service, ServiceAccount};
 use rk_client_api::{
     ContentFormat, EncodedBody, GetOptions, NamespaceScope, RequestContext, ResourceObject,
-    RkClient,
+    RkClient, UpdateOptions,
 };
 use rk_controller_manager::Kube;
+use rk_informer::ShutdownSignal;
 use serde_json::Value;
 use tokio::task::JoinSet;
 
@@ -27,19 +33,56 @@ const MANIFEST: &str = include_str!("../../../tools/nightly-conformance/coredns.
 /// Label stamped on every add-on object.
 pub(crate) const ADDON_LABEL: (&str, &str) = ("rustkube.io/addon", "coredns");
 /// Namespaced add-on objects (`resource`, `name`) in `kube-system`; the
-/// startup-only bootstrap authorizer allows creating exactly these.
+/// startup-only bootstrap authorizer and the HA term authorizer
+/// (`authz::CorednsAddonAuthorizer`) allow creating exactly these.
 pub(crate) const NAMESPACED_OBJECTS: [(&str, &str); 4] = [
     ("serviceaccounts", "coredns"),
     ("configmaps", "coredns"),
     ("deployments", "coredns"),
     ("services", "kube-dns"),
 ];
+/// Cluster-scoped add-on RBAC objects (`resource`, `name`).
+pub(crate) const CLUSTER_OBJECTS: [(&str, &str); 2] = [
+    ("clusterroles", "system:coredns"),
+    ("clusterrolebindings", "system:coredns"),
+];
+/// Backoff bounds of [`reconcile_for_term`].
+const TERM_RETRY_INITIAL: std::time::Duration = std::time::Duration::from_millis(200);
+const TERM_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// `true` when bootstrap creates the add-on: agent and controllers on, a
-/// real runtime (not `--fake-runtime`), and no `--no-coredns`.
+/// `true` when the cluster wants the add-on: controllers on, no
+/// `--no-coredns`, and pods can run — an in-process agent on a real runtime
+/// (not `--fake-runtime`), or a control-plane-only server whose workers join
+/// later (`--ha-cluster` voters, or `--disable-agent` with agent join).
 #[must_use]
 pub(crate) fn enabled(cfg: &ServerConfig) -> bool {
-    cfg.coredns && cfg.enable_controllers && !cfg.disable_agent && cfg.runtime != RuntimeMode::Fake
+    if !cfg.coredns || !cfg.enable_controllers {
+        return false;
+    }
+    if cfg.disable_agent {
+        cfg.ha.is_some() || cfg.agent_join.is_some()
+    } else {
+        cfg.runtime != RuntimeMode::Fake
+    }
+}
+
+/// `true` when startup bootstrap creates the add-on (single-node servers).
+#[must_use]
+pub(crate) fn at_bootstrap(cfg: &ServerConfig) -> bool {
+    enabled(cfg) && cfg.ha.is_none()
+}
+
+/// `true` when the elected HA controller-manager reconciles the add-on on
+/// every term (never bootstrap, so exactly one voter writes it).
+#[must_use]
+pub(crate) fn per_leader_term(cfg: &ServerConfig) -> bool {
+    enabled(cfg) && cfg.ha.is_some()
+}
+
+/// `true` when (`resource`, `name`) is a cluster-scoped add-on object.
+#[must_use]
+pub(crate) fn is_addon_cluster_object(resource: &str, name: &str) -> bool {
+    CLUSTER_OBJECTS.contains(&(resource, name))
 }
 
 /// `true` when `(resource, name)` is a namespaced add-on object.
@@ -132,6 +175,42 @@ where
         .map_err(|e| e.with_code(ErrorCode::CorednsAddonFailed))
 }
 
+/// One controller-manager term's reconcile: [`ensure`] as `system:rk-bootstrap`
+/// through `client` (the Lease-fenced private add-on loopback), retried with
+/// backoff until it succeeds once or `shutdown` (the term ends) fires.
+/// Returns `true` once every object exists.
+pub(crate) async fn reconcile_for_term<C>(
+    client: C,
+    cfg: ServerConfig,
+    mut shutdown: ShutdownSignal,
+) -> bool
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let ctx = RequestContext::new(crate::authz::bootstrap_identity());
+    let mut backoff = TERM_RETRY_INITIAL;
+    while !shutdown.is_triggered() {
+        let res = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return false,
+            r = Box::pin(ensure(&client, &ctx, &cfg)) => r,
+        };
+        match res {
+            Ok(()) => {
+                crate::log::info("coredns-addon", "reconciled", "kube-system/coredns");
+                return true;
+            }
+            Err(e) => crate::log::warn("coredns-addon", "reconcile_failed", e.to_string()),
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return false,
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(TERM_RETRY_MAX);
+    }
+    false
+}
+
 async fn create<C: RkClient>(c: &C, ctx: &RequestContext, item: &Item) -> Result<(), ServerError> {
     let label = format!("{}/{}", item.kind, item.name);
     match item.kind.as_str() {
@@ -171,8 +250,36 @@ async fn create_decoded<C: RkClient, T: ResourceObject>(
         .await
     {
         Ok(_) => Ok(()),
-        Err(e) if e.is_not_found() => create_if_absent(c, ctx, &obj, label).await,
+        Err(e) if e.is_not_found() && T::is_namespaced() => {
+            create_if_absent(c, ctx, &obj, label).await
+        }
+        Err(e) if e.is_not_found() => put_create(c, ctx, obj, label).await,
         Err(e) => Err(addon_err(format!("get {label}: {e}"))),
+    }
+}
+
+/// `resourceVersion` no stored object can carry: a create-on-update `PUT`
+/// ignores it, an update of an existing object answers `409`.
+const UNREACHABLE_RV: u64 = u64::MAX;
+
+/// Creates a cluster-scoped RBAC object (`system:coredns`) by a named
+/// create-on-update `PUT`, so every authorization check (`update`, `create`,
+/// and the `escalate` / `bind` shortcut) carries its exact name — a
+/// collection `POST` authorizes `create` and `escalate` with an empty name
+/// (upstream `RequestInfo.Name`). The body's [`UNREACHABLE_RV`] makes an
+/// object that appeared since the `GET` (e.g. a user's) a `409`, left exactly
+/// as it is.
+pub(crate) async fn put_create<C: RkClient, T: ResourceObject>(
+    c: &C,
+    ctx: &RequestContext,
+    mut obj: T,
+    label: &str,
+) -> Result<(), ServerError> {
+    obj.metadata_mut().resource_version = UNREACHABLE_RV.to_string();
+    match c.update_typed(ctx, &obj, &UpdateOptions::default()).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.is_conflict() || e.is_already_exists() => Ok(()),
+        Err(e) => Err(addon_err(format!("create {label}: {e}"))),
     }
 }
 
@@ -215,6 +322,13 @@ mod tests {
                 "{}",
                 i.kind
             );
+            if let Some(res) = match i.kind.as_str() {
+                "ClusterRole" => Some("clusterroles"),
+                "ClusterRoleBinding" => Some("clusterrolebindings"),
+                _ => None,
+            } {
+                assert!(is_addon_cluster_object(res, &i.name), "{res}/{}", i.name);
+            }
             if v["metadata"]["namespace"] == "kube-system" {
                 let res = match i.kind.as_str() {
                     "ServiceAccount" => "serviceaccounts",
@@ -341,19 +455,206 @@ mod tests {
     }
 
     #[test]
-    fn enabled_needs_agent_controllers_real_runtime_and_no_opt_out() {
+    fn enabled_needs_controllers_no_opt_out_and_a_way_to_run_pods() {
+        use crate::config::{AgentJoin, HaClusterConfig};
+
+        // Single node: the in-process agent on a real runtime, at bootstrap.
         let mut cfg = ServerConfig::new("/var/lib/rustkube");
-        assert!(enabled(&cfg));
+        assert!(enabled(&cfg) && at_bootstrap(&cfg) && !per_leader_term(&cfg));
         cfg.coredns = false;
         assert!(!enabled(&cfg));
         cfg.coredns = true;
-        cfg.disable_agent = true;
-        assert!(!enabled(&cfg));
-        cfg.disable_agent = false;
         cfg.enable_controllers = false;
         assert!(!enabled(&cfg));
         cfg.enable_controllers = true;
         cfg.runtime = RuntimeMode::Fake;
+        assert!(!enabled(&cfg), "--fake-runtime single node stays off");
+        // Control plane only: off without workers, on once workers can join.
+        cfg.disable_agent = true;
         assert!(!enabled(&cfg));
+        cfg.agent_join = Some(AgentJoin::default());
+        assert!(enabled(&cfg) && at_bootstrap(&cfg) && !per_leader_term(&cfg));
+        cfg.agent_join = None;
+        // HA voters (always `--disable-agent`): the elected controller
+        // manager reconciles it, never bootstrap; the voters' own runtime
+        // setting is irrelevant.
+        cfg.ha = Some(HaClusterConfig::default());
+        assert!(enabled(&cfg) && per_leader_term(&cfg) && !at_bootstrap(&cfg));
+        cfg.coredns = false;
+        assert!(
+            !enabled(&cfg) && !per_leader_term(&cfg),
+            "--no-coredns opts out"
+        );
+        cfg.coredns = true;
+        cfg.enable_controllers = false;
+        assert!(!per_leader_term(&cfg));
+    }
+
+    fn mem_store() -> rk_raft_store::RaftStore {
+        let geo = rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        rk_raft_store::RaftStore::open(
+            rk_wal::MemStore::new(geo).unwrap(),
+            rk_raft_store::MemCheckpointStore::default(),
+            rk_raft_store::RaftConfig::default(),
+        )
+        .unwrap()
+        .0
+    }
+
+    /// The term reconcile succeeds through a pipeline authorized ONLY by
+    /// [`crate::authz::CorednsAddonAuthorizer`] (RBAC included: named PUT +
+    /// `escalate` / `bind`), creates each object once, and a later term
+    /// leaves them as they are.
+    #[tokio::test]
+    async fn term_reconcile_creates_once_through_the_scoped_authorizer() {
+        use std::sync::Arc;
+
+        use rk_api_core::Namespace;
+        use rk_client_api::{CreateOptions, Identity};
+        use rk_informer::ShutdownController;
+
+        use crate::bootstrap::ClusterRoleObj;
+
+        let store = mem_store();
+        let admin = rk_apiserver::LoopbackClient::new(Arc::new(rk_apiserver::ApiPipeline::new(
+            store.clone(),
+        )));
+        let actx = RequestContext::new(Identity::apiserver());
+        let mut ns = Namespace::default();
+        "kube-system".clone_into(&mut ns.metadata.name);
+        admin
+            .create_typed(&actx, &Kube::new(ns), &CreateOptions::default())
+            .await
+            .unwrap();
+        let scoped = rk_apiserver::LoopbackClient::new(Arc::new(
+            rk_apiserver::ApiPipeline::new(store)
+                .with_authorizer(crate::authz::CorednsAddonAuthorizer),
+        ));
+        let cfg = ServerConfig::new("/var/lib/rustkube");
+        let ctl = ShutdownController::new();
+        assert!(reconcile_for_term(scoped.clone(), cfg.clone(), ctl.signal()).await);
+
+        let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
+        let opts = GetOptions::default();
+        let dep = admin
+            .get_typed::<Kube<Deployment>>(&actx, ks(), "coredns", &opts)
+            .await
+            .unwrap();
+        let svc = admin
+            .get_typed::<Kube<Service>>(&actx, ks(), "kube-dns", &opts)
+            .await
+            .unwrap();
+        assert_eq!(svc.0.spec.cluster_ip, cfg.cluster_dns_ip().to_string());
+        let cr = admin
+            .get_typed::<ClusterRoleObj>(&actx, NamespaceScope::Cluster, "system:coredns", &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            cr.0.metadata
+                .labels
+                .clone()
+                .unwrap_or_default()
+                .get(ADDON_LABEL.0)
+                .map(String::as_str),
+            Some(ADDON_LABEL.1)
+        );
+
+        // A later term (failover): every object present, nothing re-created.
+        assert!(reconcile_for_term(scoped, cfg, ctl.signal()).await);
+        let dep2 = admin
+            .get_typed::<Kube<Deployment>>(&actx, ks(), "coredns", &opts)
+            .await
+            .unwrap();
+        assert_eq!(dep2.0.metadata.uid, dep.0.metadata.uid);
+        assert_eq!(
+            dep2.0.metadata.resource_version,
+            dep.0.metadata.resource_version
+        );
+        let cr2 = admin
+            .get_typed::<ClusterRoleObj>(&actx, NamespaceScope::Cluster, "system:coredns", &opts)
+            .await
+            .unwrap();
+        assert_eq!(
+            cr2.0.metadata.resource_version,
+            cr.0.metadata.resource_version
+        );
+    }
+
+    /// A term that ended before the reconcile writes nothing.
+    #[tokio::test]
+    async fn term_reconcile_stops_with_the_term() {
+        use std::sync::Arc;
+
+        use rk_client_api::Identity;
+        use rk_informer::ShutdownController;
+
+        let store = mem_store();
+        let client =
+            rk_apiserver::LoopbackClient::new(Arc::new(rk_apiserver::ApiPipeline::new(store)));
+        let ctl = ShutdownController::new();
+        let sig = ctl.signal();
+        ctl.shutdown();
+        let cfg = ServerConfig::new("/var/lib/rustkube");
+        assert!(!reconcile_for_term(client.clone(), cfg, sig).await);
+        let ctx = RequestContext::new(Identity::apiserver());
+        let got = client
+            .get_typed::<Kube<Deployment>>(
+                &ctx,
+                NamespaceScope::Namespaced("kube-system".to_owned()),
+                "coredns",
+                &GetOptions::default(),
+            )
+            .await;
+        assert!(got.is_err_and(|e| e.is_not_found()));
+    }
+
+    /// The named `PUT` create never overwrites an object that exists by then
+    /// (a user's, created after the add-on's `GET`).
+    #[tokio::test]
+    async fn put_create_leaves_an_existing_role_alone() {
+        use std::sync::Arc;
+
+        use rk_client_api::{CreateOptions, Identity};
+
+        use crate::bootstrap::ClusterRoleObj;
+
+        let client = rk_apiserver::LoopbackClient::new(Arc::new(rk_apiserver::ApiPipeline::new(
+            mem_store(),
+        )));
+        let ctx = RequestContext::new(Identity::apiserver());
+        let cfg = ServerConfig::new("/var/lib/rustkube");
+        let stock = items(&cfg)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.kind == "ClusterRole")
+            .unwrap();
+        let stock = decode::<ClusterRoleObj>(&stock).unwrap();
+        let mut user = stock.clone();
+        user.0.rules = Some(Vec::new());
+        user.0.metadata.labels = None;
+        let user = client
+            .create_typed(&ctx, &user, &CreateOptions::default())
+            .await
+            .unwrap();
+        put_create(&client, &ctx, stock, "ClusterRole/system:coredns")
+            .await
+            .unwrap();
+        let now = client
+            .get_typed::<ClusterRoleObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                "system:coredns",
+                &GetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            now.0.metadata.resource_version,
+            user.0.metadata.resource_version
+        );
+        assert!(now.0.rules.unwrap_or_default().is_empty());
     }
 }

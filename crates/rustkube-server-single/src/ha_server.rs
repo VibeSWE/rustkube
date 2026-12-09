@@ -17,7 +17,8 @@
 //! reconciliation already in flight when the term is revoked can never commit.
 //! On every controller-manager term (bootstrap or takeover) the holder
 //! re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
-//! its own apiserver listener.
+//! its own apiserver listener and creates any missing CoreDNS add-on object
+//! (`crate::coredns::reconcile_for_term`).
 //!
 //! Both electors campaign ONLY while this voter is the Raft leader
 //! (`campaign_while_raft_leader`): voters forward follower writes to the
@@ -74,7 +75,7 @@ use crate::controllers::{
 use crate::error::{ServerError, err_cancelled, err_config, err_storage};
 use crate::lease_fence::LeaseFencedClient;
 use crate::server::{
-    ComponentHealthTracker, ComponentTaskGuard, ENDPOINTSLICE_WORKERS,
+    ComponentHealthTracker, ComponentTaskGuard, ENDPOINTSLICE_WORKERS, coredns_addon_loopback,
     default_service_cidr_reconciler_loopback, kubernetes_service_endpoints_loopback,
     run_flowcontrol, runs_standalone_endpointslice, start_core_controllers,
 };
@@ -643,6 +644,8 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     let cm_args = Arc::new(ControllerTermArgs {
         endpoints_loopback: kubernetes_service_endpoints_loopback(&store, service_alloc, &audit),
         cidr_loopback: default_service_cidr_reconciler_loopback(&store, &audit),
+        coredns_loopback: crate::coredns::per_leader_term(&config)
+            .then(|| coredns_addon_loopback(&store, service_alloc, &audit)),
         pipeline: Arc::clone(&pipeline),
         config,
         store,
@@ -763,6 +766,10 @@ struct ControllerTermArgs {
     /// Private loopback authorized ONLY for `ServiceCIDR/kubernetes`
     /// (see `DefaultServiceCidrReconcilerAuthorizer`).
     cidr_loopback: AuditingLoopback<ServerStore>,
+    /// Private loopback authorized ONLY for the CoreDNS add-on objects (see
+    /// `CorednsAddonAuthorizer`); `None` unless
+    /// [`crate::coredns::per_leader_term`].
+    coredns_loopback: Option<AuditingLoopback<ServerStore>>,
     component_health: Arc<ComponentHealthTracker>,
     root_ca_pem: String,
     csr_ca: Option<Arc<ClusterCa>>,
@@ -847,6 +854,22 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         args.config.default_service_cidrs(),
         term_sig.clone(),
     ));
+
+    // The cluster DNS add-on, created when absent by exactly one voter (the
+    // Lease holder) and repaired by whichever voter takes over (F-104).
+    if let Some(lb) = &args.coredns_loopback {
+        let client = LeaseFencedClient::new(
+            lb.clone(),
+            term.clone(),
+            LEASE_NAMESPACE,
+            CONTROLLER_MANAGER_LEASE_NAME,
+        );
+        let cfg = args.config.clone();
+        let sig = term_sig.clone();
+        term_tasks.spawn(async move {
+            let _done = Box::pin(crate::coredns::reconcile_for_term(client, cfg, sig)).await;
+        });
+    }
 
     // Default ServiceAccount controller.
     term_tasks.spawn(run_default_sa_controller(

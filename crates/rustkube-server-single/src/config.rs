@@ -513,7 +513,8 @@ pub struct ServerConfig {
     /// `RootCaPublisher`, `GarbageCollector`) in-process.
     pub enable_controllers: bool,
     /// Create the built-in CoreDNS add-on (`crate::coredns`) when absent
-    /// (`--no-coredns` clears it; needs the agent and the controllers).
+    /// (`--no-coredns` clears it; needs the controllers and either the
+    /// in-process agent or joining workers: HA voters / agent join).
     pub coredns: bool,
     /// Transport the in-process HPA controller reads the metrics APIs
     /// through (`None`: authenticated mTLS HTTPS against the server's own
