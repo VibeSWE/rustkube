@@ -102,7 +102,12 @@ pub(super) fn spawn(
             data_dir: cfg.data_dir.clone(),
             write_conflist: true,
             routes: true,
-            masquerade: Masquerade::NodePodCidrs,
+            // The published cluster range when known (F-126): a Node object
+            // cannot widen or narrow what is masqueraded.
+            masquerade: cfg
+                .pod_network
+                .map_or(Masquerade::NodePodCidrs, |p| Masquerade::Cluster(p.cluster)),
+            pod_network: cfg.pod_network,
             component: "rustkube-agent",
         },
         shutdown,

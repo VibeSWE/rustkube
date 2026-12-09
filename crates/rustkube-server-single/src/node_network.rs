@@ -27,6 +27,16 @@
 //! control plane reaches worker pods (webhooks, aggregated APIs, `kubectl
 //! port-forward` targets), with the same on-link check (logged, no Event).
 //!
+//! Every podCIDR is checked against the trusted pod network policy
+//! ([`NodeNetworkConfig::pod_network`]: the server's `--pod-cidr` /
+//! `--node-cidr-mask-size`, or what a worker reads from
+//! `kube-system/rustkube-node-config`) before anything is programmed
+//! (F-126): a peer range that is not exactly one node block inside the
+//! cluster pod network, or that overlaps another valid peer's (ambiguous
+//! owner), gets no route; this node's own range outside the cluster network
+//! gets no conflist; the masquerade rule covers the cluster range only. A
+//! Node object therefore cannot steer routes to unrelated traffic.
+//!
 //! A user-supplied CNI config always wins: then this never runs (no config,
 //! no routes).
 
@@ -45,7 +55,7 @@ use rk_kubelet::api::NodeObj;
 use crate::config::{Ipv4Cidr, ServerConfig};
 use crate::default_cni::{WriteOutcome, conf_dir, render, write_owned};
 use crate::log;
-use crate::node_ipam::{parse_pod_cidr, post_node_event};
+use crate::node_ipam::{NodeCidrPolicy, parse_pod_cidr, post_node_event};
 
 /// `rtm_protocol` of the routes this module owns (`ip route ... proto 82`;
 /// unused by the well-known routing daemons of `/etc/iproute2/rt_protos`).
@@ -204,11 +214,20 @@ pub struct GatewayRoute {
 pub fn desired_routes(
     own: &str,
     own_cidr: Option<Ipv4Cidr>,
+    policy: Option<NodeCidrPolicy>,
     peers: &[PeerNode],
     routes: &[HostRoute],
 ) -> (Vec<GatewayRoute>, Vec<(String, String)>) {
     let mut want = Vec::new();
     let mut problems = Vec::new();
+    // Every other peer's valid range: two peers claiming overlapping ranges
+    // are both refused (no unambiguous owner).
+    let claimed: Vec<(&str, Ipv4Cidr)> = peers
+        .iter()
+        .filter(|p| p.name != own)
+        .filter_map(|p| Some((p.name.as_str(), parse_pod_cidr(&p.pod_cidr)?)))
+        .filter(|(_, c)| outside_policy(*c, policy).is_none())
+        .collect();
     for p in peers {
         if p.name == own || p.pod_cidr.is_empty() {
             continue;
@@ -224,6 +243,27 @@ pub fn desired_routes(
             ));
             continue;
         };
+        if let Some(why) = outside_policy(cidr, policy) {
+            problems.push((
+                p.name.clone(),
+                format!("peer node {} spec.podCIDR {cidr} {why}: not routed", p.name),
+            ));
+            continue;
+        }
+        if let Some((other, _)) = claimed
+            .iter()
+            .find(|(n, o)| *n != p.name && (o.contains_cidr(cidr) || cidr.contains_cidr(*o)))
+        {
+            problems.push((
+                p.name.clone(),
+                format!(
+                    "peer node {} spec.podCIDR {cidr} overlaps peer node {other}'s: ambiguous \
+                     owner, not routed",
+                    p.name
+                ),
+            ));
+            continue;
+        }
         if own_cidr.is_some_and(|o| o.contains_cidr(cidr) || cidr.contains_cidr(o)) {
             problems.push((
                 p.name.clone(),
@@ -273,6 +313,22 @@ pub fn desired_routes(
     }
     want.sort_unstable();
     (want, problems)
+}
+
+/// Why `cidr` is not a node block of `policy` (`None`: it is, or no policy
+/// is known).
+fn outside_policy(cidr: Ipv4Cidr, policy: Option<NodeCidrPolicy>) -> Option<String> {
+    let p = policy?;
+    if !p.cluster.contains_cidr(cidr) {
+        Some(format!("is outside the cluster pod network {}", p.cluster))
+    } else if cidr.prefix != p.mask {
+        Some(format!(
+            "is not one /{} node block of the cluster pod network {}",
+            p.mask, p.cluster
+        ))
+    } else {
+        None
+    }
 }
 
 /// Kernel changes that make the owned routes equal `desired`.
@@ -355,6 +411,7 @@ pub fn route_only_config(cfg: &ServerConfig) -> NodeNetworkConfig {
         write_conflist: false,
         routes: true,
         masquerade: Masquerade::Off,
+        pod_network: cfg.node_cidr_policy().ok(),
         component: "rustkube-server",
     }
 }
@@ -374,6 +431,10 @@ pub struct NodeNetworkConfig {
     pub routes: bool,
     /// Keep the pod egress masquerade rule ([`crate::pod_masq`]).
     pub masquerade: Masquerade,
+    /// The trusted pod network policy every podCIDR must fit (`None`:
+    /// unknown, e.g. a `--kubeconfig` worker of another control plane; then
+    /// only overlaps are refused).
+    pub pod_network: Option<NodeCidrPolicy>,
     /// Event source component.
     pub component: &'static str,
 }
@@ -403,7 +464,8 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
     let mut out = Applied::default();
     let own = parse_pod_cidr(own_cidr);
     // Masquerade first: pods started over a new conflist need it.
-    let ranges = masquerade_ranges(cfg.masquerade, peers);
+    let cluster = cfg.pod_network.map(|p| p.cluster);
+    let ranges = masquerade_ranges(cfg.masquerade, cluster, peers);
     if !ranges.is_empty() {
         if let Err(e) = crate::pod_masq::ensure(&ranges) {
             out.errors.push(e);
@@ -411,6 +473,10 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
     }
     if cfg.write_conflist && !own_cidr.is_empty() {
         out.conflist = Some(match own {
+            Some(o) if cluster.is_some_and(|c| !c.contains_cidr(o)) => Err(format!(
+                "spec.podCIDR {o} is outside the cluster pod network {}: no default CNI config",
+                cluster.map(|c| c.to_string()).unwrap_or_default()
+            )),
             Some(_) => write_owned(&conf_dir(&cfg.data_dir), &render(&cfg.data_dir, own_cidr))
                 .map_err(|e| e.to_string()),
             None => Err(format!(
@@ -429,7 +495,7 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
             return out;
         }
     };
-    let (want, problems) = desired_routes(&cfg.node_name, own, peers, &routes);
+    let (want, problems) = desired_routes(&cfg.node_name, own, cfg.pod_network, peers, &routes);
     out.problems = problems;
     let diff = diff_routes(&want, &routes, RTPROT_RUSTKUBE);
     for (d, gw) in &diff.foreign {
@@ -464,15 +530,21 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
     out
 }
 
-/// The pod ranges [`crate::pod_masq`] covers (empty: nothing to install).
+/// The pod ranges [`crate::pod_masq`] covers (empty: nothing to install);
+/// Node podCIDRs outside a known `cluster` range are never included.
 #[must_use]
-pub fn masquerade_ranges(m: Masquerade, peers: &[PeerNode]) -> Vec<Ipv4Cidr> {
+pub fn masquerade_ranges(
+    m: Masquerade,
+    cluster: Option<Ipv4Cidr>,
+    peers: &[PeerNode],
+) -> Vec<Ipv4Cidr> {
     match m {
         Masquerade::Off => Vec::new(),
         Masquerade::Cluster(c) => vec![c],
         Masquerade::NodePodCidrs => peers
             .iter()
             .filter_map(|p| parse_pod_cidr(&p.pod_cidr))
+            .filter(|c| cluster.is_none_or(|k| k.contains_cidr(*c)))
             .collect(),
     }
 }
@@ -820,7 +892,7 @@ mod tests {
             peer("v6", "fd00::/64", Some("192.0.2.13")),
             peer("overlap", "10.244.0.0/16", Some("192.0.2.14")),
         ];
-        let (want, problems) = desired_routes("me", own, &peers, &host());
+        let (want, problems) = desired_routes("me", own, Some(policy()), &peers, &host());
         assert_eq!(
             want,
             vec![
@@ -861,7 +933,7 @@ mod tests {
             peer("pending", "", Some("192.0.2.13")),
         ];
         let rt = host();
-        let (want, problems) = desired_routes("", None, &peers, &rt);
+        let (want, problems) = desired_routes("", None, Some(policy()), &peers, &rt);
         let gw = |dst: &str, via: &str| GatewayRoute {
             dst: ip(dst),
             dst_len: 24,
@@ -908,7 +980,7 @@ mod tests {
             "10.244.1.0/24",
             Some("192.0.2.11"),
         ));
-        let (want, _) = desired_routes("", None, &peers[..1], &installed);
+        let (want, _) = desired_routes("", None, Some(policy()), &peers[..1], &installed);
         let d = diff_routes(&want, &installed, RTPROT_RUSTKUBE);
         assert!(d.install.is_empty(), "{d:?}");
         assert_eq!(d.remove, vec![(ip("10.244.1.0"), 24)]);
@@ -921,18 +993,77 @@ mod tests {
             peer("b", "", Some("192.0.2.12")),
             peer("c", "10.244.2.0/24", None),
         ];
-        assert!(masquerade_ranges(Masquerade::Off, &peers).is_empty());
+        assert!(masquerade_ranges(Masquerade::Off, None, &peers).is_empty());
         let cluster = parse_pod_cidr("10.244.0.0/16").unwrap();
         assert_eq!(
-            masquerade_ranges(Masquerade::Cluster(cluster), &peers),
+            masquerade_ranges(Masquerade::Cluster(cluster), None, &peers),
             vec![cluster]
         );
         assert_eq!(
-            masquerade_ranges(Masquerade::NodePodCidrs, &peers),
+            masquerade_ranges(Masquerade::NodePodCidrs, None, &peers),
             vec![
                 parse_pod_cidr("10.244.0.0/24").unwrap(),
                 parse_pod_cidr("10.244.2.0/24").unwrap()
             ]
+        );
+        // A Node range outside a known cluster network is never covered.
+        let mut rogue = peers.to_vec();
+        rogue.push(peer("rogue", "0.0.0.0/0", Some("192.0.2.13")));
+        assert_eq!(
+            masquerade_ranges(Masquerade::NodePodCidrs, Some(cluster), &rogue),
+            vec![
+                parse_pod_cidr("10.244.0.0/24").unwrap(),
+                parse_pod_cidr("10.244.2.0/24").unwrap()
+            ]
+        );
+    }
+
+    fn policy() -> NodeCidrPolicy {
+        NodeCidrPolicy::new(parse_pod_cidr("10.244.0.0/16").unwrap(), 24).unwrap()
+    }
+
+    #[test]
+    fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
+        let peers = [
+            peer("a", "10.244.1.0/24", Some("192.0.2.11")),
+            peer("outside", "198.51.100.0/24", Some("192.0.2.12")),
+            peer("default", "0.0.0.0/0", Some("192.0.2.13")),
+            peer("wide", "10.244.0.0/16", Some("192.0.2.14")),
+            peer("dup1", "10.244.7.0/24", Some("192.0.2.15")),
+            peer("dup2", "10.244.7.0/24", Some("192.0.2.16")),
+        ];
+        let (want, problems) = desired_routes("", None, Some(policy()), &peers, &host());
+        assert_eq!(
+            want,
+            vec![GatewayRoute {
+                dst: ip("10.244.1.0"),
+                dst_len: 24,
+                via: ip("192.0.2.11")
+            }]
+        );
+        let flagged: BTreeMap<&str, &str> = problems
+            .iter()
+            .map(|(p, m)| (p.as_str(), m.as_str()))
+            .collect();
+        assert_eq!(
+            flagged.keys().copied().collect::<Vec<_>>(),
+            ["default", "dup1", "dup2", "outside", "wide"]
+        );
+        assert!(flagged["outside"].contains("outside the cluster pod network 10.244.0.0/16"));
+        assert!(flagged["default"].contains("outside the cluster pod network"));
+        assert!(flagged["wide"].contains("not one /24 node block"));
+        assert!(flagged["dup1"].contains("overlaps peer node dup2's"));
+        assert!(flagged["dup2"].contains("overlaps peer node dup1's"));
+
+        // Without a known policy only overlaps are refused: the wide range
+        // makes every block inside it ambiguous (fail closed).
+        let (want, problems) = desired_routes("", None, None, &peers, &host());
+        assert!(want.is_empty(), "{want:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|(p, m)| p == "a" && m.contains("ambiguous owner")),
+            "{problems:?}"
         );
     }
 
