@@ -163,10 +163,11 @@ fn prepare_lease_entries(
     let mut sorted: Vec<ExportLease> = leases.to_vec();
     sorted.sort_by_key(|l| l.id);
     for pair in sorted.windows(2) {
-        if let (Some(a), Some(b)) = (pair.first(), pair.get(1))
-            && a.id == b.id
-        {
-            return Err(encode_err(format!("duplicate lease ID {}", a.id)));
+        // Nested, not a let-chain: let-chains need Rust 1.88 and the MSRV is 1.85.
+        if let (Some(a), Some(b)) = (pair.first(), pair.get(1)) {
+            if a.id == b.id {
+                return Err(encode_err(format!("duplicate lease ID {}", a.id)));
+            }
         }
     }
     if let Some(l) = sorted.iter().find(|l| l.id <= 0 || l.ttl_secs <= 0) {
@@ -492,13 +493,14 @@ fn prepare_key_entries(kvs: &[ExportKv], head_rev: u64) -> Result<(Vec<LeafEntry
     let mut unique_keys: Vec<&[u8]> = ordered.iter().map(|kv| kv.key.as_slice()).collect();
     unique_keys.sort_unstable();
     for pair in unique_keys.windows(2) {
-        if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1))
-            && a == b
-        {
-            return Err(encode_err(format!(
-                "duplicate storage key `{}` in export plan",
-                String::from_utf8_lossy(a)
-            )));
+        // Nested, not a let-chain (MSRV 1.85).
+        if let (Some(&a), Some(&b)) = (pair.first(), pair.get(1)) {
+            if a == b {
+                return Err(encode_err(format!(
+                    "duplicate storage key `{}` in export plan",
+                    String::from_utf8_lossy(a)
+                )));
+            }
         }
     }
 
