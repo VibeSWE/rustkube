@@ -2639,9 +2639,10 @@ where
     if crate::coredns::at_bootstrap(config) {
         crate::coredns::ensure(client, &ctx, config).await?;
     }
-    // The settings joined workers read (`crate::node_config`, F-124).
+    // The settings joined workers read (`crate::node_config`, F-124), with
+    // DNS values the add-on serves (F-164).
     if crate::node_config::at_bootstrap(config) {
-        crate::node_config::ensure(client, &ctx, config).await?;
+        crate::coredns::publish_node_config(client, &ctx, config).await?;
     }
 
     if needs_dra_pdb_migration && has_persisted_cluster_roles(store).await? {
