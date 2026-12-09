@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use rk_raft_store::codec::{EntryKind, PutEntry};
+use rk_raft_store::ha::identity::{VoterIdentity, write_voter_identity};
 use rk_raft_store::ha::lineage;
 use rk_raft_store::ha::log::HaEntry;
 use rk_raft_store::ha::node::{HardState, LogMark, PersistJob};
@@ -82,7 +83,14 @@ fn wal_cfg(data_dir: &Path) -> LinuxStoreConfig {
 
 /// Writes one stopped HA voter: `entries` in one group commit whose hard state carries
 /// commit index `commit`, after the hard-state sidecar (and mark file) with `lineage_id`.
-pub(crate) fn write_voter(data_dir: &Path, entries: &[HaEntry], commit: u64, lineage_id: u64) {
+/// Writes voter `node`'s store (and, like the server, its F-100 member identity).
+pub(crate) fn write_voter(
+    data_dir: &Path,
+    node: u64,
+    entries: &[HaEntry],
+    commit: u64,
+    lineage_id: u64,
+) {
     let ha = data_dir.join("ha");
     fs::create_dir_all(ha.join("wal")).unwrap();
     fs::create_dir_all(ha.join("checkpoints")).unwrap();
@@ -117,6 +125,11 @@ pub(crate) fn write_voter(data_dir: &Path, entries: &[HaEntry], commit: u64, lin
         watermark,
     };
     assert!(writer.persist(&job, &mut ckpts).is_ok(), "persist HA job");
+    let id = VoterIdentity {
+        node_id: node,
+        cluster_id: CLUSTER,
+    };
+    write_voter_identity(&ha, &id).unwrap();
 }
 
 /// Three stopped voters under `root/n{1,2,3}` that committed `keys` pods and the marker:
@@ -126,9 +139,15 @@ pub(crate) fn three_voters(root: &Path, keys: u64) -> Vec<PathBuf> {
     let log = cluster_log(keys);
     let last = keys + 2;
     let dirs: Vec<PathBuf> = (1..=3).map(|i| root.join(format!("n{i}"))).collect();
-    write_voter(&dirs[0], &log, last, cluster_lineage());
-    write_voter(&dirs[1], &log, last - 1, cluster_lineage());
-    write_voter(&dirs[2], &log[..log.len() - 1], last - 2, cluster_lineage());
+    write_voter(&dirs[0], 1, &log, last, cluster_lineage());
+    write_voter(&dirs[1], 2, &log, last - 1, cluster_lineage());
+    write_voter(
+        &dirs[2],
+        3,
+        &log[..log.len() - 1],
+        last - 2,
+        cluster_lineage(),
+    );
     dirs
 }
 

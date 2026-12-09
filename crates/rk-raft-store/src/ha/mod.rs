@@ -43,6 +43,7 @@ pub mod driver;
 // Durability ledger + watermark-batching safety argument (docs + ignored crash tests).
 mod durability;
 pub(crate) mod fwd;
+pub mod identity;
 pub mod lineage;
 pub mod log;
 pub mod msg;
