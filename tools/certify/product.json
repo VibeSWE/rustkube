@@ -1,0 +1,13 @@
+{
+  "comment": "PRODUCT.yaml fields for the cncf/k8s-conformance submission (tools/certify/certify.py). version comes from --product-version at run time. vendor must be the party with a signed CNCF Certified Kubernetes participation form on file, and contact_email_address the address CNCF should use: both stay empty until the owner fills them in, which keeps verdict.json ready_to_submit false. conformance_specs is the [Conformance] spec count of the pinned upstream release (v1.37.3: 462); a certified run must pass exactly that many.",
+  "vendor": "",
+  "name": "RustKube",
+  "website_url": "https://github.com/VibeSWE/rustkube",
+  "documentation_url": "https://github.com/VibeSWE/rustkube#readme",
+  "type": "distribution",
+  "description": "A Kubernetes distribution written from scratch in Rust: one binary with a built-in durable Raft/WAL store, no etcd.",
+  "contact_email_address": "",
+  "repo_url": "https://github.com/VibeSWE/rustkube",
+  "product_logo_url": "",
+  "conformance_specs": 462
+}
