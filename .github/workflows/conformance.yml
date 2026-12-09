@@ -172,6 +172,25 @@ jobs:
         # sudo -E is ignored on GitHub runners (env_reset), so pass the variable explicitly.
         run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
 
+      - name: CPU preflight (cpu controller in the runner root and each node root)
+        # Same CPU_PREFLIGHT as the other venues: rustkube-rt refuses cpu limits unless the cpu controller
+        # reaches its cgroup. Write +cpu where it is missing; still missing -> VENUE_BROKEN (fail fast).
+        run: |
+          set +e -uo pipefail   # a failed probe or write must reach the CPU_PREFLIGHT line, not abort the step
+          cp=""; bad=0
+          fix_cpu() {
+            local st
+            st=$($2 "cat /sys/fs/cgroup/cgroup.subtree_control" 2>&1)
+            if echo "$st" | grep -qw cpu; then cp="$cp $1=ok"; return; fi
+            $2 "echo +cpu | sudo -n tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null" 2>/dev/null
+            st=$($2 "cat /sys/fs/cgroup/cgroup.subtree_control" 2>&1)
+            if echo "$st" | grep -qw cpu; then cp="$cp $1=fixed"; else cp="$cp $1=MISSING"; bad=1; fi
+          }
+          fix_cpu host "bash -c"
+          for n in rkA rkB; do fix_cpu "$n" "ssh -o BatchMode=yes -o ConnectTimeout=10 $n"; done
+          echo "CPU_PREFLIGHT$cp"
+          if [ "$bad" = 0 ]; then echo VENUE_OK; else echo VENUE_BROKEN; exit 1; fi
+
       - name: Run the conformance suite
         env:
           FOCUS: ${{ inputs.focus }}
