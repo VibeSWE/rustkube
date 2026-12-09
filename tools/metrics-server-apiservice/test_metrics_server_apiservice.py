@@ -3027,6 +3027,8 @@ def server_argv(bin_dir: pathlib.Path, run: dict[str, Any], no_metrics_api: bool
         "--cni-bin-dir", str(run["cni_bin_dir"]),
         "--wal-fdatasync",
         "--allow-volatile-wal",
+        # The gate's stop must leave no runtime, pod or mount behind.
+        "--stop-runtime-on-exit",
     ]
     if run.get("audit_log"):
         argv.extend(["--audit-log", str(run["audit_log"])])

@@ -186,6 +186,7 @@ async fn r3_p1_4_managed_runtime_releases_retired_socket_lb_pins_across_restart_
     let managed = rustkube_server_single::ManagedRuntime {
         bin_dir: Some(bin),
         cgroup_parent: parent.clone(),
+        stop_on_exit: false,
     };
     let foreign_cg = parent.join("pod-foreign");
     std::fs::create_dir_all(&foreign_cg).unwrap();
@@ -294,6 +295,23 @@ struct R4Paths {
 #[cfg(target_os = "linux")]
 impl R4Server {
     fn start(p: &R4Paths, node: &str) -> Self {
+        Self::launch(
+            p,
+            &[
+                // A clean stop here must retire the subtree and its pins
+                // (the default detaches and keeps them for the next start).
+                "--stop-runtime-on-exit",
+                "--ephemeral",
+                "--proxy-mode",
+                "hybrid",
+                "--node-name",
+                node,
+            ],
+        )
+    }
+
+    /// The shipped binary with `--spawn-runtime` on `p`'s paths, plus `extra`.
+    fn launch(p: &R4Paths, extra: &[&str]) -> Self {
         use std::io::{BufRead as _, BufReader, Read as _};
         use std::process::{Command, Stdio};
 
@@ -302,15 +320,11 @@ impl R4Server {
                 "server",
                 "--single-node",
                 "--spawn-runtime",
-                "--ephemeral",
                 "--no-metrics",
                 // Host checks are not what this test is about.
                 "--no-preflight",
-                "--proxy-mode",
-                "hybrid",
-                "--node-name",
-                node,
             ])
+            .args(extra)
             .arg("--bind-addr=127.0.0.1:0")
             .arg(format!("--proxy-bpf-pin-root={}", p.pin_root.display()))
             .arg(format!("--data-dir={}", p.base.join("data").display()))
@@ -827,4 +841,111 @@ fn privileged_shipped_binary_hybrid_lifecycle_pins_real_bpffs_objects() {
     if let Err(e) = result {
         std::panic::resume_unwind(e);
     }
+}
+
+/// Pod survival (item 1) on the SHIPPED binary: by default a stop DETACHES
+/// from the server-owned runtime — the anchor, its rt, the owned subtree
+/// and both records stay — and the next start ADOPTS that very runtime
+/// (same anchor pid, rt pid and subtree; nothing respawned). A start with
+/// `--stop-runtime-on-exit` then stops the ADOPTED runtime for good
+/// (pidfds only, never `kill(-pgid)`) and retires the subtree and records.
+#[cfg(target_os = "linux")]
+#[test]
+fn shipped_binary_detaches_on_stop_and_the_next_start_adopts_the_runtime() {
+    use rustkube_server_single::managed_rt::{ANCHOR_STATE_FILE, OWNED_CGROUP_STATE_FILE};
+
+    let dir = TempDir::new().unwrap();
+    let Some(bin) = r4_fake_runtime_bins(dir.path()) else {
+        return;
+    };
+    if std::fs::read_to_string("/proc/sys/kernel/random/boot_id").is_err() {
+        return;
+    }
+    let p = R4Paths {
+        base: dir.path().to_path_buf(),
+        bin,
+        cg_parent: dir.path().join("cg"),
+        pin_root: dir.path().join("bpffs"),
+    };
+    std::fs::create_dir_all(&p.cg_parent).unwrap();
+    let run = p.base.join("run");
+    let pids = |ready: &str| -> (i32, i32, PathBuf) {
+        let anchor: i32 = r4_field(ready, "pid=").parse().unwrap();
+        let rt: i32 = ready
+            .split("rustkube-rt pid=")
+            .nth(1)
+            .and_then(|r| r.split_whitespace().next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        (anchor, rt, PathBuf::from(r4_field(ready, "cgroup=")))
+    };
+    // Stops a run once it is serving (or has given up starting by itself).
+    let stop = |s: &mut R4Server| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !s.saw("rustkube-server-single ready in") && !s.exited() {
+            assert!(Instant::now() < deadline, "neither ready nor exited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.finish(Some(rustix::process::Signal::TERM))
+    };
+
+    // Run 1: spawn, then stop (default: detach).
+    let mut s1 = R4Server::launch(&p, &["--no-proxy"]);
+    let (anchor, rt, owned) = pids(&s1.expect_line("runtime ready"));
+    let (status, stdout, stderr) = stop(&mut s1);
+    assert!(
+        stdout
+            .iter()
+            .any(|l| l.contains("runtime detached: rustkube-anchor") && l.contains("detached")),
+        "a default stop detaches ({status:?})\n{stdout:#?}\n{stderr}"
+    );
+    assert!(
+        !stdout.iter().any(|l| l.contains("runtime stopped")),
+        "{stdout:#?}"
+    );
+    assert!(
+        r4_alive(anchor) && r4_alive(rt),
+        "the runtime outlives the server"
+    );
+    assert!(owned.is_dir(), "the owned subtree (and its pods) stay");
+    assert!(run.join(OWNED_CGROUP_STATE_FILE).exists());
+    assert!(run.join(ANCHOR_STATE_FILE).exists());
+
+    // Run 2: adopts the very same runtime, then (--stop-runtime-on-exit)
+    // stops it for good.
+    let mut s2 = R4Server::launch(&p, &["--no-proxy", "--stop-runtime-on-exit"]);
+    let adopted = s2.expect_line("runtime recovery:");
+    assert!(
+        adopted.contains(&format!(
+            "adopted the running runtime of a previous instance: rustkube-anchor pid {anchor}"
+        )),
+        "{adopted}"
+    );
+    assert_eq!(
+        pids(&s2.expect_line("runtime ready")),
+        (anchor, rt, owned.clone()),
+        "same anchor, rt and owned subtree: nothing respawned"
+    );
+    let (status, stdout, stderr) = stop(&mut s2);
+    assert!(
+        stdout
+            .iter()
+            .any(|l| l.contains("runtime stopped: rustkube-anchor stopped (adopted")),
+        "the adopted runtime is stopped for good ({status:?})\n{stdout:#?}\n{stderr}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while r4_alive(anchor) || r4_alive(rt) {
+        assert!(Instant::now() < deadline, "adopted runtime still running");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!owned.exists(), "owned subtree retired");
+    assert!(
+        !run.join(OWNED_CGROUP_STATE_FILE).exists(),
+        "recovery record deleted"
+    );
+    assert!(
+        !run.join(ANCHOR_STATE_FILE).exists(),
+        "anchor record deleted"
+    );
 }

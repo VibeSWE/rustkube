@@ -174,7 +174,7 @@ CONF
     start_server() { # <log-suffix>
         server_log="$WORK/server-$1.log"
         log "starting rustkube server --single-node --spawn-runtime ($1)"
-        "$BIN/rustkube" server --single-node --spawn-runtime \
+        "$BIN/rustkube" server --single-node --spawn-runtime --stop-runtime-on-exit \
             --data-dir "$data" \
             --bind-addr "127.0.0.1:$API_PORT" \
             --metrics-bind-addr "127.0.0.1:10260" \

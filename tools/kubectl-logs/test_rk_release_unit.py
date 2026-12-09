@@ -138,7 +138,7 @@ class LibArgvTests(unittest.TestCase):
         self.assertNotIn("--fake-runtime", argv)
         tail = argv[argv.index("--allow-volatile-wal") + 1 :]
         self.assertEqual(tail, [
-            "--spawn-runtime", "--no-proxy", "--pod-cidr", rk.POD_CIDR, "--runtime-socket", "/run/rkkr-a/rt.sock",
+            "--spawn-runtime", "--stop-runtime-on-exit", "--no-proxy", "--pod-cidr", rk.POD_CIDR, "--runtime-socket", "/run/rkkr-a/rt.sock",
             "--runtime-bin-dir", "/opt/rk", "--rt-cgroup-parent", "/sys/fs/cgroup/rkkr-b", "--cni-conf-dir", "/w/cni/net.d",
             "--cni-bin-dir", "/w/cni-bin", "--insecure-registry", "127.0.0.1:5000",
         ])  # fmt: skip

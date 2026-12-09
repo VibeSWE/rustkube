@@ -136,8 +136,22 @@ const OWNED_CGROUP_STATE_TMP: &str = ".rustkube-managed.cgroup.tmp";
 /// Name prefix of an instance-owned cgroup subtree.
 pub const OWNED_CGROUP_PREFIX: &str = "rk-managed-";
 /// Process name (`comm`) of the runtime the anchor supervises.
-#[cfg(test)]
 const RT_COMM: &str = "rustkube-rt";
+/// Process name (`comm`) of the anchor.
+const ANCHOR_COMM: &str = "rustkube-anchor";
+/// Identity of the RUNNING anchor of this run dir's managed runtime
+/// ([`AnchorRecord`]), written beside the recovery record once the anchor
+/// is pidfd-pinned: what lets the next server instance ADOPT the runtime
+/// (and its pods) after a stop, a crash or a binary upgrade. A separate
+/// file, so the v3 recovery record an older server reads is unchanged.
+pub const ANCHOR_STATE_FILE: &str = ".rustkube-managed.anchor";
+/// Temporary name of an anchor record being written (renamed into place).
+const ANCHOR_STATE_TMP: &str = ".rustkube-managed.anchor.tmp";
+/// Header line of an [`AnchorRecord`].
+const ANCHOR_MAGIC: &str = "rk-managed-anchor v1";
+/// The kernel's per-boot id (a recorded `starttime` is only meaningful
+/// within one boot).
+const BOOT_ID_PATH: &str = "/proc/sys/kernel/random/boot_id";
 /// First line of a [`RecoveryRecord`] (R4 P1-1: v3 adds the writer's
 /// socket-LB pin directory).
 const RECORD_MAGIC: &str = "rk-managed-cgroup v3";
@@ -246,17 +260,24 @@ impl RuntimeExe {
     }
 }
 
-/// A running, server-owned `rustkube-anchor` (+ its `rustkube-rt`).
+/// A running, server-owned `rustkube-anchor` (+ its `rustkube-rt`), either
+/// spawned by this server or adopted from a previous instance of the same
+/// run dir. It outlives the server: [`Self::detach`] lets it (and every
+/// pod) keep running for the next start to adopt; [`Self::shutdown`] stops
+/// it for good.
 #[derive(Debug)]
 pub struct ManagedRuntime {
-    /// Reaped ONLY once its process group was drained (see
-    /// [`stop_group_then_reap`]): until then the exited anchor stays a
-    /// zombie, which keeps its pid — the process-group id of every rt
-    /// generation — from being recycled, so `kill(-pgid, SIGKILL)` can
-    /// never hit a foreign group.
-    anchor: Child,
-    /// Supervision `pidfd` of the anchor, opened right after `spawn` and
-    /// retained for its whole lifetime (never re-opened).
+    /// [`AnchorProc::Spawned`]: reaped ONLY once its process group was
+    /// drained (see [`stop_group_then_reap`]): until then the exited anchor
+    /// stays a zombie, which keeps its pid — the process-group id of every
+    /// rt generation — from being recycled, so `kill(-pgid, SIGKILL)` can
+    /// never hit a foreign group. [`AnchorProc::Adopted`]: never reaped,
+    /// never `kill(-pgid)`; stopped through pidfds only
+    /// ([`kill_adopted_group`]).
+    anchor: AnchorProc,
+    /// Supervision `pidfd` of the anchor, opened right after `spawn` (or
+    /// before its identity was verified, for an adopted one) and retained
+    /// for its whole lifetime (never re-opened).
     anchor_fd: PidWatch,
     socket: PathBuf,
     cgroup: OwnedCgroup,
@@ -835,6 +856,9 @@ struct ProcStat {
     state: u8,
     ppid: i32,
     pgrp: i32,
+    /// `starttime` (field 22, clock ticks since boot): with the boot id it
+    /// identifies ONE process across pid reuse. `None` on a truncated line.
+    start: Option<u64>,
 }
 
 impl ProcStat {
@@ -870,11 +894,16 @@ fn parse_proc_stat(stat: &[u8]) -> Option<ProcStat> {
     let ascii_i32 = |f: &[u8]| std::str::from_utf8(f).ok()?.parse::<i32>().ok();
     let ppid = ascii_i32(rest.next()?)?;
     let pgrp = ascii_i32(rest.next()?)?;
+    // Fields 6..=21 (session .. itrealvalue), then 22 = starttime.
+    let start = rest
+        .nth(16)
+        .and_then(|f| std::str::from_utf8(f).ok()?.parse::<u64>().ok());
     Some(ProcStat {
         comm,
         state,
         ppid,
         pgrp,
+        start,
     })
 }
 
@@ -1977,32 +2006,44 @@ impl RecoveryRecord {
 /// Atomically writes the record (tmp + `fsync` + `renameat`), all through
 /// the pinned run-dir fd.
 fn write_record(run: &RunDir, rec: &RecoveryRecord) -> Result<(), ServerError> {
-    let body = rec.encode()?;
-    let tmp_path = run.path.join(OWNED_CGROUP_STATE_TMP);
+    write_state(
+        run,
+        OWNED_CGROUP_STATE_TMP,
+        OWNED_CGROUP_STATE_FILE,
+        &rec.encode()?,
+    )
+}
+
+/// Atomically writes `body` as `<run-dir>/<name>` (`<tmp>` + `fsync` +
+/// `renameat`), all through the pinned run-dir fd.
+fn write_state(run: &RunDir, tmp: &str, name: &str, body: &str) -> Result<(), ServerError> {
+    let tmp_path = run.path.join(tmp);
     let mut f = run
-        .open_file(
-            OWNED_CGROUP_STATE_TMP,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC,
-            0o600,
-        )
+        .open_file(tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC, 0o600)
         .map_err(|e| err_server(format!("open {}: {e}", tmp_path.display())))?;
     f.write_all(body.as_bytes())
         .and_then(|()| f.sync_all())
         .map_err(|e| err_server(format!("write {}: {e}", tmp_path.display())))?;
-    rustix::fs::renameat(
-        &run.fd,
-        OWNED_CGROUP_STATE_TMP,
-        &run.fd,
-        OWNED_CGROUP_STATE_FILE,
-    )
-    .map_err(|e| {
-        err_server(format!(
-            "rename {}: {e}",
-            run.path.join(OWNED_CGROUP_STATE_FILE).display()
-        ))
-    })?;
+    rustix::fs::renameat(&run.fd, tmp, &run.fd, name)
+        .map_err(|e| err_server(format!("rename {}: {e}", run.path.join(name).display())))?;
     let _dir_sync = rustix::fs::fsync(&run.fd);
     Ok(())
+}
+
+/// `<run-dir>/<name>` (at most [`RECORD_MAX`] bytes), `None` when missing.
+fn read_state(run: &RunDir, name: &str) -> Result<Option<String>, ServerError> {
+    let path = run.path.join(name);
+    match run.open_file(name, OFlags::RDONLY, 0) {
+        Ok(f) => {
+            let mut raw = String::new();
+            f.take(RECORD_MAX)
+                .read_to_string(&mut raw)
+                .map_err(|e| err_server(format!("read {}: {e}", path.display())))?;
+            Ok(Some(raw))
+        }
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(err_server(format!("open {}: {e}", path.display()))),
+    }
 }
 
 /// What [`recover_recorded_cgroup`] did.
@@ -2077,16 +2118,9 @@ pub fn recover_recorded_cgroup_releasing_pins(
     socket_lb_pin_dir: Option<&Path>,
 ) -> Result<(Recovery, Vec<PathBuf>), ServerError> {
     let state_path = run.path.join(OWNED_CGROUP_STATE_FILE);
-    let mut raw = String::new();
-    match run.open_file(OWNED_CGROUP_STATE_FILE, OFlags::RDONLY, 0) {
-        Ok(f) => {
-            f.take(RECORD_MAX)
-                .read_to_string(&mut raw)
-                .map_err(|e| err_server(format!("read {}: {e}", state_path.display())))?;
-        }
-        Err(Errno::NOENT) => return Ok((Recovery::Nothing, Vec::new())),
-        Err(e) => return Err(err_server(format!("open {}: {e}", state_path.display()))),
-    }
+    let Some(raw) = read_state(run, OWNED_CGROUP_STATE_FILE)? else {
+        return Ok((Recovery::Nothing, Vec::new()));
+    };
     let Some(rec) = RecoveryRecord::decode(&raw) else {
         return Err(err_server(format!(
             "{} is not a recognised managed-runtime recovery record (it cannot be bound to this \
@@ -2101,13 +2135,7 @@ pub fn recover_recorded_cgroup_releasing_pins(
         return Ok((Recovery::DroppedForeign, Vec::new()));
     }
     let path = &rec.cgroup_path;
-    let owned = path.is_absolute()
-        && !path.components().any(|c| c == Component::ParentDir)
-        && path.parent() == Some(cgroup_parent)
-        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-            n.starts_with(OWNED_CGROUP_PREFIX) && n.len() > OWNED_CGROUP_PREFIX.len()
-        });
-    if !owned {
+    if !is_owned_subtree_path(path, cgroup_parent) {
         if path.is_absolute()
             && matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
         {
@@ -2154,6 +2182,18 @@ pub fn recover_recorded_cgroup_releasing_pins(
     Ok((Recovery::Reaped(path.clone()), released))
 }
 
+/// `true` when `path` is a direct [`OWNED_CGROUP_PREFIX`]`*` child of
+/// `cgroup_parent` (the only cgroups a record may name for recovery or
+/// adoption).
+fn is_owned_subtree_path(path: &Path, cgroup_parent: &Path) -> bool {
+    path.is_absolute()
+        && !path.components().any(|c| c == Component::ParentDir)
+        && path.parent() == Some(cgroup_parent)
+        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            n.starts_with(OWNED_CGROUP_PREFIX) && n.len() > OWNED_CGROUP_PREFIX.len()
+        })
+}
+
 /// One-line description of what crash recovery did (`None`: no record).
 fn describe_recovery(recovery: &Recovery, released: &[PathBuf]) -> Option<String> {
     let out = match recovery {
@@ -2170,6 +2210,577 @@ fn describe_recovery(recovery: &Recovery, released: &[PathBuf]) -> Option<String
         "{out}; released socket-LB pins {}",
         dirs.join(", ")
     ))
+}
+
+/// The RUNNING anchor of a run dir's managed runtime
+/// (`<run-dir>/`[`ANCHOR_STATE_FILE`]), bound to the run dir AND the owned
+/// subtree of the recovery record it sits beside. It names one process
+/// across pid reuse: `(boot_id, pid, starttime)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AnchorRecord {
+    /// `st_dev` of the run dir that wrote the record.
+    pub run_dir_dev: u64,
+    /// `st_ino` of the run dir that wrote the record.
+    pub run_dir_ino: u64,
+    /// `st_dev` of the owned cgroup subtree the anchor's rt uses.
+    pub cgroup_dev: u64,
+    /// `st_ino` of the owned cgroup subtree the anchor's rt uses.
+    pub cgroup_ino: u64,
+    /// The anchor's pid.
+    pub pid: i32,
+    /// Its process group (always `pid`: the anchor leads its own group).
+    pub pgid: i32,
+    /// Its `/proc/<pid>/stat` `starttime` (clock ticks since boot).
+    pub start: u64,
+    /// The boot it was started in ([`BOOT_ID_PATH`]).
+    pub boot_id: String,
+}
+
+impl AnchorRecord {
+    fn encode(&self) -> String {
+        format!(
+            "{ANCHOR_MAGIC}\nrun_dir_dev={}\nrun_dir_ino={}\ncgroup_dev={}\ncgroup_ino={}\n\
+             pid={}\npgid={}\nstart={}\nboot_id={}\n",
+            self.run_dir_dev,
+            self.run_dir_ino,
+            self.cgroup_dev,
+            self.cgroup_ino,
+            self.pid,
+            self.pgid,
+            self.start,
+            self.boot_id
+        )
+    }
+
+    /// Strict: every key exactly once, nothing else (`None` otherwise).
+    fn decode(s: &str) -> Option<Self> {
+        const KEYS: [&str; 8] = [
+            "run_dir_dev",
+            "run_dir_ino",
+            "cgroup_dev",
+            "cgroup_ino",
+            "pid",
+            "pgid",
+            "start",
+            "boot_id",
+        ];
+        let mut lines = s.lines();
+        if lines.next()? != ANCHOR_MAGIC {
+            return None;
+        }
+        let mut v: [Option<&str>; 8] = [None; 8];
+        for l in lines {
+            let (k, val) = l.split_once('=')?;
+            let i = KEYS.iter().position(|&x| x == k)?;
+            let slot = v.get_mut(i)?;
+            if slot.replace(val).is_some() {
+                return None;
+            }
+        }
+        let [rd, ri, cd, ci, pid, pgid, start, boot] = v;
+        let boot_id = boot?;
+        if boot_id.is_empty() || boot_id.contains(char::is_whitespace) {
+            return None;
+        }
+        let pid: i32 = pid?.parse().ok()?;
+        let pgid: i32 = pgid?.parse().ok()?;
+        if pid <= 1 || pgid <= 1 {
+            return None;
+        }
+        Some(Self {
+            run_dir_dev: rd?.parse().ok()?,
+            run_dir_ino: ri?.parse().ok()?,
+            cgroup_dev: cd?.parse().ok()?,
+            cgroup_ino: ci?.parse().ok()?,
+            pid,
+            pgid,
+            start: start?.parse().ok()?,
+            boot_id: boot_id.to_owned(),
+        })
+    }
+}
+
+/// This boot's id (`None` when unreadable: nothing is then ever adopted).
+fn boot_id() -> Option<String> {
+    std::fs::read_to_string(BOOT_ID_PATH)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))
+}
+
+/// Records the freshly spawned (pidfd-pinned, unreaped) anchor beside the
+/// recovery record, so the next instance can adopt it.
+fn write_anchor_record(
+    run: &RunDir,
+    cgroup: &OwnedCgroup,
+    anchor: &PidWatch,
+) -> Result<(), ServerError> {
+    let start = proc_stat(anchor.pid)
+        .and_then(|s| s.start)
+        .ok_or_else(|| err_server(format!("read /proc/{}/stat starttime", anchor.pid)))?;
+    let boot_id = boot_id().ok_or_else(|| err_server(format!("read {BOOT_ID_PATH}")))?;
+    let rec = AnchorRecord {
+        run_dir_dev: run.dev,
+        run_dir_ino: run.ino,
+        cgroup_dev: cgroup.dev,
+        cgroup_ino: cgroup.ino,
+        pid: anchor.pid,
+        pgid: anchor.pid,
+        start,
+        boot_id,
+    };
+    write_state(run, ANCHOR_STATE_TMP, ANCHOR_STATE_FILE, &rec.encode())
+}
+
+/// What [`decide_adoption`] concluded about a recorded runtime.
+#[derive(Debug, Eq, PartialEq)]
+enum AdoptDecision {
+    /// The recorded anchor and its `rustkube-rt` are verified: adopt them
+    /// (and their pods) with the SAME owned subtree.
+    Adopt,
+    /// The recorded anchor is verified OURS (pidfd-pinned; same boot,
+    /// `starttime`, run dir and subtree) but cannot be adopted, and nothing
+    /// foreign serves `rt.sock`: it is stopped through pidfds only
+    /// ([`kill_adopted_group`]) before today's recovery runs, so it never
+    /// keeps running — and respawning an rt against `rt.sock` — beside the
+    /// new runtime.
+    StopStale(String),
+    /// Not adoptable and not provably ours: today's path runs unchanged
+    /// (nothing is signalled here).
+    Fallback(String),
+}
+
+/// One process's identity as read from `/proc` AFTER its pidfd was opened
+/// (and re-checked alive afterwards, so it describes the pinned process).
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProcFacts {
+    stat: ProcStat,
+    /// Effective uid (`/proc/<pid>/status`).
+    euid: u32,
+}
+
+/// Everything [`decide_adoption`] decides on, gathered by
+/// [`assess_adoption`] (pure input: the negatives are unit-tested).
+#[derive(Debug)]
+struct AdoptFacts<'a> {
+    /// `(st_dev, st_ino)` of the pinned run dir.
+    run: (u64, u64),
+    /// The decoded recovery record (`None`: missing or unrecognised).
+    record: Option<&'a RecoveryRecord>,
+    /// The decoded anchor record (`None`: missing or unrecognised).
+    anchor_rec: Option<&'a AnchorRecord>,
+    /// The configured `--rt-cgroup-parent`.
+    cgroup_parent: &'a Path,
+    /// The recorded subtree is still there with its recorded identity.
+    subtree_pinned: bool,
+    /// This boot's id.
+    boot_id: Option<&'a str>,
+    /// The pin directory THIS instance's `rk-proxy` loader is handed.
+    pin_dir: &'a RecordedPinDir,
+    /// This server's euid.
+    euid: u32,
+    /// The recorded anchor pid's identity (`None`: gone or exited).
+    anchor: Option<ProcFacts>,
+    /// What a connect to `rt.sock` found.
+    socket: &'a SocketProbe,
+    /// The identity of `rt.sock`'s `SO_PEERCRED` pid (`None`: not live,
+    /// gone or exited).
+    rt: Option<ProcFacts>,
+    /// rt's command line names exactly the run dir, launch binary, log
+    /// root, volume root and owned subtree THIS configuration would start
+    /// it with ([`rt_paths_match`]).
+    rt_args_match: bool,
+}
+
+/// Decides whether the runtime a previous instance of this run dir left
+/// running may be adopted. Adoption needs ALL of: both records bound to this
+/// run dir and to the same owned subtree (still present under
+/// `--rt-cgroup-parent`), the same boot, the recorded pid alive as
+/// `rustkube-anchor` leading its own group with the recorded `starttime`
+/// and our euid, `rt.sock` served (`SO_PEERCRED`, our uid) by a live
+/// `rustkube-rt` that is that anchor's child in its group, the same
+/// socket-LB pin directory and the same runtime paths.
+fn decide_adoption(f: &AdoptFacts<'_>) -> AdoptDecision {
+    use AdoptDecision::{Adopt, Fallback, StopStale};
+    let Some(a) = f.anchor_rec else {
+        return Fallback("no recorded anchor".to_owned());
+    };
+    let Some(r) = f.record else {
+        return Fallback("no recovery record".to_owned());
+    };
+    if (a.run_dir_dev, a.run_dir_ino) != f.run || (r.run_dir_dev, r.run_dir_ino) != f.run {
+        return Fallback("recorded by another run dir".to_owned());
+    }
+    if (a.cgroup_dev, a.cgroup_ino) != (r.cgroup_dev, r.cgroup_ino)
+        || !is_owned_subtree_path(&r.cgroup_path, f.cgroup_parent)
+    {
+        return Fallback(
+            "the anchor record does not name the recovery record's owned subtree under \
+             --rt-cgroup-parent"
+                .to_owned(),
+        );
+    }
+    if f.boot_id != Some(a.boot_id.as_str()) {
+        return Fallback("recorded in another boot".to_owned());
+    }
+    let Some(an) = &f.anchor else {
+        return Fallback(format!("recorded rustkube-anchor pid {} is gone", a.pid));
+    };
+    let st = &an.stat;
+    if st.comm != ANCHOR_COMM
+        || a.pgid != a.pid
+        || st.pgrp != a.pid
+        || st.start != Some(a.start)
+        || an.euid != f.euid
+        || st.is_dead()
+    {
+        return Fallback(format!(
+            "pid {} is not the recorded rustkube-anchor (comm {:?}, pgrp {}, starttime {:?} vs \
+             {}, euid {})",
+            a.pid, st.comm, st.pgrp, st.start, a.start, an.euid
+        ));
+    }
+    // From here on the anchor is verified to be OURS.
+    let our_rt = matches!(f.socket, SocketProbe::Live { uid, .. } if *uid == f.euid)
+        && f.rt.as_ref().is_some_and(|rt| {
+            rt.stat.comm == RT_COMM
+                && rt.stat.ppid == a.pid
+                && rt.stat.pgrp == a.pid
+                && rt.euid == f.euid
+                && !rt.stat.is_dead()
+        });
+    match f.socket {
+        SocketProbe::Live { .. } if our_rt => {}
+        SocketProbe::Live { .. } => {
+            return Fallback(
+                "rt.sock is served by a process that is not the recorded anchor's rustkube-rt"
+                    .to_owned(),
+            );
+        }
+        SocketProbe::Missing | SocketProbe::Stale => {
+            return StopStale(
+                "the recorded anchor's rustkube-rt does not serve rt.sock".to_owned(),
+            );
+        }
+        other => return Fallback(format!("rt.sock is not usable ({other:?})")),
+    }
+    if !f.subtree_pinned {
+        return StopStale("the recorded owned subtree is gone or replaced".to_owned());
+    }
+    if r.socket_lb_pin_dir != *f.pin_dir {
+        return StopStale("the node's socket-LB pin directory changed".to_owned());
+    }
+    if !f.rt_args_match {
+        return StopStale(
+            "the runtime was started with other paths (data dir, cgroup parent, run dir or \
+             binary)"
+                .to_owned(),
+        );
+    }
+    Adopt
+}
+
+/// The flags whose values must be identical for an adoption: where rt
+/// keeps state, logs and volumes, which binary it launches containers
+/// with, and the owned subtree its pods live in.
+const ADOPT_PATH_FLAGS: [&str; 5] = [
+    "--run-dir",
+    "--launch",
+    "--log-root",
+    "--volume-root",
+    "--cgroup-parent",
+];
+
+/// `true` when every [`ADOPT_PATH_FLAGS`] value of `actual` (rt's command
+/// line) equals that of `expected` (what this configuration starts rt
+/// with), and each is present exactly once in both.
+fn rt_paths_match(actual: &[String], expected: &[String]) -> bool {
+    let value = |argv: &[String], flag: &str| -> Option<String> {
+        let mut found = argv.windows(2).filter_map(|w| match w {
+            [k, v] if k == flag => Some(v.clone()),
+            _ => None,
+        });
+        let first = found.next()?;
+        found.next().is_none().then_some(first)
+    };
+    ADOPT_PATH_FLAGS.iter().all(|flag| {
+        let a = value(actual, flag);
+        a.is_some() && a == value(expected, flag)
+    })
+}
+
+/// `/proc/<pid>/cmdline` split at NULs (`None`: unreadable / not UTF-8).
+fn proc_cmdline(pid: i32) -> Option<Vec<String>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    raw.split(|&b| b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| String::from_utf8(a.to_vec()).ok())
+        .collect()
+}
+
+/// The effective uid from `/proc/<pid>/status` (`Uid:` real, EFFECTIVE, ...).
+fn proc_euid(pid: i32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// Opens a pidfd on `pid`, then reads its identity, then confirms the pidfd
+/// still names a LIVE process: the facts then describe the pinned process
+/// (a recycled pid would fail the re-check or show another `starttime`).
+/// `None` when `pid` is gone, exited (a zombie) or unreadable.
+fn pin_and_identify(pid: i32) -> Option<(PidWatch, ProcFacts)> {
+    let w = PidWatch::open(pid).ok()?;
+    if w.has_exited() {
+        return None;
+    }
+    let stat = proc_stat(pid)?;
+    let euid = proc_euid(pid)?;
+    if w.has_exited() || stat.is_dead() {
+        return None;
+    }
+    Some((w, ProcFacts { stat, euid }))
+}
+
+/// A recorded runtime that [`decide_adoption`] accepted (or found provably
+/// ours but stale): the pinned anchor (and the verified subtree when it was
+/// still there).
+struct Recorded {
+    record: RecoveryRecord,
+    anchor: PidWatch,
+    cgroup: Option<OwnedCgroup>,
+}
+
+/// Gathers the [`AdoptFacts`] of whatever this run dir recorded (under the
+/// run-dir lock) and decides. Never signals anything; an unreadable record
+/// is simply "not adoptable" (today's recovery then reports it).
+fn assess_adoption(
+    run: &RunDir,
+    config: &ServerConfig,
+    managed: &ManagedRuntimeConfig,
+    exe: &RuntimeExe,
+    socket: &Path,
+    pin_dir: &RecordedPinDir,
+) -> (AdoptDecision, Option<Recorded>) {
+    let anchor_rec = match read_state(run, ANCHOR_STATE_FILE) {
+        Ok(Some(raw)) => AnchorRecord::decode(&raw),
+        Ok(None) => {
+            return (
+                AdoptDecision::Fallback("no recorded anchor".to_owned()),
+                None,
+            );
+        }
+        Err(e) => return (AdoptDecision::Fallback(e.to_string()), None),
+    };
+    let record = read_state(run, OWNED_CGROUP_STATE_FILE)
+        .ok()
+        .flatten()
+        .and_then(|raw| RecoveryRecord::decode(&raw));
+    let boot = boot_id();
+    let euid = rustix::process::geteuid().as_raw();
+    let anchor = anchor_rec.as_ref().and_then(|a| pin_and_identify(a.pid));
+    let probe = probe_rt_socket(socket);
+    let rt = match &probe {
+        SocketProbe::Live { pid, .. } => pin_and_identify(*pid),
+        _ => None,
+    };
+    let cgroup = record.as_ref().and_then(|r| {
+        match OwnedCgroup::open_verified(&r.cgroup_path, r.cgroup_dev, r.cgroup_ino) {
+            Ok(PinOutcome::Pinned(c)) => Some(c),
+            _ => None,
+        }
+    });
+    let rt_args_match = match (&rt, &record) {
+        (Some((w, _)), Some(r)) => {
+            let expected = anchor_argv_for(config, &r.cgroup_path, exe, "adopt-check");
+            let actual = proc_cmdline(w.pid);
+            matches!((actual, expected), (Some(a), Ok(e)) if rt_paths_match(&a, &e))
+        }
+        _ => false,
+    };
+    let facts = AdoptFacts {
+        run: (run.dev, run.ino),
+        record: record.as_ref(),
+        anchor_rec: anchor_rec.as_ref(),
+        cgroup_parent: &managed.cgroup_parent,
+        subtree_pinned: cgroup.is_some(),
+        boot_id: boot.as_deref(),
+        pin_dir,
+        euid,
+        anchor: anchor.as_ref().map(|(_, f)| f.clone()),
+        socket: &probe,
+        rt: rt.as_ref().map(|(_, f)| f.clone()),
+        rt_args_match,
+    };
+    let decision = decide_adoption(&facts);
+    let recorded = match (&decision, anchor, record) {
+        (AdoptDecision::Adopt | AdoptDecision::StopStale(_), Some((anchor, _)), Some(record)) => {
+            Some(Recorded {
+                record,
+                anchor,
+                cgroup,
+            })
+        }
+        _ => None,
+    };
+    (decision, recorded)
+}
+
+/// [`assess_adoption`] acted on: `Some` (with the verified subtree) to
+/// ADOPT; a provably-ours stale anchor is stopped here through pidfds
+/// ([`AdoptDecision::StopStale`]); every other outcome only adds a note and
+/// leaves today's path to run.
+///
+/// # Errors
+/// [`ServerError`] when a stale anchor of ours cannot be confirmed stopped
+/// (a second runtime is then never started beside it).
+fn adopt_or_stop_recorded(
+    run: &RunDir,
+    config: &ServerConfig,
+    managed: &ManagedRuntimeConfig,
+    exe: &RuntimeExe,
+    socket: &Path,
+    pin_dir: &RecordedPinDir,
+    notes: &mut Vec<String>,
+) -> Result<Option<Recorded>, ServerError> {
+    match assess_adoption(run, config, managed, exe, socket, pin_dir) {
+        (AdoptDecision::Adopt, Some(rec)) if rec.cgroup.is_some() => Ok(Some(rec)),
+        (AdoptDecision::StopStale(why), Some(Recorded { anchor, .. })) => {
+            // Provably ours: never left running beside the new runtime.
+            let mut members = Vec::new();
+            kill_adopted_group(&anchor, &mut members, KILL_CONFIRM, Path::new("/proc")).map_err(
+                |e| {
+                    err_server(format!(
+                        "stop the recorded managed runtime (rustkube-anchor pid {}, not \
+                         adoptable: {why}): {e}; refusing to start a second runtime",
+                        anchor.pid
+                    ))
+                },
+            )?;
+            notes.push(format!(
+                "stopped the recorded runtime (rustkube-anchor pid {}): {why}",
+                anchor.pid
+            ));
+            Ok(None)
+        }
+        (AdoptDecision::Fallback(why), _) if why != "no recorded anchor" => {
+            notes.push(format!("recorded runtime not adopted: {why}"));
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Pins (pidfd; `pgrp` AND `comm` re-checked once pinned) every live
+/// runtime process ([`ADOPTABLE_COMMS`]) of the ADOPTED anchor's group
+/// `pgid` not pinned yet. Only runtime processes are ever pinned: once an
+/// adopted anchor is gone its group id is held by members we do not parent,
+/// so a process is never signalled on its group id alone.
+fn pin_runtime_members(proc: &Path, pgid: i32, members: &mut Vec<PidWatch>) {
+    let runtime = |st: &ProcStat| {
+        st.pgrp == pgid && !st.is_dead() && ADOPTABLE_COMMS.contains(&st.comm.as_str())
+    };
+    let Ok(cands) = group_members_in(proc, pgid) else {
+        return;
+    };
+    for (pid, st) in cands {
+        if pid == pgid || !runtime(&st) || members.iter().any(|w| w.pid == pid) {
+            continue;
+        }
+        if let Ok(w) = PidWatch::open(pid) {
+            if proc_stat(pid).is_some_and(|s| runtime(&s)) {
+                members.push(w);
+            }
+        }
+    }
+}
+
+/// Live runtime processes ([`ADOPTABLE_COMMS`]) of group `pgid`.
+fn live_runtime_members(proc: &Path, pgid: i32) -> io::Result<Vec<i32>> {
+    Ok(group_members_in(proc, pgid)?
+        .into_iter()
+        .filter(|(pid, st)| {
+            *pid != pgid && !st.is_dead() && ADOPTABLE_COMMS.contains(&st.comm.as_str())
+        })
+        .map(|(pid, _)| pid)
+        .collect())
+}
+
+/// `true` once the adopted anchor, every pinned member and every live
+/// runtime process of its group have exited.
+fn adopted_group_gone(anchor: &PidWatch, members: &[PidWatch], proc: &Path) -> bool {
+    anchor.has_exited()
+        && members.iter().all(PidWatch::has_exited)
+        && live_runtime_members(proc, anchor.pid).is_ok_and(|m| m.is_empty())
+}
+
+/// The authoritative stop of an ADOPTED anchor's process group (an anchor
+/// another server instance spawned: NOT our child, so it is never reaped
+/// here and its pid never pins the group id for us). Only pidfds are ever
+/// signalled — `kill(-pgid)` is never used: every tick re-pins the group's
+/// runtime processes ([`pin_runtime_members`]) and `SIGKILL`s the anchor and
+/// every pinned member through their pidfds, until all of them exited
+/// (their zombies are reaped by their own parents). Container processes are
+/// not group members; the caller `cgroup.kill`s the owned subtree. Blocking
+/// (bounded by `within`).
+fn kill_adopted_group(
+    anchor: &PidWatch,
+    members: &mut Vec<PidWatch>,
+    within: Duration,
+    proc: &Path,
+) -> Result<(), String> {
+    let deadline = Instant::now() + within;
+    loop {
+        pin_runtime_members(proc, anchor.pid, members);
+        let mut last = Vec::new();
+        if let Err(e) = anchor.signal(Signal::KILL) {
+            last.push(format!("SIGKILL rustkube-anchor pid {}: {e}", anchor.pid));
+        }
+        for m in &*members {
+            if let Err(e) = m.signal(Signal::KILL) {
+                last.push(format!("SIGKILL pid {}: {e}", m.pid));
+            }
+        }
+        if adopted_group_gone(anchor, members, proc) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let left = live_runtime_members(proc, anchor.pid)
+                .map_or_else(|e| format!("scan: {e}"), |m| format!("{m:?}"));
+            return Err(format!(
+                "adopted rustkube-anchor pid {} group not stopped within {}ms (anchor exited: \
+                 {}, runtime members left: {left}{})",
+                anchor.pid,
+                within.as_millis(),
+                anchor.has_exited(),
+                if last.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", last.join("; "))
+                }
+            ));
+        }
+        // PERF-ALLOW(fast-polling-timer): bounded (KILL_CONFIRM) stop of an adopted group
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The handle on the anchor process.
+#[derive(Debug)]
+enum AnchorProc {
+    /// Spawned by THIS server: our unreaped child, reaped only once its
+    /// process group was drained ([`stop_group_then_reap`]), so its pid
+    /// keeps naming our group until then.
+    Spawned(Child),
+    /// Adopted from a previous server instance of this run dir: not our
+    /// child. Only ever signalled through its retained pidfd
+    /// ([`ManagedRuntime::anchor_fd`]); never `kill(-pgid)`, never reaped.
+    Adopted,
 }
 
 /// Stops an anchor that could not be pinned by a pidfd (a failed spawn)
@@ -2243,7 +2854,13 @@ fn rollback_spawn(
 }
 
 impl ManagedRuntime {
-    /// Pins the run dir, takes the run-dir lock, verifies the socket path is
+    /// Pins the run dir and takes the run-dir lock. When a previous instance
+    /// of this run dir left its runtime running (it detached, crashed, or
+    /// was upgraded) and [`decide_adoption`] verifies it, that runtime is
+    /// ADOPTED as is — same anchor, rt, owned subtree and pods; nothing is
+    /// spawned. A recorded anchor that is provably ours but not adoptable
+    /// is stopped through pidfds first ([`AdoptDecision::StopStale`]).
+    /// Otherwise: verifies the socket path is
     /// free, recovers a crashed previous instance's subtree (only when the
     /// record is bound to this run dir), creates the owned cgroup subtree,
     /// then spawns the anchor (which spawns `rustkube-rt`) and pins it with a
@@ -2270,7 +2887,36 @@ impl ManagedRuntime {
         };
         let run = prepare_run_dir(&run_dir)?;
         let run_lock = lock_run_dir(&run)?;
+        // R4 P1-1: recorded with the subtree, so the next start finds this
+        // instance's pins whatever `--node-name` it is given. R5 P1: the
+        // exact directory the loader is handed, never probed away.
+        let recorded_pin_dir = RecordedPinDir::for_loader(config.socket_lb_loader_pin_dir());
+        let mut notes: Vec<String> = Vec::new();
+        if let Some(Recorded {
+            record,
+            anchor,
+            cgroup: Some(cgroup),
+        }) = adopt_or_stop_recorded(
+            &run,
+            config,
+            managed,
+            &runtime_exe,
+            socket,
+            &recorded_pin_dir,
+            &mut notes,
+        )? {
+            return Ok(Self::adopted(
+                anchor,
+                socket.clone(),
+                cgroup,
+                run,
+                run_lock,
+                &record,
+            ));
+        }
         check_socket_path_free(socket)?;
+        // Not adopted: the anchor record (if any) names nothing to keep.
+        run.unlink(ANCHOR_STATE_FILE)?;
         let configured_pin_dir = config.socket_lb_pin_dir();
         // R3 P1-3 / R4 P1-1: a crashed predecessor's subtree is retired
         // here, and so are its socket-LB pins — from the pin directory its
@@ -2280,11 +2926,7 @@ impl ManagedRuntime {
             &managed.cgroup_parent,
             configured_pin_dir.as_deref(),
         )?;
-        let recovery = describe_recovery(&recovered, &released);
-        // R4 P1-1: recorded with the subtree, so the next start finds this
-        // instance's pins whatever `--node-name` it is given. R5 P1: the
-        // exact directory the loader is handed, never probed away.
-        let recorded_pin_dir = RecordedPinDir::for_loader(config.socket_lb_loader_pin_dir());
+        notes.extend(describe_recovery(&recovered, &released));
         let socket_lb_pin_dir = recorded_pin_dir.dir().map(Path::to_path_buf);
         crate::pki::ensure_private_dir(&config.data_dir)?;
         let log_path = config.data_dir.join(RT_LOG_FILE);
@@ -2348,8 +2990,14 @@ impl ManagedRuntime {
                 ));
             }
         };
+        // What lets the next start ADOPT this runtime. Not fatal: without
+        // it the next start recovers (as before) instead of adopting.
+        if let Err(e) = write_anchor_record(&run, &cgroup, &anchor_fd) {
+            notes.push(format!("the next start cannot adopt this runtime: {e}"));
+        }
+        let recovery = (!notes.is_empty()).then(|| notes.join("; "));
         Ok(Self {
-            anchor,
+            anchor: AnchorProc::Spawned(anchor),
             anchor_fd,
             socket: socket.clone(),
             cgroup,
@@ -2362,18 +3010,72 @@ impl ManagedRuntime {
         })
     }
 
-    /// What crash recovery of a predecessor's record did at spawn (the
-    /// reaped subtree and every released socket-LB `cg-<id>` pin
-    /// directory), or `None` when there was no record.
+    /// The adopted runtime of a previous instance (see [`Self::spawn`]).
+    fn adopted(
+        anchor_fd: PidWatch,
+        socket: PathBuf,
+        cgroup: OwnedCgroup,
+        run_dir: RunDir,
+        run_lock: File,
+        record: &RecoveryRecord,
+    ) -> Self {
+        let recovery = format!(
+            "adopted the running runtime of a previous instance: rustkube-anchor pid {} keeps \
+             its pods in {}",
+            anchor_fd.pid,
+            cgroup.path().display()
+        );
+        Self {
+            anchor: AnchorProc::Adopted,
+            anchor_fd,
+            socket,
+            cgroup,
+            run_dir,
+            rt: None,
+            _run_lock: run_lock,
+            proc_root: PathBuf::from("/proc"),
+            socket_lb_pin_dir: record.socket_lb_pin_dir.dir().map(Path::to_path_buf),
+            recovery: Some(recovery),
+        }
+    }
+
+    /// What starting did about a previous instance's runtime (adopted it,
+    /// stopped it, or recovered its subtree and socket-LB `cg-<id>` pin
+    /// directories), or `None` when there was nothing to do.
     #[must_use]
     pub fn recovery(&self) -> Option<&str> {
         self.recovery.as_deref()
     }
 
+    /// `true` when this runtime was adopted from a previous instance
+    /// rather than spawned by this server.
+    #[must_use]
+    pub fn is_adopted(&self) -> bool {
+        matches!(self.anchor, AnchorProc::Adopted)
+    }
+
     /// The anchor's pid (also the process-group id of every rt generation).
     #[must_use]
     pub fn anchor_pid(&self) -> u32 {
-        self.anchor.id()
+        u32::try_from(self.anchor_fd.pid).unwrap_or(0)
+    }
+
+    /// Lets the runtime — anchor, rt and every pod — keep running without
+    /// this server: the pidfds, the pinned subtree fd and the run-dir lock
+    /// are released, the anchor is neither signalled nor waited for, and the
+    /// recovery and anchor records stay, so the next start ADOPTS it
+    /// ([`Self::spawn`]). Returns a status line.
+    #[must_use]
+    pub fn detach(self) -> String {
+        let pid = self.anchor_fd.pid;
+        if self.anchor_fd.has_exited() {
+            format!("pid={pid} already exited; recovery record kept for the next start")
+        } else {
+            format!(
+                "pid={pid} detached: the runtime keeps running with its pods (the next start \
+                 adopts it; --stop-runtime-on-exit stops it instead)"
+            )
+        }
     }
 
     /// `rustkube-rt`'s pid as verified by [`Self::wait_ready`].
@@ -2577,6 +3279,10 @@ impl ManagedRuntime {
     /// fails, the anchor cannot be reaped in time, or the owned subtree
     /// cannot be reaped (every step is still attempted).
     pub async fn shutdown_with_grace(mut self, grace: Duration) -> Result<String, ServerError> {
+        let spawned = match core::mem::replace(&mut self.anchor, AnchorProc::Adopted) {
+            AnchorProc::Spawned(child) => child,
+            AnchorProc::Adopted => return Box::pin(self.shutdown_adopted(grace)).await,
+        };
         let pgid = self.anchor_pid_i32();
         let mut errors: Vec<String> = Vec::new();
         let already = self.anchor_fd.has_exited();
@@ -2615,7 +3321,7 @@ impl ManagedRuntime {
         // `-pgid` ONLY while the anchor is unreaped, until no other member —
         // alive OR zombie — is left; then the reap; then ONE read-only
         // `kill(-pgid, 0)` that must report `ESRCH`. Bounded, blocking ticks.
-        let mut anchor = self.anchor;
+        let mut anchor = spawned;
         let proc_root = self.proc_root;
         let stop = tokio::task::spawn_blocking(move || {
             stop_group_then_reap(
@@ -2648,60 +3354,150 @@ impl ManagedRuntime {
             }
         };
 
-        // `cgroup.kill` + removal of the owned subtree is attempted in any
-        // case (it also stops container processes); the recovery record is
-        // deleted only if everything above AND the reap succeeded.
-        let processes_confirmed = errors.is_empty();
-        let cgroup = self.cgroup;
-        let run_dir = self.run_dir;
-        let pin_dir = self.socket_lb_pin_dir;
-        let reaped = tokio::task::spawn_blocking(move || {
-            cgroup.reap(Duration::from_secs(5))?;
-            // R3 P1-3: the subtree is confirmed removed (retired): release
-            // its socket-LB pins before the record goes, so a failure (R4
-            // P1-1: including `EACCES` / `EPERM`) is retried by the next
-            // instance's crash recovery.
-            let ino = cgroup.identity().1;
-            let mut released = None;
-            if let Some(dir) = pin_dir.as_deref() {
-                if release_socket_lb_pins(dir, ino)? {
-                    released = Some(rk_proxy::rk_proxy_ebpf::cgroup_pin_dir(dir, ino));
-                }
-            }
-            if processes_confirmed {
-                run_dir.unlink(OWNED_CGROUP_STATE_FILE)?;
-            }
-            Ok::<Option<PathBuf>, ServerError>(released)
-        })
+        retire_owned_subtree(
+            self.cgroup,
+            self.run_dir,
+            self.socket_lb_pin_dir,
+            errors,
+            &status,
+            &stopped,
+        )
         .await
-        .map_err(|e| err_server(format!("cgroup reap task: {e}")))
-        .and_then(|r| r);
-        let mut released = None;
-        match reaped {
-            Err(e) => errors.push(format!("{e} (recovery record kept)")),
-            Ok(r) => {
-                released = r;
-                if !processes_confirmed {
-                    errors.push("recovery record kept (process exits unconfirmed)".to_owned());
-                }
+    }
+
+    /// [`Self::shutdown_with_grace`] of an ADOPTED runtime: `SIGTERM` to the
+    /// anchor through its pidfd, then — within `grace`, re-pinning the
+    /// group's runtime processes every tick — waits for it and every rt
+    /// generation; past it [`kill_adopted_group`] `SIGKILL`s them through
+    /// their pidfds (never `kill(-pgid)`: the anchor is not our child, so its
+    /// pid does not pin the group id for us). Then the owned subtree is
+    /// `cgroup.kill`ed and removed as for a spawned runtime.
+    async fn shutdown_adopted(mut self, grace: Duration) -> Result<String, ServerError> {
+        let pgid = self.anchor_fd.pid;
+        let mut errors: Vec<String> = Vec::new();
+        let already = self.anchor_fd.has_exited();
+        let mut members: Vec<PidWatch> = self.rt.take().into_iter().collect();
+        pin_runtime_members(&self.proc_root, pgid, &mut members);
+        if !already {
+            if let Err(e) = self.anchor_fd.signal(Signal::TERM) {
+                errors.push(format!("SIGTERM rustkube-anchor: {e}"));
             }
         }
-        if errors.is_empty() {
-            let status = if stopped.is_empty() {
-                status
-            } else {
-                format!("{status}; process-group members {stopped:?} stopped")
-            };
-            Ok(match released {
-                Some(dir) => format!("{status}; socket-LB pins {} released", dir.display()),
-                None => status,
-            })
-        } else {
-            Err(err_server(format!(
-                "managed runtime shutdown (anchor {status}): {}",
-                errors.join("; ")
-            )))
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut killed = false;
+        loop {
+            pin_runtime_members(&self.proc_root, pgid, &mut members);
+            if adopted_group_gone(&self.anchor_fd, &members, &self.proc_root) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                killed = true;
+                break;
+            }
+            // PERF-ALLOW(fast-polling-timer): bounded shutdown wait, one /proc scan per tick
+            tokio::time::sleep(PIDFD_POLL).await;
         }
+        if killed {
+            let anchor = self
+                .anchor_fd
+                .try_clone()
+                .map_err(|e| err_server(format!("dup rustkube-anchor pidfd: {e}")))?;
+            let proc_root = self.proc_root.clone();
+            let mut pinned = core::mem::take(&mut members);
+            let stop = tokio::task::spawn_blocking(move || {
+                let r = kill_adopted_group(&anchor, &mut pinned, KILL_CONFIRM, &proc_root);
+                (r, pinned)
+            })
+            .await;
+            match stop {
+                Ok((r, pinned)) => {
+                    members = pinned;
+                    if let Err(e) = r {
+                        errors.push(e);
+                    }
+                }
+                Err(e) => errors.push(format!("adopted process-group stop task: {e}")),
+            }
+        }
+        let stopped: Vec<i32> = members.iter().map(|m| m.pid).collect();
+        let status = match (already, killed) {
+            (true, _) => "already exited (adopted)".to_owned(),
+            (false, true) => "stopped (adopted, SIGKILL)".to_owned(),
+            (false, false) => "stopped (adopted)".to_owned(),
+        };
+        retire_owned_subtree(
+            self.cgroup,
+            self.run_dir,
+            self.socket_lb_pin_dir,
+            errors,
+            &status,
+            &stopped,
+        )
+        .await
+    }
+}
+
+/// The common end of both shutdowns: `cgroup.kill` + removal of the owned
+/// subtree is attempted in any case (it also stops container processes);
+/// its socket-LB pins are released once it is confirmed removed; the
+/// recovery and anchor records are deleted only if `errors` is empty (the
+/// process exits were confirmed) AND the reap succeeded.
+async fn retire_owned_subtree(
+    cgroup: OwnedCgroup,
+    run_dir: RunDir,
+    pin_dir: Option<PathBuf>,
+    mut errors: Vec<String>,
+    status: &str,
+    stopped: &[i32],
+) -> Result<String, ServerError> {
+    let processes_confirmed = errors.is_empty();
+    let reaped = tokio::task::spawn_blocking(move || {
+        cgroup.reap(Duration::from_secs(5))?;
+        // R3 P1-3: the subtree is confirmed removed (retired): release
+        // its socket-LB pins before the record goes, so a failure (R4
+        // P1-1: including `EACCES` / `EPERM`) is retried by the next
+        // instance's crash recovery.
+        let ino = cgroup.identity().1;
+        let mut released = None;
+        if let Some(dir) = pin_dir.as_deref() {
+            if release_socket_lb_pins(dir, ino)? {
+                released = Some(rk_proxy::rk_proxy_ebpf::cgroup_pin_dir(dir, ino));
+            }
+        }
+        if processes_confirmed {
+            run_dir.unlink(ANCHOR_STATE_FILE)?;
+            run_dir.unlink(OWNED_CGROUP_STATE_FILE)?;
+        }
+        Ok::<Option<PathBuf>, ServerError>(released)
+    })
+    .await
+    .map_err(|e| err_server(format!("cgroup reap task: {e}")))
+    .and_then(|r| r);
+    let mut released = None;
+    match reaped {
+        Err(e) => errors.push(format!("{e} (recovery record kept)")),
+        Ok(r) => {
+            released = r;
+            if !processes_confirmed {
+                errors.push("recovery record kept (process exits unconfirmed)".to_owned());
+            }
+        }
+    }
+    if errors.is_empty() {
+        let status = if stopped.is_empty() {
+            status.to_owned()
+        } else {
+            format!("{status}; process-group members {stopped:?} stopped")
+        };
+        Ok(match released {
+            Some(dir) => format!("{status}; socket-LB pins {} released", dir.display()),
+            None => status,
+        })
+    } else {
+        Err(err_server(format!(
+            "managed runtime shutdown (anchor {status}): {}",
+            errors.join("; ")
+        )))
     }
 }
 
@@ -2934,6 +3730,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: cg_parent.clone(),
+            stop_on_exit: false,
         };
         let err = ManagedRuntime::spawn(&cfg, &managed).unwrap_err();
         assert!(err.message().contains("another socket type"), "{err}");
@@ -3028,6 +3825,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: cg_parent.clone(),
+            stop_on_exit: false,
         };
         assert!(ManagedRuntime::spawn(&cfg, &managed).is_err());
         assert_eq!(
@@ -3254,6 +4052,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: parent.clone(),
+            stop_on_exit: false,
         };
         // The empty fake binaries fail to exec: the spawn rolls back ONLY
         // its own new subtree.
@@ -3353,6 +4152,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: parent.clone(),
+            stop_on_exit: false,
         };
         let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
         let owned = rt.owned_cgroup().to_path_buf();
@@ -3432,6 +4232,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: parent.clone(),
+            stop_on_exit: false,
         };
         let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
         let owned = rt.owned_cgroup().to_path_buf();
@@ -3498,6 +4299,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: dir.path().join("cg"),
+            stop_on_exit: false,
         };
         let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
         let owned = rt.owned_cgroup().to_path_buf();
@@ -3576,6 +4378,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: dir.path().join("cg"),
+            stop_on_exit: false,
         };
         let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
         let owned = rt.owned_cgroup().to_path_buf();
@@ -3682,6 +4485,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: dir.path().join("cg"),
+            stop_on_exit: false,
         };
         let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
         // A foreign listener appears after the pre-spawn check.
@@ -3758,6 +4562,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: parent.clone(),
+            stop_on_exit: false,
         };
         let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
         rt.wait_ready(Duration::from_secs(10)).await.unwrap();
@@ -3895,6 +4700,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: parent.clone(),
+            stop_on_exit: false,
         };
         let other = OwnedCgroup::create(&parent).unwrap();
         let other_pins = pin_socket_lb(&pins, &other);
@@ -4183,6 +4989,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: dir.path().join("cg"),
+            stop_on_exit: false,
         };
         let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
         assert_eq!(rt.recovery(), None, "nothing to recover");
@@ -4358,6 +5165,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: dir.path().join("cg"),
+            stop_on_exit: false,
         };
         let set_mode = |p: &Path, mode: u32| {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -5049,6 +5857,7 @@ mod tests {
         let managed = ManagedRuntimeConfig {
             bin_dir: Some(bin),
             cgroup_parent: dir.path().join("cg"),
+            stop_on_exit: false,
         };
         let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
         rt.wait_ready(Duration::from_secs(10)).await.unwrap();
@@ -5083,5 +5892,531 @@ mod tests {
             rustix::process::test_kill_process_group(Pid::from_raw(pgid).unwrap()),
             Err(Errno::SRCH)
         );
+    }
+
+    // ---- Item 1: detach on stop, verified adopt on start ----
+
+    /// Facts of a recorded runtime that [`decide_adoption`] ADOPTS; each
+    /// negative test breaks exactly one of them.
+    struct AdoptCase {
+        run: (u64, u64),
+        rec: RecoveryRecord,
+        anchor_rec: AnchorRecord,
+        boot: Option<String>,
+        pin: RecordedPinDir,
+        euid: u32,
+        anchor: Option<ProcFacts>,
+        socket: SocketProbe,
+        rt: Option<ProcFacts>,
+        subtree_pinned: bool,
+        rt_args_match: bool,
+    }
+
+    const CASE_PARENT: &str = "/sys/fs/cgroup/rk";
+
+    fn facts(comm: &str, ppid: i32, pgrp: i32, start: u64) -> ProcFacts {
+        ProcFacts {
+            stat: ProcStat {
+                comm: comm.to_owned(),
+                state: b'S',
+                ppid,
+                pgrp,
+                start: Some(start),
+            },
+            euid: 0,
+        }
+    }
+
+    fn adopt_case() -> AdoptCase {
+        AdoptCase {
+            run: (1, 2),
+            rec: RecoveryRecord {
+                run_dir_dev: 1,
+                run_dir_ino: 2,
+                cgroup_path: PathBuf::from(format!("{CASE_PARENT}/rk-managed-10-ab")),
+                cgroup_dev: 3,
+                cgroup_ino: 4,
+                socket_lb_pin_dir: RecordedPinDir::Unreachable,
+            },
+            anchor_rec: AnchorRecord {
+                run_dir_dev: 1,
+                run_dir_ino: 2,
+                cgroup_dev: 3,
+                cgroup_ino: 4,
+                pid: 100,
+                pgid: 100,
+                start: 5000,
+                boot_id: "boot-1".to_owned(),
+            },
+            boot: Some("boot-1".to_owned()),
+            pin: RecordedPinDir::Unreachable,
+            euid: 0,
+            anchor: Some(facts(ANCHOR_COMM, 1, 100, 5000)),
+            socket: SocketProbe::Live { pid: 101, uid: 0 },
+            rt: Some(facts(RT_COMM, 100, 100, 5001)),
+            subtree_pinned: true,
+            rt_args_match: true,
+        }
+    }
+
+    fn decide(c: &AdoptCase) -> AdoptDecision {
+        decide_adoption(&AdoptFacts {
+            run: c.run,
+            record: Some(&c.rec),
+            anchor_rec: Some(&c.anchor_rec),
+            cgroup_parent: Path::new(CASE_PARENT),
+            subtree_pinned: c.subtree_pinned,
+            boot_id: c.boot.as_deref(),
+            pin_dir: &c.pin,
+            euid: c.euid,
+            anchor: c.anchor.clone(),
+            socket: &c.socket,
+            rt: c.rt.clone(),
+            rt_args_match: c.rt_args_match,
+        })
+    }
+
+    fn is_fallback(d: &AdoptDecision) -> bool {
+        matches!(d, AdoptDecision::Fallback(_))
+    }
+
+    #[test]
+    fn adoption_needs_every_verified_fact() {
+        assert_eq!(decide(&adopt_case()), AdoptDecision::Adopt);
+        // Records missing: today's path.
+        let c = adopt_case();
+        let mut f = AdoptFacts {
+            run: c.run,
+            record: Some(&c.rec),
+            anchor_rec: None,
+            cgroup_parent: Path::new(CASE_PARENT),
+            subtree_pinned: true,
+            boot_id: c.boot.as_deref(),
+            pin_dir: &c.pin,
+            euid: 0,
+            anchor: c.anchor.clone(),
+            socket: &c.socket,
+            rt: c.rt.clone(),
+            rt_args_match: true,
+        };
+        assert!(is_fallback(&decide_adoption(&f)));
+        f.anchor_rec = Some(&c.anchor_rec);
+        f.record = None;
+        assert!(is_fallback(&decide_adoption(&f)));
+    }
+
+    /// Every negative about WHICH process the record names falls back to
+    /// today's path: nothing is adopted and nothing is signalled.
+    #[test]
+    fn adoption_never_takes_a_process_it_cannot_prove_is_the_recorded_anchor() {
+        type Break = fn(&mut AdoptCase);
+        let cases: [(&str, Break); 16] = [
+            ("stale record / pid reuse: another starttime", |c| {
+                c.anchor = Some(facts(ANCHOR_COMM, 1, 100, 5999));
+            }),
+            ("starttime unreadable", |c| {
+                if let Some(a) = c.anchor.as_mut() {
+                    a.stat.start = None;
+                }
+            }),
+            ("wrong comm", |c| {
+                c.anchor = Some(facts("bash", 1, 100, 5000));
+            }),
+            ("wrong pgrp", |c| {
+                c.anchor = Some(facts(ANCHOR_COMM, 1, 42, 5000));
+            }),
+            ("record says pgid != pid", |c| c.anchor_rec.pgid = 42),
+            ("anchor runs as another euid", |c| {
+                if let Some(a) = c.anchor.as_mut() {
+                    a.euid = 1000;
+                }
+            }),
+            ("anchor is a zombie", |c| {
+                if let Some(a) = c.anchor.as_mut() {
+                    a.stat.state = b'Z';
+                }
+            }),
+            ("anchor dead but rt alive", |c| c.anchor = None),
+            ("record for another run dir", |c| c.run = (1, 9)),
+            ("anchor record for another run dir", |c| {
+                c.anchor_rec.run_dir_ino = 9;
+            }),
+            ("anchor record names another subtree", |c| {
+                c.anchor_rec.cgroup_ino = 5;
+            }),
+            ("recorded subtree outside --rt-cgroup-parent", |c| {
+                c.rec.cgroup_path = PathBuf::from("/sys/fs/cgroup/other/rk-managed-10-ab");
+            }),
+            ("another boot", |c| c.boot = Some("boot-2".to_owned())),
+            ("boot id unreadable", |c| c.boot = None),
+            (
+                "foreign peer cred on rt.sock: not the anchor's child",
+                |c| {
+                    c.socket = SocketProbe::Live { pid: 555, uid: 0 };
+                    c.rt = Some(facts("nginx", 1, 555, 77));
+                },
+            ),
+            ("foreign peer cred on rt.sock: another uid", |c| {
+                c.socket = SocketProbe::Live {
+                    pid: 101,
+                    uid: 1000,
+                };
+            }),
+        ];
+        for (what, brk) in cases {
+            let mut c = adopt_case();
+            brk(&mut c);
+            let d = decide(&c);
+            assert!(is_fallback(&d), "{what}: {d:?}");
+        }
+        // rt.sock answered by our anchor's group but not as rustkube-rt, or
+        // not a usable SEQPACKET listener: never adopted either.
+        for (what, socket, rt) in [
+            (
+                "peer in the anchor's group but not rustkube-rt",
+                SocketProbe::Live { pid: 101, uid: 0 },
+                Some(facts("rustkube-launch", 100, 100, 5001)),
+            ),
+            (
+                "peer is a grandchild",
+                SocketProbe::Live { pid: 101, uid: 0 },
+                Some(facts(RT_COMM, 4242, 100, 5001)),
+            ),
+            ("peer gone", SocketProbe::Live { pid: 101, uid: 0 }, None),
+            ("backlog full", SocketProbe::Busy, None),
+            ("stream listener", SocketProbe::WrongType, None),
+            ("unusable", SocketProbe::Unusable("EACCES".to_owned()), None),
+        ] {
+            let mut c = adopt_case();
+            c.socket = socket;
+            c.rt = rt;
+            let d = decide(&c);
+            assert!(is_fallback(&d), "{what}: {d:?}");
+        }
+    }
+
+    /// A VERIFIED anchor of ours that cannot be adopted is stopped (never
+    /// left running beside a second runtime).
+    #[test]
+    fn a_verified_but_unadoptable_anchor_is_stopped_not_left_running() {
+        type Break = fn(&mut AdoptCase);
+        let cases: [(&str, Break); 6] = [
+            ("rt.sock missing", |c| {
+                c.socket = SocketProbe::Missing;
+                c.rt = None;
+            }),
+            ("rt.sock stale", |c| {
+                c.socket = SocketProbe::Stale;
+                c.rt = None;
+            }),
+            ("owned subtree gone or replaced", |c| {
+                c.subtree_pinned = false;
+            }),
+            ("socket-LB pin dir changed", |c| {
+                c.pin = RecordedPinDir::Dir(PathBuf::from("/sys/fs/bpf/rk/node-b"));
+            }),
+            ("legacy pin dir", |c| {
+                c.rec.socket_lb_pin_dir = RecordedPinDir::Legacy;
+            }),
+            ("rt started with other paths", |c| c.rt_args_match = false),
+        ];
+        for (what, brk) in cases {
+            let mut c = adopt_case();
+            brk(&mut c);
+            let d = decide(&c);
+            assert!(matches!(d, AdoptDecision::StopStale(_)), "{what}: {d:?}");
+        }
+    }
+
+    #[test]
+    fn anchor_record_round_trips_and_is_strict() {
+        let rec = adopt_case().anchor_rec;
+        let body = rec.encode();
+        assert_eq!(AnchorRecord::decode(&body), Some(rec.clone()));
+        let without = |key: &str| -> String {
+            let kept: Vec<&str> = body
+                .lines()
+                .filter(|l| !l.starts_with(&format!("{key}=")))
+                .collect();
+            format!("{}\n", kept.join("\n"))
+        };
+        for key in [
+            "run_dir_dev",
+            "run_dir_ino",
+            "cgroup_dev",
+            "cgroup_ino",
+            "pid",
+            "pgid",
+            "start",
+            "boot_id",
+        ] {
+            assert_eq!(AnchorRecord::decode(&without(key)), None, "missing {key}");
+            assert_eq!(
+                AnchorRecord::decode(&format!("{body}{key}=1\n")),
+                None,
+                "duplicate {key}"
+            );
+        }
+        for bad in [
+            String::new(),
+            body.replacen(ANCHOR_MAGIC, "rk-managed-anchor v0", 1),
+            format!("{body}extra=1\n"),
+            format!("{body}garbage\n"),
+            body.replacen("pid=100", "pid=1", 1),
+            body.replacen("pgid=100", "pgid=-3", 1),
+            body.replacen("start=5000", "start=-1", 1),
+            body.replacen("boot_id=boot-1", "boot_id=", 1),
+            body.replacen("boot_id=boot-1", "boot_id=a b", 1),
+        ] {
+            assert_eq!(AnchorRecord::decode(&bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn rt_paths_must_match_exactly_once() {
+        let cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
+        let owned = Path::new("/sys/fs/cgroup/rk/rk-managed-1-00");
+        let exe = RuntimeExe::SelfExe(PathBuf::from("/usr/local/bin/rustkube"));
+        let expected = anchor_argv_for(&cfg, owned, &exe, "adopt-check").unwrap();
+        // rt's own command line: the anchor name differs, the paths do not.
+        let mut actual = anchor_argv_for(&cfg, owned, &exe, "rustkube-anchor-77").unwrap();
+        actual.insert(0, "/usr/local/bin/rustkube".to_owned());
+        assert!(rt_paths_match(&actual, &expected));
+        // A changed data dir, cgroup subtree or binary is not adoptable.
+        let mut other = cfg.clone();
+        other.data_dir = PathBuf::from("/var/lib/other");
+        for changed in [
+            anchor_argv_for(&other, owned, &exe, "a").unwrap(),
+            anchor_argv_for(
+                &cfg,
+                Path::new("/sys/fs/cgroup/rk/rk-managed-2-00"),
+                &exe,
+                "a",
+            )
+            .unwrap(),
+            anchor_argv_for(
+                &cfg,
+                owned,
+                &RuntimeExe::Siblings(PathBuf::from("/opt/rk/bin")),
+                "a",
+            )
+            .unwrap(),
+        ] {
+            assert!(!rt_paths_match(&changed, &expected), "{changed:?}");
+        }
+        // A missing or repeated flag is never a match.
+        let missing: Vec<String> = actual
+            .iter()
+            .filter(|a| a.as_str() != "--log-root")
+            .cloned()
+            .collect();
+        assert!(!rt_paths_match(&missing, &expected));
+        let mut twice = actual.clone();
+        twice.extend(["--run-dir".to_owned(), "/run/rk".to_owned()]);
+        assert!(!rt_paths_match(&twice, &expected));
+    }
+
+    #[test]
+    fn proc_stat_reads_the_start_time() {
+        let st = parse_proc_stat(
+            b"42 (rustkube-anchor) S 1 42 42 0 -1 4194560 10 0 0 0 1 2 0 0 20 0 1 0 987654 \
+              1000 200 18446744073709551615\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (st.comm.as_str(), st.ppid, st.pgrp, st.start),
+            ("rustkube-anchor", 1, 42, Some(987_654))
+        );
+        // Truncated before field 22: no identity.
+        let st = parse_proc_stat(b"42 (x) S 1 42 42 0 -1\n").unwrap();
+        assert_eq!(st.start, None);
+        // Our own start time is stable and readable.
+        let me = i32::try_from(std::process::id()).unwrap();
+        let a = proc_stat(me).and_then(|s| s.start);
+        assert!(a.is_some());
+        assert_eq!(a, proc_stat(me).and_then(|s| s.start));
+    }
+
+    /// Spawns the fake runtime on `dir` and waits until it is ready. `None`
+    /// without `python3` or a readable boot id.
+    async fn ready_runtime(
+        dir: &Path,
+    ) -> Option<(ServerConfig, ManagedRuntimeConfig, ManagedRuntime, PathBuf)> {
+        let bin = fake_runtime_bins(dir)?;
+        boot_id()?;
+        let run = dir.join("run/rustkube");
+        let mut cfg = rt_cfg(&run.join("rt.sock"));
+        cfg.data_dir = dir.join("data");
+        let managed = ManagedRuntimeConfig {
+            bin_dir: Some(bin),
+            cgroup_parent: dir.join("cg"),
+            stop_on_exit: false,
+        };
+        let mut rt = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        assert!(!rt.is_adopted());
+        rt.wait_ready(Duration::from_secs(10)).await.unwrap();
+        Some((cfg, managed, rt, run))
+    }
+
+    /// Kills whatever is left of a detached test runtime.
+    fn kill_group(anchor: i32) {
+        let _gone =
+            rustix::process::kill_process_group(Pid::from_raw(anchor).unwrap(), Signal::KILL);
+    }
+
+    /// Detach keeps everything running; the next spawn ADOPTS the same
+    /// anchor, rt and subtree; the adopted runtime's shutdown (SIGTERM via
+    /// pidfd, the stalled rt SIGKILLed via pidfd) retires it completely.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn detach_then_spawn_adopts_the_same_runtime_and_its_shutdown_retires_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((cfg, managed, rt, run)) = Box::pin(ready_runtime(dir.path())).await else {
+            return;
+        };
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let rt_pid = rt.rt_pid().unwrap();
+        let owned = rt.owned_cgroup().to_path_buf();
+        assert!(run.join(ANCHOR_STATE_FILE).exists(), "anchor recorded");
+        let status = rt.detach();
+        assert!(status.contains("detached"), "{status}");
+        assert!(alive(anchor) && alive(rt_pid), "detach signals nothing");
+        assert!(owned.is_dir());
+        assert!(run.join(OWNED_CGROUP_STATE_FILE).exists());
+        assert!(run.join(ANCHOR_STATE_FILE).exists());
+
+        let mut adopted = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        assert!(adopted.is_adopted());
+        assert_eq!(i32::try_from(adopted.anchor_pid()).unwrap(), anchor);
+        assert_eq!(adopted.owned_cgroup(), owned.as_path());
+        assert!(
+            adopted
+                .recovery()
+                .unwrap()
+                .contains("adopted the running runtime"),
+            "{:?}",
+            adopted.recovery()
+        );
+        adopted.wait_ready(Duration::from_secs(10)).await.unwrap();
+        assert_eq!(adopted.rt_pid(), Some(rt_pid), "the same rt serves rt.sock");
+        // While adopted the run dir is locked again.
+        assert!(
+            ManagedRuntime::spawn(&cfg, &managed)
+                .unwrap_err()
+                .message()
+                .contains("another managed rustkube runtime")
+        );
+
+        let status = adopted
+            .shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(status.contains("adopted"), "{status}");
+        assert!(!alive(anchor), "adopted anchor stopped");
+        assert!(!alive(rt_pid), "stalled rt SIGKILLed through its pidfd");
+        assert!(!owned.exists(), "owned subtree retired");
+        assert!(!run.join(OWNED_CGROUP_STATE_FILE).exists());
+        assert!(!run.join(ANCHOR_STATE_FILE).exists());
+    }
+
+    /// A record whose starttime does not match (pid reuse) falls back to
+    /// today's path: the live process is NOT signalled and the live rt.sock
+    /// is never displaced (the start is refused, nothing is stranded).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tampered_start_time_falls_back_and_signals_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((cfg, managed, rt, run)) = Box::pin(ready_runtime(dir.path())).await else {
+            return;
+        };
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let rt_pid = rt.rt_pid().unwrap();
+        let _status = rt.detach();
+        let path = run.join(ANCHOR_STATE_FILE);
+        let mut rec = AnchorRecord::decode(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        rec.start += 1;
+        std::fs::write(&path, rec.encode()).unwrap();
+
+        let err = ManagedRuntime::spawn(&cfg, &managed).unwrap_err();
+        assert!(err.message().contains("refusing to displace"), "{err}");
+        assert!(alive(anchor) && alive(rt_pid), "nothing was signalled");
+        assert!(path.exists(), "a refused start removes nothing");
+        kill_group(anchor);
+    }
+
+    /// The anchor died but its rt still serves rt.sock: not adoptable, and
+    /// today's refusal stands (the orphaned rt is never displaced).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dead_anchor_with_a_live_rt_is_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((cfg, managed, rt, _run)) = Box::pin(ready_runtime(dir.path())).await else {
+            return;
+        };
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let rt_pid = rt.rt_pid().unwrap();
+        let watch = rt.exit_watch().unwrap();
+        let _status = rt.detach();
+        rustix::process::kill_process(Pid::from_raw(anchor).unwrap(), Signal::KILL).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), watch.exited())
+            .await
+            .expect("anchor exited");
+
+        let err = ManagedRuntime::spawn(&cfg, &managed).unwrap_err();
+        assert!(err.message().contains("refusing to displace"), "{err}");
+        assert!(alive(rt_pid), "the orphaned rt was not signalled");
+        rustix::process::kill_process(Pid::from_raw(rt_pid).unwrap(), Signal::KILL).unwrap();
+    }
+
+    /// The recorded anchor is verified ours but rt.sock is gone: it is
+    /// stopped through pidfds (anchor AND rt), then today's recovery and a
+    /// fresh spawn run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_verified_anchor_without_rt_sock_is_stopped_then_respawned() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((cfg, managed, rt, run)) = Box::pin(ready_runtime(dir.path())).await else {
+            return;
+        };
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let rt_pid = rt.rt_pid().unwrap();
+        let owned = rt.owned_cgroup().to_path_buf();
+        let _status = rt.detach();
+        std::fs::remove_file(run.join("rt.sock")).unwrap();
+
+        let mut fresh = ManagedRuntime::spawn(&cfg, &managed).unwrap();
+        assert!(!fresh.is_adopted());
+        let note = fresh.recovery().unwrap_or_default().to_owned();
+        assert!(note.contains("stopped the recorded runtime"), "{note}");
+        assert!(!alive(anchor) && !alive(rt_pid), "stale runtime stopped");
+        assert!(!owned.exists(), "its subtree was recovered");
+        assert_ne!(i32::try_from(fresh.anchor_pid()).unwrap(), anchor);
+        fresh.wait_ready(Duration::from_secs(10)).await.unwrap();
+        fresh
+            .shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(!run.join(ANCHOR_STATE_FILE).exists());
+    }
+
+    /// A spawned runtime's shutdown (the full stop) also deletes the anchor
+    /// record, so nothing is left to adopt.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_spawned_runtime_shutdown_deletes_both_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((_cfg, _managed, rt, run)) = Box::pin(ready_runtime(dir.path())).await else {
+            return;
+        };
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let rec =
+            AnchorRecord::decode(&std::fs::read_to_string(run.join(ANCHOR_STATE_FILE)).unwrap())
+                .unwrap();
+        assert_eq!((rec.pid, rec.pgid), (anchor, anchor));
+        assert_eq!(rec.start, proc_stat(anchor).and_then(|s| s.start).unwrap());
+        assert_eq!(Some(rec.boot_id), boot_id());
+        let status = rt
+            .shutdown_with_grace(Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(!status.contains("adopted"), "{status}");
+        assert!(!alive(anchor));
+        assert!(!run.join(OWNED_CGROUP_STATE_FILE).exists());
+        assert!(!run.join(ANCHOR_STATE_FILE).exists());
     }
 }

@@ -78,10 +78,12 @@ Options:
   --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
                                --spawn-runtime its directory must be a dedicated 0700 dir
   --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
-  --spawn-runtime              Start and own rustkube-anchor + rustkube-rt (stopped, with
-                               every container, on shutdown); the default unless
+  --spawn-runtime              Start and own rustkube-anchor + rustkube-rt; the default unless
                                --runtime-socket, --fake-runtime or --cri-endpoint is given
-                               (--spawn-runtime=false to use an external runtime)
+                               (--spawn-runtime=false to use an external runtime). A stop
+                               detaches: pods keep running and the next start adopts them
+  --stop-runtime-on-exit       With --spawn-runtime: on shutdown tear every pod down and stop
+                               the runtime instead of detaching (uninstall / maintenance)
   --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
   --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); with
                                --spawn-runtime the server creates and owns
