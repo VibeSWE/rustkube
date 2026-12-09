@@ -2794,10 +2794,44 @@ struct Recorded {
     cgroup: Option<OwnedCgroup>,
 }
 
+/// F-159: one of this run dir's records for [`assess_adoption`]. `Ok(None)`
+/// ONLY when the file does not exist. A record that exists but cannot be
+/// read, or reads fine but does not decode (empty, truncated, garbage, an
+/// unknown format), is `Err`: the predecessor's ownership is unresolved, so
+/// the caller must keep that file and the subtree it protects untouched —
+/// never treat it as absent, delete or overwrite it.
+///
+/// An EMPTY record is malformed, not a torn create: [`write_state`] writes
+/// and `fsync`s the temporary file BEFORE renaming it into place (then
+/// syncs the directory), so the record's name is only ever bound to a
+/// complete, durable body; zero bytes under that name are damage or
+/// tampering, never an interrupted write of ours.
+fn read_receipt<T>(
+    run: &RunDir,
+    name: &str,
+    decode: fn(&str) -> Option<T>,
+) -> Result<Option<T>, String> {
+    let path = run.path.join(name);
+    match read_state(run, name) {
+        Ok(None) => Ok(None),
+        Ok(Some(raw)) => decode(&raw).map(Some).ok_or_else(|| {
+            format!(
+                "{} exists but is not a recognised managed-runtime record ({} bytes{}); it was \
+                 left untouched. If no rustkube-anchor of this run dir is running (pgrep -a \
+                 rustkube-anchor), move it aside and start the server again",
+                path.display(),
+                raw.len(),
+                if raw.is_empty() { ", empty" } else { "" }
+            )
+        }),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 /// Gathers the [`AdoptFacts`] of whatever this run dir recorded (under the
-/// run-dir lock) and decides. Never signals anything. F-142: a record that
-/// exists but cannot be read is [`AdoptDecision::Unresolved`] (an
-/// unrecognised one is still "not adoptable": today's recovery reports it).
+/// run-dir lock) and decides. Never signals anything. F-142 / F-159: a record
+/// that exists but cannot be read OR decoded is [`AdoptDecision::Unresolved`]
+/// ([`read_receipt`]): only a MISSING anchor record is "no recorded anchor".
 fn assess_adoption(
     run: &RunDir,
     config: &ServerConfig,
@@ -2806,29 +2840,19 @@ fn assess_adoption(
     socket: &Path,
     pin_dir: &RecordedPinDir,
 ) -> (AdoptDecision, Option<Recorded>) {
-    let anchor_rec = match read_state(run, ANCHOR_STATE_FILE) {
-        Ok(Some(raw)) => AnchorRecord::decode(&raw),
+    let anchor_rec = match read_receipt(run, ANCHOR_STATE_FILE, AnchorRecord::decode) {
+        Ok(Some(a)) => Some(a),
         Ok(None) => {
             return (
                 AdoptDecision::Fallback("no recorded anchor".to_owned()),
                 None,
             );
         }
-        Err(e) => {
-            return (
-                AdoptDecision::Unresolved(format!("the anchor record: {e}")),
-                None,
-            );
-        }
+        Err(why) => return (AdoptDecision::Unresolved(why), None),
     };
-    let record = match read_state(run, OWNED_CGROUP_STATE_FILE) {
-        Ok(raw) => raw.and_then(|raw| RecoveryRecord::decode(&raw)),
-        Err(e) => {
-            return (
-                AdoptDecision::Unresolved(format!("the recovery record: {e}")),
-                None,
-            );
-        }
+    let record = match read_receipt(run, OWNED_CGROUP_STATE_FILE, RecoveryRecord::decode) {
+        Ok(r) => r,
+        Err(why) => return (AdoptDecision::Unresolved(why), None),
     };
     let boot = boot_id();
     #[cfg(test)]
@@ -2955,7 +2979,8 @@ fn refuse_unresolved(
          pods in it, are preserved. Make {BOOT_ID_PATH}, /proc/<anchor pid> and those records \
          readable to this server (check /proc's hidepid= mount option and the server's \
          privileges), then start the server again. To replace that runtime instead, stop its \
-         process group first (kill -TERM -- -<anchor pid>, the pid named above) and then start \
+         process group first (kill -TERM -- -<anchor pid>, the pid named above or found with \
+         pgrep -a rustkube-anchor) and then start \
          the server",
         wait.as_secs(),
         run.display()
@@ -6810,6 +6835,42 @@ mod tests {
         }
     }
 
+    /// F-159: only a MISSING record reads as absent. One that exists but
+    /// does not decode (empty, truncated, garbage, not UTF-8, magic only) is
+    /// an error naming the file, and reading it never changes its bytes.
+    #[test]
+    fn a_malformed_receipt_is_not_an_absent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = prepare_run_dir(dir.path()).unwrap();
+        let path = dir.path().join(ANCHOR_STATE_FILE);
+        assert!(matches!(
+            read_receipt(&run, ANCHOR_STATE_FILE, AnchorRecord::decode),
+            Ok(None)
+        ));
+        let body = adopt_case().anchor_rec.encode();
+        std::fs::write(&path, &body).unwrap();
+        assert!(matches!(
+            read_receipt(&run, ANCHOR_STATE_FILE, AnchorRecord::decode),
+            Ok(Some(_))
+        ));
+        let half = body.len() / 2;
+        for (what, bytes) in [
+            ("empty", Vec::new()),
+            ("truncated", body.as_bytes().get(..half).unwrap().to_vec()),
+            ("garbage", b"garbage\n".to_vec()),
+            ("not UTF-8", vec![0xff, 0xfe, 0x00, 0x80]),
+            ("magic only", format!("{ANCHOR_MAGIC}\n").into_bytes()),
+        ] {
+            std::fs::write(&path, &bytes).unwrap();
+            let got = read_receipt(&run, ANCHOR_STATE_FILE, AnchorRecord::decode);
+            assert!(
+                matches!(&got, Err(why) if why.contains(ANCHOR_STATE_FILE)),
+                "{what}: {got:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes, "{what}: untouched");
+        }
+    }
+
     #[test]
     fn rt_paths_must_match_exactly_once() {
         let cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
@@ -7127,6 +7188,77 @@ mod tests {
                 run.join(OWNED_CGROUP_STATE_FILE).exists(),
                 "{what}: record kept"
             );
+        }
+        std::fs::remove_file(bin.join("respawn-delay")).unwrap();
+        kill_group(anchor);
+    }
+
+    /// F-159: an anchor receipt (or recovery record) that exists but does
+    /// not decode, while the other record is valid and `rt.sock` is stale or
+    /// missing (rt crashed; the respawn is pending). Without the fix the
+    /// receipt was taken for ABSENT: the start fell back, unlinked it and
+    /// retired the live owned subtree. Now every assessment of the wait is
+    /// Unresolved and the start is REFUSED with the bytes and subtree kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_malformed_receipt_is_refused_with_its_bytes_and_subtree_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((cfg, managed, rt, run)) = Box::pin(ready_runtime(dir.path())).await else {
+            return;
+        };
+        let bin = managed.bin_dir.clone().unwrap();
+        // Once killed, rt stays down for the whole test (respawn in 30 s).
+        std::fs::write(bin.join("respawn-delay"), "30").unwrap();
+        let anchor = i32::try_from(rt.anchor_pid()).unwrap();
+        let rt_pid = rt.rt_pid().unwrap();
+        let owned = rt.owned_cgroup().to_path_buf();
+        let _status = rt.detach();
+        rustix::process::kill_process(Pid::from_raw(rt_pid).unwrap(), Signal::KILL).unwrap();
+        until_dead(rt_pid).await;
+        let mut cases = Vec::new();
+        for name in [ANCHOR_STATE_FILE, OWNED_CGROUP_STATE_FILE] {
+            let good = std::fs::read(run.join(name)).unwrap();
+            let half = good.get(..good.len() / 2).unwrap().to_vec();
+            let magic = good.split(|&b| b == b'\n').next().unwrap().to_vec();
+            for (what, bytes) in [
+                ("empty", Vec::new()),
+                ("truncated", half),
+                ("garbage", b"garbage\n".to_vec()),
+                ("not UTF-8", vec![0xff, 0xfe, 0x00, 0x80]),
+                ("magic only", magic),
+            ] {
+                cases.push((name, what, good.clone(), bytes));
+            }
+        }
+        for socket_gone in [false, true] {
+            if socket_gone {
+                let _gone = std::fs::remove_file(run.join("rt.sock"));
+            }
+            for (name, what, good, bytes) in &cases {
+                let what = format!("{name} {what}, rt.sock missing: {socket_gone}");
+                std::fs::write(run.join(name), bytes).unwrap();
+                let err = with_adopt_wait(Duration::from_millis(600), || {
+                    ManagedRuntime::spawn(&cfg, &managed)
+                })
+                .unwrap_err();
+                assert!(
+                    err.message().contains("could not establish")
+                        && err
+                            .message()
+                            .contains("Refusing to start WITHOUT touching it"),
+                    "{what}: {err}"
+                );
+                assert_eq!(
+                    &std::fs::read(run.join(name)).unwrap(),
+                    bytes,
+                    "{what}: the malformed record is kept byte for byte"
+                );
+                assert!(alive(anchor), "{what}: nothing was signalled");
+                assert!(owned.is_dir(), "{what}: the subtree was not retired");
+                for other in [ANCHOR_STATE_FILE, OWNED_CGROUP_STATE_FILE] {
+                    assert!(run.join(other).exists(), "{what}: {other} kept");
+                }
+                std::fs::write(run.join(name), good).unwrap();
+            }
         }
         std::fs::remove_file(bin.join("respawn-delay")).unwrap();
         kill_group(anchor);
