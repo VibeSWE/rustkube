@@ -1416,7 +1416,10 @@ impl Rt {
             userns: sb.user_ns,
             ..LaunchSpec::default()
         };
-        let out = std::process::Command::new(&self.cfg.launch_bin)
+        let mut cmd = std::process::Command::new(&self.cfg.launch_bin);
+        // argv[0] picks the launch role when `--launch` is the multicall `rustkube`.
+        std::os::unix::process::CommandExt::arg0(&mut cmd, crate::LAUNCH_ARGV0);
+        let out = cmd
             .arg("sandbox")
             .args(spec.to_args())
             .env_clear()

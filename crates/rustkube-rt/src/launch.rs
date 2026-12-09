@@ -1832,6 +1832,8 @@ fn clone_target_proc_mount(
         None,
     )?;
     let mut cmd = Command::new("/proc/self/exe");
+    // argv[0] picks the launch role in the multicall `rustkube` binary.
+    cmd.arg0(crate::LAUNCH_ARGV0);
     cmd.arg("clone-proc")
         .env_clear()
         .stdin(Stdio::from(theirs))
@@ -2163,6 +2165,8 @@ fn launch_payload(
         None,
     )?;
     let mut cmd = Command::new("/proc/self/exe");
+    // argv[0] picks the launch role in the multicall `rustkube` binary.
+    cmd.arg0(crate::LAUNCH_ARGV0);
     cmd.arg("init")
         .args(spec.to_args())
         .env_clear()
@@ -6911,6 +6915,8 @@ fn run_sandbox_with_userns(
         None,
     )?;
     let mut cmd = Command::new("/proc/self/exe");
+    // argv[0] picks the launch role in the multicall `rustkube` binary.
+    cmd.arg0(crate::LAUNCH_ARGV0);
     cmd.arg("sandbox-userns")
         .arg("--hostname")
         .arg(hostname)
@@ -7303,6 +7309,8 @@ impl Reaper {
 fn spawn_reaper_direct(control: OwnedFd) -> io::Result<Reaper> {
     sys::unshare_namespaces(UnshareFlags::NEWPID)?;
     let mut cmd = Command::new("/proc/self/exe");
+    // argv[0] picks the launch role in the multicall `rustkube` binary.
+    cmd.arg0(crate::LAUNCH_ARGV0);
     cmd.arg("pidns-init")
         .env_clear()
         .stdin(Stdio::from(control))
@@ -7343,6 +7351,8 @@ fn spawn_reaper_in_userns(user: OwnedFd, control: OwnedFd) -> io::Result<Reaper>
         None,
     )?;
     let mut cmd = Command::new("/proc/self/exe");
+    // argv[0] picks the launch role in the multicall `rustkube` binary.
+    cmd.arg0(crate::LAUNCH_ARGV0);
     cmd.arg("pidns-stage")
         .env_clear()
         .stdin(Stdio::from(control))
@@ -7445,6 +7455,8 @@ pub fn run_pidns_stage(report: BorrowedFd<'_>) -> io::Result<()> {
         return Err(bad("pidns-stage must not be PID 1"));
     }
     let mut cmd = Command::new("/proc/self/exe");
+    // argv[0] picks the launch role in the multicall `rustkube` binary.
+    cmd.arg0(crate::LAUNCH_ARGV0);
     cmd.arg("pidns-init")
         .env_clear()
         .stdin(Stdio::inherit())
