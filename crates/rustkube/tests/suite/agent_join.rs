@@ -4830,7 +4830,9 @@ async fn pod_cidr_of(admin: &RemoteClient, name: &str) -> Option<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist() {
     use rk_informer::ShutdownController;
-    use rustkube_server_single::node_network::{NodeNetworkConfig, run as run_node_network};
+    use rustkube_server_single::node_network::{
+        Masquerade, NodeNetworkConfig, run as run_node_network,
+    };
 
     let dir = test_dir("ipam");
     let server = Box::pin(SingleNodeServer::start(join_config(
@@ -4856,17 +4858,18 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
     // The worker's default network, as `rustkube agent` runs it.
     let data = dir.join("node-a-net");
     let net = ShutdownController::new();
-    let task = tokio::spawn(run_node_network(
+    let task = tokio::spawn(Box::pin(run_node_network(
         a.client().clone(),
         NodeNetworkConfig {
             node_name: "node-a".to_owned(),
             data_dir: data.clone(),
             write_conflist: true,
             routes: false,
+            masquerade: Masquerade::Off,
             component: "rustkube-agent",
         },
         net.signal(),
-    ));
+    )));
     let conflist = data.join("cni/net.d/10-rustkube.conflist");
     let raw = eventually("node-a conflist", WAIT, || {
         let p = conflist.clone();
@@ -4876,6 +4879,8 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
     let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(v["plugins"][0]["type"], "ptp");
     assert_eq!(v["plugins"][0]["ipam"]["type"], "host-local");
+    // Pod sources survive cross-node traffic (`pod_masq` owns egress SNAT).
+    assert_eq!(v["plugins"][0]["ipMasq"], false);
     assert_eq!(
         v["plugins"][0]["ipam"]["ranges"][0][0]["subnet"],
         "10.244.1.0/24"

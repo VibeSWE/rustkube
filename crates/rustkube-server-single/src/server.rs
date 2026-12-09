@@ -1472,6 +1472,14 @@ where
     } else {
         drop((node_init_tx, node_init_rx));
     }
+    // `--disable-agent` with joined workers: route their pod CIDRs.
+    if crate::node_network::route_only_peer(&config) {
+        bg_tasks.push(tokio::spawn(Box::pin(crate::node_network::run(
+            loopback.clone(),
+            crate::node_network::route_only_config(&config),
+            bg_shutdown.signal(),
+        ))));
+    }
 
     // Only now that all abandoned former Nodes are durably tainted, start `rk-scheduler`.
     let sched_sig = bg_shutdown.signal();
@@ -1600,25 +1608,25 @@ where
                 "started",
                 format!("node={}", log::quote_value(&config.node_name)),
             );
-            // Joined workers + the default pod network: route their
-            // podCIDRs via their InternalIPs (`crate::node_network`).
-            if config.agent_join.is_some()
-                && matches!(
-                    crate::default_cni::plan(&config),
-                    crate::default_cni::Plan::Write(_)
-                )
-            {
-                bg_tasks.push(tokio::spawn(crate::node_network::run(
+            // The default pod network: keep the pod egress masquerade and,
+            // with joined workers, route their podCIDRs via their
+            // InternalIPs (`crate::node_network`).
+            if matches!(
+                crate::default_cni::plan(&config),
+                crate::default_cni::Plan::Write(_)
+            ) {
+                bg_tasks.push(tokio::spawn(Box::pin(crate::node_network::run(
                     loopback.clone(),
                     crate::node_network::NodeNetworkConfig {
                         node_name: config.node_name.clone(),
                         data_dir: config.data_dir.clone(),
                         write_conflist: false,
-                        routes: true,
+                        routes: config.agent_join.is_some(),
+                        masquerade: crate::node_network::Masquerade::Cluster(config.pod_cidr),
                         component: "rustkube-server",
                     },
                     bg_shutdown.signal(),
-                )));
+                ))));
             }
             if let Err(e) = Box::pin(wait_node_schedulable(
                 &loopback,
@@ -4390,6 +4398,22 @@ where
     // `--cni-conf-dir`, or the server-written default (`crate::default_cni`)
     // over the Node's claimed podCIDR.
     let cni = crate::default_cni::effective(config, kcfg.pod_cidr.as_deref())?;
+    // Its pods' egress masquerade (`ipMasq: false`), before any pod starts.
+    let masq = if matches!(
+        crate::default_cni::plan(config),
+        crate::default_cni::Plan::Write(_)
+    ) {
+        crate::pod_masq::ensure(&[config.pod_cidr])
+    } else {
+        Ok(())
+    };
+    if let Err(e) = masq {
+        log::warn(
+            "node-network",
+            "masquerade_failed",
+            format!("error={}", log::quote_value(&e)),
+        );
+    }
     let cni_cfg = CniRuntimeConfig {
         conf_dir: cni.conf_dir,
         bin_dirs: cni.bin_dirs,

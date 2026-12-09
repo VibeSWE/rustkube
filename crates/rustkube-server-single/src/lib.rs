@@ -65,12 +65,13 @@ pub mod managed_rt;
 pub mod mvcc_stats;
 pub mod node_graph;
 pub mod node_ipam;
-pub mod node_network;
 pub mod node_metrics;
+pub mod node_network;
 mod node_proxy;
 pub mod node_role;
 mod node_stream;
 pub mod pki;
+pub mod pod_masq;
 #[cfg(unix)]
 pub mod proxy_owner;
 pub mod rbac_migration;
