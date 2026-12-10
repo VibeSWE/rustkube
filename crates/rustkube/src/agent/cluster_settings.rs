@@ -14,6 +14,10 @@
 //! plane's `--network-policy=off` the node-wide read grant is removed, so it
 //! does not enforce (loudly) instead of failing its first sync on a 403; an
 //! explicit `--network-policy=native` there is refused with the fix.
+//! F-227: an object without the mode (a server that predates the key, or
+//! an older HA voter whose leader term rewrote the object wholesale during
+//! a rolling upgrade, F-139) is "unknown", never "off": this node keeps its
+//! own mode and warns ([`netpol_mode_unknown`]).
 //!
 //! F-140/F-144: the RustKube-managed default pod network (decided first,
 //! from the CNI dirs alone) needs a trusted pod network policy in every
@@ -36,7 +40,7 @@ use std::time::Duration;
 use rk_api_core::ConfigMap;
 use rk_client_api::{GetOptions, NamespaceScope, RkClient};
 use rk_controller_manager::resource::Kube;
-use rustkube_server_single::node_config::{NAME, NAMESPACE, NodeClusterConfig};
+use rustkube_server_single::node_config::{KEY_NETWORK_POLICY, NAME, NAMESPACE, NodeClusterConfig};
 
 use rk_proxy::NetworkPolicyMode;
 
@@ -119,6 +123,10 @@ pub fn netpol_needed(cfg: &AgentConfig) -> bool {
 /// An explicit `--network-policy=native` there: its first sync could only
 /// fail on the missing grant.
 pub fn apply_netpol(cfg: &mut AgentConfig, s: &NodeClusterConfig) -> Result<(), AgentError> {
+    if let Some(w) = netpol_mode_unknown(cfg, s) {
+        rustkube_server_single::log::warn("agent", "netpol_mode_unknown", w);
+        return Ok(());
+    }
     if s.network_policy != Some(NetworkPolicyMode::Off) {
         return Ok(());
     }
@@ -143,6 +151,23 @@ pub fn apply_netpol(cfg: &mut AgentConfig, s: &NodeClusterConfig) -> Result<(), 
          control plane in native mode",
     );
     Ok(())
+}
+
+/// F-227: the warning when `s` does not carry the control plane's
+/// NetworkPolicy mode (`None`: it does). Absent is unknown, never `off`:
+/// `cfg` keeps the mode of its flags (or the default) and neither stops
+/// enforcing nor refuses to start.
+#[must_use]
+pub fn netpol_mode_unknown(cfg: &AgentConfig, s: &NodeClusterConfig) -> Option<String> {
+    s.network_policy.is_none().then(|| {
+        format!(
+            "{NAMESPACE}/{NAME} has no {KEY_NETWORK_POLICY} (a control plane older than this \
+             agent, or an older server rewrote it during a rolling upgrade): the control plane's \
+             NetworkPolicy mode is unknown, not treated as off; keeping this node's {:?} from its \
+             flags or the default",
+            cfg.network_policy
+        )
+    })
 }
 
 /// Reads the published settings, waiting up to `wait` for them to appear.
@@ -478,5 +503,55 @@ mod tests {
             !netpol_needed(&kubeconfig_node),
             "no published settings to read"
         );
+    }
+
+    /// F-227: during an HA rolling upgrade an older voter's leader term
+    /// rewrites the published object wholesale (F-139) and drops
+    /// `networkPolicy`. Absent is unknown, not `off`: a default or explicit
+    /// native agent keeps enforcing (and starts), a flag-off agent stays
+    /// off, each with a warning; the next new term's `off` applies again.
+    #[test]
+    fn a_netpol_mode_dropped_mid_upgrade_keeps_the_flags_with_a_warning() {
+        use rustkube_server_single::config::ServerConfig;
+
+        let mut server = ServerConfig::new("/x");
+        server.network_policy = NetworkPolicyMode::Off;
+        let data = NodeClusterConfig::from_server(&server)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .to_data();
+        assert!(
+            data.contains_key(KEY_NETWORK_POLICY),
+            "a new server publishes it"
+        );
+        let present = NodeClusterConfig::from_data(&data).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(netpol_mode_unknown(&parse(&[]), &present), None);
+        // An older leader term rewrote the object without the key.
+        let mut old = data.clone();
+        old.remove(KEY_NETWORK_POLICY);
+        let dropped = NodeClusterConfig::from_data(&old).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(dropped.network_policy, None);
+        let dbg = |c: &AgentConfig| format!("{:?}", c.network_policy);
+        for (flags, kept) in [
+            (&[][..], "Native"),
+            (&["--network-policy", "native"][..], "Native"),
+            (&["--network-policy", "off"][..], "OffRemoveStale"),
+        ] {
+            let mut cfg = parse(flags);
+            let w = netpol_mode_unknown(&cfg, &dropped)
+                .unwrap_or_else(|| panic!("{flags:?}: an absent mode must warn"));
+            assert!(
+                w.contains(KEY_NETWORK_POLICY)
+                    && w.contains("not treated as off")
+                    && w.contains(kept),
+                "{flags:?}: {w}"
+            );
+            apply_netpol(&mut cfg, &dropped)
+                .unwrap_or_else(|e| panic!("{flags:?}: an absent mode must not refuse start: {e}"));
+            assert_eq!(dbg(&cfg), kept, "{flags:?}: an absent mode is not off");
+        }
+        // The next new leader term publishes off again: it applies.
+        let mut cfg = parse(&[]);
+        apply_netpol(&mut cfg, &present).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(dbg(&cfg), "OffRemoveStale");
     }
 }
