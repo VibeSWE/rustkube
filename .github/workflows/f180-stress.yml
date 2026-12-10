@@ -44,6 +44,34 @@ jobs:
           echo "BIN=$BIN" >> "$GITHUB_ENV"
           "$BIN" --list | grep -F "$T"
 
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Full rk-controller-manager suite under nextest, 8x, no retries (original failure condition)
+        run: |
+          set -uo pipefail
+          fails=0
+          for i in $(seq 1 8); do
+            if ! cargo nextest run --locked -p rk-controller-manager --test suite --retries 0 --no-fail-fast > "suite-$i.log" 2>&1; then
+              fails=$((fails+1)); echo "suite run $i: FAILED"; grep -E 'FAIL \[|F180DIAG' "suite-$i.log" | head -10
+            fi
+          done
+          echo "F180 SUITE RESULT: $fails of 8 full-suite runs had failures"
+
+      - name: Stress under CPU load (400x at -P8 with 8 busy loops)
+        run: |
+          set -uo pipefail
+          for i in $(seq 1 8); do (while :; do :; done) & done
+          mkdir -p outl
+          runl() { "$BIN" "$T" --exact --test-threads=1 > "outl/$1.log" 2>&1 && rm -f "outl/$1.log" || echo "FAIL $1"; }
+          export -f runl
+          seq 1 400 | xargs -P 8 -I{} bash -c 'runl l-{}' | tee failsl.txt
+          n=$(grep -c FAIL failsl.txt || true)
+          echo "F180 LOAD RESULT: $n failures of 400 runs"
+          for f in $(ls outl/*.log 2>/dev/null | head -3); do echo "===== $f"; grep -E 'F180DIAG|panicked' -A2 "$f" | head -40; done
+          kill $(jobs -p) 2>/dev/null || true
+
       - name: Stress (200x at -P4, 200x at -P8)
         run: |
           set -uo pipefail
