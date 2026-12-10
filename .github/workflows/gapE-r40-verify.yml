@@ -1,18 +1,18 @@
-# Branch-only (never lands) verify for the gap-worker-E clippy-fixed restack: F-248 r2 slices 2/3 (3033e8f5, b0d551fe; slice 1 0c3d5d08 unchanged, green in r34) and the F-240 r2 head e68f3696 on top: scripts/verify-crate.sh
+# Branch-only (never lands) verify for the gap-worker-E trial restack onto the staged overlay r3k (0e0ba7aa, tip with F-233/F-242): F-237/F-238/F-248/F-240 stack head (F-240 folded onto F-233) and F-239 (with the F-242 gate test): scripts/verify-crate.sh
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r39 verify
+name: gapE r40 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r39
+      - t3/gapE-gha-verify-r40
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r39-verify-${{ github.ref }}
+  group: gapE-r40-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,9 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f248-2", sha: 3033e8f5b76b602e921214b4db41bd900ea41484, crates: "rustkube-server-single" }
-          - { id: "f248-head", sha: b0d551fe6779b9c135441d88451f181aa469ee96, crates: "rustkube-server-single" }
-          - { id: "f240-head", sha: e68f36964f570ca7d3ebb763a130b05aa4575ab9, crates: "rustkube-server-single" }
+          - { id: "stack-head", sha: 960f7447f0b462a963a2ff50bb775f5b51a2e3b8, crates: "rk-proxy-nft rustkube-server-single" }
+          - { id: "f239", sha: 03ec36e943da1ae706184ea6e547fb73feb3af75, crates: "rustkube" }
     steps:
       - name: Free runner disk
         run: |
