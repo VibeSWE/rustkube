@@ -243,6 +243,46 @@ pub fn remove_owned(dir: &Path) -> Result<bool, ServerError> {
     }
 }
 
+/// F-210: removes our config ([`remove_owned`]) and verifies none of ours
+/// is left (`true`: one was removed).
+fn withhold(dir: &Path) -> Result<bool, ServerError> {
+    let removed = remove_owned(dir)?;
+    let path = dir.join(FILE_NAME);
+    verify_absent(&path, std::fs::read_to_string(&path))?;
+    Ok(removed)
+}
+
+/// The verdict on re-reading `path` after [`remove_owned`]: absent only on
+/// `NotFound`; a file of ours still there, or any other read error (`EACCES`,
+/// `EIO`, ...), fails startup instead of reading as removed. A file that is
+/// not ours (no marker, or not UTF-8: [`remove_owned`]'s "foreign") stays.
+fn verify_absent(path: &Path, read: std::io::Result<String>) -> Result<(), ServerError> {
+    match read {
+        Ok(cur) if is_owned(&cur) => Err(still_there_err(path)),
+        Ok(_) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(write_err(path, &e)),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn still_there_err(path: &Path) -> ServerError {
+    err_io(format!(
+        "default CNI config {} is still there after removing it: the overlay device is not up, \
+         so no pod may start over it",
+        path.display()
+    ))
+    .with_code(ErrorCode::CniDefaultConfigUnwritable)
+}
+
 fn is_owned(raw: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(raw)
         .is_ok_and(|v| v.get(MARKER_KEY).and_then(serde_json::Value::as_str) == Some(MARKER_VALUE))
@@ -266,18 +306,34 @@ pub fn effective(cfg: &ServerConfig, pod_cidr: Option<&str>) -> Result<CniSettin
     let Plan::Write(settings) = plan(cfg) else {
         return Ok(cfg.cni.clone());
     };
+    let mtu = PodMtu::for_backend(cfg.pod_overlay.backend, None);
+    if mtu == PodMtu::Pending {
+        // F-210: an overlay's pod MTU is known once its device is up, and
+        // the node's pod network loop ([`crate::node_network`]) writes the
+        // config then. Until that, no config of ours may be there when the
+        // kubelet starts (it starts before that loop): a previous run's (a
+        // restart, a host-gw -> vxlan switch) is removed and its absence
+        // verified now, so no sandbox gets yesterday's MTU.
+        let removed = withhold(&settings.conf_dir)?;
+        crate::log::info(
+            "cni",
+            "default_config",
+            format!(
+                "dir={} outcome={:?} removed_previous={removed} pod_cidr={}",
+                crate::log::quote_value(&settings.conf_dir.display().to_string()),
+                WriteOutcome::Withheld,
+                pod_cidr.unwrap_or("-")
+            ),
+        );
+        return Ok(settings);
+    }
     let Some(pod_cidr) = pod_cidr else {
         return Ok(settings);
     };
-    // An overlay's pod MTU is known once its device is up: the node's pod
-    // network loop ([`crate::node_network`]) writes the config then.
-    let outcome = match PodMtu::for_backend(cfg.pod_overlay.backend, None) {
-        PodMtu::Pending => WriteOutcome::Withheld,
-        mtu => write_owned(
-            &settings.conf_dir,
-            &render(&cfg.data_dir, pod_cidr, mtu.key()),
-        )?,
-    };
+    let outcome = write_owned(
+        &settings.conf_dir,
+        &render(&cfg.data_dir, pod_cidr, mtu.key()),
+    )?;
     crate::log::info(
         "cni",
         "default_config",
@@ -392,6 +448,58 @@ mod tests {
         let s = effective(&cfg, Some("10.244.0.0/24")).unwrap_or_else(|e| panic!("effective: {e}"));
         let raw = std::fs::read_to_string(s.conf_dir.join(FILE_NAME)).unwrap_or_default();
         assert!(!raw.contains("\"mtu\""), "{raw}");
+    }
+
+    /// F-210: a restart (or a host-gw -> vxlan switch) never leaves the
+    /// previous run's config for the kubelet to use before the device is up,
+    /// with or without a startup claim; an operator's file is left alone.
+    #[test]
+    fn an_overlay_startup_removes_the_previous_config_before_the_kubelet_starts() {
+        use crate::pod_overlay::PodNetworkBackend;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
+        let dir = tmp.path().join("data/cni/net.d");
+        for backend in [PodNetworkBackend::Vxlan, PodNetworkBackend::Auto] {
+            for claim in [Some("10.244.0.0/24"), None] {
+                // Yesterday's host-gw config (no MTU key).
+                let old = render(&cfg.data_dir, "10.244.0.0/24", None);
+                assert_eq!(write_owned(&dir, &old).ok(), Some(WriteOutcome::Written));
+                cfg.pod_overlay.backend = backend;
+                let s = effective(&cfg, claim).unwrap_or_else(|e| panic!("effective: {e}"));
+                assert_eq!(s.conf_dir, dir);
+                assert!(
+                    !dir.join(FILE_NAME).exists(),
+                    "{backend:?} claim={claim:?}: the previous config is still there"
+                );
+                assert!(rk_cni::config::discover_default_network(&dir).is_err());
+            }
+        }
+        std::fs::write(dir.join(FILE_NAME), "{\"name\":\"mine\"}")
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert!(effective(&cfg, Some("10.244.0.0/24")).is_ok());
+        assert!(dir.join(FILE_NAME).exists(), "an operator's file is kept");
+    }
+
+    /// F-210: only `NotFound` reads as removed; any other error on the
+    /// re-read fails startup.
+    #[test]
+    fn the_removal_check_fails_closed_on_any_other_read_error() {
+        use std::io::{Error, ErrorKind};
+        let path = Path::new("/x/net.d").join(FILE_NAME);
+        assert!(verify_absent(&path, Err(Error::from(ErrorKind::NotFound))).is_ok());
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::Other,
+            ErrorKind::Interrupted,
+        ] {
+            assert!(
+                verify_absent(&path, Err(Error::from(kind))).is_err(),
+                "{kind:?} must not read as absent"
+            );
+        }
+        let ours = render(Path::new("/x"), "10.244.0.0/24", None);
+        assert!(verify_absent(&path, Ok(ours)).is_err(), "ours still there");
+        assert!(verify_absent(&path, Ok("{\"name\":\"mine\"}".to_owned())).is_ok());
     }
 
     #[test]
