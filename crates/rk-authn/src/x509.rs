@@ -380,16 +380,6 @@ fn verify_at(
     Ok(Verified { identity, window })
 }
 
-/// Per-connection memo of one successful X.509 authentication.
-///
-/// Owned by exactly one TLS connection (never global, never shared across
-/// connections) and consulted through
-/// [`X509Authenticator::authenticate_der_cached`]. HTTP/2 serves a
-/// connection's requests concurrently, so the slot is a `Mutex` whose
-/// critical section is a pointer clone (never held across verification or an
-/// `.await`). Only successes are stored; the entry pins the [`CaBundle`]
-/// snapshot it was verified against, so `Arc::ptr_eq` can never alias a
-/// newer bundle allocated at a recycled address.
 /// Whether one [`X509Authenticator::authenticate_der_memo`] call was
 /// served from its connection's [`X509ConnCache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -401,6 +391,16 @@ pub enum MemoLookup {
     Miss,
 }
 
+/// Per-connection memo of one successful X.509 authentication.
+///
+/// Owned by exactly one TLS connection (never global, never shared across
+/// connections) and consulted through
+/// [`X509Authenticator::authenticate_der_cached`]. HTTP/2 serves a
+/// connection's requests concurrently, so the slot is a `Mutex` whose
+/// critical section is a pointer clone (never held across verification or an
+/// `.await`). Only successes are stored; the entry pins the [`CaBundle`]
+/// snapshot it was verified against, so `Arc::ptr_eq` can never alias a
+/// newer bundle allocated at a recycled address.
 #[derive(Debug, Default)]
 pub struct X509ConnCache {
     slot: Mutex<Option<Arc<CachedX509>>>,
