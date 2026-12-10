@@ -494,8 +494,9 @@ fn used_volume_names(pod: &v1::Pod) -> BTreeSet<&str> {
     names
 }
 
-/// The pod's `persistentVolumeClaim` volumes that `sources` resolved to a
-/// CSI PV and some container uses (expansion candidates).
+/// The pod's `persistentVolumeClaim` and generic `ephemeral` volumes that
+/// `sources` resolved to a CSI PV and some container uses (expansion
+/// candidates).
 #[must_use]
 pub fn claim_volumes(pod: &v1::Pod, sources: &VolumeSources) -> Vec<ClaimVolume> {
     let used = used_volume_names(pod);
@@ -504,15 +505,15 @@ pub fn claim_volumes(pod: &v1::Pod, sources: &VolumeSources) -> Vec<ClaimVolume>
         .iter()
         .filter(|v| used.contains(v.name.as_str()))
         .filter_map(|v| {
-            let c = v.volume_source.persistent_volume_claim.as_ref()?;
-            let ClaimSource::Csi(csi) = sources.claims.get(&c.claim_name)? else {
+            let (claim, read_only) = crate::volumes::volume_claim(pod, v)?;
+            let ClaimSource::Csi(csi) = sources.claims.get(&claim)? else {
                 return None;
             };
             Some(ClaimVolume {
                 namespace: pod.metadata.namespace.clone(),
                 volume: v.name.clone(),
-                claim: c.claim_name.clone(),
-                read_only: c.read_only,
+                claim,
+                read_only,
                 csi: (**csi).clone(),
             })
         })

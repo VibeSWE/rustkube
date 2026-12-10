@@ -2492,3 +2492,135 @@ async fn csi_local_expands_a_grown_claim_in_the_server() {
     );
     handle.shutdown().await.unwrap();
 }
+
+/// A pod with the generic ephemeral volume `data` (template on `cls`).
+fn ephemeral_consumer(name: &str, cls: &str) -> PodObj {
+    let mut pod = sample_pod(NS, name);
+    pod.0.spec.volumes = vec![Volume {
+        name: "data".to_owned(),
+        volume_source: VolumeSource {
+            ephemeral: Some(Box::new(rk_api_core::core_v1::EphemeralVolumeSource {
+                volume_claim_template: Some(Box::new(
+                    rk_api_core::core_v1::PersistentVolumeClaimTemplate {
+                        spec: claim("template", cls).0.spec,
+                        ..rk_api_core::core_v1::PersistentVolumeClaimTemplate::default()
+                    },
+                )),
+            })),
+            ..VolumeSource::default()
+        },
+    }];
+    pod
+}
+
+/// RC6-EPHEMERAL end to end in the shipped server: the ephemeral-volume
+/// controller creates `<pod>-data`, the built-in local CSI driver provisions
+/// and binds it, and the shipped kubelet path (`fetch_volume_sources` →
+/// `plan_volumes` → `HostVolumeManager`) mounts that claim's PV: data
+/// written through the pod's mount is read back from the volume. A
+/// same-name claim the pod does not control is never mounted.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn generic_ephemeral_volume_mounts_through_the_kubelet_and_refuses_a_foreign_claim() {
+    use rk_kubelet::downward::PodRuntimeFacts;
+    use rk_kubelet::volumes::{ClaimSource, fetch_volume_sources, plan_volumes};
+
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_path_buf();
+    let mut cfg = ServerConfig::for_tests(&data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let driver = handle
+        .local_csi_driver()
+        .expect("built-in driver open")
+        .clone();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let r = &remote;
+    create(r, &class("eph-imm", "Immediate", "Delete")).await;
+
+    // Owned claim: created by the controller, provisioned, mounted.
+    create(r, &ephemeral_consumer("eph", "eph-imm")).await;
+    let pvc = bound(r, "eph-data").await;
+    let pod = get::<PodObj>(r, "eph").await.expect("pod").0;
+    assert!(
+        pvc.0
+            .metadata
+            .owner_references
+            .iter()
+            .any(|o| o.controller == Some(true) && o.uid == pod.metadata.uid),
+        "controller-created claim is controlled by the pod"
+    );
+    let sources = Box::pin(fetch_volume_sources(
+        r,
+        &admin(),
+        &pod,
+        None,
+        std::time::SystemTime::now(),
+    ))
+    .await
+    .expect("fetch_volume_sources");
+    let plans = plan_volumes(&pod, &sources, &PodRuntimeFacts::default())
+        .expect("ephemeral volume planned");
+    let kubelet_root = data.join("kubelet");
+    let (host, node_csi) =
+        node_csi_host_with(&LocalCsi::Ready(driver.clone()), &kubelet_root, NODE);
+    let node_csi = node_csi.expect("node CSI stack over the shared driver");
+    let mgr = Arc::new(HostVolumeManager::new(&kubelet_root, false).with_csi(host));
+    let m = Arc::clone(&mgr);
+    let uid = pod.metadata.uid.clone();
+    let vols = tokio::task::spawn_blocking(move || m.setup(&uid, &plans))
+        .await
+        .unwrap()
+        .expect("stage + publish the ephemeral claim");
+    let published = vols.paths.get("data").cloned().expect("published path");
+    let vol_dir = data
+        .join("csi-local")
+        .join("volumes")
+        .join(&pvc.0.spec.volume_name);
+    assert_eq!(ino(&published), ino(&vol_dir));
+    std::fs::write(published.join("scratch.txt"), b"ephemeral data").unwrap();
+    assert_eq!(
+        std::fs::read(vol_dir.join("scratch.txt")).unwrap(),
+        b"ephemeral data"
+    );
+    assert_eq!(
+        std::fs::read(published.join("scratch.txt")).unwrap(),
+        b"ephemeral data"
+    );
+    let m = Arc::clone(&mgr);
+    let uid = pod.metadata.uid.clone();
+    tokio::task::spawn_blocking(move || m.teardown(&uid))
+        .await
+        .unwrap()
+        .expect("unpublish + unstage");
+    assert!(driver.publications().is_empty());
+
+    // Foreign claim squatting the derived name: never resolved, never mounted.
+    create(r, &claim("squat-data", "eph-imm")).await;
+    let _ = bound(r, "squat-data").await;
+    create(r, &ephemeral_consumer("squat", "eph-imm")).await;
+    let pod = get::<PodObj>(r, "squat").await.expect("pod").0;
+    let sources = Box::pin(fetch_volume_sources(
+        r,
+        &admin(),
+        &pod,
+        None,
+        std::time::SystemTime::now(),
+    ))
+    .await
+    .expect("fetch_volume_sources");
+    match sources.claims.get("squat-data") {
+        Some(ClaimSource::Pending(why)) => assert!(why.contains("pod is not owner"), "{why}"),
+        other => panic!("foreign claim must not resolve: {other:?}"),
+    }
+    let refused = plan_volumes(&pod, &sources, &PodRuntimeFacts::default())
+        .expect_err("foreign claim must not be planned");
+    assert!(
+        refused.to_string().contains("pod is not owner"),
+        "{refused}"
+    );
+    assert!(driver.publications().is_empty());
+    node_csi.shutdown();
+}
