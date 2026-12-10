@@ -838,17 +838,18 @@ pub fn release_clean_exe_pages() -> usize {
     let Ok(task) = crate::userns::open_trusted_proc_task() else {
         return 0;
     };
-    let Ok(exe) = rustix::fs::statat(&task, "exe", rustix::fs::AtFlags::empty()) else {
+    // The executable's name exactly as `smaps` prints its mappings.
+    let Ok(exe) = rustix::fs::readlinkat(&task, "exe", Vec::new()) else {
+        return 0;
+    };
+    let Ok(exe) = exe.into_string() else {
         return 0;
     };
     let Ok(smaps) = crate::userns::read_task_file(task.as_fd(), "smaps") else {
         return 0;
     };
-    let dev = (rustix::fs::major(exe.st_dev), rustix::fs::minor(exe.st_dev));
-    #[allow(clippy::useless_conversion)]
-    let inode = u64::from(exe.st_ino);
     let mut released = 0usize;
-    for (start, len) in crate::exetrim::clean_exe_ranges(&smaps, dev, inode) {
+    for (start, len) in crate::exetrim::clean_exe_ranges(&smaps, &exe) {
         let addr = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(start);
         // SAFETY: `[start, start + len)` is exactly one mapping of this process,
         // as `smaps` described it: the private, read-only executable mapping with
