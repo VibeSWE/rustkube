@@ -49,17 +49,21 @@ jobs:
           tool: nextest
 
       - name: Full rk-controller-manager suite under nextest, 8x, no retries (original failure condition)
+        shell: bash {0}
         run: |
-          set -uo pipefail
+          set -u
           fails=0
           for i in $(seq 1 8); do
             if ! cargo nextest run --locked -p rk-controller-manager --test suite --retries 0 --no-fail-fast > "suite-$i.log" 2>&1; then
-              fails=$((fails+1)); echo "suite run $i: FAILED"; grep -E 'FAIL \[|F180DIAG' "suite-$i.log" | head -10
+              fails=$((fails+1)); echo "suite run $i: FAILED"
+              grep -aE 'FAIL \[|F180DIAG|panicked|condition violated|error' "suite-$i.log" | head -20
+              tail -15 "suite-$i.log"
             fi
           done
           echo "F180 SUITE RESULT: $fails of 8 full-suite runs had failures"
 
       - name: Stress under CPU load (400x at -P8 with 8 busy loops)
+        shell: bash {0}
         run: |
           set -uo pipefail
           for i in $(seq 1 8); do (while :; do :; done) & done
@@ -73,6 +77,7 @@ jobs:
           kill $(jobs -p) 2>/dev/null || true
 
       - name: Stress (200x at -P4, 200x at -P8)
+        shell: bash {0}
         run: |
           set -uo pipefail
           mkdir -p out
