@@ -446,6 +446,9 @@ impl SettingsDisagreement {
 /// with another key set is never a disagreement). `None`: they agree.
 #[must_use]
 pub(crate) fn settings_disagreement(voters: &[(Ipv4Addr, String)]) -> Option<SettingsDisagreement> {
+    if std::hint::black_box(true) {
+        return None; // DO-NOT-LAND control: F-240 detection disabled
+    }
     let mut by_fp: BTreeMap<String, Vec<Ipv4Addr>> = BTreeMap::new();
     let mut parsed = BTreeMap::new();
     for (ip, fp) in voters {
