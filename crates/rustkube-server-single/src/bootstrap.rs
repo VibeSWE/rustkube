@@ -1556,8 +1556,13 @@ const SLICE_RECONCILE_RETRY_MAX: Duration = Duration::from_secs(2);
 /// Outcome of reconciling `EndpointSlice/default/kubernetes` during startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KubernetesSliceOutcome {
-    /// Reconciled (created, updated, already up-to-date, or preserved as foreign).
+    /// Reconciled (created, updated, or already up-to-date).
     Ready,
+    /// A slice under that name is managed by someone else
+    /// (`endpointslice.kubernetes.io/managed-by` is not this apiserver): it
+    /// is preserved untouched and the backends are NOT published in it
+    /// (F-221: the HA lease reconciler reports it as a Warning Event).
+    ForeignManaged,
     /// An owned `default/kubernetes` slice with mismatched `addressType` is
     /// still terminating (pending finalizers): startup must proceed so HTTPS
     /// can serve finalizer removal, and [`run_kubernetes_endpoint_slice_reconciler`]
@@ -1660,7 +1665,7 @@ pub(crate) async fn ensure_kubernetes_endpoint_slice_named<C: RkClient>(
             }
         };
         if !is_owned_kubernetes_slice(&existing.0) {
-            return Ok(KubernetesSliceOutcome::Ready);
+            return Ok(KubernetesSliceOutcome::ForeignManaged);
         }
         if existing.0.address_type != desired.0.address_type {
             if existing.0.metadata.deletion_timestamp.is_some() {
@@ -2247,7 +2252,7 @@ pub(crate) async fn reconcile_kubernetes_service<C: RkClient>(
 /// Single-node (`ha == false`): reconciled to exactly this server's address,
 /// as always, and (F-220) every apiserver-owned per-port slice an earlier HA
 /// voter set left behind ([`kubernetes_port_slice_name`]) is deleted once
-/// `kubernetes` is ready, through [`delete_stale_kubernetes_port_slices`]
+/// `kubernetes` is settled, through [`delete_stale_kubernetes_port_slices`]
 /// (canonical name + owned labels only, pinned to `uid` + `resourceVersion`;
 /// a user-created slice is never touched). A failed clean-up is a WARN, never
 /// a failed start; the next start retries it. HA: only created when absent
@@ -2272,9 +2277,9 @@ pub(crate) async fn publish_boot_endpoints<C: RkClient>(
     let outcome =
         ensure_kubernetes_endpoint_slice(client, ctx, endpoint_ip, apiserver_port).await?;
     // F-220: only after `kubernetes` lists this server (an address that
-    // moves slice is never in none); a terminating `kubernetes` defers the
-    // clean-up to the next start.
-    let cleanup = if outcome == KubernetesSliceOutcome::Ready {
+    // moves slice is never in none) or is an administrator's; a terminating
+    // `kubernetes` defers the clean-up to the next start.
+    let cleanup = if outcome != KubernetesSliceOutcome::PendingFinalization {
         Box::pin(delete_stale_kubernetes_port_slices(client, ctx, &[])).await
     } else {
         Ok(())
