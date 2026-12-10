@@ -2434,7 +2434,10 @@ impl Drop for BootstrapActiveGuard<'_> {
 /// active ONLY while a [`BootstrapActiveGuard`] is alive. Never grants
 /// `system:masters` or access to Pods, Secrets, or Nodes; ConfigMaps,
 /// Services and Deployments only by name for the CoreDNS add-on, plus
-/// `update` of the worker settings ConfigMap (F-156).
+/// `update` of the worker settings ConfigMap (F-156). EndpointSlices only in
+/// `default`: `kubernetes`, plus (F-220) `delete` of the canonical per-port
+/// `kubernetes-<port>` names and a `list` with exactly
+/// [`crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR`].
 struct BootstrapPhaseAuthorizer {
     gate: BootstrapPhaseGate,
 }
@@ -4282,6 +4285,102 @@ mod tests {
             RbacDecision::Deny,
             "no HTTPS caller writes it, even as system:rk-bootstrap"
         );
+    }
+
+    /// F-220: the single-node start's per-port slice clean-up grants are
+    /// exactly `list` with the owned-slice selector and `delete` of canonical
+    /// `kubernetes-<port>` names, in `default`, while the gate is active.
+    #[test]
+    fn bootstrap_phase_scopes_the_per_port_slice_cleanup_grants() {
+        let gate = BootstrapPhaseGate::new();
+        let authz = BootstrapPhaseAuthorizer { gate: gate.clone() };
+        let user = UserInfo::new(USER_BOOTSTRAP, &[]);
+        let owned = rk_authz::selectors::LabelSelectorAttributes {
+            raw_selector: crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR.to_owned(),
+            requirements: Vec::new(),
+        };
+        let other = rk_authz::selectors::LabelSelectorAttributes {
+            raw_selector: "kubernetes.io/service-name=kubernetes".to_owned(),
+            requirements: Vec::new(),
+        };
+        let decide =
+            |verb: &'static str,
+             resource: &'static str,
+             ns: &'static str,
+             name: &'static str,
+             sel: Option<&rk_authz::selectors::LabelSelectorAttributes>| {
+                let group = if resource == "endpointslices" {
+                    "discovery.k8s.io"
+                } else {
+                    ""
+                };
+                let mut attrs = Attributes::new(AuthzRequest {
+                    user,
+                    verb,
+                    namespace: ns,
+                    target: Target::Resource(ResourceAttrs {
+                        group,
+                        resource,
+                        subresource: "",
+                        name,
+                    }),
+                });
+                attrs.label_selector = sel;
+                authz.decide(&attrs) == RbacDecision::Allow
+            };
+        let es = "endpointslices";
+        assert!(!decide("list", es, "default", "", Some(&owned)), "gated");
+        assert!(!decide("delete", es, "default", "kubernetes-7443", None));
+        let _active = gate.activate();
+        assert!(decide("list", es, "default", "", Some(&owned)));
+        assert!(decide("delete", es, "default", "kubernetes-7443", None));
+        // Other selectors, namespaces, resources and verbs stay denied.
+        assert!(!decide("list", es, "default", "", None));
+        assert!(!decide("list", es, "default", "", Some(&other)));
+        assert!(!decide("list", es, "kube-system", "", Some(&owned)));
+        assert!(!decide("list", es, "", "", Some(&owned)));
+        assert!(!decide("list", "endpoints", "default", "", Some(&owned)));
+        for verb in ["watch", "deletecollection"] {
+            assert!(!decide(verb, es, "default", "", Some(&owned)), "{verb}");
+        }
+        // Other names and namespaces stay denied for delete.
+        for name in [
+            "kubernetes-07443",
+            "kubernetes-x",
+            "kubernetes-",
+            "kube-7443",
+            "other",
+        ] {
+            assert!(!decide("delete", es, "default", name, None), "{name}");
+        }
+        assert!(!decide(
+            "delete",
+            es,
+            "kube-system",
+            "kubernetes-7443",
+            None
+        ));
+        assert!(!decide(
+            "delete",
+            "endpoints",
+            "default",
+            "kubernetes-7443",
+            None
+        ));
+        assert!(!decide(
+            "delete",
+            "services",
+            "default",
+            "kubernetes-7443",
+            None
+        ));
+        // The per-port names get nothing but delete.
+        for verb in ["get", "create", "update", "patch"] {
+            assert!(
+                !decide(verb, es, "default", "kubernetes-7443", None),
+                "{verb}"
+            );
+        }
     }
 
     #[test]
