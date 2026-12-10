@@ -1,0 +1,155 @@
+# Branch-only (never lands): the overlay r3 proof, tools/overlay-routed/proof-r3.sh at the r3 head
+# (t3/overlay-r3h 4d0faca2: F-209 r5 656b1408 + r3 slices 1-17). The r3 head's shipped gate binary
+# (`--profile gate -p rustkube --bin rustkube`, built here) runs MODE=routed (two routed subnets, the worker
+# without backend flags takes the cluster's vxlan; pod <-> pod; an explicit --vxlan-vni 4242 refuses to start)
+# and MODE=onlink (auto beside a flannel.1 on VNI 1 / 8472: device refused, default conflist written, pods
+# over host-gw) with EXPECT=pass. Two DO-NOT-LAND negative controls run the same harness with EXPECT=fail on
+# the pre-r3 F-209 gate binary 17a54913 built by run 48517226615 (graded POD_TO_POD / POD_READY, green only
+# when every precondition passes and the graded check fails).
+name: gapE ovr r9
+
+on:
+  push:
+    branches:
+      - t3/gapE-gha-ovr-r9
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: gapE-ovr-r9-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HARNESS: 4d0faca234ff555d561449ad12d0a0e5878bb0c3
+
+jobs:
+  build:
+    name: build ${{ matrix.id }} @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: fix, sha: 4d0faca234ff555d561449ad12d0a0e5878bb0c3 }
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - name: Build (gate profile)
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          cargo build --locked --profile gate -p rustkube --bin rustkube
+          mkdir -p kit/bin && cp target/gate/rustkube kit/bin/ && (cd kit/bin && sha256sum rustkube > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ovr-bin-${{ matrix.id }}
+          path: kit/bin
+          retention-days: 3
+
+  proof:
+    name: proof ${{ matrix.id }} (MODE=${{ matrix.mode }} EXPECT=${{ matrix.expect }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: fix-routed, bin: fix, mode: routed, expect: pass }
+          - { id: fix-onlink, bin: fix, mode: onlink, expect: pass }
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ovr-bin-${{ matrix.bin }}
+          path: kit-dl
+          run-id: ${{ matrix.run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Kit
+        run: |
+          set -euo pipefail
+          KIT=$RUNNER_TEMP/kit; echo "KIT=$KIT" >> "$GITHUB_ENV"
+          mkdir -p "$KIT/bin"; cp kit-dl/* "$KIT/bin/"; chmod 0755 "$KIT/bin/rustkube"
+          ( cd "$KIT/bin" && sha256sum -c --quiet SHA256SUMS )
+          curl -fsSLo "$KIT/kubectl" https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl
+          echo "$(curl -fsSL https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl.sha256)  $KIT/kubectl" | sha256sum -c --quiet
+          chmod 0755 "$KIT/kubectl"
+      - name: Boot the two nspawn nodes
+        run: sudo env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" RK_OVR_LAYOUT=${{ matrix.mode }} bash tools/overlay-routed/setup.sh "$(id -un)"
+      - name: Run the proof
+        run: MODE=${{ matrix.mode }} EXPECT=${{ matrix.expect }} bash tools/overlay-routed/proof-r3.sh
+      - name: Report
+        if: always()
+        run: cat "$KIT/overlay-r3-report.txt" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ovr-report-${{ matrix.id }}
+          path: |
+            ${{ env.KIT }}/logs
+            ${{ env.KIT }}/overlay-r3-report.txt
+          retention-days: 5
+  proof-ctl:
+    name: proof ${{ matrix.id }} (MODE=${{ matrix.mode }} EXPECT=${{ matrix.expect }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: ctl-routed, bin: fix, run: "48517226615", mode: routed, expect: fail }
+          - { id: ctl-onlink, bin: fix, run: "48517226615", mode: onlink, expect: fail }
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ovr-bin-${{ matrix.bin }}
+          path: kit-dl
+          run-id: ${{ matrix.run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Kit
+        run: |
+          set -euo pipefail
+          KIT=$RUNNER_TEMP/kit; echo "KIT=$KIT" >> "$GITHUB_ENV"
+          mkdir -p "$KIT/bin"; cp kit-dl/* "$KIT/bin/"; chmod 0755 "$KIT/bin/rustkube"
+          ( cd "$KIT/bin" && sha256sum -c --quiet SHA256SUMS )
+          curl -fsSLo "$KIT/kubectl" https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl
+          echo "$(curl -fsSL https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl.sha256)  $KIT/kubectl" | sha256sum -c --quiet
+          chmod 0755 "$KIT/kubectl"
+      - name: Boot the two nspawn nodes
+        run: sudo env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" RK_OVR_LAYOUT=${{ matrix.mode }} bash tools/overlay-routed/setup.sh "$(id -un)"
+      - name: Run the proof
+        run: MODE=${{ matrix.mode }} EXPECT=${{ matrix.expect }} bash tools/overlay-routed/proof-r3.sh
+      - name: Report
+        if: always()
+        run: cat "$KIT/overlay-r3-report.txt" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ovr-report-${{ matrix.id }}
+          path: |
+            ${{ env.KIT }}/logs
+            ${{ env.KIT }}/overlay-r3-report.txt
+          retention-days: 5
