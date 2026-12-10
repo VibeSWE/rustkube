@@ -80,6 +80,7 @@ pub mod node_role;
 // `crate::node_stream::…` paths stay valid.
 use rustkube_server_node_stream as node_stream;
 pub mod pki;
+pub mod pod_cidr_migration;
 pub mod pod_masq;
 pub mod pod_overlay;
 #[cfg(unix)]
