@@ -45,7 +45,7 @@ use super::{AgentConfig, AgentError, AgentNetpol, BootstrapSource, agent_err, en
 /// The Kubernetes version-skew rule, named when the control plane is older
 /// than this agent (F-207): its settings never appear, so the agent fails
 /// within [`WAIT`] instead of hanging.
-pub const UPGRADE_FIRST: &str = "upgrade the control plane first (control plane before nodes, the Kubernetes version-skew rule)";
+pub const UPGRADE_FIRST: &str = "upgrade it";
 
 /// How long the agent waits for a control plane that has not published the
 /// settings yet (an HA control plane writes them once a controller manager
