@@ -2284,7 +2284,7 @@ mod tests {
             ))
             .await
             .unwrap();
-            assert_eq!(outcome, KubernetesSliceOutcome::ForeignManaged);
+            assert_eq!(outcome.slice, KubernetesSliceOutcome::ForeignManaged);
         }
         assert_eq!(
             slice_groups(&client).await,
