@@ -1,0 +1,46 @@
+# Branch-only (never lands) verify for t3/f188-ha-test-ports @ 970459b3:
+# scripts/verify-crate.sh rustkube-server-single (fmt, xtask ci-fast, clippy -D warnings,
+# nextest, doctests), then the HA suite five more times with no retries.
+name: f188 verify
+
+on:
+  push:
+    branches:
+      - t3/f188-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: f188 verify-crate rustkube-server-single @ 970459b32
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: 970459b32b2388022b5da6f198e676b4367e6a57
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate rustkube-server-single
+        run: |
+          test "$(git rev-parse HEAD)" = "970459b32b2388022b5da6f198e676b4367e6a57"
+          rustc --version
+          ./scripts/verify-crate.sh rustkube-server-single
+      - name: HA suite x5, no retries
+        run: |
+          for i in 1 2 3 4 5; do
+            echo "== round $i"
+            cargo nextest run -p rustkube-server-single --test suite --retries 0 --no-fail-fast -E 'test(/ha_/)'
+          done
