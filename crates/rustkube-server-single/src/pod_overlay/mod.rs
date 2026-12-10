@@ -295,17 +295,10 @@ pub enum DevicePlan {
     Create,
     /// It matches: keep the device with this index.
     Keep(u32),
-    /// Ours ([`is_owned_device`]) but stale (address, VNI, port, MTU...):
-    /// delete and create.
+    /// Ours but stale (address, VNI, port, MTU, MAC...): delete and create.
     Recreate(u32),
     /// Not ours, or the VNI/port is taken: refuse with this message.
     Refuse(String),
-}
-
-/// [`VTEP_MAC_PREFIX`] as `aa:bb`.
-fn format_mac_prefix() -> String {
-    let [a, b] = VTEP_MAC_PREFIX;
-    format!("{a:02x}:{b:02x}")
 }
 
 /// Plans the device against the host's `links`.
@@ -336,19 +329,6 @@ pub fn plan_device(want: &DeviceWant<'_>, links: &[LinkDetails]) -> DevicePlan {
              --vxlan-device",
             s.device,
             link.kind.as_deref().unwrap_or("no kind")
-        ));
-    }
-    // F-198: a vxlan device under our name is only ours (kept, or deleted
-    // and recreated) with our MAC prefix; an administrator's is left alone.
-    if !is_owned_device(link, &s.device) {
-        return DevicePlan::Refuse(format!(
-            "vxlan device {} exists but was not created by RustKube (its MAC {} lacks our {} \
-             prefix): not ours, left alone; delete it with `ip link del {}` if it is a leftover, \
-             or pass another --vxlan-device",
-            s.device,
-            link.mac.map_or_else(|| "none".to_owned(), format_mac),
-            format_mac_prefix(),
-            s.device
         ));
     }
     let matches = link.vxlan.as_ref().is_some_and(|v| {
