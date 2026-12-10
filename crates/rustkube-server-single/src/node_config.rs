@@ -189,10 +189,8 @@ impl NodeClusterConfig {
                 rk_proxy::NetworkPolicyMode::parse(v).ok_or_else(|| bad(KEY_NETWORK_POLICY, v))?,
             ),
         };
-        let (overlay, overlay_invalid) = match overlay_from_data(data) {
-            Ok(o) => (o, None),
-            Err(e) => (None, Some(e)),
-        };
+        // DO-NOT-LAND control: the pre-fix whole-object refusal.
+        let (overlay, overlay_invalid) = (overlay_from_data(data)?, None::<String>);
         Ok(Self {
             cluster_dns,
             cluster_domain: domain,
