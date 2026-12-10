@@ -1,0 +1,70 @@
+# Branch-only (never lands) verify for the gap-worker-E heads (VXLAN overlay slice 5): scripts/verify-crate.sh
+# (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
+# SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
+name: gapE VXLAN s5 verify
+
+on:
+  push:
+    branches:
+      - t3/gapE-gha-verify-vxlan-s5
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gapE-vxlan-s5-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  # Same cap as ci.yml Tier-1: with the swapfile it keeps rustkube-server-single links under 32 GB.
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    name: ${{ matrix.id }} @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # VXLAN slice 5 (node_network.rs -> node_network/ move) alone, for policy 22
+          - { id: "vxlan-s5", sha: 9e7ff26727cc6ddba46da1f0302c3a952f2f415a, crates: "rustkube-server-single" }
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # 16 GB swap: rustkube-server-single links run the 16 GB runner out of memory (see ci.yml).
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+          df -h /; nproc; free -g
+
+      - name: Checkout the head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: verify-crate.sh
+        env:
+          CRATES: ${{ matrix.crates }}
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          rustc --version
+          # shellcheck disable=SC2086
+          ./scripts/verify-crate.sh $CRATES
