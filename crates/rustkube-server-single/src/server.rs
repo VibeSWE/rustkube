@@ -4851,9 +4851,8 @@ async fn retry_local_claim(
             () = signal.cancelled() => return None,
             () = tokio::time::sleep(wait) => {}
         }
-        if let Some(claim) = try_claim() {
-            return Some(claim);
-        }
+        // DO-NOT-LAND negative control: one attempt, never retried (pre-fix).
+        return try_claim();
     }
 }
 
