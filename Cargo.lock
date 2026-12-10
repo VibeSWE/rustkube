@@ -1807,6 +1807,7 @@ dependencies = [
  "rk-dyndoc",
  "rk-kubelet-streaming",
  "rk-meta-soa",
+ "rk-metrics",
  "rk-metrics-api",
  "rk-mvcc-cacher",
  "rk-schema",

@@ -55,6 +55,8 @@ rk-authn.workspace = true
 rk-authz.workspace = true
 rk-authz-eval.workspace = true
 rk-apf.workspace = true
+# `rustkube_x509_conn_cache_{hits,misses}_total` (already linked through rk-apf).
+rk-metrics.workspace = true
 rk-ssa.workspace = true
 # Upgrade-aware node proxy (`node_proxy`): WebSocket / SPDY protocol vocabulary and
 # the RFC 6455 accept-key check of the kubelet's `101 Switching Protocols`.

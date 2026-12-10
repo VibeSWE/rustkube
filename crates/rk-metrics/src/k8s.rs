@@ -101,6 +101,13 @@ pub mod names {
     /// page gets `410`).
     pub const RUSTKUBE_MVCC_LEASE_CAPACITY_EVICTIONS_TOTAL: &str =
         "rustkube_mvcc_lease_capacity_evictions_total";
+    /// Requests whose client certificate was served from the connection's
+    /// X.509 authentication memo (no chain re-verification; F-057).
+    pub const RUSTKUBE_X509_CONN_CACHE_HITS_TOTAL: &str = "rustkube_x509_conn_cache_hits_total";
+    /// Requests whose client certificate went through full chain verification
+    /// because the connection's X.509 memo missed (first use, expiry, CA
+    /// reload or a failed chain; F-057).
+    pub const RUSTKUBE_X509_CONN_CACHE_MISSES_TOTAL: &str = "rustkube_x509_conn_cache_misses_total";
     /// Native NetworkPolicy change-to-kernel latency histogram in seconds.
     pub const RUSTKUBE_NETWORK_POLICY_SYNC_DURATION_SECONDS: &str =
         "rustkube_network_policy_sync_duration_seconds";
@@ -2266,6 +2273,10 @@ pub struct RustKubeMetrics {
     pub mvcc_ring_forced_evictions: Counter,
     /// `rustkube_mvcc_lease_capacity_evictions_total`.
     pub mvcc_lease_capacity_evictions: Counter,
+    /// `rustkube_x509_conn_cache_hits_total`.
+    pub x509_conn_cache_hits: Counter,
+    /// `rustkube_x509_conn_cache_misses_total`.
+    pub x509_conn_cache_misses: Counter,
 }
 
 impl Default for RustKubeMetrics {
@@ -2282,6 +2293,8 @@ impl RustKubeMetrics {
             memory_bytes: EnumGaugeTable::new(),
             mvcc_ring_forced_evictions: Counter::new(),
             mvcc_lease_capacity_evictions: Counter::new(),
+            x509_conn_cache_hits: Counter::new(),
+            x509_conn_cache_misses: Counter::new(),
         }
     }
 
@@ -2303,6 +2316,8 @@ impl RustKubeMetrics {
         self.memory_bytes.reset();
         self.mvcc_ring_forced_evictions.reset();
         self.mvcc_lease_capacity_evictions.reset();
+        self.x509_conn_cache_hits.reset();
+        self.x509_conn_cache_misses.reset();
     }
 
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
@@ -2328,6 +2343,16 @@ impl RustKubeMetrics {
                 names::RUSTKUBE_MVCC_LEASE_CAPACITY_EVICTIONS_TOTAL,
                 "MVCC list continue leases evicted at the lease capacity.",
                 &self.mvcc_lease_capacity_evictions,
+            ),
+            (
+                names::RUSTKUBE_X509_CONN_CACHE_HITS_TOTAL,
+                "Client-certificate requests served from the connection's X.509 authentication memo.",
+                &self.x509_conn_cache_hits,
+            ),
+            (
+                names::RUSTKUBE_X509_CONN_CACHE_MISSES_TOTAL,
+                "Client-certificate requests that ran full chain verification (X.509 memo miss).",
+                &self.x509_conn_cache_misses,
             ),
         ] {
             w.write_header(name, help, MetricType::Counter)?;

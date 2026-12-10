@@ -571,6 +571,8 @@ fn canonical_kubernetes_v137_metrics_all_subsystems_prometheus_and_openmetrics()
             names::RUSTKUBE_MVCC_LEASE_CAPACITY_EVICTIONS_TOTAL,
             "counter",
         ),
+        (names::RUSTKUBE_X509_CONN_CACHE_HITS_TOTAL, "counter"),
+        (names::RUSTKUBE_X509_CONN_CACHE_MISSES_TOTAL, "counter"),
         (names::RUSTKUBE_METRICS_CARDINALITY_DROPPED_TOTAL, "counter"),
     ];
 

@@ -393,6 +393,19 @@ impl BoundObjectLookup for BoundObjects {
 /// Boxed bound-object prefetch future.
 pub type BoundFuture<'a> = Pin<Box<dyn Future<Output = ApiResult<BoundObjects>> + Send + 'a>>;
 
+/// Counts one client-certificate request against the connection's X.509
+/// memo: a hit ran no chain verification (the per-connection
+/// verification count did not move), a miss ran one. Two relaxed atomic
+/// increments on process-wide counters, no labels (F-057).
+fn count_x509_memo(hit: bool) {
+    let m = rk_metrics::global().rustkube();
+    if hit {
+        m.x509_conn_cache_hits.inc();
+    } else {
+        m.x509_conn_cache_misses.inc();
+    }
+}
+
 /// Live source of the objects a ServiceAccount token is bound to.
 pub trait BoundObjectSource: Send + Sync {
     /// Reads the ServiceAccount, Secret, Pod (+ its Node) and Node named by
@@ -544,13 +557,18 @@ impl Authenticator for ChainAuthenticator {
             // memoized and fall through exactly as before.
             if let Some((leaf, intermediates)) = creds.client_cert_chain.split_first() {
                 let x509 = match (creds.x509_cache, self.chain.x509()) {
-                    (Some(cache), Some(x509)) => x509.authenticate_der_cached(
-                        cache,
-                        leaf,
-                        intermediates,
-                        &SystemClock,
-                        |identity| stamp_client_cert(identity, Some(leaf)),
-                    ),
+                    (Some(cache), Some(x509)) => {
+                        let verified_before = cache.full_verifications();
+                        let result = x509.authenticate_der_cached(
+                            cache,
+                            leaf,
+                            intermediates,
+                            &SystemClock,
+                            |identity| stamp_client_cert(identity, Some(leaf)),
+                        );
+                        count_x509_memo(cache.full_verifications() == verified_before);
+                        result
+                    }
                     _ => self
                         .chain
                         .authenticate(&req(None), &BoundObjects::default(), &SystemClock)

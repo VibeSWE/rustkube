@@ -29,7 +29,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 
-use super::raw_https_post_json;
+use super::{raw_https_get, raw_https_post_json};
 
 const SSR: &str = "/apis/authentication.k8s.io/v1/selfsubjectreviews";
 const SSR_BODY: &str = r#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#;
@@ -341,6 +341,79 @@ async fn x509_conn_memo_is_never_shared_across_connections_or_chains() {
         username(&body),
         "x509-memo-alice",
         "alice's connection changed identity after bob's: {body}"
+    );
+    handle.shutdown().await.unwrap();
+}
+
+/// Reads one unlabeled counter from the server's `/metrics` (absent = `0`).
+async fn scrape_counter(addr: SocketAddr, ca_pem: &str, creds: (&str, &str), name: &str) -> u64 {
+    let (code, body) = raw_https_get(addr, "/metrics", ca_pem, Some(creds)).await;
+    assert_eq!(code, 200, "precondition: /metrics scrape: {body}");
+    body.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+        .map_or(0, |v| v.trim().parse().unwrap())
+}
+
+/// F-057: the per-connection X.509 memo is actually USED by the shipped
+/// HTTPS listener. N requests on one keep-alive connection run one full
+/// chain verification and serve the rest from the memo, as counted by
+/// `rustkube_x509_conn_cache_{hits,misses}_total` on `/metrics`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn x509_conn_memo_hits_are_counted_on_one_keep_alive_connection() {
+    const HITS: &str = "rustkube_x509_conn_cache_hits_total";
+    const MISSES: &str = "rustkube_x509_conn_cache_misses_total";
+    const N: u64 = 6;
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let addr = handle.local_addr();
+    let ca_pem = handle.pki().ca_cert_pem().to_owned();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(
+        &std::fs::read_to_string(handle.kubeconfig_path()).unwrap(),
+    )
+    .unwrap();
+    let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+    let alice = handle
+        .pki()
+        .signing_ca()
+        .unwrap()
+        .sign_leaf(
+            &rk_authn::LeafCertSpec::client("x509-memo-counted", vec!["memo-devs".to_owned()]),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+
+    // Preconditions: both families are served (each scrape is itself a
+    // client-certificate request on a fresh connection, i.e. a miss).
+    let hits_before = scrape_counter(addr, &ca_pem, admin, HITS).await;
+    let misses_before = scrape_counter(addr, &ca_pem, admin, MISSES).await;
+    assert!(
+        misses_before >= 1,
+        "precondition: the scrape itself is counted as a miss"
+    );
+
+    let mut conn = Conn::open(addr, &ca_pem, &alice.cert_pem, &alice.key_pem).await;
+    for i in 0..N {
+        let (code, body) = conn.self_subject_review(None).await;
+        assert_eq!(code, 201, "precondition: valid cert request {i}: {body}");
+        assert_eq!(
+            body["status"]["userInfo"]["username"], "x509-memo-counted",
+            "{body}"
+        );
+    }
+
+    let hits = scrape_counter(addr, &ca_pem, admin, HITS).await - hits_before;
+    let misses = scrape_counter(addr, &ca_pem, admin, MISSES).await - misses_before;
+    // Other in-process clients may add their own hits/misses, never fewer.
+    assert!(
+        hits >= N - 1,
+        "memo hits on one keep-alive connection: got {hits}, want >= {} (misses {misses})",
+        N - 1
+    );
+    assert!(
+        misses >= 1,
+        "the first request verifies the chain: {misses}"
     );
     handle.shutdown().await.unwrap();
 }
