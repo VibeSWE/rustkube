@@ -3689,7 +3689,6 @@ async fn learn_netpol_gate<R, F, G>(
                 health.release_pod_network(gate_hold(&configured));
                 held = false;
             }
-            Some(_) => {}
             None if held && !read_failed => {
                 read_failed = true;
                 rustkube_server_single::log::info(
@@ -3698,7 +3697,9 @@ async fn learn_netpol_gate<R, F, G>(
                     format!("node={node} cannot read this Node yet; new pod networks stay held"),
                 );
             }
-            None => {}
+            // Nothing new: no podCIDRs yet (already released or still held),
+            // or another failed read; read again after `wait`.
+            Some(_) | None => {}
         }
         tokio::select! {
             () = stop.cancelled() => return,
