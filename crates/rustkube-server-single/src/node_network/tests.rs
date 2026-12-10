@@ -673,6 +673,62 @@ fn auto_writes_the_conflist_when_the_vxlan_device_cannot_be_created() {
     assert_eq!(out.overlay_mtu, Some(1450));
 }
 
+/// D 6/7 (d) + 5/7: `auto`'s failure -> recovery pass sequence. The failed
+/// pass writes the conflist at the default MTU, the next pass with the
+/// device up writes it at the overlay MTU, and that one transition (only)
+/// warns that pods started meanwhile keep the default MTU until recreated.
+#[test]
+fn auto_failure_then_recovery_raises_the_pod_mtu_once_with_a_warning() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let mut cfg = worker_config(
+        "me",
+        tmp.path().to_path_buf(),
+        policy(),
+        &PodNetworkSettings::default(),
+    );
+    cfg.routes = true;
+    cfg.backend = PodNetworkBackend::Auto;
+    let peers = [peer("me", "10.244.1.0/24", Some("192.0.2.10"))];
+    let pass = |dev: pod_overlay::DeviceOutcome| {
+        let mut out = Applied::default();
+        let _ = super::overlay::record_device(&mut out, dev, "rk.vxlan", ip("192.0.2.10"));
+        let mtu = super::conflist::pass_mtu(&cfg, out.overlay_mtu, out.overlay_failed);
+        let (res, _) = super::conflist::conflist_pass(&cfg, "10.244.1.0/24", &peers, mtu);
+        assert!(matches!(res, Some(Ok(_))), "{mtu:?}: {res:?}");
+        Some(mtu)
+    };
+    let failed = pass(pod_overlay::DeviceOutcome {
+        errors: vec!["vxlan: create rk.vxlan: not supported".to_owned()],
+        ..pod_overlay::DeviceOutcome::default()
+    });
+    assert_eq!(failed, Some(PodMtu::Default));
+    let up = || pod_overlay::DeviceOutcome {
+        index: Some(9),
+        mtu: Some(1450),
+        ..pod_overlay::DeviceOutcome::default()
+    };
+    let recovered = pass(up());
+    assert_eq!(recovered, Some(PodMtu::Overlay(1450)));
+    let w = super::conflist::mtu_raised(failed, recovered)
+        .unwrap_or_else(|| panic!("the raise must warn"));
+    assert!(
+        w.contains("MTU 1450") && w.contains("until they are recreated"),
+        "{w}"
+    );
+    // Once: the next pass keeps the overlay MTU; a first pass, vxlan's
+    // Pending -> Overlay and host-gw never warn.
+    assert_eq!(super::conflist::mtu_raised(recovered, pass(up())), None);
+    assert_eq!(super::conflist::mtu_raised(None, recovered), None);
+    assert_eq!(
+        super::conflist::mtu_raised(Some(PodMtu::Pending), recovered),
+        None
+    );
+    assert_eq!(
+        super::conflist::mtu_raised(Some(PodMtu::Default), Some(PodMtu::Default)),
+        None
+    );
+}
+
 /// F-158's conflist step at the host-gw pod MTU (these nodes run no
 /// overlay; the overlay MTU cases live in `conflist.rs`).
 fn conflist_pass(
