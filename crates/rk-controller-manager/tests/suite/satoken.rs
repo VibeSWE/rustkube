@@ -432,3 +432,76 @@ async fn deleting_a_token_secret_removes_its_service_account_reference() {
     .await;
     stop(h).await;
 }
+
+/// RC7-12 (F-253), upstream `syncSecret` queue key carries the deleted
+/// Secret's UID and `saName`/`saUID`: two lifetimes of one Secret name,
+/// each naming a different ServiceAccount, deleted while the first one's
+/// cleanup is still retrying, BOTH get their reference removed; neither
+/// tombstone replaces the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rapid_reuse_of_a_token_secret_name_removes_every_deleted_reference() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    for name in ["sa-first", "sa-second"] {
+        server
+            .create_obj(ServiceAccount {
+                metadata: meta(name),
+                ..ServiceAccount::default()
+            })
+            .await;
+        with_refs(&server, name, &["reused-token", "kept"]);
+    }
+    let iss = issuer();
+    let h = start(&server, config(&iss)).await;
+
+    // First lifetime, for `sa-first`: filled, then deleted while reads of
+    // `sa-first` fail, so its reference removal keeps retrying.
+    server
+        .create_obj(token_secret(
+            "reused-token",
+            &[(SA_NAME_ANNOTATION, "sa-first")],
+        ))
+        .await;
+    eventually(&server, NS, "first token filled", || {
+        secret(&server, "reused-token").is_some_and(|s| !data(&s, DATA_TOKEN).is_empty())
+    })
+    .await;
+    let failed = server.fail_gets_of("", "serviceaccounts", "sa-first");
+    server
+        .delete_obj::<Secret>(NS, "reused-token", None)
+        .await
+        .unwrap();
+    eventually(&server, NS, "first cleanup is retrying", || {
+        failed.load(std::sync::atomic::Ordering::SeqCst) >= 1
+    })
+    .await;
+
+    // Second lifetime under the same name, for `sa-second`, deleted before
+    // the first cleanup could succeed.
+    server
+        .create_obj(token_secret(
+            "reused-token",
+            &[(SA_NAME_ANNOTATION, "sa-second")],
+        ))
+        .await;
+    server
+        .delete_obj::<Secret>(NS, "reused-token", None)
+        .await
+        .unwrap();
+    server.clear_get_faults();
+
+    // Precondition: the newer deletion is cleaned up.
+    eventually(&server, NS, "second reference removed", || {
+        secret_refs(&server, "sa-second") == ["kept"]
+    })
+    .await;
+    // The older deletion must not have been lost to the newer one.
+    eventually(
+        &server,
+        NS,
+        "first reference removed (not coalesced)",
+        || secret_refs(&server, "sa-first") == ["kept"],
+    )
+    .await;
+    stop(h).await;
+}
