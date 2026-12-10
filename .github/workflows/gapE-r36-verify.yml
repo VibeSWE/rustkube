@@ -1,18 +1,18 @@
-# Branch-only (never lands) verify for the gap-worker-E F-239 head f5da0848 (on overlay r3k b2f08a9a) plus the nextest-only DO-NOT-LAND control 6e4da6b3: scripts/verify-crate.sh
+# Branch-only (never lands) verify for the gap-worker-E F-239 head 88333511 (on overlay r3k b2f08a9a) plus the nextest-only DO-NOT-LAND control 40819eab: scripts/verify-crate.sh
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r35 verify
+name: gapE r36 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r35
+      - t3/gapE-gha-verify-r36
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r35-verify-${{ github.ref }}
+  group: gapE-r36-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,8 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f239-head", sha: f5da0848b7b7d205987cfeac60777ae06d89fc13, crates: "rustkube" }
-          - { id: "ctl", sha: 6e4da6b306ac5f994288e18e9a2a9540ff006ab4, crates: "rustkube", tests_only: true }
+          - { id: "f239-head", sha: 88333511b1546bb9fdbe94b7ee05776ee9e0349c, crates: "rustkube" }
+          - { id: "ctl", sha: 40819eabe1ab66c62fa6d7d902439473f6566b35, crates: "rustkube", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
