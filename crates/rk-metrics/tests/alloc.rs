@@ -507,7 +507,10 @@ fn f196_request_tables_are_bounded_at_the_cap_and_report_once() {
         cap,
         "the table never grows past its cap"
     );
-    assert_eq!(m.request_total.dropped_count(), u64::try_from(EXTRA).unwrap());
+    assert_eq!(
+        m.request_total.dropped_count(),
+        u64::try_from(EXTRA).unwrap()
+    );
     assert_eq!(
         HOOK_CALLS.load(Ordering::Relaxed),
         2,
