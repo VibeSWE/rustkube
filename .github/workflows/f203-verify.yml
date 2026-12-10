@@ -1,5 +1,5 @@
-# F-203 verify (branch-only, never lands). HEAD~2 = OLD test + a concurrent
-# write between GET and PUT (must FAIL on the 409); HEAD~1 = FIXED test + the
+# F-203 verify (branch-only, never lands). 01cc6ab4 = OLD test + a concurrent
+# write between GET and PUT (must FAIL on the 409); 05cd1e3e = FIXED test + the
 # same concurrent write (must PASS via retry). The landing fix a24464fa:
 # fmt, clippy, the test 20x, and the conformance_controllers module.
 name: F-203 verify
@@ -39,7 +39,7 @@ jobs:
       - name: Control - OLD test with a concurrent write must fail on the 409
         run: |
           set -euo pipefail
-          git checkout -q HEAD~2
+          git checkout -q 01cc6ab4a
           cargo test --locked -p rustkube-server-single --test suite -- "$T" --exact 2>&1 | tee neg.txt || true
           grep -F "$T ... FAILED" neg.txt
           grep -aiE 'conflict|409' neg.txt | head -3
@@ -47,7 +47,7 @@ jobs:
       - name: Control - FIXED test with the same concurrent write must pass (x3)
         run: |
           set -euo pipefail
-          git checkout -q HEAD~1
+          git checkout -q 05cd1e3e8
           for i in 1 2 3; do cargo test --locked -p rustkube-server-single --test suite -- "$T" --exact --nocapture 2>&1 | tee pos-$i.txt; grep -F 'F203 CONTROL: injected a concurrent write' pos-$i.txt; done
           git checkout -q -
       - name: Landing fix - fmt + clippy
