@@ -2245,9 +2245,15 @@ pub(crate) async fn reconcile_kubernetes_service<C: RkClient>(
 /// Startup publication of `Endpoints` / `EndpointSlice` `default/kubernetes`.
 ///
 /// Single-node (`ha == false`): reconciled to exactly this server's address,
-/// as always. HA: only created when absent (first boot) — the live backend set
-/// belongs to the lease reconciler ([`crate::apiserver_leases`]), and a voter
-/// restarting or applying migrations must never shrink it to itself.
+/// as always, and (F-220) every apiserver-owned per-port slice an earlier HA
+/// voter set left behind ([`kubernetes_port_slice_name`]) is deleted once
+/// `kubernetes` is ready, through [`delete_stale_kubernetes_port_slices`]
+/// (canonical name + owned labels only, pinned to `uid` + `resourceVersion`;
+/// a user-created slice is never touched). A failed clean-up is a WARN, never
+/// a failed start; the next start retries it. HA: only created when absent
+/// (first boot) — the live backend set belongs to the lease reconciler
+/// ([`crate::apiserver_leases`]), and a voter restarting or applying
+/// migrations must never shrink it to itself.
 pub(crate) async fn publish_boot_endpoints<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -2263,7 +2269,24 @@ pub(crate) async fn publish_boot_endpoints<C: RkClient>(
         return Ok(KubernetesSliceOutcome::Ready);
     }
     ensure_kubernetes_endpoints(client, ctx, endpoint_ip, apiserver_port).await?;
-    ensure_kubernetes_endpoint_slice(client, ctx, endpoint_ip, apiserver_port).await
+    let outcome =
+        ensure_kubernetes_endpoint_slice(client, ctx, endpoint_ip, apiserver_port).await?;
+    // F-220: only after `kubernetes` lists this server (an address that
+    // moves slice is never in none); a terminating `kubernetes` defers the
+    // clean-up to the next start.
+    let cleanup = if outcome == KubernetesSliceOutcome::Ready {
+        Box::pin(delete_stale_kubernetes_port_slices(client, ctx, &[])).await
+    } else {
+        Ok(())
+    };
+    if let Err(e) = cleanup {
+        crate::log::warn(
+            "bootstrap",
+            "stale_port_slices_cleanup_failed",
+            format!("error={}", crate::log::quote_value(&e.to_string())),
+        );
+    }
+    Ok(outcome)
 }
 
 /// One-time, idempotent R1-to-R2 upgrade migration for
