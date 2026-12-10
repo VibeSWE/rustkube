@@ -3445,7 +3445,7 @@ async fn start_netpol(
         let _ = (bridge, probe, health);
         None
     };
-    if unarmed {
+    if unarmed && cfg.node_name.is_empty() {
         hold_until_gate_learned(cfg, client, &handle, health, gate_stop);
     }
     match tokio::time::timeout(NETPOL_FIRST_SYNC_TIMEOUT, handle.wait_synced()).await {
