@@ -170,7 +170,7 @@ pub(super) fn record_device(
     local: Ipv4Addr,
 ) -> Option<Onlink> {
     out.errors.extend(dev.errors);
-    out.overlay_failed = dev.index.is_none();
+    out.overlay_failed = dev.refused;
     if dev.created {
         out.changed += 1;
     }
