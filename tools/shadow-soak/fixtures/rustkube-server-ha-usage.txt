@@ -62,7 +62,7 @@ Options:
   --proxy-bpf-pin-root <PATH>  Absolute bpffs root for hybrid socket-LB pins (default:
                                /sys/fs/bpf/rustkube-proxy; node dir = <PATH>/<encoded node>)
   --enable-metrics-api         Serve the built-in metrics.k8s.io/v1beta1 (kubectl top) from
-                               the local node (default: on; yields to a metrics-server APIService)
+                               every node's kubelet (default: on; yields to a metrics-server APIService)
   --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1
   --no-aggregation             Do not serve apiregistration.k8s.io APIServices (no aggregated
                                extension API servers; built-in groups stay served)
