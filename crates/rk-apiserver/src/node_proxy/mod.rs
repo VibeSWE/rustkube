@@ -434,7 +434,8 @@ fn newest_unissued_serving_csr(
     };
     let mut best: Option<CertificateSigningRequest> = None;
     for c in csrs {
-        if now() >= deadline {
+        // DO-NOT-LAND control: no deadline between decodes (F-257 behaviour).
+        if false && now() >= deadline {
             return None;
         }
         let c = c.ok()?;
