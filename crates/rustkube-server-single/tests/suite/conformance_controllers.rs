@@ -185,6 +185,20 @@ async fn rest_replication_controller_defaults_validates_scales_adopts_and_releas
         .await
         .unwrap();
     orphan_cur.0.metadata.labels = Some(lbl(&[("app", "detached")]));
+    // F-203 DO-NOT-LAND control: a concurrent writer between the GET and the PUT.
+    {
+        let mut other = remote
+            .get_typed::<PodKube>(&ctx, ns(), "rc-orphan", &GetOptions::default())
+            .await
+            .unwrap();
+        let mut ann = other.0.metadata.annotations.clone().unwrap_or_default();
+        ann.insert("f203-touch".to_owned(), "1".to_owned());
+        other.0.metadata.annotations = Some(ann);
+        remote
+            .update_typed(&ctx, &other, &UpdateOptions::default())
+            .await
+            .unwrap();
+    }
     remote
         .update_typed(&ctx, &orphan_cur, &UpdateOptions::default())
         .await
