@@ -1,0 +1,38 @@
+# Branch-only (never lands) verify for the gap-worker-E heads (VXLAN overlay stack): scripts/verify-crate.sh
+# (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
+# SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
+name: gapE VXLAN verify
+
+on:
+  push:
+    branches:
+      - t3/gapE-gha-verify-vxlan
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gapE-vxlan-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  # Same cap as ci.yml Tier-1: with the swapfile it keeps rustkube-server-single links under 32 GB.
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    name: ${{ matrix.id }} @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # VXLAN overlay slices on e760c1d9 (slice 5 is a pure file move: no leg, per coordinator)
+          - { id: "vxlan-s1", sha: af85932daab4111df800cb61da83e1becd366cfb, crates: "rk-cni" }
+          - { id: "vxlan-s2", sha: caaab7f933e5990cbe609a329261f0d5d3ae2e0a, crates: "rk-cni" }
+          - { id: "vxlan-s3", sha: b40b47ce94ab39b984946caf7e1821fcc3e0f09a, crates: "rk-cni" }
+          - { id: "vxlan-s4", sha: 5b4120d818ec435068fb44b471b5a9b6e8f35842, crates: "rustkube-server-single" }
+          - { id: "vxlan-s6", sha: f7f21396e621b85a6b1247ab15c863fc5247ff48, crates: "rustkube-server-single rustkube" }
+          - { id: "vxlan-s7-pin", sha: d8ec5249bbb6ae4e958019a96a5e6b0295fdbb7c, crates: "rk-cni rustkube-server-single rustkube" }
