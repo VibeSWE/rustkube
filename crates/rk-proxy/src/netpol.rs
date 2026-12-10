@@ -174,6 +174,7 @@ struct Stats {
     isolated_pods: AtomicU64,
     issues: AtomicU64,
     repairs: AtomicU64,
+    stale_objects: AtomicU64,
     degraded: AtomicBool,
 }
 
@@ -192,6 +193,10 @@ pub struct NetpolStatsSnapshot {
     pub issues: u64,
     /// Periodic resyncs that reprogrammed an unchanged ruleset (drift repair).
     pub repairs: u64,
+    /// F-247: per-generation nft objects of no live generation the last
+    /// sync left in the table (retried every [`NetpolControllerConfig::retry_max`]
+    /// until `0`; they only cost memory, never enforcement).
+    pub stale_objects: u64,
     /// The last sync failed (the previous generation is enforcing).
     pub degraded: bool,
 }
@@ -273,6 +278,7 @@ impl NetpolHandle {
             isolated_pods: s.isolated_pods.load(Ordering::Relaxed),
             issues: s.issues.load(Ordering::Relaxed),
             repairs: s.repairs.load(Ordering::Relaxed),
+            stale_objects: s.stale_objects.load(Ordering::Relaxed),
             degraded: s.degraded.load(Ordering::Relaxed),
         }
     }
@@ -432,6 +438,10 @@ fn record_success(
             m.observe_network_policy_program(w.took);
         }
     }
+    stats.stale_objects.store(
+        u64::try_from(w.rep.residue).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
     if w.rep.unchanged {
         return;
     }
@@ -622,6 +632,9 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
         // A drift-repairing resync is due (the timer fired, or it failed).
         let mut repair = false;
         let mut resync_at = None;
+        // F-247: when stale generations left after a sync are reclaimed
+        // again (an unchanged sync retries them).
+        let mut cleanup_at = None;
         loop {
             inf.drain();
             config.extra_gate_cidrs = gate.borrow_and_update().clone();
@@ -660,6 +673,8 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                         resync_at = next_resync(config.resync_interval);
                     }
                     repair = false;
+                    cleanup_at =
+                        (rep.residue > 0).then(|| tokio::time::Instant::now() + config.retry_max);
                     let written = Written {
                         rep,
                         changed,
@@ -696,6 +711,10 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                 Ok(()) = gate.changed() => {}
                 () = sleep_until_or_never(resync_at) => {
                     repair = true;
+                    woke = Instant::now();
+                    continue;
+                }
+                () = sleep_until_or_never(cleanup_at) => {
                     woke = Instant::now();
                     continue;
                 }

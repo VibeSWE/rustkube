@@ -549,9 +549,11 @@ fn repeated_oversized_cutovers_leave_no_generation_behind() {
 /// program there).
 fn prepare_batches(plan: &Ruleset, fake: FakeNftBackend) -> Option<usize> {
     let mut twin = NetpolApplier::new(fake, marker()).unwrap();
-    twin.sync(plan).ok()?;
-    // A resync's batches: prepare, the cutover, one cleanup.
-    Some(twin.resync(plan).ok()?.batches - 2)
+    // A first sync's batches: the table, prepare, the cutover (and no
+    // cleanup: nothing to reclaim). Later generations' names are as long.
+    let first = twin.sync(plan).ok()?;
+    twin.resync(plan).ok()?;
+    Some(first.batches - 2)
 }
 
 /// F-228: a failed cutover commit (after the prepare batches committed)
@@ -586,10 +588,9 @@ fn failed_cutover_commit_leaves_no_generation_behind() {
     assert_kernel_matches_plan(ap.backend(), &deny);
 }
 
-/// F-228: a prepare batch failing after an earlier one committed deletes
-/// what that earlier batch created.
-#[test]
-fn failed_later_prepare_batch_leaves_no_generation_behind() {
+/// Eight policies with peer and port rules: many per-pod chains whose rules
+/// reference per-generation sets.
+fn rich_plan() -> Ruleset {
     let rich: Vec<PolicySpec> = (0..8u8)
         .map(|i| PolicySpec {
             ns: i,
@@ -603,7 +604,14 @@ fn failed_later_prepare_batch_leaves_no_generation_behind() {
                 .collect(),
         })
         .collect();
-    let plan = plan_for(0, &build(&rich));
+    plan_for(0, &build(&rich))
+}
+
+/// F-228: a prepare batch failing after an earlier one committed deletes
+/// what that earlier batch created.
+#[test]
+fn failed_later_prepare_batch_leaves_no_generation_behind() {
+    let plan = rich_plan();
     // The smallest datagram cap at which the plan still programs splits its
     // prepare into the most batches.
     let (limit, k) = (2..=256usize)
@@ -777,6 +785,150 @@ fn definite_cutover_failure_keeps_the_unchanged_shortcut() {
     let genid = ap.backend().state_snapshot().genid;
     assert!(ap.sync(&deny).unwrap().unchanged);
     assert_eq!(ap.backend().state_snapshot().genid, genid);
+    assert_kernel_matches_plan(ap.backend(), &deny);
+}
+
+/// F-247 (rc7 Astra RC7-06): an AMBIGUOUS prepare commit (its ACK lost)
+/// never sent the cutover, so the generation it began is unreferenced: it is
+/// discarded like after any prepare failure, not left behind.
+#[test]
+fn ambiguous_prepare_failure_discards_its_generation() {
+    let deny = plan_for(0, &default_deny_x());
+    let k = prepare_batches(&deny, FakeNftBackend::new()).unwrap();
+    assert!(k >= 1, "the resync prepares per-pod objects");
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    ap.sync(&deny).unwrap();
+    let live = generation_objects(ap.backend());
+    let enforcing = enforced(ap.backend());
+    // The first prepare batch commits, then its ACK is lost.
+    ap.backend().ambiguous_after_next_commits(1);
+    let e = ap.resync(&deny).unwrap_err();
+    assert!(e.is_ambiguous_commit(), "{e}");
+    assert_eq!(
+        generation_objects(ap.backend()),
+        live,
+        "an ambiguous PREPARE never sent the cutover: its generation must be discarded"
+    );
+    assert_eq!(ap.residue(), 0);
+    assert_eq!(enforced(ap.backend()), enforcing);
+    assert_kernel_matches_plan(ap.backend(), &deny);
+}
+
+/// The netpol table's generation-tagged objects in `fake`, as the deletes a
+/// single unbounded cleanup batch would send.
+fn one_cleanup_batch(fake: &FakeNftBackend) -> rk_proxy_nft::NftTransaction {
+    let st = fake.state_snapshot();
+    let t = &st.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+    let mut txn = rk_proxy_nft::NftTransaction::new();
+    for name in t
+        .chains
+        .keys()
+        .filter(|n| rk_netpol_nft::render::generation_of(n).is_some())
+    {
+        txn.push(rk_proxy_nft::NftOp::DeleteChain {
+            family: NFPROTO_INET,
+            table: NETPOL_TABLE.to_owned(),
+            name: name.clone(),
+        });
+    }
+    for name in t
+        .sets
+        .keys()
+        .filter(|n| rk_netpol_nft::render::generation_of(n).is_some())
+    {
+        txn.push(rk_proxy_nft::NftOp::DeleteSet {
+            family: NFPROTO_INET,
+            table: NETPOL_TABLE.to_owned(),
+            name: name.clone(),
+        });
+    }
+    txn
+}
+
+/// F-247: a backlog of unreachable generations (here 40, each with chains
+/// whose rules reference its sets) larger than one netlink datagram is
+/// reclaimed in bounded, dependency-ordered batches by the next successful
+/// sync; it never keeps failing as one oversized cleanup batch.
+#[test]
+fn a_stale_generation_backlog_over_one_datagram_is_reclaimed_in_bounded_batches() {
+    use rk_proxy_nft::NftBackend;
+    const LIMIT: usize = 8192;
+    let deny = plan_for(0, &default_deny_x());
+    let fake = FakeNftBackend::new().with_max_datagram_bytes(LIMIT);
+    let mut ap = NetpolApplier::new(fake, marker()).unwrap();
+    ap.sync(&deny).unwrap();
+    // Leftovers of 40 failed generations, as prepare left them.
+    let rich = rich_plan();
+    for g in 1000..1040u64 {
+        let ops = rk_netpol_nft::render::render(&rich, g).prepare;
+        for txn in rk_proxy_nft::pack_ops_into_batches(ops, LIMIT).unwrap() {
+            ap.backend().apply_transaction(&txn).unwrap();
+        }
+    }
+    let one = one_cleanup_batch(ap.backend())
+        .encode(Some(1))
+        .unwrap()
+        .wire
+        .len();
+    assert!(
+        one > LIMIT,
+        "the backlog ({one} bytes of deletes) is over one datagram"
+    );
+    let st = ap.backend().state_snapshot();
+    let t = &st.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+    assert!(
+        t.sets
+            .keys()
+            .any(|n| rk_netpol_nft::render::generation_of(n) == Some(1000)),
+        "the backlog has sets its chains' rules reference (delete order matters)"
+    );
+    let open = plan_for(0, &[]);
+    let r = ap.sync(&open).unwrap();
+    assert!(
+        !r.cleanup_failed && r.residue == 0,
+        "a backlog over one datagram must be reclaimed in bounded batches: {r:?}"
+    );
+    assert!(
+        generation_objects(ap.backend()).is_empty(),
+        "allow-all has none"
+    );
+    assert_kernel_matches_plan(ap.backend(), &open);
+}
+
+/// F-247: what a failed cleanup left is counted as residue and reclaimed by
+/// the next sync even when the ruleset is unchanged (no new generation).
+#[test]
+fn cleanup_residue_is_reclaimed_by_an_unchanged_sync() {
+    let deny = plan_for(0, &default_deny_x());
+    let k = prepare_batches(&deny, FakeNftBackend::new()).unwrap();
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    ap.sync(&deny).unwrap();
+    let old = generation_objects(ap.backend());
+    assert!(!old.is_empty(), "the deny plan has per-pod objects");
+    // The resync's prepare and cutover commit; its cleanup batch fails.
+    ap.backend()
+        .inject_error_after(k + 1, NftError::kernel(12, "test", "ENOMEM"));
+    let r = ap.resync(&deny).unwrap();
+    assert!(r.cleanup_failed, "{r:?}");
+    assert_eq!(
+        r.residue,
+        old.len(),
+        "every old object is outstanding: {r:?}"
+    );
+    assert_eq!(ap.residue(), old.len());
+    let live: std::collections::BTreeSet<String> = generation_objects(ap.backend())
+        .into_iter()
+        .filter(|n| rk_netpol_nft::render::generation_of(n) == Some(r.generation))
+        .collect();
+    let u = ap.sync(&deny).unwrap();
+    assert!(u.unchanged, "{u:?}");
+    assert_eq!(
+        generation_objects(ap.backend()),
+        live,
+        "an unchanged sync must retry the residue a failed cleanup left"
+    );
+    assert!(!u.cleanup_failed && u.residue == 0, "{u:?}");
+    assert_eq!(ap.residue(), 0);
     assert_kernel_matches_plan(ap.backend(), &deny);
 }
 
