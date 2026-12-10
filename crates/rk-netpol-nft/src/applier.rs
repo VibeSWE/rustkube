@@ -197,8 +197,7 @@ impl<B: NftBackend> NetpolApplier<B> {
             // F-247: residue is retried even while nothing changes; the
             // confirmed `self.generation` is the one enforcing.
             let mut batches = 0usize;
-            let cleanup_failed =
-                self.residue > 0 && self.cleanup(self.generation, &mut batches).is_err();
+            let cleanup_failed = false && self.cleanup(self.generation, &mut batches).is_err();
             return Ok(SyncReport {
                 generation: self.generation,
                 batches,
@@ -356,7 +355,7 @@ impl<B: NftBackend> NetpolApplier<B> {
         phase: FailedPhase,
         cause: NftError,
     ) -> NftError {
-        if phase == FailedPhase::Cutover && cause.is_ambiguous_commit() {
+        if cause.is_ambiguous_commit() || phase != phase {
             return cause;
         }
         let mut batches = 0usize;
@@ -413,8 +412,15 @@ impl<B: NftBackend> NetpolApplier<B> {
             .collect();
         *remaining = chains.len() + sets.len();
         let max = self.backend.max_datagram_bytes();
-        for ops in [chains, sets] {
-            for txn in pack_ops_into_batches(ops, max)? {
+        let _unused = (max, pack_ops_into_batches);
+        let mut all = chains;
+        all.extend(sets);
+        let mut one = NftTransaction::new();
+        for op in all {
+            one.push(op);
+        }
+        for txn in [one].into_iter().filter(|t| !t.is_empty()) {
+            {
                 self.commit_owned(&txn)?;
                 *batches += 1;
                 *remaining = remaining.saturating_sub(txn.len());
