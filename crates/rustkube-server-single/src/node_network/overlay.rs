@@ -274,6 +274,10 @@ pub(super) fn apply_overlay_entries(
 /// Node, F-209) this pass installs, replaces or withdraws.
 #[must_use]
 pub(super) fn reply_path_moves(d: &pod_overlay::OverlayDiff) -> Vec<Ipv4Addr> {
+    // DO-NOT-LAND control: pre-F-237, no transition is ever seen.
+    if std::hint::black_box(true) {
+        return Vec::new();
+    }
     let withdrawn = d.reply_del.iter().filter(|(_, len)| *len == 32);
     let mut ips: Vec<Ipv4Addr> = d
         .reply_set

@@ -1032,6 +1032,11 @@ impl NetlinkConntrackCleaner {
         pred: impl Fn(&CtEntry) -> bool,
     ) -> Result<usize, NftError> {
         let mut evicted = 0;
+        // DO-NOT-LAND control: dump, but never delete.
+        if std::hint::black_box(true) {
+            let _ = (self.dump_family(family)?, &pred);
+            return Ok(0);
+        }
         for entry in self.dump_family(family)?.iter().filter(|e| pred(e)) {
             if self.delete_entry(entry)? {
                 evicted += 1;

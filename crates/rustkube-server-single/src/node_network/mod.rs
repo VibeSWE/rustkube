@@ -690,7 +690,10 @@ fn ensure_masquerade(cfg: &NodeNetworkConfig, peers: &[PeerNode], out: &Applied)
 /// overlay's, or an administrator's) keeps its masquerade; an `oifname`
 /// accept would send it out with the pod's source address.
 fn masq_overlay_device<'a>(cfg: &'a NodeNetworkConfig, out: &Applied) -> Option<&'a str> {
-    (cfg.backend.uses_overlay() && out.device_refused.is_none())
+    // DO-NOT-LAND control: the pre-F-238 decision (ignores the refusal).
+    let _ = out;
+    cfg.backend
+        .uses_overlay()
         .then_some(cfg.vxlan.device.as_str())
 }
 
