@@ -585,8 +585,9 @@ struct Applied {
     /// F-209: the device is up and its entries and routes were installed
     /// without an error ([`api_servers::advert_record`]).
     overlay_ready: bool,
-    /// The device was refused (another vxlan device on our UDP port).
-    overlay_refused: bool,
+    /// The overlay device was attempted this pass and is not up (refused or
+    /// failed; not set while the Node has no InternalIP yet).
+    overlay_failed: bool,
 }
 
 /// Writes the conflist (when due) and reconciles the routes (blocking:
@@ -629,7 +630,7 @@ fn apply(
         Some(r) if cfg.backend.uses_overlay() => ensure_overlay(cfg, peers, r, &mut out),
         _ => None,
     };
-    let mtu = conflist::pass_mtu(cfg, out.overlay_mtu, out.overlay_refused);
+    let mtu = conflist::pass_mtu(cfg, out.overlay_mtu, out.overlay_failed);
     (out.conflist, out.quiesce_failed) = conflist::conflist_pass(cfg, own_cidr, peers, mtu);
     let Some(routes) = routes else {
         return out;
