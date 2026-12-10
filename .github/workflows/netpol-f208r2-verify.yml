@@ -1,0 +1,55 @@
+# Branch-only verify runner for netpol follow-ups (F-189, F-191, F-207, F-208): scripts/verify-crate.sh (fmt, xtask
+# ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each listed SHA, plus negative controls
+# (a DO-NOT-LAND SHA whose named tests must FAIL). Non-landing: lives only on its own t3/* branch and runs on
+# pushes to exactly that branch. ubuntu-24.04: ubuntu-26.04's uutils sleep breaks a managed_rt test (F-177).
+name: netpol F-208 r2 verify
+
+on:
+  push:
+    branches:
+      - t3/netpol-f208r2-verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: netpol-r6-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: verify ${{ matrix.id }} @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: "f208-r2", sha: 3903599fbe28024ae7c80f64e6392aaa775d8696, crates: "rk-kubelet rustkube-server-single rustkube" }
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /; nproc; free -g
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh
+        env:
+          CRATES: ${{ matrix.crates }}
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          # shellcheck disable=SC2086
+          ./scripts/verify-crate.sh $CRATES
