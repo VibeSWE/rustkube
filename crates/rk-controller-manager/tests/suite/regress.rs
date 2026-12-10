@@ -757,11 +757,11 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
     let d = server.get::<Deployment>("uidp", "hist").unwrap();
     let old_rs = rs_of(&server, &d)[0].metadata.name.clone();
     let foreign_rs = old_rs.clone();
-    // Set by the hook, i.e. once history cleanup's DELETE reached the old RS.
+    // Set at the END of the hook, once the foreign RS has replaced the old
+    // one (setting it first let the check run inside the delete/create gap).
     let swapped = Arc::new(AtomicBool::new(false));
     let swapped_in_hook = Arc::clone(&swapped);
     server.on_write("apps", "replicasets", &old_rs, move |s| {
-        swapped_in_hook.store(true, Ordering::SeqCst);
         s.delete_now::<ReplicaSet>("uidp", &foreign_rs);
         let mut rs = ReplicaSet {
             metadata: meta("uidp", &foreign_rs),
@@ -771,6 +771,7 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
         rs.spec.selector = selector("foreign");
         rs.spec.template = template("foreign", "x");
         s.create_now(rs);
+        swapped_in_hook.store(true, Ordering::SeqCst);
     });
     let mut d2 = d.clone();
     d2.spec.template = template("hist", "v2");
@@ -782,7 +783,8 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
     // F-202: "v2 rolled out" holds once the old RS is scaled to 0, BEFORE
     // history cleanup deletes it; checking survival from then raced the
     // cleanup (the old, still-owned RS failed the check at once). Wait until
-    // the cleanup DELETE has hit the hook and the foreign RS is in place.
+    // the first write to the old RS has fired the hook and the foreign RS is
+    // in place; any later stale DELETE carries the old UID and must miss it.
     eventually(
         &server,
         "uidp",
