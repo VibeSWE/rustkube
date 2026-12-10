@@ -3802,3 +3802,108 @@ fn f165_budgeted_catch_up_matches_unbudgeted_order_and_revision_grouping() {
     assert_eq!(run(3 * (DELTA_OVERHEAD_BYTES + 8 + 1)), unbudgeted);
     assert_eq!(run(1 << 20), unbudgeted);
 }
+
+// ---------------------------------------------------------------- F-165b
+// Live fan-out and cursor-local batches take headroom from one bounded
+// reservation: a cursor reserving between a live watcher's budget admission
+// and its enqueue can never leave both charged above the cap.
+
+/// Arm [`watch::LIVE_ADMIT_HOOK`] so a cursor (registered on an unrelated
+/// prefix) reserves `charge` bytes at the moment a live fan-out has admitted
+/// a revision but not yet queued it. Returns whether the cursor got them.
+fn f165b_cursor_reserves_inside_live_admission(
+    cursor: MvccWatch,
+    charge: usize,
+) -> (
+    Arc<Mutex<MvccWatch>>,
+    std::rc::Rc<core::cell::Cell<Option<bool>>>,
+) {
+    let cursor = Arc::new(Mutex::new(cursor));
+    let granted = std::rc::Rc::new(core::cell::Cell::new(None));
+    let (c, g) = (Arc::clone(&cursor), std::rc::Rc::clone(&granted));
+    watch::LIVE_ADMIT_HOOK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            g.set(Some(lock(&c).reserve_for_test(charge)));
+        }));
+    });
+    (cursor, granted)
+}
+
+/// Fails before F-165b: live delivery checked the meter, the cursor then
+/// reserved the same headroom, and live charged its event on top (meter
+/// `budget + event`).
+#[test]
+fn f165b_cursor_reserving_inside_live_admission_never_exceeds_the_budget() {
+    // One queued create of `/q/k` = "v": key + value, no prev.
+    let event = DELTA_OVERHEAD_BYTES + 4 + 1;
+    let budget = 4 * event;
+    let (s, _clock) = manual_store(MvccConfig {
+        watch_buffer_max_bytes: budget,
+        ..MvccConfig::default()
+    });
+    let head = s.current_revision();
+    let mut live = s.subscribe(b"/q/", head).unwrap();
+    let other = s.subscribe(b"/z/", head).unwrap();
+    // The cursor asks for exactly the headroom the live check saw.
+    let (other, granted) = f165b_cursor_reserves_inside_live_admission(other, budget);
+    let rev = put(&s, "/q/k", "v");
+    assert!(
+        granted.get().is_some(),
+        "the hook ran inside live admission"
+    );
+    let st = s.stats();
+    assert!(
+        st.watch_buffer_bytes <= budget,
+        "meter {} over budget {budget}",
+        st.watch_buffer_bytes
+    );
+    // Live reserved first, so the cursor's reservation was refused and the
+    // live event is delivered whole, charged exactly once.
+    assert_eq!(granted.get(), Some(false));
+    assert_eq!(st.watch_buffer_bytes, event);
+    assert!(matches!(
+        live.try_next().unwrap(),
+        Some(WatchEvent::Added { entry }) if entry.mod_rev == rev
+    ));
+    assert_eq!(s.stats().watch_buffer_bytes, 0, "released once delivered");
+    drop(other);
+    assert_eq!(s.stats().watch_buffer_bytes, 0);
+}
+
+/// Fails before F-165b: the multi-key path (one atomic revision, several
+/// deltas to one watcher) had the same check-then-charge window.
+#[test]
+fn f165b_cursor_reserving_inside_multi_key_live_admission_never_exceeds_the_budget() {
+    let budget = 4 * F165_CREATE;
+    let (s, _clock) = manual_store(MvccConfig {
+        watch_buffer_max_bytes: budget,
+        ..MvccConfig::default()
+    });
+    let head = s.current_revision();
+    let mut live = s.subscribe(b"/h/", head).unwrap();
+    let other = s.subscribe(b"/z/", head).unwrap();
+    let (other, granted) = f165b_cursor_reserves_inside_live_admission(other, budget);
+    let rev = f165_atomic(&s, "b", 3);
+    assert!(
+        granted.get().is_some(),
+        "the hook ran inside live admission"
+    );
+    let st = s.stats();
+    assert!(
+        st.watch_buffer_bytes <= budget,
+        "meter {} over budget {budget}",
+        st.watch_buffer_bytes
+    );
+    assert_eq!(granted.get(), Some(false));
+    // The whole revision was reserved once, before its first delta queued.
+    assert_eq!(st.watch_buffer_bytes, 3 * F165_CREATE);
+    let (seen, err) = f165_drain(&mut live);
+    assert_eq!(err, None);
+    assert_eq!(
+        seen,
+        [(rev.get(), true), (rev.get(), true), (rev.get(), false)]
+    );
+    assert_eq!(s.stats().watch_buffer_bytes, 0, "released once delivered");
+    drop(other);
+    assert_eq!(s.stats().watch_buffer_bytes, 0);
+}
