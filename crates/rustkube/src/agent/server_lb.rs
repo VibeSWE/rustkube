@@ -849,6 +849,78 @@ mod tests {
         .unwrap()
     }
 
+    /// `default/kubernetes` as the HA apiserver lease reconciler publishes it
+    /// (F-153b): one subset, the live voters' addresses on the `https` port.
+    fn voters(last_octets: &[u8]) -> Endpoints {
+        Endpoints {
+            subsets: vec![EndpointSubset {
+                addresses: last_octets
+                    .iter()
+                    .map(|o| addr(&format!("192.0.2.{o}")))
+                    .collect(),
+                ports: vec![port("https", 6443)],
+                ..EndpointSubset::default()
+            }],
+            ..Endpoints::default()
+        }
+    }
+
+    /// F-153b: an agent seeded with ONE voter discovers the others from
+    /// `default/kubernetes` and follows membership changes: a stopped voter
+    /// stays known but is only dialed while its probes pass, a rejoining one
+    /// is not duplicated, and an added one is learned.
+    #[test]
+    fn learning_follows_voters_stopping_rejoining_and_being_added() {
+        let shared = shared_with(vec![Endpoint::new("192.0.2.12:6443".into(), Source::Seed)]);
+        let learn = |octets: &[u8]| shared.learn(published_targets(&voters(octets)));
+        let known = |s: &Shared| {
+            s.snapshot()
+                .iter()
+                .map(|e| e.target.clone())
+                .collect::<Vec<_>>()
+        };
+        let healthy = |s: &Shared| {
+            s.healthy()
+                .iter()
+                .map(|(e, _)| e.target.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            learn(&[11, 12, 13]),
+            2,
+            "the two other voters are discovered"
+        );
+        // F-168: a probe verifies one exact address per endpoint.
+        let at: SocketAddr = "127.0.0.1:6443".parse().unwrap();
+        for e in shared.snapshot() {
+            e.mark_up(at, Instant::now());
+        }
+        assert_eq!(
+            healthy(&shared),
+            ["192.0.2.12:6443", "192.0.2.11:6443", "192.0.2.13:6443"]
+        );
+
+        // Voter .11 stops: it leaves the published set and fails its probes.
+        assert_eq!(learn(&[12, 13]), 0);
+        let v11 = Arc::clone(&shared.snapshot()[1]);
+        v11.mark_failed(PROBE_FAILS_DOWN, "refused");
+        v11.mark_failed(PROBE_FAILS_DOWN, "refused");
+        assert_eq!(healthy(&shared), ["192.0.2.12:6443", "192.0.2.13:6443"]);
+
+        // It rejoins: published again, not duplicated, dialed once it probes up.
+        assert_eq!(learn(&[11, 12, 13]), 0);
+        v11.mark_up(at, Instant::now());
+        assert_eq!(healthy(&shared).len(), 3);
+
+        // A fourth voter is added.
+        assert_eq!(learn(&[11, 12, 13, 14]), 1);
+        assert_eq!(
+            known(&shared).last().map(String::as_str),
+            Some("192.0.2.14:6443")
+        );
+        assert_eq!(known(&shared).len(), 4);
+    }
+
     /// A TLS backend that writes `id` after the handshake.
     async fn backend(ca: &rk_authn::ClusterCa, id: u8) -> (SocketAddr, JoinHandle<()>) {
         backend_on(ca, id, SocketAddr::from(([127, 0, 0, 1], 0))).await
