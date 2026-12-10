@@ -489,9 +489,7 @@ pub fn compile(
         if pod.host_network {
             continue;
         }
-        if let Scope::Node(n) = scope
-            && pod.node_name != n
-        {
+        if matches!(scope, Scope::Node(n) if pod.node_name != n) {
             continue;
         }
         let (mut ingress, mut egress): (Option<Vec<Allow>>, Option<Vec<Allow>>) = (None, None);
