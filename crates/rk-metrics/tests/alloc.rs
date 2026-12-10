@@ -442,3 +442,112 @@ fn thread_isolation_ignores_concurrent_thread_allocations() {
     handle.join().expect("background allocator thread");
     assert!(bg_allocs.load(Ordering::Relaxed) >= 32);
 }
+
+/// F-196: a long-running API server keeps recording new
+/// `apiserver_request_total` / `apiserver_request_duration_seconds` series past
+/// 512 distinct label tuples (upstream has no cap). The old 512/256 caps
+/// silently dropped every later tuple; only
+/// `rustkube_metrics_cardinality_dropped_total` showed it.
+#[test]
+fn f196_apiserver_records_request_series_past_512() {
+    let m = ApiserverMetrics::new();
+    let resources: Vec<String> = (0..600).map(|i| format!("f196-res-{i}")).collect();
+    for r in &resources {
+        let labels = ApiRequestLabels::new(ApiVerb::Get, "", "v1", r, RequestScope::Resource);
+        m.record_request(labels, HttpCode::Ok, Duration::from_millis(1));
+    }
+    assert_eq!(m.request_total.len(), 600, "series 513+ must be recorded");
+    assert_eq!(m.request_total.dropped_count(), 0);
+    assert_eq!(m.request_duration_seconds.len(), 600);
+    assert_eq!(m.request_duration_seconds.dropped_count(), 0);
+}
+
+/// F-196: at their caps the API server request tables stop growing (small
+/// injected caps keep this fast): every later new tuple is dropped with zero
+/// allocations and counted, existing series keep recording, and the
+/// series-cap hook runs exactly once per full table.
+#[test]
+fn f196_request_tables_are_bounded_at_the_cap_and_report_once() {
+    // Distinct from every other table in this binary, so tests sharing the
+    // process-wide hook never count each other's tables.
+    const REQ_CAP: usize = 197;
+    const DUR_CAP: usize = 131;
+    static HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn hook(_labels: &[&'static str], capacity: usize) {
+        if capacity == REQ_CAP || capacity == DUR_CAP {
+            HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    assert!(
+        rk_metrics::set_series_cap_hook(hook),
+        "no other test of this binary installs the hook"
+    );
+
+    const EXTRA: usize = 50;
+    let m = ApiserverMetrics::with_request_series_caps(REQ_CAP, DUR_CAP);
+    let resources: Vec<String> = (0..REQ_CAP + EXTRA)
+        .map(|i| format!("f196-cap-{i}"))
+        .collect();
+    let record = |r: &str| {
+        let labels = ApiRequestLabels::new(ApiVerb::Get, "", "v1", r, RequestScope::Resource);
+        m.record_request(labels, HttpCode::Ok, Duration::from_millis(1));
+    };
+    resources.iter().take(REQ_CAP).for_each(|r| record(r));
+    assert_eq!(m.request_total.len(), REQ_CAP);
+    assert_eq!(m.request_total.dropped_count(), 0);
+    assert_eq!(m.request_duration_seconds.len(), DUR_CAP);
+
+    assert_zero_allocs("new request tuples past the cap", || {
+        resources.iter().skip(REQ_CAP).for_each(|r| record(r));
+    });
+    assert_eq!(m.request_total.len(), REQ_CAP, "never grows past its cap");
+    assert_eq!(
+        m.request_total.dropped_count(),
+        u64::try_from(EXTRA).unwrap()
+    );
+    assert_zero_allocs("an existing series past the cap", || record("f196-cap-0"));
+    assert_eq!(
+        HOOK_CALLS.load(Ordering::Relaxed),
+        2,
+        "the series-cap hook runs once for each full table (request + duration)"
+    );
+}
+
+/// F-196: the shipped caps (8192 request / 4096 duration tuples) bound the
+/// API server request metrics' memory: filling both tables to their caps with
+/// realistic label values stays under 8 MiB, the first request (one series in
+/// each table) costs < 32 KiB (chunked storage; eager slot tables cost
+/// 192 KiB), and the fill stays fast (bucketed lookups, no O(n²) scan).
+#[test]
+fn f196_shipped_caps_fill_within_a_memory_bound() {
+    const MAX_FILL_BYTES: usize = 8 * 1024 * 1024;
+    let cap = rk_metrics::APISERVER_REQUEST_SERIES_CAP;
+    let m = ApiserverMetrics::new();
+    let resources: Vec<String> = (0..cap).map(|i| format!("customresources{i:05}")).collect();
+    let record = |r: &str| {
+        let labels = ApiRequestLabels::new(
+            ApiVerb::List,
+            "example.rustkube.io",
+            "v1",
+            r,
+            RequestScope::Namespace,
+        );
+        m.record_request(labels, HttpCode::Ok, Duration::from_millis(1));
+    };
+    let ((), _calls, first_bytes) = measure_allocs(|| record("customresources-first"));
+    assert!(
+        first_bytes < 32 * 1024,
+        "first request series (both tables) allocated {first_bytes} B"
+    );
+    let ((), _calls, fill_bytes) = measure_allocs(|| resources.iter().for_each(|r| record(r)));
+    assert_eq!(m.request_total.len(), cap);
+    assert_eq!(
+        m.request_duration_seconds.len(),
+        rk_metrics::APISERVER_DURATION_SERIES_CAP
+    );
+    assert!(
+        fill_bytes <= MAX_FILL_BYTES,
+        "filling the request tables to their caps allocated {fill_bytes} B (bound {MAX_FILL_BYTES} B)"
+    );
+    eprintln!("f196: shipped caps filled with {fill_bytes} B");
+}

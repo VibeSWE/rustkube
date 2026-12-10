@@ -9,7 +9,7 @@
 //!   series cap so arbitrary resource or queue names can never OOM the control plane.
 
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::borrow::Cow;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -227,31 +227,84 @@ impl<L: LabelEnum, const N: usize, const B: usize> EnumHistogramTable<L, N, B> {
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub struct SeriesId(pub usize);
 
-/// One entry stored inside a [`LabeledTable`].
+/// One entry stored inside a [`LabeledTable`]. Immutable once published.
 #[derive(Debug)]
 struct LabeledEntry<T, const K: usize> {
     values: [Cow<'static, str>; K],
     metric: T,
+    /// [`labels_hash`] of `values` (chain walks compare it before the strings).
+    hash: u64,
+    /// `slot + 1` of the next entry in the same index bucket (`0` = end of chain).
+    next: usize,
 }
 
-type SlotSlice<T, const K: usize> = Box<[OnceLock<Box<LabeledEntry<T, K>>>]>;
+/// Process-wide callback for a [`LabeledTable`] that reaches its series cap.
+type SeriesCapHook = fn(label_names: &[&'static str], capacity: usize);
 
-/// Direct-mapped lookup-cache slots per [`LabeledTable`] (must be a power of two).
-///
-/// Registration is append-only, so a cached `SeriesId + 1` can never dangle: every
-/// probe re-validates the entry's immutable label values before returning it.
-const LOOKUP_CACHE_SLOTS: usize = 64;
+static SERIES_CAP_HOOK: OnceLock<SeriesCapHook> = OnceLock::new();
 
-/// Minimum registered series before the cache is probed: below this a short linear
-/// scan is cheaper than hashing the label tuple.
-const LOOKUP_CACHE_MIN_SERIES: usize = 8;
+/// Installs the process-wide hook run ONCE per [`LabeledTable`] the first time it
+/// drops a new label tuple because it holds `capacity` series (F-196). This crate
+/// has no logger: the binary installs a hook that logs a warning, so a long-running
+/// server says when it stops recording new series instead of only counting the
+/// drops in `rustkube_metrics_cardinality_dropped_total`. Returns `false` if a hook
+/// was already installed (the first one stays).
+pub fn set_series_cap_hook(hook: SeriesCapHook) -> bool {
+    SERIES_CAP_HOOK.set(hook).is_ok()
+}
 
-/// FNV-1a hash of a label tuple folded to a [`LOOKUP_CACHE_SLOTS`] index.
+/// Series slots per lazily allocated chunk: a table holding `n` series has
+/// allocated `ceil(n / CHUNK)` chunks of `CHUNK` 16-byte slots, never its whole
+/// capacity (F-196: an 8192-series table costs ~1 KiB, not 128 KiB, for its
+/// first series).
+const CHUNK: usize = 64;
+
+/// Target series per hash bucket at full capacity: label lookups walk an
+/// expected chain of at most this many entries however large the cap is.
+const SERIES_PER_BUCKET: usize = 4;
+
+type Slot<T, const K: usize> = OnceLock<Box<LabeledEntry<T, K>>>;
+type Chunk<T, const K: usize> = [Slot<T, K>; CHUNK];
+
+/// Storage of a [`LabeledTable`], allocated on its first registration.
+#[derive(Debug)]
+struct Index<T, const K: usize> {
+    /// Chunk directory (`ceil(capacity / CHUNK)` entries), chunks filled in order.
+    chunks: Box<[OnceLock<Box<Chunk<T, K>>>]>,
+    /// Hash buckets: `slot + 1` of the newest entry of each chain (`0` = empty).
+    /// Written only under the registration lock, read lock-free.
+    buckets: Box<[AtomicUsize]>,
+}
+
+impl<T, const K: usize> Index<T, K> {
+    fn new(capacity: usize) -> Self {
+        let chunks = (0..capacity.div_ceil(CHUNK)).map(|_| OnceLock::new());
+        let buckets = (capacity / SERIES_PER_BUCKET).max(1).next_power_of_two();
+        Self {
+            chunks: chunks.collect(),
+            buckets: (0..buckets).map(|_| AtomicUsize::new(0)).collect(),
+        }
+    }
+
+    #[inline]
+    fn slot(&self, idx: usize) -> Option<&Slot<T, K>> {
+        self.chunks.get(idx / CHUNK)?.get()?.get(idx % CHUNK)
+    }
+
+    #[inline]
+    fn bucket(&self, hash: u64) -> Option<&AtomicUsize> {
+        // `buckets.len()` is a power of two; truncating the hash keeps its low bits.
+        let at = (hash as usize) & (self.buckets.len() - 1);
+        self.buckets.get(at)
+    }
+}
+
+/// FNV-1a hash of a label tuple.
 ///
 /// A `0xff` separator is mixed in between fields so `["ab", "c"]` and `["a", "bc"]`
 /// never collide.
 #[inline]
-fn labels_hash<const K: usize>(values: &[&str; K]) -> usize {
+fn labels_hash<const K: usize>(values: &[&str; K]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = FNV_OFFSET;
@@ -263,39 +316,39 @@ fn labels_hash<const K: usize>(values: &[&str; K]) -> usize {
         hash ^= 0xff;
         hash = hash.wrapping_mul(FNV_PRIME);
     }
-    (hash as usize) & (LOOKUP_CACHE_SLOTS - 1)
+    hash
 }
 
 /// Fixed-capacity, append-only open-domain labeled metric table.
 ///
 /// * **Zero upfront heap allocation**: [`Self::new`] is `const fn` and allocates 0 heap
-///   bytes until the first series is registered. Each slot holds only an
-///   `OnceLock<Box<LabeledEntry<T, K>>>` (16 bytes on 64-bit targets), so large metric
-///   values such as `Histogram64<23>` are only allocated when a series is actually
-///   registered.
+///   bytes until the first series is registered. Storage then grows in chunks of 64
+///   slots (16 bytes each) plus one boxed entry per series, so large metric values
+///   such as `Histogram64<23>` are only allocated when a series is actually
+///   registered, and a large cap costs nothing until it is used.
 /// * **Registration** (cold path: first observation of a new label tuple, CRD install,
 ///   or workqueue creation) takes a short internal `Mutex` to deduplicate labels and
-///   assign the next slot in `0..capacity`, scanning only newly added tail slots.
-/// * **Hot-path lookup by [`SeriesId`]** (`get_by_id`) is a direct bounds-checked load
-///   from an immutable slice — **0 locks, 0 hashing, 0 heap allocations**.
-/// * **Hot-path lookup by label values** (`get_by_labels`) first probes a
-///   direct-mapped hint cache (O(1) once warm) and otherwise scans `0..len`
-///   lock-free, refreshing the hint: **0 locks and 0 heap allocations**.
-/// * **Single-pass full-table drop**: once `len == capacity`, unknown label tuples return
-///   `None` and increment [`Self::dropped_count`] immediately after the single lock-free
-///   scan (0 locks, 0 redundant scans).
-/// * **Scrape** (`iter`) scans `0..len` lock-free with **0 locks and 0 heap allocations**.
+///   append the next slot in `0..capacity`.
+/// * **Hot-path lookup by [`SeriesId`]** (`get_by_id`) is two bounds-checked loads
+///   (chunk, slot) — **0 locks, 0 hashing, 0 heap allocations**.
+/// * **Hot-path lookup by label values** (`get_by_labels`) hashes the tuple and walks
+///   one hash-bucket chain (expected ≤ 4 entries at full capacity, whatever the cap):
+///   **0 locks and 0 heap allocations**.
+/// * **Full-table drop**: once `len == capacity`, unknown label tuples return `None`
+///   and increment [`Self::dropped_count`] after that single lock-free probe; the
+///   first drop also runs the [`set_series_cap_hook`] hook.
+/// * **Scrape** (`iter`) walks `0..len` in registration order with **0 locks and 0
+///   heap allocations**.
 #[derive(Debug)]
 pub struct LabeledTable<T, const K: usize> {
     label_names: [&'static str; K],
     capacity: usize,
-    slots: OnceLock<SlotSlice<T, K>>,
+    index: OnceLock<Index<T, K>>,
     len: AtomicUsize,
     reg_lock: Mutex<()>,
     dropped: Counter,
-    /// Direct-mapped hint cache: `slot + 1` for the last series seen at each hash
-    /// index (`0` = empty). Purely an accelerator: every hit is re-validated.
-    lookup_cache: [AtomicUsize; LOOKUP_CACHE_SLOTS],
+    /// Set on the first dropped registration so [`set_series_cap_hook`] runs once.
+    cap_reported: AtomicBool,
 }
 
 impl<T, const K: usize> LabeledTable<T, K> {
@@ -306,11 +359,11 @@ impl<T, const K: usize> LabeledTable<T, K> {
         Self {
             label_names,
             capacity,
-            slots: OnceLock::new(),
+            index: OnceLock::new(),
             len: AtomicUsize::new(0),
             reg_lock: Mutex::new(()),
             dropped: Counter::new(),
-            lookup_cache: [const { AtomicUsize::new(0) }; LOOKUP_CACHE_SLOTS],
+            cap_reported: AtomicBool::new(false),
         }
     }
 
@@ -342,6 +395,25 @@ impl<T, const K: usize> LabeledTable<T, K> {
         self.capacity
     }
 
+    /// Counts a registration dropped because the table is full; the first one
+    /// also runs the [`set_series_cap_hook`] hook.
+    #[inline]
+    fn note_drop(&self) {
+        self.dropped.inc();
+        if !self.cap_reported.load(Ordering::Relaxed) {
+            self.report_cap();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_cap(&self) {
+        let first = !self.cap_reported.swap(true, Ordering::AcqRel);
+        if let (true, Some(hook)) = (first, SERIES_CAP_HOOK.get()) {
+            hook(&self.label_names, self.capacity);
+        }
+    }
+
     /// Returns the number of registration attempts dropped because the table was full.
     #[inline]
     #[must_use]
@@ -353,16 +425,14 @@ impl<T, const K: usize> LabeledTable<T, K> {
     #[inline]
     #[must_use]
     pub fn get_by_id(&self, id: SeriesId) -> Option<&T> {
-        let slots = self.slots.get()?;
-        slots.get(id.0).and_then(OnceLock::get).map(|e| &e.metric)
+        self.index.get()?.slot(id.0)?.get().map(|e| &e.metric)
     }
 
     /// Lock-free, zero-allocation metric lookup by label values.
     #[inline]
     #[must_use]
     pub fn get_by_labels(&self, values: [&str; K]) -> Option<&T> {
-        let n = self.len.load(Ordering::Acquire);
-        self.lookup(&values, n).map(|(_, metric)| metric)
+        self.lookup(&values).map(|(_, metric)| metric)
     }
 
     /// Registers a label tuple with owned/borrowed strings, deduplicating against
@@ -373,15 +443,11 @@ impl<T, const K: usize> LabeledTable<T, K> {
             return Some(id);
         }
         if scanned >= self.capacity {
-            self.dropped.inc();
+            self.note_drop();
             return None;
         }
-        self.register_slow(scanned, &values, || {
-            let owned_values = values.map(|s| Cow::Owned(s.to_owned()));
-            Box::new(LabeledEntry {
-                values: owned_values,
-                metric: init(),
-            })
+        self.register_slow(&values, || {
+            (values.map(|s| Cow::Owned(s.to_owned())), init())
         })
     }
 
@@ -396,60 +462,44 @@ impl<T, const K: usize> LabeledTable<T, K> {
             return Some(id);
         }
         if scanned >= self.capacity {
-            self.dropped.inc();
+            self.note_drop();
             return None;
         }
-        self.register_slow(scanned, &values, || {
-            let borrowed_values = values.map(Cow::Borrowed);
-            Box::new(LabeledEntry {
-                values: borrowed_values,
-                metric: init(),
-            })
-        })
+        self.register_slow(&values, || (values.map(Cow::Borrowed), init()))
     }
 
     /// Returns the metric for `values`, registering it on first observation.
     ///
     /// After the first observation of a label tuple, subsequent calls take the
     /// lock-free, zero-allocation fast path. When the table is full, unknown label
-    /// tuples are dropped after a single lock-free scan (never triple-scanned).
+    /// tuples are dropped after that single lock-free probe.
     #[inline]
     pub fn get_or_register(&self, values: [&str; K], init: impl FnOnce() -> T) -> Option<&T> {
-        let n = self.len.load(Ordering::Acquire);
-        if let Some((_, metric)) = self.lookup(&values, n) {
-            return Some(metric);
+        let (found, scanned) = self.scan_lock_free(&values);
+        if let Some(id) = found {
+            return self.get_by_id(id);
         }
-        if n >= self.capacity {
-            self.dropped.inc();
+        if scanned >= self.capacity {
+            self.note_drop();
             return None;
         }
-        let id = self.register_slow(n, &values, || {
-            let owned_values = values.map(|s| Cow::Owned(s.to_owned()));
-            Box::new(LabeledEntry {
-                values: owned_values,
-                metric: init(),
-            })
+        let id = self.register_slow(&values, || {
+            (values.map(|s| Cow::Owned(s.to_owned())), init())
         })?;
-        if n + 1 >= LOOKUP_CACHE_MIN_SERIES {
-            self.remember(labels_hash(&values), id);
-        }
         self.get_by_id(id)
     }
 
     /// Lock-free, zero-allocation iterator over all registered `(label_values, &metric)`
-    /// entries for `/metrics` scraping.
+    /// entries (registration order) for `/metrics` scraping.
     pub fn iter(&self) -> impl Iterator<Item = (&[Cow<'static, str>; K], &T)> {
         let n = self.len.load(Ordering::Acquire);
-        let slice: &[OnceLock<Box<LabeledEntry<T, K>>>] = if n == 0 {
-            &[]
-        } else {
-            self.slots
-                .get()
-                .and_then(|slots| slots.get(..n))
-                .unwrap_or(&[])
-        };
-        slice
-            .iter()
+        self.index
+            .get()
+            .into_iter()
+            .flat_map(|ix| ix.chunks.iter())
+            .map_while(OnceLock::get)
+            .flat_map(|chunk| chunk.iter())
+            .take(n)
             .filter_map(OnceLock::get)
             .map(|e| (&e.values, &e.metric))
     }
@@ -462,117 +512,71 @@ impl<T, const K: usize> LabeledTable<T, K> {
         }
     }
 
-    /// Lock-free label lookup: O(1) cached probe for large tables, then one linear
-    /// scan that refreshes the cache on a hit. Zero locks and zero allocations.
+    /// Lock-free label lookup: hash the tuple, walk its bucket chain. Every
+    /// entry reachable from a bucket is fully initialized (published with
+    /// `Release` after its slot was set). Zero locks and zero allocations.
     #[inline]
-    fn lookup(&self, values: &[&str; K], n: usize) -> Option<(SeriesId, &T)> {
-        if n == 0 {
-            return None;
-        }
-        let slots = self.slots.get()?;
-        let cache_idx = if n >= LOOKUP_CACHE_MIN_SERIES {
-            Some(labels_hash(values))
-        } else {
-            None
-        };
-        if let Some(hit) = cache_idx.and_then(|idx| self.cached_entry(values, n, idx)) {
-            return Some(hit);
-        }
-        for (idx, slot) in slots.iter().take(n).enumerate() {
-            if let Some(entry) = slot.get() {
-                if labels_eq(&entry.values, values) {
-                    if let Some(cache_idx) = cache_idx {
-                        self.remember(cache_idx, SeriesId(idx));
-                    }
-                    return Some((SeriesId(idx), &entry.metric));
-                }
+    fn lookup(&self, values: &[&str; K]) -> Option<(SeriesId, &T)> {
+        let ix = self.index.get()?;
+        let hash = labels_hash(values);
+        let mut cur = ix.bucket(hash)?.load(Ordering::Acquire);
+        while let Some(idx) = cur.checked_sub(1) {
+            let entry = ix.slot(idx)?.get()?;
+            if entry.hash == hash && labels_eq(&entry.values, values) {
+                return Some((SeriesId(idx), &entry.metric));
             }
+            cur = entry.next;
         }
         None
     }
 
-    /// Returns a cached entry only if the hinted slot still holds exactly `values`.
-    #[inline]
-    fn cached_entry(
-        &self,
-        values: &[&str; K],
-        n: usize,
-        cache_idx: usize,
-    ) -> Option<(SeriesId, &T)> {
-        let cached = self.lookup_cache.get(cache_idx)?.load(Ordering::Relaxed);
-        if cached == 0 {
-            return None;
-        }
-        let idx = cached - 1;
-        if idx >= n {
-            return None;
-        }
-        let entry = self.slots.get()?.get(idx)?.get()?;
-        if labels_eq(&entry.values, values) {
-            Some((SeriesId(idx), &entry.metric))
-        } else {
-            None
-        }
-    }
-
-    /// Stores a validated `id` as the hint for `cache_idx` (relaxed: hints are re-checked).
-    ///
-    /// Load-before-store: the hit path only reads, so a hot slot's cache line stays
-    /// shared across cores; it is written only when the hint actually changes.
-    #[inline]
-    fn remember(&self, cache_idx: usize, id: SeriesId) {
-        if let Some(slot) = self.lookup_cache.get(cache_idx) {
-            let hint = id.0 + 1;
-            if slot.load(Ordering::Relaxed) != hint {
-                slot.store(hint, Ordering::Relaxed);
-            }
-        }
-    }
-
+    /// `(existing id, series count seen)`: the count is read first, so a miss
+    /// with `count >= capacity` means the table was already full.
     #[inline]
     fn scan_lock_free(&self, values: &[&str; K]) -> (Option<SeriesId>, usize) {
         let n = self.len.load(Ordering::Acquire);
-        match self.lookup(values, n) {
-            Some((id, _)) => (Some(id), n),
-            None => (None, n),
-        }
+        (self.lookup(values).map(|(id, _)| id), n)
     }
 
     #[cold]
     fn register_slow(
         &self,
-        scanned: usize,
         values: &[&str; K],
-        make_entry: impl FnOnce() -> Box<LabeledEntry<T, K>>,
+        make_entry: impl FnOnce() -> ([Cow<'static, str>; K], T),
     ) -> Option<SeriesId> {
         let _guard = self
             .reg_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cur_n = self.len.load(Ordering::Acquire);
-        if cur_n > scanned {
-            if let Some(tail) = self.slots.get().and_then(|s| s.get(scanned..cur_n)) {
-                for (offset, slot) in tail.iter().enumerate() {
-                    if let Some(entry) = slot.get() {
-                        if labels_eq(&entry.values, values) {
-                            return Some(SeriesId(scanned + offset));
-                        }
-                    }
-                }
-            }
+        // Under the lock every registered series is reachable from its bucket.
+        if let Some((id, _)) = self.lookup(values) {
+            return Some(id);
         }
+        let cur_n = self.len.load(Ordering::Acquire);
         if cur_n >= self.capacity {
-            self.dropped.inc();
+            self.note_drop();
             return None;
         }
-        let slots = self.slots.get_or_init(|| {
-            let mut v = Vec::with_capacity(self.capacity);
-            v.resize_with(self.capacity, OnceLock::new);
-            v.into_boxed_slice()
+        let ix = self.index.get_or_init(|| Index::new(self.capacity));
+        let chunk = ix
+            .chunks
+            .get(cur_n / CHUNK)?
+            .get_or_init(|| Box::new(core::array::from_fn(|_| OnceLock::new())));
+        let slot = chunk.get(cur_n % CHUNK)?;
+        let hash = labels_hash(values);
+        let bucket = ix.bucket(hash)?;
+        let (values, metric) = make_entry();
+        let entry = Box::new(LabeledEntry {
+            values,
+            metric,
+            hash,
+            next: bucket.load(Ordering::Relaxed),
         });
-        if let Some(slot) = slots.get(cur_n) {
-            let _entry = slot.get_or_init(make_entry);
-        }
+        // Slots are filled once, in order, under the lock.
+        let Ok(()) = slot.set(entry) else {
+            return None;
+        };
+        bucket.store(cur_n + 1, Ordering::Release);
         self.len.store(cur_n + 1, Ordering::Release);
         Some(SeriesId(cur_n))
     }
@@ -588,9 +592,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lookup_cache_returns_the_exact_series() {
+    fn bucket_lookup_returns_the_exact_series() {
         let table: LabeledTable<Counter, 2> = LabeledTable::new(["resource", "verb"], 128);
-        // More than LOOKUP_CACHE_MIN_SERIES so every lookup goes through the cache path.
+        // 40 series in 32 buckets: some chains hold several entries.
         for i in 0..40usize {
             let resource = format!("resource-{i}");
             let verb = format!("verb-{i}");
@@ -626,7 +630,56 @@ mod tests {
         assert_eq!(table.dropped_count(), 0);
         assert!(table.get_or_register(["overflow"], Counter::new).is_none());
         assert_eq!(table.dropped_count(), 1);
-        // Cached hits keep working after the drop.
+        // Lookups keep working after the drop.
         assert!(table.get_by_labels(["k7"]).is_some());
+    }
+
+    /// F-196: storage grows chunk by chunk; ids, label lookups and scrape order
+    /// stay exact across chunk boundaries and in a single-bucket table.
+    #[test]
+    fn chunked_slots_keep_ids_lookups_and_order() {
+        for cap in [1usize, 3, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK + 5] {
+            let table: LabeledTable<Counter, 1> = LabeledTable::new(["k"], cap);
+            let keys: Vec<String> = (0..cap + 2).map(|i| format!("k{i}")).collect();
+            for (i, key) in keys.iter().enumerate() {
+                let id = table.register([key.as_str()], Counter::new);
+                if i < cap {
+                    assert_eq!(id, Some(SeriesId(i)), "cap {cap}");
+                } else {
+                    assert_eq!(id, None, "cap {cap}");
+                }
+            }
+            assert_eq!(table.len(), cap);
+            assert_eq!(table.dropped_count(), 2);
+            let ix = table.index.get().expect("allocated");
+            let used = ix.chunks.iter().filter(|c| c.get().is_some()).count();
+            assert_eq!(used, cap.div_ceil(CHUNK), "cap {cap}: chunks allocated");
+            for (i, key) in keys.iter().take(cap).enumerate() {
+                assert_eq!(
+                    table.register([key.as_str()], Counter::new),
+                    Some(SeriesId(i))
+                );
+                table
+                    .get_by_labels([key.as_str()])
+                    .expect("present")
+                    .inc_by(i as u64);
+            }
+            let scraped: Vec<(String, u64)> = table
+                .iter()
+                .map(|(v, c)| {
+                    (
+                        v.first().map(ToString::to_string).unwrap_or_default(),
+                        c.get(),
+                    )
+                })
+                .collect();
+            let want: Vec<(String, u64)> = keys
+                .iter()
+                .take(cap)
+                .enumerate()
+                .map(|(i, k)| (k.clone(), i as u64))
+                .collect();
+            assert_eq!(scraped, want, "cap {cap}");
+        }
     }
 }
