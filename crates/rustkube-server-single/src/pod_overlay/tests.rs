@@ -582,3 +582,53 @@ fn vxlan_id_round_trips_and_rejects_garbage() {
         assert_eq!(parse_vxlan_id(bad), None, "{bad:?}");
     }
 }
+
+/// D 6/7 (b): the server probes for a UDP port clash at startup only as an
+/// embedded `vxlan` node that writes the default network; `auto`, host-gw,
+/// `--disable-agent`, no agent join and a kept CNI config never refuse.
+#[test]
+fn the_startup_port_check_runs_only_for_an_embedded_vxlan_default_network() {
+    use crate::config::{AgentJoin, CniSettings, ServerConfig};
+    use crate::default_cni::Plan;
+    let write = Plan::Write(CniSettings {
+        conf_dir: "/x/cni/net.d".into(),
+        bin_dirs: Vec::new(),
+        default_config: true,
+    });
+    let base = || {
+        let mut c = ServerConfig::new("/x");
+        c.pod_overlay.backend = PodNetworkBackend::Vxlan;
+        c.agent_join = Some(AgentJoin::default());
+        c
+    };
+    assert!(startup_port_check_due(&base(), &write));
+    assert!(!startup_port_check_due(&base(), &Plan::Keep));
+    assert!(!startup_port_check_due(
+        &base(),
+        &Plan::MissingPlugins(vec!["ptp"])
+    ));
+    for (name, cfg) in [
+        ("auto", {
+            let mut c = base();
+            c.pod_overlay.backend = PodNetworkBackend::Auto;
+            c
+        }),
+        ("host-gw", {
+            let mut c = base();
+            c.pod_overlay.backend = PodNetworkBackend::HostGw;
+            c
+        }),
+        ("no agent join", {
+            let mut c = base();
+            c.agent_join = None;
+            c
+        }),
+        ("--disable-agent", {
+            let mut c = base();
+            c.disable_agent = true;
+            c
+        }),
+    ] {
+        assert!(!startup_port_check_due(&cfg, &write), "{name}");
+    }
+}
