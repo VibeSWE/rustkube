@@ -1623,3 +1623,105 @@ async fn served_leak2_gc_ignores_events_while_namespace_deletion_removes_them() 
 
     handle.shutdown().await.unwrap();
 }
+
+/// F-157 (rc6): the reservation of the worker settings ConfigMap
+/// (`kube-system/rustkube-node-config`, which joining workers trust for their
+/// host network) holds on an ordinary HTTP collection `POST`, whose URL
+/// carries no object name for authorization to check. An identity granted
+/// `create` on `kube-system` ConfigMaps is rejected on the decoded name and
+/// nothing is stored, while its other ConfigMaps, the server's own publication
+/// and `system:masters` break-glass keep working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f157_reserved_node_config_rejects_an_ordinary_collection_create() {
+    use rustkube_server_single::node_config::{NAME, NAMESPACE};
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = durable_cfg(dir.path(), "f157-node");
+    cfg.agent_join = Some(AgentJoin::default());
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&handle);
+    let cms = format!("/api/v1/namespaces/{NAMESPACE}/configmaps");
+    let named = format!("{cms}/{NAME}");
+
+    // The publisher's own create at startup.
+    let published = admin.get(&named).await.expect(200);
+    assert_eq!(
+        published.json["metadata"]["labels"]["rustkube.io/addon"], "node-config",
+        "{}",
+        published.text
+    );
+
+    // An ordinary writer of kube-system ConfigMaps.
+    let rbac = format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{NAMESPACE}");
+    admin
+        .post(
+            &format!("{rbac}/roles"),
+            &json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "Role",
+                "metadata": {"name": "f157-cm-writer"},
+                "rules": [{"apiGroups": [""], "resources": ["configmaps"],
+                           "verbs": ["create", "get"]}],
+            }),
+        )
+        .await
+        .expect(201);
+    admin
+        .post(
+            &format!("{rbac}/rolebindings"),
+            &json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "RoleBinding",
+                "metadata": {"name": "f157-cm-writer"},
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role",
+                            "name": "f157-cm-writer"},
+                "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "User",
+                              "name": "f157-writer"}],
+            }),
+        )
+        .await
+        .expect(201);
+    let writer = Https::new(&handle, "f157-writer", &["system:authenticated"]);
+
+    // The reserved object is absent (break-glass delete) before the writer
+    // tries to create it first.
+    admin.delete(&named).await.expect(200);
+    let forged = |dns: &str| {
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": NAME, "namespace": NAMESPACE},
+            "data": {"clusterDNS": dns, "clusterDomain": "cluster.local",
+                     "clusterCIDR": "198.51.100.0/24", "nodeCIDRMaskSize": "28"},
+        })
+    };
+    let denied = writer.post(&cms, &forged("192.0.2.53")).await;
+    assert_eq!(
+        denied.code, 403,
+        "an ordinary writer created the reserved {NAMESPACE}/{NAME} by collection POST: {}",
+        denied.text
+    );
+    let stored = admin.get(&named).await;
+    assert_eq!(
+        stored.code, 404,
+        "nothing stored by the denied create: {}",
+        stored.text
+    );
+
+    // Its ordinary ConfigMaps still work, and so does break-glass.
+    writer
+        .post(
+            &cms,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "f157-ordinary"},
+                "data": {"k": "v"},
+            }),
+        )
+        .await
+        .expect(201);
+    admin.post(&cms, &forged("192.0.2.10")).await.expect(201);
+
+    handle.shutdown().await.unwrap();
+}
