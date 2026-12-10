@@ -473,6 +473,7 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
     // runtime the drained server stops for good (below); otherwise the
     // kubelet releases the lock itself and the server keeps serving.
     let node_shutdown = handle.node_shutdown().cloned();
+    let host_shutdown = handle.host_shutdown().cloned();
     let node_shutdown_log = node_shutdown.clone().map(log_node_shutdown);
     let mut run_sig = shutdown_ctl.signal();
     #[cfg(unix)]
@@ -525,27 +526,65 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
     if node_down && node_shutdown.as_ref().is_some_and(|ns| ns.lock().release()) {
         write_stdout("rustkube-server-single node-shutdown: released the logind delay lock\n");
     }
+    let mut ok = true;
     if let Err(e) = res {
         write_stderr(&format!("error: shutdown failed: {e}\n"));
-        return ExitCode::FAILURE;
-    }
-    if failed {
+        ok = false;
+    } else if failed {
         write_stderr("rustkube-server-single stopped after a managed runtime failure\n");
-        return ExitCode::FAILURE;
+        ok = false;
     }
-    if cause == StopCause::NodeShutdown {
-        // Stay up (stopped) until systemd stops this unit as part of the
-        // shutdown: an exit now could have `Restart=always` bring a fresh
-        // server (and runtime) up on a host that is going down.
+    // Once the host announced its shutdown, stay up (stopped) until systemd
+    // stops this unit as part of it, on the failure paths too (S-22): an
+    // exit now could have `Restart=always` bring a fresh server (and
+    // runtime) up on a host that is going down. A cancelled shutdown ends
+    // the wait (F-179): exit non-zero so systemd brings the server back.
+    if cause == StopCause::NodeShutdown || node_down {
         write_stdout(
             "rustkube-server-single stopped for the node shutdown; waiting for SIGTERM \
-             (if the shutdown was cancelled, restart this service)\n",
+             (exits so systemd restarts it if the host cancels the shutdown)\n",
         );
-        run_sig.cancelled().await;
+        let end = wait_after_node_shutdown(&mut run_sig, host_shutdown).await;
         signal_task.abort();
+        if end == AfterNodeShutdown::Cancelled {
+            write_stderr(
+                "rustkube-server-single: the host shutdown was cancelled after the drain; \
+                 exiting so systemd restarts the server and its runtime\n",
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    if !ok {
+        return ExitCode::FAILURE;
     }
     write_stdout("rustkube-server-single stopped\n");
     ExitCode::SUCCESS
+}
+
+/// How the wait of a server stopped for a node shutdown ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AfterNodeShutdown {
+    /// SIGTERM / SIGINT: systemd stops the unit as part of the shutdown.
+    Signal,
+    /// The host called the shutdown off (`PrepareForShutdown(false)`).
+    Cancelled,
+}
+
+/// Waits, after the stop for a node shutdown, until systemd stops this unit
+/// or the host cancels the shutdown (`host`, F-179; a SIGTERM wins a tie).
+async fn wait_after_node_shutdown(
+    run_sig: &mut rk_informer::ShutdownSignal,
+    host: Option<crate::host_shutdown::HostShutdownWatch>,
+) -> AfterNodeShutdown {
+    let Some(mut host) = host else {
+        run_sig.cancelled().await;
+        return AfterNodeShutdown::Signal;
+    };
+    tokio::select! {
+        biased;
+        () = run_sig.cancelled() => AfterNodeShutdown::Signal,
+        () = host.cancelled() => AfterNodeShutdown::Cancelled,
+    }
 }
 
 /// Why the server stops.
@@ -944,6 +983,52 @@ fn run_preflight(cfg: &crate::ServerConfig) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-179 (Savant S-21): after the server stopped for a drained node
+    /// shutdown (kubelet, pods and managed runtime stopped, the kubelet's
+    /// node-shutdown manager gone), a later `PrepareForShutdown(false)` must
+    /// end the wait: the process then exits non-zero and `Restart=always`
+    /// brings the server back. A re-announced shutdown is no cancel, and a
+    /// SIGTERM still ends the wait as before.
+    #[tokio::test]
+    async fn f179_cancel_after_the_drained_stop_ends_the_wait() {
+        use rk_kubelet::node_shutdown::{ChannelShutdownSource, InhibitLock};
+        use std::time::Duration;
+        let (source, tx) = ChannelShutdownSource::pair();
+        let (mut manager_source, host) = crate::host_shutdown::tee(Box::new(source));
+        manager_source
+            .inhibit(&InhibitLock::default())
+            .await
+            .unwrap();
+        tx.send(true).await.unwrap();
+        assert_eq!(manager_source.next().await, Some(true));
+        drop(manager_source); // the kubelet stopped with the server
+        let ctl = ShutdownController::new();
+        let mut run_sig = ctl.signal();
+        tx.send(false).await.unwrap();
+        let end = tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_after_node_shutdown(&mut run_sig, Some(host.clone())),
+        )
+        .await;
+        assert_eq!(
+            end.ok(),
+            Some(AfterNodeShutdown::Cancelled),
+            "a cancelled host shutdown left the stopped server waiting for SIGTERM"
+        );
+
+        tx.send(true).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while host.state() != crate::host_shutdown::HostShutdown::Announced {
+            assert!(tokio::time::Instant::now() < deadline, "re-announce lost");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ctl.shutdown();
+        assert_eq!(
+            wait_after_node_shutdown(&mut run_sig, Some(host)).await,
+            AfterNodeShutdown::Signal
+        );
+    }
 
     /// Item 1: only `--stop-runtime-on-exit` or a dead runtime stops the
     /// managed runtime; every other exit detaches (pods keep running).

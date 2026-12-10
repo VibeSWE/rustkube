@@ -57,6 +57,7 @@ pub mod error;
 pub mod ha_server;
 pub mod ha_voter;
 pub mod history;
+pub mod host_shutdown;
 mod https;
 mod lease_fence;
 pub mod log;
