@@ -32,6 +32,13 @@
 //!   overflowed watcher instead of buffering past the budget. See
 //!   `MvccWatch::reserve_buf` for why this charges instead of splitting a
 //!   revision with an intra-revision offset.
+//! * **One bounded reservation (F-165b).** Live fan-out and cursor-local
+//!   batches take headroom through the same compare-and-swap, [`try_reserve`]:
+//!   a live revision reserves its whole charge for a watcher before its first
+//!   delta is queued (and is accounted exactly once), so no interleaving of the
+//!   two producers can leave the meter above the budget. A live revision that
+//!   does not fit overflows the watcher as before (retryable close, or `410`
+//!   once compacted); nothing is queued partially or silently dropped.
 //! * **Strict capacity, sticky overflow.** Live events are handed to the consumer one
 //!   at a time straight from the bounded queue (no private prefetch), so at most
 //!   `queue_capacity` live events are ever undelivered. Overflow is checked before
@@ -206,6 +213,57 @@ impl Default for WatchOptions {
     }
 }
 
+/// Reserve `charge` bytes of the store-wide watch-buffer `meter`, bounded by
+/// `budget` (`0` = unbounded). `false` (nothing reserved) when that would
+/// exceed `budget`.
+///
+/// F-165b: the single admission operation for **both** producers, live
+/// fan-out ([`Registry::fanout`] / [`Registry::fanout_batch`]) and
+/// cursor-local batches (`MvccWatch::reserve_buf`). Check and charge are one
+/// atomic step, so a cursor reserving while a live revision is being admitted
+/// cannot take the same headroom (a separate load, check and later
+/// `fetch_add` could, leaving both charged above the cap). One RMW per
+/// admitted revision and watcher, like the `fetch_add` it replaces; no
+/// allocation.
+#[inline]
+pub(crate) fn try_reserve(meter: &AtomicUsize, budget: usize, charge: usize) -> bool {
+    if charge == 0 {
+        return true;
+    }
+    if budget == 0 {
+        meter.fetch_add(charge, Ordering::Relaxed);
+        return true;
+    }
+    // A CAS loop rather than `fetch_update` (deprecated on current
+    // toolchains) / `try_update` (newer than the MSRV).
+    let mut cur = meter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(charge).filter(|&n| n <= budget) else {
+            return false;
+        };
+        match meter.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(seen) => cur = seen,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only (F-165b), one-shot: run by a live fan-out once it admitted a
+    /// watcher's revision against the watch-buffer budget and *before* that
+    /// revision is queued (hub and slot locks held: must not take either).
+    pub(crate) static LIVE_ADMIT_HOOK: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn live_admit_hook() {
+    if let Some(f) = LIVE_ADMIT_HOOK.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Item {
     Delta(Arc<Delta>),
@@ -264,10 +322,10 @@ struct SlotState {
 }
 
 impl SlotState {
-    fn push_back(&mut self, item: Item, meter: &AtomicUsize) {
-        let c = item.queued_charge();
-        self.bytes = self.bytes.saturating_add(c);
-        meter.fetch_add(c, Ordering::Relaxed);
+    /// Queue `item` whose [`Item::queued_charge`] the caller already reserved
+    /// in the shared meter with [`try_reserve`] (F-165b: never charged twice).
+    fn push_reserved(&mut self, item: Item) {
+        self.bytes = self.bytes.saturating_add(item.queued_charge());
         self.queue.push_back(item);
     }
 
@@ -446,10 +504,11 @@ impl Registry {
         self.watchers
     }
 
-    /// `true` when queuing `charge` more bytes would exceed the budget: the
+    /// Reserve `charge` bytes for a live revision about to be queued
+    /// ([`try_reserve`], F-165b). `false` (nothing reserved) = over budget: the
     /// watcher overflows instead (retryable, like a full queue).
-    fn over_budget(&self, charge: usize) -> bool {
-        self.budget != 0 && self.meter.load(Ordering::Relaxed).saturating_add(charge) > self.budget
+    fn reserve(&self, charge: usize) -> bool {
+        try_reserve(&self.meter, self.budget, charge)
     }
 
     /// Register `slot` under each of its (normalized) prefixes with one id.
@@ -540,7 +599,9 @@ impl Registry {
                     continue;
                 }
                 slot.last_matched.store(delta.rev, Ordering::Release);
-                if st.queue.len() >= st.cap || self.over_budget(delta.queued_charge()) {
+                // F-165b: the capacity check first, then one bounded
+                // reservation that is also the charge (no check-then-add).
+                if st.queue.len() >= st.cap || !self.reserve(delta.queued_charge()) {
                     // Deterministic overflow close: free unexposed queued items
                     // now (preserving any remainder of an already-exposed atomic
                     // revision), report on next poll after that revision ends.
@@ -552,7 +613,9 @@ impl Registry {
                     overflowed += 1;
                     self.evict.push((*id, slot.clone()));
                 } else {
-                    st.push_back(Item::Delta(delta.clone()), &self.meter);
+                    #[cfg(test)]
+                    live_admit_hook();
+                    st.push_reserved(Item::Delta(delta.clone()));
                 }
                 if let Some(w) = st.waker.take() {
                     wakers.push(w);
@@ -623,16 +686,20 @@ impl Registry {
                 .iter()
                 .filter_map(|&(_, i)| deltas.get(i))
                 .fold(0usize, |acc, d| acc.saturating_add(d.queued_charge()));
-            if st.queue.len().saturating_add(group.len()) > st.cap || self.over_budget(charge) {
+            // F-165b: the whole revision is reserved for this watcher in one
+            // bounded step before its first delta is queued.
+            if st.queue.len().saturating_add(group.len()) > st.cap || !self.reserve(charge) {
                 st.overflow = Some(rev);
                 st.discard_unexposed_on_overflow(&self.meter);
                 slot.overflowed.store(true, Ordering::Release);
                 overflowed += 1;
                 self.evict.push((id, slot.clone()));
             } else {
+                #[cfg(test)]
+                live_admit_hook();
                 for &(_, delta_idx) in group {
                     if let Some(delta) = deltas.get(delta_idx) {
-                        st.push_back(Item::Delta(delta.clone()), &self.meter);
+                        st.push_reserved(Item::Delta(delta.clone()));
                     }
                 }
             }
@@ -685,7 +752,8 @@ impl Registry {
                     continue;
                 }
                 st.last_bookmark = rev;
-                st.push_back(Item::Bookmark { rev, end: false }, &self.meter);
+                // Bookmarks carry no budget charge (nothing to reserve).
+                st.push_reserved(Item::Bookmark { rev, end: false });
                 sent += 1;
                 if let Some(w) = st.waker.take() {
                     wakers.push(w);
@@ -887,39 +955,25 @@ impl MvccWatch {
     /// cursor that cannot fit its next unit fails exactly like an overflowed
     /// watcher, so the client resumes or re-lists. Cursor-held payload is thus
     /// bounded by the same budget as queued live events, wherever the ring or
-    /// a revoked snapshot no longer holds it. One compare-and-swap per batch;
-    /// the live path does not touch it.
+    /// a revoked snapshot no longer holds it. One compare-and-swap per batch,
+    /// the same [`try_reserve`] live fan-out admits revisions with (F-165b).
     fn reserve_buf(&mut self, charge: usize) -> bool {
-        if charge == 0 {
-            return true;
-        }
-        let budget = self.core.cfg.watch_buffer_max_bytes;
-        let ok = if budget == 0 {
-            self.slot.meter.fetch_add(charge, Ordering::Relaxed);
-            true
-        } else {
-            // A CAS loop rather than `fetch_update` (deprecated on current
-            // toolchains) / `try_update` (newer than the MSRV).
-            let mut cur = self.slot.meter.load(Ordering::Relaxed);
-            loop {
-                let Some(next) = cur.checked_add(charge).filter(|&n| n <= budget) else {
-                    break false;
-                };
-                match self.slot.meter.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break true,
-                    Err(seen) => cur = seen,
-                }
-            }
-        };
+        let ok = try_reserve(
+            &self.slot.meter,
+            self.core.cfg.watch_buffer_max_bytes,
+            charge,
+        );
         if ok {
             self.buf_bytes = self.buf_bytes.saturating_add(charge);
         }
         ok
+    }
+
+    /// Test-only (F-165b): the cursor-side reservation, as a cursor batch
+    /// takes it.
+    #[cfg(test)]
+    pub(crate) fn reserve_for_test(&mut self, charge: usize) -> bool {
+        self.reserve_buf(charge)
     }
 
     /// Budget bytes a new batch may take now (a hint; [`Self::reserve_buf`]
