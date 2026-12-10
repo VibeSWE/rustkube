@@ -5,6 +5,10 @@
 use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 
+use rk_cni::overlay::{KernelNeigh, KernelRule, LinkDetails, MacAddr, SrcRule};
+use rustkube_server_single::node_network::HostRoute;
+use rustkube_server_single::pod_overlay::{self, REPLY_TABLE};
+
 use crate::service;
 
 /// Names (other than `rustkube`) the binary may be linked under in its dir.
@@ -204,6 +208,9 @@ pub struct Layout {
     pub cgroup_parents: Vec<PathBuf>,
     /// Socket-LB bpffs pin roots (`--proxy-bpf-pin-root`).
     pub bpf_pin_roots: Vec<PathBuf>,
+    /// Overlay device names (`--vxlan-device`): only a device of one of
+    /// these names that passes [`pod_overlay::is_owned_device`] is removed.
+    pub vxlan_devices: Vec<String>,
 }
 
 impl Layout {
@@ -227,6 +234,7 @@ impl Layout {
             bpf_pin_roots: vec![PathBuf::from(
                 rk_proxy::rk_proxy_ebpf::desired::DEFAULT_PIN_ROOT,
             )],
+            vxlan_devices: vec![pod_overlay::DEFAULT_DEVICE.to_owned()],
         }
     }
 
@@ -255,6 +263,10 @@ impl Layout {
             push_unique(&mut self.cgroup_parents, p.clone());
         }
         push_unique(&mut self.bpf_pin_roots, cfg.proxy_bpf_pin_root.clone());
+        let device = &cfg.pod_overlay.vxlan.device;
+        if !self.vxlan_devices.contains(device) {
+            self.vxlan_devices.push(device.clone());
+        }
         Ok(())
     }
 
@@ -328,6 +340,25 @@ pub enum Step {
         /// Destination prefix length.
         prefix: u8,
     },
+    /// Delete RustKube's overlay reply-path source rule (tagged
+    /// [`OWNED_ROUTE_PROTOCOL`] where the kernel records it).
+    DeleteOverlayRule(SrcRule),
+    /// Delete an overlay reply-path route in [`REPLY_TABLE`] tagged
+    /// [`OWNED_ROUTE_PROTOCOL`].
+    DeleteReplyRoute {
+        /// Destination network.
+        dst: Ipv4Addr,
+        /// Destination prefix length.
+        prefix: u8,
+    },
+    /// Delete RustKube's VXLAN device (ownership re-verified right before);
+    /// its FDB entries, neighbours and onlink routes go with it.
+    DeleteOverlayDevice {
+        /// Device name.
+        name: String,
+        /// Its permanent FDB entries `(vtep MAC, peer IP)` (listed only).
+        fdb: Vec<(MacAddr, Ipv4Addr)>,
+    },
     /// Delete an nf_tables table.
     DeleteNftTable {
         /// Family (`inet`, `ip`, `ip6`, …).
@@ -357,7 +388,9 @@ impl Step {
             Self::Unmount(_) => "unmount",
             Self::RemoveCgroup(_) => "remove-cgroup",
             Self::DeleteLink(_) => "delete-link",
-            Self::DeleteRoute { .. } => "delete-route",
+            Self::DeleteRoute { .. } | Self::DeleteReplyRoute { .. } => "delete-route",
+            Self::DeleteOverlayRule(_) => "delete-rule",
+            Self::DeleteOverlayDevice { .. } => "delete-vxlan",
             Self::DeleteNftTable { .. } => "delete-nft-table",
             Self::RemoveTree(_) => "remove-tree",
             Self::RemoveFile(_) => "remove-file",
@@ -397,6 +430,21 @@ impl Step {
             ),
             Self::DeleteRoute { dst, prefix } => {
                 format!("{dst}/{prefix} proto {OWNED_ROUTE_PROTOCOL}")
+            }
+            Self::DeleteOverlayRule(r) => format!(
+                "from {}/{} lookup {} pref {}",
+                r.src, r.src_len, r.table, r.priority
+            ),
+            Self::DeleteReplyRoute { dst, prefix } => {
+                format!("{dst}/{prefix} table {REPLY_TABLE} proto {OWNED_ROUTE_PROTOCOL}")
+            }
+            Self::DeleteOverlayDevice { name, fdb } if fdb.is_empty() => format!("{name} (vxlan)"),
+            Self::DeleteOverlayDevice { name, fdb } => {
+                let entries: Vec<String> = fdb
+                    .iter()
+                    .map(|(mac, ip)| format!("{} dst {ip}", pod_overlay::format_mac(*mac)))
+                    .collect();
+                format!("{name} (vxlan; fdb {})", entries.join(", "))
             }
             Self::DeleteNftTable { family, name } => format!("{family} {name}"),
             Self::DaemonReload => "systemd".to_owned(),
@@ -600,6 +648,8 @@ fn plan_runtime(layout: &Layout, scan: &Scan, p: &mut Plan) {
     for (dst, prefix) in routes {
         p.steps.push(Step::DeleteRoute { dst, prefix });
     }
+    // The VXLAN overlay's reply path and device (F-214).
+    super::overlay::plan_overlay(layout, scan, p);
     let mut tables: Vec<&(String, String)> = Vec::new();
     for t in scan.nft_tables.iter().chain(&scan.nft_unprobed) {
         if t.1.starts_with(NFT_TABLE_PREFIX) && !tables.contains(&t) {
@@ -728,6 +778,15 @@ pub struct Scan {
     pub owned_routes: Vec<(Ipv4Addr, u8)>,
     /// Leftover `portmap` hostport rules of [`CNI_NETWORK`], per backend.
     pub hostport: Vec<HostportRules>,
+    /// `vxlan` links (any name, ours or not).
+    pub vxlan_links: Vec<LinkDetails>,
+    /// Bridge FDB entries on those links.
+    pub vxlan_fdb: Vec<KernelNeigh>,
+    /// IPv4 policy rules at the overlay reply-path priority or looking up
+    /// [`REPLY_TABLE`] (ours or not).
+    pub overlay_rules: Vec<KernelRule>,
+    /// IPv4 routes in [`REPLY_TABLE`] (any protocol).
+    pub reply_table_routes: Vec<HostRoute>,
     /// Layout paths that exist.
     pub existing: Vec<PathBuf>,
     /// The binary's aliases in its directory that are verifiably ours.

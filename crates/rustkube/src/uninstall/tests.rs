@@ -2,6 +2,12 @@
 
 use std::path::{Path, PathBuf};
 
+use rk_cni::overlay::{
+    AF_BRIDGE, FR_ACT_TO_TBL, KernelNeigh, KernelRule, LinkDetails, NUD_PERMANENT,
+};
+use rustkube_server_single::node_network::HostRoute;
+use rustkube_server_single::pod_overlay::{self, REPLY_TABLE};
+
 use super::*;
 use crate::service;
 
@@ -59,6 +65,10 @@ fn busy_host() -> (Layout, Scan) {
         nft_unprobed: vec![],
         owned_routes: vec![],
         hostport: vec![],
+        vxlan_links: vec![],
+        vxlan_fdb: vec![],
+        overlay_rules: vec![],
+        reply_table_routes: vec![],
         existing: vec![
             pb("/usr/local/bin/rustkube"),
             pb("/etc/rustkube"),
@@ -514,7 +524,7 @@ fn args_and_json_shapes() {
     let p = plan(&layout, &scan, Options::default());
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = report(&mut out, &mut err, true, true, &p, None, &[], &[]);
+    let code = report(&mut out, &mut err, true, true, &p, None, &[], &[], &[]);
     assert_eq!(code, 0);
     let s = String::from_utf8(out).unwrap();
     assert!(
@@ -534,6 +544,7 @@ fn args_and_json_shapes() {
             &p,
             Some(&results),
             &[],
+            &[],
             &[]
         ),
         1
@@ -548,8 +559,252 @@ fn args_and_json_shapes() {
             &p,
             None,
             &[Step::RemoveFile(pb("/x"))],
+            &[],
             &[]
         ),
         1
+    );
+}
+
+fn vxlan_link(index: u32, name: &str, mac: [u8; 6]) -> LinkDetails {
+    LinkDetails {
+        index,
+        flags: 1,
+        name: name.to_owned(),
+        mtu: Some(1450),
+        mac: Some(mac),
+        kind: Some("vxlan".to_owned()),
+        vxlan: None,
+    }
+}
+
+fn fdb(ifindex: u32, mac: [u8; 6], dst: &str) -> KernelNeigh {
+    KernelNeigh {
+        family: AF_BRIDGE,
+        ifindex,
+        state: NUD_PERMANENT,
+        flags: 2,
+        dst: Some(dst.parse().unwrap()),
+        lladdr: Some(mac),
+    }
+}
+
+fn rule(priority: u32, table: u32, src: &str, src_len: u8, protocol: Option<u8>) -> KernelRule {
+    KernelRule {
+        family: 2,
+        src_len,
+        dst_len: 0,
+        action: FR_ACT_TO_TBL,
+        table,
+        src: Some(src.parse().unwrap()),
+        priority: Some(priority),
+        protocol,
+    }
+}
+
+fn table_route(dst: &str, dst_len: u8, protocol: u8) -> HostRoute {
+    HostRoute {
+        table: u32::from(REPLY_TABLE),
+        protocol,
+        route_type: 1,
+        dst: Some(dst.parse().unwrap()),
+        dst_len,
+        gateway: dst.parse().ok(),
+        oif: Some(7),
+        onlink: true,
+        prefsrc: None,
+    }
+}
+
+const OUR_MAC: [u8; 6] = [0x0e, 0x6b, 10, 0, 0, 1];
+const FLANNEL_MAC: [u8; 6] = [0x6a, 0x11, 0x22, 0x33, 0x44, 0x55];
+
+/// A VXLAN overlay node (`rk.vxlan`, two peers) that also runs K3s
+/// Flannel (`flannel.1`, its own FDB) and has an administrator's policy
+/// rule and table-82 route.
+fn overlay_host() -> Scan {
+    Scan {
+        owned_routes: vec![("10.42.2.0".parse().unwrap(), 24)],
+        vxlan_links: vec![
+            vxlan_link(7, pod_overlay::DEFAULT_DEVICE, OUR_MAC),
+            vxlan_link(8, "flannel.1", FLANNEL_MAC),
+        ],
+        vxlan_fdb: vec![
+            fdb(7, [0x0e, 0x6b, 10, 0, 0, 3], "10.0.0.3"),
+            fdb(7, [0x0e, 0x6b, 10, 0, 0, 2], "10.0.0.2"),
+            fdb(8, [0x6a, 0, 0, 0, 0, 9], "10.0.0.9"),
+        ],
+        overlay_rules: vec![
+            rule(82, 82, "10.42.1.0", 24, Some(OWNED_ROUTE_PROTOCOL)),
+            rule(82, 100, "198.51.100.0", 24, None),
+        ],
+        reply_table_routes: vec![
+            table_route("10.0.0.2", 32, OWNED_ROUTE_PROTOCOL),
+            table_route("10.0.0.3", 32, OWNED_ROUTE_PROTOCOL),
+            table_route("172.16.0.0", 12, 4),
+        ],
+        ..Scan::default()
+    }
+}
+
+#[test]
+fn overlay_device_fdb_rule_and_reply_routes_are_removed_and_foreign_state_kept() {
+    let layout = Layout::defaults();
+    assert_eq!(layout.vxlan_devices, [pod_overlay::DEFAULT_DEVICE]);
+    let scan = overlay_host();
+    let p = plan(&layout, &scan, Options::default());
+    assert_eq!(
+        rendered(&p),
+        [
+            "delete-route 10.42.2.0/24 proto 82",
+            "delete-rule from 10.42.1.0/24 lookup 82 pref 82",
+            "delete-route 10.0.0.2/32 table 82 proto 82",
+            "delete-route 10.0.0.3/32 table 82 proto 82",
+            "delete-vxlan rk.vxlan (vxlan; fdb 0e:6b:0a:00:00:02 dst 10.0.0.2, \
+             0e:6b:0a:00:00:03 dst 10.0.0.3)",
+        ]
+    );
+    // Flannel's device and FDB, the foreign rule and the foreign route stay.
+    let all = rendered(&p).join("\n");
+    for foreign in ["flannel.1", "10.0.0.9", "198.51.100.0", "172.16.0.0"] {
+        assert!(!all.contains(foreign), "{foreign} planned: {all}");
+    }
+    assert!(p.kept.is_empty());
+    // The dry run lists every overlay item.
+    let dry = render_plan(&p);
+    assert!(
+        dry.contains("delete-vxlan     rk.vxlan (vxlan; fdb"),
+        "{dry}"
+    );
+    assert!(dry.contains("delete-rule      from 10.42.1.0/24"), "{dry}");
+    assert!(dry.contains("10.0.0.3/32 table 82 proto 82"), "{dry}");
+    // The rule (priority 82 but table 100) and the proto-4 table-82 route
+    // are reported as residue, never removed; flannel.1 is not ours at all.
+    let residue = overlay::overlay_residue(&layout, &scan);
+    assert_eq!(residue.len(), 2, "{residue:?}");
+    assert!(
+        residue
+            .first()
+            .is_some_and(|r| r.contains("pref 82 from 198.51.100.0/24 lookup 100"))
+    );
+    assert!(
+        residue
+            .get(1)
+            .is_some_and(|r| r.contains("172.16.0.0/12 in table 82 (proto 4)"))
+    );
+    assert!(!residue.iter().any(|r| r.contains("flannel.1")));
+    // Old kernels drop FRA_PROTOCOL: table + priority still prove the rule.
+    let mut old = scan.clone();
+    if let Some(r) = old.overlay_rules.first_mut() {
+        r.protocol = None;
+    }
+    assert!(
+        rendered(&plan(&layout, &old, Options::default()))
+            .contains(&"delete-rule from 10.42.1.0/24 lookup 82 pref 82".to_owned())
+    );
+}
+
+#[test]
+fn a_vxlan_device_under_our_name_without_our_mac_prefix_is_kept() {
+    let layout = Layout::defaults();
+    let scan = Scan {
+        vxlan_links: vec![vxlan_link(7, pod_overlay::DEFAULT_DEVICE, FLANNEL_MAC)],
+        vxlan_fdb: vec![fdb(7, [0x0e, 0x6b, 10, 0, 0, 2], "10.0.0.2")],
+        ..Scan::default()
+    };
+    let p = plan(&layout, &scan, Options::default());
+    assert!(p.steps.is_empty(), "{:?}", rendered(&p));
+    assert_eq!(
+        p.kept.iter().map(|k| k.what.as_str()).collect::<Vec<_>>(),
+        ["vxlan device rk.vxlan"]
+    );
+    // A foreign rule alone (another table at our priority) plans nothing.
+    let scan = Scan {
+        overlay_rules: vec![rule(82, 100, "198.51.100.0", 24, None)],
+        ..Scan::default()
+    };
+    assert!(plan(&layout, &scan, Options::default()).steps.is_empty());
+}
+
+#[test]
+fn a_custom_vxlan_device_is_removed_only_when_configured() {
+    let scan = Scan {
+        vxlan_links: vec![vxlan_link(9, "rk.custom", OUR_MAC)],
+        ..Scan::default()
+    };
+    let mut layout = Layout::defaults();
+    // Unknown name: our MAC prefix alone proves nothing; reported only.
+    assert!(plan(&layout, &scan, Options::default()).steps.is_empty());
+    let residue = overlay::overlay_residue(&layout, &scan);
+    assert_eq!(residue.len(), 1);
+    assert!(
+        residue
+            .first()
+            .is_some_and(|r| r.starts_with("vxlan device rk.custom has RustKube's vtep MAC prefix"))
+    );
+    // A configured --vxlan-device of that name is ours.
+    layout.vxlan_devices.push("rk.custom".to_owned());
+    assert_eq!(
+        rendered(&plan(&layout, &scan, Options::default())),
+        ["delete-vxlan rk.custom (vxlan)"]
+    );
+    assert!(overlay::overlay_residue(&layout, &scan).is_empty());
+}
+
+#[test]
+fn overlay_residue_is_reported_in_text_and_json() {
+    let layout = Layout::defaults();
+    let scan = overlay_host();
+    let p = plan(&layout, &scan, Options::default());
+    let residue = overlay::overlay_residue(&layout, &scan);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        report(
+            &mut out,
+            &mut err,
+            false,
+            true,
+            &p,
+            None,
+            &[],
+            &residue,
+            &[]
+        ),
+        0
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("not-ours         policy rule pref 82"),
+        "{text}"
+    );
+    let mut out = Vec::new();
+    report(&mut out, &mut err, true, true, &p, None, &[], &residue, &[]);
+    let json = String::from_utf8(out).unwrap();
+    assert!(
+        json.contains("\"residue\":[\"policy rule pref 82"),
+        "{json}"
+    );
+    assert!(json.contains("\"action\":\"delete-vxlan\""), "{json}");
+    // Residue after a real run is reported but never fails the uninstall.
+    let mut out = Vec::new();
+    let results: Vec<Result<(), String>> = p.steps.iter().map(|_| Ok(())).collect();
+    assert_eq!(
+        report(
+            &mut out,
+            &mut err,
+            false,
+            false,
+            &p,
+            Some(&results),
+            &[],
+            &residue,
+            &[]
+        ),
+        0
+    );
+    let e = String::from_utf8(err).unwrap();
+    assert!(
+        e.contains("not removed (not proven RustKube's): policy rule"),
+        "{e}"
     );
 }
