@@ -977,6 +977,7 @@ async fn a_foreign_overlay_device_posts_one_warning_event_and_a_repeat_bumps_it(
         backend: PodNetworkBackend::Vxlan,
         vxlan: settings.clone(),
         underlay: None,
+        advert: None,
         add_gate: None,
     };
     let client = MockClient::with_format(ContentFormat::Json);

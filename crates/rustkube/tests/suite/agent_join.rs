@@ -5221,6 +5221,7 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
         vxlan: rustkube_server_single::pod_overlay::VxlanSettings::default(),
         add_gate: None,
         underlay: None,
+        advert: None,
     };
     let data = dir.join("node-a-net");
     let net = ShutdownController::new();
