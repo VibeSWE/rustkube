@@ -1,0 +1,37 @@
+# Branch-only (never lands) F-165 NEGATIVE CONTROL: nextest rk-mvcc-cacher on
+# t3/f165-negative-control @ 19f5b08cab88cd529efd5bdd64d037ed3915bd21 (new F-165 tests on the old uncharged
+# behaviour; the budget tests are expected to FAIL). Colab lane "other" starved.
+name: f165 negative control
+
+on:
+  push:
+    branches:
+      - t3/f165-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  control:
+    name: f165 negative control nextest @ 19f5b08c
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 19f5b08cab88cd529efd5bdd64d037ed3915bd21
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: nextest rk-mvcc-cacher (no-fail-fast)
+        run: |
+          test "$(git rev-parse HEAD)" = "19f5b08cab88cd529efd5bdd64d037ed3915bd21"
+          rustc --version
+          cargo nextest run --locked --no-fail-fast -p rk-mvcc-cacher
