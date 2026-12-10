@@ -112,6 +112,13 @@ async fn r2_daemonset_unbound_pods_and_unavailable_old_pods_consume_budget() {
     })
     .await;
     let w3 = targets(&pods_of(&server, "ds1", "agent"))["w3"].clone();
+    // DO-NOT-LAND F-205 control: pod watch events reach the controller 300 ms late.
+    server.hold_watch_events("", "pods");
+    let late = server.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        late.release_watch_events("", "pods");
+    });
     set_pod_not_ready(&server, "ds1", &w3.metadata.name);
     eventually(&server, "ds1", "controller saw w3 unavailable", || {
         ds_available(&server, "ds1", "agent") == Some(2)
