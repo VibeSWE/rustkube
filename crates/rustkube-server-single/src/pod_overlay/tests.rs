@@ -365,14 +365,33 @@ fn underlay_is_the_device_holding_the_node_address() {
 
 #[test]
 fn annotation_patch_publishes_and_removes() {
-    let p = annotation_patch(PodNetworkBackend::Auto, Some(vtep_mac(ip("10.0.0.1"))));
+    let vx = VxlanSettings {
+        vni: 4096,
+        port: 4789,
+        ..VxlanSettings::default()
+    };
+    let p = annotation_patch(PodNetworkBackend::Auto, &vx, Some(vtep_mac(ip("10.0.0.1"))));
     let v: serde_json::Value = serde_json::from_str(&p).unwrap();
     assert_eq!(
         v["metadata"]["annotations"][ANNOTATION_VTEP_MAC],
         "0e:6b:0a:00:00:01"
     );
     assert_eq!(v["metadata"]["annotations"][ANNOTATION_BACKEND], "auto");
+    assert_eq!(v["metadata"]["annotations"][ANNOTATION_VXLAN], "4096/4789");
     let v: serde_json::Value =
-        serde_json::from_str(&annotation_patch(PodNetworkBackend::HostGw, None)).unwrap();
+        serde_json::from_str(&annotation_patch(PodNetworkBackend::HostGw, &vx, None)).unwrap();
     assert!(v["metadata"]["annotations"][ANNOTATION_VTEP_MAC].is_null());
+    assert!(v["metadata"]["annotations"][ANNOTATION_VXLAN].is_null());
+}
+
+#[test]
+fn vxlan_id_round_trips_and_rejects_garbage() {
+    assert_eq!(format_vxlan_id(&VxlanSettings::default()), "1/8472");
+    assert_eq!(parse_vxlan_id("1/8472"), Some((1, 8472)));
+    assert_eq!(parse_vxlan_id(" 4096/4789 "), Some((4096, 4789)));
+    for bad in [
+        "", "1", "1/", "/8472", "0/8472", "1/0", "1/70000", "x/y", "1/8472/9",
+    ] {
+        assert_eq!(parse_vxlan_id(bad), None, "{bad:?}");
+    }
 }
