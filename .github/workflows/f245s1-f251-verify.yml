@@ -96,7 +96,9 @@ jobs:
           sed 's/\x1b\[[0-9;]*m//g' nc.raw > nc.log
           grep -E '^\s+(PASS|FAIL) \[' nc.log
           grep -E 'panicked at|^\s+(left|right):|assertion' nc.log | head -40
-          ran=$(grep -cE '^\s+(PASS|FAIL) \[' nc.log); failed=$(grep -cE '^\s+FAIL \[' nc.log)
-          echo "ran=$ran failed=$failed rc=$rc want=$WANT"
-          [ "$ran" = "$WANT" ] && [ "$failed" = "$ran" ] && { echo "NEGATIVE CONTROL OK: every named test fails without the fix"; exit 0; }
+          # The summary repeats FAIL lines: count distinct test names.
+          passed=$(grep -cE '^\s+PASS \[' nc.log)
+          failed=$(grep -E '^\s+FAIL \[' nc.log | awk '{print $NF}' | sort -u | wc -l)
+          echo "passed=$passed failed_distinct=$failed rc=$rc want=$WANT"
+          [ "$passed" = 0 ] && [ "$failed" = "$WANT" ] && { echo "NEGATIVE CONTROL OK: every named test fails without the fix"; exit 0; }
           echo "NEGATIVE CONTROL BROKEN"; exit 1
