@@ -1,0 +1,67 @@
+# F-203 verify (branch-only, never lands). HEAD~2 = OLD test + a concurrent
+# write between GET and PUT (must FAIL on the 409); HEAD~1 = FIXED test + the
+# same concurrent write (must PASS via retry). The landing fix a24464fa:
+# fmt, clippy, the test 20x, and the conformance_controllers module.
+name: F-203 verify
+on:
+  push:
+    branches: ["t3/a2-f203-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  T: conformance_controllers::rest_replication_controller_defaults_validates_scales_adopts_and_releases
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f203-verify
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Control - OLD test with a concurrent write must fail on the 409
+        run: |
+          set -euo pipefail
+          git checkout -q HEAD~2
+          cargo test --locked -p rustkube-server-single --test suite -- "$T" --exact 2>&1 | tee neg.txt || true
+          grep -F "$T ... FAILED" neg.txt
+          grep -aiE 'conflict|409' neg.txt | head -3
+          git checkout -q -
+      - name: Control - FIXED test with the same concurrent write must pass (x3)
+        run: |
+          set -euo pipefail
+          git checkout -q HEAD~1
+          for i in 1 2 3; do cargo test --locked -p rustkube-server-single --test suite -- "$T" --exact --nocapture 2>&1 | tee pos-$i.txt; grep -F 'F203 CONTROL: injected a concurrent write' pos-$i.txt; done
+          git checkout -q -
+      - name: Landing fix - fmt + clippy
+        run: |
+          set -euo pipefail
+          git checkout -q a24464fa7
+          cargo fmt -p rustkube-server-single -- --check
+          cargo clippy --locked -p rustkube-server-single --no-deps --all-targets -- -D warnings
+      - name: Landing fix - the test 20x and the conformance_controllers module
+        shell: bash {0}
+        run: |
+          set -u
+          BIN=$(cargo test --locked -p rustkube-server-single --test suite --no-run 2>&1 | grep -o 'target/debug/deps/suite-[0-9a-f]*' | tail -1)
+          f=0; for i in $(seq 1 20); do "$BIN" "$T" --exact > o.log 2>&1 || { f=$((f+1)); tail -5 o.log; }; done
+          echo "F203 FIX: $f of 20 failed"
+          cargo nextest run --locked -p rustkube-server-single --test suite --retries 0 -E 'test(/^conformance_controllers::/)' || f=$((f+1))
+          [ "$f" = 0 ]
