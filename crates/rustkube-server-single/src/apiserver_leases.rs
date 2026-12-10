@@ -463,13 +463,14 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         let mut now = BTreeMap::new();
         for &port in blocked {
             let name = kubernetes_port_slice_name(port);
-            let get = self.client.get_typed::<EndpointSliceObj>(
+            let get = Box::pin(self.client.get_typed::<EndpointSliceObj>(
                 &self.ctx,
                 NamespaceScope::Namespaced("default".to_owned()),
                 &name,
                 &GetOptions::default(),
-            );
-            let slice = match Box::pin(get).await {
+            ))
+            .await;
+            let slice = match get {
                 Ok(slice) => slice.0,
                 Err(_) => {
                     // Gone or unreadable: decided again on the next pass.
@@ -513,16 +514,15 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
     /// Creates the [`REASON_ENDPOINT_SLICE_CONFLICT`] Warning Event about
     /// slice `name` / `uid` on `Service/default/kubernetes`.
     async fn post_conflict_event(&self, name: &str, uid: &str, message: String) {
-        let get = self.client.get_typed::<ServiceObj>(
+        let svc_uid = Box::pin(self.client.get_typed::<ServiceObj>(
             &self.ctx,
             NamespaceScope::Namespaced("default".to_owned()),
             "kubernetes",
             &GetOptions::default(),
-        );
-        let svc_uid = Box::pin(get)
-            .await
-            .map(|s| s.0.metadata.uid)
-            .unwrap_or_default();
+        ))
+        .await
+        .map(|s| s.0.metadata.uid)
+        .unwrap_or_default();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -550,10 +550,9 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         ev.count = 1;
         ev.type_ = "Warning".to_owned();
         ev.reporting_component = EVENT_COMPONENT.to_owned();
-        let create = self
-            .client
-            .create_typed(&self.ctx, &Kube::new(ev), &CreateOptions::default());
-        match Box::pin(create).await {
+        let ev = Kube::new(ev);
+        let opts = CreateOptions::default();
+        match Box::pin(self.client.create_typed(&self.ctx, &ev, &opts)).await {
             Ok(_) => {}
             Err(e) if e.is_already_exists() => {}
             Err(e) => crate::log::warn(
