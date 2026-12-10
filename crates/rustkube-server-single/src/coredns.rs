@@ -359,11 +359,9 @@ async fn resolve_imports<C: RkClient>(
                 return Err(addon_err(format!("get ConfigMap/{}: {e}", src.config_map)));
             }
         };
-        let files = src.files(
-            &cm.data.unwrap_or_default(),
-            &cm.binary_data.unwrap_or_default(),
-        );
-        let files = match files {
+        let data = cm.data.unwrap_or_default();
+        let binary = cm.binary_data.unwrap_or_default();
+        let files = match src.files(&data, &binary) {
             Ok(f) => f,
             Err(why) => return Ok(Some(format!("import {arg}: {why}"))),
         };
