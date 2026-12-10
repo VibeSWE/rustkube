@@ -154,6 +154,7 @@ pub(super) fn ensure_overlay(
     };
     let dev = pod_overlay::ensure_device(&cfg.vxlan, local, routes);
     out.errors.extend(dev.errors);
+    out.overlay_refused = dev.refused;
     if dev.created {
         out.changed += 1;
     }
