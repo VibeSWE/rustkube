@@ -204,8 +204,13 @@ options:
                                   (default; one L2 segment), vxlan (a VXLAN overlay to every
                                   Node) or auto (host-gw on-link, VXLAN behind a router);
                                   with vxlan/auto new pods get the overlay MTU (underlay - 50)
-  --vxlan-vni <N>                 VXLAN network id of that overlay (default: 1)
-  --vxlan-port <PORT>             its UDP port, open between Nodes (default: 8472)
+                                  (default: the control plane's, else host-gw)
+  --vxlan-vni <N>                 VXLAN network id of that overlay (default: the control
+                                  plane's, else 1; a different one refuses to start)
+  --vxlan-port <PORT>             its UDP port, open between Nodes (default: the control
+                                  plane's, else 8472; a different one refuses to start, as
+                                  does vxlan when another vxlan device such as K3s flannel.1
+                                  holds it)
   --vxlan-device <NAME>           its device (default: rk.vxlan)
   --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin, then /usr/libexec/cni
                                   and /usr/lib/cni for the default config)
