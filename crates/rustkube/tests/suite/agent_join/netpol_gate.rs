@@ -1,0 +1,167 @@
+//! F-207: native NetworkPolicy's fail-closed gate (an unprogrammed pod
+//! address drops while a policy exists) needs this node's real pod range.
+//! A worker without `--pod-cidr` / `--cluster-cidr` on a CNI the agent does
+//! not manage must not take the control plane's published pool (an
+//! external CNI may allocate elsewhere): it learns this Node's
+//! `spec.podCIDRs`, holding new pod networks (`Ready=False` naming the
+//! flags) until they are programmed. Before the fix a default worker
+//! programmed no gate range at all (r1 then took the published pool).
+
+use rk_kubelet::node::NETPOL_GATE_HELD_MESSAGE;
+use rk_proxy::NetworkPolicyResource;
+use rk_proxy::rk_netpol_nft::NETPOL_TABLE;
+use rustkube::agent::AgentNetpol;
+
+use super::netpol_bridge::{pvc_free_pod, ready_message};
+use super::*;
+
+/// The gate rules of the agent's table: `(network address, mask)` of every
+/// inverted known-set lookup rule.
+fn gate_networks(st: &FakeNftState) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let Some(t) = st.tables.get(&(NFPROTO_INET, NETPOL_TABLE.to_owned())) else {
+        return Vec::new();
+    };
+    t.chains
+        .values()
+        .flat_map(|c| c.rules.iter())
+        .filter(|r| {
+            r.iter().any(
+                |e| matches!(e, NftExpr::Lookup { set, flags: Some(_), .. } if set == "known4"),
+            )
+        })
+        .filter_map(|r| {
+            let mask = r.iter().find_map(|e| match e {
+                NftExpr::BitwiseMaskXor { mask, .. } if mask.len() == 4 => Some(mask.clone()),
+                _ => None,
+            })?;
+            let net = r.iter().find_map(|e| match e {
+                NftExpr::Cmp { data, .. } if data.len() == 4 => Some(data.clone()),
+                _ => None,
+            })?;
+            Some((net, mask))
+        })
+        .collect()
+}
+
+/// `(network address, mask)` of an IPv4 CIDR string.
+fn net_mask(cidr: &str) -> (Vec<u8>, Vec<u8>) {
+    let (ip, len) = cidr.split_once('/').expect("cidr");
+    let ip: std::net::Ipv4Addr = ip.parse().expect("ip");
+    let len: u32 = len.parse().expect("prefix");
+    let mask = u32::MAX.checked_shl(32 - len).unwrap_or(0);
+    (ip.octets().to_vec(), mask.to_be_bytes().to_vec())
+}
+
+/// A server in native mode with pool `pool` (node blocks of `mask` bits)
+/// and a deny-all policy, and a default worker `node` (fake netpol
+/// backend, no `--pod-cidr`, no `--cluster-cidr`).
+async fn start_gate_case(
+    dir: &Path,
+    pool: &str,
+    mask: Option<u8>,
+    node: &str,
+) -> (
+    SingleNodeServer,
+    RemoteClient,
+    Arc<FakeNftBackend>,
+    rustkube::agent::AgentHandle,
+) {
+    let mut config = join_config(dir, vec![TOKEN.to_owned()]);
+    config.pod_cidr = pool.parse().unwrap();
+    config.node_cidr_mask_size = mask;
+    config.network_policy = rk_proxy::NetworkPolicyMode::Native;
+    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    // A policy exists before the worker joins, so the gate is armed.
+    let mut deny = NetworkPolicyResource::default();
+    deny.0.metadata = meta("deny-all", NS);
+    deny.0.spec.policy_types = vec!["Ingress".to_owned()];
+    admin
+        .create_typed(&ctx(), &deny, &CreateOptions::default())
+        .await
+        .unwrap();
+    // The production path: token enrollment, no range flags.
+    let mut cfg = agent_config(
+        server.server_url(),
+        &dir.join("ca.crt"),
+        node,
+        dir,
+        "unused",
+        0.7,
+    );
+    cfg.pod_cidr = None;
+    assert!(cfg.pod_network.is_none(), "no explicit pool");
+    let nft = Arc::new(FakeNftBackend::new());
+    cfg.network_policy = AgentNetpol::Fake(Arc::clone(&nft));
+    let agent = Box::pin(start_agent(cfg)).await.unwrap();
+    (server, admin, nft, agent)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_worker_gates_its_node_pod_cidr_not_the_published_pool() {
+    let dir = test_dir("netpol-gate");
+    let (server, admin, nft, agent) =
+        start_gate_case(&dir, "10.77.0.0/16", None, "node-gate").await;
+    let pod_cidr = eventually("node-gate podCIDR assigned", WAIT, || async {
+        let n: Kube<Node> = get(&admin, None, "node-gate").await.ok()?;
+        Some(n.0.spec.pod_cidr).filter(|c| !c.is_empty())
+    })
+    .await;
+    let want = net_mask(&pod_cidr);
+    eventually("the gate covers this Node's podCIDR", WAIT, || {
+        let hit = gate_networks(&nft.state_snapshot()).contains(&want);
+        async move { hit.then_some(()) }
+    })
+    .await;
+    let gates = gate_networks(&nft.state_snapshot());
+    assert!(
+        !gates.contains(&net_mask("10.77.0.0/16")),
+        "the published pool is never the gate on an unmanaged CNI: {gates:?}"
+    );
+    eventually("node-gate Ready once armed", WAIT, || {
+        node_ready(&admin, "node-gate")
+    })
+    .await;
+    assert!(agent.shutdown().await.is_none());
+    server.shutdown().await.unwrap();
+}
+
+/// Fail closed with the fix named: a worker whose Node never gets a podCIDR
+/// (the pool's only block is the control plane's) stays `Ready=False` with
+/// [`NETPOL_GATE_HELD_MESSAGE`] and runs no pod network.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn default_worker_without_a_pod_range_holds_pods_naming_the_fix() {
+    let dir = test_dir("netpol-gate-held");
+    let (server, admin, nft, agent) =
+        start_gate_case(&dir, "10.78.0.0/24", Some(24), "node-nogate").await;
+    for fix in ["--pod-cidr", "--cluster-cidr", "--network-policy=off"] {
+        assert!(NETPOL_GATE_HELD_MESSAGE.contains(fix), "{fix}");
+    }
+    eventually("node-nogate NotReady naming the fix", WAIT, || async {
+        ready_message(&admin, "node-nogate")
+            .await
+            .filter(|(s, m)| s == "False" && m == NETPOL_GATE_HELD_MESSAGE)
+    })
+    .await;
+    admin
+        .create_typed(
+            &ctx(),
+            &pvc_free_pod("gate-held", "node-nogate"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        running_on(&admin, "gate-held").await.is_none(),
+        "no pod network while the gate has no range"
+    );
+    assert!(
+        gate_networks(&nft.state_snapshot()).is_empty(),
+        "nothing to gate yet, and no foreign range taken"
+    );
+    assert!(agent.shutdown().await.is_none());
+    server.shutdown().await.unwrap();
+}
