@@ -25,7 +25,8 @@
 //! Upstream writes the annotation through a `pvc/status` patch; this
 //! controller writes it with an `update` of the claim carrying the cached
 //! `resourceVersion` (same result, a concurrent writer is never clobbered:
-//! a conflict is retried from the next watch event).
+//! a conflict requeues the claim through the rate limiter, so it converges
+//! even when the conflicting write was metadata-only and queued nothing).
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -263,8 +264,13 @@ where
             .await
         {
             Ok(_) => Ok(ReconcileAction::Done),
-            // Gone, or changed since the read: the watch event requeues it.
-            Err(e) if is_not_found(&e) || is_conflict(&e) => Ok(ReconcileAction::Done),
+            // Gone: nothing left to hand over.
+            Err(e) if is_not_found(&e) => Ok(ReconcileAction::Done),
+            // Changed since the cached read. The update predicate only
+            // queues size changes, so a metadata-only write would never
+            // requeue the claim: retry the sync through the rate limiter
+            // (upstream re-queues a failed sync), against the newer cache.
+            Err(e) if is_conflict(&e) => Ok(ReconcileAction::Requeue),
             Err(e) => Err(ControllerError::reconcile(format!(
                 "set resizer of claim {}/{}: {e}",
                 pvc.metadata.namespace, pvc.metadata.name
