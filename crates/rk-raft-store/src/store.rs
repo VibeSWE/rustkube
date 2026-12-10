@@ -559,6 +559,11 @@ impl Drop for Shared {
 }
 
 /// The durable single-voter store. Cheap to clone; all clones share one writer.
+///
+/// Dropping the last handle only *requests* the stop and never blocks (it may run on
+/// the writer thread itself, inside a waker): the writer exits, and releases the WAL's
+/// exclusive `flock`, asynchronously. Call [`Self::shutdown`] before reopening the same
+/// directory; a reopen right after a bare drop can fail with `Locked`.
 #[derive(Clone, Debug)]
 pub struct RaftStore {
     shared: Arc<Shared>,
