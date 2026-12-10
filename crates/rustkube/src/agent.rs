@@ -113,7 +113,7 @@ use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::csr::CsrObj;
 use rk_controller_manager::resource::Kube;
 use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
-use rk_kubelet::adapters::{CniNetwork, OciImageService};
+use rk_kubelet::adapters::{CniAddGate, CniNetwork, OciImageService};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::config::TaintSpec;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
@@ -2335,6 +2335,7 @@ impl AgentKubelet {
         client: RemoteClient,
         kubelet_port: u16,
         net: Option<&default_network::NetworkPlan>,
+        add_gate: Option<&CniAddGate>,
     ) -> Result<(Self, NodeRuntime), AgentError> {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
@@ -2390,12 +2391,16 @@ impl AgentKubelet {
                     || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),
                     |p| (p.conf_dir.clone(), p.bin_dirs.clone()),
                 );
-                let network = Arc::new(CniNetwork::new(CniRuntime::new(CniRuntimeConfig {
+                let mut network = CniNetwork::new(CniRuntime::new(CniRuntimeConfig {
                     conf_dir,
                     bin_dirs,
                     state_dir: cfg.data_dir.join("cni"),
                     ..CniRuntimeConfig::default()
-                })));
+                }));
+                if let Some(gate) = add_gate {
+                    network = network.with_add_gate(gate.clone());
+                }
+                let network = Arc::new(network);
                 let deps = Deps::<AgentRtEnv> {
                     client,
                     runtime: Arc::clone(&runtime),
@@ -3586,8 +3591,16 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             },
             |a| a.port(),
         );
-    let (kubelet, runtime) =
-        AgentKubelet::build(&cfg, client.clone(), published_port, net.as_ref())?;
+    // F-158: ADD stays closed until the default network's first ownership
+    // pass (it runs only after the kubelet started).
+    let add_gate = default_network::add_gate(&cfg, net.as_ref());
+    let (kubelet, runtime) = AgentKubelet::build(
+        &cfg,
+        client.clone(),
+        published_port,
+        net.as_ref(),
+        add_gate.as_ref(),
+    )?;
     let bg = ShutdownController::new();
     // Before the kubelet starts any pod: the first NetworkPolicy sync (and
     // with it the fail-closed gate) is in place, or the agent does not start.
@@ -3625,7 +3638,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             return Err(e);
         }
     };
-    let network = default_network::spawn(&cfg, net.as_ref(), &client, bg.signal());
+    let network = default_network::spawn(&cfg, add_gate, &client, bg.signal());
     let node_shutdown = kubelet.arm_node_shutdown(cfg.drain_on_sleep);
     if let Some(ns) = node_shutdown.clone() {
         drop(tokio::spawn(log_node_shutdown(ns)));

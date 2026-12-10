@@ -5213,6 +5213,7 @@ async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist
         component: "rustkube-agent",
         backend: rustkube_server_single::pod_overlay::PodNetworkBackend::HostGw,
         vxlan: rustkube_server_single::pod_overlay::VxlanSettings::default(),
+        add_gate: None,
     };
     let data = dir.join("node-a-net");
     let net = ShutdownController::new();

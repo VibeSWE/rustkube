@@ -62,6 +62,7 @@ use rk_cni::overlay::MacAddr;
 use rk_informer::{
     InformerConfig, OverflowPolicy, SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
 };
+use rk_kubelet::adapters::CniAddGate;
 use rk_kubelet::api::NodeObj;
 
 use crate::config::{Ipv4Cidr, ServerConfig};
@@ -349,6 +350,7 @@ pub fn route_only_config(cfg: &ServerConfig) -> NodeNetworkConfig {
         component: "rustkube-server",
         backend: cfg.pod_overlay.backend,
         vxlan: cfg.pod_overlay.vxlan.clone(),
+        add_gate: None,
     }
 }
 
@@ -367,6 +369,7 @@ pub fn embedded_config(cfg: &ServerConfig, claim: Option<&str>) -> NodeNetworkCo
         component: "rustkube-server",
         backend: cfg.pod_overlay.backend,
         vxlan: cfg.pod_overlay.vxlan.clone(),
+        add_gate: None,
     }
 }
 
@@ -391,6 +394,7 @@ pub fn worker_config(
         component: "rustkube-agent",
         backend: overlay.backend,
         vxlan: overlay.vxlan.clone(),
+        add_gate: None,
     }
 }
 
@@ -442,6 +446,35 @@ pub struct NodeNetworkConfig {
     pub backend: PodNetworkBackend,
     /// The overlay device settings (with `vxlan` / `auto`).
     pub vxlan: VxlanSettings,
+    /// F-158: the kubelet's CNI `ADD` gate, opened after each pass that
+    /// left an authoritative default conflist ([`admits_add`]) and closed
+    /// after every other pass (withheld or invalid claim, a failed
+    /// quiesce, a pending overlay MTU, or a pass that died). `None`: the
+    /// kubelet's `ADD`s are not gated by this reconciler.
+    pub add_gate: Option<CniAddGate>,
+}
+
+impl NodeNetworkConfig {
+    /// Gates the kubelet's new CNI `ADD`s on this reconciler's passes.
+    #[must_use]
+    pub fn with_add_gate(mut self, gate: CniAddGate) -> Self {
+        self.add_gate = Some(gate);
+        self
+    }
+}
+
+/// F-158: whether a conflist pass outcome lets new pods be attached: our
+/// conflist matches the validated range (written or unchanged), or a
+/// conflist we never own is in place. Anything else (no pass, a withheld
+/// or quiesced conflist, a failed write or removal) keeps `ADD` closed.
+#[must_use]
+pub fn admits_add(conflist: Option<&Result<WriteOutcome, String>>) -> bool {
+    matches!(
+        conflist,
+        Some(Ok(WriteOutcome::Written
+            | WriteOutcome::Unchanged
+            | WriteOutcome::Foreign))
+    )
 }
 
 /// A request context as `system:node:<name>` (what a node's informer and
@@ -452,6 +485,14 @@ pub fn node_context(node_name: &str) -> RequestContext {
         Identity::node(node_name)
             .unwrap_or_else(|_| Identity::new(format!("system:node:{node_name}"))),
     )
+}
+
+/// F-158: opens or closes `cfg`'s CNI `ADD` gate after a pass whose
+/// conflist outcome was `conflist` (`None`: no outcome, e.g. the pass died).
+fn gate_add_after_pass(cfg: &NodeNetworkConfig, conflist: Option<&Result<WriteOutcome, String>>) {
+    if let Some(gate) = &cfg.add_gate {
+        gate.set(admits_add(conflist));
+    }
 }
 
 /// What one blocking [`apply`] pass did.
@@ -728,6 +769,7 @@ where
                 tokio::task::spawn_blocking(move || apply(&job_cfg, &job_cidr, &peers)).await;
             match applied {
                 Ok(a) => {
+                    gate_add_after_pass(cfg, a.conflist.as_ref());
                     retry_quiesce = a.quiesce_failed;
                     if let Some(published) = published {
                         Box::pin(publish_vtep(client, ctx, cfg, &published, a.vtep_mac)).await;
@@ -736,6 +778,7 @@ where
                 }
                 Err(e) => {
                     // The pass died: its quiesce may not have run.
+                    gate_add_after_pass(cfg, None);
                     retry_quiesce = cfg.conflist != ConflistMode::Off;
                     log::warn(
                         "node-network",

@@ -13,13 +13,15 @@
 //! its InternalIP (host-gw: all nodes on one L2 segment; with
 //! `--pod-network-backend=vxlan|auto` through a VXLAN overlay instead,
 //! [`rustkube_server_single::pod_overlay`]). Until the conflist
-//! exists the Node reports `NetworkReady=false`. A user-supplied config
+//! exists the Node reports `NetworkReady=false`; F-158: new pod `ADD`s
+//! also wait for the first ownership pass ([`add_gate`]). A user-supplied config
 //! always wins: then neither a config nor routes are written.
 
 use std::path::PathBuf;
 
 use rk_client_remote::RemoteClient;
 use rk_informer::ShutdownSignal;
+use rk_kubelet::adapters::CniAddGate;
 use rustkube_server_single::default_cni::{self, PLUGIN_PACKAGES, Plan};
 use rustkube_server_single::node_network;
 use tokio::task::JoinHandle;
@@ -89,20 +91,29 @@ pub fn plan(cfg: &AgentConfig) -> Option<NetworkPlan> {
     )
 }
 
-/// Starts [`node_network::run`] for a plan with the default network.
+/// F-158: the kubelet's CNI `ADD` gate, `Some` (closed) exactly when
+/// [`spawn`] runs the default network: a restarted worker's kubelet never
+/// attaches a pod over the conflist a previous run left before the first
+/// ownership pass confirmed this Node's range.
+#[must_use]
+pub fn add_gate(cfg: &AgentConfig, plan: Option<&NetworkPlan>) -> Option<CniAddGate> {
+    // F-140: `start_agent` refuses a managed network without a policy.
+    (plan.is_some_and(|p| p.default_network) && cfg.pod_network.is_some()).then(CniAddGate::closed)
+}
+
+/// Starts [`node_network::run`] for a plan with the default network
+/// (`add_gate` from [`add_gate`]; `None`: nothing runs).
 pub(super) fn spawn(
     cfg: &AgentConfig,
-    plan: Option<&NetworkPlan>,
+    add_gate: Option<CniAddGate>,
     client: &RemoteClient,
     shutdown: ShutdownSignal,
 ) -> Option<JoinHandle<()>> {
-    if !plan.is_some_and(|p| p.default_network) {
-        return None;
-    }
-    // F-140: `start_agent` refuses a managed network without a policy.
+    let gate = add_gate?;
     let policy = cfg.pod_network?;
     // F-158: every pass quiesces new pod allocations while this Node has
-    // no valid range (deleted, podCIDR cleared, collision).
+    // no valid range (deleted, podCIDR cleared, collision), and the gate
+    // admits ADD only after a pass confirmed it.
     Some(tokio::spawn(Box::pin(node_network::run(
         client.clone(),
         node_network::worker_config(
@@ -110,7 +121,8 @@ pub(super) fn spawn(
             cfg.data_dir.clone(),
             policy,
             &cfg.pod_overlay,
-        ),
+        )
+        .with_add_gate(gate),
         shutdown,
     ))))
 }
@@ -167,12 +179,29 @@ mod tests {
         assert_eq!(p.bin_dirs, [tmp.path().join("bin")]);
         // Nothing is written until the Node has a podCIDR.
         assert!(!p.conf_dir.exists());
+        // F-158: a managed network gates ADD (closed) until its first
+        // ownership pass; without a trusted policy nothing runs.
+        let mut with_policy = c.clone();
+        with_policy.pod_network = rustkube_server_single::node_ipam::NodeCidrPolicy::new(
+            "10.244.0.0/16".parse().unwrap(),
+            24,
+        )
+        .ok();
+        let gate = add_gate(&with_policy, Some(&p));
+        assert!(gate.as_ref().is_some_and(|g| !g.is_open()), "{gate:?}");
+        let mut no_policy = c.clone();
+        no_policy.pod_network = None;
+        assert!(add_gate(&no_policy, Some(&p)).is_none());
 
         let mut off = c.clone();
         off.default_cni = false;
         let p = plan(&off).unwrap();
         assert!(!p.default_network);
         assert_eq!(p.conf_dir, tmp.path().join("etc-net.d"));
+        assert!(
+            add_gate(&with_policy, Some(&p)).is_none(),
+            "user network: no gate"
+        );
 
         let mut fake = c.clone();
         fake.runtime = AgentRuntime::Fake;
