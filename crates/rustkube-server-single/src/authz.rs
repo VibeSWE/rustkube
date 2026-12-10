@@ -1258,8 +1258,14 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
 ///   V15 grant);
 /// * `ClusterRoleAggregation`: writes aggregated `ClusterRole` rules, as its
 ///   own upstream identity ([`clusterrole_aggregation_controller_identity`],
-///   V16 grant).
-pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 9] = [
+///   V16 grant);
+/// * `PersistentVolumeExpander`: hands grown claims to their volume's
+///   resizer (an `ExternalExpanding` Event, and the
+///   `volume.kubernetes.io/storage-resizer` annotation for CSI-migrated
+///   in-tree volumes) as the controller manager: it reads claims and PVs and
+///   updates claims, all already granted by
+///   [`controller_manager_cluster_role`], so no RBAC migration row.
+pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 10] = [
     rk_controller_manager::ControllerName::CronJob,
     rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
     rk_controller_manager::ControllerName::ResourceQuota,
@@ -1269,6 +1275,7 @@ pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 9] = [
     rk_controller_manager::ControllerName::PodGarbageCollector,
     rk_controller_manager::ControllerName::EphemeralVolume,
     rk_controller_manager::ControllerName::ClusterRoleAggregation,
+    rk_controller_manager::ControllerName::PersistentVolumeExpander,
 ];
 
 /// Returns the additive `ClusterRole` of [`REST_CONTROLLERS`] (bound to the
@@ -4008,6 +4015,26 @@ mod tests {
         }
         assert!(
             REST_CONTROLLERS.contains(&rk_controller_manager::ControllerName::PodGarbageCollector)
+        );
+    }
+
+    /// The expand controller runs as `system:rk-controller-manager`: every
+    /// request it makes is already granted, so no RBAC migration row.
+    #[test]
+    fn controller_manager_role_covers_expand_controller() {
+        let role = controller_manager_cluster_role();
+        for (r, verb) in [
+            ("persistentvolumeclaims", "list"),
+            ("persistentvolumeclaims", "watch"),
+            ("persistentvolumeclaims", "update"),
+            ("persistentvolumes", "get"),
+            ("events", "create"),
+        ] {
+            assert!(role_allows(&role, "", r, verb), "{verb} {r}");
+        }
+        assert!(
+            REST_CONTROLLERS
+                .contains(&rk_controller_manager::ControllerName::PersistentVolumeExpander)
         );
     }
 
