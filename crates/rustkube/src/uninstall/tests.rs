@@ -704,6 +704,47 @@ fn overlay_device_fdb_rule_and_reply_routes_are_removed_and_foreign_state_kept()
     );
 }
 
+/// F-235: a rule is ours only by the full owned-rule identity. Rules that
+/// share our source prefix but look up another table, or sit at another
+/// priority, are residue: reported, never planned for removal.
+#[test]
+fn a_rule_sharing_only_our_source_prefix_is_residue_not_ours() {
+    let layout = Layout::defaults();
+    let mut scan = overlay_host();
+    scan.overlay_rules.extend([
+        rule(82, 100, "10.42.1.0", 24, None),
+        rule(100, 82, "10.42.1.0", 24, None),
+    ]);
+    let steps = rendered(&plan(&layout, &scan, Options::default()));
+    let rules: Vec<&String> = steps
+        .iter()
+        .filter(|s| s.starts_with("delete-rule"))
+        .collect();
+    assert_eq!(
+        rules,
+        ["delete-rule from 10.42.1.0/24 lookup 82 pref 82"],
+        "{steps:?}"
+    );
+    let residue = overlay::overlay_residue(&layout, &scan);
+    for impostor in [
+        "pref 82 from 10.42.1.0/24 lookup 100",
+        "pref 100 from 10.42.1.0/24 lookup 82",
+    ] {
+        assert!(
+            residue.iter().any(|r| r.contains(impostor)),
+            "{impostor} not reported as not-ours: {residue:?}"
+        );
+    }
+    // Our exact rule is ours: planned above and never residue.
+    assert!(
+        !residue
+            .iter()
+            .any(|r| r.contains("pref 82 from 10.42.1.0/24 lookup 82 ")),
+        "{residue:?}"
+    );
+    assert_eq!(residue.len(), 4, "{residue:?}");
+}
+
 #[test]
 fn a_vxlan_device_under_our_name_without_our_mac_prefix_is_kept() {
     let layout = Layout::defaults();
