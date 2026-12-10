@@ -658,7 +658,8 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
             apiserver_port,
         )
         .with_event_ttl(config.event_ttl)
-        .with_advert(advert);
+        .with_advert(advert)
+        .with_fingerprint(crate::node_config::voter_settings_fingerprint(&config));
         tasks.spawn(Box::pin(run_apiserver_lease_reconciler(
             reconciler,
             bg_signal.clone(),
