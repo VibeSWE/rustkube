@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f233", sha: 2876112981e3846f74c85b05d442224120337a9b, crates: "rustkube-server-single" }
+          - { id: "f233", sha: dd7708bcb50e784755e94ecda6524c2f2ec49ce0, crates: "rustkube-server-single" }
     steps:
       - name: Free runner disk
         run: |
