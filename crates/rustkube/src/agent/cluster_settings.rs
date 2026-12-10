@@ -246,7 +246,8 @@ pub fn apply_overlay(
     }
     // D 2/7: a host-gw control plane publishes VXLAN values it never uses;
     // its workers' explicit ones are the only identity in play.
-    if !p.backend.uses_overlay() {
+    // DO-NOT-LAND control: the pre-fix check against a host-gw server too.
+    if !p.backend.uses_overlay() && std::hint::black_box(false) {
         return Ok(Some(format!(
             "--vxlan-vni {} / --vxlan-port {} differ from the host-gw control plane's unused VNI \
              {} / UDP port {} ({NAMESPACE}/{NAME}); kept: give every node that runs the overlay \
@@ -270,7 +271,8 @@ pub fn apply_overlay(
 /// defaults: unknown, never host-gw, a mismatch or a refusal.
 #[must_use]
 pub fn overlay_unknown(cfg: &AgentConfig, s: &NodeClusterConfig) -> Option<String> {
-    if s.overlay.is_some() {
+    // DO-NOT-LAND control: the pre-fix silent keep.
+    if s.overlay.is_some() || s.overlay_invalid.is_none() {
         return None;
     }
     let why = s.overlay_invalid.as_deref().map_or_else(
