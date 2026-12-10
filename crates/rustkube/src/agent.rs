@@ -3519,7 +3519,7 @@ fn gate_with_node_families(configured: &[Cidr], node: &[Cidr]) -> Vec<Cidr> {
 }
 
 /// Starts [`learn_netpol_gate`] with new pod networks held
-/// ([`PodNetworkHold::NetpolGate`]) until it has read this Node.
+/// ([`gate_hold`]) until it has read this Node.
 ///
 /// F-245: the hold is taken before the first sync is acknowledged, whatever
 /// is configured, so a dual-stack Node's family set is part of workload
@@ -3536,7 +3536,7 @@ fn spawn_gate_learner(
 ) {
     let Ok(id) = Identity::node(&cfg.node_name) else {
         // Unreachable for an enrolled node name; held (fail closed).
-        health.hold_pod_network(PodNetworkHold::NetpolGate);
+        health.hold_pod_network(gate_hold(&configured));
         return;
     };
     let ctx = RequestContext::new(id);
@@ -3567,7 +3567,7 @@ fn spawn_gate_learner(
     )));
 }
 
-/// Takes the [`PodNetworkHold::NetpolGate`] hold now (before the caller
+/// Takes the [`gate_hold`] hold now (before the caller
 /// acknowledges the first sync and the kubelet admits pods) and returns
 /// [`learn_netpol_gate`], which releases it.
 fn netpol_gate_learner<R, F, G>(
@@ -3583,7 +3583,7 @@ where
     F: Future<Output = Option<Vec<Cidr>>> + Send,
     G: GateTarget,
 {
-    health.hold_pod_network(PodNetworkHold::NetpolGate);
+    health.hold_pod_network(gate_hold(&configured));
     if configured.is_empty() {
         rustkube_server_single::log::warn(
             "agent",
@@ -3592,6 +3592,17 @@ where
         );
     }
     learn_netpol_gate(read, target, health, node, configured, stop)
+}
+
+/// The startup hold of [`netpol_gate_learner`]: with nothing configured the
+/// operator's fix is a range flag ([`PodNetworkHold::NetpolGate`], F-207);
+/// with ranges configured only the Node's families are pending.
+fn gate_hold(configured: &[Cidr]) -> PodNetworkHold {
+    if configured.is_empty() {
+        PodNetworkHold::NetpolGate
+    } else {
+        PodNetworkHold::NetpolGateFamilies
+    }
 }
 
 /// The controller side of [`learn_netpol_gate`]: [`NetpolHandle`] in
@@ -3615,7 +3626,7 @@ impl GateTarget for NetpolHandle {
 }
 
 /// Reads this Node (`read`: its podCIDRs, `None` when the read failed) and
-/// releases [`PodNetworkHold::NetpolGate`], held by [`netpol_gate_learner`],
+/// releases the [`gate_hold`] taken by [`netpol_gate_learner`],
 /// only once every IP family the Node allocates is gated:
 ///
 /// * podCIDRs set: [`gate_with_node_families`] is programmed when it adds a
@@ -3643,6 +3654,7 @@ async fn learn_netpol_gate<R, F, G>(
 {
     let mut wait = NETPOL_GATE_FIRST_RETRY;
     let mut held = true;
+    let mut read_failed = false;
     loop {
         let cidrs = tokio::select! {
             () = stop.cancelled() => return,
@@ -3653,8 +3665,13 @@ async fn learn_netpol_gate<R, F, G>(
                 let gate = gate_with_node_families(&configured, &cidrs);
                 if gate != configured {
                     if !held {
-                        health.hold_pod_network(PodNetworkHold::NetpolGate);
+                        health.hold_pod_network(PodNetworkHold::NetpolGateFamilies);
                     }
+                    rustkube_server_single::log::info(
+                        "agent",
+                        "netpol_gate_pending",
+                        format!("node={node} waiting for a sync to apply gate={gate:?}"),
+                    );
                     target.set_gate(gate.clone());
                     let applied = tokio::select! {
                         () = stop.cancelled() => return,
@@ -3669,14 +3686,23 @@ async fn learn_netpol_gate<R, F, G>(
                         format!("node={node} gate={gate:?}"),
                     );
                 }
-                health.release_pod_network(PodNetworkHold::NetpolGate);
+                health.release_pod_network(gate_hold(&configured));
                 return;
             }
             Some(_) if held && !configured.is_empty() => {
-                health.release_pod_network(PodNetworkHold::NetpolGate);
+                health.release_pod_network(gate_hold(&configured));
                 held = false;
             }
-            Some(_) | None => {}
+            Some(_) => {}
+            None if held && !read_failed => {
+                read_failed = true;
+                rustkube_server_single::log::info(
+                    "agent",
+                    "netpol_gate_pending",
+                    format!("node={node} cannot read this Node yet; new pod networks stay held"),
+                );
+            }
+            None => {}
         }
         tokio::select! {
             () = stop.cancelled() => return,
@@ -4599,10 +4625,9 @@ mod tests {
     }
 
     fn gate_held(health: &rk_kubelet::node::NodeHealth) -> bool {
-        health
-            .snapshot()
-            .pod_network_holds
-            .contains(PodNetworkHold::NetpolGate)
+        let holds = health.snapshot().pod_network_holds;
+        holds.contains(PodNetworkHold::NetpolGate)
+            || holds.contains(PodNetworkHold::NetpolGateFamilies)
     }
 
     async fn until(what: &str, mut cond: impl FnMut() -> bool) {
@@ -4637,6 +4662,13 @@ mod tests {
         assert!(
             gate_held(&health),
             "held before the first (IPv4-only) sync is acknowledged"
+        );
+        // Ranges are configured: the Ready message names no flag to pass.
+        let first = health.snapshot().pod_network_holds.first();
+        assert_eq!(first, Some(PodNetworkHold::NetpolGateFamilies));
+        assert!(
+            !rk_kubelet::node::NETPOL_GATE_FAMILIES_HELD_MESSAGE.contains("--pod-cidr"),
+            "no flag fix while ranges are configured"
         );
         let task = tokio::spawn(learner);
         tokio::time::sleep(NETPOL_GATE_FIRST_RETRY * 3).await;
