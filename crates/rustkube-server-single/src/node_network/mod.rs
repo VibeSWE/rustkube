@@ -890,12 +890,11 @@ where
             .map(|n| PeerNode::from_node(&n.0))
             .collect();
         peers.sort_by(|a, b| a.name.cmp(&b.name));
-        let own_cidr = peers
-            .iter()
-            .find(|p| p.name == cfg.node_name)
-            .map(|p| p.pod_cidr.clone())
-            .unwrap_or_default();
-        if let Some(read) = Box::pin(api_servers::fetch_api_servers(client, ctx, cfg)).await {
+        let own = peers.iter().find(|p| p.name == cfg.node_name);
+        let own_cidr = own.map(|p| p.pod_cidr.clone()).unwrap_or_default();
+        let own_ip = own.and_then(|p| p.internal_ip);
+        let read = api_servers::fetch_api_servers(client, ctx, cfg, own_ip);
+        if let Some(read) = Box::pin(read).await {
             api_servers = read;
         }
         let unchanged = last

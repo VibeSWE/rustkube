@@ -22,7 +22,11 @@ const R: VtepRecord = VtepRecord { vni: 1, port: 8472 };
 
 /// An API server advertising `vtep`.
 fn api(addr: &str, vtep: Option<VtepRecord>) -> ApiServer {
-    ApiServer { ip: ip(addr), vtep }
+    ApiServer {
+        ip: ip(addr),
+        vtep,
+        routes_back: RoutesBack::Unlisted,
+    }
 }
 
 fn ip(s: &str) -> Ipv4Addr {
@@ -129,6 +133,49 @@ fn published_api_servers_are_the_ipv4_addresses_deduped_with_their_own_records()
         published_api_servers(&ep),
         [api("192.0.2.21", Some(R)), api("198.51.100.3", None)]
     );
+}
+
+/// F-248 (RC7-07): a worker uses a voter's overlay only once that voter
+/// lists it among the Nodes it routes back to. A voter publishing a list
+/// that misses it (empty: pending for everyone) stays on the underlay
+/// without a problem; one publishing no list (an older binary) is trusted
+/// on its record alone, as before.
+#[test]
+fn a_voter_is_an_overlay_peer_only_once_it_routes_back_to_this_node() {
+    let rt = host();
+    let peers = [node("w1", "192.0.2.10")];
+    let vx = cfg("w1", PodNetworkBackend::Vxlan, None);
+    let me = ip("192.0.2.10");
+    let addrs = ["198.51.100.3", "198.51.100.4", "198.51.100.5"];
+    let mut ep = annotated(
+        &addrs,
+        "198.51.100.3=1:8472,198.51.100.4=1:8472,198.51.100.5=1:8472",
+    );
+    if let Some(a) = ep.metadata.annotations.as_mut() {
+        a.insert(
+            crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS.to_owned(),
+            "198.51.100.3=192.0.2.10+192.0.2.20,198.51.100.4=".to_owned(),
+        );
+    }
+    let got = published_api_servers_for(&ep, Some(me));
+    let back: Vec<RoutesBack> = got.iter().map(|s| s.routes_back).collect();
+    assert_eq!(
+        back,
+        [RoutesBack::Yes, RoutesBack::No, RoutesBack::Unlisted]
+    );
+    // Unknown InternalIP: never listed.
+    let unknown = published_api_servers_for(&ep, None);
+    assert_eq!(unknown[0].routes_back, RoutesBack::No);
+    let (entries, problems) = plan_api_servers(&vx, &got, &peers, &rt, UP);
+    let to: Vec<Ipv4Addr> = entries.iter().map(|e| e.node_ip).collect();
+    assert_eq!(to, [ip("198.51.100.3"), ip("198.51.100.5")]);
+    assert!(problems.is_empty(), "{problems:?}");
+    // Listed later: an overlay peer from then on.
+    let listed = [ApiServer {
+        routes_back: RoutesBack::Yes,
+        ..got[1]
+    }];
+    assert_eq!(plan_api_servers(&vx, &listed, &peers, &rt, UP).0.len(), 1);
 }
 
 #[test]
@@ -261,6 +308,7 @@ fn an_api_server_leaving_or_losing_its_record_loses_its_entries_and_regains_them
     let up = [ApiServer {
         ip: voter,
         vtep: Some(R),
+        routes_back: RoutesBack::Unlisted,
     }];
     // Added: neighbour, FDB and the reply route.
     let d = diff_overlay(&plan(&up), Some(DEV), own, &OverlayKernel::default(), 82);
@@ -341,6 +389,7 @@ fn an_api_server_entries_transition_evicts_its_pod_flows_only() {
     let up = [ApiServer {
         ip: voter,
         vtep: Some(R),
+        routes_back: RoutesBack::Unlisted,
     }];
     // Added: moved.
     let d = diff_overlay(&plan(&up), Some(DEV), own, &OverlayKernel::default(), 82);
