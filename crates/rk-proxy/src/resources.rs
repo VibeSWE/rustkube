@@ -180,3 +180,77 @@ fn decode_message<M: Message>(body: &EncodedBody) -> Result<M, ClientError> {
     )
     .map_err(|err| ClientError::codec(err.to_string()))
 }
+
+/// Defines a `#[repr(transparent)]` [`ResourceObject`] wrapper for a typed
+/// built-in kind (the NetworkPolicy controller's informers).
+macro_rules! typed_resource {
+    ($(#[$doc:meta])* $name:ident($ty:ty), $group:literal, $resource:literal, $kind:literal, $namespaced:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, Default, PartialEq)]
+        #[repr(transparent)]
+        pub struct $name(pub $ty);
+
+        impl ResourceObject for $name {
+            fn gvr() -> GroupVersionResource {
+                GroupVersionResource::new($group, "v1", $resource)
+            }
+
+            fn gvk() -> GroupVersionKind {
+                GroupVersionKind::new($group, "v1", $kind)
+            }
+
+            fn is_namespaced() -> bool {
+                $namespaced
+            }
+
+            fn metadata(&self) -> &ObjectMeta {
+                &self.0.metadata
+            }
+
+            fn metadata_mut(&mut self) -> &mut ObjectMeta {
+                &mut self.0.metadata
+            }
+
+            fn encode(&self, format: ContentFormat) -> Result<EncodedBody, ClientError> {
+                encode_message(&self.0, format)
+            }
+
+            fn decode(body: &EncodedBody) -> Result<Self, ClientError> {
+                decode_message::<$ty>(body).map(Self)
+            }
+        }
+    };
+}
+
+typed_resource!(
+    /// `networking.k8s.io/v1/NetworkPolicy`.
+    NetworkPolicyResource(rk_api_networking::NetworkPolicy),
+    "networking.k8s.io",
+    "networkpolicies",
+    "NetworkPolicy",
+    true
+);
+typed_resource!(
+    /// `v1/Pod`.
+    PodResource(rk_api_core::Pod),
+    "",
+    "pods",
+    "Pod",
+    true
+);
+typed_resource!(
+    /// `v1/Namespace`.
+    NamespaceResource(rk_api_core::Namespace),
+    "",
+    "namespaces",
+    "Namespace",
+    false
+);
+typed_resource!(
+    /// `v1/Node`.
+    NodeResource(rk_api_core::Node),
+    "",
+    "nodes",
+    "Node",
+    false
+);

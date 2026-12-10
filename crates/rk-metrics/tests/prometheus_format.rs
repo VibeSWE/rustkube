@@ -744,6 +744,57 @@ fn lazy_subsystems_emit_nothing_until_initialized() {
 }
 
 #[test]
+fn network_policy_metrics_appear_once_the_enforcer_reports() {
+    let reg = MetricsRegistry::new();
+    let mut enc = MetricsEncoder::new();
+    let mut out = String::new();
+    // The proxy group alone (native enforcement off) exports neither family.
+    reg.proxy().observe_sync_rules(Duration::from_millis(2));
+    let _ = enc.encode_to_string(&reg, &mut out);
+    let doc = parse_exposition(&out, Format::PrometheusText004);
+    assert!(
+        !doc.types
+            .contains_key(names::RUSTKUBE_NETWORK_POLICY_DEGRADED)
+    );
+    assert!(
+        !doc.types
+            .contains_key(names::RUSTKUBE_NETWORK_POLICY_SYNC_DURATION_SECONDS)
+    );
+
+    reg.proxy().set_network_policy_degraded(true);
+    reg.proxy()
+        .observe_network_policy_sync(Duration::from_millis(3));
+    let _ = enc.encode_to_string(&reg, &mut out);
+    let doc = parse_exposition(&out, Format::PrometheusText004);
+    assert_eq!(
+        doc.types
+            .get(names::RUSTKUBE_NETWORK_POLICY_DEGRADED)
+            .map(String::as_str),
+        Some("gauge")
+    );
+    assert_eq!(
+        doc.types
+            .get(names::RUSTKUBE_NETWORK_POLICY_SYNC_DURATION_SECONDS)
+            .map(String::as_str),
+        Some("histogram")
+    );
+    assert!(
+        out.contains("\nrustkube_network_policy_degraded 1\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("rustkube_network_policy_sync_duration_seconds_bucket{le=\"0.004\"} 1"),
+        "{out}"
+    );
+    reg.proxy().set_network_policy_degraded(false);
+    let _ = enc.encode_to_string(&reg, &mut out);
+    assert!(
+        out.contains("\nrustkube_network_policy_degraded 0\n"),
+        "{out}"
+    );
+}
+
+#[test]
 fn label_and_help_escaping_and_extreme_floats() {
     let extreme_cases: &[(&str, f64)] = &[
         ("e100", 1e100),
