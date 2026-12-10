@@ -54,10 +54,29 @@ const WATCH_POLL: Duration = Duration::from_secs(2);
 pub const DROPIN_DIR: &str = "/etc/systemd/logind.conf.d";
 /// The drop-in's file name.
 pub const DROPIN_NAME: &str = "99-rustkube.conf";
-/// Added to the pods' budget in the requested logind delay: time for the
-/// embedder's own orderly stop (a server stops its managed runtime) after
-/// the drain, before the lock is released.
-pub const STOP_RESERVE: Duration = Duration::from_secs(5);
+/// Part of [`STOP_RESERVE`]: the drain's own overhead past the groups'
+/// graces, and the lock release.
+pub const DRAIN_SLACK: Duration = Duration::from_secs(5);
+/// Part of [`STOP_RESERVE`]: a server that owns its runtime tears every pod
+/// down after the drain (CNI `DEL`, netns unpin, overlay unmount — pod after
+/// pod, each runtime probe bounded by
+/// [`crate::manager::SHUTDOWN_RUNTIME_PROBE_TIMEOUT`]) before it stops that
+/// runtime.
+pub const POD_TEARDOWN_ALLOWANCE: Duration = Duration::from_secs(30);
+/// Part of [`STOP_RESERVE`]: an HA leader's step-down plus the bounded stop
+/// of an embedder-owned runtime (`SIGTERM` grace, then `SIGKILL`
+/// confirmation). `rustkube-server-single` asserts at compile time that its
+/// own bounds fit.
+pub const RUNTIME_STOP_ALLOWANCE: Duration = Duration::from_secs(20);
+/// Added to the pods' budget in the requested logind delay (F-181, Savant
+/// S-23): the embedder's orderly stop after the drain (a server tears its
+/// pods down and stops its managed runtime) before the lock is released, so
+/// logind's `InhibitDelayMaxSec` never expires mid-teardown. Only a cap: an
+/// embedder that releases right after the drain (the agent) or stops fast
+/// releases the lock early and the host goes on at once.
+pub const STOP_RESERVE: Duration = DRAIN_SLACK
+    .saturating_add(POD_TEARDOWN_ALLOWANCE)
+    .saturating_add(RUNTIME_STOP_ALLOWANCE);
 
 // ---------------------------------------------------------------------------
 // logind

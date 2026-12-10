@@ -158,9 +158,12 @@ fn bus_address_and_dropin() {
     assert!(text.contains("[Login]\nInhibitDelayMaxSec=35\n"), "{text}");
     assert!(write_dropin(&dir, Duration::from_secs(40)).expect("changed"));
     std::fs::remove_dir_all(&dir).expect("cleanup");
+    // F-181: the reserve covers the post-drain teardown and runtime stop,
+    // not only the drain's slack.
+    assert_eq!(STOP_RESERVE, Duration::from_secs(55));
     assert_eq!(
         LogindOptions::for_budget(Duration::from_secs(30)).delay,
-        Duration::from_secs(35)
+        Duration::from_secs(85)
     );
 }
 
