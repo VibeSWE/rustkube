@@ -846,11 +846,19 @@ async fn r6_job_bulk_orphan_cleanup_is_budgeted() {
         all_pods(&server, "r6b", "gone").iter().all(|p| !tracked(p))
     })
     .await;
+    // The second reconcile's releases are visible before it returns and is
+    // counted: wait for the count, not just the pods.
+    eventually(
+        &server,
+        "r6b",
+        "the second reconcile settled to Done",
+        || c.job_stats().succeeded >= 1,
+    )
+    .await;
     let buckets = c.buckets();
     assert_eq!(buckets, vec![500, 100], "removals per reconcile");
     let stats = c.job_stats();
     assert!(stats.requeued_after >= 1, "no immediate requeue: {stats:?}");
-    assert!(stats.succeeded >= 1, "never settled to Done: {stats:?}");
     assert_eq!(stats.errors, 0, "{stats:?}");
     update_retry::<Job, _>(&server, "r6b", "gone", |j| j.metadata.finalizers.clear());
     c.stop(&server).await;
