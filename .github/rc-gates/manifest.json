@@ -9,8 +9,8 @@
     "rustkube": {
       "bin": "rustkube",
       "package": "rustkube",
-      "sha256": "82b152bc883f719950ef1b33873dd8a6db3ba7d6d5cc583a64c3805d88bde418",
-      "size_bytes": 55192992
+      "sha256": "8378e67fe4c33d729728b05505c267685052a86d0ff4795134960166f5b24b88",
+      "size_bytes": 55366016
     }
   },
   "branch": "t3/wave5-batch",
@@ -22,8 +22,8 @@
     "panic": "abort",
     "strip": "symbols"
   },
-  "commit": "04f72c07e2ea722c81f6aa638868094e90a22865",
-  "created_at": "2026-12-10T05:20:26Z",
+  "commit": "ca83dd1fd8b8d65ab4ef1f0c845c6f19b853dfb5",
+  "created_at": "2026-12-10T11:42:30Z",
   "multicall_aliases": [
     "rustkube-server-single",
     "rustkube-anchor",
@@ -31,7 +31,7 @@
     "rustkube-launch"
   ],
   "profile": "release",
-  "rc_id": "rc6",
+  "rc_id": "rc7",
   "results_file": "results.jsonl",
   "schema": 1
 }
