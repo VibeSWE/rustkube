@@ -2471,6 +2471,9 @@ impl BootstrapPhaseAuthorizer {
             && ((verb == "create" && res.name.is_empty())
                 || (matches!(verb, "create" | "get")
                     && crate::coredns::is_addon_object(res.resource, res.name))
+                // F-250: read (only) the ConfigMap a K3s-style Corefile
+                // imports server blocks from.
+                || (verb == "get" && crate::coredns::is_addon_read_only(res.resource, res.name))
                 // F-156: the worker settings are this server's (F-139):
                 // `node_config::ensure` rewrites a differing or legacy object
                 // at startup. Update of that one object only.
@@ -3861,7 +3864,11 @@ impl CorednsAddonAuthorizer {
                 let named = crate::coredns::is_addon_object(attrs.resource, attrs.name);
                 attrs.namespace == "kube-system"
                     && match attrs.verb {
-                        "get" => named,
+                        // F-250: also read (only) the ConfigMap a K3s-style
+                        // Corefile imports server blocks from.
+                        "get" => {
+                            named || crate::coredns::is_addon_read_only(attrs.resource, attrs.name)
+                        }
                         "create" => named || attrs.name.is_empty(),
                         // F-139: the worker settings are this server's,
                         // not user-owned like the CoreDNS objects.
@@ -4606,11 +4613,13 @@ mod tests {
             assert!(!decide(USER_BOOTSTRAP, "create", "events.k8s.io", ns, ""));
         }
         for verb in ["get", "list", "watch", "update", "patch", "delete"] {
-            assert!(!decide(USER_BOOTSTRAP, verb, "", "default", ""), "{verb}");
-            assert!(
-                !decide(USER_BOOTSTRAP, verb, "", "default", "kubernetes.x"),
-                "{verb}"
-            );
+            for ns in ["default", "kube-system"] {
+                assert!(!decide(USER_BOOTSTRAP, verb, "", ns, ""), "{verb} {ns}");
+                assert!(
+                    !decide(USER_BOOTSTRAP, verb, "", ns, "kubernetes.x"),
+                    "{verb} {ns}"
+                );
+            }
         }
         // Never outside those two (cluster scope included), and the grant
         // adds no other resource there.
@@ -5123,8 +5132,31 @@ mod tests {
                 ("get", "", "pods", "", "kube-system", "coredns"),
             ),
         ]);
-        // F-250: the `CorefileRoutingUnchecked` Event is a kube-system
-        // collection POST.
+        // F-250: the K3s `coredns-custom` ConfigMap is read only, and the
+        // `CorefileRoutingUnchecked` Event is a kube-system collection POST.
+        let custom = crate::coredns::IMPORT_CONFIG_MAP;
+        cases.push((
+            false,
+            true,
+            ("get", "", "configmaps", "", "kube-system", custom),
+        ));
+        cases.push((
+            true,
+            false,
+            ("get", "", "configmaps", "", "kube-system", custom),
+        ));
+        cases.push((
+            false,
+            false,
+            ("get", "", "configmaps", "", "default", custom),
+        ));
+        for verb in ["create", "update", "patch", "delete", "list", "watch"] {
+            cases.push((
+                false,
+                false,
+                (verb, "", "configmaps", "", "kube-system", custom),
+            ));
+        }
         cases.push((false, true, ("create", "", "events", "", "kube-system", "")));
         cases.push((true, false, ("create", "", "events", "", "kube-system", "")));
         cases.push((false, false, ("create", "", "events", "", "default", "")));

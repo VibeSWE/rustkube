@@ -25,8 +25,10 @@
 //! value, and with none, nothing is published until the add-on matches.
 //! F-250: a zone counts as served only when a Service lookup in it is routed
 //! to a `kubernetes` plugin that answers it (CoreDNS's longest-match block
-//! routing, [`corefile`]). Routing that cannot be fully checked (a top-level
-//! `import`, duplicate zones) never changes a published domain; with nothing published
+//! routing, [`corefile`]), including server blocks a K3s-style
+//! `import .../*.server` adds from the ConfigMap its Deployment mounts there.
+//! Routing that cannot be fully checked (an import that cannot be followed,
+//! duplicate zones) never changes a published domain; with nothing published
 //! yet, the visible blocks decide and a Warning Event says what was not
 //! checked.
 
@@ -62,6 +64,10 @@ pub(crate) const NAMESPACED_OBJECTS: [(&str, &str); 4] = [
     ("deployments", "coredns"),
     ("services", "kube-dns"),
 ];
+/// The ConfigMap a K3s-style CoreDNS Deployment mounts for
+/// `import /etc/coredns/custom/*.server` (F-250): the add-on reconcile may
+/// only `get` it (never create or change it).
+pub(crate) const IMPORT_CONFIG_MAP: &str = "coredns-custom";
 /// Reason of the Warning Event on `ConfigMap kube-system/coredns` when its
 /// routing is partly unchecked and workers were told the visible-block
 /// verdict (F-250).
@@ -116,6 +122,13 @@ pub(crate) fn is_addon_cluster_object(resource: &str, name: &str) -> bool {
 pub(crate) fn is_addon_object(resource: &str, name: &str) -> bool {
     NAMESPACED_OBJECTS.contains(&(resource, name))
         || (resource, name) == ("configmaps", crate::node_config::NAME)
+}
+
+/// `true` for the `kube-system` object the add-on reconcile only reads
+/// ([`IMPORT_CONFIG_MAP`], F-250).
+#[must_use]
+pub(crate) fn is_addon_read_only(resource: &str, name: &str) -> bool {
+    (resource, name) == ("configmaps", IMPORT_CONFIG_MAP)
 }
 
 /// One manifest object, ready to create.
@@ -273,15 +286,13 @@ async fn served_dns<C: RkClient>(c: &C, ctx: &RequestContext) -> Result<ServedDn
     };
     let mut unchecked = None;
     let zones = match parsed {
-        Some(cf) => {
-            unchecked = cf
-                .imports()
-                .first()
-                .map(|arg| format!("import {arg} adds server blocks that are not read"))
-                .or_else(|| {
-                    cf.duplicate_zone()
-                        .map(|z| format!("zone {z} is defined by two server blocks"))
-                });
+        Some(mut cf) => {
+            unchecked = Box::pin(resolve_imports(c, ctx, &mut cf)).await?;
+            if unchecked.is_none() {
+                unchecked = cf
+                    .duplicate_zone()
+                    .map(|z| format!("zone {z} is defined by two server blocks"));
+            }
             Some(cf.served_zones()).filter(|z| !z.is_empty())
         }
         None => None,
@@ -292,6 +303,80 @@ async fn served_dns<C: RkClient>(c: &C, ctx: &RequestContext) -> Result<ServedDn
         installed,
         unchecked,
     })
+}
+
+/// Adds the server blocks `cf`'s top-level imports pull in (F-250), through
+/// the CoreDNS Deployment's ConfigMap mounts ([`corefile::ImportSource`]).
+/// `Ok(Some(why))`: an import that cannot be followed (the routing is then
+/// unchecked); nothing is added for it.
+///
+/// # Errors
+/// A read that fails other than `NotFound` / `Forbidden` (the term retries).
+async fn resolve_imports<C: RkClient>(
+    c: &C,
+    ctx: &RequestContext,
+    cf: &mut corefile::Corefile,
+) -> Result<Option<String>, ServerError> {
+    if cf.imports().is_empty() {
+        return Ok(None);
+    }
+    let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
+    let opts = GetOptions::default();
+    let dep = match c
+        .get_typed::<Kube<Deployment>>(ctx, ks(), "coredns", &opts)
+        .await
+    {
+        Ok(d) => d.0,
+        Err(e) if e.is_not_found() || e.is_forbidden() => {
+            return Ok(Some(format!(
+                "the Corefile imports files and Deployment kube-system/coredns cannot be read \
+                 ({e})"
+            )));
+        }
+        Err(e) => return Err(addon_err(format!("get Deployment/coredns: {e}"))),
+    };
+    let pod = &dep.spec.template.spec;
+    let mut added = Vec::new();
+    for arg in cf.imports() {
+        let src = match corefile::ImportSource::resolve(arg, cf, pod) {
+            Ok(src) => src,
+            Err(why) => return Ok(Some(why)),
+        };
+        let cm = match c
+            .get_typed::<Kube<ConfigMap>>(ctx, ks(), &src.config_map, &opts)
+            .await
+        {
+            Ok(cm) => cm.0,
+            // An absent optional ConfigMap mounts an empty directory.
+            Err(e) if e.is_not_found() && src.optional => continue,
+            Err(e) if e.is_not_found() || e.is_forbidden() => {
+                return Ok(Some(format!(
+                    "import {arg} reads ConfigMap kube-system/{}, which cannot be read ({e})",
+                    src.config_map
+                )));
+            }
+            Err(e) => {
+                return Err(addon_err(format!("get ConfigMap/{}: {e}", src.config_map)));
+            }
+        };
+        let data = cm.data.unwrap_or_default();
+        let binary = cm.binary_data.unwrap_or_default();
+        let files = match src.files(&data, &binary) {
+            Ok(f) => f,
+            Err(why) => return Ok(Some(format!("import {arg}: {why}"))),
+        };
+        for (name, text) in files {
+            match corefile::parse(text) {
+                Some(imported) if imported.imports().is_empty() => added.push(imported),
+                Some(_) => return Ok(Some(format!("import {arg}: {name} imports further files"))),
+                None => return Ok(Some(format!("import {arg}: {name} has unbalanced braces"))),
+            }
+        }
+    }
+    for imported in added {
+        cf.extend(imported);
+    }
+    Ok(None)
 }
 
 /// The DNS settings workers are told, and the flags not published.
@@ -1476,8 +1561,143 @@ mod tests {
         )
     }
 
-    /// F-250: nothing published yet and a top-level import (a migrated K3s
-    /// Corefile): the visible blocks decide, and a Warning Event on ConfigMap kube-system/coredns
+    /// F-250 (rc7 Astra RC7-09): server blocks a K3s-style Corefile imports
+    /// from `ConfigMap kube-system/coredns-custom` take part in the routing.
+    /// A more specific imported block shadowing the zone refuses it (the last
+    /// published domain is kept); with the ConfigMap absent, there is no
+    /// imported block and the zone is confirmed; once the import cannot be
+    /// followed (the directory is no longer mounted), the published domain
+    /// is kept.
+    #[tokio::test]
+    async fn term_reconcile_routes_through_imported_server_blocks() {
+        use rk_api_core::{ConfigMapVolumeSource, LocalObjectReference, Volume, VolumeMount};
+        use rk_client_api::{CreateOptions, DeleteOptions, Identity, UpdateOptions};
+        use rk_informer::ShutdownController;
+
+        use crate::node_config::NodeClusterConfig;
+
+        let (admin, scoped) = term_clients().await;
+        let actx = RequestContext::new(Identity::apiserver());
+        let mut cfg = ServerConfig::new("/var/lib/rustkube");
+        cfg.ha = Some(crate::config::HaClusterConfig::default());
+        cfg.disable_agent = true;
+        let ctl = ShutdownController::new();
+        let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
+        let opts = GetOptions::default();
+        let term = async |domain: &str| {
+            let mut c = cfg.clone();
+            domain.clone_into(&mut c.cluster_domain);
+            assert!(Box::pin(reconcile_for_term(scoped.clone(), c, ctl.signal())).await);
+            let cm = admin
+                .get_typed::<Kube<ConfigMap>>(&actx, ks(), crate::node_config::NAME, &opts)
+                .await
+                .unwrap();
+            NodeClusterConfig::from_data(&cm.0.data.unwrap_or_default()).unwrap()
+        };
+        assert_eq!(term("cluster.local").await.cluster_domain, "cluster.local");
+
+        // K3s layout: the Corefile imports /etc/coredns/custom/*.server, and
+        // the Deployment mounts the optional coredns-custom ConfigMap there.
+        let mut cm = admin
+            .get_typed::<Kube<ConfigMap>>(&actx, ks(), "coredns", &opts)
+            .await
+            .unwrap();
+        cm.0.data
+            .get_or_insert_with(Default::default)
+            .insert("Corefile".to_owned(), k3s_corefile("rk.test"));
+        admin
+            .update_typed(&actx, &cm, &UpdateOptions::default())
+            .await
+            .unwrap();
+        let mut dep = admin
+            .get_typed::<Kube<Deployment>>(&actx, ks(), "coredns", &opts)
+            .await
+            .unwrap();
+        let pod = &mut dep.0.spec.template.spec;
+        let mut vol = Volume::default();
+        "custom-config-volume".clone_into(&mut vol.name);
+        vol.volume_source.config_map = Some(Box::new(ConfigMapVolumeSource {
+            local_object_reference: LocalObjectReference {
+                name: IMPORT_CONFIG_MAP.to_owned(),
+            },
+            optional: Some(true),
+            ..ConfigMapVolumeSource::default()
+        }));
+        pod.volumes.push(vol);
+        let containers = pod.containers.get_or_insert_with(Vec::new);
+        containers[0].volume_mounts.push(VolumeMount {
+            name: "custom-config-volume".to_owned(),
+            mount_path: "/etc/coredns/custom".to_owned(),
+            read_only: true,
+            ..VolumeMount::default()
+        });
+        admin
+            .update_typed(&actx, &dep, &UpdateOptions::default())
+            .await
+            .unwrap();
+
+        // An imported, more specific block takes rk.test's lookups.
+        let mut custom = ConfigMap::default();
+        IMPORT_CONFIG_MAP.clone_into(&mut custom.metadata.name);
+        "kube-system".clone_into(&mut custom.metadata.namespace);
+        custom.data = Some(
+            [
+                ("a.server", "rk.test:53 {\n    forward . 8.8.8.8\n}\n"),
+                ("x.override", "log\n"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+        );
+        admin
+            .create_typed(&actx, &Kube::new(custom), &CreateOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            term("rk.test").await.cluster_domain,
+            "cluster.local",
+            "a zone shadowed by an imported block is refused; the last domain is kept"
+        );
+
+        // No coredns-custom: nothing imported, rk.test confirmed.
+        admin
+            .delete_typed::<Kube<ConfigMap>>(
+                &actx,
+                ks(),
+                IMPORT_CONFIG_MAP,
+                &DeleteOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            term("rk.test").await.cluster_domain,
+            "rk.test",
+            "an absent optional ConfigMap adds no block"
+        );
+
+        // The directory is no longer mounted: the import cannot be followed.
+        let mut dep = admin
+            .get_typed::<Kube<Deployment>>(&actx, ks(), "coredns", &opts)
+            .await
+            .unwrap();
+        for c in dep.0.spec.template.spec.containers.iter_mut().flatten() {
+            c.volume_mounts.retain(|m| m.name != "custom-config-volume");
+        }
+        admin
+            .update_typed(&actx, &dep, &UpdateOptions::default())
+            .await
+            .unwrap();
+        // The visible blocks would confirm in-addr.arpa only, never a change.
+        assert_eq!(
+            term("other.test").await.cluster_domain,
+            "rk.test",
+            "unchecked routing keeps the published domain"
+        );
+    }
+
+    /// F-250: nothing published yet and an import that cannot be followed
+    /// (the stock Deployment does not mount /etc/coredns/custom): the visible
+    /// blocks decide, and a Warning Event on ConfigMap kube-system/coredns
     /// says imported blocks were not checked.
     #[tokio::test]
     async fn first_publication_with_an_unfollowable_import_warns() {
