@@ -16,9 +16,13 @@
 #   mismatch as an Event, and pod -> API (Service and voter address) must still work over the underlay.
 # EXPECT=pass (default) needs every check PASS. EXPECT=fail is the negative control (a pre-fix binary). It
 # succeeds only when every precondition PASSES (VOTER_READY, WORKER_READY, POD_READY, WORKER_HOST_TO_POD) and
-# the graded check FAILS: APISERVER_POD_PROXY for match, POD_TO_API for mismatch. So a broken venue, image
-# pull or pod never reads as a red control.
-# Env: KIT (bin/rustkube + kubectl), RK_OVR_NET (as setup.sh), EXPECT, MODE.
+# the graded check FAILS: APISERVER_POD_PROXY for match, POD_TO_API for mismatch. GRADE_OVERRIDE=<check>
+# overrides it (GRADE_OVERRIDE=POD_TO_API in MODE=match: the control of slice 8, pod -> API with the
+# entries present). So a broken
+# venue, image pull or pod never reads as a red control.
+# MODE=match also checks that a deny-all-egress NetworkPolicy still blocks pod -> API over the overlay
+# (NETPOL_EGRESS_DENY: policy filters in the forward hook, before the masquerade chain's overlay accept).
+# Env: KIT (bin/rustkube + kubectl), RK_OVR_NET (as setup.sh), EXPECT, MODE, GRADE_OVERRIDE.
 # Output: $KIT/overlay-routed-report.txt ("CHECK <name> PASS|FAIL <detail>") and $KIT/logs/.
 set -uo pipefail
 KIT=${KIT:?set KIT to the kit directory}
@@ -30,6 +34,7 @@ case "$MODE" in
   mismatch) WVNI=4242; GRADE=POD_TO_API ;;
   *) echo "bad MODE $MODE"; exit 2 ;;
 esac
+GRADE=${GRADE_OVERRIDE:-$GRADE}
 B=$KIT/bin/rustkube
 REPORT=$KIT/overlay-routed-report.txt
 IMG_AG=registry.k8s.io/e2e-test-images/agnhost:2.52
@@ -47,6 +52,7 @@ finish() {
   mkdir -p "$KIT/logs"
   for M in rkV rkW; do
     on $M 'echo "== links"; ip -d link show; echo "== routes"; ip route show table all; echo "== rules"; ip rule; echo "== neigh"; ip neigh show; echo "== fdb"; bridge fdb show 2>/dev/null | grep -v permanent\ self\ master; sysctl net.ipv4.conf.all.rp_filter net.ipv4.conf.host0.rp_filter' > "$KIT/logs/$M-net.txt" 2>&1
+    on $M 'sudo -n nft list ruleset; echo "== conntrack"; sudo -n conntrack -L 2>/dev/null | grep -E "dport=(443|6443) " | head -n 40' > "$KIT/logs/$M-nft.txt" 2>&1
     for f in rk-server rk-agent rk-rt; do
       sudo test -f "/var/lib/machines/$M/var/log/$f.log" && sudo cat "/var/lib/machines/$M/var/log/$f.log" > "$KIT/logs/$M-$f.log"
     done
@@ -148,22 +154,35 @@ SVC=$(k get svc kubernetes -o jsonpath='{.spec.clusterIP}')
 # pod -> API without `kubectl exec` (that needs the API server -> kubelet stream path, which is not what
 # is graded here): a one-shot pod on rkw runs `agnhost connect` and its phase is the verdict.
 LAST_POD_TO=""
+# POD_NS: the namespace of the one-shot pod (default).
 pod_to() {
-  local n="api-$1-$RANDOM" i ph=""
-  k run "$n" --image=$IMG_AG --restart=Never --overrides='{"spec":{"nodeName":"rkw"}}' --command -- /agnhost connect --timeout=5s "$2" >/dev/null 2>&1 || { LAST_POD_TO="$2: create failed"; return 1; }
+  local n="api-$1-$RANDOM" i ph="" ns=${POD_NS:-default}
+  k -n "$ns" run "$n" --image=$IMG_AG --restart=Never --overrides='{"spec":{"nodeName":"rkw"}}' --command -- /agnhost connect --timeout=5s "$2" >/dev/null 2>&1 || { LAST_POD_TO="$2: create failed"; return 1; }
   for ((i = 0; i < 60; i++)); do
-    ph=$(k get pod "$n" -o jsonpath='{.status.phase}' 2>/dev/null)
+    ph=$(k -n "$ns" get pod "$n" -o jsonpath='{.status.phase}' 2>/dev/null)
     [ "$ph" = Succeeded ] || [ "$ph" = Failed ] && break
     sleep 2
   done
   LAST_POD_TO="$2: $ph"
-  k delete pod "$n" --wait=false >/dev/null 2>&1
+  k -n "$ns" delete pod "$n" --wait=false >/dev/null 2>&1
   [ "$ph" = Succeeded ]
 }
-pod_to_api() { pod_to svc "$SVC:443" && pod_to ep "$V:6443"; }
+# Both targets every time (the Service DNATs to the voter address; the address alone does not), each verdict
+# in API_PHASES; API_OK=1 only when both pods Succeeded.
+API_OK=0; API_PHASES=""
+pod_to_api() {
+  local a
+  API_OK=0
+  pod_to svc "$SVC:443"; a=$LAST_POD_TO
+  pod_to ep "$V:6443"
+  API_PHASES="$a; $LAST_POD_TO"
+  [ "${a##*: }" = Succeeded ] && [ "${LAST_POD_TO##*: }" = Succeeded ] && API_OK=1
+  [ "$API_OK" = 1 ]
+}
 tries() { local n=$1 i; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 3; done; return 1; }
+np_phases_failed() { [[ "$NP_PHASES" == *": Failed; "*": Failed" ]]; }
 tries 3 pod_to_api
-pass_if POD_TO_API "pods on rkw -> kubernetes Service $SVC:443 and $V:6443 (last: $LAST_POD_TO)" [ "${LAST_POD_TO##*: }" = Succeeded ]
+pass_if POD_TO_API "pods on rkw -> kubernetes Service $SVC:443 and $V:6443 ($API_PHASES; worker table 82: $(on rkW 'ip route show table 82' | tr '\n' ';'))" [ "$API_OK" = 1 ]
 proxy_ok() { [ "$(k get --raw /api/v1/namespaces/default/pods/agn:8080/proxy/hostname 2>/dev/null)" = agn ]; }
 if [ "$MODE" = mismatch ]; then finish; fi
 
@@ -173,6 +192,27 @@ pass_if APISERVER_POD_PROXY "pods/agn:8080/proxy/hostname -> $(k get --raw /api/
 OUT=$(on rkV "curl -sS -m 5 http://$PIP:8080/clientip" 2>&1)
 pass_if VOTER_HOST_TO_POD "rkV -> $PIP: $OUT (source must be $V)" [ "${OUT%%:*}" = "$V" ]
 [ "$EXPECT" = fail ] && finish
+
+step "a deny-all-egress NetworkPolicy still blocks pod -> API over the overlay"
+k create namespace npd >/dev/null
+k apply -f - >/dev/null <<'NP'
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: deny-egress, namespace: npd}
+spec: {podSelector: {}, policyTypes: [Egress]}
+NP
+waitfor 60 k -n npd get serviceaccount default
+sleep 10 # the worker's policy sync
+NP_PHASES=""
+np_denied() {
+  local a
+  POD_NS=npd pod_to svc "$SVC:443"; a=$LAST_POD_TO
+  POD_NS=npd pod_to ep "$V:6443"
+  NP_PHASES="$a; $LAST_POD_TO"
+  [ "${a##*: }" = Failed ] && [ "${LAST_POD_TO##*: }" = Failed ]
+}
+np_denied
+pass_if NETPOL_EGRESS_DENY "pods in npd (deny-all egress) on rkw -> $SVC:443 and $V:6443 must fail: $NP_PHASES" np_phases_failed
 
 step "withdrawal: the voter's overlay breaks at runtime"
 break_dev() { on rkV "sudo -n bash -c 'ip link del rk.vxlan 2>/dev/null; ip link add rk.vxlan type dummy'"; }
@@ -187,7 +227,7 @@ pass_if WORKER_ENTRIES_REMOVED "rkW table 82: [$(on rkW 'ip route show table 82'
 waitfor 60 event_has "advertises no VXLAN overlay"
 pass_if WORKER_WITHDRAW_EVENT "$(events | grep -F "advertises no VXLAN" | head -1)" event_has "advertises no VXLAN overlay"
 tries 3 pod_to_api
-pass_if POD_TO_API_WITHDRAWN "pods on rkw -> $SVC:443 and $V:6443 over the underlay (last: $LAST_POD_TO)" [ "${LAST_POD_TO##*: }" = Succeeded ]
+pass_if POD_TO_API_WITHDRAWN "pods on rkw -> $SVC:443 and $V:6443 over the underlay ($API_PHASES)" [ "$API_OK" = 1 ]
 
 step "re-advertised: the device is back"
 on rkV "sudo -n ip link del rk.vxlan"
@@ -198,5 +238,5 @@ pass_if WORKER_ENTRIES_BACK "rkW table 82: [$(on rkW 'ip route show table 82' | 
 waitfor 60 proxy_ok
 pass_if APISERVER_POD_PROXY_BACK "pods/agn:8080/proxy/hostname" proxy_ok
 tries 3 pod_to_api
-pass_if POD_TO_API_BACK "pods on rkw -> $SVC:443 and $V:6443 over the overlay (last: $LAST_POD_TO)" [ "${LAST_POD_TO##*: }" = Succeeded ]
+pass_if POD_TO_API_BACK "pods on rkw -> $SVC:443 and $V:6443 over the overlay ($API_PHASES)" [ "$API_OK" = 1 ]
 finish
