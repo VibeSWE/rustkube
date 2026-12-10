@@ -4415,6 +4415,9 @@ where
         let r = v.resources.iter().find(|r| r.resource == gvr.resource)?;
         Some(r.subresources.iter().any(|s| s.name == "scale"))
     }));
+    // The tokens controller signs legacy Secret tokens with the server's
+    // own ServiceAccount key (skipped without one).
+    let sa_token_issuer = pipeline.token_issuer().cloned();
     registry.set_discovery_source(Arc::new(move || {
         let pipeline = Arc::clone(&pipeline);
         Box::pin(async move { served_deletable_resources(&pipeline).await })
@@ -4470,6 +4473,7 @@ where
         gc_ignored_resources: rk_controller_manager::default_ignored_resources(),
         node_lifecycle: node_lifecycle_config(config),
         hpa_metrics,
+        sa_token_issuer,
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)

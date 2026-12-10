@@ -1028,6 +1028,13 @@ impl<S: KvStore> ApiPipeline<S> {
         self
     }
 
+    /// The ServiceAccount token signer set by [`Self::with_token_issuer`]
+    /// (the tokens controller signs legacy Secret tokens with it).
+    #[must_use]
+    pub fn token_issuer(&self) -> Option<&Arc<rk_authn::ServiceAccountTokenAuthenticator>> {
+        self.token_issuer.as_ref()
+    }
+
     /// Configures the full [`rk_authn::AuthenticatorChain`] used by
     /// `authentication.k8s.io/v1` `TokenReview` so ServiceAccount JWTs and
     /// bootstrap/static bearer tokens authenticate identically to the HTTPS

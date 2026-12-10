@@ -1,0 +1,280 @@
+//! End-to-end tests for the ServiceAccount token controller
+//! ([`rk_controller_manager::satoken`]) inside [`ControllerManager`]
+//! against [`FakeServer`].
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rk_api_core::{Secret, ServiceAccount};
+use rk_api_meta::ObjectMeta;
+use rk_authn::{
+    BoundObjectKind, BoundObjectRecord, FixedClock, InMemoryBoundObjectStore,
+    SECRET_TYPE_SERVICE_ACCOUNT_TOKEN, ServiceAccountTokenAuthenticator, SigningKey,
+    SigningKeyRing,
+};
+use rk_controller_manager::satoken::{
+    DATA_CA_CRT, DATA_NAMESPACE, DATA_TOKEN, SA_NAME_ANNOTATION, SA_UID_ANNOTATION,
+};
+use rk_controller_manager::{ControllerManagerConfig, ControllerName};
+
+use crate::fake::FakeServer;
+use crate::{PEM, base_config, consistently, eventually, make_ns, start, stop};
+
+const NS: &str = "tok";
+
+fn issuer() -> Arc<ServiceAccountTokenAuthenticator> {
+    Arc::new(
+        ServiceAccountTokenAuthenticator::new(
+            "https://kubernetes.default.svc",
+            Arc::new(SigningKeyRing::new(SigningKey::generate().unwrap())),
+        )
+        .unwrap(),
+    )
+}
+
+fn config(issuer: &Arc<ServiceAccountTokenAuthenticator>) -> ControllerManagerConfig {
+    ControllerManagerConfig {
+        sa_token_issuer: Some(Arc::clone(issuer)),
+        ..base_config(&[ControllerName::ServiceAccountToken])
+    }
+}
+
+fn meta(name: &str) -> ObjectMeta {
+    ObjectMeta {
+        name: name.to_owned(),
+        namespace: NS.to_owned(),
+        ..ObjectMeta::default()
+    }
+}
+
+fn token_secret(name: &str, ann: &[(&str, &str)]) -> Secret {
+    let mut s = Secret {
+        metadata: meta(name),
+        type_: SECRET_TYPE_SERVICE_ACCOUNT_TOKEN.to_owned(),
+        ..Secret::default()
+    };
+    s.metadata.annotations = Some(
+        ann.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    );
+    s
+}
+
+fn data(s: &Secret, key: &str) -> Vec<u8> {
+    s.data
+        .as_ref()
+        .and_then(|d| d.get(key).cloned().flatten())
+        .unwrap_or_default()
+}
+
+fn secret(server: &FakeServer, name: &str) -> Option<Secret> {
+    server.get::<Secret>(NS, name)
+}
+
+/// Upstream `TestTokenCreation` "new serviceaccount token secret": token,
+/// `ca.crt` and `namespace` are filled in, the UID is recorded, and the
+/// token authenticates as the ServiceAccount against the live objects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_secret_is_populated_with_a_verifiable_legacy_token() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    let sa = server
+        .create_obj(ServiceAccount {
+            metadata: meta("builder"),
+            ..ServiceAccount::default()
+        })
+        .await;
+    server
+        .create_obj(token_secret(
+            "builder-token",
+            &[(SA_NAME_ANNOTATION, "builder")],
+        ))
+        .await;
+    let iss = issuer();
+    let h = start(&server, config(&iss)).await;
+    eventually(&server, NS, "token filled", || {
+        secret(&server, "builder-token").is_some_and(|s| !data(&s, DATA_TOKEN).is_empty())
+    })
+    .await;
+    let s = secret(&server, "builder-token").unwrap();
+    assert_eq!(data(&s, DATA_CA_CRT), PEM.as_bytes());
+    assert_eq!(data(&s, DATA_NAMESPACE), NS.as_bytes());
+    assert_eq!(
+        s.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(SA_UID_ANNOTATION)),
+        Some(&sa.metadata.uid)
+    );
+    let token = String::from_utf8(data(&s, DATA_TOKEN)).unwrap();
+    let live = InMemoryBoundObjectStore::new();
+    live.insert(
+        BoundObjectKind::ServiceAccount,
+        NS,
+        "builder",
+        &sa.metadata.uid,
+    );
+    let mut rec = BoundObjectRecord::new(s.metadata.uid.clone());
+    rec.secret_type = Some(s.type_.clone());
+    rec.secret_token = Some(token.clone().into_bytes());
+    live.insert_record(BoundObjectKind::Secret, NS, "builder-token", rec);
+    let v = iss
+        .verify_token(&token, &[], &live, &FixedClock::new(1))
+        .unwrap();
+    assert_eq!(v.identity.username, "system:serviceaccount:tok:builder");
+    stop(h).await;
+}
+
+/// Upstream `deleteToken`: a token Secret whose ServiceAccount is gone (or
+/// was recreated with another UID) is deleted; deleting a ServiceAccount
+/// deletes its token Secrets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_secrets_follow_their_service_account() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    server
+        .create_obj(ServiceAccount {
+            metadata: meta("builder"),
+            ..ServiceAccount::default()
+        })
+        .await;
+    server
+        .create_obj(token_secret(
+            "builder-token",
+            &[(SA_NAME_ANNOTATION, "builder")],
+        ))
+        .await;
+    server
+        .create_obj(token_secret(
+            "ghost-token",
+            &[(SA_NAME_ANNOTATION, "ghost")],
+        ))
+        .await;
+    server
+        .create_obj(token_secret(
+            "stale-token",
+            &[
+                (SA_NAME_ANNOTATION, "builder"),
+                (SA_UID_ANNOTATION, "old-uid"),
+            ],
+        ))
+        .await;
+    let iss = issuer();
+    let h = start(&server, config(&iss)).await;
+    eventually(&server, NS, "orphaned token secrets deleted", || {
+        secret(&server, "ghost-token").is_none() && secret(&server, "stale-token").is_none()
+    })
+    .await;
+    eventually(&server, NS, "live token filled", || {
+        secret(&server, "builder-token").is_some_and(|s| !data(&s, DATA_TOKEN).is_empty())
+    })
+    .await;
+    server
+        .delete_obj::<ServiceAccount>(NS, "builder", None)
+        .await
+        .unwrap();
+    eventually(&server, NS, "token secret of deleted SA removed", || {
+        secret(&server, "builder-token").is_none()
+    })
+    .await;
+    stop(h).await;
+}
+
+/// A token already present is never replaced; Secrets of other types or
+/// without the ServiceAccount annotation are never touched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn existing_tokens_and_unmanaged_secrets_are_left_alone() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    server
+        .create_obj(ServiceAccount {
+            metadata: meta("builder"),
+            ..ServiceAccount::default()
+        })
+        .await;
+    let mut kept = token_secret("kept-token", &[(SA_NAME_ANNOTATION, "builder")]);
+    kept.data = Some(BTreeMap::from([
+        (DATA_TOKEN.to_owned(), Some(b"pre-existing".to_vec())),
+        (DATA_NAMESPACE.to_owned(), Some(NS.as_bytes().to_vec())),
+        (DATA_CA_CRT.to_owned(), Some(PEM.as_bytes().to_vec())),
+    ]));
+    let kept = server.create_obj(kept).await;
+    let mut opaque = token_secret("opaque", &[(SA_NAME_ANNOTATION, "ghost")]);
+    opaque.type_ = "Opaque".to_owned();
+    let opaque = server.create_obj(opaque).await;
+    let bare = server.create_obj(token_secret("bare", &[])).await;
+    let iss = issuer();
+    let h = start(&server, config(&iss)).await;
+    consistently("no writes", Duration::from_millis(500), || {
+        [&kept, &opaque, &bare].iter().all(|s| {
+            secret(&server, &s.metadata.name)
+                .is_some_and(|now| now.metadata.resource_version == s.metadata.resource_version)
+        })
+    })
+    .await;
+    stop(h).await;
+}
+
+/// Upstream `LegacyServiceAccountTokenNoAutoGeneration` (GA since v1.27,
+/// locked on): the controller never creates a token Secret for a
+/// ServiceAccount, whether the account predates the controller or is created
+/// while it runs. It only fills Secrets a user created. The final fill proves
+/// the controller was live for the whole quiet window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_accounts_never_get_an_auto_generated_token_secret() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    server
+        .create_obj(ServiceAccount {
+            metadata: meta("before"),
+            ..ServiceAccount::default()
+        })
+        .await;
+    let iss = issuer();
+    let h = start(&server, config(&iss)).await;
+    server
+        .create_obj(ServiceAccount {
+            metadata: meta("after"),
+            ..ServiceAccount::default()
+        })
+        .await;
+    consistently("no secret generated", Duration::from_millis(1500), || {
+        server.list::<Secret>(Some(NS)).is_empty()
+    })
+    .await;
+    server
+        .create_obj(token_secret(
+            "after-token",
+            &[(SA_NAME_ANNOTATION, "after")],
+        ))
+        .await;
+    eventually(&server, NS, "user-created token secret filled", || {
+        secret(&server, "after-token").is_some_and(|s| !data(&s, DATA_TOKEN).is_empty())
+    })
+    .await;
+    assert_eq!(server.list::<Secret>(Some(NS)).len(), 1);
+    stop(h).await;
+}
+
+/// Without a signer the controller does not run, even when named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn controller_needs_the_signer() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    server
+        .create_obj(token_secret(
+            "ghost-token",
+            &[(SA_NAME_ANNOTATION, "ghost")],
+        ))
+        .await;
+    let h = start(&server, base_config(&[ControllerName::ServiceAccountToken])).await;
+    consistently(
+        "no signer: nothing deleted",
+        Duration::from_millis(400),
+        || secret(&server, "ghost-token").is_some(),
+    )
+    .await;
+    stop(h).await;
+}

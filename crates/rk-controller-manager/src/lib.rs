@@ -94,6 +94,7 @@ pub mod resource;
 pub mod resourceclaim;
 pub mod resourcequota;
 pub mod rootca;
+pub mod satoken;
 pub mod serviceaccount;
 pub mod shadow;
 pub mod sink;

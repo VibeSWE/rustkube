@@ -32,6 +32,7 @@ mod regress_r8;
 mod regress_r9;
 mod regress_rest_r6;
 mod resourceclaim;
+mod satoken;
 mod shadow;
 mod storage;
 mod storageversionmigrator;

@@ -1309,7 +1309,13 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
 ///   in-tree volumes) as the controller manager: it reads claims and PVs and
 ///   updates claims, all already granted by
 ///   [`controller_manager_cluster_role`], so no RBAC migration row.
-pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 10] = [
+/// * `ServiceAccountToken`: fills and cleans up legacy ServiceAccount token
+///   Secrets as the controller manager (upstream runs it with the
+///   kube-controller-manager's own credentials, not a per-controller
+///   ServiceAccount). [`controller_manager_cluster_role`] already grants
+///   `get list watch update delete` on `secrets` and `get` on
+///   `serviceaccounts`, so no RBAC migration row.
+pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
     rk_controller_manager::ControllerName::CronJob,
     rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
     rk_controller_manager::ControllerName::ResourceQuota,
@@ -1320,6 +1326,7 @@ pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 10] = [
     rk_controller_manager::ControllerName::EphemeralVolume,
     rk_controller_manager::ControllerName::ClusterRoleAggregation,
     rk_controller_manager::ControllerName::PersistentVolumeExpander,
+    rk_controller_manager::ControllerName::ServiceAccountToken,
 ];
 
 /// Returns the additive `ClusterRole` of [`REST_CONTROLLERS`] (bound to the
@@ -4079,6 +4086,29 @@ mod tests {
         assert!(
             REST_CONTROLLERS
                 .contains(&rk_controller_manager::ControllerName::PersistentVolumeExpander)
+        );
+    }
+
+    /// The tokens controller runs as `system:rk-controller-manager`
+    /// (upstream: the controller manager's own client): every request it
+    /// makes is already granted, so it needs no RBAC migration row.
+    #[test]
+    fn controller_manager_role_covers_sa_token_controller() {
+        let role = controller_manager_cluster_role();
+        for (r, verb) in [
+            ("secrets", "list"),
+            ("secrets", "watch"),
+            ("secrets", "get"),
+            ("secrets", "update"),
+            ("secrets", "delete"),
+            ("serviceaccounts", "list"),
+            ("serviceaccounts", "watch"),
+            ("serviceaccounts", "get"),
+        ] {
+            assert!(role_allows(&role, "", r, verb), "{verb} {r}");
+        }
+        assert!(
+            REST_CONTROLLERS.contains(&rk_controller_manager::ControllerName::ServiceAccountToken)
         );
     }
 

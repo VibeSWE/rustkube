@@ -65,6 +65,7 @@ use rk_api_policy::PodDisruptionBudget;
 use rk_api_rbac::ClusterRole;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_api_storagemigration::StorageVersionMigration;
+use rk_authn::ServiceAccountTokenAuthenticator;
 use rk_client_api::{
     CreateOptions, GroupVersionResource, Identity, NamespaceScope, PatchBody, PatchOptions,
     RequestContext, ResourceObject, RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
@@ -103,6 +104,7 @@ use crate::resource::{ApiKind, Kube};
 use crate::resourceclaim::{ResourceClaimController, ResourceClaimInformers};
 use crate::resourcequota::{QuotaInformers, ResourceQuotaController};
 use crate::rootca::RootCaPublisher;
+use crate::satoken::ServiceAccountTokenController;
 use crate::serviceaccount::ServiceAccountController;
 use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
 use crate::storage::{
@@ -147,7 +149,9 @@ use crate::workloads::{
 /// [`crate::storageversionmigrator`]), `pod-garbage-collector`
 /// (`rk-controllers-rest`, [`crate::podgc`]), `ephemeral-volume`
 /// (`rk-controllers-rest`, [`crate::ephemeral`]), `clusterrole-aggregation`
-/// (`rk-controllers-rest`, [`crate::clusterroleaggregation`]).
+/// (`rk-controllers-rest`, [`crate::clusterroleaggregation`]),
+/// `serviceaccount-token` (`rk-controllers-rest`, [`crate::satoken`]; needs
+/// the server's signing key, [`ControllerManagerConfig::sa_token_issuer`]).
 ///
 /// **Covered inside another controller here:**
 /// * `ttl-after-finished` — the `job` controller deletes finished Jobs
@@ -161,8 +165,8 @@ use crate::workloads::{
 ///
 /// **Not implemented (owned by this node, `rk-controllers-rest`; still to
 /// do):** `ttl` (node TTL annotation),
-/// `serviceaccount-token` and `legacy-serviceaccount-token-cleaner`
-/// (legacy Secret-based tokens), `validatingadmissionpolicy-status`,
+/// `legacy-serviceaccount-token-cleaner` (legacy Secret-based tokens),
+/// `validatingadmissionpolicy-status`,
 /// `service-cidr`, and the `kubernetes.io/kube-apiserver-client` CSR
 /// signer. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
 /// CSRs: upstream v1 validation rejects new `legacy-unknown` requests and
@@ -255,11 +259,15 @@ pub enum ControllerName {
     /// resizer; [`crate::storage::expand`]). Watches only `core/v1` claims,
     /// so unlike the Track 09 storage controllers it is on by default.
     PersistentVolumeExpander,
+    /// `serviceaccount-token` (populates legacy ServiceAccount token
+    /// Secrets; [`crate::satoken`]). Runs only when the embedding server
+    /// passes [`ControllerManagerConfig::sa_token_issuer`].
+    ServiceAccountToken,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -289,6 +297,7 @@ impl ControllerName {
         Self::EphemeralVolume,
         Self::ClusterRoleAggregation,
         Self::PersistentVolumeExpander,
+        Self::ServiceAccountToken,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -296,7 +305,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 22] = [
+    pub const DEFAULT: [Self; 23] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -319,6 +328,7 @@ impl ControllerName {
         Self::EphemeralVolume,
         Self::ClusterRoleAggregation,
         Self::PersistentVolumeExpander,
+        Self::ServiceAccountToken,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -367,6 +377,7 @@ impl ControllerName {
             Self::EphemeralVolume => crate::ephemeral::CONTROLLER_NAME,
             Self::ClusterRoleAggregation => crate::clusterroleaggregation::CONTROLLER_NAME,
             Self::PersistentVolumeExpander => crate::storage::expand::CONTROLLER_NAME,
+            Self::ServiceAccountToken => crate::satoken::CONTROLLER_NAME,
         }
     }
 
@@ -450,6 +461,10 @@ pub struct ControllerManagerConfig {
     /// Pod GC: `--terminated-pod-gc-threshold` and its pass / quarantine
     /// periods.
     pub pod_gc: PodGcConfig,
+    /// ServiceAccount token controller: the ServiceAccount token signer
+    /// (the controller is skipped when `None`; key material the manager's
+    /// own flags never carry). `ca.crt` comes from [`Self::root_ca_pem`].
+    pub sa_token_issuer: Option<Arc<ServiceAccountTokenAuthenticator>>,
 }
 
 /// Default [`ControllerManagerConfig::lease_shutdown_grace`].
@@ -478,6 +493,7 @@ impl Default for ControllerManagerConfig {
             pdb_deletion_timeout: DEFAULT_DELETION_TIMEOUT,
             hpa_metrics: None,
             pod_gc: PodGcConfig::default(),
+            sa_token_issuer: None,
         }
     }
 }
@@ -722,6 +738,7 @@ impl ControllerManagerConfig {
     pub fn is_enabled(&self, name: ControllerName) -> bool {
         self.controllers.contains(&name)
             && (name != ControllerName::RootCaPublisher || self.root_ca_pem.is_some())
+            && (name != ControllerName::ServiceAccountToken || self.sa_token_issuer.is_some())
     }
 }
 
@@ -1305,6 +1322,21 @@ where
                         .ok_or_else(|| missing_informer(name))?;
                     let r = ClusterRoleAggregationController::new(ctrl_ctx, roles);
                     entry(name, r.into_controller(config, roles)?)
+                }
+                ControllerName::ServiceAccountToken => {
+                    let issuer = cfg
+                        .sa_token_issuer
+                        .clone()
+                        .ok_or_else(|| missing_informer(name))?;
+                    let ca = cfg.root_ca_pem.clone().unwrap_or_default().into_bytes();
+                    let r = ServiceAccountTokenController::new(
+                        ctrl_ctx,
+                        &inf.secrets,
+                        &inf.sas,
+                        issuer,
+                        ca,
+                    );
+                    entry(name, r.into_controller(config, &inf.secrets, &inf.sas)?)
                 }
                 storage => build_storage(storage, &ctrl_ctx, config, inf, cfg)?,
             };
