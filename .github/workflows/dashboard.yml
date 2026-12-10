@@ -1,0 +1,76 @@
+# Dashboard: publish a static status page to GitHub Pages.
+#
+# tools/dashboard/collect.py snapshots the latest runs of every tracked
+# workflow (authenticated with GITHUB_TOKEN, so no browser rate limits) and
+# the conformance-status branch's status.json; dashboard/index.html renders it.
+#
+# Triggers: when a tracked workflow completes (workflow_run), every 30 min as a
+# fallback, on dashboard changes, or manually.
+#
+# One-time repository setting: Settings -> Pages -> Build and deployment ->
+# Source: GitHub Actions.
+name: Dashboard
+
+on:
+  workflow_run:
+    workflows:
+      - CI
+      - Conformance (two-node)
+      - Conformance smoke (PR, 2 slices, opt-in)
+      - Extended e2e (two-node, vs upstream)
+      - HA (three voters)
+      - Portability
+      - Upgrade + migration
+      - Supply chain
+      - Fuzz
+      - Load test
+      - Coverage
+    types: [completed]
+  schedule:
+    - cron: "*/30 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - "dashboard/**"
+      - "tools/dashboard/**"
+      - ".github/workflows/dashboard.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  actions: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Collect and deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Collect latest runs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/dashboard/collect.py --repo "$GITHUB_REPOSITORY" --out dashboard/data.json
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload dashboard
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dashboard
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

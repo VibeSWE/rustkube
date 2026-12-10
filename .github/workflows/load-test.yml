@@ -1,0 +1,80 @@
+# Load test: one single-voter RustKube server on loopback under a closed-loop
+# mixed ConfigMap workload (create/get/update/list/delete) from N threads.
+# Reports throughput, error rate and per-verb latency percentiles.
+# Iteration evidence only: never an RC gate.
+name: Load test
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: "Seconds of load"
+        type: string
+        default: "60"
+      concurrency:
+        description: "Worker threads"
+        type: string
+        default: "8"
+      max_p99_ms:
+        description: "Fail above this worst per-verb p99 (ms; 0 disables)"
+        type: string
+        default: "0"
+  schedule:
+    - cron: "0 9 * * 1"   # Monday 09:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: load-test-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  load:
+    name: API load (${{ inputs.concurrency || '8' }} workers)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build rustkube
+        id: build
+        uses: ./.github/actions/build-rustkube
+        with:
+          profile: gate
+          cache-key: load-test
+
+      - name: Run load test
+        run: |
+          set -euo pipefail
+          tools/load-test/run.sh \
+            --bin-dir "${{ steps.build.outputs.bin-dir }}" \
+            --duration "${{ inputs.duration || '60' }}" \
+            --concurrency "${{ inputs.concurrency || '8' }}" \
+            --max-p99-ms "${{ inputs.max_p99_ms || '0' }}" \
+            --report-out load-report.json | tee load-report.txt
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Load test"
+            echo '```json'
+            cat load-report.json 2>/dev/null || cat load-report.txt 2>/dev/null || echo "no report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-report-${{ github.sha }}
+          path: |
+            load-report.json
+            load-report.txt
+          if-no-files-found: ignore
+          retention-days: 14

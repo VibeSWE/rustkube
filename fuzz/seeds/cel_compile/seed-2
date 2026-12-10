@@ -1,0 +1,3 @@
+self.foo.bar[0].baz
+oldSelf.spec.replicas != self.spec.replicas
+duration("1h") < duration("2h")
