@@ -103,7 +103,7 @@ async fn start_gate_case(
 async fn default_worker_gates_its_node_pod_cidr_not_the_published_pool() {
     let dir = test_dir("netpol-gate");
     let (server, admin, nft, agent) =
-        start_gate_case(&dir, "10.77.0.0/16", None, "node-gate").await;
+        Box::pin(start_gate_case(&dir, "10.77.0.0/16", None, "node-gate")).await;
     let pod_cidr = eventually("node-gate podCIDR assigned", WAIT, || async {
         let n: Kube<Node> = get(&admin, None, "node-gate").await.ok()?;
         Some(n.0.spec.pod_cidr).filter(|c| !c.is_empty())
@@ -134,8 +134,13 @@ async fn default_worker_gates_its_node_pod_cidr_not_the_published_pool() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn default_worker_without_a_pod_range_holds_pods_naming_the_fix() {
     let dir = test_dir("netpol-gate-held");
-    let (server, admin, nft, agent) =
-        start_gate_case(&dir, "10.78.0.0/24", Some(24), "node-nogate").await;
+    let (server, admin, nft, agent) = Box::pin(start_gate_case(
+        &dir,
+        "10.78.0.0/24",
+        Some(24),
+        "node-nogate",
+    ))
+    .await;
     for fix in ["--pod-cidr", "--cluster-cidr", "--network-policy=off"] {
         assert!(NETPOL_GATE_HELD_MESSAGE.contains(fix), "{fix}");
     }
