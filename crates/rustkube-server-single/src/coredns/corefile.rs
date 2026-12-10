@@ -8,10 +8,20 @@
 //! (`kubernetes.default.svc.<zone>`) is routed to a block whose `kubernetes`
 //! plugin answers it under that zone ([`Corefile::served_zones`]).
 //!
-//! A top-level `import` can add server blocks this text does not show
-//! (K3s's stock Corefile has `import /etc/coredns/custom/*.server`): its
-//! arguments are recorded ([`Corefile::imports`]) and the caller treats the
-//! routing as unchecked.
+//! A top-level `import` can add server blocks this text does not show. K3s's
+//! stock Corefile has `import /etc/coredns/custom/*.server`, fed by the
+//! optional ConfigMap `kube-system/coredns-custom` that its CoreDNS
+//! Deployment mounts at that directory. [`ImportSource::resolve`] maps such
+//! an import through the Deployment's volume mounts to a ConfigMap. The
+//! matching keys ([`ImportSource::files`]) are parsed and their blocks join
+//! the routing ([`Corefile::extend`]); an absent optional ConfigMap adds
+//! none. An import this cannot follow leaves the routing unchecked (the
+//! caller's `Err` reasons):
+//! * a path no ConfigMap volume mounts exactly;
+//! * a pattern beyond one `*`;
+//! * a snippet;
+//! * a nested import;
+//! * an unreadable ConfigMap.
 //!
 //! Duplicate zones ([`Corefile::duplicate_zone`]) leave it unchecked too:
 //! CoreDNS refuses such a Corefile and keeps serving its previous one.
@@ -20,6 +30,10 @@
 //! routed block before `kubernetes` (`hosts` without `fallthrough`,
 //! `template`, `rewrite`). A construct not understood here (an unusual key)
 //! only drops zones, so it can leave a flag unconfirmed, never confirm one.
+
+use std::collections::BTreeMap;
+
+use rk_api_core::PodSpec;
 
 /// A server block that receives pods' queries (port 53, plain DNS).
 #[derive(Debug)]
@@ -37,6 +51,8 @@ pub(super) struct Corefile {
     blocks: Vec<Block>,
     /// The arguments of each top-level `import`.
     imports: Vec<String>,
+    /// The snippet names `(name)` defined here.
+    snippets: Vec<String>,
 }
 
 /// Parses `corefile`; `None` on unbalanced braces.
@@ -53,6 +69,11 @@ pub(super) fn parse(corefile: &str) -> Option<Corefile> {
             match w {
                 "{" => {
                     if depth == 0 {
+                        cf.snippets.extend(keys.iter().filter_map(|k| {
+                            k.strip_prefix('(')
+                                .and_then(|k| k.strip_suffix(')'))
+                                .map(str::to_owned)
+                        }));
                         let zones = keys.drain(..).filter_map(|k| block_zone(&k)).collect();
                         block = Some(Block {
                             zones,
@@ -102,6 +123,12 @@ impl Corefile {
     /// The arguments of the top-level `import`s.
     pub(super) fn imports(&self) -> &[String] {
         &self.imports
+    }
+
+    /// Adds the server blocks of an imported file (its own imports are the
+    /// caller's to refuse).
+    pub(super) fn extend(&mut self, imported: Self) {
+        self.blocks.extend(imported.blocks);
     }
 
     /// A zone two server blocks both claim, if any.
@@ -234,6 +261,144 @@ fn unquoted(line: &str) -> String {
     out
 }
 
+/// The ConfigMap one top-level `import` reads its files from, through the
+/// CoreDNS pod's volume mounts.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct ImportSource {
+    /// The ConfigMap (in the Deployment's namespace).
+    pub(super) config_map: String,
+    /// `configMap.optional`: an absent ConfigMap mounts an empty directory.
+    pub(super) optional: bool,
+    /// `configMap.items` as `(key, path)`; empty: every key, as its name.
+    items: Vec<(String, String)>,
+    /// The file-name pattern: `(prefix, Some(suffix))` for `prefix*suffix`,
+    /// `(name, None)` for an exact name.
+    pattern: (String, Option<String>),
+}
+
+impl ImportSource {
+    /// Where `import <arg>` reads from in a pod of `pod`.
+    ///
+    /// # Errors
+    /// Why it cannot be told (the routing is then unchecked).
+    pub(super) fn resolve(arg: &str, cf: &Corefile, pod: &PodSpec) -> Result<Self, String> {
+        if cf.snippets.iter().any(|s| s == arg) {
+            return Err(format!("import {arg} pastes a snippet"));
+        }
+        let Some((dir, file)) = arg.strip_prefix('/').and_then(|a| a.rsplit_once('/')) else {
+            return Err(format!("import {arg} is not an absolute file path"));
+        };
+        let meta = |s: &str| s.contains(['*', '?', '[', '\\']);
+        let pattern = match file.split_once('*') {
+            _ if file.is_empty() || file == "*" || meta(dir) => None,
+            Some((pre, suf)) if !meta(pre) && !meta(suf) => {
+                Some((pre.to_owned(), Some(suf.to_owned())))
+            }
+            Some(_) => None,
+            None if !meta(file) => Some((file.to_owned(), None)),
+            None => None,
+        };
+        let Some(pattern) = pattern else {
+            return Err(format!(
+                "import {arg}: only one `*` in the file name is followed"
+            ));
+        };
+        let dir = format!("/{dir}");
+        let mut volumes: Vec<&str> = Vec::new();
+        for m in pod
+            .containers
+            .iter()
+            .flatten()
+            .flat_map(|c| &c.volume_mounts)
+        {
+            if m.mount_path.trim_end_matches('/') != dir {
+                continue;
+            }
+            if !m.sub_path.is_empty() || !m.sub_path_expr.is_empty() {
+                return Err(format!("{dir} is mounted from a subPath"));
+            }
+            if !volumes.contains(&m.name.as_str()) {
+                volumes.push(&m.name);
+            }
+        }
+        let [volume] = volumes.as_slice() else {
+            return Err(format!(
+                "{dir} (import {arg}) is not mounted from exactly one volume in the CoreDNS pod"
+            ));
+        };
+        let Some(cm) = pod
+            .volumes
+            .iter()
+            .find(|v| v.name == *volume)
+            .and_then(|v| v.volume_source.config_map.as_deref())
+        else {
+            return Err(format!("{dir} (import {arg}) is not a ConfigMap volume"));
+        };
+        Ok(Self {
+            config_map: cm.local_object_reference.name.clone(),
+            optional: cm.optional == Some(true),
+            items: cm
+                .items
+                .iter()
+                .map(|i| (i.key.clone(), i.path.clone()))
+                .collect(),
+            pattern,
+        })
+    }
+
+    /// The `(file, contents)` the import reads from ConfigMap data `data` /
+    /// `binary`, in glob (name) order.
+    ///
+    /// # Errors
+    /// A matching file whose contents cannot be read as text.
+    pub(super) fn files<'a>(
+        &self,
+        data: &'a BTreeMap<String, String>,
+        binary: &BTreeMap<String, Option<Vec<u8>>>,
+    ) -> Result<Vec<(String, &'a str)>, String> {
+        let entries: Vec<(&str, &str)> = if self.items.is_empty() {
+            data.keys()
+                .chain(binary.keys())
+                .map(|k| (k.as_str(), k.as_str()))
+                .collect()
+        } else {
+            self.items
+                .iter()
+                .map(|(k, p)| (k.as_str(), p.as_str()))
+                .collect()
+        };
+        let mut out = Vec::new();
+        for (key, path) in entries {
+            if !self.matches(path) {
+                continue;
+            }
+            let Some(text) = data.get(key) else {
+                return Err(format!(
+                    "ConfigMap {} key {key} is not text data",
+                    self.config_map
+                ));
+            };
+            out.push((path.to_owned(), text.as_str()));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
+    }
+
+    /// `true` when file `name` (relative to the mount) matches the pattern;
+    /// `*` never crosses a `/`.
+    fn matches(&self, name: &str) -> bool {
+        match &self.pattern {
+            (exact, None) => name == exact,
+            (pre, Some(suf)) => {
+                !name.contains('/')
+                    && name.len() >= pre.len() + suf.len()
+                    && name.starts_with(pre.as_str())
+                    && name.ends_with(suf.as_str())
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn top_level_imports_are_recorded() {
+    fn top_level_imports_and_snippets_are_recorded() {
         let k3s = ".:53 {\n    kubernetes cluster.local in-addr.arpa ip6.arpa {\n      pods insecure\n    }\n\
                    hosts /etc/coredns/NodeHosts {\n      fallthrough\n    }\n\
                    import /etc/coredns/custom/*.override\n}\nimport /etc/coredns/custom/*.server\n";
@@ -294,6 +459,157 @@ mod tests {
         let snip = "(common) {\n  kubernetes rk.test\n}\nimport common\n";
         let cf = parse(snip).unwrap();
         assert_eq!(cf.imports(), &["common".to_owned()][..]);
+        assert_eq!(cf.snippets, ["common".to_owned()]);
         assert!(cf.served_zones().is_empty(), "a snippet is no server block");
+    }
+
+    fn pod(
+        mounts: &[(&str, &str, &str)],
+        volumes: &[(&str, &str, bool, &[(&str, &str)])],
+    ) -> PodSpec {
+        let c = rk_api_core::Container {
+            name: "coredns".into(),
+            volume_mounts: mounts
+                .iter()
+                .map(|(name, path, sub)| rk_api_core::VolumeMount {
+                    name: (*name).into(),
+                    mount_path: (*path).into(),
+                    sub_path: (*sub).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let volumes = volumes
+            .iter()
+            .map(|(name, cm, optional, items)| rk_api_core::Volume {
+                name: (*name).into(),
+                volume_source: rk_api_core::VolumeSource {
+                    config_map: (!cm.is_empty()).then(|| {
+                        Box::new(rk_api_core::ConfigMapVolumeSource {
+                            local_object_reference: rk_api_core::LocalObjectReference {
+                                name: (*cm).into(),
+                            },
+                            optional: Some(*optional),
+                            items: items
+                                .iter()
+                                .map(|(k, p)| rk_api_core::KeyToPath {
+                                    key: (*k).into(),
+                                    path: (*p).into(),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            ..Default::default()
+                        })
+                    }),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        PodSpec {
+            containers: Some(vec![c]),
+            volumes,
+            ..Default::default()
+        }
+    }
+
+    /// K3s's layout: Corefile at /etc/coredns, the optional `coredns-custom`
+    /// ConfigMap at /etc/coredns/custom.
+    fn k3s_pod() -> PodSpec {
+        pod(
+            &[
+                ("config-volume", "/etc/coredns", ""),
+                ("custom-config-volume", "/etc/coredns/custom/", ""),
+            ],
+            &[
+                (
+                    "config-volume",
+                    "coredns",
+                    false,
+                    &[("Corefile", "Corefile")],
+                ),
+                ("custom-config-volume", "coredns-custom", true, &[]),
+            ],
+        )
+    }
+
+    #[test]
+    fn k3s_server_import_resolves_to_the_custom_config_map() {
+        let cf = Corefile::default();
+        let src = ImportSource::resolve("/etc/coredns/custom/*.server", &cf, &k3s_pod()).unwrap();
+        assert_eq!(src.config_map, "coredns-custom");
+        assert!(src.optional);
+        let data: BTreeMap<String, String> = [
+            ("b.server", "b"),
+            ("a.server", "a"),
+            ("x.override", "o"),
+            ("server", "no"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let files = src.files(&data, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            files,
+            vec![("a.server".to_owned(), "a"), ("b.server".to_owned(), "b")]
+        );
+        let binary: BTreeMap<String, Option<Vec<u8>>> = [("c.server".to_owned(), Some(vec![0u8]))]
+            .into_iter()
+            .collect();
+        assert!(
+            src.files(&data, &binary).is_err(),
+            "binary data is unreadable"
+        );
+        // `items` select and rename keys.
+        let p = pod(
+            &[("v", "/etc/coredns/custom", "")],
+            &[("v", "cm", false, &[("one", "z.server"), ("two", "two.txt")])],
+        );
+        let src = ImportSource::resolve("/etc/coredns/custom/*.server", &cf, &p).unwrap();
+        let data: BTreeMap<String, String> = [("one", "1"), ("two", "2"), ("z.server", "no")]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        assert_eq!(
+            src.files(&data, &BTreeMap::new()).unwrap(),
+            vec![("z.server".to_owned(), "1")]
+        );
+    }
+
+    #[test]
+    fn unfollowable_imports_are_reasons() {
+        let cf = parse("(snip) {\n whoami\n}\n").unwrap();
+        let k3s = k3s_pod();
+        for arg in [
+            "snip",
+            "custom/*.server",
+            "/etc/coredns/custom/*",
+            "/etc/coredns/custom/a*b*.server",
+            "/etc/coredns/cus*/x.server",
+            "/etc/coredns/custom/?.server",
+            "/etc/other/*.server",
+            "/etc/coredns/Corefile.d/*.server",
+        ] {
+            assert!(ImportSource::resolve(arg, &cf, &k3s).is_err(), "{arg}");
+        }
+        // A subPath mount, a non-ConfigMap volume, two volumes on one path.
+        let sub = pod(
+            &[("v", "/etc/coredns/custom", "x")],
+            &[("v", "cm", true, &[])],
+        );
+        let empty_dir = pod(&[("v", "/etc/coredns/custom", "")], &[("v", "", true, &[])]);
+        let two = pod(
+            &[
+                ("v", "/etc/coredns/custom", ""),
+                ("w", "/etc/coredns/custom", ""),
+            ],
+            &[("v", "a", true, &[]), ("w", "b", true, &[])],
+        );
+        for p in [sub, empty_dir, two] {
+            assert!(ImportSource::resolve("/etc/coredns/custom/*.server", &cf, &p).is_err());
+        }
+        // An exact file name is followed.
+        let src = ImportSource::resolve("/etc/coredns/custom/extra.server", &cf, &k3s).unwrap();
+        assert!(src.matches("extra.server") && !src.matches("xextra.server"));
     }
 }
