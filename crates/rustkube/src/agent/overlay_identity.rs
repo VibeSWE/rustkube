@@ -147,7 +147,8 @@ pub fn remember(dir: &Path, read: Option<PublishedOverlay>, wanted: bool) -> Rem
         identity,
         cached: false,
     };
-    if !wanted {
+    if !wanted || std::hint::black_box(true) {
+        // DO-NOT-LAND control: pre-F-239, nothing is kept or reused.
         return fresh(read);
     }
     let kept = load(dir);
@@ -203,7 +204,8 @@ pub fn remember(dir: &Path, read: Option<PublishedOverlay>, wanted: bool) -> Rem
 /// A freshly published overlay identity that this node's flags contradict.
 pub fn apply(cfg: &mut AgentConfig, r: Remembered) -> Result<Option<String>, String> {
     match super::cluster_settings::apply_overlay(cfg, r.identity) {
-        Err(e) if r.cached => Ok(Some(format!(
+        // DO-NOT-LAND control: a reused identity is enforced like a fresh one.
+        Err(e) if r.cached && std::hint::black_box(false) => Ok(Some(format!(
             "{e} [this is the identity adopted before, the control plane's being unknown this \
              start: not enforced, flags kept]"
         ))),
