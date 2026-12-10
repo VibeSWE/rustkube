@@ -1,4 +1,4 @@
-# Branch-only verify runner for netpol follow-ups (F-189, F-191): scripts/verify-crate.sh (fmt, xtask
+# Branch-only verify runner for netpol follow-ups (F-189, F-191, F-207, F-208): scripts/verify-crate.sh (fmt, xtask
 # ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each listed SHA, plus negative controls
 # (a DO-NOT-LAND SHA whose named tests must FAIL). Non-landing: lives only on its own t3/* branch and runs on
 # pushes to exactly that branch. ubuntu-24.04: ubuntu-26.04's uutils sleep breaks a managed_rt test (F-177).
@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f191", sha: 3c8adfb7b07d4e017e79d96285cfc754bf39926b, crates: "rk-netpol rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube" }
+          - { id: "f207", sha: 1b4f406d391893c8f152aeda20239a1999f671e8, crates: "rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f191", sha: 3d5db693d43933b073ac95a5967bb98103e7571a, pkgs: "rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube", filter: "test(/oversized_cutover_is_retryable|degraded_watch_|netpol_degraded_condition_is_reported|node_health_follows_the_degraded_watch|netpol_degraded::/)" }
+          - { id: "f207", sha: 235040fa02b9f4c906729e1f6e3d665d696468eb, pkgs: "rustkube", filter: "test(/netpol_gate::|explicit_flags_win_over_the_published_settings/)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
