@@ -380,7 +380,14 @@ pub const fn reply_rule(own: Ipv4Cidr) -> SrcRule {
     }
 }
 
-fn owned_rule(r: &KernelRule, protocol: u8) -> Option<SrcRule> {
+/// The reply-path rule `r` as a [`SrcRule`] when it is one this node
+/// added: IPv4, priority [`REPLY_RULE_PRIORITY`], lookup [`REPLY_TABLE`],
+/// a plain table action, no destination selector and (where the kernel
+/// reports it) rule protocol `protocol`. Every other rule is `None`, even
+/// one with the same source prefix, so the reconciler, uninstall and its
+/// residue report all classify a rule by the same full identity.
+#[must_use]
+pub fn owned_rule(r: &KernelRule, protocol: u8) -> Option<SrcRule> {
     let owned = r.family == AF_INET
         && r.table == u32::from(REPLY_TABLE)
         && r.priority == Some(REPLY_RULE_PRIORITY)

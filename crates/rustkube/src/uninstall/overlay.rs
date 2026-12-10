@@ -17,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use rk_cni::overlay::{AF_BRIDGE, KernelRule, MacAddr, NUD_PERMANENT};
 use rustkube_server_single::pod_overlay::{
     OverlayDiff, OverlayKernel, REPLY_RULE_PRIORITY, REPLY_TABLE, VTEP_MAC_PREFIX, diff_overlay,
-    is_owned_device,
+    is_owned_device, owned_rule,
 };
 
 use super::{Kept, Layout, OWNED_ROUTE_PROTOCOL, Plan, Scan, Step};
@@ -115,11 +115,10 @@ pub fn overlay_residue(layout: &Layout, scan: &Scan) -> Vec<String> {
     }
     let d = owned_reply_path(scan);
     for r in &scan.overlay_rules {
-        let ours = r.src.is_some_and(|src| {
-            d.rule_del
-                .iter()
-                .any(|o| o.src == src && o.src_len == r.src_len)
-        });
+        // The full owned-rule identity (priority, table, action, source
+        // prefix, protocol), the same predicate the plan deletes by: a rule
+        // sharing only our source prefix is not ours.
+        let ours = owned_rule(r, OWNED_ROUTE_PROTOCOL).is_some_and(|o| d.rule_del.contains(&o));
         if !ours {
             out.push(format!(
                 "policy rule pref {} from {}/{} lookup {} is not RustKube's: left alone",
