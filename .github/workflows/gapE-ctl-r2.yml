@@ -1,18 +1,18 @@
 # Branch-only (never lands) negative controls for F-198/F-197: each new test on its pre-fix code must FAIL.
 # Green = the test compiled, ran and failed on the pre-fix code. MQ toolchain 1.100.1.
 # Runs on pushes to exactly this branch.
-name: gapE ctl r1 (negative controls, DO-NOT-LAND)
+name: gapE ctl r2 (negative controls, DO-NOT-LAND)
 
 on:
   push:
     branches:
-      - t3/gapE-gha-ctl-r1
+      - t3/gapE-gha-ctl-r2
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-ctl-r1-${{ github.ref }}
+  group: gapE-ctl-r2-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,8 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "ctl-F198", sha: a7f4ce4e47db8763d2e4a66e80aa4ca71f8bf8f8, test: "a_same_named_vxlan_device_that_is_not_ours_is_refused_not_recreated" }
-          - { id: "ctl-F197", sha: 912166f1c5c7d16b6f502f63e79563f9b7e3a545, test: "auto_writes_the_conflist_when_the_vxlan_device_cannot_be_created" }
+          - { id: "ctl-F210", sha: 7395e9e2707ad3fbb6da81fa71607b8de3dc5d87, test: "an_overlay_startup_removes_the_previous_config_before_the_kubelet_starts" }
     steps:
       - name: Free runner disk
         run: |
@@ -68,5 +67,5 @@ jobs:
           rc=${PIPESTATUS[0]}
           echo "nextest rc=$rc"
           if [ "$rc" -eq 0 ]; then echo "::error::control PASSED: the test does not catch the bug"; exit 1; fi
-          if ! grep -E "FAIL .*${{ matrix.test }}" nextest.log; then echo "::error::no test FAIL line (build error?)"; exit 1; fi
+          if ! sed "s/\x1b\[[0-9;]*m//g" nextest.log | grep -E "FAIL .*${{ matrix.test }}"; then echo "::error::no test FAIL line (build error?)"; exit 1; fi
           echo "control is RED as required"
