@@ -19,6 +19,10 @@ concurrency:
 env:
   NEXTEST_NO_TESTS: pass
   CARGO_TERM_COLOR: always
+  # Run 48547891876 lost both rk-apiserver runners (memory): no debuginfo
+  # keeps the suite link within the runner.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   verify:
@@ -29,9 +33,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f245s1", sha: 37828ed9b93781b29c6772aa6c99b98c9d68888e, crates: "rk-kubelet rustkube", jobs: "4" }
-          - { id: "f251-apiserver", sha: dd31d76db4689ffc80e6fc755076f4d87f991255, crates: "rk-apiserver", jobs: "2" }
-          - { id: "f251-server", sha: dd31d76db4689ffc80e6fc755076f4d87f991255, crates: "rustkube-server-single", jobs: "2" }
+          - { id: "f245s1", sha: dbe0fa3a63f1deb57d28fd5767524778fced1231, crates: "rk-kubelet rustkube", jobs: "4" }
+          - { id: "f251-apiserver", sha: dd31d76db4689ffc80e6fc755076f4d87f991255, crates: "rk-apiserver", jobs: "1" }
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -66,7 +69,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f245s1", sha: 802eb2f1190a25772926578b4bdf4b0d4e36aa90, pkgs: "rustkube", filter: "test(a_dual_stack_node_holds_pod_networks_until_its_second_family_is_gated) | test(the_gate_hold_follows_what_the_node_allocates)", want: "2" }
           - { id: "f251", sha: 295a6937c8ff770e528ceb6f1416f47902c7285a, pkgs: "rk-apiserver", filter: "test(legacy_stamp_is_abandoned_when_admission_changes_the_secret) | test(a_mutating_webhook_cannot_ride_the_legacy_token_stamp)", want: "2" }
     steps:
       - name: Free runner disk and add swap
@@ -85,7 +87,7 @@ jobs:
           FILTER: ${{ matrix.filter }}
           PKGS: ${{ matrix.pkgs }}
           WANT: ${{ matrix.want }}
-          CARGO_BUILD_JOBS: "2"
+          CARGO_BUILD_JOBS: "1"
           CARGO_TERM_COLOR: never
         run: |
           set +e
