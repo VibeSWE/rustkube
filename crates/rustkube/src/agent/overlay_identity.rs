@@ -14,7 +14,11 @@
 //! truth. It is replaced atomically (a same-directory temp file, `fsync`,
 //! `rename`, then an `fsync` of the directory), so a crash leaves the old or
 //! the new identity, never a torn one. It is written only when the adopted
-//! identity changes. A missing file is the first start; an unreadable,
+//! identity changes, and only once this start ACCEPTED it (F-261, rc9
+//! Astra RC9-03: a fresh identity this node's flags refuse never replaces
+//! the one adopted before, so a later start that cannot read the published
+//! one never reuses fields of a rejected one). A missing file is the first
+//! start; an unreadable,
 //! partial or invalid one is ignored with a warning (the start then keeps
 //! its flags / defaults, as before F-239).
 
@@ -133,19 +137,22 @@ pub struct Remembered {
     /// It is the one adopted before (the control plane's is unknown this
     /// start), never enforced against the flags ([`apply`]).
     pub cached: bool,
+    /// F-261: [`Self::identity`] is a fresh one that differs from the one
+    /// kept (here, `None`: none kept): [`apply`] saves it once accepted.
+    pub replaces: Option<Option<PublishedOverlay>>,
 }
 
-/// What a start uses as the published identity: the one read now
-/// (`read`, kept in `dir` when it differs from the kept one, with a warning
-/// when one was kept), else, when the identity is needed (`wanted`) but
+/// What a start uses as the published identity: the one read now (`read`;
+/// [`apply`] keeps it in the data dir once accepted when it differs from
+/// the kept one), else, when the identity is needed (`wanted`) but
 /// unknown (a failed read, or an object without usable keys), the one
-/// adopted before (with a warning). A failed write only warns: this start
-/// still uses what it read.
+/// adopted before (with a warning). Never writes (F-261).
 #[must_use]
 pub fn remember(dir: &Path, read: Option<PublishedOverlay>, wanted: bool) -> Remembered {
     let fresh = |identity| Remembered {
         identity,
         cached: false,
+        replaces: None,
     };
     if !wanted {
         return fresh(read);
@@ -167,11 +174,22 @@ pub fn remember(dir: &Path, read: Option<PublishedOverlay>, wanted: bool) -> Rem
         return Remembered {
             identity: kept,
             cached: kept.is_some(),
+            replaces: None,
         };
     };
     if kept == Some(p) {
         return fresh(read);
     }
+    Remembered {
+        replaces: Some(kept),
+        ..fresh(read)
+    }
+}
+
+/// F-261: keeps `p`, which this start accepted, in `dir` in place of
+/// `kept` (with a warning when one was kept). A failed write only warns:
+/// this start still uses it.
+fn adopt(dir: &Path, p: PublishedOverlay, kept: Option<PublishedOverlay>) {
     if let Some(k) = kept {
         rustkube_server_single::log::warn(
             "agent",
@@ -191,24 +209,29 @@ pub fn remember(dir: &Path, read: Option<PublishedOverlay>, wanted: bool) -> Rem
             rustkube_server_single::log::quote_value(&e),
         );
     }
-    fresh(read)
 }
 
 /// [`super::cluster_settings::apply_overlay`] of `r`. A reused identity
 /// ([`Remembered::cached`]) never refuses the start: a `--vxlan-vni` /
 /// `--vxlan-port` that differs from it (the cluster was moved to new
 /// values while this start could not read them) is kept with a warning.
+/// F-261: a fresh identity ([`Remembered::replaces`]) is kept in the data
+/// dir only once accepted; a refused one leaves the kept one in place.
 ///
 /// # Errors
 /// A freshly published overlay identity that this node's flags contradict.
 pub fn apply(cfg: &mut AgentConfig, r: Remembered) -> Result<Option<String>, String> {
-    match super::cluster_settings::apply_overlay(cfg, r.identity) {
+    let res = match super::cluster_settings::apply_overlay(cfg, r.identity) {
         Err(e) if r.cached => Ok(Some(format!(
             "{e} [this is the identity adopted before, the control plane's being unknown this \
              start: not enforced, flags kept]"
         ))),
         other => other,
+    };
+    if let (Ok(_), Some(kept), Some(p)) = (&res, r.replaces, r.identity) {
+        adopt(&cfg.data_dir, p, kept);
     }
+    res
 }
 
 #[cfg(test)]
@@ -241,7 +264,19 @@ mod tests {
     }
 
     fn r(identity: Option<PublishedOverlay>, cached: bool) -> Remembered {
-        Remembered { identity, cached }
+        Remembered {
+            identity,
+            cached,
+            replaces: None,
+        }
+    }
+
+    /// A fresh identity [`apply`] keeps in place of `kept` once accepted.
+    fn fresh(p: PublishedOverlay, kept: Option<PublishedOverlay>) -> Remembered {
+        Remembered {
+            replaces: Some(kept),
+            ..r(Some(p), false)
+        }
     }
 
     /// F-239: adopted once, the identity survives a start that cannot read
@@ -250,8 +285,12 @@ mod tests {
     fn an_adopted_identity_is_reused_when_a_later_start_cannot_read_it() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
+        let cfg = || agent_cfg(&[], dir);
         assert_eq!(remember(dir, None, true), r(None, false), "first start");
-        assert_eq!(remember(dir, Some(P), true), r(Some(P), false));
+        let first = remember(dir, Some(P), true);
+        assert_eq!(first, fresh(P, None));
+        assert_eq!(load(dir), None, "kept before it was accepted");
+        apply(&mut cfg(), first).unwrap();
         assert_eq!(load(dir), Some(P));
         assert_eq!(
             remember(dir, None, true),
@@ -260,8 +299,11 @@ mod tests {
         );
         assert_eq!(remember(dir, None, false), r(None, false), "not needed");
         let q = PublishedOverlay { vni: 7, ..P };
-        assert_eq!(remember(dir, Some(q), true), r(Some(q), false), "changed");
+        let changed = remember(dir, Some(q), true);
+        assert_eq!(changed, fresh(q, Some(P)), "changed");
+        apply(&mut cfg(), changed).unwrap();
         assert_eq!(load(dir), Some(q));
+        assert_eq!(remember(dir, Some(q), true), r(Some(q), false), "same");
         assert!(!dir.join(format!(".{FILE}.rk-tmp")).exists());
         std::fs::write(path(dir), "backend=vxlan\nvni=").unwrap();
         assert_eq!(load(dir), None);
@@ -276,10 +318,8 @@ mod tests {
         assert_eq!(load(dir), Some(P));
     }
 
-    /// audit2: a reused identity never refuses the start; a fresh one
-    /// still does.
-    #[test]
-    fn a_reused_identity_never_refuses_explicit_flags() {
+    /// A worker's config with `flags`, its data dir `dir`.
+    fn agent_cfg(flags: &[&str], dir: &Path) -> AgentConfig {
         use crate::agent::{AgentCommand, parse_args};
         let args: Vec<String> = [
             "--server",
@@ -292,16 +332,63 @@ mod tests {
             "w1",
             "--node-ip",
             "10.0.0.2",
-            "--vxlan-vni",
-            "9",
         ]
         .iter()
+        .chain(flags)
         .map(|s| (*s).to_owned())
         .collect();
-        let cfg = || match parse_args(&args) {
+        let mut cfg = match parse_args(&args) {
             Ok(AgentCommand::Run(cfg)) => *cfg,
             other => panic!("{other:?}"),
         };
+        cfg.data_dir = dir.to_path_buf();
+        cfg
+    }
+
+    /// F-261 (rc9 Astra RC9-03): a fresh identity this node's flags refuse
+    /// never replaces the accepted one on disk, so the next start whose
+    /// control plane publishes no identity reuses the accepted one (never
+    /// the rejected one's port).
+    #[test]
+    fn a_refused_identity_never_replaces_the_accepted_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let pinned = || agent_cfg(&["--vxlan-vni", "9"], dir);
+        // A non-default port: only the accepted identity carries it.
+        let accepted = PublishedOverlay {
+            vni: 9,
+            port: 4790,
+            ..P
+        };
+        apply(&mut pinned(), remember(dir, Some(accepted), true)).unwrap();
+        assert_eq!(load(dir), Some(accepted));
+
+        let rejected = PublishedOverlay {
+            vni: 4242,
+            port: 5000,
+            ..P
+        };
+        let e = apply(&mut pinned(), remember(dir, Some(rejected), true))
+            .expect_err("a conflicting fresh identity refuses the start");
+        assert!(e.contains("--vxlan-vni 9"), "{e}");
+        assert_eq!(load(dir), Some(accepted), "the refused identity was kept");
+
+        // Restart under a term that publishes no identity.
+        let mut next = pinned();
+        apply(&mut next, remember(dir, None, true)).unwrap();
+        assert_eq!(
+            (next.pod_overlay.vxlan.vni, next.pod_overlay.vxlan.port),
+            (9, 4790),
+            "not the accepted identity"
+        );
+    }
+
+    /// audit2: a reused identity never refuses the start; a fresh one
+    /// still does.
+    #[test]
+    fn a_reused_identity_never_refuses_explicit_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = || agent_cfg(&["--vxlan-vni", "9"], tmp.path());
         let mut fresh = cfg();
         let e = apply(&mut fresh, r(Some(P), false)).expect_err("fresh: refused");
         assert!(e.contains("--vxlan-vni 9"), "{e}");
