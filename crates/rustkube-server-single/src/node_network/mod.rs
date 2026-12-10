@@ -78,9 +78,11 @@ use crate::pod_overlay::{
     PodNetworkSettings, VxlanSettings,
 };
 
+mod api_servers;
 mod conflist;
 mod overlay;
 
+pub use api_servers::{plan_api_servers, published_api_servers};
 use overlay::{
     DeviceRefusalEvents, apply_overlay_entries, ensure_overlay, plan_overlay_peer, publish_vtep,
     report_device_refusal, wants_overlay,
@@ -359,6 +361,9 @@ pub fn route_only_config(cfg: &ServerConfig) -> NodeNetworkConfig {
         backend: cfg.pod_overlay.backend,
         vxlan: cfg.pod_overlay.vxlan.clone(),
         add_gate: None,
+        // F-209: an IPv4 address (the overlay is IPv4-only), never a guess
+        // workers could not see.
+        underlay: cfg.kubernetes_endpoint_ip(),
     }
 }
 
@@ -378,6 +383,7 @@ pub fn embedded_config(cfg: &ServerConfig, claim: Option<&str>) -> NodeNetworkCo
         backend: cfg.pod_overlay.backend,
         vxlan: cfg.pod_overlay.vxlan.clone(),
         add_gate: None,
+        underlay: None,
     }
 }
 
@@ -403,6 +409,7 @@ pub fn worker_config(
         backend: overlay.backend,
         vxlan: overlay.vxlan.clone(),
         add_gate: None,
+        underlay: None,
     }
 }
 
@@ -454,6 +461,11 @@ pub struct NodeNetworkConfig {
     pub backend: PodNetworkBackend,
     /// The overlay device settings (with `vxlan` / `auto`).
     pub vxlan: VxlanSettings,
+    /// The overlay's local address of a node without a Node (a route-only
+    /// API server: the address `default/kubernetes` publishes for it, which
+    /// workers take as its VTEP, F-209); `None` for a node with a Node (its
+    /// InternalIP).
+    pub underlay: Option<Ipv4Addr>,
     /// F-158: the kubelet's CNI `ADD` gate, opened after each pass that
     /// left an authoritative default conflist ([`admits_add`]) and closed
     /// after every other pass (withheld or invalid claim, a failed
@@ -542,7 +554,12 @@ struct Applied {
 
 /// Writes the conflist (when due) and reconciles the routes (blocking:
 /// filesystem + netlink).
-fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied {
+fn apply(
+    cfg: &NodeNetworkConfig,
+    own_cidr: &str,
+    peers: &[PeerNode],
+    api_servers: &[Ipv4Addr],
+) -> Applied {
     let mut out = Applied::default();
     let own = parse_pod_cidr(own_cidr);
     // Masquerade first: pods started over a new conflist need it.
@@ -587,8 +604,12 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
     out.problems = plan.problems;
     out.pending = plan.pending;
     if cfg.backend.uses_overlay() {
+        // F-209: API servers without a Node are overlay peers too.
+        let mut entries = plan.overlay;
+        entries.extend(plan_api_servers(cfg, api_servers, peers, &routes, overlay));
+        entries.sort_unstable();
         // Neighbours and FDB before the routes that need them.
-        apply_overlay_entries(cfg, own, overlay, &plan.overlay, &routes, &mut out);
+        apply_overlay_entries(cfg, own, overlay, &entries, &routes, &mut out);
     }
     apply_routes(&plan.routes, &routes, &mut out);
     if !cfg.backend.uses_overlay() {
@@ -685,12 +706,14 @@ where
         "node-network",
         "started",
         format!(
-            "node={} conflist={:?} routes={} masquerade={:?} backend={}",
+            "node={} conflist={:?} routes={} masquerade={:?} backend={} overlay_local={}",
             log::quote_value(&cfg.node_name),
             cfg.conflist,
             cfg.routes,
             cfg.masquerade,
-            cfg.backend
+            cfg.backend,
+            cfg.underlay
+                .map_or_else(|| "node-internal-ip".to_owned(), |ip| ip.to_string())
         ),
     );
     let mut reported = Reported::default();
@@ -766,7 +789,10 @@ where
     resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Node heartbeats do not change the projection: only a podCIDR or
     // InternalIP change (or the periodic resync) triggers a pass.
-    let mut last: Option<(String, Vec<PeerNode>)> = None;
+    let mut last: Option<(String, Vec<PeerNode>, Vec<Ipv4Addr>)> = None;
+    // F-209: the API servers without a Node, re-read every pass (a failed
+    // read keeps the previous list).
+    let mut api_servers: Vec<Ipv4Addr> = Vec::new();
     let mut force = true;
     // F-158: a failed quiesce is retried soon, not at the next resync.
     let mut retry_quiesce = false;
@@ -784,19 +810,24 @@ where
             .find(|p| p.name == cfg.node_name)
             .map(|p| p.pod_cidr.clone())
             .unwrap_or_default();
+        if let Some(read) = Box::pin(api_servers::fetch_api_servers(client, ctx, cfg)).await {
+            api_servers = read;
+        }
         let unchanged = last
             .as_ref()
-            .is_some_and(|(c, p)| *c == own_cidr && *p == peers);
+            .is_some_and(|(c, p, a)| *c == own_cidr && *p == peers && *a == api_servers);
         if force || !unchanged {
-            last = Some((own_cidr.clone(), peers.clone()));
+            last = Some((own_cidr.clone(), peers.clone(), api_servers.clone()));
             let published = peers
                 .iter()
                 .find(|p| !cfg.node_name.is_empty() && p.name == cfg.node_name)
                 .map(|p| (p.vtep_mac.clone(), p.backend.clone()));
             let job_cfg = cfg.clone();
             let job_cidr = own_cidr.clone();
+            let job_api = api_servers.clone();
             let applied =
-                tokio::task::spawn_blocking(move || apply(&job_cfg, &job_cidr, &peers)).await;
+                tokio::task::spawn_blocking(move || apply(&job_cfg, &job_cidr, &peers, &job_api))
+                    .await;
             match applied {
                 Ok(a) => {
                     gate_add_after_pass(cfg, a.conflist.as_ref());

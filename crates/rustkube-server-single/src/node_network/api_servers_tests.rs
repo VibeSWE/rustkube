@@ -1,0 +1,242 @@
+//! F-209: API servers without a Node on the overlay.
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use rk_api_core::{EndpointAddress, EndpointSubset, Endpoints};
+use rk_cni::overlay::{AF_BRIDGE, KernelNeigh, NUD_PERMANENT};
+
+use super::*;
+use crate::config::{Ipv4Cidr, ServerConfig};
+use crate::node_network::overlay::overlay_local;
+use crate::node_network::{
+    ConflistMode, Masquerade, RT_TABLE_LOCAL, RT_TABLE_MAIN, route_only_config,
+};
+use crate::pod_overlay::{
+    OverlayKernel, PodNetworkBackend, REPLY_TABLE, VxlanSettings, diff_overlay, vtep_mac,
+};
+
+const DEV: u32 = 7;
+
+fn ip(s: &str) -> Ipv4Addr {
+    s.parse().unwrap_or_else(|e| panic!("{s}: {e}"))
+}
+
+fn route(table: u32, ty: u8, dst: &str, len: u8, gw: Option<&str>) -> HostRoute {
+    HostRoute {
+        table,
+        protocol: 2,
+        route_type: ty,
+        dst: (len != 0).then(|| ip(dst)),
+        dst_len: len,
+        gateway: gw.map(ip),
+        oif: Some(2),
+        onlink: false,
+        prefsrc: None,
+    }
+}
+
+/// A worker on 192.0.2.10/24 (default via 192.0.2.1).
+fn host() -> Vec<HostRoute> {
+    vec![
+        route(RT_TABLE_MAIN, 1, "0.0.0.0", 0, Some("192.0.2.1")),
+        route(RT_TABLE_MAIN, 1, "192.0.2.0", 24, None),
+        route(RT_TABLE_LOCAL, 2, "192.0.2.10", 32, None),
+    ]
+}
+
+fn cfg(node: &str, backend: PodNetworkBackend, underlay: Option<&str>) -> NodeNetworkConfig {
+    NodeNetworkConfig {
+        node_name: node.to_owned(),
+        data_dir: "/nonexistent".into(),
+        conflist: ConflistMode::Off,
+        routes: true,
+        masquerade: Masquerade::Off,
+        pod_network: None,
+        component: "test",
+        backend,
+        vxlan: VxlanSettings::default(),
+        underlay: underlay.map(ip),
+        add_gate: None,
+    }
+}
+
+fn node(name: &str, addr: &str) -> PeerNode {
+    PeerNode {
+        name: name.to_owned(),
+        pod_cidr: String::new(),
+        internal_ip: Some(ip(addr)),
+        vtep_mac: None,
+        backend: None,
+    }
+}
+
+fn endpoints(addrs: &[&str]) -> Endpoints {
+    Endpoints {
+        subsets: vec![EndpointSubset {
+            addresses: addrs
+                .iter()
+                .map(|a| EndpointAddress {
+                    ip: (*a).to_owned(),
+                    ..EndpointAddress::default()
+                })
+                .collect(),
+            ..EndpointSubset::default()
+        }],
+        ..Endpoints::default()
+    }
+}
+
+const UP: Option<Onlink> = Some(Onlink {
+    oif: DEV,
+    src: Ipv4Addr::new(192, 0, 2, 10),
+});
+
+#[test]
+fn published_api_servers_are_the_ipv4_addresses_deduped() {
+    let ep = endpoints(&["198.51.100.3", "fd00::1", "192.0.2.21", "198.51.100.3"]);
+    assert_eq!(
+        published_api_servers(&ep),
+        [ip("192.0.2.21"), ip("198.51.100.3")]
+    );
+    assert!(published_api_servers(&Endpoints::default()).is_empty());
+}
+
+#[test]
+fn workers_take_api_servers_without_a_node_as_overlay_peers() {
+    let rt = host();
+    // .10 is this worker, .11 a Node (its annotation is the source of
+    // truth), .21 an on-link voter and 198.51.100.3 a voter behind a router.
+    let api = [
+        ip("192.0.2.10"),
+        ip("192.0.2.11"),
+        ip("192.0.2.21"),
+        ip("198.51.100.3"),
+    ];
+    let peers = [node("w1", "192.0.2.10"), node("cp-node", "192.0.2.11")];
+    let names = |v: &[OverlayPeer]| v.iter().map(|p| p.node_ip).collect::<Vec<_>>();
+    let vx = cfg("w1", PodNetworkBackend::Vxlan, None);
+    let got = plan_api_servers(&vx, &api, &peers, &rt, UP);
+    assert_eq!(names(&got), [ip("192.0.2.21"), ip("198.51.100.3")]);
+    let far = got.get(1).unwrap_or_else(|| panic!("{got:?}"));
+    assert_eq!(far.mac, vtep_mac(ip("198.51.100.3")));
+    assert_eq!((far.dst, far.dst_len), (ip("198.51.100.3"), 32));
+    // auto: only the voter that is not on-link.
+    let auto = cfg("w1", PodNetworkBackend::Auto, None);
+    let got = plan_api_servers(&auto, &api, &peers, &rt, UP);
+    assert_eq!(names(&got), [ip("198.51.100.3")]);
+    // No device this pass, a route-only API server itself, or host-gw: none.
+    assert!(plan_api_servers(&vx, &api, &peers, &rt, None).is_empty());
+    let route_only = cfg("", PodNetworkBackend::Vxlan, Some("192.0.2.10"));
+    assert!(plan_api_servers(&route_only, &api, &peers, &rt, UP).is_empty());
+    let gw = cfg("w1", PodNetworkBackend::HostGw, None);
+    assert!(plan_api_servers(&gw, &api, &peers, &rt, UP).is_empty());
+}
+
+#[test]
+fn an_api_server_leaving_default_kubernetes_loses_its_entries_and_regains_them() {
+    let rt = host();
+    let peers = [node("w1", "192.0.2.10")];
+    let vx = cfg("w1", PodNetworkBackend::Vxlan, None);
+    let own = Some(Ipv4Cidr {
+        addr: ip("10.244.1.0"),
+        prefix: 24,
+    });
+    let voter = ip("198.51.100.3");
+    let mac = vtep_mac(voter);
+    let plan = |api: &[Ipv4Addr]| plan_api_servers(&vx, api, &peers, &rt, UP);
+    // Added: neighbour, FDB and the reply route.
+    let d = diff_overlay(
+        &plan(&[voter]),
+        Some(DEV),
+        own,
+        &OverlayKernel::default(),
+        82,
+    );
+    assert_eq!(d.neigh_set, [(voter, mac)]);
+    assert_eq!(d.fdb_set, [(mac, voter)]);
+    assert_eq!(d.reply_set, [voter]);
+    // Installed; then it leaves default/kubernetes: all three go.
+    let neigh = |family: u8| KernelNeigh {
+        family,
+        ifindex: DEV,
+        state: NUD_PERMANENT,
+        flags: 0,
+        dst: Some(IpAddr::V4(voter)),
+        lladdr: Some(mac),
+    };
+    let neighs = [neigh(2)];
+    let fdb = [neigh(AF_BRIDGE)];
+    let reply = [HostRoute {
+        table: u32::from(REPLY_TABLE),
+        protocol: RTPROT_RUSTKUBE,
+        route_type: 1,
+        dst: Some(voter),
+        dst_len: 32,
+        gateway: Some(voter),
+        oif: Some(DEV),
+        onlink: true,
+        prefsrc: None,
+    }];
+    let k = OverlayKernel {
+        neighs: &neighs,
+        fdb: &fdb,
+        routes: &reply,
+        rules: &[],
+    };
+    let d = diff_overlay(&plan(&[voter]), Some(DEV), own, &k, 82);
+    assert!(d.neigh_set.is_empty() && d.fdb_set.is_empty() && d.reply_set.is_empty());
+    let d = diff_overlay(&plan(&[]), Some(DEV), own, &k, 82);
+    assert_eq!(d.neigh_del, [(voter, mac)]);
+    assert_eq!(d.fdb_del, [(mac, voter)]);
+    assert_eq!(d.reply_del, [(voter, 32)]);
+    // Back again: re-installed.
+    let d = diff_overlay(
+        &plan(&[voter]),
+        Some(DEV),
+        own,
+        &OverlayKernel::default(),
+        82,
+    );
+    assert_eq!(d.reply_set, [voter]);
+}
+
+#[test]
+fn a_route_only_api_server_runs_the_overlay_only_on_its_own_published_address() {
+    let mut rt = host();
+    let peers = [node("w1", "198.51.100.20")];
+    // Its published address is local: that is the VTEP.
+    let voter = cfg("", PodNetworkBackend::Vxlan, Some("192.0.2.10"));
+    assert_eq!(overlay_local(&voter, &peers, &rt), Ok(ip("192.0.2.10")));
+    // A VIP / NAT address is refused, never replaced by a guess.
+    let vip = cfg("", PodNetworkBackend::Vxlan, Some("192.0.2.200"));
+    let e = overlay_local(&vip, &peers, &rt).err().unwrap_or_default();
+    assert!(
+        e.contains("192.0.2.200") && e.contains("not an address of this host"),
+        "{e}"
+    );
+    assert!(e.contains("overlay to workers disabled"), "{e}");
+    // None published (unset or IPv6 --advertise-host): refused.
+    let none = cfg("", PodNetworkBackend::Vxlan, None);
+    let e = overlay_local(&none, &peers, &rt).err().unwrap_or_default();
+    assert!(e.contains("IPv4-only"), "{e}");
+    // A node with a Node keeps its InternalIP.
+    rt.push(route(RT_TABLE_LOCAL, 2, "198.51.100.20", 32, None));
+    let w = cfg("w1", PodNetworkBackend::Vxlan, None);
+    assert_eq!(overlay_local(&w, &peers, &rt), Ok(ip("198.51.100.20")));
+}
+
+#[test]
+fn route_only_config_takes_the_published_address_and_others_their_node() {
+    let mut c = ServerConfig::new("/d");
+    c.advertise_host = Some("192.0.2.50".to_owned());
+    assert_eq!(route_only_config(&c).underlay, Some(ip("192.0.2.50")));
+    assert_eq!(route_only_config(&c).underlay, c.kubernetes_endpoint_ip());
+    assert_eq!(
+        crate::node_network::embedded_config(&c, None).underlay,
+        None
+    );
+    // A host-gw API server does nothing on the overlay (byte-identical):
+    // apply() only runs it for vxlan / auto, and no worker plans it.
+    assert_eq!(route_only_config(&c).backend, PodNetworkBackend::HostGw);
+    assert!(!route_only_config(&c).backend.uses_overlay());
+}
