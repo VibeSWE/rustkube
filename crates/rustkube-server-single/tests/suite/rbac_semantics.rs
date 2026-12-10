@@ -1038,8 +1038,17 @@ async fn rb3_and_rb4_shipped_server_rbac_semantics() {
     // which shares a `configmaps` needle's labels), so the counts are exact and
     // also prove each request is counted once.
     assert_eq!(
-        before_count, 2,
-        "expected exactly 2 podtemplates 404 counts before DELETE /metrics"
+        before_count,
+        2,
+        "expected exactly 2 podtemplates 404 counts before DELETE /metrics\nF195DIAG request_total series={} dropped={:?}",
+        before_scrape
+            .lines()
+            .filter(|l| l.starts_with("apiserver_request_total{"))
+            .count(),
+        before_scrape
+            .lines()
+            .filter(|l| l.starts_with("rustkube_metrics_cardinality_dropped_total"))
+            .collect::<Vec<_>>()
     );
     let (code, body) = raw_https_request(
         addr,

@@ -1,0 +1,77 @@
+# F-195 stress (branch-only, never lands): rbac_semantics::rb3_and_rb4 failed in
+# Tier-1 (`cargo test`, one process for the whole suite) with 0 podtemplates 404
+# counts. Hypothesis: the process-global apiserver_request_total table (cap 512
+# series, never freed by DELETE /metrics) fills up when ~246 in-process servers
+# share it, so a new series is dropped. Runs: the test alone 200x, 100x under
+# load, and the whole suite in ONE process 3x (Tier-1 shape), with a diag that
+# prints the series count and rustkube_metrics_cardinality_dropped_total.
+name: F-195 stress
+on:
+  push:
+    branches: ["t3/a2-f195-stress*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+  T: rbac_semantics::rb3_and_rb4_shipped_server_rbac_semantics
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f195-stress
+      - name: Build the suite
+        run: |
+          set -euo pipefail
+          BIN=$(cargo test --locked -p rustkube-server-single --test suite --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.reason=="compiler-artifact" and .target.name=="suite" and .executable!=null) | .executable' | tail -1)
+          echo "BIN=$BIN" >> "$GITHUB_ENV"
+          "$BIN" --list | grep -F "$T"
+      - name: Test alone 200x at -P4
+        shell: bash {0}
+        run: |
+          mkdir -p out
+          run() { "$BIN" "$T" --exact > "out/$1.log" 2>&1 && rm -f "out/$1.log" || echo "FAIL $1"; }
+          export -f run
+          seq 1 200 | xargs -P 4 -I{} bash -c 'run iso-{}' | tee fails.txt
+          echo "F195 ISOLATED RESULT: $(grep -c FAIL fails.txt || true) failures of 200 runs"
+      - name: Test alone 100x at -P4 with 4 busy loops
+        shell: bash {0}
+        run: |
+          for i in $(seq 1 4); do (while :; do :; done) & done
+          run() { "$BIN" "$T" --exact > "out/$1.log" 2>&1 && rm -f "out/$1.log" || echo "FAIL $1"; }
+          export -f run
+          seq 1 100 | xargs -P 4 -I{} bash -c 'run load-{}' | tee failsl.txt
+          kill $(jobs -p) 2>/dev/null || true
+          echo "F195 LOAD RESULT: $(grep -c FAIL failsl.txt || true) failures of 100 runs"
+      - name: Whole suite in one process (Tier-1 shape) 3x
+        shell: bash {0}
+        run: |
+          for i in 1 2 3; do
+            "$BIN" > "out/suite-$i.log" 2>&1
+            echo "suite run $i: exit $? ; $(grep -a 'test result:' out/suite-$i.log | tail -1)"
+            grep -a -- '--- FAILED\|\.\.\. FAILED' "out/suite-$i.log" | head
+          done
+      - name: Verdict lines
+        if: always()
+        shell: bash {0}
+        run: |
+          grep -ah 'F195DIAG\|expected exactly 2 podtemplates\|left:' out/*.log 2>/dev/null | sort | uniq -c | head -20
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f195-logs
+          path: out/
+          if-no-files-found: ignore
