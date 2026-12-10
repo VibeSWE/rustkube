@@ -46,7 +46,7 @@ use rk_informer::{
 use rk_metrics::ProxyMetrics;
 use rk_netpol::{Cidr, NamespaceInfo, PodInfo, Ruleset, Scope, compile};
 use rk_netpol_nft::NetpolApplier;
-use rk_proxy_nft::NftBackend;
+use rk_proxy_nft::{NftBackend, NftError};
 use tokio::sync::watch;
 
 use crate::error::{ProxyError, ProxyErrorKind};
@@ -297,6 +297,21 @@ fn set_degraded(tx: &watch::Sender<Option<String>>, why: Option<String>) {
     });
 }
 
+/// A failed sync: counted, degraded (stats, metric and the watch with `e`).
+fn record_failure(
+    stats: &Stats,
+    metrics: Option<&'static ProxyMetrics>,
+    degraded: &watch::Sender<Option<String>>,
+    e: &NftError,
+) {
+    stats.errors.fetch_add(1, Ordering::Relaxed);
+    stats.degraded.store(true, Ordering::Relaxed);
+    if let Some(m) = metrics {
+        m.set_network_policy_degraded(true);
+    }
+    set_degraded(degraded, Some(format!("NetworkPolicy sync failed: {e}")));
+}
+
 fn record_success(
     stats: &Stats,
     metrics: Option<&'static ProxyMetrics>,
@@ -470,7 +485,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             degraded_tx,
             stats,
             metrics,
-            precondition,
+            precondition: pre,
         } = self;
         let cap = config.subscription_capacity;
         let mut inf = Informers {
@@ -538,25 +553,11 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                         took,
                         isolated,
                     };
-                    record_success(
-                        &stats,
-                        metrics,
-                        precondition.as_deref(),
-                        &degraded_tx,
-                        &written,
-                    );
+                    record_success(&stats, metrics, pre.as_deref(), &degraded_tx, &written);
                     synced_tx.send_replace(true);
                 }
                 Err(e) => {
-                    stats.errors.fetch_add(1, Ordering::Relaxed);
-                    stats.degraded.store(true, Ordering::Relaxed);
-                    if let Some(m) = metrics {
-                        m.set_network_policy_degraded(true);
-                    }
-                    set_degraded(
-                        &degraded_tx,
-                        Some(format!("NetworkPolicy sync failed: {e}")),
-                    );
+                    record_failure(&stats, metrics, &degraded_tx, &e);
                     if e.is_permanent() {
                         return Err(ProxyError::from(e));
                     }
