@@ -29,8 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f245s2-server", sha: 797b9247236ef47102185d3d481c4979d70000b8, crates: "rustkube-server-single" }
-          - { id: "f245s2-agent", sha: 797b9247236ef47102185d3d481c4979d70000b8, crates: "rustkube" }
+          - { id: "f245s2-server", sha: 2c922670524544cb65cc32ff9bde4b24b4ac4283, crates: "rustkube-server-single" }
+          - { id: "f245s2-agent", sha: 2c922670524544cb65cc32ff9bde4b24b4ac4283, crates: "rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -63,7 +63,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f245s2", sha: 31663571c81e6e59b390e2a7086bbfd2875eb454, pkgs: "rustkube-server-single", filter: "test(the_embedded_enforcer_holds_pod_networks_until_the_nodes_ipv6_range_is_gated)" }
+          - { id: "f245s2", sha: 186576d256ad2df8347a2f8d80959a813dec050c, pkgs: "rustkube-server-single", filter: "test(the_embedded_enforcer_holds_pod_networks_until_the_nodes_ipv6_range_is_gated)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
