@@ -6,13 +6,15 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
+use rk_kubelet::WorkerStage;
+use rk_kubelet::fake::ContainerScript;
 use rk_kubelet::node_shutdown::{
     ADMIT_MESSAGE, ADMIT_REASON, ChannelShutdownSource, EVENT_UNAVAILABLE, NOT_READY_MESSAGE,
     NodeShutdownConfig, NodeShutdownHandle, NodeShutdownPhase, POD_MESSAGE, POD_REASON,
     SYSTEM_CRITICAL_PRIORITY,
 };
 
-use crate::harness::{Harness, NODE, condition, config, container, pod, wait_until};
+use crate::harness::{Harness, NODE, NS, condition, config, container, pod, wait_until};
 
 fn shutdown_config() -> rk_kubelet::KubeletConfig {
     let mut c = config();
@@ -159,6 +161,75 @@ async fn prepare_for_shutdown_drains_regular_then_critical_pods_and_cancel_rearm
     .await;
     h.create_pod(&shutdown_pod("after-cancel", None, 30));
     ready(&h, "after-cancel").await;
+}
+
+/// F-182 (Savant S-24): upstream `GetActivePods` keeps pods that are
+/// already terminating, and a node-shutdown kill with a shorter grace
+/// re-kills an in-flight termination. A pod being deleted with a 300 s grace
+/// (its container ignores SIGTERM) is re-stopped with the regular group's
+/// 20 s cap the moment shutdown is announced, and its same-name successor
+/// (gated behind it, never started) ends `Failed` / `DisruptionTarget` by
+/// the shutdown rather than as an admission rejection.
+#[tokio::test(start_paused = true)]
+async fn shutdown_drains_terminating_and_gated_pods_with_the_group_grace() {
+    let h = Harness::start_with(shutdown_config()).await;
+    h.rt.script("slow", ContainerScript::default().ignoring_sigterm());
+    let old_uid = h.create_pod(&shutdown_pod("slow", None, 300)).metadata.uid;
+    ready(&h, "slow").await;
+    let (source, tx) = ChannelShutdownSource::pair();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), true)
+        .expect("enabled");
+    phase_is(&handle, "armed", |p| {
+        matches!(p, NodeShutdownPhase::Armed(_))
+    })
+    .await;
+
+    h.api.delete::<v1::Pod>(NS, "slow", None).expect("delete");
+    wait_until("300 s stop in flight", Duration::from_secs(30), || {
+        h.op_index("stop slow#0 grace=300s").is_some()
+    })
+    .await;
+    assert_eq!(h.kubelet.stage(&old_uid), Some(WorkerStage::Terminating));
+    // Force-removed from the API: a same-name successor waits behind it.
+    h.api.delete::<v1::Pod>(NS, "slow", Some(0)).expect("force");
+    let new_uid = h.create_pod(&shutdown_pod("slow", None, 30)).metadata.uid;
+    wait_until("successor gated", Duration::from_secs(30), || {
+        h.kubelet.stage(&new_uid) == Some(WorkerStage::Gated)
+    })
+    .await;
+
+    let announced = tokio::time::Instant::now();
+    tx.send(true).await.expect("announce");
+    phase_is(&handle, "drained", |p| *p == NodeShutdownPhase::Drained).await;
+    let rekill = h.ops_matching("stop slow#0 grace=20s");
+    let first = rekill.first().unwrap_or_else(|| {
+        panic!(
+            "terminating pod not re-killed with the group grace: {:?}",
+            h.rt.op_names()
+        )
+    });
+    assert!(
+        first.at.duration_since(announced) < Duration::from_secs(1),
+        "re-killed at once"
+    );
+    assert!(
+        announced.elapsed() <= Duration::from_secs(21),
+        "drain bounded by the 20 s group grace, not the pod's 300 s"
+    );
+    wait_until("successor failed", Duration::from_secs(30), || {
+        h.pod("slow")
+            .is_some_and(|p| p.metadata.uid == new_uid && p.status.phase == "Failed")
+    })
+    .await;
+    assert_shutdown_failed(&h, "slow");
+    assert!(
+        h.ops_matching(&format!("create_sandbox {new_uid}"))
+            .is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
 }
 
 /// Only the announcement drains: a kubelet stop / restart with an armed
