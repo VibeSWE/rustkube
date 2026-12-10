@@ -527,7 +527,7 @@ pub fn legacy_pod_cidr_steps_with(
          {detected6}. Waiting nodes then get their blocks automatically",
         mask = policy.mask,
         cluster = policy.cluster,
-        guide3 = migration::step3_guidance(holder),
+        guide3 = migration::step3_guidance(holder, scan),
         guide4 = migration::step4_guidance(),
         guide6 = migration::step6_guidance(),
     )
