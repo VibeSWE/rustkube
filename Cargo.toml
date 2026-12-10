@@ -71,6 +71,7 @@
 #   Tier 3 (binaries & tooling):
 #     crates/rustkube       multicall CLI: `rustkube ctl snapshot save|restore|verify|status`
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
+#     crates/rustkube-server-node-stream  embedded kubelet streaming seam (split from server-single)
 #     crates/rustkube-server-single `server --single-node`: apiserver + RaftStore + scheduler +
 #                           kubelet over the authenticated Loopback transport (authz/admission/audit)
 #   Test tooling (dev-only, never linked into shipped binaries):
@@ -167,6 +168,7 @@ members = [
     "crates/rk-kubelet",
     "crates/rustkube-kubelet-rt",
     "crates/rk-kubelet-streaming",
+    "crates/rustkube-server-node-stream",
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
@@ -260,6 +262,7 @@ default-members = [
     "crates/rustkube-kubelet-rt",
     "crates/rk-kubelet-streaming",
     "crates/rustkube",
+    "crates/rustkube-server-node-stream",
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
@@ -351,6 +354,7 @@ rustkube-rt = { path = "crates/rustkube-rt" }
 rk-kubelet = { path = "crates/rk-kubelet" }
 rk-kubelet-streaming = { path = "crates/rk-kubelet-streaming" }
 rustkube-kubelet-rt = { path = "crates/rustkube-kubelet-rt" }
+rustkube-server-node-stream = { path = "crates/rustkube-server-node-stream" }
 rustkube-server-single = { path = "crates/rustkube-server-single" }
 rk-csi-node = { path = "crates/rk-csi-node" }
 rk-volume-manager = { path = "crates/rk-volume-manager" }
