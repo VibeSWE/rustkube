@@ -15,31 +15,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  slice1:
-    name: f220 verify-crate rustkube-server-single @ c998f0cf3
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - name: Free runner disk
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-      - uses: actions/checkout@v4
-        with:
-          ref: c998f0cf3fa281d5ec20665aec37aafbb1f2519b
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          components: rustfmt, clippy
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: f220 verify-crate rustkube-server-single
-        run: |
-          test "$(git rev-parse HEAD)" = "c998f0cf3fa281d5ec20665aec37aafbb1f2519b"
-          rustc --version
-          ./scripts/verify-crate.sh rustkube-server-single
   fix:
-    name: f221 tip verify-crate rustkube-server-single @ f93c0c21d
+    name: f221 tip verify-crate rustkube-server-single @ 6a360cef2
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -47,7 +24,7 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
         with:
-          ref: f93c0c21d21c5505f6c368dfa060488ef43a205b
+          ref: 6a360cef259ea71287f78cdf36ca3c1efc70d014
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -58,50 +35,6 @@ jobs:
           tool: cargo-nextest
       - name: f221 tip verify-crate rustkube-server-single
         run: |
-          test "$(git rev-parse HEAD)" = "f93c0c21d21c5505f6c368dfa060488ef43a205b"
+          test "$(git rev-parse HEAD)" = "6a360cef259ea71287f78cdf36ca3c1efc70d014"
           rustc --version
           ./scripts/verify-crate.sh rustkube-server-single
-  control220:
-    name: f220 negative control (expect FAIL) @ 7b619e0fe
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - name: Free runner disk
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-      - uses: actions/checkout@v4
-        with:
-          ref: 7b619e0fee571291747ffe38d98e88388da3d513
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: f220 negative control (expect FAIL)
-        run: |
-          test "$(git rev-parse HEAD)" = "7b619e0fee571291747ffe38d98e88388da3d513"
-          rustc --version
-          cargo nextest run -p rustkube-server-single --lib --no-fail-fast -E 'test(/apiserver_leases|authz/)'
-  control221:
-    name: f221 negative control (expect FAIL) @ 1c0407301
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    steps:
-      - name: Free runner disk
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-      - uses: actions/checkout@v4
-        with:
-          ref: 1c0407301c523bb58545bb1f78498a18687c018e
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: f221 negative control (expect FAIL)
-        run: |
-          test "$(git rev-parse HEAD)" = "1c0407301c523bb58545bb1f78498a18687c018e"
-          rustc --version
-          cargo nextest run -p rustkube-server-single --lib --no-fail-fast -E 'test(/apiserver_leases|authz/)'
