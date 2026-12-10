@@ -1,0 +1,275 @@
+# Per-RC single-host gates on GitHub-hosted runners (user gboat wind-down 2026-12-09; supervisor-approved
+# venue plan 2026-12-09): test-crash-powerloss, three-node-ha (rolling restart) and three-node-ha-leader-kills
+# (>= 20 leader SIGKILLs, p99 failover < 5 s), served-reachability (shipped server answers discovery + CRUD), and test-upgrade-rollback-format (N = previous RC -> N+1 = this RC ->
+# N, plus the 3-voter mixed-version quorum proof; params PREV_ID/PREV_COMMIT/PREV_SHA256, previous RC reproduced
+# and sha-gated the same way in build-prev).
+#
+# Branch-only (never merged): push t3/rc-gates-gha with .github/rc-gates/params.env (RC_ID, RC_COMMIT,
+# RC_SHA256, GATES, CPL_CYCLES) and .github/rc-gates/manifest.json (the RC manifest; commit + sha256s only).
+# The build job REPRODUCES the RC rustkube bytes exactly like multinode-quickstart RC mode (release, pinned
+# rustc as root with CARGO_HOME=/root/.cargo, CARGO_INCREMENTAL=0, --locked) and fails before any gate unless
+# the sha256 equals the manifest. Each gate runs the harness from the RC commit's own tools/ on those bytes and
+# uploads its report + the results line the harness wrote with --rc; the verifier re-records it locally.
+name: rc-gates
+
+on:
+  push:
+    branches: ["t3/rc-gates-gha"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc-gates-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs:
+      gates: ${{ steps.p.outputs.gates }}
+      rc_id: ${{ steps.p.outputs.rc_id }}
+      rc_commit: ${{ steps.p.outputs.rc_commit }}
+      cycles: ${{ steps.p.outputs.cycles }}
+      prev_id: ${{ steps.p.outputs.prev_id }}
+      prev_commit: ${{ steps.p.outputs.prev_commit }}
+      prev_sha256: ${{ steps.p.outputs.prev_sha256 }}
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - id: p
+        run: |
+          set -euo pipefail
+          . wf/.github/rc-gates/params.env
+          [[ "$RC_COMMIT" =~ ^[0-9a-f]{40}$ ]] && [[ "$RC_SHA256" =~ ^[0-9a-f]{64}$ ]] && [[ "$RC_ID" =~ ^rc[0-9]+$ ]] && [[ "$CPL_CYCLES" =~ ^[0-9]+$ ]]
+          python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["commit"]==sys.argv[2] and m["binaries"]["rustkube"]["sha256"]==sys.argv[3], "manifest mismatch"' \
+            wf/.github/rc-gates/manifest.json "$RC_COMMIT" "$RC_SHA256"
+          { echo "rc_id=$RC_ID"; echo "rc_commit=$RC_COMMIT"; echo "cycles=$CPL_CYCLES"
+            echo "gates=$(python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "$GATES")"; } >> "$GITHUB_OUTPUT"
+          if [[ " $GATES " == *" test-upgrade-rollback-format "* ]]; then
+            [[ "${PREV_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]] && [[ "${PREV_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] && [[ "${PREV_ID:-}" =~ ^rc[0-9]+$ ]] || { echo "upgrade gate needs PREV_ID/PREV_COMMIT/PREV_SHA256"; exit 1; }
+            { echo "prev_id=$PREV_ID"; echo "prev_commit=$PREV_COMMIT"; echo "prev_sha256=$PREV_SHA256"; } >> "$GITHUB_OUTPUT"
+          fi
+          echo "RC_COMMIT=$RC_COMMIT" >> "$GITHUB_ENV"; echo "RC_SHA256=$RC_SHA256" >> "$GITHUB_ENV"; echo "RC_RUSTC=${RC_RUSTC:-1.100.1}" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.p.outputs.rc_commit }}
+          path: rc
+      - name: RC toolchain (as root, CARGO_HOME=/root/.cargo, like the RC builder)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain "$RC_RUSTC"
+      - name: RC build + sha gate
+        working-directory: rc
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$RC_COMMIT" ] && [ -z "$(git status --porcelain)" ]
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          got=$(sha256sum target/release/rustkube | cut -c1-64)
+          echo "manifest $RC_SHA256"; echo "built    $got"
+          [ "$got" = "$RC_SHA256" ] || { echo "::error::NOT REPRODUCIBLE: built $got, manifest $RC_SHA256"; exit 1; }
+          mkdir -p ../stage/bin && sudo install -m 0755 target/release/rustkube ../stage/bin/rustkube
+          echo "rustc=$(sudo -H /root/.cargo/bin/rustc -V)" > ../stage/bin/BUILDINFO.txt
+          tar -C ../stage -cJf ../rk-bin.tar.xz bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk-rcgates-bin-${{ github.sha }}
+          path: rk-bin.tar.xz
+          retention-days: 7
+
+  build-prev:
+    needs: build
+    if: needs.build.outputs.prev_commit != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      PREV_COMMIT: ${{ needs.build.outputs.prev_commit }}
+      PREV_SHA256: ${{ needs.build.outputs.prev_sha256 }}
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PREV_COMMIT }}
+          path: prev
+      - name: Previous-RC toolchain (as root, like the RC builder)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain 1.100.1
+      - name: Previous-RC build + sha gate
+        working-directory: prev
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$PREV_COMMIT" ] && [ -z "$(git status --porcelain)" ]
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          got=$(sha256sum target/release/rustkube | cut -c1-64)
+          echo "prev manifest $PREV_SHA256"; echo "prev built    $got"
+          [ "$got" = "$PREV_SHA256" ] || { echo "::error::PREVIOUS RC NOT REPRODUCIBLE: built $got, expected $PREV_SHA256"; exit 1; }
+          mkdir -p ../stage/bin && sudo install -m 0755 target/release/rustkube ../stage/bin/rustkube
+          echo "rustc=$(sudo -H /root/.cargo/bin/rustc -V)" > ../stage/bin/BUILDINFO.txt
+          tar -C ../stage -cJf ../rk-prevbin.tar.xz bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk-rcgates-prevbin-${{ github.sha }}
+          path: rk-prevbin.tar.xz
+          retention-days: 7
+
+  gate:
+    needs: [build, build-prev]
+    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.build-prev.result == 'success' || needs.build-prev.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: ${{ fromJSON(needs.build.outputs.gates) }}
+    env:
+      RC_ID: ${{ needs.build.outputs.rc_id }}
+      RC_COMMIT: ${{ needs.build.outputs.rc_commit }}
+      CYCLES: ${{ needs.build.outputs.cycles }}
+      PREV_ID: ${{ needs.build.outputs.prev_id }}
+      PREV_SHA256: ${{ needs.build.outputs.prev_sha256 }}
+      GATE: ${{ matrix.gate }}
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / /mnt; nproc; free -g
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RC_COMMIT }}
+          path: rc
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-rcgates-bin-${{ github.sha }}
+      - name: Stage multicall bin dir + private manifest
+        run: |
+          set -euo pipefail
+          B=$RUNNER_TEMP/bin; RCD=$RUNNER_TEMP/rk-rc/$RC_ID
+          mkdir -p "$RCD" && chmod 0700 "$RUNNER_TEMP/rk-rc" "$RCD"
+          tar -C "$RUNNER_TEMP" -xJf rk-bin.tar.xz
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sf rustkube "$B/$a"; done
+          install -m 0600 wf/.github/rc-gates/manifest.json "$RCD/manifest.json"
+          python3 -I rc/tools/release-candidate/rc.py verify --rc "$RCD/manifest.json" --bin-dir "$B" --binaries rustkube
+          echo "B=$B" >> "$GITHUB_ENV"; echo "RCD=$RCD" >> "$GITHUB_ENV"; mkdir -p out
+      - name: CPU_PREFLIGHT
+        run: |
+          SC=$(cat /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true)
+          case " $SC " in *" cpu "*) CPU_PF=present ;; *) echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null || true; SC=$(cat /sys/fs/cgroup/cgroup.subtree_control); CPU_PF=enabled ;; esac
+          case " $SC " in *" cpu "*) ;; *) echo "CPU_PREFLIGHT FAIL subtree_control=[$SC]"; exit 3 ;; esac
+          echo "CPU_PREFLIGHT $CPU_PF subtree_control=[$SC]" | tee out/cpu-preflight.txt
+      - name: three-node-ha (rolling restart)
+        if: env.GATE == 'three-node-ha'
+        working-directory: rc
+        run: python3 -u tools/three-node-ha/test_three_node_ha.py --bin-dir "$B" --rc "$RCD/manifest.json" --report-out "$GITHUB_WORKSPACE/out/report.json" 2>&1 | tee "$GITHUB_WORKSPACE/out/gate.log"; exit ${PIPESTATUS[0]}
+      - name: three-node-ha-leader-kills (20)
+        if: env.GATE == 'three-node-ha-leader-kills'
+        working-directory: rc
+        run: python3 -u tools/three-node-ha/test_three_node_ha.py --bin-dir "$B" --leader-kills 20 --rc "$RCD/manifest.json" --report-out "$GITHUB_WORKSPACE/out/report.json" 2>&1 | tee "$GITHUB_WORKSPACE/out/gate.log"; exit ${PIPESTATUS[0]}
+      - name: test-crash-powerloss (real runtime, root)
+        if: env.GATE == 'test-crash-powerloss'
+        working-directory: rc
+        run: |
+          set -euo pipefail
+          WORK=/var/tmp/rk-cpl-work; CNI_CONF=/var/tmp/rk-cpl-cni/net.d; CNI_IPAM=/var/lib/cni/networks; RT_RUN=/run/rk-cpl-rt
+          sudo mkdir -p "$WORK" "$CNI_CONF" "$CNI_IPAM" "$RT_RUN" /run/netns /var/lib/kubelet/pods /run/rustkube /var/lib/cni/results
+          sudo chmod 0700 "$WORK" "$RT_RUN"
+          CNI_BIN=/var/tmp/rk-cni-bin; sudo mkdir -p "$CNI_BIN"
+          curl -fsSL https://github.com/containernetworking/plugins/releases/download/v1.6.2/cni-plugins-linux-amd64-v1.6.2.tgz | sudo tar -xz -C "$CNI_BIN"
+          sudo tee "$CNI_CONF/10-rk-cpl.conflist" >/dev/null <<EOC
+          {"cniVersion": "1.0.0", "name": "rk-cpl", "plugins": [
+            {"type": "ptp", "ipMasq": true, "ipam": {"type": "host-local", "dataDir": "$CNI_IPAM",
+             "ranges": [[{"subnet": "10.244.0.0/16"}]], "routes": [{"dst": "0.0.0.0/0"}]}},
+            {"type": "portmap", "capabilities": {"portMappings": true}, "snat": true}]}
+          EOC
+          sudo "$B/rustkube-anchor" --socket rk-cpl-anchor -- "$B/rustkube-rt" --anchor rk-cpl-anchor \
+            --run-dir "$RT_RUN" --launch "$B/rustkube-launch" --log-root "$WORK" --volume-root "$WORK" \
+            --cgroup-parent /sys/fs/cgroup/rk-cpl > "$GITHUB_WORKSPACE/out/rt.log" 2>&1 &
+          for i in $(seq 1 50); do sudo test -S "$RT_RUN/rt.sock" && break; sleep 0.2; done
+          sudo test -S "$RT_RUN/rt.sock" || { echo RT_SOCK_TIMEOUT; exit 1; }
+          sudo python3 -u tools/crash-powerloss/test_crash_powerloss.py \
+            --bin-dir "$B" --work-dir "$WORK" --runtime real --kill-cycles "$CYCLES" \
+            --dwell-min 0.08 --dwell-max 0.22 --sentinel-settle 0.15 --sentinel-final-settle 10.0 \
+            --scenarios kill,watch,torn-tail,midfile \
+            --server-arg=--no-local-csi --server-arg=--runtime-socket="$RT_RUN/rt.sock" \
+            --server-arg=--cni-conf-dir="$CNI_CONF" --server-arg=--cni-bin-dir="$CNI_BIN" \
+            --rc "$RCD/manifest.json" --report-out "$GITHUB_WORKSPACE/out/report.json" 2>&1 | tee "$GITHUB_WORKSPACE/out/gate.log"
+          exit ${PIPESTATUS[0]}
+      - name: served-reachability (definition of done - the shipped release server answers discovery + a real request)
+        if: env.GATE == 'served-reachability'
+        run: |
+          set -uo pipefail
+          O=$GITHUB_WORKSPACE/out; D=$RUNNER_TEMP/served; mkdir -p "$D"
+          "$B/rustkube" --version | tee "$O/version.txt"
+          "$B/rustkube" server --single-node --data-dir "$D/data" --bind-addr 127.0.0.1:16443 \
+            --node-name rk-served --fake-runtime --no-proxy > "$O/server.log" 2>&1 &
+          SP=$!; KC=$D/data/admin.kubeconfig; ok=0
+          for i in $(seq 1 180); do
+            if [ -s "$KC" ] && [ "$(kubectl --kubeconfig "$KC" get --raw /readyz 2>/dev/null)" = ok ]; then ok=1; break; fi
+            kill -0 "$SP" 2>/dev/null || { echo "server exited early"; break; }
+            sleep 1
+          done
+          echo "readyz_ok=$ok after ${i}s" | tee "$O/checks.txt"
+          [ "$ok" = 1 ] || { tail -50 "$O/server.log"; exit 1; }
+          K=(kubectl --kubeconfig "$KC"); rc=0
+          chk() { local n=$1; shift; if "$@" > "$O/$n.out" 2>&1; then echo "PASS $n" | tee -a "$O/checks.txt"; else echo "FAIL $n" | tee -a "$O/checks.txt"; rc=1; fi; }
+          chk version "${K[@]}" version -o json
+          chk raw-version "${K[@]}" get --raw /version
+          chk api-versions "${K[@]}" api-versions
+          chk api-resources "${K[@]}" api-resources
+          chk openapi-v3 "${K[@]}" get --raw /openapi/v3
+          chk namespace-create "${K[@]}" create namespace served-check
+          chk configmap-create "${K[@]}" -n served-check create configmap probe --from-literal=k=v
+          chk configmap-read bash -c '[ "$("$0" --kubeconfig "$1" -n served-check get configmap probe -o jsonpath={.data.k})" = v ]' kubectl "$KC"
+          chk configmap-watch-list "${K[@]}" -n served-check get configmaps --watch-only=false -o name
+          chk configmap-delete "${K[@]}" -n served-check delete configmap probe --wait=true
+          chk node-listed "${K[@]}" get nodes -o wide
+          echo "api-resources: $(grep -vc '^NAME' "$O/api-resources.out")  api-versions: $(wc -l < "$O/api-versions.out")" | tee -a "$O/checks.txt"
+          kill -TERM "$SP"; wait "$SP"; echo "server exit=$?" | tee -a "$O/checks.txt"
+          exit $rc
+      - uses: actions/download-artifact@v4
+        if: env.GATE == 'test-upgrade-rollback-format'
+        with:
+          name: rk-rcgates-prevbin-${{ github.sha }}
+          path: prevdl
+      - name: test-upgrade-rollback-format (N = previous RC -> N+1 = this RC -> N; mixed quorum)
+        if: env.GATE == 'test-upgrade-rollback-format'
+        working-directory: rc
+        run: |
+          set -uo pipefail
+          P=$RUNNER_TEMP/prev; mkdir -p "$P" && tar -C "$P" -xJf "$GITHUB_WORKSPACE/prevdl/rk-prevbin.tar.xz"; P=$P/bin
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sf rustkube "$P/$a"; done
+          got=$(sha256sum "$P/rustkube" | cut -c1-64); [ "$got" = "$PREV_SHA256" ] || { echo "prev sha $got != $PREV_SHA256"; exit 1; }
+          echo "N=$PREV_ID $got  N+1=$RC_ID $(sha256sum "$B/rustkube" | cut -c1-64)" | tee "$GITHUB_WORKSPACE/out/versions.txt"
+          O=$GITHUB_WORKSPACE/out
+          tools/upgrade-rollback-format/run.sh --mixed-quorum --bin-dir-n "$P" --bin-dir-n1 "$B" --report-out "$O/mixed-quorum.json" 2>&1 | tee "$O/mixed-quorum.log"; mq=${PIPESTATUS[0]}
+          echo "mixed-quorum rc=$mq"
+          tools/upgrade-rollback-format/run.sh --bin-dir-n "$P" --bin-dir-n1 "$B" --mixed-quorum-report "$O/mixed-quorum.json" --report-out "$O/report.json" 2>&1 | tee "$O/gate.log"; ur=${PIPESTATUS[0]}
+          echo "upgrade-rollback rc=$ur"
+          [ "$mq" = 0 ] && [ "$ur" = 0 ]
+      - name: Collect
+        if: always()
+        run: |
+          sudo cp "$RCD/results.jsonl" out/harness-results.jsonl 2>/dev/null || true
+          sudo chown -R "$(id -u)" out; sha256sum "$B/rustkube" > out/SHA256SUMS
+          { echo "RC_ID=$RC_ID"; echo "SHA=$RC_COMMIT"; echo "GATE=$GATE"; echo "HARNESS_REF=$RC_COMMIT (tools/ at the RC commit)"
+            echo "WORKFLOW_REF=$GITHUB_SHA"; echo "RUN_URL=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            echo "RUSTC=$(cat "$B/BUILDINFO.txt")"; echo "RUNNER=$ImageOS-$ImageVersion nproc=$(nproc) mem=$(free -g | awk '/Mem:/{print $2}')G"; } > out/META
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-gate-${{ env.RC_ID }}-${{ matrix.gate }}
+          path: out
+          retention-days: 30

@@ -1,0 +1,37 @@
+{
+  "binaries": {
+    "rk-shadow-mirror": {
+      "bin": "rk-shadow-mirror",
+      "package": "rk-shadow-mirror",
+      "sha256": "3cc44bb1e5f04a5d08315a8cb8d9d491f99153ba3f1eed482774023edbd36578",
+      "size_bytes": 3426496
+    },
+    "rustkube": {
+      "bin": "rustkube",
+      "package": "rustkube",
+      "sha256": "82b152bc883f719950ef1b33873dd8a6db3ba7d6d5cc583a64c3805d88bde418",
+      "size_bytes": 55192992
+    }
+  },
+  "branch": "t3/wave5-batch",
+  "builder": "pre-built",
+  "cargo_profile": {
+    "codegen_units": 1,
+    "lto": "fat",
+    "opt_level": "s",
+    "panic": "abort",
+    "strip": "symbols"
+  },
+  "commit": "04f72c07e2ea722c81f6aa638868094e90a22865",
+  "created_at": "2026-12-10T05:20:26Z",
+  "multicall_aliases": [
+    "rustkube-server-single",
+    "rustkube-anchor",
+    "rustkube-rt",
+    "rustkube-launch"
+  ],
+  "profile": "release",
+  "rc_id": "rc6",
+  "results_file": "results.jsonl",
+  "schema": 1
+}
