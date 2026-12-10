@@ -3816,14 +3816,11 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     // with it the fail-closed gate) is in place, or the agent does not start.
     let (netpol, bridge_watch) =
         Box::pin(start_netpol(&cfg, &client, bg.signal(), kubelet.health())).await?;
-    // F-191: a failing sync becomes the `NetworkPolicyDegraded` condition.
+    // F-191: a failing sync becomes the `NetworkPolicyDegraded` condition;
+    // F-219: so do pod addresses outside the gate ranges.
     #[cfg(target_os = "linux")]
     if let Some((handle, _, _)) = &netpol {
-        drop(netpol_addon::follow_degraded(
-            &cfg.node_name,
-            handle.degraded_watch(),
-            kubelet.health(),
-        ));
+        netpol_addon::follow_netpol_health(&cfg.node_name, handle, kubelet.health());
     }
     kubelet.start().await?;
     if let Some(r) = &route {

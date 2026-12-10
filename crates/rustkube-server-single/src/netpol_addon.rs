@@ -45,6 +45,8 @@ pub(crate) struct NetpolRuntime {
     stop: ShutdownController,
     task: JoinHandle<Result<(), rk_proxy::ProxyError>>,
     degraded: watch::Receiver<Option<String>>,
+    /// Local pod addresses outside the gate ranges (F-219).
+    coverage: watch::Receiver<Option<String>>,
     /// The bridge prerequisite at start (F-208) and where to retry it.
     bridge: BridgeNfOutcome,
     conf_dir: PathBuf,
@@ -55,11 +57,55 @@ pub(crate) struct NetpolRuntime {
 }
 
 impl NetpolRuntime {
-    /// Reports this controller's degraded state on the kubelet's node
-    /// conditions ([`follow_degraded`]) until the controller exits.
+    /// Reports this controller's degraded state and gate coverage on the
+    /// kubelet's node conditions ([`follow_degraded`],
+    /// [`follow_gate_coverage`]) until the controller exits.
     pub(crate) fn report_degraded(&self, node: &str, health: &Arc<NodeHealth>) {
         drop(follow_degraded(node, self.degraded.clone(), health));
+        drop(follow_gate_coverage(node, self.coverage.clone(), health));
     }
+}
+
+/// Mirrors a controller's sync failures ([`follow_degraded`], F-191) and
+/// gate coverage ([`follow_gate_coverage`], F-219) into `health` until the
+/// controller exits.
+pub fn follow_netpol_health(node: &str, handle: &rk_proxy::NetpolHandle, health: &Arc<NodeHealth>) {
+    drop(follow_degraded(node, handle.degraded_watch(), health));
+    drop(follow_gate_coverage(
+        node,
+        handle.gate_coverage_watch(),
+        health,
+    ));
+}
+
+/// F-219: mirrors a controller's gate coverage
+/// ([`rk_proxy::NetpolHandle::gate_coverage_watch`]) into `health`
+/// (`NetworkPolicyDegraded`, reason `PodAddressesOutsideGate`) and logs every
+/// new mismatch with the pods it names, until the controller drops its
+/// sender.
+pub fn follow_gate_coverage(
+    node: &str,
+    mut rx: watch::Receiver<Option<String>>,
+    health: &Arc<NodeHealth>,
+) -> JoinHandle<()> {
+    let node = log::quote_value(node);
+    let health = Arc::clone(health);
+    tokio::spawn(async move {
+        loop {
+            let why = rx.borrow_and_update().clone();
+            health.set_netpol_gate_uncovered(why.is_some());
+            if let Some(why) = &why {
+                log::warn(
+                    "netpol",
+                    "gate_uncovered",
+                    format!("node={node} reason={}", log::quote_value(why)),
+                );
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 /// Spawns a task mirroring a NetworkPolicy controller's degraded watch
@@ -356,6 +402,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
         .with_precondition_failure(bridge.failure().is_some());
     let handle = ctl.handle();
     let degraded = handle.degraded_watch();
+    let coverage = handle.gate_coverage_watch();
     let stop = ShutdownController::new();
     let sig = stop.signal();
     let client = client.clone();
@@ -367,6 +414,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
         stop,
         task,
         degraded,
+        coverage,
         bridge: bridge.clone(),
         conf_dir: config.cni.conf_dir.clone(),
         bridge_watch: None,

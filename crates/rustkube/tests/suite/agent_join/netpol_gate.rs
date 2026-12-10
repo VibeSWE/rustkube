@@ -7,7 +7,7 @@
 //! flags) until they are programmed. Before the fix a default worker
 //! programmed no gate range at all (r1 then took the published pool).
 
-use rk_kubelet::node::NETPOL_GATE_HELD_MESSAGE;
+use rk_kubelet::node::{NETPOL_GATE_HELD_MESSAGE, NETWORK_POLICY_DEGRADED};
 use rk_proxy::NetworkPolicyResource;
 use rk_proxy::rk_netpol_nft::NETPOL_TABLE;
 use rustkube::agent::AgentNetpol;
@@ -166,6 +166,62 @@ async fn default_worker_without_a_pod_range_holds_pods_naming_the_fix() {
     assert!(
         gate_networks(&nft.state_snapshot()).is_empty(),
         "nothing to gate yet, and no foreign range taken"
+    );
+    assert!(agent.shutdown().await.is_none());
+    server.shutdown().await.unwrap();
+}
+
+/// F-219: an external CNI with its own IPAM allocates outside the Node's
+/// podCIDR the gate learned (the fake network allocates `10.88.x` while the
+/// Node gets a `10.77.x.0/24` block), so an unprogrammed pod there is not
+/// gated. The node reports it as `NetworkPolicyDegraded=True`
+/// (`PodAddressesOutsideGate`, naming the fix) instead of weakening or
+/// silently keeping a gate that misses the CNI's pods.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pod_addresses_outside_the_gate_are_a_degraded_condition() {
+    let dir = test_dir("netpol-gate-uncovered");
+    let (server, admin, nft, agent) =
+        Box::pin(start_gate_case(&dir, "10.77.0.0/16", None, "node-cov")).await;
+    eventually("node-cov gate armed", WAIT, || {
+        let armed = !gate_networks(&nft.state_snapshot()).is_empty();
+        async move { armed.then_some(()) }
+    })
+    .await;
+    admin
+        .create_typed(
+            &ctx(),
+            &pvc_free_pod("cov", "node-cov"),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let pod = eventually("cov running", WAIT, || running_on(&admin, "cov")).await;
+    assert!(
+        pod.status.pod_ip.starts_with("10.88."),
+        "the CNI allocates outside the pool: {}",
+        pod.status.pod_ip
+    );
+    let message = eventually(
+        "NetworkPolicyDegraded PodAddressesOutsideGate",
+        WAIT,
+        || async {
+            let n: Kube<Node> = get(&admin, None, "node-cov").await.ok()?;
+            n.0.status
+                .conditions
+                .into_iter()
+                .find(|c| {
+                    c.type_ == NETWORK_POLICY_DEGRADED
+                        && c.status == "True"
+                        && c.reason == "PodAddressesOutsideGate"
+                })
+                .map(|c| c.message)
+        },
+    )
+    .await;
+    assert!(message.contains("--pod-cidr"), "{message}");
+    assert!(
+        !gate_networks(&nft.state_snapshot()).is_empty(),
+        "the gate is kept, never weakened"
     );
     assert!(agent.shutdown().await.is_none());
     server.shutdown().await.unwrap();
