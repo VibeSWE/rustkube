@@ -38,6 +38,14 @@
 //! [`DaemonSetScan::Unverified`] (named, not classified for step (4)) and
 //! their patches carry [`HOSTNAME_PLACEHOLDER`] for the operator to fill in
 //! from `kubectl get node <holder> -L kubernetes.io/hostname`.
+//!
+//! F-223c: a Node that exists but has no (or an empty)
+//! `kubernetes.io/hostname` label is the same case with its own
+//! [`UnverifiedReason`]: a `NotIn` requirement matches a node without the
+//! label, so no value (the holder name least of all) excludes it. Nothing
+//! is guessed: a WARN names the holder and the reason, the DaemonSets are
+//! unverified and unclassified, and the steps tell the operator to label
+//! the node first (a value on no other node) or edit the affinity by hand.
 
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
@@ -104,17 +112,39 @@ pub struct ToleratingDaemonSet {
 pub enum DaemonSetScan {
     /// Listed: the tolerating DaemonSets, sorted by namespace/name.
     Listed(Vec<ToleratingDaemonSet>),
-    /// F-223b: listed (sorted, non-empty), but the holder's Node get failed,
-    /// so its hostname label is unread: each exclusion carries
+    /// F-223b: listed (sorted, non-empty), but the holder's hostname label
+    /// is unknown ([`UnverifiedReason`]): each exclusion carries
     /// [`HOSTNAME_PLACEHOLDER`] and step (4) does not classify them.
     Unverified {
         /// The tolerating DaemonSets.
         found: Vec<ToleratingDaemonSet>,
-        /// The Node get's error class ([`error_class`]: no message text).
-        node_error: String,
+        /// Why the label is unknown.
+        reason: UnverifiedReason,
     },
     /// The lists failed (the text keeps only the listing command).
     Failed(String),
+}
+
+/// Why a [`DaemonSetScan::Unverified`] scan has no hostname label value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UnverifiedReason {
+    /// F-223b: the Node get failed; its error class ([`error_class`]: no
+    /// message text).
+    NodeLookupFailed(String),
+    /// F-223c: the Node has no (or an empty) `kubernetes.io/hostname`
+    /// label; a `NotIn` matches a node without the label.
+    NoHostnameLabel,
+}
+
+impl UnverifiedReason {
+    /// The reason for logs and step (4), without the error class.
+    #[must_use]
+    pub const fn summary(&self) -> &'static str {
+        match self {
+            Self::NodeLookupFailed(_) => "node lookup failed",
+            Self::NoHostnameLabel => "node has no kubernetes.io/hostname label",
+        }
+    }
 }
 
 /// F-223b: a client error's class for logs and steps: its kind and, for an
@@ -330,18 +360,26 @@ fn and_more(rest: usize) -> String {
 /// [`HOSTNAME_PLACEHOLDER`] instead of `holder`.
 #[must_use]
 pub fn step3_guidance(holder: &str, scan: Option<&DaemonSetScan>) -> String {
-    let unread = matches!(scan, Some(DaemonSetScan::Unverified { .. }));
     let read = format!("kubectl get node {holder} -L {HOSTNAME_LABEL}");
-    let (value, which) = if unread {
-        (
+    let (value, which) = match scan {
+        Some(DaemonSetScan::Unverified {
+            reason: UnverifiedReason::NoHostnameLabel,
+            ..
+        }) => (
+            HOSTNAME_PLACEHOLDER,
+            format!(
+                "{holder} has no {HOSTNAME_LABEL} label: label it first with a value on no \
+                 other node and fill that in"
+            ),
+        ),
+        Some(DaemonSetScan::Unverified { .. }) => (
             HOSTNAME_PLACEHOLDER,
             format!("fill in {holder}'s {HOSTNAME_LABEL} label value from `{read}`"),
-        )
-    } else {
-        (
+        ),
+        _ => (
             holder,
             format!("use {holder}'s {HOSTNAME_LABEL} label value, `{read}`, where it differs"),
-        )
+        ),
     };
     let expr = exclusion_expr(value);
     let fresh = exclusion_patches(None, value, 0);
@@ -405,16 +443,32 @@ pub fn step3_detected(holder: &str, scan: &DaemonSetScan) -> String {
         names(named.iter()),
         and_more(rest)
     );
-    if let DaemonSetScan::Unverified { node_error, .. } = scan {
-        let written = write!(
+    let written = match scan {
+        DaemonSetScan::Unverified {
+            reason: UnverifiedReason::NodeLookupFailed(class),
+            ..
+        } => write!(
             s,
-            "; they are unverified (node lookup failed: {node_error}): {holder}'s \
+            "; they are unverified (node lookup failed: {class}): {holder}'s \
              {HOSTNAME_LABEL} label unread; check `kubectl get node {holder} -L \
              {HOSTNAME_LABEL}` and put that value in place of {HOSTNAME_PLACEHOLDER} in each \
              patch and undo below before applying any"
-        );
-        debug_assert!(written.is_ok());
-    }
+        ),
+        DaemonSetScan::Unverified {
+            reason: UnverifiedReason::NoHostnameLabel,
+            ..
+        } => write!(
+            s,
+            "; they are unverified (node has no {HOSTNAME_LABEL} label): a NotIn on that \
+             label matches a node without it, so no exclusion is built from a guess; label \
+             {holder} first (`kubectl label node {holder} {HOSTNAME_LABEL}=VALUE --overwrite`, \
+             VALUE on no other node: check `kubectl get nodes -L {HOSTNAME_LABEL}`) and put \
+             VALUE in place of {HOSTNAME_PLACEHOLDER} in each patch and undo below, or edit \
+             each affinity by hand to exclude only {holder}, before applying any"
+        ),
+        DaemonSetScan::Listed(_) | DaemonSetScan::Failed(_) => Ok(()),
+    };
+    debug_assert!(written.is_ok());
     s.push_str("; their exact opt-in exclusions: ");
     for (i, d) in named.iter().enumerate() {
         let sep = if i == 0 { "" } else { "; " };
@@ -448,11 +502,12 @@ pub const fn step4_guidance() -> &'static str {
 pub fn step4_detected(scan: &DaemonSetScan) -> String {
     let found = match scan {
         DaemonSetScan::Failed(_) => return String::new(),
-        DaemonSetScan::Unverified { found, .. } => {
+        DaemonSetScan::Unverified { found, reason } => {
             let (named, rest) = shown(found);
             return format!(
-                " (unverified (node lookup failed), not classified here: {}{}; check each by \
-                 the rule above with the listing command before excluding it from the count)",
+                " (unverified ({}), not classified here: {}{}; check each by the rule above \
+                 with the listing command before excluding it from the count)",
+                reason.summary(),
                 names(named.iter()),
                 and_more(rest)
             );
@@ -563,7 +618,9 @@ async fn list_pages<C: RkClient, T: ResourceObject>(
 /// tolerates the migration taint (two lists and one Node get; nothing is
 /// written). F-223b: when the Node get fails, a WARN names `holder` and the
 /// error class and the result is [`DaemonSetScan::Unverified`] (the holder
-/// name is never used as its hostname label).
+/// name is never used as its hostname label). F-223c: likewise, with a
+/// WARN naming `holder` and the reason, when the Node has no (or an empty)
+/// hostname label.
 pub async fn scan_tolerating_daemonsets<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -576,15 +633,33 @@ pub async fn scan_tolerating_daemonsets<C: RkClient>(
         &GetOptions::default(),
     ))
     .await;
-    let (hostname, node_error) = match node {
-        Ok(n) => (
-            n.0.metadata
-                .labels
-                .and_then(|mut l| l.remove(HOSTNAME_LABEL))
-                .filter(|h| !h.is_empty())
-                .unwrap_or_else(|| holder.to_owned()),
-            None,
-        ),
+    let (hostname, unverified) = match node {
+        Ok(n) => match n
+            .0
+            .metadata
+            .labels
+            .and_then(|mut l| l.remove(HOSTNAME_LABEL))
+            .filter(|h| !h.is_empty())
+        {
+            Some(h) => (h, None),
+            None => {
+                let reason = UnverifiedReason::NoHostnameLabel;
+                crate::log::warn(
+                    "node-ipam",
+                    "migration_node_hostname_unlabeled",
+                    format!(
+                        "node={} reason={} effect={}",
+                        crate::log::quote_value(holder),
+                        crate::log::quote_value(reason.summary()),
+                        crate::log::quote_value(
+                            "tolerating DaemonSets reported unverified; no hostname exclusion \
+                             offered"
+                        )
+                    ),
+                );
+                (HOSTNAME_PLACEHOLDER.to_owned(), Some(reason))
+            }
+        },
         Err(e) => {
             let class = error_class(&e);
             crate::log::warn(
@@ -599,7 +674,10 @@ pub async fn scan_tolerating_daemonsets<C: RkClient>(
                     )
                 ),
             );
-            (HOSTNAME_PLACEHOLDER.to_owned(), Some(class))
+            (
+                HOSTNAME_PLACEHOLDER.to_owned(),
+                Some(UnverifiedReason::NodeLookupFailed(class)),
+            )
         }
     };
     let selector = format!("spec.nodeName={holder}");
@@ -621,8 +699,8 @@ pub async fn scan_tolerating_daemonsets<C: RkClient>(
     };
     let dss: Vec<DaemonSet> = dss.into_iter().map(|k| k.0).collect();
     let found = tolerating_daemonsets(holder, &hostname, &dss, &pods);
-    match node_error {
-        Some(node_error) if !found.is_empty() => DaemonSetScan::Unverified { found, node_error },
+    match unverified {
+        Some(reason) if !found.is_empty() => DaemonSetScan::Unverified { found, reason },
         _ => DaemonSetScan::Listed(found),
     }
 }

@@ -773,3 +773,165 @@ async fn f223b_node_get_failure_reports_unverified_with_placeholder_not_holder_n
         "{writes:?}"
     );
 }
+
+#[tokio::test]
+async fn f223c_unlabeled_node_reports_unverified_no_holder_name_not_in() {
+    // F-223c: the holder's Node get succeeds but the Node has no (or an
+    // empty) kubernetes.io/hostname label. A `NotIn` requirement matches a
+    // node without the label, so `NotIn [cp]` (the old fallback) would leave
+    // cp selected: a silent no-op. The scan must report unverified with its
+    // own reason, offer no exclusion keyed on a guess, leave step (4)
+    // unclassified and WARN once naming the node and the reason.
+    let unlabeled = BTreeMap::from([("kubernetes.io/os".to_owned(), "linux".to_owned())]);
+    let mut empty = unlabeled.clone();
+    empty.insert(HOSTNAME_LABEL.to_owned(), String::new());
+    for (case, labels) in [
+        ("absent", Some(unlabeled)),
+        ("empty", Some(empty)),
+        ("none", None),
+    ] {
+        let mock = MockClient::with_format(ContentFormat::Json);
+        let admin = RequestContext::new(Identity::new("test-admin"));
+        let node = Node {
+            metadata: ObjectMeta {
+                name: "cp".to_owned(),
+                labels,
+                ..ObjectMeta::default()
+            },
+            ..Node::default()
+        };
+        mock.create_typed(&admin, &Typed(node), &CreateOptions::default())
+            .await
+            .expect("node");
+        let sets = [
+            ds("kube-system", "cni", vec![exists_all()], true, None, 2),
+            ds(
+                "monitoring",
+                "agent",
+                vec![exists_all()],
+                false,
+                Some(two_terms()),
+                7,
+            ),
+        ];
+        for d in sets {
+            let p = daemon_pod(&d.metadata.namespace, &d.metadata.name, "cp");
+            mock.create_typed(&admin, &Kube::new(d), &CreateOptions::default())
+                .await
+                .expect("ds");
+            mock.create_typed(&admin, &Kube::new(p), &CreateOptions::default())
+                .await
+                .expect("pod");
+        }
+
+        let ipam = SharedIpam::new(policy());
+        ipam.with(|a| {
+            let _seen = a.observe("cp", "10.244.0.0/16");
+        });
+        assert_eq!(ipam.allocate("w1"), None, "{case}");
+        let before = mock.recorded_calls().len();
+        let mark = crate::log::cursor();
+        let node_ctx = RequestContext::new(crate::authz::node_controller_identity());
+        crate::controllers::post_ipam_reports(&mock, &node_ctx, &ipam).await;
+
+        let events = mock
+            .list_typed::<Kube<Event>>(
+                &admin,
+                NamespaceScope::Namespaced("default".to_owned()),
+                &ListOptions::default(),
+            )
+            .await
+            .expect("events");
+        let [ev] = events.items.as_slice() else {
+            panic!("{case}: {:?}", events.items);
+        };
+        let msg = ev.0.message.as_str();
+        // Unverified with its own reason, and the manual instruction.
+        assert!(
+            msg.contains(
+                "kube-system/cni, monitoring/agent (list again if this is stale); they are \
+                 unverified (node has no kubernetes.io/hostname label): a NotIn on that label \
+                 matches a node without it, so no exclusion is built from a guess; label cp \
+                 first (`kubectl label node cp kubernetes.io/hostname=VALUE --overwrite`"
+            ),
+            "{case}: {msg}"
+        );
+        assert!(
+            msg.contains("or edit each affinity by hand to exclude only cp"),
+            "{case}: {msg}"
+        );
+        // No patch, undo or shape carries the holder name (or the empty
+        // value) as a NotIn value; the placeholder stands in.
+        for guessed in [expr_json("cp"), expr_json("")] {
+            assert!(!msg.contains(&guessed), "{case}: guessed {guessed}: {msg}");
+        }
+        let e = expr_json(HOSTNAME_PLACEHOLDER);
+        let cni_patch = format!(
+            "kube-system/cni: `kubectl patch daemonset cni -n kube-system --type=json -p \
+             '[{{\"op\":\"test\",\"path\":\"/metadata/generation\",\"value\":2}},\
+             {{\"op\":\"add\",\"path\":\"/spec/template/spec/affinity\",\"value\":\
+             {{\"nodeAffinity\":{{\"requiredDuringSchedulingIgnoredDuringExecution\":\
+             {{\"nodeSelectorTerms\":[{{\"matchExpressions\":[{e}]}}]}}}}}}}}]'`"
+        );
+        let step4 = "(unverified (node has no kubernetes.io/hostname label), not classified \
+                     here: kube-system/cni, monitoring/agent; check each by the rule above";
+        let order = [
+            pos(msg, "(3)"),
+            pos(
+                msg,
+                "cp has no kubernetes.io/hostname label: label it first with a value on no \
+                 other node and fill that in",
+            ),
+            pos(msg, &cni_patch),
+            pos(msg, "(4)"),
+            pos(msg, step4),
+            pos(msg, "(6)"),
+            pos(
+                msg,
+                "(with the same kubernetes.io/hostname value in place of <hostname-label-value>)",
+            ),
+        ];
+        assert!(order.is_sorted(), "{case}: {order:?}: {msg}");
+        for classified in [
+            "only these run with hostNetwork",
+            "no pod of these may remain",
+            "node lookup failed",
+        ] {
+            assert!(!msg.contains(classified), "{case}: {classified:?}: {msg}");
+        }
+
+        // One WARN naming the node and the reason.
+        let warns: Vec<_> = crate::log::entries_since(mark)
+            .into_iter()
+            .filter(|l| l.event == "migration_node_hostname_unlabeled")
+            .collect();
+        let [w] = warns.as_slice() else {
+            panic!("{case}: {warns:?}");
+        };
+        assert_eq!(
+            (w.level, w.component),
+            (crate::log::LogLevel::Warn, "node-ipam"),
+            "{case}"
+        );
+        assert!(
+            w.detail
+                .contains("node=\"cp\" reason=\"node has no kubernetes.io/hostname label\""),
+            "{case}: {w:?}"
+        );
+
+        // Read-only: the node controller's one Event is the only write.
+        let calls = mock.recorded_calls();
+        let calls = calls.get(before..).unwrap_or_default();
+        let writes: Vec<_> = calls
+            .iter()
+            .filter(|c| !matches!(c.verb, MockVerb::Get | MockVerb::List))
+            .collect();
+        let [only] = writes.as_slice() else {
+            panic!("{case}: {writes:?}");
+        };
+        assert!(
+            only.verb == MockVerb::Create && only.path.ends_with("/events"),
+            "{case}: {only:?}"
+        );
+    }
+}
