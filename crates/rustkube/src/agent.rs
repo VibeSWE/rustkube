@@ -121,7 +121,7 @@ use rk_kubelet::node_drain::CordonState;
 use rk_kubelet::node_shutdown::LeaveMode;
 use rk_kubelet::volumes::HostVolumeManager;
 use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
-use rk_proxy::bridge_nf::{self, BRIDGE_NF_FIX, SysBridgeHost};
+use rk_proxy::bridge_nf::{self, BridgeNfOutcome, SysBridgeHost};
 use rk_proxy::rk_netpol::Cidr;
 use rk_proxy::rk_netpol_nft::{NETPOL_OWNER_PREFIX, NETPOL_TABLE, NetpolApplier};
 use rk_proxy::rk_proxy_nft::{FakeNftBackend, NetlinkNftBackend, NftBackend, TableOwnership};
@@ -132,6 +132,7 @@ use rk_proxy::{
 use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
 use rustkube_server_single::NodeRuntime;
+use rustkube_server_single::netpol_addon::{self, BridgeWatch};
 use rustkube_server_single::node_metrics::UsageMode;
 use rustkube_server_single::pod_overlay::{self, PodNetworkSettings};
 use tokio::sync::{Notify, watch};
@@ -334,6 +335,18 @@ pub enum AgentRuntime {
     },
 }
 
+/// The bridge prerequisite check ([`bridge_nf::ensure`] where the enforcer
+/// runs). [`AgentConfig::netpol_bridge_probe`] substitutes it for
+/// [`AgentNetpol::Fake`] (tests, F-208).
+#[derive(Clone)]
+pub struct NetpolBridgeProbe(pub Arc<dyn Fn() -> BridgeNfOutcome + Send + Sync>);
+
+impl core::fmt::Debug for NetpolBridgeProbe {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("NetpolBridgeProbe")
+    }
+}
+
 /// NetworkPolicy enforcement of the agent (`--network-policy`).
 #[derive(Clone, Default)]
 pub enum AgentNetpol {
@@ -519,6 +532,9 @@ pub struct AgentConfig {
     /// resume (`--no-drain-on-sleep` turns it off); needs
     /// [`Self::node_shutdown`] on.
     pub drain_on_sleep: bool,
+    /// The bridge prerequisite of [`AgentNetpol::Fake`] (tests; `None`:
+    /// no bridge in use).
+    pub netpol_bridge_probe: Option<NetpolBridgeProbe>,
 }
 
 impl AgentConfig {
@@ -554,6 +570,7 @@ impl AgentConfig {
             fallback_servers: Vec::new(),
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
             drain_on_sleep: true,
+            netpol_bridge_probe: None,
         }
     }
 
@@ -2625,6 +2642,9 @@ pub struct AgentHandle {
     proxy: Option<ProxyTask>,
     /// Native NetworkPolicy enforcement (`None`: off).
     netpol: Option<NetpolTask>,
+    /// F-208: the bridge-prerequisite watch behind the kubelet's pod
+    /// network hold; stopped first on shutdown.
+    bridge_watch: Option<BridgeWatch>,
     /// The kubelet endpoint task (`None`: no endpoint).
     endpoint: Option<JoinHandle<()>>,
     endpoint_state: watch::Receiver<EndpointState>,
@@ -2781,6 +2801,9 @@ impl AgentHandle {
     /// if any.
     pub async fn shutdown(self) -> Option<String> {
         self.bg.shutdown();
+        if let Some(w) = self.bridge_watch {
+            w.stop().await;
+        }
         let mut proxy_error = None;
         if let Some((handle, task, _)) = self.proxy {
             handle.shutdown();
@@ -3300,17 +3323,21 @@ fn netpol_marker(node: &str) -> Vec<u8> {
 }
 
 /// Starts native NetworkPolicy enforcement ([`AgentConfig::network_policy`])
-/// and waits for its first sync (`None` when off). `off` first removes a
-/// table an earlier native run left on this host.
+/// and waits for its first sync (`None` when off), with the F-208 bridge
+/// watch that holds the kubelet's new pod networks while bridged traffic is
+/// not filtered (owned by the caller: dropping or stopping it ends it).
+/// `off` first removes a table an earlier native run left on this host.
 async fn start_netpol(
     cfg: &AgentConfig,
     client: &RemoteClient,
     shutdown: ShutdownSignal,
-) -> Result<Option<NetpolTask>, AgentError> {
+    health: &Arc<rk_kubelet::node::NodeHealth>,
+) -> Result<(Option<NetpolTask>, Option<BridgeWatch>), AgentError> {
     let conf_dir = match &cfg.runtime {
         AgentRuntime::Rt { cni_conf_dir, .. } => cni_conf_dir.clone(),
         AgentRuntime::Fake => PathBuf::new(),
     };
+    let retry_dir = conf_dir.clone();
     // The bridge sysctls are per netns: ensured where the enforcer runs.
     let ownership_and_backend = move |netns: Option<PathBuf>| {
         let open = move || {
@@ -3330,57 +3357,75 @@ async fn start_netpol(
     ncfg.extra_gate_cidrs
         .extend(cfg.pod_cidr.as_deref().and_then(Cidr::parse));
     let marker = netpol_marker(&cfg.node_name);
-    let (handle, task, failed) = match &cfg.network_policy {
-        AgentNetpol::Off => return Ok(None),
-        AgentNetpol::OffRemoveStale => {
-            let removed = blocking(|| {
-                let backend = NetlinkNftBackend::open()
-                    .map_err(|e| agent_err(format!("netpol cleanup: {e}")))?;
-                NetpolApplier::remove_table(&backend)
-                    .map_err(|e| agent_err(format!("netpol cleanup: {e}")))
-            })
-            .await;
-            if let Err(e) = removed {
-                rustkube_server_single::log::warn("agent", "netpol_cleanup", e.to_string());
+    let ((handle, task, failed), bridge, probe): (_, BridgeNfOutcome, NetpolBridgeProbe) =
+        match &cfg.network_policy {
+            AgentNetpol::Off => return Ok((None, None)),
+            AgentNetpol::OffRemoveStale => {
+                let removed = blocking(|| {
+                    let backend = NetlinkNftBackend::open()
+                        .map_err(|e| agent_err(format!("netpol cleanup: {e}")))?;
+                    NetpolApplier::remove_table(&backend)
+                        .map_err(|e| agent_err(format!("netpol cleanup: {e}")))
+                })
+                .await;
+                if let Err(e) = removed {
+                    rustkube_server_single::log::warn("agent", "netpol_cleanup", e.to_string());
+                }
+                return Ok((None, None));
             }
-            return Ok(None);
-        }
-        AgentNetpol::Native | AgentNetpol::NativeInNetns(_) => {
-            let netns = match &cfg.network_policy {
-                AgentNetpol::NativeInNetns(p) => Some(p.clone()),
-                _ => None,
-            };
-            let (own, backend, bridge) = blocking(move || ownership_and_backend(netns)).await?;
-            if let Some(why) = bridge.failure() {
-                rustkube_server_single::log::error(
-                    "agent",
-                    "netpol_degraded",
-                    format!(
-                        "error={} impact={} fix={}",
-                        rustkube_server_single::log::quote_value(why),
-                        rustkube_server_single::log::quote_value(
-                            "same-node bridged pod traffic is NOT enforced"
-                        ),
-                        rustkube_server_single::log::quote_value(BRIDGE_NF_FIX)
-                    ),
-                );
+            AgentNetpol::Native | AgentNetpol::NativeInNetns(_) => {
+                let netns = match &cfg.network_policy {
+                    AgentNetpol::NativeInNetns(p) => Some(p.clone()),
+                    _ => None,
+                };
+                let probe = bridge_probe(retry_dir, netns.clone());
+                let (own, backend, bridge) = blocking(move || ownership_and_backend(netns)).await?;
+                let ctl = NetpolController::new(ncfg, backend, marker)
+                    .map_err(|e| agent_err(format!("netpol: {e}")))?
+                    .with_precondition_failure(bridge.failure().is_some());
+                (
+                    spawn_netpol(ctl, own, client.clone(), shutdown),
+                    bridge,
+                    probe,
+                )
             }
-            let ctl = NetpolController::new(ncfg, backend, marker)
-                .map_err(|e| agent_err(format!("netpol: {e}")))?
-                .with_precondition_failure(bridge.failure().is_some());
-            spawn_netpol(ctl, own, client.clone(), shutdown)
-        }
-        AgentNetpol::Fake(backend) => {
-            let own = backend
-                .acquire_table_ownership(NETPOL_TABLE)
-                .map_err(|e| agent_err(format!("netpol ownership: {e}")))?;
-            let ctl = NetpolController::new(ncfg, Arc::clone(backend), marker)
-                .map_err(|e| agent_err(format!("netpol: {e}")))?;
-            spawn_netpol(ctl, own, client.clone(), shutdown)
-        }
+            AgentNetpol::Fake(backend) => {
+                let own = backend
+                    .acquire_table_ownership(NETPOL_TABLE)
+                    .map_err(|e| agent_err(format!("netpol ownership: {e}")))?;
+                let ctl = NetpolController::new(ncfg, Arc::clone(backend), marker)
+                    .map_err(|e| agent_err(format!("netpol: {e}")))?;
+                let probe = cfg
+                    .netpol_bridge_probe
+                    .clone()
+                    .unwrap_or_else(|| NetpolBridgeProbe(Arc::new(|| BridgeNfOutcome::NotNeeded)));
+                let bridge = (probe.0)();
+                (
+                    spawn_netpol(ctl, own, client.clone(), shutdown),
+                    bridge,
+                    probe,
+                )
+            }
+        };
+    // F-208: bridged pod traffic this node cannot filter holds new pod
+    // networks (node NotReady) while the prerequisite is retried; it is
+    // re-checked after release.
+    #[cfg(target_os = "linux")]
+    let watch = Some(netpol_addon::watch_bridge_filtering(
+        &cfg.node_name,
+        &bridge,
+        probe.0,
+        health,
+        netpol_addon::BRIDGE_RETRY_BASE,
+        netpol_addon::BRIDGE_RECHECK,
+    ));
+    #[cfg(not(target_os = "linux"))]
+    let watch = {
+        let _ = (bridge, probe, health);
+        None
     };
     match tokio::time::timeout(NETPOL_FIRST_SYNC_TIMEOUT, handle.wait_synced()).await {
-        Ok(true) => Ok(Some((handle, task, failed))),
+        Ok(true) => Ok((Some((handle, task, failed)), watch)),
         Ok(false) => {
             let why = task
                 .await
@@ -3398,6 +3443,20 @@ async fn start_netpol(
             ))
         }
     }
+}
+
+/// Re-runs the bridge prerequisite where the enforcer runs (host or netns).
+fn bridge_probe(conf_dir: PathBuf, netns: Option<PathBuf>) -> NetpolBridgeProbe {
+    NetpolBridgeProbe(Arc::new(move || {
+        let dir = conf_dir.clone();
+        match &netns {
+            None => bridge_nf::ensure(&mut SysBridgeHost::new(dir)),
+            Some(ns) => rk_cni::run_in_netns(ns, move || {
+                Ok(bridge_nf::ensure(&mut SysBridgeHost::new(dir)))
+            })
+            .unwrap_or_else(|e| BridgeNfOutcome::Failed(e.to_string())),
+        }
+    }))
 }
 
 fn spawn_netpol<B: NftBackend + Send + 'static>(
@@ -3633,11 +3692,12 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     let bg = ShutdownController::new();
     // Before the kubelet starts any pod: the first NetworkPolicy sync (and
     // with it the fail-closed gate) is in place, or the agent does not start.
-    let netpol = Box::pin(start_netpol(&cfg, &client, bg.signal())).await?;
+    let (netpol, bridge_watch) =
+        Box::pin(start_netpol(&cfg, &client, bg.signal(), kubelet.health())).await?;
     // F-191: a failing sync becomes the `NetworkPolicyDegraded` condition.
     #[cfg(target_os = "linux")]
     if let Some((handle, _, _)) = &netpol {
-        drop(rustkube_server_single::netpol_addon::follow_degraded(
+        drop(netpol_addon::follow_degraded(
             &cfg.node_name,
             handle.degraded_watch(),
             kubelet.health(),
@@ -3692,6 +3752,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         rotator,
         proxy,
         netpol,
+        bridge_watch,
         endpoint,
         endpoint_state,
         network,

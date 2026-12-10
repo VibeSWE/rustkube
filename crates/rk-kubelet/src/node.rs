@@ -4,7 +4,7 @@
 //! `PIDPressure` / `NetworkUnavailable` conditions).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::SystemTime;
 
 use rk_api_core::core_v1 as v1;
@@ -68,6 +68,8 @@ pub struct NodeHealth {
     shutting_down: AtomicBool,
     /// NetworkPolicy programming is failing (F-191).
     netpol_degraded: AtomicBool,
+    /// Active [`PodNetworkHold`] bits ([`PodNetworkHolds`]).
+    pod_network_holds: AtomicU8,
     changed: Notify,
 }
 
@@ -81,6 +83,7 @@ impl Default for NodeHealth {
             pid_pressure: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             netpol_degraded: AtomicBool::new(false),
+            pod_network_holds: AtomicU8::new(0),
             changed: Notify::new(),
         }
     }
@@ -104,7 +107,96 @@ pub struct HealthSnapshot {
     pub shutting_down: bool,
     /// NetworkPolicy programming is failing ([`NETWORK_POLICY_DEGRADED`]).
     pub netpol_degraded: bool,
+    /// Why new pod networks are held ([`PodNetworkHold`]): while any reason
+    /// is active, no new CNI `ADD` runs and `Ready=False` with the first
+    /// reason's [`PodNetworkHold::message`].
+    pub pod_network_holds: PodNetworkHolds,
 }
+
+impl HealthSnapshot {
+    /// Any [`PodNetworkHold`] is active.
+    #[must_use]
+    pub const fn pod_network_held(&self) -> bool {
+        !self.pod_network_holds.is_empty()
+    }
+}
+
+/// Why new pod networks are held (F-208). Each reason is held and released
+/// independently ([`NodeHealth::hold_pod_network`] /
+/// [`NodeHealth::release_pod_network`]), so one subsystem releasing its hold
+/// never clears another's.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum PodNetworkHold {
+    /// Native NetworkPolicy owns this node's policy but cannot filter
+    /// bridged pod traffic (`br_netfilter` missing or its sysctls off).
+    /// Pod networks attached before the hold keep their unfiltered bridged
+    /// traffic until they are recreated: the kubelet names them in a
+    /// [`crate::events::reason::NETWORK_POLICY_NOT_ENFORCED`] event on each
+    /// pod and one on the node.
+    BridgeFilter,
+    /// The node's pod-CIDR ownership is not confirmed yet (the node-network
+    /// reconciler, F-158).
+    NodeNetworkOwnership,
+}
+
+impl PodNetworkHold {
+    /// Every reason, in `Ready` message precedence order.
+    pub const ALL: [Self; 2] = [Self::BridgeFilter, Self::NodeNetworkOwnership];
+
+    const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+
+    /// `Ready=False` message (names the fix).
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::BridgeFilter => POD_NETWORK_HELD_MESSAGE,
+            Self::NodeNetworkOwnership => {
+                "pod network held: this node's pod-CIDR ownership is not confirmed yet \
+                 (the node-network reconciler retries)"
+            }
+        }
+    }
+}
+
+/// A set of active [`PodNetworkHold`]s.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PodNetworkHolds(u8);
+
+impl PodNetworkHolds {
+    /// No hold is active.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// `r` is active.
+    #[must_use]
+    pub const fn contains(self, r: PodNetworkHold) -> bool {
+        self.0 & r.bit() != 0
+    }
+
+    /// The highest-precedence active reason ([`PodNetworkHold::ALL`]).
+    #[must_use]
+    pub fn first(self) -> Option<PodNetworkHold> {
+        PodNetworkHold::ALL.into_iter().find(|r| self.contains(*r))
+    }
+
+    /// Reasons active in `self` but not in `prev`.
+    #[must_use]
+    pub const fn added_since(self, prev: Self) -> Self {
+        Self(self.0 & !prev.0)
+    }
+}
+
+/// `Ready=False` message while [`HealthSnapshot::pod_network_held`].
+pub const POD_NETWORK_HELD_MESSAGE: &str = "pod network held: NetworkPolicy enforcement is not \
+     verified on this node (bridged pod traffic is not filtered); fix: as root modprobe \
+     br_netfilter and sysctl -w net.bridge.bridge-nf-call-iptables=1 \
+     net.bridge.bridge-nf-call-ip6tables=1, or run with --network-policy=off if another CNI \
+     enforces NetworkPolicy";
 
 impl NodeHealth {
     fn set(&self, flag: &AtomicBool, v: bool) {
@@ -141,6 +233,29 @@ impl NodeHealth {
     pub fn set_netpol_degraded(&self, v: bool) {
         self.set(&self.netpol_degraded, v);
     }
+    /// Holds new pod networks for `reason` ([`HealthSnapshot::pod_network_holds`]).
+    pub fn hold_pod_network(&self, reason: PodNetworkHold) {
+        if self
+            .pod_network_holds
+            .fetch_or(reason.bit(), Ordering::SeqCst)
+            & reason.bit()
+            == 0
+        {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Releases `reason`'s hold; other reasons stay held.
+    pub fn release_pod_network(&self, reason: PodNetworkHold) {
+        if self
+            .pod_network_holds
+            .fetch_and(!reason.bit(), Ordering::SeqCst)
+            & reason.bit()
+            != 0
+        {
+            self.changed.notify_one();
+        }
+    }
 
     /// Snapshot.
     #[must_use]
@@ -153,6 +268,7 @@ impl NodeHealth {
             pid_pressure: self.pid_pressure.load(Ordering::SeqCst),
             shutting_down: self.shutting_down.load(Ordering::SeqCst),
             netpol_degraded: self.netpol_degraded.load(Ordering::SeqCst),
+            pod_network_holds: PodNetworkHolds(self.pod_network_holds.load(Ordering::SeqCst)),
         }
     }
 
@@ -387,6 +503,8 @@ pub fn node_conditions(
             "KubeletNotReady",
             crate::node_shutdown::NOT_READY_MESSAGE,
         )
+    } else if let Some(hold) = h.pod_network_holds.first() {
+        cond("Ready", false, "KubeletNotReady", hold.message())
     } else if !h.runtime_ready {
         cond(
             "Ready",
@@ -778,6 +896,75 @@ mod tests {
             "the kubelet-owned condition is dropped, not kept as foreign: {healed:?}"
         );
         assert_eq!(healed.len(), NODE_CONDITIONS.len());
+    }
+
+    #[test]
+    fn a_held_pod_network_makes_the_node_not_ready_until_released() {
+        let now = SystemTime::UNIX_EPOCH;
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.hold_pod_network(PodNetworkHold::BridgeFilter);
+        let ready = |c: &[v1::NodeCondition]| {
+            c.iter()
+                .find(|c| c.type_ == "Ready")
+                .map(|c| (c.status.clone(), c.message.clone()))
+        };
+        let held = node_conditions(&[], h.snapshot(), now);
+        assert_eq!(
+            ready(&held),
+            Some(("False".to_owned(), POD_NETWORK_HELD_MESSAGE.to_owned()))
+        );
+        // Fail with a hint: the operator is told both ways out.
+        for fix in ["modprobe", "br_netfilter", "--network-policy=off"] {
+            assert!(POD_NETWORK_HELD_MESSAGE.contains(fix), "{fix}");
+        }
+        h.release_pod_network(PodNetworkHold::BridgeFilter);
+        let released = node_conditions(&held, h.snapshot(), now);
+        assert_eq!(ready(&released).map(|r| r.0), Some("True".to_owned()));
+    }
+
+    /// F-208 r2: holds are keyed by reason, so releasing one subsystem's
+    /// hold (the bridge filter) never clears another's (node-network
+    /// ownership, F-158); the node is Ready only once every hold is gone.
+    #[test]
+    fn releasing_one_pod_network_hold_keeps_the_others() {
+        let now = SystemTime::UNIX_EPOCH;
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.hold_pod_network(PodNetworkHold::NodeNetworkOwnership);
+        h.hold_pod_network(PodNetworkHold::BridgeFilter);
+        h.hold_pod_network(PodNetworkHold::BridgeFilter);
+        h.release_pod_network(PodNetworkHold::BridgeFilter);
+        let snap = h.snapshot();
+        assert!(snap.pod_network_held(), "ownership hold survives");
+        assert!(
+            snap.pod_network_holds
+                .contains(PodNetworkHold::NodeNetworkOwnership)
+        );
+        assert!(
+            !snap
+                .pod_network_holds
+                .contains(PodNetworkHold::BridgeFilter)
+        );
+        let ready = node_conditions(&[], snap, now)
+            .into_iter()
+            .find(|c| c.type_ == "Ready")
+            .map(|c| (c.status, c.message));
+        assert_eq!(
+            ready,
+            Some((
+                "False".to_owned(),
+                PodNetworkHold::NodeNetworkOwnership.message().to_owned()
+            ))
+        );
+        h.release_pod_network(PodNetworkHold::NodeNetworkOwnership);
+        assert!(!h.snapshot().pod_network_held());
+        assert_eq!(
+            PodNetworkHolds(0b11).added_since(PodNetworkHolds(0b10)),
+            PodNetworkHolds(0b01)
+        );
     }
 
     #[test]

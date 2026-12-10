@@ -1610,7 +1610,7 @@ where
     //     waiting for its initial sync). The same wiring runs in
     //     `degraded_bringup`; a failed start stops whatever it started
     //     (removing the owned nftables table).
-    let addons = match Box::pin(Addons::start(
+    let mut addons = match Box::pin(Addons::start(
         &config,
         &loopback,
         pki.ca_cert_pem(),
@@ -1716,6 +1716,7 @@ where
                 }
             };
             addons.report_netpol_degraded(&config.node_name, kubelet.health());
+            addons.hold_pod_network_until_netpol_verified(&config.node_name, kubelet.health());
             let kubelet_start_res = tokio::select! {
                 () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
                 res = Box::pin(kubelet.start()) => res,
@@ -3535,7 +3536,7 @@ where
     // Stage 3: shared add-ons (controller manager + rk-proxy initial sync),
     // retried with backoff; a failed attempt stops whatever it started.
     let mut backoff = DEGRADED_RETRY_INITIAL;
-    let addons = loop {
+    let mut addons = loop {
         let deadline = tokio::time::Instant::now() + config.startup_timeout;
         match Box::pin(Addons::start(
             &config,
@@ -3566,6 +3567,7 @@ where
         return (tasks, addons);
     };
     addons.report_netpol_degraded(&config.node_name, kubelet.health());
+    addons.hold_pod_network_until_netpol_verified(&config.node_name, kubelet.health());
     let mut backoff = DEGRADED_RETRY_INITIAL;
     let mut logged_kubelet_err = false;
     loop {

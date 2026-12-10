@@ -2894,6 +2894,15 @@ impl<E: KubeletEnv> Worker<E> {
                 return false;
             }
         }
+        // F-208: no new pod network while NetworkPolicy enforcement of this
+        // node is unverified (upstream `NetworkNotReady`); retried.
+        if let Some(hold) = self.sh.health.snapshot().pod_network_holds.first() {
+            let msg = format!("network is not ready: {}", hold.message());
+            self.record("", EventType::Warning, reason::NETWORK_NOT_READY, &msg)
+                .await;
+            self.retry_sandbox();
+            return false;
+        }
         let att = self.attachment();
         match net.setup(&att).await {
             Ok(ips) if !ips.ips.is_empty() => {

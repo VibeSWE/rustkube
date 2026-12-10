@@ -475,6 +475,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             .checkpoints
             .clone()
             .unwrap_or_else(|| Arc::new(crate::checkpoint::CheckpointDir::in_memory()));
+        let health = Arc::new(NodeHealth::default());
         let shared = Arc::new(Shared {
             senders: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
@@ -513,13 +514,14 @@ impl<E: KubeletEnv> Kubelet<E> {
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
             deps,
+            health: Arc::clone(&health),
             config,
             ctx,
         });
         Ok(Self {
             shared,
             shutdown_tx,
-            health: Arc::new(NodeHealth::default()),
+            health,
             lease,
             informer,
             informer_stop: ShutdownController::new(),
@@ -759,6 +761,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             .await;
         self.spawn(node_status_loop(
             Arc::clone(sh),
+            node.metadata.uid.clone(),
             Arc::clone(&self.health),
             Arc::clone(&self.lease),
             Arc::clone(&self.stats),
@@ -1666,8 +1669,67 @@ async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
     health.set_network_ready(network_ok);
 }
 
+/// Most pods a [`reason::NETWORK_POLICY_NOT_ENFORCED`] node event names.
+const UNFILTERED_PODS_NAMED: usize = 20;
+
+/// F-208: a [`crate::node::PodNetworkHold::BridgeFilter`] hold stops new pod
+/// networks, but a pod whose network was attached before it (adopted after
+/// a restart, or running when the bridge filter was lost) keeps unfiltered
+/// bridged traffic, and a pod tolerating `not-ready` is never evicted. Each
+/// such pod gets a [`reason::NETWORK_POLICY_NOT_ENFORCED`] warning, and the
+/// node one naming them, so the operator can fix the host and recreate
+/// them. (Enforcing in the nft `bridge` family instead is a larger change.)
+async fn report_unfiltered_pods<E: KubeletEnv>(sh: &Shared<E>, node_uid: &str) {
+    let pods: Vec<Arc<crate::api::PodObj>> = lock(&sh.senders)
+        .values()
+        .map(|tx| Arc::clone(&tx.borrow().pod))
+        .collect();
+    let mut named = Vec::new();
+    for pod in pods {
+        if pod.spec.host_network
+            || !matches!(sh.deps.network.attached(&pod.metadata.uid).await, Ok(true))
+        {
+            continue;
+        }
+        sh.recorder
+            .record(
+                &EventTarget::pod(&pod, ""),
+                EventType::Warning,
+                reason::NETWORK_POLICY_NOT_ENFORCED,
+                "NetworkPolicy is not enforced on this pod's bridged traffic: its network was \
+                 attached before enforcement was lost on this node; recreate the pod after the \
+                 node is Ready again",
+            )
+            .await;
+        named.push(format!("{}/{}", pod.metadata.namespace, pod.metadata.name));
+    }
+    if named.is_empty() {
+        return;
+    }
+    named.sort();
+    let more = named.len().saturating_sub(UNFILTERED_PODS_NAMED);
+    named.truncate(UNFILTERED_PODS_NAMED);
+    let mut msg = format!(
+        "NetworkPolicy is not enforced on the bridged traffic of pods attached before \
+         enforcement was lost (recreate them once the node is Ready): {}",
+        named.join(", ")
+    );
+    if more > 0 {
+        msg = format!("{msg} (+{more} more)");
+    }
+    sh.recorder
+        .record(
+            &EventTarget::node(&sh.config.node_name, node_uid),
+            EventType::Warning,
+            reason::NETWORK_POLICY_NOT_ENFORCED,
+            &msg,
+        )
+        .await;
+}
+
 async fn node_status_loop<E: KubeletEnv>(
     sh: Arc<Shared<E>>,
+    mut node_uid: String,
     health: Arc<NodeHealth>,
     lease: Arc<LeaseController>,
     stats: Arc<Mutex<KubeletStats>>,
@@ -1675,12 +1737,21 @@ async fn node_status_loop<E: KubeletEnv>(
 ) {
     let mut stop = sh.shutdown.clone();
     let mut reporter = NodeStatusReporter::default();
+    let mut holds = crate::node::PodNetworkHolds::default();
     loop {
         // A drain / rejoin cordon that could not be written yet (offline,
         // or right after a resume before the network is back).
         let _cordon = crate::node_drain::bounded_cordon(&sh).await;
         check_health(&sh, &health).await;
         let snap = health.snapshot();
+        if snap
+            .pod_network_holds
+            .added_since(holds)
+            .contains(crate::node::PodNetworkHold::BridgeFilter)
+        {
+            report_unfiltered_pods(&sh, &node_uid).await;
+        }
+        holds = snap.pod_network_holds;
         let in_use = sh.deps.volumes.volumes_in_use();
         let out = reporter
             .sync_with_volumes(
@@ -1709,6 +1780,7 @@ async fn node_status_loop<E: KubeletEnv>(
                 .await
                 {
                     lease.set_node_uid(&node.metadata.uid);
+                    node_uid.clone_from(&node.metadata.uid);
                     reporter = NodeStatusReporter::default();
                     lock(&stats).node_reregistrations += 1;
                     continue;
