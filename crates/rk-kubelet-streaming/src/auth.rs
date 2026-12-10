@@ -731,6 +731,49 @@ mod tests {
         }
     }
 
+    /// F-244 follow-up (audit2): the library [`ChainAuthenticator`]
+    /// honours the connection memo the listener hands it: repeated requests
+    /// of one connection verify the chain once, with the identity of an
+    /// un-memoized verification; another memo verifies on its own.
+    #[test]
+    fn chain_authenticator_verifies_x509_once_per_connection_memo() {
+        use rk_authn::{CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, X509Authenticator};
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let alice = ca
+            .sign_leaf(
+                &LeafCertSpec::client("alice", vec!["devs".to_owned()]),
+                &SystemClock,
+            )
+            .unwrap();
+        let x509 = Arc::new(X509Authenticator::new(
+            CaBundle::from_single_der(ca.cert_der()).unwrap(),
+        ));
+        let chain = AuthenticatorChain::new().with_x509(x509);
+        let auth =
+            ChainAuthenticator::new(Arc::new(chain), Arc::new(InMemoryBoundObjectStore::new()));
+        let certs: [&[u8]; 1] = [&alice.cert_der];
+        let creds = |memo| Credentials {
+            client_cert_chain: &certs,
+            authorization_header: None,
+            x509_cache: memo,
+        };
+        let fresh = auth.authenticate(&creds(None)).unwrap();
+        assert_eq!(fresh.username, "alice");
+        let (one, two) = (X509ConnCache::new(), X509ConnCache::new());
+        for _ in 0..3 {
+            assert_eq!(auth.authenticate(&creds(Some(&one))).unwrap(), fresh);
+        }
+        assert_eq!(
+            one.full_verifications(),
+            1,
+            "one chain verification per connection memo"
+        );
+        assert!(one.is_warm());
+        assert_eq!(auth.authenticate(&creds(Some(&two))).unwrap(), fresh);
+        assert_eq!(two.full_verifications(), 1);
+        assert_eq!(one.full_verifications(), 1);
+    }
+
     #[test]
     fn chain_authenticator_rejects_anonymous_even_when_chain_enables_it() {
         let lookup = Arc::new(InMemoryBoundObjectStore::new());
