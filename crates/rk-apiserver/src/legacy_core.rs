@@ -240,6 +240,7 @@ where
             dry_run: info.query.dry_run(),
             tracking: Tracking::Update(&manager),
             patch: false,
+            exact: false,
         };
         self.bind_with_route(
             crate::admission::BindingRoute::LegacyBindings,

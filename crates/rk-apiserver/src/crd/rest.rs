@@ -241,6 +241,7 @@ impl<'a> CrWrite<'a> {
             dry_run: self.dry_run,
             tracking: Tracking::Off,
             patch: false,
+            exact: false,
         }
     }
 

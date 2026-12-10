@@ -1257,6 +1257,129 @@ pub(crate) mod tests {
         );
     }
 
+    /// F-251: a mutating admission plugin that, while `mutate` is set,
+    /// adds an annotation to every Secret update it sees (`seen` counts
+    /// the Secret updates).
+    struct SecretMutator {
+        mutate: Arc<core::sync::atomic::AtomicBool>,
+        seen: Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::admission::AdmissionPlugin for SecretMutator {
+        fn admit(
+            &self,
+            attrs: &rk_admission::AdmissionAttributes,
+            obj: &mut rk_admission::AdmissionObject,
+            _old: Option<&rk_admission::AdmissionObject>,
+        ) -> Result<(), rk_admission::AdmissionError> {
+            let rk_admission::AdmissionObject::Secret(s) = obj else {
+                return Ok(());
+            };
+            if attrs.operation != rk_admission::AdmissionOperation::Update {
+                return Ok(());
+            }
+            self.seen.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            if self.mutate.load(core::sync::atomic::Ordering::SeqCst) {
+                s.metadata
+                    .annotations
+                    .get_or_insert_with(std::collections::BTreeMap::new)
+                    .insert("example.com/injected".to_owned(), "x".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    /// F-251 (rc7 Astra RC7-10): the last-used stamp may change its label
+    /// and nothing else. A mutating admission change makes it abandon the
+    /// write uncommitted (the Secret keeps its resourceVersion, gets neither
+    /// the injected annotation nor the label) with the backoff kept armed;
+    /// admission that changes nothing lets the stamp through.
+    #[tokio::test]
+    async fn legacy_stamp_is_abandoned_when_admission_changes_the_secret() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use crate::auth::{LEGACY_STAMP_BACKOFF, LegacySecretUse};
+
+        let mutate = Arc::new(core::sync::atomic::AtomicBool::new(true));
+        let seen = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let pipe =
+            ApiPipeline::new(MvccCacher::new()).with_admission_plugin(Arc::new(SecretMutator {
+                mutate: Arc::clone(&mutate),
+                seen: Arc::clone(&seen),
+            }));
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        Box::pin(pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: ObjectMeta {
+                    name: "demo".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Namespace::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("ns");
+        let s = Box::pin(pipe.create::<Secret>(
+            "demo",
+            Secret {
+                metadata: ObjectMeta {
+                    name: "tok".to_owned(),
+                    namespace: "demo".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Secret::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("secret");
+        let used = LegacySecretUse {
+            namespace: "demo".to_owned(),
+            name: "tok".to_owned(),
+            uid: s.metadata.uid.clone(),
+            ..LegacySecretUse::default()
+        };
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_765_065_599);
+        let stamped = pipe.mark_legacy_token_used(&used, t0).await;
+        assert!(
+            matches!(stamped, Ok(false)),
+            "abandoned, not an error: {stamped:?}"
+        );
+        assert_eq!(seen.load(core::sync::atomic::Ordering::SeqCst), 1);
+        let live = pipe.lookup::<Secret>("demo", "tok").await.unwrap().unwrap();
+        assert_eq!(
+            live.metadata.resource_version, s.metadata.resource_version,
+            "nothing committed"
+        );
+        assert_eq!(live.metadata.annotations, s.metadata.annotations);
+        assert_eq!(live.metadata.labels, s.metadata.labels);
+        // The backoff stays armed: no retry through the same admission.
+        let again = pipe
+            .mark_legacy_token_used(&used, t0 + Duration::from_secs(1))
+            .await;
+        assert!(matches!(again, Ok(false)), "{again:?}");
+        assert_eq!(seen.load(core::sync::atomic::Ordering::SeqCst), 1);
+        // Admission that changes nothing: the stamp (its label only) lands.
+        mutate.store(false, core::sync::atomic::Ordering::SeqCst);
+        let later = t0 + LEGACY_STAMP_BACKOFF + Duration::from_secs(1);
+        assert!(
+            pipe.mark_legacy_token_used(&used, later)
+                .await
+                .expect("mark")
+        );
+        let live = pipe.lookup::<Secret>("demo", "tok").await.unwrap().unwrap();
+        assert!(
+            live.metadata
+                .labels
+                .as_ref()
+                .is_some_and(|l| l.contains_key(rk_authn::LEGACY_TOKEN_LAST_USED_LABEL))
+        );
+        assert_eq!(live.metadata.annotations, s.metadata.annotations);
+    }
+
     /// F-225: an in-memory store whose writes (`txn` / `batch_txn`) are
     /// counted and, per `mode`, pass ([`STAMP_OK`]), fail transiently
     /// ([`STAMP_FAIL`]) or never answer ([`STAMP_HANG`]).

@@ -765,7 +765,11 @@ impl<S: KvStore> ApiPipeline<S> {
     /// recreated Secret of that name is never stamped), and the update
     /// carries the live `resourceVersion` (a concurrent writer wins).
     /// After an error, or a stamp abandoned at the caller's timeout, the
-    /// Secret is skipped for [`LEGACY_STAMP_BACKOFF`] (F-225). The write
+    /// Secret is skipped for [`LEGACY_STAMP_BACKOFF`] (F-225). F-251: the
+    /// write is [`crate::pipeline::WriteOpts::exact`], so mutating admission
+    /// cannot commit any other Secret change with it: a stamp it changed is
+    /// abandoned uncommitted (`Ok(false)`, backoff kept armed);
+    /// authentication never depends on the stamp. The write
     /// itself is reported to the [`InternalWriteAudit`] sink, if any
     /// ([`Self::with_internal_write_audit`]). Returns whether it wrote.
     ///
@@ -802,7 +806,10 @@ impl<S: KvStore> ApiPipeline<S> {
             .insert(rk_authn::LEGACY_TOKEN_LAST_USED_LABEL.to_owned(), today);
         let mut id = Identity::new(crate::flowcontrol::CONTROLLER_USER);
         id.groups.push("system:masters".to_owned());
-        let w = crate::pipeline::WriteOpts::new(&id, false);
+        let mut w = crate::pipeline::WriteOpts::new(&id, false);
+        // F-251: the stamp changes one label; mutating admission may not
+        // change anything else (or anything at all) in the same write.
+        w.exact = true;
         let record = InternalWriteRecord::update_secret(
             self.internal_write_audit.as_deref(),
             &secret.namespace,
@@ -824,6 +831,11 @@ impl<S: KvStore> ApiPipeline<S> {
             }
             Err(e) => {
                 record.finish(e.code(), e.to_string());
+                if e.is_admission_changed_exact_write() {
+                    // Abandoned, nothing committed: the attempt stays armed
+                    // (no retry per request through the same admission).
+                    return Ok(false);
+                }
                 if e.code() == 409 || e.code() == 404 {
                     attempt.settled();
                     Ok(false)

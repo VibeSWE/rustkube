@@ -1407,6 +1407,7 @@ impl Call<'_, '_> {
             dry_run: self.info.query.dry_run(),
             tracking: Tracking::Update(&self.manager),
             patch: self.verb == Verb::Patch,
+            exact: false,
         }
     }
 }

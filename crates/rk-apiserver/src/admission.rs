@@ -750,6 +750,7 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&K>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<()> {
+        let before = w.exact.then(|| obj.clone());
         if self.static_admits() {
             let mut ao = obj.to_admission();
             let old = old.map(ApiKind::to_admission);
@@ -759,6 +760,19 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         if self.hooks.active() {
             Box::pin(self.hooks_mutate_typed(a, obj, old, w)).await?;
+        }
+        // F-251: an exact internal write commits only the change its caller
+        // made; type metadata a webhook round trip stamps is not a change.
+        if let Some(mut before) = before {
+            let mut after = obj.clone();
+            before.stamp_type_meta();
+            after.stamp_type_meta();
+            if after != before {
+                return Err(ApiError::admission_changed_exact_write(
+                    crate::pipeline::qr::<K>(),
+                    a.name,
+                ));
+            }
         }
         Ok(())
     }
