@@ -621,6 +621,11 @@ pub struct ApiPipeline<S: KvStore> {
     pub(crate) flowcontrol: Option<Arc<crate::flowcontrol::FlowControlState>>,
     /// Committed-write latency sink ([`Self::with_commit_observer`]).
     pub(crate) commit_observer: Option<CommitObserver>,
+    /// Failure backoff of the legacy-token last-used stamp (F-225).
+    pub(crate) legacy_stamp_backoff: crate::auth::LegacyStampBackoff,
+    /// Audit sink of the server's own writes
+    /// ([`Self::with_internal_write_audit`]).
+    pub(crate) internal_write_audit: Option<Arc<dyn crate::auth::InternalWriteAudit>>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -821,7 +826,21 @@ impl<S: KvStore> ApiPipeline<S> {
             component_statuses: None,
             flowcontrol: None,
             commit_observer: None,
+            legacy_stamp_backoff: crate::auth::LegacyStampBackoff::default(),
+            internal_write_audit: None,
         }
+    }
+
+    /// Reports the writes this server makes on its own behalf (the
+    /// legacy-token last-used stamp, [`Self::mark_legacy_token_used`]) to
+    /// `audit`, as upstream's loopback client would audit them.
+    #[must_use]
+    pub fn with_internal_write_audit(
+        mut self,
+        audit: Arc<dyn crate::auth::InternalWriteAudit>,
+    ) -> Self {
+        self.internal_write_audit = Some(audit);
+        self
     }
 
     /// Reports every committed store mutation of this pipeline (object

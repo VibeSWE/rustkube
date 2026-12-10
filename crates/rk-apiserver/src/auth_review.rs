@@ -1257,6 +1257,303 @@ pub(crate) mod tests {
         );
     }
 
+    /// F-225: an in-memory store whose writes (`txn` / `batch_txn`) are
+    /// counted and, per `mode`, pass ([`STAMP_OK`]), fail transiently
+    /// ([`STAMP_FAIL`]) or never answer ([`STAMP_HANG`]).
+    struct StampFaultStore {
+        inner: MvccCacher,
+        mode: Arc<core::sync::atomic::AtomicU8>,
+        writes: Arc<core::sync::atomic::AtomicUsize>,
+    }
+
+    const STAMP_OK: u8 = 0;
+    const STAMP_FAIL: u8 = 1;
+    const STAMP_HANG: u8 = 2;
+
+    impl StampFaultStore {
+        async fn write_gate(&self) -> Result<(), rk_store_api::StoreError> {
+            self.writes
+                .fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            match self.mode.load(core::sync::atomic::Ordering::SeqCst) {
+                STAMP_FAIL => Err(rk_store_api::StoreError::Transient(
+                    "injected stamp write failure",
+                )),
+                STAMP_HANG => core::future::pending().await,
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl rk_store_api::KvStore for StampFaultStore {
+        type Watch = <MvccCacher as rk_store_api::KvStore>::Watch;
+
+        fn current_revision(&self) -> rk_store_api::Revision {
+            self.inner.current_revision()
+        }
+
+        fn compacted_revision(&self) -> rk_store_api::Revision {
+            self.inner.compacted_revision()
+        }
+
+        async fn read_index(&self) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+            self.inner.read_index().await
+        }
+
+        async fn get(
+            &self,
+            key: &[u8],
+            at: Option<rk_store_api::Revision>,
+        ) -> Result<(Option<rk_store_api::KvEntry>, rk_store_api::Revision), rk_store_api::StoreError>
+        {
+            self.inner.get(key, at).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<rk_store_api::Revision>,
+        ) -> Result<rk_store_api::ListPage, rk_store_api::StoreError> {
+            self.inner.list_page(prefix, start_after, limit, at).await
+        }
+
+        async fn txn(
+            &self,
+            req: rk_store_api::TxnRequest,
+        ) -> Result<rk_store_api::TxnOutcome, rk_store_api::StoreError> {
+            self.write_gate().await?;
+            self.inner.txn(req).await
+        }
+
+        async fn batch_txn(
+            &self,
+            req: rk_store_api::BatchTxnRequest,
+        ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
+            self.write_gate().await?;
+            self.inner.batch_txn(req).await
+        }
+
+        async fn compact(
+            &self,
+            rev: rk_store_api::Revision,
+        ) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+            self.inner.compact(rev).await
+        }
+
+        fn subscribe(
+            &self,
+            prefix: &[u8],
+            from_rev: rk_store_api::Revision,
+        ) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+
+        fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner.watch_list(prefix)
+        }
+
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: rk_store_api::Revision,
+        ) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
+    }
+
+    /// F-225: records the server's own writes.
+    #[derive(Default)]
+    struct RecordedWrites(std::sync::Mutex<Vec<crate::auth::InternalWrite>>);
+
+    impl crate::auth::InternalWriteAudit for RecordedWrites {
+        fn record(&self, write: crate::auth::InternalWrite) {
+            self.0.lock().unwrap().push(write);
+        }
+    }
+
+    impl RecordedWrites {
+        fn codes(&self) -> Vec<u16> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|w| w.status_code)
+                .collect()
+        }
+    }
+
+    /// F-225 fixture: a pipeline over a [`StampFaultStore`] (writes passing)
+    /// with Secret `demo/tok` and an [`RecordedWrites`] audit sink:
+    /// `(pipeline, mode, write count since setup, audit, the Secret's use)`.
+    async fn stamp_fault_fixture() -> (
+        ApiPipeline<StampFaultStore>,
+        Arc<core::sync::atomic::AtomicU8>,
+        Arc<core::sync::atomic::AtomicUsize>,
+        Arc<RecordedWrites>,
+        crate::auth::LegacySecretUse,
+    ) {
+        let mode = Arc::new(core::sync::atomic::AtomicU8::new(STAMP_OK));
+        let writes = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let audit = Arc::new(RecordedWrites::default());
+        let pipe = ApiPipeline::new(StampFaultStore {
+            inner: MvccCacher::new(),
+            mode: Arc::clone(&mode),
+            writes: Arc::clone(&writes),
+        })
+        .with_internal_write_audit(Arc::clone(&audit) as Arc<dyn crate::auth::InternalWriteAudit>);
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        let ns = Namespace {
+            metadata: ObjectMeta {
+                name: "demo".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Namespace::default()
+        };
+        Box::pin(pipe.create::<Namespace>("", ns, &opts))
+            .await
+            .expect("ns");
+        let secret = Secret {
+            metadata: ObjectMeta {
+                name: "tok".to_owned(),
+                namespace: "demo".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Secret::default()
+        };
+        let s = Box::pin(pipe.create::<Secret>("demo", secret, &opts))
+            .await
+            .expect("secret");
+        writes.store(0, core::sync::atomic::Ordering::SeqCst);
+        let used = crate::auth::LegacySecretUse {
+            namespace: "demo".to_owned(),
+            name: "tok".to_owned(),
+            uid: s.metadata.uid,
+            ..crate::auth::LegacySecretUse::default()
+        };
+        (pipe, mode, writes, audit, used)
+    }
+
+    /// F-225: while stamp writes keep failing (an error, or a write cut off
+    /// at the caller's deadline), a Secret's legacy-token requests add at
+    /// most one write attempt per [`crate::auth::LEGACY_STAMP_BACKOFF`]
+    /// window instead of one (and a bounded wait) per request; a written
+    /// stamp re-opens it at once.
+    #[tokio::test]
+    async fn legacy_stamp_backs_off_after_a_failed_or_abandoned_write() {
+        use core::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use crate::auth::LEGACY_STAMP_BACKOFF;
+
+        let (pipe, mode, writes, _audit, used) = Box::pin(stamp_fault_fixture()).await;
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_765_022_400); // 2025-12-06T12:00:00Z
+        let minute = Duration::from_secs(60);
+
+        mode.store(STAMP_FAIL, SeqCst);
+        assert!(pipe.mark_legacy_token_used(&used, t0).await.is_err());
+        for i in 1..=8 {
+            let now = t0 + minute * i;
+            let r = pipe.mark_legacy_token_used(&used, now).await;
+            assert!(
+                matches!(r, Ok(false)),
+                "repeated requests in one window after a failed stamp must add no write \
+                 attempt (request {i}: {r:?}, writes {})",
+                writes.load(SeqCst)
+            );
+        }
+        assert_eq!(
+            writes.load(SeqCst),
+            1,
+            "repeated requests in one window after a failed stamp must add no write attempt"
+        );
+        let t1 = t0 + LEGACY_STAMP_BACKOFF;
+        assert!(pipe.mark_legacy_token_used(&used, t1).await.is_err());
+        assert_eq!(writes.load(SeqCst), 2, "one retry per elapsed window");
+
+        // A stamp abandoned at the caller's deadline arms the backoff too.
+        mode.store(STAMP_HANG, SeqCst);
+        let t2 = t1 + LEGACY_STAMP_BACKOFF;
+        let cut = tokio::time::timeout(
+            Duration::from_millis(50),
+            pipe.mark_legacy_token_used(&used, t2),
+        )
+        .await;
+        assert!(cut.is_err(), "the hung write is cut off");
+        mode.store(STAMP_OK, SeqCst);
+        assert!(
+            !pipe
+                .mark_legacy_token_used(&used, t2 + minute)
+                .await
+                .expect("skipped")
+        );
+        assert_eq!(
+            writes.load(SeqCst),
+            3,
+            "a write abandoned at the deadline must arm the backoff"
+        );
+
+        // After the window the stamp is written, and a written stamp leaves
+        // no backoff behind.
+        let t3 = t2 + LEGACY_STAMP_BACKOFF;
+        assert!(pipe.mark_legacy_token_used(&used, t3).await.expect("stamp"));
+        assert!(
+            pipe.mark_legacy_token_used(&used, t3 + minute)
+                .await
+                .expect("stamp")
+        );
+    }
+
+    /// F-225: the stamp is the server's own write (upstream: an audited
+    /// loopback patch), so each attempt is audited with its real status:
+    /// the store error, `504` when abandoned at the caller's deadline, `200`.
+    #[tokio::test]
+    async fn legacy_stamp_write_is_audited() {
+        use core::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use crate::auth::LEGACY_STAMP_BACKOFF;
+
+        let (pipe, mode, _writes, audit, used) = Box::pin(stamp_fault_fixture()).await;
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_765_022_400); // 2025-12-06T12:00:00Z
+        assert!(
+            audit.codes().is_empty(),
+            "setup writes are not internal writes"
+        );
+
+        mode.store(STAMP_FAIL, SeqCst);
+        let err = pipe.mark_legacy_token_used(&used, t0).await.unwrap_err();
+        mode.store(STAMP_HANG, SeqCst);
+        let t1 = t0 + LEGACY_STAMP_BACKOFF;
+        let cut = tokio::time::timeout(
+            Duration::from_millis(50),
+            pipe.mark_legacy_token_used(&used, t1),
+        )
+        .await;
+        assert!(cut.is_err(), "the hung write is cut off");
+        mode.store(STAMP_OK, SeqCst);
+        assert!(
+            pipe.mark_legacy_token_used(&used, t1 + LEGACY_STAMP_BACKOFF)
+                .await
+                .expect("stamp")
+        );
+        assert_eq!(
+            audit.codes(),
+            vec![err.code(), 504, 200],
+            "every internal stamp write must be audited with its status"
+        );
+        let writes = audit.0.lock().unwrap().clone();
+        for w in &writes {
+            assert_eq!(
+                (w.verb, w.resource, w.namespace.as_str(), w.name.as_str()),
+                ("update", "secrets", "demo", "tok")
+            );
+        }
+        assert!(!writes[0].reason.is_empty() && writes[2].reason.is_empty());
+    }
+
     /// A pipeline with namespace `demo`, ServiceAccount `builder` and its
     /// legacy token Secret `builder-token`: `(issuer, pipeline, token)`.
     async fn legacy_token_fixture() -> (

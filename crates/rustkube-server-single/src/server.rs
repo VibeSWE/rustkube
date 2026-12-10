@@ -795,6 +795,9 @@ where
             &config.psa_exemptions,
             config.event_ttl,
         )
+        // F-225: the legacy-token last-used stamp is the server's own write;
+        // upstream issues it through its audited loopback client.
+        .with_internal_write_audit(Arc::clone(&audit) as Arc<dyn rk_apiserver::InternalWriteAudit>)
         // Read-your-writes RBAC (F-089): a committed RBAC write through this
         // pipeline is published into the live snapshot before the next request
         // is authorized (`ensure_rbac_fresh`), instead of waiting for the
@@ -2349,6 +2352,9 @@ async fn start_ha_control_plane(
         )
         // F-157: the reserved worker settings, on the decoded create name.
         .with_admission_plugin(Arc::new(NodeConfigCreateGuard))
+        // F-225: the legacy-token last-used stamp is the server's own write;
+        // upstream issues it through its audited loopback client.
+        .with_internal_write_audit(Arc::clone(&audit) as Arc<dyn rk_apiserver::InternalWriteAudit>)
         .with_auth_apis()
         .with_token_issuer(Arc::clone(&sa_issuer))
         .with_flowcontrol(Arc::clone(&apf))

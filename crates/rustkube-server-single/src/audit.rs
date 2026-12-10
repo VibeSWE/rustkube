@@ -821,6 +821,45 @@ impl AuditSink {
     }
 }
 
+/// F-225: a write the API server makes on its own behalf (the legacy-token
+/// last-used stamp) is audited like upstream's loopback request: as
+/// `system:apiserver` (`system:masters`), allowed, with its real status code
+/// and latency (`504` when abandoned at the authenticating request's
+/// deadline, its commit then uncertain).
+impl rk_apiserver::InternalWriteAudit for AuditSink {
+    fn record(&self, w: rk_apiserver::InternalWrite) {
+        let path = format!(
+            "/api/v1/namespaces/{}/{}/{}",
+            w.namespace, w.resource, w.name
+        );
+        self.record_completion(AuditCompletion {
+            username: rk_apiserver::flowcontrol::CONTROLLER_USER.to_owned(),
+            uid: String::new(),
+            groups: vec!["system:masters".to_owned()],
+            extra: BTreeMap::new(),
+            verb: w.verb.to_owned(),
+            resource_request: true,
+            api_group: String::new(),
+            api_version: "v1".to_owned(),
+            resource: w.resource.to_owned(),
+            subresource: String::new(),
+            namespace: w.namespace,
+            name: w.name,
+            path,
+            field_selector: String::new(),
+            label_selector: String::new(),
+            decision: AuditDecision::Allow,
+            status_code: w.status_code,
+            duration: w.duration,
+            reason: w.reason,
+            access_review: None,
+            annotations: BTreeMap::new(),
+            impersonated_user: None,
+            impersonation_constraint: String::new(),
+        });
+    }
+}
+
 /// [`Authorizer`] decorator that captures authorization decisions into the
 /// active HTTPS / `Loopback` request audit scope (or records directly into
 /// [`AuditSink`] when called outside a tracked scope).
@@ -1886,6 +1925,32 @@ mod tests {
                 "AUDIT_LOG_WRITE_SYSCALLS measured {n} for {LINES} lines"
             );
         }
+    }
+
+    /// F-225: the server's own legacy-token stamp lands in the audit log as
+    /// `system:apiserver`'s update of the Secret, with its real status.
+    #[test]
+    fn internal_write_is_audited_as_the_apiserver() {
+        use rk_apiserver::InternalWriteAudit as _;
+
+        let sink = AuditSink::new(8, None).expect("sink");
+        sink.record(rk_apiserver::InternalWrite {
+            verb: "update",
+            resource: "secrets",
+            namespace: "demo".to_owned(),
+            name: "tok".to_owned(),
+            status_code: 504,
+            duration: Duration::from_millis(500),
+            reason: "abandoned".to_owned(),
+        });
+        let line = sink.snapshot().first().expect("record").to_json_line();
+        let v: serde_json::Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(v["user"]["username"], "system:apiserver", "{line}");
+        assert_eq!(v["verb"], "update", "{line}");
+        assert_eq!(v["resource"], "secrets", "{line}");
+        assert_eq!(v["namespace"], "demo", "{line}");
+        assert_eq!(v["name"], "tok", "{line}");
+        assert_eq!(v["statusCode"], 504, "{line}");
     }
 
     #[tokio::test]

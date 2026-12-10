@@ -97,8 +97,8 @@ pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,
     BoundObjectSource, BoundObjects, ChainAuthenticator, ConnPeer, Credentials, Decision,
     IMPERSONATION_CACHE_TTL, ImpersonationAudit, ImpersonationOutcome, ImpersonationRequest,
-    ImpersonationTarget, LEGACY_STAMP_TIMEOUT, LegacySecretUse, RESERVED_CLIENT_CERT_EXTRAS,
-    scope_impersonation_audit,
+    ImpersonationTarget, InternalWrite, InternalWriteAudit, LEGACY_STAMP_BACKOFF,
+    LEGACY_STAMP_TIMEOUT, LegacySecretUse, RESERVED_CLIENT_CERT_EXTRAS, scope_impersonation_audit,
 };
 pub use catalog::{
     ApiCatalog, CatalogSnapshot, GroupInfo, RemoteVersion, ResourceInfo, SubresourceInfo,
