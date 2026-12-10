@@ -3658,9 +3658,13 @@ impl ApiserverAuthorizer for DefaultServiceCidrReconcilerAuthorizer {
 /// in a Lease-term fence) — never into [`AuthorizerSet::external`], any HTTPS listener, or
 /// [`crate::ServerHandle`]. Grants `system:rk-bootstrap` EXCLUSIVELY:
 /// `get`/`create`/`update` on core `services` and `endpoints` named
-/// `default/kubernetes`, and `get`/`create`/`update`/`delete` on
-/// `discovery.k8s.io/endpointslices` `default/kubernetes` (no subresources,
-/// other names or namespaces, RBAC, or `system:masters`).
+/// `default/kubernetes`, `get`/`create`/`update`/`delete` on
+/// `discovery.k8s.io/endpointslices` `default/kubernetes` and on the HA
+/// voters' per-port slices `default/kubernetes-<port>`
+/// ([`crate::bootstrap::kubernetes_port_slice_name`]), and `list` of
+/// `default` endpointslices with exactly
+/// [`crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR`] (no subresources,
+/// other names, selectors or namespaces, RBAC, or `system:masters`).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct KubernetesServiceEndpointsAuthorizer;
 
@@ -3676,11 +3680,19 @@ impl KubernetesServiceEndpointsAuthorizer {
         let named = |create_collection: bool| {
             attrs.name == "kubernetes" || (create_collection && attrs.name.is_empty())
         };
+        let port_slice = || crate::bootstrap::kubernetes_port_slice_port(attrs.name).is_some();
         match (attrs.api_group, attrs.resource, attrs.verb) {
-            ("", "services" | "endpoints", "get" | "update")
-            | ("discovery.k8s.io", "endpointslices", "get" | "update" | "delete") => named(false),
-            ("", "services" | "endpoints", "create")
-            | ("discovery.k8s.io", "endpointslices", "create") => named(true),
+            ("", "services" | "endpoints", "get" | "update") => named(false),
+            ("discovery.k8s.io", "endpointslices", "get" | "update" | "delete") => {
+                named(false) || port_slice()
+            }
+            ("", "services" | "endpoints", "create") => named(true),
+            ("discovery.k8s.io", "endpointslices", "create") => named(true) || port_slice(),
+            // Stale per-port slice discovery (`delete_stale_kubernetes_port_slices`).
+            ("discovery.k8s.io", "endpointslices", "list") => {
+                attrs.name.is_empty()
+                    && attrs.label_selector == crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR
+            }
             _ => false,
         }
     }
@@ -4831,6 +4843,88 @@ mod tests {
             ),
         ]);
         assert_coredns_cases(&cases);
+    }
+
+    #[test]
+    fn kubernetes_service_endpoints_authorizer_scopes_the_per_port_slices() {
+        let authz = KubernetesServiceEndpointsAuthorizer;
+        let boot = bootstrap_identity();
+        let allowed = |verb: &str, resource: &str, ns: &str, name: &str, selector: &str| {
+            authz.authorize(&AuthzAttributes {
+                identity: &boot,
+                verb,
+                resource_request: true,
+                api_group: if resource == "endpointslices" {
+                    "discovery.k8s.io"
+                } else {
+                    ""
+                },
+                api_version: "",
+                resource,
+                subresource: "",
+                namespace: ns,
+                name,
+                path: "",
+                field_selector: "",
+                label_selector: selector,
+            }) == ApiDecision::Allow
+        };
+        let sel = crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR;
+        for verb in ["get", "create", "update", "delete"] {
+            assert!(allowed(
+                verb,
+                "endpointslices",
+                "default",
+                "kubernetes-7443",
+                ""
+            ));
+            for name in [
+                "kubernetes-07443",
+                "kubernetes-x",
+                "kubernetes-",
+                "kube-7443",
+            ] {
+                assert!(
+                    !allowed(verb, "endpointslices", "default", name, ""),
+                    "{verb} {name}"
+                );
+            }
+            assert!(!allowed(
+                verb,
+                "endpointslices",
+                "kube-system",
+                "kubernetes-7443",
+                ""
+            ));
+            assert!(!allowed(
+                verb,
+                "endpoints",
+                "default",
+                "kubernetes-7443",
+                ""
+            ));
+            assert!(!allowed(verb, "services", "default", "kubernetes-7443", ""));
+        }
+        assert!(allowed("list", "endpointslices", "default", "", sel));
+        assert!(!allowed("list", "endpointslices", "default", "", ""));
+        assert!(!allowed(
+            "list",
+            "endpointslices",
+            "default",
+            "",
+            "kubernetes.io/service-name=kubernetes"
+        ));
+        assert!(!allowed("list", "endpointslices", "kube-system", "", sel));
+        assert!(!allowed("list", "endpointslices", "", "", sel));
+        assert!(!allowed("list", "endpoints", "default", "", sel));
+        assert!(!allowed("watch", "endpointslices", "default", "", sel));
+        assert!(!allowed(
+            "deletecollection",
+            "endpointslices",
+            "default",
+            "",
+            sel
+        ));
     }
 
     #[test]
