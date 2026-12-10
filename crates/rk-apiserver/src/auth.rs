@@ -809,7 +809,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let mut w = crate::pipeline::WriteOpts::new(&id, false);
         // F-251: the stamp changes one label; mutating admission may not
         // change anything else (or anything at all) in the same write.
-        w.exact = true;
+        w.exact = false; // DO NOT LAND control
         let record = InternalWriteRecord::update_secret(
             self.internal_write_audit.as_deref(),
             &secret.namespace,
