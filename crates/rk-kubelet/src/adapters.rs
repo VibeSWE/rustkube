@@ -82,6 +82,51 @@ pub struct CniNetwork {
     cni: Arc<CniRuntime>,
     ifname: String,
     cache: Arc<Mutex<IpCache>>,
+    add_gate: Option<CniAddGate>,
+}
+
+/// Shared admission gate for new CNI `ADD`s (F-158): while it is closed,
+/// [`CniNetwork`] refuses every [`PodNetwork::setup`] (`Err`, the kubelet
+/// retries) and reports itself not [`PodNetwork::ready`], so no pod is
+/// attached to a default network whose pod-CIDR ownership has not been
+/// confirmed. [`PodNetwork::teardown`] (`DEL`) is never gated: releasing
+/// an attachment must always be possible.
+///
+/// The node-network reconciler that owns the default conflist opens the
+/// gate after its first authoritative pass (a conflist that matches an
+/// ownership-checked claim, or a user conflist it never touches) and closes
+/// it again whenever a pass withholds the claim or fails to quiesce a stale
+/// conflist.
+#[derive(Clone, Debug)]
+pub struct CniAddGate(Arc<std::sync::atomic::AtomicBool>);
+
+impl CniAddGate {
+    /// A gate that refuses `ADD` until [`Self::open`].
+    #[must_use]
+    pub fn closed() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+
+    /// Opens (`true`) or closes (`false`) the gate.
+    pub fn set(&self, open: bool) {
+        self.0.store(open, Ordering::Release);
+    }
+
+    /// Admits new `ADD`s.
+    pub fn open(&self) {
+        self.set(true);
+    }
+
+    /// Refuses new `ADD`s (in-flight ones are not interrupted).
+    pub fn close(&self) {
+        self.set(false);
+    }
+
+    /// Whether new `ADD`s are admitted.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// Fence of one sandbox's `teardown` (released on drop — also when the
@@ -222,7 +267,19 @@ impl CniNetwork {
             cni: Arc::new(cni),
             ifname: "eth0".to_owned(),
             cache: Arc::new(Mutex::new(IpCache::default())),
+            add_gate: None,
         }
+    }
+
+    /// Gates new `ADD`s on `gate` (see [`CniAddGate`]); `DEL` is unaffected.
+    #[must_use]
+    pub fn with_add_gate(mut self, gate: CniAddGate) -> Self {
+        self.add_gate = Some(gate);
+        self
+    }
+
+    fn add_admitted(&self) -> bool {
+        self.add_gate.as_ref().is_none_or(CniAddGate::is_open)
     }
 
     fn lock_cache(&self) -> std::sync::MutexGuard<'_, IpCache> {
@@ -711,7 +768,16 @@ impl PodNetwork for CniNetwork {
     /// finished, even when the `teardown` future was dropped): such an
     /// `ADD` is `Err` (retry), so an abandoned `DEL` can never release the
     /// attachment this `ADD` creates.
+    ///
+    /// While the [`CniAddGate`] is closed, `ADD` is refused (`Err`, retry)
+    /// before any CNI state is touched.
     async fn setup(&self, att: &NetworkAttachment) -> Result<PodIps> {
+        if !self.add_admitted() {
+            return Err(err(
+                ErrorKind::Network,
+                "CNI ADD withheld: the node's pod-CIDR ownership is not confirmed yet (retry)",
+            ));
+        }
         let epoch_before = {
             let c = self.lock_cache();
             if c.in_teardown.contains_key(&att.pod_uid) {
@@ -835,7 +901,12 @@ impl PodNetwork for CniNetwork {
         self.attached_inner(pod_uid).await
     }
 
+    /// `false` while the [`CniAddGate`] is closed, else whether a default
+    /// network is configured.
     async fn ready(&self) -> bool {
+        if !self.add_admitted() {
+            return false;
+        }
         let cni = Arc::clone(&self.cni);
         tokio::task::spawn_blocking(move || cni.discover_default_network().is_ok())
             .await
@@ -2323,6 +2394,53 @@ exit 0
             netns: dir.join("netns-of-pod"),
             ..NetworkAttachment::default()
         }
+    }
+
+    /// F-158: while the [`CniAddGate`] is closed no `ADD` reaches the
+    /// plugin and the network is not ready; `DEL` of an attachment made
+    /// while it was open still runs (teardown is never gated).
+    #[tokio::test]
+    async fn closed_add_gate_withholds_add_but_keeps_del() {
+        let dir = scratch("cni-add-gate");
+        let cfg = cni_fixture(&dir);
+        let gate = CniAddGate::closed();
+        let net = CniNetwork::new(CniRuntime::new(cfg.clone())).with_add_gate(gate.clone());
+        let trace = dir.join("trace.log");
+        let traced = || std::fs::read_to_string(&trace).unwrap_or_default();
+
+        assert!(!net.ready().await, "a closed gate is not ready");
+        let res = net.setup(&natt(&dir, "pod-gated")).await;
+        assert!(
+            res.as_ref()
+                .err()
+                .is_some_and(|e| e.detail().contains("withheld")),
+            "ADD must be withheld while the gate is closed: {res:?}"
+        );
+        assert!(
+            !traced().contains("ADD"),
+            "no plugin ADD while gated: {:?}",
+            traced()
+        );
+        net.teardown(&natt(&dir, "pod-gated"))
+            .await
+            .expect("DEL of a never-attached sandbox runs while gated");
+
+        gate.open();
+        assert!(net.ready().await, "an open gate with a conflist is ready");
+        net.setup(&natt(&dir, "pod-a"))
+            .await
+            .expect("ADD once open");
+        assert!(traced().contains("ADD"), "{:?}", traced());
+
+        gate.close();
+        assert!(!net.ready().await);
+        assert!(net.setup(&natt(&dir, "pod-b")).await.is_err());
+        net.teardown(&natt(&dir, "pod-a"))
+            .await
+            .expect("DEL is never gated");
+        assert!(traced().contains("DEL"), "{:?}", traced());
+        assert!(!net.attached("pod-a").await.expect("attached"));
+        let _c = std::fs::remove_dir_all(&dir).is_err();
     }
 
     /// R5 P1-3: a malformed committed record of a Ready sandbox is an

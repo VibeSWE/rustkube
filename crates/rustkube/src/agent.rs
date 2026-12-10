@@ -113,7 +113,7 @@ use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::csr::CsrObj;
 use rk_controller_manager::resource::Kube;
 use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
-use rk_kubelet::adapters::{CniNetwork, OciImageService};
+use rk_kubelet::adapters::{CniAddGate, CniNetwork, OciImageService};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::config::TaintSpec;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
@@ -2355,14 +2355,15 @@ fn install_agent_eviction_provider(
 }
 
 impl AgentKubelet {
-    /// The kubelet and the runtime its endpoint reaches. `kubelet_port` is
+    /// The kubelet, the runtime its endpoint reaches and its CNI `ADD` gate
+    /// (F-158, for [`default_network::spawn`]). `kubelet_port` is
     /// published in `status.daemonEndpoints.kubeletEndpoint.Port`.
     fn build(
         cfg: &AgentConfig,
         client: RemoteClient,
         kubelet_port: u16,
         net: Option<&default_network::NetworkPlan>,
-    ) -> Result<(Self, NodeRuntime), AgentError> {
+    ) -> Result<(Self, NodeRuntime, Option<CniAddGate>), AgentError> {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
         kcfg.kubelet_port = i32::from(kubelet_port);
@@ -2398,7 +2399,7 @@ impl AgentKubelet {
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), true);
-                Ok((Self::Fake(kubelet), NodeRuntime::Fake(runtime)))
+                Ok((Self::Fake(kubelet), NodeRuntime::Fake(runtime), None))
             }
             AgentRuntime::Rt {
                 socket,
@@ -2417,12 +2418,19 @@ impl AgentKubelet {
                     || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),
                     |p| (p.conf_dir.clone(), p.bin_dirs.clone()),
                 );
-                let network = Arc::new(CniNetwork::new(CniRuntime::new(CniRuntimeConfig {
+                let mut network = CniNetwork::new(CniRuntime::new(CniRuntimeConfig {
                     conf_dir,
                     bin_dirs,
                     state_dir: cfg.data_dir.join("cni"),
                     ..CniRuntimeConfig::default()
-                })));
+                }));
+                // F-158: no CNI ADD before the default network's first
+                // ownership pass ([`default_network::add_gate`]).
+                let add_gate = default_network::add_gate(cfg, net);
+                if let Some(gate) = &add_gate {
+                    network = network.with_add_gate(gate.clone());
+                }
+                let network = Arc::new(network);
                 let deps = Deps::<AgentRtEnv> {
                     client,
                     runtime: Arc::clone(&runtime),
@@ -2434,7 +2442,7 @@ impl AgentKubelet {
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), false);
-                Ok((Self::Rt(kubelet), NodeRuntime::Rt(runtime)))
+                Ok((Self::Rt(kubelet), NodeRuntime::Rt(runtime), add_gate))
             }
         }
     }
@@ -3801,7 +3809,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             },
             |a| a.port(),
         );
-    let (kubelet, runtime) =
+    let (kubelet, runtime, add_gate) =
         AgentKubelet::build(&cfg, client.clone(), published_port, net.as_ref())?;
     let bg = ShutdownController::new();
     // Before the kubelet starts any pod: the first NetworkPolicy sync (and
@@ -3850,7 +3858,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             return Err(e);
         }
     };
-    let network = default_network::spawn(&cfg, net.as_ref(), &client, bg.signal());
+    let network = default_network::spawn(&cfg, add_gate, &client, bg.signal());
     let node_shutdown = kubelet.arm_node_shutdown(cfg.drain_on_sleep);
     if let Some(ns) = node_shutdown.clone() {
         drop(tokio::spawn(log_node_shutdown(ns)));

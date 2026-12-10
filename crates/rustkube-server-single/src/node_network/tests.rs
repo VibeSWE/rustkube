@@ -693,6 +693,112 @@ fn a_failed_quiesce_is_reported_retried_and_never_followed_by_a_write() {
     assert_eq!(conflist_pass(&off, "", &[]), (None, false));
 }
 
+/// F-158 (rc6): the kubelet's CNI `ADD` gate follows every pass: closed
+/// until the first authoritative result, closed whenever the claim is
+/// withheld or lost, a quiesce fails (even with the stale conflist still
+/// readable) or the pass died; open only over the validated claim (or a
+/// conflist we never own).
+#[test]
+fn add_gate_opens_only_after_an_authoritative_pass() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let mut sc = ServerConfig::for_tests(tmp.path());
+    sc.node_name = "cp".to_owned();
+    let claim = "10.244.0.0/24";
+    let ok = [peer("cp", claim, None), peer("w1", "10.244.1.0/24", None)];
+    let gate = CniAddGate::closed();
+    let step = |cfg: &NodeNetworkConfig, own: &str, peers: &[PeerNode]| {
+        let (res, failed) = conflist_pass(cfg, own, peers);
+        gate_add_after_pass(cfg, res.as_ref());
+        (res, failed)
+    };
+    // A stale conflist from an earlier run is on disk.
+    let dir = conf_dir(tmp.path());
+    assert!(write_owned(&dir, &render(tmp.path(), claim, None)).is_ok());
+
+    // Degraded bring-up: no validated claim → withheld, gate stays closed.
+    let withheld = embedded_config(&sc, None).with_add_gate(gate.clone());
+    let _withheld = step(&withheld, claim, &ok);
+    assert!(!gate.is_open(), "no ADD without a validated claim");
+    assert!(!conflist_at(tmp.path()).exists());
+
+    // The first authoritative pass over the validated claim opens it.
+    let pinned = embedded_config(&sc, Some(claim)).with_add_gate(gate.clone());
+    assert_eq!(
+        step(&pinned, claim, &ok),
+        (Some(Ok(WriteOutcome::Written)), false)
+    );
+    assert!(gate.is_open());
+    assert_eq!(
+        step(&pinned, claim, &ok),
+        (Some(Ok(WriteOutcome::Unchanged)), false)
+    );
+    assert!(gate.is_open());
+
+    // A lost / colliding claim closes it.
+    let dup = [peer("cp", claim, None), peer("w1", claim, None)];
+    let _lost = step(&pinned, claim, &dup);
+    assert!(!gate.is_open(), "collision must close ADD");
+    let _back = step(&pinned, claim, &ok);
+    assert!(gate.is_open());
+
+    // A quiesce that cannot unlink the stale conflist (it stays readable
+    // to the kubelet) closes the gate: ADD never uses it.
+    let ro = std::fs::Permissions::from_mode(0o555);
+    std::fs::set_permissions(&dir, ro).unwrap_or_else(|e| panic!("chmod: {e}"));
+    let (res, failed) = step(&pinned, claim, &dup);
+    let rw = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(&dir, rw).unwrap_or_else(|e| panic!("chmod: {e}"));
+    assert!(!gate.is_open(), "a failed quiesce must close ADD: {res:?}");
+    if failed {
+        // (Unprivileged runs only: root unlinks through 0555.)
+        assert!(conflist_at(tmp.path()).is_file(), "still readable");
+    }
+    let _back = step(&pinned, claim, &ok);
+    assert!(gate.is_open());
+
+    // An unreadable / unremovable path closes it as well.
+    std::fs::remove_file(conflist_at(tmp.path())).unwrap_or_else(|e| panic!("rm: {e}"));
+    std::fs::create_dir_all(conflist_at(tmp.path())).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    let (_res, failed) = step(&pinned, claim, &dup);
+    assert!(failed && !gate.is_open());
+    std::fs::remove_dir(conflist_at(tmp.path())).unwrap_or_else(|e| panic!("rmdir: {e}"));
+
+    // A pass that died (no outcome) closes it.
+    let _back = step(&pinned, claim, &ok);
+    assert!(gate.is_open());
+    gate_add_after_pass(&pinned, None);
+    assert!(!gate.is_open());
+
+    // A conflist we never own admits ADD over a valid range.
+    std::fs::write(
+        conflist_at(tmp.path()),
+        r#"{"cniVersion":"1.0.0","name":"user","plugins":[{"type":"bridge"}]}"#,
+    )
+    .unwrap_or_else(|e| panic!("write: {e}"));
+    assert_eq!(
+        step(&pinned, claim, &ok),
+        (Some(Ok(WriteOutcome::Foreign)), false)
+    );
+    assert!(gate.is_open());
+
+    // A worker waiting for its first podCIDR stays closed.
+    let wgate = CniAddGate::closed();
+    let worker = worker_config(
+        "cp",
+        tmp.path().join("w"),
+        policy(),
+        &PodNetworkSettings::default(),
+    )
+    .with_add_gate(wgate.clone());
+    let (res, _) = conflist_pass(&worker, "", &[peer("cp", "", None)]);
+    gate_add_after_pass(&worker, res.as_ref());
+    assert!(!wgate.is_open());
+    let (res, _) = conflist_pass(&worker, claim, &ok);
+    gate_add_after_pass(&worker, res.as_ref());
+    assert!(wgate.is_open());
+}
+
 #[test]
 fn route_only_peer_needs_disable_agent_joins_and_the_default_network() {
     let mut c = ServerConfig::for_tests("/tmp/x");

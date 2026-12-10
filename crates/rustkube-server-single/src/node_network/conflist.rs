@@ -118,6 +118,7 @@ mod tests {
             component: "test",
             backend,
             vxlan: VxlanSettings::default(),
+            add_gate: None,
         }
     }
 
