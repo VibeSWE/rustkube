@@ -4820,11 +4820,8 @@ fn degraded_local_claim(config: &ServerConfig, ipam: &SharedIpam) -> Option<Stri
         );
         return None;
     }
-    match quiesce_invalid_local_claim(config, ipam, claim.as_deref()) {
-        Ok(false) => claim,
-        // Already logged (`pod_cidr_quiesced`, with the removal error).
-        Ok(true) | Err(_) => None,
-    }
+    // DO-NOT-LAND negative control: no ownership check (pre-fix).
+    claim
 }
 
 /// F-141: the claim the local default CNI config may hand out addresses

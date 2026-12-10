@@ -490,9 +490,8 @@ pub fn node_context(node_name: &str) -> RequestContext {
 /// F-158: opens or closes `cfg`'s CNI `ADD` gate after a pass whose
 /// conflist outcome was `conflist` (`None`: no outcome, e.g. the pass died).
 fn gate_add_after_pass(cfg: &NodeNetworkConfig, conflist: Option<&Result<WriteOutcome, String>>) {
-    if let Some(gate) = &cfg.add_gate {
-        gate.set(admits_add(conflist));
-    }
+    // DO-NOT-LAND negative control: the reconciler never drives the gate.
+    let _ignored = (&cfg.add_gate, admits_add(conflist));
 }
 
 /// What one blocking [`apply`] pass did.

@@ -279,7 +279,9 @@ impl CniNetwork {
     }
 
     fn add_admitted(&self) -> bool {
-        self.add_gate.as_ref().is_none_or(CniAddGate::is_open)
+        // DO-NOT-LAND negative control: the gate is ignored (pre-fix).
+        let _ignored = self.add_gate.as_ref().is_none_or(CniAddGate::is_open);
+        true
     }
 
     fn lock_cache(&self) -> std::sync::MutexGuard<'_, IpCache> {
