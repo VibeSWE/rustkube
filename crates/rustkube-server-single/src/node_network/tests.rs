@@ -838,6 +838,31 @@ fn only_an_overlay_route_only_server_waits_for_its_vtep_publisher() {
     assert!(!waits_for_publisher(&vx));
 }
 
+/// F-209 x F-158: a pass that died withdraws the VTEP record its earlier
+/// passes advertised AND closes the CNI `ADD` gate they opened.
+#[test]
+fn a_dead_pass_withdraws_the_vtep_record_and_closes_add() {
+    use crate::pod_overlay::{VtepAdvert, VtepRecord, VxlanSettings};
+    let mut cfg = embedded_config(&ServerConfig::for_tests("/tmp/x"), None);
+    let gate = CniAddGate::closed();
+    gate.open();
+    let advert = VtepAdvert::new();
+    let record = VtepRecord::of(&VxlanSettings::default());
+    assert!(advert.set(Some(record)));
+    cfg = cfg.with_add_gate(gate.clone());
+    cfg.advert = Some(advert.clone());
+    assert_eq!(advert.wanted(), Some(record));
+    after_dead_pass(&cfg);
+    assert_eq!(
+        advert.wanted(),
+        None,
+        "a dead pass must withdraw the record"
+    );
+    assert!(!gate.is_open(), "a dead pass must close ADD");
+    // Without an advert or a gate it is a no-op.
+    after_dead_pass(&embedded_config(&ServerConfig::for_tests("/tmp/x"), None));
+}
+
 #[test]
 fn diff_touches_only_owned_routes_and_respects_foreign_ones() {
     let gw = |dst: &str, via: &str| GatewayRoute {
