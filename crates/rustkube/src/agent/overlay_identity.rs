@@ -228,7 +228,12 @@ pub fn apply(cfg: &mut AgentConfig, r: Remembered) -> Result<Option<String>, Str
         ))),
         other => other,
     };
-    if let (Ok(_), Some(kept), Some(p)) = (&res, r.replaces, r.identity) {
+    // DO-NOT-LAND control: pre-F-261, a refused fresh identity is kept too.
+    if let (true, Some(kept), Some(p)) = (
+        res.is_ok() || std::hint::black_box(true),
+        r.replaces,
+        r.identity,
+    ) {
         adopt(&cfg.data_dir, p, kept);
     }
     res
