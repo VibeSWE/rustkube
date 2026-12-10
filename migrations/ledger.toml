@@ -25,3 +25,4 @@
 14 = "v14-controller-service-accounts"
 15 = "v15-ephemeral-volume-controller"
 16 = "v16-clusterrole-aggregation-controller"
+17 = "v17-local-csi-resizer"

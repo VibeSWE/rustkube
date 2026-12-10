@@ -85,7 +85,8 @@ use crate::authz::{
     MIGRATION_V11_CONTROLLERS_REST, MIGRATION_V12_CSR_AUTOAPPROVE,
     MIGRATION_V13_STORAGE_VERSION_MIGRATOR, MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS,
     MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER, MIGRATION_V16_CLUSTERROLE_AGGREGATION,
-    ROLE_CONTROLLER_MANAGER, clusterrole_aggregation_controller_cluster_role,
+    MIGRATION_V17_LOCAL_CSI_RESIZER, ROLE_CONTROLLER_MANAGER,
+    clusterrole_aggregation_controller_cluster_role,
     clusterrole_aggregation_controller_cluster_role_binding, controller_manager_cluster_role,
     controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
     controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_binding,
@@ -93,6 +94,7 @@ use crate::authz::{
     device_taint_eviction_controller_cluster_role_binding,
     ephemeral_volume_controller_cluster_role, ephemeral_volume_controller_cluster_role_binding,
     garbage_collector_cluster_role, garbage_collector_cluster_role_binding,
+    local_csi_resizer_cluster_role, local_csi_resizer_cluster_role_binding,
     namespace_controller_cluster_role, namespace_controller_cluster_role_binding,
     node_autoapprove_bootstrap_cluster_role_binding,
     node_autoapprove_rotation_cluster_role_binding, node_controller_cluster_role,
@@ -374,6 +376,16 @@ pub const MIGRATIONS: &[Row] = &[
         steps: &[Step::Reconcile {
             role: clusterrole_aggregation_controller_cluster_role,
             binding: clusterrole_aggregation_controller_cluster_role_binding,
+        }],
+    },
+    // The in-process local CSI resizer writes claim `/status` (resize
+    // progress and the new capacity) as the provisioner's own user, through
+    // an additive role: the one-time provisioner grant is never patched.
+    Row {
+        marker: MIGRATION_V17_LOCAL_CSI_RESIZER,
+        steps: &[Step::Reconcile {
+            role: local_csi_resizer_cluster_role,
+            binding: local_csi_resizer_cluster_role_binding,
         }],
     },
 ];
@@ -944,36 +956,41 @@ mod tests {
                 b"v14-controller-service-accounts",
                 b"v15-ephemeral-volume-controller",
                 b"v16-clusterrole-aggregation-controller",
+                b"v17-local-csi-resizer",
             ]
         );
-        assert_eq!(latest_marker(), b"v16-clusterrole-aggregation-controller");
+        assert_eq!(latest_marker(), b"v17-local-csi-resizer");
         assert_eq!(
-            position(Some(b"v15-ephemeral-volume-controller")),
+            position(Some(b"v16-clusterrole-aggregation-controller")),
             Position::Next(MIGRATIONS.len() - 1)
         );
         assert_eq!(
-            position(Some(b"v14-controller-service-accounts")),
+            position(Some(b"v15-ephemeral-volume-controller")),
             Position::Next(MIGRATIONS.len() - 2)
         );
         assert_eq!(
-            position(Some(b"v13-storage-version-migrator")),
+            position(Some(b"v14-controller-service-accounts")),
             Position::Next(MIGRATIONS.len() - 3)
         );
         assert_eq!(
-            position(Some(b"v12-csr-autoapprove")),
+            position(Some(b"v13-storage-version-migrator")),
             Position::Next(MIGRATIONS.len() - 4)
         );
         assert_eq!(
-            position(Some(b"v11-controllers-rest")),
+            position(Some(b"v12-csr-autoapprove")),
             Position::Next(MIGRATIONS.len() - 5)
         );
         assert_eq!(
-            position(Some(b"v10-device-taint-eviction")),
+            position(Some(b"v11-controllers-rest")),
             Position::Next(MIGRATIONS.len() - 6)
         );
         assert_eq!(
-            position(Some(b"v9-volume-controllers")),
+            position(Some(b"v10-device-taint-eviction")),
             Position::Next(MIGRATIONS.len() - 7)
+        );
+        assert_eq!(
+            position(Some(b"v9-volume-controllers")),
+            Position::Next(MIGRATIONS.len() - 8)
         );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
@@ -1254,14 +1271,13 @@ mod tests {
     /// V16 reconciles upstream's
     /// `system:controller:clusterrole-aggregation-controller` role
     /// (`escalate get list watch update patch` on `clusterroles`, nothing
-    /// else) bound to its `kube-system` ServiceAccount, and it is the last row.
+    /// else) bound to its `kube-system` ServiceAccount.
     #[test]
     fn v16_grants_only_upstreams_clusterrole_aggregation_role() {
         use crate::authz::{
             KUBE_SYSTEM_SA_NAMESPACE, ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER,
             SA_CLUSTERROLE_AGGREGATION_CONTROLLER,
         };
-        assert_eq!(latest_marker(), MIGRATION_V16_CLUSTERROLE_AGGREGATION);
         let row = MIGRATIONS
             .iter()
             .find(|r| r.marker == MIGRATION_V16_CLUSTERROLE_AGGREGATION)
@@ -1300,6 +1316,39 @@ mod tests {
         );
         assert_eq!(rule.api_groups, ["rbac.authorization.k8s.io"]);
         assert_eq!(rule.resources, ["clusterroles"]);
+        assert!(rule.resource_names.is_empty() && rule.non_resource_urls.is_empty());
+    }
+
+    /// V17 grants the in-process provisioner's user `update` on
+    /// `persistentvolumeclaims/status` (the resizer's claim status writes)
+    /// through its own additive role, and it is the last row.
+    #[test]
+    fn v17_grants_the_local_csi_resizer_only_claim_status_updates() {
+        use crate::authz::ROLE_LOCAL_CSI_RESIZER;
+        use crate::csi_provisioner::USER_LOCAL_CSI_PROVISIONER;
+        assert_eq!(latest_marker(), MIGRATION_V17_LOCAL_CSI_RESIZER);
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V17_LOCAL_CSI_RESIZER)
+            .unwrap();
+        let [Step::Reconcile { role, binding }] = row.steps else {
+            panic!("V17 must be a single Reconcile step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_LOCAL_CSI_RESIZER);
+        assert_eq!(binding.role_ref.name, ROLE_LOCAL_CSI_RESIZER);
+        let subj = binding.subjects.first().expect("user subject");
+        assert_eq!(
+            (subj.kind.as_str(), subj.name.as_str()),
+            ("User", USER_LOCAL_CSI_PROVISIONER)
+        );
+        let rules = role.rules.unwrap();
+        let [rule] = rules.as_slice() else {
+            panic!("one rule");
+        };
+        assert_eq!(rule.verbs.as_deref(), Some(&["update".to_owned()][..]));
+        assert_eq!(rule.api_groups, [""]);
+        assert_eq!(rule.resources, ["persistentvolumeclaims/status"]);
         assert!(rule.resource_names.is_empty() && rule.non_resource_urls.is_empty());
     }
 

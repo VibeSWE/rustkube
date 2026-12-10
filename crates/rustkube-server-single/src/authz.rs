@@ -326,7 +326,7 @@ pub const MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS: &[u8] = b"v14-controller-se
 /// ServiceAccount binding ([`ephemeral_volume_controller_cluster_role`]) via
 /// upstream additive reconciliation; every earlier role stays as it was.
 pub const MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER: &[u8] = b"v15-ephemeral-volume-controller";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER`], the ClusterRole
 /// aggregation controller ([`rk_controller_manager::clusterroleaggregation`])
 /// is granted upstream's `system:controller:clusterrole-aggregation-controller`
@@ -334,6 +334,14 @@ pub const MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER: &[u8] = b"v15-ephemeral-vol
 /// ([`clusterrole_aggregation_controller_cluster_role`]) via upstream
 /// additive reconciliation; every earlier role stays as it was.
 pub const MIGRATION_V16_CLUSTERROLE_AGGREGATION: &[u8] = b"v16-clusterrole-aggregation-controller";
+/// Migration marker (current): on top of
+/// [`MIGRATION_V16_CLUSTERROLE_AGGREGATION`], the in-process local CSI
+/// resizer (`csi_provisioner::resize`, next slice) is granted `update` on
+/// `persistentvolumeclaims/status` through the additive
+/// [`ROLE_LOCAL_CSI_RESIZER`] role bound to the provisioner's user
+/// ([`local_csi_resizer_cluster_role`]); the provisioner's own one-time role
+/// is never patched.
+pub const MIGRATION_V17_LOCAL_CSI_RESIZER: &[u8] = b"v17-local-csi-resizer";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -1154,7 +1162,9 @@ pub fn bootstrap_cluster_role() -> ClusterRole {
 /// `get/list/watch/create/update/delete` (provision, finalizer, reclaim),
 /// PVCs and StorageClasses read-only, its node's `CSINode`
 /// `get/create/update`, Nodes `get` (the `CSINode` owner reference), and
-/// Events `create`. No Secrets, no Pods, no PVC writes, no `patch`.
+/// Events `create`. No Secrets, no Pods, no PVC writes, no `patch` (the
+/// resizer's claim `/status` writes come from the additive
+/// [`local_csi_resizer_cluster_role`], V17).
 #[must_use]
 pub fn local_csi_provisioner_cluster_role() -> ClusterRole {
     let rule = |verbs: &[&str], group: &str, resources: &[&str]| PolicyRule {
@@ -1189,6 +1199,40 @@ pub fn local_csi_provisioner_cluster_role() -> ClusterRole {
         ]),
         aggregation_rule: None,
     }
+}
+
+/// Additive `ClusterRole` of the in-process local CSI resizer.
+pub const ROLE_LOCAL_CSI_RESIZER: &str = "system:rk-local-csi-provisioner:resizer";
+
+/// What the in-process resizer (`csi_provisioner::resize`, next slice) needs
+/// on top of [`local_csi_provisioner_cluster_role`] (upstream
+/// `external-resizer-runner`'s `persistentvolumeclaims/status` rule, `update`
+/// only: every write is an RV-guarded replace). Claims, PVs and Events are
+/// already granted.
+#[must_use]
+pub fn local_csi_resizer_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_LOCAL_CSI_RESIZER),
+        rules: Some(vec![PolicyRule {
+            verbs: Some(strs(&["update"])),
+            api_groups: vec![String::new()],
+            resources: strs(&["persistentvolumeclaims/status"]),
+            resource_names: Vec::new(),
+            non_resource_urls: Vec::new(),
+        }]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds `User("system:rk-local-csi-provisioner")` to
+/// [`local_csi_resizer_cluster_role`].
+#[must_use]
+pub fn local_csi_resizer_cluster_role_binding() -> ClusterRoleBinding {
+    single_user_binding(
+        ROLE_LOCAL_CSI_RESIZER,
+        crate::csi_provisioner::USER_LOCAL_CSI_PROVISIONER,
+    )
 }
 
 /// Binds `User("system:rk-local-csi-provisioner")` to
