@@ -829,6 +829,85 @@ mod tests {
         assert_eq!(names, ["kubernetes"]);
     }
 
+    /// Names of every `kubernetes.io/service-name=kubernetes` slice, sorted.
+    async fn slice_names(client: &Client) -> Vec<String> {
+        slice_groups(client)
+            .await
+            .into_iter()
+            .map(|s| s.0)
+            .collect()
+    }
+
+    /// Creates a look-alike slice of the `kubernetes` Service named `name`
+    /// with `managed-by` `manager` (an administrator's object).
+    async fn create_lookalike_slice(client: &Client, name: &str, manager: &str) {
+        let ctx = RequestContext::new(bootstrap_identity());
+        let mut slice = crate::bootstrap::kubernetes_endpoint_slice_for(&[ip(50)], 9443);
+        slice.0.metadata.name = name.to_owned();
+        let labels = slice.0.metadata.labels.as_mut().unwrap();
+        labels.insert(
+            "endpointslice.kubernetes.io/managed-by".to_owned(),
+            manager.to_owned(),
+        );
+        let opts = rk_client_api::CreateOptions::default();
+        client.create_typed(&ctx, &slice, &opts).await.unwrap();
+    }
+
+    /// F-220: an HA cluster restarted as one single-node server deletes the
+    /// per-port slices its voters left behind at startup (through the
+    /// production internal bootstrap chain, gate up), and only those.
+    #[tokio::test]
+    async fn single_node_start_deletes_only_the_owned_per_port_slices_left_by_ha() {
+        let (store, client, _clock) = cluster().await;
+        for (o, port) in [(11, 6443), (12, 6443), (13, 7443)] {
+            renew_and_reconcile(&mut voter_on(&store, o, port)).await;
+        }
+        // An administrator's slice on a per-port name, and an owned-label
+        // slice under a non-canonical name: neither is ever ours to delete.
+        create_lookalike_slice(&client, "kubernetes-9443", "admin-tool").await;
+        create_lookalike_slice(&client, "kubernetes-08443", "rustkube-apiserver").await;
+        let before = [
+            "kubernetes",
+            "kubernetes-08443",
+            "kubernetes-7443",
+            "kubernetes-9443",
+        ];
+        assert_eq!(slice_names(&client).await, before);
+
+        let set = crate::authz::build_authorizer_with(
+            store.clone(),
+            "single".to_owned(),
+            Arc::new(core::sync::atomic::AtomicBool::new(false)),
+            Arc::new(core::sync::atomic::AtomicBool::new(false)),
+            false,
+        )
+        .unwrap();
+        let pipeline = ApiPipeline::new(store.clone()).with_authorizer(set.internal_bootstrap);
+        let boot = LoopbackClient::new(Arc::new(pipeline));
+        let ctx = RequestContext::new(bootstrap_identity());
+        {
+            let _active = set.bootstrap_gate.activate();
+            Box::pin(publish_boot_endpoints(
+                &boot,
+                &ctx,
+                false,
+                Some(ip(11)),
+                6443,
+            ))
+            .await
+            .unwrap();
+        }
+        let after = ["kubernetes", "kubernetes-08443", "kubernetes-9443"];
+        assert_eq!(
+            slice_names(&client).await,
+            after,
+            "kubernetes-7443 left behind"
+        );
+        assert_eq!(endpoint_groups(&client).await, [(6443, ips(&[11]))]);
+        let main = slice_groups(&client).await.into_iter().next().unwrap();
+        assert_eq!(main, ("kubernetes".to_owned(), 6443, ips(&[11])));
+    }
+
     #[test]
     fn desired_backends_groups_every_voter_by_port_and_picks_the_common_port() {
         let g = |port, o: &[u8]| PortGroup {
