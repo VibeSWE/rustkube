@@ -203,6 +203,7 @@ pub struct NetpolHandle {
     degraded: watch::Receiver<Option<String>>,
     gate: Arc<watch::Sender<Vec<Cidr>>>,
     gate_applied: watch::Receiver<Vec<Cidr>>,
+    coverage: watch::Receiver<Option<String>>,
     stats: Arc<Stats>,
 }
 
@@ -217,6 +218,15 @@ impl NetpolHandle {
             *g = cidrs;
             changed
         });
+    }
+
+    /// F-219: local pod addresses outside the gate's ranges ([`gate_coverage`];
+    /// `None`: covered), updated after every successful sync. Not a sync
+    /// failure: the ruleset is programmed, but a CNI allocating elsewhere
+    /// leaves its unprogrammed pods ungated.
+    #[must_use]
+    pub fn gate_coverage_watch(&self) -> watch::Receiver<Option<String>> {
+        self.coverage.clone()
     }
 
     /// Resolves `true` once a successful sync programmed exactly `want` as
@@ -326,6 +336,59 @@ struct Written {
     isolated: usize,
 }
 
+/// Local pods isolated in at least one direction, and the gate's coverage
+/// problem ([`gate_coverage`] over the configured ranges, armed or not).
+fn summarize(rs: &Ruleset, gate: &[Cidr]) -> (usize, Option<String>) {
+    let isolated = rs
+        .pods
+        .iter()
+        .filter(|p| p.ingress.is_some() || p.egress.is_some())
+        .count();
+    (isolated, gate_coverage(gate, &rs.pods))
+}
+
+/// Most pod addresses a [`gate_coverage`] message names.
+const UNCOVERED_NAMED: usize = 3;
+
+/// F-219: the local pod addresses no `gate` range covers (`None`: all
+/// covered, or no range configured). A CNI with its own IPAM can allocate
+/// outside the ranges the gate was given (e.g. the Node's podCIDRs), so an
+/// unprogrammed pod there would not be gated: reported as degraded with the
+/// fix, never silently. IPv4 and IPv6 alike (F-218).
+#[must_use]
+pub fn gate_coverage(gate: &[Cidr], pods: &[rk_netpol::PodPlan]) -> Option<String> {
+    if gate.is_empty() {
+        return None;
+    }
+    let outside: Vec<String> = pods
+        .iter()
+        .flat_map(|p| {
+            p.ips
+                .iter()
+                .filter(|ip| !gate.iter().any(|c| c.contains(**ip)))
+                .map(move |ip| format!("{}/{} {ip}", p.namespace, p.name))
+        })
+        .collect();
+    if outside.is_empty() {
+        return None;
+    }
+    let named: Vec<&str> = outside
+        .iter()
+        .take(UNCOVERED_NAMED)
+        .map(String::as_str)
+        .collect();
+    let ranges: Vec<String> = gate.iter().map(ToString::to_string).collect();
+    Some(format!(
+        "{} local pod address(es) outside the NetworkPolicy gate ranges [{}] (e.g. {}): the CNI \
+         allocates pod addresses elsewhere, so an unprogrammed pod there is not gated; fix: pass \
+         --pod-cidr with the CNI's pod range, or run with --network-policy=off if the CNI \
+         enforces NetworkPolicy",
+        outside.len(),
+        ranges.join(", "),
+        named.join(", ")
+    ))
+}
+
 /// Publishes `why` (`None`: healthy) when it changed.
 fn set_degraded(tx: &watch::Sender<Option<String>>, why: Option<String>) {
     tx.send_if_modified(|d| {
@@ -424,6 +487,8 @@ pub struct NetpolController<B: NftBackend> {
     synced_tx: watch::Sender<bool>,
     degraded_tx: watch::Sender<Option<String>>,
     gate_tx: Arc<watch::Sender<Vec<Cidr>>>,
+    /// [`gate_coverage`] of the last successful sync.
+    coverage_tx: watch::Sender<Option<String>>,
     /// The gate ranges of the last successful sync.
     gate_applied_tx: watch::Sender<Vec<Cidr>>,
     stats: Arc<Stats>,
@@ -465,6 +530,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             degraded_tx,
             gate_tx: Arc::new(gate_tx),
             gate_applied_tx: watch::channel(Vec::new()).0,
+            coverage_tx: watch::channel(None).0,
             stats: Arc::default(),
             metrics: None,
             precondition: None,
@@ -509,6 +575,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             degraded: self.degraded_tx.subscribe(),
             gate: Arc::clone(&self.gate_tx),
             gate_applied: self.gate_applied_tx.subscribe(),
+            coverage: self.coverage_tx.subscribe(),
             stats: Arc::clone(&self.stats),
         }
     }
@@ -530,6 +597,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             synced_tx,
             degraded_tx,
             gate_tx,
+            coverage_tx,
             gate_applied_tx,
             stats,
             metrics,
@@ -563,11 +631,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                 &inf.pod.0.list_all(),
                 &inf.ns.0.list_all(),
             );
-            let isolated = rs
-                .pods
-                .iter()
-                .filter(|p| p.ingress.is_some() || p.egress.is_some())
-                .count();
+            let (isolated, uncovered) = summarize(&rs, &config.extra_gate_cidrs);
             let mut ap = applier
                 .take()
                 .ok_or_else(|| ProxyError::new(ProxyErrorKind::Dataplane, "netpol applier lost"))?;
@@ -604,6 +668,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                         isolated,
                     };
                     record_success(&stats, metrics, pre.as_deref(), &degraded_tx, &written);
+                    set_degraded(&coverage_tx, uncovered);
                     gate_applied_tx.send_replace(config.extra_gate_cidrs.clone());
                     synced_tx.send_replace(true);
                 }
@@ -648,6 +713,67 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pod(name: &str, ips: &[&str]) -> rk_netpol::PodPlan {
+        rk_netpol::PodPlan {
+            namespace: "ns".into(),
+            name: name.into(),
+            ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+            ingress: None,
+            egress: None,
+        }
+    }
+
+    fn cidrs(v: &[&str]) -> Vec<Cidr> {
+        v.iter().map(|c| Cidr::parse(c).unwrap()).collect()
+    }
+
+    /// F-219: a pod address no gate range covers (an external CNI's own
+    /// IPAM) is reported, naming the pod and the fix; covered pods and an
+    /// unconfigured gate are not.
+    #[test]
+    fn gate_coverage_names_pods_outside_the_gate() {
+        let gate = cidrs(&["10.77.1.0/24"]);
+        assert_eq!(gate_coverage(&gate, &[pod("in", &["10.77.1.5"])]), None);
+        assert_eq!(gate_coverage(&[], &[pod("any", &["10.88.0.5"])]), None);
+        let why = gate_coverage(
+            &gate,
+            &[pod("in", &["10.77.1.5"]), pod("out", &["10.88.0.5"])],
+        )
+        .expect("a pod outside the gate is reported");
+        assert!(why.starts_with("1 local pod address(es)"), "{why}");
+        assert!(why.contains("[10.77.1.0/24]"), "{why}");
+        assert!(why.contains("ns/out 10.88.0.5"), "{why}");
+        assert!(!why.contains("ns/in"), "{why}");
+        assert!(why.contains("--pod-cidr"), "{why}");
+    }
+
+    /// F-218/F-219: IPv6 pod addresses are checked like IPv4: a dual-stack
+    /// pod whose v6 address is outside a v4-only gate is reported, and a
+    /// gate with the v6 range covers it.
+    #[test]
+    fn gate_coverage_checks_ipv6_pod_addresses() {
+        let dual = [pod("dual", &["10.77.1.5", "fd00:77:1::5"])];
+        let why = gate_coverage(&cidrs(&["10.77.1.0/24"]), &dual)
+            .expect("the v6 address outside a v4-only gate is reported");
+        assert!(why.contains("ns/dual fd00:77:1::5"), "{why}");
+        assert!(!why.contains("10.77.1.5 "), "{why}");
+        assert_eq!(
+            gate_coverage(&cidrs(&["10.77.1.0/24", "fd00:77:1::/64"]), &dual),
+            None
+        );
+    }
+
+    /// The message names at most [`UNCOVERED_NAMED`] addresses but counts all.
+    #[test]
+    fn gate_coverage_bounds_the_named_pods() {
+        let pods: Vec<_> = (0..5)
+            .map(|i| pod(&format!("p{i}"), &[&format!("10.88.0.{i}")]))
+            .collect();
+        let why = gate_coverage(&cidrs(&["10.77.1.0/24"]), &pods).unwrap();
+        assert!(why.starts_with("5 local pod address(es)"), "{why}");
+        assert!(why.contains("ns/p2 ") && !why.contains("ns/p3 "), "{why}");
+    }
 
     #[test]
     fn unmet_precondition_reports_degraded() {

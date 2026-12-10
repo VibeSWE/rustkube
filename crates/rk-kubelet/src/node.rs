@@ -68,6 +68,8 @@ pub struct NodeHealth {
     shutting_down: AtomicBool,
     /// NetworkPolicy programming is failing (F-191).
     netpol_degraded: AtomicBool,
+    /// Local pod addresses outside the NetworkPolicy gate ranges (F-219).
+    netpol_gate_uncovered: AtomicBool,
     /// Active [`PodNetworkHold`] bits ([`PodNetworkHolds`]).
     pod_network_holds: AtomicU8,
     changed: Notify,
@@ -83,6 +85,7 @@ impl Default for NodeHealth {
             pid_pressure: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             netpol_degraded: AtomicBool::new(false),
+            netpol_gate_uncovered: AtomicBool::new(false),
             pod_network_holds: AtomicU8::new(0),
             changed: Notify::new(),
         }
@@ -107,6 +110,9 @@ pub struct HealthSnapshot {
     pub shutting_down: bool,
     /// NetworkPolicy programming is failing ([`NETWORK_POLICY_DEGRADED`]).
     pub netpol_degraded: bool,
+    /// Local pod addresses are outside the NetworkPolicy gate ranges
+    /// ([`NETWORK_POLICY_DEGRADED`] with [`NETPOL_GATE_UNCOVERED_MESSAGE`]).
+    pub netpol_gate_uncovered: bool,
     /// Why new pod networks are held ([`PodNetworkHold`]): while any reason
     /// is active, no new CNI `ADD` runs and `Ready=False` with the first
     /// reason's [`PodNetworkHold::message`].
@@ -201,6 +207,13 @@ impl PodNetworkHolds {
     }
 }
 
+/// `NetworkPolicyDegraded` message while local pod addresses are outside the
+/// gate ranges (F-219: a CNI with its own IPAM; names the fix).
+pub const NETPOL_GATE_UNCOVERED_MESSAGE: &str = "pod addresses on this node are outside the \
+     NetworkPolicy gate ranges (the CNI allocates pod addresses elsewhere), so an unprogrammed \
+     pod there is not gated; fix: pass --pod-cidr with the CNI's pod range, or run with \
+     --network-policy=off if the CNI enforces NetworkPolicy (the node agent log names the pods)";
+
 /// `Ready=False` message of [`PodNetworkHold::NetpolGate`] (names the fix).
 pub const NETPOL_GATE_HELD_MESSAGE: &str = "pod network held: NetworkPolicy has no pod range \
      to gate on this node yet (waiting for this Node's spec.podCIDRs); fix: pass --pod-cidr \
@@ -249,6 +262,10 @@ impl NodeHealth {
     pub fn set_netpol_degraded(&self, v: bool) {
         self.set(&self.netpol_degraded, v);
     }
+    /// Local pod addresses outside the NetworkPolicy gate ranges (F-219).
+    pub fn set_netpol_gate_uncovered(&self, v: bool) {
+        self.set(&self.netpol_gate_uncovered, v);
+    }
     /// Holds new pod networks for `reason` ([`HealthSnapshot::pod_network_holds`]).
     pub fn hold_pod_network(&self, reason: PodNetworkHold) {
         if self
@@ -284,6 +301,7 @@ impl NodeHealth {
             pid_pressure: self.pid_pressure.load(Ordering::SeqCst),
             shutting_down: self.shutting_down.load(Ordering::SeqCst),
             netpol_degraded: self.netpol_degraded.load(Ordering::SeqCst),
+            netpol_gate_uncovered: self.netpol_gate_uncovered.load(Ordering::SeqCst),
             pod_network_holds: PodNetworkHolds(self.pod_network_holds.load(Ordering::SeqCst)),
         }
     }
@@ -552,6 +570,13 @@ pub fn node_conditions(
             "NetworkPolicySyncFailing",
             "NetworkPolicy programming is failing; the node keeps enforcing the previous \
              policy generation (see the node agent log and rk_netpol_sync_degraded)",
+        ));
+    } else if h.netpol_gate_uncovered {
+        out.push(cond(
+            NETWORK_POLICY_DEGRADED,
+            true,
+            "PodAddressesOutsideGate",
+            NETPOL_GATE_UNCOVERED_MESSAGE,
         ));
     }
     for c in &mut out {
@@ -912,6 +937,39 @@ mod tests {
             "the kubelet-owned condition is dropped, not kept as foreign: {healed:?}"
         );
         assert_eq!(healed.len(), NODE_CONDITIONS.len());
+    }
+
+    /// F-219: pod addresses outside the gate ranges are reported on the same
+    /// condition with their own reason and a message naming the fix; the node
+    /// stays Ready.
+    #[test]
+    fn gate_coverage_mismatch_is_a_degraded_condition_naming_the_fix() {
+        let now = SystemTime::UNIX_EPOCH;
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.set_netpol_gate_uncovered(true);
+        let out = merge_conditions(&[], h.snapshot(), now);
+        let c = out
+            .iter()
+            .find(|c| c.type_ == NETWORK_POLICY_DEGRADED)
+            .expect("mismatch reported");
+        assert_eq!(
+            (c.status.as_str(), c.reason.as_str(), c.message.as_str()),
+            (
+                "True",
+                "PodAddressesOutsideGate",
+                NETPOL_GATE_UNCOVERED_MESSAGE
+            )
+        );
+        for fix in ["--pod-cidr", "--network-policy=off"] {
+            assert!(NETPOL_GATE_UNCOVERED_MESSAGE.contains(fix), "{fix}");
+        }
+        let ready = out.iter().find(|c| c.type_ == "Ready").expect("ready");
+        assert_eq!(ready.status, "True");
+        h.set_netpol_gate_uncovered(false);
+        let healed = merge_conditions(&out, h.snapshot(), now);
+        assert!(healed.iter().all(|c| c.type_ != NETWORK_POLICY_DEGRADED));
     }
 
     #[test]
