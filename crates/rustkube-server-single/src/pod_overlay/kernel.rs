@@ -6,10 +6,50 @@ use std::net::Ipv4Addr;
 use rk_cni::overlay::{AF_BRIDGE, KernelNeigh, KernelRule, NeighOp, OnlinkRoute, RuleOp};
 
 use super::{
-    AF_INET, DevicePlan, DeviceWant, OverlayDiff, OverlayKernel, REPLY_TABLE, VxlanSettings,
-    diff_overlay, format_mac, is_owned_device, overlay_mtu, plan_device, underlay_index,
+    AF_INET, DevicePlan, DeviceWant, OverlayDiff, OverlayKernel, PodNetworkBackend, REPLY_TABLE,
+    VxlanSettings, clash_from_tables, diff_overlay, format_mac, is_owned_device, overlay_mtu,
+    plan_device, underlay_index,
 };
+use crate::config::ServerConfig;
 use crate::node_network::HostRoute;
+
+/// Fails when this host cannot run the overlay on `settings.port`
+/// ([`super::port_clash`]): links over netlink and `/proc/net/udp{,6}` of
+/// this (the host) network namespace. Blocking.
+///
+/// # Errors
+/// The clash with its fix (another `--vxlan-port`, or host-gw).
+pub fn probe_port_clash(settings: &VxlanSettings) -> Result<(), String> {
+    let links = rk_cni::overlay::list_links().map_err(|e| format!("vxlan: list links: {e}"))?;
+    let tables: Vec<String> = ["/proc/net/udp", "/proc/net/udp6"]
+        .iter()
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .collect();
+    let tables: Vec<&str> = tables.iter().map(String::as_str).collect();
+    clash_from_tables(settings, &links, &tables).map_or(Ok(()), |e| Err(format!("vxlan: {e}")))
+}
+
+/// The server's startup check: an embedded node that runs the `vxlan`
+/// backend (agent join, the default network) refuses to start on a UDP
+/// port clash. `auto` never refuses here: it reports the clash per peer
+/// that needs the overlay, and host-gw peers keep working.
+///
+/// # Errors
+/// [`crate::ServerError`] (`Config`) with the clash and its fix.
+pub fn check_startup_port(cfg: &ServerConfig) -> Result<(), crate::ServerError> {
+    let runs_vxlan = cfg.pod_overlay.backend == PodNetworkBackend::Vxlan
+        && cfg.agent_join.is_some()
+        && !cfg.disable_agent
+        && matches!(
+            crate::default_cni::plan(cfg),
+            crate::default_cni::Plan::Write(_)
+        );
+    if !runs_vxlan {
+        return Ok(());
+    }
+    probe_port_clash(&cfg.pod_overlay.vxlan)
+        .map_err(|e| crate::ServerError::new(crate::ErrorKind::Config, e))
+}
 
 /// `net.ipv4.conf.<device>.rp_filter` path.
 #[must_use]
@@ -49,6 +89,9 @@ pub struct DeviceOutcome {
     pub mtu: Option<u32>,
     /// Created or recreated this pass.
     pub created: bool,
+    /// Refused ([`DevicePlan::Refuse`]: not ours, or the UDP port is taken;
+    /// or [`DevicePlan::RefuseForeign`]).
+    pub refused: bool,
     /// Errors and warnings to report.
     pub errors: Vec<String>,
     /// F-226: the refusal of a vxlan device under our name that RustKube
@@ -93,11 +136,13 @@ pub fn ensure_device(
         DevicePlan::Keep(i) => i,
         DevicePlan::Refuse(msg) => {
             out.errors.push(format!("vxlan: {msg}"));
+            out.refused = true;
             return out;
         }
         DevicePlan::RefuseForeign(msg) => {
             out.errors.push(format!("vxlan: {msg}"));
             out.foreign = Some(msg);
+            out.refused = true;
             return out;
         }
         plan @ (DevicePlan::Create | DevicePlan::Recreate(_)) => {
