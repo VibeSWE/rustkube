@@ -1,0 +1,62 @@
+# Branch-only (never lands) data run for the user-approved per-crate size report
+# of the full-release rustkube binary @ 213550130c4bd56d5b90a700a1382f8ad082c56c: identical release profile with the
+# symbol table kept (CARGO_PROFILE_RELEASE_STRIP=none, no Cargo.toml change),
+# cargo bloat --crates / -n, plus cargo llvm-lines for the largest crates.
+name: size report
+
+on:
+  push:
+    branches:
+      - t3/size-report-gha
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  bloat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 213550130c4bd56d5b90a700a1382f8ad082c56c
+      - name: swap 16G
+        run: sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2 && free -g
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-bloat,cargo-llvm-lines
+      - name: full-release build with symbols
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: |
+          mkdir -p out
+          /usr/bin/time -v cargo build --locked --release -p rustkube --bin rustkube 2> out/build-time.txt
+          ls -l target/release/rustkube | tee out/size.txt
+          size -A target/release/rustkube > out/sections.txt
+          strip -o /tmp/rk-stripped target/release/rustkube && ls -l /tmp/rk-stripped | tee -a out/size.txt
+      - name: cargo bloat
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
+        run: |
+          cargo bloat --locked --release -p rustkube --bin rustkube --crates -n 80 > out/bloat-crates.txt
+          cargo bloat --locked --release -p rustkube --bin rustkube -n 150 > out/bloat-fns.txt
+          cargo bloat --locked --release -p rustkube --bin rustkube --crates -n 80 --message-format json > out/bloat-crates.json
+          head -60 out/bloat-crates.txt
+      - name: cargo llvm-lines (largest workspace crates)
+        continue-on-error: true
+        run: |
+          for c in rk-apiserver rustkube-server-single rk-kubelet rk-controller-manager rk-raft-store; do
+            timeout 1500 cargo llvm-lines --locked --release -p $c --lib 2>/dev/null | head -60 > out/llvm-lines-$c.txt || echo "$c failed/timeout" >> out/llvm-lines-errors.txt
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: size-report
+          path: out/
