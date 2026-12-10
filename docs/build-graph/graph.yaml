@@ -961,6 +961,8 @@
   - neon
   - astra
   notes: 'Needs standalone flanneld (kube subnet manager) on the node because K3s embeds flannel in its agent, and may need K3s egress-selector-mode tuning for apiserver-to-kubelet dialing. Proves SPDY against the real Go implementation. 24h soak started 2026-12-08T00:56Z (clock reset cleanly to 2026-12-08T02:01Z after brief 5m pause for 2-node sonobuoy; keep todo until 2026-12-09T02:01Z + K3s apiserver streaming check with --egress-selector-mode=disabled): release 623876d8 rustkube agent (sha256: 62784cbf..., --kubelet-port 10250 --enable-proxy, tainted NoSchedule) joined to isolated K3s v1.37.2+k3s1; bidirectional cross-node pod-to-pod + pod-to-ClusterIP verified; idle RSS 19.57 MiB (13.49 MiB PSS), incremental RAM +0.337 MiB/pod over +20 pods.'
+  evidence:
+  - '2026-12-09 verifier soak housekeeping (~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md): 24h soak PASS on rk-test-node, agent 623876d8 joined to the test K3s as rk-k3s-worker (tainted, --enable-proxy, pod CIDR 10.42.1.0/24), started 2026-12-08T02:01:29Z, stopped at ~44h. At 24h: agent+rt active, NRestarts 0, agent RSS 25.7 MB / PSS 23.3 MB, node Ready, 10 pods 0 restarts. Per-pod RAM (cgroup at 44h): current 0.25-1.2 MB, peak 0.8-2.4 MB; slice 5.3 MB current / 13.2 MB peak. Met: 24h soak with per-pod RAM measured. NOT re-checked in this soak: kubectl logs -f / exec -it / port-forward via the K3s apiserver, so the node stays todo.'
 - id: rk-controller-runtime
   kind: crate
   title: Workqueue, expectations, fenced Lease leader election
@@ -1031,6 +1033,7 @@
   evidence:
   - "2026-12-07T15:03:17Z: started 7-day (168h) continuous live read-only shadow soak (rk-shadow-controllers-soak7d.service, CPUQuota=50%, MemoryMax=512M, 30m health timer) against isolated test K3s v1.37.2+k3s1 using t3/wave5-batch @ 3e6dad9f release rustkube (sha256 0b3651ea98eb093bd313c893860abc8df47ae6c2f588ada4db0ad842ffa4cf74; initial 12.6 MiB RSS, --rbac-preflight required, prior 20s live proof zero-diff 0 writes); flip due 2026-12-14T15:03:17Z."
   - "2026-12-07 (user decision): running soak started 2026-12-07T15:03:17Z now flips due 2026-12-08T15:03:17Z (the rk-shadow-controllers-soak7d service can keep running; the 24h point is the gate)."
+  - '2026-12-09 rk-shadow-controllers-soak7d (3e6dad9f) INTERRUPTED at ~54.5h by the same venue restart. It was a transient unit, so its end-of-run shadow diff report (under /tmp) is lost. RustKube RSS 17.2 MB at 24h (0 restarts) and 17.4 MB at the last sample (21:30Z). There is no per-controller diff report, so the zero-semantic-diff and diff-report criteria are not evidenced and the node stays todo. A restart needs the supervisor''s OK. Source: ~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md.'
 - id: k3s-interop-dogfood
   kind: milestone
   title: RustKube components dogfooded inside the K3s cluster
@@ -1854,6 +1857,8 @@
   proposed_by:
   - fable
   notes: 'Extra milestone carrying the roadmap''s Phase 1 memory exit gate. 48h soak started 2026-12-07T22:54Z (keep todo until 2026-12-09T22:54Z) on release 6684ec6f (rustkube-server-single sha256: 09fc8a5f..., --single-node --no-local-csi --spawn-runtime --proxy-mode nftables --wal-fdatasync, 10 real workload pods + ClusterIP verified). Measured baseline: idle RSS 50.78 MiB (<= 90 MiB), incremental RAM per pod +0.334 MiB/pod (< 1 MiB/pod over +20 cached pods).'
+  evidence:
+  - '2026-12-09 rk-single-node-dogfood48h on 6684ec6f (started 2026-12-07T22:53:55Z) INTERRUPTED at ~46.9h by a venue restart (session-wide Lima restart ~21:50-21:56Z; the watchdog rebooted the test node), ~1.1h short of 48h. Not a product failure, but NOT a completed 48h soak, so the node stays todo. Before the interruption: 97 health samples, 0 unclean (active, nrestarts 0, 10/10 pods ready, 0 pod restarts). Server RSS: idle baseline 46.1 MB, loaded 99.0 MB, 122.9 MB at ~11h, 124.6 MB at ~47h (+1.7 MB over the last 36h, near flat but not proven flat). The unit is stopped and disabled. Source: ~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md.'
 - id: rk-api-groups-rest
   kind: crate
   title: Remaining API groups (batch, autoscaling, policy, networking, storage, apiextensions, admissionregistration, resource, ...)
@@ -2602,7 +2607,7 @@
   title: Stock kube-state-metrics (list/watch every resource)
   phase: 2
   track: test
-  status: todo
+  status: done
   depends_on:
   - test-client-go-core
   - rk-api-groups-rest
@@ -2622,6 +2627,8 @@
   evidence:
   - "2026-12-07: tools/kube-state-metrics/run.sh --bin-dir <9296be49> --fake-runtime PREP-PASS in 3.1s (kube-state-metrics v2.20.0 sha256 17f9136203a8b2ea83a9defdb97f0a4527cbdeed0a062b0874c727a3b81000fa, zero reflector errors, /var/tmp/rk-logs/ksm-9296be49.json); differential K3s v1.37.2+k3s1 vs RustKube 9296be49 (sha256 958c9e3e, --no-local-csi --fake-runtime) across 16 resource kinds: 110/110 metric families identical (only_k3s=[], only_rk=[], telemetry_errors=[], /var/tmp/rk-logs/ksm-k3s-diff-9296be49.json)."
   - "2026-12-07T18:06:53Z: started 24h relist-storm soak (rk-ksm-soak24h.service + rk-ksm-soak24h-server.service --no-local-csi --no-proxy --fake-runtime, watch_ok=32 list_err=0 watch_err=0, 30m health timer); flip due 2026-12-08T18:06:53Z."
+  - '2026-12-09 verifier soak housekeeping (~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md): rk-ksm-soak24h (kube-state-metrics v2.20.0 vs RustKube 9296be49) 24h verdict PASS. At the 24h mark (2026-12-08T17:37Z): server + ksm active, NRestarts 0, server RSS 58.6 MB, ksm RSS 54.4 MB, watch_ok 8915, watch_err 0, list_err 0. watch_err 0 throughout ~51h; server RSS flat at 58.9 MB at 50h. Units stopped, timer disabled.'
+  - 'DONE 2026-12-09 (supervisor approved): all 3 exit criteria met. (1) all default collectors start and report has-synced: 2026-12-07 PREP-PASS, zero reflector errors; (2) metric families diff clean vs K3s: 110/110 identical, no only_k3s/only_rk/telemetry errors; (3) no relist storms in 24h: verifier KSM soak on 9296be49 PASS at 24h, 0 watch_err and 0 list_err over ~51h, server RSS flat ~59 MB (~/.cache/rk-soak-evidence/2026-12-09/SUMMARY.md).'
 - id: tool-import-snapshot
   kind: tooling
   title: '`rustkube migrate import-snapshot` and 28-CRD replay gate'
