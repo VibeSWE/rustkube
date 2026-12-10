@@ -1,0 +1,105 @@
+# F-247 verify (branch-only, never lands), toolchain 1.100.1.
+name: F-247 verify
+
+on:
+  push:
+    branches: ["t3/f247-gha-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: gate
+            sha: 7123c80cb2e3c7f54a1e05c188d5841232c5cd7d
+          - leg: ctl
+            sha: 28e7bbb28ad0272efa4db1ca23fffababa52c9d1
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'gate'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -2; rustup default 1.100.1; rustc --version
+      - name: rustfmt
+        if: matrix.leg == 'gate'
+        run: cargo fmt --all -- --check
+      - name: xtask ci-fast
+        if: matrix.leg == 'gate'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg == 'gate'
+        run: cargo clippy --locked -p rk-netpol-nft -p rk-proxy --no-deps --all-targets -- -D warnings
+      - name: rk-netpol-nft tests (all 3 F-247 tests must run)
+        if: matrix.leg == 'gate'
+        run: |
+          cargo nextest run --locked -p rk-netpol-nft --no-fail-fast 2>&1 | tee gate.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          test "$(grep -cE 'PASS .*(ambiguous_prepare_failure_discards_its_generation|a_stale_generation_backlog_over_one_datagram_is_reclaimed_in_bounded_batches|cleanup_residue_is_reclaimed_by_an_unchanged_sync)$' gate.txt)" = 3
+      - name: rk-proxy netpol tests
+        if: matrix.leg == 'gate'
+        run: |
+          cargo nextest run --locked -p rk-proxy --no-fail-fast -E 'test(netpol)' 2>&1 | tee proxy.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -E 'Summary' proxy.txt
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'gate'
+        run: cargo +1.85.0 check --locked -p rk-netpol-nft -p rk-proxy --all-targets
+      - name: build the suite binary
+        if: matrix.leg == 'gate'
+        run: |
+          sudo apt-get install -y -qq nftables >/dev/null
+          cargo test --locked -p rk-netpol-nft --test suite --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "suite") | .executable' > bin.txt
+          cat bin.txt
+      - name: real kernel (private network namespace)
+        if: matrix.leg == 'gate'
+        run: |
+          BIN=$(head -1 bin.txt)
+          sudo unshare -n "$BIN" --ignored --exact real_kernel_accepts_every_generation 2>&1 | tee rk.txt
+          grep -q 'test result: ok. 1 passed' rk.txt
+          sudo unshare -n "$BIN" --ignored --exact real_kernel_cutover_at_the_pinned_size_boundary_is_retryable 2>&1 | tee rk2.txt
+          grep -q 'test result: ok. 1 passed' rk2.txt
+      - name: negative control (all 3 F-247 tests must fail on their assertions)
+        if: matrix.leg == 'ctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-netpol-nft --no-fail-fast -E 'test(=ambiguous_prepare_failure_discards_its_generation) | test(=a_stale_generation_backlog_over_one_datagram_is_reclaimed_in_bounded_batches) | test(=cleanup_residue_is_reclaimed_by_an_unchanged_sync)' 2>&1 | tee ctl.txt
+          echo "control rc=${PIPESTATUS[0]}"
+          grep -E '^\s+(PASS|FAIL) \[|tests run' ctl.txt | sort -u
+          grep -hE -A2 'panicked' ctl.txt
+          ok=1
+          grep -q '3 tests run: 0 passed, 3 failed' ctl.txt || { echo "expected 3 tests, all failing"; ok=0; }
+          grep -q 'an ambiguous PREPARE never sent the cutover: its generation must be discarded' ctl.txt || { echo "prepare test did not fail on its assertion"; ok=0; }
+          grep -q 'a backlog over one datagram must be reclaimed in bounded batches' ctl.txt || { echo "backlog test did not fail on its assertion"; ok=0; }
+          grep -q 'an unchanged sync must retry the residue a failed cleanup left' ctl.txt || { echo "residue test did not fail on its assertion"; ok=0; }
+          test $ok = 1 && echo "control failed as required"
