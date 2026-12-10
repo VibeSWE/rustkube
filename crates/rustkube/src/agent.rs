@@ -4377,6 +4377,86 @@ mod tests {
             .collect()
     }
 
+    /// F-242 (RC7-01): a parsed real token-enrolled agent (DNS inherited
+    /// from the control plane) with an external CNI whose IPAM allocates
+    /// the Node range outside the published pool. The DNS-only read must
+    /// not set the published pool, so the fail-closed gate is learned from
+    /// the Node's real range (new pod networks held until then) instead of
+    /// gating the published pool and leaving the Node's pods ungated.
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn a_dns_only_read_never_gates_the_published_pool_for_an_external_cni() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conf = dir.path().join("net.d");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&conf).expect("conf dir");
+        std::fs::create_dir_all(&bin).expect("bin dir");
+        std::fs::write(
+            conf.join("10-external.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"external","plugins":[{"type":"external-ipam-cni"}]}"#,
+        )
+        .expect("conflist");
+        let (conf, bin) = (conf.display().to_string(), bin.display().to_string());
+        let cmd = parse_args(&args(&[
+            "--server",
+            "https://10.0.0.1:6443",
+            "--ca-cert",
+            "/ca.crt",
+            "--bootstrap-token",
+            "abcdef.0123456789abcdef",
+            "--node-name",
+            "w1",
+            "--node-ip",
+            "10.0.0.2",
+            "--cni-conf-dir",
+            &conf,
+            "--cni-bin-dir",
+            &bin,
+        ]));
+        let Ok(AgentCommand::Run(cfg)) = cmd else {
+            unreachable!("unexpected parse result: {cmd:?}");
+        };
+        let mut cfg = *cfg;
+        assert!(
+            cfg.cluster_settings_from_server,
+            "a real runtime inherits DNS"
+        );
+        assert!(cfg.pod_network.is_none() && cfg.pod_cidr.is_none());
+        let plan = default_network::plan(&cfg);
+        let managed = plan.as_ref().is_some_and(|p| p.default_network);
+        assert!(!managed, "an external CNI: {plan:?}");
+        let needs = cluster_settings::needed(&cfg, managed);
+        assert!(needs.dns && !needs.pod_network, "{needs:?}");
+
+        let mut data = std::collections::BTreeMap::new();
+        for (k, v) in [
+            ("clusterDNS", "10.43.0.10"),
+            ("clusterDomain", "rk.internal"),
+            ("clusterCIDR", "10.42.0.0/16"),
+            ("nodeCIDRMaskSize", "24"),
+        ] {
+            data.insert(k.to_owned(), v.to_owned());
+        }
+        let published = rustkube_server_single::node_config::NodeClusterConfig::from_data(&data)
+            .unwrap_or_else(|e| panic!("{e}"));
+        cluster_settings::apply(&mut cfg, &published, needs);
+        assert_eq!(cfg.cluster_dns, ["10.43.0.10"], "DNS is inherited");
+        assert_eq!(cfg.cluster_domain, "rk.internal");
+
+        // The external IPAM allocated this Node's range outside the pool.
+        let mut node = rk_api_core::core_v1::Node::default();
+        node.spec.pod_cidrs = vec!["10.200.7.0/24".to_owned()];
+        let configured = netpol_gate_cidrs(&cfg);
+        let learned = gate_with_node_families(&configured, &node_pod_cidrs(&node));
+        assert_eq!(
+            (configured, learned),
+            (Vec::new(), cidrs(&["10.200.7.0/24"])),
+            "a DNS-only read must not make the published pool the gate: pod networks are held \
+             until the Node's real range is gated"
+        );
+        assert!(cfg.pod_network.is_none(), "{:?}", cfg.pod_network);
+    }
+
     /// F-218: the Node's podCIDR of a family the configured gate lacks is
     /// added (IPv6 next to an IPv4 range and the reverse); a configured
     /// family keeps its explicit range; nothing configured takes the Node's
