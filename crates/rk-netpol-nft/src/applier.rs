@@ -183,9 +183,8 @@ impl<B: NftBackend> NetpolApplier<B> {
                 Ok(report)
             }
             Err(e) => {
-                if !e.is_ambiguous_commit() {
-                    self.applied = confirmed;
-                }
+                // DO-NOT-LAND control: the parent kept the snapshot always.
+                self.applied = confirmed;
                 Err(e)
             }
         }
