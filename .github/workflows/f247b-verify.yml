@@ -1,0 +1,87 @@
+# F-247 follow-up verify (branch-only, never lands), toolchain 1.100.1.
+name: F-247b verify
+
+on:
+  push:
+    branches: ["t3/f247b-gha-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: gate
+            sha: 2e6d11c4e48b2fc9fbeef6e9f243aebfa2819d30
+          - leg: ctl
+            sha: bb86f9f25c4d669c26abe18fd8ef42d095dc80e1
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'gate'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -2; rustup default 1.100.1; rustc --version
+      - name: rustfmt
+        if: matrix.leg == 'gate'
+        run: cargo fmt --all -- --check
+      - name: xtask ci-fast
+        if: matrix.leg == 'gate'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg == 'gate'
+        run: cargo clippy --locked -p rk-proxy -p rustkube-server-single --no-deps --all-targets -- -D warnings
+      - name: tests (both new tests must run and pass)
+        if: matrix.leg == 'gate'
+        run: |
+          cargo nextest run --locked -p rk-proxy --no-fail-fast -E 'test(netpol)' 2>&1 | tee proxy.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E 'test(netpol_addon)' 2>&1 | tee server.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -h Summary proxy.txt server.txt
+          test "$(grep -chE 'PASS .*(stale_objects_are_surfaced_and_reclaimed_while_nothing_changes|stale_objects_are_logged_when_they_appear_and_when_reclaimed)$' proxy.txt server.txt | paste -sd+ | bc)" = 2
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'gate'
+        run: cargo +1.85.0 check --locked -p rk-proxy -p rustkube-server-single --all-targets
+      - name: negative control (both tests must fail on their assertions)
+        if: matrix.leg == 'ctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-proxy --no-fail-fast -E 'test(=netpol_controller::stale_objects_are_surfaced_and_reclaimed_while_nothing_changes)' 2>&1 | tee ctl1.txt
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E 'test(=netpol_addon::tests::stale_objects_are_logged_when_they_appear_and_when_reclaimed)' 2>&1 | tee ctl2.txt
+          grep -hE '^\s+(PASS|FAIL) \[|tests run' ctl1.txt ctl2.txt
+          grep -hE -A2 'panicked' ctl1.txt ctl2.txt
+          ok=1
+          grep -q '1 test run: 0 passed, 1 failed' ctl1.txt || { echo "expected the rk-proxy test to run and fail"; ok=0; }
+          grep -q '1 test run: 0 passed, 1 failed' ctl2.txt || { echo "expected the server test to run and fail"; ok=0; }
+          grep -q 'stale objects a failed cleanup left must be surfaced on the watch' ctl1.txt || { echo "rk-proxy test did not fail on its assertion"; ok=0; }
+          grep -q 'timed out: the WARN' ctl2.txt || { echo "server test did not fail on its assertion"; ok=0; }
+          test $ok = 1 && echo "control failed as required"
