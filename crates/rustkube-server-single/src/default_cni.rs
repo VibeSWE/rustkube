@@ -394,6 +394,36 @@ mod tests {
         assert!(!raw.contains("\"mtu\""), "{raw}");
     }
 
+    /// F-210: a restart (or a host-gw -> vxlan switch) never leaves the
+    /// previous run's config for the kubelet to use before the device is up,
+    /// with or without a startup claim; an operator's file is left alone.
+    #[test]
+    fn an_overlay_startup_removes_the_previous_config_before_the_kubelet_starts() {
+        use crate::pod_overlay::PodNetworkBackend;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
+        let dir = tmp.path().join("data/cni/net.d");
+        for backend in [PodNetworkBackend::Vxlan, PodNetworkBackend::Auto] {
+            for claim in [Some("10.244.0.0/24"), None] {
+                // Yesterday's host-gw config (no MTU key).
+                let old = render(&cfg.data_dir, "10.244.0.0/24", None);
+                assert_eq!(write_owned(&dir, &old).ok(), Some(WriteOutcome::Written));
+                cfg.pod_overlay.backend = backend;
+                let s = effective(&cfg, claim).unwrap_or_else(|e| panic!("effective: {e}"));
+                assert_eq!(s.conf_dir, dir);
+                assert!(
+                    !dir.join(FILE_NAME).exists(),
+                    "{backend:?} claim={claim:?}: the previous config is still there"
+                );
+                assert!(rk_cni::config::discover_default_network(&dir).is_err());
+            }
+        }
+        std::fs::write(dir.join(FILE_NAME), "{\"name\":\"mine\"}")
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        assert!(effective(&cfg, Some("10.244.0.0/24")).is_ok());
+        assert!(dir.join(FILE_NAME).exists(), "an operator's file is kept");
+    }
+
     #[test]
     fn never_touches_a_users_file() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
