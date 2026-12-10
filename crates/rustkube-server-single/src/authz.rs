@@ -1313,8 +1313,9 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
 ///   Secrets as the controller manager (upstream runs it with the
 ///   kube-controller-manager's own credentials, not a per-controller
 ///   ServiceAccount). [`controller_manager_cluster_role`] already grants
-///   `get list watch update delete` on `secrets` and `get` on
-///   `serviceaccounts`, so no RBAC migration row.
+///   `get list watch update delete` on `secrets` and `get update` on
+///   `serviceaccounts` (a deleted token Secret's reference is removed), so
+///   no RBAC migration row.
 pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
     rk_controller_manager::ControllerName::CronJob,
     rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
