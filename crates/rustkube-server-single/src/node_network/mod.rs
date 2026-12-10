@@ -79,7 +79,7 @@ mod overlay;
 pub use overlay::{Published, vtep_annotation_patch};
 use overlay::{
     apply_overlay_entries, ensure_overlay, flag_mismatches, plan_overlay_peer, publish_vtep,
-    vxlan_mismatches, wants_overlay,
+    record_device, vxlan_mismatches, wants_overlay,
 };
 
 mod routes;
@@ -472,8 +472,9 @@ struct Applied {
     vtep_mac: Option<MacAddr>,
     /// Its overlay device's MTU once it is up (the pods' MTU).
     overlay_mtu: Option<u32>,
-    /// The device was refused (another vxlan device on our UDP port).
-    overlay_refused: bool,
+    /// The overlay device was attempted this pass and is not up (refused or
+    /// failed; not set while the Node has no InternalIP yet).
+    overlay_failed: bool,
 }
 
 /// Writes the conflist (when due) and reconciles the routes (blocking:
@@ -506,7 +507,7 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
         Some(r) if cfg.backend.uses_overlay() => ensure_overlay(cfg, peers, r, &mut out),
         _ => None,
     };
-    let mtu = conflist::pass_mtu(cfg, out.overlay_mtu, out.overlay_refused);
+    let mtu = conflist::pass_mtu(cfg, out.overlay_mtu, out.overlay_failed);
     (out.conflist, out.quiesce_failed) = conflist::conflist_pass(cfg, own_cidr, peers, mtu);
     let Some(routes) = routes else {
         return out;

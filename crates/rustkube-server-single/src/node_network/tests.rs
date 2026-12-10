@@ -612,6 +612,64 @@ fn own_block_problem_gates_the_worker_default_conflist() {
     );
 }
 
+/// F-197: with `auto`, an overlay device that could not be created (no
+/// vxlan module, the InternalIP not on this host...) does not withhold the
+/// conflist: pods start at the host-gw MTU for the on-link peers, and an
+/// off-link peer gets a problem and no route (`plan_peers(Auto, None)`, see
+/// `backends_pick_host_gw_or_the_overlay_per_peer`). `vxlan`
+/// still holds its pods back.
+#[test]
+fn auto_writes_the_conflist_when_the_vxlan_device_cannot_be_created() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let mut cfg = worker_config(
+        "me",
+        tmp.path().to_path_buf(),
+        policy(),
+        &PodNetworkSettings::default(),
+    );
+    cfg.routes = true;
+    cfg.backend = PodNetworkBackend::Auto;
+    let not_created = pod_overlay::DeviceOutcome {
+        errors: vec!["vxlan: create rk.vxlan (VNI 1, UDP 8472): not supported".to_owned()],
+        ..pod_overlay::DeviceOutcome::default()
+    };
+    let mut out = Applied::default();
+    assert_eq!(
+        record_device(&mut out, not_created.clone(), ip("192.0.2.10")),
+        None
+    );
+    assert_eq!(out.errors.len(), 1, "{:?}", out.errors);
+    let mtu = super::conflist::pass_mtu(&cfg, out.overlay_mtu, out.overlay_failed);
+    assert_eq!(mtu, PodMtu::Default);
+    let peers = [
+        peer("me", "10.244.1.0/24", Some("192.0.2.10")),
+        peer("w2", "10.244.2.0/24", Some("192.0.2.20")),
+    ];
+    let (res, retry) = super::conflist::conflist_pass(&cfg, "10.244.1.0/24", &peers, mtu);
+    assert!(
+        matches!(res, Some(Ok(WriteOutcome::Written))) && !retry,
+        "{res:?}"
+    );
+    assert_eq!(subnet_of(tmp.path()).as_deref(), Some("10.244.1.0/24"));
+    cfg.backend = PodNetworkBackend::Vxlan;
+    let mut out = Applied::default();
+    assert_eq!(record_device(&mut out, not_created, ip("192.0.2.10")), None);
+    assert_eq!(
+        super::conflist::pass_mtu(&cfg, out.overlay_mtu, out.overlay_failed),
+        PodMtu::Pending
+    );
+    // A device that is up is never "failed".
+    let up = pod_overlay::DeviceOutcome {
+        index: Some(9),
+        mtu: Some(1450),
+        ..pod_overlay::DeviceOutcome::default()
+    };
+    let mut out = Applied::default();
+    assert!(record_device(&mut out, up, ip("192.0.2.10")).is_some());
+    assert!(!out.overlay_failed);
+    assert_eq!(out.overlay_mtu, Some(1450));
+}
+
 /// F-158's conflist step at the host-gw pod MTU (these nodes run no
 /// overlay; the overlay MTU cases live in `conflist.rs`).
 fn conflist_pass(
