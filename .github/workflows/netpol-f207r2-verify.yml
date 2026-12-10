@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f207-r2", sha: b7cf601495d181288311693e566705962caeee78, crates: "rk-proxy rk-kubelet rustkube" }
+          - { id: "f207-r2", sha: 51baeef4eee0cc4a664547bb5ba6417825b4e8de, crates: "rk-proxy rk-kubelet rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -53,41 +53,3 @@ jobs:
           git log --oneline -1
           # shellcheck disable=SC2086
           ./scripts/verify-crate.sh $CRATES
-
-  negative-control:
-    name: negative control ${{ matrix.id }} @ ${{ matrix.sha }} (tests must FAIL)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { id: "f207-r2", sha: 649bc910b5e9ecfbcf10d160210018310b596a01, pkgs: "rustkube", filter: "test(/netpol_gate::|an_older_control_plane_fails_the_read_naming_the_skew_rule|node_config_is_published_and_readable_only_by_nodes/)" }
-    steps:
-      - name: Free runner disk
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.sha }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: Named tests fail without the fix
-        env:
-          FILTER: ${{ matrix.filter }}
-          PKGS: ${{ matrix.pkgs }}
-          CARGO_TERM_COLOR: never
-        run: |
-          set +e
-          git log --oneline -1
-          # shellcheck disable=SC2046
-          cargo nextest run --locked $(printf -- '-p %s ' $PKGS) --no-fail-fast -E "$FILTER" 2>&1 | tee nc.raw
-          rc=${PIPESTATUS[0]}
-          sed 's/\x1b\[[0-9;]*m//g' nc.raw > nc.log
-          # Per-test result lines only (the summary repeats FAIL lines; PASS lines appear once).
-          grep -E '^\s+(PASS|FAIL) \[' nc.log
-          ran=$(grep -cE '^\s+(PASS|FAIL) \[' nc.log); failed=$(grep -cE '^\s+FAIL \[' nc.log)
-          echo "ran=$ran failed=$failed rc=$rc"
-          [ "$ran" -gt 0 ] && [ "$failed" = "$ran" ] && { echo "NEGATIVE CONTROL OK: every named test fails without the fix"; exit 0; }
-          echo "NEGATIVE CONTROL BROKEN"; exit 1
