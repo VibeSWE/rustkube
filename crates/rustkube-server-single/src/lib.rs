@@ -76,6 +76,7 @@ mod node_proxy;
 pub mod node_role;
 mod node_stream;
 pub mod pki;
+pub mod pod_cidr_migration;
 pub mod pod_masq;
 pub mod pod_overlay;
 #[cfg(unix)]

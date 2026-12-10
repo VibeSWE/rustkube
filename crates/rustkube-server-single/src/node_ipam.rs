@@ -37,6 +37,7 @@ use rk_client_api::{CreateOptions, RequestContext, RkClient};
 use rk_controller_manager::Kube;
 
 use crate::config::Ipv4Cidr;
+use crate::pod_cidr_migration::{self as migration, DaemonSetScan};
 
 /// Default `--node-cidr-mask-size` for IPv4 (upstream default `/24`).
 pub const DEFAULT_NODE_CIDR_MASK: u8 = 24;
@@ -155,6 +156,19 @@ pub struct IpamReport {
     pub reason: &'static str,
     /// Actionable message.
     pub message: String,
+    /// F-223: the legacy multi-block holder whose re-registration steps
+    /// the message carries (the controller re-renders them with the
+    /// tolerating DaemonSets it finds, [`no_free_block_legacy_message`]).
+    pub migration: Option<LegacyHolder>,
+}
+
+/// A Node holding a pre-IPAM multi-block `spec.podCIDR`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LegacyHolder {
+    /// Node name.
+    pub holder: String,
+    /// Its `spec.podCIDR`.
+    pub cidr: String,
 }
 
 /// In-memory block occupancy, rebuilt from the Nodes on every controller
@@ -221,6 +235,7 @@ impl NodeCidrAllocator {
                      --pod-cidr so the controller assigns a free block",
                     others.join(", ")
                 ),
+                None,
             );
         }
         out
@@ -253,13 +268,14 @@ impl NodeCidrAllocator {
             return Some(h.cidr.clone());
         }
         let Some(idx) = self.lowest_free() else {
-            let msg = if let Some((holder, cidr)) = self.multi_block_holder(node) {
-                format!(
-                    "no free /{} block left in the cluster pod CIDR {}: {}",
-                    self.policy.mask,
-                    self.policy.cluster,
-                    legacy_pod_cidr_steps(holder, cidr, self.policy)
-                )
+            let legacy = self
+                .multi_block_holder(node)
+                .map(|(holder, cidr)| LegacyHolder {
+                    holder: holder.to_owned(),
+                    cidr: cidr.to_owned(),
+                });
+            let msg = if let Some(h) = &legacy {
+                no_free_block_legacy_message(self.policy, h, None)
             } else {
                 format!(
                     "no free /{} block left in the cluster pod CIDR {} ({} blocks): delete \
@@ -270,7 +286,7 @@ impl NodeCidrAllocator {
                     self.policy.blocks()
                 )
             };
-            self.report(node, REASON_CIDR_NOT_AVAILABLE, msg);
+            self.report(node, REASON_CIDR_NOT_AVAILABLE, msg, legacy);
             return None;
         };
         let cidr = self.policy.block(idx).to_string();
@@ -295,9 +311,20 @@ impl NodeCidrAllocator {
     /// (`None`: it holds at most one block, or nothing).
     #[must_use]
     pub fn multi_block_hint(&self, node: &str) -> Option<String> {
+        self.multi_block_hint_with(node, None)
+    }
+
+    /// F-223: [`Self::multi_block_hint`] naming the tolerating DaemonSets
+    /// a [`migration::scan_tolerating_daemonsets`] found.
+    #[must_use]
+    pub fn multi_block_hint_with(
+        &self,
+        node: &str,
+        scan: Option<&DaemonSetScan>,
+    ) -> Option<String> {
         let h = self.held.get(node)?;
         let (s, e) = h.span?;
-        (e > s).then(|| legacy_pod_cidr_steps(node, &h.cidr, self.policy))
+        (e > s).then(|| legacy_pod_cidr_steps_with(node, &h.cidr, self.policy, scan))
     }
 
     /// F-141: why `node`'s recorded claim must not hand out pod addresses
@@ -351,7 +378,13 @@ impl NodeCidrAllocator {
         }
     }
 
-    fn report(&mut self, node: &str, reason: &'static str, message: String) {
+    fn report(
+        &mut self,
+        node: &str,
+        reason: &'static str,
+        message: String,
+        migration: Option<LegacyHolder>,
+    ) {
         if self
             .reported
             .get(node)
@@ -365,6 +398,7 @@ impl NodeCidrAllocator {
             node: node.to_owned(),
             reason,
             message,
+            migration,
         });
     }
 
@@ -406,8 +440,51 @@ impl NodeCidrAllocator {
 /// Before the Node is deleted, the API shows no pod on it and the node's
 /// host-local IPAM directory holds no address reservation. A new Node
 /// object carries neither the cordon nor the taint.
+///
+/// F-223: a DaemonSet that tolerates every taint ignores the migration
+/// taint and re-creates its pod, so the steps list such DaemonSets and
+/// give the explicit, opt-in nodeAffinity exclusion with its undo
+/// ([`crate::pod_cidr_migration`]); only hostNetwork pods (no pod-CIDR
+/// address) may be named out of the zero-pods count.
 #[must_use]
 pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -> String {
+    legacy_pod_cidr_steps_with(holder, cidr, policy, None)
+}
+
+/// `CIDRNotAvailable` message for a node that finds no free block while
+/// `h` holds a legacy multi-block CIDR (`scan`: the tolerating DaemonSets
+/// found on `h`, `None`: not looked up).
+#[must_use]
+pub fn no_free_block_legacy_message(
+    policy: NodeCidrPolicy,
+    h: &LegacyHolder,
+    scan: Option<&DaemonSetScan>,
+) -> String {
+    format!(
+        "no free /{} block left in the cluster pod CIDR {}: {}",
+        policy.mask,
+        policy.cluster,
+        legacy_pod_cidr_steps_with(&h.holder, &h.cidr, policy, scan)
+    )
+}
+
+/// [`legacy_pod_cidr_steps`], naming the tolerating DaemonSets `scan`
+/// found (with their exact exclusion and undo patches) in steps (3), (4)
+/// and (6).
+#[must_use]
+pub fn legacy_pod_cidr_steps_with(
+    holder: &str,
+    cidr: &str,
+    policy: NodeCidrPolicy,
+    scan: Option<&DaemonSetScan>,
+) -> String {
+    let (detected3, detected4, detected6) = scan.map_or_else(Default::default, |sc| {
+        (
+            migration::step3_detected(holder, sc),
+            migration::step4_detected(sc),
+            migration::step6_detected(sc),
+        )
+    });
     format!(
         "node {holder} holds spec.podCIDR {cidr}, more than one /{mask} block of {cluster} \
          (assigned by a release before per-node pod CIDRs); a podCIDR cannot change in place, \
@@ -420,7 +497,8 @@ pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -
          never add --force or --disable-eviction: have the owner of a pod it refuses move it); \
          (3) only after the drain succeeded, `kubectl taint node {holder} \
          rustkube.io/pod-cidr-migration=:NoSchedule` so DaemonSets stop re-creating their pods \
-         there, then remove the pods the drain left: evict only pods owned by a DaemonSet \
+         there{guide3}{detected3}; then remove the pods the drain left: evict only pods owned by \
+         a DaemonSet \
          (`kubectl get pods -A --field-selector spec.nodeName={holder} -o \
          custom-columns=NS:.metadata.namespace,NAME:.metadata.name,UID:.metadata.uid,\
          OWNER:.metadata.ownerReferences[0].kind` \
@@ -440,15 +518,18 @@ pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -
          directly (that bypasses its budget); a pod no DaemonSet owns is never evicted here: \
          have its owner move it; \
          (4) wait until `kubectl get pods -A --field-selector spec.nodeName={holder}` lists \
-         none, and on {holder} its data directory's cni/ipam/rustkube holds no file named \
-         after an IP address (each is an address still in use); \
+         none{guide4}{detected4}, and on {holder} its data directory's cni/ipam/rustkube holds \
+         no file named after an IP address (each is an address still in use); \
          (5) restart its rustkube server once with --disable-agent (an agent: stop it) so no \
          kubelet re-registers the old range, then `kubectl delete node {holder}`; \
          (6) start it again normally (an agent: without --pod-cidr): it re-registers with one \
-         block, without the cordon and taint, and workloads are scheduled again. Waiting \
-         nodes then get their blocks automatically",
+         block, without the cordon and taint, and workloads are scheduled again{guide6}\
+         {detected6}. Waiting nodes then get their blocks automatically",
         mask = policy.mask,
         cluster = policy.cluster,
+        guide3 = migration::step3_guidance(holder),
+        guide4 = migration::step4_guidance(),
+        guide6 = migration::step6_guidance(),
     )
 }
 
