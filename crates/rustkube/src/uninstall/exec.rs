@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal};
 
+use rk_cni::overlay::RuleOp;
+use rustkube_server_single::pod_overlay::{REPLY_TABLE, is_owned_device};
+
 use super::{CNI_NETWORK, CniAttachment, HostportRules, Layout, OWNED_ROUTE_PROTOCOL, Step, scan};
 
 /// `SIGTERM` → `SIGKILL` grace for stray `rustkube` processes (a server
@@ -55,10 +58,34 @@ fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
             rk_cni::host_routes::delete_ipv4_owned_route(*dst, *prefix, OWNED_ROUTE_PROTOCOL)
                 .map_err(|e| format!("delete route {dst}/{prefix}: {e}"))
         }
+        Step::DeleteOverlayRule(r) => {
+            rk_cni::overlay::apply_src_rule(RuleOp::Delete, r, OWNED_ROUTE_PROTOCOL)
+                .map_err(|e| format!("delete rule from {}/{}: {e}", r.src, r.src_len))
+        }
+        Step::DeleteReplyRoute { dst, prefix } => {
+            rk_cni::overlay::delete_ipv4_route(REPLY_TABLE, *dst, *prefix, OWNED_ROUTE_PROTOCOL)
+                .map_err(|e| format!("delete table {REPLY_TABLE} route {dst}/{prefix}: {e}"))
+        }
+        Step::DeleteOverlayDevice { name, .. } => delete_overlay_device(name),
         Step::DeleteNftTable { family, name } => delete_nft_table(family, name),
         Step::RemoveTree(t) => remove_tree(t),
         Step::RemoveFile(f) => remove_file(f),
     }
+}
+
+/// Deletes `name` only while it still passes [`is_owned_device`] (a device
+/// swapped in since the scan is refused); already gone is success.
+fn delete_overlay_device(name: &str) -> Result<(), String> {
+    let links = rk_cni::overlay::list_links().map_err(|e| format!("list links: {e}"))?;
+    let Some(link) = links.iter().find(|l| l.name == name) else {
+        return Ok(());
+    };
+    if !is_owned_device(link, name) {
+        return Err(format!(
+            "{name} is no longer RustKube's vxlan device: left alone"
+        ));
+    }
+    rk_cni::overlay::delete_link(link.index).map_err(|e| format!("delete {name}: {e}"))
 }
 
 fn run_tool(prog: &str, args: &[&str]) -> Result<(), String> {

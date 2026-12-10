@@ -6,6 +6,11 @@ use std::process::{Command, Stdio};
 
 use std::net::{IpAddr, Ipv4Addr};
 
+use rk_cni::overlay::AF_BRIDGE;
+use rustkube_server_single::node_network::HostRoute;
+use rustkube_server_single::pod_overlay::REPLY_TABLE;
+
+use super::overlay::is_overlay_rule;
 use super::{
     BIN_ALIASES, CNI_NETWORK, CniAttachment, HostportRules, KNOWN_NFT_TABLES, Layout,
     OWNED_ROUTE_PROTOCOL, Scan, UNINSTALL_SCRIPT, UNINSTALL_SCRIPT_MARKER, parse_hostport,
@@ -56,9 +61,15 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
                 .iter()
                 .filter_map(|r| owned_route(r.family, r.table, r.protocol, r.dst, r.dst_len))
                 .collect();
+            s.reply_table_routes = routes
+                .iter()
+                .filter_map(HostRoute::from_kernel)
+                .filter(|r| r.table == u32::from(REPLY_TABLE))
+                .collect();
         }
         Err(e) => warnings.push(format!("routes not readable: {e}")),
     }
+    scan_overlay(&mut s, &mut warnings);
     let candidates = [&layout.bin, &layout.etc_dir]
         .into_iter()
         .chain(&layout.data_dirs)
@@ -291,6 +302,35 @@ fn hostport_rules() -> Vec<HostportRules> {
         }
     }
     out
+}
+
+/// The overlay's kernel state ([`super::overlay`]): `vxlan` links, their
+/// FDB entries and the reply-path policy rules.
+fn scan_overlay(s: &mut Scan, warnings: &mut Vec<String>) {
+    match rk_cni::overlay::list_links() {
+        Ok(links) => {
+            s.vxlan_links = links
+                .into_iter()
+                .filter(|l| l.kind.as_deref() == Some("vxlan"))
+                .collect();
+        }
+        Err(e) => warnings.push(format!("links not readable: {e}")),
+    }
+    if !s.vxlan_links.is_empty() {
+        match rk_cni::overlay::list_neighs(AF_BRIDGE) {
+            Ok(fdb) => {
+                s.vxlan_fdb = fdb
+                    .into_iter()
+                    .filter(|n| s.vxlan_links.iter().any(|l| l.index == n.ifindex))
+                    .collect();
+            }
+            Err(e) => warnings.push(format!("fdb not readable: {e}")),
+        }
+    }
+    match rk_cni::overlay::list_ipv4_rules() {
+        Ok(rules) => s.overlay_rules = rules.into_iter().filter(is_overlay_rule).collect(),
+        Err(e) => warnings.push(format!("policy rules not readable: {e}")),
+    }
 }
 
 /// `(dst, prefix)` when a kernel route is a main-table IPv4 route tagged

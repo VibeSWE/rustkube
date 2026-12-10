@@ -7,7 +7,8 @@
 //! 1. **scan** ([`scan::scan`], impure, read-only): unit files, mounts,
 //!    cgroups, CNI attachments recorded in RustKube's own CNI journals,
 //!    `rustkube_*` nf_tables tables, host-gw pod network routes (`proto
-//!    82`), stray processes of the installed
+//!    82`), the VXLAN overlay's links, FDB entries, reply-path rules and
+//!    reply-table routes, stray processes of the installed
 //!    binary, and which install paths exist;
 //! 2. **plan** ([`plan`], a pure function of [`Layout`], [`Scan`] and
 //!    [`Options`]): the ordered [`Step`]s — `--dry-run` prints exactly this
@@ -30,6 +31,9 @@
 //! erofs / overlay / tmpfs, volume binds) → remove the cgroups deepest first
 //! → delete leftover host interfaces the journals name → delete the
 //! host-gw pod network routes (main table, `proto 82` only) → delete the
+//! VXLAN overlay's reply-path rule and table-82 routes, then its device
+//! (FDB entries and neighbours go with it), all decided by the node
+//! reconciler's own ownership checks ([`overlay`]) → delete the
 //! `rustkube_*` nf_tables tables (proxy, `inet rustkube_netpol`,
 //! `ip rustkube_podnet` pod egress masquerade) → remove
 //! the socket-LB bpffs pins → remove the run dir, data dirs and
@@ -40,7 +44,11 @@
 //! `/var/lib/rancher`, `/etc/rancher`, `/run/k3s`, `/var/lib/kubelet`,
 //! `/var/lib/cni`, `/etc/cni`, `/opt/cni`, any unit other than RustKube's
 //! own three, any interface the RustKube CNI journals do not name, any
-//! route without RustKube's `proto 82`, any iptables rule not tagged with
+//! route without RustKube's `proto 82`, any `vxlan` device that is not a
+//! configured `--vxlan-device` with RustKube's vtep MAC prefix (K3s
+//! Flannel's `flannel.1` included), any policy rule or table-82 route the
+//! overlay did not install (reported as residue, never removed), any
+//! iptables rule not tagged with
 //! RustKube's CNI network name (K3s / flannel's `cbr0` ones included), any
 //! nf_tables table not named `rustkube_*`, and any cgroup outside a
 //! `rustkube*`-named runtime cgroup parent (only its `rk-managed-*` children
@@ -57,6 +65,7 @@ use std::path::PathBuf;
 use crate::json;
 
 pub mod exec;
+pub mod overlay;
 pub mod planner;
 pub mod scan;
 
@@ -185,7 +194,8 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     warnings.extend(scan_warnings);
     let pl = plan(&layout, &sc, opts);
     if a.dry_run {
-        return report(out, err, as_json, true, &pl, None, &[], &warnings);
+        let residue = overlay::overlay_residue(&layout, &sc);
+        return report(out, err, as_json, true, &pl, None, &[], &residue, &warnings);
     }
     let results = exec::execute(&layout, &pl.steps, err, as_json);
     let (mut after, _) = scan::scan(&layout);
@@ -197,6 +207,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         .into_iter()
         .filter(|s| !s.is_housekeeping())
         .collect();
+    let residue = overlay::overlay_residue(&layout, &after);
     report(
         out,
         err,
@@ -205,6 +216,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         &pl,
         Some(&results),
         &left,
+        &residue,
         &warnings,
     )
 }
@@ -218,6 +230,7 @@ fn report(
     pl: &Plan,
     results: Option<&[Result<(), String>]>,
     left: &[Step],
+    residue: &[String],
     warnings: &[String],
 ) -> u8 {
     let failed = results.is_some_and(|r| r.iter().any(Result::is_err));
@@ -231,6 +244,10 @@ fn report(
             .raw("kept", &kept_json(&pl.kept))
             .raw("left", &steps_json(left, None))
             .raw(
+                "residue",
+                &json::array(residue.iter().map(String::as_str).map(json::string)),
+            )
+            .raw(
                 "warnings",
                 &json::array(warnings.iter().map(String::as_str).map(json::string)),
             )
@@ -243,6 +260,9 @@ fn report(
         if dry_run {
             drop(writeln!(out, "rustkube uninstall --dry-run would:"));
             drop(out.write_all(render_plan(pl).as_bytes()));
+            for r in residue {
+                drop(writeln!(out, "  {:<16} {r}", "not-ours"));
+            }
         } else {
             if let Some(r) = results {
                 for (st, res) in pl.steps.iter().zip(r) {
@@ -263,6 +283,9 @@ fn report(
                     st.action(),
                     st.target()
                 ));
+            }
+            for r in residue {
+                drop(writeln!(err, "not removed (not proven RustKube's): {r}"));
             }
             if ok {
                 drop(writeln!(out, "RustKube removed from this host."));
