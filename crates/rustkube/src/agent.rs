@@ -3299,6 +3299,21 @@ fn netpol_marker(node: &str) -> Vec<u8> {
     format!("{NETPOL_OWNER_PREFIX}{node}").into_bytes()
 }
 
+/// The address ranges of the fail-closed gate (F-207): the cluster pod pool
+/// (`--cluster-cidr` or the control plane's published pool, the same
+/// [`AgentConfig::pod_network`] the managed default network routes) plus
+/// this node's `--pod-cidr`, so an unprogrammed pod address anywhere in the
+/// cluster drops while a policy exists.
+fn netpol_gate_cidrs(cfg: &AgentConfig) -> Vec<Cidr> {
+    let pool = cfg
+        .pod_network
+        .and_then(|p| Cidr::new(IpAddr::V4(p.cluster.addr), p.cluster.prefix));
+    let node = cfg.pod_cidr.as_deref().and_then(Cidr::parse);
+    let mut out: Vec<Cidr> = pool.into_iter().chain(node).collect();
+    out.dedup();
+    out
+}
+
 /// Starts native NetworkPolicy enforcement ([`AgentConfig::network_policy`])
 /// and waits for its first sync (`None` when off). `off` first removes a
 /// table an earlier native run left on this host.
@@ -3327,8 +3342,15 @@ async fn start_netpol(
         }
     };
     let mut ncfg = NetpolControllerConfig::for_node(cfg.node_name.clone());
-    ncfg.extra_gate_cidrs
-        .extend(cfg.pod_cidr.as_deref().and_then(Cidr::parse));
+    ncfg.extra_gate_cidrs = netpol_gate_cidrs(cfg);
+    if ncfg.extra_gate_cidrs.is_empty() && !matches!(cfg.network_policy, AgentNetpol::Off) {
+        rustkube_server_single::log::warn(
+            "agent",
+            "netpol_gate_unarmed",
+            "no cluster pod pool known (--cluster-cidr / --pod-cidr): new pods are not isolated \
+             until the agent programs their address",
+        );
+    }
     let marker = netpol_marker(&cfg.node_name);
     let (handle, task, failed) = match &cfg.network_policy {
         AgentNetpol::Off => return Ok(None),
