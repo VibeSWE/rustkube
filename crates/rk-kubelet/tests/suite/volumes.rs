@@ -2282,3 +2282,167 @@ fn claim_source_refuses_non_retain_local_path_pv_and_migrated_csi_pv() {
         "classless spec.local PV must return Unsupported"
     );
 }
+
+/// `local.csi`-style driver without attach (no `VolumeAttachment` wait).
+fn no_attach_driver(h: &Harness, driver: &str) {
+    use rk_api_storage::{CSIDriver, CSIDriverSpec};
+    h.api
+        .create(&CSIDriver {
+            metadata: rk_api_meta::ObjectMeta {
+                name: driver.to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                attach_required: Some(false),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        })
+        .expect("create csidriver");
+}
+
+/// Creates the PVC `name` (controlled by `owner_uid` when given), binds it
+/// and creates its CSI PV `pv-<name>` with volume handle `handle`.
+fn bound_csi_claim(h: &Harness, name: &str, owner_uid: Option<&str>, driver: &str, handle: &str) {
+    let pv_name = format!("pv-{name}");
+    let mut pvc = v1::PersistentVolumeClaim::default();
+    pvc.metadata.namespace = NS.to_owned();
+    pvc.metadata.name = name.to_owned();
+    if let Some(uid) = owner_uid {
+        pvc.metadata.owner_references = vec![rk_api_meta::OwnerReference {
+            api_version: "v1".to_owned(),
+            kind: "Pod".to_owned(),
+            name: "owner".to_owned(),
+            uid: uid.to_owned(),
+            controller: Some(true),
+            block_owner_deletion: Some(true),
+        }];
+    }
+    pvc.spec.volume_name = pv_name.clone();
+    let mut pvc = h.api.create(&pvc).expect("create pvc");
+    pvc.status.phase = "Bound".to_owned();
+    let pvc = h.api.force_update_status(&pvc).expect("bind pvc");
+    let mut pv = v1::PersistentVolume::default();
+    pv.metadata.name = pv_name;
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: NS.to_owned(),
+        name: name.to_owned(),
+        uid: pvc.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: driver.to_owned(),
+        volume_handle: handle.to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    h.api.create(&pv).expect("create pv");
+}
+
+/// A pod whose container mounts the generic ephemeral volume `scratch`.
+fn ephemeral_pod(name: &str) -> v1::Pod {
+    let mut c = container("app");
+    c.volume_mounts = vec![v1::VolumeMount {
+        name: "scratch".to_owned(),
+        mount_path: "/scratch".to_owned(),
+        ..v1::VolumeMount::default()
+    }];
+    let mut p = pod(name, vec![c]);
+    p.spec.volumes = vec![vol(
+        "scratch",
+        v1::VolumeSource {
+            ephemeral: Some(Box::new(v1::EphemeralVolumeSource {
+                volume_claim_template: Some(Box::default()),
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+    p
+}
+
+/// RC6-EPHEMERAL: the kubelet resolves a generic ephemeral volume through
+/// its derived `<pod>-<volume>` claim (upstream `ephemeral.VolumeClaimName`)
+/// and mounts the bound CSI PV, so the pod runs with the volume mounted.
+#[tokio::test(start_paused = true)]
+async fn generic_ephemeral_volume_mounts_the_pods_own_claim() {
+    let h = Harness::start().await;
+    let driver = "eph.csi.example.com";
+    no_attach_driver(&h, driver);
+    let created = h.create_pod(&ephemeral_pod("eph"));
+    let uid = created.metadata.uid.clone();
+    bound_csi_claim(&h, "eph-scratch", Some(&uid), driver, "eph-handle");
+    wait_until("running", Duration::from_secs(120), || {
+        h.pod("eph").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let plans = h.vols.plans(&uid).expect("volumes set up");
+    let csi = plans
+        .iter()
+        .find_map(|p| match &p.kind {
+            rk_kubelet::volumes::VolumeKind::Csi(v) if p.name == "scratch" => Some(v.clone()),
+            _ => None,
+        })
+        .expect("ephemeral volume planned as the claim's CSI PV");
+    assert_eq!(csi.volume_handle, "eph-handle");
+    assert_eq!(csi.pv_name, "pv-eph-scratch");
+    assert!(!csi.read_only);
+    let info = h.containers_named(&uid, "app").pop().expect("container");
+    let cfg = h.rt.container_config(&info.id).expect("cfg");
+    let m = cfg
+        .mounts
+        .iter()
+        .find(|m| m.container_path == "/scratch")
+        .expect("scratch mount");
+    assert_eq!(
+        m.host_path,
+        PathBuf::from(format!("/fake/pods/{uid}/volumes/scratch"))
+    );
+    assert!(!m.read_only);
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream `VolumeIsForPod`: a PVC that merely has the derived name but is
+/// not controlled by the pod is never mounted (`FailedMount`, no sandbox).
+#[tokio::test(start_paused = true)]
+async fn generic_ephemeral_volume_refuses_a_foreign_claim_of_the_same_name() {
+    let h = Harness::start().await;
+    let driver = "eph.csi.example.com";
+    no_attach_driver(&h, driver);
+    bound_csi_claim(&h, "intruder-scratch", None, driver, "foreign-handle");
+    bound_csi_claim(
+        &h,
+        "other-scratch",
+        Some("someone-else"),
+        driver,
+        "other-handle",
+    );
+    let a = h.create_pod(&ephemeral_pod("intruder")).metadata.uid;
+    let b = h.create_pod(&ephemeral_pod("other")).metadata.uid;
+    wait_until("FailedMount (not owner)", Duration::from_secs(20), || {
+        h.has_event(
+            "FailedMount",
+            "PVC default/intruder-scratch was not created for pod default/intruder (pod is not owner)",
+        ) && h.has_event(
+            "FailedMount",
+            "PVC default/other-scratch was not created for pod default/other (pod is not owner)",
+        )
+    })
+    .await;
+    // Keep retrying for a while: still never mounted.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    for (name, uid) in [("intruder", &a), ("other", &b)] {
+        assert!(h.vols.plans(uid).is_none(), "{name}: foreign claim mounted");
+        assert_eq!(h.vols.setup_count(uid), 0, "{name}: volume setup ran");
+        assert!(
+            !h.rt.sandbox_uids().contains(uid),
+            "{name}: sandbox started"
+        );
+        let p = h.pod(name).expect("pod");
+        assert_ne!(p.status.phase, "Running");
+        assert_eq!(
+            waiting_reason(&p, "app").as_deref(),
+            Some("ContainerCreating")
+        );
+    }
+    h.kubelet.shutdown().await;
+}
