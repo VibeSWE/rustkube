@@ -495,6 +495,25 @@ fn gate_add_after_pass(cfg: &NodeNetworkConfig, conflist: Option<&Result<WriteOu
     }
 }
 
+/// Test hook: one host-gw conflist pass of `cfg` over `peers` (this
+/// node's range from its own entry) followed by the gate update
+/// [`watch_once`] makes; returns the outcome and whether to retry.
+#[cfg(test)]
+pub(crate) fn conflist_pass_and_gate(
+    cfg: &NodeNetworkConfig,
+    peers: &[PeerNode],
+) -> (Option<Result<WriteOutcome, String>>, bool) {
+    let own = peers
+        .iter()
+        .find(|p| p.name == cfg.node_name)
+        .map(|p| p.pod_cidr.clone())
+        .unwrap_or_default();
+    let (res, failed) =
+        conflist::conflist_pass(cfg, &own, peers, crate::default_cni::PodMtu::Default);
+    gate_add_after_pass(cfg, res.as_ref());
+    (res, failed)
+}
+
 /// What one blocking [`apply`] pass did.
 #[derive(Debug, Default)]
 struct Applied {
