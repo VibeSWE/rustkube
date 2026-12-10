@@ -763,6 +763,8 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
     server.on_write("apps", "replicasets", &old_rs, move |s| {
         swapped_in_hook.store(true, Ordering::SeqCst);
         s.delete_now::<ReplicaSet>("uidp", &foreign_rs);
+        // DO-NOT-LAND F-202 control: widen the delete/create gap in the hook.
+        std::thread::sleep(Duration::from_millis(200));
         let mut rs = ReplicaSet {
             metadata: meta("uidp", &foreign_rs),
             ..ReplicaSet::default()
