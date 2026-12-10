@@ -681,7 +681,7 @@ pub(crate) fn kubernetes_endpoint_slice_for(
 }
 
 /// Name of the main apiserver-owned slice of `Service/default/kubernetes`.
-const KUBERNETES_SLICE_NAME: &str = "kubernetes";
+pub(crate) const KUBERNETES_SLICE_NAME: &str = "kubernetes";
 
 /// Label selector of every apiserver-owned slice of `Service/default/kubernetes`
 /// (the only `list` the private endpoints loopback may run,
@@ -2320,6 +2320,17 @@ pub(crate) async fn publish_boot_endpoints<C: RkClient>(
     ensure_kubernetes_endpoints(client, ctx, endpoint_ip, apiserver_port).await?;
     let outcome =
         ensure_kubernetes_endpoint_slice(client, ctx, endpoint_ip, apiserver_port).await?;
+    if outcome == KubernetesSliceOutcome::ForeignManaged {
+        // F-234: an administrator's `kubernetes` slice is kept, so this
+        // server is in no EndpointSlice: never silently.
+        Box::pin(report_foreign_kubernetes_slice(
+            client,
+            ctx,
+            endpoint_ip,
+            apiserver_port,
+        ))
+        .await;
+    }
     // F-220: only after `kubernetes` lists this server (an address that
     // moves slice is never in none) or is an administrator's; a terminating
     // `kubernetes` defers the clean-up to the next start.
@@ -2336,6 +2347,37 @@ pub(crate) async fn publish_boot_endpoints<C: RkClient>(
         );
     }
     Ok(outcome)
+}
+
+/// F-234: the single-node start's report of a foreign-managed
+/// `default/kubernetes` slice (WARN + one `EndpointSliceConflict` Warning
+/// Event per slice `uid`, deterministic name: a restart gets
+/// `AlreadyExists`). Best-effort: an unreadable slice is skipped.
+async fn report_foreign_kubernetes_slice<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    endpoint_ip: Option<std::net::Ipv4Addr>,
+    apiserver_port: u16,
+) {
+    let get = client
+        .get_typed::<EndpointSliceObj>(
+            ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            KUBERNETES_SLICE_NAME,
+            &GetOptions::default(),
+        )
+        .await;
+    if let Ok(slice) = get {
+        let _delivery = Box::pin(crate::apiserver_leases::report_slice_conflict(
+            client,
+            ctx,
+            &slice.0.metadata,
+            KUBERNETES_SLICE_NAME,
+            apiserver_port,
+            endpoint_ip.as_slice(),
+        ))
+        .await;
+    }
 }
 
 /// One-time, idempotent R1-to-R2 upgrade migration for
