@@ -145,10 +145,25 @@ waitfor 30 host_to_pod
 pass_if WORKER_HOST_TO_POD "rkW -> $PIP:8080/hostname" host_to_pod
 grep -qE '^CHECK (POD_READY|WORKER_HOST_TO_POD) FAIL' "$REPORT" && { k describe pod agn | tail -n 20; finish; }
 SVC=$(k get svc kubernetes -o jsonpath='{.spec.clusterIP}')
-pod_to() { k exec agn -- /agnhost connect --timeout=5s "$1" >/dev/null 2>&1; }
-pod_to_api() { pod_to "$SVC:443" && pod_to "$V:6443"; }
-waitfor 30 pod_to_api
-pass_if POD_TO_API "agn -> kubernetes Service $SVC:443 and $V:6443: $(k exec agn -- /agnhost connect --timeout=5s "$SVC:443" 2>&1 | head -c 200)" pod_to_api
+# pod -> API without `kubectl exec` (that needs the API server -> kubelet stream path, which is not what
+# is graded here): a one-shot pod on rkw runs `agnhost connect` and its phase is the verdict.
+LAST_POD_TO=""
+pod_to() {
+  local n="api-$1-$RANDOM" i ph=""
+  k run "$n" --image=$IMG_AG --restart=Never --overrides='{"spec":{"nodeName":"rkw"}}' --command -- /agnhost connect --timeout=5s "$2" >/dev/null 2>&1 || { LAST_POD_TO="$2: create failed"; return 1; }
+  for ((i = 0; i < 60; i++)); do
+    ph=$(k get pod "$n" -o jsonpath='{.status.phase}' 2>/dev/null)
+    [ "$ph" = Succeeded ] || [ "$ph" = Failed ] && break
+    sleep 2
+  done
+  LAST_POD_TO="$2: $ph"
+  k delete pod "$n" --wait=false >/dev/null 2>&1
+  [ "$ph" = Succeeded ]
+}
+pod_to_api() { pod_to svc "$SVC:443" && pod_to ep "$V:6443"; }
+tries() { local n=$1 i; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 3; done; return 1; }
+tries 3 pod_to_api
+pass_if POD_TO_API "pods on rkw -> kubernetes Service $SVC:443 and $V:6443 (last: $LAST_POD_TO)" [ "${LAST_POD_TO##*: }" = Succeeded ]
 proxy_ok() { [ "$(k get --raw /api/v1/namespaces/default/pods/agn:8080/proxy/hostname 2>/dev/null)" = agn ]; }
 if [ "$MODE" = mismatch ]; then finish; fi
 
@@ -171,8 +186,8 @@ waitfor 90 worker_entries_gone
 pass_if WORKER_ENTRIES_REMOVED "rkW table 82: [$(on rkW 'ip route show table 82' | tr '\n' ';')]" worker_entries_gone
 waitfor 60 event_has "advertises no VXLAN overlay"
 pass_if WORKER_WITHDRAW_EVENT "$(events | grep -F "advertises no VXLAN" | head -1)" event_has "advertises no VXLAN overlay"
-waitfor 30 pod_to_api
-pass_if POD_TO_API_WITHDRAWN "agn -> $SVC:443 and $V:6443 over the underlay" pod_to_api
+tries 3 pod_to_api
+pass_if POD_TO_API_WITHDRAWN "pods on rkw -> $SVC:443 and $V:6443 over the underlay (last: $LAST_POD_TO)" [ "${LAST_POD_TO##*: }" = Succeeded ]
 
 step "re-advertised: the device is back"
 on rkV "sudo -n ip link del rk.vxlan"
@@ -182,6 +197,6 @@ waitfor 90 worker_entries
 pass_if WORKER_ENTRIES_BACK "rkW table 82: [$(on rkW 'ip route show table 82' | tr '\n' ';')]" worker_entries
 waitfor 60 proxy_ok
 pass_if APISERVER_POD_PROXY_BACK "pods/agn:8080/proxy/hostname" proxy_ok
-waitfor 30 pod_to_api
-pass_if POD_TO_API_BACK "agn -> $SVC:443 and $V:6443 over the overlay" pod_to_api
+tries 3 pod_to_api
+pass_if POD_TO_API_BACK "pods on rkw -> $SVC:443 and $V:6443 over the overlay (last: $LAST_POD_TO)" [ "${LAST_POD_TO##*: }" = Succeeded ]
 finish
