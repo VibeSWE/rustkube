@@ -1746,9 +1746,58 @@ pub fn is_dns1123_subdomain(s: &str) -> bool {
         })
 }
 
+/// What the split-out managed runtime (`crate::managed_rt`) reads from the
+/// server configuration.
+#[cfg(unix)]
+impl crate::managed_rt::RuntimeHost for ServerConfig {
+    fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn runtime(&self) -> &RuntimeMode {
+        &self.runtime
+    }
+
+    fn socket_lb_pin_dir(&self) -> Option<PathBuf> {
+        Self::socket_lb_pin_dir(self)
+    }
+
+    fn socket_lb_loader_pin_dir(&self) -> Option<PathBuf> {
+        Self::socket_lb_loader_pin_dir(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// R5 P1 (moved from `managed_rt` with the crate split): the loader pin
+    /// directory exists only in hybrid mode with the proxy enabled.
+    #[test]
+    fn socket_lb_loader_pin_dir_rules() {
+        let mut cfg = ServerConfig::new("/var/lib/rk");
+        cfg.runtime = RuntimeMode::Rt {
+            socket: PathBuf::from("/run/rk/rt.sock"),
+        };
+        cfg.node_name = "worker.example.org".to_owned();
+        cfg.proxy_bpf_pin_root = PathBuf::from("/sys/fs/bpf/rk-test");
+        let pins = cfg.socket_lb_pin_dir().expect("bpffs-safe node name");
+        assert_eq!(cfg.socket_lb_loader_pin_dir(), None, "nftables never pins");
+        cfg.proxy_mode = rk_proxy::ProxyMode::Hybrid;
+        assert_eq!(cfg.socket_lb_loader_pin_dir(), Some(pins));
+        cfg.enable_proxy = false;
+        assert_eq!(cfg.socket_lb_loader_pin_dir(), None, "no proxy, no pins");
+        #[cfg(unix)]
+        {
+            use crate::managed_rt::RuntimeHost;
+            cfg.enable_proxy = true;
+            assert_eq!(
+                RuntimeHost::socket_lb_loader_pin_dir(&cfg),
+                ServerConfig::socket_lb_loader_pin_dir(&cfg),
+                "the trait delegates to the inherent rule"
+            );
+        }
+    }
 
     #[test]
     fn cidr_parse_and_first_host() {

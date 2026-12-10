@@ -99,6 +99,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
+rustkube-server-managed-rt.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "process", "pty", "termios"] }
 
 [dev-dependencies]

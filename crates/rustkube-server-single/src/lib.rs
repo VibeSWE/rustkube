@@ -62,8 +62,10 @@ pub mod host_shutdown;
 mod https;
 mod lease_fence;
 pub mod log;
+// Split into its own crate (compiles in parallel with rk-apiserver);
+// `crate::managed_rt::…` paths stay valid.
 #[cfg(unix)]
-pub mod managed_rt;
+pub use rustkube_server_managed_rt as managed_rt;
 pub mod mvcc_stats;
 #[cfg(target_os = "linux")]
 pub mod netpol_addon;
