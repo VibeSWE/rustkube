@@ -1073,11 +1073,27 @@ fn zstd_fixture_corruption_and_truncation_fail_closed() {
         assert!(res.is_err(), "truncated at {cut} must fail");
         drop(std::fs::remove_dir_all(&work));
     }
-    // A flipped payload byte trips the frame checksum or the `diff_id`.
-    let mut bad = ZSTD_CLI_FIXTURE;
-    bad[100] ^= 0x40;
-    let (work, res) = unpack_zstd_blob("zstd-flip", &bad, Some(diff_id), &UnpackOptions::default());
-    assert!(res.is_err());
+    // A flipped byte inside either compressed frame (frame 1 = bytes 0..90,
+    // frame 2 = 103..463) trips the decoder, the XXH64 check or the `diff_id`.
+    for at in [40, 300] {
+        let mut bad = ZSTD_CLI_FIXTURE;
+        bad[at] ^= 0x40;
+        let (work, res) =
+            unpack_zstd_blob("zstd-flip", &bad, Some(diff_id), &UnpackOptions::default());
+        assert!(res.is_err(), "flip at {at} must fail");
+        drop(std::fs::remove_dir_all(&work));
+    }
+    // A skippable frame's payload (bytes 98..103, `meta!`) is ignored by
+    // design (RFC 8878 §3.1.2): flipping it still yields the exact layer.
+    let mut skip = ZSTD_CLI_FIXTURE;
+    skip[100] ^= 0x40;
+    let (work, res) = unpack_zstd_blob(
+        "zstd-skip-flip",
+        &skip,
+        Some(diff_id),
+        &UnpackOptions::default(),
+    );
+    assert_eq!(res.unwrap().uncompressed_bytes, 10240);
     drop(std::fs::remove_dir_all(&work));
 }
 
