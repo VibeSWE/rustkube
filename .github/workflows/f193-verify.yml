@@ -1,0 +1,71 @@
+# Branch-only (never lands) verify for F-193:
+# fix 17201d70: verify-crate rk-crypto-kms (fmt, ci-fast, clippy -D warnings, nextest,
+# doctests) + kms_socket transport/early-close stress x50;
+# negative control 576b2b12 (tests only on the base): nextest rk-crypto-kms + the same stress.
+name: f193 verify
+
+on:
+  push:
+    branches:
+      - t3/f193-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fix:
+    name: f193 fix verify-crate rk-crypto-kms @ 17201d70a
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 17201d70a656ea4b64d3e83dcfefd85f249b9497
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate rk-crypto-kms
+        run: |
+          test "$(git rev-parse HEAD)" = "17201d70a656ea4b64d3e83dcfefd85f249b9497"
+          ./scripts/verify-crate.sh rk-crypto-kms
+      - name: stress x50
+        run: |
+          for i in $(seq 1 50); do
+            cargo nextest run -p rk-crypto-kms --retries 0 --no-fail-fast -E 'test(transport_failures_fail_closed) | test(a_reply_received_before_the_close)' >/dev/null 2>&1 || { echo "round $i FAILED"; exit 1; }
+          done
+          echo "stress 50/50 ok"
+  control:
+    name: f193 negative control @ 576b2b125 (DO NOT LAND)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 576b2b12501983177ba77a1920e8170daf25a502
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: nextest rk-crypto-kms (expected to fail)
+        continue-on-error: true
+        run: |
+          test "$(git rev-parse HEAD)" = "576b2b12501983177ba77a1920e8170daf25a502"
+          cargo nextest run -p rk-crypto-kms --retries 0 --no-fail-fast
+      - name: integration race rate x50 on the old code
+        run: |
+          fail=0
+          for i in $(seq 1 50); do
+            cargo nextest run -p rk-crypto-kms --retries 0 -E 'test(transport_failures_fail_closed)' >/dev/null 2>&1 || fail=$((fail+1))
+          done
+          echo "old-code transport_failures_fail_closed failed $fail/50"
