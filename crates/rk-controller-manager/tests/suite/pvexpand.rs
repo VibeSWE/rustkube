@@ -3,6 +3,7 @@
 //! against [`FakeServer`].
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rk_api_core::{
@@ -182,5 +183,53 @@ async fn migrated_in_tree_claim_is_handed_to_its_csi_resizer() {
         resizer(&server, "same").is_none() && resizer(&server, "rebound").is_none()
     })
     .await;
+    stop(h).await;
+}
+
+/// RC6-EXPAND-RETRY: a metadata-only write that lands between the
+/// controller's cached read and its annotation update makes that update
+/// conflict. The write is not a size change (no watch requeue), so the
+/// controller must retry the sync itself (upstream re-queues a failed sync
+/// through its rate-limited workqueue) and still hand the claim over,
+/// without another size edit or a restart, and without clobbering the write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resizer_handoff_converges_after_a_metadata_only_conflict() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    let raced = server
+        .create_obj(claim("raced", "pv-raced", "2Gi", "1Gi"))
+        .await;
+    server.create_obj(volume("pv-raced", &raced, ebs())).await;
+    let hung_before = server.hung_gets.load(Ordering::SeqCst);
+    let release = server.pause_get("", "persistentvolumes", "pv-raced");
+    let h = start(
+        &server,
+        base_config(&[ControllerName::PersistentVolumeExpander]),
+    )
+    .await;
+    eventually(&server, NS, "controller parked in the live PV GET", || {
+        server.hung_gets.load(Ordering::SeqCst) > hung_before
+    })
+    .await;
+    // A concurrent writer (e.g. a label from another controller) bumps the
+    // claim's resourceVersion past the controller's cached copy.
+    let mut labelled = server.get::<PersistentVolumeClaim>(NS, "raced").unwrap();
+    labelled.metadata.labels = Some(BTreeMap::from([("team".to_owned(), "a".to_owned())]));
+    server.update_now(labelled);
+    release.notify_one();
+    eventually(&server, NS, "resizer annotation after the conflict", || {
+        resizer(&server, "raced").as_deref() == Some("ebs.csi.aws.com")
+    })
+    .await;
+    let c = server.get::<PersistentVolumeClaim>(NS, "raced").unwrap();
+    assert_eq!(
+        c.metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("team"))
+            .map(String::as_str),
+        Some("a"),
+        "the concurrent write is kept"
+    );
     stop(h).await;
 }
