@@ -1278,3 +1278,76 @@ async fn shipped_server_security_and_metrics_resource_regressions() {
 
     c.handle.shutdown().await.unwrap();
 }
+
+/// `GET /healthz` on the kept-alive kubelet connection `s`: exactly one
+/// response (headers + `Content-Length` body); its status.
+async fn kept_alive_healthz(s: &mut Tls, host: SocketAddr) -> u16 {
+    s.write_all(format!("GET /healthz HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let n = s.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "kubelet closed the kept-alive connection: {buf:?}");
+        buf.extend_from_slice(chunk.get(..n).unwrap());
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let Some(end) = text.find("\r\n\r\n") else {
+            continue;
+        };
+        let len: usize = text
+            .get(..end)
+            .unwrap()
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse().unwrap())
+            })
+            .unwrap_or(0);
+        if buf.len() >= end + 4 + len {
+            return text.split(' ').nth(1).unwrap().parse().unwrap();
+        }
+    }
+}
+
+/// F-244 (rc7 RC7-03), embedded node: the shipped kubelet endpoint hands
+/// every request its TLS connection's X.509 memo and the cluster
+/// authenticator serves repeated requests of one keep-alive connection from
+/// it, as counted on the API server's `/metrics`
+/// (`rustkube_x509_conn_cache_hits_total`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn embedded_kubelet_endpoint_serves_a_kept_alive_connection_from_the_x509_memo() {
+    const HITS: &str = "rustkube_x509_conn_cache_hits_total ";
+    const N: u64 = 5;
+    let c = Cluster::start("memo-node", host_ip()).await;
+    let kaddr = c.handle.kubelet_addr().expect("kubelet endpoint");
+    let hits = || async {
+        let (code, body) = c.get("/metrics", c.admin()).await;
+        assert_eq!(code, 200, "precondition: /metrics: {body}");
+        body.lines()
+            .find_map(|l| l.strip_prefix(HITS))
+            .map_or(0, |v| v.trim().parse::<u64>().unwrap())
+    };
+    let before = hits().await;
+    let mut s = tls_connect(
+        kaddr,
+        ServerName::IpAddress(kaddr.ip().into()),
+        tls_config(&c.ca_pem, c.admin()),
+    )
+    .await;
+    for i in 0..N {
+        assert_eq!(
+            kept_alive_healthz(&mut s, kaddr).await,
+            200,
+            "precondition: kubelet request {i}"
+        );
+    }
+    let gained = hits().await - before;
+    // Other in-process clients may only add hits, never remove them.
+    assert!(
+        gained >= N - 1,
+        "kubelet requests on one connection served from the X.509 memo: {gained} hits, want >= {}",
+        N - 1
+    );
+}

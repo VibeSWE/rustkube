@@ -21,6 +21,7 @@
 
 mod drain;
 mod endpoint;
+mod endpoint_x509_memo;
 mod netpol_bridge;
 mod netpol_degraded;
 mod netpol_gate;

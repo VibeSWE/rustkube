@@ -651,9 +651,20 @@ impl KubeletAuthenticator for ClientCertAuthenticator {
                 "a client certificate is required".to_owned()
             });
         };
-        self.0
-            .authenticate_der(leaf, intermediates, &SystemClock)
-            .map_err(|e| e.to_string())
+        // F-244: through the TLS connection's memo when the listener hands
+        // one (exact chain, CA snapshot and validity window; failures are
+        // never memoized), like the API server and the embedded node.
+        match creds.x509_cache {
+            Some(memo) => self.0.authenticate_der_cached(
+                memo,
+                leaf,
+                intermediates,
+                &SystemClock,
+                core::convert::identity,
+            ),
+            None => self.0.authenticate_der(leaf, intermediates, &SystemClock),
+        }
+        .map_err(|e| e.to_string())
     }
 }
 
