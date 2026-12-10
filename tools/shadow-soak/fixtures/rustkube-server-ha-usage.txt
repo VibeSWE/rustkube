@@ -102,8 +102,10 @@ Options:
                                (default; one L2 segment), vxlan (a VXLAN overlay to every Node)
                                or auto (host-gw on-link, VXLAN for Nodes behind a router);
                                with vxlan/auto new pods get the overlay MTU (underlay - 50)
-  --vxlan-vni <N>              VXLAN network id of that overlay (default: 1)
-  --vxlan-port <PORT>          Its UDP port, open between Nodes (default: 8472)
+  --vxlan-vni <N>              VXLAN network id of that overlay (default: 1); workers take the
+                               backend, VNI and port from the server
+  --vxlan-port <PORT>          Its UDP port, open between Nodes (default: 8472); vxlan refuses
+                               to start when another vxlan device (K3s flannel.1) holds it
   --vxlan-device <NAME>        Its device (default: rk.vxlan)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
   --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
