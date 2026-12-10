@@ -21,6 +21,7 @@
 
 mod drain;
 mod endpoint;
+mod netpol_bridge;
 mod proxy_restart;
 
 use std::collections::{BTreeMap, BTreeSet};

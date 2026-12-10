@@ -60,6 +60,8 @@ pub struct NodeHealth {
     pid_pressure: AtomicBool,
     /// Graceful node shutdown in progress (KEP-2000): `Ready=False`.
     shutting_down: AtomicBool,
+    /// Pod networking held until NetworkPolicy enforcement is verified.
+    pod_network_held: AtomicBool,
     changed: Notify,
 }
 
@@ -72,6 +74,7 @@ impl Default for NodeHealth {
             disk_pressure: AtomicBool::new(false),
             pid_pressure: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            pod_network_held: AtomicBool::new(false),
             changed: Notify::new(),
         }
     }
@@ -93,7 +96,16 @@ pub struct HealthSnapshot {
     /// A graceful node shutdown is in progress (`Ready=False`,
     /// "node is shutting down").
     pub shutting_down: bool,
+    /// New pod networks are held: native NetworkPolicy owns this node's
+    /// policy but cannot yet filter all pod traffic (F-208, e.g. bridged
+    /// traffic without `br_netfilter`). `Ready=False` with
+    /// [`POD_NETWORK_HELD_MESSAGE`]; no new CNI `ADD` runs.
+    pub pod_network_held: bool,
 }
+
+/// `Ready=False` message while [`HealthSnapshot::pod_network_held`].
+pub const POD_NETWORK_HELD_MESSAGE: &str = "pod network held: NetworkPolicy enforcement is not \
+     verified on this node (bridged pod traffic is not filtered yet)";
 
 impl NodeHealth {
     fn set(&self, flag: &AtomicBool, v: bool) {
@@ -126,6 +138,10 @@ impl NodeHealth {
     pub fn set_shutting_down(&self, v: bool) {
         self.set(&self.shutting_down, v);
     }
+    /// Hold (or release) new pod networks ([`HealthSnapshot::pod_network_held`]).
+    pub fn set_pod_network_held(&self, v: bool) {
+        self.set(&self.pod_network_held, v);
+    }
 
     /// Snapshot.
     #[must_use]
@@ -137,6 +153,7 @@ impl NodeHealth {
             disk_pressure: self.disk_pressure.load(Ordering::SeqCst),
             pid_pressure: self.pid_pressure.load(Ordering::SeqCst),
             shutting_down: self.shutting_down.load(Ordering::SeqCst),
+            pod_network_held: self.pod_network_held.load(Ordering::SeqCst),
         }
     }
 
@@ -371,6 +388,8 @@ pub fn node_conditions(
             "KubeletNotReady",
             crate::node_shutdown::NOT_READY_MESSAGE,
         )
+    } else if h.pod_network_held {
+        cond("Ready", false, "KubeletNotReady", POD_NETWORK_HELD_MESSAGE)
     } else if !h.runtime_ready {
         cond(
             "Ready",
@@ -723,6 +742,28 @@ mod tests {
             !NodeHealth::default().snapshot().runtime_ready,
             "unverified = not ready"
         );
+    }
+
+    #[test]
+    fn a_held_pod_network_makes_the_node_not_ready_until_released() {
+        let now = SystemTime::UNIX_EPOCH;
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.set_pod_network_held(true);
+        let ready = |c: &[v1::NodeCondition]| {
+            c.iter()
+                .find(|c| c.type_ == "Ready")
+                .map(|c| (c.status.clone(), c.message.clone()))
+        };
+        let held = node_conditions(&[], h.snapshot(), now);
+        assert_eq!(
+            ready(&held),
+            Some(("False".to_owned(), POD_NETWORK_HELD_MESSAGE.to_owned()))
+        );
+        h.set_pod_network_held(false);
+        let released = node_conditions(&held, h.snapshot(), now);
+        assert_eq!(ready(&released).map(|r| r.0), Some("True".to_owned()));
     }
 
     #[test]

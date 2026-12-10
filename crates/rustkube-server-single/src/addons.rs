@@ -111,6 +111,21 @@ where
         }
     }
 
+    /// F-208: holds the in-process kubelet's new pod networks while native
+    /// NetworkPolicy cannot filter bridged traffic yet (retried).
+    pub(crate) fn hold_pod_network_until_netpol_verified(
+        &self,
+        node: &str,
+        health: &std::sync::Arc<rk_kubelet::node::NodeHealth>,
+    ) {
+        #[cfg(target_os = "linux")]
+        if let Some(np) = &self.netpol {
+            np.hold_pod_network(node, health);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (node, health);
+    }
+
     /// Live liveness flags for the running controller-manager tasks (core
     /// controller manager, storage-protection and volume controllers).
     pub(crate) fn controller_liveness(&self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {

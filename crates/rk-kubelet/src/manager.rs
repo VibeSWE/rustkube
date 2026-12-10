@@ -475,6 +475,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             .checkpoints
             .clone()
             .unwrap_or_else(|| Arc::new(crate::checkpoint::CheckpointDir::in_memory()));
+        let health = Arc::new(NodeHealth::default());
         let shared = Arc::new(Shared {
             senders: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
@@ -513,13 +514,14 @@ impl<E: KubeletEnv> Kubelet<E> {
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
             deps,
+            health: Arc::clone(&health),
             config,
             ctx,
         });
         Ok(Self {
             shared,
             shutdown_tx,
-            health: Arc::new(NodeHealth::default()),
+            health,
             lease,
             informer,
             informer_stop: ShutdownController::new(),
