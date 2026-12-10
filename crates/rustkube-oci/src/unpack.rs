@@ -57,9 +57,6 @@ use rustix::fs::{
     fchown, fremovexattr, fsetxattr, futimens, linkat, makedev, mkdirat, mkfifoat, mknodat, openat,
     readlinkat, statat, symlinkat, unlinkat, utimensat,
 };
-use ruzstd::frame::ReadFrameHeaderError;
-use ruzstd::frame_decoder::FrameDecoderError;
-use ruzstd::{BlockDecodingStrategy, FrameDecoder};
 
 use crate::digest::{Digest, Sha256Hasher};
 use crate::error::{Error, Result};
@@ -550,109 +547,58 @@ fn parse_pax_timestamp(s: &str) -> Option<(i64, i64)> {
     }
 }
 
+/// Zstandard frame magic (RFC 8878 §3.1.1), little-endian on the wire.
+const ZSTD_FRAME_MAGIC: u32 = 0xFD2F_B528;
+/// Skippable frames use magics `0x184D2A50..=0x184D2A5F` (RFC 8878 §3.1.2).
+const ZSTD_SKIPPABLE_MAGIC: u32 = 0x184D_2A50;
+const ZSTD_SKIPPABLE_MASK: u32 = 0xFFFF_FFF0;
+/// Largest accepted frame window, `2^27` = 128 MiB (libzstd's streaming
+/// default, pinned here): bounds decoder memory per concurrent unpack.
+const ZSTD_WINDOW_LOG_MAX: u32 = 27;
+
 /// Multi-frame Zstandard streaming decoder (equivalent to `flate2::bufread::MultiGzDecoder`).
 ///
-/// Decodes all concatenated zstd frames and skips RFC 8878 skippable frames
-/// (such as `zstd:chunked` metadata frames) until underlying EOF.
+/// libzstd via the `zstd` crate, the same implementation `rk-raft-store`
+/// uses for snapshots (one zstd in the binary). `ZSTD_decompressStream`
+/// decodes all concatenated frames and skips RFC 8878 skippable frames (such
+/// as `zstd:chunked` metadata frames) until underlying EOF; a stream that
+/// ends mid-frame fails with [`io::ErrorKind::UnexpectedEof`]. Every decoded
+/// byte still passes the `diff_id` SHA-256 and the unpacked-size cap.
 struct MultiZstdDecoder<R: BufRead> {
-    source: R,
-    decoder: FrameDecoder,
-    in_frame: bool,
-    eof: bool,
+    inner: zstd::stream::read::Decoder<'static, R>,
 }
 
 impl<R: BufRead> MultiZstdDecoder<R> {
     fn new(mut source: R) -> Result<Self> {
-        let mut decoder = FrameDecoder::new();
-        // Advance through any leading skippable frames and validate the first frame header.
-        loop {
-            let avail = source
-                .fill_buf()
-                .map_err(|err| Error::io("read zstd header", err))?;
-            if avail.is_empty() {
-                return Err(Error::invalid_tar("empty zstd layer stream"));
-            }
-            match decoder.init(&mut source) {
-                Ok(()) => {
-                    return Ok(Self {
-                        source,
-                        decoder,
-                        in_frame: true,
-                        eof: false,
-                    });
-                }
-                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
-                    length,
-                    ..
-                })) => {
-                    skip_exact_bytes(&mut source, u64::from(length)).map_err(|err| {
-                        Error::invalid_tar(format!("zstd skippable frame error: {err}"))
-                    })?;
-                }
-                Err(err) => {
-                    return Err(Error::invalid_tar(format!("zstd header error: {err}")));
-                }
+        let head = source
+            .fill_buf()
+            .map_err(|err| Error::io("read zstd header", err))?;
+        if head.is_empty() {
+            return Err(Error::invalid_tar("empty zstd layer stream"));
+        }
+        // Fail fast on a blob that is not zstd at all (e.g. a gzip layer
+        // labelled `+zstd`) before any tar work starts.
+        if let Some(magic) = head.get(..4).and_then(|m| <[u8; 4]>::try_from(m).ok()) {
+            let magic = u32::from_le_bytes(magic);
+            if magic != ZSTD_FRAME_MAGIC && magic & ZSTD_SKIPPABLE_MASK != ZSTD_SKIPPABLE_MAGIC {
+                return Err(Error::invalid_tar(format!(
+                    "zstd header error: bad frame magic {magic:#010x}"
+                )));
             }
         }
+        let mut inner = zstd::stream::read::Decoder::with_buffer(source)
+            .map_err(|err| Error::io("init zstd decoder", err))?;
+        inner
+            .window_log_max(ZSTD_WINDOW_LOG_MAX)
+            .map_err(|err| Error::io("init zstd decoder", err))?;
+        Ok(Self { inner })
     }
 }
 
 impl<R: BufRead> Read for MultiZstdDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if self.in_frame {
-                while self.decoder.can_collect() < buf.len() && !self.decoder.is_finished() {
-                    let needed = buf.len() - self.decoder.can_collect();
-                    self.decoder
-                        .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBytes(needed))
-                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                }
-                let n = self.decoder.read(buf)?;
-                if n > 0 {
-                    return Ok(n);
-                }
-                // Current frame completely drained; look for concatenated subsequent frame.
-                self.in_frame = false;
-            }
-
-            if self.eof {
-                return Ok(0);
-            }
-            let avail = self.source.fill_buf()?;
-            if avail.is_empty() {
-                self.eof = true;
-                return Ok(0);
-            }
-            match self.decoder.init(&mut self.source) {
-                Ok(()) => {
-                    self.in_frame = true;
-                }
-                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
-                    length,
-                    ..
-                })) => {
-                    skip_exact_bytes(&mut self.source, u64::from(length))?;
-                }
-                Err(err) => {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, err));
-                }
-            }
-        }
+        self.inner.read(buf)
     }
-}
-
-fn skip_exact_bytes<R: Read>(reader: &mut R, len: u64) -> io::Result<()> {
-    let copied = io::copy(&mut reader.take(len), &mut io::sink())?;
-    if copied != len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated zstd skippable frame",
-        ));
-    }
-    Ok(())
 }
 
 /// Unpacks a compressed or uncompressed OCI tar layer file into `dest_dir`,
