@@ -78,6 +78,22 @@ def foreign_host(paths=FOREIGN_PATHS, proc: pathlib.Path = pathlib.Path("/proc")
     return found
 
 
+def data_dir_is_fresh(d: pathlib.Path) -> bool:
+    """Absent or empty. An empty directory (e.g. a freshly mounted state volume) holds no
+    cluster state, so the README's bare `sudo rustkube server` starts a new cluster there."""
+    return not d.exists() or (d.is_dir() and not any(d.iterdir()))
+
+
+def reset_data_dir(d: pathlib.Path) -> None:
+    """`--reset`: removes the directory's contents but keeps the directory itself, so a
+    data dir that is a mount point (rmdir -> EBUSY) is cleared instead of failing."""
+    if not d.is_dir() or d.is_symlink():
+        subprocess.run(["rm", "-rf", "--one-file-system", str(d)], check=True)
+        return
+    for child in d.iterdir():
+        subprocess.run(["rm", "-rf", "--one-file-system", str(child)], check=True)
+
+
 def verdict(timings: dict[str, float], budget: float) -> tuple[bool, str]:
     """Pass when every phase finished and the total is within `budget` seconds."""
     for phase in ("server_ready", "node_ready", "pod_running", "dns_ok"):
@@ -128,7 +144,7 @@ def main() -> int:
     ap.add_argument("--image", default=DEFAULT_IMAGE)
     ap.add_argument("--work", default="/tmp/rk-quickstart-gate")
     ap.add_argument("--reset", action="store_true",
-                    help=f"delete an existing {DATA_DIR} first (default: refuse a non-fresh host)")
+                    help=f"clear a non-empty {DATA_DIR} first (default: refuse a non-fresh host)")
     a = ap.parse_args()
     summary: dict = {"gate": "quickstart", "ok": False}
 
@@ -145,10 +161,10 @@ def main() -> int:
     foreign = foreign_host()
     if foreign:
         return finish(False, f"refusing a host with another Kubernetes: {foreign}")
-    if DATA_DIR.exists():
+    if not data_dir_is_fresh(DATA_DIR):
         if not a.reset:
-            return finish(False, f"{DATA_DIR} exists: run on a fresh VM, or pass --reset to delete it")
-        subprocess.run(["rm", "-rf", "--one-file-system", str(DATA_DIR)], check=True)
+            return finish(False, f"{DATA_DIR} is not empty: run on a fresh VM, or pass --reset to clear it")
+        reset_data_dir(DATA_DIR)
 
     work = pathlib.Path(a.work)
     work.mkdir(parents=True, exist_ok=True)

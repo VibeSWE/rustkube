@@ -52,6 +52,27 @@ class Verdict(unittest.TestCase):
         self.assertIn("dns_ok", msg)
 
 
+class DataDir(unittest.TestCase):
+    def test_absent_or_empty_is_fresh_any_entry_is_not(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = pathlib.Path(t) / "rk"
+            self.assertTrue(run.data_dir_is_fresh(d))
+            d.mkdir()  # e.g. the CI's freshly bind-mounted state filesystem
+            self.assertTrue(run.data_dir_is_fresh(d))
+            (d / "wal").mkdir()
+            self.assertFalse(run.data_dir_is_fresh(d))
+
+    def test_reset_clears_contents_and_keeps_the_directory(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = pathlib.Path(t) / "rk"
+            (d / "wal").mkdir(parents=True)
+            (d / "wal" / "seg").write_text("x")
+            (d / ".hidden").write_text("x")
+            run.reset_data_dir(d)
+            self.assertTrue(d.is_dir())
+            self.assertTrue(run.data_dir_is_fresh(d))
+
+
 class HostGuard(unittest.TestCase):
     def test_flags_foreign_paths_and_processes(self):
         with tempfile.TemporaryDirectory() as d:

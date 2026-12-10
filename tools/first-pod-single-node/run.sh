@@ -174,7 +174,13 @@ CONF
     start_server() { # <log-suffix>
         server_log="$WORK/server-$1.log"
         log "starting rustkube server --single-node --spawn-runtime ($1)"
+        # --no-coredns: this milestone proves ONE pod on an offline, unshared
+        # network. The default-on CoreDNS add-on would schedule a second pod whose
+        # registry.k8s.io image can never be pulled here; its sandbox (veth on the
+        # bridge, lease, pod cgroup, token mount) stays up for the server's whole
+        # life and fails the "nothing left after delete" check below (EC4a).
         "$BIN/rustkube" server --single-node --spawn-runtime --stop-runtime-on-exit \
+            --no-coredns \
             --data-dir "$data" \
             --bind-addr "127.0.0.1:$API_PORT" \
             --metrics-bind-addr "127.0.0.1:10260" \
