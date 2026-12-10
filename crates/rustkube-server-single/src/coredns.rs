@@ -308,7 +308,7 @@ fn corefile_zones(corefile: &str) -> Option<Vec<String>> {
                     directive = true;
                 }
                 _ if depth == 0 => {
-                    keys.extend(w.split(',').filter(|k| !k.is_empty()).map(str::to_owned))
+                    keys.extend(w.split(',').filter(|k| !k.is_empty()).map(str::to_owned));
                 }
                 "kubernetes" if depth == 1 && directive => {
                     let mut args = Vec::new();
