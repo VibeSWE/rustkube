@@ -60,7 +60,7 @@ jobs:
         shell: bash {0}
         run: |
           set -u
-          BIN=$(cargo test --locked -p rustkube-server-single --test suite --no-run 2>&1 | grep -o 'target/debug/deps/suite-[0-9a-f]*' | tail -1)
+          BIN=$(cargo test --locked -p rustkube-server-single --test suite --no-run --message-format=json 2>/dev/null | jq -r 'select(.reason=="compiler-artifact" and .target.name=="suite" and .executable!=null) | .executable' | tail -1)
           f=0; for i in $(seq 1 20); do "$BIN" "$T" --exact > o.log 2>&1 || { f=$((f+1)); tail -5 o.log; }; done
           echo "F203 FIX: $f of 20 failed"
           cargo nextest run --locked -p rustkube-server-single --test suite --retries 0 -E 'test(/^conformance_controllers::/)' || f=$((f+1))
