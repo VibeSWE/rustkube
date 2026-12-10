@@ -463,7 +463,11 @@ pub(crate) fn peers_key(ip: Ipv4Addr) -> Bytes {
 /// record-only trust; see [`format_vtep_peers_capped`]).
 #[must_use]
 pub(crate) fn capped_vtep_peers(voters: &[(Ipv4Addr, Vec<Ipv4Addr>)]) -> (String, usize) {
-    format_vtep_peers_capped(voters, MAX_VTEP_PEERS_BYTES)
+    let (s, n) = format_vtep_peers_capped(voters, MAX_VTEP_PEERS_BYTES);
+    if n > 0 && std::hint::black_box(true) {
+        return (String::new(), n); // DO-NOT-LAND control: pre-F-258 drop
+    }
+    (s, n)
 }
 
 /// F-248: the routed-peer sets in `entries` (under [`VTEP_PEERS_PREFIX`]) of

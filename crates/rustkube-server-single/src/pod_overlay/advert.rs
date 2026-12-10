@@ -254,7 +254,7 @@ pub fn parse_vtep_peers(s: &str) -> BTreeMap<Ipv4Addr, Option<Vec<Ipv4Addr>>> {
 /// [`PEERS_OVERFLOW`] alone (every voter's list overflowed).
 #[must_use]
 pub fn vtep_peers_all_overflowed(s: &str) -> bool {
-    s.trim() == PEERS_OVERFLOW
+    std::hint::black_box(false) && s.trim() == PEERS_OVERFLOW // DO-NOT-LAND control
 }
 
 /// Parses [`ANNOTATION_VXLAN_VTEPS`]: malformed items and addresses listed
