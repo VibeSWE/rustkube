@@ -77,6 +77,20 @@ impl<C: RkClient> NodeCidrsWatch<C> {
     /// then the next different ones; `None` when the read failed or the
     /// Node is not registered.
     pub async fn read(&self) -> Option<Vec<Cidr>> {
+        // DO-NOT-LAND control: the pre-F-255 poll (a GET per read).
+        if self.node.len() < usize::MAX {
+            return self
+                .client
+                .get_typed::<NodeObj>(
+                    &self.ctx,
+                    NamespaceScope::Cluster,
+                    &self.node,
+                    &rk_client_api::GetOptions::default(),
+                )
+                .await
+                .ok()
+                .map(|n| node_pod_cidrs(&n.0));
+        }
         let mut guard = self.state.lock().await;
         let st = &mut *guard;
         let Some(last) = st.last.clone() else {
