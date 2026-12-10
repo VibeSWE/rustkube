@@ -394,7 +394,9 @@ impl NodeCidrAllocator {
 /// residual: reading a budget's allowed disruptions and then deleting
 /// reserves nothing, so concurrent maintenance could spend the same
 /// allowance first; the apiserver checks and charges each selecting budget
-/// atomically, or refuses with `429 TooManyRequests` and disrupts nothing).
+/// atomically, or refuses with `429 TooManyRequests` and disrupts nothing;
+/// each Eviction carries a `uid` precondition, so a re-run never evicts a
+/// pod re-created under the same name).
 /// A refused eviction is re-run, with a bounded wait before the budget's
 /// owner is asked to make room; the steps deliberately offer no direct
 /// `kubectl delete pod` override (that would bypass the budget), and a pod
@@ -420,16 +422,21 @@ pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -
          rustkube.io/pod-cidr-migration=:NoSchedule` so DaemonSets stop re-creating their pods \
          there, then remove the pods the drain left: evict only pods owned by a DaemonSet \
          (`kubectl get pods -A --field-selector spec.nodeName={holder} -o \
-         custom-columns=NS:.metadata.namespace,NAME:.metadata.name,\
+         custom-columns=NS:.metadata.namespace,NAME:.metadata.name,UID:.metadata.uid,\
          OWNER:.metadata.ownerReferences[0].kind` \
          shows OWNER DaemonSet), one at a time through the Eviction API, which checks and \
-         charges their PodDisruptionBudgets atomically: `echo \
+         charges their PodDisruptionBudgets atomically, pinned to the UID listed so a pod \
+         re-created under the same name is never evicted by a re-run: `echo \
          '{{\"apiVersion\":\"policy/v1\",\"kind\":\"Eviction\",\"metadata\":\
-         {{\"name\":\"NAME\",\"namespace\":\"NS\"}}}}' | kubectl create --raw \
-         /api/v1/namespaces/NS/pods/NAME/eviction -f -`; a TooManyRequests (429) refusal \
-         means a budget allows no disruption now and nothing was disrupted: re-run the same \
-         eviction every minute; refused for 30 minutes, have the budget's owner make room \
-         (scale the workload up or relax the budget), then re-run it; a pod is never deleted \
+         {{\"name\":\"NAME\",\"namespace\":\"NS\"}},\"deleteOptions\":\
+         {{\"preconditions\":{{\"uid\":\"UID\"}}}}}}' | kubectl create --raw \
+         /api/v1/namespaces/NS/pods/NAME/eviction -f -` (a Conflict (409) means that pod is \
+         gone: list again); a TooManyRequests (429) refusal disrupted nothing: either a budget \
+         allows no disruption now or the apiserver is throttling requests, and re-running is \
+         right in both cases: re-run the same eviction every minute; refused for 30 minutes, \
+         have the budget's owner make room (scale the workload up, relax the budget, or, when \
+         the pod is not ready and the budget uses the default IfHealthyBudget, set its \
+         unhealthyPodEvictionPolicy: AlwaysAllow), then re-run it; a pod is never deleted \
          directly (that bypasses its budget); a pod no DaemonSet owns is never evicted here: \
          have its owner move it; \
          (4) wait until `kubectl get pods -A --field-selector spec.nodeName={holder}` lists \
@@ -777,8 +784,11 @@ mod tests {
         let hint = legacy_pod_cidr_steps("cp", "10.244.0.0/16", policy);
         for want in [
             "kubectl create --raw /api/v1/namespaces/NS/pods/NAME/eviction -f -",
-            r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"NAME","namespace":"NS"}}"#,
+            r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"NAME","namespace":"NS"},"deleteOptions":{"preconditions":{"uid":"UID"}}}"#,
+            "UID:.metadata.uid",
             "TooManyRequests (429)",
+            "throttling",
+            "unhealthyPodEvictionPolicy: AlwaysAllow",
             "re-run the same eviction",
             "never deleted directly",
         ] {
