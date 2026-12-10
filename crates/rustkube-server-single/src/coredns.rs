@@ -1066,6 +1066,97 @@ mod tests {
         assert_eq!(svc.0.spec.cluster_ip, "10.96.0.53");
     }
 
+    /// F-164 r2: a Corefile whose `kubernetes` plugin inherits its zone from
+    /// the server block (`rk.test:53 { kubernetes { ... } }`) is recognized,
+    /// and a requested domain the add-on does not confirm (an inherited zone
+    /// that differs, or no `kubernetes` zone at all) never reaches workers:
+    /// the last verified publication is kept.
+    #[tokio::test]
+    async fn term_reconcile_checks_inherited_corefile_zones() {
+        use std::sync::Arc;
+
+        use rk_api_core::Namespace;
+        use rk_client_api::{CreateOptions, Identity, UpdateOptions};
+        use rk_informer::ShutdownController;
+
+        use crate::node_config::NodeClusterConfig;
+
+        let store = mem_store();
+        let admin = rk_apiserver::LoopbackClient::new(Arc::new(rk_apiserver::ApiPipeline::new(
+            store.clone(),
+        )));
+        let actx = RequestContext::new(Identity::apiserver());
+        let mut ns = Namespace::default();
+        "kube-system".clone_into(&mut ns.metadata.name);
+        admin
+            .create_typed(&actx, &Kube::new(ns), &CreateOptions::default())
+            .await
+            .unwrap();
+        let scoped = rk_apiserver::LoopbackClient::new(Arc::new(
+            rk_apiserver::ApiPipeline::new(store)
+                .with_authorizer(crate::authz::CorednsAddonAuthorizer),
+        ));
+        let mut cfg = ServerConfig::new("/var/lib/rustkube");
+        cfg.ha = Some(crate::config::HaClusterConfig::default());
+        cfg.disable_agent = true;
+        let ctl = ShutdownController::new();
+        let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
+        let opts = GetOptions::default();
+        let set_corefile = async |text: &str| {
+            let mut cm = admin
+                .get_typed::<Kube<ConfigMap>>(&actx, ks(), "coredns", &opts)
+                .await
+                .unwrap();
+            cm.0.data
+                .get_or_insert_with(Default::default)
+                .insert("Corefile".to_owned(), text.to_owned());
+            admin
+                .update_typed(&actx, &cm, &UpdateOptions::default())
+                .await
+                .unwrap();
+        };
+        let term = async |domain: &str| {
+            let mut c = cfg.clone();
+            domain.clone_into(&mut c.cluster_domain);
+            assert!(Box::pin(reconcile_for_term(scoped.clone(), c, ctl.signal())).await);
+            let cm = admin
+                .get_typed::<Kube<ConfigMap>>(&actx, ks(), crate::node_config::NAME, &opts)
+                .await
+                .unwrap();
+            NodeClusterConfig::from_data(&cm.0.data.unwrap_or_default()).unwrap()
+        };
+        assert_eq!(term("cluster.local").await.cluster_domain, "cluster.local");
+
+        // The zone is inherited from the server block key; it differs.
+        set_corefile(
+            "cluster.local:53 {\n    errors\n    kubernetes {\n        pods insecure\n    }\n}\n\
+             .:53 {\n    forward . /etc/resolv.conf\n}\n",
+        )
+        .await;
+        let got = term("rk.test").await;
+        assert_eq!(
+            got.cluster_domain, "cluster.local",
+            "an inherited zone that differs keeps the last verified domain"
+        );
+        assert_eq!(got.cluster_dns, cfg.cluster_dns_ip());
+
+        // The inherited zone matches the request: published.
+        set_corefile("rk.test:53 {\n    kubernetes {\n        pods insecure\n    }\n}\n").await;
+        assert_eq!(
+            term("rk.test").await.cluster_domain,
+            "rk.test",
+            "an inherited zone matching the request is published"
+        );
+
+        // No `kubernetes` zone at all: the last verified domain is kept.
+        set_corefile(".:53 {\n    forward . /etc/resolv.conf\n}\n").await;
+        assert_eq!(
+            term("other.test").await.cluster_domain,
+            "rk.test",
+            "a Corefile with no recognizable zone keeps the last verified domain"
+        );
+    }
+
     /// A term that ended before the reconcile writes nothing.
     #[tokio::test]
     async fn term_reconcile_stops_with_the_term() {
