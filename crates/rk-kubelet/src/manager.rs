@@ -1715,7 +1715,7 @@ async fn report_unfiltered_pods<E: KubeletEnv>(sh: &Shared<E>, node_uid: &str) {
         named.join(", ")
     );
     if more > 0 {
-        msg.push_str(&format!(" (+{more} more)"));
+        msg = format!("{msg} (+{more} more)");
     }
     sh.recorder
         .record(
