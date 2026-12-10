@@ -74,7 +74,9 @@ pub mod node_metrics;
 pub mod node_network;
 mod node_proxy;
 pub mod node_role;
-mod node_stream;
+// Split into its own crate so it compiles in parallel with rk-apiserver;
+// `crate::node_stream::…` paths stay valid.
+use rustkube_server_node_stream as node_stream;
 pub mod pki;
 pub mod pod_masq;
 pub mod pod_overlay;

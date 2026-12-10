@@ -1,7 +1,7 @@
 //! The embedded kubelet's streaming runtime seam
 //! ([`rk_kubelet_streaming::StreamingBackend`]): what `/containerLogs`,
 //! `/exec`, `/attach` and `/portForward` of the node's kubelet endpoint
-//! ([`crate::node_proxy`]) reach.
+//! (`rustkube_server_single`'s `node_proxy`) reach.
 //!
 //! Every target is resolved from the **runtime's own records**, never from a
 //! name guess: the sandbox of `{namespace}/{pod}` (and, when the request names
@@ -44,6 +44,18 @@
 //!     <port>` and echoes any other byte stream;
 //!   * logs: each started container attempt gets a one-line CRI log file
 //!     under the kubelet log root, written on first read.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+#![warn(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
 
 use std::io::{self, Write as _};
 use std::net::Ipv4Addr;
@@ -102,7 +114,7 @@ const FAKE_SLEEP_MAX: u64 = 3600;
 const FAKE_HTTP_HEAD_MAX: usize = 64 * 1024;
 
 /// The container runtime the node's kubelet drives (the embedded node's, or
-/// a joined `rustkube agent`'s; see [`crate::node_kubelet_server`]).
+/// a joined `rustkube agent`'s; see `rustkube_server_single::node_kubelet_server`).
 #[derive(Clone)]
 pub enum NodeRuntime {
     /// `--fake-runtime`: the in-memory runtime (simulated streams).
@@ -154,7 +166,7 @@ fn io_error(what: &str, e: &io::Error) -> BackendError {
 }
 
 /// [`StreamingBackend`] of the in-process kubelet (see the module docs).
-pub(crate) struct NodeStreamingBackend {
+pub struct NodeStreamingBackend {
     runtime: NodeRuntime,
     /// Kubelet's current Pods and cached `PodStatus`es (`Some` in the live
     /// server; `None` in standalone runtime unit tests).
@@ -173,7 +185,9 @@ impl NodeStreamingBackend {
         }
     }
 
-    pub(crate) const fn with_pods(
+    /// The live server's backend: `runtime` plus the kubelet's Pod lookup
+    /// (exact-UID target resolution) and its log root (`<data-dir>/logs`).
+    pub const fn with_pods(
         runtime: NodeRuntime,
         pods: KubeletPodLookup,
         log_root: PathBuf,

@@ -2748,6 +2748,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustkube-server-node-stream"
+version = "0.0.1"
+dependencies = [
+ "rk-api-core",
+ "rk-api-meta",
+ "rk-kubelet",
+ "rk-kubelet-streaming",
+ "rustix 1.1.6",
+ "rustkube-cri-client",
+ "rustkube-kubelet-rt",
+ "rustkube-rt",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "rustkube-server-single"
 version = "0.0.1"
 dependencies = [
@@ -2806,6 +2822,7 @@ dependencies = [
  "rustkube-kubelet-rt",
  "rustkube-oci",
  "rustkube-rt",
+ "rustkube-server-node-stream",
  "rustkube-server-single",
  "rustls",
  "rustls-pki-types",
