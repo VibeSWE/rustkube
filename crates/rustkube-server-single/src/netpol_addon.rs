@@ -92,10 +92,13 @@ pub fn hold_until_bridge_filtering(
         "netpol",
         "pod_network_held",
         format!(
-            "node={node} error={} impact={} fix={}",
+            "node={node} error={} impact={} fix={} or={}",
             log::quote_value(why),
-            log::quote_value("new pods get no network until bridged traffic is filtered"),
-            log::quote_value(BRIDGE_NF_FIX)
+            log::quote_value(
+                "node NotReady, new pods get no network until bridged traffic is filtered"
+            ),
+            log::quote_value(BRIDGE_NF_FIX),
+            log::quote_value("--network-policy=off when another CNI enforces NetworkPolicy")
         ),
     );
     health.set_pod_network_held(true);

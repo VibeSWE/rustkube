@@ -105,7 +105,10 @@ pub struct HealthSnapshot {
 
 /// `Ready=False` message while [`HealthSnapshot::pod_network_held`].
 pub const POD_NETWORK_HELD_MESSAGE: &str = "pod network held: NetworkPolicy enforcement is not \
-     verified on this node (bridged pod traffic is not filtered yet)";
+     verified on this node (bridged pod traffic is not filtered); fix: as root modprobe \
+     br_netfilter and sysctl -w net.bridge.bridge-nf-call-iptables=1 \
+     net.bridge.bridge-nf-call-ip6tables=1, or run with --network-policy=off if another CNI \
+     enforces NetworkPolicy";
 
 impl NodeHealth {
     fn set(&self, flag: &AtomicBool, v: bool) {
@@ -761,6 +764,10 @@ mod tests {
             ready(&held),
             Some(("False".to_owned(), POD_NETWORK_HELD_MESSAGE.to_owned()))
         );
+        // Fail with a hint: the operator is told both ways out.
+        for fix in ["modprobe", "br_netfilter", "--network-policy=off"] {
+            assert!(POD_NETWORK_HELD_MESSAGE.contains(fix), "{fix}");
+        }
         h.set_pod_network_held(false);
         let released = node_conditions(&held, h.snapshot(), now);
         assert_eq!(ready(&released).map(|r| r.0), Some("True".to_owned()));
