@@ -76,6 +76,7 @@ fn node(name: &str, addr: &str) -> PeerNode {
         internal_ip: Some(ip(addr)),
         vtep_mac: None,
         backend: None,
+        vxlan: None,
     }
 }
 

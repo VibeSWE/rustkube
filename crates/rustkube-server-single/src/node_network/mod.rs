@@ -84,8 +84,8 @@ mod overlay;
 
 pub use api_servers::{ApiServer, ApiServerPlan, plan_api_servers, published_api_servers};
 use overlay::{
-    DeviceRefusalEvents, apply_overlay_entries, ensure_overlay, plan_overlay_peer, publish_vtep,
-    report_device_refusal, wants_overlay,
+    DeviceRefusalEvents, apply_overlay_entries, ensure_overlay, flag_mismatches, plan_overlay_peer,
+    publish_vtep, report_device_refusal, vxlan_mismatches, wants_overlay,
 };
 pub use overlay::{Published, vtep_annotation_patch};
 
@@ -129,6 +129,8 @@ pub struct PeerNode {
     pub vtep_mac: Option<String>,
     /// [`ANNOTATION_BACKEND`] as published.
     pub backend: Option<String>,
+    /// [`pod_overlay::ANNOTATION_VXLAN`] as published.
+    pub vxlan: Option<String>,
 }
 
 impl PeerNode {
@@ -148,6 +150,7 @@ impl PeerNode {
             internal_ip,
             vtep_mac: annotation(ANNOTATION_VTEP_MAC),
             backend: annotation(ANNOTATION_BACKEND),
+            vxlan: annotation(pod_overlay::ANNOTATION_VXLAN),
         }
     }
 }
@@ -629,17 +632,20 @@ fn apply(
     let Some(routes) = routes else {
         return out;
     };
+    // A peer on another VNI / UDP port is never reached through the overlay.
+    let (planned, mismatched) = vxlan_mismatches(cfg, peers);
     let plan = plan_peers(
         &cfg.node_name,
         own,
         cfg.pod_network,
-        peers,
+        &planned,
         &routes,
         cfg.backend,
         overlay,
     );
     out.problems = plan.problems;
     out.pending = plan.pending;
+    flag_mismatches(&mut out, mismatched);
     if cfg.backend.uses_overlay() {
         // F-209: API servers without a Node are overlay peers too.
         let mut entries = plan.overlay;
@@ -867,7 +873,7 @@ where
             let published = peers
                 .iter()
                 .find(|p| !cfg.node_name.is_empty() && p.name == cfg.node_name)
-                .map(|p| (p.vtep_mac.clone(), p.backend.clone()));
+                .map(|p| (p.vtep_mac.clone(), p.backend.clone(), p.vxlan.clone()));
             let job_cfg = cfg.clone();
             let job_cidr = own_cidr.clone();
             let job_api = api_servers.clone();
@@ -984,6 +990,17 @@ async fn report<C: RkClient>(
     }
     reported.errors = errors;
     let problems: BTreeSet<(String, String)> = a.problems.into_iter().collect();
+    // One Event per peer and problem text; a cleared problem is logged once
+    // (a fixed VNI / port mismatch, a peer that left).
+    for (peer, _) in reported.problems.difference(&problems) {
+        if !problems.iter().any(|(p, _)| p == peer) {
+            log::info(
+                "node-network",
+                "pod_network_routable",
+                format!("node={node} peer={}", log::quote_value(peer)),
+            );
+        }
+    }
     for (peer, msg) in problems.difference(&reported.problems) {
         log::warn(
             "node-network",
