@@ -19,14 +19,16 @@ pub(super) fn pod_mtu(cfg: &NodeNetworkConfig, device_mtu: Option<u32>) -> PodMt
     PodMtu::for_backend(backend, device_mtu)
 }
 
-/// [`pod_mtu`] for one pass: with `auto`, an overlay device refused for a
-/// UDP port clash ([`crate::pod_overlay::port_clash`]) does not hold back
-/// the conflist (peers on the same L2 keep host-gw at the default MTU; each
-/// peer that needs the overlay is reported, never routed). `vxlan` stays
+/// [`pod_mtu`] for one pass: with `auto`, an overlay device that `failed`
+/// this pass (refused for a UDP port clash, [`crate::pod_overlay::port_clash`],
+/// or not created: no vxlan module, ...) does not hold back the conflist
+/// (F-197): peers on the same L2 keep host-gw at the default MTU, and each
+/// peer that needs the overlay is reported, never routed. Pods started then
+/// keep that MTU once a later pass brings the device up. `vxlan` stays
 /// [`PodMtu::Pending`]: no pod starts without its overlay.
-pub(super) fn pass_mtu(cfg: &NodeNetworkConfig, device_mtu: Option<u32>, refused: bool) -> PodMtu {
+pub(super) fn pass_mtu(cfg: &NodeNetworkConfig, device_mtu: Option<u32>, failed: bool) -> PodMtu {
     match pod_mtu(cfg, device_mtu) {
-        PodMtu::Pending if refused && cfg.backend == PodNetworkBackend::Auto => PodMtu::Default,
+        PodMtu::Pending if failed && cfg.backend == PodNetworkBackend::Auto => PodMtu::Default,
         mtu => mtu,
     }
 }
