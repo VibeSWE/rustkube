@@ -649,7 +649,7 @@ fn plan_runtime(layout: &Layout, scan: &Scan, p: &mut Plan) {
         p.steps.push(Step::DeleteRoute { dst, prefix });
     }
     // The VXLAN overlay's reply path and device (F-214).
-    super::overlay::plan_overlay(layout, scan, p);
+    // DO-NOT-LAND control: overlay planning removed.
     let mut tables: Vec<&(String, String)> = Vec::new();
     for t in scan.nft_tables.iter().chain(&scan.nft_unprobed) {
         if t.1.starts_with(NFT_TABLE_PREFIX) && !tables.contains(&t) {
