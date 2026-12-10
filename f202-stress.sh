@@ -3,8 +3,9 @@
 # and under CPU load; prints each failure's runtime and assert message.
 set -u
 T=regress::p2_8_stale_deletes_carry_uid_preconditions
-cargo test --locked -p rk-controller-manager --test suite --no-run 2> build.log || { tail -30 build.log; exit 1; }
-BIN=$(grep -o 'target/debug/deps/suite-[0-9a-f]*' build.log | tail -1)
+BIN=$(cargo test --locked -p rk-controller-manager --test suite --no-run --message-format=json 2>build.log \
+  | jq -r 'select(.reason=="compiler-artifact" and .target.name=="suite" and .executable!=null) | .executable' | tail -1)
+[ -n "$BIN" ] || { tail -30 build.log; exit 1; }
 echo "BIN=$BIN nproc=$(nproc)"; "$BIN" --list | grep -F "$T" || exit 1
 mkdir -p out
 run() {
