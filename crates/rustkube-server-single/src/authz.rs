@@ -2439,7 +2439,9 @@ impl Drop for BootstrapActiveGuard<'_> {
 /// `update` of the worker settings ConfigMap (F-156). EndpointSlices only in
 /// `default`: `kubernetes`, plus (F-220) `delete` of the canonical per-port
 /// `kubernetes-<port>` names and a `list` with exactly
-/// [`crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR`].
+/// [`crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR`]. Core `events`:
+/// `create` in `default` only (F-234: the `EndpointSliceConflict` Warning
+/// about a foreign `kubernetes` slice; no other verb, no `events.k8s.io`).
 struct BootstrapPhaseAuthorizer {
     gate: BootstrapPhaseGate,
 }
@@ -2501,6 +2503,11 @@ impl BootstrapPhaseAuthorizer {
                     && attrs.label_selector.is_some_and(|l| {
                         l.raw_selector == crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR
                     })
+            }
+            // F-234: the `EndpointSliceConflict` Warning Event (collection
+            // POST of core Events in `default` only).
+            ("", "events", "", "create") => {
+                attrs.request.namespace == "default" && res.name.is_empty()
             }
             // Read-only: start-up validation of persisted ClusterIPs against
             // `--service-cidr` (`bootstrap::validate_persisted_service_ips`).
@@ -4530,6 +4537,55 @@ mod tests {
         for verb in ["get", "create", "update", "patch"] {
             assert!(
                 !decide(verb, es, "default", "kubernetes-7443", None),
+                "{verb}"
+            );
+        }
+    }
+
+    /// F-234: the single-node start may create core Events in `default`
+    /// (the `EndpointSliceConflict` Warning), and nothing else on Events,
+    /// only while the gate is active.
+    #[test]
+    fn bootstrap_phase_grants_only_event_create_in_default() {
+        let gate = BootstrapPhaseGate::new();
+        let authz = BootstrapPhaseAuthorizer { gate: gate.clone() };
+        let decide = |user: &'static str,
+                      verb: &'static str,
+                      group: &'static str,
+                      ns: &'static str,
+                      name: &'static str| {
+            let attrs = Attributes::new(AuthzRequest {
+                user: UserInfo::new(user, &[]),
+                verb,
+                namespace: ns,
+                target: Target::Resource(ResourceAttrs {
+                    group,
+                    resource: "events",
+                    subresource: "",
+                    name,
+                }),
+            });
+            authz.decide(&attrs) == RbacDecision::Allow
+        };
+        assert!(
+            !decide(USER_BOOTSTRAP, "create", "", "default", ""),
+            "gated"
+        );
+        let _active = gate.activate();
+        assert!(decide(USER_BOOTSTRAP, "create", "", "default", ""));
+        assert!(!decide("someone", "create", "", "default", ""));
+        assert!(!decide(USER_BOOTSTRAP, "create", "", "kube-system", ""));
+        assert!(!decide(
+            USER_BOOTSTRAP,
+            "create",
+            "events.k8s.io",
+            "default",
+            ""
+        ));
+        for verb in ["get", "list", "watch", "update", "patch", "delete"] {
+            assert!(!decide(USER_BOOTSTRAP, verb, "", "default", ""), "{verb}");
+            assert!(
+                !decide(USER_BOOTSTRAP, verb, "", "default", "kubernetes.x"),
                 "{verb}"
             );
         }
