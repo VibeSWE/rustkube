@@ -148,6 +148,7 @@ members = [
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-model",
+    "crates/rk-netpol",
     "crates/rk-proxy-nft",
     "crates/rk-proxy-ebpf",
     "crates/rk-proxy",
@@ -244,6 +245,7 @@ default-members = [
     "crates/xtask",
     "crates/rk-cni",
     "crates/rk-proxy-model",
+    "crates/rk-netpol",
     "crates/rk-proxy-nft",
     "crates/rk-proxy-ebpf",
     "crates/rk-proxy",
@@ -334,6 +336,7 @@ rk-event-record = { path = "crates/rk-event-record" }
 rk-scheduler = { path = "crates/rk-scheduler" }
 rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rk-proxy-model = { path = "crates/rk-proxy-model" }
+rk-netpol = { path = "crates/rk-netpol" }
 rk-proxy-nft = { path = "crates/rk-proxy-nft" }
 rk-proxy-ebpf = { path = "crates/rk-proxy-ebpf" }
 rk-proxy = { path = "crates/rk-proxy" }

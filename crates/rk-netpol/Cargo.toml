@@ -1,0 +1,16 @@
+[package]
+name = "rk-netpol"
+description = "Tier-1 pure, zero-I/O, zero-async NetworkPolicy compiler: policies + pods + namespaces -> per-pod allow rules, with a reference verdict oracle."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rk-api-core.workspace = true
+rk-api-meta.workspace = true
+rk-api-networking.workspace = true
+
+[lints]
+workspace = true
