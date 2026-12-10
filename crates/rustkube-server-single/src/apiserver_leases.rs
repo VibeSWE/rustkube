@@ -113,6 +113,7 @@ pub(crate) struct Backends {
 
 impl Backends {
     /// Every published address, sorted.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn ips(&self) -> Vec<Ipv4Addr> {
         let mut ips: Vec<Ipv4Addr> = self
