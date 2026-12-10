@@ -96,4 +96,4 @@ pub use oidc::{
     Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument,
     validate_jwks_uri, validate_service_account_issuer,
 };
-pub use x509::{CaBundle, X509Authenticator, X509ConnCache};
+pub use x509::{CaBundle, MemoLookup, X509Authenticator, X509ConnCache};
