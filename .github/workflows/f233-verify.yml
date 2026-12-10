@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f233", sha: dd7708bcb50e784755e94ecda6524c2f2ec49ce0, crates: "rustkube-server-single" }
+          - { id: "f233", sha: eedcfeacd10568577d40dc5086d0d825b12e6698, crates: "rustkube-server-single" }
     steps:
       - name: Free runner disk
         run: |
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f233", sha: 71e570eacab415f3b4f4d7115fd703dbe51d17ac, pkgs: "rustkube-server-single", filter: "test(/a_failed_conflict_event_is_retried_on_the_next_pass|a_foreign_main_slice_is_kept_and_reported/)" }
+          - { id: "f233", sha: 301c6ff7869347d74aa58eca3e3178d35ea7d1d3, pkgs: "rustkube-server-single", filter: "test(/a_failed_conflict_event_(is|refresh_is)_retried_on_the_next_pass|a_foreign_main_slice_is_kept_and_reported/)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
