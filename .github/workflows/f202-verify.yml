@@ -62,7 +62,7 @@ jobs:
       - name: Fix commit - 300 runs at -P8 with 8 busy loops
         shell: bash {0}
         run: |
-          BIN=$(cargo test --locked -p rk-controller-manager --test suite --no-run 2>&1 | grep -o 'target/debug/deps/suite-[0-9a-f]*' | tail -1)
+          BIN=$(cargo test --locked -p rk-controller-manager --test suite --no-run --message-format=json 2>/dev/null | jq -r 'select(.reason=="compiler-artifact" and .target.name=="suite" and .executable!=null) | .executable' | tail -1)
           for i in $(seq 1 8); do (while :; do :; done) & done
           run() { "$BIN" "$T" --exact > "o-$1.log" 2>&1 && rm -f "o-$1.log" || echo "FAIL $1 $(grep -a 'condition violated\|panicked' o-$1.log | tail -1)"; }
           export -f run; export BIN
