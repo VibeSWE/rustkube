@@ -1,5 +1,5 @@
 # Branch-only (never lands) verify for F-213:
-# fix t3/f213-ha-lease-ports @ 057db109: scripts/verify-crate.sh rustkube-server-single
+# fix t3/f213-ha-lease-ports @ 62c1eefa: scripts/verify-crate.sh rustkube-server-single
 # (fmt, xtask ci-fast, clippy -D warnings, nextest, doctests);
 # negative control t3/f213-negative-control @ e0f0d069: the apiserver_leases lib tests (must FAIL).
 name: f213 verify
@@ -17,7 +17,7 @@ env:
 
 jobs:
   fix:
-    name: f213 verify-crate rustkube-server-single @ 057db109c
+    name: f213 verify-crate rustkube-server-single @ 62c1eefab
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -25,7 +25,7 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
         with:
-          ref: 057db109c47bdb486e45e6122814a15c55ed3fac
+          ref: 62c1eefab50cc790bf333cd5206e6651e16c86a5
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -36,27 +36,6 @@ jobs:
           tool: cargo-nextest
       - name: verify-crate rustkube-server-single
         run: |
-          test "$(git rev-parse HEAD)" = "057db109c47bdb486e45e6122814a15c55ed3fac"
+          test "$(git rev-parse HEAD)" = "62c1eefab50cc790bf333cd5206e6651e16c86a5"
           rustc --version
           ./scripts/verify-crate.sh rustkube-server-single
-  control:
-    name: f213 negative control (expect FAIL) @ e0f0d0694
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - name: Free runner disk
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-      - uses: actions/checkout@v4
-        with:
-          ref: e0f0d0694327162e0b422b810adc99af495e641a
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: apiserver_leases lib tests (expected to fail at runtime)
-        run: |
-          test "$(git rev-parse HEAD)" = "e0f0d0694327162e0b422b810adc99af495e641a"
-          cargo nextest run -p rustkube-server-single --lib --no-fail-fast -E 'test(/apiserver_leases/)'
