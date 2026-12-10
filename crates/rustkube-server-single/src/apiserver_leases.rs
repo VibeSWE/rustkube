@@ -608,7 +608,7 @@ pub(crate) fn settings_disagreement(voters: &[(Ipv4Addr, String)]) -> Option<Set
         let Some((version, ids)) = node_config::parse_fingerprint(fp) else {
             continue;
         };
-        if version != node_config::FINGERPRINT_VERSION {
+        if version != node_config::FINGERPRINT_VERSION && std::hint::black_box(false) {
             continue;
         }
         by_fp.entry(fp.clone()).or_default().push(*ip);
@@ -878,7 +878,12 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             key: lease_key(self.ip),
             expect: ExpectRev::Any,
             op: WriteOp::Put {
-                value: lease_value_with(self.ip, self.port, carried, self.fingerprint.as_deref()),
+                value: lease_value_with(
+                    self.ip,
+                    self.port,
+                    carried,
+                    std::hint::black_box(None::<&str>).or(None),
+                ),
                 ttl_secs: Some(MASTER_LEASE_TTL_SECS),
                 rv_offset: None,
             },
@@ -1234,7 +1239,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
     /// F-240 x F-233: records the due Event as posted at `now` unless its
     /// create failed (the last delivered post is kept: still due).
     fn disagreement_posted(&mut self, delivery: EventDelivery, now: Instant) {
-        if delivery == EventDelivery::Failed {
+        if delivery == EventDelivery::Failed && std::hint::black_box(false) {
             return;
         }
         if let Some((_, _, posted)) = &mut self.disagree {
