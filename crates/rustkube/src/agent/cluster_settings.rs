@@ -204,11 +204,14 @@ pub const fn overlay_check(cfg: &AgentConfig, managed: bool) -> bool {
 
 /// Takes the published backend / VNI / port for every one of them not
 /// given; returns a warning when an explicit `--pod-network-backend`
-/// differs (kept: `auto` beside `vxlan` is valid).
+/// differs (kept: `auto` beside `vxlan` is valid), or when an explicit
+/// `--vxlan-vni` / `--vxlan-port` differs from a host-gw control plane's
+/// (unused there: kept).
 ///
 /// # Errors
-/// An overlay node whose `--vxlan-vni` / `--vxlan-port` differs from the
-/// control plane's: its VXLAN packets would be dropped by every other node.
+/// An overlay node whose `--vxlan-vni` / `--vxlan-port` differs from an
+/// overlay control plane's: its VXLAN packets would be dropped by every
+/// node that took the cluster's.
 pub fn apply_overlay(
     cfg: &mut AgentConfig,
     published: Option<PublishedOverlay>,
@@ -234,16 +237,26 @@ pub fn apply_overlay(
     if !given.port {
         o.vxlan.port = p.port;
     }
-    if o.backend.uses_overlay() && (o.vxlan.vni, o.vxlan.port) != (p.vni, p.port) {
-        return Err(format!(
-            "--vxlan-vni {} / --vxlan-port {} differ from the control plane's VXLAN VNI {} / UDP \
-             port {} ({NAMESPACE}/{NAME}): VXLAN packets between this node and the others would \
-             be dropped; omit --vxlan-vni / --vxlan-port to use the cluster's, or give every node \
+    if !o.backend.uses_overlay() || (o.vxlan.vni, o.vxlan.port) == (p.vni, p.port) {
+        return Ok(warning);
+    }
+    // D 2/7: a host-gw control plane publishes VXLAN values it never uses;
+    // its workers' explicit ones are the only identity in play.
+    if !p.backend.uses_overlay() {
+        return Ok(Some(format!(
+            "--vxlan-vni {} / --vxlan-port {} differ from the host-gw control plane's unused VNI \
+             {} / UDP port {} ({NAMESPACE}/{NAME}); kept: give every node that runs the overlay \
              the same values",
             o.vxlan.vni, o.vxlan.port, p.vni, p.port
-        ));
+        )));
     }
-    Ok(warning)
+    Err(format!(
+        "--vxlan-vni {} / --vxlan-port {} differ from the control plane's VXLAN VNI {} / UDP port \
+         {} ({NAMESPACE}/{NAME}): VXLAN packets between this node and the others would be \
+         dropped; omit --vxlan-vni / --vxlan-port to use the cluster's, or give every node, the \
+         control plane included, the same values",
+        o.vxlan.vni, o.vxlan.port, p.vni, p.port
+    ))
 }
 
 /// Reads the published settings, waiting up to `wait` for them to appear.
@@ -531,9 +544,31 @@ mod tests {
         let gw = published_overlay("host-gw", "1", "8472");
         let mut cfg = parse(&["--vxlan-port", "8473"]);
         assert_eq!(apply_overlay(&mut cfg, gw.overlay), Ok(None));
-        // ... unless it asks for the overlay itself.
+    }
+
+    /// D 2/7: a host-gw control plane's VNI / port are unused defaults; an
+    /// overlay worker's explicit ones are kept with a warning, never refused.
+    #[test]
+    fn explicit_vxlan_flags_beside_a_host_gw_control_plane_are_kept_with_a_warning() {
+        use rustkube_server_single::pod_overlay::PodNetworkBackend;
+        let gw = published_overlay("host-gw", "1", "8472");
+        for backend in ["auto", "vxlan"] {
+            let mut cfg = parse(&["--pod-network-backend", backend, "--vxlan-port", "8473"]);
+            let w = apply_overlay(&mut cfg, gw.overlay)
+                .unwrap_or_else(|e| panic!("{backend}: refused: {e}"))
+                .unwrap_or_else(|| panic!("{backend}: no warning"));
+            assert!(w.contains("unused") && w.contains("8473"), "{w}");
+            assert_ne!(cfg.pod_overlay.backend, PodNetworkBackend::HostGw);
+            assert_eq!(
+                (cfg.pod_overlay.vxlan.vni, cfg.pod_overlay.vxlan.port),
+                (1, 8473)
+            );
+        }
+        // An overlay control plane still refuses the same flags.
+        let p = published_overlay("auto", "1", "8472");
         let mut cfg = parse(&["--pod-network-backend", "auto", "--vxlan-port", "8473"]);
-        assert!(apply_overlay(&mut cfg, gw.overlay).is_err());
+        let e = apply_overlay(&mut cfg, p.overlay).expect_err("mismatch");
+        assert!(e.contains("the control plane included"), "{e}");
     }
 
     #[test]
