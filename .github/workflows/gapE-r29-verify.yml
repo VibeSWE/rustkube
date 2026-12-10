@@ -1,18 +1,18 @@
-# Branch-only (never lands) verify for the gap-worker-E heads (overlay r3h: r3 slices 11-14 + the R8 pin stacked on F-209 r5 656b1408, plus the DO-NOT-LAND control of slice 12): scripts/verify-crate.sh
+# Branch-only (never lands) verify for the gap-worker-E heads (overlay r3i: r3 slices 10-14 stacked on F-209 r5 656b1408; the DO-NOT-LAND controls of slices 9+10 and 12 run nextest only, expected red): scripts/verify-crate.sh
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r28 verify
+name: gapE r29 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r28
+      - t3/gapE-gha-verify-r29
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r28-verify-${{ github.ref }}
+  group: gapE-r29-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,11 +29,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "r3-11", sha: 8e5ea7c56d94335057072da9db84ed7dcdc11a5b, crates: "rustkube-server-single" }
-          - { id: "r3-12", sha: b3b397fa745d876139c5e628c3c6c785484c12c2, crates: "rustkube-server-single" }
-          - { id: "r3-13", sha: 2b16a93e5f797308ddd55e45e2f1dcf562b2bbc5, crates: "rustkube" }
-          - { id: "r3-14", sha: f0db30c5d9de054a670bd96dc406851be9c55963, crates: "rustkube-server-single rustkube" }
-          - { id: "ctl2-ss", sha: a546c56396e7b1a374a5445fb124d2d3cc2f3d0e, crates: "rustkube-server-single" }
+          - { id: "r3-10", sha: ac0ceafac3cf39eee07075cca4a97b365b5b0697, crates: "rustkube-server-single rustkube" }
+          - { id: "r3-11", sha: 135749e9109d4d4476a074a6b6e6b40b6dffb9e6, crates: "rustkube-server-single" }
+          - { id: "r3-12", sha: 24dac69261236ab11cc04be774606736903dcd22, crates: "rustkube-server-single" }
+          - { id: "r3-13", sha: 690137c5ec1b7c8c7dfcf7362af0513d4bf7f3d3, crates: "rustkube" }
+          - { id: "r3-14", sha: 17f904ff362e4d9113d40effefd0a33563cd097d, crates: "rustkube-server-single rustkube" }
+          - { id: "ctl-ss", sha: ce0e47f1ded05be47d2bc45ad362b905dbb27648, crates: "rustkube-server-single", tests_only: true }
+          - { id: "ctl-rk", sha: ce0e47f1ded05be47d2bc45ad362b905dbb27648, crates: "rustkube", tests_only: true }
+          - { id: "ctl2-ss", sha: f1f47b608d90716fbec2c75330a08fa5ded78851, crates: "rustkube-server-single", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
@@ -63,6 +66,7 @@ jobs:
           tool: cargo-nextest
 
       - name: verify-crate.sh
+        if: ${{ !matrix.tests_only }}
         env:
           CRATES: ${{ matrix.crates }}
         run: |
@@ -71,3 +75,13 @@ jobs:
           rustc --version
           # shellcheck disable=SC2086
           ./scripts/verify-crate.sh $CRATES
+
+      - name: nextest only (DO-NOT-LAND control, expected red)
+        if: ${{ matrix.tests_only }}
+        env:
+          CRATES: ${{ matrix.crates }}
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          # shellcheck disable=SC2086
+          cargo nextest run --locked --no-fail-fast $(printf -- '-p %s ' $CRATES)
