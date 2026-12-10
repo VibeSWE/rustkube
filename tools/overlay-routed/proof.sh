@@ -48,7 +48,8 @@ k() { "$KIT/kubectl" --kubeconfig "$KIT/admin.kubeconfig" --request-timeout=20s 
 step() { echo; echo "=== $(date -u +%T) $*"; }
 check() { local n=$1 r=$2; shift 2; echo "CHECK $n $r $*" | tee -a "$REPORT"; [ "$r" = PASS ] || FAILS=$((FAILS + 1)); }
 pass_if() { local n=$1 d=$2; shift 2; if "$@"; then check "$n" PASS "$d"; else check "$n" FAIL "$d"; fi; }
-waitfor() { local t=$1 i; shift; for ((i = 0; i < t; i += 2)); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
+# Wall-clock bound: a slow call (a proxy dial timing out) must not stretch it (r7 ctl-tip: 60 s took 65 min).
+waitfor() { local end=$((SECONDS + $1)); shift; while :; do "$@" >/dev/null 2>&1 && return 0; [ "$SECONDS" -ge "$end" ] && return 1; sleep 2; done; }
 finish() {
   step "collect logs"
   mkdir -p "$KIT/logs"
