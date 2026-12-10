@@ -36,7 +36,9 @@
 pub mod applier;
 pub mod render;
 
-pub use applier::{NETPOL_OWNER_PREFIX, NetpolApplier, SyncReport};
+pub use applier::{
+    ERRNO_EMSGSIZE, NETPOL_OWNER_PREFIX, NetpolApplier, SyncReport, is_cutover_too_large,
+};
 pub use render::{
     CHAIN_FORWARD, MAP_EGRESS, MAP_INGRESS, NETPOL_TABLE, Rendered, SET_KNOWN, render,
 };

@@ -212,6 +212,16 @@ impl<S: KvStore + 'static> KubeletInstance<S>
 where
     S::Watch: 'static,
 {
+    /// The kubelet's node health inputs.
+    fn health(&self) -> &Arc<rk_kubelet::node::NodeHealth> {
+        match self {
+            Self::Rt(k) => k.health(),
+            Self::Fake(k, _) => k.health(),
+            #[cfg(feature = "cri")]
+            Self::Cri(k) => k.health(),
+        }
+    }
+
     async fn start(&self) -> Result<(), ServerError> {
         match self {
             Self::Rt(k) => Box::pin(k.start())
@@ -1703,6 +1713,7 @@ where
                     return Err(e);
                 }
             };
+            addons.report_netpol_degraded(&config.node_name, kubelet.health());
             let kubelet_start_res = tokio::select! {
                 () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
                 res = Box::pin(kubelet.start()) => res,
@@ -3550,6 +3561,7 @@ where
         pipeline.mark_ready();
         return (tasks, addons);
     };
+    addons.report_netpol_degraded(&config.node_name, kubelet.health());
     let mut backoff = DEGRADED_RETRY_INITIAL;
     let mut logged_kubelet_err = false;
     loop {

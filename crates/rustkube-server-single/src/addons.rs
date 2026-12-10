@@ -111,6 +111,21 @@ where
         }
     }
 
+    /// Reports the NetworkPolicy controller's degraded state (F-191) on the
+    /// in-process kubelet's `NetworkPolicyDegraded` node condition.
+    pub(crate) fn report_netpol_degraded(
+        &self,
+        node: &str,
+        health: &std::sync::Arc<rk_kubelet::node::NodeHealth>,
+    ) {
+        #[cfg(target_os = "linux")]
+        if let Some(np) = &self.netpol {
+            np.report_degraded(node, health);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (node, health);
+    }
+
     /// Live liveness flags for the running controller-manager tasks (core
     /// controller manager, storage-protection and volume controllers).
     pub(crate) fn controller_liveness(&self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {

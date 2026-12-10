@@ -21,6 +21,7 @@
 
 mod drain;
 mod endpoint;
+mod netpol_degraded;
 mod netpol_mode;
 mod proxy_restart;
 

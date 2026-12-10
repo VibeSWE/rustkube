@@ -10,20 +10,27 @@
 //! * `off`: a table left by an earlier native run on this node is removed,
 //!   so its fail-closed gate cannot keep dropping new pods; nothing else runs.
 //!
+//! A failing sync (e.g. a cutover over the netlink datagram limit, F-191)
+//! keeps the previous generation enforcing and is retried; while it lasts
+//! the node reports `NetworkPolicyDegraded=True` ([`follow_degraded`]).
+//!
 //! A warning is logged when a NetworkPolicy-enforcing CNI (Cilium, Calico)
 //! is detected, so operators can pick `off`.
 
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::Arc;
 
 use rk_client_api::RkClient;
 use rk_informer::{SharedInformerFactory, ShutdownController};
+use rk_kubelet::node::NodeHealth;
 use rk_proxy::bridge_nf::{self, BRIDGE_NF_FIX, BridgeNfOutcome, SysBridgeHost};
 use rk_proxy::netpol::detect_enforcing_cni;
 use rk_proxy::rk_netpol::Cidr;
 use rk_proxy::rk_netpol_nft::{NETPOL_OWNER_PREFIX, NETPOL_TABLE, NetpolApplier};
 use rk_proxy::rk_proxy_nft::{NetlinkNftBackend, TableOwnership};
 use rk_proxy::{NetpolController, NetpolControllerConfig, NetworkPolicyMode};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::ServerConfig;
@@ -34,7 +41,54 @@ use crate::log;
 pub(crate) struct NetpolRuntime {
     stop: ShutdownController,
     task: JoinHandle<Result<(), rk_proxy::ProxyError>>,
+    degraded: watch::Receiver<Option<String>>,
     _ownership: TableOwnership,
+}
+
+impl NetpolRuntime {
+    /// Reports this controller's degraded state on the kubelet's node
+    /// conditions ([`follow_degraded`]) until the controller exits.
+    pub(crate) fn report_degraded(&self, node: &str, health: &Arc<NodeHealth>) {
+        drop(follow_degraded(node, self.degraded.clone(), health));
+    }
+}
+
+/// Spawns a task mirroring a NetworkPolicy controller's degraded watch
+/// ([`rk_proxy::NetpolHandle::degraded_watch`]) into `health`
+/// (`NetworkPolicyDegraded`) and logging every reason change, until the
+/// controller drops its sender (F-191: a failing sync is otherwise only a
+/// metric). The last state stays reported after the controller exits.
+pub fn follow_degraded(
+    node: &str,
+    mut rx: watch::Receiver<Option<String>>,
+    health: &Arc<NodeHealth>,
+) -> JoinHandle<()> {
+    let node = log::quote_value(node);
+    let health = Arc::clone(health);
+    tokio::spawn(async move {
+        let mut was_degraded = false;
+        loop {
+            let why = rx.borrow_and_update().clone();
+            health.set_netpol_degraded(why.is_some());
+            match &why {
+                Some(why) => log::error(
+                    "netpol",
+                    "degraded",
+                    format!(
+                        "node={node} reason={} impact={}",
+                        log::quote_value(why),
+                        log::quote_value("the previous policy generation stays enforced")
+                    ),
+                ),
+                None if was_degraded => log::info("netpol", "recovered", format!("node={node}")),
+                None => {}
+            }
+            was_degraded = why.is_some();
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 /// This node's owner marker: stable across restarts (so a restarted agent
@@ -170,6 +224,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
         .with_metrics(rk_metrics::global().proxy())
         .with_precondition_failure(bridge.failure().is_some());
     let handle = ctl.handle();
+    let degraded = handle.degraded_watch();
     let stop = ShutdownController::new();
     let sig = stop.signal();
     let client = client.clone();
@@ -180,6 +235,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
     let rt = NetpolRuntime {
         stop,
         task,
+        degraded,
         _ownership: ownership,
     };
     tokio::select! {
@@ -243,5 +299,38 @@ mod tests {
         assert!(a.starts_with(NETPOL_OWNER_PREFIX.as_bytes()));
         let fake = rk_proxy::rk_proxy_nft::FakeNftBackend::new();
         assert!(NetpolApplier::new(fake, netpol_owner_marker(&"n".repeat(500))).is_ok());
+    }
+
+    /// F-191: the node condition follows the controller's degraded watch
+    /// both ways, and the bridge ends with the controller.
+    #[tokio::test]
+    async fn node_health_follows_the_degraded_watch() {
+        let health = Arc::new(NodeHealth::default());
+        let (tx, rx) = watch::channel(None);
+        let task = follow_degraded("n", rx, &health);
+        let wait = |want: bool| {
+            let health = Arc::clone(&health);
+            async move {
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while health.snapshot().netpol_degraded != want {
+                        health.changed().await;
+                    }
+                })
+                .await
+                .expect("health follows the watch");
+            }
+        };
+        tx.send_replace(Some("cutover too large".to_owned()));
+        wait(true).await;
+        tx.send_replace(None);
+        wait(false).await;
+        tx.send_replace(Some("again".to_owned()));
+        wait(true).await;
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("bridge ends with the controller")
+            .expect("join");
+        assert!(health.snapshot().netpol_degraded, "last state kept");
     }
 }
