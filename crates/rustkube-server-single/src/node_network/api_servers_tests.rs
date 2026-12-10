@@ -178,6 +178,55 @@ fn a_voter_is_an_overlay_peer_only_once_it_routes_back_to_this_node() {
     assert_eq!(plan_api_servers(&vx, &listed, &peers, &rt, UP).0.len(), 1);
 }
 
+/// F-258 (RC8-02): a voter whose routed-peer list overflowed the published
+/// annotation (or every voter, when the value is the marker alone) is never
+/// read as an older voter: its return path is unconfirmed, so it stays on
+/// the underlay without a problem, while a voter that fit and lists this
+/// node is an overlay peer.
+#[test]
+fn an_overflowed_voter_list_keeps_that_voter_on_the_underlay() {
+    let rt = host();
+    let peers = [node("w1", "192.0.2.10")];
+    let vx = cfg("w1", PodNetworkBackend::Vxlan, None);
+    let me = ip("192.0.2.10");
+    let addrs = ["198.51.100.3", "198.51.100.4", "198.51.100.5"];
+    let with_peers = |value: &str| {
+        let mut ep = annotated(
+            &addrs,
+            "198.51.100.3=1:8472,198.51.100.4=1:8472,198.51.100.5=1:8472",
+        );
+        if let Some(a) = ep.metadata.annotations.as_mut() {
+            a.insert(
+                crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS.to_owned(),
+                value.to_owned(),
+            );
+        }
+        ep
+    };
+    let ep = with_peers("198.51.100.3=192.0.2.10,198.51.100.4=*,198.51.100.5=*");
+    let got = published_api_servers_for(&ep, Some(me));
+    let back: Vec<RoutesBack> = got.iter().map(|s| s.routes_back).collect();
+    assert_eq!(
+        back,
+        [
+            RoutesBack::Yes,
+            RoutesBack::Unconfirmed,
+            RoutesBack::Unconfirmed
+        ]
+    );
+    let (entries, problems) = plan_api_servers(&vx, &got, &peers, &rt, UP);
+    let to: Vec<Ipv4Addr> = entries.iter().map(|e| e.node_ip).collect();
+    assert_eq!(to, [ip("198.51.100.3")], "overflowed voters planned");
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let all = published_api_servers_for(&with_peers("*"), Some(me));
+    assert!(
+        all.iter().all(|s| s.routes_back == RoutesBack::Unconfirmed),
+        "{all:?}"
+    );
+    assert!(plan_api_servers(&vx, &all, &peers, &rt, UP).0.is_empty());
+}
+
 #[test]
 fn workers_take_api_servers_without_a_node_as_overlay_peers() {
     let rt = host();
