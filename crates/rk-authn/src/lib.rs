@@ -89,8 +89,8 @@ pub use kubeconfig::{
     DEFAULT_CONTEXT_NAME,
 };
 pub use legacy::{
-    LEGACY_ISSUER, LEGACY_TOKEN_INVALID_SINCE_LABEL, SECRET_TYPE_SERVICE_ACCOUNT_TOKEN,
-    legacy_token_invalidated,
+    LEGACY_ISSUER, LEGACY_TOKEN_INVALID_SINCE_LABEL, LEGACY_TOKEN_LAST_USED_LABEL,
+    SECRET_TYPE_SERVICE_ACCOUNT_TOKEN, legacy_token_invalidated,
 };
 pub use oidc::{
     Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument,

@@ -1147,6 +1147,12 @@ impl SignatureVerifiedToken {
     pub fn kubernetes_claims(&self) -> &KubernetesClaims {
         &self.claims.kubernetes
     }
+
+    /// `true` for a legacy Secret-based token ([`crate::legacy`]).
+    #[must_use]
+    pub fn is_legacy(&self) -> bool {
+        self.legacy_token_sha256.is_some()
+    }
 }
 
 #[derive(Serialize, Deserialize)]

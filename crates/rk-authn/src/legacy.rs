@@ -22,8 +22,10 @@
 //!
 //! The presented token itself is never stored in
 //! [`SignatureVerifiedToken`]: only its SHA-256 digest is (it is `Debug`).
-//! Last-used tracking (`kubernetes.io/legacy-token-last-used`) is not
-//! implemented.
+//! Last-used tracking ([`LEGACY_TOKEN_LAST_USED_LABEL`]) and the legacy
+//! token audit annotations need a write and the request's audit record, so
+//! the API server does them after this check (upstream
+//! `patchSecretWithLastUsedDate`).
 
 use std::collections::BTreeMap;
 
@@ -46,6 +48,9 @@ pub const SECRET_TYPE_SERVICE_ACCOUNT_TOKEN: &str = "kubernetes.io/service-accou
 /// Label marking a legacy token Secret invalid (upstream
 /// `LegacyTokenInvalidatedLabelKey`).
 pub const LEGACY_TOKEN_INVALID_SINCE_LABEL: &str = "kubernetes.io/legacy-token-invalid-since";
+/// Label recording the UTC date (`YYYY-MM-DD`) a legacy token was last
+/// used (upstream `LastUsedLabelKey`); the API server maintains it.
+pub const LEGACY_TOKEN_LAST_USED_LABEL: &str = "kubernetes.io/legacy-token-last-used";
 
 /// `true` when a token Secret's `labels` mark its legacy token invalid:
 /// upstream `legacy.go:154` (`invalidSince != ""`) — only a NONEMPTY
@@ -328,6 +333,7 @@ mod tests {
             .verify_signed_claims(&token, &[], &FixedClock::new(1_000))
             .unwrap();
         assert!(!format!("{v:?}").contains(&token));
+        assert!(v.is_legacy());
     }
 
     /// Upstream `legacy.go:154`: absent, empty and dated invalid-since
