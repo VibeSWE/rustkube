@@ -1,0 +1,61 @@
+# F-196 verify (branch-only, never lands). HEAD~2 = repro test, HEAD~1 = fix.
+# Negative control: the repro test fails on the repro commit by its assertion.
+# On the fix: fmt, xtask lints (rk-metrics is a hot crate), clippy for rk-metrics
+# and rustkube-server-single, all rk-metrics tests (timed), and the cap-hook WARN
+# in the server log path compiles.
+name: F-196 verify
+on:
+  push:
+    branches: ["t3/a2-f196-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f196-verify
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Negative control - repro fails before the fix
+        run: |
+          set -euo pipefail
+          git checkout -q HEAD~2
+          cargo test --locked -p rk-metrics --test alloc -- f196_ 2>&1 | tee repro.txt || true
+          grep -F 'f196_apiserver_records_request_series_past_512 ... FAILED' repro.txt
+          grep -F 'series 513+ must be recorded' repro.txt
+          git checkout -q -
+      - name: Fix commit - fmt + xtask + clippy
+        run: |
+          set -euo pipefail
+          git checkout -q HEAD~1
+          cargo fmt -p rk-metrics -p rustkube-server-single -- --check
+          cargo xtask doc-lint
+          cargo xtask dep-lint
+          cargo xtask perf-lint
+          cargo clippy --locked -p rk-metrics -p rustkube-server-single --no-deps --all-targets -- -D warnings
+      - name: Fix commit - all rk-metrics tests (debug, timed) + release alloc test
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p rk-metrics --retries 0 --no-fail-fast
+          cargo test --locked -p rk-metrics --test alloc -- f196_ --nocapture
+          cargo test --locked --release -p rk-metrics --test alloc -- f196_
