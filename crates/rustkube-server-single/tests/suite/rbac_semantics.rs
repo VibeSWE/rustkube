@@ -3,6 +3,38 @@
 
 use super::*;
 
+/// Env var marking the child process [`isolated_parent`] spawns.
+const ISOLATED_CHILD_ENV: &str = "RK_RBAC_SEM_ISOLATED_CHILD";
+
+/// F-195: re-runs test `name` in a fresh process of this test binary and
+/// returns `true` in the parent once it passed (the caller then returns);
+/// returns `false` in that child, which runs the body. The `/metrics` reset
+/// checks need the process-global `rk_metrics::global()` registry to
+/// themselves: under a one-process `cargo test` of the whole suite the other
+/// in-process servers fill `apiserver_request_total` to its 512-series cap and
+/// the probe's new series is dropped (`series=512`, `dropped=630` in GHA
+/// 48468842244), so its count reads 0.
+fn isolated_parent(name: &str) -> bool {
+    if std::env::var_os(ISOLATED_CHILD_ENV).is_some() {
+        return false;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .env(ISOLATED_CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "isolated run of {name} failed ({:?}):\n{stdout}\n{stderr}",
+        out.status
+    );
+    true
+}
+
 /// RB3 + RB4 shipped-server regression: verifies invalid `roleRef` returns 422
 /// Invalid, non-admin binding a missing Role returns 404 NotFound, and KEP-5284
 /// ConstrainedImpersonation (`impersonate:user-info` + `impersonate-on:user-info:list`)
@@ -11,6 +43,9 @@ use super::*;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn rb3_and_rb4_shipped_server_rbac_semantics() {
+    if isolated_parent("rbac_semantics::rb3_and_rb4_shipped_server_rbac_semantics") {
+        return;
+    }
     let dir = TempDir::new().unwrap();
     let audit_log_path = dir.path().join("audit.jsonl");
     let mut cfg = durable_cfg(dir.path(), "rbac-sem-node");
