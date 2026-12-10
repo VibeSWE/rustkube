@@ -167,7 +167,7 @@ def audit_line(seq: int, user: str, verb: str, group: str, resource: str, ns: st
     rec: dict[str, Any] = {
         "seq": seq, "timestampUnixMs": 1765000000000 + seq, "user": {"username": user, "groups": sa_groups(user)}, "verb": verb,
         "resourceRequest": True, "apiGroup": group, "resource": resource, "subresource": "", "namespace": ns, "name": "", "path": "",
-        "decision": decision, "statusCode": code, "durationUs": 900, "reason": "", "annotations": {},
+        "decision": decision, "statusCode": code, "responseStatus": {"code": code}, "durationUs": 900, "reason": "", "annotations": {},
     }
     if review is not None:
         rec["accessReview"] = copy.deepcopy(review)
@@ -400,6 +400,7 @@ class FakeCluster(FakeView):
             "path": "",
             "decision": decision,
             "statusCode": code,
+            "responseStatus": {"code": code} if decision == "allow" else {"code": code, "message": "denied by RBAC"},
             "durationUs": 1200,
             "reason": "" if decision == "allow" else "denied by RBAC",
             # `audit.rs` always emits the admission/policy annotations map.
@@ -2109,9 +2110,13 @@ class TestR4P1Blockers(unittest.TestCase):
 
         line = json_block("pub fn to_json_line(&self)")
         self.assertEqual(top_keys(line), set(h.AUDIT_RECORD_KEYS))
-        self.assertIn('"user": {\n                "username": self.username,\n                "groups": self.groups,\n            },', line)
+        body = src[src.index("pub fn to_json_line(&self)") :]
+        body = body[: body.index("\n    }\n}")]
+        inserted = lambda var: set(re.findall(r'\b' + var + r'\.insert\(\s*"([A-Za-z]+)"\.to_owned\(\)', body))
+        self.assertEqual(inserted("obj"), set(h.AUDIT_OPTIONAL_KEYS))
+        self.assertEqual(inserted("user_obj"), set(h.AUDIT_USER_KEYS | h.AUDIT_USER_OPTIONAL_KEYS))
+        self.assertEqual(inserted("response_status"), {"code"} | set(h.AUDIT_RESPONSE_STATUS_OPTIONAL_KEYS))
         self.assertIn('obj.insert("accessReview".to_owned(), review.to_json());', src)
-        self.assertEqual(set(h.AUDIT_OPTIONAL_KEYS), {"accessReview"})
         self.assertEqual(top_keys(json_block("fn to_json(&self) -> serde_json::Value")), set(h.AUDIT_ACCESS_REVIEW_KEYS))
         self.assertEqual(set(re.findall(r'Self::\w+ => "([a-z_]+)"', src[src.index("pub const fn as_str") :][:400])), set(h.AUDIT_DECISIONS))
         # Every record the fake server audits is in exactly that schema.
@@ -2137,6 +2142,12 @@ class TestR4P1Blockers(unittest.TestCase):
             lambda r: r.__setitem__("decision", "Allow"),
             lambda r: r.__setitem__("seq", True),
             lambda r: r.__setitem__("user", {"username": SCOPED}),
+            lambda r: r["user"].__setitem__("uid", 7),
+            lambda r: r["user"].__setitem__("impersonated", "x"),
+            lambda r: r.pop("responseStatus"),
+            lambda r: r.__setitem__("responseStatus", {"code": 500}),
+            lambda r: r.__setitem__("responseStatus", {"code": 200, "reason": "x"}),
+            lambda r: r.__setitem__("apiVersion", 1),
             lambda r: r.__setitem__("accessReview", {**SCOPED_REVIEW, "extra": 1}),
             lambda r: r.__setitem__("accessReview", {**SCOPED_REVIEW, "allowed": "true"}),
         ):

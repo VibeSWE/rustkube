@@ -14,6 +14,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -1081,7 +1082,11 @@ class NReadsV3Test(unittest.TestCase):
         self.assertTrue(tmq.parse_args(base + ["--n-reads-v3"]).n_reads_v3)
 
     def test_pre_v3_rolling_upgrade_is_documented_unsupported(self) -> None:
-        doc = tmq.__doc__ or ""
+        # The module docstring, read from source: `PYTHONOPTIMIZE=2` strips `__doc__`
+        # (and `ast.parse` under -OO drops it too).
+        src = pathlib.Path(tmq.__file__).read_text(encoding="utf-8")
+        m = re.match(r'(?:#[^\n]*\n|\s)*"""(.*?)"""', src, re.DOTALL)
+        doc = m.group(1) if m else ""
         self.assertIn("--n-reads-v3", doc)
         self.assertIn("upgraded offline", doc)
 
