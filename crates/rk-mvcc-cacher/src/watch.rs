@@ -206,6 +206,22 @@ impl Default for WatchOptions {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only (F-165b), one-shot: run by a live fan-out once it admitted a
+    /// watcher's revision against the watch-buffer budget and *before* that
+    /// revision is queued (hub and slot locks held: must not take either).
+    pub(crate) static LIVE_ADMIT_HOOK: core::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn live_admit_hook() {
+    if let Some(f) = LIVE_ADMIT_HOOK.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Item {
     Delta(Arc<Delta>),
@@ -552,6 +568,8 @@ impl Registry {
                     overflowed += 1;
                     self.evict.push((*id, slot.clone()));
                 } else {
+                    #[cfg(test)]
+                    live_admit_hook();
                     st.push_back(Item::Delta(delta.clone()), &self.meter);
                 }
                 if let Some(w) = st.waker.take() {
@@ -630,6 +648,8 @@ impl Registry {
                 overflowed += 1;
                 self.evict.push((id, slot.clone()));
             } else {
+                #[cfg(test)]
+                live_admit_hook();
                 for &(_, delta_idx) in group {
                     if let Some(delta) = deltas.get(delta_idx) {
                         st.push_back(Item::Delta(delta.clone()), &self.meter);
@@ -920,6 +940,13 @@ impl MvccWatch {
             self.buf_bytes = self.buf_bytes.saturating_add(charge);
         }
         ok
+    }
+
+    /// Test-only (F-165b): the cursor-side reservation, as a cursor batch
+    /// takes it.
+    #[cfg(test)]
+    pub(crate) fn reserve_for_test(&mut self, charge: usize) -> bool {
+        self.reserve_buf(charge)
     }
 
     /// Budget bytes a new batch may take now (a hint; [`Self::reserve_buf`]
