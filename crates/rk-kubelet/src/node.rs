@@ -46,6 +46,12 @@ pub const NODE_CONDITIONS: [&str; 5] = [
     "Ready",
 ];
 
+/// Kubelet-owned condition reported only while the node's NetworkPolicy
+/// controller cannot program the current policy (F-191): `status=True`
+/// means the node keeps enforcing the PREVIOUS generation, so new policies
+/// and pod IPs are not applied yet. Absent when healthy.
+pub const NETWORK_POLICY_DEGRADED: &str = "NetworkPolicyDegraded";
+
 /// Live node health inputs (runtime / network readiness, pressure signals).
 /// Setters wake the status loop immediately on a transition.
 ///
@@ -60,6 +66,8 @@ pub struct NodeHealth {
     pid_pressure: AtomicBool,
     /// Graceful node shutdown in progress (KEP-2000): `Ready=False`.
     shutting_down: AtomicBool,
+    /// NetworkPolicy programming is failing (F-191).
+    netpol_degraded: AtomicBool,
     changed: Notify,
 }
 
@@ -72,6 +80,7 @@ impl Default for NodeHealth {
             disk_pressure: AtomicBool::new(false),
             pid_pressure: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
+            netpol_degraded: AtomicBool::new(false),
             changed: Notify::new(),
         }
     }
@@ -93,6 +102,8 @@ pub struct HealthSnapshot {
     /// A graceful node shutdown is in progress (`Ready=False`,
     /// "node is shutting down").
     pub shutting_down: bool,
+    /// NetworkPolicy programming is failing ([`NETWORK_POLICY_DEGRADED`]).
+    pub netpol_degraded: bool,
 }
 
 impl NodeHealth {
@@ -126,6 +137,10 @@ impl NodeHealth {
     pub fn set_shutting_down(&self, v: bool) {
         self.set(&self.shutting_down, v);
     }
+    /// NetworkPolicy programming failing (reports [`NETWORK_POLICY_DEGRADED`]).
+    pub fn set_netpol_degraded(&self, v: bool) {
+        self.set(&self.netpol_degraded, v);
+    }
 
     /// Snapshot.
     #[must_use]
@@ -137,6 +152,7 @@ impl NodeHealth {
             disk_pressure: self.disk_pressure.load(Ordering::SeqCst),
             pid_pressure: self.pid_pressure.load(Ordering::SeqCst),
             shutting_down: self.shutting_down.load(Ordering::SeqCst),
+            netpol_degraded: self.netpol_degraded.load(Ordering::SeqCst),
         }
     }
 
@@ -395,6 +411,15 @@ pub fn node_conditions(
     };
     let t = to_time(now);
     let mut out = vec![mem, disk, pid, net, ready];
+    if h.netpol_degraded {
+        out.push(cond(
+            NETWORK_POLICY_DEGRADED,
+            true,
+            "NetworkPolicySyncFailing",
+            "NetworkPolicy programming is failing; the node keeps enforcing the previous \
+             policy generation (see the node agent log and rk_netpol_sync_degraded)",
+        ));
+    }
     for c in &mut out {
         c.last_heartbeat_time = t;
         c.last_transition_time = old
@@ -669,7 +694,7 @@ pub fn merge_conditions(
         }
     }
     for c in old {
-        if !NODE_CONDITIONS.contains(&c.type_.as_str()) {
+        if !NODE_CONDITIONS.contains(&c.type_.as_str()) && c.type_ != NETWORK_POLICY_DEGRADED {
             out.push(c.clone());
         }
     }
@@ -723,6 +748,36 @@ mod tests {
             !NodeHealth::default().snapshot().runtime_ready,
             "unverified = not ready"
         );
+    }
+
+    #[test]
+    fn netpol_degraded_condition_is_reported_only_while_degraded() {
+        let now = SystemTime::UNIX_EPOCH;
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.set_netpol_degraded(true);
+        let degraded = merge_conditions(&[], h.snapshot(), now);
+        let c = degraded
+            .iter()
+            .find(|c| c.type_ == NETWORK_POLICY_DEGRADED)
+            .expect("degraded condition reported");
+        assert_eq!(
+            (c.status.as_str(), c.reason.as_str()),
+            ("True", "NetworkPolicySyncFailing")
+        );
+        let ready = degraded.iter().find(|c| c.type_ == "Ready").expect("ready");
+        assert_eq!(
+            ready.status, "True",
+            "a degraded policy sync keeps the node Ready"
+        );
+        h.set_netpol_degraded(false);
+        let healed = merge_conditions(&degraded, h.snapshot(), now);
+        assert!(
+            healed.iter().all(|c| c.type_ != NETWORK_POLICY_DEGRADED),
+            "the kubelet-owned condition is dropped, not kept as foreign: {healed:?}"
+        );
+        assert_eq!(healed.len(), NODE_CONDITIONS.len());
     }
 
     #[test]

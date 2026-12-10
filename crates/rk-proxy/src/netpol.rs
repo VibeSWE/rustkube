@@ -13,6 +13,10 @@
 //!   the agent has not programmed yet (new pods) unreachable meanwhile,
 //!   but only while at least one NetworkPolicy exists cluster-wide (with
 //!   none, nothing can be selected, so lag never blocks pod traffic).
+//! * **Degraded is visible** ([`NetpolHandle::degraded_watch`]): the reason
+//!   of a failed sync (e.g. a cutover over the netlink datagram limit, F-191:
+//!   retried, the previous generation keeps enforcing) or an unmet node
+//!   precondition, for the node's `NetworkPolicyDegraded` condition.
 //! * **Kernel drift**: every [`NetpolControllerConfig::resync_interval`]
 //!   the whole ruleset is reprogrammed as a new generation
 //!   ([`rk_netpol_nft::NetpolApplier::resync`]), so a known set flushed by
@@ -195,6 +199,7 @@ pub struct NetpolStatsSnapshot {
 #[derive(Clone)]
 pub struct NetpolHandle {
     synced: watch::Receiver<bool>,
+    degraded: watch::Receiver<Option<String>>,
     stats: Arc<Stats>,
 }
 
@@ -210,6 +215,13 @@ impl NetpolHandle {
     pub async fn wait_synced(&self) -> bool {
         let mut rx = self.synced.clone();
         rx.wait_for(|s| *s).await.is_ok()
+    }
+
+    /// Why enforcement is degraded (`None`: healthy), updated on every
+    /// transition and reason change.
+    #[must_use]
+    pub fn degraded_watch(&self) -> watch::Receiver<Option<String>> {
+        self.degraded.clone()
     }
 
     /// Current counters.
@@ -276,13 +288,25 @@ struct Written {
     isolated: usize,
 }
 
+/// Publishes `why` (`None`: healthy) when it changed.
+fn set_degraded(tx: &watch::Sender<Option<String>>, why: Option<String>) {
+    tx.send_if_modified(|d| {
+        let changed = *d != why;
+        *d = why;
+        changed
+    });
+}
+
 fn record_success(
     stats: &Stats,
     metrics: Option<&'static ProxyMetrics>,
-    precondition_failed: bool,
+    precondition: Option<&str>,
+    degraded: &watch::Sender<Option<String>>,
     w: &Written,
 ) {
+    let precondition_failed = precondition.is_some();
     stats.degraded.store(precondition_failed, Ordering::Relaxed);
+    set_degraded(degraded, precondition.map(str::to_owned));
     if let Some(m) = metrics {
         m.set_network_policy_degraded(precondition_failed);
         if w.changed {
@@ -345,9 +369,11 @@ pub struct NetpolController<B: NftBackend> {
     config: NetpolControllerConfig,
     applier: NetpolApplier<B>,
     synced_tx: watch::Sender<bool>,
+    degraded_tx: watch::Sender<Option<String>>,
     stats: Arc<Stats>,
     metrics: Option<&'static ProxyMetrics>,
-    precondition_failed: bool,
+    /// The unmet node precondition, if any ([`Self::with_precondition_reason`]).
+    precondition: Option<String>,
 }
 
 fn sub<T: rk_client_api::ResourceObject>(
@@ -374,13 +400,15 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
         let applier = NetpolApplier::new(backend, marker)
             .map_err(|e| ProxyError::new(ProxyErrorKind::InvalidConfig, e.to_string()))?;
         let (synced_tx, _) = watch::channel(false);
+        let (degraded_tx, _) = watch::channel(None);
         Ok(Self {
             config,
             applier,
             synced_tx,
+            degraded_tx,
             stats: Arc::default(),
             metrics: None,
-            precondition_failed: false,
+            precondition: None,
         })
     }
 
@@ -389,9 +417,17 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
     /// degraded (stats and `rustkube_network_policy_degraded`) because some
     /// traffic it should filter never reaches it.
     #[must_use]
-    pub fn with_precondition_failure(mut self, failed: bool) -> Self {
-        self.precondition_failed = failed;
-        self.stats.degraded.store(failed, Ordering::Relaxed);
+    pub fn with_precondition_failure(self, failed: bool) -> Self {
+        self.with_precondition_reason(failed.then(|| "a node precondition is unmet".to_owned()))
+    }
+
+    /// [`Self::with_precondition_failure`] with the reason reported by
+    /// [`NetpolHandle::degraded_watch`] (`None`: met).
+    #[must_use]
+    pub fn with_precondition_reason(mut self, why: Option<String>) -> Self {
+        self.stats.degraded.store(why.is_some(), Ordering::Relaxed);
+        set_degraded(&self.degraded_tx, why.clone());
+        self.precondition = why;
         self
     }
 
@@ -411,6 +447,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
     pub fn handle(&self) -> NetpolHandle {
         NetpolHandle {
             synced: self.synced_tx.subscribe(),
+            degraded: self.degraded_tx.subscribe(),
             stats: Arc::clone(&self.stats),
         }
     }
@@ -419,7 +456,8 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
     ///
     /// # Errors
     /// Informer failures and permanent data-plane errors (`EPERM`, a foreign
-    /// table, an oversized cutover); transient errors are retried.
+    /// table); transient errors, an oversized cutover included (F-191), are
+    /// retried with the previous generation enforcing.
     pub async fn run<C: RkClient + Clone + 'static>(
         self,
         factory: &SharedInformerFactory<C>,
@@ -429,9 +467,10 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             config,
             applier,
             synced_tx,
+            degraded_tx,
             stats,
             metrics,
-            precondition_failed,
+            precondition,
         } = self;
         let cap = config.subscription_capacity;
         let mut inf = Informers {
@@ -499,7 +538,13 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                         took,
                         isolated,
                     };
-                    record_success(&stats, metrics, precondition_failed, &written);
+                    record_success(
+                        &stats,
+                        metrics,
+                        precondition.as_deref(),
+                        &degraded_tx,
+                        &written,
+                    );
                     synced_tx.send_replace(true);
                 }
                 Err(e) => {
@@ -508,6 +553,10 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                     if let Some(m) = metrics {
                         m.set_network_policy_degraded(true);
                     }
+                    set_degraded(
+                        &degraded_tx,
+                        Some(format!("NetworkPolicy sync failed: {e}")),
+                    );
                     if e.is_permanent() {
                         return Err(ProxyError::from(e));
                     }

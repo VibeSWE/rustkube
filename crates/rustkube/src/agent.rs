@@ -2391,6 +2391,14 @@ impl AgentKubelet {
         }
     }
 
+    /// The kubelet's node health inputs.
+    fn health(&self) -> &Arc<rk_kubelet::node::NodeHealth> {
+        match self {
+            Self::Fake(k) => k.health(),
+            Self::Rt(k) => k.health(),
+        }
+    }
+
     async fn start(&self) -> Result<(), AgentError> {
         match self {
             Self::Fake(k) => Box::pin(k.start()).await,
@@ -3571,6 +3579,15 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     // Before the kubelet starts any pod: the first NetworkPolicy sync (and
     // with it the fail-closed gate) is in place, or the agent does not start.
     let netpol = Box::pin(start_netpol(&cfg, &client, bg.signal())).await?;
+    // F-191: a failing sync becomes the `NetworkPolicyDegraded` condition.
+    #[cfg(target_os = "linux")]
+    if let Some((handle, _, _)) = &netpol {
+        drop(rustkube_server_single::netpol_addon::follow_degraded(
+            &cfg.node_name,
+            handle.degraded_watch(),
+            kubelet.health(),
+        ));
+    }
     kubelet.start().await?;
     if let Some(r) = &route {
         r.learn_from(client.clone(), bg.signal());

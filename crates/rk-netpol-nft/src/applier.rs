@@ -15,6 +15,16 @@
 //! deleted on shutdown: rules keep enforcing while the agent is down, and the
 //! fail-closed gate keeps new pods unreachable until an agent programs them.
 //! Only [`NetpolApplier::remove_table`] (`--network-policy=off`) removes it.
+//!
+//! Scale limit (F-191): the cutover is ONE netlink datagram, capped at the
+//! backend's `max_datagram_bytes` (256 KiB by default, less on a small socket
+//! buffer). It carries every live pod IP in the cluster (the fail-closed known
+//! set, about 20-40 bytes each) plus this node's ingress/egress verdict-map
+//! entries, so a cluster of several thousand pods can exceed it. Such a sync
+//! fails with [`ERRNO_EMSGSIZE`] ([`is_cutover_too_large`]): not permanent, so
+//! the controller keeps the previous generation enforcing and retries (every
+//! change re-evaluates the size) while it reports itself degraded. A chunked
+//! atomic swap that lifts the limit is planned.
 
 use rk_netpol::Ruleset;
 use rk_proxy_nft::{
@@ -23,6 +33,16 @@ use rk_proxy_nft::{
 };
 
 use crate::render::{NETPOL_TABLE, generation_of, render, stable_objects};
+
+/// Linux `EMSGSIZE` (`90`): the error kind of a cutover larger than one
+/// netlink datagram (see the module docs). Retryable, unlike `InvalidInput`.
+pub const ERRNO_EMSGSIZE: i32 = 90;
+
+/// `e` is a cutover that did not fit one netlink datagram (F-191).
+#[must_use]
+pub fn is_cutover_too_large(e: &NftError) -> bool {
+    matches!(e.kind(), NftErrorKind::Kernel { errno } if errno == ERRNO_EMSGSIZE)
+}
 
 /// Prefix of this table's `NFTA_TABLE_USERDATA` owner marker.
 pub const NETPOL_OWNER_PREFIX: &str = "rustkube-netpol/owner/v1/";
@@ -188,11 +208,24 @@ impl<B: NftBackend> NetpolApplier<B> {
         for op in rendered.cutover {
             cut.push(op);
         }
-        if cut.encode(None)?.wire.len() > max {
+        let bytes = cut.encode(None)?.wire.len();
+        if bytes > max {
+            let local = rs
+                .pods
+                .iter()
+                .filter(|p| p.ingress.is_some() || p.egress.is_some())
+                .count();
             return Err(err(
-                NftErrorKind::InvalidInput,
+                NftErrorKind::Kernel {
+                    errno: ERRNO_EMSGSIZE,
+                },
                 "netpol cutover",
-                format!("cutover batch exceeds {max} bytes; too many local pods"),
+                format!(
+                    "the atomic cutover is {bytes} bytes, over the {max}-byte netlink datagram \
+                     limit (cluster pod IPs in the fail-closed set: {}, isolated local pods: \
+                     {local}); the previous generation stays enforced",
+                    rs.known_ips.len()
+                ),
             ));
         }
         self.commit_owned(&cut)?;
