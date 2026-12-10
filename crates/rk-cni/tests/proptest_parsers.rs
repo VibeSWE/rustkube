@@ -580,6 +580,11 @@ mod proptest_netlink {
             let _ = parse_rtmsg(&bytes);
             let _ = decode_rtax_mtu(&bytes);
             let _ = nlmsg_errno(&bytes);
+            // The VXLAN overlay decoders (`overlay`).
+            let mut links = Vec::new();
+            drop(rk_cni::overlay::parse_link_dump(&bytes, seq, &mut links));
+            prop_assert!(links.len() <= bytes.len() / (NLMSG_HDRLEN + 16));
+            prop_assert!(rk_cni::overlay::parse_link_details(&bytes).is_none() || bytes.len() >= 16);
         }
 
         #[test]
