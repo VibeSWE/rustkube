@@ -26,6 +26,13 @@
 //! than program routes and masquerade from Node objects alone. An external
 //! CNI (`--cni-conf-dir`, an installed conflist) never needs it.
 //!
+//! The managed network also takes the cluster-wide pod network backend,
+//! VXLAN VNI and UDP port ([`apply_overlay`]): any of them not given on the
+//! command line comes from the control plane, and a `--vxlan-vni` /
+//! `--vxlan-port` that differs from the control plane's refuses to start
+//! (VXLAN packets between the two would be dropped). An older control
+//! plane that does not publish them, or none at all, keeps the flags.
+//!
 //! F-207: the published pool is never read for native NetworkPolicy alone:
 //! an external CNI's real pod range may differ from it. The enforcer's
 //! fail-closed gate covers the managed network's pool (read here), else an
@@ -40,7 +47,9 @@ use std::time::Duration;
 use rk_api_core::ConfigMap;
 use rk_client_api::{GetOptions, NamespaceScope, RkClient};
 use rk_controller_manager::resource::Kube;
-use rustkube_server_single::node_config::{KEY_NETWORK_POLICY, NAME, NAMESPACE, NodeClusterConfig};
+use rustkube_server_single::node_config::{
+    KEY_NETWORK_POLICY, NAME, NAMESPACE, NodeClusterConfig, PublishedOverlay,
+};
 
 use rk_proxy::NetworkPolicyMode;
 
@@ -55,6 +64,9 @@ pub const UPGRADE_FIRST: &str = "upgrade the control plane first (control plane 
 /// settings yet (an HA control plane writes them once a controller manager
 /// is elected).
 pub const WAIT: Duration = Duration::from_secs(120);
+/// How long the agent waits when it reads the settings only for the overlay
+/// identity ([`overlay_check`]; every other setting was given).
+pub const OVERLAY_WAIT: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(2);
 const LOG_EVERY: u32 = 8;
 
@@ -168,6 +180,70 @@ pub fn netpol_mode_unknown(cfg: &AgentConfig, s: &NodeClusterConfig) -> Option<S
             cfg.network_policy
         )
     })
+}
+
+/// Which of `--pod-network-backend` / `--vxlan-vni` / `--vxlan-port` were
+/// given on the command line (kept over the published values).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OverlayGiven {
+    /// `--pod-network-backend`.
+    pub backend: bool,
+    /// `--vxlan-vni`.
+    pub vni: bool,
+    /// `--vxlan-port`.
+    pub port: bool,
+}
+
+/// Whether `cfg` reads the published overlay identity (the managed default
+/// network on a RustKube control plane), even with every other setting
+/// given.
+#[must_use]
+pub const fn overlay_check(cfg: &AgentConfig, managed: bool) -> bool {
+    managed && cfg.cluster_settings_from_server
+}
+
+/// Takes the published backend / VNI / port for every one of them not
+/// given; returns a warning when an explicit `--pod-network-backend`
+/// differs (kept: `auto` beside `vxlan` is valid).
+///
+/// # Errors
+/// An overlay node whose `--vxlan-vni` / `--vxlan-port` differs from the
+/// control plane's: its VXLAN packets would be dropped by every other node.
+pub fn apply_overlay(
+    cfg: &mut AgentConfig,
+    published: Option<PublishedOverlay>,
+) -> Result<Option<String>, String> {
+    let Some(p) = published else {
+        return Ok(None);
+    };
+    let given = cfg.pod_overlay_given;
+    let o = &mut cfg.pod_overlay;
+    let mut warning = None;
+    if !given.backend {
+        o.backend = p.backend;
+    } else if o.backend != p.backend {
+        warning = Some(format!(
+            "--pod-network-backend {} differs from the control plane's {} ({NAMESPACE}/{NAME}); \
+             kept",
+            o.backend, p.backend
+        ));
+    }
+    if !given.vni {
+        o.vxlan.vni = p.vni;
+    }
+    if !given.port {
+        o.vxlan.port = p.port;
+    }
+    if o.backend.uses_overlay() && (o.vxlan.vni, o.vxlan.port) != (p.vni, p.port) {
+        return Err(format!(
+            "--vxlan-vni {} / --vxlan-port {} differ from the control plane's VXLAN VNI {} / UDP \
+             port {} ({NAMESPACE}/{NAME}): VXLAN packets between this node and the others would \
+             be dropped; omit --vxlan-vni / --vxlan-port to use the cluster's, or give every node \
+             the same values",
+            o.vxlan.vni, o.vxlan.port, p.vni, p.port
+        ));
+    }
+    Ok(warning)
 }
 
 /// Reads the published settings, waiting up to `wait` for them to appear.
@@ -401,6 +477,77 @@ mod tests {
             .to_string();
         assert!(err.contains("upgrade the control plane first"), "{err}");
         assert!(err.contains("--cluster-cidr"), "{err}");
+    }
+
+    fn published_overlay(backend: &str, vni: &str, port: &str) -> NodeClusterConfig {
+        let mut data = published().to_data();
+        for (k, v) in [
+            ("podNetworkBackend", backend),
+            ("vxlanVNI", vni),
+            ("vxlanPort", port),
+        ] {
+            data.insert(k.to_owned(), v.to_owned());
+        }
+        NodeClusterConfig::from_data(&data).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn unset_overlay_flags_take_the_cluster_wide_backend_vni_and_port() {
+        use rustkube_server_single::pod_overlay::PodNetworkBackend;
+        let mut cfg = parse(&[]);
+        assert!(overlay_check(&cfg, true) && !overlay_check(&cfg, false));
+        let p = published_overlay("vxlan", "4096", "4789");
+        assert_eq!(apply_overlay(&mut cfg, p.overlay), Ok(None));
+        let o = &cfg.pod_overlay;
+        assert_eq!(
+            (
+                o.backend,
+                o.vxlan.vni,
+                o.vxlan.port,
+                o.vxlan.device.as_str()
+            ),
+            (PodNetworkBackend::Vxlan, 4096, 4789, "rk.vxlan")
+        );
+        // An older control plane publishes none: the flags (defaults) stay.
+        let mut cfg = parse(&[]);
+        assert_eq!(apply_overlay(&mut cfg, published().overlay), Ok(None));
+        assert_eq!(cfg.pod_overlay, Default::default());
+    }
+
+    #[test]
+    fn a_differing_vni_or_port_refuses_to_start_and_a_matching_one_is_fine() {
+        let p = published_overlay("vxlan", "1", "8472");
+        for flags in [&["--vxlan-vni", "7"][..], &["--vxlan-port", "8473"][..]] {
+            let mut cfg = parse(flags);
+            let e = apply_overlay(&mut cfg, p.overlay).expect_err("mismatch");
+            assert!(
+                e.contains("VNI 1 / UDP port 8472") && e.contains("would be dropped"),
+                "{e}"
+            );
+        }
+        let mut cfg = parse(&["--vxlan-vni", "1", "--vxlan-port", "8472"]);
+        assert_eq!(apply_overlay(&mut cfg, p.overlay), Ok(None));
+        // A host-gw node runs no overlay: its VXLAN flags cannot clash.
+        let gw = published_overlay("host-gw", "1", "8472");
+        let mut cfg = parse(&["--vxlan-port", "8473"]);
+        assert_eq!(apply_overlay(&mut cfg, gw.overlay), Ok(None));
+        // ... unless it asks for the overlay itself.
+        let mut cfg = parse(&["--pod-network-backend", "auto", "--vxlan-port", "8473"]);
+        assert!(apply_overlay(&mut cfg, gw.overlay).is_err());
+    }
+
+    #[test]
+    fn an_explicit_backend_is_kept_with_a_warning() {
+        use rustkube_server_single::pod_overlay::PodNetworkBackend;
+        let p = published_overlay("vxlan", "1", "8472");
+        let mut cfg = parse(&["--pod-network-backend", "auto"]);
+        let w = apply_overlay(&mut cfg, p.overlay)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("no warning"));
+        assert!(w.contains("auto") && w.contains("vxlan"), "{w}");
+        assert_eq!(cfg.pod_overlay.backend, PodNetworkBackend::Auto);
+        let mut cfg = parse(&["--pod-network-backend", "vxlan"]);
+        assert_eq!(apply_overlay(&mut cfg, p.overlay), Ok(None));
     }
 
     #[test]
