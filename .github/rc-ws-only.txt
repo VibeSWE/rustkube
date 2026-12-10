@@ -1,0 +1,5 @@
+# rc9 s4 rerun after 2 failures in run 48670337711 (each crate alone, same 4/4 as the shard)
+rk-controller-manager 4 4 a
+rk-controller-manager 4 4 b
+rustkube-server-single 4 4 a
+rustkube-server-single 4 4 b
