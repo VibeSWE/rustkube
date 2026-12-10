@@ -18,6 +18,12 @@
 //! 3. on clean shutdown deletes its own lease and reconciles once
 //!    (upstream `RemoveEndpoints`), so routing drops it immediately.
 //!
+//! A `kubernetes-<port>` name already held by a slice another manager owns
+//! (an administrator's object) is never overwritten; that port's voters are
+//! then missing from the EndpointSlices (still listed in `Endpoints`), which
+//! is reported once per blocking object as a WARN log plus a Warning Event
+//! [`REASON_ENDPOINT_SLICE_CONFLICT`] on `Service/default/kubernetes` (F-221).
+//!
 //! The backend set never goes empty while a voter is alive: a voter only
 //! reconciles right after its own renewal committed (so its own address is
 //! in the union), and an empty union is never written (upstream refuses to
@@ -59,15 +65,19 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use rk_client_api::{RequestContext, RkClient, USER_AGENT_KUBE_APISERVER};
+use rk_api_core::{Event, EventSource, ObjectReference};
+use rk_client_api::{
+    CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, USER_AGENT_KUBE_APISERVER,
+};
+use rk_controller_manager::Kube;
 use rk_informer::ShutdownSignal;
 use rk_store_api::{ExpectRev, KvEntry, KvStore, Revision, TxnRequest, TxnReturnFlags, WriteOp};
 
 use crate::authz::bootstrap_identity;
 use crate::bootstrap::{
-    delete_stale_kubernetes_port_slices, ensure_kubernetes_endpoint_slice_for,
-    ensure_kubernetes_endpoint_slice_named, ensure_kubernetes_endpoints_grouped,
-    kubernetes_port_slice_name,
+    EndpointSliceObj, KubernetesSliceOutcome, ServiceObj, delete_stale_kubernetes_port_slices,
+    ensure_kubernetes_endpoint_slice_for, ensure_kubernetes_endpoint_slice_named,
+    ensure_kubernetes_endpoints_grouped, kubernetes_port_slice_name,
 };
 use crate::error::{ServerError, err_storage};
 
@@ -87,6 +97,12 @@ const REMOVE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Attempts per pass to publish a backend set (a lost race with another
 /// voter writing the same set is a 409 that one re-read resolves).
 const PUBLISH_ATTEMPTS: usize = 4;
+/// Warning Event reason on `Service/default/kubernetes` when a per-port slice
+/// name is held by a slice another manager owns (F-221).
+pub(crate) const REASON_ENDPOINT_SLICE_CONFLICT: &str = "EndpointSliceConflict";
+/// Event source / reporting component of [`REASON_ENDPOINT_SLICE_CONFLICT`]
+/// (the slices' `managed-by` value).
+const EVENT_COMPONENT: &str = "rustkube-apiserver";
 
 const _: () = assert!(MASTER_LEASE_RENEW_INTERVAL.as_secs() < MASTER_LEASE_TTL.as_secs());
 
@@ -140,6 +156,19 @@ impl core::fmt::Display for Backends {
         }
         Ok(())
     }
+}
+
+/// Name of the [`REASON_ENDPOINT_SLICE_CONFLICT`] Event about slice `name` /
+/// `uid`: `kubernetes.<FNV-1a 64 of name + uid>`, identical on every voter
+/// and build, so one blocking object yields one Event cluster-wide.
+#[must_use]
+fn conflict_event_name(name: &str, uid: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes().chain([0]).chain(uid.bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("kubernetes.{h:016x}")
 }
 
 /// Storage key of `ip`'s lease record.
@@ -252,6 +281,9 @@ pub(crate) struct ApiserverLeaseReconciler<S, C> {
     port: u16,
     tracker: LeaseTracker,
     published: Option<Backends>,
+    /// Per-port slice name -> `uid` of the foreign slice blocking it, as last
+    /// reported (F-221: one WARN + Event per blocking object).
+    conflicts: BTreeMap<String, String>,
 }
 
 impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
@@ -267,6 +299,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             port,
             tracker: LeaseTracker::default(),
             published: None,
+            conflicts: BTreeMap::new(),
         }
     }
 
@@ -332,14 +365,15 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         // Every voter sees the same lease change and converges on the same set
         // at once, so losing a write race (409) is expected: re-read and
         // compare (usually a no-op now) a bounded number of times.
-        let mut res = Ok(());
+        let mut res = Ok(Vec::new());
         for _ in 0..PUBLISH_ATTEMPTS {
             res = Box::pin(self.publish(&desired)).await;
             if res.is_ok() {
                 break;
             }
         }
-        res?;
+        let blocked = res?;
+        Box::pin(self.report_conflicts(&desired, &blocked)).await;
         if self.published.as_ref() != Some(&desired) {
             crate::log::info(
                 "apiserver-leases",
@@ -366,8 +400,9 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
     /// Converges `Endpoints` + `EndpointSlice`s of `default/kubernetes` on
     /// `desired` (each written only when it differs). Slices go per-port
     /// first, then `kubernetes`, then stale per-port deletes, so an address
-    /// that changes slice is never in none.
-    async fn publish(&self, desired: &Backends) -> Result<(), ServerError> {
+    /// that changes slice is never in none. Returns the ports whose
+    /// `kubernetes-<port>` name is held by a foreign-managed slice.
+    async fn publish(&self, desired: &Backends) -> Result<Vec<u16>, ServerError> {
         let groups: Vec<(u16, &[Ipv4Addr])> = desired
             .groups
             .iter()
@@ -382,6 +417,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         // A pending owned-slice finalization (`PendingFinalization`) is simply
         // retried on the next pass.
         let mut extra_ports = Vec::with_capacity(desired.groups.len());
+        let mut blocked = Vec::new();
         let mut common: &[Ipv4Addr] = &[];
         for g in &desired.groups {
             if g.port == desired.common_port {
@@ -389,7 +425,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
                 continue;
             }
             extra_ports.push(g.port);
-            let _outcome = Box::pin(ensure_kubernetes_endpoint_slice_named(
+            let outcome = Box::pin(ensure_kubernetes_endpoint_slice_named(
                 &self.client,
                 &self.ctx,
                 &kubernetes_port_slice_name(g.port),
@@ -397,6 +433,9 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
                 g.port,
             ))
             .await?;
+            if outcome == KubernetesSliceOutcome::ForeignManaged {
+                blocked.push(g.port);
+            }
         }
         let _outcome = Box::pin(ensure_kubernetes_endpoint_slice_for(
             &self.client,
@@ -410,7 +449,122 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             &self.ctx,
             &extra_ports,
         ))
-        .await
+        .await?;
+        Ok(blocked)
+    }
+
+    /// F-221: reports each foreign slice blocking a per-port slice name once
+    /// (per slice `uid`) as a WARN plus a Warning Event on
+    /// `Service/default/kubernetes`; the slice itself is never touched. The
+    /// Event name is derived from the slice name + `uid`, so every voter
+    /// reporting the same object creates ONE Event (the others get
+    /// `AlreadyExists`). Best-effort: a failed read or Event is logged only.
+    async fn report_conflicts(&mut self, desired: &Backends, blocked: &[u16]) {
+        let mut now = BTreeMap::new();
+        for &port in blocked {
+            let name = kubernetes_port_slice_name(port);
+            let get = self.client.get_typed::<EndpointSliceObj>(
+                &self.ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                &name,
+                &GetOptions::default(),
+            );
+            let slice = match Box::pin(get).await {
+                Ok(slice) => slice.0,
+                Err(_) => {
+                    // Gone or unreadable: decided again on the next pass.
+                    if let Some(prev) = self.conflicts.remove(&name) {
+                        now.insert(name, prev);
+                    }
+                    continue;
+                }
+            };
+            let uid = slice.metadata.uid;
+            if self.conflicts.get(&name) != Some(&uid) {
+                let manager = slice
+                    .metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|l| l.get("endpointslice.kubernetes.io/managed-by"))
+                    .map_or("<none>", String::as_str);
+                let ips: &[Ipv4Addr] = desired
+                    .groups
+                    .iter()
+                    .find(|g| g.port == port)
+                    .map_or(&[][..], |g| g.ips.as_slice());
+                let message = format!(
+                    "EndpointSlice default/{name} (uid {uid}, managed-by {manager}) is not managed by {EVENT_COMPONENT}: the API servers serving on port {port} {ips:?} are not published in any EndpointSlice until it is deleted"
+                );
+                crate::log::warn(
+                    "apiserver-leases",
+                    "endpointslice_conflict",
+                    format!(
+                        "slice=default/{name} uid={uid} port={port} message={}",
+                        crate::log::quote_value(&message)
+                    ),
+                );
+                Box::pin(self.post_conflict_event(&name, &uid, message)).await;
+            }
+            now.insert(name, uid);
+        }
+        self.conflicts = now;
+    }
+
+    /// Creates the [`REASON_ENDPOINT_SLICE_CONFLICT`] Warning Event about
+    /// slice `name` / `uid` on `Service/default/kubernetes`.
+    async fn post_conflict_event(&self, name: &str, uid: &str, message: String) {
+        let get = self.client.get_typed::<ServiceObj>(
+            &self.ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            "kubernetes",
+            &GetOptions::default(),
+        );
+        let svc_uid = Box::pin(get)
+            .await
+            .map(|s| s.0.metadata.uid)
+            .unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let at =
+            rk_api_meta::Time::from_unix_seconds(i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
+        let mut ev = Event::default();
+        ev.metadata.name = conflict_event_name(name, uid);
+        ev.metadata.namespace = "default".to_owned();
+        ev.involved_object = ObjectReference {
+            kind: "Service".to_owned(),
+            namespace: "default".to_owned(),
+            name: "kubernetes".to_owned(),
+            uid: svc_uid,
+            api_version: "v1".to_owned(),
+            ..ObjectReference::default()
+        };
+        ev.reason = REASON_ENDPOINT_SLICE_CONFLICT.to_owned();
+        ev.message = message;
+        ev.source = EventSource {
+            component: EVENT_COMPONENT.to_owned(),
+            host: String::new(),
+        };
+        ev.first_timestamp = at;
+        ev.last_timestamp = at;
+        ev.count = 1;
+        ev.type_ = "Warning".to_owned();
+        ev.reporting_component = EVENT_COMPONENT.to_owned();
+        let create = self
+            .client
+            .create_typed(&self.ctx, &Kube::new(ev), &CreateOptions::default());
+        match Box::pin(create).await {
+            Ok(_) => {}
+            Err(e) if e.is_already_exists() => {}
+            Err(e) => crate::log::warn(
+                "apiserver-leases",
+                "event_failed",
+                format!(
+                    "reason={REASON_ENDPOINT_SLICE_CONFLICT} slice=default/{name} error={}",
+                    crate::log::quote_value(&e.to_string())
+                ),
+            ),
+        }
     }
 
     /// Clean shutdown (upstream `RemoveEndpoints`): deletes this voter's lease
@@ -906,6 +1060,89 @@ mod tests {
         assert_eq!(endpoint_groups(&client).await, [(6443, ips(&[11]))]);
         let main = slice_groups(&client).await.into_iter().next().unwrap();
         assert_eq!(main, ("kubernetes".to_owned(), 6443, ips(&[11])));
+    }
+
+    /// Every `EndpointSliceConflict` Event in `default`.
+    async fn conflict_events(client: &Client) -> Vec<rk_api_core::Event> {
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = NamespaceScope::Namespaced("default".to_owned());
+        let opts = rk_client_api::ListOptions::default();
+        let list =
+            client.list_typed::<rk_controller_manager::Kube<rk_api_core::Event>>(&ctx, ns, &opts);
+        list.await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|e| e.0)
+            .filter(|e| e.reason == "EndpointSliceConflict")
+            .collect()
+    }
+
+    /// F-221: an administrator's slice holding a per-port name is never
+    /// overwritten, and is reported as ONE Warning Event on the `kubernetes`
+    /// Service (across voters and passes) per blocking object.
+    #[tokio::test]
+    async fn a_foreign_per_port_slice_is_kept_and_reported_once_per_blocking_object() {
+        let (store, client, _clock) = cluster().await;
+        create_lookalike_slice(&client, "kubernetes-7443", "admin-tool").await;
+        let mut voters = [(11, 6443), (12, 6443), (13, 7443)].map(|(o, p)| voter_on(&store, o, p));
+        for _pass in 0..2 {
+            for v in &mut voters {
+                renew_and_reconcile(v).await;
+            }
+        }
+        let want = vec![
+            ("kubernetes".to_owned(), 6443, ips(&[11, 12])),
+            ("kubernetes-7443".to_owned(), 9443, ips(&[50])),
+        ];
+        assert_eq!(
+            slice_groups(&client).await,
+            want,
+            "foreign slice overwritten"
+        );
+        let want_ep = vec![(6443, ips(&[11, 12])), (7443, ips(&[13]))];
+        assert_eq!(endpoint_groups(&client).await, want_ep);
+
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = || NamespaceScope::Namespaced("default".to_owned());
+        let get = GetOptions::default();
+        let blocker = client.get_typed::<EndpointSliceObj>(&ctx, ns(), "kubernetes-7443", &get);
+        let blocker = blocker.await.unwrap().0.metadata;
+        let svc = client.get_typed::<ServiceObj>(&ctx, ns(), "kubernetes", &get);
+        let svc_uid = svc.await.unwrap().0.metadata.uid;
+        let events = conflict_events(&client).await;
+        assert_eq!(
+            events.len(),
+            1,
+            "no EndpointSliceConflict Event: {events:?}"
+        );
+        let ev = &events[0];
+        assert_eq!(ev.type_, "Warning");
+        assert_eq!(ev.involved_object.kind, "Service");
+        assert_eq!(ev.involved_object.namespace, "default");
+        assert_eq!(ev.involved_object.name, "kubernetes");
+        assert_eq!(ev.involved_object.uid, svc_uid);
+        assert!(
+            ev.message.contains("default/kubernetes-7443"),
+            "{}",
+            ev.message
+        );
+        assert!(ev.message.contains(&blocker.uid), "{}", ev.message);
+        assert!(ev.message.contains("admin-tool"), "{}", ev.message);
+
+        // The administrator replaces it: a new blocking object is a change,
+        // reported once more.
+        let opts = crate::bootstrap::observed_delete_preconditions(&blocker);
+        let del = client.delete_typed::<EndpointSliceObj>(&ctx, ns(), "kubernetes-7443", &opts);
+        del.await.unwrap();
+        create_lookalike_slice(&client, "kubernetes-7443", "admin-tool").await;
+        for _pass in 0..2 {
+            for v in &mut voters {
+                renew_and_reconcile(v).await;
+            }
+        }
+        assert_eq!(conflict_events(&client).await.len(), 2);
+        assert_eq!(slice_groups(&client).await[1].1, 9443, "still untouched");
     }
 
     #[test]
