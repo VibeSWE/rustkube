@@ -145,6 +145,28 @@ impl ChainAuthenticator {
 
 impl KubeletAuthenticator for ChainAuthenticator {
     fn authenticate(&self, creds: &Credentials<'_>) -> Result<Identity, String> {
+        // X.509 first, through the TLS connection's memo when the listener
+        // hands one (exact chain, CA snapshot and validity window; failures
+        // never memoized), like the API server; a failure falls through to
+        // the whole chain exactly as before (F-244 follow-up).
+        if let (Some(memo), Some(x509), Some((leaf, intermediates))) = (
+            creds.x509_cache,
+            self.chain.x509(),
+            creds.client_cert_chain.split_first(),
+        ) {
+            if let Ok(identity) = x509.authenticate_der_cached(
+                memo,
+                leaf,
+                intermediates,
+                &*self.clock,
+                core::convert::identity,
+            ) {
+                if is_unauthenticated_identity(&identity) {
+                    return Err(String::from("anonymous requests are disallowed on kubelet"));
+                }
+                return Ok(identity);
+            }
+        }
         let req = AuthRequest {
             client_cert_chain: creds.client_cert_chain,
             authorization_header: creds.authorization_header,
@@ -728,6 +750,87 @@ mod tests {
                 !authorize_route(&other, &id, &route, &Method::GET, "node-1"),
                 "{sub}"
             );
+        }
+    }
+
+    /// F-244 follow-up (audit2): the library [`ChainAuthenticator`]
+    /// honours the connection memo the listener hands it: repeated requests
+    /// of one connection verify the chain once, with the identity of an
+    /// un-memoized verification; another memo verifies on its own.
+    #[test]
+    fn chain_authenticator_verifies_x509_once_per_connection_memo() {
+        use rk_authn::{CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, X509Authenticator};
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let alice = ca
+            .sign_leaf(
+                &LeafCertSpec::client("alice", vec!["devs".to_owned()]),
+                &SystemClock,
+            )
+            .unwrap();
+        let x509 = Arc::new(X509Authenticator::new(
+            CaBundle::from_single_der(ca.cert_der()).unwrap(),
+        ));
+        let chain = AuthenticatorChain::new().with_x509(x509);
+        let auth =
+            ChainAuthenticator::new(Arc::new(chain), Arc::new(InMemoryBoundObjectStore::new()));
+        let certs: [&[u8]; 1] = [&alice.cert_der];
+        let creds = |memo| Credentials {
+            client_cert_chain: &certs,
+            authorization_header: None,
+            x509_cache: memo,
+        };
+        let fresh = auth.authenticate(&creds(None)).unwrap();
+        assert_eq!(fresh.username, "alice");
+        let (one, two) = (X509ConnCache::new(), X509ConnCache::new());
+        for _ in 0..3 {
+            assert_eq!(auth.authenticate(&creds(Some(&one))).unwrap(), fresh);
+        }
+        assert_eq!(
+            one.full_verifications(),
+            1,
+            "one chain verification per connection memo"
+        );
+        assert!(one.is_warm());
+        assert_eq!(auth.authenticate(&creds(Some(&two))).unwrap(), fresh);
+        assert_eq!(two.full_verifications(), 1);
+        assert_eq!(one.full_verifications(), 1);
+    }
+
+    /// The memo path keeps the "anonymous is always rejected" contract: a
+    /// CA-signed certificate naming `system:anonymous` or the
+    /// `system:unauthenticated` group is refused on every request of a
+    /// connection (audit2 on F-256).
+    #[test]
+    fn chain_authenticator_memo_path_rejects_anonymous_certificates() {
+        use rk_authn::{CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, X509Authenticator};
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let x509 = Arc::new(X509Authenticator::new(
+            CaBundle::from_single_der(ca.cert_der()).unwrap(),
+        ));
+        let auth = ChainAuthenticator::new(
+            Arc::new(AuthenticatorChain::new().with_x509(x509)),
+            Arc::new(InMemoryBoundObjectStore::new()),
+        );
+        for (cn, groups) in [
+            ("system:anonymous", vec![]),
+            ("mallory", vec![GROUP_SYSTEM_UNAUTHENTICATED.to_owned()]),
+        ] {
+            let cert = ca
+                .sign_leaf(&LeafCertSpec::client(cn, groups), &SystemClock)
+                .unwrap();
+            let certs: [&[u8]; 1] = [&cert.cert_der];
+            let memo = X509ConnCache::new();
+            for i in 0..2 {
+                let creds = Credentials {
+                    client_cert_chain: &certs,
+                    authorization_header: None,
+                    x509_cache: Some(&memo),
+                };
+                assert!(
+                    auth.authenticate(&creds).is_err(),
+                    "{cn}: request {i} on the memo path must be rejected as anonymous"
+                );
+            }
         }
     }
 
