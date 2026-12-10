@@ -470,6 +470,39 @@ fn reconcile_kubernetes_endpoints(existing: &mut Endpoints, desired: &Endpoints)
     changed
 }
 
+/// F-209: converges the [`crate::pod_overlay::ANNOTATION_VXLAN_VTEPS`]
+/// annotation of `ep` on `vteps` (empty: removed); other annotations are
+/// kept. Returns whether anything changed.
+fn reconcile_vxlan_vteps(ep: &mut Endpoints, vteps: &str) -> bool {
+    use crate::pod_overlay::ANNOTATION_VXLAN_VTEPS as KEY;
+    let current = ep
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(KEY))
+        .map(String::as_str);
+    match (current, vteps.is_empty()) {
+        (None, true) => false,
+        (Some(c), false) if c == vteps => false,
+        (_, true) => {
+            if let Some(a) = ep.metadata.annotations.as_mut() {
+                a.remove(KEY);
+                if a.is_empty() {
+                    ep.metadata.annotations = None;
+                }
+            }
+            true
+        }
+        (_, false) => {
+            ep.metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert(KEY.to_owned(), vteps.to_owned());
+            true
+        }
+    }
+}
+
 /// Publishes and reconciles `Endpoints/default/kubernetes` for the apiserver
 /// listener (matching upstream `pkg/controlplane/reconcilers/lease.go`).
 async fn ensure_kubernetes_endpoints<C: RkClient>(
@@ -478,19 +511,25 @@ async fn ensure_kubernetes_endpoints<C: RkClient>(
     endpoint_ip: Option<std::net::Ipv4Addr>,
     apiserver_port: u16,
 ) -> Result<(), ServerError> {
-    ensure_kubernetes_endpoints_for(client, ctx, endpoint_ip.as_slice(), apiserver_port).await
+    ensure_kubernetes_endpoints_for(client, ctx, endpoint_ip.as_slice(), apiserver_port, None).await
 }
 
 /// [`ensure_kubernetes_endpoints`] for a whole backend set (the HA lease
-/// reconciler, [`crate::apiserver_leases`]): writes only when `subsets` or the
-/// `skip-mirror` label differ from the stored object.
+/// reconciler, [`crate::apiserver_leases`]): writes only when `subsets`, the
+/// `skip-mirror` label or (with `vxlan_vteps`, F-209: the HA reconciler owns
+/// it; empty removes it) the [`crate::pod_overlay::ANNOTATION_VXLAN_VTEPS`]
+/// annotation differ from the stored object.
 pub(crate) async fn ensure_kubernetes_endpoints_for<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     ips: &[std::net::Ipv4Addr],
     apiserver_port: u16,
+    vxlan_vteps: Option<&str>,
 ) -> Result<(), ServerError> {
-    let desired = kubernetes_endpoints_for(ips, apiserver_port);
+    let mut desired = kubernetes_endpoints_for(ips, apiserver_port);
+    if let Some(v) = vxlan_vteps {
+        reconcile_vxlan_vteps(&mut desired.0, v);
+    }
     let existing = match client
         .get_typed::<EndpointsObj>(
             ctx,
@@ -520,7 +559,11 @@ pub(crate) async fn ensure_kubernetes_endpoints_for<C: RkClient>(
             ))),
         };
     };
-    if reconcile_kubernetes_endpoints(&mut existing.0, &desired.0) {
+    let mut changed = reconcile_kubernetes_endpoints(&mut existing.0, &desired.0);
+    if let Some(v) = vxlan_vteps {
+        changed |= reconcile_vxlan_vteps(&mut existing.0, v);
+    }
+    if changed {
         client
             .update_typed(ctx, &existing, &UpdateOptions::default())
             .await
@@ -3018,6 +3061,29 @@ mod kubernetes_slice_tests {
         let moved = kubernetes_endpoints(Some(std::net::Ipv4Addr::new(192, 0, 2, 11)), 6444).0;
         assert!(reconcile_kubernetes_endpoints(&mut existing, &moved));
         assert_eq!(existing.subsets, moved.subsets);
+    }
+
+    #[test]
+    fn the_vxlan_vteps_annotation_is_set_replaced_and_removed_keeping_others() {
+        use crate::pod_overlay::ANNOTATION_VXLAN_VTEPS as KEY;
+        let mut ep = kubernetes_endpoints(Some(std::net::Ipv4Addr::new(192, 0, 2, 10)), 6443).0;
+        assert!(!reconcile_vxlan_vteps(&mut ep, ""));
+        assert!(reconcile_vxlan_vteps(&mut ep, "192.0.2.10=1:8472"));
+        assert!(!reconcile_vxlan_vteps(&mut ep, "192.0.2.10=1:8472"));
+        let a = ep.metadata.annotations.get_or_insert_with(BTreeMap::new);
+        a.insert("team".to_owned(), "infra".to_owned());
+        assert!(reconcile_vxlan_vteps(&mut ep, "192.0.2.10=2:8472"));
+        let get = |ep: &Endpoints, k: &str| {
+            ep.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(k))
+                .cloned()
+        };
+        assert_eq!(get(&ep, KEY).as_deref(), Some("192.0.2.10=2:8472"));
+        assert!(reconcile_vxlan_vteps(&mut ep, ""));
+        assert_eq!(get(&ep, KEY), None);
+        assert_eq!(get(&ep, "team").as_deref(), Some("infra"));
     }
 
     #[test]

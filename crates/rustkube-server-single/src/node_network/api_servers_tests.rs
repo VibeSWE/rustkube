@@ -64,6 +64,7 @@ fn cfg(node: &str, backend: PodNetworkBackend, underlay: Option<&str>) -> NodeNe
         backend,
         vxlan: VxlanSettings::default(),
         underlay: underlay.map(ip),
+        advert: None,
     }
 }
 
@@ -193,6 +194,26 @@ fn api_servers_without_a_matching_record_stay_on_the_underlay_with_a_problem() {
             "{msg}"
         );
     }
+}
+
+#[test]
+fn a_route_only_api_server_advertises_only_a_ready_overlay() {
+    let ready = Applied {
+        overlay_ready: true,
+        ..Applied::default()
+    };
+    let voter = cfg("", PodNetworkBackend::Vxlan, Some("192.0.2.10"));
+    assert_eq!(advert_record(&voter, &ready), Some(R));
+    let mut other = voter.clone();
+    other.vxlan.vni = 4096;
+    assert_eq!(advert_record(&other, &ready).map(|r| r.vni), Some(4096));
+    // Device down, or its entries / routes failed: withdrawn.
+    assert_eq!(advert_record(&voter, &Applied::default()), None);
+    // Never for a node with a Node, nor for host-gw.
+    let w = cfg("w1", PodNetworkBackend::Vxlan, None);
+    assert_eq!(advert_record(&w, &ready), None);
+    let gw = cfg("", PodNetworkBackend::HostGw, Some("192.0.2.10"));
+    assert_eq!(advert_record(&gw, &ready), None);
 }
 
 #[test]
