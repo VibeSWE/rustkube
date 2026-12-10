@@ -120,7 +120,8 @@ pub(super) fn overlay_local(
 /// differs from this node's: planned without their vtep MAC (so never an
 /// overlay route; a direct host-gw route in `auto` is unaffected), with the
 /// problem to report when they needed the overlay ([`flag_mismatches`]).
-/// A peer without the annotation (an older node) is taken as matching.
+/// A peer without the annotation (an older node) is taken as matching; a
+/// malformed one (D 6/7 c) is a mismatch: its identity is unknown.
 pub(super) fn vxlan_mismatches<'a>(
     cfg: &NodeNetworkConfig,
     peers: &'a [PeerNode],
@@ -133,7 +134,10 @@ pub(super) fn vxlan_mismatches<'a>(
         .iter()
         .filter(|p| p.name != cfg.node_name)
         .filter_map(|p| {
-            let theirs = p.vxlan.as_deref().and_then(pod_overlay::parse_vxlan_id)?;
+            let raw = p.vxlan.as_deref()?;
+            let Some(theirs) = pod_overlay::parse_vxlan_id(raw) else {
+                return Some((p.name.clone(), malformed_problem(&p.name, raw)));
+            };
             (theirs != ours).then(|| (p.name.clone(), mismatch_problem(&p.name, theirs, ours)))
         })
         .collect();
@@ -161,6 +165,18 @@ fn mismatch_problem(peer: &str, theirs: (u32, u16), ours: (u32, u16)) -> String 
          dropped); give every node that runs the overlay, the control plane included, the \
          same --vxlan-vni / --vxlan-port",
         theirs.0, theirs.1, ours.0, ours.1
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn malformed_problem(peer: &str, raw: &str) -> String {
+    format!(
+        "default pod network: peer node {peer} publishes an invalid {} annotation {:?} (want \
+         <vni>/<udp-port>): its VXLAN identity is unknown, so no overlay route to its pods; \
+         restart its agent to republish it",
+        pod_overlay::ANNOTATION_VXLAN,
+        raw
     )
 }
 
