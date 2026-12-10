@@ -1,6 +1,6 @@
 {
  "gates": {
-  "iteration": "conformance-70: not yet (1 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 461/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
+  "iteration": "conformance-70: READY | conformance-100: not yet (latest full run 461/462, best 461/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)",
   "policy": "conformance-70: not yet (0 full run(s); need the last 2 with regressions=0, pass>=324) | conformance-100: not yet (latest full run 0/462, best 0/462; needs 2 consecutive 462/462 full runs on the same build; 462 needs the 2 multi-node specs, impossible on a single-node venue until a multi-node venue exists)"
  },
  "last_complete": {
@@ -15,9 +15,9 @@
   "pass": 461,
   "regressed_specs": [],
   "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/48629894560",
-  "sha": "7c332e7149d2dd279e5490ebba7d362da741dd9b",
-  "sha8": "7c332e71",
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/48653727733",
+  "sha": "fc4f1e5fc622618f0f57ffb5f6b12ed8ebdcb433",
+  "sha8": "fc4f1e5f",
   "status": "complete",
   "total": 462
  },
@@ -33,13 +33,13 @@
   "pass": 461,
   "regressed_specs": [],
   "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/48629894560",
-  "sha": "7c332e7149d2dd279e5490ebba7d362da741dd9b",
-  "sha8": "7c332e71",
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/48653727733",
+  "sha": "fc4f1e5fc622618f0f57ffb5f6b12ed8ebdcb433",
+  "sha8": "fc4f1e5f",
   "status": "complete",
   "total": 462
  },
  "note": "GitHub iteration runs (no RC manifest): never qualifying, never update conformance/ledger.toml",
  "schema": 1,
- "updated": "2026-12-10T20:36:17Z"
+ "updated": "2026-12-10T22:38:09Z"
 }
