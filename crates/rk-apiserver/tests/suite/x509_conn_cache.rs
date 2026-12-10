@@ -206,21 +206,19 @@ fn concurrent_streams_count_x509_memo_hits_and_misses_exactly() {
 
     const VERIFICATIONS: u64 = 400;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let streams: Vec<_> = [alice.cert_der, bob.cert_der]
-        .into_iter()
-        .map(|der| {
-            let (f, conn, stop) = (Arc::clone(&f), Arc::clone(&conn), Arc::clone(&stop));
-            std::thread::spawn(move || {
-                let chain: [&[u8]; 1] = [&der];
-                let mut calls = 0_u64;
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    auth(&f.authn, Some(&conn), &chain, None).expect("valid chain");
-                    calls += 1;
-                }
-                calls
-            })
+    // An array `map` spawns both streams before any join (no collect).
+    let streams = [alice.cert_der, bob.cert_der].map(|der| {
+        let (f, conn, stop) = (Arc::clone(&f), Arc::clone(&conn), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let chain: [&[u8]; 1] = [&der];
+            let mut calls = 0_u64;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                auth(&f.authn, Some(&conn), &chain, None).expect("valid chain");
+                calls += 1;
+            }
+            calls
         })
-        .collect();
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     while conn.x509_cache().full_verifications() < VERIFICATIONS
         && std::time::Instant::now() < deadline
