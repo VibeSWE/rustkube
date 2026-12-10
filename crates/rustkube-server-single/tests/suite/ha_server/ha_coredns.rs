@@ -36,7 +36,7 @@ async fn boot(root: &Path, coredns: bool) -> Vec<Voter> {
     let cfg = |id: u64| {
         let mut cfg = ServerConfig::for_tests(root.join(format!("node-{id}")));
         cfg.node_name = format!("cp-{id}");
-        cfg.bind_addr = free_addr();
+        // F-188: the API listener binds `127.0.0.1:0` (`for_tests`) once; tests read `local_addr()`.
         cfg.metrics_bind_addr = None;
         cfg.disable_agent = true;
         cfg.enable_controllers = true;

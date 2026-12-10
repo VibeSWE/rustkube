@@ -32,9 +32,9 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_rustkube-server-single");
 const IDS: [u64; 3] = [1, 2, 3];
 
+/// Named-before-bound loopback address (F-188): see [`crate::free_addr_outside_ephemeral`].
 fn free_addr() -> SocketAddr {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap()
+    crate::free_addr_outside_ephemeral()
 }
 
 /// One HTTP/1.1 request with `Connection: close`: `(status, body)` or `None` on any
