@@ -1658,6 +1658,20 @@ where
             // keeps working, but no other node can join until it is
             // re-registered with one block.
             if let Some(steps) = node_ipam.with(|a| a.multi_block_hint(&config.node_name)) {
+                // F-223: name the DaemonSets on this node that tolerate the
+                // migration taint (read-only lists; the text keeps the
+                // listing command when this fails or goes stale).
+                let read = RequestContext::new(controller_manager_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+                let scan = Box::pin(crate::pod_cidr_migration::scan_tolerating_daemonsets(
+                    &loopback,
+                    &read,
+                    &config.node_name,
+                ))
+                .await;
+                let steps = node_ipam
+                    .with(|a| a.multi_block_hint_with(&config.node_name, Some(&scan)))
+                    .unwrap_or(steps);
                 log::warn(
                     "node-ipam",
                     "multi_block_pod_cidr",
