@@ -105,7 +105,9 @@ impl<B: NftBackend> NetpolApplier<B> {
         &self.backend
     }
 
-    /// The last successfully cut-over ruleset.
+    /// The last ruleset whose cutover is CONFIRMED to enforce: `None` after
+    /// a sync whose outcome is unknown ([`NftErrorKind::AmbiguousCommit`],
+    /// F-243), until a later sync's cutover is acknowledged.
     pub fn applied(&self) -> Option<&Ruleset> {
         self.applied.as_ref()
     }
@@ -149,7 +151,17 @@ impl<B: NftBackend> NetpolApplier<B> {
         }
     }
 
-    /// Programs `rs`. On error the previous generation keeps enforcing.
+    /// Programs `rs`. On a definite error the previous generation keeps
+    /// enforcing.
+    ///
+    /// "Unchanged" is only ever reported against a CONFIRMED cutover
+    /// (F-243): a sync failing with [`NftErrorKind::AmbiguousCommit`] (a
+    /// lost acknowledgement; its cutover may have committed) drops the
+    /// applied snapshot, so the next sync reprograms whatever is desired,
+    /// even the previous ruleset, instead of reporting a stale "unchanged"
+    /// while the kernel may enforce the intervening, possibly more
+    /// permissive, policy. A definite failure keeps the snapshot: the kernel
+    /// batch is atomic, so the previous generation provably still enforces.
     ///
     /// # Errors
     /// Backend, ownership ([`NftErrorKind::ForeignTable`]) or oversized
@@ -164,6 +176,23 @@ impl<B: NftBackend> NetpolApplier<B> {
                 ..SyncReport::default()
             });
         }
+        let confirmed = self.applied.take();
+        match self.program(rs) {
+            Ok(report) => {
+                self.applied = Some(rs.clone());
+                Ok(report)
+            }
+            Err(e) => {
+                if !e.is_ambiguous_commit() {
+                    self.applied = confirmed;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Self::sync`] past the "unchanged" shortcut; leaves `applied` to it.
+    fn program(&mut self, rs: &Ruleset) -> Result<SyncReport, NftError> {
         let max = self.backend.max_datagram_bytes();
         let mut batches = 0usize;
         let exists = self.probe()?;
@@ -238,7 +267,6 @@ impl<B: NftBackend> NetpolApplier<B> {
             return Err(self.discard_failed_generation(generation, e));
         }
         self.generation = generation;
-        self.applied = Some(rs.clone());
         let cleanup_failed = self.cleanup(generation, &mut batches).is_err();
         Ok(SyncReport {
             generation,

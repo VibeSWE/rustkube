@@ -734,6 +734,52 @@ fn failed_cutover_keeps_previous_generation_enforcing() {
     assert_kernel_matches_plan(ap.backend(), &open);
 }
 
+/// F-243 (rc7 Astra RC7-02): a cutover whose acknowledgement is lost
+/// (committed, reported `AmbiguousCommit`) must not leave the previous
+/// ruleset as the applied snapshot. Desired state returning to that ruleset
+/// then reprograms it instead of reporting "unchanged" while the kernel
+/// enforces the more permissive intervening policy.
+#[test]
+fn ambiguous_cutover_never_reports_a_stale_unchanged() {
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    let deny = plan_for(0, &default_deny_x());
+    ap.sync(&deny).unwrap();
+    let open = plan_for(0, &[]);
+    // The allow-all generation has no per-pod objects: its only batch is
+    // the cutover. It commits, then the ACK is lost.
+    ap.backend().ambiguous_after_next_commits(1);
+    let e = ap.sync(&open).unwrap_err();
+    assert!(e.is_ambiguous_commit(), "{e}");
+    assert_kernel_matches_plan(ap.backend(), &open);
+    // Desired state is the deny plan again.
+    let r = ap.sync(&deny).unwrap();
+    assert!(
+        !r.unchanged,
+        "after an ambiguous cutover the previous ruleset must be reprogrammed, \
+         not reported unchanged"
+    );
+    assert_kernel_matches_plan(ap.backend(), &deny);
+    assert_eq!(ap.applied(), Some(&deny));
+    assert!(ap.sync(&deny).unwrap().unchanged, "confirmed now");
+}
+
+/// F-243: a DEFINITE cutover failure (the atomic batch was rejected) keeps
+/// the snapshot: the previous generation provably still enforces, so a
+/// return to it is "unchanged" and sends nothing.
+#[test]
+fn definite_cutover_failure_keeps_the_unchanged_shortcut() {
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    let deny = plan_for(0, &default_deny_x());
+    ap.sync(&deny).unwrap();
+    ap.backend()
+        .inject_error(NftError::kernel(12, "test", "ENOMEM"));
+    assert!(ap.sync(&plan_for(0, &[])).is_err());
+    let genid = ap.backend().state_snapshot().genid;
+    assert!(ap.sync(&deny).unwrap().unchanged);
+    assert_eq!(ap.backend().state_snapshot().genid, genid);
+    assert_kernel_matches_plan(ap.backend(), &deny);
+}
+
 #[test]
 fn foreign_table_is_refused_and_never_removed() {
     let fake = Arc::new(FakeNftBackend::new());
