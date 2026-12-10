@@ -1,0 +1,6 @@
+/api/v1/namespaces/default/pods
+/api/v1/namespaces/default/pods?labelSelector=a%3Db&limit=10&watch=true
+/apis/apps/v1/namespaces/default/deployments/foo/status?fieldManager=x
+/api/v1/nodes/foo/proxy/metrics/cadvisor
+/healthz?verbose=1
+/api/v1/namespaces/%2e%2e/secrets

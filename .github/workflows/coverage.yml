@@ -1,0 +1,90 @@
+# Coverage without a paid service: cargo-llvm-cov runs the workspace tests
+# under LLVM source-based coverage, prints the per-crate summary to the job
+# page and uploads the HTML report + LCOV file as artifacts. Dispatch only
+# (instrumented builds are slow and memory-hungry); scope it with `packages`.
+#
+# Mutation testing is the natural complement (cargo-mutants): coverage says a
+# line ran, mutants say the tests would notice if it changed.
+name: Coverage
+
+on:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "Space-separated package names (empty = the whole workspace)"
+        type: string
+        default: ""
+      profile:
+        description: "Cargo profile for the instrumented build"
+        type: choice
+        options: [gate, release]
+        default: gate
+
+permissions:
+  contents: read
+
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  coverage:
+    name: cargo llvm-cov
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: coverage-${{ inputs.profile }}
+
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --locked
+
+      - name: Run coverage
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          PROFILE: ${{ inputs.profile }}
+        run: |
+          set -euo pipefail
+          args=(--locked --profile "$PROFILE")
+          if [ -z "${PACKAGES// /}" ]; then
+            args+=(--workspace)
+          else
+            for p in $PACKAGES; do args+=(-p "$p"); done
+          fi
+          cargo llvm-cov "${args[@]}" --lcov --output-path lcov.info --html
+          cargo llvm-cov report --profile "$PROFILE" --summary-only | tee summary.txt || true
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Coverage"
+            echo '```'
+            cat summary.txt 2>/dev/null || echo "no summary"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ github.sha }}
+          path: |
+            lcov.info
+            summary.txt
+            target/llvm-cov/html/
+          if-no-files-found: ignore
+          retention-days: 14

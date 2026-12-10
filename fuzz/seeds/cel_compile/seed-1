@@ -1,0 +1,4 @@
+has(self.metadata)
+self.spec.containers.all(c, c.image.startsWith("registry"))
+object.metadata.labels.exists(k, k == "app")
+size(self.spec.tolerations) > 0

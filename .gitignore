@@ -34,3 +34,6 @@ secrets/
 # Python bytecode
 __pycache__/
 *.py[cod]
+
+# Generated dashboard data (baked at Pages deploy time)
+dashboard/data.json

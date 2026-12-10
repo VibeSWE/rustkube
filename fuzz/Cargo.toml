@@ -1,0 +1,48 @@
+[package]
+name = "rk-fuzz"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+# cargo-fuzz discovers targets through this marker.
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace: never built by `cargo test --workspace` (fuzzers need nightly).
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+rk-api-core = { path = "../crates/rk-api-core" }
+rk-cel = { path = "../crates/rk-cel" }
+rk-wire = { path = "../crates/rk-wire" }
+
+[[bin]]
+name = "wire_pod_protobuf"
+path = "fuzz_targets/wire_pod_protobuf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_pod_json"
+path = "fuzz_targets/wire_pod_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cel_compile"
+path = "fuzz_targets/cel_compile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_target"
+path = "fuzz_targets/request_target.rs"
+test = false
+doc = false
+bench = false
