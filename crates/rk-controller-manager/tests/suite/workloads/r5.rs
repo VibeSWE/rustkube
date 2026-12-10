@@ -846,11 +846,19 @@ async fn r6_job_bulk_orphan_cleanup_is_budgeted() {
         all_pods(&server, "r6b", "gone").iter().all(|p| !tracked(p))
     })
     .await;
+    // The second reconcile's releases are visible before it returns and is
+    // counted: wait for the count, not just the pods.
+    eventually(
+        &server,
+        "r6b",
+        "the second reconcile settled to Done",
+        || c.job_stats().succeeded >= 1,
+    )
+    .await;
     let buckets = c.buckets();
     assert_eq!(buckets, vec![500, 100], "removals per reconcile");
     let stats = c.job_stats();
     assert!(stats.requeued_after >= 1, "no immediate requeue: {stats:?}");
-    assert!(stats.succeeded >= 1, "never settled to Done: {stats:?}");
     assert_eq!(stats.errors, 0, "{stats:?}");
     update_retry::<Job, _>(&server, "r6b", "gone", |j| j.metadata.finalizers.clear());
     c.stop(&server).await;
@@ -1180,6 +1188,50 @@ async fn r8_job_release_expectation_survives_a_later_claim_failure() {
     })
     .await;
     d.stop().await;
+}
+
+/// F-183: `r8_job_release_expectation_survives_a_later_claim_failure` holds
+/// pod watch events right after the informers' LIST; an informer watch opened
+/// only AFTER the held write (a late watch under load) must not receive that
+/// write by replay before the release. It did, so the release observation
+/// legitimately cleared the expectation the test then asserted on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f183_a_watch_opened_during_a_hold_gets_held_events_only_on_release() {
+    use rk_client_api::{CollectionRef, GroupVersionResource, RkClient, WatchOptions, WatchStream};
+    let server = FakeServer::new();
+    server.set_kubelet(false);
+    make_ns(&server, "f183").await;
+    let p = server.create_now(owned_pod("f183", "p", "j", None));
+    let from = p.metadata.resource_version.clone();
+    server.hold_watch_events("", "pods");
+    let mut q = p.clone();
+    q.metadata
+        .labels
+        .get_or_insert_with(BTreeMap::new)
+        .insert("f183".to_owned(), "held".to_owned());
+    let _updated = server.update_now(q);
+    let col = CollectionRef::namespaced(GroupVersionResource::core_v1("pods"), "f183");
+    let mut w = RkClient::watch(
+        &server,
+        &RequestContext::default(),
+        &col,
+        &WatchOptions::new().with_resource_version(from),
+    )
+    .await
+    .unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(200), w.next_event()).await;
+    assert!(
+        early.is_err(),
+        "a watch opened during the hold replayed the held write: {:?}",
+        early.map(|e| e.map(|e| e.map(|e| matches!(e, ClientWatchEvent::Modified(_)))))
+    );
+    server.release_watch_events("", "pods");
+    let ev = tokio::time::timeout(Duration::from_secs(5), w.next_event())
+        .await
+        .expect("the held write is delivered on release")
+        .expect("stream open")
+        .unwrap();
+    assert!(matches!(ev, ClientWatchEvent::Modified(_)), "{ev:?}");
 }
 
 /// Astra R7 P1-2 (b): the release write of tracked pod `gone` (selector
