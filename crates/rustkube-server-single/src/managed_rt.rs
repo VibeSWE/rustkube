@@ -123,6 +123,15 @@ use crate::error::{ErrorKind, ServerError, err_config, err_server};
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long a `SIGKILL`ed anchor / rt may take to be confirmed dead.
 pub const KILL_CONFIRM: Duration = Duration::from_secs(5);
+// F-181 (Savant S-23): after a graceful node shutdown drained the pods, the
+// server steps down as HA leader and stops this runtime before it releases
+// the logind lock; those bounds must fit the kubelet's reserve for them, or
+// logind's `InhibitDelayMaxSec` expires mid-stop.
+#[cfg(target_os = "linux")]
+const _: () = assert!(
+    crate::server::HA_STEP_DOWN_TIMEOUT.as_secs() + STOP_GRACE.as_secs() + KILL_CONFIRM.as_secs()
+        <= rk_kubelet::logind::RUNTIME_STOP_ALLOWANCE.as_secs()
+);
 /// Default wait for `rt.sock` to accept connections.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Supervisor log file under the data dir.
