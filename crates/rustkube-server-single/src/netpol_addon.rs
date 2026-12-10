@@ -25,11 +25,12 @@
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rk_client_api::RkClient;
-use rk_informer::{SharedInformerFactory, ShutdownController};
+use rk_client_api::{GetOptions, Identity, NamespaceScope, RequestContext, RkClient};
+use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
 use rk_kubelet::node::{NodeHealth, PodNetworkHold};
 use rk_proxy::bridge_nf::{self, BRIDGE_NF_FIX, BridgeNfOutcome, SysBridgeHost};
 use rk_proxy::netpol::detect_enforcing_cni;
@@ -43,6 +44,7 @@ use tokio::task::JoinHandle;
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_server};
 use crate::log;
+use crate::netpol_gate::{GateTarget, netpol_gate_learner, node_pod_cidrs};
 
 /// A running native NetworkPolicy controller.
 pub(crate) struct NetpolRuntime {
@@ -60,7 +62,101 @@ pub(crate) struct NetpolRuntime {
     /// The kubelet hold driven by the bridge prerequisite; stopped with
     /// this runtime.
     bridge_watch: Option<BridgeWatch>,
+    /// The gate's Node families (F-245): held until every family this
+    /// server's Node allocates is gated.
+    gate: ServerGate<NetpolHandle>,
     _ownership: TableOwnership,
+}
+
+/// Reads this Node's podCIDRs for the gate learner (`None`: the read
+/// failed, e.g. the Node is not registered yet).
+pub(crate) type NodeCidrsRead =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<Vec<Cidr>>> + Send>> + Send + Sync>;
+
+/// F-245 (rc7 Astra RC7-04, embedded enforcer): the server's gate starts
+/// from `--pod-cidr` ([`server_gate_cidrs`], IPv4 only), so its first sync
+/// covers IPv4 only. Like a joined agent, the server holds new pod networks
+/// ([`crate::netpol_gate::gate_hold`]) from before the kubelet starts until
+/// every family its own Node's `spec.podCIDRs` allocates is gated (a
+/// dual-stack Node's IPv6 range included,
+/// [`crate::netpol_gate::learn_netpol_gate`]).
+pub(crate) struct ServerGate<G> {
+    target: G,
+    configured: Vec<Cidr>,
+    read: NodeCidrsRead,
+    learner: Option<JoinHandle<()>>,
+}
+
+impl<G: GateTarget + Clone> ServerGate<G> {
+    pub(crate) fn new(target: G, configured: Vec<Cidr>, read: NodeCidrsRead) -> Self {
+        Self {
+            target,
+            configured,
+            read,
+            learner: None,
+        }
+    }
+
+    /// Takes the gate hold on `health` now (before the caller starts the
+    /// kubelet) and spawns the learner that releases it; it ends with
+    /// `stop` (or the controller: the hold then stays, fail closed).
+    pub(crate) fn hold_until_families_gated(
+        &mut self,
+        node: &str,
+        health: &Arc<NodeHealth>,
+        stop: ShutdownSignal,
+    ) {
+        let read = Arc::clone(&self.read);
+        let learner = netpol_gate_learner(
+            move || read(),
+            self.target.clone(),
+            Arc::clone(health),
+            node.to_owned(),
+            self.configured.clone(),
+            stop,
+        );
+        if let Some(old) = self.learner.replace(tokio::spawn(learner)) {
+            old.abort();
+        }
+    }
+}
+
+impl<G> Drop for ServerGate<G> {
+    fn drop(&mut self) {
+        if let Some(learner) = self.learner.take() {
+            learner.abort();
+        }
+    }
+}
+
+/// The ranges the server's gate is configured with: its `--pod-cidr`.
+pub(crate) fn server_gate_cidrs(config: &ServerConfig) -> Vec<Cidr> {
+    let pc = config.pod_cidr;
+    Cidr::new(IpAddr::V4(pc.addr), pc.prefix)
+        .into_iter()
+        .collect()
+}
+
+/// [`NodeCidrsRead`] of `node` over `client` (the controller manager's
+/// identity, as the enforcer's informers).
+fn node_cidrs_read<C: RkClient + Clone + 'static>(client: C, node: &str) -> NodeCidrsRead {
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+    let node = node.to_owned();
+    Arc::new(move || {
+        let (client, ctx, node) = (client.clone(), ctx.clone(), node.clone());
+        Box::pin(async move {
+            client
+                .get_typed::<rk_kubelet::api::NodeObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    &node,
+                    &GetOptions::default(),
+                )
+                .await
+                .ok()
+                .map(|n| node_pod_cidrs(&n.0))
+        })
+    })
 }
 
 impl NetpolRuntime {
@@ -157,7 +253,11 @@ impl NetpolRuntime {
     /// F-208: holds the kubelet's new pod networks whenever the bridge
     /// prerequisite fails, from start and on every later re-check
     /// ([`watch_bridge_filtering`]); the watch is owned by this runtime.
+    /// F-245: and until every IP family this Node allocates is gated
+    /// ([`ServerGate`]).
     pub(crate) fn hold_pod_network(&mut self, node: &str, health: &Arc<NodeHealth>) {
+        self.gate
+            .hold_until_families_gated(node, health, self.stop.signal());
         let conf_dir = self.conf_dir.clone();
         let probe: BridgeProbe =
             Arc::new(move || bridge_nf::ensure(&mut SysBridgeHost::new(conf_dir.clone())));
@@ -418,9 +518,8 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
     let backend = NetlinkNftBackend::open()
         .map_err(|e| err_server(format!("netpol netlink backend: {e}")))?;
     let mut cfg = NetpolControllerConfig::for_node(node);
-    let pc = config.pod_cidr;
-    cfg.extra_gate_cidrs
-        .extend(Cidr::new(IpAddr::V4(pc.addr), pc.prefix));
+    let configured = server_gate_cidrs(config);
+    cfg.extra_gate_cidrs.clone_from(&configured);
     // Exported on the server's `/metrics` (joined agents serve none).
     let ctl = NetpolController::new(cfg, backend, netpol_owner_marker(node))
         .map_err(|e| err_server(format!("netpol controller: {e}")))?
@@ -431,6 +530,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
     let coverage = handle.gate_coverage_watch();
     let stop = ShutdownController::new();
     let sig = stop.signal();
+    let node_read = node_cidrs_read(client.clone(), node);
     let client = client.clone();
     let task = tokio::spawn(async move {
         let factory = SharedInformerFactory::new(client);
@@ -445,6 +545,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
         bridge: bridge.clone(),
         conf_dir: config.cni.conf_dir.clone(),
         bridge_watch: None,
+        gate: ServerGate::new(handle.clone(), configured, node_read),
         _ownership: ownership,
     };
     tokio::select! {
@@ -716,5 +817,109 @@ mod tests {
             !health.snapshot().netpol_degraded
         })
         .await;
+    }
+
+    /// [`GateTarget`] whose syncs the test acknowledges (`applied`: what
+    /// the last sync programmed; every requested gate is recorded).
+    #[derive(Clone)]
+    struct FakeGate {
+        requested: Arc<std::sync::Mutex<Vec<Vec<Cidr>>>>,
+        applied: Arc<watch::Sender<Vec<Cidr>>>,
+    }
+
+    impl GateTarget for FakeGate {
+        fn set_gate(&self, gate: Vec<Cidr>) {
+            if let Ok(mut r) = self.requested.lock() {
+                r.push(gate);
+            }
+        }
+
+        fn gate_applied(&self, gate: &[Cidr]) -> impl Future<Output = bool> + Send {
+            let mut rx = self.applied.subscribe();
+            let want = gate.to_vec();
+            async move { rx.wait_for(|g| *g == want).await.is_ok() }
+        }
+    }
+
+    fn gate_held(health: &NodeHealth) -> bool {
+        let holds = health.snapshot().pod_network_holds;
+        holds.contains(PodNetworkHold::NetpolGate)
+            || holds.contains(PodNetworkHold::NetpolGateFamilies)
+    }
+
+    async fn until(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// F-245 slice 2 (rc7 Astra RC7-04): the embedded enforcer's gate is the
+    /// server's IPv4 `--pod-cidr` only, so its first sync covers IPv4 only.
+    /// On a dual-stack server Node, new pod networks are held from before
+    /// the kubelet starts, through the Node not being registered yet and the
+    /// interval before the sync that adds the Node's IPv6 range, and
+    /// released only once that sync programmed both families.
+    #[tokio::test]
+    async fn the_embedded_enforcer_holds_pod_networks_until_the_nodes_ipv6_range_is_gated() {
+        let mut config = ServerConfig::for_tests("/nonexistent");
+        config.pod_cidr = crate::config::Ipv4Cidr {
+            addr: std::net::Ipv4Addr::new(10, 42, 0, 0),
+            prefix: 16,
+        };
+        let configured = server_gate_cidrs(&config);
+        let v4 = Cidr::parse("10.42.0.0/16").expect("v4");
+        let v6 = Cidr::parse("fd00:42:7::/64").expect("v6");
+        assert_eq!(configured, [v4], "the server's gate is its --pod-cidr");
+
+        let node: Arc<std::sync::Mutex<Option<Vec<Cidr>>>> = Arc::default();
+        let read: NodeCidrsRead = {
+            let node = Arc::clone(&node);
+            Arc::new(move || {
+                let cidrs = node.lock().ok().and_then(|c| c.clone());
+                Box::pin(std::future::ready(cidrs))
+            })
+        };
+        // The first sync (awaited by start_netpol) applied IPv4 only.
+        let gate = FakeGate {
+            requested: Arc::default(),
+            applied: Arc::new(watch::channel(configured.clone()).0),
+        };
+        let mut server_gate = ServerGate::new(gate.clone(), configured, read);
+        let health = Arc::new(NodeHealth::default());
+        let stop = ShutdownController::new();
+        server_gate.hold_until_families_gated("server", &health, stop.signal());
+        assert!(
+            gate_held(&health),
+            "new pod networks must be held before the kubelet starts"
+        );
+        tokio::time::sleep(crate::netpol_gate::NETPOL_GATE_FIRST_RETRY * 3).await;
+        assert!(gate_held(&health), "held while the Node is not registered");
+
+        if let Ok(mut c) = node.lock() {
+            *c = Some(vec![Cidr::parse("10.42.3.0/24").expect("node v4"), v6]);
+        }
+        let both = vec![v4, v6];
+        until("the Node's IPv6 range is requested", || {
+            gate.requested
+                .lock()
+                .ok()
+                .and_then(|r| r.last().cloned())
+                .as_ref()
+                == Some(&both)
+        })
+        .await;
+        tokio::time::sleep(crate::netpol_gate::NETPOL_GATE_FIRST_RETRY * 3).await;
+        assert!(
+            gate_held(&health),
+            "held in the interval before the sync that adds IPv6"
+        );
+        gate.applied.send_replace(both);
+        until("released once both families are gated", || {
+            !gate_held(&health)
+        })
+        .await;
+        stop.shutdown();
     }
 }
