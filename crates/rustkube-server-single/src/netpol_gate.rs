@@ -184,7 +184,8 @@ impl<C: RkClient> NodeCidrsWatch<C> {
             .items
             .iter()
             .find(|n| n.0.metadata.name == self.node)
-            .map(|n| node_pod_cidrs(&n.0));
+            .map(|n| node_pod_cidrs(&n.0))
+            .or(Some(Vec::new())); // DO-NOT-LAND control: r1 (absent read as empty)
         st.last = Some(now.clone());
         Some(now)
     }

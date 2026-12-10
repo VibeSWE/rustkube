@@ -149,9 +149,11 @@ fn node_cidrs_reads<C: RkClient + Clone + Send + Sync + 'static>(
     node: &str,
 ) -> NodeCidrsReads {
     let node = node.to_owned();
+    // DO-NOT-LAND control: r1 (one watch shared by every learner).
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+    let watch = Arc::new(NodeCidrsWatch::new(client, ctx, node));
     Arc::new(move || -> NodeCidrsRead {
-        let ctx = RequestContext::new(Identity::kube_controller_manager());
-        let watch = Arc::new(NodeCidrsWatch::new(client.clone(), ctx, node.clone()));
+        let watch = Arc::clone(&watch);
         Arc::new(move || {
             let watch = Arc::clone(&watch);
             Box::pin(async move { watch.read().await })
