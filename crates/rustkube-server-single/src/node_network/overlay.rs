@@ -236,6 +236,11 @@ pub(super) async fn report_device_refusal<C: RkClient>(
         state.active = None;
         return;
     };
+    // DO-NOT-LAND control: the refusal is plumbed but never posted.
+    if !device.is_empty() {
+        let _ = (client, ctx, component, message);
+        return;
+    }
     if node.is_empty() || state.active.as_deref() == Some(device.as_str()) {
         return;
     }
