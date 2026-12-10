@@ -60,13 +60,14 @@ use rk_informer::{
 use rk_kubelet::api::NodeObj;
 
 use crate::config::{Ipv4Cidr, ServerConfig};
-use crate::default_cni::{WriteOutcome, conf_dir, remove_owned, render, write_owned};
+use crate::default_cni::{WriteOutcome, conf_dir};
 use crate::log;
 use crate::node_ipam::{NodeCidrPolicy, parse_pod_cidr, post_node_event};
 use crate::pod_overlay::{
     self, ANNOTATION_BACKEND, ANNOTATION_VTEP_MAC, OverlayPeer, PodNetworkBackend, VxlanSettings,
 };
 
+mod conflist;
 mod overlay;
 
 pub use overlay::{Published, vtep_annotation_patch};
@@ -626,6 +627,8 @@ struct Applied {
     changed: usize,
     /// This node's vtep MAC once its overlay device is up.
     vtep_mac: Option<MacAddr>,
+    /// Its overlay device's MTU once it is up (the pods' MTU).
+    overlay_mtu: Option<u32>,
 }
 
 /// Writes the conflist (when due) and reconciles the routes (blocking:
@@ -641,39 +644,29 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
             out.errors.push(e);
         }
     }
-    if cfg.write_conflist && !own_cidr.is_empty() {
-        let dir = conf_dir(&cfg.data_dir);
-        out.conflist = Some(
-            match own_block_problem(&cfg.node_name, own_cidr, cfg.pod_network, peers) {
-                // F-141: quiesce new allocations until the range is valid.
-                Some(why) => Err(match remove_owned(&dir) {
-                    Ok(true) => format!(
-                        "{why}: default CNI config removed, no new pod starts here until it is \
-                         fixed"
-                    ),
-                    Ok(false) => format!("{why}: no default CNI config"),
-                    Err(e) => format!("{why}: removing the default CNI config failed: {e}"),
-                }),
-                None => {
-                    write_owned(&dir, &render(&cfg.data_dir, own_cidr)).map_err(|e| e.to_string())
-                }
-            },
-        );
-    }
-    if !cfg.routes {
-        return out;
-    }
-    let routes: Vec<HostRoute> = match rk_cni::host_routes::list_host_routes() {
-        Ok(r) => r.iter().filter_map(HostRoute::from_kernel).collect(),
-        Err(e) => {
-            out.errors.push(format!("list routes: {e}"));
-            return out;
+    // The overlay device before the conflist: its MTU is the pods' MTU,
+    // so with vxlan / auto no conflist exists until it is up.
+    let routes: Option<Vec<HostRoute>> = if cfg.routes {
+        match rk_cni::host_routes::list_host_routes() {
+            Ok(r) => Some(r.iter().filter_map(HostRoute::from_kernel).collect()),
+            Err(e) => {
+                out.errors.push(format!("list routes: {e}"));
+                None
+            }
         }
-    };
-    let overlay = if cfg.backend.uses_overlay() {
-        ensure_overlay(cfg, peers, &routes, &mut out)
     } else {
         None
+    };
+    let overlay = match &routes {
+        Some(r) if cfg.backend.uses_overlay() => ensure_overlay(cfg, peers, r, &mut out),
+        _ => None,
+    };
+    if cfg.write_conflist && !own_cidr.is_empty() {
+        let mtu = conflist::pod_mtu(cfg, out.overlay_mtu);
+        out.conflist = Some(conflist::write(cfg, own_cidr, peers, mtu));
+    }
+    let Some(routes) = routes else {
+        return out;
     };
     let plan = plan_peers(
         &cfg.node_name,

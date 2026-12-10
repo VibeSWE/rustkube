@@ -1693,7 +1693,9 @@ where
                     crate::node_network::NodeNetworkConfig {
                         node_name: config.node_name.clone(),
                         data_dir: config.data_dir.clone(),
-                        write_conflist: false,
+                        // With vxlan / auto the startup write is withheld
+                        // until the overlay device (and so the pod MTU) is up.
+                        write_conflist: config.pod_overlay.backend.uses_overlay(),
                         routes: config.agent_join.is_some(),
                         masquerade: crate::node_network::Masquerade::Cluster(config.pod_cidr),
                         pod_network: config.node_cidr_policy().ok(),

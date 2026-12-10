@@ -22,12 +22,20 @@
 //! whatever the range: narrowing a pre-IPAM `/16` config to the Node's `/24`
 //! leaves running pods' leases in place (released on teardown), and new
 //! pods get addresses of the new range only.
+//!
+//! With an overlay backend (`--pod-network-backend vxlan|auto`) the ptp
+//! plugin also gets `mtu` = the overlay device's MTU ([`PodMtu`]), and no
+//! config is written before that device is up: until then the kubelet
+//! reports `NetworkReady=false` and no pod starts with an MTU the overlay
+//! cannot carry. Pods keep the MTU they were created with (a backend switch
+//! applies to new pods).
 
 use std::path::{Path, PathBuf};
 
 use crate::config::{CniSettings, DEFAULT_CNI_BIN_DIR, RuntimeMode, ServerConfig};
 use crate::diagnose::has_cni_config;
 use crate::error::{ErrorCode, ServerError, err_io};
+use crate::pod_overlay::PodNetworkBackend;
 
 /// File name of the server-owned default config.
 pub const FILE_NAME: &str = "10-rustkube.conflist";
@@ -42,6 +50,39 @@ pub const DISTRO_BIN_DIRS: [&str; 2] = ["/usr/libexec/cni", "/usr/lib/cni"];
 /// Packages that install [`REQUIRED_PLUGINS`], for diagnostics.
 pub const PLUGIN_PACKAGES: &str =
     "Debian/Ubuntu/Fedora `containernetworking-plugins`, Arch `cni-plugins`";
+
+/// The pod MTU the default config carries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PodMtu {
+    /// `host-gw`: no `mtu` key (the veth follows the plugin's default).
+    Default,
+    /// `vxlan` / `auto`: the overlay device's MTU (underlay - 50, after the
+    /// `tailscale0` clamp; [`crate::pod_overlay::overlay_mtu`]).
+    Overlay(u32),
+    /// An overlay backend whose device is not up yet: no config is written.
+    Pending,
+}
+
+impl PodMtu {
+    /// The pod MTU for `backend`, given the overlay device's MTU once it is up.
+    #[must_use]
+    pub const fn for_backend(backend: PodNetworkBackend, device_mtu: Option<u32>) -> Self {
+        match (backend.uses_overlay(), device_mtu) {
+            (false, _) => Self::Default,
+            (true, Some(m)) => Self::Overlay(m),
+            (true, None) => Self::Pending,
+        }
+    }
+
+    /// The ptp `mtu` value (`None`: no key).
+    #[must_use]
+    pub const fn key(self) -> Option<u32> {
+        match self {
+            Self::Overlay(m) => Some(m),
+            Self::Default | Self::Pending => None,
+        }
+    }
+}
 
 /// What startup does about the pod network config.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -109,26 +150,31 @@ pub fn plan_dirs(
 }
 
 /// The default conflist of the node whose state root is `data_dir`, with
-/// host-local handing out `pod_cidr` (the Node's `spec.podCIDR`; stable
-/// bytes, so an unchanged file is never rewritten).
+/// host-local handing out `pod_cidr` (the Node's `spec.podCIDR`) and the
+/// ptp veth at `mtu` ([`PodMtu::key`]; `None`: no key). Stable bytes, so an
+/// unchanged file is never rewritten.
 #[must_use]
-pub fn render(data_dir: &Path, pod_cidr: &str) -> String {
+pub fn render(data_dir: &Path, pod_cidr: &str, mtu: Option<u32>) -> String {
     let ipam_dir = data_dir.join("cni").join("ipam");
+    let mut ptp = serde_json::json!({
+        "type": "ptp",
+        "ipMasq": false,
+        "ipam": {
+            "type": "host-local",
+            "dataDir": ipam_dir.display().to_string(),
+            "ranges": [[{ "subnet": pod_cidr }]],
+            "routes": [{ "dst": "0.0.0.0/0" }],
+        },
+    });
+    if let (Some(m), Some(o)) = (mtu, ptp.as_object_mut()) {
+        o.insert("mtu".to_owned(), m.into());
+    }
     let v = serde_json::json!({
         "cniVersion": "1.0.0",
         "name": "rustkube",
         MARKER_KEY: MARKER_VALUE,
         "plugins": [
-            {
-                "type": "ptp",
-                "ipMasq": false,
-                "ipam": {
-                    "type": "host-local",
-                    "dataDir": ipam_dir.display().to_string(),
-                    "ranges": [[{ "subnet": pod_cidr }]],
-                    "routes": [{ "dst": "0.0.0.0/0" }],
-                },
-            },
+            ptp,
             { "type": "portmap", "capabilities": { "portMappings": true }, "snat": true },
         ],
     });
@@ -146,6 +192,8 @@ pub enum WriteOutcome {
     Unchanged,
     /// A file without our marker is there; left untouched.
     Foreign,
+    /// Not written: the overlay device is not up yet ([`PodMtu::Pending`]).
+    Withheld,
 }
 
 /// Writes `contents` to `dir/`[`FILE_NAME`] unless an identical file or a
@@ -221,7 +269,15 @@ pub fn effective(cfg: &ServerConfig, pod_cidr: Option<&str>) -> Result<CniSettin
     let Some(pod_cidr) = pod_cidr else {
         return Ok(settings);
     };
-    let outcome = write_owned(&settings.conf_dir, &render(&cfg.data_dir, pod_cidr))?;
+    // An overlay's pod MTU is known once its device is up: the node's pod
+    // network loop ([`crate::node_network`]) writes the config then.
+    let outcome = match PodMtu::for_backend(cfg.pod_overlay.backend, None) {
+        PodMtu::Pending => WriteOutcome::Withheld,
+        mtu => write_owned(
+            &settings.conf_dir,
+            &render(&cfg.data_dir, pod_cidr, mtu.key()),
+        )?,
+    };
     crate::log::info(
         "cni",
         "default_config",
@@ -258,7 +314,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
         let dir = tmp.path().join("net.d");
         assert_eq!(remove_owned(&dir).ok(), Some(false), "absent");
-        let ours = render(tmp.path(), "10.244.1.0/24");
+        let ours = render(tmp.path(), "10.244.1.0/24", None);
         assert_eq!(write_owned(&dir, &ours).ok(), Some(WriteOutcome::Written));
         assert_eq!(remove_owned(&dir).ok(), Some(true));
         assert!(!dir.join(FILE_NAME).exists());
@@ -298,7 +354,7 @@ mod tests {
         );
         // A changed podCIDR (e.g. a pre-IPAM /16) rewrites our own file.
         assert_eq!(
-            write_owned(&s.conf_dir, &render(&cfg.data_dir, "10.244.0.0/16")).ok(),
+            write_owned(&s.conf_dir, &render(&cfg.data_dir, "10.244.0.0/16", None)).ok(),
             Some(WriteOutcome::Written)
         );
         // No claimed podCIDR: the existing config is reused, untouched.
@@ -306,6 +362,36 @@ mod tests {
         assert_eq!(again.conf_dir, s.conf_dir);
         let kept = std::fs::read_to_string(s.conf_dir.join(FILE_NAME)).unwrap_or_default();
         assert!(kept.contains("10.244.0.0/16"), "{kept}");
+    }
+
+    #[test]
+    fn an_overlay_backend_withholds_the_startup_config_until_its_device_is_up() {
+        use crate::pod_overlay::PodNetworkBackend;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
+        cfg.pod_overlay.backend = PodNetworkBackend::Vxlan;
+        let s = effective(&cfg, Some("10.244.0.0/24")).unwrap_or_else(|e| panic!("effective: {e}"));
+        // Same dirs for the kubelet, but no config: NetworkReady=false until
+        // `node_network` writes it with the device's MTU.
+        assert_eq!(s.conf_dir, tmp.path().join("data/cni/net.d"));
+        assert!(!s.conf_dir.join(FILE_NAME).exists());
+        assert!(rk_cni::config::discover_default_network(&s.conf_dir).is_err());
+        assert_eq!(
+            PodMtu::for_backend(PodNetworkBackend::Auto, None),
+            PodMtu::Pending
+        );
+        assert_eq!(
+            PodMtu::for_backend(PodNetworkBackend::HostGw, None).key(),
+            None
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&render(tmp.path(), "10.244.0.0/24", Some(1450)))
+                .unwrap_or_default();
+        assert_eq!(v["plugins"][0]["mtu"], 1450);
+        cfg.pod_overlay.backend = PodNetworkBackend::HostGw;
+        let s = effective(&cfg, Some("10.244.0.0/24")).unwrap_or_else(|e| panic!("effective: {e}"));
+        let raw = std::fs::read_to_string(s.conf_dir.join(FILE_NAME)).unwrap_or_default();
+        assert!(!raw.contains("\"mtu\""), "{raw}");
     }
 
     #[test]
@@ -317,7 +403,7 @@ mod tests {
         std::fs::write(dir.join(FILE_NAME), mine).unwrap_or_else(|e| panic!("write: {e}"));
         let cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
         assert_eq!(
-            write_owned(&dir, &render(&cfg.data_dir, "10.244.0.0/24")).ok(),
+            write_owned(&dir, &render(&cfg.data_dir, "10.244.0.0/24", None)).ok(),
             Some(WriteOutcome::Foreign)
         );
         let after = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap_or_default();
