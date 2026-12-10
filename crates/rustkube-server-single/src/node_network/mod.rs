@@ -546,6 +546,7 @@ fn gate_add_after_pass(cfg: &NodeNetworkConfig, conflist: Option<&Result<WriteOu
 /// the CNI `ADD` gate closes, as its quiesce may not have run (F-158).
 fn after_dead_pass(cfg: &NodeNetworkConfig) {
     if let Some(adv) = &cfg.advert {
+        adv.set_peers(Vec::new());
         adv.set(None);
     }
     gate_add_after_pass(cfg, None);
@@ -595,6 +596,9 @@ struct Applied {
     /// The overlay device was attempted this pass and is not up (refused or
     /// failed; not set while the Node has no InternalIP yet).
     overlay_failed: bool,
+    /// F-248: the InternalIPs of the Nodes this pass planned overlay entries
+    /// and a pod route for (installed when [`Self::overlay_ready`]).
+    routed_peers: Vec<Ipv4Addr>,
     /// The pod MTU of the conflist this pass kept or wrote (D 5/7).
     conflist_mtu: Option<crate::default_cni::PodMtu>,
 }
@@ -655,6 +659,7 @@ fn apply(
     if cfg.backend.uses_overlay() {
         // F-209: API servers without a Node are overlay peers too.
         let mut entries = plan.overlay;
+        out.routed_peers = entries.iter().map(|p| p.node_ip).collect();
         let (api_entries, api_problems) =
             plan_api_servers(cfg, api_servers, peers, &routes, overlay);
         entries.extend(api_entries);
@@ -917,9 +922,7 @@ where
                 Ok(a) => {
                     gate_add_after_pass(cfg, a.conflist.as_ref());
                     retry_quiesce = a.quiesce_failed;
-                    if let Some(adv) = &cfg.advert {
-                        adv.set(api_servers::advert_record(cfg, &a));
-                    }
+                    api_servers::advertise(cfg, &a);
                     if let Some(published) = published {
                         Box::pin(publish_vtep(client, ctx, cfg, &published, a.vtep_mac)).await;
                     }

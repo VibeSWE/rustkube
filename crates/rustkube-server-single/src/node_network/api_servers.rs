@@ -150,6 +150,42 @@ pub(super) fn advert_record(cfg: &NodeNetworkConfig, a: &Applied) -> Option<Vtep
         .then(|| VtepRecord::of(&cfg.vxlan))
 }
 
+/// F-248: the Nodes a route-only API server routes back to after pass `a`:
+/// its routed peers while it advertises a record ([`advert_record`]),
+/// none otherwise.
+#[must_use]
+pub(super) fn advert_peers(cfg: &NodeNetworkConfig, a: &Applied) -> Vec<Ipv4Addr> {
+    if advert_record(cfg, a).is_some() {
+        a.routed_peers.clone()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Hands pass `a`'s VTEP record and routed peers to this voter's
+/// [`pod_overlay::VtepAdvert`] (F-209, F-248). The peers go first: a
+/// shrunk set is never published after the record it belongs with.
+///
+/// A peer leaves the set when this voter removes its return route, which
+/// it does once that Node is gone, withdrew its own VTEP annotation (its
+/// overlay is down first), moved to another VNI / port (its entries for
+/// this voter go too: the record no longer matches), or, under `auto`,
+/// became on-link (it sees this voter on-link too); this voter's own
+/// failure withdraws the record. Known residuals, recovered by the
+/// worker's next pass and F-237's conntrack eviction: a Node deleted while
+/// its agent runs (`kubectl delete node` before it re-registers) keeps
+/// this voter's entries while the replies arrive on its underlay; and an
+/// asymmetric on-link view under `auto` (different prefix lengths on the
+/// two hosts) has this voter answer directly while the worker still sends
+/// through the overlay. Either way a strict `rp_filter` drops the replies
+/// until the worker's view catches up.
+pub(super) fn advertise(cfg: &NodeNetworkConfig, a: &Applied) {
+    if let Some(adv) = &cfg.advert {
+        adv.set_peers(advert_peers(cfg, a));
+        adv.set(advert_record(cfg, a));
+    }
+}
+
 /// Reads [`published_api_servers`] for a node with a Node on an overlay
 /// backend (`None`: not needed, or the read failed: keep what the last pass
 /// used, so a transient error never removes a working reply path).

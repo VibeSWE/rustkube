@@ -218,6 +218,34 @@ fn a_route_only_api_server_advertises_only_a_ready_overlay() {
     assert_eq!(advert_record(&gw, &ready), None);
 }
 
+/// F-248: a voter advertises the Nodes it routes back to with its record,
+/// and none without one (a worker is never listed by a voter whose overlay
+/// is not ready).
+#[test]
+fn a_route_only_api_server_advertises_its_routed_peers_only_with_its_record() {
+    let routed = vec![ip("192.0.2.20"), ip("192.0.2.30")];
+    let ready = Applied {
+        overlay_ready: true,
+        routed_peers: routed.clone(),
+        ..Applied::default()
+    };
+    let not_ready = Applied {
+        routed_peers: routed.clone(),
+        ..Applied::default()
+    };
+    let mut voter = cfg("", PodNetworkBackend::Vxlan, Some("192.0.2.10"));
+    assert_eq!(advert_peers(&voter, &ready), routed);
+    assert!(advert_peers(&voter, &not_ready).is_empty());
+    let w = cfg("w1", PodNetworkBackend::Vxlan, None);
+    assert!(advert_peers(&w, &ready).is_empty());
+    let adv = crate::pod_overlay::VtepAdvert::new();
+    voter.advert = Some(adv.clone());
+    advertise(&voter, &ready);
+    assert_eq!((adv.wanted(), adv.wanted_peers()), (Some(R), routed));
+    advertise(&voter, &not_ready);
+    assert_eq!((adv.wanted(), adv.wanted_peers()), (None, Vec::new()));
+}
+
 #[test]
 fn an_api_server_leaving_or_losing_its_record_loses_its_entries_and_regains_them() {
     let rt = host();
