@@ -2337,15 +2337,15 @@ fn install_agent_eviction_provider(
 }
 
 impl AgentKubelet {
-    /// The kubelet and the runtime its endpoint reaches. `kubelet_port` is
+    /// The kubelet, the runtime its endpoint reaches and its CNI `ADD` gate
+    /// (F-158, for [`default_network::spawn`]). `kubelet_port` is
     /// published in `status.daemonEndpoints.kubeletEndpoint.Port`.
     fn build(
         cfg: &AgentConfig,
         client: RemoteClient,
         kubelet_port: u16,
         net: Option<&default_network::NetworkPlan>,
-        add_gate: Option<&CniAddGate>,
-    ) -> Result<(Self, NodeRuntime), AgentError> {
+    ) -> Result<(Self, NodeRuntime, Option<CniAddGate>), AgentError> {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
         kcfg.kubelet_port = i32::from(kubelet_port);
@@ -2381,7 +2381,7 @@ impl AgentKubelet {
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), true);
-                Ok((Self::Fake(kubelet), NodeRuntime::Fake(runtime)))
+                Ok((Self::Fake(kubelet), NodeRuntime::Fake(runtime), None))
             }
             AgentRuntime::Rt {
                 socket,
@@ -2406,7 +2406,10 @@ impl AgentKubelet {
                     state_dir: cfg.data_dir.join("cni"),
                     ..CniRuntimeConfig::default()
                 }));
-                if let Some(gate) = add_gate {
+                // F-158: no CNI ADD before the default network's first
+                // ownership pass ([`default_network::add_gate`]).
+                let add_gate = default_network::add_gate(cfg, net);
+                if let Some(gate) = &add_gate {
                     network = network.with_add_gate(gate.clone());
                 }
                 let network = Arc::new(network);
@@ -2421,7 +2424,7 @@ impl AgentKubelet {
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), false);
-                Ok((Self::Rt(kubelet), NodeRuntime::Rt(runtime)))
+                Ok((Self::Rt(kubelet), NodeRuntime::Rt(runtime), add_gate))
             }
         }
     }
@@ -3633,16 +3636,8 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
             },
             |a| a.port(),
         );
-    // F-158: ADD stays closed until the default network's first ownership
-    // pass (it runs only after the kubelet started).
-    let add_gate = default_network::add_gate(&cfg, net.as_ref());
-    let (kubelet, runtime) = AgentKubelet::build(
-        &cfg,
-        client.clone(),
-        published_port,
-        net.as_ref(),
-        add_gate.as_ref(),
-    )?;
+    let (kubelet, runtime, add_gate) =
+        AgentKubelet::build(&cfg, client.clone(), published_port, net.as_ref())?;
     let bg = ShutdownController::new();
     // Before the kubelet starts any pod: the first NetworkPolicy sync (and
     // with it the fail-closed gate) is in place, or the agent does not start.
