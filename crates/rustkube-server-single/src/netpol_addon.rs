@@ -29,7 +29,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rk_client_api::{GetOptions, Identity, NamespaceScope, RequestContext, RkClient};
+use rk_client_api::{Identity, RequestContext, RkClient};
 use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
 use rk_kubelet::node::{NodeHealth, PodNetworkHold};
 use rk_proxy::bridge_nf::{self, BRIDGE_NF_FIX, BridgeNfOutcome, SysBridgeHost};
@@ -44,7 +44,7 @@ use tokio::task::JoinHandle;
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_server};
 use crate::log;
-use crate::netpol_gate::{GateTarget, netpol_gate_learner, node_pod_cidrs};
+use crate::netpol_gate::{GateTarget, NodeCidrsWatch, netpol_gate_learner};
 
 /// A running native NetworkPolicy controller.
 pub(crate) struct NetpolRuntime {
@@ -73,6 +73,10 @@ pub(crate) struct NetpolRuntime {
 pub(crate) type NodeCidrsRead =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Option<Vec<Cidr>>> + Send>> + Send + Sync>;
 
+/// A fresh [`NodeCidrsRead`] per gate learner (F-255: each owns its watch,
+/// whose first read is the Node's current state).
+pub(crate) type NodeCidrsReads = Arc<dyn Fn() -> NodeCidrsRead + Send + Sync>;
+
 /// F-245 (rc7 Astra RC7-04, embedded enforcer): the server's gate starts
 /// from `--pod-cidr` ([`server_gate_cidrs`], IPv4 only), so its first sync
 /// covers IPv4 only. Like a joined agent, the server holds new pod networks
@@ -83,16 +87,16 @@ pub(crate) type NodeCidrsRead =
 pub(crate) struct ServerGate<G> {
     target: G,
     configured: Vec<Cidr>,
-    read: NodeCidrsRead,
+    reads: NodeCidrsReads,
     learner: Option<JoinHandle<()>>,
 }
 
 impl<G: GateTarget + Clone> ServerGate<G> {
-    pub(crate) fn new(target: G, configured: Vec<Cidr>, read: NodeCidrsRead) -> Self {
+    pub(crate) fn new(target: G, configured: Vec<Cidr>, reads: NodeCidrsReads) -> Self {
         Self {
             target,
             configured,
-            read,
+            reads,
             learner: None,
         }
     }
@@ -106,7 +110,7 @@ impl<G: GateTarget + Clone> ServerGate<G> {
         health: &Arc<NodeHealth>,
         stop: ShutdownSignal,
     ) {
-        let read = Arc::clone(&self.read);
+        let read = (self.reads)();
         let learner = netpol_gate_learner(
             move || read(),
             self.target.clone(),
@@ -137,24 +141,20 @@ pub(crate) fn server_gate_cidrs(config: &ServerConfig) -> Vec<Cidr> {
         .collect()
 }
 
-/// [`NodeCidrsRead`] of `node` over `client` (the controller manager's
-/// identity, as the enforcer's informers).
-fn node_cidrs_read<C: RkClient + Clone + 'static>(client: C, node: &str) -> NodeCidrsRead {
-    let ctx = RequestContext::new(Identity::kube_controller_manager());
+/// [`NodeCidrsReads`] of `node` over `client` (the controller manager's
+/// identity, as the enforcer's informers): each reader is one
+/// field-selector watch ([`NodeCidrsWatch`], F-255).
+fn node_cidrs_reads<C: RkClient + Clone + Send + Sync + 'static>(
+    client: C,
+    node: &str,
+) -> NodeCidrsReads {
     let node = node.to_owned();
-    Arc::new(move || {
-        let (client, ctx, node) = (client.clone(), ctx.clone(), node.clone());
-        Box::pin(async move {
-            client
-                .get_typed::<rk_kubelet::api::NodeObj>(
-                    &ctx,
-                    NamespaceScope::Cluster,
-                    &node,
-                    &GetOptions::default(),
-                )
-                .await
-                .ok()
-                .map(|n| node_pod_cidrs(&n.0))
+    Arc::new(move || -> NodeCidrsRead {
+        let ctx = RequestContext::new(Identity::kube_controller_manager());
+        let watch = Arc::new(NodeCidrsWatch::new(client.clone(), ctx, node.clone()));
+        Arc::new(move || {
+            let watch = Arc::clone(&watch);
+            Box::pin(async move { watch.read().await })
         })
     })
 }
@@ -568,7 +568,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
     let coverage = handle.gate_coverage_watch();
     let stop = ShutdownController::new();
     let sig = stop.signal();
-    let node_read = node_cidrs_read(client.clone(), node);
+    let node_reads = node_cidrs_reads(client.clone(), node);
     let client = client.clone();
     let task = tokio::spawn(async move {
         let factory = SharedInformerFactory::new(client);
@@ -583,7 +583,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
         bridge: bridge.clone(),
         conf_dir: config.cni.conf_dir.clone(),
         bridge_watch: None,
-        gate: ServerGate::new(handle.clone(), configured, node_read),
+        gate: ServerGate::new(handle.clone(), configured, node_reads),
         _ownership: ownership,
     };
     tokio::select! {
@@ -935,6 +935,46 @@ mod tests {
         }
     }
 
+    /// F-255 (audit2 r2): every learner [`ServerGate`] spawns reads the
+    /// Node through its own watch, whose first read is the current state;
+    /// a learner re-spawned on a reused watch would wait for a podCIDR
+    /// change that never comes (they are immutable) and hold forever.
+    #[tokio::test]
+    async fn a_respawned_server_gate_learner_reads_the_current_node() {
+        use rk_client_api::{ContentFormat, CreateOptions, mock::MockClient};
+        let mock = MockClient::with_format(ContentFormat::Json);
+        let mut node = rk_api_core::core_v1::Node::default();
+        node.metadata.name = "server".to_owned();
+        node.spec.pod_cidrs = vec!["10.42.3.0/24".to_owned()];
+        mock.create_typed(
+            &RequestContext::new(Identity::new("test-admin")),
+            &rk_kubelet::api::Typed(node),
+            &CreateOptions::default(),
+        )
+        .await
+        .expect("create node");
+        let configured = vec![Cidr::parse("10.42.0.0/16").expect("v4")];
+        let gate = FakeGate {
+            requested: Arc::default(),
+            applied: Arc::new(watch::channel(configured.clone()).0),
+        };
+        let mut server_gate = ServerGate::new(gate, configured, node_cidrs_reads(mock, "server"));
+        let health = Arc::new(NodeHealth::default());
+        let stop = ShutdownController::new();
+        server_gate.hold_until_families_gated("server", &health, stop.signal());
+        until("the first learner releases the hold", || {
+            !gate_held(&health)
+        })
+        .await;
+        server_gate.hold_until_families_gated("server", &health, stop.signal());
+        until(
+            "a re-spawned learner must release the hold from the Node's current state",
+            || !gate_held(&health),
+        )
+        .await;
+        stop.shutdown();
+    }
+
     /// F-245 slice 2 (rc7 Astra RC7-04): the embedded enforcer's gate is the
     /// server's IPv4 `--pod-cidr` only, so its first sync covers IPv4 only.
     /// On a dual-stack server Node, new pod networks are held from before
@@ -954,11 +994,28 @@ mod tests {
         assert_eq!(configured, [v4], "the server's gate is its --pod-cidr");
 
         let node: Arc<std::sync::Mutex<Option<Vec<Cidr>>>> = Arc::default();
-        let read: NodeCidrsRead = {
+        // F-255: `read` returns the current podCIDRs first (and after a
+        // failed read), then only once they changed (NodeCidrsWatch).
+        let reads: NodeCidrsReads = {
             let node = Arc::clone(&node);
-            Arc::new(move || {
-                let cidrs = node.lock().ok().and_then(|c| c.clone());
-                Box::pin(std::future::ready(cidrs))
+            Arc::new(move || -> NodeCidrsRead {
+                let node = Arc::clone(&node);
+                let last: Arc<std::sync::Mutex<Option<Vec<Cidr>>>> = Arc::default();
+                Arc::new(move || {
+                    let (node, last) = (Arc::clone(&node), Arc::clone(&last));
+                    Box::pin(async move {
+                        loop {
+                            let now = node.lock().ok().and_then(|c| c.clone());
+                            if let Ok(mut prev) = last.lock() {
+                                if prev.is_none() || *prev != now {
+                                    prev.clone_from(&now);
+                                    return now;
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                })
             })
         };
         // The first sync (awaited by start_netpol) applied IPv4 only.
@@ -966,7 +1023,7 @@ mod tests {
             requested: Arc::default(),
             applied: Arc::new(watch::channel(configured.clone()).0),
         };
-        let mut server_gate = ServerGate::new(gate.clone(), configured, read);
+        let mut server_gate = ServerGate::new(gate.clone(), configured, reads);
         let health = Arc::new(NodeHealth::default());
         let stop = ShutdownController::new();
         server_gate.hold_until_families_gated("server", &health, stop.signal());

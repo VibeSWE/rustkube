@@ -133,7 +133,7 @@ use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
 use rustkube_server_single::NodeRuntime;
 use rustkube_server_single::netpol_addon::{self, BridgeWatch};
-use rustkube_server_single::netpol_gate::{gate_hold, netpol_gate_learner, node_pod_cidrs};
+use rustkube_server_single::netpol_gate::{NodeCidrsWatch, gate_hold, netpol_gate_learner};
 use rustkube_server_single::node_metrics::UsageMode;
 use rustkube_server_single::pod_overlay::{self, PodNetworkSettings};
 use tokio::sync::{Notify, watch};
@@ -3502,23 +3502,15 @@ fn spawn_gate_learner(
         health.hold_pod_network(gate_hold(&configured));
         return;
     };
-    let ctx = RequestContext::new(id);
-    let client = client.clone();
-    let node = cfg.node_name.clone();
+    // F-255: one field-selector watch of this Node, not a GET every 2 s.
+    let watch = Arc::new(NodeCidrsWatch::new(
+        client.clone(),
+        RequestContext::new(id),
+        cfg.node_name.clone(),
+    ));
     let read = move || {
-        let (client, ctx, node) = (client.clone(), ctx.clone(), node.clone());
-        async move {
-            client
-                .get_typed::<rk_kubelet::api::NodeObj>(
-                    &ctx,
-                    NamespaceScope::Cluster,
-                    &node,
-                    &GetOptions::default(),
-                )
-                .await
-                .ok()
-                .map(|n| node_pod_cidrs(&n.0))
-        }
+        let watch = Arc::clone(&watch);
+        async move { watch.read().await }
     };
     drop(tokio::spawn(netpol_gate_learner(
         read,
@@ -4311,7 +4303,7 @@ mod tests {
     use super::*;
     use rk_kubelet::node::PodNetworkHold;
     use rustkube_server_single::netpol_gate::{
-        GateTarget, NETPOL_GATE_FIRST_RETRY, gate_with_node_families,
+        GateTarget, NETPOL_GATE_FIRST_RETRY, gate_with_node_families, node_pod_cidrs,
     };
 
     fn cidrs(v: &[&str]) -> Vec<Cidr> {
@@ -4439,11 +4431,29 @@ mod tests {
     /// fails, e.g. the Node is not registered yet).
     type NodeCidrs = Arc<std::sync::Mutex<Option<Vec<Cidr>>>>;
 
-    fn node_reader(
-        cidrs: &NodeCidrs,
-    ) -> impl FnMut() -> std::future::Ready<Option<Vec<Cidr>>> + Send + use<> {
+    type NodeRead = std::pin::Pin<Box<dyn std::future::Future<Output = Option<Vec<Cidr>>> + Send>>;
+
+    /// A `read` with [`NodeCidrsWatch::read`](rustkube_server_single::netpol_gate::NodeCidrsWatch::read)'s
+    /// contract (F-255): the current podCIDRs on the first call and after a
+    /// failed one (`None`), then only once they changed.
+    fn node_reader(cidrs: &NodeCidrs) -> impl FnMut() -> NodeRead + Send + use<> {
         let cidrs = Arc::clone(cidrs);
-        move || std::future::ready(cidrs.lock().ok().and_then(|c| c.clone()))
+        let last: NodeCidrs = Arc::default();
+        move || {
+            let (cidrs, last) = (Arc::clone(&cidrs), Arc::clone(&last));
+            Box::pin(async move {
+                loop {
+                    let now = cidrs.lock().ok().and_then(|c| c.clone());
+                    if let Ok(mut prev) = last.lock() {
+                        if prev.is_none() || *prev != now {
+                            prev.clone_from(&now);
+                            return now;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+        }
     }
 
     fn gate_held(health: &rk_kubelet::node::NodeHealth) -> bool {
