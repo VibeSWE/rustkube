@@ -17,15 +17,17 @@
 //!   in [`SA_UID_ANNOTATION`]. An existing token is never replaced.
 //!
 //! Deleting a ServiceAccount requeues every token Secret naming it (upstream
-//! `syncServiceAccount` → `deleteTokens`).
+//! `syncServiceAccount` → `deleteTokens`). Deleting a token Secret removes
+//! it from the `secrets` list of the live ServiceAccount it named (upstream
+//! `syncSecret` → `removeSecretReference`, `tokens_controller.go:305`):
+//! only when that ServiceAccount's UID is the one the Secret recorded (if
+//! any), with the live `resourceVersion` (a conflict retries).
 //!
 //! Not ported: no token Secret is ever auto-created (upstream
-//! `LegacyServiceAccountTokenNoAutoGeneration`, GA), and deleting a token
-//! Secret does not edit the ServiceAccount's `secrets` list (upstream
-//! `removeSecretReference`).
+//! `LegacyServiceAccountTokenNoAutoGeneration`, GA).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_core::{Secret, ServiceAccount};
 use rk_authn::{SECRET_TYPE_SERVICE_ACCOUNT_TOKEN, ServiceAccountTokenAuthenticator};
@@ -99,6 +101,18 @@ pub fn needs_update(s: &Secret, root_ca: &[u8]) -> bool {
         || data(s, DATA_TOKEN).is_empty()
 }
 
+/// What a deleted token Secret named (upstream's secret queue key carries
+/// the Secret's UID and its `saName` / `saUID`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeletedToken {
+    secret_uid: String,
+    sa_name: String,
+    sa_uid: String,
+}
+
+/// Deleted token Secrets awaiting reference removal, by `(namespace, name)`.
+type DeletedTokens = Arc<Mutex<BTreeMap<(String, String), DeletedToken>>>;
+
 /// Populates legacy ServiceAccount token Secrets.
 pub struct ServiceAccountTokenController<C, S> {
     ctx: ControllerContext<C, S>,
@@ -106,6 +120,7 @@ pub struct ServiceAccountTokenController<C, S> {
     sas: Lister<SaObj>,
     issuer: Arc<ServiceAccountTokenAuthenticator>,
     root_ca: Vec<u8>,
+    deleted: DeletedTokens,
 }
 
 impl<C, S> core::fmt::Debug for ServiceAccountTokenController<C, S> {
@@ -135,6 +150,7 @@ where
             sas: sas.lister(),
             issuer,
             root_ca,
+            deleted: DeletedTokens::default(),
         }
     }
 
@@ -149,9 +165,27 @@ where
         sas: &SharedIndexInformer<SaObj>,
     ) -> Result<Controller<ObjectKey, Self>, ControllerError> {
         let secret_lister = secrets.lister();
+        let deleted = Arc::clone(&self.deleted);
         let ctrl = Controller::new(self, config)?;
-        ctrl.watch_informer(secrets, |ev: &InformerEvent<SecretObj>| match ev {
-            InformerEvent::Deleted(_) => None,
+        ctrl.watch_informer(secrets, move |ev: &InformerEvent<SecretObj>| match ev {
+            InformerEvent::Deleted(s) => {
+                if !is_token_secret(s) {
+                    return None;
+                }
+                let (ns, name) = (&s.metadata.namespace, &s.metadata.name);
+                deleted
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(
+                        (ns.clone(), name.clone()),
+                        DeletedToken {
+                            secret_uid: s.metadata.uid.clone(),
+                            sa_name: annotation(s, SA_NAME_ANNOTATION).to_owned(),
+                            sa_uid: annotation(s, SA_UID_ANNOTATION).to_owned(),
+                        },
+                    );
+                Some(ObjectKey::namespaced(ns, name))
+            }
             ev => {
                 let s = ev.object();
                 is_token_secret(s)
@@ -201,7 +235,32 @@ where
     }
 
     async fn sync(&self, ns: &str, name: &str) -> Result<ReconcileAction, ControllerError> {
-        let Some(cached) = self.secrets.get(ns, name) else {
+        let gone = self
+            .deleted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&(ns.to_owned(), name.to_owned()));
+        let cached = self.secrets.get(ns, name);
+        if let Some(gone) = gone {
+            // Upstream `getSecret(.., uid)`: a Secret recreated under the
+            // name since is another Secret; the deleted one's reference goes.
+            if cached
+                .as_ref()
+                .is_none_or(|c| c.metadata.uid != gone.secret_uid)
+            {
+                let action = self.remove_secret_reference(ns, name, &gone).await;
+                if !matches!(action, Ok(ReconcileAction::Done)) {
+                    // Retried: keep what the deleted Secret named.
+                    self.deleted
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .entry((ns.to_owned(), name.to_owned()))
+                        .or_insert(gone);
+                    return action;
+                }
+            }
+        }
+        let Some(cached) = cached else {
             return Ok(ReconcileAction::Done);
         };
         if !is_token_secret(&cached) {
@@ -214,6 +273,59 @@ where
             return Ok(ReconcileAction::Done);
         }
         self.generate_if_needed(&cached, &sa).await
+    }
+
+    /// Upstream `removeSecretReference`: drops `secret` from the `secrets`
+    /// of the LIVE ServiceAccount the deleted Secret named, unless that
+    /// ServiceAccount is gone, has another UID than the Secret recorded, or
+    /// no longer lists it. The update carries the live `resourceVersion`;
+    /// a conflict requeues (upstream `RetryOnConflict`).
+    async fn remove_secret_reference(
+        &self,
+        ns: &str,
+        secret: &str,
+        gone: &DeletedToken,
+    ) -> Result<ReconcileAction, ControllerError> {
+        let mut sa = match self
+            .ctx
+            .client
+            .get_typed::<SaObj>(
+                &self.ctx.request,
+                NamespaceScope::namespaced(ns.to_owned()),
+                &gone.sa_name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(sa) => sa.0,
+            Err(e) if e.is_not_found() => return Ok(ReconcileAction::Done),
+            Err(e) => {
+                return Err(ControllerError::reconcile(format!(
+                    "get serviceaccount {ns}/{}: {e}",
+                    gone.sa_name
+                )));
+            }
+        };
+        if (!gone.sa_uid.is_empty() && gone.sa_uid != sa.metadata.uid)
+            || !sa.secrets.iter().any(|r| r.name == secret)
+        {
+            return Ok(ReconcileAction::Done);
+        }
+        sa.secrets.retain(|r| r.name != secret);
+        match self
+            .ctx
+            .sink
+            .update_typed(&self.ctx.request, &Kube::new(sa), &UpdateOptions::default())
+            .await
+        {
+            Ok(_) => Ok(ReconcileAction::Done),
+            Err(e) if is_not_found(&e) => Ok(ReconcileAction::Done),
+            Err(e) if is_conflict(&e) => Ok(ReconcileAction::Requeue),
+            Err(e) => Err(ControllerError::reconcile(format!(
+                "remove secret {ns}/{secret} from serviceaccount {}: {e}",
+                gone.sa_name
+            ))),
+        }
     }
 
     async fn delete_token(&self, s: &Secret) -> Result<ReconcileAction, ControllerError> {

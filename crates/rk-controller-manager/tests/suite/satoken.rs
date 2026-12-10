@@ -354,3 +354,81 @@ async fn token_is_signed_for_the_service_account_the_live_secret_names() {
     assert_eq!(v.identity.username, "system:serviceaccount:tok:second");
     stop(h).await;
 }
+
+fn secret_refs(server: &FakeServer, sa: &str) -> Vec<String> {
+    server
+        .get::<ServiceAccount>(NS, sa)
+        .map(|sa| sa.secrets.into_iter().map(|r| r.name).collect())
+        .unwrap_or_default()
+}
+
+fn with_refs(server: &FakeServer, sa: &str, refs: &[&str]) {
+    let mut live = server.get::<ServiceAccount>(NS, sa).unwrap();
+    live.secrets = refs
+        .iter()
+        .map(|n| rk_api_core::ObjectReference {
+            name: (*n).to_owned(),
+            ..rk_api_core::ObjectReference::default()
+        })
+        .collect();
+    server.update_now(live);
+}
+
+/// RC6-SA-REF, upstream `syncSecret` → `removeSecretReference`
+/// (`tokens_controller.go:305`, `:452-489`): deleting a token Secret removes
+/// its reference from the live ServiceAccount it names, keeping every other
+/// reference; a ServiceAccount whose UID is not the one the Secret recorded
+/// is never edited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_token_secret_removes_its_service_account_reference() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    for name in ["holder", "keeper"] {
+        server
+            .create_obj(ServiceAccount {
+                metadata: meta(name),
+                ..ServiceAccount::default()
+            })
+            .await;
+    }
+    server
+        .create_obj(token_secret("ref-token", &[(SA_NAME_ANNOTATION, "holder")]))
+        .await;
+    with_refs(&server, "holder", &["ref-token", "other-secret"]);
+    let iss = issuer();
+    let h = start(&server, config(&iss)).await;
+    eventually(&server, NS, "token filled", || {
+        secret(&server, "ref-token").is_some_and(|s| !data(&s, DATA_TOKEN).is_empty())
+    })
+    .await;
+    server
+        .delete_obj::<Secret>(NS, "ref-token", None)
+        .await
+        .unwrap();
+    eventually(&server, NS, "reference removed", || {
+        secret_refs(&server, "holder") == ["other-secret"]
+    })
+    .await;
+
+    // UID guard: a token Secret recorded for another `keeper` (old UID) is
+    // deleted by the controller itself; the current `keeper` keeps its list.
+    with_refs(&server, "keeper", &["stale-token"]);
+    server
+        .create_obj(token_secret(
+            "stale-token",
+            &[
+                (SA_NAME_ANNOTATION, "keeper"),
+                (SA_UID_ANNOTATION, "old-uid"),
+            ],
+        ))
+        .await;
+    eventually(&server, NS, "stale token deleted", || {
+        secret(&server, "stale-token").is_none()
+    })
+    .await;
+    consistently("keeper untouched", Duration::from_millis(500), || {
+        secret_refs(&server, "keeper") == ["stale-token"]
+    })
+    .await;
+    stop(h).await;
+}
