@@ -61,7 +61,7 @@ async fn start_gate_case(
     mask: Option<u8>,
     node: &str,
 ) -> (
-    SingleNodeServer,
+    ServerHandle,
     RemoteClient,
     Arc<FakeNftBackend>,
     rustkube::agent::AgentHandle,
