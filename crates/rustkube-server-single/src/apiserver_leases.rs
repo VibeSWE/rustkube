@@ -2028,9 +2028,9 @@ mod tests {
     async fn a_failed_conflict_event_refresh_is_retried_on_the_next_pass() {
         let (store, client, _clock) = cluster().await;
         create_lookalike_slice(&client, "kubernetes-7443", "admin-tool").await;
-        for o in [11, 12] {
-            voter(&store, &client, o).renew().await.unwrap();
-        }
+        // Voters 11/12 hold the common port and renew every pass (else
+        // their unchanged leases expire and 7443 becomes the common port).
+        let common = [11, 12].map(|o| voter(&store, &client, o));
         let ttl = Duration::from_secs(120);
         let every = conflict_event_refresh_interval(ttl).unwrap();
         let failing = FailEvents {
@@ -2041,6 +2041,9 @@ mod tests {
         let mut v = ApiserverLeaseReconciler::new(store.clone(), failing.clone(), ip(13), 7443)
             .with_event_ttl(ttl);
         let t0 = Instant::now();
+        for c in &common {
+            c.renew().await.unwrap();
+        }
         v.renew().await.unwrap();
         v.reconcile_once(t0, true).await.unwrap();
         let first = conflict_event_names(&client).await;
@@ -2054,6 +2057,9 @@ mod tests {
         let del = client.delete_typed::<Kube<Event>>(&ctx, ns, &first[0], &opts);
         del.await.unwrap();
         failing.fail.store(1, Ordering::SeqCst);
+        for c in &common {
+            c.renew().await.unwrap();
+        }
         v.renew().await.unwrap();
         v.reconcile_once(t0 + every, true).await.unwrap();
         assert_eq!(
@@ -2064,6 +2070,9 @@ mod tests {
         assert_eq!(failing.fail.load(Ordering::SeqCst), 0, "and failed");
         assert_eq!(conflict_event_names(&client).await, Vec::<String>::new());
 
+        for c in &common {
+            c.renew().await.unwrap();
+        }
         v.renew().await.unwrap();
         v.reconcile_once(t0 + every + Duration::from_secs(1), true)
             .await
