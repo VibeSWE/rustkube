@@ -885,7 +885,17 @@ pub(crate) mod tests {
                 .expect("update")
                 .0
         };
-        let mut labelled = stored.clone();
+        // Upstream `legacy.go:154` invalidates only a NONEMPTY
+        // invalid-since value (label absent: authenticated above).
+        let mut empty = stored.clone();
+        empty.metadata.labels = Some(BTreeMap::from([(
+            rk_authn::LEGACY_TOKEN_INVALID_SINCE_LABEL.to_owned(),
+            String::new(),
+        )]));
+        let empty = update(empty).await;
+        let r = review(token.clone()).await;
+        assert!(r.authenticated, "empty invalid-since label: {}", r.error);
+        let mut labelled = empty;
         labelled.metadata.labels = Some(BTreeMap::from([(
             rk_authn::LEGACY_TOKEN_INVALID_SINCE_LABEL.to_owned(),
             "2026-12-01".to_owned(),
