@@ -36,3 +36,40 @@ jobs:
           - { id: "vxlan-s4", sha: 5b4120d818ec435068fb44b471b5a9b6e8f35842, crates: "rustkube-server-single" }
           - { id: "vxlan-s6", sha: f7f21396e621b85a6b1247ab15c863fc5247ff48, crates: "rustkube-server-single rustkube" }
           - { id: "vxlan-s7-pin", sha: d8ec5249bbb6ae4e958019a96a5e6b0295fdbb7c, crates: "rk-cni rustkube-server-single rustkube" }
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # 16 GB swap: rustkube-server-single links run the 16 GB runner out of memory (see ci.yml).
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+          df -h /; nproc; free -g
+
+      - name: Checkout the head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: verify-crate.sh
+        env:
+          CRATES: ${{ matrix.crates }}
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          rustc --version
+          # shellcheck disable=SC2086
+          ./scripts/verify-crate.sh $CRATES
