@@ -116,9 +116,13 @@ pub struct MvccConfig {
     /// cursors a retryable `503`), checked on every write that evicts history,
     /// so it never stays over budget past that write.
     pub retained_history_max_bytes: usize,
-    /// Budget for live watch events queued across all watchers (`0` =
-    /// unbounded). F-106: a watcher whose next event would exceed it overflows
-    /// (retryable, like a full queue); the writer never waits.
+    /// Budget for watch-event payload held for watchers but not yet delivered
+    /// (`0` = unbounded): live events queued across all watchers (F-106) and
+    /// each cursor's private catch-up / WatchList initial batch (F-165). A
+    /// watcher whose next live event would exceed it overflows (retryable, like
+    /// a full queue; the writer never waits); a cursor whose next catch-up
+    /// revision or initial entry cannot fit while it holds nothing fails the
+    /// same way (catch-up: closed for resume, initial: retryable `503`).
     pub watch_buffer_max_bytes: usize,
 }
 
@@ -306,7 +310,8 @@ pub struct MvccStats {
     pub ring_bytes: usize,
     /// Registered watchers.
     pub watchers: usize,
-    /// Watchers terminated with `410 Gone` because their queue overflowed.
+    /// Watchers terminated because their queue overflowed, or (F-165) because
+    /// their catch-up / initial batch did not fit the watch-buffer budget.
     pub watch_overflows: u64,
     /// Active `continue` leases (pinned snapshots or overlay-backed revisions).
     pub pins: usize,
@@ -331,7 +336,8 @@ pub struct MvccStats {
     pub retained_history_bytes: usize,
     /// Pinned revisions released over that budget (cumulative).
     pub retained_history_releases: u64,
-    /// Live watch-event bytes queued across all watchers (bounded by
+    /// Undelivered watch-event bytes: live queues plus cursor-private
+    /// catch-up / initial batches (bounded by
     /// [`MvccConfig::watch_buffer_max_bytes`]).
     pub watch_buffer_bytes: usize,
     /// Rows in the secondary index.
@@ -643,7 +649,8 @@ pub(crate) struct Core {
     /// History kept alive past the ring by pinned snapshots (F-106; leaf lock,
     /// taken after `pins` / `watchlists` are released).
     retained: Mutex<RetainedLedger>,
-    /// Live watch-event bytes queued across all watchers (F-106).
+    /// Undelivered watch-event bytes across all watchers: live queues (F-106)
+    /// and cursor-private batches (F-165).
     pub(crate) watch_bytes: Arc<AtomicUsize>,
     /// Set once by [`MvccCacher::close_watches`]: new watches are refused.
     watches_closed: AtomicBool,
@@ -651,7 +658,7 @@ pub(crate) struct Core {
     pub(crate) rev: AtomicU64,
     floor: AtomicU64,
     clock: Arc<dyn Clock>,
-    overflows: AtomicU64,
+    pub(crate) overflows: AtomicU64,
     pin_hits: AtomicU64,
     overlay_reads: AtomicU64,
     history_examined: AtomicU64,
