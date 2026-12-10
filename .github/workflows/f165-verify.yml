@@ -1,0 +1,44 @@
+# Branch-only (never lands) verify for t3/f165-cursor-retention-budget-r2 @ 74b19336:
+# scripts/verify-crate.sh rk-mvcc-cacher --msrv (fmt, xtask ci-fast, clippy -D warnings,
+# nextest, doctests on 1.100.1, then MSRV 1.85.0 cargo check --all-targets).
+name: f165 verify
+
+on:
+  push:
+    branches:
+      - t3/f165-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: f165 verify-crate --msrv @ 74b19336b
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: 74b19336bf1c60a6ae950c7dfb41b3474294e562
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.85.0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate rk-mvcc-cacher --msrv
+        run: |
+          test "$(git rev-parse HEAD)" = "74b19336bf1c60a6ae950c7dfb41b3474294e562"
+          rustc --version
+          rustup run 1.85.0 rustc --version
+          ./scripts/verify-crate.sh rk-mvcc-cacher --msrv
