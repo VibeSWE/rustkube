@@ -29,8 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f189", sha: 1577410a6817fd8f0d4bdd5539b24348c142047c, crates: "rustkube-server-single rustkube" }
-          - { id: "f191", sha: 6e6a509e56faefb851a4ae77da2b5ab478b3ba64, crates: "rk-netpol rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube" }
+          - { id: "f191", sha: eba10e5a5c3b29b279a43ad65996f0ddd165dee6, crates: "rk-netpol rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -63,7 +62,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f189", sha: b0c23aee79375a4a3a8f4bc81ff977955621853b, pkgs: "rustkube", filter: "test(/netpol_mode::|netpol_follows_the_published_mode/)" }
           - { id: "f191", sha: 4b1e766f425f3e38a642c26461f6941b568d2574, pkgs: "rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube", filter: "test(/oversized_cutover_is_retryable|degraded_watch_|netpol_degraded_condition_is_reported|node_health_follows_the_degraded_watch|netpol_degraded::/)" }
     steps:
       - name: Free runner disk
