@@ -91,6 +91,7 @@ fn peer(name: &str, cidr: &str, addr: Option<&str>) -> PeerNode {
         internal_ip: addr.map(ip),
         vtep_mac: None,
         backend: None,
+        vxlan: None,
     }
 }
 
@@ -210,8 +211,88 @@ fn annotated(name: &str, cidr: &str, addr: &str) -> PeerNode {
     PeerNode {
         vtep_mac: Some(pod_overlay::format_mac(mac)),
         backend: Some("auto".to_owned()),
+        vxlan: Some("1/8472".to_owned()),
         ..peer(name, cidr, Some(addr))
     }
+}
+
+#[test]
+fn a_peer_on_another_vni_or_port_gets_a_problem_and_no_overlay_route() {
+    let own = parse_pod_cidr("10.244.0.0/24");
+    let dev = Onlink {
+        oif: 9,
+        src: ip("192.0.2.10"),
+    };
+    let other_port = PeerNode {
+        vxlan: Some("1/8473".to_owned()),
+        ..annotated("far2", "10.244.4.0/24", "203.0.113.10")
+    };
+    let peers = [
+        peer("me", "10.244.0.0/24", Some("192.0.2.10")),
+        // Same L2, other VNI: auto keeps host-gw, so no problem.
+        PeerNode {
+            vxlan: Some("7/8472".to_owned()),
+            ..annotated("near", "10.244.1.0/24", "192.0.2.11")
+        },
+        annotated("far", "10.244.3.0/24", "203.0.113.9"),
+        other_port,
+        // An older node without the annotation: taken as matching.
+        PeerNode {
+            vxlan: None,
+            ..annotated("old", "10.244.5.0/24", "203.0.113.11")
+        },
+    ];
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    for backend in [PodNetworkBackend::Auto, PodNetworkBackend::Vxlan] {
+        let overlay = PodNetworkSettings {
+            backend,
+            ..PodNetworkSettings::default()
+        };
+        let cfg = worker_config("me", tmp.path().to_path_buf(), policy(), &overlay);
+        let (planned, mismatched) = vxlan_mismatches(&cfg, &peers);
+        let names: Vec<&str> = mismatched.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["near", "far2"], "{backend:?}");
+        let plan = plan_peers("me", own, None, &planned, &host(), backend, Some(dev));
+        let mut out = Applied {
+            problems: plan.problems.clone(),
+            pending: plan.pending.clone(),
+            ..Applied::default()
+        };
+        flag_mismatches(&mut out, mismatched);
+        assert!(out.pending.is_empty(), "{backend:?}: {:?}", out.pending);
+        let flagged: Vec<&str> = out.problems.iter().map(|(p, _)| p.as_str()).collect();
+        let via_overlay: Vec<&str> = plan.overlay.iter().map(|o| o.name.as_str()).collect();
+        if backend == PodNetworkBackend::Auto {
+            assert_eq!(flagged, ["far2"]);
+            assert_eq!(via_overlay, ["far", "old"]);
+        } else {
+            assert_eq!(flagged, ["near", "far2"]);
+            assert_eq!(via_overlay, ["far", "old"]);
+        }
+        let far2 = out
+            .problems
+            .iter()
+            .find(|(p, _)| p == "far2")
+            .map(|(_, m)| m);
+        let msg = far2.unwrap_or_else(|| panic!("no far2 problem"));
+        assert!(
+            msg.contains("VNI 1 / UDP port 8473, this node VNI 1 / UDP port 8472")
+                && msg.contains("--vxlan-port"),
+            "{msg}"
+        );
+        assert!(
+            plan.routes.iter().all(|r| r.dst != ip("10.244.4.0")),
+            "no route to far2: {plan:?}"
+        );
+    }
+    // host-gw runs no overlay: nothing to compare.
+    let cfg = worker_config(
+        "me",
+        tmp.path().to_path_buf(),
+        policy(),
+        &PodNetworkSettings::default(),
+    );
+    assert!(vxlan_mismatches(&cfg, &peers).1.is_empty());
 }
 
 #[test]
@@ -363,24 +444,40 @@ fn host_gw_and_overlay_routes_replace_each_other_in_place() {
 #[test]
 fn vtep_annotations_are_published_refreshed_and_withdrawn() {
     let mac = pod_overlay::vtep_mac(ip("192.0.2.10"));
-    let none: Published = (None, None);
-    let fresh: Published = (Some(pod_overlay::format_mac(mac)), Some("auto".to_owned()));
+    let vx = VxlanSettings::default();
+    let none: Published = (None, None, None);
+    let fresh: Published = (
+        Some(pod_overlay::format_mac(mac)),
+        Some("auto".to_owned()),
+        Some("1/8472".to_owned()),
+    );
     let auto = PodNetworkBackend::Auto;
-    let patch = vtep_annotation_patch(auto, &none, Some(mac)).unwrap();
+    let patch = vtep_annotation_patch(auto, &vx, &none, Some(mac)).unwrap();
     assert!(
-        patch.contains("0e:6b:c0:00:02:0a") && patch.contains("\"auto\""),
+        patch.contains("0e:6b:c0:00:02:0a")
+            && patch.contains("\"auto\"")
+            && patch.contains("\"1/8472\""),
         "{patch}"
     );
-    assert_eq!(vtep_annotation_patch(auto, &fresh, Some(mac)), None);
+    assert_eq!(vtep_annotation_patch(auto, &vx, &fresh, Some(mac)), None);
     // Backend switched to vxlan: republished.
-    assert!(vtep_annotation_patch(PodNetworkBackend::Vxlan, &fresh, Some(mac)).is_some());
+    assert!(vtep_annotation_patch(PodNetworkBackend::Vxlan, &vx, &fresh, Some(mac)).is_some());
+    // Port changed (or an older node without the VXLAN identity): republished.
+    let moved = VxlanSettings {
+        port: 8473,
+        ..VxlanSettings::default()
+    };
+    let patch = vtep_annotation_patch(auto, &moved, &fresh, Some(mac)).unwrap();
+    assert!(patch.contains("\"1/8473\""), "{patch}");
+    let older: Published = (fresh.0.clone(), fresh.1.clone(), None);
+    assert!(vtep_annotation_patch(auto, &vx, &older, Some(mac)).is_some());
     // Device failed this pass: left alone.
-    assert_eq!(vtep_annotation_patch(auto, &none, None), None);
+    assert_eq!(vtep_annotation_patch(auto, &vx, &none, None), None);
     // host-gw withdraws stale annotations, and is quiet without them.
-    let gone = vtep_annotation_patch(PodNetworkBackend::HostGw, &fresh, None).unwrap();
+    let gone = vtep_annotation_patch(PodNetworkBackend::HostGw, &vx, &fresh, None).unwrap();
     assert!(gone.contains("null"), "{gone}");
     assert_eq!(
-        vtep_annotation_patch(PodNetworkBackend::HostGw, &none, None),
+        vtep_annotation_patch(PodNetworkBackend::HostGw, &vx, &none, None),
         None
     );
 }
@@ -393,6 +490,7 @@ fn peer_node_reads_the_overlay_annotations() {
         [
             (ANNOTATION_VTEP_MAC, "0e:6b:c0:00:02:0b"),
             (ANNOTATION_BACKEND, "vxlan"),
+            (pod_overlay::ANNOTATION_VXLAN, "4096/4789"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
@@ -401,6 +499,7 @@ fn peer_node_reads_the_overlay_annotations() {
     let p = PeerNode::from_node(&n);
     assert_eq!(p.vtep_mac.as_deref(), Some("0e:6b:c0:00:02:0b"));
     assert_eq!(p.backend.as_deref(), Some("vxlan"));
+    assert_eq!(p.vxlan.as_deref(), Some("4096/4789"));
 }
 
 #[test]
