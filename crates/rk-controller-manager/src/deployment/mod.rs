@@ -663,6 +663,9 @@ where
             return Ok(());
         }
         let diff = cleanable.len() - limit;
+        // F-202 DO-NOT-LAND negative control: widen the window between
+        // "v2 rolled out" and the history-cleanup DELETE.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         cleanable.sort_by(|a, b| by_revision(a, b));
         for rs in cleanable.into_iter().take(diff) {
             if rs.status.replicas != 0
