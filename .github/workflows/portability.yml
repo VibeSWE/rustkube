@@ -153,6 +153,13 @@ jobs:
             --kubectl "$RUNNER_TEMP/kubectl" --budget-secs 180 --work "$RKFS/quickstart" | tee "$RUNNER_TEMP/quickstart.out"
           rc=${PIPESTATUS[0]}; echo "rc=$rc" >> "$GITHUB_OUTPUT"; exit "$rc"
 
+      - name: quickstart-gate diagnostics (on failure)
+        if: failure() && steps.quickstart.outcome == 'failure'
+        run: |
+          set +e
+          echo "::group::server.log (tail)"; sudo tail -n 200 "$RKFS/quickstart/server.log"; echo "::endgroup::"
+          echo "::group::host"; uname -a; sudo nft --version; sudo nft list tables; ip -br addr; ip route; echo "::endgroup::"
+
       - name: Summary
         if: always()
         env:

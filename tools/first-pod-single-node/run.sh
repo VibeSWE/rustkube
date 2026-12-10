@@ -82,6 +82,29 @@ log() { printf '==> [first-pod] %s\n' "$*" >&2; }
 die() { printf 'FAIL [first-pod] %s\n' "$*" >&2; exit 1; }
 pass() { printf 'PASS [first-pod] %s\n' "$*" >&2; }
 
+# Diagnostics only (never changes a verdict): every task's state and wait
+# channel, plus the kernel stack of each task that is uninterruptible (D),
+# a zombie (Z), or one of ours, so a stuck exit names the kernel wait it is
+# in. Run as root; `/proc/<tid>/stack` is unreadable otherwise.
+task_dump() { # <label>
+    local t st comm
+    {
+        echo "---- task dump: $1 (kernel $(uname -r)) ----"
+        ps -eLo pid,tid,ppid,pgid,stat,wchan:32,comm 2>&1
+        for t in /proc/[0-9]*/task/[0-9]*; do
+            st=$(awk '{ sub(/.*\) /, ""); print $1 }' "$t/stat" 2>/dev/null) || continue
+            comm=$(cat "$t/comm" 2>/dev/null) || continue
+            case "$st:$comm" in
+                D:* | Z:* | *:rustkube* | *:busybox | *:httpd | *:unshare) ;;
+                *) continue ;;
+            esac
+            printf '## %s state=%s comm=%s wchan=%s\n' "$t" "$st" "$comm" "$(cat "$t/wchan" 2>/dev/null)"
+            cat "$t/stack" 2>/dev/null
+        done
+        echo "---- end task dump: $1 ----"
+    } >&2
+}
+
 # --------------------------------------------------------------------------
 # Inner phase: runs as (namespaced) root inside fresh net+mount+pid namespaces.
 # --------------------------------------------------------------------------
@@ -101,7 +124,12 @@ inner() {
         server_rc=""
         [[ -n "$server_pid" ]] || return 0
         kill "-$sig" "$server_pid" 2>/dev/null || true
-        ( sleep "$limit"; kill -KILL "$server_pid" 2>/dev/null \
+        # A watchdog that fires is worth a loud note: a server that already
+        # exit()ed but is not yet reapable still reports its own exit code.
+        ( sleep "$limit"
+          log "WARN: server $server_pid not reaped ${limit}s after SIG$sig; dumping tasks before SIGKILL"
+          task_dump "stop_server SIG$sig after ${limit}s"
+          kill -KILL "$server_pid" 2>/dev/null \
             && pkill -KILL -x 'rustkube-anchor|rustkube-rt|rustkube-launch' 2>/dev/null ) &
         watchdog=$!
         server_rc=0
@@ -700,7 +728,16 @@ log "mode=$mode bin=$BIN kubectl=$("$KUBECTL" version --client 2>/dev/null | hea
 ns_args=(--net --mount --pid --fork --mount-proc --propagation private)
 [[ "$mode" == rootless ]] && ns_args=(--user "${userns_map[@]}" "${ns_args[@]}")
 export WORK BIN KUBECTL CNI_BIN_DIR CG_BASE IMAGE_DIR ALLOW_VOLATILE_WAL
-unshare "${ns_args[@]}" bash "$self" __inner
+# Bounded: a pid namespace whose init cannot finish exiting (a task that
+# never dies) would otherwise hang until the CI job is cancelled.
+inner_limit="${RK_FIRST_POD_INNER_TIMEOUT:-900}"
+inner_rc=0
+timeout --kill-after=10 "$inner_limit" unshare "${ns_args[@]}" bash "$self" __inner || inner_rc=$?
+if (( inner_rc == 124 || inner_rc == 137 )); then
+    task_dump "inner phase still running after ${inner_limit}s"
+    die "inner phase did not finish within ${inner_limit}s (RK_FIRST_POD_INNER_TIMEOUT)"
+fi
+(( inner_rc == 0 )) || exit "$inner_rc"
 
 links_after=$(ip -o link show | awk -F': ' '{print $2}' | sort)
 [[ "$links_before" == "$links_after" ]] || die "host network links changed: $(diff <(echo "$links_before") <(echo "$links_after") || true)"
