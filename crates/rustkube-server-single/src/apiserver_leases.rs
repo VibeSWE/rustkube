@@ -532,9 +532,12 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             let uid = slice.metadata.uid;
             let refresh = match self.conflicts.remove(&name) {
                 Some(prev) if prev.uid == uid => {
-                    let due = self.event_refresh.is_some_and(|every| {
-                        now.saturating_duration_since(prev.posted_at) >= every
-                    });
+                    // NEGATIVE CONTROL: the pre-F-224 logic (never refreshed).
+                    let _ = (
+                        self.event_refresh,
+                        now.saturating_duration_since(prev.posted_at),
+                    );
+                    let due = false;
                     if !due {
                         next.insert(name, prev);
                         continue;
