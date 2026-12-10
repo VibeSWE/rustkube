@@ -643,10 +643,11 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     if let Some(ip) = config.kubernetes_endpoint_ip() {
         let reconciler = ApiserverLeaseReconciler::new(
             store.clone(),
-            kubernetes_service_endpoints_loopback(&store, service_alloc, &audit),
+            kubernetes_service_endpoints_loopback(&store, service_alloc, &audit, config.event_ttl),
             ip,
             apiserver_port,
-        );
+        )
+        .with_event_ttl(config.event_ttl);
         tasks.spawn(Box::pin(run_apiserver_lease_reconciler(
             reconciler,
             bg_signal.clone(),
@@ -662,7 +663,12 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         scheduler_options,
     } = electors;
     let cm_args = Arc::new(ControllerTermArgs {
-        endpoints_loopback: kubernetes_service_endpoints_loopback(&store, service_alloc, &audit),
+        endpoints_loopback: kubernetes_service_endpoints_loopback(
+            &store,
+            service_alloc,
+            &audit,
+            config.event_ttl,
+        ),
         cidr_loopback: default_service_cidr_reconciler_loopback(&store, &audit),
         coredns_loopback: crate::coredns::term_reconcile_needed(&config)
             .then(|| coredns_addon_loopback(&store, service_alloc, &audit)),
