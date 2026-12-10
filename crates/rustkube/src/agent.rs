@@ -3411,7 +3411,9 @@ async fn start_netpol(
                 let (own, backend, bridge) = blocking(move || ownership_and_backend(netns)).await?;
                 let ctl = NetpolController::new(ncfg, backend, marker)
                     .map_err(|e| agent_err(format!("netpol: {e}")))?
-                    .with_precondition_failure(bridge.failure().is_some());
+                    .with_precondition_reason(
+                        bridge.failure().map(netpol_addon::bridge_precondition),
+                    );
                 (
                     spawn_netpol(ctl, own, client.clone(), shutdown),
                     bridge,
@@ -3438,13 +3440,15 @@ async fn start_netpol(
         };
     // F-208: bridged pod traffic this node cannot filter holds new pod
     // networks (node NotReady) while the prerequisite is retried; it is
-    // re-checked after release.
+    // re-checked after release. F-229: each outcome is also the
+    // controller's precondition (NetworkPolicyDegraded follows it).
     #[cfg(target_os = "linux")]
     let watch = Some(netpol_addon::watch_bridge_filtering(
         &cfg.node_name,
         &bridge,
         probe.0,
         health,
+        Some(handle.clone()),
         netpol_addon::BRIDGE_RETRY_BASE,
         netpol_addon::BRIDGE_RECHECK,
     ));

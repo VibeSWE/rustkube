@@ -15,6 +15,10 @@
 //! A failing sync (e.g. a cutover over the netlink datagram limit, F-191)
 //! keeps the previous generation enforcing and is retried; while it lasts
 //! the node reports `NetworkPolicyDegraded=True` ([`follow_degraded`]).
+//! So does an unmet bridge prerequisite, live (F-229): every outcome of
+//! [`watch_bridge_filtering`]'s re-checks is fed to the controller
+//! ([`rk_proxy::NetpolHandle::set_precondition`]), so the condition clears
+//! when the prerequisite recovers and sets when it breaks later.
 //!
 //! A warning is logged when a NetworkPolicy-enforcing CNI (Cilium, Calico)
 //! is detected, so operators can pick `off`.
@@ -32,7 +36,7 @@ use rk_proxy::netpol::detect_enforcing_cni;
 use rk_proxy::rk_netpol::Cidr;
 use rk_proxy::rk_netpol_nft::{NETPOL_OWNER_PREFIX, NETPOL_TABLE, NetpolApplier};
 use rk_proxy::rk_proxy_nft::{NetlinkNftBackend, TableOwnership};
-use rk_proxy::{NetpolController, NetpolControllerConfig, NetworkPolicyMode};
+use rk_proxy::{NetpolController, NetpolControllerConfig, NetpolHandle, NetworkPolicyMode};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -45,6 +49,9 @@ pub(crate) struct NetpolRuntime {
     stop: ShutdownController,
     task: JoinHandle<Result<(), rk_proxy::ProxyError>>,
     degraded: watch::Receiver<Option<String>>,
+    /// The controller's handle: the bridge watch keeps its precondition
+    /// live (F-229).
+    handle: NetpolHandle,
     /// The bridge prerequisite at start (F-208) and where to retry it.
     bridge: BridgeNfOutcome,
     conf_dir: PathBuf,
@@ -113,6 +120,7 @@ impl NetpolRuntime {
             &self.bridge,
             probe,
             health,
+            Some(self.handle.clone()),
             BRIDGE_RETRY_BASE,
             BRIDGE_RECHECK,
         ));
@@ -159,16 +167,26 @@ impl Drop for BridgeWatch {
 /// fix, no CNI `ADD`). `first` is the outcome at start; `probe` is retried
 /// with back-off from `base` while held, and re-checked every `recheck`
 /// after release (or when `first` was met), holding again on a failure.
+/// F-229: every hold and release is also the controller's precondition
+/// (`netpol`, [`NetpolHandle::set_precondition`]), so `NetworkPolicyDegraded`
+/// tracks the live prerequisite, not the one at start.
 #[must_use]
 pub fn watch_bridge_filtering(
     node: &str,
     first: &BridgeNfOutcome,
     probe: BridgeProbe,
     health: &Arc<NodeHealth>,
+    netpol: Option<NetpolHandle>,
     base: Duration,
     recheck: Duration,
 ) -> BridgeWatch {
     let node = log::quote_value(node);
+    let report = move |why: Option<&str>| {
+        if let Some(h) = &netpol {
+            h.set_precondition(why.map(bridge_precondition));
+        }
+    };
+    report(first.failure());
     let mut held = first.failure().is_some_and(|why| {
         hold_bridge(&node, why, health);
         true
@@ -186,6 +204,7 @@ pub fn watch_bridge_filtering(
                 (true, None) => {
                     held = false;
                     wait = base;
+                    report(None);
                     health.release_pod_network(PodNetworkHold::BridgeFilter);
                     log::info(
                         "netpol",
@@ -195,6 +214,7 @@ pub fn watch_bridge_filtering(
                 }
                 (false, Some(why)) => {
                     held = true;
+                    report(Some(why));
                     hold_bridge(&node, why, &health);
                 }
                 (true, Some(_)) => wait = wait.saturating_mul(2).min(BRIDGE_RETRY_MAX.max(base)),
@@ -202,6 +222,12 @@ pub fn watch_bridge_filtering(
             }
         }
     }))
+}
+
+/// The controller's precondition reason for a failed bridge prerequisite.
+#[must_use]
+pub fn bridge_precondition(why: &str) -> String {
+    format!("bridged pod traffic is not filtered ({why}); fix: {BRIDGE_NF_FIX}")
 }
 
 /// Holds new pod networks and logs why, with both fixes.
@@ -353,7 +379,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
     let ctl = NetpolController::new(cfg, backend, netpol_owner_marker(node))
         .map_err(|e| err_server(format!("netpol controller: {e}")))?
         .with_metrics(rk_metrics::global().proxy())
-        .with_precondition_failure(bridge.failure().is_some());
+        .with_precondition_reason(bridge.failure().map(bridge_precondition));
     let handle = ctl.handle();
     let degraded = handle.degraded_watch();
     let stop = ShutdownController::new();
@@ -367,6 +393,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
         stop,
         task,
         degraded,
+        handle: handle.clone(),
         bridge: bridge.clone(),
         conf_dir: config.cni.conf_dir.clone(),
         bridge_watch: None,
@@ -510,8 +537,15 @@ mod tests {
         let (probe, ok, tries) = switch_probe();
         let first = BridgeNfOutcome::Failed("br_netfilter missing".to_owned());
         let ms = Duration::from_millis(1);
-        let _watch =
-            watch_bridge_filtering("n", &first, probe, &health, ms, Duration::from_secs(3600));
+        let _watch = watch_bridge_filtering(
+            "n",
+            &first,
+            probe,
+            &health,
+            None,
+            ms,
+            Duration::from_secs(3600),
+        );
         assert!(health.snapshot().pod_network_held(), "held from the start");
         eventually("two failed retries", || tries.load(Ordering::SeqCst) >= 2).await;
         assert!(health.snapshot().pod_network_held());
@@ -534,6 +568,7 @@ mod tests {
             &BridgeNfOutcome::AlreadyEnabled,
             probe,
             &health,
+            None,
             ms,
             ms,
         );
@@ -552,5 +587,86 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(tries.load(Ordering::SeqCst), after, "no probe after stop");
         assert!(!health.snapshot().pod_network_held());
+    }
+
+    /// A controller on a fake backend (never run): its precondition and
+    /// degraded watch are live without a sync.
+    fn fake_netpol(failed: bool) -> NetpolHandle {
+        let fake = Arc::new(rk_proxy::rk_proxy_nft::FakeNftBackend::new());
+        let ctl = NetpolController::new(
+            NetpolControllerConfig::for_node("n"),
+            fake,
+            netpol_owner_marker("n"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+        .with_precondition_reason(failed.then(|| bridge_precondition("br_netfilter missing")));
+        ctl.handle()
+    }
+
+    /// F-229 (a): degraded at start because the bridge prerequisite failed;
+    /// once a retry meets it, `NetworkPolicyDegraded` clears (it was a
+    /// startup snapshot: it stayed for the process lifetime).
+    #[tokio::test]
+    async fn the_degraded_condition_clears_when_the_bridge_prerequisite_recovers() {
+        use std::sync::atomic::Ordering;
+        let health = Arc::new(NodeHealth::default());
+        let netpol = fake_netpol(true);
+        let _follow = follow_degraded("n", netpol.degraded_watch(), &health);
+        eventually("degraded at start", || health.snapshot().netpol_degraded).await;
+        let (probe, ok, _) = switch_probe();
+        let first = BridgeNfOutcome::Failed("br_netfilter missing".to_owned());
+        let ms = Duration::from_millis(1);
+        let _watch = watch_bridge_filtering(
+            "n",
+            &first,
+            probe,
+            &health,
+            Some(netpol.clone()),
+            ms,
+            Duration::from_secs(3600),
+        );
+        ok.store(true, Ordering::SeqCst);
+        eventually("released", || !health.snapshot().pod_network_held()).await;
+        eventually("condition cleared", || !health.snapshot().netpol_degraded).await;
+        assert_eq!(*netpol.degraded_watch().borrow(), None);
+        assert!(!netpol.stats().degraded);
+    }
+
+    /// F-229 (b): healthy at start; the prerequisite breaks later (a
+    /// re-check fails), so `NetworkPolicyDegraded` sets with the reason, and
+    /// clears again when it recovers.
+    #[tokio::test]
+    async fn the_degraded_condition_sets_when_the_bridge_prerequisite_breaks_later() {
+        use std::sync::atomic::Ordering;
+        let health = Arc::new(NodeHealth::default());
+        let netpol = fake_netpol(false);
+        let _follow = follow_degraded("n", netpol.degraded_watch(), &health);
+        let (probe, ok, tries) = switch_probe();
+        ok.store(true, Ordering::SeqCst);
+        let ms = Duration::from_millis(1);
+        let _watch = watch_bridge_filtering(
+            "n",
+            &BridgeNfOutcome::AlreadyEnabled,
+            probe,
+            &health,
+            Some(netpol.clone()),
+            ms,
+            ms,
+        );
+        eventually("re-checked", || tries.load(Ordering::SeqCst) >= 2).await;
+        assert!(!health.snapshot().netpol_degraded, "healthy at start");
+        ok.store(false, Ordering::SeqCst);
+        eventually("condition set", || health.snapshot().netpol_degraded).await;
+        let why = netpol.degraded_watch().borrow().clone().unwrap_or_default();
+        assert!(
+            why.contains("br_netfilter missing") && why.contains("modprobe br_netfilter"),
+            "{why}"
+        );
+        assert!(netpol.stats().degraded);
+        ok.store(true, Ordering::SeqCst);
+        eventually("condition cleared again", || {
+            !health.snapshot().netpol_degraded
+        })
+        .await;
     }
 }

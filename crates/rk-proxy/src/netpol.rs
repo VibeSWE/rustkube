@@ -16,7 +16,10 @@
 //! * **Degraded is visible** ([`NetpolHandle::degraded_watch`]): the reason
 //!   of a failed sync (e.g. a cutover over the netlink datagram limit, F-191:
 //!   retried, the previous generation keeps enforcing) or an unmet node
-//!   precondition, for the node's `NetworkPolicyDegraded` condition.
+//!   precondition, for the node's `NetworkPolicyDegraded` condition. Both
+//!   are live (F-229): the precondition follows its owner's re-checks
+//!   ([`NetpolHandle::set_precondition`]); a failing sync's reason wins
+//!   over the precondition's while it lasts.
 //! * **Kernel drift**: every [`NetpolControllerConfig::resync_interval`]
 //!   the whole ruleset is reprogrammed as a new generation
 //!   ([`rk_netpol_nft::NetpolApplier::resync`]), so a known set flushed by
@@ -34,8 +37,8 @@
 //! not block a pod from reaching its node.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rk_client_api::RkClient;
@@ -201,6 +204,7 @@ pub struct NetpolStatsSnapshot {
 pub struct NetpolHandle {
     synced: watch::Receiver<bool>,
     degraded: watch::Receiver<Option<String>>,
+    degraded_state: Arc<DegradedState>,
     gate: Arc<watch::Sender<Vec<Cidr>>>,
     gate_applied: watch::Receiver<Vec<Cidr>>,
     stats: Arc<Stats>,
@@ -250,6 +254,15 @@ impl NetpolHandle {
     #[must_use]
     pub fn degraded_watch(&self) -> watch::Receiver<Option<String>> {
         self.degraded.clone()
+    }
+
+    /// F-229: the node precondition as its owner re-checks it (`None`: met;
+    /// e.g. the bridge filter, `br_netfilter`). Applied at once to
+    /// [`Self::degraded_watch`], the `degraded` counter and
+    /// `rustkube_network_policy_degraded`, unless a failing sync's reason
+    /// takes precedence (then it applies once the sync recovers).
+    pub fn set_precondition(&self, why: Option<String>) {
+        self.degraded_state.update(&self.stats, |_, pre| *pre = why);
     }
 
     /// Current counters.
@@ -335,33 +348,60 @@ fn set_degraded(tx: &watch::Sender<Option<String>>, why: Option<String>) {
     });
 }
 
-/// A failed sync: counted, degraded (stats, metric and the watch with `e`).
-fn record_failure(
-    stats: &Stats,
-    metrics: Option<&'static ProxyMetrics>,
-    degraded: &watch::Sender<Option<String>>,
-    e: &NftError,
-) {
-    stats.errors.fetch_add(1, Ordering::Relaxed);
-    stats.degraded.store(true, Ordering::Relaxed);
-    if let Some(m) = metrics {
-        m.set_network_policy_degraded(true);
+/// F-229: why enforcement is degraded, from two live sources: the last
+/// sync (its failure, retried) and the node precondition (re-checked by its
+/// owner, [`NetpolHandle::set_precondition`]). Both are updated under one
+/// lock and published by priority: a failing sync's reason (the previous
+/// generation is enforcing), else the precondition's, else healthy.
+struct DegradedState {
+    /// (last sync failure, unmet node precondition).
+    sources: Mutex<(Option<String>, Option<String>)>,
+    tx: watch::Sender<Option<String>>,
+    /// `rustkube_network_policy_degraded` ([`NetpolController::with_metrics`]).
+    metrics: OnceLock<&'static ProxyMetrics>,
+}
+
+impl DegradedState {
+    fn new() -> Self {
+        Self {
+            sources: Mutex::new((None, None)),
+            tx: watch::channel(None).0,
+            metrics: OnceLock::new(),
+        }
     }
-    set_degraded(degraded, Some(format!("NetworkPolicy sync failed: {e}")));
+
+    /// Applies `f` to (sync failure, precondition) and publishes the result
+    /// to the watch, `stats.degraded` and the metric.
+    fn update(&self, stats: &Stats, f: impl FnOnce(&mut Option<String>, &mut Option<String>)) {
+        let mut g = self.sources.lock().unwrap_or_else(PoisonError::into_inner);
+        let (sync, pre) = &mut *g;
+        f(sync, pre);
+        let why = sync.clone().or_else(|| pre.clone());
+        let degraded = why.is_some();
+        stats.degraded.store(degraded, Ordering::Relaxed);
+        if let Some(m) = self.metrics.get() {
+            m.set_network_policy_degraded(degraded);
+        }
+        set_degraded(&self.tx, why);
+    }
+}
+
+/// A failed sync: counted, degraded (stats, metric and the watch with `e`).
+fn record_failure(stats: &Stats, degraded: &DegradedState, e: &NftError) {
+    stats.errors.fetch_add(1, Ordering::Relaxed);
+    degraded.update(stats, |sync, _| {
+        *sync = Some(format!("NetworkPolicy sync failed: {e}"));
+    });
 }
 
 fn record_success(
     stats: &Stats,
     metrics: Option<&'static ProxyMetrics>,
-    precondition: Option<&str>,
-    degraded: &watch::Sender<Option<String>>,
+    degraded: &DegradedState,
     w: &Written,
 ) {
-    let precondition_failed = precondition.is_some();
-    stats.degraded.store(precondition_failed, Ordering::Relaxed);
-    set_degraded(degraded, precondition.map(str::to_owned));
+    degraded.update(stats, |sync, _| *sync = None);
     if let Some(m) = metrics {
-        m.set_network_policy_degraded(precondition_failed);
         if w.changed {
             m.observe_network_policy_sync(w.since_woke);
         }
@@ -422,14 +462,13 @@ pub struct NetpolController<B: NftBackend> {
     config: NetpolControllerConfig,
     applier: NetpolApplier<B>,
     synced_tx: watch::Sender<bool>,
-    degraded_tx: watch::Sender<Option<String>>,
+    /// The degraded reason's live sources (F-229, shared with handles).
+    degraded: Arc<DegradedState>,
     gate_tx: Arc<watch::Sender<Vec<Cidr>>>,
     /// The gate ranges of the last successful sync.
     gate_applied_tx: watch::Sender<Vec<Cidr>>,
     stats: Arc<Stats>,
     metrics: Option<&'static ProxyMetrics>,
-    /// The unmet node precondition, if any ([`Self::with_precondition_reason`]).
-    precondition: Option<String>,
 }
 
 fn sub<T: rk_client_api::ResourceObject>(
@@ -456,25 +495,24 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
         let applier = NetpolApplier::new(backend, marker)
             .map_err(|e| ProxyError::new(ProxyErrorKind::InvalidConfig, e.to_string()))?;
         let (synced_tx, _) = watch::channel(false);
-        let (degraded_tx, _) = watch::channel(None);
         let (gate_tx, _) = watch::channel(config.extra_gate_cidrs.clone());
         Ok(Self {
             config,
             applier,
             synced_tx,
-            degraded_tx,
+            degraded: Arc::new(DegradedState::new()),
             gate_tx: Arc::new(gate_tx),
             gate_applied_tx: watch::channel(Vec::new()).0,
             stats: Arc::default(),
             metrics: None,
-            precondition: None,
         })
     }
 
     /// Marks a node precondition as unmet (e.g. `br_netfilter` could not be
     /// ensured on a bridged CNI): rules are still programmed, but the enforcer stays
     /// degraded (stats and `rustkube_network_policy_degraded`) because some
-    /// traffic it should filter never reaches it.
+    /// traffic it should filter never reaches it. This is the state at
+    /// start; its owner keeps it live ([`NetpolHandle::set_precondition`]).
     #[must_use]
     pub fn with_precondition_failure(self, failed: bool) -> Self {
         self.with_precondition_reason(failed.then(|| "a node precondition is unmet".to_owned()))
@@ -483,10 +521,8 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
     /// [`Self::with_precondition_failure`] with the reason reported by
     /// [`NetpolHandle::degraded_watch`] (`None`: met).
     #[must_use]
-    pub fn with_precondition_reason(mut self, why: Option<String>) -> Self {
-        self.stats.degraded.store(why.is_some(), Ordering::Relaxed);
-        set_degraded(&self.degraded_tx, why.clone());
-        self.precondition = why;
+    pub fn with_precondition_reason(self, why: Option<String>) -> Self {
+        self.degraded.update(&self.stats, |_, pre| *pre = why);
         self
     }
 
@@ -498,6 +534,10 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
     #[must_use]
     pub fn with_metrics(mut self, metrics: &'static ProxyMetrics) -> Self {
         self.metrics = Some(metrics);
+        if self.degraded.metrics.set(metrics).is_ok() {
+            let degraded = self.stats.degraded.load(Ordering::Relaxed);
+            metrics.set_network_policy_degraded(degraded);
+        }
         self
     }
 
@@ -506,7 +546,8 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
     pub fn handle(&self) -> NetpolHandle {
         NetpolHandle {
             synced: self.synced_tx.subscribe(),
-            degraded: self.degraded_tx.subscribe(),
+            degraded: self.degraded.tx.subscribe(),
+            degraded_state: Arc::clone(&self.degraded),
             gate: Arc::clone(&self.gate_tx),
             gate_applied: self.gate_applied_tx.subscribe(),
             stats: Arc::clone(&self.stats),
@@ -528,12 +569,11 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             mut config,
             applier,
             synced_tx,
-            degraded_tx,
+            degraded,
             gate_tx,
             gate_applied_tx,
             stats,
             metrics,
-            precondition: pre,
         } = self;
         let cap = config.subscription_capacity;
         let mut inf = Informers {
@@ -603,12 +643,12 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                         took,
                         isolated,
                     };
-                    record_success(&stats, metrics, pre.as_deref(), &degraded_tx, &written);
+                    record_success(&stats, metrics, &degraded, &written);
                     gate_applied_tx.send_replace(config.extra_gate_cidrs.clone());
                     synced_tx.send_replace(true);
                 }
                 Err(e) => {
-                    record_failure(&stats, metrics, &degraded_tx, &e);
+                    record_failure(&stats, &degraded, &e);
                     if e.is_permanent() {
                         return Err(ProxyError::from(e));
                     }
