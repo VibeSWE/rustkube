@@ -90,6 +90,7 @@ pub use kubeconfig::{
 };
 pub use legacy::{
     LEGACY_ISSUER, LEGACY_TOKEN_INVALID_SINCE_LABEL, SECRET_TYPE_SERVICE_ACCOUNT_TOKEN,
+    legacy_token_invalidated,
 };
 pub use oidc::{
     Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument,

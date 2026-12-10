@@ -394,9 +394,8 @@ impl<S: KvStore> BoundObjectSource for ApiPipeline<S> {
                         .as_ref()
                         .and_then(|d| d.get("token"))
                         .and_then(Clone::clone);
-                    r.legacy_token_invalidated = o.metadata.labels.as_ref().is_some_and(|l| {
-                        l.contains_key(rk_authn::LEGACY_TOKEN_INVALID_SINCE_LABEL)
-                    });
+                    r.legacy_token_invalidated =
+                        rk_authn::legacy_token_invalidated(o.metadata.labels.as_ref());
                     out.insert(BoundObjectKind::Secret, ns, &s.name, r);
                 }
             }
