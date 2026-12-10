@@ -119,6 +119,7 @@ mod tests {
             backend,
             vxlan: VxlanSettings::default(),
             underlay: None,
+            advert: None,
         }
     }
 

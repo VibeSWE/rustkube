@@ -53,6 +53,15 @@
 //! durable commit path; no durability or consistency guarantee is relaxed.
 //! Single-node servers run none of this (their `Endpoints` stay exactly their
 //! own address, reconciled at boot).
+//!
+//! # VXLAN VTEP records (F-209)
+//! A voter whose overlay is up carries its VNI and port in its own lease
+//! record ([`LEASE_ANNOTATION_VXLAN_VTEP`], from its [`VtepAdvert`]); the
+//! reconciler publishes the records of the listed addresses as
+//! [`crate::pod_overlay::ANNOTATION_VXLAN_VTEPS`] on the same
+//! `Endpoints/default/kubernetes` it already writes (no new writer, no new
+//! grant). A change of the wanted record renews at once. See
+//! [`crate::pod_overlay::VtepAdvert`] for why workers need it.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -66,10 +75,13 @@ use rk_store_api::{ExpectRev, KvEntry, KvStore, Revision, TxnRequest, TxnReturnF
 use crate::authz::bootstrap_identity;
 use crate::bootstrap::{
     delete_stale_kubernetes_port_slices, ensure_kubernetes_endpoint_slice_for,
-    ensure_kubernetes_endpoint_slice_named, ensure_kubernetes_endpoints_grouped,
-    kubernetes_port_slice_name,
+    ensure_kubernetes_endpoint_slice_named, ensure_kubernetes_endpoints_for,
+    ensure_kubernetes_endpoints_grouped, kubernetes_port_slice_name,
 };
 use crate::error::{ServerError, err_storage};
+use crate::pod_overlay::{
+    LEASE_ANNOTATION_VXLAN_VTEP, VtepAdvert, VtepAdvertChanges, VtepRecord, format_vteps,
+};
 
 /// Storage prefix of the apiserver lease records (upstream `/masterleases/`
 /// under the `/registry` storage prefix).
@@ -109,6 +121,9 @@ pub(crate) struct Backends {
     /// The common port (most voters, ties to the lowest): its group keeps
     /// `EndpointSlice/default/kubernetes`.
     pub(crate) common_port: u16,
+    /// The VXLAN VTEP records of the listed voters (F-209), sorted by
+    /// address.
+    pub(crate) vteps: Vec<(Ipv4Addr, VtepRecord)>,
 }
 
 impl Backends {
@@ -123,6 +138,11 @@ impl Backends {
             .collect();
         ips.sort_unstable();
         ips
+    }
+
+    /// The published VTEP record of `ip` (`None`: none).
+    fn vtep_of(&self, ip: Ipv4Addr) -> Option<VtepRecord> {
+        self.vteps.iter().find(|v| v.0 == ip).map(|v| v.1)
     }
 
     /// Whether the voters serve on more than one port.
@@ -150,19 +170,36 @@ pub(crate) fn lease_key(ip: Ipv4Addr) -> Bytes {
     Bytes::from(key)
 }
 
+/// One live lease record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lease {
+    pub(crate) ip: Ipv4Addr,
+    pub(crate) port: u16,
+    /// Its VXLAN VTEP record (F-209; `None`: no overlay up there).
+    pub(crate) vtep: Option<VtepRecord>,
+}
+
 /// Lease record value: upstream's shape (an `Endpoints` with one address and
-/// the apiserver port) so operators reading raw storage see the same thing.
+/// the apiserver port) so operators reading raw storage see the same thing,
+/// plus the voter's VTEP record as an annotation while its overlay is up.
 #[must_use]
-fn lease_value(ip: Ipv4Addr, port: u16) -> Bytes {
+fn lease_value(ip: Ipv4Addr, port: u16, vtep: Option<VtepRecord>) -> Bytes {
+    let annotations = vtep.map_or_else(String::new, |r| {
+        format!(
+            r#","annotations":{{"{LEASE_ANNOTATION_VXLAN_VTEP}":"{}"}}"#,
+            r.encode()
+        )
+    });
     Bytes::from(format!(
-        r#"{{"kind":"Endpoints","apiVersion":"v1","metadata":{{"creationTimestamp":null}},"subsets":[{{"addresses":[{{"ip":"{ip}"}}],"ports":[{{"port":{port},"protocol":"TCP"}}]}}]}}"#
+        r#"{{"kind":"Endpoints","apiVersion":"v1","metadata":{{"creationTimestamp":null{annotations}}},"subsets":[{{"addresses":[{{"ip":"{ip}"}}],"ports":[{{"port":{port},"protocol":"TCP"}}]}}]}}"#
     ))
 }
 
-/// `(ip, port)` of a lease record: the address from the key, the port from
-/// the value. `None` for a key or value this binary cannot read.
+/// A lease record: the address from the key, the port (and VTEP record) from
+/// the value. `None` for a key or value this binary cannot read; an
+/// unreadable VTEP record is no record (never trusted).
 #[must_use]
-fn parse_lease(entry: &KvEntry) -> Option<(Ipv4Addr, u16)> {
+fn parse_lease(entry: &KvEntry) -> Option<Lease> {
     let ip = core::str::from_utf8(entry.key.strip_prefix(MASTER_LEASE_PREFIX)?)
         .ok()?
         .parse::<Ipv4Addr>()
@@ -173,7 +210,13 @@ fn parse_lease(entry: &KvEntry) -> Option<(Ipv4Addr, u16)> {
         .as_u64()
         .and_then(|p| u16::try_from(p).ok())
         .filter(|&p| p != 0)?;
-    Some((ip, port))
+    let vtep = value
+        .get("metadata")
+        .and_then(|m| m.get("annotations"))
+        .and_then(|a| a.get(LEASE_ANNOTATION_VXLAN_VTEP))
+        .and_then(serde_json::Value::as_str)
+        .and_then(VtepRecord::parse);
+    Some(Lease { ip, port, vtep })
 }
 
 /// The backend set for the live leases, or `None` when there is none (an
@@ -185,10 +228,10 @@ fn parse_lease(entry: &KvEntry) -> Option<(Ipv4Addr, u16)> {
 /// (the most common one, ties to the lowest) deterministically, so voters
 /// never flap the objects and never route to a wrong port.
 #[must_use]
-pub(crate) fn desired_backends(live: &[(Ipv4Addr, u16)]) -> Option<Backends> {
+pub(crate) fn desired_backends(live: &[Lease]) -> Option<Backends> {
     let mut by_port: BTreeMap<u16, Vec<Ipv4Addr>> = BTreeMap::new();
-    for &(ip, port) in live {
-        by_port.entry(port).or_default().push(ip);
+    for l in live {
+        by_port.entry(l.port).or_default().push(l.ip);
     }
     let groups: Vec<PortGroup> = by_port
         .into_iter()
@@ -202,16 +245,22 @@ pub(crate) fn desired_backends(live: &[(Ipv4Addr, u16)]) -> Option<Backends> {
         .iter()
         .max_by(|a, b| a.ips.len().cmp(&b.ips.len()).then(b.port.cmp(&a.port)))?
         .port;
+    // Every live voter is listed, so every record is published.
+    let mut vteps: Vec<(Ipv4Addr, VtepRecord)> =
+        live.iter().filter_map(|l| Some((l.ip, l.vtep?))).collect();
+    vteps.sort_unstable();
+    vteps.dedup_by_key(|v| v.0);
     Some(Backends {
         groups,
         common_port,
+        vteps,
     })
 }
 
 /// Live leases and expired-but-undeleted records of one observation.
 #[derive(Debug, Default)]
 struct Observed {
-    live: Vec<(Ipv4Addr, u16)>,
+    live: Vec<Lease>,
     stale: Vec<(Bytes, Revision)>,
 }
 
@@ -252,6 +301,8 @@ pub(crate) struct ApiserverLeaseReconciler<S, C> {
     port: u16,
     tracker: LeaseTracker,
     published: Option<Backends>,
+    /// This voter's VTEP advertisement (F-209; `None`: no overlay here).
+    advert: Option<VtepAdvert>,
 }
 
 impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
@@ -267,19 +318,34 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             port,
             tracker: LeaseTracker::default(),
             published: None,
+            advert: None,
         }
     }
 
-    /// Writes this voter's lease record with a fresh [`MASTER_LEASE_TTL`].
+    /// Carries `advert`'s record in this voter's lease (F-209).
+    #[must_use]
+    pub(crate) fn with_advert(mut self, advert: Option<VtepAdvert>) -> Self {
+        self.advert = advert;
+        self
+    }
+
+    /// The VTEP record this voter's node network wants advertised.
+    fn wanted_vtep(&self) -> Option<VtepRecord> {
+        self.advert.as_ref().and_then(VtepAdvert::wanted)
+    }
+
+    /// Writes this voter's lease record with a fresh [`MASTER_LEASE_TTL`]
+    /// (with the wanted VTEP record, which it returns).
     ///
     /// # Errors
     /// [`ServerError`] when the replicated write did not commit.
-    pub(crate) async fn renew(&self) -> Result<(), ServerError> {
+    pub(crate) async fn renew(&self) -> Result<Option<VtepRecord>, ServerError> {
+        let vtep = self.wanted_vtep();
         let req = TxnRequest {
             key: lease_key(self.ip),
             expect: ExpectRev::Any,
             op: WriteOp::Put {
-                value: lease_value(self.ip, self.port),
+                value: lease_value(self.ip, self.port, vtep),
                 ttl_secs: Some(MASTER_LEASE_TTL_SECS),
                 rv_offset: None,
             },
@@ -291,8 +357,23 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         };
         Box::pin(self.store.txn(req))
             .await
-            .map(drop)
+            .map(|_| vtep)
             .map_err(|e| err_storage(format!("renew apiserver lease {}: {e}", self.ip)))
+    }
+
+    /// [`Self::renew`], logging a failure: `Some(record)` once committed.
+    async fn renew_logged(&self) -> Option<Option<VtepRecord>> {
+        match self.renew().await {
+            Ok(w) => Some(w),
+            Err(e) => {
+                crate::log::warn(
+                    "apiserver-leases",
+                    "renew_failed",
+                    format!("error={}", crate::log::quote_value(&e.to_string())),
+                );
+                None
+            }
+        }
     }
 
     /// Lists the leases, garbage-collects expired records, and converges the
@@ -327,6 +408,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             return Ok(None);
         };
         if !force && self.published.as_ref() == Some(&desired) {
+            self.mark_published(&desired);
             return Ok(Some(desired));
         }
         // Every voter sees the same lease change and converges on the same set
@@ -344,7 +426,11 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             crate::log::info(
                 "apiserver-leases",
                 "kubernetes_endpoints_published",
-                format!("groups={desired} common_port={}", desired.common_port),
+                format!(
+                    "groups={desired} common_port={} vxlan_vteps={}",
+                    desired.common_port,
+                    crate::log::quote_value(&format_vteps(&desired.vteps))
+                ),
             );
             if desired.mixed_ports() {
                 // Once per change: discovery still lists every voter, but a
@@ -359,8 +445,17 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
                 );
             }
         }
+        self.mark_published(&desired);
         self.published = Some(desired.clone());
         Ok(Some(desired))
+    }
+
+    /// Tells this voter's [`VtepAdvert`] what `desired` (now published)
+    /// carries for it.
+    fn mark_published(&self, desired: &Backends) {
+        if let Some(a) = &self.advert {
+            a.mark_published(desired.vtep_of(self.ip));
+        }
     }
 
     /// Converges `Endpoints` + `EndpointSlice`s of `default/kubernetes` on
@@ -373,10 +468,12 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             .iter()
             .map(|g| (g.port, g.ips.as_slice()))
             .collect();
+        let vteps = format_vteps(&desired.vteps);
         Box::pin(ensure_kubernetes_endpoints_grouped(
             &self.client,
             &self.ctx,
             &groups,
+            Some(&vteps),
         ))
         .await?;
         // A pending owned-slice finalization (`PendingFinalization`) is simply
@@ -450,8 +547,56 @@ async fn next_lease_change<W: rk_store_api::WatchCursor>(watch: &mut Option<W>) 
     }
 }
 
+/// Waits for the next change of the voter's [`VtepAdvert`]; never without one.
+async fn next_advert_change(changes: &mut Option<VtepAdvertChanges>) {
+    match changes.as_mut() {
+        Some(c) => c.changed().await,
+        None => core::future::pending().await,
+    }
+}
+
+/// F-209 on a single (non-HA) route-only server, which has no leases: keeps
+/// its own VTEP record (from `advert`) in the
+/// [`crate::pod_overlay::ANNOTATION_VXLAN_VTEPS`] annotation of the
+/// `default/kubernetes` it published at boot (`ip:port`), on every change
+/// and every [`MASTER_LEASE_RENEW_INTERVAL`] (a failed write is retried).
+pub(crate) async fn run_single_vtep_publisher<C: RkClient>(
+    client: C,
+    ip: Ipv4Addr,
+    port: u16,
+    advert: VtepAdvert,
+    mut shutdown: ShutdownSignal,
+) {
+    let ctx = RequestContext::new(bootstrap_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
+    let mut changes = Some(advert.subscribe());
+    let ips = [ip];
+    loop {
+        let want = advert.wanted();
+        let vteps = format_vteps(want.map(|r| (ip, r)).as_slice());
+        let publish = ensure_kubernetes_endpoints_for(&client, &ctx, &ips, port, Some(&vteps));
+        let res = tokio::select! {
+            () = shutdown.cancelled() => break,
+            r = Box::pin(publish) => r,
+        };
+        match res {
+            Ok(()) => advert.mark_published(want),
+            Err(e) => crate::log::warn(
+                "apiserver-leases",
+                "vxlan_vtep_publish_failed",
+                format!("error={}", crate::log::quote_value(&e.to_string())),
+            ),
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            () = tokio::time::sleep(MASTER_LEASE_RENEW_INTERVAL) => {}
+            () = next_advert_change(&mut changes) => {}
+        }
+    }
+}
+
 /// Runs `reconciler` until `shutdown`, then removes its lease (bounded by
-/// [`REMOVE_TIMEOUT`]).
+/// [`REMOVE_TIMEOUT`]). A changed VTEP record renews at once.
+#[allow(clippy::cognitive_complexity)]
 pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
     mut reconciler: ApiserverLeaseReconciler<S, C>,
     mut shutdown: ShutdownSignal,
@@ -461,24 +606,25 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
     C: RkClient,
 {
     let mut watch: Option<S::Watch> = None;
+    let mut changes = reconciler.advert.as_ref().map(VtepAdvert::subscribe);
     let mut next_tick = tokio::time::Instant::now();
     let mut renewed = false;
+    // The VTEP record the last renewal attempt carried (a failed attempt is
+    // retried by the next tick, never in a busy loop).
+    let mut renewed_with: Option<Option<VtepRecord>> = None;
     loop {
         let force = tokio::time::Instant::now() >= next_tick;
+        let want = reconciler.wanted_vtep();
         if force {
             next_tick = tokio::time::Instant::now() + MASTER_LEASE_RENEW_INTERVAL;
+        }
+        if force || renewed_with != Some(want) {
             let res = tokio::select! {
                 () = shutdown.cancelled() => break,
-                r = reconciler.renew() => r,
+                r = reconciler.renew_logged() => r,
             };
-            if let Err(e) = &res {
-                crate::log::warn(
-                    "apiserver-leases",
-                    "renew_failed",
-                    format!("error={}", crate::log::quote_value(&e.to_string())),
-                );
-            }
-            renewed = res.is_ok();
+            renewed_with = Some(res.unwrap_or(want));
+            renewed = res.is_some();
         }
         // (Re-)subscribe only on a tick: a watch that keeps failing at once
         // never turns this into a busy loop.
@@ -510,6 +656,7 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
             () = shutdown.cancelled() => break,
             () = tokio::time::sleep_until(next_tick) => {}
             () = next_lease_change(&mut watch) => {}
+            () = next_advert_change(&mut changes) => {}
         }
     }
     match tokio::time::timeout(REMOVE_TIMEOUT, reconciler.remove()).await {
@@ -839,21 +986,35 @@ mod tests {
             Some(Backends {
                 groups,
                 common_port,
+                vteps: Vec::new(),
             })
         };
+        let l = |o, port| Lease {
+            ip: ip(o),
+            port,
+            vtep: None,
+        };
         assert_eq!(desired_backends(&[]), None);
-        let dup = [(ip(3), 6443), (ip(1), 6443), (ip(3), 6443)];
+        let dup = [l(3, 6443), l(1, 6443), l(3, 6443)];
         assert_eq!(desired_backends(&dup), be(vec![g(6443, &[1, 3])], 6443));
         // Every voter stays listed on its own port; the majority port is the
         // common one and a tie goes to the lowest port.
-        let split = [(ip(3), 7443), (ip(1), 6443), (ip(2), 7443)];
+        let split = [l(3, 7443), l(1, 6443), l(2, 7443)];
         let want = vec![g(6443, &[1]), g(7443, &[2, 3])];
         assert_eq!(desired_backends(&split), be(want, 7443));
-        let tie = desired_backends(&[(ip(3), 7443), (ip(1), 6443)]).unwrap();
+        let tie = desired_backends(&[l(3, 7443), l(1, 6443)]).unwrap();
         assert_eq!(tie, be(vec![g(6443, &[1]), g(7443, &[3])], 6443).unwrap());
         assert_eq!(tie.ips(), vec![ip(1), ip(3)]);
         assert!(tie.mixed_ports());
         assert_eq!(tie.to_string(), "6443:[192.0.2.1] 7443:[192.0.2.3]");
+        // F-209: every listed voter's record is published, whatever its port.
+        let r = VtepRecord { vni: 1, port: 8472 };
+        let with = |o, port| Lease {
+            vtep: Some(r),
+            ..l(o, port)
+        };
+        let got = desired_backends(&[with(3, 7443), with(1, 6443), l(2, 7443)]).unwrap();
+        assert_eq!(got.vteps, vec![(ip(1), r), (ip(3), r)]);
     }
 
     #[test]
@@ -893,10 +1054,30 @@ mod tests {
             mod_rev: Revision(1),
             version: 1,
         };
-        let good = entry(lease_key(ip(7)), lease_value(ip(7), 6443));
-        assert_eq!(parse_lease(&good), Some((ip(7), 6443)));
+        let lease = |vtep| Lease {
+            ip: ip(7),
+            port: 6443,
+            vtep,
+        };
+        let good = entry(lease_key(ip(7)), lease_value(ip(7), 6443, None));
+        assert_eq!(parse_lease(&good), Some(lease(None)));
+        let r = VtepRecord {
+            vni: 4096,
+            port: 8473,
+        };
+        let vtep = entry(lease_key(ip(7)), lease_value(ip(7), 6443, Some(r)));
+        assert_eq!(parse_lease(&vtep), Some(lease(Some(r))));
+        // An unreadable record is no record, never a guess.
+        let junk = Bytes::from(
+            String::from_utf8_lossy(&lease_value(ip(7), 6443, Some(r))).replace("4096:", "0:"),
+        );
+        assert_eq!(
+            parse_lease(&entry(lease_key(ip(7)), junk)),
+            Some(lease(None))
+        );
         let bad_key = Bytes::from_static(b"/registry/masterleases/not-an-ip");
-        assert_eq!(parse_lease(&entry(bad_key, lease_value(ip(7), 6443))), None);
+        let bad = entry(bad_key, lease_value(ip(7), 6443, None));
+        assert_eq!(parse_lease(&bad), None);
         let bad_value = entry(lease_key(ip(7)), Bytes::from_static(b"{}"));
         assert_eq!(parse_lease(&bad_value), None);
     }
@@ -1051,7 +1232,7 @@ mod tests {
         let (store, client, _clock) = cluster().await;
         let mut v1 = voter(&store, &client, 11);
         // A lease-less record (no storage TTL) of a long-gone apiserver.
-        let ghost = TxnRequest::put(lease_key(ip(99)), lease_value(ip(99), 6443));
+        let ghost = TxnRequest::put(lease_key(ip(99)), lease_value(ip(99), 6443, None));
         store.txn(ghost).await.unwrap();
         let t0 = Instant::now();
         v1.renew().await.unwrap();
@@ -1065,5 +1246,99 @@ mod tests {
         assert_eq!(set.ips(), vec![ip(11)]);
         assert!(!has_lease(&store, 99).await);
         assert_eq!(ips_of(&client).await, ips(&[11]));
+    }
+
+    /// The published `Endpoints` VTEP annotation (`None`: absent).
+    async fn vteps_of(client: &Client) -> Option<String> {
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = NamespaceScope::Namespaced("default".to_owned());
+        let get = GetOptions::default();
+        let ep = client.get_typed::<EndpointsObj>(&ctx, ns, "kubernetes", &get);
+        let ep = ep.await.unwrap();
+        let a = ep.0.metadata.annotations.unwrap_or_default();
+        a.get(crate::pod_overlay::ANNOTATION_VXLAN_VTEPS).cloned()
+    }
+
+    #[tokio::test]
+    async fn vtep_records_follow_the_advert_and_leave_with_the_lease() {
+        let (store, client, clock) = cluster().await;
+        let r = VtepRecord { vni: 1, port: 8472 };
+        let a1 = VtepAdvert::new();
+        let mut v1 = voter(&store, &client, 11).with_advert(Some(a1.clone()));
+        let mut v2 = voter(&store, &client, 12);
+        renew_and_reconcile(&mut v1).await;
+        renew_and_reconcile(&mut v2).await;
+        // Nothing wanted yet: no record, and that (first) state is published.
+        assert_eq!(vteps_of(&client).await, None);
+        assert_eq!(a1.published(), Some(None));
+        // Wanted: published for v1 only, and kept by v2's passes.
+        a1.set(Some(r));
+        renew_and_reconcile(&mut v1).await;
+        let one = Some("192.0.2.11=1:8472".to_owned());
+        assert_eq!(vteps_of(&client).await, one);
+        assert_eq!(a1.published(), Some(Some(r)));
+        renew_and_reconcile(&mut v2).await;
+        assert_eq!(vteps_of(&client).await, one);
+        // Withdrawn: gone with v1's next renewal.
+        a1.set(None);
+        renew_and_reconcile(&mut v1).await;
+        assert_eq!(vteps_of(&client).await, None);
+        assert_eq!(a1.published(), Some(None));
+        // Re-advertised, then v1 dies: its record leaves with its lease.
+        a1.set(Some(r));
+        renew_and_reconcile(&mut v1).await;
+        assert_eq!(vteps_of(&client).await, one);
+        clock.advance(MASTER_LEASE_RENEW_INTERVAL);
+        v2.renew().await.unwrap();
+        clock.advance(MASTER_LEASE_TTL - MASTER_LEASE_RENEW_INTERVAL + Duration::from_secs(1));
+        store.wake_ttl_sweep();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while has_lease(&store, 11).await {
+            assert!(Instant::now() < deadline, "lease never expired");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let set = v2.reconcile_once(Instant::now(), false).await.unwrap();
+        assert_eq!(set.unwrap().ips(), vec![ip(12)]);
+        assert_eq!(vteps_of(&client).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_single_server_publishes_its_own_record_and_withdraws_it() {
+        let (_store, client, _clock) = cluster().await;
+        let advert = VtepAdvert::new();
+        let ctl = rk_informer::ShutdownController::new();
+        let sig = ctl.signal();
+        let task = tokio::spawn(run_single_vtep_publisher(
+            client.clone(),
+            ip(11),
+            6443,
+            advert.clone(),
+            sig,
+        ));
+        let wait_for = |want: Option<Option<VtepRecord>>| {
+            let advert = advert.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while advert.published() != want {
+                    assert!(Instant::now() < deadline, "never published {want:?}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        wait_for(Some(None)).await;
+        assert_eq!(vteps_of(&client).await, None);
+        let r = VtepRecord { vni: 1, port: 8472 };
+        advert.set(Some(r));
+        wait_for(Some(Some(r))).await;
+        assert_eq!(
+            vteps_of(&client).await.as_deref(),
+            Some("192.0.2.11=1:8472")
+        );
+        assert_eq!(ips_of(&client).await, ips(&[11]));
+        advert.set(None);
+        wait_for(Some(None)).await;
+        assert_eq!(vteps_of(&client).await, None);
+        ctl.shutdown();
+        task.await.unwrap();
     }
 }

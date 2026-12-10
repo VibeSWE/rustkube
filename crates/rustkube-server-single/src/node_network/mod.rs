@@ -355,6 +355,7 @@ pub fn route_only_config(cfg: &ServerConfig) -> NodeNetworkConfig {
         // F-209: an IPv4 address (the overlay is IPv4-only), never a guess
         // workers could not see.
         underlay: cfg.kubernetes_endpoint_ip(),
+        advert: None,
     }
 }
 
@@ -374,6 +375,7 @@ pub fn embedded_config(cfg: &ServerConfig, claim: Option<&str>) -> NodeNetworkCo
         backend: cfg.pod_overlay.backend,
         vxlan: cfg.pod_overlay.vxlan.clone(),
         underlay: None,
+        advert: None,
     }
 }
 
@@ -399,6 +401,7 @@ pub fn worker_config(
         backend: overlay.backend,
         vxlan: overlay.vxlan.clone(),
         underlay: None,
+        advert: None,
     }
 }
 
@@ -455,6 +458,10 @@ pub struct NodeNetworkConfig {
     /// workers take as its VTEP, F-209); `None` for a node with a Node (its
     /// InternalIP).
     pub underlay: Option<Ipv4Addr>,
+    /// A route-only HA voter's VTEP advertisement, carried by its apiserver
+    /// lease (F-209, [`crate::pod_overlay::VtepAdvert`]): set after every
+    /// pass, and no pass runs before its lease reconciler published once.
+    pub advert: Option<crate::pod_overlay::VtepAdvert>,
 }
 
 /// A request context as `system:node:<name>` (what a node's informer and
@@ -481,6 +488,9 @@ struct Applied {
     vtep_mac: Option<MacAddr>,
     /// Its overlay device's MTU once it is up (the pods' MTU).
     overlay_mtu: Option<u32>,
+    /// F-209: the device is up and its entries and routes were installed
+    /// without an error ([`api_servers::advert_record`]).
+    overlay_ready: bool,
 }
 
 /// Writes the conflist (when due) and reconciles the routes (blocking:
@@ -514,6 +524,7 @@ fn apply(
     } else {
         None
     };
+    let errors_before_overlay = out.errors.len();
     let overlay = match &routes {
         Some(r) if cfg.backend.uses_overlay() => ensure_overlay(cfg, peers, r, &mut out),
         _ => None,
@@ -546,6 +557,7 @@ fn apply(
         apply_overlay_entries(cfg, own, overlay, &entries, &routes, &mut out);
     }
     apply_routes(&plan.routes, &routes, &mut out);
+    out.overlay_ready = overlay.is_some() && out.errors.len() == errors_before_overlay;
     if !cfg.backend.uses_overlay() {
         let (n, errors) = pod_overlay::teardown(&cfg.vxlan, &routes, RTPROT_RUSTKUBE);
         out.changed += n;
@@ -749,7 +761,12 @@ where
         let unchanged = last
             .as_ref()
             .is_some_and(|(c, p, a)| *c == own_cidr && *p == peers && *a == api_servers);
-        if force || !unchanged {
+        // F-209: a voter touches nothing on the host before its lease
+        // reconciler published once (withdrawing any VTEP record an earlier
+        // process left behind), so no worker keeps steering into a device
+        // this pass may recreate or remove (retried every few seconds).
+        let gated = cfg.advert.as_ref().is_some_and(|a| !a.published_once());
+        if !gated && (force || !unchanged) {
             last = Some((own_cidr.clone(), peers.clone(), api_servers.clone()));
             let published = peers
                 .iter()
@@ -764,6 +781,9 @@ where
             match applied {
                 Ok(a) => {
                     retry_quiesce = a.quiesce_failed;
+                    if let Some(adv) = &cfg.advert {
+                        adv.set(api_servers::advert_record(cfg, &a));
+                    }
                     if let Some(published) = published {
                         Box::pin(publish_vtep(client, ctx, cfg, &published, a.vtep_mac)).await;
                     }
@@ -780,14 +800,14 @@ where
                 }
             }
         }
-        force = false;
+        force = gated;
         tokio::select! {
             () = shutdown.cancelled() => break Ok(()),
             ev = sub.recv() => if ev.is_none() {
                 break Err("node watch closed".to_owned());
             },
             _ = resync.tick() => force = true,
-            () = tokio::time::sleep(RETRY), if retry_quiesce => force = true,
+            () = tokio::time::sleep(RETRY), if retry_quiesce || gated => force = true,
         }
     };
     handle.shutdown_and_join().await;
