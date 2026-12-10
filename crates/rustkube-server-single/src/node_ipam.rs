@@ -389,9 +389,19 @@ impl NodeCidrAllocator {
 /// the Eviction API. DaemonSet pods tolerate `unschedulable` and come back
 /// after a drain, so only once the drain succeeded a `NoSchedule` taint
 /// stops their re-creation (an existing daemon pod keeps running under it)
-/// and the operator deletes exactly the pods a DaemonSet owns, after
-/// checking their budgets; a pod the drain left that no DaemonSet owns is
-/// never deleted: its owner moves it. RustKube nodes run no static pods
+/// and the operator evicts exactly the pods a DaemonSet owns, one at a
+/// time, by submitting a `policy/v1` Eviction to `pods/eviction` (rc6
+/// residual: reading a budget's allowed disruptions and then deleting
+/// reserves nothing, so concurrent maintenance could spend the same
+/// allowance first; the apiserver checks and charges each selecting budget
+/// atomically, or refuses with `429 TooManyRequests` and disrupts nothing;
+/// each Eviction carries a `uid` precondition, so a re-run never evicts a
+/// pod re-created under the same name).
+/// A refused eviction is re-run, with a bounded wait before the budget's
+/// owner is asked to make room; the steps deliberately offer no direct
+/// `kubectl delete pod` override (that would bypass the budget), and a pod
+/// the drain left that no DaemonSet owns is never evicted here: its owner
+/// moves it. RustKube nodes run no static pods
 /// (there is no manifest directory), so no mirror pod can hold an address.
 /// Before the Node is deleted, the API shows no pod on it and the node's
 /// host-local IPAM directory holds no address reservation. A new Node
@@ -410,14 +420,25 @@ pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -
          never add --force or --disable-eviction: have the owner of a pod it refuses move it); \
          (3) only after the drain succeeded, `kubectl taint node {holder} \
          rustkube.io/pod-cidr-migration=:NoSchedule` so DaemonSets stop re-creating their pods \
-         there, then remove the pods the drain left: delete only pods owned by a DaemonSet \
+         there, then remove the pods the drain left: evict only pods owned by a DaemonSet \
          (`kubectl get pods -A --field-selector spec.nodeName={holder} -o \
-         custom-columns=NS:.metadata.namespace,NAME:.metadata.name,\
+         custom-columns=NS:.metadata.namespace,NAME:.metadata.name,UID:.metadata.uid,\
          OWNER:.metadata.ownerReferences[0].kind` \
-         shows OWNER DaemonSet), one at a time with `kubectl delete pod -n NS NAME`, after \
-         `kubectl get pdb -n NS` shows any budget selecting it with ALLOWED DISRUPTIONS above \
-         0 (at 0, deleting it is an exceptional disruption: get its owner's approval first); \
-         a pod no DaemonSet owns is never deleted: have its owner move it; \
+         shows OWNER DaemonSet), one at a time through the Eviction API, which checks and \
+         charges their PodDisruptionBudgets atomically, pinned to the UID listed so a pod \
+         re-created under the same name is never evicted by a re-run: `echo \
+         '{{\"apiVersion\":\"policy/v1\",\"kind\":\"Eviction\",\"metadata\":\
+         {{\"name\":\"NAME\",\"namespace\":\"NS\"}},\"deleteOptions\":\
+         {{\"preconditions\":{{\"uid\":\"UID\"}}}}}}' | kubectl create --raw \
+         /api/v1/namespaces/NS/pods/NAME/eviction -f -` (a Conflict (409) means that pod is \
+         gone: list again); a TooManyRequests (429) refusal disrupted nothing: either a budget \
+         allows no disruption now or the apiserver is throttling requests, and re-running is \
+         right in both cases: re-run the same eviction every minute; refused for 30 minutes, \
+         have the budget's owner make room (scale the workload up, relax the budget, or, when \
+         the pod is not ready and the budget uses the default IfHealthyBudget, set its \
+         unhealthyPodEvictionPolicy: AlwaysAllow), then re-run it; a pod is never deleted \
+         directly (that bypasses its budget); a pod no DaemonSet owns is never evicted here: \
+         have its owner move it; \
          (4) wait until `kubectl get pods -A --field-selector spec.nodeName={holder}` lists \
          none, and on {holder} its data directory's cni/ipam/rustkube holds no file named \
          after an IP address (each is an address still in use); \
@@ -636,8 +657,7 @@ mod tests {
             "kubectl drain cp --ignore-daemonsets`",
             "PodDisruptionBudgets",
             "rustkube.io/pod-cidr-migration=:NoSchedule",
-            "delete only pods owned by a DaemonSet",
-            "ALLOWED DISRUPTIONS",
+            "evict only pods owned by a DaemonSet",
             "spec.nodeName=cp",
             "cni/ipam/rustkube",
             "--disable-agent",
@@ -651,11 +671,11 @@ mod tests {
             "{hint}"
         );
         // F-166: no NoExecute taint (it evicts any pod outside the Eviction
-        // API, bypassing PodDisruptionBudgets); the only direct deletion is
-        // of DaemonSet pods, after the PDB-honoring drain succeeded.
+        // API, bypassing PodDisruptionBudgets) and no direct pod deletion:
+        // DaemonSet pods are evicted after the PDB-honoring drain succeeded.
         assert!(!hint.contains("NoExecute"), "{hint}");
         assert!(!hint.contains("delete pods"), "{hint}");
-        assert_eq!(hint.matches("kubectl delete pod ").count(), 1, "{hint}");
+        assert!(!hint.contains("kubectl delete pod"), "{hint}");
         let order: Vec<usize> = [
             "(1)",
             "(2)",
@@ -663,8 +683,8 @@ mod tests {
             "(3)",
             "only after the drain succeeded",
             ":NoSchedule",
-            "delete only pods owned by a DaemonSet",
-            "kubectl delete pod ",
+            "evict only pods owned by a DaemonSet",
+            "/eviction -f -",
             "(4)",
             "(5)",
             "kubectl delete node",
@@ -748,6 +768,54 @@ mod tests {
         assert_eq!(a.allocate("w5").as_deref(), Some("10.244.5.0/24"));
         a.release("bad");
         assert_eq!(a.allocate("w6").as_deref(), Some("10.244.1.0/24"));
+    }
+
+    #[test]
+    fn residual_daemonset_pods_leave_through_the_eviction_api() {
+        // F-166 (rc6): reading a budget's ALLOWED DISRUPTIONS reserves
+        // nothing, so a later direct `kubectl delete pod` can spend an
+        // allowance concurrent maintenance already took. Each residual
+        // DaemonSet pod is submitted as a policy/v1 Eviction instead (the
+        // apiserver checks and charges the budget atomically, or refuses
+        // with 429 and disrupts nothing), and a refusal is re-run, never
+        // turned into a delete.
+        let policy =
+            NodeCidrPolicy::new(cidr("10.244.0.0/16"), 24).unwrap_or_else(|e| panic!("{e}"));
+        let hint = legacy_pod_cidr_steps("cp", "10.244.0.0/16", policy);
+        for want in [
+            "kubectl create --raw /api/v1/namespaces/NS/pods/NAME/eviction -f -",
+            r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"NAME","namespace":"NS"},"deleteOptions":{"preconditions":{"uid":"UID"}}}"#,
+            "UID:.metadata.uid",
+            "TooManyRequests (429)",
+            "throttling",
+            "unhealthyPodEvictionPolicy: AlwaysAllow",
+            "re-run the same eviction",
+            "never deleted directly",
+        ] {
+            assert!(hint.contains(want), "{want:?} missing: {hint}");
+        }
+        assert!(
+            !hint.contains("kubectl delete pod"),
+            "residual pods must not be deleted outside the Eviction API: {hint}"
+        );
+        assert!(
+            !hint.contains("ALLOWED DISRUPTIONS"),
+            "a budget read must not gate a disruption: {hint}"
+        );
+        let order: Vec<usize> = [
+            "only after the drain succeeded",
+            ":NoSchedule",
+            "/eviction -f -",
+            "TooManyRequests",
+            "(4)",
+        ]
+        .iter()
+        .map(|m| {
+            hint.find(m)
+                .unwrap_or_else(|| panic!("{m} missing: {hint}"))
+        })
+        .collect();
+        assert!(order.is_sorted(), "{hint}");
     }
 
     #[test]
