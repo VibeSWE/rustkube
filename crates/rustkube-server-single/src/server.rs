@@ -4737,7 +4737,12 @@ where
         crate::default_cni::plan(config),
         crate::default_cni::Plan::Write(_)
     ) {
-        crate::pod_masq::ensure(&[config.pod_cidr])
+        let overlay = &config.pod_overlay;
+        let overlay_device = overlay
+            .backend
+            .uses_overlay()
+            .then_some(overlay.vxlan.device.as_str());
+        crate::pod_masq::ensure(&[config.pod_cidr], overlay_device)
     } else {
         Ok(())
     };
