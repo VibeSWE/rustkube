@@ -5042,6 +5042,57 @@ mod tests {
         ));
     }
 
+    /// F-221: the loopback may only create core Events in `default` (the
+    /// `EndpointSliceConflict` Warning), nothing else on Events.
+    #[test]
+    fn kubernetes_service_endpoints_authorizer_scopes_the_conflict_event() {
+        let boot = bootstrap_identity();
+        let allowed = |verb: &str, group: &str, resource: &str, ns: &str, name: &str| {
+            KubernetesServiceEndpointsAuthorizer.authorize(&AuthzAttributes {
+                identity: &boot,
+                verb,
+                resource_request: true,
+                api_group: group,
+                api_version: "",
+                resource,
+                subresource: "",
+                namespace: ns,
+                name,
+                path: "",
+                field_selector: "",
+                label_selector: "",
+            }) == ApiDecision::Allow
+        };
+        assert!(allowed("create", "", "events", "default", ""));
+        for verb in ["get", "list", "watch", "update", "patch", "delete"] {
+            assert!(!allowed(verb, "", "events", "default", ""), "{verb}");
+            assert!(
+                !allowed(verb, "", "events", "default", "kubernetes.x"),
+                "{verb}"
+            );
+        }
+        assert!(!allowed("create", "", "events", "default", "kubernetes.x"));
+        assert!(!allowed("create", "", "events", "kube-system", ""));
+        assert!(!allowed("create", "", "events", "", ""));
+        assert!(!allowed("create", "events.k8s.io", "events", "default", ""));
+        let anon = Identity::new("system:anonymous");
+        let other = KubernetesServiceEndpointsAuthorizer.authorize(&AuthzAttributes {
+            identity: &anon,
+            verb: "create",
+            resource_request: true,
+            api_group: "",
+            api_version: "",
+            resource: "events",
+            subresource: "",
+            namespace: "default",
+            name: "",
+            path: "",
+            field_selector: "",
+            label_selector: "",
+        });
+        assert!(other != ApiDecision::Allow, "only system:rk-bootstrap");
+    }
+
     #[test]
     fn kubernetes_service_endpoints_authorizer_is_strictly_scoped() {
         let authz = KubernetesServiceEndpointsAuthorizer;

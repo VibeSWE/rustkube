@@ -908,6 +908,89 @@ mod tests {
         assert_eq!(main, ("kubernetes".to_owned(), 6443, ips(&[11])));
     }
 
+    /// Every `EndpointSliceConflict` Event in `default`.
+    async fn conflict_events(client: &Client) -> Vec<rk_api_core::Event> {
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = NamespaceScope::Namespaced("default".to_owned());
+        let opts = rk_client_api::ListOptions::default();
+        let list =
+            client.list_typed::<rk_controller_manager::Kube<rk_api_core::Event>>(&ctx, ns, &opts);
+        list.await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|e| e.0)
+            .filter(|e| e.reason == "EndpointSliceConflict")
+            .collect()
+    }
+
+    /// F-221: an administrator's slice holding a per-port name is never
+    /// overwritten, and is reported as ONE Warning Event on the `kubernetes`
+    /// Service (across voters and passes) per blocking object.
+    #[tokio::test]
+    async fn a_foreign_per_port_slice_is_kept_and_reported_once_per_blocking_object() {
+        let (store, client, _clock) = cluster().await;
+        create_lookalike_slice(&client, "kubernetes-7443", "admin-tool").await;
+        let mut voters = [(11, 6443), (12, 6443), (13, 7443)].map(|(o, p)| voter_on(&store, o, p));
+        for _pass in 0..2 {
+            for v in &mut voters {
+                renew_and_reconcile(v).await;
+            }
+        }
+        let want = vec![
+            ("kubernetes".to_owned(), 6443, ips(&[11, 12])),
+            ("kubernetes-7443".to_owned(), 9443, ips(&[50])),
+        ];
+        assert_eq!(
+            slice_groups(&client).await,
+            want,
+            "foreign slice overwritten"
+        );
+        let want_ep = vec![(6443, ips(&[11, 12])), (7443, ips(&[13]))];
+        assert_eq!(endpoint_groups(&client).await, want_ep);
+
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = || NamespaceScope::Namespaced("default".to_owned());
+        let get = GetOptions::default();
+        let blocker = client.get_typed::<EndpointSliceObj>(&ctx, ns(), "kubernetes-7443", &get);
+        let blocker = blocker.await.unwrap().0.metadata;
+        let svc = client.get_typed::<ServiceObj>(&ctx, ns(), "kubernetes", &get);
+        let svc_uid = svc.await.unwrap().0.metadata.uid;
+        let events = conflict_events(&client).await;
+        assert_eq!(
+            events.len(),
+            1,
+            "no EndpointSliceConflict Event: {events:?}"
+        );
+        let ev = &events[0];
+        assert_eq!(ev.type_, "Warning");
+        assert_eq!(ev.involved_object.kind, "Service");
+        assert_eq!(ev.involved_object.namespace, "default");
+        assert_eq!(ev.involved_object.name, "kubernetes");
+        assert_eq!(ev.involved_object.uid, svc_uid);
+        assert!(
+            ev.message.contains("default/kubernetes-7443"),
+            "{}",
+            ev.message
+        );
+        assert!(ev.message.contains(&blocker.uid), "{}", ev.message);
+        assert!(ev.message.contains("admin-tool"), "{}", ev.message);
+
+        // The administrator replaces it: a new blocking object is a change,
+        // reported once more.
+        let opts = crate::bootstrap::observed_delete_preconditions(&blocker);
+        let del = client.delete_typed::<EndpointSliceObj>(&ctx, ns(), "kubernetes-7443", &opts);
+        del.await.unwrap();
+        create_lookalike_slice(&client, "kubernetes-7443", "admin-tool").await;
+        for _pass in 0..2 {
+            for v in &mut voters {
+                renew_and_reconcile(v).await;
+            }
+        }
+        assert_eq!(conflict_events(&client).await.len(), 2);
+        assert_eq!(slice_groups(&client).await[1].1, 9443, "still untouched");
+    }
+
     #[test]
     fn desired_backends_groups_every_voter_by_port_and_picks_the_common_port() {
         let g = |port, o: &[u8]| PortGroup {
