@@ -684,6 +684,79 @@ fn auto_writes_the_conflist_when_the_vxlan_device_cannot_be_created() {
     assert_eq!(out.overlay_mtu, Some(1450));
 }
 
+/// F-238: pod traffic leaving on the overlay device keeps its source only
+/// while that device is ours. A foreign vxlan device holding its name
+/// (F-226) gets no `oifname` accept: what it carries is masqueraded.
+#[test]
+fn a_refused_foreign_device_gets_no_masquerade_accept() {
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let mut cfg = worker_config(
+        "me",
+        tmp.path().to_path_buf(),
+        policy(),
+        &PodNetworkSettings::default(),
+    );
+    cfg.routes = true;
+    let dev = cfg.vxlan.device.clone();
+    let local = ip("192.0.2.10");
+    let foreign = pod_overlay::DeviceOutcome {
+        refused: true,
+        errors: vec![format!(
+            "vxlan device {dev} exists but was not created by RustKube"
+        )],
+        foreign: Some(format!(
+            "vxlan device {dev} exists but was not created by RustKube"
+        )),
+        ..pod_overlay::DeviceOutcome::default()
+    };
+    let up = pod_overlay::DeviceOutcome {
+        index: Some(9),
+        mtu: Some(1450),
+        ..pod_overlay::DeviceOutcome::default()
+    };
+    let failed = pod_overlay::DeviceOutcome {
+        errors: vec!["vxlan: create: not supported".to_owned()],
+        ..pod_overlay::DeviceOutcome::default()
+    };
+    for backend in [PodNetworkBackend::Auto, PodNetworkBackend::Vxlan] {
+        cfg.backend = backend;
+        let mut out = Applied::default();
+        assert_eq!(
+            super::overlay::record_device(&mut out, foreign.clone(), &dev, local),
+            None
+        );
+        assert_eq!(
+            masq_overlay_device(&cfg, &out),
+            None,
+            "{backend:?}: foreign"
+        );
+        let mut out = Applied::default();
+        assert!(super::overlay::record_device(&mut out, up.clone(), &dev, local).is_some());
+        assert_eq!(
+            masq_overlay_device(&cfg, &out),
+            Some(dev.as_str()),
+            "{backend:?}: up"
+        );
+        // No device of that name (creation failed): the accept matches
+        // nothing and stays, so a transient failure never masquerades.
+        let mut out = Applied::default();
+        let _ = super::overlay::record_device(&mut out, failed.clone(), &dev, local);
+        assert_eq!(
+            masq_overlay_device(&cfg, &out),
+            Some(dev.as_str()),
+            "{backend:?}: failed"
+        );
+        // Before any device pass (no route dump): as before F-238.
+        assert_eq!(
+            masq_overlay_device(&cfg, &Applied::default()),
+            Some(dev.as_str()),
+            "{backend:?}: no pass"
+        );
+    }
+    cfg.backend = PodNetworkBackend::HostGw;
+    assert_eq!(masq_overlay_device(&cfg, &Applied::default()), None);
+}
+
 /// D 6/7 (d) + 5/7: `auto`'s failure -> recovery pass sequence. The failed
 /// pass writes the conflist at the default MTU, the next pass with the
 /// device up writes it at the overlay MTU, and that one transition (only)

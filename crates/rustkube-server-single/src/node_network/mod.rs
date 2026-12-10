@@ -606,18 +606,6 @@ fn apply(
 ) -> Applied {
     let mut out = Applied::default();
     let own = parse_pod_cidr(own_cidr);
-    // Masquerade first: pods started over a new conflist need it.
-    let cluster = cfg.pod_network.map(|p| p.cluster);
-    let ranges = masquerade_ranges(cfg.masquerade, cluster, peers);
-    if !ranges.is_empty() {
-        let overlay_device = cfg
-            .backend
-            .uses_overlay()
-            .then_some(cfg.vxlan.device.as_str());
-        if let Err(e) = crate::pod_masq::ensure(&ranges, overlay_device) {
-            out.errors.push(e);
-        }
-    }
     // The overlay device before the conflist: its MTU is the pods' MTU,
     // so with vxlan / auto no conflist exists until it is up.
     let routes: Option<Vec<HostRoute>> = if cfg.routes {
@@ -636,10 +624,15 @@ fn apply(
         Some(r) if cfg.backend.uses_overlay() => ensure_overlay(cfg, peers, r, &mut out),
         _ => None,
     };
+    // Masquerade before the conflist: pods started over a new one need it.
+    // F-238: after the device pass, which tells whether our device's name
+    // is held by a foreign one (its errors kept out of `overlay_ready`).
+    let masq_error = ensure_masquerade(cfg, peers, &out);
     let mtu = conflist::pass_mtu(cfg, out.overlay_mtu, out.overlay_failed);
     (out.conflist, out.quiesce_failed) = conflist::conflist_pass(cfg, own_cidr, peers, mtu);
     out.conflist_mtu = matches!(out.conflist, Some(Ok(_))).then_some(mtu);
     let Some(routes) = routes else {
+        out.errors.extend(masq_error);
         return out;
     };
     // A peer on another VNI / UDP port is never reached through the overlay.
@@ -669,12 +662,36 @@ fn apply(
     }
     apply_routes(&plan.routes, &routes, &mut out);
     out.overlay_ready = overlay.is_some() && out.errors.len() == errors_before_overlay;
+    out.errors.extend(masq_error);
     if !cfg.backend.uses_overlay() {
         let (n, errors) = pod_overlay::teardown(&cfg.vxlan, &routes, RTPROT_RUSTKUBE);
         out.changed += n;
         out.errors.extend(errors);
     }
     out
+}
+
+/// Programs the pod egress masquerade ([`crate::pod_masq`]) for this pass
+/// (blocking; `None`: nothing to do, or done).
+fn ensure_masquerade(cfg: &NodeNetworkConfig, peers: &[PeerNode], out: &Applied) -> Option<String> {
+    let cluster = cfg.pod_network.map(|p| p.cluster);
+    let ranges = masquerade_ranges(cfg.masquerade, cluster, peers);
+    if ranges.is_empty() {
+        return None;
+    }
+    crate::pod_masq::ensure(&ranges, masq_overlay_device(cfg, out)).err()
+}
+
+/// The device whose pod traffic [`crate::pod_masq`] accepts without
+/// masquerading: this node's overlay device (`vxlan` / `auto`), unless F-226
+/// refused a foreign vxlan device holding its name this pass
+/// ([`Applied::device_refused`]). F-238: that device is not ours and gets
+/// none of our routes, so whatever it carries from the pods (another
+/// overlay's, or an administrator's) keeps its masquerade; an `oifname`
+/// accept would send it out with the pod's source address.
+fn masq_overlay_device<'a>(cfg: &'a NodeNetworkConfig, out: &Applied) -> Option<&'a str> {
+    (cfg.backend.uses_overlay() && out.device_refused.is_none())
+        .then_some(cfg.vxlan.device.as_str())
 }
 
 /// Installs / removes the owned main-table pod routes (blocking).
