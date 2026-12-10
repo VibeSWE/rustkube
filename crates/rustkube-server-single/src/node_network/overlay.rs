@@ -68,6 +68,46 @@ pub(super) fn plan_overlay_peer(
     });
 }
 
+/// This node's overlay address: its Node's IPv4 InternalIP, or for a
+/// route-only API server (no Node) its explicit
+/// [`NodeNetworkConfig::underlay`] (F-209), only when that is an address of
+/// this host: a VIP, load balancer or NAT address is refused, never
+/// replaced by a guess the workers would not know.
+pub(super) fn overlay_local(
+    cfg: &NodeNetworkConfig,
+    peers: &[PeerNode],
+    routes: &[HostRoute],
+) -> Result<Ipv4Addr, String> {
+    if cfg.node_name.is_empty() {
+        let Some(ip) = cfg.underlay else {
+            return Err(
+                "vxlan: this API server publishes no IPv4 address in default/kubernetes \
+                        (--advertise-host, else --bind-addr / --node-ip; the vxlan overlay is \
+                        IPv4-only): overlay to workers disabled"
+                    .to_owned(),
+            );
+        };
+        if pod_overlay::underlay_index(ip, routes).is_none() {
+            return Err(format!(
+                "vxlan: {ip}, the address this API server publishes in default/kubernetes \
+                 (--advertise-host), is not an address of this host (a VIP, load balancer or \
+                 NAT address?): overlay to workers disabled; advertise this host's own address"
+            ));
+        }
+        return Ok(ip);
+    }
+    peers
+        .iter()
+        .find(|p| p.name == cfg.node_name)
+        .and_then(|p| p.internal_ip)
+        .ok_or_else(|| {
+            format!(
+                "vxlan: Node {} has no IPv4 InternalIP yet: no overlay device",
+                cfg.node_name
+            )
+        })
+}
+
 /// Ensures this node's overlay device (blocking); `None` when it has none.
 pub(super) fn ensure_overlay(
     cfg: &NodeNetworkConfig,
@@ -75,22 +115,12 @@ pub(super) fn ensure_overlay(
     routes: &[HostRoute],
     out: &mut Applied,
 ) -> Option<Onlink> {
-    let own_ip = peers
-        .iter()
-        .find(|p| !cfg.node_name.is_empty() && p.name == cfg.node_name)
-        .and_then(|p| p.internal_ip);
-    let Some(local) = own_ip else {
-        out.errors.push(if cfg.node_name.is_empty() {
-            "vxlan: a route-only peer (--disable-agent) does not run the overlay yet: host-gw \
-             routes only"
-                .to_owned()
-        } else {
-            format!(
-                "vxlan: Node {} has no IPv4 InternalIP yet: no overlay device",
-                cfg.node_name
-            )
-        });
-        return None;
+    let local = match overlay_local(cfg, peers, routes) {
+        Ok(ip) => ip,
+        Err(e) => {
+            out.errors.push(e);
+            return None;
+        }
     };
     let dev = pod_overlay::ensure_device(&cfg.vxlan, local, routes);
     out.errors.extend(dev.errors);
