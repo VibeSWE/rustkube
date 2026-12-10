@@ -4145,6 +4145,18 @@ where
 /// caught-up target takes over in about one round trip; a transfer the target
 /// never completes is abandoned by the leader after two election timeouts).
 pub(crate) const HA_STEP_DOWN_TIMEOUT: Duration = Duration::from_secs(3);
+// F-181 (Savant S-23): after a graceful node shutdown drained the pods, the
+// server steps down as HA leader and stops the managed runtime before it
+// releases the logind lock; those bounds must fit the kubelet's reserve for
+// them, or logind's `InhibitDelayMaxSec` expires mid-stop. (Moved here from
+// managed_rt when it became its own crate.)
+#[cfg(target_os = "linux")]
+const _: () = assert!(
+    HA_STEP_DOWN_TIMEOUT.as_secs()
+        + crate::managed_rt::STOP_GRACE.as_secs()
+        + crate::managed_rt::KILL_CONFIRM.as_secs()
+        <= rk_kubelet::logind::RUNTIME_STOP_ALLOWANCE.as_secs()
+);
 
 /// Graceful stop of an HA voter: if it is the Raft leader, transfers leadership
 /// to the reachable voter with the highest match index and waits (bounded) for

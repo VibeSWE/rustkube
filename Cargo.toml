@@ -72,6 +72,7 @@
 #     crates/rustkube       multicall CLI: `rustkube ctl snapshot save|restore|verify|status`
 #     crates/xtask          workspace guardrails (dep-lint, ledger-check / conformance-check)
 #     crates/rustkube-server-base  ServerError/ErrorCode, durable dirs, runtime config types
+#     crates/rustkube-server-managed-rt  --spawn-runtime anchor/rt lifecycle (split from server-single)
 #     crates/rustkube-server-node-stream  embedded kubelet streaming seam (split from server-single)
 #     crates/rustkube-server-single `server --single-node`: apiserver + RaftStore + scheduler +
 #                           kubelet over the authenticated Loopback transport (authz/admission/audit)
@@ -170,6 +171,7 @@ members = [
     "crates/rustkube-kubelet-rt",
     "crates/rk-kubelet-streaming",
     "crates/rustkube-server-base",
+    "crates/rustkube-server-managed-rt",
     "crates/rustkube-server-node-stream",
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
@@ -265,6 +267,7 @@ default-members = [
     "crates/rk-kubelet-streaming",
     "crates/rustkube",
     "crates/rustkube-server-base",
+    "crates/rustkube-server-managed-rt",
     "crates/rustkube-server-node-stream",
     "crates/rustkube-server-single",
     "crates/rk-csi-node",
@@ -358,6 +361,7 @@ rk-kubelet = { path = "crates/rk-kubelet" }
 rk-kubelet-streaming = { path = "crates/rk-kubelet-streaming" }
 rustkube-kubelet-rt = { path = "crates/rustkube-kubelet-rt" }
 rustkube-server-base = { path = "crates/rustkube-server-base" }
+rustkube-server-managed-rt = { path = "crates/rustkube-server-managed-rt" }
 rustkube-server-node-stream = { path = "crates/rustkube-server-node-stream" }
 rustkube-server-single = { path = "crates/rustkube-server-single" }
 rk-csi-node = { path = "crates/rk-csi-node" }

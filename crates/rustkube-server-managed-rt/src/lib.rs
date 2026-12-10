@@ -2,7 +2,7 @@
 //! `rustkube-rt` pair (ADR-007 zero-shim runtime) so a single command brings
 //! up a complete node with **no** external container runtime.
 //!
-//! Lifecycle (driven by the binary around [`crate::SingleNodeServer`]):
+//! Lifecycle (driven by the binary around `rustkube_server_single::SingleNodeServer`):
 //!
 //! 1. [`ManagedRuntime::spawn`] — before anything is spawned:
 //!    * the run dir (`--runtime-socket`'s parent, which `rustkube-rt` owns
@@ -80,7 +80,7 @@
 //!    recovery record is deleted ONLY when both the process exits were
 //!    confirmed and the subtree was removed.
 //! 5. R3 P1-3: `hybrid` socket LB pins its reverse translation under
-//!    `<`[`ServerConfig::socket_lb_pin_dir`]`>/cg-<owned subtree inode>`.
+//!    `<`[`RuntimeHost::socket_lb_pin_dir`]`>/cg-<owned subtree inode>`.
 //!    Every run gets a fresh subtree, so once a subtree is confirmed retired
 //!    — removed by [`ManagedRuntime::shutdown`], or reaped (or found gone)
 //!    by crash recovery of the next instance — its pins are released
@@ -98,9 +98,22 @@
 //! 7. R5 P1: the same strictness applies to the CONFIGURED pin directory
 //!    recovery also checks (legacy v2 records, a changed node name), and
 //!    the record always names the directory the `rk-proxy` loader is
-//!    handed ([`ServerConfig::socket_lb_loader_pin_dir`]) — a spawn-time
+//!    handed ([`RuntimeHost::socket_lb_loader_pin_dir`]) — a spawn-time
 //!    `EACCES` never turns it into "unreachable", so pins created after
 //!    access is restored are still released by shutdown or recovery.
+
+#![cfg(unix)]
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+#![warn(missing_docs)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+    )
+)]
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -115,23 +128,33 @@ use rustix::fs::{FileType, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal};
 
-use crate::config::{ManagedRuntime as ManagedRuntimeConfig, RuntimeMode, ServerConfig};
-use crate::diagnose::ErrorCode;
-use crate::error::{ErrorKind, ServerError, err_config, err_server};
+use rustkube_server_base::error::{ErrorCode, ErrorKind, ServerError, err_config, err_server};
+use rustkube_server_base::runtime::{ManagedRuntime as ManagedRuntimeConfig, RuntimeMode};
+
+/// What the managed runtime needs from the server's configuration
+/// (`rustkube_server_single::ServerConfig` implements it). A trait object
+/// rather than the config type itself keeps this crate independent of
+/// `rk-apiserver`, so it compiles in parallel with it.
+pub trait RuntimeHost {
+    /// `--data-dir`.
+    fn data_dir(&self) -> &Path;
+    /// The configured container runtime.
+    fn runtime(&self) -> &RuntimeMode;
+    /// The node's socket-LB pin directory under the proxy's BPF pin root
+    /// (`None` when the node name does not map to one).
+    fn socket_lb_pin_dir(&self) -> Option<PathBuf>;
+    /// [`Self::socket_lb_pin_dir`] when the proxy's socket-LB loader actually
+    /// pins there (hybrid proxy mode with the `rustkube-rt` runtime), else `None`.
+    fn socket_lb_loader_pin_dir(&self) -> Option<PathBuf>;
+}
 
 /// `SIGTERM` → `SIGKILL` escalation delay for the anchor and rt.
 pub const STOP_GRACE: Duration = Duration::from_secs(10);
 /// How long a `SIGKILL`ed anchor / rt may take to be confirmed dead.
 pub const KILL_CONFIRM: Duration = Duration::from_secs(5);
-// F-181 (Savant S-23): after a graceful node shutdown drained the pods, the
-// server steps down as HA leader and stops this runtime before it releases
-// the logind lock; those bounds must fit the kubelet's reserve for them, or
-// logind's `InhibitDelayMaxSec` expires mid-stop.
-#[cfg(target_os = "linux")]
-const _: () = assert!(
-    crate::server::HA_STEP_DOWN_TIMEOUT.as_secs() + STOP_GRACE.as_secs() + KILL_CONFIRM.as_secs()
-        <= rk_kubelet::logind::RUNTIME_STOP_ALLOWANCE.as_secs()
-);
+// F-181: STOP_GRACE + KILL_CONFIRM (plus the HA step-down) must fit
+// rk_kubelet::logind::RUNTIME_STOP_ALLOWANCE; the const assert lives next to
+// HA_STEP_DOWN_TIMEOUT in rustkube_server_single::server.
 /// Default wait for `rt.sock` to accept connections.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Supervisor log file under the data dir.
@@ -304,7 +327,7 @@ pub struct ManagedRuntime {
     /// `kill(-pgid, 0)` probe).
     proc_root: PathBuf,
     /// R3 P1-3 / R4 P1-1: the node's socket-LB pin directory as recorded
-    /// ([`RecordedPinDir::Dir`] of [`ServerConfig::socket_lb_pin_dir`]); the
+    /// ([`RecordedPinDir::Dir`] of [`RuntimeHost::socket_lb_pin_dir`]); the
     /// owned subtree's `cg-<ino>` pins are released once shutdown removed
     /// the subtree. `None` when this instance can never pin anything.
     socket_lb_pin_dir: Option<PathBuf>,
@@ -341,7 +364,8 @@ pub fn delegate_cpu_controller(parent: &Path) -> Result<(), ServerError> {
     delegate_cpu_controller_with(&rustkube_rt::cgroup::CgroupFs, parent)
 }
 
-pub(crate) fn delegate_cpu_controller_with(
+#[doc(hidden)]
+pub fn delegate_cpu_controller_with(
     fs: &impl rustkube_rt::cgroup::ControlFiles,
     parent: &Path,
 ) -> Result<(), ServerError> {
@@ -363,7 +387,8 @@ pub(crate) fn delegate_cpu_controller_with(
 /// [`delegate_cpu_controller`]) whose owned subtree does not hand `cpu` to
 /// its pods: CPU-limited pods fail until the runtime is restarted. Never
 /// fatal — adoption must not disturb the running pods.
-pub(crate) fn adopted_cpu_warning(
+#[doc(hidden)]
+pub fn adopted_cpu_warning(
     fs: &impl rustkube_rt::cgroup::ControlFiles,
     owned: &Path,
 ) -> Option<ServerError> {
@@ -442,20 +467,20 @@ pub enum RecordedPinDir {
     /// falls back to the configured one).
     Legacy,
     /// The writer's `rk-proxy` loader was never handed a pin directory
-    /// ([`ServerConfig::socket_lb_loader_pin_dir`] is `None`: proxy
+    /// ([`RuntimeHost::socket_lb_loader_pin_dir`] is `None`: proxy
     /// disabled, nftables-only mode, or a node name without bpffs-safe
     /// encoding), so nothing it ran can have pinned anywhere. Never
     /// recorded because of a lookup error (R5 P1). Encoded as
     /// `socket_lb_pin_dir=`[`RECORD_NO_PIN_DIR`] (R6 P1).
     Unreachable,
     /// The writer's node pin directory
-    /// ([`ServerConfig::socket_lb_pin_dir`]: `<pin root>/<encoded node>`).
+    /// ([`RuntimeHost::socket_lb_pin_dir`]: `<pin root>/<encoded node>`).
     Dir(PathBuf),
 }
 
 impl RecordedPinDir {
     /// What an instance whose loader is handed `loader_pin_dir`
-    /// ([`ServerConfig::socket_lb_loader_pin_dir`]) records: that exact
+    /// ([`RuntimeHost::socket_lb_loader_pin_dir`]) records: that exact
     /// [`Self::Dir`] whenever there is one — R5 P1: NEVER downgraded to
     /// [`Self::Unreachable`] by a spawn-time lookup (`EACCES`, `ENOTDIR`,
     /// ...), because access may be restored before the loader runs, and
@@ -557,7 +582,7 @@ fn resolve_bin_dir(cfg: &ManagedRuntimeConfig) -> Result<PathBuf, ServerError> {
 /// [`ServerError`] if the runtime mode is not [`RuntimeMode::Rt`] or the
 /// socket path has no parent directory.
 pub fn anchor_argv(
-    config: &ServerConfig,
+    config: &dyn RuntimeHost,
     cgroup_parent: &Path,
     bin_dir: &Path,
     anchor_name: &str,
@@ -575,7 +600,7 @@ pub fn anchor_argv(
 /// # Errors
 /// As [`anchor_argv`].
 pub fn anchor_argv_for(
-    config: &ServerConfig,
+    config: &dyn RuntimeHost,
     cgroup_parent: &Path,
     exe: &RuntimeExe,
     anchor_name: &str,
@@ -592,21 +617,21 @@ pub fn anchor_argv_for(
         "--launch".into(),
         disp(&exe.launch_bin()),
         "--log-root".into(),
-        disp(&config.data_dir.join("logs")),
+        disp(&config.data_dir().join("logs")),
         // The kubelet's pod-volumes directory (`<data-dir>/kubelet/pods`, see
         // `kubelet_config`): the only tree `rustkube-rt` opens path-based bind
         // mounts from. Kubelet-authorized `hostPath` volumes arrive as pinned
         // `SCM_RIGHTS` fds (`MountSpec::source_fd = true`), never by pathname.
         "--volume-root".into(),
-        disp(&config.data_dir.join("kubelet").join("pods")),
+        disp(&config.data_dir().join("kubelet").join("pods")),
         "--cgroup-parent".into(),
         disp(cgroup_parent),
     ]);
     Ok(argv)
 }
 
-fn rt_run_dir(config: &ServerConfig) -> Result<&Path, ServerError> {
-    let RuntimeMode::Rt { socket } = &config.runtime else {
+fn rt_run_dir(config: &dyn RuntimeHost) -> Result<&Path, ServerError> {
+    let RuntimeMode::Rt { socket } = config.runtime() else {
         return Err(err_config(
             "--spawn-runtime requires the rustkube-rt runtime",
         ));
@@ -2872,7 +2897,7 @@ fn read_receipt<T>(
 /// ([`read_receipt`]): only a MISSING anchor record is "no recorded anchor".
 fn assess_adoption(
     run: &RunDir,
-    config: &ServerConfig,
+    config: &dyn RuntimeHost,
     managed: &ManagedRuntimeConfig,
     exe: &RuntimeExe,
     socket: &Path,
@@ -3055,7 +3080,7 @@ fn refuse_unresolved(
 /// anchor's runtime stayed unverifiable for [`ADOPT_WAIT`].
 fn adopt_or_stop_recorded(
     run: &RunDir,
-    config: &ServerConfig,
+    config: &dyn RuntimeHost,
     managed: &ManagedRuntimeConfig,
     exe: &RuntimeExe,
     socket: &Path,
@@ -3091,7 +3116,7 @@ fn adopt_or_stop_recorded(
                         recorded.as_ref(),
                         wait,
                         &run.path,
-                        &config.data_dir,
+                        config.data_dir(),
                         socket,
                     ));
                 }
@@ -3363,7 +3388,7 @@ impl ManagedRuntime {
     /// insecure or owned by another runtime, the socket is live / foreign,
     /// or the cgroup / spawn setup fails.
     pub fn spawn(
-        config: &ServerConfig,
+        config: &dyn RuntimeHost,
         managed: &ManagedRuntimeConfig,
     ) -> Result<Self, ServerError> {
         Self::spawn_with(config, managed, CpuController::Require)
@@ -3377,14 +3402,14 @@ impl ManagedRuntime {
     /// As [`Self::spawn`], plus [`ErrorCode::CgroupCpuUnavailable`] under
     /// [`CpuController::Require`].
     pub fn spawn_with(
-        config: &ServerConfig,
+        config: &dyn RuntimeHost,
         managed: &ManagedRuntimeConfig,
         cpu: CpuController,
     ) -> Result<Self, ServerError> {
         let runtime_exe = resolve_runtime_exe(managed)?;
         runtime_exe.check()?;
         let run_dir = rt_run_dir(config)?.to_path_buf();
-        let RuntimeMode::Rt { socket } = &config.runtime else {
+        let RuntimeMode::Rt { socket } = config.runtime() else {
             return Err(err_config(
                 "--spawn-runtime requires the rustkube-rt runtime",
             ));
@@ -3432,8 +3457,8 @@ impl ManagedRuntime {
         )?;
         notes.extend(describe_recovery(&recovered, &released));
         let socket_lb_pin_dir = recorded_pin_dir.dir().map(Path::to_path_buf);
-        crate::pki::ensure_private_dir(&config.data_dir)?;
-        let log_path = config.data_dir.join(RT_LOG_FILE);
+        rustkube_server_base::fs::ensure_private_dir(config.data_dir())?;
+        let log_path = config.data_dir().join(RT_LOG_FILE);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -4045,6 +4070,66 @@ mod tests {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     use super::*;
+
+    /// Test stand-in for `rustkube_server_single::ServerConfig`: the fields
+    /// these tests set, with `ServerConfig::new`'s defaults, and the same
+    /// [`RuntimeHost`] rules. The production rules themselves are tested in
+    /// `rustkube_server_single::config` (`socket_lb_loader_pin_dir_rules`).
+    #[derive(Clone, Debug)]
+    pub(super) struct ServerConfig {
+        pub(super) data_dir: PathBuf,
+        pub(super) runtime: RuntimeMode,
+        pub(super) node_name: String,
+        pub(super) proxy_bpf_pin_root: PathBuf,
+        pub(super) proxy_mode: rk_proxy::ProxyMode,
+        pub(super) enable_proxy: bool,
+        pub(super) disable_agent: bool,
+    }
+
+    impl ServerConfig {
+        pub(super) fn new(data_dir: impl Into<PathBuf>) -> Self {
+            Self {
+                data_dir: data_dir.into(),
+                runtime: RuntimeMode::Rt {
+                    socket: PathBuf::from("/run/rustkube/rt.sock"),
+                },
+                node_name: "rustkube-node".to_owned(),
+                proxy_bpf_pin_root: PathBuf::from(rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT),
+                proxy_mode: rk_proxy::ProxyMode::Nftables,
+                enable_proxy: true,
+                disable_agent: false,
+            }
+        }
+    }
+
+    impl RuntimeHost for ServerConfig {
+        fn data_dir(&self) -> &Path {
+            &self.data_dir
+        }
+
+        fn runtime(&self) -> &RuntimeMode {
+            &self.runtime
+        }
+
+        fn socket_lb_pin_dir(&self) -> Option<PathBuf> {
+            rk_proxy::rk_proxy_ebpf::EbpfConfig::node_pin_dir_in(
+                &self.proxy_bpf_pin_root,
+                &self.node_name,
+            )
+        }
+
+        fn socket_lb_loader_pin_dir(&self) -> Option<PathBuf> {
+            let hybrid = !self.disable_agent
+                && self.enable_proxy
+                && matches!(self.runtime, RuntimeMode::Rt { .. })
+                && self.proxy_mode == rk_proxy::ProxyMode::Hybrid;
+            if hybrid {
+                self.socket_lb_pin_dir()
+            } else {
+                None
+            }
+        }
+    }
 
     /// Where [`write_state`] fails on purpose ([`with_state_fault`]).
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5422,14 +5507,6 @@ mod tests {
             RecordedPinDir::Dir(file.join("node")),
             "R5 P1: no lookup ever downgrades the loader's directory"
         );
-        let mut cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
-        cfg.node_name = "worker.example.org".to_owned();
-        cfg.proxy_bpf_pin_root = dir.path().join("bpf");
-        assert_eq!(cfg.socket_lb_loader_pin_dir(), None, "nftables never pins");
-        cfg.proxy_mode = rk_proxy::ProxyMode::Hybrid;
-        assert_eq!(cfg.socket_lb_loader_pin_dir(), Some(pins.clone()));
-        cfg.enable_proxy = false;
-        assert_eq!(cfg.socket_lb_loader_pin_dir(), None, "no proxy, no pins");
     }
 
     /// R4 P1-1 (a): crash recovery releases the predecessor's pins from the

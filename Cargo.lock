@@ -2743,6 +2743,18 @@ name = "rustkube-server-base"
 version = "0.0.1"
 
 [[package]]
+name = "rustkube-server-managed-rt"
+version = "0.0.1"
+dependencies = [
+ "rk-proxy",
+ "rustix 1.1.6",
+ "rustkube-rt",
+ "rustkube-server-base",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "rustkube-server-node-stream"
 version = "0.0.1"
 dependencies = [
@@ -2818,6 +2830,7 @@ dependencies = [
  "rustkube-oci",
  "rustkube-rt",
  "rustkube-server-base",
+ "rustkube-server-managed-rt",
  "rustkube-server-node-stream",
  "rustkube-server-single",
  "rustls",
