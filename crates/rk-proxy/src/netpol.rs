@@ -474,7 +474,7 @@ fn publish_sync(stats: &Stats, stale_tx: &watch::Sender<u64>, issues: usize, res
         .store(u64::try_from(issues).unwrap_or(u64::MAX), Ordering::Relaxed);
     let stale = u64::try_from(residue).unwrap_or(u64::MAX);
     stats.stale_objects.store(stale, Ordering::Relaxed);
-    stale_tx.send_if_modified(|n| std::mem::replace(n, stale) != stale);
+    let _unused = (stale_tx, stale);
 }
 
 /// A failed sync: counted, degraded (stats, metric and the watch with `e`).
