@@ -3245,3 +3245,76 @@ fn x509_conn_cache_intermediate_chain_keyed_on_presented_chain() {
     );
     assert_eq!(conn.full_verifications(), 2);
 }
+
+/// F-056: hand-built DER chains with an issuer expiring before the leaf.
+#[path = "fixtures/f056.rs"]
+mod f056;
+
+/// Warms a memo on `leaf` + `intermediate` at [`BASE_TIME`], then checks it
+/// is served only inside the chain's intersected window, which ends at
+/// `chain_not_after` (an issuer's `notAfter`, before the leaf's): one
+/// second before, a memo hit; one second after, while the leaf alone is
+/// still valid, a full re-verification that fails and clears the memo.
+fn assert_memo_bounded_by_chain(
+    root: &[u8],
+    intermediate: &[u8],
+    leaf: &[u8],
+    chain_not_after: i64,
+) {
+    assert!(
+        chain_not_after < f056::LEAF_NOT_AFTER,
+        "fixture: issuer expires first"
+    );
+    let authn = X509Authenticator::new(CaBundle::from_der_certs(&[root]).expect("fixture root"));
+    let conn = rk_authn::X509ConnCache::new();
+    let chain = [intermediate];
+    let clock = FixedClock::new(BASE_TIME);
+    let warm = authn
+        .authenticate_der_cached(&conn, leaf, &chain, &clock, |id| id)
+        .expect("fixture chain verifies inside every window");
+    assert_eq!(warm.username, "f056-chain-user");
+    assert_eq!(conn.full_verifications(), 1);
+
+    clock.set(chain_not_after - 1);
+    let hit = authn
+        .authenticate_der_cached(&conn, leaf, &chain, &clock, |id| id)
+        .expect("inside the chain window");
+    assert_eq!(hit, warm);
+    assert_eq!(conn.full_verifications(), 1, "served from the memo");
+
+    // After the issuer's notAfter but before the leaf's: never the memo.
+    clock.set(chain_not_after + 1);
+    let served = authn.authenticate_der_cached(&conn, leaf, &chain, &clock, |id| id);
+    assert_eq!(
+        conn.full_verifications(),
+        2,
+        "the memo window must be the chain intersection, not the leaf's alone \
+         (served: {served:?})"
+    );
+    let err = served.expect_err("an expired issuer rejects the still-valid leaf");
+    assert_eq!(err.kind(), AuthErrorKind::ExpiredToken, "{err}");
+    assert!(!conn.is_warm(), "failures are never memoized");
+}
+
+/// F-056: a root CA that expires before the leaf bounds the memo.
+#[test]
+fn x509_conn_cache_window_ends_when_the_root_ca_expires_before_the_leaf() {
+    assert_memo_bounded_by_chain(
+        f056::ROOT_SHORT,
+        f056::INT_A,
+        f056::LEAF_A,
+        f056::ROOT_SHORT_NOT_AFTER,
+    );
+}
+
+/// F-056: an intermediate that expires before the leaf (under a longer-lived
+/// root) bounds the memo.
+#[test]
+fn x509_conn_cache_window_ends_when_the_intermediate_expires_before_the_leaf() {
+    assert_memo_bounded_by_chain(
+        f056::ROOT_LONG,
+        f056::INT_B,
+        f056::LEAF_B,
+        f056::INT_B_NOT_AFTER,
+    );
+}
