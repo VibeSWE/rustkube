@@ -2896,7 +2896,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
         // F-208: no new pod network while NetworkPolicy enforcement of this
         // node is unverified (upstream `NetworkNotReady`); retried.
-        if self.sh.health.snapshot().pod_network_held {
+        if self.sh.health.snapshot().pod_network_held && self.uid.is_empty() {
             let msg = format!(
                 "network is not ready: {}",
                 crate::node::POD_NETWORK_HELD_MESSAGE

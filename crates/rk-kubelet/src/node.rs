@@ -388,7 +388,7 @@ pub fn node_conditions(
             "KubeletNotReady",
             crate::node_shutdown::NOT_READY_MESSAGE,
         )
-    } else if h.pod_network_held {
+    } else if h.pod_network_held && h.shutting_down {
         cond("Ready", false, "KubeletNotReady", POD_NETWORK_HELD_MESSAGE)
     } else if !h.runtime_ready {
         cond(
