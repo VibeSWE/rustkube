@@ -223,7 +223,11 @@ pub async fn fetch<C: RkClient>(
     }
 }
 
-/// Fills what `needs` asked for and `cfg` does not set itself.
+/// Fills what `needs` asked for and `cfg` does not set itself. F-242: the
+/// published pool is taken only when [`Needs::pod_network`] asked for it
+/// (the managed default network); a DNS-only read never sets
+/// [`AgentConfig::pod_network`], which would make it the fail-closed gate's
+/// IPv4 range in place of an external CNI's real Node range.
 pub fn apply(cfg: &mut AgentConfig, s: &NodeClusterConfig, needs: Needs) {
     if needs.dns {
         if cfg.cluster_dns.is_empty() {
@@ -233,7 +237,7 @@ pub fn apply(cfg: &mut AgentConfig, s: &NodeClusterConfig, needs: Needs) {
             cfg.cluster_domain.clone_from(&s.cluster_domain);
         }
     }
-    if cfg.pod_network.is_none() {
+    if needs.pod_network && cfg.pod_network.is_none() {
         cfg.pod_network = s.pod_network();
     }
 }
@@ -348,6 +352,11 @@ mod tests {
         apply(&mut cfg, &published(), needs);
         assert_eq!(cfg.cluster_dns, ["10.43.0.10"]);
         assert_eq!(cfg.cluster_domain, "example.org");
+        // F-242: a DNS-only read never takes the published pool.
+        assert_eq!(
+            cfg.pod_network, None,
+            "a DNS-only read must not set the pod network pool"
+        );
     }
 
     #[test]
