@@ -64,6 +64,10 @@ pub mod reason {
     pub const VOLUME_RESIZE_FAILED: &str = "VolumeResizeFailed";
     /// The pod network is not ready (no CNI `ADD` attempted).
     pub const NETWORK_NOT_READY: &str = "NetworkNotReady";
+    /// F-208: NetworkPolicy enforcement was lost while this pod's network
+    /// was already attached; its bridged traffic is not filtered until the
+    /// pod is recreated (also recorded once on the node, naming the pods).
+    pub const NETWORK_POLICY_NOT_ENFORCED: &str = "NetworkPolicyNotEnforced";
     /// Sandbox / network setup error.
     pub const FAILED_CREATE_SANDBOX: &str = "FailedCreatePodSandBox";
     /// `postStart` hook failed.

@@ -265,7 +265,7 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) finished: Mutex<std::collections::VecDeque<String>>,
     pub(crate) deps: Deps<E>,
     /// The node's health inputs (shared with the status loop): workers read
-    /// [`crate::node::HealthSnapshot::pod_network_held`] before a CNI `ADD`.
+    /// [`crate::node::HealthSnapshot::pod_network_holds`] before a CNI `ADD`.
     pub(crate) health: Arc<crate::node::NodeHealth>,
     pub(crate) config: KubeletConfig,
     pub(crate) ctx: RequestContext,

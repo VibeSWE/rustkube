@@ -127,14 +127,15 @@ where
     }
 
     /// F-208: holds the in-process kubelet's new pod networks while native
-    /// NetworkPolicy cannot filter bridged traffic yet (retried).
+    /// NetworkPolicy cannot filter bridged traffic (retried, re-checked
+    /// after release; the watch stops with [`Self::stop`]).
     pub(crate) fn hold_pod_network_until_netpol_verified(
-        &self,
+        &mut self,
         node: &str,
         health: &std::sync::Arc<rk_kubelet::node::NodeHealth>,
     ) {
         #[cfg(target_os = "linux")]
-        if let Some(np) = &self.netpol {
+        if let Some(np) = &mut self.netpol {
             np.hold_pod_network(node, health);
         }
         #[cfg(not(target_os = "linux"))]
