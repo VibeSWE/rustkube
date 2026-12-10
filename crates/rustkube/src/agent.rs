@@ -133,6 +133,7 @@ use rustkube_kubelet_rt::{RtPodRuntime, RtRuntimeConfig};
 use rustkube_oci::RegistryConfig;
 use rustkube_server_single::NodeRuntime;
 use rustkube_server_single::node_metrics::UsageMode;
+use rustkube_server_single::pod_overlay::PodNetworkSettings;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -474,6 +475,9 @@ pub struct AgentConfig {
     pub network_policy: AgentNetpol,
     /// Node Lease renew interval override (`None`: kubelet default).
     pub lease_renew_interval: Option<Duration>,
+    /// How the default pod network reaches other Nodes
+    /// (`--pod-network-backend`, `--vxlan-*`).
+    pub pod_overlay: PodNetworkSettings,
     /// Cluster DNS Service IPs for `ClusterFirst` pods (`--cluster-dns`;
     /// empty: those pods fall back to the host's resolvers, as upstream).
     pub cluster_dns: Vec<String>,
@@ -525,6 +529,7 @@ impl AgentConfig {
             proxy: AgentProxy::Off,
             network_policy: AgentNetpol::Off,
             lease_renew_interval: None,
+            pod_overlay: PodNetworkSettings::default(),
             cluster_dns: Vec::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             cluster_domain_explicit: false,

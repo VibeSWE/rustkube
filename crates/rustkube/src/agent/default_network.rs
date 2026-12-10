@@ -10,7 +10,9 @@
 //! [`rustkube_server_single::node_network`] waits for this Node's
 //! `spec.podCIDR` (assigned by the control plane's node controller), writes
 //! the default conflist over it and routes every other Node's podCIDR via
-//! its InternalIP (host-gw: all nodes on one L2 segment). Until the conflist
+//! its InternalIP (host-gw: all nodes on one L2 segment; with
+//! `--pod-network-backend=vxlan|auto` through a VXLAN overlay instead,
+//! [`rustkube_server_single::pod_overlay`]). Until the conflist
 //! exists the Node reports `NetworkReady=false`. A user-supplied config
 //! always wins: then neither a config nor routes are written.
 
@@ -103,7 +105,12 @@ pub(super) fn spawn(
     // no valid range (deleted, podCIDR cleared, collision).
     Some(tokio::spawn(Box::pin(node_network::run(
         client.clone(),
-        node_network::worker_config(&cfg.node_name, cfg.data_dir.clone(), policy),
+        node_network::worker_config(
+            &cfg.node_name,
+            cfg.data_dir.clone(),
+            policy,
+            &cfg.pod_overlay,
+        ),
         shutdown,
     ))))
 }

@@ -108,7 +108,8 @@ pub fn on_link(ip: Ipv4Addr, routes: &[HostRoute], own_protocol: u8) -> OnLink {
     }
 }
 
-/// A host-gw route: `dst via via`.
+/// A pod route to a peer: `dst via via` (host-gw), or `dst via via dev
+/// <overlay> onlink src <own IP>` (overlay).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct GatewayRoute {
     /// Peer pod CIDR network address.
@@ -117,12 +118,26 @@ pub struct GatewayRoute {
     pub dst_len: u8,
     /// Peer `InternalIP`.
     pub via: Ipv4Addr,
+    /// `None`: host-gw; `Some`: through the overlay device.
+    pub onlink: Option<Onlink>,
+}
+
+/// Every peer's planned connectivity ([`plan_peers`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeerPlan {
+    /// Main-table pod routes (host-gw and overlay), sorted.
+    pub routes: Vec<GatewayRoute>,
+    /// Overlay peers (neighbour / FDB / reply-path entries), sorted.
+    pub overlay: Vec<OverlayPeer>,
+    /// Peers waiting to publish their vtep MAC.
+    pub pending: Vec<String>,
+    /// `(peer, message)` per peer that cannot be reached.
+    pub problems: Vec<(String, String)>,
 }
 
 /// Desired host-gw routes from this node (`own`) to `peers`, plus one
-/// `(peer, message)` per peer that cannot be routed. Peers without a
-/// podCIDR yet are skipped silently; so is, for a route-only peer (`own`
-/// empty, no `own_cidr`), a worker on this very host.
+/// `(peer, message)` per peer that cannot be routed (host-gw backend: see
+/// [`plan_peers`]).
 #[must_use]
 pub fn desired_routes(
     own: &str,
@@ -131,8 +146,35 @@ pub fn desired_routes(
     peers: &[PeerNode],
     routes: &[HostRoute],
 ) -> (Vec<GatewayRoute>, Vec<(String, String)>) {
-    let mut want = Vec::new();
-    let mut problems = Vec::new();
+    let plan = plan_peers(
+        own,
+        own_cidr,
+        policy,
+        peers,
+        routes,
+        PodNetworkBackend::HostGw,
+        None,
+    );
+    (plan.routes, plan.problems)
+}
+
+/// Plans every peer from this node (`own`): a host-gw route, an overlay
+/// peer (`overlay`: this node's device, `None` when it has none), pending
+/// (no vtep MAC published yet) or a problem. Peers without a podCIDR yet are
+/// skipped silently; so is, for a route-only peer (`own` empty, no
+/// `own_cidr`), a worker on this very host. Every podCIDR must be one node
+/// block of `policy` with a single owner (F-126).
+#[must_use]
+pub fn plan_peers(
+    own: &str,
+    own_cidr: Option<Ipv4Cidr>,
+    policy: Option<NodeCidrPolicy>,
+    peers: &[PeerNode],
+    routes: &[HostRoute],
+    backend: PodNetworkBackend,
+    overlay: Option<Onlink>,
+) -> PeerPlan {
+    let mut plan = PeerPlan::default();
     // Every other peer's valid range: two peers claiming overlapping ranges
     // are both refused (no unambiguous owner).
     let claimed: Vec<(&str, Ipv4Cidr)> = peers
@@ -145,87 +187,49 @@ pub fn desired_routes(
         if p.name == own || p.pod_cidr.is_empty() {
             continue;
         }
-        let Some(cidr) = parse_pod_cidr(&p.pod_cidr) else {
-            problems.push((
-                p.name.clone(),
-                format!(
-                    "peer node {} has spec.podCIDR {:?}, not an IPv4 CIDR: the default pod \
-                     network routes IPv4 only",
-                    p.name, p.pod_cidr
-                ),
-            ));
+        let Some((cidr, ip)) = peer_target(p, own_cidr, policy, &claimed, &mut plan.problems)
+        else {
             continue;
         };
-        if let Some(why) = outside_policy(cidr, policy) {
-            problems.push((
-                p.name.clone(),
-                format!("peer node {} spec.podCIDR {cidr} {why}: not routed", p.name),
-            ));
-            continue;
-        }
-        if let Some((other, _)) = claimed
-            .iter()
-            .find(|(n, o)| *n != p.name && (o.contains_cidr(cidr) || cidr.contains_cidr(*o)))
-        {
-            problems.push((
-                p.name.clone(),
-                format!(
-                    "peer node {} spec.podCIDR {cidr} overlaps peer node {other}'s: ambiguous \
-                     owner, not routed",
-                    p.name
-                ),
-            ));
-            continue;
-        }
-        if own_cidr.is_some_and(|o| o.contains_cidr(cidr) || cidr.contains_cidr(o)) {
-            problems.push((
-                p.name.clone(),
-                format!(
-                    "peer node {} spec.podCIDR {cidr} overlaps this node's podCIDR: not routed",
-                    p.name
-                ),
-            ));
-            continue;
-        }
-        let Some(ip) = p.internal_ip else {
-            problems.push((
-                p.name.clone(),
-                format!(
-                    "peer node {} has no IPv4 InternalIP: its pods ({cidr}) are unreachable from \
-                     this node",
-                    p.name
-                ),
-            ));
-            continue;
-        };
-        let detail = match on_link(ip, routes, RTPROT_RUSTKUBE) {
-            OnLink::Direct => {
-                want.push(GatewayRoute {
+        let link = on_link(ip, routes, RTPROT_RUSTKUBE);
+        match wants_overlay(backend, link) {
+            Some(false) => {
+                plan.routes.push(GatewayRoute {
                     dst: cidr.addr,
                     dst_len: cidr.prefix,
                     via: ip,
+                    onlink: None,
                 });
                 continue;
             }
+            Some(true) => {
+                plan_overlay_peer(&mut plan, p, cidr, ip, backend, overlay);
+                continue;
+            }
+            None => {}
+        }
+        let detail = match link {
             // A route-only peer sharing a host with a worker reaches its
             // pods directly.
             OnLink::Local if own.is_empty() => continue,
             OnLink::Local => format!("{ip} is an address of this host"),
             OnLink::Gateway(gw) => format!("{ip} is only reachable through router {gw}"),
-            OnLink::Unreachable => format!("there is no route to {ip}"),
+            OnLink::Unreachable | OnLink::Direct => format!("there is no route to {ip}"),
         };
-        problems.push((
+        plan.problems.push((
             p.name.clone(),
             format!(
                 "default pod network: cannot route peer node {}'s pods ({cidr}): {detail}. The \
                  default pod network (host-gw) needs all nodes on one L2 segment; use \
-                 --cni-conf-dir with a multi-node CNI (e.g. an overlay) instead",
+                 --pod-network-backend=auto (VXLAN for off-link peers), or --cni-conf-dir with a \
+                 multi-node CNI instead",
                 p.name
             ),
         ));
     }
-    want.sort_unstable();
-    (want, problems)
+    plan.routes.sort_unstable();
+    plan.overlay.sort_unstable();
+    plan
 }
 
 /// Kernel changes that make the owned routes equal `desired`.
@@ -241,16 +245,17 @@ pub struct RouteDiff {
 }
 
 /// Diffs `desired` against the host's main-table IPv4 routes; only routes
-/// tagged `own_protocol` are ever replaced or removed. A foreign route to
-/// the same destination via the same next hop already satisfies a wish.
+/// tagged `own_protocol` are ever replaced or removed. A foreign host-gw
+/// route to the same destination via the same next hop already satisfies a
+/// wish; a host-gw route and its overlay twin replace each other in place.
 #[must_use]
 pub fn diff_routes(desired: &[GatewayRoute], routes: &[HostRoute], own_protocol: u8) -> RouteDiff {
     let main = |r: &&HostRoute| r.table == RT_TABLE_MAIN && r.dst.is_some();
-    let owned: BTreeMap<(Ipv4Addr, u8), Option<Ipv4Addr>> = routes
+    let owned: BTreeMap<(Ipv4Addr, u8), &HostRoute> = routes
         .iter()
         .filter(main)
         .filter(|r| r.protocol == own_protocol)
-        .filter_map(|r| Some(((r.dst?, r.dst_len), r.gateway)))
+        .filter_map(|r| Some(((r.dst?, r.dst_len), r)))
         .collect();
     let foreign: BTreeMap<(Ipv4Addr, u8), Option<Ipv4Addr>> = routes
         .iter()
@@ -262,11 +267,11 @@ pub fn diff_routes(desired: &[GatewayRoute], routes: &[HostRoute], own_protocol:
     let mut diff = RouteDiff::default();
     for d in desired {
         let key = (d.dst, d.dst_len);
-        if owned.get(&key) == Some(&Some(d.via)) {
+        if owned.get(&key).is_some_and(|r| route_is(d, r)) {
             continue;
         }
         match foreign.get(&key) {
-            Some(gw) if *gw == Some(d.via) && !owned.contains_key(&key) => {}
+            Some(gw) if *gw == Some(d.via) && d.onlink.is_none() && !owned.contains_key(&key) => {}
             Some(gw) if !owned.contains_key(&key) => diff.foreign.push((*d, *gw)),
             _ => diff.install.push(*d),
         }

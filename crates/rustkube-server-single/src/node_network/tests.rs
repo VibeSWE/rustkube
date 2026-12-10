@@ -88,6 +88,8 @@ fn peer(name: &str, cidr: &str, addr: Option<&str>) -> PeerNode {
         name: name.to_owned(),
         pod_cidr: cidr.to_owned(),
         internal_ip: addr.map(ip),
+        vtep_mac: None,
+        backend: None,
     }
 }
 
@@ -112,12 +114,14 @@ fn desired_routes_skip_self_and_flag_unroutable_peers() {
             GatewayRoute {
                 dst: ip("10.244.1.0"),
                 dst_len: 24,
-                via: ip("192.0.2.11")
+                via: ip("192.0.2.11"),
+                onlink: None,
             },
             GatewayRoute {
                 dst: ip("10.244.2.0"),
                 dst_len: 24,
-                via: ip("10.0.3.4")
+                via: ip("10.0.3.4"),
+                onlink: None,
             },
         ]
     );
@@ -151,6 +155,7 @@ fn route_only_peer_routes_every_node_and_installs_them() {
         dst: ip(dst),
         dst_len: 24,
         via: ip(via),
+        onlink: None,
     };
     assert_eq!(
         want,
@@ -197,6 +202,204 @@ fn route_only_peer_routes_every_node_and_installs_them() {
     let d = diff_routes(&want, &installed, RTPROT_RUSTKUBE);
     assert!(d.install.is_empty(), "{d:?}");
     assert_eq!(d.remove, vec![(ip("10.244.1.0"), 24)]);
+}
+
+fn annotated(name: &str, cidr: &str, addr: &str) -> PeerNode {
+    let mac = pod_overlay::vtep_mac(ip(addr));
+    PeerNode {
+        vtep_mac: Some(pod_overlay::format_mac(mac)),
+        backend: Some("auto".to_owned()),
+        ..peer(name, cidr, Some(addr))
+    }
+}
+
+#[test]
+fn backends_pick_host_gw_or_the_overlay_per_peer() {
+    let own = parse_pod_cidr("10.244.0.0/24");
+    let dev = Onlink {
+        oif: 9,
+        src: ip("192.0.2.10"),
+    };
+    let peers = [
+        peer("me", "10.244.0.0/24", Some("192.0.2.10")),
+        annotated("near", "10.244.1.0/24", "192.0.2.11"),
+        annotated("far", "10.244.3.0/24", "203.0.113.9"),
+        // Off-link and not published yet.
+        peer("late", "10.244.4.0/24", Some("203.0.113.10")),
+        peer("noip", "10.244.5.0/24", None),
+    ];
+    let rt = host();
+    let route = |dst: &str, via: &str, onlink: Option<Onlink>| GatewayRoute {
+        dst: ip(dst),
+        dst_len: 24,
+        via: ip(via),
+        onlink,
+    };
+    // auto: near stays host-gw, far goes through the overlay.
+    let plan = plan_peers(
+        "me",
+        own,
+        None,
+        &peers,
+        &rt,
+        PodNetworkBackend::Auto,
+        Some(dev),
+    );
+    assert_eq!(
+        plan.routes,
+        [
+            route("10.244.1.0", "192.0.2.11", None),
+            route("10.244.3.0", "203.0.113.9", Some(dev)),
+        ]
+    );
+    assert_eq!(plan.overlay.len(), 1);
+    assert_eq!(plan.overlay[0].node_ip, ip("203.0.113.9"));
+    assert_eq!(
+        plan.overlay[0].mac,
+        pod_overlay::vtep_mac(ip("203.0.113.9"))
+    );
+    assert_eq!(plan.pending, ["late"]);
+    let flagged: Vec<&str> = plan.problems.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(flagged, ["noip"]);
+    // vxlan: every published peer through the overlay.
+    let plan = plan_peers(
+        "me",
+        own,
+        None,
+        &peers,
+        &rt,
+        PodNetworkBackend::Vxlan,
+        Some(dev),
+    );
+    assert!(
+        plan.routes.iter().all(|r| r.onlink == Some(dev)),
+        "{plan:?}"
+    );
+    assert_eq!(plan.overlay.len(), 2);
+    // No device this pass: overlay peers are problems, host-gw ones stay.
+    let plan = plan_peers("me", own, None, &peers, &rt, PodNetworkBackend::Auto, None);
+    assert_eq!(plan.routes, [route("10.244.1.0", "192.0.2.11", None)]);
+    let flagged: Vec<&str> = plan.problems.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(flagged, ["far", "late", "noip"]);
+    assert!(plan.problems[0].1.contains("no overlay device"), "{plan:?}");
+    // host-gw: off-link peers are problems that point at the overlay.
+    let (want, problems) = desired_routes("me", own, None, &peers, &rt);
+    assert_eq!(want, [route("10.244.1.0", "192.0.2.11", None)]);
+    assert!(
+        problems[0].1.contains("--pod-network-backend=auto"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn host_gw_and_overlay_routes_replace_each_other_in_place() {
+    let dev = Onlink {
+        oif: 9,
+        src: ip("192.0.2.10"),
+    };
+    let o = RTPROT_RUSTKUBE;
+    let host_gw = route(
+        RT_TABLE_MAIN,
+        o,
+        RTN_UNICAST,
+        "10.244.3.0/24",
+        Some("203.0.113.9"),
+    );
+    let overlay = HostRoute {
+        oif: Some(9),
+        onlink: true,
+        prefsrc: Some(ip("192.0.2.10")),
+        ..host_gw.clone()
+    };
+    let want_overlay = GatewayRoute {
+        dst: ip("10.244.3.0"),
+        dst_len: 24,
+        via: ip("203.0.113.9"),
+        onlink: Some(dev),
+    };
+    let want_gw = GatewayRoute {
+        onlink: None,
+        ..want_overlay
+    };
+    // Same gateway, other mode: replaced (one NLM_F_REPLACE, no delete).
+    let d = diff_routes(&[want_overlay], core::slice::from_ref(&host_gw), o);
+    assert_eq!(
+        (d.install.as_slice(), d.remove.len()),
+        (&[want_overlay][..], 0)
+    );
+    let d = diff_routes(&[want_gw], core::slice::from_ref(&overlay), o);
+    assert_eq!((d.install.as_slice(), d.remove.len()), (&[want_gw][..], 0));
+    // Converged either way.
+    assert_eq!(
+        diff_routes(&[want_overlay], core::slice::from_ref(&overlay), o),
+        RouteDiff::default()
+    );
+    assert_eq!(
+        diff_routes(&[want_gw], core::slice::from_ref(&host_gw), o),
+        RouteDiff::default()
+    );
+    // The device was recreated (new index) or the node moved: replaced.
+    let moved = HostRoute {
+        oif: Some(10),
+        ..overlay.clone()
+    };
+    assert_eq!(
+        diff_routes(&[want_overlay], &[moved], o).install,
+        [want_overlay]
+    );
+    // A foreign route with the same next hop satisfies host-gw only.
+    let foreign = HostRoute {
+        protocol: 3,
+        ..host_gw
+    };
+    assert_eq!(
+        diff_routes(&[want_gw], core::slice::from_ref(&foreign), o),
+        RouteDiff::default()
+    );
+    assert_eq!(diff_routes(&[want_overlay], &[foreign], o).foreign.len(), 1);
+}
+
+#[test]
+fn vtep_annotations_are_published_refreshed_and_withdrawn() {
+    let mac = pod_overlay::vtep_mac(ip("192.0.2.10"));
+    let none: Published = (None, None);
+    let fresh: Published = (Some(pod_overlay::format_mac(mac)), Some("auto".to_owned()));
+    let auto = PodNetworkBackend::Auto;
+    let patch = vtep_annotation_patch(auto, &none, Some(mac)).unwrap();
+    assert!(
+        patch.contains("0e:6b:c0:00:02:0a") && patch.contains("\"auto\""),
+        "{patch}"
+    );
+    assert_eq!(vtep_annotation_patch(auto, &fresh, Some(mac)), None);
+    // Backend switched to vxlan: republished.
+    assert!(vtep_annotation_patch(PodNetworkBackend::Vxlan, &fresh, Some(mac)).is_some());
+    // Device failed this pass: left alone.
+    assert_eq!(vtep_annotation_patch(auto, &none, None), None);
+    // host-gw withdraws stale annotations, and is quiet without them.
+    let gone = vtep_annotation_patch(PodNetworkBackend::HostGw, &fresh, None).unwrap();
+    assert!(gone.contains("null"), "{gone}");
+    assert_eq!(
+        vtep_annotation_patch(PodNetworkBackend::HostGw, &none, None),
+        None
+    );
+}
+
+#[test]
+fn peer_node_reads_the_overlay_annotations() {
+    let mut n = Node::default();
+    n.metadata.name = "w".to_owned();
+    n.metadata.annotations = Some(
+        [
+            (ANNOTATION_VTEP_MAC, "0e:6b:c0:00:02:0b"),
+            (ANNOTATION_BACKEND, "vxlan"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect(),
+    );
+    let p = PeerNode::from_node(&n);
+    assert_eq!(p.vtep_mac.as_deref(), Some("0e:6b:c0:00:02:0b"));
+    assert_eq!(p.backend.as_deref(), Some("vxlan"));
 }
 
 #[test]
@@ -251,7 +454,8 @@ fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
         vec![GatewayRoute {
             dst: ip("10.244.1.0"),
             dst_len: 24,
-            via: ip("192.0.2.11")
+            via: ip("192.0.2.11"),
+            onlink: None,
         }]
     );
     let flagged: BTreeMap<&str, &str> = problems
@@ -327,7 +531,12 @@ fn worker_quiesces_on_lost_node_cleared_cidr_and_collision_every_pass() {
     // cleared, or whose block collides with another Node's stops new
     // CNI ADDs (our conflist removed); the IPAM leases stay.
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-    let cfg = worker_config("me", tmp.path().to_path_buf(), policy());
+    let cfg = worker_config(
+        "me",
+        tmp.path().to_path_buf(),
+        policy(),
+        &PodNetworkSettings::default(),
+    );
     assert_eq!(cfg.conflist, ConflistMode::Follow);
     let lease = tmp.path().join("cni/ipam/rustkube/10.244.1.7");
     std::fs::create_dir_all(lease.parent().unwrap_or(tmp.path()))
@@ -448,7 +657,12 @@ fn a_failed_quiesce_is_reported_retried_and_never_followed_by_a_write() {
     let mut sc = ServerConfig::for_tests(tmp.path());
     sc.node_name = "cp".to_owned();
     for cfg in [
-        worker_config("cp", tmp.path().to_path_buf(), policy()),
+        worker_config(
+            "cp",
+            tmp.path().to_path_buf(),
+            policy(),
+            &PodNetworkSettings::default(),
+        ),
         embedded_config(&sc, Some("10.244.0.0/24")),
     ] {
         for own in ["", "10.244.0.0/24"] {
@@ -485,32 +699,18 @@ fn route_only_peer_needs_disable_agent_joins_and_the_default_network() {
 
 #[test]
 fn diff_touches_only_owned_routes_and_respects_foreign_ones() {
+    let gw = |dst: &str, via: &str| GatewayRoute {
+        dst: ip(dst),
+        dst_len: 24,
+        via: ip(via),
+        onlink: None,
+    };
     let want = vec![
-        GatewayRoute {
-            dst: ip("10.244.1.0"),
-            dst_len: 24,
-            via: ip("192.0.2.11"),
-        },
-        GatewayRoute {
-            dst: ip("10.244.2.0"),
-            dst_len: 24,
-            via: ip("192.0.2.12"),
-        },
-        GatewayRoute {
-            dst: ip("10.244.3.0"),
-            dst_len: 24,
-            via: ip("192.0.2.13"),
-        },
-        GatewayRoute {
-            dst: ip("10.244.4.0"),
-            dst_len: 24,
-            via: ip("192.0.2.14"),
-        },
-        GatewayRoute {
-            dst: ip("10.244.6.0"),
-            dst_len: 24,
-            via: ip("192.0.2.16"),
-        },
+        gw("10.244.1.0", "192.0.2.11"),
+        gw("10.244.2.0", "192.0.2.12"),
+        gw("10.244.3.0", "192.0.2.13"),
+        gw("10.244.4.0", "192.0.2.14"),
+        gw("10.244.6.0", "192.0.2.16"),
     ];
     let o = RTPROT_RUSTKUBE;
     let rt = vec![
@@ -569,29 +769,14 @@ fn diff_touches_only_owned_routes_and_respects_foreign_ones() {
     assert_eq!(
         d.install,
         vec![
-            GatewayRoute {
-                dst: ip("10.244.2.0"),
-                dst_len: 24,
-                via: ip("192.0.2.12")
-            },
-            GatewayRoute {
-                dst: ip("10.244.6.0"),
-                dst_len: 24,
-                via: ip("192.0.2.16")
-            },
+            gw("10.244.2.0", "192.0.2.12"),
+            gw("10.244.6.0", "192.0.2.16"),
         ]
     );
     assert_eq!(d.remove, vec![(ip("10.244.5.0"), 24)]);
     assert_eq!(
         d.foreign,
-        vec![(
-            GatewayRoute {
-                dst: ip("10.244.4.0"),
-                dst_len: 24,
-                via: ip("192.0.2.14")
-            },
-            Some(ip("192.0.2.200"))
-        )]
+        vec![(gw("10.244.4.0", "192.0.2.14"), Some(ip("192.0.2.200")))]
     );
     // Converged: nothing to do; everything owned and unwanted goes.
     let done = vec![route(
