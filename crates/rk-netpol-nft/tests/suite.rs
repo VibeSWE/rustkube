@@ -473,8 +473,11 @@ fn oversized_cutover_is_retryable_and_keeps_the_previous_generation() {
     );
     assert_kernel_matches_plan(ap.backend(), &small);
 
-    // Once it fits again (pods gone), the next sync programs it.
-    let r = ap.sync(&small).unwrap();
+    // The applier still records the enforced plan: once the cluster shrinks
+    // back, syncing it is a no-op, and a resync programs a new generation.
+    assert_eq!(ap.applied(), Some(&small));
+    assert!(ap.sync(&small).unwrap().unchanged);
+    let r = ap.resync(&small).unwrap();
     assert!(r.generation > first);
     assert_kernel_matches_plan(ap.backend(), &small);
 }
