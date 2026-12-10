@@ -313,6 +313,10 @@ struct Located {
     pod_uid: Option<String>,
 }
 
+/// F-257: the CSR lookup behind the dial-failure hint never delays the
+/// `502` by more than this; a slower list answers the generic error.
+const CSR_HINT_BUDGET: Duration = Duration::from_secs(1);
+
 /// F-230: a kubelet dial that failed (`502 error dialing backend`, e.g. the
 /// node's kubelet endpoint still waits for its serving certificate and
 /// refuses the TLS handshake at once, like upstream's) names the node's
@@ -325,8 +329,9 @@ struct Located {
 /// reader without that grant gets `e` unchanged, exactly upstream's
 /// generic backend error (upstream's log route has no CSR lookup); the
 /// worker's own log still names the pending CSR for its operator.
-/// Anything else, a lookup failure, or no such CSR leaves `e` unchanged; the
-/// status code and reason are always kept. Error path only (one CSR list).
+/// Anything else, a lookup failure or one slower than [`CSR_HINT_BUDGET`],
+/// or no such CSR leaves `e` unchanged; the status code and reason are
+/// always kept. Error path only (one CSR list).
 async fn with_serving_csr_hint<S: KvStore>(
     p: &ApiPipeline<S>,
     identity: &Identity,
@@ -336,7 +341,8 @@ async fn with_serving_csr_hint<S: KvStore>(
     if e.code() != 502 || !e.message().starts_with("error dialing backend") {
         return e;
     }
-    let Ok(csrs) = p.list_all::<CertificateSigningRequest>("").await else {
+    let list = Box::pin(p.list_all::<CertificateSigningRequest>(""));
+    let Ok(Ok(csrs)) = tokio::time::timeout(CSR_HINT_BUDGET, list).await else {
         return e;
     };
     let Some((name, approved)) = unissued_serving_csr(&csrs, node) else {
