@@ -765,4 +765,38 @@ mod tests {
         assert_eq!(get(b"te"), b"trailers");
         assert_eq!(get(b"grpc-timeout"), b"2500m");
     }
+
+    /// Starts a call on our end of a socket pair whose plugin end already wrote
+    /// `reply` and closed, so our first write deterministically gets `EPIPE`.
+    fn start_against_closed_peer(reply: &[u8]) -> KmsError {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(reply).unwrap();
+        drop(theirs);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut conn = Conn::new(ours, deadline, 4096);
+        let started = Instant::now();
+        let e = conn.start(KmsMethod::Encrypt, "localhost").unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "bounded drain");
+        e
+    }
+
+    /// F-193: an HTTP/1.1 peer that answers and closes before our write is a protocol
+    /// error, exactly as when our write lands first and we parse its reply.
+    #[test]
+    fn a_reply_received_before_the_close_classifies_a_failed_write() {
+        let e = start_against_closed_peer(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+        assert_eq!(e.kind(), KmsErrorKind::ProtocolError, "{e}");
+
+        // Nothing received: the plugin just went away.
+        let e = start_against_closed_peer(b"");
+        assert_eq!(e.kind(), KmsErrorKind::ProviderUnavailable, "{e}");
+
+        // A real HTTP/2 peer that sent SETTINGS (acks are skipped, no recursion) and
+        // GOAWAY before closing stays unavailable, never a protocol error.
+        let mut h2 = Vec::new();
+        push_frame(&mut h2, T_SETTINGS, 0, 0, &[]);
+        push_frame(&mut h2, T_GOAWAY, 0, 0, &[0; 8]);
+        let e = start_against_closed_peer(&h2);
+        assert_eq!(e.kind(), KmsErrorKind::ProviderUnavailable, "{e}");
+    }
 }
