@@ -21,6 +21,7 @@
 //! poll, and [`MvccWatch`] is a plain `poll_event` state machine woken through
 //! [`core::task::Waker`] only for events on its own prefix.
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
 #![deny(clippy::redundant_clone)]
