@@ -323,7 +323,7 @@ mod tests {
         let a = authn();
         let token = a.issue_legacy_token(NS, SA, SA_UID, SECRET).unwrap();
         type Mutate = fn(&InMemoryBoundObjectStore, &str);
-        let cases: [(&str, Mutate); 8] = [
+        let cases: [(&str, Mutate); 7] = [
             ("secret deleted", |s, _| {
                 s.remove_by_name(BoundObjectKind::Secret, NS, SECRET);
             }),
@@ -332,11 +332,6 @@ mod tests {
             }),
             ("secret terminating", |s, t| {
                 let r = secret_record(t).with_deletion_timestamp(900);
-                s.insert_record(BoundObjectKind::Secret, NS, SECRET, r);
-            }),
-            ("secret of another type", |s, t| {
-                let mut r = secret_record(t);
-                r.secret_type = Some("Opaque".to_owned());
                 s.insert_record(BoundObjectKind::Secret, NS, SECRET, r);
             }),
             ("invalid-since label", |s, t| {
@@ -360,6 +355,24 @@ mod tests {
             assert!(verify(&a, &token, &store).is_ok(), "{what}: baseline");
             mutate(&store, &token);
             assert!(verify(&a, &token, &store).is_err(), "{what}: accepted");
+        }
+    }
+
+    /// F-199, upstream parity: `legacyValidator.Validate` (v1.37.3
+    /// `pkg/serviceaccount/legacy.go:119-131`) never checks the Secret's
+    /// `type`, so a valid token held by a Secret of another type (or none)
+    /// still authenticates.
+    #[test]
+    fn secret_type_does_not_gate_a_valid_legacy_token() {
+        let a = authn();
+        let token = a.issue_legacy_token(NS, SA, SA_UID, SECRET).unwrap();
+        for ty in [Some("Opaque"), Some(""), None] {
+            let store = live(&token);
+            let mut r = secret_record(&token);
+            r.secret_type = ty.map(str::to_owned);
+            store.insert_record(BoundObjectKind::Secret, NS, SECRET, r);
+            let id = verify(&a, &token, &store).unwrap_or_else(|e| panic!("{ty:?}: {e}"));
+            assert_eq!(id.username, "system:serviceaccount:ns:builder", "{ty:?}");
         }
     }
 
