@@ -4613,11 +4613,13 @@ mod tests {
             assert!(!decide(USER_BOOTSTRAP, "create", "events.k8s.io", ns, ""));
         }
         for verb in ["get", "list", "watch", "update", "patch", "delete"] {
-            assert!(!decide(USER_BOOTSTRAP, verb, "", "default", ""), "{verb}");
-            assert!(
-                !decide(USER_BOOTSTRAP, verb, "", "default", "kubernetes.x"),
-                "{verb}"
-            );
+            for ns in ["default", "kube-system"] {
+                assert!(!decide(USER_BOOTSTRAP, verb, "", ns, ""), "{verb} {ns}");
+                assert!(
+                    !decide(USER_BOOTSTRAP, verb, "", ns, "kubernetes.x"),
+                    "{verb} {ns}"
+                );
+            }
         }
         // Never outside those two (cluster scope included), and the grant
         // adds no other resource there.
