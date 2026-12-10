@@ -3743,7 +3743,7 @@ async fn resolve_from_server(
                 cfg.cluster_domain
             ),
         );
-        s.overlay
+        cluster_settings::take_overlay(cfg, &s, managed)
     } else if netpol || overlay_check {
         // Only the NetworkPolicy mode (F-189) and/or the overlay identity are
         // left to read: a control plane that cannot share them keeps this
@@ -3758,7 +3758,7 @@ async fn resolve_from_server(
                 if netpol {
                     cluster_settings::apply_netpol(cfg, &s)?;
                 }
-                s.overlay.filter(|_| overlay_check)
+                cluster_settings::take_overlay(cfg, &s, overlay_check)
             }
             Err(e) => {
                 if netpol {
