@@ -2361,8 +2361,7 @@ async fn rescan_after_unreadable_pod_dir_adopts_and_unpublishes_deleted_pod_moun
     let target = paths.csi_publish_target(&o, "pv-b");
     // Transient I/O error: `volumes` cannot be enumerated (ENOTDIR,
     // independent of privileges); the publication is still mounted.
-    std::fs::rename(&vols, &hidden).unwrap();
-    std::fs::write(&vols, b"").unwrap();
+    assert_eq!(hide_dir(&vols), hidden);
 
     let mgr2 = manager(&root, backend.clone(), &mounts);
     let report = mgr2.reconstruct().await.unwrap();
@@ -2383,8 +2382,7 @@ async fn rescan_after_unreadable_pod_dir_adopts_and_unpublishes_deleted_pod_moun
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
     assert!(!mgr2.is_pod_unmounted(&o));
     // The directory becomes readable again: the re-scan adopts the journal.
-    std::fs::remove_file(&vols).unwrap();
-    std::fs::rename(&hidden, &vols).unwrap();
+    unhide_dir(&vols, &hidden);
     assert!(
         mgr2.wait_for_pod_volumes_torn_down(&o, T).await,
         "adopted publication unpublished and stage released: {:?}",
@@ -2652,8 +2650,7 @@ async fn reconciler_rescans_unreadable_dir_and_unpublishes_deleted_pod_without_u
     let target_o = paths.csi_publish_target(&o, "pv-b");
     let target_s = paths.csi_publish_target(&s, "pv-b");
     // Transient I/O error (ENOTDIR, independent of privileges).
-    std::fs::rename(&vols, &hidden).unwrap();
-    std::fs::write(&vols, b"").unwrap();
+    assert_eq!(hide_dir(&vols), hidden);
 
     let mgr2 = manager(&root, backend.clone(), &mounts);
     let report = mgr2.reconstruct().await.unwrap();
@@ -2669,8 +2666,7 @@ async fn reconciler_rescans_unreadable_dir_and_unpublishes_deleted_pod_without_u
     assert!(mgr2.unresolved_mounts().contains(&vols));
     // Access recovers: no unstage is ever planned (`s` keeps the stage), yet
     // the re-scanner adopts and unpublishes `o`'s publication.
-    std::fs::remove_file(&vols).unwrap();
-    std::fs::rename(&hidden, &vols).unwrap();
+    unhide_dir(&vols, &hidden);
     assert!(
         mgr2.wait_for_pod_volumes_torn_down(&o, T).await,
         "hidden publication adopted and unpublished: {:?}",
@@ -2987,21 +2983,37 @@ async fn concurrent_sibling_volume_sync_always_fsyncs_shared_parent_after_mkdir(
 
 // ------------------------------------------------------------------ Astra 6.2 R5 regressions
 
+/// Atomically swaps the entries at `a` and `b` (`renameat2(RENAME_EXCHANGE)`).
+///
+/// `hide_dir` / `unhide_dir` must never leave `dir` missing, not even
+/// briefly: the hold re-scanner reads a missing directory as readable and
+/// empty (`read_dir_names` maps `NotFound` to `Ok(vec![])`), resolves the
+/// hold without adopting anything, and never re-scans it. A
+/// remove-then-rename swap leaves exactly that window, and under CPU load a
+/// re-scan tick landed in it (flaky
+/// `rescan_adopts_readable_pod_while_retaining_unreadable_sibling_hold`).
+fn exchange(a: &Path, b: &Path) {
+    use rk_mount::rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).unwrap();
+}
+
 /// Turns `dir` into a regular file (`ENOTDIR` on enumeration, independent
-/// of privileges), stashing the real directory at `<dir>.hidden`.
+/// of privileges), stashing the real directory at `<dir>.hidden`. `dir` is
+/// a directory or a file at every instant, never missing.
 fn hide_dir(dir: &Path) -> PathBuf {
     let hidden = dir.with_file_name(format!(
         "{}.hidden",
         dir.file_name().unwrap().to_str().unwrap()
     ));
-    std::fs::rename(dir, &hidden).unwrap();
-    std::fs::write(dir, b"").unwrap();
+    std::fs::write(&hidden, b"").unwrap();
+    exchange(dir, &hidden);
     hidden
 }
 
+/// Inverse of [`hide_dir`], equally atomic for anyone reading `dir`.
 fn unhide_dir(dir: &Path, hidden: &Path) {
-    std::fs::remove_file(dir).unwrap();
-    std::fs::rename(hidden, dir).unwrap();
+    exchange(dir, hidden);
+    std::fs::remove_file(hidden).unwrap();
 }
 
 /// [R5 P1-1] `pods/` was unreadable at startup and recovers while
