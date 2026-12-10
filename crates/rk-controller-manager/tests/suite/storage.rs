@@ -3088,8 +3088,20 @@ async fn omitted_class_pvc_assigned_class_b_after_prebind_get_leaves_pv_a_no_uid
     // Assign class-b right before any PV PUT commits.
     let pv_write_hit = Arc::new(AtomicU8::new(0));
     let hit = Arc::clone(&pv_write_hit);
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let seen2 = Arc::clone(&seen);
+    let t0 = std::time::Instant::now();
     server.on_write("", "persistentvolumes", "pv-class-a-2", move |s| {
         if hit.swap(1, Ordering::SeqCst) == 0 {
+            let c0 = s.get::<PersistentVolumeClaim>("astra2", "c-omitted");
+            *seen2.lock().unwrap() = format!(
+                "F180DIAG hook at {:?}: PVC class at PV write = {:?}, uid={:?}, volumeName={:?}, ann={:?}",
+                t0.elapsed(),
+                c0.as_ref().map(|c| c.spec.storage_class_name.clone()),
+                c0.as_ref().map(|c| c.metadata.uid.clone()),
+                c0.as_ref().map(|c| c.spec.volume_name.clone()),
+                c0.as_ref().map(|c| c.metadata.annotations.clone()),
+            );
             if let Some(mut c) = s.get::<PersistentVolumeClaim>("astra2", "c-omitted") {
                 c.spec.storage_class_name = Some("class-b".to_owned());
                 s.update_now(c);
@@ -3120,15 +3132,32 @@ async fn omitted_class_pvc_assigned_class_b_after_prebind_get_leaves_pv_a_no_uid
     )
     .await;
 
-    consistently(
-        "pv-class-a-2 must keep no claimRef UID and stay Available",
-        Duration::from_millis(500),
-        || {
-            pv_of(&server, "pv-class-a-2")
-                .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
-        },
-    )
-    .await;
+    let started = t0.elapsed();
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    while std::time::Instant::now() < deadline {
+        let pv = pv_of(&server, "pv-class-a-2");
+        let ok = pv
+            .as_ref()
+            .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available");
+        if !ok {
+            panic!(
+                "F180DIAG violated at {:?} (binder started at {started:?}); hook: {}; PV claimRef={:?} phase={:?} ann={:?}; PVC now: {:?}\nSTATE:{}",
+                t0.elapsed(),
+                seen.lock().unwrap(),
+                pv.as_ref().map(|p| p.spec.claim_ref.clone()),
+                pv.as_ref().map(|p| p.status.phase.clone()),
+                pv.as_ref().map(|p| p.metadata.annotations.clone()),
+                pvc_of(&server, "astra2", "c-omitted").map(|c| (
+                    c.spec.storage_class_name.clone(),
+                    c.spec.volume_name.clone(),
+                    c.metadata.annotations.clone(),
+                    c.status.phase.clone()
+                )),
+                server.dump("astra2")
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     assert_eq!(
         pv_write_hit.load(Ordering::SeqCst),
         0,
