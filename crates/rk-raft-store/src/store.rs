@@ -69,6 +69,11 @@ fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 const SHUT_DOWN: StoreError = StoreError::Transient("store is shut down");
 const FENCED: StoreError = StoreError::Transient("store is shut down or poisoned; reopen");
+/// F-155: how long dropping the last [`RaftStore`] handle without [`RaftStore::shutdown`]
+/// waits for this store's writer to exit (and so release the WAL `flock`). Bounded so a
+/// `Drop` never blocks forever; on expiry the writer keeps the lock until it exits, as
+/// before (a later opener is refused with `Locked`, never let in early).
+const DROP_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------- one-shot
 
@@ -504,6 +509,27 @@ impl CmdQueue {
             st = self.exited.wait(st).unwrap_or_else(PoisonError::into_inner);
         }
     }
+
+    /// [`Self::wait_closed`] for at most `limit`: `true` once the writer exited (the
+    /// checkpoint thread joined, the WAL lock released), `false` on expiry.
+    fn wait_closed_for(&self, limit: Duration) -> bool {
+        let deadline = Instant::now().checked_add(limit);
+        let mut st = lock(&self.state);
+        while !st.closed {
+            let Some(left) = deadline.and_then(|d| d.checked_duration_since(Instant::now())) else {
+                return false;
+            };
+            if left.is_zero() {
+                return false;
+            }
+            st = self
+                .exited
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
 }
 
 // ---------------------------------------------------------------------- store
@@ -555,6 +581,15 @@ impl Drop for Shared {
         // Last handle gone (possibly on the writer thread itself, inside a waker it is
         // invoking): signal out of band — never a queue slot, never a join.
         self.queue.request_stop();
+        // F-155: off the store threads, wait (bounded) for the writer to exit so the WAL
+        // `flock` is free once the last handle is gone and an in-process reopen of the
+        // same directory is not refused with `Locked`. Never on a store thread (the
+        // writer, or the checkpoint thread it joins, would wait on itself); never a join;
+        // the lock itself is untouched: it is released only by the exiting writer.
+        let me = std::thread::current().id();
+        if me != self.writer_id && me != self.ckpt_id {
+            let _exited = self.queue.wait_closed_for(DROP_EXIT_WAIT);
+        }
     }
 }
 
@@ -2100,6 +2135,88 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         stopper.join().unwrap();
+        assert!(dropped_rx.recv().unwrap(), "checkpoint finished first");
+        assert!(block(ckpt).is_ok());
+    }
+
+    /// F-155: dropping the last handle (no `shutdown()`) returns only once the writer
+    /// exited and the WAL (its exclusive lock) is gone, so an in-process reopen of the
+    /// same directory right after the drop is never refused with `Locked`.
+    #[test]
+    fn dropping_the_last_handle_waits_for_the_wal_release() {
+        let (dropped_tx, dropped_rx) = sync_channel(1);
+        let wal = DropProbeWal {
+            inner: MemStore::new(Geometry {
+                segment_len: 64 * 1024,
+                slots: 4,
+            })
+            .unwrap(),
+            published: Arc::new(AtomicBool::new(false)),
+            dropped: dropped_tx,
+        };
+        let (store, _) =
+            RaftStore::open(wal, MemCheckpointStore::default(), RaftConfig::default()).unwrap();
+        let queue = Arc::clone(&store.shared.queue);
+        store.txn_blocking(TxnRequest::put("/d/a", "1")).unwrap();
+        drop(store);
+        assert!(
+            lock(&queue.state).closed,
+            "the writer exited before `drop` returned"
+        );
+        assert!(
+            dropped_rx.try_recv().is_ok(),
+            "the WAL was released before `drop` returned"
+        );
+    }
+
+    /// F-155: the wait in `Drop` is bounded and never releases the WAL early: with the
+    /// writer held up behind a checkpoint that is still publishing, `drop` gives up after
+    /// [`DROP_EXIT_WAIT`] and the WAL stays with the writer until the checkpoint finished.
+    #[test]
+    fn dropping_the_last_handle_is_bounded_and_never_releases_the_wal_early() {
+        let published = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = sync_channel(1);
+        let (release_tx, release_rx) = sync_channel(1);
+        let (dropped_tx, dropped_rx) = sync_channel(1);
+        let wal = DropProbeWal {
+            inner: MemStore::new(Geometry {
+                segment_len: 64 * 1024,
+                slots: 4,
+            })
+            .unwrap(),
+            published: Arc::clone(&published),
+            dropped: dropped_tx,
+        };
+        let ckpts = GatedCkpts {
+            inner: MemCheckpointStore::default(),
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+            published: Arc::clone(&published),
+        };
+        let cfg = RaftConfig {
+            checkpoint_every_entries: 0,
+            ..RaftConfig::default()
+        };
+        let (store, _) = RaftStore::open(wal, ckpts, cfg).unwrap();
+        store.txn_blocking(TxnRequest::put("/w/a", "1")).unwrap();
+        let ckpt = store.checkpoint();
+        entered_rx.recv().unwrap();
+        let queue = Arc::clone(&store.shared.queue);
+        let started = Instant::now();
+        drop(store);
+        assert!(
+            started.elapsed() >= DROP_EXIT_WAIT,
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(!lock(&queue.state).closed, "the writer is still waiting");
+        assert_eq!(
+            dropped_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty),
+            "WAL released while a checkpoint job was still publishing"
+        );
+        release_tx.send(()).unwrap();
+        queue.wait_closed();
         assert!(dropped_rx.recv().unwrap(), "checkpoint finished first");
         assert!(block(ckpt).is_ok());
     }

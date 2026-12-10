@@ -379,6 +379,10 @@ fn open_linux_reports_the_selected_wal_sync_mode() {
     assert_eq!(ws.mode, Some(SyncMode::BufferedFdatasync));
     assert!(ws.probe.is_none(), "a fixed mode never probes");
     assert_eq!(ws.created_slots, 4);
+    // F-155: `drop` only *requests* the stop; the writer thread may still hold the WAL
+    // `flock` and the in-process reopen below would then be refused (`Locked`).
+    // `shutdown()` returns only after the writer released it.
+    store.shutdown();
     drop(store);
 
     let probed = LinuxStoreConfig {
@@ -402,6 +406,38 @@ fn open_linux_reports_the_selected_wal_sync_mode() {
     assert_eq!(probe.fs, ws.fs);
     assert!(!probe.results.is_empty());
     assert_eq!(ws.created_slots, 0, "the reopen reuses every segment");
+    store.shutdown();
+    drop(store);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// F-155: dropping the last handle without `shutdown()` waits (bounded) for the writer to
+/// release the WAL `flock`, so an in-process reopen right after the drop is not refused
+/// with `Locked`; while the first store is alive a second opener still is.
+#[test]
+fn reopen_right_after_dropping_the_last_handle_is_not_locked() {
+    let root = test_dir("drop-reopen");
+    let mut store = open(&root, 256 * 1024, 4, RaftConfig::default());
+    for i in 0..5 {
+        let rev = committed(
+            store
+                .txn_blocking(TxnRequest::put(format!("/registry/k{i}"), "v"))
+                .unwrap(),
+        );
+        let e = RaftStore::open_linux(
+            wal_cfg(&root, 256 * 1024, 4),
+            root.join("ckpt"),
+            RaftConfig::default(),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Wal, "{e}");
+        assert_eq!(e.wal().unwrap().kind(), WalErrorKind::Locked, "{e}");
+        // No `shutdown()`: the drop alone must free the lock for the reopen below.
+        drop(store);
+        store = open(&root, 256 * 1024, 4, RaftConfig::default());
+        assert!(store.current_revision() >= rev);
+    }
+    store.shutdown();
     drop(store);
     fs::remove_dir_all(&root).unwrap();
 }
