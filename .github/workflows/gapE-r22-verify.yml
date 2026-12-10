@@ -1,18 +1,18 @@
-# Branch-only (never lands) verify for the gap-worker-E heads (F-209 r3 slices 1, 3, 4, 6 on the tip 25dac331): scripts/verify-crate.sh
+# Branch-only (never lands) verify for the gap-worker-E heads (F-209 r4 slices 1, 3, 4, 6 on the tip 25dac331): scripts/verify-crate.sh
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r21 verify
+name: gapE r22 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r21
+      - t3/gapE-gha-verify-r22
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r21-verify-${{ github.ref }}
+  group: gapE-r22-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -31,8 +31,8 @@ jobs:
         include:
           - { id: "f209-1", sha: ee63ceea54d0b82f532324ba5f7fd22e60ff7368, crates: "rustkube-server-single rustkube" }
           - { id: "f209-3", sha: e6b868a012b9fc7835b18dc7b4da945dc2f6d442, crates: "rustkube-server-single" }
-          - { id: "f209-4", sha: c33b71dd81cf68e322e7589337ba8e5dedc00792, crates: "rustkube-server-single rustkube" }
-          - { id: "f209-6", sha: 81822fdcf3d3fc13b34b1fbb0861475ad5ca3fc6, crates: "rustkube-server-single rustkube" }
+          - { id: "f209-4", sha: 40a9822a8fac5437951d669d877efe7ac90f03d7, crates: "rustkube-server-single rustkube" }
+          - { id: "f209-6", sha: aafc6c24e05b7f22ae88884e516232975120d477, crates: "rustkube-server-single rustkube" }
     steps:
       - name: Free runner disk
         run: |
