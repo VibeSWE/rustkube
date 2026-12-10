@@ -19,7 +19,10 @@
 //! `--cluster-domain` change the existing `kube-dns` Service or Corefile
 //! does not match is refused (logged with the migration steps; workers keep
 //! the values the add-on serves), since a ClusterIP is immutable and running
-//! pods carry the old resolver and search path.
+//! pods carry the old resolver and search path. F-164 r2: a value the
+//! add-on cannot be shown to serve (no usable ClusterIP, no recognizable
+//! `kubernetes` zone) is never published: workers keep the last published
+//! value, and with none, nothing is published until the add-on matches.
 
 use std::net::IpAddr;
 
@@ -215,23 +218,119 @@ where
 struct ServedDns {
     /// `Service kube-system/kube-dns` `spec.clusterIP`.
     ip: Option<IpAddr>,
-    /// The normalized zones of the Corefile's `kubernetes` plugin lines.
+    /// The normalized zones the Corefile's `kubernetes` plugins serve.
     zones: Option<Vec<String>>,
+    /// Either add-on object exists.
+    installed: bool,
 }
 
-/// The zones of every `kubernetes <zone>... {` line of `corefile`,
-/// normalized (`None`: no such line lists a zone).
+/// The zone a CoreDNS server block key (`zone`, `zone:port`,
+/// `dns://zone:port`) serves to pods: `"."` for the root, `None` for another
+/// port or transport (pods query plain DNS on 53) or a non-domain key
+/// (e.g. a reverse CIDR).
+fn block_zone(key: &str) -> Option<String> {
+    let key = key.strip_prefix("dns://").unwrap_or(key);
+    if key.contains("://") {
+        return None;
+    }
+    let zone = match key.rsplit_once(':') {
+        Some((zone, "53")) => zone,
+        Some(_) => return None,
+        None => key,
+    };
+    if zone.is_empty() || zone == "." {
+        return Some(".".to_owned());
+    }
+    rk_kubelet::dns::normalize_cluster_domain(zone)
+}
+
+/// `true` when queries for `zone` reach a server block serving `blocks`.
+fn in_block(zone: &str, blocks: &[String]) -> bool {
+    blocks.iter().any(|b| {
+        b == "."
+            || zone == b
+            || zone
+                .strip_suffix(b.as_str())
+                .is_some_and(|head| head.ends_with('.'))
+    })
+}
+
+/// `line` with each quoted string replaced by `""` and a `#` comment cut.
+fn unquoted(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut quoted = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => {
+                if !quoted {
+                    out.push_str("\"\"");
+                }
+                quoted = !quoted;
+            }
+            '#' if !quoted => break,
+            _ if !quoted => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The normalized zones the `kubernetes` plugins of `corefile` serve
+/// (CoreDNS semantics, F-164 r2): a plugin's explicit zones that its server
+/// block receives, or, with no zone arguments, the block's own zones
+/// (`cluster.local:53 { kubernetes { ... } }`); the root zone `.` is no
+/// cluster domain. `None`: none found, or unbalanced braces. A construct
+/// not understood here (`import`, snippets, unusual keys) only ever drops
+/// zones, so it can make a flag unconfirmed, never confirm one.
 fn corefile_zones(corefile: &str) -> Option<Vec<String>> {
-    let zones: Vec<String> = corefile
-        .lines()
-        .filter_map(|l| {
-            let mut words = l.split_whitespace();
-            (words.next() == Some("kubernetes")).then_some(words)
-        })
-        .flat_map(|words| words.take_while(|w| !w.starts_with('{')))
-        .filter_map(rk_kubelet::dns::normalize_cluster_domain)
-        .collect();
-    (!zones.is_empty()).then_some(zones)
+    let mut zones: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut block: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    for raw in corefile.lines() {
+        let line = unquoted(raw);
+        let mut words = line.split_whitespace().peekable();
+        let mut directive = true;
+        while let Some(w) = words.next() {
+            match w {
+                "{" => {
+                    if depth == 0 {
+                        block = keys.drain(..).filter_map(|k| block_zone(&k)).collect();
+                    }
+                    depth += 1;
+                    directive = true;
+                }
+                "}" => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        block.clear();
+                    }
+                    directive = true;
+                }
+                _ if depth == 0 => {
+                    keys.extend(w.split(',').filter(|k| !k.is_empty()).map(str::to_owned));
+                }
+                "kubernetes" if depth == 1 && directive => {
+                    let mut args = Vec::new();
+                    while let Some(a) = words.next_if(|a| *a != "{" && *a != "}") {
+                        args.push(a);
+                    }
+                    if args.is_empty() {
+                        zones.extend(block.iter().filter(|z| *z != ".").cloned());
+                    } else {
+                        zones.extend(
+                            args.into_iter()
+                                .filter_map(rk_kubelet::dns::normalize_cluster_domain)
+                                .filter(|z| in_block(z, &block)),
+                        );
+                    }
+                    directive = false;
+                }
+                _ => directive = false,
+            }
+        }
+    }
+    (depth == 0 && !zones.is_empty()).then_some(zones)
 }
 
 /// What the stored add-on serves.
@@ -242,11 +341,15 @@ fn corefile_zones(corefile: &str) -> Option<Vec<String>> {
 async fn served_dns<C: RkClient>(c: &C, ctx: &RequestContext) -> Result<ServedDns, ServerError> {
     let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
     let opts = GetOptions::default();
+    let mut installed = false;
     let ip = match c
         .get_typed::<Kube<Service>>(ctx, ks(), "kube-dns", &opts)
         .await
     {
-        Ok(svc) => svc.0.spec.cluster_ip.parse::<IpAddr>().ok(),
+        Ok(svc) => {
+            installed = true;
+            svc.0.spec.cluster_ip.parse::<IpAddr>().ok()
+        }
         Err(e) if e.is_not_found() => None,
         Err(e) => return Err(addon_err(format!("get Service/kube-dns: {e}"))),
     };
@@ -254,18 +357,25 @@ async fn served_dns<C: RkClient>(c: &C, ctx: &RequestContext) -> Result<ServedDn
         .get_typed::<Kube<ConfigMap>>(ctx, ks(), "coredns", &opts)
         .await
     {
-        Ok(cm) => cm.0.data.and_then(|d| {
-            d.get("Corefile")
-                .map(String::as_str)
-                .and_then(corefile_zones)
-        }),
+        Ok(cm) => {
+            installed = true;
+            cm.0.data.and_then(|d| {
+                d.get("Corefile")
+                    .map(String::as_str)
+                    .and_then(corefile_zones)
+            })
+        }
         Err(e) if e.is_not_found() => None,
         Err(e) => return Err(addon_err(format!("get ConfigMap/coredns: {e}"))),
     };
-    Ok(ServedDns { ip, zones })
+    Ok(ServedDns {
+        ip,
+        zones,
+        installed,
+    })
 }
 
-/// The DNS settings workers are told, and the refused flag changes.
+/// The DNS settings workers are told, and the flags not published.
 #[derive(Debug, Eq, PartialEq)]
 struct DnsPublication {
     ip: IpAddr,
@@ -273,58 +383,82 @@ struct DnsPublication {
     refused: Vec<String>,
 }
 
-/// The flags (`want`) where the add-on serves them; otherwise what it
-/// serves, preferring the domain already `published` (F-164).
+/// F-164: each flag (`want`) the add-on confirms; otherwise the value it
+/// serves (for the domain, preferring the one already `published`); where
+/// it cannot be told (r2), the last `published` value. `Err` (the refused
+/// flags): a value is unconfirmed and none was published, so nothing is.
 fn dns_publication(
     want: (IpAddr, &str),
     served: &ServedDns,
-    published: Option<&str>,
-) -> DnsPublication {
+    published: Option<(IpAddr, &str)>,
+) -> Result<DnsPublication, Vec<String>> {
     let mut refused = Vec::new();
     let ip = match served.ip {
-        Some(ip) if ip != want.0 => {
+        Some(ip) if ip == want.0 => Some(ip),
+        Some(ip) => {
             refused.push(format!(
                 "--cluster-dns {} (Service kube-system/kube-dns has clusterIP {ip})",
                 want.0
             ));
-            ip
+            Some(ip)
         }
-        _ => want.0,
-    };
-    let mut domain = want.1.to_owned();
-    if let Some(zones) = served
-        .zones
-        .as_ref()
-        .filter(|z| !z.iter().any(|z| z == want.1))
-    {
-        let serves = |d: &&str| zones.iter().any(|z| z == d);
-        let kept = published.filter(serves).or_else(|| {
-            zones
-                .iter()
-                .map(String::as_str)
-                .find(|z| !z.ends_with(".arpa"))
-        });
-        if let Some(kept) = kept {
+        None => {
             refused.push(format!(
-                "--cluster-domain {} (ConfigMap kube-system/coredns serves {})",
-                want.1,
-                zones.join(" ")
+                "--cluster-dns {} (Service kube-system/kube-dns has no usable clusterIP)",
+                want.0
             ));
-            kept.clone_into(&mut domain);
+            published.map(|p| p.0)
         }
-    }
-    DnsPublication {
-        ip,
-        domain,
-        refused,
+    };
+    let forward: Vec<&str> = served
+        .zones
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|z| !z.ends_with(".arpa") && *z != "arpa")
+        .collect();
+    let domain = if forward.contains(&want.1) {
+        Some(want.1)
+    } else if forward.is_empty() {
+        refused.push(format!(
+            "--cluster-domain {} (ConfigMap kube-system/coredns has no recognizable kubernetes \
+             zone)",
+            want.1
+        ));
+        published.map(|p| p.1)
+    } else {
+        refused.push(format!(
+            "--cluster-domain {} (ConfigMap kube-system/coredns serves {})",
+            want.1,
+            forward.join(" ")
+        ));
+        published
+            .map(|p| p.1)
+            .filter(|d| forward.contains(d))
+            .or_else(|| forward.first().copied())
+    };
+    match (ip, domain) {
+        (Some(ip), Some(domain)) => Ok(DnsPublication {
+            ip,
+            domain: domain.to_owned(),
+            refused,
+        }),
+        _ => Err(refused),
     }
 }
 
+/// The steps an operator takes to move workers to new DNS flags (F-164).
+const DNS_MIGRATION: &str = "changing them needs a coordinated migration (a ClusterIP is \
+     immutable; running pods keep the old resolver and search path). Either start every server \
+     with the served values, or delete Service kube-system/kube-dns and ConfigMap \
+     kube-system/coredns so the next start / controller-manager term re-creates them from the \
+     flags, then restart the agents and re-create the pods";
+
 /// Publishes [`crate::node_config`] (create, or F-139 rewrite to the flags)
 /// once the add-on this server manages is in place, with DNS values it
-/// serves (F-164). A flag change the add-on does not serve is refused
-/// (logged; the other settings are still published): it needs a
-/// coordinated migration.
+/// serves (F-164). A flag the add-on does not confirm is refused (logged;
+/// the other settings are still published with the served or last
+/// published DNS values); with no such value, nothing is published.
 ///
 /// # Errors
 /// [`ServerError`] (`startup.coredns-addon-failed`) when a read or the
@@ -340,32 +474,60 @@ pub(crate) async fn publish_node_config<C: RkClient>(
     }
     let want = crate::node_config::NodeClusterConfig::from_server(cfg).map_err(addon_err)?;
     let served = served_dns(client, ctx).await?;
-    let ks = NamespaceScope::Namespaced(crate::node_config::NAMESPACE.to_owned());
-    let published = client
-        .get_typed::<Kube<ConfigMap>>(ctx, ks, crate::node_config::NAME, &GetOptions::default())
-        .await
-        .ok()
-        .and_then(|cm| {
-            crate::node_config::NodeClusterConfig::from_data(&cm.0.data.unwrap_or_default()).ok()
-        });
-    let pubd = dns_publication(
-        (want.cluster_dns, &want.cluster_domain),
-        &served,
-        published.as_ref().map(|p| p.cluster_domain.as_str()),
-    );
-    if pubd.refused.is_empty() {
+    // This start did not create the add-on (single node, no pods to serve)
+    // and none is installed: nothing disagrees with the flags.
+    let managed = cfg.ha.is_some() || at_bootstrap(cfg);
+    if !managed && !served.installed {
         return crate::node_config::ensure(client, ctx, cfg).await;
     }
+    let ks = NamespaceScope::Namespaced(crate::node_config::NAMESPACE.to_owned());
+    let published = match client
+        .get_typed::<Kube<ConfigMap>>(ctx, ks, crate::node_config::NAME, &GetOptions::default())
+        .await
+    {
+        Ok(cm) => {
+            crate::node_config::NodeClusterConfig::from_data(&cm.0.data.unwrap_or_default()).ok()
+        }
+        Err(e) if e.is_not_found() => None,
+        Err(e) => {
+            return Err(addon_err(format!(
+                "get ConfigMap/{}: {e}",
+                crate::node_config::NAME
+            )));
+        }
+    };
+    let pubd = match dns_publication(
+        (want.cluster_dns, &want.cluster_domain),
+        &served,
+        published
+            .as_ref()
+            .map(|p| (p.cluster_dns, p.cluster_domain.as_str())),
+    ) {
+        Ok(pubd) if pubd.refused.is_empty() => {
+            return crate::node_config::ensure(client, ctx, cfg).await;
+        }
+        Ok(pubd) => pubd,
+        Err(refused) => {
+            crate::log::error(
+                "node-config",
+                "dns_unverified",
+                format!(
+                    "{}/{} is not published: {} not confirmed by the installed CoreDNS add-on \
+                     and no earlier value to keep; {DNS_MIGRATION}",
+                    crate::node_config::NAMESPACE,
+                    crate::node_config::NAME,
+                    refused.join(" and "),
+                ),
+            );
+            return Ok(());
+        }
+    };
     crate::log::error(
         "node-config",
         "dns_change_refused",
         format!(
-            "{}/{} keeps clusterDNS={} clusterDomain={}: {} differ from the installed CoreDNS \
-             add-on, and changing them needs a coordinated migration (a ClusterIP is immutable; \
-             running pods keep the old resolver and search path). Either start every server \
-             with the served values, or delete Service kube-system/kube-dns and ConfigMap \
-             kube-system/coredns so the next start / controller-manager term re-creates them \
-             from the flags, then restart the agents and re-create the pods",
+            "{}/{} keeps clusterDNS={} clusterDomain={}: {} not confirmed by the installed \
+             CoreDNS add-on; {DNS_MIGRATION}",
             crate::node_config::NAMESPACE,
             crate::node_config::NAME,
             pubd.ip,
@@ -889,8 +1051,13 @@ mod tests {
         );
     }
 
+    /// The zones a Corefile serves, explicit or (F-164 r2) inherited from
+    /// the server block.
     #[test]
-    fn served_zones_and_the_dns_values_workers_are_told() {
+    fn served_corefile_zones() {
+        fn some(z: &[&str]) -> Option<Vec<String>> {
+            Some(z.iter().map(|z| (*z).to_owned()).collect())
+        }
         let stock = items(&ServerConfig::new("/x")).unwrap();
         let cm = decode::<Kube<ConfigMap>>(&stock[3]).unwrap();
         let corefile = cm.0.data.unwrap_or_default()["Corefile"].clone();
@@ -906,27 +1073,68 @@ mod tests {
             )
         );
         assert_eq!(corefile_zones(".:53 { whoami }\n"), None);
-        assert_eq!(corefile_zones("  kubernetes {\n"), None);
+        assert_eq!(corefile_zones("  kubernetes {\n"), None, "unbalanced");
         assert_eq!(
-            corefile_zones("kubernetes Rk.Test. in-addr.arpa{\n"),
-            Some(vec!["rk.test".to_owned()]),
-            "normalized; a glued brace is no zone"
+            corefile_zones(".:53 {\n kubernetes Rk.Test. in-addr.arpa{\n }\n}\n"),
+            None,
+            "a glued brace leaves the braces unbalanced"
         );
+        assert_eq!(
+            corefile_zones(".:53 {\n kubernetes Rk.Test. in-addr.arpa {\n }\n}\n"),
+            some(&["rk.test", "in-addr.arpa"]),
+            "normalized"
+        );
+        // F-164 r2: a zone inherited from the server block key.
+        assert_eq!(
+            corefile_zones("Cluster.Local.:53 {\n  kubernetes {\n    pods insecure\n  }\n}\n"),
+            some(&["cluster.local"])
+        );
+        assert_eq!(
+            corefile_zones("dns://rk.test:53, in-addr.arpa {\n  kubernetes # comment\n}\n"),
+            some(&["rk.test", "in-addr.arpa"]),
+            "several keys, scheme, default port"
+        );
+        assert_eq!(
+            corefile_zones("rk.test:53 { kubernetes }\n"),
+            some(&["rk.test"])
+        );
+        for unserved in [
+            ".:53 {\n  kubernetes {\n  }\n}\n",
+            "rk.test:1053 {\n  kubernetes\n}\n",
+            "tls://rk.test:53 {\n  kubernetes\n}\n",
+            "example.org:53 {\n  kubernetes rk.test\n}\n",
+            "(snip) {\n  kubernetes\n}\n",
+            ".:53 {\n  log . \"{ kubernetes rk.test\"\n}\n",
+            ".:53 {\n  forward . /etc/resolv.conf {\n    kubernetes rk.test\n  }\n}\n",
+        ] {
+            assert_eq!(corefile_zones(unserved), None, "{unserved:?}");
+        }
+        assert_eq!(
+            corefile_zones("svc.rk.test:53 rk.test {\n  kubernetes svc.rk.test other.test\n}\n"),
+            some(&["svc.rk.test"]),
+            "an explicit zone the block never receives is not served"
+        );
+    }
 
+    /// F-164 (r2): each DNS value workers are told is one the add-on
+    /// confirms, else the one it serves, else the last published one.
+    #[test]
+    fn dns_values_workers_are_told() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         let want = (ip("10.96.0.53"), "rk.test");
-        let ok = |p: DnsPublication| (p.ip.to_string(), p.domain, p.refused.len());
-        // Nothing installed to disagree with, or the add-on serves the flags.
-        assert_eq!(
-            ok(dns_publication(want, &ServedDns::default(), None)),
-            ("10.96.0.53".into(), "rk.test".into(), 0)
-        );
+        let last = Some((ip("10.96.0.10"), "cluster.local"));
+        let ok = |p: Result<DnsPublication, Vec<String>>| {
+            let p = p.unwrap();
+            (p.ip.to_string(), p.domain, p.refused.len())
+        };
+        // The add-on serves the flags.
         let served = ServedDns {
             ip: Some(ip("10.96.0.53")),
             zones: Some(vec!["rk.test".into(), "in-addr.arpa".into()]),
+            installed: true,
         };
         assert_eq!(
-            ok(dns_publication(want, &served, Some("cluster.local"))),
+            ok(dns_publication(want, &served, last)),
             ("10.96.0.53".into(), "rk.test".into(), 0)
         );
         // A change the add-on does not serve: refused, its values kept.
@@ -937,8 +1145,9 @@ mod tests {
                 "old.zone".into(),
                 "cluster.local".into(),
             ]),
+            installed: true,
         };
-        let p = dns_publication(want, &served, Some("cluster.local"));
+        let p = dns_publication(want, &served, last).unwrap();
         assert_eq!(p.refused.len(), 2, "{:?}", p.refused);
         assert!(
             p.refused[0].contains("--cluster-dns 10.96.0.53"),
@@ -950,20 +1159,47 @@ mod tests {
             "{:?}",
             p.refused
         );
-        assert_eq!(ok(p), ("10.96.0.10".into(), "cluster.local".into(), 2));
+        assert_eq!(ok(Ok(p)), ("10.96.0.10".into(), "cluster.local".into(), 2));
         assert_eq!(
             ok(dns_publication(want, &served, None)),
             ("10.96.0.10".into(), "old.zone".into(), 2),
             "first served forward zone"
         );
-        let reverse_only = ServedDns {
-            ip: None,
-            zones: Some(vec!["in-addr.arpa".into()]),
-        };
-        assert_eq!(
-            ok(dns_publication(want, &reverse_only, None)),
-            ("10.96.0.53".into(), "rk.test".into(), 0)
-        );
+        // F-164 r2: what the add-on cannot confirm keeps the last
+        // publication, or with none publishes nothing.
+        let unknown = [
+            ServedDns::default(),
+            ServedDns {
+                ip: None,
+                zones: Some(vec!["rk.test".into()]),
+                installed: true,
+            },
+            ServedDns {
+                ip: Some(ip("10.96.0.53")),
+                zones: Some(vec!["in-addr.arpa".into()]),
+                installed: true,
+            },
+            ServedDns {
+                ip: Some(ip("10.96.0.53")),
+                zones: None,
+                installed: true,
+            },
+        ];
+        let kept = [
+            ("10.96.0.10", "cluster.local", 2),
+            ("10.96.0.10", "rk.test", 1),
+            ("10.96.0.53", "cluster.local", 1),
+            ("10.96.0.53", "cluster.local", 1),
+        ];
+        for (served, (kip, kdomain, n)) in unknown.iter().zip(kept) {
+            assert_eq!(
+                ok(dns_publication(want, served, last)),
+                (kip.into(), kdomain.into(), n),
+                "{served:?}"
+            );
+            let none = dns_publication(want, served, None).unwrap_err();
+            assert!(!none.is_empty(), "{served:?}");
+        }
     }
 
     /// F-164: a later term whose `--cluster-dns` / `--cluster-domain` the
@@ -1064,6 +1300,97 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(svc.0.spec.cluster_ip, "10.96.0.53");
+    }
+
+    /// F-164 r2: a Corefile whose `kubernetes` plugin inherits its zone from
+    /// the server block (`rk.test:53 { kubernetes { ... } }`) is recognized,
+    /// and a requested domain the add-on does not confirm (an inherited zone
+    /// that differs, or no `kubernetes` zone at all) never reaches workers:
+    /// the last verified publication is kept.
+    #[tokio::test]
+    async fn term_reconcile_checks_inherited_corefile_zones() {
+        use std::sync::Arc;
+
+        use rk_api_core::Namespace;
+        use rk_client_api::{CreateOptions, Identity, UpdateOptions};
+        use rk_informer::ShutdownController;
+
+        use crate::node_config::NodeClusterConfig;
+
+        let store = mem_store();
+        let admin = rk_apiserver::LoopbackClient::new(Arc::new(rk_apiserver::ApiPipeline::new(
+            store.clone(),
+        )));
+        let actx = RequestContext::new(Identity::apiserver());
+        let mut ns = Namespace::default();
+        "kube-system".clone_into(&mut ns.metadata.name);
+        admin
+            .create_typed(&actx, &Kube::new(ns), &CreateOptions::default())
+            .await
+            .unwrap();
+        let scoped = rk_apiserver::LoopbackClient::new(Arc::new(
+            rk_apiserver::ApiPipeline::new(store)
+                .with_authorizer(crate::authz::CorednsAddonAuthorizer),
+        ));
+        let mut cfg = ServerConfig::new("/var/lib/rustkube");
+        cfg.ha = Some(crate::config::HaClusterConfig::default());
+        cfg.disable_agent = true;
+        let ctl = ShutdownController::new();
+        let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
+        let opts = GetOptions::default();
+        let set_corefile = async |text: &str| {
+            let mut cm = admin
+                .get_typed::<Kube<ConfigMap>>(&actx, ks(), "coredns", &opts)
+                .await
+                .unwrap();
+            cm.0.data
+                .get_or_insert_with(Default::default)
+                .insert("Corefile".to_owned(), text.to_owned());
+            admin
+                .update_typed(&actx, &cm, &UpdateOptions::default())
+                .await
+                .unwrap();
+        };
+        let term = async |domain: &str| {
+            let mut c = cfg.clone();
+            domain.clone_into(&mut c.cluster_domain);
+            assert!(Box::pin(reconcile_for_term(scoped.clone(), c, ctl.signal())).await);
+            let cm = admin
+                .get_typed::<Kube<ConfigMap>>(&actx, ks(), crate::node_config::NAME, &opts)
+                .await
+                .unwrap();
+            NodeClusterConfig::from_data(&cm.0.data.unwrap_or_default()).unwrap()
+        };
+        assert_eq!(term("cluster.local").await.cluster_domain, "cluster.local");
+
+        // The zone is inherited from the server block key; it differs.
+        set_corefile(
+            "cluster.local:53 {\n    errors\n    kubernetes {\n        pods insecure\n    }\n}\n\
+             .:53 {\n    forward . /etc/resolv.conf\n}\n",
+        )
+        .await;
+        let got = term("rk.test").await;
+        assert_eq!(
+            got.cluster_domain, "cluster.local",
+            "an inherited zone that differs keeps the last verified domain"
+        );
+        assert_eq!(got.cluster_dns, cfg.cluster_dns_ip());
+
+        // The inherited zone matches the request: published.
+        set_corefile("rk.test:53 {\n    kubernetes {\n        pods insecure\n    }\n}\n").await;
+        assert_eq!(
+            term("rk.test").await.cluster_domain,
+            "rk.test",
+            "an inherited zone matching the request is published"
+        );
+
+        // No `kubernetes` zone at all: the last verified domain is kept.
+        set_corefile(".:53 {\n    forward . /etc/resolv.conf\n}\n").await;
+        assert_eq!(
+            term("other.test").await.cluster_domain,
+            "rk.test",
+            "a Corefile with no recognizable zone keeps the last verified domain"
+        );
     }
 
     /// A term that ended before the reconcile writes nothing.
