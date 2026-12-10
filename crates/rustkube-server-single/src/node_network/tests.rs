@@ -828,3 +828,114 @@ fn peer_node_reads_the_first_ipv4_internal_ip() {
         peer("w", "10.244.1.0/24", Some("192.0.2.11"))
     );
 }
+
+/// F-226: a foreign vxlan device under our name (the F-198 refusal) posts
+/// exactly one Warning Event on the Node naming the device with the `ip
+/// link del` hint; later passes post nothing more, and a refusal that
+/// clears and comes back bumps that Event's count instead of a new one.
+#[tokio::test]
+async fn a_foreign_overlay_device_posts_one_warning_event_and_a_repeat_bumps_it() {
+    use rk_api_core::Event;
+    use rk_client_api::mock::{MockClient, MockVerb};
+    use rk_client_api::{ContentFormat, GetOptions, NamespaceScope, ObjectRef, ResourceObject};
+    use rk_controller_manager::Kube;
+
+    let settings = VxlanSettings::default();
+    let want = pod_overlay::DeviceWant {
+        settings: &settings,
+        local: ip("192.0.2.10"),
+        underlay_index: 2,
+        mtu: 1450,
+    };
+    let theirs = rk_cni::overlay::LinkDetails {
+        index: 7,
+        flags: 1,
+        name: settings.device.clone(),
+        mtu: Some(1450),
+        mac: Some([2, 0, 0, 0, 0, 9]),
+        kind: Some("vxlan".to_owned()),
+        vxlan: None,
+    };
+    let pod_overlay::DevicePlan::RefuseForeign(msg) = pod_overlay::plan_device(&want, &[theirs])
+    else {
+        panic!("a foreign {} must be refused", settings.device);
+    };
+    let cfg = NodeNetworkConfig {
+        node_name: "n1".to_owned(),
+        data_dir: PathBuf::from("/nonexistent"),
+        conflist: ConflistMode::Off,
+        routes: true,
+        masquerade: Masquerade::Off,
+        pod_network: None,
+        component: "rustkube-agent",
+        backend: PodNetworkBackend::Vxlan,
+        vxlan: settings.clone(),
+    };
+    let client = MockClient::with_format(ContentFormat::Json);
+    let ctx = node_context("n1");
+    let mut reported = Reported::default();
+    let pass = |refused: bool| Applied {
+        device_refused: refused.then(|| (settings.device.clone(), msg.clone())),
+        ..Applied::default()
+    };
+    let calls = |verb: MockVerb| {
+        client
+            .recorded_calls()
+            .iter()
+            .filter(|c| c.verb == verb && c.path.contains("/events"))
+            .count()
+    };
+    for _ in 0..3 {
+        report(&client, &ctx, &cfg, "", pass(true), &mut reported).await;
+    }
+    assert_eq!(calls(MockVerb::Create), 1, "one Event across passes");
+    assert_eq!(calls(MockVerb::Patch), 0, "no bump while it stays refused");
+    let Some((name, 1)) = reported.device_events.posted.get(&settings.device).cloned() else {
+        panic!(
+            "the posted Event is recorded once: {:?}",
+            reported.device_events
+        );
+    };
+    let default_ns = || NamespaceScope::Namespaced("default".to_owned());
+    let ev = client
+        .get_typed::<Kube<Event>>(&ctx, default_ns(), &name, &GetOptions::default())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+        .0;
+    assert_eq!(
+        (ev.type_.as_str(), ev.reason.as_str(), ev.count),
+        ("Warning", REASON_POD_OVERLAY_DEVICE_NOT_OWNED, 1)
+    );
+    assert_eq!(
+        (
+            ev.involved_object.kind.as_str(),
+            ev.involved_object.name.as_str()
+        ),
+        ("Node", "n1")
+    );
+    assert!(
+        ev.message.contains("vxlan device rk.vxlan")
+            && ev.message.contains("`ip link del rk.vxlan`"),
+        "{}",
+        ev.message
+    );
+    // It clears (the administrator removed it), then comes back.
+    report(&client, &ctx, &cfg, "", pass(false), &mut reported).await;
+    for _ in 0..2 {
+        report(&client, &ctx, &cfg, "", pass(true), &mut reported).await;
+    }
+    assert_eq!(calls(MockVerb::Create), 1, "a repeat is not a new Event");
+    assert_eq!(calls(MockVerb::Patch), 1, "a repeat bumps the count once");
+    let target = ObjectRef::new(Kube::<Event>::gvr(), default_ns(), name.as_str());
+    let patched = client
+        .get(&ctx, &target, &GetOptions::default())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let patched: serde_json::Value =
+        serde_json::from_slice(patched.body.as_slice()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        patched.get("count"),
+        Some(&serde_json::json!(2)),
+        "{patched}"
+    );
+}

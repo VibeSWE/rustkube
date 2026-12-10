@@ -2,18 +2,25 @@
 //! blocking device / neighbour / FDB / reply-path passes, and publishing this
 //! node's vtep MAC on its Node ([`crate::pod_overlay`]).
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 
-use rk_client_api::{Bytes, NamespaceScope, PatchBody, PatchOptions, RequestContext, RkClient};
+use rk_api_core::Event;
+use rk_client_api::{
+    Bytes, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RequestContext, ResourceObject,
+    RkClient,
+};
 use rk_cni::overlay::MacAddr;
+use rk_controller_manager::Kube;
 use rk_kubelet::api::NodeObj;
 
 use super::{
     Applied, GatewayRoute, HostRoute, NodeNetworkConfig, OnLink, Onlink, PeerNode, PeerPlan,
-    RTPROT_RUSTKUBE,
+    REASON_POD_OVERLAY_DEVICE_NOT_OWNED, RTPROT_RUSTKUBE,
 };
 use crate::config::Ipv4Cidr;
 use crate::log;
+use crate::node_ipam::post_node_event;
 use crate::pod_overlay::{self, OverlayKernel, OverlayPeer, PodNetworkBackend};
 
 /// Whether `backend` sends a peer whose InternalIP is `link` through the
@@ -94,6 +101,7 @@ pub(super) fn ensure_overlay(
     };
     let dev = pod_overlay::ensure_device(&cfg.vxlan, local, routes);
     out.errors.extend(dev.errors);
+    out.device_refused = dev.foreign.map(|m| (cfg.vxlan.device.clone(), m));
     if dev.created {
         out.changed += 1;
     }
@@ -196,5 +204,107 @@ pub(super) async fn publish_vtep<C: RkClient>(
                 log::quote_value(&e.to_string())
             ),
         ),
+    }
+}
+
+/// Dedup state of the F-226 Warning Events: at most one Event per refused
+/// device (the reason is fixed); a refusal that clears and comes back bumps
+/// that Event's `count` instead of posting another.
+#[derive(Debug, Default)]
+pub(super) struct DeviceRefusalEvents {
+    /// The device refused on the last pass: nothing is posted while it
+    /// stays refused.
+    pub(super) active: Option<String>,
+    /// Device -> (Event name, count) of the Events posted so far.
+    pub(super) posted: BTreeMap<String, (String, i32)>,
+}
+
+/// Posts (or bumps) the Warning Event on Node `node` for a vxlan device
+/// under our name that RustKube did not create (`refused`: device and the
+/// refusal message, which carries the `ip link del` hint), so `kubectl
+/// describe node` shows why the overlay is down. A failed post is retried
+/// on the next pass; an Event that is gone (Events expire) is posted anew.
+pub(super) async fn report_device_refusal<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node: &str,
+    component: &str,
+    refused: Option<(String, String)>,
+    state: &mut DeviceRefusalEvents,
+) {
+    let Some((device, message)) = refused else {
+        state.active = None;
+        return;
+    };
+    if node.is_empty() || state.active.as_deref() == Some(device.as_str()) {
+        return;
+    }
+    if let Some((name, count)) = state.posted.get(&device).cloned() {
+        let next = count.saturating_add(1);
+        if Box::pin(bump_node_event(client, ctx, &name, next, &message)).await {
+            state.posted.insert(device.clone(), (name, next));
+            state.active = Some(device);
+            return;
+        }
+    }
+    let posted = Box::pin(post_node_event(
+        client,
+        ctx,
+        node,
+        component,
+        REASON_POD_OVERLAY_DEVICE_NOT_OWNED,
+        message,
+    ))
+    .await;
+    if let Some(name) = posted {
+        state.posted.insert(device.clone(), (name, 1));
+        state.active = Some(device);
+    }
+}
+
+/// Merge-patches Event `name` (namespace `default`) to `count` and now
+/// (the node's `events` patch right; no read needed). `false`: logged.
+async fn bump_node_event<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    name: &str,
+    count: i32,
+    message: &str,
+) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let at = rk_api_meta::Time::from_unix_seconds(i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
+    let patch = serde_json::json!({
+        "count": count,
+        "lastTimestamp": at.to_string(),
+        "message": message,
+    });
+    let target = ObjectRef::new(
+        Kube::<Event>::gvr(),
+        NamespaceScope::Namespaced("default".to_owned()),
+        name,
+    );
+    let res = Box::pin(client.patch(
+        ctx,
+        &target,
+        PatchBody::merge_patch(Bytes::from(patch.to_string())),
+        &PatchOptions::default(),
+    ))
+    .await;
+    match res {
+        Ok(_) => true,
+        Err(e) => {
+            log::warn(
+                "node-network",
+                "event_failed",
+                format!(
+                    "event={} reason={REASON_POD_OVERLAY_DEVICE_NOT_OWNED} error={}",
+                    log::quote_value(name),
+                    log::quote_value(&e.to_string())
+                ),
+            );
+            false
+        }
     }
 }

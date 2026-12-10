@@ -20,7 +20,11 @@
 //!    off-link peer (or, with `vxlan`, every peer) that published its vtep
 //!    MAC is reached through the VXLAN overlay instead: an onlink route
 //!    through the overlay device plus its neighbour / FDB / reply-path
-//!    entries; this node publishes its own vtep MAC on its Node.
+//!    entries; this node publishes its own vtep MAC on its Node. A vxlan
+//!    device under its `--vxlan-device` name that RustKube did not create
+//!    is left alone and posted once as a Warning Event on this Node
+//!    ([`REASON_POD_OVERLAY_DEVICE_NOT_OWNED`], with the `ip link del`
+//!    hint).
 //!
 //! 3. (egress) keeps the node's pod masquerade rule ([`crate::pod_masq`]:
 //!    pod sources to destinations outside the pod ranges only, so pod ->
@@ -76,10 +80,11 @@ use crate::pod_overlay::{
 mod conflist;
 mod overlay;
 
-pub use overlay::{Published, vtep_annotation_patch};
 use overlay::{
-    apply_overlay_entries, ensure_overlay, plan_overlay_peer, publish_vtep, wants_overlay,
+    DeviceRefusalEvents, apply_overlay_entries, ensure_overlay, plan_overlay_peer, publish_vtep,
+    report_device_refusal, wants_overlay,
 };
+pub use overlay::{Published, vtep_annotation_patch};
 
 mod routes;
 
@@ -93,6 +98,9 @@ pub use routes::{
 pub const RTPROT_RUSTKUBE: u8 = 82;
 /// Event reason: a peer's pod CIDR cannot be routed from this node.
 pub const REASON_POD_NETWORK_UNROUTABLE: &str = "DefaultPodNetworkUnroutable";
+/// Event reason (F-226): this node's `--vxlan-device` name is held by a
+/// vxlan device RustKube did not create, so its pod overlay is down.
+pub const REASON_POD_OVERLAY_DEVICE_NOT_OWNED: &str = "PodOverlayDeviceNotOwned";
 /// Main routing table.
 pub const RT_TABLE_MAIN: u32 = 254;
 /// Local routing table (this host's own addresses).
@@ -468,6 +476,8 @@ struct Applied {
     vtep_mac: Option<MacAddr>,
     /// Its overlay device's MTU once it is up (the pods' MTU).
     overlay_mtu: Option<u32>,
+    /// F-226: (device, message) when a foreign vxlan device holds our name.
+    device_refused: Option<(String, String)>,
 }
 
 /// Writes the conflist (when due) and reconciles the routes (blocking:
@@ -597,6 +607,7 @@ struct Reported {
     problems: BTreeSet<(String, String)>,
     pending: BTreeSet<String>,
     errors: BTreeSet<String>,
+    device_events: DeviceRefusalEvents,
 }
 
 /// Runs the default pod network of `cfg.node_name` until `shutdown`
@@ -856,6 +867,15 @@ async fn report<C: RkClient>(
         .await;
     }
     reported.problems = problems;
+    Box::pin(report_device_refusal(
+        client,
+        ctx,
+        &cfg.node_name,
+        cfg.component,
+        a.device_refused,
+        &mut reported.device_events,
+    ))
+    .await;
 }
 
 #[cfg(test)]

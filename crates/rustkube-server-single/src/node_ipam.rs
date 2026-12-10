@@ -469,7 +469,7 @@ impl SharedIpam {
 
 /// Best-effort legacy `core/v1` Warning Event about Node `node` (involved
 /// object uid = node name, as the kubelet does, so `kubectl describe node`
-/// lists it).
+/// lists it). Returns the Event's name once created (`None`: logged).
 pub async fn post_node_event<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -477,7 +477,7 @@ pub async fn post_node_event<C: RkClient>(
     component: &str,
     reason: &str,
     message: String,
-) {
+) -> Option<String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -505,17 +505,22 @@ pub async fn post_node_event<C: RkClient>(
     ev.count = 1;
     ev.type_ = "Warning".to_owned();
     ev.reporting_component = component.to_owned();
+    let name = ev.metadata.name.clone();
     let ev = Kube::new(ev);
-    if let Err(e) = Box::pin(client.create_typed(ctx, &ev, &CreateOptions::default())).await {
-        crate::log::warn(
-            "node-network",
-            "event_failed",
-            format!(
-                "node={} reason={reason} error={}",
-                crate::log::quote_value(node),
-                crate::log::quote_value(&e.to_string())
-            ),
-        );
+    match Box::pin(client.create_typed(ctx, &ev, &CreateOptions::default())).await {
+        Ok(_) => Some(name),
+        Err(e) => {
+            crate::log::warn(
+                "node-network",
+                "event_failed",
+                format!(
+                    "node={} reason={reason} error={}",
+                    crate::log::quote_value(node),
+                    crate::log::quote_value(&e.to_string())
+                ),
+            );
+            None
+        }
     }
 }
 
