@@ -2748,6 +2748,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustkube-server-base"
+version = "0.0.1"
+
+[[package]]
 name = "rustkube-server-node-stream"
 version = "0.0.1"
 dependencies = [
@@ -2822,6 +2826,7 @@ dependencies = [
  "rustkube-kubelet-rt",
  "rustkube-oci",
  "rustkube-rt",
+ "rustkube-server-base",
  "rustkube-server-node-stream",
  "rustkube-server-single",
  "rustls",

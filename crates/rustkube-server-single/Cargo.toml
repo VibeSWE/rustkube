@@ -25,7 +25,11 @@ path = "src/main.rs"
 # the default `rustkube-server-single` build does not contain it.
 [features]
 default = []
-cri = ["dep:rustkube-cri-client", "rustkube-server-node-stream/cri"]
+cri = [
+    "dep:rustkube-cri-client",
+    "rustkube-server-base/cri",
+    "rustkube-server-node-stream/cri",
+]
 # F-170: test-only HA fault-injection controls (`--fault-rbac-publish-delay-ms`);
 # a release build neither parses nor documents them. Enabled for this package's
 # own tests by the self dev-dependency below; never in a shipped build.
@@ -83,6 +87,7 @@ ring = "0.17"
 rustkube-cri-client = { workspace = true, optional = true }
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
+rustkube-server-base.workspace = true
 rustkube-server-node-stream.workspace = true
 rustkube-rt.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
