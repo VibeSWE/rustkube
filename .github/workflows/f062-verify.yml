@@ -1,0 +1,61 @@
+# F-062/063 r3 verify (branch-only, never lands): fmt, xtask ci-fast, clippy and
+# tests for rk-store-api + rk-etcd-shim, and rustkube-server-single unit tests +
+# the compaction / psa_conformance suite tests.
+name: F-062 r3 verify
+
+on:
+  push:
+    branches: ["t3/a2-f062-r3-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f062-verify
+
+      - name: rustfmt
+        run: cargo fmt -p rk-store-api -p rk-etcd-shim -p rustkube-server-single -- --check
+
+      - name: xtask ci-fast
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+
+      - name: clippy (all targets)
+        run: cargo clippy --locked -p rk-store-api -p rk-etcd-shim -p rustkube-server-single --no-deps --all-targets -- -D warnings
+
+      - name: rk-store-api + rk-etcd-shim tests
+        run: cargo test --locked -p rk-store-api -p rk-etcd-shim
+
+      - name: rustkube-server-single unit tests
+        run: cargo test --locked -p rustkube-server-single --lib
+
+      - name: compaction + psa_conformance suite tests
+        run: cargo test --locked -p rustkube-server-single --test suite -- compaction psa_conformance --test-threads=2
+
+      - name: shadow-soak unit tests
+        run: cd tools/shadow-soak && python3 -m unittest test_unit
