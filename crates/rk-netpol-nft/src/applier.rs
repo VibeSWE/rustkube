@@ -48,16 +48,6 @@ pub fn is_cutover_too_large(e: &NftError) -> bool {
     matches!(e.kind(), NftErrorKind::Kernel { errno } if errno == ERRNO_EMSGSIZE)
 }
 
-/// Any generation id: every batch is sent pinned ([`NftBackend::apply_transaction_at_genid`]),
-/// carrying a fixed-size `NFNL_BATCH_GENID` attribute, so sizing with any
-/// value gives the exact wire length (F-246).
-const SIZE_PROBE_GENID: u32 = 1;
-
-/// The wire length of `txn` as it is sent: pinned to a generation.
-fn pinned_len(txn: &NftTransaction) -> Result<usize, NftError> {
-    Ok(txn.encode(Some(SIZE_PROBE_GENID))?.wire.len())
-}
-
 /// Prefix of this table's `NFTA_TABLE_USERDATA` owner marker.
 pub const NETPOL_OWNER_PREFIX: &str = "rustkube-netpol/owner/v1/";
 
@@ -156,35 +146,8 @@ impl<B: NftBackend> NetpolApplier<B> {
                 Err(e) if e.is_genid_conflict() && conflicts < DEFAULT_MAX_GENID_RETRIES => {
                     conflicts += 1;
                 }
-                other => return other.map_err(|e| self.oversized_as_retryable(txn, e)),
+                other => return other,
             }
-        }
-    }
-
-    /// F-246: a batch the backend refused as larger than its datagram limit
-    /// (`InvalidInput`, permanent at the backend) is a retryable
-    /// [`ERRNO_EMSGSIZE`] here, like an oversized cutover found by sizing:
-    /// the limit can shrink after sizing (a reopened socket re-derives it),
-    /// and a later, smaller desired policy must still be programmed instead
-    /// of the controller exiting.
-    fn oversized_as_retryable(&self, txn: &NftTransaction, e: NftError) -> NftError {
-        if !matches!(e.kind(), NftErrorKind::InvalidInput) {
-            return e;
-        }
-        let max = self.backend.max_datagram_bytes();
-        match pinned_len(txn) {
-            Ok(bytes) if bytes > max => err(
-                NftErrorKind::Kernel {
-                    errno: ERRNO_EMSGSIZE,
-                },
-                e.context(),
-                format!(
-                    "{}: the {bytes}-byte batch is over the {max}-byte netlink datagram limit; \
-                     retried",
-                    e.detail()
-                ),
-            ),
-            _ => e,
         }
     }
 
@@ -272,13 +235,12 @@ impl<B: NftBackend> NetpolApplier<B> {
         let rendered = render(rs, generation);
         // F-228: render and size the cutover (pure) BEFORE anything of the
         // new generation reaches the kernel, so an oversized one creates
-        // nothing for its retries to leak. F-246: sized exactly as sent,
-        // pinned to a generation.
+        // nothing for its retries to leak.
         let mut cut = NftTransaction::new();
         for op in rendered.cutover {
             cut.push(op);
         }
-        let bytes = pinned_len(&cut)?;
+        let bytes = cut.encode(None)?.wire.len();
         if bytes > max {
             let local = rs
                 .pods
