@@ -3562,3 +3562,243 @@ fn f106_watch_list_cursors_on_one_revision_are_bounded_and_released() {
     assert_eq!(s.stats().watchlist_snapshots, 0);
     assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
 }
+
+// ---------------------------------------------------------------- F-165
+// Cursor-private batches (WatchList initial entries, catch-up deltas) are
+// charged to the watch-buffer budget before they are buffered, so a stalled
+// reader cannot keep payload alive past ring eviction or a revoked snapshot
+// without a matching charge; catch-up still buffers whole revisions only.
+
+/// Budget charge of one buffered initial entry `put(s, "/w/NNN", "v")`.
+const F165_ENTRY: usize = DELTA_OVERHEAD_BYTES + 6 + 1;
+
+/// Budget charge of one catch-up delta creating `/h/NN` with value `v`.
+const F165_CREATE: usize = DELTA_OVERHEAD_BYTES + 5 + 1;
+
+/// Commit `n` creates `/h/{tag}{0..n}` as one atomic revision.
+fn f165_atomic(s: &MvccCacher, tag: &str, n: usize) -> Revision {
+    use rk_store_api::{BatchOp, BatchTxnRequest};
+    let ops = (0..n)
+        .map(|i| BatchOp::put(format!("/h/{tag}{i}"), "v"))
+        .collect();
+    s.batch_txn_sync(BatchTxnRequest::new(ops)).unwrap().rev
+}
+
+/// Every event a catch-up cursor yields until it is pending: `(rev, has_more)`
+/// per event, then the error it failed with, if any.
+fn f165_drain(w: &mut MvccWatch) -> (Vec<(u64, bool)>, Option<StoreError>) {
+    let mut seen = Vec::new();
+    loop {
+        match w.try_next() {
+            Ok(Some(WatchEvent::Added { entry })) => {
+                seen.push((entry.mod_rev.get(), w.rev_has_more()));
+            }
+            Ok(Some(other)) => panic!("unexpected {other:?}"),
+            Ok(None) => return (seen, None),
+            Err(e) => return (seen, Some(e)),
+        }
+    }
+}
+
+/// Fails before F-165: the stalled cursor's batch was charged nowhere.
+#[test]
+fn f165_stalled_watch_list_batch_stays_charged_after_its_snapshot_is_revoked() {
+    let (s, _clock) = manual_store(MvccConfig {
+        ring_max_events: 4,
+        retained_history_max_bytes: 10 * F106_EVICTION,
+        watch_buffer_max_bytes: 1 << 20,
+        ..MvccConfig::default()
+    });
+    for i in 0..200 {
+        put(&s, &format!("/w/{i:03}"), "v");
+    }
+    let mut w = s.watch_list(b"/w/").unwrap();
+    let mut dropped = s.watch_list(b"/w/").unwrap();
+    for c in [&mut w, &mut dropped] {
+        assert!(matches!(
+            c.try_next().unwrap(),
+            Some(WatchEvent::Added { .. })
+        ));
+    }
+    // Two batches of 64 buffered (one entry of each delivered): charged in full.
+    assert_eq!(s.stats().watch_buffer_bytes, 2 * 64 * F165_ENTRY);
+    drop(dropped);
+    assert_eq!(
+        s.stats().watch_buffer_bytes,
+        64 * F165_ENTRY,
+        "released on drop"
+    );
+    // The snapshot is revoked (F-106) while `w` stalls: its private batch keeps
+    // 63 entries alive and stays charged.
+    for _ in 0..32 {
+        put(&s, "/other", "x");
+    }
+    let st = s.stats();
+    assert_eq!(st.retained_history_releases, 1, "{st:?}");
+    assert_eq!(st.retained_history_bytes, 0, "{st:?}");
+    assert_eq!(st.watch_buffer_bytes, 64 * F165_ENTRY, "{st:?}");
+    assert_eq!(
+        f106_drain_initial(&mut w),
+        Err(StoreError::Transient(watch::WATCHLIST_SNAPSHOT_EVICTED))
+    );
+    assert_eq!(s.stats().watch_buffer_bytes, 0, "released once delivered");
+}
+
+/// Fails before F-165: the batch was 64 entries whatever the budget.
+#[test]
+fn f165_watch_list_batches_stop_at_the_budget_and_an_exhausted_budget_fails_retryably() {
+    let budget = 10 * F165_ENTRY;
+    let (s, _clock) = manual_store(MvccConfig {
+        watch_buffer_max_bytes: budget,
+        ..MvccConfig::default()
+    });
+    for i in 0..200 {
+        put(&s, &format!("/w/{i:03}"), "v");
+    }
+    let mut a = s.watch_list(b"/w/").unwrap();
+    assert!(matches!(
+        a.try_next().unwrap(),
+        Some(WatchEvent::Added { .. })
+    ));
+    assert_eq!(a.queued(), 9, "one budget's worth buffered");
+    assert_eq!(s.stats().watch_buffer_bytes, budget);
+    // `a` stalls holding the whole budget: a new cursor cannot buffer one entry.
+    let overflows = s.stats().watch_overflows;
+    let mut b = s.watch_list(b"/w/").unwrap();
+    assert_eq!(
+        b.try_next(),
+        Err(StoreError::Transient(watch::WATCHLIST_BUFFER_OVER_BUDGET))
+    );
+    assert!(b.is_failed());
+    assert_eq!(s.stats().watch_overflows, overflows + 1);
+    assert_eq!(s.stats().watch_buffer_bytes, budget, "`b` holds nothing");
+    // A live watcher's next event does not fit either (one shared budget).
+    let mut live = s.subscribe(b"/v/", s.current_revision()).unwrap();
+    put(&s, "/v/x", "v");
+    assert_eq!(
+        live.try_next(),
+        Err(StoreError::Transient(rk_store_api::WATCH_OVERFLOWED))
+    );
+    // `a` completes in budget-sized batches, in key order, then goes live.
+    let mut keys = Vec::new();
+    loop {
+        match a.try_next().unwrap() {
+            Some(WatchEvent::Added { entry }) => {
+                keys.push(entry.key);
+                assert!(s.stats().watch_buffer_bytes <= budget);
+            }
+            Some(WatchEvent::Bookmark {
+                initial_events_end: true,
+                ..
+            }) => break,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    assert_eq!(keys.len(), 199);
+    assert!(keys.windows(2).all(|k| k.first() < k.last()));
+    assert_eq!(s.stats().watch_buffer_bytes, 0);
+    assert_eq!(s.stats().watchlist_snapshots, 0);
+    let mut again = s.watch_list(b"/w/").unwrap();
+    assert_eq!(f106_drain_initial(&mut again), Ok(200));
+}
+
+/// Fails before F-165: the whole 10-delta revision was buffered uncharged.
+#[test]
+fn f165_catch_up_never_buffers_a_revision_over_the_budget_nor_splits_one() {
+    let budget = 4 * F165_CREATE;
+    let (s, _clock) = manual_store(MvccConfig {
+        watch_buffer_max_bytes: budget,
+        ..MvccConfig::default()
+    });
+    let from = s.current_revision();
+    let r1 = f165_atomic(&s, "a", 2);
+    let r2 = f165_atomic(&s, "b", 2);
+    let huge = f165_atomic(&s, "c", 10);
+    assert_eq!(huge.get(), r2.get() + 1);
+    let mut w = s.subscribe(b"/h/", from).unwrap();
+    let (seen, err) = f165_drain(&mut w);
+    // r1 and r2 arrive whole (together they fill the budget exactly), the
+    // huge revision not at all; the cursor closes for resume at r2.
+    assert_eq!(
+        seen,
+        [
+            (r1.get(), true),
+            (r1.get(), false),
+            (r2.get(), true),
+            (r2.get(), false)
+        ]
+    );
+    assert_eq!(
+        err,
+        Some(StoreError::Transient(rk_store_api::WATCH_OVERFLOWED))
+    );
+    assert_eq!(w.position(), r2);
+    assert_eq!(s.stats().watch_buffer_bytes, 0);
+    assert!(s.stats().watch_overflows >= 1);
+    // Resuming from r2 hits the same revision: still never a partial one.
+    let mut again = s.subscribe(b"/h/", r2).unwrap();
+    assert_eq!(
+        f165_drain(&mut again),
+        (
+            Vec::new(),
+            Some(StoreError::Transient(rk_store_api::WATCH_OVERFLOWED))
+        )
+    );
+    // With room for it, the revision is delivered whole, charged while
+    // buffered and released once delivered.
+    let (big, _clock) = manual_store(MvccConfig {
+        watch_buffer_max_bytes: 10 * F165_CREATE,
+        ..MvccConfig::default()
+    });
+    let from = big.current_revision();
+    let rev = f165_atomic(&big, "c", 10);
+    let mut w = big.subscribe(b"/h/", from).unwrap();
+    assert!(matches!(
+        w.try_next().unwrap(),
+        Some(WatchEvent::Added { .. })
+    ));
+    assert_eq!(big.stats().watch_buffer_bytes, 10 * F165_CREATE);
+    let (seen, err) = f165_drain(&mut w);
+    assert_eq!(err, None);
+    assert_eq!(seen.len(), 9);
+    assert!(seen.iter().all(|&(r, _)| r == rev.get()));
+    assert_eq!(seen.last(), Some(&(rev.get(), false)));
+    assert_eq!(big.stats().watch_buffer_bytes, 0);
+    assert_eq!(w.position(), rev);
+}
+
+/// Regression guard: budgeted catch-up yields exactly the unbudgeted event
+/// sequence (order, revision grouping, `rev_has_more`), then live events.
+#[test]
+fn f165_budgeted_catch_up_matches_unbudgeted_order_and_revision_grouping() {
+    let run = |budget: usize| {
+        let (s, _clock) = manual_store(MvccConfig {
+            watch_buffer_max_bytes: budget,
+            ..MvccConfig::default()
+        });
+        let from = s.current_revision();
+        for r in 0..40 {
+            f165_atomic(&s, &format!("r{r:02}-"), 1 + r % 3);
+            put(&s, "/other", "x");
+        }
+        let mut w = s.subscribe(b"/h/", from).unwrap();
+        let (mut seen, err) = f165_drain(&mut w);
+        assert_eq!(err, None);
+        assert_eq!(s.stats().watch_buffer_bytes, 0);
+        let live = f165_atomic(&s, "zzz-", 3);
+        let (tail, err) = f165_drain(&mut w);
+        assert_eq!(err, None);
+        assert_eq!(
+            tail,
+            [(live.get(), true), (live.get(), true), (live.get(), false)]
+        );
+        seen.extend(tail);
+        seen
+    };
+    let unbudgeted = run(0);
+    assert_eq!(unbudgeted.len(), 79 + 3);
+    // Room for one 3-delta revision (keys `/h/rNN-i`) at a time: batches of
+    // 1-3 deltas, each ending on a revision boundary.
+    assert_eq!(run(3 * (DELTA_OVERHEAD_BYTES + 8 + 1)), unbudgeted);
+    assert_eq!(run(1 << 20), unbudgeted);
+}

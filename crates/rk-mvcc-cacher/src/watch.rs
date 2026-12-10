@@ -56,6 +56,12 @@ const SCAN_BUDGET: usize = 1024;
 pub(crate) const WATCHLIST_SNAPSHOT_EVICTED: &str =
     "WatchList initial snapshot evicted: retained history over budget; retry";
 
+/// NEGATIVE CONTROL (F-165, DO NOT LAND): the error the F-165 tests expect,
+/// declared so they compile; nothing returns it (old, uncharged behaviour).
+#[cfg(test)]
+pub(crate) const WATCHLIST_BUFFER_OVER_BUDGET: &str =
+    "WatchList initial events over the watch buffer budget; retry";
+
 /// One pinned WatchList revision: its cursors and the snapshot they share.
 #[derive(Debug)]
 struct WlPin {
