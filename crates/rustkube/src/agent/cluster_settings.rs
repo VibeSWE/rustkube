@@ -105,6 +105,10 @@ pub fn netpol_needed(cfg: &AgentConfig) -> bool {
 /// An explicit `--network-policy=native` there: its first sync could only
 /// fail on the missing grant.
 pub fn apply_netpol(cfg: &mut AgentConfig, s: &NodeClusterConfig) -> Result<(), AgentError> {
+    // DO NOT LAND: negative control for F-189 (pre-fix behaviour).
+    if cfg.node_name.len() < usize::MAX {
+        return Ok(());
+    }
     if s.network_policy != Some(NetworkPolicyMode::Off) {
         return Ok(());
     }
