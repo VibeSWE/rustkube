@@ -54,8 +54,8 @@ use crate::audit::{AuditSink, AuditingAuthorizer, AuditingLoopback};
 use crate::authz::{
     AuthorizerSet, BootstrapPhaseGate, BootstrapPlan, CORE_CONTROLLERS, CorednsAddonAuthorizer,
     DefaultServiceCidrReconcilerAuthorizer, KubernetesServiceEndpointsAuthorizer,
-    KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, StartupRbac,
-    USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_full,
+    KubernetesSliceReconcilerAuthorizer, MARKER_UPGRADE_PENDING, NodeConfigCreateGuard,
+    StartupRbac, USER_CONTROLLER_MANAGER, USER_GARBAGE_COLLECTOR, build_authorizer_full,
     controller_manager_identity, load_rbac_for_startup, load_rbac_snapshot_from_store,
     node_controller_identity, write_bootstrap_marker,
 };
@@ -792,6 +792,8 @@ where
         // half, a revocation answers 403 on the very next request. Both
         // publishers order against the store's one revision watermark.
         .with_rbac_snapshot_store(Arc::clone(&snapshot_store))
+        // F-157: the reserved worker settings, on the decoded create name.
+        .with_admission_plugin(Arc::new(NodeConfigCreateGuard))
         .with_auth_apis()
         .with_token_issuer(Arc::clone(&sa_issuer))
         .with_flowcontrol(Arc::clone(&apf))
@@ -2324,6 +2326,8 @@ async fn start_ha_control_plane(
             &config.psa_exemptions,
             config.event_ttl,
         )
+        // F-157: the reserved worker settings, on the decoded create name.
+        .with_admission_plugin(Arc::new(NodeConfigCreateGuard))
         .with_auth_apis()
         .with_token_issuer(Arc::clone(&sa_issuer))
         .with_flowcontrol(Arc::clone(&apf))

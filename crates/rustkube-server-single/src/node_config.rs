@@ -19,8 +19,9 @@
 //! older server's spelling) is overwritten with them on every start / term,
 //! so the policy workers trust is the one the allocator and route planner
 //! use. F-157: only this server writes it (`authz::NodeConfigGuard`: every
-//! other writer except `system:masters` break-glass is denied), and a create
-//! that loses a race re-reads and reconciles the winner.
+//! other writer except `system:masters` break-glass is denied; a collection
+//! `POST` is checked on its decoded name by `authz::NodeConfigCreateGuard`),
+//! and a create that loses a race re-reads and reconciles the winner.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
