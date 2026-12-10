@@ -317,10 +317,19 @@ struct Located {
 /// node's kubelet endpoint still waits for its serving certificate and
 /// refuses the TLS handshake at once, like upstream's) names the node's
 /// kubelet-serving CSR that is not issued yet, and how to approve it.
+///
+/// F-257 (RC8-01): the hint names a cluster-scoped object, so it is added
+/// only when `identity` may `get` that named
+/// `certificates.k8s.io/certificatesigningrequests` object (the caller
+/// could read the name and approval state directly). A pod-log / exec
+/// reader without that grant gets `e` unchanged, exactly upstream's
+/// generic backend error (upstream's log route has no CSR lookup); the
+/// worker's own log still names the pending CSR for its operator.
 /// Anything else, a lookup failure, or no such CSR leaves `e` unchanged; the
 /// status code and reason are always kept. Error path only (one CSR list).
 async fn with_serving_csr_hint<S: KvStore>(
     p: &ApiPipeline<S>,
+    identity: &Identity,
     node: &str,
     e: ApiError,
 ) -> ApiError {
@@ -333,6 +342,9 @@ async fn with_serving_csr_hint<S: KvStore>(
     let Some((name, approved)) = unissued_serving_csr(&csrs, node) else {
         return e;
     };
+    if !may_get_csr(p, identity, &name) {
+        return e;
+    }
     let state = if approved {
         "approved but not issued yet"
     } else {
@@ -346,6 +358,27 @@ async fn with_serving_csr_hint<S: KvStore>(
             e.message()
         ),
     ))
+}
+
+/// F-257: whether `identity` may `get` the named CSR (a non-HTTP check:
+/// a deny is never surfaced, it only withholds the hint).
+fn may_get_csr<S: KvStore>(p: &ApiPipeline<S>, identity: &Identity, name: &str) -> bool {
+    let path = format!("/apis/certificates.k8s.io/v1/certificatesigningrequests/{name}");
+    let attrs = AuthzAttributes {
+        identity,
+        verb: "get",
+        resource_request: true,
+        api_group: "certificates.k8s.io",
+        api_version: "v1",
+        resource: "certificatesigningrequests",
+        subresource: "",
+        namespace: "",
+        name,
+        path: &path,
+        field_selector: "",
+        label_selector: "",
+    };
+    check(&*p.authz, &attrs).is_ok()
 }
 
 /// The newest `kubernetes.io/kubelet-serving` request for `node` (subject
@@ -630,7 +663,7 @@ impl NodeProxy {
         };
         match (&loc.up.via, res) {
             (Via::Kubelet { node }, Err(e)) => {
-                Err(Box::pin(with_serving_csr_hint(p, node, e)).await)
+                Err(Box::pin(with_serving_csr_hint(p, identity, node, e)).await)
             }
             (_, res) => res,
         }
