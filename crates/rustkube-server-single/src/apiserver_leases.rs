@@ -509,6 +509,11 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         let Some(want) = self.wanted_peers() else {
             return true;
         };
+        // DO-NOT-LAND control: pre-F-248, no routed-peers key is written.
+        if std::hint::black_box(true) {
+            let _ = want;
+            return true;
+        }
         let current = self
             .peers_written
             .lock()

@@ -149,7 +149,12 @@ pub fn plan_api_servers(
         let ip = s.ip;
         let name = format!("api-server {ip}");
         let why = match s.vtep {
-            Some(r) if r == mine && s.routes_back == RoutesBack::No => continue,
+            // DO-NOT-LAND control: pre-F-248, the record alone is trusted.
+            Some(r)
+                if r == mine && s.routes_back == RoutesBack::No && std::hint::black_box(false) =>
+            {
+                continue;
+            }
             Some(r) if r == mine => {
                 plan.0.push(OverlayPeer {
                     dst: ip,
@@ -195,7 +200,8 @@ pub(super) fn advert_record(cfg: &NodeNetworkConfig, a: &Applied) -> Option<Vtep
 /// none otherwise.
 #[must_use]
 pub(super) fn advert_peers(cfg: &NodeNetworkConfig, a: &Applied) -> Vec<Ipv4Addr> {
-    if advert_record(cfg, a).is_some() {
+    // DO-NOT-LAND control: pre-F-248, no routed peers are advertised.
+    if advert_record(cfg, a).is_some() && std::hint::black_box(false) {
         a.routed_peers.clone()
     } else {
         Vec::new()
