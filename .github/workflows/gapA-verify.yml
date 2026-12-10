@@ -27,15 +27,23 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "sa-token-secret", sha: 063d1b3820c4c050a8e5c154554b1191a46d48a1, crates: "rk-authn rk-apiserver rk-controller-manager rustkube-server-single" }
-          - { id: "ledger-v17", sha: 7dd14120f8606c4bb532f1e664fe055eb65d2b03, crates: "xtask" }
-          - { id: "pv-expander-r2", sha: 87152f1f4bad13420e6d3790f7e7b8b64f174ca3, crates: "rk-controller-manager rustkube-server-single" }
-          - { id: "pv-resizer-r2", sha: 1f9e1c0cda267061749dd82a6be344787d8f1086, crates: "rustkube-server-single" }
+          # Run 1 (48435216062): ledger-v17 green; resizer clippy red (fixed in 7c869975); expander only red
+          # was ha_follower_watch_from_rv_survives_large_overwrites (3-voter convergence, not in the diff) and
+          # fail-fast cancelled the rest; sa-token runner lost communication (starved) -> split in two + swap.
+          - { id: "sa-token-secret/authn+apiserver", sha: 063d1b3820c4c050a8e5c154554b1191a46d48a1, crates: "rk-authn rk-apiserver", threads: "2" }
+          - { id: "sa-token-secret/cm+server", sha: 063d1b3820c4c050a8e5c154554b1191a46d48a1, crates: "rk-controller-manager rustkube-server-single", threads: "num-cpus" }
+          - { id: "pv-expander-r2", sha: 87152f1f4bad13420e6d3790f7e7b8b64f174ca3, crates: "rk-controller-manager rustkube-server-single", threads: "num-cpus" }
+          - { id: "pv-resizer-r2", sha: 7c869975171e1bb338e4b79163645467b96e92f2, crates: "rustkube-server-single", threads: "num-cpus" }
     steps:
       - name: Free runner disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /; nproc; free -g
+
+      - name: Add 8 GiB swap
+        run: |
+          sudo fallocate -l 8G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+          free -g
 
       - name: Checkout the head
         uses: actions/checkout@v4
@@ -57,6 +65,8 @@ jobs:
       - name: verify-crate.sh
         env:
           CRATES: ${{ matrix.crates }}
+          NEXTEST_TEST_THREADS: ${{ matrix.threads }}
+          NEXTEST_NO_FAIL_FAST: "1"
         run: |
           test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
           git log --oneline -1
