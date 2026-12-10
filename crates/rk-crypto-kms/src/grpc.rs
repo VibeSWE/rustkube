@@ -58,6 +58,9 @@ const RST_CANCEL: u32 = 0x8;
 /// `grpc-timeout` expiring (the plugin's timer starts after ours and the kernel's
 /// `SO_RCVTIMEO` wakeup is jiffy-granular).
 const DEADLINE_RACE_SLACK: Duration = Duration::from_millis(20);
+/// F-193: how long a call whose write found the plugin gone keeps reading what the
+/// plugin sent before it closed (bounded further by the call deadline).
+const EARLY_CLOSE_DRAIN: Duration = Duration::from_millis(250);
 const T_DATA: u8 = 0x0;
 const T_HEADERS: u8 = 0x1;
 const T_RST_STREAM: u8 = 0x3;
@@ -316,6 +319,9 @@ struct Conn {
     conn_window: i64,
     stream_window: i64,
     resp: Response,
+    /// Set once a write found the plugin gone: later writes (a SETTINGS / PING ack
+    /// while reading the plugin's last bytes) are skipped.
+    draining: bool,
 }
 
 impl Conn {
@@ -330,10 +336,14 @@ impl Conn {
             conn_window: DEFAULT_WINDOW,
             stream_window: DEFAULT_WINDOW,
             resp: Response::default(),
+            draining: false,
         }
     }
 
     fn write_all(&mut self, mut buf: &[u8]) -> Result<(), KmsError> {
+        if self.draining {
+            return Ok(());
+        }
         while !buf.is_empty() {
             self.s
                 .set_write_timeout(Some(remaining(self.deadline)?))
@@ -342,10 +352,44 @@ impl Conn {
                 Ok(0) => return Err(proto_err("kms plugin stopped reading")),
                 Ok(n) => buf = buf.get(n..).unwrap_or_default(),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    return Err(self.classify_early_close(io_err(&e)));
+                }
                 Err(e) => return Err(io_err(&e)),
             }
         }
         Ok(())
+    }
+
+    /// F-193: a write found the plugin gone (`EPIPE` / `ECONNRESET`). What the
+    /// plugin sent before it closed is already in our receive buffer, so the call is
+    /// classified by that reply, not by which side noticed the close first: a peer
+    /// that is not an HTTP/2 gRPC server (an HTTP/1.1 `400`, garbage) is a
+    /// [`KmsErrorKind::ProtocolError`] whether it closed before or after our next
+    /// write. Anything else (a clean EOF, a GOAWAY, a timeout) keeps the write's
+    /// error. Reading stops after [`EARLY_CLOSE_DRAIN`] or the call deadline,
+    /// whichever comes first. Every outcome is an error: the plugin never received
+    /// the whole request, so no response from it is accepted.
+    #[cold]
+    #[inline(never)]
+    fn classify_early_close(&mut self, write_err: KmsError) -> KmsError {
+        self.draining = true;
+        if let Some(cap) = Instant::now().checked_add(EARLY_CLOSE_DRAIN) {
+            self.deadline = self.deadline.min(cap);
+        }
+        while !self.resp.done {
+            match self.process_one() {
+                Ok(()) => {}
+                Err(e) if e.kind() == KmsErrorKind::ProtocolError => return e,
+                Err(_) => break,
+            }
+        }
+        write_err
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), KmsError> {
@@ -764,5 +808,39 @@ mod tests {
         assert_eq!(get(b"content-type"), b"application/grpc");
         assert_eq!(get(b"te"), b"trailers");
         assert_eq!(get(b"grpc-timeout"), b"2500m");
+    }
+
+    /// Starts a call on our end of a socket pair whose plugin end already wrote
+    /// `reply` and closed, so our first write deterministically gets `EPIPE`.
+    fn start_against_closed_peer(reply: &[u8]) -> KmsError {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        theirs.write_all(reply).unwrap();
+        drop(theirs);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut conn = Conn::new(ours, deadline, 4096);
+        let started = Instant::now();
+        let e = conn.start(KmsMethod::Encrypt, "localhost").unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(2), "bounded drain");
+        e
+    }
+
+    /// F-193: an HTTP/1.1 peer that answers and closes before our write is a protocol
+    /// error, exactly as when our write lands first and we parse its reply.
+    #[test]
+    fn a_reply_received_before_the_close_classifies_a_failed_write() {
+        let e = start_against_closed_peer(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n");
+        assert_eq!(e.kind(), KmsErrorKind::ProtocolError, "{e}");
+
+        // Nothing received: the plugin just went away.
+        let e = start_against_closed_peer(b"");
+        assert_eq!(e.kind(), KmsErrorKind::ProviderUnavailable, "{e}");
+
+        // A real HTTP/2 peer that sent SETTINGS (acks are skipped, no recursion) and
+        // GOAWAY before closing stays unavailable, never a protocol error.
+        let mut h2 = Vec::new();
+        push_frame(&mut h2, T_SETTINGS, 0, 0, &[]);
+        push_frame(&mut h2, T_GOAWAY, 0, 0, &[0; 8]);
+        let e = start_against_closed_peer(&h2);
+        assert_eq!(e.kind(), KmsErrorKind::ProviderUnavailable, "{e}");
     }
 }

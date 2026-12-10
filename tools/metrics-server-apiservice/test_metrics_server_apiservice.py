@@ -1835,9 +1835,15 @@ def all_items_in_namespace(doc: Any, expected_ns: str) -> tuple[bool, list[str]]
 #: `create`: the reviewed subject, attributes and `status.allowed`.
 #: `test_unit.py` cross-checks all three sets against the Rust source.
 AUDIT_RECORD_KEYS = frozenset(
-    {"seq", "timestampUnixMs", "user", "verb", "resourceRequest", "apiGroup", "resource", "subresource", "namespace", "name", "path", "decision", "statusCode", "durationUs", "reason", "annotations"}
+    {"seq", "timestampUnixMs", "user", "verb", "resourceRequest", "apiGroup", "resource", "subresource", "namespace", "name", "path", "decision", "statusCode", "responseStatus", "durationUs", "reason", "annotations"}
 )
-AUDIT_OPTIONAL_KEYS = frozenset({"accessReview"})
+# Top-level keys `to_json_line` inserts only when set (`obj.insert`).
+AUDIT_OPTIONAL_KEYS = frozenset({"apiVersion", "fieldSelector", "labelSelector", "accessReview", "impersonatedUser", "authenticationMetadata"})
+# `user`: `username` + `groups` always, `uid` / `extra` only when set.
+AUDIT_USER_KEYS = frozenset({"username", "groups"})
+AUDIT_USER_OPTIONAL_KEYS = frozenset({"uid", "extra"})
+# `responseStatus`: `code` (== `statusCode`) always, `message` only when `reason` is set.
+AUDIT_RESPONSE_STATUS_OPTIONAL_KEYS = frozenset({"message"})
 AUDIT_ACCESS_REVIEW_KEYS = frozenset({"user", "groups", "resourceRequest", "verb", "apiGroup", "resource", "subresource", "namespace", "name", "path", "allowed"})
 AUDIT_DECISIONS = frozenset({"allow", "deny", "not_evaluated"})
 _AUDIT_STR_KEYS = ("verb", "apiGroup", "resource", "subresource", "namespace", "name", "path", "decision", "reason")
@@ -1860,11 +1866,22 @@ def parse_audit_record(rec: Any) -> dict[str, Any] | None:
     if not isinstance(rec, dict) or not (AUDIT_RECORD_KEYS <= set(rec) <= AUDIT_RECORD_KEYS | AUDIT_OPTIONAL_KEYS):
         return None
     user = rec["user"]
-    if not (isinstance(user, dict) and set(user) == {"username", "groups"} and isinstance(user["username"], str) and _str_list(user["groups"])):
+    if not (isinstance(user, dict) and AUDIT_USER_KEYS <= set(user) <= AUDIT_USER_KEYS | AUDIT_USER_OPTIONAL_KEYS):
+        return None
+    if not (isinstance(user["username"], str) and _str_list(user["groups"]) and isinstance(user.get("uid", ""), str) and isinstance(user.get("extra", {}), dict)):
         return None
     if not (all(_is_int(rec[k]) for k in ("seq", "timestampUnixMs", "statusCode", "durationUs")) and isinstance(rec["resourceRequest"], bool)):
         return None
     if not all(isinstance(rec[k], str) for k in _AUDIT_STR_KEYS) or rec["decision"] not in AUDIT_DECISIONS:
+        return None
+    rs = rec["responseStatus"]
+    if not (isinstance(rs, dict) and {"code"} <= set(rs) <= {"code"} | AUDIT_RESPONSE_STATUS_OPTIONAL_KEYS):
+        return None
+    if not (_is_int(rs["code"]) and rs["code"] == rec["statusCode"] and isinstance(rs.get("message", ""), str)):
+        return None
+    if not all(isinstance(rec[k], str) for k in ("apiVersion", "fieldSelector", "labelSelector") if k in rec):
+        return None
+    if not all(isinstance(rec[k], dict) for k in ("impersonatedUser", "authenticationMetadata") if k in rec):
         return None
     ann = rec["annotations"]
     if not (isinstance(ann, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in ann.items())):

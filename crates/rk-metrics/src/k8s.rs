@@ -1022,9 +1022,19 @@ impl LabelEnum for Subsystem {
     }
 }
 
+/// Maximum distinct `apiserver_request_total` label tuples (F-196).
+///
+/// Upstream has no cap. A long-running server serving many resources, verbs and
+/// codes (CRD churn, conformance) passed the old 512 and then silently dropped
+/// every new tuple. The cap stays as the cardinality-bomb guard; storage grows
+/// in 64-slot chunks and label lookups stay O(1) (hash buckets), so an unused cap
+/// costs nothing.
+pub const APISERVER_REQUEST_SERIES_CAP: usize = 8192;
+/// Maximum distinct `apiserver_request_duration_seconds` label tuples (no `code`
+/// label, so fewer than [`APISERVER_REQUEST_SERIES_CAP`]); F-196.
+pub const APISERVER_DURATION_SERIES_CAP: usize = 4096;
+
 /// Default maximum distinct label series for bounded open-domain tables.
-const DEFAULT_APISERVER_REQUEST_SERIES: usize = 512;
-const DEFAULT_APISERVER_DURATION_SERIES: usize = 256;
 const DEFAULT_ETCD_DURATION_SERIES: usize = 256;
 const DEFAULT_SCHEDULER_SERIES: usize = 64;
 const DEFAULT_RESOURCE_SERIES: usize = 128;
@@ -1058,6 +1068,14 @@ impl ApiserverMetrics {
     /// Creates a new bounded API server metrics group (allocates 0 heap bytes upfront).
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_request_series_caps(APISERVER_REQUEST_SERIES_CAP, APISERVER_DURATION_SERIES_CAP)
+    }
+
+    /// [`Self::new`] with other caps for `apiserver_request_total` (`request`)
+    /// and `apiserver_request_duration_seconds` (`duration`) label tuples; tests
+    /// exercise the full-table behaviour with small caps.
+    #[must_use]
+    pub const fn with_request_series_caps(request: usize, duration: usize) -> Self {
         Self {
             request_total: LabeledTable::new(
                 [
@@ -1071,7 +1089,7 @@ impl ApiserverMetrics {
                     "component",
                     "code",
                 ],
-                DEFAULT_APISERVER_REQUEST_SERIES,
+                request,
             ),
             request_duration_seconds: LabeledTable::new(
                 [
@@ -1084,7 +1102,7 @@ impl ApiserverMetrics {
                     "scope",
                     "component",
                 ],
-                DEFAULT_APISERVER_DURATION_SERIES,
+                duration,
             ),
             inflight_requests: EnumGaugeTable::new(),
             watch_events_total: LabeledTable::new(["resource"], DEFAULT_RESOURCE_SERIES),

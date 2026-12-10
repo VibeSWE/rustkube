@@ -577,6 +577,22 @@ fn transport_failures_fail_closed() {
     let (e, _) = timed(&path);
     assert_eq!(e.kind(), KmsErrorKind::ProtocolError, "{e}");
 
+    // F-193: the same HTTP/1.1 reply sent without reading anything, then a close. The
+    // client's write races the close (`EPIPE` or a successful write); either way the
+    // reply it already received makes this a protocol error.
+    let path = socket_path("http1-eager");
+    let l = UnixListener::bind(&path).unwrap();
+    spawn("http1-eager", move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            drop(s.write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n"));
+        }
+    });
+    for _ in 0..20 {
+        let (e, _) = timed(&path);
+        assert_eq!(e.kind(), KmsErrorKind::ProtocolError, "{e}");
+    }
+
     // A peer that hangs up mid-call.
     let path = socket_path("hangup");
     let l = UnixListener::bind(&path).unwrap();

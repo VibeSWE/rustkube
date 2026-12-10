@@ -430,6 +430,58 @@ fn default_deny_x() -> Vec<NetworkPolicy> {
     }])
 }
 
+/// F-191: a cutover over one netlink datagram (here: a cluster-wide known set
+/// of 20,000 pod IPs) fails as a retryable `EMSGSIZE`, names the dominant
+/// term, and leaves the previous generation enforcing; a later ruleset that
+/// fits is programmed normally.
+#[test]
+fn oversized_cutover_is_retryable_and_keeps_the_previous_generation() {
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    let small = plan_for(0, &default_deny_x());
+    let first = ap.sync(&small).unwrap().generation;
+    let before = ap.backend().state_snapshot();
+
+    let mut big = small.clone();
+    big.known_ips
+        .extend((0..20_000u32).map(|i| IpAddr::from(std::net::Ipv4Addr::from(0x0a80_0000 + i))));
+    big.known_ips.sort();
+    big.known_ips.dedup();
+    let e = ap.sync(&big).unwrap_err();
+    assert!(rk_netpol_nft::is_cutover_too_large(&e), "{e}");
+    assert!(!e.is_permanent(), "retried, not fatal: {e}");
+    let msg = e.to_string();
+    assert!(msg.contains("netlink datagram limit"), "{msg}");
+    assert!(
+        msg.contains(&format!("fail-closed set: {}", big.known_ips.len())),
+        "{msg}"
+    );
+    assert!(msg.contains("previous generation stays enforced"), "{msg}");
+    let cut = |s: &rk_proxy_nft::FakeNftState| {
+        s.tables
+            .get(&(NFPROTO_INET, NETPOL_TABLE.to_owned()))
+            .map(|t| {
+                (
+                    t.chains.get(CHAIN_FORWARD).cloned(),
+                    t.sets.get("known4").map(|k| k.elements.len()),
+                )
+            })
+    };
+    assert_eq!(
+        cut(&ap.backend().state_snapshot()),
+        cut(&before),
+        "forward chain and known set unchanged: generation {first} still enforces"
+    );
+    assert_kernel_matches_plan(ap.backend(), &small);
+
+    // The applier still records the enforced plan: once the cluster shrinks
+    // back, syncing it is a no-op, and a resync programs a new generation.
+    assert_eq!(ap.applied(), Some(&small));
+    assert!(ap.sync(&small).unwrap().unchanged);
+    let r = ap.resync(&small).unwrap();
+    assert!(r.generation > first);
+    assert_kernel_matches_plan(ap.backend(), &small);
+}
+
 #[test]
 fn established_bypass_and_fail_closed_gate_are_programmed() {
     let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();

@@ -13,8 +13,8 @@
 //!    non-empty, and `sub` names the claimed ServiceAccount (a bound-token
 //!    shaped payload with the legacy issuer is rejected);
 //! 2. against live (cache) records — upstream `legacyValidator.Validate` with
-//!    lookup enabled: the Secret exists, is not being deleted, is of type
-//!    [`SECRET_TYPE_SERVICE_ACCOUNT_TOKEN`], its `data["token"]` equals the
+//!    lookup enabled: the Secret exists, is not being deleted (its `type` is
+//!    not checked, as upstream), its `data["token"]` equals the
 //!    presented token (constant-time over SHA-256 digests) and it carries no
 //!    [`LEGACY_TOKEN_INVALID_SINCE_LABEL`]; the ServiceAccount exists, is not
 //!    being deleted and its UID equals the claimed UID.
@@ -201,9 +201,9 @@ pub(crate) fn verify_legacy_bound(
     let secret = lookup
         .get(BoundObjectKind::Secret, ns, secret_name)
         .ok_or_else(invalidated)?;
-    if secret.deletion_timestamp.is_some()
-        || secret.secret_type.as_deref() != Some(SECRET_TYPE_SERVICE_ACCOUNT_TOKEN)
-    {
+    // Like upstream (`legacy.go:119-131`), the Secret's `type` is not
+    // checked: the token bytes and the live ServiceAccount UID are.
+    if secret.deletion_timestamp.is_some() {
         return Err(invalidated());
     }
     let stored = sha256(secret.secret_token.as_deref().unwrap_or_default());
@@ -323,7 +323,7 @@ mod tests {
         let a = authn();
         let token = a.issue_legacy_token(NS, SA, SA_UID, SECRET).unwrap();
         type Mutate = fn(&InMemoryBoundObjectStore, &str);
-        let cases: [(&str, Mutate); 8] = [
+        let cases: [(&str, Mutate); 7] = [
             ("secret deleted", |s, _| {
                 s.remove_by_name(BoundObjectKind::Secret, NS, SECRET);
             }),
@@ -332,11 +332,6 @@ mod tests {
             }),
             ("secret terminating", |s, t| {
                 let r = secret_record(t).with_deletion_timestamp(900);
-                s.insert_record(BoundObjectKind::Secret, NS, SECRET, r);
-            }),
-            ("secret of another type", |s, t| {
-                let mut r = secret_record(t);
-                r.secret_type = Some("Opaque".to_owned());
                 s.insert_record(BoundObjectKind::Secret, NS, SECRET, r);
             }),
             ("invalid-since label", |s, t| {
@@ -360,6 +355,24 @@ mod tests {
             assert!(verify(&a, &token, &store).is_ok(), "{what}: baseline");
             mutate(&store, &token);
             assert!(verify(&a, &token, &store).is_err(), "{what}: accepted");
+        }
+    }
+
+    /// F-199, upstream parity: `legacyValidator.Validate` (v1.37.3
+    /// `pkg/serviceaccount/legacy.go:119-131`) never checks the Secret's
+    /// `type`, so a valid token held by a Secret of another type (or none)
+    /// still authenticates.
+    #[test]
+    fn secret_type_does_not_gate_a_valid_legacy_token() {
+        let a = authn();
+        let token = a.issue_legacy_token(NS, SA, SA_UID, SECRET).unwrap();
+        for ty in [Some("Opaque"), Some(""), None] {
+            let store = live(&token);
+            let mut r = secret_record(&token);
+            r.secret_type = ty.map(str::to_owned);
+            store.insert_record(BoundObjectKind::Secret, NS, SECRET, r);
+            let id = verify(&a, &token, &store).unwrap_or_else(|e| panic!("{ty:?}: {e}"));
+            assert_eq!(id.username, "system:serviceaccount:ns:builder", "{ty:?}");
         }
     }
 

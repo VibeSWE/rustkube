@@ -278,3 +278,79 @@ async fn controller_needs_the_signer() {
     .await;
     stop(h).await;
 }
+
+/// F-201 (upstream `generateTokenIfNeeded`'s ResourceVersion check): a token
+/// Secret re-annotated to another ServiceAccount between the controller's
+/// cached read and its live GET is not filled for the cached
+/// ServiceAccount; the update requeues it and the token is signed for the
+/// ServiceAccount the Secret names now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn token_is_signed_for_the_service_account_the_live_secret_names() {
+    use std::sync::atomic::Ordering;
+
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    for name in ["first", "second"] {
+        server
+            .create_obj(ServiceAccount {
+                metadata: meta(name),
+                ..ServiceAccount::default()
+            })
+            .await;
+    }
+    let second = server.get::<ServiceAccount>(NS, "second").unwrap();
+    let iss = issuer();
+    let h = start(&server, config(&iss)).await;
+    let hung_before = server.hung_gets.load(Ordering::SeqCst);
+    let release = server.pause_get("", "secrets", "rebind-token");
+    server
+        .create_obj(token_secret(
+            "rebind-token",
+            &[(SA_NAME_ANNOTATION, "first")],
+        ))
+        .await;
+    eventually(
+        &server,
+        NS,
+        "controller parked in the live secret GET",
+        || server.hung_gets.load(Ordering::SeqCst) > hung_before,
+    )
+    .await;
+    // A concurrent writer rebinds the Secret while the controller still
+    // holds its cached copy naming `first`.
+    let mut rebound = secret(&server, "rebind-token").unwrap();
+    rebound.metadata.annotations = Some(BTreeMap::from([
+        (SA_NAME_ANNOTATION.to_owned(), "second".to_owned()),
+        (SA_UID_ANNOTATION.to_owned(), second.metadata.uid.clone()),
+    ]));
+    server.update_now(rebound);
+    release.notify_one();
+    eventually(&server, NS, "token filled", || {
+        secret(&server, "rebind-token").is_some_and(|s| !data(&s, DATA_TOKEN).is_empty())
+    })
+    .await;
+    let s = secret(&server, "rebind-token").unwrap();
+    let ann = s.metadata.annotations.clone().unwrap_or_default();
+    assert_eq!(
+        ann.get(SA_NAME_ANNOTATION).map(String::as_str),
+        Some("second")
+    );
+    assert_eq!(ann.get(SA_UID_ANNOTATION), Some(&second.metadata.uid));
+    let token = String::from_utf8(data(&s, DATA_TOKEN)).unwrap();
+    let live = InMemoryBoundObjectStore::new();
+    live.insert(
+        BoundObjectKind::ServiceAccount,
+        NS,
+        "second",
+        &second.metadata.uid,
+    );
+    let mut rec = BoundObjectRecord::new(s.metadata.uid.clone());
+    rec.secret_type = Some(s.type_.clone());
+    rec.secret_token = Some(token.clone().into_bytes());
+    live.insert_record(BoundObjectKind::Secret, NS, "rebind-token", rec);
+    let v = iss
+        .verify_token(&token, &[], &live, &FixedClock::new(1))
+        .unwrap();
+    assert_eq!(v.identity.username, "system:serviceaccount:tok:second");
+    stop(h).await;
+}

@@ -770,6 +770,24 @@ fn raise_nofile_limit() {
     }
 }
 
+/// Logs one `WARN` per metrics table the first time it is full and drops a new
+/// label tuple (F-196), so a long-running server says it stopped recording new
+/// series instead of only counting them in
+/// `rustkube_metrics_cardinality_dropped_total`.
+fn install_metrics_cap_warning() {
+    fn warn_cap(labels: &[&'static str], capacity: usize) {
+        crate::log::warn(
+            "metrics",
+            "series_cap_reached",
+            format!(
+                "labels={} cap={capacity}: new label tuples are dropped and counted in rustkube_metrics_cardinality_dropped_total",
+                labels.join(",")
+            ),
+        );
+    }
+    let _first = rk_metrics::set_series_cap_hook(warn_cap);
+}
+
 fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -862,6 +880,7 @@ pub fn run(args: &[String]) -> ExitCode {
         Command::StoreDeleteKey(cfg) => run_store_delete_key(&cfg),
         Command::RunSingleNode(cfg) => {
             raise_nofile_limit();
+            install_metrics_cap_warning();
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             match build_runtime(workers) {
                 Ok(rt) => rt.block_on(run_single_node(cfg, opts)),
@@ -874,6 +893,7 @@ pub fn run(args: &[String]) -> ExitCode {
         },
         Command::RunHaVoter(cfg) => {
             raise_nofile_limit();
+            install_metrics_cap_warning();
             match build_runtime(2) {
                 Ok(rt) => rt.block_on(run_ha_voter(cfg)),
                 Err(code) => code,

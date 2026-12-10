@@ -38,16 +38,18 @@ pub use encode::{
     is_valid_label_name, is_valid_metric_name,
 };
 pub use k8s::{
-    APISERVER_DURATION_BUCKETS, ApiRequestLabels, ApiVerb, ApiserverMetrics, ContainerState,
-    DEFAULT_APISERVER_COMPONENT, DEFAULT_SCHEDULER_PROFILE, ETCD_COMMIT_SLO_BUCKET_NANOS,
-    ETCD_DURATION_BUCKETS, EtcdMetrics, EtcdOp, FlowControlRejectReason, HttpCode,
-    KUBELET_PLEG_RELIST_BUCKETS, KUBELET_POD_START_BUCKETS, KubeletMetrics, MetricsRegistry,
-    PROMETHEUS_DEF_BUCKETS, PROXY_DURATION_BUCKETS, PendingQueue, ProxyMetrics, RequestKind,
-    RequestScope, RustKubeMetrics, SCHEDULER_DURATION_BUCKETS, ScheduleResult, SchedulerMetrics,
-    Subsystem, WORKQUEUE_DURATION_BUCKETS, WorkqueueHandle, WorkqueueMetrics, names,
+    APISERVER_DURATION_BUCKETS, APISERVER_DURATION_SERIES_CAP, APISERVER_REQUEST_SERIES_CAP,
+    ApiRequestLabels, ApiVerb, ApiserverMetrics, ContainerState, DEFAULT_APISERVER_COMPONENT,
+    DEFAULT_SCHEDULER_PROFILE, ETCD_COMMIT_SLO_BUCKET_NANOS, ETCD_DURATION_BUCKETS, EtcdMetrics,
+    EtcdOp, FlowControlRejectReason, HttpCode, KUBELET_PLEG_RELIST_BUCKETS,
+    KUBELET_POD_START_BUCKETS, KubeletMetrics, MetricsRegistry, PROMETHEUS_DEF_BUCKETS,
+    PROXY_DURATION_BUCKETS, PendingQueue, ProxyMetrics, RequestKind, RequestScope, RustKubeMetrics,
+    SCHEDULER_DURATION_BUCKETS, ScheduleResult, SchedulerMetrics, Subsystem,
+    WORKQUEUE_DURATION_BUCKETS, WorkqueueHandle, WorkqueueMetrics, names,
 };
 pub use labels::{
     EnumCounterTable, EnumGaugeTable, EnumHistogramTable, LabelEnum, LabeledTable, SeriesId,
+    set_series_cap_hook,
 };
 pub use primitives::{
     BucketSpec, Counter, FastHistogram, FixedScale, FloatGauge, Gauge, Histogram, Histogram64,

@@ -3913,6 +3913,68 @@ mod netpol_controller {
         drop(keep);
     }
 
+    /// F-191: a failed sync (here a transient I/O error on the periodic
+    /// resync) is published with its reason on the degraded watch the node's
+    /// `NetworkPolicyDegraded` condition follows, and cleared by the retry.
+    #[tokio::test]
+    async fn degraded_watch_reports_a_failed_sync_until_the_retry_succeeds() {
+        let Running {
+            backend,
+            handle,
+            shutdown,
+            task,
+            np_tx,
+            keep,
+            ..
+        } = start(Duration::from_millis(300)).await;
+        let mut rx = handle.degraded_watch();
+        assert_eq!(
+            *rx.borrow_and_update(),
+            None,
+            "healthy after the first sync"
+        );
+        // Transient and not a genid conflict (EBUSY would be retried inside
+        // the applier and never surface).
+        backend.inject_error(rk_proxy_nft::NftError::new(
+            rk_proxy_nft::NftErrorKind::Io,
+            "netpol cutover",
+            "injected io failure",
+        ));
+        let failed = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(Option::is_some))
+            .await
+            .expect("degraded not reported")
+            .expect("controller alive")
+            .clone()
+            .expect("some");
+        assert!(
+            failed.contains("NetworkPolicy sync failed") && failed.contains("injected io failure"),
+            "{failed}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(Option::is_none))
+            .await
+            .expect("degraded not cleared by the retry")
+            .expect("controller alive");
+        assert!(!handle.stats().degraded);
+        shutdown.shutdown();
+        task.await.expect("join").expect("clean exit");
+        drop((np_tx, keep));
+    }
+
+    /// An unmet node precondition is reported with its reason from the start.
+    #[tokio::test]
+    async fn degraded_watch_carries_the_precondition_reason() {
+        let backend = Arc::new(FakeNftBackend::new());
+        let marker = format!("{NETPOL_OWNER_PREFIX}node-1").into_bytes();
+        let ctl =
+            NetpolController::new(NetpolControllerConfig::for_node("node-1"), backend, marker)
+                .expect("controller")
+                .with_precondition_reason(Some("br_netfilter is not loaded".to_owned()));
+        let rx = ctl.handle().degraded_watch();
+        assert_eq!(rx.borrow().as_deref(), Some("br_netfilter is not loaded"));
+        let off = ctl.with_precondition_failure(false);
+        assert_eq!(*off.handle().degraded_watch().borrow(), None);
+    }
+
     /// Kernel drift (a known set flushed by hand, which while a policy exists
     /// drops every pod) is repaired by the periodic resync even though no
     /// object changed.

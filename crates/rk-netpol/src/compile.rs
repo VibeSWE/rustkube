@@ -458,6 +458,9 @@ fn expand_named_egress(
             .filter_map(|i| pods.get(*i))
             .for_each(|p| push(p, &|_| true)),
         Peer::Block(cidr, except) => {
+            // Upstream parity (F-190, closed): kube-network-policies' evaluateEgress checks
+            // evaluatePorts(rule.Ports, dstPod, ...) against the pod at the destination IP
+            // whatever the peer type, so an ipBlock peer + named port allows such a pod.
             let m = PeerMatch::Block {
                 cidr: *cidr,
                 except: except.clone(),
@@ -489,9 +492,7 @@ pub fn compile(
         if pod.host_network {
             continue;
         }
-        if let Scope::Node(n) = scope
-            && pod.node_name != n
-        {
+        if matches!(scope, Scope::Node(n) if pod.node_name != n) {
             continue;
         }
         let (mut ingress, mut egress): (Option<Vec<Allow>>, Option<Vec<Allow>>) = (None, None);
