@@ -29,7 +29,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rk_client_api::{GetOptions, Identity, NamespaceScope, RequestContext, RkClient};
+use rk_client_api::{Identity, RequestContext, RkClient};
 use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
 use rk_kubelet::node::{NodeHealth, PodNetworkHold};
 use rk_proxy::bridge_nf::{self, BRIDGE_NF_FIX, BridgeNfOutcome, SysBridgeHost};
@@ -44,7 +44,7 @@ use tokio::task::JoinHandle;
 use crate::config::ServerConfig;
 use crate::error::{ServerError, err_server};
 use crate::log;
-use crate::netpol_gate::{GateTarget, netpol_gate_learner, node_pod_cidrs};
+use crate::netpol_gate::{GateTarget, NodeCidrsWatch, netpol_gate_learner};
 
 /// A running native NetworkPolicy controller.
 pub(crate) struct NetpolRuntime {
@@ -138,24 +138,17 @@ pub(crate) fn server_gate_cidrs(config: &ServerConfig) -> Vec<Cidr> {
 }
 
 /// [`NodeCidrsRead`] of `node` over `client` (the controller manager's
-/// identity, as the enforcer's informers).
-fn node_cidrs_read<C: RkClient + Clone + 'static>(client: C, node: &str) -> NodeCidrsRead {
+/// identity, as the enforcer's informers): one field-selector watch
+/// ([`NodeCidrsWatch`], F-255).
+fn node_cidrs_read<C: RkClient + Clone + Send + Sync + 'static>(
+    client: C,
+    node: &str,
+) -> NodeCidrsRead {
     let ctx = RequestContext::new(Identity::kube_controller_manager());
-    let node = node.to_owned();
+    let watch = Arc::new(NodeCidrsWatch::new(client, ctx, node.to_owned()));
     Arc::new(move || {
-        let (client, ctx, node) = (client.clone(), ctx.clone(), node.clone());
-        Box::pin(async move {
-            client
-                .get_typed::<rk_kubelet::api::NodeObj>(
-                    &ctx,
-                    NamespaceScope::Cluster,
-                    &node,
-                    &GetOptions::default(),
-                )
-                .await
-                .ok()
-                .map(|n| node_pod_cidrs(&n.0))
-        })
+        let watch = Arc::clone(&watch);
+        Box::pin(async move { watch.read().await })
     })
 }
 
@@ -874,11 +867,25 @@ mod tests {
         assert_eq!(configured, [v4], "the server's gate is its --pod-cidr");
 
         let node: Arc<std::sync::Mutex<Option<Vec<Cidr>>>> = Arc::default();
+        // F-255: `read` returns the current podCIDRs first (and after a
+        // failed read), then only once they changed (NodeCidrsWatch).
         let read: NodeCidrsRead = {
             let node = Arc::clone(&node);
+            let last: Arc<std::sync::Mutex<Option<Vec<Cidr>>>> = Arc::default();
             Arc::new(move || {
-                let cidrs = node.lock().ok().and_then(|c| c.clone());
-                Box::pin(std::future::ready(cidrs))
+                let (node, last) = (Arc::clone(&node), Arc::clone(&last));
+                Box::pin(async move {
+                    loop {
+                        let now = node.lock().ok().and_then(|c| c.clone());
+                        if let Ok(mut prev) = last.lock() {
+                            if prev.is_none() || *prev != now {
+                                prev.clone_from(&now);
+                                return now;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
             })
         };
         // The first sync (awaited by start_netpol) applied IPv4 only.
