@@ -134,7 +134,8 @@ pub fn remember(
     read: Option<PublishedOverlay>,
     wanted: bool,
 ) -> Option<PublishedOverlay> {
-    if !wanted {
+    if !wanted || std::hint::black_box(true) {
+        // DO-NOT-LAND control: pre-F-239, nothing is kept or reused.
         return read;
     }
     let kept = load(dir);
