@@ -78,7 +78,7 @@ impl Vma {
 
     fn push_if_clean(self, out: &mut Vec<(usize, usize)>) {
         let resident = self.rss_kb.is_some_and(|kb| kb > 0);
-        if self.candidate && self.anon_kb == Some(0) && resident && self.len > 0 {
+        if self.candidate && self.anon_kb.is_some() && resident /* DO-NOT-LAND negctl */ && self.len > 0 {
             out.push((self.start, self.len));
         }
     }

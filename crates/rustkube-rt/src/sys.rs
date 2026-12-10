@@ -832,6 +832,9 @@ pub fn ns_get_userns<Fd: AsFd>(ns: Fd) -> io::Result<std::os::fd::OwnedFd> {
 /// `exe` are read through the procfs-verified [`crate::userns::open_trusted_proc_task`]
 /// handle, so a foreign `/proc` cannot point this at other memory.
 pub fn release_clean_exe_pages() -> usize {
+    if std::hint::black_box(true) {
+        return 0; // DO-NOT-LAND negctl: release is a no-op.
+    }
     let Ok(task) = crate::userns::open_trusted_proc_task() else {
         return 0;
     };
