@@ -32,7 +32,7 @@ use rk_api_core::Endpoints;
 use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_controller_manager::Kube;
 
-use super::{HostRoute, NodeNetworkConfig, Onlink, PeerNode, RTPROT_RUSTKUBE, on_link};
+use super::{Applied, HostRoute, NodeNetworkConfig, Onlink, PeerNode, RTPROT_RUSTKUBE, on_link};
 use crate::pod_overlay::{self, ANNOTATION_VXLAN_VTEPS, OverlayPeer, VtepRecord, parse_vteps};
 
 /// One API server address `default/kubernetes` publishes.
@@ -139,6 +139,15 @@ pub fn plan_api_servers(
         ));
     }
     plan
+}
+
+/// The VTEP record a route-only API server advertises after pass `a`
+/// ([`pod_overlay::VtepAdvert`]): only when its device came up AND its
+/// overlay entries and pod routes were installed without an error.
+#[must_use]
+pub(super) fn advert_record(cfg: &NodeNetworkConfig, a: &Applied) -> Option<VtepRecord> {
+    (cfg.node_name.is_empty() && cfg.backend.uses_overlay() && a.overlay_ready)
+        .then(|| VtepRecord::of(&cfg.vxlan))
 }
 
 /// Reads [`published_api_servers`] for a node with a Node on an overlay
