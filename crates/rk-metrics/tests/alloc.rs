@@ -442,3 +442,22 @@ fn thread_isolation_ignores_concurrent_thread_allocations() {
     handle.join().expect("background allocator thread");
     assert!(bg_allocs.load(Ordering::Relaxed) >= 32);
 }
+
+/// F-196: a long-running API server keeps recording new
+/// `apiserver_request_total` / `apiserver_request_duration_seconds` series past
+/// 512 distinct label tuples (upstream has no cap). The old 512/256 caps
+/// silently dropped every later tuple; only
+/// `rustkube_metrics_cardinality_dropped_total` showed it.
+#[test]
+fn f196_apiserver_records_request_series_past_512() {
+    let m = ApiserverMetrics::new();
+    let resources: Vec<String> = (0..600).map(|i| format!("f196-res-{i}")).collect();
+    for r in &resources {
+        let labels = ApiRequestLabels::new(ApiVerb::Get, "", "v1", r, RequestScope::Resource);
+        m.record_request(labels, HttpCode::Ok, Duration::from_millis(1));
+    }
+    assert_eq!(m.request_total.len(), 600, "series 513+ must be recorded");
+    assert_eq!(m.request_total.dropped_count(), 0);
+    assert_eq!(m.request_duration_seconds.len(), 600);
+    assert_eq!(m.request_duration_seconds.dropped_count(), 0);
+}
