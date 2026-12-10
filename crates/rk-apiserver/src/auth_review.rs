@@ -1289,6 +1289,17 @@ pub(crate) mod tests {
         }
     }
 
+    /// F-251: counts [`crate::auth::InternalWriteAudit::legacy_stamp_abandoned`].
+    struct AbandonCount(Arc<core::sync::atomic::AtomicUsize>);
+
+    impl crate::auth::InternalWriteAudit for AbandonCount {
+        fn record(&self, _write: crate::auth::InternalWrite) {}
+
+        fn legacy_stamp_abandoned(&self, _namespace: &str, _name: &str) {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// F-251 (rc7 Astra RC7-10): the last-used stamp may change its label
     /// and nothing else. A mutating admission change makes it abandon the
     /// write uncommitted (the Secret keeps its resourceVersion, gets neither
@@ -1302,11 +1313,13 @@ pub(crate) mod tests {
 
         let mutate = Arc::new(core::sync::atomic::AtomicBool::new(true));
         let seen = Arc::new(core::sync::atomic::AtomicUsize::new(0));
-        let pipe =
-            ApiPipeline::new(MvccCacher::new()).with_admission_plugin(Arc::new(SecretMutator {
+        let abandoned = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let pipe = ApiPipeline::new(MvccCacher::new())
+            .with_admission_plugin(Arc::new(SecretMutator {
                 mutate: Arc::clone(&mutate),
                 seen: Arc::clone(&seen),
-            }));
+            }))
+            .with_internal_write_audit(Arc::new(AbandonCount(Arc::clone(&abandoned))));
         let admin = Identity::new("admin").with_group("system:masters");
         let opts = WriteOpts::new(&admin, false);
         Box::pin(pipe.create::<Namespace>(
@@ -1349,6 +1362,11 @@ pub(crate) mod tests {
             "abandoned, not an error: {stamped:?}"
         );
         assert_eq!(seen.load(core::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            abandoned.load(core::sync::atomic::Ordering::SeqCst),
+            1,
+            "reported to the operator"
+        );
         let live = pipe.lookup::<Secret>("demo", "tok").await.unwrap().unwrap();
         assert_eq!(
             live.metadata.resource_version, s.metadata.resource_version,
@@ -1362,6 +1380,11 @@ pub(crate) mod tests {
             .await;
         assert!(matches!(again, Ok(false)), "{again:?}");
         assert_eq!(seen.load(core::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            abandoned.load(core::sync::atomic::Ordering::SeqCst),
+            1,
+            "once per Secret per backoff"
+        );
         // Admission that changes nothing: the stamp (its label only) lands.
         mutate.store(false, core::sync::atomic::Ordering::SeqCst);
         let later = t0 + LEGACY_STAMP_BACKOFF + Duration::from_secs(1);

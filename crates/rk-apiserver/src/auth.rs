@@ -268,6 +268,15 @@ pub struct InternalWrite {
 pub trait InternalWriteAudit: Send + Sync {
     /// Records one finished or abandoned internal write.
     fn record(&self, write: InternalWrite);
+
+    /// F-251: mutating admission changed the legacy-token last-used stamp of
+    /// Secret `namespace/name`, which was abandoned uncommitted (the label
+    /// does not advance while admission keeps changing the Secret). Called
+    /// at most once per Secret per [`LEGACY_STAMP_BACKOFF`]; the server logs
+    /// it as a WARN.
+    fn legacy_stamp_abandoned(&self, namespace: &str, name: &str) {
+        let _unused = (namespace, name);
+    }
 }
 
 /// Records its [`InternalWrite`] exactly once: with the answer passed to
@@ -833,7 +842,11 @@ impl<S: KvStore> ApiPipeline<S> {
                 record.finish(e.code(), e.to_string());
                 if e.is_admission_changed_exact_write() {
                     // Abandoned, nothing committed: the attempt stays armed
-                    // (no retry per request through the same admission).
+                    // (no retry per request through the same admission), so
+                    // this is reported once per Secret per backoff.
+                    if let Some(a) = self.internal_write_audit.as_deref() {
+                        a.legacy_stamp_abandoned(&secret.namespace, &secret.name);
+                    }
                     return Ok(false);
                 }
                 if e.code() == 409 || e.code() == 404 {
