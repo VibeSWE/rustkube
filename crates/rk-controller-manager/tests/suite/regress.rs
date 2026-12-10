@@ -3,7 +3,8 @@
 //! pure-logic findings (P2-2, P2-3, P2-4, P2-6, P2-7, P2-9, P2-10) are also
 //! covered by unit tests next to the code.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rk_api_apps::{Deployment, DeploymentStrategy, ReplicaSet};
@@ -756,6 +757,10 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
     let d = server.get::<Deployment>("uidp", "hist").unwrap();
     let old_rs = rs_of(&server, &d)[0].metadata.name.clone();
     let foreign_rs = old_rs.clone();
+    // Set at the END of the hook, once the foreign RS has replaced the old
+    // one (setting it first let the check run inside the delete/create gap).
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_in_hook = Arc::clone(&swapped);
     server.on_write("apps", "replicasets", &old_rs, move |s| {
         s.delete_now::<ReplicaSet>("uidp", &foreign_rs);
         let mut rs = ReplicaSet {
@@ -766,6 +771,7 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
         rs.spec.selector = selector("foreign");
         rs.spec.template = template("foreign", "x");
         s.create_now(rs);
+        swapped_in_hook.store(true, Ordering::SeqCst);
     });
     let mut d2 = d.clone();
     d2.spec.template = template("hist", "v2");
@@ -773,6 +779,18 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
     eventually(&server, "uidp", "v2 rolled out", || {
         deployment_done(&server, "uidp", "hist", 1, "v2")
     })
+    .await;
+    // F-202: "v2 rolled out" holds once the old RS is scaled to 0, BEFORE
+    // history cleanup deletes it; checking survival from then raced the
+    // cleanup (the old, still-owned RS failed the check at once). Wait until
+    // the first write to the old RS has fired the hook and the foreign RS is
+    // in place; any later stale DELETE carries the old UID and must miss it.
+    eventually(
+        &server,
+        "uidp",
+        "history cleanup reached the old ReplicaSet",
+        || swapped.load(Ordering::SeqCst),
+    )
     .await;
     consistently(
         "recreated same-name ReplicaSet survives cleanup",
