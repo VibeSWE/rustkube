@@ -39,7 +39,11 @@
 //!   as overflowed ([`PEERS_OVERFLOW`]: `<voter ip>=*`), and a worker keeps
 //!   pod -> API traffic to it on the underlay, since its return path
 //!   cannot be confirmed. A worker that predates the marker reads it as a
-//!   malformed list, that is an empty one: the same underlay.
+//!   malformed list, that is an empty one: the same underlay. Residual: the
+//!   value [`PEERS_OVERFLOW`] alone (not even every voter's marker fits,
+//!   which takes thousands of voters) has no `<ip>=` item, so a worker
+//!   built between F-248 and F-258 reads it as no list (record-only trust,
+//!   as before F-248); a current worker keeps every voter on the underlay.
 //!
 //! Ordering: the voter's node network changes nothing on the host (device
 //! create / recreate / teardown) before its reconciler has published once
