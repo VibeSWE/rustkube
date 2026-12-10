@@ -824,6 +824,8 @@ where
         }
         external
     });
+    // The local node's source is installed at once; the background task
+    // (`spawn_metrics_node_sources`) adds every other Node's kubelet (F-173).
     if let Some(api) = &metrics_api {
         if !disable_agent {
             api.set_sources(vec![local_node_metrics_source(&config, &pipeline)]);
@@ -1255,6 +1257,15 @@ where
         Some(admission_ready_tx),
         bg_shutdown.signal(),
     )));
+    // Built here, not held from the early install above: nothing new lives
+    // across the start future's awaits (`large_futures`).
+    bg_tasks.extend(spawn_metrics_node_sources(
+        metrics_api.as_ref(),
+        &pipeline,
+        (!disable_agent).then(|| local_node_metrics_source(&config, &pipeline)),
+        &pki,
+        bg_shutdown.signal(),
+    ));
     let node_graph_sig = bg_shutdown.signal();
     let node_graph_store = store.clone();
     bg_tasks.push(tokio::spawn(async move {
@@ -2552,6 +2563,14 @@ async fn start_ha_control_plane(
     }
     bg_tasks.extend(crate::mvcc_stats::spawn_if_enabled(
         &store,
+        bg_shutdown.signal(),
+    ));
+    // HA voters run no kubelet: every Node is a remote source (F-173).
+    bg_tasks.extend(spawn_metrics_node_sources(
+        metrics_api.as_ref(),
+        &pipeline,
+        None,
+        &pki,
         bg_shutdown.signal(),
     ));
     if config.enable_aggregation {
@@ -3944,6 +3963,38 @@ fn record_storage_commit(
     rk_metrics::global()
         .etcd()
         .observe_request(op, gr.group, gr.resource, latency);
+}
+
+/// F-173: keeps the built-in `metrics.k8s.io` covering every Node
+/// ([`crate::node_metrics::remote`]); `local` is this server's own node,
+/// `None` on an HA voter. Without the API, or when the kubelet scrape
+/// client cannot be built (logged), only `local` is served.
+fn spawn_metrics_node_sources<S: KvStore + 'static>(
+    api: Option<&Arc<rk_metrics_api::MetricsApi>>,
+    pipeline: &Arc<ApiPipeline<S>>,
+    local: Option<Arc<dyn rk_metrics_api::MetricsSource>>,
+    pki: &ClusterPki,
+    signal: ShutdownSignal,
+) -> Option<JoinHandle<()>> {
+    use crate::node_metrics::remote::{kubelet_scrape_tls, spawn_node_sources};
+    let api = api?;
+    match kubelet_scrape_tls(pki) {
+        Ok(tls) => Some(spawn_node_sources(
+            Arc::clone(api),
+            Arc::downgrade(pipeline),
+            local,
+            tls,
+            signal,
+        )),
+        Err(e) => {
+            log::warn(
+                "metrics-api",
+                "remote nodes disabled",
+                format!("kubelet scrape client: {e}; serving the local node only"),
+            );
+            None
+        }
+    }
 }
 
 /// The local node's `metrics.k8s.io` source: cgroup v2 usage under

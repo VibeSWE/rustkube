@@ -8,9 +8,12 @@
 //! (with `labelSelector` / `fieldSelector`) run the regular HTTPS path:
 //! authentication, RBAC on `metrics.k8s.io` `nodes` / `pods`, APF, audit.
 //!
-//! The engine has one source, the local node ([`LocalNodeSource`]). Each
-//! scrape lists this node's pods straight from the pipeline (a read, never a
-//! write) and renders a kubelet `/metrics/resource` exposition from it:
+//! Every other Node is scraped at its kubelet's `/metrics/resource` over
+//! mTLS like upstream metrics-server ([`cluster`] plans, [`remote`] keeps
+//! the sources current; F-173). The local node ([`LocalNodeSource`]) is
+//! read in process: each scrape lists this node's pods straight from the
+//! pipeline (a read, never a write) and renders a kubelet
+//! `/metrics/resource` exposition from it:
 //!
 //! * **Node**: cgroup v2 root `cpu.stat` `usage_usec` and the root
 //!   working set (`rk-kubelet-streaming`'s [`CgroupV2StatsSource`], the same
@@ -51,6 +54,7 @@
 //! and pods directory — what the OpenTelemetry `kubeletstats` receiver reads.
 
 pub mod cluster;
+pub mod remote;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
