@@ -342,7 +342,7 @@ where
                 // The reviewed token's authentication is isolated from this
                 // (the reviewer's) request: its warnings and audit
                 // annotations are discarded (F-231).
-                let mut out = crate::auth::review_isolated(async {
+                let mut out = Box::pin(crate::auth::review_isolated(async {
                     match self.token_reviewer() {
                         TokenReviewer::Live(reviewer) => {
                             if let Some(fut) = reviewer.review_token(&review) {
@@ -356,7 +356,7 @@ where
                             Err(ApiError::unavailable("token reviewer is unavailable"))
                         }
                     }
-                })
+                }))
                 .await?;
                 out.type_meta = tm;
                 with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warnings)
