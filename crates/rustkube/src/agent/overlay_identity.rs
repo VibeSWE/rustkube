@@ -22,6 +22,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use rustkube_server_single::node_config::PublishedOverlay;
+
+use super::AgentConfig;
 use rustkube_server_single::pod_overlay::{self, PodNetworkBackend};
 
 /// File name in the agent data dir.
@@ -123,51 +125,89 @@ pub fn save(dir: &Path, p: &PublishedOverlay) -> Result<(), String> {
         .map_err(|e| format!("fsync {}: {e}", dir.display()))
 }
 
+/// What [`remember`] hands this start.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Remembered {
+    /// The published identity to apply (`None`: none known).
+    pub identity: Option<PublishedOverlay>,
+    /// It is the one adopted before (the control plane's is unknown this
+    /// start), never enforced against the flags ([`apply`]).
+    pub cached: bool,
+}
+
 /// What a start uses as the published identity: the one read now
-/// (`read`, kept in `dir` when it differs from the kept one), else, when
-/// the identity is needed (`wanted`) but unknown, the one adopted before
-/// (with a warning). A failed write only warns: this start still uses
-/// what it read.
+/// (`read`, kept in `dir` when it differs from the kept one, with a warning
+/// when one was kept), else, when the identity is needed (`wanted`) but
+/// unknown (a failed read, or an object without usable keys), the one
+/// adopted before (with a warning). A failed write only warns: this start
+/// still uses what it read.
 #[must_use]
-pub fn remember(
-    dir: &Path,
-    read: Option<PublishedOverlay>,
-    wanted: bool,
-) -> Option<PublishedOverlay> {
+pub fn remember(dir: &Path, read: Option<PublishedOverlay>, wanted: bool) -> Remembered {
+    let fresh = |identity| Remembered {
+        identity,
+        cached: false,
+    };
     if !wanted {
-        return read;
+        return fresh(read);
     }
     let kept = load(dir);
-    match read {
-        Some(p) => {
-            let saved = if kept == Some(p) {
-                Ok(())
-            } else {
-                save(dir, &p)
-            };
-            if let Err(e) = saved {
-                rustkube_server_single::log::warn(
-                    "agent",
-                    "pod_overlay_identity_not_saved",
-                    rustkube_server_single::log::quote_value(&e),
-                );
-            }
-            Some(p)
+    let Some(p) = read else {
+        if let Some(k) = kept {
+            rustkube_server_single::log::warn(
+                "agent",
+                "pod_overlay_identity_reused",
+                format!(
+                    "the control plane's pod network identity is unknown this start: using the \
+                     one adopted before (backend={} vxlan_vni={} vxlan_port={}), not enforced \
+                     against this node's flags",
+                    k.backend, k.vni, k.port
+                ),
+            );
         }
-        None => {
-            if let Some(k) = kept {
-                rustkube_server_single::log::warn(
-                    "agent",
-                    "pod_overlay_identity_reused",
-                    format!(
-                        "the control plane's pod network identity is unknown this start: using \
-                         the one adopted before (backend={} vxlan_vni={} vxlan_port={})",
-                        k.backend, k.vni, k.port
-                    ),
-                );
-            }
-            kept
-        }
+        return Remembered {
+            identity: kept,
+            cached: kept.is_some(),
+        };
+    };
+    if kept == Some(p) {
+        return fresh(read);
+    }
+    if let Some(k) = kept {
+        rustkube_server_single::log::warn(
+            "agent",
+            "pod_overlay_identity_changed",
+            format!(
+                "the control plane's pod network identity changed from backend={} vxlan_vni={} \
+                 vxlan_port={} to backend={} vxlan_vni={} vxlan_port={}: nodes still on the old \
+                 VNI / port lose the overlay to this one until they restart",
+                k.backend, k.vni, k.port, p.backend, p.vni, p.port
+            ),
+        );
+    }
+    if let Err(e) = save(dir, &p) {
+        rustkube_server_single::log::warn(
+            "agent",
+            "pod_overlay_identity_not_saved",
+            rustkube_server_single::log::quote_value(&e),
+        );
+    }
+    fresh(read)
+}
+
+/// [`super::cluster_settings::apply_overlay`] of `r`. A reused identity
+/// ([`Remembered::cached`]) never refuses the start: a `--vxlan-vni` /
+/// `--vxlan-port` that differs from it (the cluster was moved to new
+/// values while this start could not read them) is kept with a warning.
+///
+/// # Errors
+/// A freshly published overlay identity that this node's flags contradict.
+pub fn apply(cfg: &mut AgentConfig, r: Remembered) -> Result<Option<String>, String> {
+    match super::cluster_settings::apply_overlay(cfg, r.identity) {
+        Err(e) if r.cached => Ok(Some(format!(
+            "{e} [this is the identity adopted before, the control plane's being unknown this \
+             start: not enforced, flags kept]"
+        ))),
+        other => other,
     }
 }
 
@@ -200,31 +240,77 @@ mod tests {
         }
     }
 
+    fn r(identity: Option<PublishedOverlay>, cached: bool) -> Remembered {
+        Remembered { identity, cached }
+    }
+
     /// F-239: adopted once, the identity survives a start that cannot read
     /// it; a changed one replaces it; a corrupt file is ignored.
     #[test]
     fn an_adopted_identity_is_reused_when_a_later_start_cannot_read_it() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        assert_eq!(remember(dir, None, true), None, "first start: nothing kept");
-        assert_eq!(remember(dir, Some(P), true), Some(P));
+        assert_eq!(remember(dir, None, true), r(None, false), "first start");
+        assert_eq!(remember(dir, Some(P), true), r(Some(P), false));
         assert_eq!(load(dir), Some(P));
         assert_eq!(
             remember(dir, None, true),
-            Some(P),
-            "unknown: the adopted one"
+            r(Some(P), true),
+            "unknown: reused"
         );
-        assert_eq!(remember(dir, None, false), None, "not needed: never");
+        assert_eq!(remember(dir, None, false), r(None, false), "not needed");
         let q = PublishedOverlay { vni: 7, ..P };
-        assert_eq!(remember(dir, Some(q), true), Some(q));
+        assert_eq!(remember(dir, Some(q), true), r(Some(q), false), "changed");
         assert_eq!(load(dir), Some(q));
         assert!(!dir.join(format!(".{FILE}.rk-tmp")).exists());
         std::fs::write(path(dir), "backend=vxlan\nvni=").unwrap();
         assert_eq!(load(dir), None);
-        assert_eq!(remember(dir, None, true), None, "corrupt: ignored");
+        assert_eq!(
+            remember(dir, None, true),
+            r(None, false),
+            "corrupt: ignored"
+        );
         // A stale temp file from a crash never blocks the next save.
         std::fs::write(dir.join(format!(".{FILE}.rk-tmp")), "junk").unwrap();
         save(dir, &P).unwrap();
         assert_eq!(load(dir), Some(P));
+    }
+
+    /// audit2: a reused identity never refuses the start; a fresh one
+    /// still does.
+    #[test]
+    fn a_reused_identity_never_refuses_explicit_flags() {
+        use crate::agent::{AgentCommand, parse_args};
+        let args: Vec<String> = [
+            "--server",
+            "https://10.0.0.1:6443",
+            "--ca-cert",
+            "/ca.crt",
+            "--bootstrap-token",
+            "abcdef.0123456789abcdef",
+            "--node-name",
+            "w1",
+            "--node-ip",
+            "10.0.0.2",
+            "--vxlan-vni",
+            "9",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let cfg = || match parse_args(&args) {
+            Ok(AgentCommand::Run(cfg)) => *cfg,
+            other => panic!("{other:?}"),
+        };
+        let mut fresh = cfg();
+        let e = apply(&mut fresh, r(Some(P), false)).expect_err("fresh: refused");
+        assert!(e.contains("--vxlan-vni 9"), "{e}");
+        let mut reused = cfg();
+        let w = apply(&mut reused, r(Some(P), true))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("no warning"));
+        assert!(w.contains("not enforced, flags kept"), "{w}");
+        assert_eq!(reused.pod_overlay.vxlan.vni, 9);
+        assert_eq!(reused.pod_overlay.backend, PodNetworkBackend::Vxlan);
     }
 }

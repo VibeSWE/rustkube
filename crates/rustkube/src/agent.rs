@@ -3712,7 +3712,7 @@ async fn resolve_from_server(
     // F-239: kept across starts; reused when this start cannot read it.
     let published = overlay_identity::remember(&cfg.data_dir, published, overlay_check);
     if managed {
-        if let Some(w) = cluster_settings::apply_overlay(cfg, published).map_err(agent_err)? {
+        if let Some(w) = overlay_identity::apply(cfg, published).map_err(agent_err)? {
             rustkube_server_single::log::warn("agent", "pod_network_backend", w);
         }
         // An explicit vxlan node refuses to start on a true UDP port clash
