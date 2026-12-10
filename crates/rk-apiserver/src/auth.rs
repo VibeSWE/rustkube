@@ -385,7 +385,8 @@ impl<S: KvStore> BoundObjectSource for ApiPipeline<S> {
             if let Some(s) = &c.secret {
                 if let Some(o) = self.lookup::<Secret>(ns, &s.name).await? {
                     // Legacy Secret-based tokens are checked against the
-                    // Secret's type, `data["token"]` and invalid-since label.
+                    // Secret's `data["token"]` and invalid-since label (the
+                    // type is recorded but, as upstream, not checked).
                     let mut r = bound_record(&o.metadata);
                     r.secret_type = Some(o.type_.clone());
                     r.secret_token = o
