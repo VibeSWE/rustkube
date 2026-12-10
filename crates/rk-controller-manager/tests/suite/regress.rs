@@ -763,6 +763,8 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
     let swapped_in_hook = Arc::clone(&swapped);
     server.on_write("apps", "replicasets", &old_rs, move |s| {
         s.delete_now::<ReplicaSet>("uidp", &foreign_rs);
+        // DO-NOT-LAND F-202 control: widen the delete/create gap in the hook.
+        std::thread::sleep(Duration::from_millis(200));
         let mut rs = ReplicaSet {
             metadata: meta("uidp", &foreign_rs),
             ..ReplicaSet::default()
