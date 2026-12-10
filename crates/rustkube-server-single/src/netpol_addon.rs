@@ -66,6 +66,18 @@ impl NetpolRuntime {
     }
 }
 
+/// Mirrors a controller's sync failures ([`follow_degraded`], F-191) and
+/// gate coverage ([`follow_gate_coverage`], F-219) into `health` until the
+/// controller exits.
+pub fn follow_netpol_health(node: &str, handle: &rk_proxy::NetpolHandle, health: &Arc<NodeHealth>) {
+    drop(follow_degraded(node, handle.degraded_watch(), health));
+    drop(follow_gate_coverage(
+        node,
+        handle.gate_coverage_watch(),
+        health,
+    ));
+}
+
 /// F-219: mirrors a controller's gate coverage
 /// ([`rk_proxy::NetpolHandle::gate_coverage_watch`]) into `health`
 /// (`NetworkPolicyDegraded`, reason `PodAddressesOutsideGate`) and logs every

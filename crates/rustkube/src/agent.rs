@@ -3812,16 +3812,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     // F-219: so do pod addresses outside the gate ranges.
     #[cfg(target_os = "linux")]
     if let Some((handle, _, _)) = &netpol {
-        drop(netpol_addon::follow_degraded(
-            &cfg.node_name,
-            handle.degraded_watch(),
-            kubelet.health(),
-        ));
-        drop(netpol_addon::follow_gate_coverage(
-            &cfg.node_name,
-            handle.gate_coverage_watch(),
-            kubelet.health(),
-        ));
+        netpol_addon::follow_netpol_health(&cfg.node_name, handle, kubelet.health());
     }
     kubelet.start().await?;
     if let Some(r) = &route {
