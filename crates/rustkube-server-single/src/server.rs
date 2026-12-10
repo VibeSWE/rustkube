@@ -1340,6 +1340,10 @@ where
         Arc::clone(&pipeline),
         bg_shutdown.signal(),
     )));
+    bg_tasks.push(tokio::spawn(run_legacy_token_tracking_controller(
+        Arc::clone(&pipeline),
+        bg_shutdown.signal(),
+    )));
     // The reserved control-plane node name is part of the controller's
     // config from its very first reconcile, so a bootstrap CSR for it is
     // Denied even if it was created before the local Node registers.
@@ -4199,6 +4203,26 @@ where
 {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
     let ctl = tokio::spawn(pipeline.run_flowcontrol_controller(stop_rx));
+    shutdown.cancelled().await;
+    stop_tx.send_replace(Some(tokio::time::Instant::now()));
+    let _joined = ctl.await;
+}
+
+/// Runs the legacy ServiceAccount token tracking controller (upstream
+/// `start-legacy-token-tracking-controller`:
+/// [`ApiPipeline::run_legacy_token_tracking`] creates
+/// `kube-system/kube-apiserver-legacy-service-account-token-tracking` when
+/// absent, retrying in the background) until `shutdown`. Startup never
+/// waits for it.
+pub(crate) async fn run_legacy_token_tracking_controller<S>(
+    pipeline: Arc<ApiPipeline<S>>,
+    mut shutdown: ShutdownSignal,
+) where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(None);
+    let ctl = tokio::spawn(pipeline.run_legacy_token_tracking(stop_rx));
     shutdown.cancelled().await;
     stop_tx.send_replace(Some(tokio::time::Instant::now()));
     let _joined = ctl.await;

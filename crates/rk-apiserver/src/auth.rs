@@ -314,7 +314,7 @@ impl Drop for InternalWriteRecord<'_> {
 }
 
 /// UTC calendar date (`YYYY-MM-DD`) of `t`.
-fn utc_date(t: std::time::SystemTime) -> String {
+pub(crate) fn utc_date(t: std::time::SystemTime) -> String {
     let mut out = Vec::with_capacity(32);
     rk_api_meta::Time::from_system_time(t).write_rfc3339(&mut out);
     out.truncate(10);

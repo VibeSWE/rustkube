@@ -68,6 +68,7 @@ pub(crate) mod hpa;
 pub mod httpcache;
 pub mod kind;
 pub mod legacy_core;
+pub mod legacy_token_tracking;
 pub mod loopback;
 pub mod metrics_api;
 pub mod node_proxy;

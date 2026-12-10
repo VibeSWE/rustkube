@@ -81,7 +81,8 @@ use crate::lease_fence::LeaseFencedClient;
 use crate::server::{
     ComponentHealthTracker, ComponentTaskGuard, ENDPOINTSLICE_WORKERS, coredns_addon_loopback,
     default_service_cidr_reconciler_loopback, kubernetes_service_endpoints_loopback,
-    run_flowcontrol, runs_standalone_endpointslice, start_core_controllers,
+    run_flowcontrol, run_legacy_token_tracking_controller, runs_standalone_endpointslice,
+    start_core_controllers,
 };
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
 use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_marker};
@@ -622,6 +623,10 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         }
     }
     tasks.spawn(run_flowcontrol(Arc::clone(&pipeline), bg_signal.clone()));
+    tasks.spawn(run_legacy_token_tracking_controller(
+        Arc::clone(&pipeline),
+        bg_signal.clone(),
+    ));
     // Every voter (not only the leader) routes worker pod CIDRs so
     // webhooks / aggregated APIs / port-forwards reach worker pods.
     if crate::node_network::route_only_peer(&config) {
