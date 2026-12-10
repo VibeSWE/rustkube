@@ -790,8 +790,9 @@ impl<E: KubeletEnv> Manager<E> {
     }
 }
 
-/// Terminates the active pods group by group (lowest priority first); each
-/// group is waited for at most its grace. Returns how many pods were asked
+/// Terminates the node's pods ([`crate::manager::shutdown_pods`]: also
+/// gated and already-terminating ones) group by group (lowest priority
+/// first); each group is waited for at most its grace. Returns how many pods were asked
 /// to terminate and how many of them finished in time.
 pub(crate) async fn drain<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
@@ -799,14 +800,14 @@ pub(crate) async fn drain<E: KubeletEnv>(
     mode: LeaveMode,
 ) -> (usize, usize) {
     let mut buckets: Vec<Vec<(String, Duration)>> = vec![Vec::new(); groups.len()];
-    for p in crate::manager::active_pods(sh) {
-        let i = group_index(groups, p.pod.spec.priority.unwrap_or(0));
+    for pod in crate::manager::shutdown_pods(sh) {
+        let i = group_index(groups, pod.spec.priority.unwrap_or(0));
         let (Some(g), Some(bucket)) = (groups.get(i), buckets.get_mut(i)) else {
             continue;
         };
         // Upstream: the group's grace caps the pod's own.
-        let grace = crate::lifecycle::pod_grace(&p.pod).min(g.grace);
-        bucket.push((p.pod.metadata.uid.clone(), grace));
+        let grace = crate::lifecycle::pod_grace(&pod).min(g.grace);
+        bucket.push((pod.metadata.uid.clone(), grace));
     }
     let mut done = 0;
     for (g, bucket) in groups.iter().zip(&buckets) {

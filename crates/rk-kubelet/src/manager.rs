@@ -147,6 +147,28 @@ pub(crate) fn active_pods<E: KubeletEnv>(
         .collect()
 }
 
+/// The pods a graceful node shutdown terminates (upstream nodeshutdown
+/// `getPods` = `GetActivePods` / `filterOutInactivePods`): every worker that
+/// has not terminated, including pods still gated behind a same-name
+/// predecessor and pods whose termination is already in flight (the
+/// shutdown caps their grace); a terminal-phase pod only while it is still
+/// terminating.
+pub(crate) fn shutdown_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<Arc<PodObj>> {
+    lock(&sh.senders)
+        .iter()
+        .filter_map(|(uid, tx)| {
+            let stage = sh.registry.stage(uid)?;
+            let pod = Arc::clone(&tx.borrow().pod);
+            let terminal = crate::status::is_terminal_phase(&pod.status.phase);
+            match stage {
+                WorkerStage::Terminating => Some(pod),
+                WorkerStage::Gated | WorkerStage::Syncing if !terminal => Some(pod),
+                WorkerStage::Gated | WorkerStage::Syncing | WorkerStage::Terminated => None,
+            }
+        })
+        .collect()
+}
+
 /// Collects image references / IDs used by active pods so node-level image GC
 /// never removes an image still needed by a running or starting pod.
 fn active_image_refs<E: KubeletEnv>(

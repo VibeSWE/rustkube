@@ -974,11 +974,70 @@ impl<E: KubeletEnv> Worker<E> {
         let Some((grace, mode)) = self.sh.node_shutdown.take_kill(&self.uid) else {
             return;
         };
+        self.mark_node_shutdown(grace, mode);
+    }
+
+    /// Records a node-shutdown kill as this pod's outcome (`Failed` /
+    /// [`crate::node_shutdown::POD_REASON`], `DisruptionTarget`, kill
+    /// grace), unless it was already evicted, shut down or terminal.
+    fn mark_node_shutdown(&mut self, grace: Duration, mode: crate::node_shutdown::LeaveMode) {
+        if self.st.node_shutdown_grace.is_some() || self.st.evicted.is_some() || self.st.terminal {
+            return;
+        }
         self.st.failed = Some((
             crate::node_shutdown::POD_REASON.to_owned(),
             mode.pod_message().to_owned(),
         ));
         self.st.node_shutdown_grace = Some((grace, mode));
+    }
+
+    /// The first graceful kill of a termination that was not started by the
+    /// kubelet (deletion, restart policy, deadline), restarted when a
+    /// graceful node shutdown reaches the pod meanwhile (upstream
+    /// `podWorkers.UpdatePod` on a terminating pod: a `SyncPodKill` with a
+    /// shorter grace override restarts the kill, and its status function is
+    /// applied after termination). The pod then reports the shutdown
+    /// (`Failed` / `DisruptionTarget`), and when the shutdown's group-capped
+    /// grace ends sooner than the kill in flight, that kill is dropped and
+    /// re-issued with it (`preStop` hooks are not run again).
+    async fn kill_capped_by_node_shutdown(
+        &mut self,
+        pod: &Arc<PodObj>,
+        grace: Duration,
+        host: &str,
+    ) -> bool {
+        let sh = Arc::clone(&self.sh);
+        let wake = Arc::clone(&self.wake);
+        let mut deadline = Instant::now() + grace;
+        let mut kill = Box::pin(kill_pod(
+            &sh,
+            pod,
+            KillMode::Graceful { grace, hooks: true },
+            host,
+        ));
+        loop {
+            let notified = wake.notified();
+            if let Some((g, mode)) = sh.node_shutdown.take_kill(&self.uid) {
+                self.mark_node_shutdown(g, mode);
+                let capped = Instant::now() + g;
+                if capped < deadline {
+                    deadline = capped;
+                    kill = Box::pin(kill_pod(
+                        &sh,
+                        pod,
+                        KillMode::Graceful {
+                            grace: g,
+                            hooks: false,
+                        },
+                        host,
+                    ));
+                }
+            }
+            tokio::select! {
+                ok = &mut kill => return ok,
+                () = notified => {}
+            }
+        }
     }
 
     /// The kubelet-initiated disruption of this pod (eviction or node
@@ -1051,6 +1110,10 @@ impl<E: KubeletEnv> Worker<E> {
         // `Succeeded` / `Failed` (or been deleted) while it waited, and the
         // copy taken at spawn time is stale.
         self.refresh();
+        // A node-shutdown drain that reached this pod while it was gated
+        // (upstream: an admitted pod, killed by `killPodFunc`) terminates it
+        // as a shutdown kill, not as an admission rejection.
+        self.check_node_shutdown();
         if !self.should_terminate() {
             // Upstream `nodeshutdown` admit handler → `rejectPod`: a pod that
             // arrives while the node shuts down is reported `Failed` /
@@ -5035,6 +5098,9 @@ impl<E: KubeletEnv> Worker<E> {
                     return false;
                 }
                 self.refresh();
+                // Retried kills already use the minimal grace; a shutdown
+                // reaching the pod now only sets its outcome.
+                self.check_node_shutdown();
             }
             delay = (delay * 2).min(defaults::CLEANUP_RETRY_MAX);
         }
@@ -5065,7 +5131,13 @@ impl<E: KubeletEnv> Worker<E> {
             grace,
             hooks: first,
         };
-        if !kill_pod(&self.sh, &pod, mode, &self.probe_host()).await {
+        let host = self.probe_host();
+        let killed = if first && self.kubelet_disruption().is_none() {
+            Box::pin(self.kill_capped_by_node_shutdown(&pod, grace, &host)).await
+        } else {
+            kill_pod(&self.sh, &pod, mode, &host).await
+        };
+        if !killed {
             return false;
         }
         let rt = Arc::clone(&self.sh.deps.runtime);
