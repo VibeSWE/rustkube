@@ -1572,20 +1572,19 @@ where
     }
     // `--disable-agent` with joined workers: route their pod CIDRs.
     if crate::node_network::route_only_peer(&config) {
-        let mut net = crate::node_network::route_only_config(&config);
-        // F-209: no apiserver leases here: it publishes its own VTEP record.
-        if let Some(ip) = config.kubernetes_endpoint_ip() {
-            let advert = crate::pod_overlay::VtepAdvert::new();
+        let net = crate::node_network::route_only_config(&config);
+        // F-209: no apiserver leases here: it publishes its own VTEP record
+        // (an overlay backend only; host-gw has no advert).
+        if let (Some(ip), Some(advert)) = (net.underlay, net.advert.clone()) {
             bg_tasks.push(tokio::spawn(Box::pin(
                 crate::apiserver_leases::run_single_vtep_publisher(
                     kubernetes_service_endpoints_loopback(&store, service_alloc, &audit),
                     ip,
                     actual_addr.port(),
-                    advert.clone(),
+                    advert,
                     bg_shutdown.signal(),
                 ),
             )));
-            net.advert = Some(advert);
         }
         bg_tasks.push(tokio::spawn(Box::pin(crate::node_network::run(
             loopback.clone(),
