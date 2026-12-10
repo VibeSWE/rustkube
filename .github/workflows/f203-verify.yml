@@ -53,7 +53,7 @@ jobs:
       - name: Landing fix - fmt + clippy
         run: |
           set -euo pipefail
-          git checkout -q a24464fa7
+          git checkout -q cc527f20c
           cargo fmt -p rustkube-server-single -- --check
           cargo clippy --locked -p rustkube-server-single --no-deps --all-targets -- -D warnings
       - name: Landing fix - the test 20x and the conformance_controllers module
