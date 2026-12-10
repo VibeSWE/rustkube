@@ -152,9 +152,25 @@ pub(super) fn ensure_overlay(
         });
         return None;
     };
-    let dev = pod_overlay::ensure_device(&cfg.vxlan, local, routes);
+    record_device(
+        out,
+        pod_overlay::ensure_device(&cfg.vxlan, local, routes),
+        local,
+    )
+}
+
+/// Records one [`pod_overlay::ensure_device`] outcome for this node's
+/// `local` address. A device that did not come up (refused for a port clash
+/// or a foreign device, or its creation failed: no vxlan module, the
+/// InternalIP not an address of this host...) is [`Applied::overlay_failed`]:
+/// with `auto` the conflist is still written (F-197, [`super::conflist::pass_mtu`]).
+pub(super) fn record_device(
+    out: &mut Applied,
+    dev: pod_overlay::DeviceOutcome,
+    local: Ipv4Addr,
+) -> Option<Onlink> {
     out.errors.extend(dev.errors);
-    out.overlay_refused = dev.refused;
+    out.overlay_failed = dev.index.is_none();
     if dev.created {
         out.changed += 1;
     }
