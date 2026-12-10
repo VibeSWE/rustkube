@@ -1,8 +1,10 @@
 //! Cluster settings a joined worker needs and cannot know on its own,
 //! published by the control plane as `ConfigMap kube-system/`[`NAME`]
 //! (F-124): the cluster DNS Service IP (`--cluster-dns`), the cluster domain
-//! (`--cluster-domain`), and the pod network with its per-Node block size
-//! (`--pod-cidr`, `--node-cidr-mask-size`).
+//! (`--cluster-domain`), the pod network with its per-Node block size
+//! (`--pod-cidr`, `--node-cidr-mask-size`), and how that network reaches
+//! other Nodes ([`PublishedOverlay`]: `--pod-network-backend`,
+//! `--vxlan-vni`, `--vxlan-port`; absent from an older server's object).
 //!
 //! `rustkube agent` reads it with its node credentials after enrollment
 //! (the agent-join authorizer grants every `system:node:*` exactly `get` on
@@ -32,6 +34,7 @@ use rk_controller_manager::Kube;
 use crate::bootstrap::create_if_absent;
 use crate::config::{Ipv4Cidr, ServerConfig};
 use crate::error::{ErrorCode, ServerError, err_bootstrap};
+use crate::pod_overlay::{PodNetworkBackend, parse_port, parse_vni};
 
 /// Namespace of [`NAME`].
 pub const NAMESPACE: &str = "kube-system";
@@ -45,6 +48,12 @@ pub const KEY_CLUSTER_DOMAIN: &str = "clusterDomain";
 pub const KEY_CLUSTER_CIDR: &str = "clusterCIDR";
 /// Key: the prefix length of each Node's pod CIDR block.
 pub const KEY_NODE_CIDR_MASK_SIZE: &str = "nodeCIDRMaskSize";
+/// Key: the pod network backend (`--pod-network-backend`).
+pub const KEY_POD_NETWORK_BACKEND: &str = "podNetworkBackend";
+/// Key: the VXLAN network identifier (`--vxlan-vni`).
+pub const KEY_VXLAN_VNI: &str = "vxlanVNI";
+/// Key: the VXLAN UDP port (`--vxlan-port`).
+pub const KEY_VXLAN_PORT: &str = "vxlanPort";
 /// Label stamped on the published object.
 pub const LABEL: (&str, &str) = ("rustkube.io/addon", "node-config");
 
@@ -59,6 +68,23 @@ pub struct NodeClusterConfig {
     pub cluster_cidr: Ipv4Cidr,
     /// Prefix length of each Node's block of [`Self::cluster_cidr`].
     pub node_cidr_mask_size: u8,
+    /// How the pod network reaches other Nodes (`None`: an older server
+    /// that does not publish it).
+    pub overlay: Option<PublishedOverlay>,
+}
+
+/// The cluster-wide pod network backend and VXLAN identity: a worker takes
+/// any of them it was not given, and refuses to start with a different
+/// VNI or UDP port (VXLAN packets between them would be dropped). The
+/// device name stays per node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublishedOverlay {
+    /// `--pod-network-backend`.
+    pub backend: PodNetworkBackend,
+    /// `--vxlan-vni`.
+    pub vni: u32,
+    /// `--vxlan-port`.
+    pub port: u16,
 }
 
 impl NodeClusterConfig {
@@ -75,13 +101,18 @@ impl NodeClusterConfig {
                 .unwrap_or_else(|| cfg.cluster_domain.clone()),
             cluster_cidr: cfg.pod_cidr,
             node_cidr_mask_size: policy.mask,
+            overlay: Some(PublishedOverlay {
+                backend: cfg.pod_overlay.backend,
+                vni: cfg.pod_overlay.vxlan.vni,
+                port: cfg.pod_overlay.vxlan.port,
+            }),
         })
     }
 
     /// The ConfigMap `data`.
     #[must_use]
     pub fn to_data(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([
+        let mut data = BTreeMap::from([
             (KEY_CLUSTER_DNS.to_owned(), self.cluster_dns.to_string()),
             (KEY_CLUSTER_DOMAIN.to_owned(), self.cluster_domain.clone()),
             (KEY_CLUSTER_CIDR.to_owned(), self.cluster_cidr.to_string()),
@@ -89,10 +120,19 @@ impl NodeClusterConfig {
                 KEY_NODE_CIDR_MASK_SIZE.to_owned(),
                 self.node_cidr_mask_size.to_string(),
             ),
-        ])
+        ]);
+        if let Some(o) = self.overlay {
+            data.extend([
+                (KEY_POD_NETWORK_BACKEND.to_owned(), o.backend.to_string()),
+                (KEY_VXLAN_VNI.to_owned(), o.vni.to_string()),
+                (KEY_VXLAN_PORT.to_owned(), o.port.to_string()),
+            ]);
+        }
+        data
     }
 
-    /// Parses the ConfigMap `data` (every key required, each validated).
+    /// Parses the ConfigMap `data` (every key required, each validated; the
+    /// overlay keys all or none).
     ///
     /// # Errors
     /// A message naming the missing or invalid key.
@@ -129,6 +169,7 @@ impl NodeClusterConfig {
             cluster_domain: domain,
             cluster_cidr,
             node_cidr_mask_size,
+            overlay: overlay_from_data(data)?,
         })
     }
 
@@ -148,6 +189,25 @@ impl NodeClusterConfig {
         cm.metadata.labels = Some(BTreeMap::from([(LABEL.0.to_owned(), LABEL.1.to_owned())]));
         cm.data = Some(self.to_data());
         Kube::new(cm)
+    }
+}
+
+/// The overlay keys of `data`: all three or none (an older server).
+fn overlay_from_data(data: &BTreeMap<String, String>) -> Result<Option<PublishedOverlay>, String> {
+    let keys = [KEY_POD_NETWORK_BACKEND, KEY_VXLAN_VNI, KEY_VXLAN_PORT];
+    let vals = keys.map(|k| data.get(k).map(|v| v.trim()).filter(|v| !v.is_empty()));
+    let bad = |k: &str, e: String| format!("{NAMESPACE}/{NAME}: invalid {k}: {e}");
+    match vals {
+        [None, None, None] => Ok(None),
+        [Some(b), Some(v), Some(p)] => Ok(Some(PublishedOverlay {
+            backend: b.parse().map_err(|e| bad(KEY_POD_NETWORK_BACKEND, e))?,
+            vni: parse_vni(v).map_err(|e| bad(KEY_VXLAN_VNI, e))?,
+            port: parse_port(p).map_err(|e| bad(KEY_VXLAN_PORT, e))?,
+        })),
+        _ => Err(format!(
+            "{NAMESPACE}/{NAME}: {KEY_POD_NETWORK_BACKEND}, {KEY_VXLAN_VNI} and {KEY_VXLAN_PORT} \
+             come together (some are missing)"
+        )),
     }
 }
 
@@ -299,6 +359,15 @@ mod tests {
         assert_eq!(c.cluster_domain, "cluster.local");
         assert_eq!(c.cluster_cidr.to_string(), "10.244.0.0/16");
         assert_eq!(c.node_cidr_mask_size, 24);
+        assert_eq!(
+            c.overlay,
+            Some(PublishedOverlay {
+                backend: PodNetworkBackend::HostGw,
+                vni: 1,
+                port: 8472
+            }),
+            "the defaults are published too"
+        );
         assert_eq!(NodeClusterConfig::from_data(&c.to_data()), Ok(c.clone()));
 
         cfg.cluster_dns = Some("10.43.0.53".parse().unwrap_or_else(|e| panic!("{e}")));
@@ -349,6 +418,53 @@ mod tests {
             let mut d = good.clone();
             d.insert(key.to_owned(), v.to_owned());
             assert!(NodeClusterConfig::from_data(&d).is_err(), "{key}={v:?}");
+        }
+    }
+
+    #[test]
+    fn the_overlay_keys_round_trip_and_come_all_or_none() {
+        let mut cfg = ServerConfig::new("/x");
+        cfg.pod_overlay.backend = PodNetworkBackend::Vxlan;
+        cfg.pod_overlay.vxlan.vni = 4096;
+        cfg.pod_overlay.vxlan.port = 4789;
+        "rk.vx".clone_into(&mut cfg.pod_overlay.vxlan.device);
+        let c = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
+        let data = c.to_data();
+        assert_eq!(
+            data.get(KEY_POD_NETWORK_BACKEND).map(String::as_str),
+            Some("vxlan")
+        );
+        assert_eq!(data.get(KEY_VXLAN_VNI).map(String::as_str), Some("4096"));
+        assert_eq!(data.get(KEY_VXLAN_PORT).map(String::as_str), Some("4789"));
+        assert!(
+            !data.values().any(|v| v == "rk.vx"),
+            "the device name stays per node"
+        );
+        assert_eq!(NodeClusterConfig::from_data(&data), Ok(c.clone()));
+        // An older server's object: no overlay keys, still valid.
+        let mut old = data.clone();
+        for k in [KEY_POD_NETWORK_BACKEND, KEY_VXLAN_VNI, KEY_VXLAN_PORT] {
+            old.remove(k);
+        }
+        let parsed = NodeClusterConfig::from_data(&old).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(parsed.overlay, None);
+        assert_eq!(parsed.cluster_cidr, c.cluster_cidr);
+        // Some but not all: refused.
+        let mut partial = data.clone();
+        partial.remove(KEY_VXLAN_PORT);
+        let e = NodeClusterConfig::from_data(&partial).expect_err("partial");
+        assert!(e.contains("come together"), "{e}");
+        for (key, v) in [
+            (KEY_POD_NETWORK_BACKEND, "flannel"),
+            (KEY_VXLAN_VNI, "0"),
+            (KEY_VXLAN_VNI, "16777216"),
+            (KEY_VXLAN_PORT, "0"),
+            (KEY_VXLAN_PORT, "70000"),
+        ] {
+            let mut d = data.clone();
+            d.insert(key.to_owned(), v.to_owned());
+            let e = NodeClusterConfig::from_data(&d).expect_err(key);
+            assert!(e.contains(key), "{key}={v:?}: {e}");
         }
     }
 
