@@ -935,3 +935,257 @@ async fn f223c_unlabeled_node_reports_unverified_no_holder_name_not_in() {
         );
     }
 }
+
+const ZONE: &str = "topology.kubernetes.io/zone";
+
+fn labeled_node(name: &str, labels: &[(&str, &str)]) -> Node {
+    Node {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            labels: Some(
+                labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            ),
+            ..ObjectMeta::default()
+        },
+        ..Node::default()
+    }
+}
+
+fn zone_term(zone: &str) -> NodeSelectorTerm {
+    NodeSelectorTerm {
+        match_expressions: vec![req(ZONE, "In", &[zone])],
+        ..NodeSelectorTerm::default()
+    }
+}
+
+#[test]
+fn f249_exclusion_keeps_empty_terms_and_selectors_and_deselects_only_the_holder() {
+    // F-249: an empty required term (no matchExpressions, no matchFields)
+    // and an empty required selector match no node. The exclusion must
+    // leave them so: added to an empty term it becomes an ORed branch that
+    // selects nearly every other node. Judged by the DaemonSet controller's
+    // own placement (`node_should_run`) on the patch as the API server
+    // applies it, the patched template selects exactly the original nodes
+    // minus the holder.
+    use rk_controller_manager::workloads::daemonset::node_should_run;
+    let host = "cp-host";
+    let nodes = [
+        labeled_node("cp", &[(HOSTNAME_LABEL, host), (ZONE, "a")]),
+        labeled_node("n2", &[(HOSTNAME_LABEL, "n2"), (ZONE, "a")]),
+        labeled_node("n3", &[(HOSTNAME_LABEL, "n3"), (ZONE, "b")]),
+        labeled_node("n4", &[]),
+    ];
+    let selected = |d: &DaemonSet| -> Vec<String> {
+        nodes
+            .iter()
+            .filter(|n| node_should_run(d, n).0)
+            .map(|n| n.metadata.name.clone())
+            .collect()
+    };
+    let no_terms = Affinity {
+        node_affinity: Some(Box::new(NodeAffinity {
+            required_during_scheduling_ignored_during_execution: Some(Box::new(NodeSelector {
+                node_selector_terms: None,
+            })),
+            ..NodeAffinity::default()
+        })),
+        ..Affinity::default()
+    };
+    let empty = NodeSelectorTerm::default;
+    for (label, aff) in [
+        (
+            "empty term plus a valid term",
+            required(vec![empty(), zone_term("a")]),
+        ),
+        (
+            "valid term plus an empty term",
+            required(vec![zone_term("a"), empty()]),
+        ),
+        ("only an empty term", required(vec![empty()])),
+        ("empty nodeSelectorTerms list", required(Vec::new())),
+        ("no nodeSelectorTerms", no_terms),
+        ("two required terms", two_terms()),
+    ] {
+        let orig = ds("ns", "d", vec![exists_all()], false, Some(aff), 4);
+        let doc = json_of(&orig);
+        let ex = exclusion_patches(orig.spec.template.spec.affinity.as_deref(), host, 4);
+        let patched = match &ex.patch {
+            Some(p) => ds_of(&apply(&doc, p).unwrap_or_else(|e| panic!("{label}: {e}"))),
+            None => orig.clone(),
+        };
+        let mut want = selected(&orig);
+        want.retain(|n| n != "cp");
+        assert_eq!(
+            selected(&patched),
+            want,
+            "{label}: projected set is not the original minus cp; patch {:?}",
+            ex.patch
+        );
+        // Empty terms (and an empty term list) stay exactly as they were.
+        let (before, after) = (terms_of(&orig), terms_of(&patched));
+        assert_eq!(after.len(), before.len(), "{label}: {after:?}");
+        for (b, a) in before.iter().zip(&after) {
+            if b.match_expressions.is_empty() && b.match_fields.is_empty() {
+                assert_eq!(a, b, "{label}: an empty term gained {a:?}");
+            }
+        }
+        // Whatever was patched, the exact undo restores the original.
+        if ex.patch.is_some() {
+            let undone = apply(&json_of(&patched), &ex.undo)
+                .unwrap_or_else(|e| panic!("{label}: undo: {e}"));
+            assert_eq!(ds_of(&undone), ds_of(&doc), "{label}");
+        }
+    }
+}
+
+/// F-249: runs the node controller's report over `nodes` and `sets` (each
+/// with a pod on the holder `cp`), with the Node list failing when
+/// `fail_node_list`; returns the Event message after checking the lookup
+/// only read.
+async fn f249_report(nodes: Vec<Node>, sets: Vec<DaemonSet>, fail_node_list: bool) -> String {
+    let mock = MockClient::with_format(ContentFormat::Json);
+    let admin = RequestContext::new(Identity::new("test-admin"));
+    for n in nodes {
+        mock.create_typed(&admin, &Typed(n), &CreateOptions::default())
+            .await
+            .expect("node");
+    }
+    for d in sets {
+        let p = daemon_pod(&d.metadata.namespace, &d.metadata.name, "cp");
+        mock.create_typed(&admin, &Kube::new(d), &CreateOptions::default())
+            .await
+            .expect("ds");
+        mock.create_typed(&admin, &Kube::new(p), &CreateOptions::default())
+            .await
+            .expect("pod");
+    }
+    if fail_node_list {
+        mock.inject_error(
+            "/api/v1/nodes",
+            rk_client_api::ClientError::transport("injected"),
+        );
+    }
+    let ipam = SharedIpam::new(policy());
+    ipam.with(|a| {
+        let _seen = a.observe("cp", "10.244.0.0/16");
+    });
+    assert_eq!(ipam.allocate("w1"), None);
+    let before = mock.recorded_calls().len();
+    let node_ctx = RequestContext::new(crate::authz::node_controller_identity());
+    crate::controllers::post_ipam_reports(&mock, &node_ctx, &ipam).await;
+    // Diagnostics only: reads, plus the node controller's one Event.
+    let calls = mock.recorded_calls();
+    let calls = calls.get(before..).unwrap_or_default();
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|c| !matches!(c.verb, MockVerb::Get | MockVerb::List))
+        .collect();
+    let [only] = writes.as_slice() else {
+        panic!("{writes:?}");
+    };
+    assert!(
+        only.verb == MockVerb::Create && only.path.ends_with("/events"),
+        "{only:?}"
+    );
+    let events = mock
+        .list_typed::<Kube<Event>>(
+            &admin,
+            NamespaceScope::Namespaced("default".to_owned()),
+            &ListOptions::default(),
+        )
+        .await
+        .expect("events");
+    let [ev] = events.items.as_slice() else {
+        panic!("{:?}", events.items);
+    };
+    ev.0.message.clone()
+}
+
+#[tokio::test]
+async fn f249_scan_prints_only_patches_proven_against_the_listed_nodes() {
+    // F-249: a patch is printed only when, over the listed Nodes, it
+    // deselects exactly the holder. `twin` carries cp's hostname label, so
+    // cni's `NotIn [cp-host]` would also drop twin: unproven, no patch.
+    // agent's empty term stays empty and only its zone term is patched.
+    let nodes = vec![
+        labeled_node("cp", &[(HOSTNAME_LABEL, "cp-host"), (ZONE, "a")]),
+        labeled_node("twin", &[(HOSTNAME_LABEL, "cp-host"), (ZONE, "b")]),
+        labeled_node("n3", &[(HOSTNAME_LABEL, "n3"), (ZONE, "b")]),
+    ];
+    let sets = vec![
+        ds("kube-system", "cni", vec![exists_all()], true, None, 2),
+        ds(
+            "monitoring",
+            "agent",
+            vec![exists_all()],
+            false,
+            Some(required(vec![NodeSelectorTerm::default(), zone_term("a")])),
+            7,
+        ),
+    ];
+    let msg = Box::pin(f249_report(nodes, sets, false)).await;
+    let e = expr_json("cp-host");
+    let agent_patch = format!(
+        "monitoring/agent: `kubectl patch daemonset agent -n monitoring --type=json -p \
+         '[{{\"op\":\"test\",\"path\":\"/metadata/generation\",\"value\":7}},\
+         {{\"op\":\"add\",\"path\":\"{REQ}/nodeSelectorTerms/1/matchExpressions/-\",\"value\":{e}}}]'`"
+    );
+    assert!(msg.contains(&agent_patch), "{msg}");
+    let term0 = format!("{REQ}/nodeSelectorTerms/0/matchExpressions");
+    assert!(!msg.contains(&term0), "the empty term is patched: {msg}");
+    assert!(!msg.contains("kubectl patch daemonset cni"), "{msg}");
+    let order = [
+        pos(msg.as_str(), "(3)"),
+        pos(
+            msg.as_str(),
+            "kube-system/cni: unverified (it would also change node twin), no patch printed: \
+             edit its required node affinity by hand so it selects exactly the nodes it selects \
+             now except cp",
+        ),
+        pos(msg.as_str(), &agent_patch),
+        pos(msg.as_str(), "(6)"),
+        pos(
+            msg.as_str(),
+            "kube-system/cni: undo your hand edit from (3)",
+        ),
+    ];
+    assert!(order.is_sorted(), "{order:?}: {msg}");
+}
+
+#[tokio::test]
+async fn f249_node_list_failure_prints_no_patch() {
+    // F-249: without the Node list nothing is proven, so no patch (and no
+    // undo patch) is printed; each DaemonSet says why.
+    let nodes = vec![labeled_node("cp", &[(HOSTNAME_LABEL, "cp-host")])];
+    let sets = vec![
+        ds("kube-system", "cni", vec![exists_all()], true, None, 2),
+        ds(
+            "monitoring",
+            "agent",
+            vec![exists_all()],
+            false,
+            Some(two_terms()),
+            7,
+        ),
+    ];
+    let msg = Box::pin(f249_report(nodes, sets, true)).await;
+    for name in ["cni -n kube-system", "agent -n monitoring"] {
+        assert!(
+            !msg.contains(&format!("kubectl patch daemonset {name}")),
+            "{name}: {msg}"
+        );
+    }
+    for d in ["kube-system/cni", "monitoring/agent"] {
+        assert!(
+            msg.contains(&format!("{d}: unverified (list nodes: ")),
+            "{d}: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{d}: undo your hand edit from (3)")),
+            "{d}: {msg}"
+        );
+    }
+}

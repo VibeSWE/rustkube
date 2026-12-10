@@ -46,18 +46,31 @@
 //! is guessed: a WARN names the holder and the reason, the DaemonSets are
 //! unverified and unclassified, and the steps tell the operator to label
 //! the node first (a value on no other node) or edit the affinity by hand.
+//!
+//! F-249: a required term with neither `matchExpressions` nor
+//! `matchFields`, like a required selector with no terms, matches no node
+//! (upstream `nodeaffinity`), so it is left as it is: an exclusion added to
+//! it would turn it into an ORed branch selecting nearly every other node.
+//! And no patch is printed unless proven ([`prove_exclusion`]): applied by
+//! the API server's own JSON-patch engine to the DaemonSet as read, it must
+//! leave the DaemonSet controller's placement (`node_should_run`) unchanged
+//! on every listed Node but the holder, which it must no longer select.
+//! Otherwise ([`Projection::Unproven`]) the text says why and asks for a
+//! hand edit instead.
 
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
 
 use rk_api_apps::DaemonSet;
-use rk_api_core::{Affinity, NodeSelectorRequirement, Pod, Taint, Toleration};
+use rk_api_core::{Affinity, Node, NodeSelectorRequirement, Pod, Taint, Toleration};
 use rk_client_api::{
-    GetOptions, ListOptions, NamespaceScope, RequestContext, ResourceObject, RkClient,
+    ContentFormat, EncodedBody, GetOptions, ListOptions, NamespaceScope, RequestContext,
+    ResourceObject, RkClient,
 };
 use rk_controller_manager::Kube;
 use rk_controller_manager::util::controller_ref;
 use rk_controller_manager::workloads::common::tolerates_taint;
+use rk_controller_manager::workloads::daemonset::node_should_run;
 use rk_kubelet::api::NodeObj;
 use serde_json::{Value, json};
 
@@ -105,6 +118,19 @@ pub struct ToleratingDaemonSet {
     pub host_network: bool,
     /// The opt-in nodeAffinity exclusion of the holder.
     pub exclusion: Exclusion,
+    /// F-249: whether `exclusion.patch` was proven against the listed
+    /// Nodes ([`prove_exclusions`]); an unproven patch is not printed.
+    pub projection: Projection,
+}
+
+/// F-249: whether an [`Exclusion`] patch was proven to deselect exactly
+/// the holder ([`prove_exclusion`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Projection {
+    /// Proven over every listed Node.
+    Proven,
+    /// Not proven (why); the patch is not printed.
+    Unproven(String),
 }
 
 /// What [`scan_tolerating_daemonsets`] found.
@@ -213,8 +239,84 @@ pub fn tolerating_daemonsets(
                 hostname,
                 ds.metadata.generation,
             ),
+            projection: Projection::Unproven("not checked against the node list".to_owned()),
         })
         .collect()
+}
+
+/// F-249: proves `patch` on `ds` as read: applied by the API server's
+/// JSON-patch engine, the patched template must leave the DaemonSet
+/// controller's placement ([`node_should_run`], upstream
+/// `NodeShouldRunDaemonPod`) unchanged on every node in `nodes` except
+/// `holder`, which it must no longer select. `nodes` must hold `holder`.
+///
+/// # Errors
+/// Why the projection is not proven (the patch is then not printed).
+pub fn prove_exclusion(
+    ds: &DaemonSet,
+    patch: &str,
+    holder: &str,
+    nodes: &[Node],
+) -> Result<(), String> {
+    if !nodes.iter().any(|n| n.metadata.name == holder) {
+        return Err(format!("{holder} is not in the node list"));
+    }
+    let doc = Kube::new(ds.clone())
+        .encode(ContentFormat::Json)
+        .map_err(|e| format!("encode: {e}"))?;
+    let (patched, _) = rk_apiserver::patch::apply_untyped(
+        rk_apiserver::patch::PatchKind::Json,
+        doc.as_slice(),
+        patch.as_bytes(),
+        rk_wire::FieldValidation::Strict,
+    )
+    .map_err(|e| format!("the patch does not apply: {e}"))?;
+    let patched = Kube::<DaemonSet>::decode(&EncodedBody::json(patched))
+        .map_err(|e| format!("decode: {e}"))?
+        .0;
+    for n in nodes {
+        let name = n.metadata.name.as_str();
+        let before = node_should_run(ds, n);
+        let want = if name == holder {
+            (false, false)
+        } else {
+            before
+        };
+        if node_should_run(&patched, n) != want {
+            return Err(if name == holder {
+                format!("it would leave {holder} selected")
+            } else {
+                format!("it would also change node {name}")
+            });
+        }
+    }
+    Ok(())
+}
+
+/// F-249: sets each found DaemonSet's [`Projection`] by
+/// [`prove_exclusion`] against `nodes` (`Err`: why they are not listed).
+pub fn prove_exclusions(
+    holder: &str,
+    found: &mut [ToleratingDaemonSet],
+    daemonsets: &[DaemonSet],
+    nodes: Result<&[Node], &str>,
+) {
+    for d in found {
+        let Some(patch) = d.exclusion.patch.as_deref() else {
+            continue;
+        };
+        let ds = daemonsets
+            .iter()
+            .find(|x| x.metadata.namespace == d.namespace && x.metadata.name == d.name);
+        d.projection = match (ds, nodes) {
+            (_, Err(why)) => Projection::Unproven(why.to_owned()),
+            (None, Ok(_)) => Projection::Unproven("DaemonSet not in the list".to_owned()),
+            (Some(ds), Ok(nodes)) => match prove_exclusion(ds, patch, holder, nodes) {
+                Ok(()) => Projection::Proven,
+                Err(why) => Projection::Unproven(why),
+            },
+        };
+    }
 }
 
 /// `{"key":"kubernetes.io/hostname","operator":"NotIn","values":[hostname]}`.
@@ -254,7 +356,9 @@ fn whole(path: &str, value: &Value, guard: Option<Value>) -> Exclusion {
 
 /// The exact patch adding `kubernetes.io/hostname NotIn [hostname]` to
 /// every required node-affinity term of a DaemonSet template with
-/// `affinity`, and its exact undo. The patch first `test`s
+/// `affinity`, and its exact undo. F-249: a term with neither
+/// `matchExpressions` nor `matchFields`, and a required selector with no
+/// terms, match no node and are left as they are. The patch first `test`s
 /// `metadata.generation` (when set), so one computed from a stale read is
 /// refused rather than applied to other terms.
 #[must_use]
@@ -264,8 +368,7 @@ pub fn exclusion_patches(
     generation: i64,
 ) -> Exclusion {
     let expr = exclusion_expr(hostname);
-    let term = json!({"matchExpressions": [expr.clone()]});
-    let selector = json!({"nodeSelectorTerms": [term.clone()]});
+    let selector = json!({"nodeSelectorTerms": [{"matchExpressions": [expr.clone()]}]});
     let guard =
         (generation > 0).then(|| op("test", "/metadata/generation", Some(json!(generation))));
     let Some(aff) = affinity else {
@@ -284,12 +387,11 @@ pub fn exclusion_patches(
         return whole(REQUIRED, &selector, guard);
     };
     let terms = sel.node_selector_terms.as_deref().unwrap_or_default();
-    if terms.is_empty() {
-        let path = format!("{REQUIRED}/nodeSelectorTerms");
-        return whole(&path, &json!([term]), guard);
-    }
     let (mut add, mut undo, mut present) = (Vec::new(), Vec::new(), Vec::new());
     for (i, t) in terms.iter().enumerate() {
+        if t.match_expressions.is_empty() && t.match_fields.is_empty() {
+            continue;
+        }
         let list = format!("{REQUIRED}/nodeSelectorTerms/{i}/matchExpressions");
         if let Some(k) = t
             .match_expressions
@@ -344,6 +446,21 @@ fn names<'a>(it: impl Iterator<Item = &'a ToleratingDaemonSet>) -> String {
 fn shown(found: &[ToleratingDaemonSet]) -> (&[ToleratingDaemonSet], usize) {
     let n = found.len().min(MAX_NAMED_DAEMONSETS);
     (found.get(..n).unwrap_or_default(), found.len() - n)
+}
+
+/// F-249: the patch printed for `d`: `Ok(None)` none needed, `Err(why)`
+/// unproven. An unverified scan's patches carry [`HOSTNAME_PLACEHOLDER`]
+/// and its text already says to fill in and check them.
+fn offered<'a>(
+    scan: &DaemonSetScan,
+    d: &'a ToleratingDaemonSet,
+) -> Result<Option<&'a str>, &'a str> {
+    match (d.exclusion.patch.as_deref(), &d.projection) {
+        (None, _) => Ok(None),
+        (Some(p), _) if matches!(scan, DaemonSetScan::Unverified { .. }) => Ok(Some(p)),
+        (Some(p), Projection::Proven) => Ok(Some(p)),
+        (Some(_), Projection::Unproven(why)) => Err(why),
+    }
 }
 
 fn and_more(rest: usize) -> String {
@@ -404,7 +521,9 @@ pub fn step3_guidance(holder: &str, scan: Option<&DaemonSetScan>) -> String {
          owner), exclude only this node: add {expr} ({which}) to every \
          term of its spec.template.spec.affinity.nodeAffinity.\
          requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms (they are ORed, so \
-         each needs it; existing terms and expressions stay) with `kubectl patch daemonset \
+         each needs it; a term with no matchExpressions and no matchFields, like an empty \
+         nodeSelectorTerms list, matches no node and stays as it is; existing terms and \
+         expressions stay) with `kubectl patch daemonset \
          NAME -n NS --type=json -p 'PATCH'`, PATCH holding per term I `{add_term}` (a term \
          without matchExpressions: path .../I/matchExpressions, value [the expression]) or, \
          with no affinity at all, `{patch}`; write down its exact undo patch first: per term \
@@ -472,11 +591,19 @@ pub fn step3_detected(holder: &str, scan: &DaemonSetScan) -> String {
     s.push_str("; their exact opt-in exclusions: ");
     for (i, d) in named.iter().enumerate() {
         let sep = if i == 0 { "" } else { "; " };
-        let written = match &d.exclusion.patch {
-            Some(p) => write!(s, "{sep}{}/{}: {}", d.namespace, d.name, patch_cmd(d, p)),
-            None => write!(
+        let written = match offered(scan, d) {
+            Ok(Some(p)) => write!(s, "{sep}{}/{}: {}", d.namespace, d.name, patch_cmd(d, p)),
+            Ok(None) => write!(
                 s,
-                "{sep}{}/{}: already excludes {holder} in every required term",
+                "{sep}{}/{}: already excludes {holder} in every required term that can match \
+                 a node",
+                d.namespace, d.name
+            ),
+            Err(why) => write!(
+                s,
+                "{sep}{}/{}: unverified ({why}), no patch printed: edit its required node \
+                 affinity by hand so it selects exactly the nodes it selects now except \
+                 {holder}, and write down how to undo that edit",
                 d.namespace, d.name
             ),
         };
@@ -563,6 +690,15 @@ pub fn step6_detected(scan: &DaemonSetScan) -> String {
     }
     for (i, d) in named.iter().enumerate() {
         let sep = if i == 0 { "" } else { "; " };
+        if offered(scan, d).is_err() {
+            let written = write!(
+                s,
+                "{sep}{}/{}: undo your hand edit from (3)",
+                d.namespace, d.name
+            );
+            debug_assert!(written.is_ok());
+            continue;
+        }
         let when = if d.exclusion.patch.is_some() {
             ""
         } else {
@@ -615,8 +751,8 @@ async fn list_pages<C: RkClient, T: ResourceObject>(
 }
 
 /// Read-only: the DaemonSets with a pod on `holder` whose template
-/// tolerates the migration taint (two lists and one Node get; nothing is
-/// written). F-223b: when the Node get fails, a WARN names `holder` and the
+/// tolerates the migration taint (two lists and one Node get, plus F-249's
+/// Node list to prove each patch; nothing is written). F-223b: when the Node get fails, a WARN names `holder` and the
 /// error class and the result is [`DaemonSetScan::Unverified`] (the holder
 /// name is never used as its hostname label). F-223c: likewise, with a
 /// WARN naming `holder` and the reason, when the Node has no (or an empty)
@@ -698,7 +834,17 @@ pub async fn scan_tolerating_daemonsets<C: RkClient>(
         Err(e) => return DaemonSetScan::Failed(e),
     };
     let dss: Vec<DaemonSet> = dss.into_iter().map(|k| k.0).collect();
-    let found = tolerating_daemonsets(holder, &hostname, &dss, &pods);
+    let mut found = tolerating_daemonsets(holder, &hostname, &dss, &pods);
+    if unverified.is_none() && found.iter().any(|d| d.exclusion.patch.is_some()) {
+        let nodes = Box::pin(list_pages::<C, Kube<Node>>(client, ctx, "", "nodes")).await;
+        let nodes: Result<Vec<Node>, String> = nodes.map(|v| v.into_iter().map(|k| k.0).collect());
+        prove_exclusions(
+            holder,
+            &mut found,
+            &dss,
+            nodes.as_deref().map_err(String::as_str),
+        );
+    }
     match unverified {
         Some(reason) if !found.is_empty() => DaemonSetScan::Unverified { found, reason },
         _ => DaemonSetScan::Listed(found),
