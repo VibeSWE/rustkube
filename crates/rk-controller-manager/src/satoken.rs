@@ -262,7 +262,14 @@ where
                 )));
             }
         };
-        if live.metadata.uid != cached.metadata.uid || !needs_update(&live, &self.root_ca) {
+        // Upstream `generateTokenIfNeeded`: a live Secret that changed since
+        // the cached read (e.g. re-annotated to another ServiceAccount) is
+        // skipped; its update event requeues it against the new cache, so a
+        // token is only ever signed for the ServiceAccount it names now.
+        if live.metadata.uid != cached.metadata.uid
+            || live.metadata.resource_version != cached.metadata.resource_version
+            || !needs_update(&live, &self.root_ca)
+        {
             return Ok(ReconcileAction::Done);
         }
         let mut secret = live;
