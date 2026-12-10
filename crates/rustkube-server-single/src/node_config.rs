@@ -262,7 +262,8 @@ async fn publish<C: RkClient>(
                         want.cluster_domain,
                         want.cluster_cidr,
                         want.node_cidr_mask_size,
-                        want.network_policy.map_or("unset", rk_proxy::NetworkPolicyMode::as_str)
+                        want.network_policy
+                            .map_or("unset", rk_proxy::NetworkPolicyMode::as_str)
                     ),
                 );
                 return Ok(());
@@ -386,7 +387,10 @@ mod tests {
         cfg.network_policy = NetworkPolicyMode::Off;
         let c = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
         let mut data = c.to_data();
-        assert_eq!(data.get(KEY_NETWORK_POLICY).map(String::as_str), Some("off"));
+        assert_eq!(
+            data.get(KEY_NETWORK_POLICY).map(String::as_str),
+            Some("off")
+        );
         assert_eq!(NodeClusterConfig::from_data(&data), Ok(c.clone()));
         data.remove(KEY_NETWORK_POLICY);
         let legacy = NodeClusterConfig::from_data(&data).unwrap_or_else(|e| panic!("{e}"));

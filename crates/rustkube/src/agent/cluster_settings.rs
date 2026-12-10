@@ -439,6 +439,9 @@ mod tests {
         assert!(!netpol_needed(&parse(&["--network-policy", "off"])));
         let mut kubeconfig_node = parse(&[]);
         kubeconfig_node.bootstrap = BootstrapSource::NodeKubeconfig("/k".into());
-        assert!(!netpol_needed(&kubeconfig_node), "no published settings to read");
+        assert!(
+            !netpol_needed(&kubeconfig_node),
+            "no published settings to read"
+        );
     }
 }

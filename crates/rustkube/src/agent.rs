@@ -3464,7 +3464,13 @@ async fn resolve_from_server(
     if !needs.any() && netpol {
         // F-189: only the NetworkPolicy mode is wanted; a control plane
         // that cannot share it keeps this node's mode.
-        match Box::pin(cluster_settings::fetch(client, cluster_settings::WAIT, needs)).await {
+        match Box::pin(cluster_settings::fetch(
+            client,
+            cluster_settings::WAIT,
+            needs,
+        ))
+        .await
+        {
             Ok(s) => cluster_settings::apply_netpol(cfg, &s)?,
             Err(e) => rustkube_server_single::log::warn(
                 "agent",

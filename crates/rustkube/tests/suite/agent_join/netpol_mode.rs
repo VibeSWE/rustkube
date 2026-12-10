@@ -29,7 +29,14 @@ async fn off_server(name: &str) -> (ServerHandle, PathBuf) {
 async fn default_worker_follows_a_control_plane_with_network_policy_off() {
     let (server, dir) = Box::pin(off_server("netpol-off-default")).await;
     let ca = dir.join("ca.crt");
-    let mut cfg = agent_config(server.server_url(), &ca, "node-np", &dir, "10.244.9.0/24", 0.7);
+    let mut cfg = agent_config(
+        server.server_url(),
+        &ca,
+        "node-np",
+        &dir,
+        "10.244.9.0/24",
+        0.7,
+    );
     let nft = Arc::new(FakeNftBackend::new());
     cfg.network_policy = AgentNetpol::Fake(Arc::clone(&nft));
     assert!(!cfg.network_policy_explicit, "the default, not a flag");
@@ -56,7 +63,14 @@ async fn default_worker_follows_a_control_plane_with_network_policy_off() {
 async fn explicit_native_worker_is_refused_by_a_network_policy_off_control_plane() {
     let (server, dir) = Box::pin(off_server("netpol-off-explicit")).await;
     let ca = dir.join("ca.crt");
-    let mut cfg = agent_config(server.server_url(), &ca, "node-nx", &dir, "10.244.10.0/24", 0.7);
+    let mut cfg = agent_config(
+        server.server_url(),
+        &ca,
+        "node-nx",
+        &dir,
+        "10.244.10.0/24",
+        0.7,
+    );
     cfg.network_policy = AgentNetpol::Fake(Arc::new(FakeNftBackend::new()));
     cfg.network_policy_explicit = true;
 
