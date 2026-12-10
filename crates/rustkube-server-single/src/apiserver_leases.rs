@@ -71,6 +71,26 @@
 //! `Endpoints/default/kubernetes` it already writes (no new writer, no new
 //! grant). A change of the wanted record renews at once. See
 //! [`crate::pod_overlay::VtepAdvert`] for why workers need it.
+//!
+//! # Routed peers (F-248)
+//! A voter with an advert also keeps the Nodes it routes back to in its
+//! own storage key [`VTEP_PEERS_PREFIX`]`<ip>` (no TTL), written only when
+//! that set changes (and once per process, before its first lease write,
+//! so a restarted voter never carries its predecessor's set), never on a
+//! plain renewal. Its lease carries the record only while that key holds
+//! the wanted set: a failed write withdraws the record (fail safe). The
+//! reconciler lists those keys next to the leases and publishes the sets
+//! of the voters it lists with a record as
+//! [`crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS`] (none above
+//! [`crate::pod_overlay::MAX_VTEP_PEERS_BYTES`]: every voter is then
+//! trusted on its record alone, with a warning). A voter removes its key
+//! with its lease; the key of a voter that died stays until an apiserver
+//! at that address starts again (it is read only for a live lease).
+//!
+//! Durability: one more replicated single-key put per voter per change of
+//! its routed set (a worker joining or leaving the overlay), through the
+//! same durable commit path; the per-renewal write load is unchanged. No
+//! durability or consistency guarantee is relaxed.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -86,6 +106,7 @@ use rk_informer::ShutdownSignal;
 use rk_store_api::{ExpectRev, KvEntry, KvStore, Revision, TxnRequest, TxnReturnFlags, WriteOp};
 
 use crate::authz::bootstrap_identity;
+use crate::bootstrap::VxlanAnnotations;
 use crate::bootstrap::{
     EndpointSliceObj, KUBERNETES_SLICE_NAME, KubernetesSliceOutcome, ServiceObj,
     delete_stale_kubernetes_port_slices, ensure_kubernetes_endpoint_slice_for,
@@ -94,12 +115,16 @@ use crate::bootstrap::{
 };
 use crate::error::{ServerError, err_storage};
 use crate::pod_overlay::{
-    LEASE_ANNOTATION_VXLAN_VTEP, VtepAdvert, VtepAdvertChanges, VtepRecord, format_vteps,
+    LEASE_ANNOTATION_VXLAN_VTEP, MAX_VTEP_PEERS_BYTES, VtepAdvert, VtepAdvertChanges, VtepRecord,
+    format_peer_ips, format_vtep_peers, format_vteps, parse_peer_ips,
 };
 
 /// Storage prefix of the apiserver lease records (upstream `/masterleases/`
 /// under the `/registry` storage prefix).
 pub(crate) const MASTER_LEASE_PREFIX: &[u8] = b"/registry/masterleases/";
+/// F-248: storage prefix of each voter's routed-peers record
+/// (`<prefix><ip>` = [`format_peer_ips`]); outside [`MASTER_LEASE_PREFIX`].
+pub(crate) const VTEP_PEERS_PREFIX: &[u8] = b"/registry/masterleases-vtep-peers/";
 /// Storage TTL of one lease record (upstream `DefaultEndpointReconcilerTTL`).
 pub(crate) const MASTER_LEASE_TTL: Duration = Duration::from_secs(15);
 /// Renew + full reconcile period (upstream `DefaultEndpointReconcilerInterval`).
@@ -148,6 +173,9 @@ pub(crate) struct Backends {
     /// The VXLAN VTEP records of the listed voters (F-209), sorted by
     /// address.
     pub(crate) vteps: Vec<(Ipv4Addr, VtepRecord)>,
+    /// F-248: the routed peers of the voters with a record that keep them,
+    /// sorted by address.
+    pub(crate) vtep_peers: Vec<(Ipv4Addr, Vec<Ipv4Addr>)>,
 }
 
 impl Backends {
@@ -347,6 +375,56 @@ struct ConflictReport {
     posted_at: Instant,
 }
 
+/// F-248: storage key of `ip`'s routed-peers record.
+#[must_use]
+pub(crate) fn peers_key(ip: Ipv4Addr) -> Bytes {
+    let mut key = VTEP_PEERS_PREFIX.to_vec();
+    key.extend_from_slice(ip.to_string().as_bytes());
+    Bytes::from(key)
+}
+
+/// F-248: the [`crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS`] value of
+/// `voters`, or empty (not published: record-only trust) above
+/// [`MAX_VTEP_PEERS_BYTES`]; `true` when it was capped.
+#[must_use]
+pub(crate) fn capped_vtep_peers(voters: &[(Ipv4Addr, Vec<Ipv4Addr>)]) -> (String, bool) {
+    let s = format_vtep_peers(voters);
+    if s.len() > MAX_VTEP_PEERS_BYTES {
+        (String::new(), true)
+    } else {
+        (s, false)
+    }
+}
+
+/// F-248: the routed-peer sets in `entries` (under [`VTEP_PEERS_PREFIX`]) of
+/// the voters `listed` (those with a published record); a malformed set is
+/// empty (never trusted on the record alone).
+#[must_use]
+fn vtep_peers_of(
+    entries: &[KvEntry],
+    listed: &[(Ipv4Addr, VtepRecord)],
+) -> Vec<(Ipv4Addr, Vec<Ipv4Addr>)> {
+    let mut out: Vec<(Ipv4Addr, Vec<Ipv4Addr>)> = entries
+        .iter()
+        .filter_map(|e| {
+            let ip = core::str::from_utf8(e.key.strip_prefix(VTEP_PEERS_PREFIX)?)
+                .ok()?
+                .parse::<Ipv4Addr>()
+                .ok()?;
+            listed.iter().any(|v| v.0 == ip).then(|| {
+                let peers = core::str::from_utf8(&e.value)
+                    .ok()
+                    .and_then(parse_peer_ips)
+                    .unwrap_or_default();
+                (ip, peers)
+            })
+        })
+        .collect();
+    out.sort_unstable_by_key(|v| v.0);
+    out.dedup_by_key(|v| v.0);
+    out
+}
+
 /// Storage key of `ip`'s lease record.
 #[must_use]
 pub(crate) fn lease_key(ip: Ipv4Addr) -> Bytes {
@@ -439,6 +517,7 @@ pub(crate) fn desired_backends(live: &[Lease]) -> Option<Backends> {
         groups,
         common_port,
         vteps,
+        vtep_peers: Vec::new(),
     })
 }
 
@@ -495,6 +574,9 @@ pub(crate) struct ApiserverLeaseReconciler<S, C> {
     event_refresh: Option<Duration>,
     /// This voter's VTEP advertisement (F-209; `None`: no overlay here).
     advert: Option<VtepAdvert>,
+    /// F-248: the routed-peer set this process last committed to its
+    /// [`peers_key`] (`None`: none yet, or the last write failed).
+    peers_written: std::sync::Mutex<Option<Vec<Ipv4Addr>>>,
 }
 
 impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
@@ -513,6 +595,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             conflicts: BTreeMap::new(),
             event_refresh: conflict_event_refresh_interval(crate::config::DEFAULT_EVENT_TTL),
             advert: None,
+            peers_written: std::sync::Mutex::new(None),
         }
     }
 
@@ -536,18 +619,64 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         self.advert.as_ref().and_then(VtepAdvert::wanted)
     }
 
+    /// F-248: the routed peers this voter's node network wants published
+    /// (`None`: no advert here).
+    fn wanted_peers(&self) -> Option<Vec<Ipv4Addr>> {
+        self.advert.as_ref().map(VtepAdvert::wanted_peers)
+    }
+
+    /// F-248: commits the wanted routed peers to [`peers_key`] when they
+    /// differ from what this process last committed; whether the stored set
+    /// is the wanted one (always without an advert).
+    async fn sync_peers(&self) -> bool {
+        let Some(want) = self.wanted_peers() else {
+            return true;
+        };
+        let current = self
+            .peers_written
+            .lock()
+            .is_ok_and(|w| w.as_ref() == Some(&want));
+        if current {
+            return true;
+        }
+        let req = TxnRequest::put(peers_key(self.ip), format_peer_ips(&want));
+        let res = Box::pin(self.store.txn(req)).await;
+        let ok = res.is_ok();
+        if let Err(e) = res {
+            crate::log::warn(
+                "apiserver-leases",
+                "vxlan_vtep_peers_write_failed",
+                format!(
+                    "error={} (the VTEP record is withheld until it is written)",
+                    crate::log::quote_value(&e.to_string())
+                ),
+            );
+        }
+        if let Ok(mut w) = self.peers_written.lock() {
+            *w = ok.then_some(want);
+        }
+        ok
+    }
+
     /// Writes this voter's lease record with a fresh [`MASTER_LEASE_TTL`]
-    /// (with the wanted VTEP record, which it returns).
+    /// (with the wanted VTEP record, which it returns). F-248: the record is
+    /// carried only once the routed peers are committed ([`Self::sync_peers`],
+    /// first).
     ///
     /// # Errors
     /// [`ServerError`] when the replicated write did not commit.
     pub(crate) async fn renew(&self) -> Result<Option<VtepRecord>, ServerError> {
         let vtep = self.wanted_vtep();
+        let carried = if Box::pin(self.sync_peers()).await {
+            vtep
+        } else {
+            None
+        };
         let req = TxnRequest {
             key: lease_key(self.ip),
             expect: ExpectRev::Any,
             op: WriteOp::Put {
-                value: lease_value(self.ip, self.port, vtep),
+                value: lease_value(self.ip, self.port, carried),
                 ttl_secs: Some(MASTER_LEASE_TTL_SECS),
                 rv_offset: None,
             },
@@ -606,9 +735,13 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
                 );
             }
         }
-        let Some(desired) = desired_backends(&observed.live) else {
+        let Some(mut desired) = desired_backends(&observed.live) else {
             return Ok(None);
         };
+        let peers = Box::pin(self.store.list_page(VTEP_PEERS_PREFIX, None, 0, None))
+            .await
+            .map_err(|e| err_storage(format!("list vxlan vtep peers: {e}")))?;
+        desired.vtep_peers = vtep_peers_of(&peers.entries, &desired.vteps);
         if !force && self.published.as_ref() == Some(&desired) {
             self.mark_published(&desired);
             return Ok(Some(desired));
@@ -674,11 +807,19 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             .map(|g| (g.port, g.ips.as_slice()))
             .collect();
         let vteps = format_vteps(&desired.vteps);
+        let (peers, capped) = capped_vtep_peers(&desired.vtep_peers);
+        if capped {
+            warn_peers_capped();
+        }
+        let vxlan = VxlanAnnotations {
+            vteps: &vteps,
+            peers: &peers,
+        };
         Box::pin(ensure_kubernetes_endpoints_grouped(
             &self.client,
             &self.ctx,
             &groups,
-            Some(&vteps),
+            Some(vxlan),
         ))
         .await?;
         // A pending owned-slice finalization (`PendingFinalization`) is simply
@@ -839,8 +980,39 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         Box::pin(self.store.txn(TxnRequest::delete(lease_key(self.ip), None)))
             .await
             .map_err(|e| err_storage(format!("remove apiserver lease {}: {e}", self.ip)))?;
+        if self.advert.is_some() {
+            // F-248: after the lease (and its record) went; best effort.
+            let del = Box::pin(self.store.txn(TxnRequest::delete(peers_key(self.ip), None)));
+            if let Err(e) = del.await {
+                crate::log::warn(
+                    "apiserver-leases",
+                    "vxlan_vtep_peers_remove_failed",
+                    format!(
+                        "ip={} error={}",
+                        self.ip,
+                        crate::log::quote_value(&e.to_string())
+                    ),
+                );
+            }
+        }
         self.reconcile_once(Instant::now(), true).await
     }
+}
+
+/// F-248: the routed-peer lists exceed [`MAX_VTEP_PEERS_BYTES`] (logged on
+/// each publication of a changed backend set).
+#[cold]
+#[inline(never)]
+fn warn_peers_capped() {
+    crate::log::warn(
+        "apiserver-leases",
+        "vxlan_vtep_peers_capped",
+        format!(
+            "the routed-peer lists exceed {MAX_VTEP_PEERS_BYTES} bytes: not published; workers \
+             trust each API server's VTEP record alone (a new worker may briefly miss replies \
+             through the overlay)"
+        ),
+    );
 }
 
 /// Waits for the next change under [`MASTER_LEASE_PREFIX`] (coalescing a
@@ -892,7 +1064,20 @@ pub(crate) async fn run_single_vtep_publisher<C: RkClient>(
     loop {
         let want = advert.wanted();
         let vteps = format_vteps(want.map(|r| (ip, r)).as_slice());
-        let publish = ensure_kubernetes_endpoints_for(&client, &ctx, &ips, port, Some(&vteps));
+        // F-248: its routed peers, with its record (no lease: no key).
+        let routed: Vec<(Ipv4Addr, Vec<Ipv4Addr>)> = want
+            .map(|_| (ip, advert.wanted_peers()))
+            .into_iter()
+            .collect();
+        let (peers, capped) = capped_vtep_peers(&routed);
+        if capped {
+            warn_peers_capped();
+        }
+        let vxlan = VxlanAnnotations {
+            vteps: &vteps,
+            peers: &peers,
+        };
+        let publish = ensure_kubernetes_endpoints_for(&client, &ctx, &ips, port, Some(vxlan));
         let res = tokio::select! {
             () = shutdown.cancelled() => break,
             r = Box::pin(publish) => r,
@@ -931,18 +1116,23 @@ pub(crate) async fn run_apiserver_lease_reconciler<S, C>(
     // The VTEP record the last renewal attempt carried (a failed attempt is
     // retried by the next tick, never in a busy loop).
     let mut renewed_with: Option<Option<VtepRecord>> = None;
+    // F-248: the routed peers the last renewal attempt was for (a failed
+    // write is retried by the next tick).
+    let mut renewed_peers: Option<Option<Vec<Ipv4Addr>>> = None;
     loop {
         let force = tokio::time::Instant::now() >= next_tick;
         let want = reconciler.wanted_vtep();
+        let want_peers = reconciler.wanted_peers();
         if force {
             next_tick = tokio::time::Instant::now() + MASTER_LEASE_RENEW_INTERVAL;
         }
-        if force || renewed_with != Some(want) {
+        if force || renewed_with != Some(want) || renewed_peers.as_ref() != Some(&want_peers) {
             let res = tokio::select! {
                 () = shutdown.cancelled() => break,
                 r = reconciler.renew_logged() => r,
             };
             renewed_with = Some(res.unwrap_or(want));
+            renewed_peers = Some(want_peers);
             renewed = res.is_some();
         }
         // (Re-)subscribe only on a tick: a watch that keeps failing at once
@@ -1613,6 +1803,7 @@ mod tests {
                 groups,
                 common_port,
                 vteps: Vec::new(),
+                vtep_peers: Vec::new(),
             })
         };
         let l = |o, port| Lease {
@@ -1926,6 +2117,77 @@ mod tests {
         let set = v2.reconcile_once(Instant::now(), false).await.unwrap();
         assert_eq!(set.unwrap().ips(), vec![ip(12)]);
         assert_eq!(vteps_of(&client).await, None);
+    }
+
+    async fn peers_of(client: &Client) -> Option<String> {
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = NamespaceScope::Namespaced("default".to_owned());
+        let get = GetOptions::default();
+        let ep = client.get_typed::<EndpointsObj>(&ctx, ns, "kubernetes", &get);
+        let ep = ep.await.unwrap();
+        let a = ep.0.metadata.annotations.unwrap_or_default();
+        a.get(crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS)
+            .cloned()
+    }
+
+    async fn peers_rev(store: &RaftStore, last_octet: u8) -> Option<Revision> {
+        let got = store.get(&peers_key(ip(last_octet)), None).await.unwrap();
+        got.0.map(|e| e.mod_rev)
+    }
+
+    /// F-248: a voter's routed peers live in their own key, written only on
+    /// change, and are published with its record; a voter publishing an
+    /// empty list is listed (pending for every worker), an older voter
+    /// (record, no key) is not (trusted on its record alone).
+    #[tokio::test]
+    async fn routed_peers_live_in_their_own_key_and_follow_the_record() {
+        let (store, client, _clock) = cluster().await;
+        let r = VtepRecord { vni: 1, port: 8472 };
+        let a1 = VtepAdvert::new();
+        let mut v1 = voter(&store, &client, 11).with_advert(Some(a1.clone()));
+        let older = TxnRequest::put(lease_key(ip(13)), lease_value(ip(13), 6443, Some(r)));
+        store.txn(older).await.unwrap();
+        a1.set(Some(r));
+        renew_and_reconcile(&mut v1).await;
+        assert_eq!(
+            vteps_of(&client).await.as_deref(),
+            Some("192.0.2.11=1:8472,192.0.2.13=1:8472")
+        );
+        assert_eq!(peers_of(&client).await.as_deref(), Some("192.0.2.11="));
+        a1.set_peers(vec![ip(21), ip(20)]);
+        renew_and_reconcile(&mut v1).await;
+        let both = Some("192.0.2.11=192.0.2.20+192.0.2.21");
+        assert_eq!(peers_of(&client).await.as_deref(), both);
+        // A plain renewal never rewrites the key.
+        let rev = peers_rev(&store, 11).await;
+        assert!(rev.is_some());
+        renew_and_reconcile(&mut v1).await;
+        assert_eq!(peers_rev(&store, 11).await, rev);
+        assert_eq!(peers_of(&client).await.as_deref(), both);
+        // Record withdrawn: its list goes with it (the older voter has none).
+        a1.set(None);
+        renew_and_reconcile(&mut v1).await;
+        assert_eq!(peers_of(&client).await, None);
+        // Removed with the lease.
+        a1.set(Some(r));
+        renew_and_reconcile(&mut v1).await;
+        assert_eq!(peers_of(&client).await.as_deref(), both);
+        v1.remove().await.unwrap();
+        assert_eq!(peers_rev(&store, 11).await, None);
+    }
+
+    /// F-248: lists above the cap are not published (record-only trust).
+    #[test]
+    fn routed_peer_lists_above_the_cap_are_not_published() {
+        let v = |n: u32| Ipv4Addr::from(0x0a00_0000 + n);
+        let small = [(ip(11), vec![v(1), v(2)])];
+        assert_eq!(
+            capped_vtep_peers(&small),
+            ("192.0.2.11=10.0.0.1+10.0.0.2".to_owned(), false)
+        );
+        let many: Vec<Ipv4Addr> = (0..20_000).map(v).collect();
+        let big = [(ip(11), many)];
+        assert_eq!(capped_vtep_peers(&big), (String::new(), true));
     }
 
     #[tokio::test]

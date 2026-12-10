@@ -484,19 +484,24 @@ fn reconcile_kubernetes_endpoints(existing: &mut Endpoints, desired: &Endpoints)
 /// annotation of `ep` on `vteps` (empty: removed); other annotations are
 /// kept. Returns whether anything changed.
 fn reconcile_vxlan_vteps(ep: &mut Endpoints, vteps: &str) -> bool {
-    use crate::pod_overlay::ANNOTATION_VXLAN_VTEPS as KEY;
+    reconcile_owned_annotation(ep, crate::pod_overlay::ANNOTATION_VXLAN_VTEPS, vteps)
+}
+
+/// Converges the annotation `key` of `ep` on `value` (empty: removed);
+/// other annotations are kept. Returns whether anything changed.
+fn reconcile_owned_annotation(ep: &mut Endpoints, key: &str, value: &str) -> bool {
     let current = ep
         .metadata
         .annotations
         .as_ref()
-        .and_then(|a| a.get(KEY))
+        .and_then(|a| a.get(key))
         .map(String::as_str);
-    match (current, vteps.is_empty()) {
+    match (current, value.is_empty()) {
         (None, true) => false,
-        (Some(c), false) if c == vteps => false,
+        (Some(c), false) if c == value => false,
         (_, true) => {
             if let Some(a) = ep.metadata.annotations.as_mut() {
-                a.remove(KEY);
+                a.remove(key);
                 if a.is_empty() {
                     ep.metadata.annotations = None;
                 }
@@ -507,7 +512,7 @@ fn reconcile_vxlan_vteps(ep: &mut Endpoints, vteps: &str) -> bool {
             ep.metadata
                 .annotations
                 .get_or_insert_with(BTreeMap::new)
-                .insert(KEY.to_owned(), vteps.to_owned());
+                .insert(key.to_owned(), value.to_owned());
             true
         }
     }
@@ -526,17 +531,38 @@ async fn ensure_kubernetes_endpoints<C: RkClient>(
 
 /// [`ensure_kubernetes_endpoints`] for a whole backend set (the HA lease
 /// reconciler, [`crate::apiserver_leases`]): writes only when `subsets`, the
-/// `skip-mirror` label or (with `vxlan_vteps`, F-209: the caller owns it;
-/// empty removes it) the [`crate::pod_overlay::ANNOTATION_VXLAN_VTEPS`]
-/// annotation differ from the stored object.
+/// `skip-mirror` label or (with `vxlan`, F-209 / F-248: the caller owns
+/// them; empty removes one) the
+/// [`crate::pod_overlay::ANNOTATION_VXLAN_VTEPS`] and
+/// [`crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS`] annotations differ
+/// from the stored object.
 pub(crate) async fn ensure_kubernetes_endpoints_for<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     ips: &[std::net::Ipv4Addr],
     apiserver_port: u16,
-    vxlan_vteps: Option<&str>,
+    vxlan: Option<VxlanAnnotations<'_>>,
 ) -> Result<(), ServerError> {
-    ensure_kubernetes_endpoints_grouped(client, ctx, &[(apiserver_port, ips)], vxlan_vteps).await
+    ensure_kubernetes_endpoints_grouped(client, ctx, &[(apiserver_port, ips)], vxlan).await
+}
+
+/// The overlay annotations of `Endpoints/default/kubernetes` (F-209,
+/// F-248): the VTEP records and the routed-peer lists (each empty: removed).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct VxlanAnnotations<'a> {
+    /// [`crate::pod_overlay::ANNOTATION_VXLAN_VTEPS`].
+    pub(crate) vteps: &'a str,
+    /// [`crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS`].
+    pub(crate) peers: &'a str,
+}
+
+impl VxlanAnnotations<'_> {
+    /// Converges both on `ep`; whether anything changed.
+    fn reconcile(self, ep: &mut Endpoints) -> bool {
+        let vteps = reconcile_vxlan_vteps(ep, self.vteps);
+        let key = crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS;
+        reconcile_owned_annotation(ep, key, self.peers) || vteps
+    }
 }
 
 /// [`ensure_kubernetes_endpoints_for`] with one subset per `(port, ips)` group
@@ -545,11 +571,11 @@ pub(crate) async fn ensure_kubernetes_endpoints_grouped<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     groups: &[(u16, &[std::net::Ipv4Addr])],
-    vxlan_vteps: Option<&str>,
+    vxlan: Option<VxlanAnnotations<'_>>,
 ) -> Result<(), ServerError> {
     let mut desired = kubernetes_endpoints_grouped(groups);
-    if let Some(v) = vxlan_vteps {
-        reconcile_vxlan_vteps(&mut desired.0, v);
+    if let Some(v) = vxlan {
+        v.reconcile(&mut desired.0);
     }
     let existing = match client
         .get_typed::<EndpointsObj>(
@@ -581,8 +607,8 @@ pub(crate) async fn ensure_kubernetes_endpoints_grouped<C: RkClient>(
         };
     };
     let mut changed = reconcile_kubernetes_endpoints(&mut existing.0, &desired.0);
-    if let Some(v) = vxlan_vteps {
-        changed |= reconcile_vxlan_vteps(&mut existing.0, v);
+    if let Some(v) = vxlan {
+        changed |= v.reconcile(&mut existing.0);
     }
     if changed {
         client
