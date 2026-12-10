@@ -33,7 +33,10 @@ use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient};
 use rk_controller_manager::Kube;
 
 use super::{Applied, HostRoute, NodeNetworkConfig, Onlink, PeerNode, RTPROT_RUSTKUBE, on_link};
-use crate::pod_overlay::{self, ANNOTATION_VXLAN_VTEPS, OverlayPeer, VtepRecord, parse_vteps};
+use crate::pod_overlay::{
+    self, ANNOTATION_VXLAN_VTEP_PEERS, ANNOTATION_VXLAN_VTEPS, OverlayPeer, VtepRecord,
+    parse_vtep_peers, parse_vteps,
+};
 
 /// One API server address `default/kubernetes` publishes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,6 +45,22 @@ pub struct ApiServer {
     pub ip: Ipv4Addr,
     /// Its published VTEP record (`None`: no overlay up there).
     pub vtep: Option<VtepRecord>,
+    /// F-248: whether it routes back to this node.
+    pub routes_back: RoutesBack,
+}
+
+/// F-248: whether an API server publishes a return route to this node
+/// ([`ANNOTATION_VXLAN_VTEP_PEERS`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RoutesBack {
+    /// It publishes no list (an older binary): trusted on its record alone.
+    #[default]
+    Unlisted,
+    /// Its list names this node's InternalIP.
+    Yes,
+    /// Its list (possibly empty) does not name it: not yet (it has not seen
+    /// this node's VTEP annotation, or has no route to its pods).
+    No,
 }
 
 /// Every IPv4 address `default/kubernetes` publishes (sorted, deduped), with
@@ -49,13 +68,27 @@ pub struct ApiServer {
 /// listed address; records of other addresses are ignored.
 #[must_use]
 pub fn published_api_servers(ep: &Endpoints) -> Vec<ApiServer> {
-    let records = ep
-        .metadata
-        .annotations
-        .as_ref()
+    published_api_servers_for(ep, None)
+}
+
+/// [`published_api_servers`] for the node whose InternalIP is `own`
+/// (F-248: [`ApiServer::routes_back`]; `None`: unknown, never listed).
+#[must_use]
+pub(super) fn published_api_servers_for(ep: &Endpoints, own: Option<Ipv4Addr>) -> Vec<ApiServer> {
+    let annotations = ep.metadata.annotations.as_ref();
+    let records = annotations
         .and_then(|a| a.get(ANNOTATION_VXLAN_VTEPS))
         .map(|s| parse_vteps(s))
         .unwrap_or_default();
+    let peers = annotations
+        .and_then(|a| a.get(ANNOTATION_VXLAN_VTEP_PEERS))
+        .map(|s| parse_vtep_peers(s))
+        .unwrap_or_default();
+    let routes_back = |ip: &Ipv4Addr| match peers.get(ip) {
+        None => RoutesBack::Unlisted,
+        Some(listed) if own.is_some_and(|o| listed.contains(&o)) => RoutesBack::Yes,
+        Some(_) => RoutesBack::No,
+    };
     let mut ips: Vec<Ipv4Addr> = ep
         .subsets
         .iter()
@@ -68,6 +101,7 @@ pub fn published_api_servers(ep: &Endpoints) -> Vec<ApiServer> {
         .map(|ip| ApiServer {
             ip,
             vtep: records.get(&ip).copied(),
+            routes_back: routes_back(&ip),
         })
         .collect()
 }
@@ -83,7 +117,12 @@ pub type ApiServerPlan = (Vec<OverlayPeer>, Vec<(String, String)>);
 /// * no Node claims it and it is not this node's;
 /// * the backend sends it through the overlay (`vxlan`, or off-link in
 ///   `auto`);
-/// * it advertises this node's own VNI and port.
+/// * it advertises this node's own VNI and port;
+/// * F-248: it routes back to this node ([`RoutesBack::Yes`], or
+///   [`RoutesBack::Unlisted`] for an older binary). Until then it stays on
+///   the underlay, without a problem: a voter that has not yet seen this
+///   node's VTEP annotation has no route to its pods, and its replies to
+///   pod -> API traffic through the overlay would be lost.
 ///
 /// An address that passes the first two but has no record, or a different
 /// one, is a problem and gets no entries.
@@ -110,6 +149,7 @@ pub fn plan_api_servers(
         let ip = s.ip;
         let name = format!("api-server {ip}");
         let why = match s.vtep {
+            Some(r) if r == mine && s.routes_back == RoutesBack::No => continue,
             Some(r) if r == mine => {
                 plan.0.push(OverlayPeer {
                     dst: ip,
@@ -186,13 +226,14 @@ pub(super) fn advertise(cfg: &NodeNetworkConfig, a: &Applied) {
     }
 }
 
-/// Reads [`published_api_servers`] for a node with a Node on an overlay
+/// Reads [`published_api_servers_for`] (`own`: this node's InternalIP) for a node with a Node on an overlay
 /// backend (`None`: not needed, or the read failed: keep what the last pass
 /// used, so a transient error never removes a working reply path).
 pub(super) async fn fetch_api_servers<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     cfg: &NodeNetworkConfig,
+    own: Option<Ipv4Addr>,
 ) -> Option<Vec<ApiServer>> {
     if cfg.node_name.is_empty() || !cfg.backend.uses_overlay() {
         return None;
@@ -205,7 +246,7 @@ pub(super) async fn fetch_api_servers<C: RkClient>(
     ))
     .await;
     match got {
-        Ok(ep) => Some(published_api_servers(&ep.0)),
+        Ok(ep) => Some(published_api_servers_for(&ep.0, own)),
         Err(e) if e.is_not_found() => Some(Vec::new()),
         Err(e) => {
             crate::log::warn(
