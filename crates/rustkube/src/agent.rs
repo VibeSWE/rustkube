@@ -3758,7 +3758,7 @@ async fn resolve_from_server(
                     cluster_settings::apply_netpol(cfg, &s)?;
                 }
                 overlay_check
-                    .then(|| cluster_settings::take_overlay(cfg, &s))
+                    .then(|| cluster_settings::overlay_from_read(cfg, Ok(&s)))
                     .flatten()
             }
             Err(e) => {
@@ -3772,17 +3772,9 @@ async fn resolve_from_server(
                         ),
                     );
                 }
-                if overlay_check {
-                    rustkube_server_single::log::warn(
-                        "agent",
-                        "cluster_overlay_unknown",
-                        format!(
-                            "keeping the pod network flags: {}",
-                            rustkube_server_single::log::quote_value(&e.to_string())
-                        ),
-                    );
-                }
-                None
+                overlay_check
+                    .then(|| cluster_settings::overlay_from_read(cfg, Err(&e)))
+                    .flatten()
             }
         }
     } else {

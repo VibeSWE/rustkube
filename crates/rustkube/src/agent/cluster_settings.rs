@@ -71,6 +71,8 @@ pub const WAIT: Duration = Duration::from_secs(120);
 /// How long the agent waits when it reads the settings only for the overlay
 /// identity ([`overlay_check`]; every other setting was given).
 pub const OVERLAY_WAIT: Duration = Duration::from_secs(10);
+// D 6/7 (a): the overlay-only read stays short and never outwaits a fatal one.
+const _: () = assert!(OVERLAY_WAIT.as_secs() <= 10 && OVERLAY_WAIT.as_secs() < WAIT.as_secs());
 const RETRY: Duration = Duration::from_secs(2);
 const LOG_EVERY: u32 = 8;
 
@@ -299,6 +301,29 @@ pub fn take_overlay(cfg: &AgentConfig, s: &NodeClusterConfig) -> Option<Publishe
         rustkube_server_single::log::warn("agent", "cluster_overlay_unknown", w);
     }
     s.overlay
+}
+
+/// D 6/7 (a): the overlay identity of a read made without a fatal need
+/// (only for it, [`OVERLAY_WAIT`], and/or the NetworkPolicy mode). A read
+/// that failed keeps this node's flags with a warning: never fatal.
+pub fn overlay_from_read(
+    cfg: &AgentConfig,
+    read: Result<&NodeClusterConfig, &AgentError>,
+) -> Option<PublishedOverlay> {
+    match read {
+        Ok(s) => take_overlay(cfg, s),
+        Err(e) => {
+            rustkube_server_single::log::warn(
+                "agent",
+                "cluster_overlay_unknown",
+                format!(
+                    "keeping the pod network flags: {}",
+                    rustkube_server_single::log::quote_value(&e.to_string())
+                ),
+            );
+            None
+        }
+    }
 }
 
 /// Reads the published settings, waiting up to `wait` for them to appear.
@@ -831,6 +856,33 @@ mod tests {
         let taken = take_overlay(&cfg, &present);
         assert_eq!(apply_overlay(&mut cfg, taken), Ok(None));
         assert_eq!(cfg.pod_overlay.backend, PodNetworkBackend::Vxlan);
+    }
+
+    /// D 6/7 (a): a control plane that never shares its settings fails the
+    /// overlay-only read within [`OVERLAY_WAIT`]'s kind of bound, and the
+    /// agent keeps its flags: never fatal, never host-gw.
+    #[tokio::test]
+    async fn an_overlay_only_read_that_fails_keeps_the_flags() {
+        use rustkube_server_single::pod_overlay::PodNetworkBackend;
+        let client = rk_client_api::mock::MockClient::new();
+        let wait = Duration::from_secs(3);
+        let e = tokio::time::timeout(
+            wait + Duration::from_secs(30),
+            fetch(&client, wait, Needs::default()),
+        )
+        .await
+        .expect("bounded by its wait")
+        .expect_err("nothing published");
+        let mut cfg = parse(&["--pod-network-backend", "vxlan", "--vxlan-port", "4789"]);
+        assert!(overlay_check(&cfg, true));
+        let published = overlay_from_read(&cfg, Err(&e));
+        assert_eq!(published, None);
+        assert_eq!(apply_overlay(&mut cfg, published), Ok(None));
+        let o = &cfg.pod_overlay;
+        assert_eq!((o.backend, o.vxlan.port), (PodNetworkBackend::Vxlan, 4789));
+        // A read that succeeds hands its identity on.
+        let p = published_overlay("vxlan", "1", "4789");
+        assert_eq!(overlay_from_read(&cfg, Ok(&p)), p.overlay);
     }
 
     /// D 4/7: a partial or invalid overlay key set warns with the reason and
