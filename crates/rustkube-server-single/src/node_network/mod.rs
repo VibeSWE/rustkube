@@ -104,6 +104,10 @@ pub const REASON_POD_NETWORK_UNROUTABLE: &str = "DefaultPodNetworkUnroutable";
 /// Event reason (F-226): this node's `--vxlan-device` name is held by a
 /// vxlan device RustKube did not create, so its pod overlay is down.
 pub const REASON_POD_OVERLAY_DEVICE_NOT_OWNED: &str = "PodOverlayDeviceNotOwned";
+/// Event reason (D 5/7): with `auto` the overlay device came up after the
+/// default conflist was written without it (F-197): pods started meanwhile
+/// keep the host-gw MTU until they are recreated.
+pub const REASON_POD_OVERLAY_MTU_RAISED: &str = "PodOverlayMtuRaised";
 /// Main routing table.
 pub const RT_TABLE_MAIN: u32 = 254;
 /// Local routing table (this host's own addresses).
@@ -588,6 +592,8 @@ struct Applied {
     /// The overlay device was attempted this pass and is not up (refused or
     /// failed; not set while the Node has no InternalIP yet).
     overlay_failed: bool,
+    /// The pod MTU of the conflist this pass kept or wrote (D 5/7).
+    conflist_mtu: Option<crate::default_cni::PodMtu>,
 }
 
 /// Writes the conflist (when due) and reconciles the routes (blocking:
@@ -632,6 +638,7 @@ fn apply(
     };
     let mtu = conflist::pass_mtu(cfg, out.overlay_mtu, out.overlay_failed);
     (out.conflist, out.quiesce_failed) = conflist::conflist_pass(cfg, own_cidr, peers, mtu);
+    out.conflist_mtu = matches!(out.conflist, Some(Ok(_))).then_some(mtu);
     let Some(routes) = routes else {
         return out;
     };
@@ -739,6 +746,8 @@ struct Reported {
     pending: BTreeSet<String>,
     errors: BTreeSet<String>,
     device_events: DeviceRefusalEvents,
+    /// The pod MTU of the last conflist kept or written (D 5/7).
+    conflist_mtu: Option<crate::default_cni::PodMtu>,
 }
 
 /// Runs the default pod network of `cfg.node_name` until `shutdown`
@@ -1028,6 +1037,14 @@ async fn report<C: RkClient>(
         .await;
     }
     reported.problems = problems;
+    Box::pin(report_mtu_raised(
+        client,
+        ctx,
+        cfg,
+        a.conflist_mtu,
+        reported,
+    ))
+    .await;
     Box::pin(report_device_refusal(
         client,
         ctx,
@@ -1037,6 +1054,41 @@ async fn report<C: RkClient>(
         &mut reported.device_events,
     ))
     .await;
+}
+
+/// D 5/7: logs and posts the one [`conflist::mtu_raised`] transition.
+async fn report_mtu_raised<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    cfg: &NodeNetworkConfig,
+    now: Option<crate::default_cni::PodMtu>,
+    reported: &mut Reported,
+) {
+    if let Some(msg) = conflist::mtu_raised(reported.conflist_mtu, now) {
+        log::warn(
+            "node-network",
+            REASON_POD_OVERLAY_MTU_RAISED,
+            format!(
+                "node={} message={}",
+                log::quote_value(&cfg.node_name),
+                log::quote_value(&msg)
+            ),
+        );
+        if !cfg.node_name.is_empty() {
+            Box::pin(post_node_event(
+                client,
+                ctx,
+                &cfg.node_name,
+                cfg.component,
+                REASON_POD_OVERLAY_MTU_RAISED,
+                msg,
+            ))
+            .await;
+        }
+    }
+    if now.is_some() {
+        reported.conflist_mtu = now;
+    }
 }
 
 #[cfg(test)]

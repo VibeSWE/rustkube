@@ -33,6 +33,23 @@ pub(super) fn pass_mtu(cfg: &NodeNetworkConfig, device_mtu: Option<u32>, failed:
     }
 }
 
+/// D 5/7: the warning when `auto`'s overlay device comes up after the
+/// conflist was written without it ([`pass_mtu`]'s F-197 fallback): the
+/// conflist now carries the overlay MTU, but pods started meanwhile keep the
+/// default one, so their large packets to overlay peers may be dropped until
+/// they are recreated (never restarted automatically).
+pub(super) fn mtu_raised(before: Option<PodMtu>, now: Option<PodMtu>) -> Option<String> {
+    let (Some(PodMtu::Default), Some(PodMtu::Overlay(mtu))) = (before, now) else {
+        return None;
+    };
+    Some(format!(
+        "the pod overlay device came up after the default CNI config was written without it: new \
+         pods get MTU {mtu}; pods started while it was down keep the host-gw MTU, so their large \
+         packets to peers over the overlay may be dropped until they are recreated (not restarted \
+         automatically)"
+    ))
+}
+
 /// The default conflist step of one pass ([`ConflistMode`]): `None` when
 /// nothing is reported (mode off, or no range yet and nothing to remove);
 /// `true` when quiescing failed and must be retried soon.
