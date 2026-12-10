@@ -2,12 +2,12 @@
 # ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each listed SHA, plus negative controls
 # (a DO-NOT-LAND SHA whose named tests must FAIL). Non-landing: lives only on its own t3/* branch and runs on
 # pushes to exactly that branch. ubuntu-24.04: ubuntu-26.04's uutils sleep breaks a managed_rt test (F-177).
-name: F-233/F-234 verify
+name: F-242 verify
 
 on:
   push:
     branches:
-      - t3/f233-gha-verify
+      - t3/f242-gha-verify
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f233", sha: 700fbbf92b860c85030784ff5e01b6ef76cfe77a, crates: "rustkube-server-single" }
+          - { id: "f242", sha: b14e8a4a0cfa22a023316095d1657e5db6fecb1a, crates: "rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f233", sha: 9ebfbe6e11b6dfa25ca0c5d70a5dddbae21fc57c, pkgs: "rustkube-server-single", filter: "test(/a_failed_conflict_event_(is|refresh_is)_retried_on_the_next_pass|a_foreign_main_slice_is_kept_and_reported/)" }
+          - { id: "f242", sha: 5301930d5b01718aa148566e25672a899ad3cf43, pkgs: "rustkube", filter: "test(/a_dns_only_read_never_gates_the_published_pool_for_an_external_cni|explicit_flags_win_over_the_published_settings/)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
