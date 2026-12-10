@@ -1037,10 +1037,12 @@ pub fn network_policy_agent_cluster_role() -> ClusterRole {
 
 /// See [`ROLE_NETWORK_POLICY_AGENT`]. Bound to every node identity, which is a
 /// deliberate widening of the NodeRestriction model (cluster-wide read of
-/// Pods and Namespaces, as K3s grants its embedded kube-router): it exists
-/// only while the server runs `--network-policy=native` and bootstrap deletes
-/// it under `off` (pre-cutover security review item; a dedicated netpol
-/// identity or server-side per-node rule sets would remove it).
+/// Pods and Namespaces, as K3s grants its embedded kube-router; F-085). Under
+/// `--network-policy=native` (the default) bootstrap reconciles it with
+/// upstream `autoupdate` semantics; `off` (the supported opt-out) deletes it;
+/// an administrator's `autoupdate: "false"` leaves it untouched either way. A
+/// dedicated netpol identity or server-side per-node rule sets would remove
+/// the widening.
 #[must_use]
 pub fn network_policy_agent_cluster_role_binding() -> ClusterRoleBinding {
     ClusterRoleBinding {

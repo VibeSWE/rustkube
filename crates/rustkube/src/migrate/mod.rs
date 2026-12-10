@@ -85,10 +85,10 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 its node's local.csi.rustkube.io serves it only from its
                                 own record of that volume at that path
       --network-policy M        who enforces the imported NetworkPolicies on the target:
-                                native (the server's own enforcer) | external (an
-                                enforcing CNI such as Cilium or Calico) | off (default,
-                                like the server); `off` with NetworkPolicies in the
-                                source is refused (4)
+                                native (default, like the server: its own enforcer) |
+                                external (an enforcing CNI such as Cilium or Calico) |
+                                off; `off` with NetworkPolicies in the source is
+                                refused (4)
       --unsafe-allow-volatile   permit a tmpfs data dir (tests only)
   -o, --output text|json        output format (default text)
 
@@ -128,19 +128,18 @@ pub const NETWORK_POLICY_RESOURCE: &str = "networkpolicies.networking.k8s.io";
 /// The cutover preflight refuses ([`ErrorKind::Refused`]) to import a source holding
 /// NetworkPolicies when the target is [`Self::Off`]: those objects would be served
 /// but silently unenforced, which fails *open* (every isolated pod becomes
-/// reachable). The default mirrors `rustkube-server-single`'s (`off` until the
-/// native enforcer passes its end-to-end gate), so a source holding policies needs
-/// an explicit choice: [`Self::Native`] (the server's `--network-policy=native`,
-/// which itself fails closed when it cannot program the kernel) or
-/// [`Self::External`] (an enforcing CNI).
+/// reachable). The default mirrors `rustkube-server-single`'s: [`Self::Native`]
+/// (the server's `--network-policy=native`, which itself fails closed when it
+/// cannot program the kernel); [`Self::External`] vouches for an enforcing CNI,
+/// and a target started with `--network-policy=off` must say so here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NetworkPolicyTarget {
-    /// The server's native enforcer.
+    /// The server's native enforcer (default, as on the server).
+    #[default]
     Native,
     /// An enforcing CNI (Cilium, Calico, …) the operator vouches for.
     External,
-    /// Nothing enforces NetworkPolicy (default, as on the server).
-    #[default]
+    /// Nothing enforces NetworkPolicy.
     Off,
 }
 

@@ -951,6 +951,77 @@ pub(crate) async fn reconcile_cluster_role<C: RkClient>(
     )))
 }
 
+/// The node-wide native-NetworkPolicy read grant (F-085) follows
+/// `--network-policy` with upstream bootstrap-RBAC `autoupdate` semantics:
+///
+/// * `native`: the role and its `system:nodes` binding (both labelled
+///   `kubernetes.io/bootstrapping: rbac-defaults`, annotated `autoupdate:
+///   "true"`) are reconciled on every start, so a deleted or edited one is
+///   recreated or repaired ([`reconcile_cluster_role`],
+///   [`reconcile_cluster_role_binding`]).
+/// * `off`: the binding is removed (the supported opt-out); the role stays
+///   (it grants nothing unbound).
+/// * Either mode: an object an administrator annotated `autoupdate: "false"`
+///   is left untouched.
+async fn reconcile_netpol_node_grant<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    native: bool,
+) -> Result<(), ServerError> {
+    if native {
+        reconcile_cluster_role(
+            client,
+            ctx,
+            &crate::authz::network_policy_agent_cluster_role(),
+        )
+        .await?;
+        return reconcile_cluster_role_binding(
+            client,
+            ctx,
+            &crate::authz::network_policy_agent_cluster_role_binding(),
+        )
+        .await;
+    }
+    let name = crate::authz::ROLE_NETWORK_POLICY_AGENT;
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        let existing = match client
+            .get_typed::<ClusterRoleBindingObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(crb) => crb,
+            Err(e) if e.is_not_found() => return Ok(()),
+            Err(e) => {
+                return Err(err_bootstrap(format!("get ClusterRoleBinding/{name}: {e}")));
+            }
+        };
+        if autoupdate_disabled(&existing.0.metadata) {
+            return Ok(());
+        }
+        let opts = observed_delete_preconditions(&existing.0.metadata);
+        match client
+            .delete_typed::<ClusterRoleBindingObj>(ctx, NamespaceScope::Cluster, name, &opts)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if e.is_not_found() => return Ok(()),
+            Err(e) if e.is_conflict() => {}
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "delete ClusterRoleBinding/{name}: {e}"
+                )));
+            }
+        }
+    }
+    Err(err_bootstrap(format!(
+        "delete ClusterRoleBinding/{name}: too many concurrent modifications"
+    )))
+}
+
 /// The binding that replaces `desired`'s namesake when its `roleRef` differs:
 /// upstream `computeReconciledRoleBinding` (`reconcile_rolebindings.go`) uses
 /// the expected binding IN FULL (its subjects, labels and annotations only).
@@ -2622,49 +2693,10 @@ where
         }
     }
     {
-        // The node-wide netpol read grant follows the server's mode: created
-        // under `native`, removed under `off` (see the binding's docs). The
-        // role itself is only (re)created by an explicit `native` start, so
-        // an `off` upgrade never recreates RBAC an admin deleted.
         let c = client.clone();
         let ctx = ctx.clone();
         let native = config.network_policy == rk_proxy::NetworkPolicyMode::Native;
-        wave3.spawn(async move {
-            let name = crate::authz::ROLE_NETWORK_POLICY_AGENT;
-            if native {
-                create_if_absent(
-                    &c,
-                    &ctx,
-                    &ClusterRoleObj(crate::authz::network_policy_agent_cluster_role()),
-                    "ClusterRole/system:rk-network-policy-agent",
-                )
-                .await?;
-                return create_if_absent(
-                    &c,
-                    &ctx,
-                    &ClusterRoleBindingObj(
-                        crate::authz::network_policy_agent_cluster_role_binding(),
-                    ),
-                    "ClusterRoleBinding/system:rk-network-policy-agent",
-                )
-                .await;
-            }
-            match c
-                .delete_typed::<ClusterRoleBindingObj>(
-                    &ctx,
-                    NamespaceScope::Cluster,
-                    name,
-                    &DeleteOptions::default(),
-                )
-                .await
-            {
-                Ok(_) => Ok(()),
-                Err(e) if e.is_not_found() => Ok(()),
-                Err(e) => Err(err_bootstrap(format!(
-                    "delete ClusterRoleBinding/{name}: {e}"
-                ))),
-            }
-        });
+        wave3.spawn(async move { reconcile_netpol_node_grant(&c, &ctx, native).await });
     }
     if needs_full_bootstrap {
         for rb in rbac_bootstrap::role_bindings() {
