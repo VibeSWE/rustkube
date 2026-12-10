@@ -84,6 +84,14 @@ jobs:
           # Two parallel rustc processes keep the wave5 workspace build inside the
           # runner's memory (see "Free runner disk").
           CARGO_BUILD_JOBS: "2"
+          # The gate does not need debuginfo: dropping it cuts rustc memory and the
+          # target size (the 16 GB runner lost communication at 75 min on 4da7335a).
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+          # cargo test is the fallback here (nextest is not installed); cap the
+          # per-binary test threads so a heavy suite cannot OOM the runner.
+          RUST_TEST_THREADS: "2"
           # Track 10 §3 targets < 90s; warm GitHub-hosted runs took ~384s at the
           # wave-4 workspace size (79 crates). Wave 5 is larger and this 100-commit
           # PR recompiles more, so 480s was already marginal; give the warm run
