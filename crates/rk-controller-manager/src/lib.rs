@@ -73,6 +73,7 @@
     )
 )]
 
+pub mod clusterroleaggregation;
 pub mod csr;
 pub mod deployment;
 pub mod devicetainteviction;
@@ -102,6 +103,7 @@ pub mod template_hash;
 pub mod util;
 pub mod workloads;
 
+pub use clusterroleaggregation::ClusterRoleAggregationController;
 pub use deployment::DeploymentController;
 pub use devicetainteviction::{
     DeviceTaintEvictionController, DeviceTaintEvictionInformers, DeviceTaintEvictionKey,

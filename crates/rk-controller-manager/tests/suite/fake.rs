@@ -34,6 +34,7 @@ use rk_api_meta::{
     ListMeta, ObjectMeta, PartialObjectMetadata, Status, StatusCause, StatusDetails, Time, TypeMeta,
 };
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_rbac::ClusterRole;
 use rk_api_resource::{ResourceClaim, ResourceClaimTemplate};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_api_storagemigration::StorageVersionMigration;
@@ -173,6 +174,7 @@ obj_impl!(CertificateSigningRequest, status);
 obj_impl!(ResourceClaim, status);
 obj_impl!(ResourceClaimTemplate, spec);
 obj_impl!(StorageVersionMigration, status);
+obj_impl!(ClusterRole,);
 
 /// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
 /// `Job`), served so the garbage collector's metadata monitors have
@@ -723,6 +725,12 @@ impl FakeServer {
             "storagemigration.k8s.io",
             "storageversionmigrations",
             decode_box::<StorageVersionMigration>,
+            false,
+        );
+        reg(
+            "rbac.authorization.k8s.io",
+            "clusterroles",
+            decode_box::<ClusterRole>,
             false,
         );
         reg("", "events", decode_box::<Event>, true);

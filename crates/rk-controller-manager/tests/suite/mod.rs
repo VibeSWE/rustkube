@@ -10,6 +10,7 @@
     clippy::large_futures
 )]
 
+mod clusterroleaggregation;
 mod conformance_controllers;
 mod csr_pin;
 mod ephemeral;

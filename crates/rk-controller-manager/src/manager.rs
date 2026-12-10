@@ -62,6 +62,7 @@ use rk_api_core::{
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_rbac::ClusterRole;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_api_storagemigration::StorageVersionMigration;
 use rk_client_api::{
@@ -80,6 +81,7 @@ use rk_informer::{
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::clusterroleaggregation::ClusterRoleAggregationController;
 use crate::deployment::DeploymentController;
 use crate::endpoints::{EndpointsController, EndpointsInformers};
 use crate::endpointslice::{DEFAULT_MAX_ENDPOINTS_PER_SLICE, EndpointSliceController};
@@ -144,7 +146,8 @@ use crate::workloads::{
 /// `storage-version-migrator` (`rk-controllers-rest`; opt-in, see
 /// [`crate::storageversionmigrator`]), `pod-garbage-collector`
 /// (`rk-controllers-rest`, [`crate::podgc`]), `ephemeral-volume`
-/// (`rk-controllers-rest`, [`crate::ephemeral`]).
+/// (`rk-controllers-rest`, [`crate::ephemeral`]), `clusterrole-aggregation`
+/// (`rk-controllers-rest`, [`crate::clusterroleaggregation`]).
 ///
 /// **Covered inside another controller here:**
 /// * `ttl-after-finished` — the `job` controller deletes finished Jobs
@@ -157,7 +160,7 @@ use crate::workloads::{
 ///   `kubernetes.io/kubelet-serving`.
 ///
 /// **Not implemented (owned by this node, `rk-controllers-rest`; still to
-/// do):** `clusterrole-aggregation`, `ttl` (node TTL annotation),
+/// do):** `ttl` (node TTL annotation),
 /// `serviceaccount-token` and `legacy-serviceaccount-token-cleaner`
 /// (legacy Secret-based tokens), `persistentvolume-expander`, `validatingadmissionpolicy-status`,
 /// `service-cidr`, and the `kubernetes.io/kube-apiserver-client` CSR
@@ -245,11 +248,14 @@ pub enum ControllerName {
     /// `ephemeral-volume` (creates the PVCs of generic ephemeral volumes;
     /// [`crate::ephemeral`]).
     EphemeralVolume,
+    /// `clusterrole-aggregation` (writes aggregated `ClusterRole` rules;
+    /// [`crate::clusterroleaggregation`]).
+    ClusterRoleAggregation,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -277,6 +283,7 @@ impl ControllerName {
         Self::StorageVersionMigrator,
         Self::PodGarbageCollector,
         Self::EphemeralVolume,
+        Self::ClusterRoleAggregation,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -284,7 +291,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 20] = [
+    pub const DEFAULT: [Self; 21] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -305,6 +312,7 @@ impl ControllerName {
         Self::EndpointSliceMirroring,
         Self::PodGarbageCollector,
         Self::EphemeralVolume,
+        Self::ClusterRoleAggregation,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -351,6 +359,7 @@ impl ControllerName {
             Self::StorageVersionMigrator => crate::storageversionmigrator::CONTROLLER_NAME,
             Self::PodGarbageCollector => "pod-garbage-collector-controller",
             Self::EphemeralVolume => crate::ephemeral::CONTROLLER_NAME,
+            Self::ClusterRoleAggregation => crate::clusterroleaggregation::CONTROLLER_NAME,
         }
     }
 
@@ -867,6 +876,9 @@ struct Informers {
     /// `StorageVersionMigration`s, created only when the storage version
     /// migrator is enabled (listed and watched as that controller).
     svms: Option<SharedIndexInformer<Kube<StorageVersionMigration>>>,
+    /// `ClusterRole`s, created only when clusterrole aggregation is enabled
+    /// (listed and watched as that controller).
+    cluster_roles: Option<SharedIndexInformer<Kube<ClusterRole>>>,
 }
 
 /// Workload-controller caches (each kind only when a controller needs it,
@@ -1030,6 +1042,15 @@ impl Informers {
         } else {
             None
         };
+        let cluster_roles = if cfg.is_enabled(ControllerName::ClusterRoleAggregation) {
+            Some(
+                f.informer_with(InformerConfig::default().with_request_context(
+                    cfg.request_for(ControllerName::ClusterRoleAggregation),
+                ))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             pods,
             rss: f.informer()?,
@@ -1045,6 +1066,7 @@ impl Informers {
             workloads,
             resourceclaim,
             svms,
+            cluster_roles,
         })
     }
 }
@@ -1264,6 +1286,14 @@ where
                     let svms = inf.svms.as_ref().ok_or_else(|| missing_informer(name))?;
                     let m = StorageVersionMigrator::new(ctrl_ctx, svms, cfg.registry.clone());
                     entry(name, m.into_controller(config, svms)?)
+                }
+                ControllerName::ClusterRoleAggregation => {
+                    let roles = inf
+                        .cluster_roles
+                        .as_ref()
+                        .ok_or_else(|| missing_informer(name))?;
+                    let r = ClusterRoleAggregationController::new(ctrl_ctx, roles);
+                    entry(name, r.into_controller(config, roles)?)
                 }
                 storage => build_storage(storage, &ctrl_ctx, config, inf, cfg)?,
             };

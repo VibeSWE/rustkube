@@ -22,6 +22,7 @@ use rk_api_discovery::EndpointSlice;
 use rk_api_meta::schema::Message;
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata, TypeMeta};
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_rbac::ClusterRole;
 use rk_api_resource::{DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_api_storagemigration::StorageVersionMigration;
@@ -345,6 +346,15 @@ api_kind!(
     "storagemigration.k8s.io/v1",
     "StorageVersionMigration",
     "storageversionmigrations",
+    false
+);
+api_kind!(
+    ClusterRole,
+    "rbac.authorization.k8s.io",
+    "v1",
+    "rbac.authorization.k8s.io/v1",
+    "ClusterRole",
+    "clusterroles",
     false
 );
 
