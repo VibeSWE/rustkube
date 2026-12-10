@@ -135,6 +135,11 @@ pub enum PodNetworkHold {
     /// [`crate::events::reason::NETWORK_POLICY_NOT_ENFORCED`] event on each
     /// pod and one on the node.
     BridgeFilter,
+    /// Native NetworkPolicy has no pod range for its fail-closed gate yet
+    /// (F-207: no `--pod-cidr` / cluster pool on an external CNI, until this
+    /// Node's `spec.podCIDRs` are known), so a new pod would be reachable
+    /// before its policy is programmed.
+    NetpolGate,
     /// The node's pod-CIDR ownership is not confirmed yet (the node-network
     /// reconciler, F-158).
     NodeNetworkOwnership,
@@ -142,7 +147,11 @@ pub enum PodNetworkHold {
 
 impl PodNetworkHold {
     /// Every reason, in `Ready` message precedence order.
-    pub const ALL: [Self; 2] = [Self::BridgeFilter, Self::NodeNetworkOwnership];
+    pub const ALL: [Self; 3] = [
+        Self::BridgeFilter,
+        Self::NetpolGate,
+        Self::NodeNetworkOwnership,
+    ];
 
     const fn bit(self) -> u8 {
         1 << (self as u8)
@@ -153,6 +162,7 @@ impl PodNetworkHold {
     pub const fn message(self) -> &'static str {
         match self {
             Self::BridgeFilter => POD_NETWORK_HELD_MESSAGE,
+            Self::NetpolGate => NETPOL_GATE_HELD_MESSAGE,
             Self::NodeNetworkOwnership => {
                 "pod network held: this node's pod-CIDR ownership is not confirmed yet \
                  (the node-network reconciler retries)"
@@ -190,6 +200,12 @@ impl PodNetworkHolds {
         Self(self.0 & !prev.0)
     }
 }
+
+/// `Ready=False` message of [`PodNetworkHold::NetpolGate`] (names the fix).
+pub const NETPOL_GATE_HELD_MESSAGE: &str = "pod network held: NetworkPolicy has no pod range \
+     to gate on this node yet (waiting for this Node's spec.podCIDRs); fix: pass --pod-cidr \
+     (this node's pod range) or --cluster-cidr, or run with --network-policy=off if another \
+     CNI enforces NetworkPolicy";
 
 /// `Ready=False` message while [`HealthSnapshot::pod_network_held`].
 pub const POD_NETWORK_HELD_MESSAGE: &str = "pod network held: NetworkPolicy enforcement is not \

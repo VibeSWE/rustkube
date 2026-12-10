@@ -117,6 +117,7 @@ use rk_kubelet::adapters::{CniNetwork, OciImageService};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::config::TaintSpec;
 use rk_kubelet::fake::{FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+use rk_kubelet::node::PodNetworkHold;
 use rk_kubelet::node_drain::CordonState;
 use rk_kubelet::node_shutdown::LeaveMode;
 use rk_kubelet::volumes::HostVolumeManager;
@@ -3322,6 +3323,25 @@ fn netpol_marker(node: &str) -> Vec<u8> {
     format!("{NETPOL_OWNER_PREFIX}{node}").into_bytes()
 }
 
+/// The address ranges of the fail-closed gate known at start (F-207):
+/// [`AgentConfig::pod_network`]'s cluster pool plus this node's
+/// `--pod-cidr`. The pool is set only by `--cluster-cidr` or, for the
+/// RustKube-managed default network (which allocates every pod from it), by
+/// the control plane's published object; an external CNI's real pod range
+/// may differ, so it is never taken from the published object
+/// ([`cluster_settings::needed`]). Empty: the gate is learned from this
+/// Node's `spec.podCIDRs` ([`learn_netpol_gate`]) while new pod networks are
+/// held.
+fn netpol_gate_cidrs(cfg: &AgentConfig) -> Vec<Cidr> {
+    let pool = cfg
+        .pod_network
+        .and_then(|p| Cidr::new(IpAddr::V4(p.cluster.addr), p.cluster.prefix));
+    let node = cfg.pod_cidr.as_deref().and_then(Cidr::parse);
+    let mut out: Vec<Cidr> = pool.into_iter().chain(node).collect();
+    out.dedup();
+    out
+}
+
 /// Starts native NetworkPolicy enforcement ([`AgentConfig::network_policy`])
 /// and waits for its first sync (`None` when off), with the F-208 bridge
 /// watch that holds the kubelet's new pod networks while bridged traffic is
@@ -3354,8 +3374,9 @@ async fn start_netpol(
         }
     };
     let mut ncfg = NetpolControllerConfig::for_node(cfg.node_name.clone());
-    ncfg.extra_gate_cidrs
-        .extend(cfg.pod_cidr.as_deref().and_then(Cidr::parse));
+    ncfg.extra_gate_cidrs = netpol_gate_cidrs(cfg);
+    let unarmed = ncfg.extra_gate_cidrs.is_empty();
+    let gate_stop = shutdown.clone();
     let marker = netpol_marker(&cfg.node_name);
     let ((handle, task, failed), bridge, probe): (_, BridgeNfOutcome, NetpolBridgeProbe) =
         match &cfg.network_policy {
@@ -3424,6 +3445,9 @@ async fn start_netpol(
         let _ = (bridge, probe, health);
         None
     };
+    if unarmed {
+        hold_until_gate_learned(cfg, client, &handle, health, gate_stop);
+    }
     match tokio::time::timeout(NETPOL_FIRST_SYNC_TIMEOUT, handle.wait_synced()).await {
         Ok(true) => Ok((Some((handle, task, failed)), watch)),
         Ok(false) => {
@@ -3442,6 +3466,96 @@ async fn start_netpol(
                 "timed out waiting for the first NetworkPolicy sync",
             ))
         }
+    }
+}
+
+/// How often [`learn_netpol_gate`] re-reads this Node.
+const NETPOL_GATE_RETRY: Duration = Duration::from_secs(2);
+
+/// This Node's pod ranges (`spec.podCIDRs`, else `spec.podCIDR`).
+fn node_pod_cidrs(node: &rk_api_core::core_v1::Node) -> Vec<Cidr> {
+    let spec = &node.spec;
+    let raw: Vec<&str> = if spec.pod_cidrs.is_empty() {
+        Some(spec.pod_cidr.as_str())
+            .filter(|c| !c.is_empty())
+            .into_iter()
+            .collect()
+    } else {
+        spec.pod_cidrs.iter().map(String::as_str).collect()
+    };
+    raw.into_iter().filter_map(Cidr::parse).collect()
+}
+
+/// F-207: no range to gate yet: holds new pod networks (the fix is named on
+/// `Ready=False` and logged) until [`learn_netpol_gate`] programs this
+/// Node's podCIDRs.
+fn hold_until_gate_learned(
+    cfg: &AgentConfig,
+    client: &RemoteClient,
+    handle: &NetpolHandle,
+    health: &Arc<rk_kubelet::node::NodeHealth>,
+    stop: ShutdownSignal,
+) {
+    health.hold_pod_network(PodNetworkHold::NetpolGate);
+    rustkube_server_single::log::warn(
+        "agent",
+        "netpol_gate_pending",
+        rk_kubelet::node::NETPOL_GATE_HELD_MESSAGE,
+    );
+    drop(tokio::spawn(learn_netpol_gate(
+        client.clone(),
+        cfg.node_name.clone(),
+        handle.clone(),
+        Arc::clone(health),
+        stop,
+    )));
+}
+
+/// F-207: with no gate range at start, reads this Node until the control
+/// plane assigned its `spec.podCIDRs`, programs them as the gate and only
+/// then releases [`PodNetworkHold::NetpolGate`]. Ends with the agent
+/// (`stop`) or the controller.
+async fn learn_netpol_gate(
+    client: RemoteClient,
+    node: String,
+    handle: NetpolHandle,
+    health: Arc<rk_kubelet::node::NodeHealth>,
+    mut stop: ShutdownSignal,
+) {
+    let Ok(id) = Identity::node(&node) else {
+        return;
+    };
+    let ctx = RequestContext::new(id);
+    let cidrs = loop {
+        let read = client
+            .get_typed::<rk_kubelet::api::NodeObj>(
+                &ctx,
+                NamespaceScope::Cluster,
+                &node,
+                &GetOptions::default(),
+            )
+            .await;
+        let cidrs = read.map(|n| node_pod_cidrs(&n.0)).unwrap_or_default();
+        if !cidrs.is_empty() {
+            break cidrs;
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(NETPOL_GATE_RETRY) => {}
+        }
+    };
+    handle.set_gate_cidrs(cidrs.clone());
+    let applied = tokio::select! {
+        () = stop.cancelled() => return,
+        ok = handle.wait_gate_applied(&cidrs) => ok,
+    };
+    if applied {
+        health.release_pod_network(PodNetworkHold::NetpolGate);
+        rustkube_server_single::log::info(
+            "agent",
+            "netpol_gate_armed",
+            format!("node={node} pod_cidrs={cidrs:?}"),
+        );
     }
 }
 

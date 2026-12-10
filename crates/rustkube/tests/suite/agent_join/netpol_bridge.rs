@@ -14,7 +14,7 @@ use rustkube::agent::{AgentNetpol, NetpolBridgeProbe};
 
 use super::*;
 
-async fn ready_message(admin: &RemoteClient, node: &str) -> Option<(String, String)> {
+pub(super) async fn ready_message(admin: &RemoteClient, node: &str) -> Option<(String, String)> {
     let n: Kube<Node> = get(admin, None, node).await.ok()?;
     n.0.status
         .conditions
@@ -90,7 +90,7 @@ async fn failed_bridge_prerequisite_holds_pods_until_a_retry_succeeds() {
 }
 
 /// A Pod bound directly to `node` (no scheduling, no volumes).
-fn pvc_free_pod(name: &str, node: &str) -> Kube<Pod> {
+pub(super) fn pvc_free_pod(name: &str, node: &str) -> Kube<Pod> {
     Kube::new(Pod {
         metadata: meta(name, NS),
         spec: PodSpec {

@@ -21,6 +21,15 @@
 //! published object. Without either the agent refuses to start rather
 //! than program routes and masquerade from Node objects alone. An external
 //! CNI (`--cni-conf-dir`, an installed conflist) never needs it.
+//!
+//! F-207: the published pool is never read for native NetworkPolicy alone:
+//! an external CNI's real pod range may differ from it. The enforcer's
+//! fail-closed gate covers the managed network's pool (read here), else an
+//! explicit `--cluster-cidr` / `--pod-cidr`, else this Node's
+//! `spec.podCIDRs`, with new pod networks held (`Ready=False` naming the
+//! flags) until they are programmed (`netpol_gate_cidrs` in the agent). A
+//! control plane older than the agent fails the read with
+//! [`UPGRADE_FIRST`].
 
 use std::time::Duration;
 
@@ -32,6 +41,11 @@ use rustkube_server_single::node_config::{NAME, NAMESPACE, NodeClusterConfig};
 use rk_proxy::NetworkPolicyMode;
 
 use super::{AgentConfig, AgentError, AgentNetpol, BootstrapSource, agent_err, enroll_ctx};
+
+/// The Kubernetes version-skew rule, named when the control plane is older
+/// than this agent (F-207): its settings never appear, so the agent fails
+/// within [`WAIT`] instead of hanging.
+pub const UPGRADE_FIRST: &str = "upgrade the control plane first (control plane before nodes, the Kubernetes version-skew rule)";
 
 /// How long the agent waits for a control plane that has not published the
 /// settings yet (an HA control plane writes them once a controller manager
@@ -158,7 +172,7 @@ pub async fn fetch<C: RkClient>(
             Err(e) if e.is_forbidden() => {
                 return Err(agent_err(format!(
                     "the control plane refuses to share its cluster settings ({NAMESPACE}/{NAME}: \
-                     {e}); it predates them: upgrade it, or pass {hint}"
+                     {e}): it is older than this agent; {UPGRADE_FIRST}, or pass {hint}"
                 )));
             }
             Err(e) if e.is_not_found() => "not published yet".to_owned(),
@@ -166,8 +180,9 @@ pub async fn fetch<C: RkClient>(
         };
         if tokio::time::Instant::now() >= deadline {
             return Err(agent_err(format!(
-                "no cluster settings from the control plane after {}s ({NAMESPACE}/{NAME}: {last}); \
-                 pass {hint}",
+                "no cluster settings from the control plane after {}s ({NAMESPACE}/{NAME}: {last}): \
+                 a control plane older than this agent does not publish them; {UPGRADE_FIRST}, \
+                 or pass {hint}",
                 wait.as_secs()
             )));
         }
@@ -341,6 +356,25 @@ mod tests {
             args.extend(bad.iter().map(|s| (*s).to_owned()));
             assert!(parse_args(&args).is_err(), "{bad:?}");
         }
+    }
+
+    /// F-207: a control plane older than this agent publishes no settings:
+    /// the read fails within its bound (never hangs) and names the
+    /// version-skew rule (control plane first) and the replacing flags.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_control_plane_fails_the_read_naming_the_skew_rule() {
+        let client = rk_client_api::mock::MockClient::new();
+        let needs = Needs {
+            dns: false,
+            pod_network: true,
+        };
+        let err = tokio::time::timeout(WAIT + Duration::from_secs(30), fetch(&client, WAIT, needs))
+            .await
+            .expect("bounded by WAIT")
+            .expect_err("nothing published")
+            .to_string();
+        assert!(err.contains("upgrade the control plane first"), "{err}");
+        assert!(err.contains("--cluster-cidr"), "{err}");
     }
 
     #[test]
