@@ -116,6 +116,16 @@ inner() {
     server_pid="" reg_pid="" server_rc="" ev="$WORK/evidence" server_log="$WORK/server.log"
     mkdir -p "$ev"
 
+    # Every stop below is a SIGTERM. An ignored-at-entry SIGTERM is inherited by
+    # every child and a non-interactive bash cannot `trap` it back, so each
+    # `kill` would be a silent no-op and each `wait` after it would block (the
+    # 900 s stall on ubuntu-22.04: util-linux 2.37 `unshare --fork` leaks its
+    # SIG_IGN of SIGINT/SIGTERM into the child). Refuse to run like that.
+    local sigign
+    sigign=$(awk '/^SigIgn:/ { print $2 }' /proc/self/status)
+    (( (16#$sigign >> 14) & 1 )) \
+        && die "SIGTERM is ignored in the inner phase (SigIgn=$sigign): kill/wait of its children could never finish; start it through \`env --default-signal=INT,TERM\`"
+
     # Bounded stop of the server: signal it, then (after $2 s) SIGKILL the
     # server and every runtime process of this pid namespace (all ours).
     # Sets server_rc; never waits unboundedly.
@@ -126,7 +136,10 @@ inner() {
         kill "-$sig" "$server_pid" 2>/dev/null || true
         # A watchdog that fires is worth a loud note: a server that already
         # exit()ed but is not yet reapable still reports its own exit code.
+        # It only claims "not reaped" when the server's /proc entry still
+        # exists (an already-reaped server is not a stall).
         ( sleep "$limit"
+          [[ -e "/proc/$server_pid" ]] || exit 0
           log "WARN: server $server_pid not reaped ${limit}s after SIG$sig; dumping tasks before SIGKILL"
           task_dump "stop_server SIG$sig after ${limit}s"
           kill -KILL "$server_pid" 2>/dev/null \
@@ -134,7 +147,8 @@ inner() {
         watchdog=$!
         server_rc=0
         wait "$server_pid" || server_rc=$?
-        kill "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null || true
+        # SIGKILL: the watchdog must stop now, whatever its SIGTERM disposition.
+        kill -KILL "$watchdog" 2>/dev/null; wait "$watchdog" 2>/dev/null || true
         server_pid=""
     }
 
@@ -527,7 +541,17 @@ PY
     grep -E 'error|stopped' "$server_log" | tail -n 5 >&2 || true
     pass "kill -9 rustkube-anchor with a LIVE pod: server exited $server_rc after ${took}s; pod torn down offline (cgroup kill, CNI DEL, netns unpin, overlay unmount); zero veths/leases/pins/mounts/cgroups/processes"
 
-    kill "$reg_pid" 2>/dev/null || true; wait "$reg_pid" 2>/dev/null || true; reg_pid=""
+    # Bounded: the registry gets 10 s to honour SIGTERM; one that does not is a
+    # harness failure with a named cause, never an unbounded `wait`.
+    kill "$reg_pid" 2>/dev/null || true
+    local i
+    for (( i = 0; i < 100; i++ )); do kill -0 "$reg_pid" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$reg_pid" 2>/dev/null; then
+        local stuck=$reg_pid
+        kill -KILL "$reg_pid" 2>/dev/null || true; wait "$reg_pid" 2>/dev/null || true; reg_pid=""
+        die "local OCI registry (pid $stuck) ignored SIGTERM for 10s (SigIgn=$(awk '/^SigIgn:/ { print $2 }' /proc/self/status)); killed it"
+    fi
+    wait "$reg_pid" 2>/dev/null || true; reg_pid=""
     trap - EXIT
 }
 
@@ -732,7 +756,14 @@ export WORK BIN KUBECTL CNI_BIN_DIR CG_BASE IMAGE_DIR ALLOW_VOLATILE_WAL
 # never dies) would otherwise hang until the CI job is cancelled.
 inner_limit="${RK_FIRST_POD_INNER_TIMEOUT:-900}"
 inner_rc=0
-timeout --kill-after=10 "$inner_limit" unshare "${ns_args[@]}" bash "$self" __inner || inner_rc=$?
+# util-linux 2.37 (ubuntu-22.04; not 2.39) `unshare --fork` sets SIGINT and
+# SIGTERM to SIG_IGN before it forks, and the inner bash (and everything it
+# starts) would inherit that across exec: `env --default-signal` restores the
+# defaults (the inner phase refuses to run without them).
+env --default-signal=INT,TERM true 2>/dev/null \
+    || die "env --default-signal unsupported (needs a GNU coreutils env that has it)"
+timeout --kill-after=10 "$inner_limit" unshare "${ns_args[@]}" \
+    env --default-signal=INT,TERM bash "$self" __inner || inner_rc=$?
 if (( inner_rc == 124 || inner_rc == 137 )); then
     task_dump "inner phase still running after ${inner_limit}s"
     die "inner phase did not finish within ${inner_limit}s (RK_FIRST_POD_INNER_TIMEOUT)"
