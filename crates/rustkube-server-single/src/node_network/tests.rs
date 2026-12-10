@@ -686,7 +686,8 @@ fn auto_writes_the_conflist_when_the_vxlan_device_cannot_be_created() {
 
 /// F-238: pod traffic leaving on the overlay device keeps its source only
 /// while that device is ours. A foreign vxlan device holding its name
-/// (F-226) gets no `oifname` accept: what it carries is masqueraded.
+/// (F-226), or a link of another kind, gets no `oifname` accept: what it
+/// carries is masqueraded.
 #[test]
 fn a_refused_foreign_device_gets_no_masquerade_accept() {
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
@@ -714,6 +715,13 @@ fn a_refused_foreign_device_gets_no_masquerade_accept() {
         mtu: Some(1450),
         ..pod_overlay::DeviceOutcome::default()
     };
+    let other_kind = pod_overlay::DeviceOutcome {
+        refused: true,
+        errors: vec![format!(
+            "link {dev} exists and is not a vxlan device (bridge)"
+        )],
+        ..pod_overlay::DeviceOutcome::default()
+    };
     let failed = pod_overlay::DeviceOutcome {
         errors: vec!["vxlan: create: not supported".to_owned()],
         ..pod_overlay::DeviceOutcome::default()
@@ -729,6 +737,16 @@ fn a_refused_foreign_device_gets_no_masquerade_accept() {
             masq_overlay_device(&cfg, &out),
             None,
             "{backend:?}: foreign"
+        );
+        let mut out = Applied::default();
+        assert_eq!(
+            super::overlay::record_device(&mut out, other_kind.clone(), &dev, local),
+            None
+        );
+        assert_eq!(
+            masq_overlay_device(&cfg, &out),
+            None,
+            "{backend:?}: other kind"
         );
         let mut out = Applied::default();
         assert!(super::overlay::record_device(&mut out, up.clone(), &dev, local).is_some());

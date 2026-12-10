@@ -586,6 +586,9 @@ struct Applied {
     overlay_mtu: Option<u32>,
     /// F-226: (device, message) when a foreign vxlan device holds our name.
     device_refused: Option<(String, String)>,
+    /// F-238: the device plan refused this pass (a link under our name
+    /// that is not ours, foreign vxlan or not, or our VNI/port taken).
+    device_plan_refused: bool,
     /// F-209: the device is up and its entries and routes were installed
     /// without an error ([`api_servers::advert_record`]).
     overlay_ready: bool,
@@ -683,15 +686,16 @@ fn ensure_masquerade(cfg: &NodeNetworkConfig, peers: &[PeerNode], out: &Applied)
 }
 
 /// The device whose pod traffic [`crate::pod_masq`] accepts without
-/// masquerading: this node's overlay device (`vxlan` / `auto`), unless F-226
-/// refused a foreign vxlan device holding its name this pass
-/// ([`Applied::device_refused`]). F-238: that device is not ours and gets
-/// none of our routes, so whatever it carries from the pods (another
-/// overlay's, or an administrator's) keeps its masquerade; an `oifname`
-/// accept would send it out with the pod's source address.
+/// masquerading: this node's overlay device (`vxlan` / `auto`), unless the
+/// device pass refused it ([`Applied::device_plan_refused`]): a foreign vxlan
+/// device holding its name (F-226), or a link of another kind. F-238: that
+/// link is not ours and gets none of our routes, so whatever it carries from
+/// the pods (another overlay's, or an administrator's) keeps its
+/// masquerade; an `oifname` accept would send it out with the pod's source
+/// address. (A refusal for our VNI/port taken by another device withholds
+/// it too: then no device of ours carries pod traffic either.)
 fn masq_overlay_device<'a>(cfg: &'a NodeNetworkConfig, out: &Applied) -> Option<&'a str> {
-    (cfg.backend.uses_overlay() && out.device_refused.is_none())
-        .then_some(cfg.vxlan.device.as_str())
+    (cfg.backend.uses_overlay() && !out.device_plan_refused).then_some(cfg.vxlan.device.as_str())
 }
 
 /// Installs / removes the owned main-table pod routes (blocking).
