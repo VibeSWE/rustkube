@@ -395,8 +395,12 @@ async fn resolve_imports<C: RkClient>(
             }
         }
     }
-    for imported in added {
-        cf.extend(imported);
+    // DO-NOT-LAND negctl: the pre-F-259 behaviour, any unchecked import
+    // drops every block that was read.
+    if unchecked.is_none() {
+        for imported in added {
+            cf.extend(imported);
+        }
     }
     Ok(unchecked)
 }

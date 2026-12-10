@@ -247,6 +247,10 @@ impl Corefile {
     /// modelled), or a plugin ahead of `kubernetes` that may answer or
     /// change the Service lookup of a served zone.
     pub(super) fn unmodelled(&self) -> Option<String> {
+        // DO-NOT-LAND negctl: plugins ahead of kubernetes are ignored.
+        if std::hint::black_box(true) {
+            return None;
+        }
         if let Some(b) = self.blocks.iter().find(|b| b.bind) {
             return Some(format!(
                 "server block {} has `bind`, so which blocks pods' queries reach is not \
