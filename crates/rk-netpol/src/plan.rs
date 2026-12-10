@@ -273,13 +273,18 @@ impl Ruleset {
         if unknown(src) || unknown(dst) {
             return Verdict::DropUnknown;
         }
-        if let Some(eg) = self.pod(src).and_then(|p| p.egress.as_ref())
-            && !eg.allows(dst, protocol, port)
+        // Nested, not a let-chain: MSRV 1.85 (F-194).
+        if self
+            .pod(src)
+            .and_then(|p| p.egress.as_ref())
+            .is_some_and(|eg| !eg.allows(dst, protocol, port))
         {
             return Verdict::DropEgress;
         }
-        if let Some(ing) = self.pod(dst).and_then(|p| p.ingress.as_ref())
-            && !ing.allows(src, protocol, port)
+        if self
+            .pod(dst)
+            .and_then(|p| p.ingress.as_ref())
+            .is_some_and(|ing| !ing.allows(src, protocol, port))
         {
             return Verdict::DropIngress;
         }
