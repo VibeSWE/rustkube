@@ -1127,8 +1127,17 @@ async fn rest_hpa_scales_a_deployment_on_resource_and_external_metrics() {
 /// counted objects moves `status.used` — pods and their requests, a legacy
 /// object count (`configmaps`), and a `count/<resource>.<group>` of a kind
 /// the controller has no cache for (`count/replicasets.apps`).
+///
+/// F-241: the expected `configmaps` count is always the namespace's live
+/// one. The root-CA publisher creates `kube-root-ca.crt` in `default`
+/// asynchronously after start, under CPU contention after the quota's first
+/// status, so a count fixed at the first status never matches again. The
+/// test creates a `late-arrival` config map after the first status to pin
+/// exactly that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rest_resourcequota_status_tracks_usage() {
+    use std::collections::BTreeSet;
+
     use rk_controller_manager::Kube;
     type QuotaObj = Kube<rk_api_core::ResourceQuota>;
     type CmObj = Kube<rk_api_core::ConfigMap>;
@@ -1171,22 +1180,47 @@ async fn rest_resourcequota_status_tracks_usage() {
             get("count/replicasets.apps")?,
         ))
     };
-    let (pods, cpu, base_cms, rss) = eventually(
-        "the quota gets its first status",
+    // The config maps in `default` now, and their count as `status.used`
+    // spells it.
+    let live_cms = || async {
+        let names: BTreeSet<String> = remote
+            .list_typed::<CmObj>(&ctx, ns(), &ListOptions::default())
+            .await
+            .ok()?
+            .items
+            .into_iter()
+            .map(|c| c.0.metadata.name)
+            .collect();
+        let count = names.len().to_string();
+        Some((names, count))
+    };
+    let (pods, cpu, _, rss) = eventually(
+        "the quota gets its first status, counting every config map",
         Duration::from_secs(20),
-        used,
+        || async {
+            let u = used().await?;
+            (u.2 == live_cms().await?.1).then_some(u)
+        },
     )
     .await;
     assert_eq!((pods.as_str(), cpu.as_str(), rss.as_str()), ("0", "0", "0"));
-    let base_cms: i64 = base_cms.parse().unwrap();
 
-    let mut cm = rk_api_core::ConfigMap::default();
-    cm.metadata.name = "counted".to_owned();
-    cm.metadata.namespace = "default".to_owned();
-    remote
-        .create_typed(&ctx, &Kube::new(cm), &CreateOptions::default())
-        .await
-        .unwrap();
+    let create_cm = |name: &str| {
+        let mut cm = rk_api_core::ConfigMap::default();
+        name.clone_into(&mut cm.metadata.name);
+        cm.metadata.namespace = "default".to_owned();
+        let (remote, ctx) = (&remote, &ctx);
+        async move {
+            remote
+                .create_typed(ctx, &Kube::new(cm), &CreateOptions::default())
+                .await
+                .unwrap();
+        }
+    };
+    // Stands for a config map someone else (e.g. the root-CA publisher)
+    // creates after the quota's first status.
+    create_cm("late-arrival").await;
+    create_cm("counted").await;
     let mut pod = rk_api_core::Pod::default();
     pod.metadata.name = "counted".to_owned();
     pod.metadata.namespace = "default".to_owned();
@@ -1216,16 +1250,18 @@ async fn rest_resourcequota_status_tracks_usage() {
         .create_typed(&ctx, &Kube::new(rs), &CreateOptions::default())
         .await
         .unwrap();
-    let want = (
-        "1".to_owned(),
-        "500m".to_owned(),
-        (base_cms + 1).to_string(),
-        "1".to_owned(),
-    );
     eventually(
         "status.used counts the new pod, config map and replica set",
         Duration::from_secs(40),
-        || async { (used().await? == want).then_some(()) },
+        || async {
+            let (names, cms) = live_cms().await?;
+            let want = ("1", "500m", cms.as_str(), "1");
+            let (pods, cpu, used_cms, rss) = used().await?;
+            (names.contains("counted")
+                && names.contains("late-arrival")
+                && (pods.as_str(), cpu.as_str(), used_cms.as_str(), rss.as_str()) == want)
+                .then_some(())
+        },
     )
     .await;
 
@@ -1236,7 +1272,10 @@ async fn rest_resourcequota_status_tracks_usage() {
     eventually(
         "deleting the config map replenishes the quota",
         Duration::from_secs(20),
-        || async { (used().await?.2 == base_cms.to_string()).then_some(()) },
+        || async {
+            let (names, cms) = live_cms().await?;
+            (!names.contains("counted") && used().await?.2 == cms).then_some(())
+        },
     )
     .await;
     h.shutdown().await.unwrap();
