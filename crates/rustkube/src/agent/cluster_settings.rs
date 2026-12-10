@@ -361,16 +361,17 @@ mod tests {
     /// F-207: a control plane older than this agent publishes no settings:
     /// the read fails within its bound (never hangs) and names the
     /// version-skew rule (control plane first) and the replacing flags.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_older_control_plane_fails_the_read_naming_the_skew_rule() {
         let client = rk_client_api::mock::MockClient::new();
         let needs = Needs {
             dns: false,
             pod_network: true,
         };
-        let err = tokio::time::timeout(WAIT + Duration::from_secs(30), fetch(&client, WAIT, needs))
+        let wait = Duration::from_secs(3);
+        let err = tokio::time::timeout(wait + Duration::from_secs(30), fetch(&client, wait, needs))
             .await
-            .expect("bounded by WAIT")
+            .expect("bounded by its wait")
             .expect_err("nothing published")
             .to_string();
         assert!(err.contains("upgrade the control plane first"), "{err}");
