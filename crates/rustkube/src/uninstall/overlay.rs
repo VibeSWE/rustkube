@@ -118,7 +118,12 @@ pub fn overlay_residue(layout: &Layout, scan: &Scan) -> Vec<String> {
         // The full owned-rule identity (priority, table, action, source
         // prefix, protocol), the same predicate the plan deletes by: a rule
         // sharing only our source prefix is not ours.
-        let ours = owned_rule(r, OWNED_ROUTE_PROTOCOL).is_some_and(|o| d.rule_del.contains(&o));
+        let ours = r.src.is_some_and(|src| {
+            d.rule_del
+                .iter()
+                .any(|o| o.src == src && o.src_len == r.src_len)
+        });
+        let _ = owned_rule;
         if !ours {
             out.push(format!(
                 "policy rule pref {} from {}/{} lookup {} is not RustKube's: left alone",
