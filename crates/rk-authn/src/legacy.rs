@@ -13,8 +13,8 @@
 //!    non-empty, and `sub` names the claimed ServiceAccount (a bound-token
 //!    shaped payload with the legacy issuer is rejected);
 //! 2. against live (cache) records — upstream `legacyValidator.Validate` with
-//!    lookup enabled: the Secret exists, is not being deleted, is of type
-//!    [`SECRET_TYPE_SERVICE_ACCOUNT_TOKEN`], its `data["token"]` equals the
+//!    lookup enabled: the Secret exists, is not being deleted (its `type` is
+//!    not checked, as upstream), its `data["token"]` equals the
 //!    presented token (constant-time over SHA-256 digests) and it carries no
 //!    [`LEGACY_TOKEN_INVALID_SINCE_LABEL`]; the ServiceAccount exists, is not
 //!    being deleted and its UID equals the claimed UID.
@@ -201,9 +201,9 @@ pub(crate) fn verify_legacy_bound(
     let secret = lookup
         .get(BoundObjectKind::Secret, ns, secret_name)
         .ok_or_else(invalidated)?;
-    if secret.deletion_timestamp.is_some()
-        || secret.secret_type.as_deref() != Some(SECRET_TYPE_SERVICE_ACCOUNT_TOKEN)
-    {
+    // Like upstream (`legacy.go:119-131`), the Secret's `type` is not
+    // checked: the token bytes and the live ServiceAccount UID are.
+    if secret.deletion_timestamp.is_some() {
         return Err(invalidated());
     }
     let stored = sha256(secret.secret_token.as_deref().unwrap_or_default());
