@@ -2,12 +2,12 @@
 # ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each listed SHA, plus negative controls
 # (a DO-NOT-LAND SHA whose named tests must FAIL). Non-landing: lives only on its own t3/* branch and runs on
 # pushes to exactly that branch. ubuntu-24.04: ubuntu-26.04's uutils sleep breaks a managed_rt test (F-177).
-name: F-242 verify
+name: F-245 slice 2 verify
 
 on:
   push:
     branches:
-      - t3/f242-gha-verify
+      - t3/f245s2-gha-verify
 
 permissions:
   contents: read
@@ -29,7 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f242", sha: b14e8a4a0cfa22a023316095d1657e5db6fecb1a, crates: "rustkube" }
+          - { id: "f245s2-server", sha: 797b9247236ef47102185d3d481c4979d70000b8, crates: "rustkube-server-single" }
+          - { id: "f245s2-agent", sha: 797b9247236ef47102185d3d481c4979d70000b8, crates: "rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -62,7 +63,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f242", sha: 5301930d5b01718aa148566e25672a899ad3cf43, pkgs: "rustkube", filter: "test(/a_dns_only_read_never_gates_the_published_pool_for_an_external_cni|explicit_flags_win_over_the_published_settings/)" }
+          - { id: "f245s2", sha: 31663571c81e6e59b390e2a7086bbfd2875eb454, pkgs: "rustkube-server-single", filter: "test(the_embedded_enforcer_holds_pod_networks_until_the_nodes_ipv6_range_is_gated)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
