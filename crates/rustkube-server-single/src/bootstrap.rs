@@ -1630,6 +1630,30 @@ pub(crate) struct BootstrapOutcome {
     /// post-HTTPS background reconciler to recreate the `IPv4` slice once
     /// deletion completes.
     pub(crate) pending_kubernetes_slice: Option<PendingKubernetesSlice>,
+    /// F-252: single-node only — the startup clean-up of the per-port slices
+    /// an earlier HA voter set left ([`cleanup_standalone_port_slices`]) was
+    /// skipped (`kubernetes` still terminating), failed, or kept conflicting,
+    /// so an owned per-port slice may still advertise retired HA addresses:
+    /// [`run_kubernetes_endpoint_slice_reconciler`] retries it.
+    pub(crate) stale_port_slices: bool,
+}
+
+impl BootstrapOutcome {
+    /// Whether the standalone follow-up reconciler
+    /// ([`run_kubernetes_endpoint_slice_reconciler`]) has work to do.
+    #[must_use]
+    pub(crate) const fn needs_slice_follow_up(&self) -> bool {
+        self.pending_kubernetes_slice.is_some() || self.stale_port_slices
+    }
+}
+
+/// Outcome of [`publish_boot_endpoints`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BootEndpoints {
+    /// How `EndpointSlice/default/kubernetes` was reconciled.
+    pub(crate) slice: KubernetesSliceOutcome,
+    /// See [`BootstrapOutcome::stale_port_slices`].
+    pub(crate) stale_port_slices: bool,
 }
 
 /// Publishes and reconciles `EndpointSlice/default/kubernetes` for the apiserver
@@ -1784,6 +1808,20 @@ pub(crate) async fn delete_stale_kubernetes_port_slices<C: RkClient>(
     ctx: &RequestContext,
     keep_ports: &[u16],
 ) -> Result<(), ServerError> {
+    let _conflicted = delete_stale_port_slices_once(client, ctx, keep_ports).await?;
+    Ok(())
+}
+
+/// One pass of [`delete_stale_kubernetes_port_slices`]: lists with exactly
+/// [`KUBERNETES_OWNED_SLICES_SELECTOR`], re-checks the canonical name and the
+/// owned label of every listed slice, and deletes each stale one pinned to
+/// its observed `uid` + `resourceVersion`. Returns whether a pinned delete hit
+/// a precondition conflict (the slice changed after the list).
+async fn delete_stale_port_slices_once<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    keep_ports: &[u16],
+) -> Result<bool, ServerError> {
     let opts = ListOptions {
         label_selector: KUBERNETES_OWNED_SLICES_SELECTOR.to_owned(),
         ..ListOptions::default()
@@ -1796,6 +1834,7 @@ pub(crate) async fn delete_stale_kubernetes_port_slices<C: RkClient>(
         )
         .await
         .map_err(|e| err_bootstrap(format!("list default/kubernetes EndpointSlices: {e}")))?;
+    let mut conflicted = false;
     for slice in listed.items {
         let meta = &slice.0.metadata;
         let stale =
@@ -1813,7 +1852,8 @@ pub(crate) async fn delete_stale_kubernetes_port_slices<C: RkClient>(
             .await
         {
             Ok(_) => {}
-            Err(e) if e.is_not_found() || e.is_conflict() => {}
+            Err(e) if e.is_not_found() => {}
+            Err(e) if e.is_conflict() => conflicted = true,
             Err(e) => {
                 return Err(err_bootstrap(format!(
                     "delete stale default/{} EndpointSlice: {e}",
@@ -1822,7 +1862,41 @@ pub(crate) async fn delete_stale_kubernetes_port_slices<C: RkClient>(
             }
         }
     }
-    Ok(())
+    Ok(conflicted)
+}
+
+/// Outcome of [`cleanup_standalone_port_slices`] (F-252).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PortSliceCleanup {
+    /// No owned, live per-port slice is left (an owned one already
+    /// terminating has had its delete accepted; there is nothing more to do).
+    Complete,
+    /// An owned per-port slice kept changing between list and delete through
+    /// every re-list: the standalone follow-up retries later.
+    Retry,
+}
+
+/// Single-node (standalone) clean-up of EVERY apiserver-owned per-port slice
+/// an earlier HA voter set left (F-220). Unlike the HA pass (where a slice
+/// another voter rewrote is left to the next lease pass), a precondition
+/// conflict here re-lists with exactly [`KUBERNETES_OWNED_SLICES_SELECTOR`],
+/// re-checks the name and owned label, and deletes again pinned to the newly
+/// observed `uid` + `resourceVersion` (F-252) — a slice relabelled foreign
+/// meanwhile drops out of the list and is never touched.
+///
+/// # Errors
+/// [`ServerError`] on an API failure: the caller retries later (never
+/// "done").
+pub(crate) async fn cleanup_standalone_port_slices<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+) -> Result<PortSliceCleanup, ServerError> {
+    for _ in 0..RBAC_REFRESH_MAX_RETRIES {
+        if !delete_stale_port_slices_once(client, ctx, &[]).await? {
+            return Ok(PortSliceCleanup::Complete);
+        }
+    }
+    Ok(PortSliceCleanup::Retry)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1905,37 +1979,85 @@ async fn try_reconcile_pending_kubernetes_slice<C: RkClient>(
     }
 }
 
-/// Lightweight, shutdown-cancellable background task spawned when startup
-/// initiated deletion of an owned `default/kubernetes` EndpointSlice with a
-/// mismatched `addressType` that remained terminating on finalizers.
+/// Lightweight, shutdown-cancellable standalone (single-node) follow-up
+/// reconciler, spawned when [`BootstrapOutcome::needs_slice_follow_up`]:
 ///
-/// Watches `/registry/endpointslices/default/kubernetes` directly on `store`
-/// (anchored before each reconcile pass so no delete event is missed) and
-/// recreates the `IPv4` `default/kubernetes` slice over `client` once deletion
-/// finishes, while preserving any foreign-managed slice untouched if one
-/// replaced it in the meantime.
-pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C, S>(
+/// 1. When startup initiated deletion of an owned `default/kubernetes`
+///    EndpointSlice with a mismatched `addressType` that remained terminating
+///    on finalizers (`pending`), it watches
+///    `/registry/endpointslices/default/kubernetes` directly on `store`
+///    (anchored before each reconcile pass so no delete event is missed) and
+///    recreates the `IPv4` `default/kubernetes` slice over `client` once
+///    deletion finishes, while preserving any foreign-managed slice untouched
+///    if one replaced it in the meantime.
+/// 2. Then (F-252), once `kubernetes` has settled, it retries the clean-up of
+///    the apiserver-owned per-port slices an earlier HA voter set left
+///    ([`cleanup_standalone_port_slices`], over `cleanup_client`) with the
+///    same capped backoff until nothing owned is left, then stops.
+///
+/// `client` is the private `default/kubernetes`-only loopback;
+/// `cleanup_client` is the private endpoints loopback whose authorizer
+/// already grants exactly the owned-slice `list` and the canonical per-port
+/// deletes ([`crate::authz::KubernetesServiceEndpointsAuthorizer`]); both run
+/// as `system:rk-bootstrap`.
+pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C, D, S>(
     store: S,
     client: C,
-    pending: PendingKubernetesSlice,
+    cleanup_client: D,
+    pending: Option<PendingKubernetesSlice>,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Send + Sync + 'static,
+    D: RkClient + Send + Sync + 'static,
     S: KvStore + 'static,
     S::Watch: 'static,
 {
     let ctx = RequestContext::new(bootstrap_identity()).with_user_agent(USER_AGENT_KUBE_APISERVER);
+    if let Some(pending) = pending {
+        let settled = Box::pin(settle_pending_kubernetes_slice(
+            &store,
+            &client,
+            &ctx,
+            pending,
+            &mut shutdown,
+        ))
+        .await;
+        if !settled {
+            return;
+        }
+    }
+    Box::pin(retry_standalone_port_slice_cleanup(
+        &cleanup_client,
+        &ctx,
+        &mut shutdown,
+    ))
+    .await;
+}
+
+/// Step 1 of [`run_kubernetes_endpoint_slice_reconciler`]: returns `true`
+/// once `default/kubernetes` settled, `false` on shutdown.
+async fn settle_pending_kubernetes_slice<C, S>(
+    store: &S,
+    client: &C,
+    ctx: &RequestContext,
+    pending: PendingKubernetesSlice,
+    shutdown: &mut ShutdownSignal,
+) -> bool
+where
+    C: RkClient,
+    S: KvStore,
+{
     let desired = kubernetes_endpoint_slice(pending.endpoint_ip, pending.apiserver_port);
     let mut backoff = SLICE_RECONCILE_RETRY_INITIAL;
     let mut watch: Option<<S as KvStore>::Watch> = None;
 
     loop {
         if shutdown.is_triggered() {
-            return;
+            return false;
         }
         if watch.is_none() {
             let rev_res = tokio::select! {
-                () = shutdown.cancelled() => return,
+                () = shutdown.cancelled() => return false,
                 r = store.read_index() => r,
             };
             match rev_res.and_then(|rev| store.subscribe(KEY_KUBERNETES_ENDPOINTSLICE, rev)) {
@@ -1946,7 +2068,7 @@ pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C, S>(
                     let wait = backoff;
                     backoff = (backoff * 2).min(SLICE_RECONCILE_RETRY_MAX);
                     tokio::select! {
-                        () = shutdown.cancelled() => return,
+                        () = shutdown.cancelled() => return false,
                         () = tokio::time::sleep(wait) => continue,
                     }
                 }
@@ -1954,11 +2076,11 @@ pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C, S>(
         }
 
         let step = tokio::select! {
-            () = shutdown.cancelled() => return,
-            s = try_reconcile_pending_kubernetes_slice(&client, &ctx, &desired) => s,
+            () = shutdown.cancelled() => return false,
+            s = try_reconcile_pending_kubernetes_slice(client, ctx, &desired) => s,
         };
         match step {
-            PendingSliceStep::Done => return,
+            PendingSliceStep::Done => return true,
             PendingSliceStep::RetryImmediately => {
                 backoff = SLICE_RECONCILE_RETRY_INITIAL;
             }
@@ -1966,7 +2088,7 @@ pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C, S>(
                 backoff = SLICE_RECONCILE_RETRY_INITIAL;
                 if let Some(w) = watch.as_mut() {
                     let ev = tokio::select! {
-                        () = shutdown.cancelled() => return,
+                        () = shutdown.cancelled() => return false,
                         r = w.next_event() => r,
                     };
                     if ev.is_err() {
@@ -1989,10 +2111,56 @@ pub(crate) async fn run_kubernetes_endpoint_slice_reconciler<C, S>(
                 let wait = backoff;
                 backoff = (backoff * 2).min(SLICE_RECONCILE_RETRY_MAX);
                 tokio::select! {
-                    () = shutdown.cancelled() => return,
+                    () = shutdown.cancelled() => return false,
                     () = tokio::time::sleep(wait) => {}
                 }
             }
+        }
+    }
+}
+
+/// Step 2 of [`run_kubernetes_endpoint_slice_reconciler`] (F-252): retries
+/// [`cleanup_standalone_port_slices`] — a failure or a slice still
+/// conflicting is retry-later, never done — with the reconciler's capped
+/// backoff, until nothing owned is left or shutdown.
+async fn retry_standalone_port_slice_cleanup<D: RkClient>(
+    client: &D,
+    ctx: &RequestContext,
+    shutdown: &mut ShutdownSignal,
+) {
+    let mut backoff = SLICE_RECONCILE_RETRY_INITIAL;
+    let mut warned = false;
+    loop {
+        let res = tokio::select! {
+            () = shutdown.cancelled() => return,
+            r = cleanup_standalone_port_slices(client, ctx) => r,
+        };
+        match res {
+            Ok(PortSliceCleanup::Complete) => {
+                crate::log::info(
+                    "kubernetes-slice-reconciler",
+                    "stale_port_slices_cleaned",
+                    "",
+                );
+                return;
+            }
+            Ok(PortSliceCleanup::Retry) => {}
+            Err(e) => {
+                if !warned {
+                    warned = true;
+                    crate::log::warn(
+                        "kubernetes-slice-reconciler",
+                        "stale_port_slices_cleanup_failed",
+                        format!("error={}", crate::log::quote_value(&e.to_string())),
+                    );
+                }
+            }
+        }
+        let wait = backoff;
+        backoff = (backoff * 2).min(SLICE_RECONCILE_RETRY_MAX);
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(wait) => {}
         }
     }
 }
@@ -2298,8 +2466,10 @@ pub(crate) async fn reconcile_kubernetes_service<C: RkClient>(
 /// voter set left behind ([`kubernetes_port_slice_name`]) is deleted once
 /// `kubernetes` is settled, through [`delete_stale_kubernetes_port_slices`]
 /// (canonical name + owned labels only, pinned to `uid` + `resourceVersion`;
-/// a user-created slice is never touched). A failed clean-up is a WARN, never
-/// a failed start; the next start retries it. HA: only created when absent
+/// a user-created slice is never touched; a conflict re-lists, F-252). A
+/// skipped, failed or still-conflicting clean-up is a WARN, never a failed
+/// start, and is reported in [`BootEndpoints::stale_port_slices`] so the
+/// standalone follow-up reconciler retries it (F-252). HA: only created when absent
 /// (first boot) — the live backend set belongs to the lease reconciler
 /// ([`crate::apiserver_leases`]), and a voter restarting or applying
 /// migrations must never shrink it to itself.
@@ -2309,13 +2479,16 @@ pub(crate) async fn publish_boot_endpoints<C: RkClient>(
     ha: bool,
     endpoint_ip: Option<std::net::Ipv4Addr>,
     apiserver_port: u16,
-) -> Result<KubernetesSliceOutcome, ServerError> {
+) -> Result<BootEndpoints, ServerError> {
     if ha {
         let ep = kubernetes_endpoints(endpoint_ip, apiserver_port);
         create_if_absent(client, ctx, &ep, "Endpoints/default/kubernetes").await?;
         let slice = kubernetes_endpoint_slice(endpoint_ip, apiserver_port);
         create_if_absent(client, ctx, &slice, "EndpointSlice/default/kubernetes").await?;
-        return Ok(KubernetesSliceOutcome::Ready);
+        return Ok(BootEndpoints {
+            slice: KubernetesSliceOutcome::Ready,
+            stale_port_slices: false,
+        });
     }
     ensure_kubernetes_endpoints(client, ctx, endpoint_ip, apiserver_port).await?;
     let outcome =
@@ -2333,20 +2506,28 @@ pub(crate) async fn publish_boot_endpoints<C: RkClient>(
     }
     // F-220: only after `kubernetes` lists this server (an address that
     // moves slice is never in none) or is an administrator's; a terminating
-    // `kubernetes` defers the clean-up to the next start.
-    let cleanup = if outcome != KubernetesSliceOutcome::PendingFinalization {
-        Box::pin(delete_stale_kubernetes_port_slices(client, ctx, &[])).await
+    // `kubernetes` hands the clean-up to the follow-up reconciler (F-252).
+    let cleanup = if outcome == KubernetesSliceOutcome::PendingFinalization {
+        Ok(PortSliceCleanup::Retry)
     } else {
-        Ok(())
+        Box::pin(cleanup_standalone_port_slices(client, ctx)).await
     };
-    if let Err(e) = cleanup {
-        crate::log::warn(
-            "bootstrap",
-            "stale_port_slices_cleanup_failed",
-            format!("error={}", crate::log::quote_value(&e.to_string())),
-        );
-    }
-    Ok(outcome)
+    let stale_port_slices = match cleanup {
+        Ok(PortSliceCleanup::Complete) => false,
+        Ok(PortSliceCleanup::Retry) => true,
+        Err(e) => {
+            crate::log::warn(
+                "bootstrap",
+                "stale_port_slices_cleanup_failed",
+                format!("error={}", crate::log::quote_value(&e.to_string())),
+            );
+            true
+        }
+    };
+    Ok(BootEndpoints {
+        slice: outcome,
+        stale_port_slices,
+    })
 }
 
 /// F-234: the single-node start's report of a foreign-managed
@@ -2821,6 +3002,7 @@ where
     let needs_full_bootstrap = plan == BootstrapPlan::Full;
     let endpoint_ip = config.kubernetes_endpoint_ip();
     let slice_pending = Arc::new(AtomicBool::new(false));
+    let port_slices_pending = Arc::new(AtomicBool::new(false));
     let needs_dra_pdb_migration =
         !needs_full_bootstrap && !has_dra_pdb_rbac_migrated(store).await?;
 
@@ -2875,13 +3057,16 @@ where
         let ctx = ctx.clone();
         let cfg = config.clone();
         let pending_flag = Arc::clone(&slice_pending);
+        let port_flag = Arc::clone(&port_slices_pending);
         wave2.spawn(async move {
             ensure_kubernetes_service(&c, &ctx, &cfg, apiserver_port).await?;
             let ha = cfg.ha.is_some();
-            if publish_boot_endpoints(&c, &ctx, ha, endpoint_ip, apiserver_port).await?
-                == KubernetesSliceOutcome::PendingFinalization
-            {
+            let boot = publish_boot_endpoints(&c, &ctx, ha, endpoint_ip, apiserver_port).await?;
+            if boot.slice == KubernetesSliceOutcome::PendingFinalization {
                 pending_flag.store(true, Ordering::Release);
+            }
+            if boot.stale_port_slices {
+                port_flag.store(true, Ordering::Release);
             }
             Ok(())
         });
@@ -3059,6 +3244,7 @@ where
             });
     Ok(BootstrapOutcome {
         pending_kubernetes_slice,
+        stale_port_slices: port_slices_pending.load(Ordering::Acquire),
     })
 }
 

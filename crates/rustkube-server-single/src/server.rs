@@ -1300,8 +1300,13 @@ where
         &store,
         bg_shutdown.signal(),
     ));
-    if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
+    if bootstrap_outcome.needs_slice_follow_up() {
+        let pending = bootstrap_outcome.pending_kubernetes_slice;
         let slice_loopback = kubernetes_slice_reconciler_loopback(&store, &audit);
+        // F-252: the per-port slice clean-up retry runs on the existing
+        // endpoints loopback (exact owned-slice `list` + canonical deletes).
+        let cleanup_loopback =
+            kubernetes_service_endpoints_loopback(&store, service_alloc, &audit, config.event_ttl);
         let slice_store = store.clone();
         let slice_sig = bg_shutdown.signal();
         bg_tasks.push(tokio::spawn(async move {
@@ -1309,6 +1314,7 @@ where
             Box::pin(run_kubernetes_endpoint_slice_reconciler(
                 slice_store,
                 slice_loopback,
+                cleanup_loopback,
                 pending,
                 slice_sig,
             ))
@@ -3536,13 +3542,21 @@ where
         let Some(outcome) = Box::pin(deferred.run(&config, &mut cancel)).await else {
             return (tasks, Addons::none());
         };
-        if let Some(pending) = outcome.pending_kubernetes_slice {
+        if outcome.needs_slice_follow_up() {
             let slice_loopback =
                 kubernetes_slice_reconciler_loopback(&deferred.store, &deferred.audit);
+            // F-252: per-port slice clean-up retry (see the healthy path).
+            let cleanup_loopback = kubernetes_service_endpoints_loopback(
+                &deferred.store,
+                config.service_alloc_config(),
+                &deferred.audit,
+                config.event_ttl,
+            );
             tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
                 deferred.store.clone(),
                 slice_loopback,
-                pending,
+                cleanup_loopback,
+                outcome.pending_kubernetes_slice,
                 bg_signal.clone(),
             )));
         }
