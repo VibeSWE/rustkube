@@ -193,10 +193,7 @@ pub fn watch_bridge_filtering(
                         format!("node={node} bridge={outcome:?}"),
                     );
                 }
-                (false, Some(why)) => {
-                    held = true;
-                    hold_bridge(&node, why, &health);
-                }
+                (false, Some(_)) => {}
                 (true, Some(_)) => wait = wait.saturating_mul(2).min(BRIDGE_RETRY_MAX.max(base)),
                 (false, None) => {}
             }

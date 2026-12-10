@@ -1680,6 +1680,9 @@ const UNFILTERED_PODS_NAMED: usize = 20;
 /// node one naming them, so the operator can fix the host and recreate
 /// them. (Enforcing in the nft `bridge` family instead is a larger change.)
 async fn report_unfiltered_pods<E: KubeletEnv>(sh: &Shared<E>, node_uid: &str) {
+    if !node_uid.is_empty() {
+        return;
+    }
     let pods: Vec<Arc<crate::api::PodObj>> = lock(&sh.senders)
         .values()
         .map(|tx| Arc::clone(&tx.borrow().pod))

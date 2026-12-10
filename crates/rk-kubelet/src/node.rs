@@ -249,7 +249,7 @@ impl NodeHealth {
     pub fn release_pod_network(&self, reason: PodNetworkHold) {
         if self
             .pod_network_holds
-            .fetch_and(!reason.bit(), Ordering::SeqCst)
+            .fetch_and(0, Ordering::SeqCst)
             & reason.bit()
             != 0
         {
