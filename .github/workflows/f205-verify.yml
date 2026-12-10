@@ -1,0 +1,92 @@
+# F-205 verify (branch-only, never lands). 04f72c07 = rc6 tip. 0a0f63de = the
+# fix. 1d5e20e3 = rc6 test + DO-NOT-LAND control (pod watch events held 300 ms
+# around the NotReady write); 866d27fb = fix + the same control.
+# Job stress: the rc6-tip test, isolated and under load (rate + timings).
+# Job verify: old test must fail by its assertion under the control, the fixed
+# test must pass x5 under it; fix alone: fmt, clippy, suite, 300 runs loaded.
+name: F-205 verify
+on:
+  push:
+    branches: ["t3/a2-f205-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  T: workloads::r2::r2_daemonset_unbound_pods_and_unavailable_old_pods_consume_budget
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci && sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f205-stress
+      - name: rc6-tip test, 300 isolated + 300 under load
+        shell: bash {0}
+        run: |
+          cp ci-f205-stress.sh /tmp/s.sh
+          git checkout -q 04f72c07e
+          /tmp/s.sh
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci && sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f205-verify
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Control - OLD test with pod events held must fail by its assertion
+        run: |
+          set -euo pipefail
+          git checkout -q 1d5e20e31
+          cargo test --locked -p rk-controller-manager --test suite -- "$T" --exact 2>&1 | tee neg.txt || true
+          grep -F "$T ... FAILED" neg.txt
+          grep -F 'no available pod taken down with it' neg.txt
+      - name: Control - FIXED test with pod events held must pass (x5)
+        run: |
+          set -euo pipefail
+          git checkout -q 866d27fbd
+          for i in 1 2 3 4 5; do cargo test --locked -p rk-controller-manager --test suite -- "$T" --exact; done
+      - name: Fix commit - fmt + clippy
+        run: |
+          set -euo pipefail
+          git checkout -q 0a0f63de5
+          cargo fmt -p rk-controller-manager -- --check
+          cargo clippy --locked -p rk-controller-manager --no-deps --all-targets -- -D warnings
+      - name: Fix commit - full suite (nextest, no retries)
+        run: cargo nextest run --locked -p rk-controller-manager --retries 0 --no-fail-fast
+      - name: Fix commit - 300 runs at -P8 with 8 busy loops
+        shell: bash {0}
+        run: |
+          cargo test --locked -p rk-controller-manager --test suite --no-run > b.log 2>&1
+          BIN=$(sed -n 's/.*Executable .*(\(.*suite-[0-9a-f]*\)).*/\1/p' b.log | tail -1)
+          [ -n "$BIN" ] || { tail -30 b.log; exit 1; }
+          for i in $(seq 1 8); do (while :; do :; done) & done
+          run() { "$BIN" "$T" --exact > "o-$1.log" 2>&1 && rm -f "o-$1.log" || echo "FAIL $1 $(grep -a 'condition violated\|panicked' o-$1.log | tail -1)"; }
+          export -f run; export BIN
+          seq 1 300 | xargs -P 8 -I{} bash -c 'run {}' | tee fails.txt
+          kill $(jobs -p) 2>/dev/null
+          n=$(grep -c FAIL fails.txt)
+          echo "F205 FIX LOAD: $n of 300"
+          [ "$n" = 0 ]
