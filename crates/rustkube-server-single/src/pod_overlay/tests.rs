@@ -124,13 +124,10 @@ fn device_plan_creates_adopts_recreates_and_refuses() {
         "{msg}"
     );
     assert!(!is_owned_device(&flannel, "flannel.1"));
-    // Another VNI on the same port is refused too (a node-by-node cutover
-    // runs K3s and RustKube on one host); another port is fine.
+    // Another VNI on the same port shares the kernel's UDP socket: no
+    // clash (rc6's rule, an upgrade must keep working), so it is created.
     let other = vxlan_link("flannel.1", 4, 4096, 8472, "192.0.2.2", [2, 0, 0, 0, 0, 1]);
-    assert!(matches!(
-        plan_device(&want, &[other]),
-        DevicePlan::Refuse(_)
-    ));
+    assert_eq!(plan_device(&want, &[other]), DevicePlan::Create);
     let elsewhere = vxlan_link("flannel.1", 4, 1, 8473, "192.0.2.2", [2, 0, 0, 0, 0, 1]);
     assert_eq!(plan_device(&want, &[elsewhere]), DevicePlan::Create);
     // Something else under our name is never taken over.
@@ -298,6 +295,41 @@ fn port_clash_flags_a_bound_port_and_a_foreign_device_but_not_our_stale_one() {
     assert!(e.contains("ip link del rk.vxlan"), "{e}");
     // Nothing on our port.
     assert_eq!(clash_from_tables(&s, &[], &[&free]), None);
+}
+
+/// D 1/7: only a true collision is refused. K3s Flannel's flannel.1 on
+/// VNI 1 / 8472 (its socket bound) beside our device on 8472 with VNI 7301
+/// (an rc6 node's `--vxlan-vni`) is allowed at startup and planned as a
+/// create; our defaults (VNI 1 / 8472) beside it still are refused.
+#[test]
+fn another_vni_on_flannels_port_is_allowed_the_same_vni_is_refused() {
+    let flannel = vxlan_link("flannel.1", 4, 1, 8472, "192.0.2.2", [2, 0, 0, 0, 0, 1]);
+    let bound = udp_table(&[8472]);
+    let ours = VxlanSettings {
+        vni: 7301,
+        ..VxlanSettings::default()
+    };
+    assert_eq!(
+        clash_from_tables(&ours, std::slice::from_ref(&flannel), &[&bound]),
+        None
+    );
+    let want = DeviceWant {
+        settings: &ours,
+        local: ip("192.0.2.2"),
+        underlay_index: 2,
+        mtu: 1450,
+    };
+    assert_eq!(
+        plan_device(&want, std::slice::from_ref(&flannel)),
+        DevicePlan::Create
+    );
+    let same = VxlanSettings::default();
+    let e = clash_from_tables(&same, std::slice::from_ref(&flannel), &[&bound])
+        .unwrap_or_else(|| panic!("same VNI and port"));
+    assert!(
+        e.contains("VNI 1 on UDP port 8472") && e.contains("--vxlan-vni 4096"),
+        "{e}"
+    );
 }
 
 fn peer(name: &str, cidr_s: &str, node: &str) -> OverlayPeer {

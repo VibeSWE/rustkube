@@ -156,8 +156,10 @@ pub fn ensure_device(
             if let Err(e) = rk_cni::overlay::create_vxlan(&want.spec()) {
                 out.errors.push(format!(
                     "vxlan: create {} (VNI {}, UDP {}): {e}. Is the vxlan kernel module \
-                     available, or is another vxlan device using this VNI and port?",
-                    settings.device, settings.vni, settings.port
+                     available? If another vxlan device shares UDP port {} (K3s Flannel's \
+                     flannel.1?) with other socket options, pass another --vxlan-port (the same \
+                     on every node), or --pod-network-backend host-gw",
+                    settings.device, settings.vni, settings.port, settings.port
                 ));
                 return out;
             }

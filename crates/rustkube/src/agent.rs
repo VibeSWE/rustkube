@@ -210,7 +210,7 @@ options:
   --vxlan-port <PORT>             its UDP port, open between Nodes (default: the control
                                   plane's, else 8472; a different one refuses to start, as
                                   does vxlan when another vxlan device such as K3s flannel.1
-                                  holds it)
+                                  holds it on the same VNI)
   --vxlan-device <NAME>           its device (default: rk.vxlan)
   --cni-bin-dir <PATH>            CNI plugin dir (default: /opt/cni/bin, then /usr/libexec/cni
                                   and /usr/lib/cni for the default config)
@@ -3787,9 +3787,9 @@ async fn resolve_from_server(
         if let Some(w) = cluster_settings::apply_overlay(cfg, published).map_err(agent_err)? {
             rustkube_server_single::log::warn("agent", "pod_network_backend", w);
         }
-        // An explicit vxlan node refuses to start on a UDP port clash (K3s
-        // Flannel's flannel.1 on 8472 during a cutover); auto reports it per
-        // peer that needs the overlay instead.
+        // An explicit vxlan node refuses to start on a true UDP port clash
+        // (K3s Flannel's flannel.1 on the same VNI and port during a
+        // cutover); auto reports it per peer that needs the overlay instead.
         if cfg.pod_overlay.backend == pod_overlay::PodNetworkBackend::Vxlan {
             pod_overlay::probe_port_clash(&cfg.pod_overlay.vxlan).map_err(agent_err)?;
         }
