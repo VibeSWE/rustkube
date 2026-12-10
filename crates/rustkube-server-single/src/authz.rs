@@ -40,7 +40,8 @@ use rk_authz::{
     RbacObjectCache, ResourceAttrs, SnapshotStore, Target, UserInfo, bootstrap as rbac_bootstrap,
 };
 use rk_client_api::{
-    GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_SERVICE_ACCOUNTS, Identity, NODE_USER_PREFIX,
+    GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_MASTERS, GROUP_SYSTEM_SERVICE_ACCOUNTS, Identity,
+    NODE_USER_PREFIX,
 };
 use rk_store_api::{KvStore, Revision, StoreError, TxnOutcome, TxnRequest};
 
@@ -3298,7 +3299,9 @@ pub const NODE_CONFIG_GUARD_DENY_REASON: &str =
 /// (decided before this guard; the next start or term rewrites the object
 /// from the flags). Every other `create` / `update` / `patch` / `delete` of
 /// that object, and a `deletecollection` of `kube-system` ConfigMaps (which
-/// would include it), is denied, whatever RBAC grants.
+/// would include it), is denied, whatever RBAC grants. A collection `POST`
+/// is authorized with an empty name: [`NodeConfigCreateGuard`] rejects it in
+/// admission on the decoded name (rc6).
 #[derive(Clone, Copy, Debug)]
 struct NodeConfigGuard {
     /// `system:rk-bootstrap` passes (the internal bootstrap chain only).
@@ -3349,6 +3352,60 @@ impl RbacTraitAuthorizer for NodeConfigGuard {
     fn rules_for(&self, _user: &rk_authz::Subject<'_>, _ns: &str) -> rk_authz::RuleResolution {
         rk_authz::RuleResolution::default()
     }
+}
+
+/// Admission plugin name of [`NodeConfigCreateGuard`].
+const NODE_CONFIG_CREATE_GUARD: &str = "RustKubeNodeConfigGuard";
+
+/// F-157 (rc6): [`NodeConfigGuard`] on the decoded object, for the one write
+/// authorization cannot see: an HTTP collection `POST` is authorized on its
+/// URL, whose object name is empty (upstream
+/// `apiserver/pkg/endpoints/filters/authorization.go`); the body's name is
+/// known only after decoding. Validating admission of every external (HTTPS)
+/// pipeline therefore rejects a `create` of `kube-system/`
+/// [`crate::node_config::NAME`] by anyone but `system:masters` break-glass.
+/// The server's own publishers write through private loopbacks
+/// (bootstrap, HA add-on term) that never carry this plugin, so — as with
+/// [`NodeConfigGuard`]`{ allow_bootstrap: false }` — no HTTPS caller creates
+/// it, even one presenting or impersonating `system:rk-bootstrap`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NodeConfigCreateGuard;
+
+impl NodeConfigCreateGuard {
+    fn denies(attrs: &rk_admission::AdmissionAttributes, name: &str) -> bool {
+        attrs.operation == rk_admission::AdmissionOperation::Create
+            && attrs.subresource.is_none()
+            && attrs.gvr.group.is_empty()
+            && attrs.gvr.resource == "configmaps"
+            && attrs.namespace == crate::node_config::NAMESPACE
+            && (attrs.name == crate::node_config::NAME || name == crate::node_config::NAME)
+            && !attrs.identity.in_group(GROUP_SYSTEM_MASTERS)
+    }
+}
+
+impl rk_apiserver::AdmissionPlugin for NodeConfigCreateGuard {
+    fn validate(
+        &self,
+        attrs: &rk_admission::AdmissionAttributes,
+        obj: &rk_admission::AdmissionObject,
+        _old: Option<&rk_admission::AdmissionObject>,
+    ) -> Result<(), rk_admission::AdmissionError> {
+        if Self::denies(attrs, &obj.metadata().name) {
+            return Err(node_config_create_denied());
+        }
+        Ok(())
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn node_config_create_denied() -> rk_admission::AdmissionError {
+    rk_admission::AdmissionError::forbidden(
+        NODE_CONFIG_CREATE_GUARD,
+        rk_api_meta::GroupResource::new("", "configmaps"),
+        crate::node_config::NAME,
+        NODE_CONFIG_GUARD_DENY_REASON,
+    )
 }
 
 /// Authorizer chains built by [`build_authorizer`].
@@ -4281,6 +4338,79 @@ mod tests {
             external.decide(&attrs),
             RbacDecision::Deny,
             "no HTTPS caller writes it, even as system:rk-bootstrap"
+        );
+    }
+
+    /// F-157 (rc6): the decoded-name half of the reservation. A collection
+    /// `POST` is authorized with an empty name, so admission rejects a
+    /// create whose body (or `generateName` result) is the reserved object.
+    #[test]
+    fn node_config_create_guard_checks_the_decoded_name() {
+        use rk_admission::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
+        use rk_apiserver::AdmissionPlugin as _;
+        use rk_client_api::GroupVersionResource;
+
+        let check = |op: AdmissionOperation,
+                     resource: &str,
+                     namespace: &str,
+                     url_name: &str,
+                     body_name: &str,
+                     identity: Identity| {
+            let mut attrs =
+                AdmissionAttributes::new(GroupVersionResource::core_v1(resource), op, identity);
+            namespace.clone_into(&mut attrs.namespace);
+            url_name.clone_into(&mut attrs.name);
+            let obj = AdmissionObject::other(ObjectMeta {
+                name: body_name.to_owned(),
+                namespace: namespace.to_owned(),
+                ..ObjectMeta::default()
+            });
+            NodeConfigCreateGuard.validate(&attrs, &obj, None).is_ok()
+        };
+        let ns = crate::node_config::NAMESPACE;
+        let name = crate::node_config::NAME;
+        let alice = || Identity::new("alice").with_group(GROUP_SYSTEM_AUTHENTICATED);
+        let create = AdmissionOperation::Create;
+        assert!(
+            !check(create, "configmaps", ns, "", name, alice()),
+            "collection POST: the body names the reserved object"
+        );
+        assert!(!check(create, "configmaps", ns, name, name, alice()));
+        assert!(
+            !check(
+                create,
+                "configmaps",
+                ns,
+                "",
+                name,
+                Identity::new(USER_BOOTSTRAP)
+            ),
+            "no HTTPS caller creates it, even as system:rk-bootstrap"
+        );
+        assert!(
+            check(
+                create,
+                "configmaps",
+                ns,
+                "",
+                name,
+                alice().with_group(GROUP_SYSTEM_MASTERS)
+            ),
+            "system:masters break-glass"
+        );
+        assert!(check(create, "configmaps", ns, "", "other", alice()));
+        assert!(check(create, "configmaps", "default", "", name, alice()));
+        assert!(check(create, "secrets", ns, "", name, alice()));
+        assert!(
+            check(
+                AdmissionOperation::Update,
+                "configmaps",
+                ns,
+                name,
+                name,
+                alice()
+            ),
+            "named writes are the authorization guard's"
         );
     }
 
