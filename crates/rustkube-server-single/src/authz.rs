@@ -2505,6 +2505,11 @@ impl BootstrapPhaseAuthorizer {
             // Read-only: start-up validation of persisted ClusterIPs against
             // `--service-cidr` (`bootstrap::validate_persisted_service_ips`).
             ("", "services", "", "list") => res.name.is_empty(),
+            // F-250: the CoreDNS add-on's `CorefileRoutingUnchecked` Warning
+            // Event (collection POST of core Events in `kube-system` only).
+            ("", "events", "", "create") => {
+                attrs.request.namespace == "kube-system" && res.name.is_empty()
+            }
             ("networking.k8s.io", "servicecidrs", "", "create") => {
                 attrs.request.namespace.is_empty()
                     && (res.name.is_empty() || res.name == "kubernetes")
@@ -3859,6 +3864,11 @@ impl CorednsAddonAuthorizer {
                         _ => false,
                     }
             }
+            // F-250: the `CorefileRoutingUnchecked` Warning Event
+            // (collection POST of core Events in `kube-system` only).
+            ("", "events") => {
+                attrs.namespace == "kube-system" && attrs.verb == "create" && attrs.name.is_empty()
+            }
             ("rbac.authorization.k8s.io", "clusterroles" | "clusterrolebindings") => {
                 attrs.namespace.is_empty()
                     && crate::coredns::is_addon_cluster_object(attrs.resource, attrs.name)
@@ -5030,6 +5040,19 @@ mod tests {
                 ("get", "", "pods", "", "kube-system", "coredns"),
             ),
         ]);
+        // F-250: the `CorefileRoutingUnchecked` Event is a kube-system
+        // collection POST.
+        cases.push((false, true, ("create", "", "events", "", "kube-system", "")));
+        cases.push((true, false, ("create", "", "events", "", "kube-system", "")));
+        cases.push((false, false, ("create", "", "events", "", "default", "")));
+        cases.push((
+            false,
+            false,
+            ("create", "", "events", "", "kube-system", "x"),
+        ));
+        for verb in ["get", "update", "patch", "delete", "list"] {
+            cases.push((false, false, (verb, "", "events", "", "kube-system", "x")));
+        }
         assert_coredns_cases(&cases);
     }
 

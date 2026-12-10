@@ -23,6 +23,12 @@
 //! add-on cannot be shown to serve (no usable ClusterIP, no recognizable
 //! `kubernetes` zone) is never published: workers keep the last published
 //! value, and with none, nothing is published until the add-on matches.
+//! F-250: a zone counts as served only when a Service lookup in it is routed
+//! to a `kubernetes` plugin that answers it (CoreDNS's longest-match block
+//! routing, [`corefile`]). Routing that cannot be fully checked (a top-level
+//! `import`, duplicate zones) never changes a published domain; with nothing published
+//! yet, the visible blocks decide and a Warning Event says what was not
+//! checked.
 
 use std::net::IpAddr;
 
@@ -41,6 +47,8 @@ use crate::bootstrap::{ClusterRoleBindingObj, ClusterRoleObj, create_if_absent, 
 use crate::config::{RuntimeMode, ServerConfig};
 use crate::error::{ErrorCode, ServerError, err_bootstrap};
 
+mod corefile;
+
 /// The manifest, shared with the conformance harness.
 const MANIFEST: &str = include_str!("../../../tools/nightly-conformance/coredns.json");
 /// Label stamped on every add-on object.
@@ -54,6 +62,10 @@ pub(crate) const NAMESPACED_OBJECTS: [(&str, &str); 4] = [
     ("deployments", "coredns"),
     ("services", "kube-dns"),
 ];
+/// Reason of the Warning Event on `ConfigMap kube-system/coredns` when its
+/// routing is partly unchecked and workers were told the visible-block
+/// verdict (F-250).
+pub(crate) const REASON_COREFILE_UNCHECKED: &str = "CorefileRoutingUnchecked";
 /// Cluster-scoped add-on RBAC objects (`resource`, `name`).
 pub(crate) const CLUSTER_OBJECTS: [(&str, &str); 2] = [
     ("clusterroles", "system:coredns"),
@@ -218,119 +230,13 @@ where
 struct ServedDns {
     /// `Service kube-system/kube-dns` `spec.clusterIP`.
     ip: Option<IpAddr>,
-    /// The normalized zones the Corefile's `kubernetes` plugins serve.
+    /// The normalized zones whose Service lookups reach a `kubernetes`
+    /// plugin ([`corefile::Corefile::served_zones`]).
     zones: Option<Vec<String>>,
     /// Either add-on object exists.
     installed: bool,
-}
-
-/// The zone a CoreDNS server block key (`zone`, `zone:port`,
-/// `dns://zone:port`) serves to pods: `"."` for the root, `None` for another
-/// port or transport (pods query plain DNS on 53) or a non-domain key
-/// (e.g. a reverse CIDR).
-fn block_zone(key: &str) -> Option<String> {
-    let key = key.strip_prefix("dns://").unwrap_or(key);
-    if key.contains("://") {
-        return None;
-    }
-    let zone = match key.rsplit_once(':') {
-        Some((zone, "53")) => zone,
-        Some(_) => return None,
-        None => key,
-    };
-    if zone.is_empty() || zone == "." {
-        return Some(".".to_owned());
-    }
-    rk_kubelet::dns::normalize_cluster_domain(zone)
-}
-
-/// `true` when queries for `zone` reach a server block serving `blocks`.
-fn in_block(zone: &str, blocks: &[String]) -> bool {
-    blocks.iter().any(|b| {
-        b == "."
-            || zone == b
-            || zone
-                .strip_suffix(b.as_str())
-                .is_some_and(|head| head.ends_with('.'))
-    })
-}
-
-/// `line` with each quoted string replaced by `""` and a `#` comment cut.
-fn unquoted(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut quoted = false;
-    for ch in line.chars() {
-        match ch {
-            '"' => {
-                if !quoted {
-                    out.push_str("\"\"");
-                }
-                quoted = !quoted;
-            }
-            '#' if !quoted => break,
-            _ if !quoted => out.push(ch),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// The normalized zones the `kubernetes` plugins of `corefile` serve
-/// (CoreDNS semantics, F-164 r2): a plugin's explicit zones that its server
-/// block receives, or, with no zone arguments, the block's own zones
-/// (`cluster.local:53 { kubernetes { ... } }`); the root zone `.` is no
-/// cluster domain. `None`: none found, or unbalanced braces. A construct
-/// not understood here (`import`, snippets, unusual keys) only ever drops
-/// zones, so it can make a flag unconfirmed, never confirm one.
-fn corefile_zones(corefile: &str) -> Option<Vec<String>> {
-    let mut zones: Vec<String> = Vec::new();
-    let mut keys: Vec<String> = Vec::new();
-    let mut block: Vec<String> = Vec::new();
-    let mut depth = 0usize;
-    for raw in corefile.lines() {
-        let line = unquoted(raw);
-        let mut words = line.split_whitespace().peekable();
-        let mut directive = true;
-        while let Some(w) = words.next() {
-            match w {
-                "{" => {
-                    if depth == 0 {
-                        block = keys.drain(..).filter_map(|k| block_zone(&k)).collect();
-                    }
-                    depth += 1;
-                    directive = true;
-                }
-                "}" => {
-                    depth = depth.checked_sub(1)?;
-                    if depth == 0 {
-                        block.clear();
-                    }
-                    directive = true;
-                }
-                _ if depth == 0 => {
-                    keys.extend(w.split(',').filter(|k| !k.is_empty()).map(str::to_owned));
-                }
-                "kubernetes" if depth == 1 && directive => {
-                    let mut args = Vec::new();
-                    while let Some(a) = words.next_if(|a| *a != "{" && *a != "}") {
-                        args.push(a);
-                    }
-                    if args.is_empty() {
-                        zones.extend(block.iter().filter(|z| *z != ".").cloned());
-                    } else {
-                        zones.extend(
-                            args.into_iter()
-                                .filter_map(rk_kubelet::dns::normalize_cluster_domain)
-                                .filter(|z| in_block(z, &block)),
-                        );
-                    }
-                    directive = false;
-                }
-                _ => directive = false,
-            }
-        }
-    }
-    (depth == 0 && !zones.is_empty()).then_some(zones)
+    /// Why the Corefile's routing could not be fully checked (F-250).
+    unchecked: Option<String>,
 }
 
 /// What the stored add-on serves.
@@ -353,25 +259,38 @@ async fn served_dns<C: RkClient>(c: &C, ctx: &RequestContext) -> Result<ServedDn
         Err(e) if e.is_not_found() => None,
         Err(e) => return Err(addon_err(format!("get Service/kube-dns: {e}"))),
     };
-    let zones = match c
+    let parsed = match c
         .get_typed::<Kube<ConfigMap>>(ctx, ks(), "coredns", &opts)
         .await
     {
         Ok(cm) => {
             installed = true;
-            cm.0.data.and_then(|d| {
-                d.get("Corefile")
-                    .map(String::as_str)
-                    .and_then(corefile_zones)
-            })
+            cm.0.data
+                .and_then(|d| d.get("Corefile").and_then(|t| corefile::parse(t)))
         }
         Err(e) if e.is_not_found() => None,
         Err(e) => return Err(addon_err(format!("get ConfigMap/coredns: {e}"))),
+    };
+    let mut unchecked = None;
+    let zones = match parsed {
+        Some(cf) => {
+            unchecked = cf
+                .imports()
+                .first()
+                .map(|arg| format!("import {arg} adds server blocks that are not read"))
+                .or_else(|| {
+                    cf.duplicate_zone()
+                        .map(|z| format!("zone {z} is defined by two server blocks"))
+                });
+            Some(cf.served_zones()).filter(|z| !z.is_empty())
+        }
+        None => None,
     };
     Ok(ServedDns {
         ip,
         zones,
         installed,
+        unchecked,
     })
 }
 
@@ -385,8 +304,11 @@ struct DnsPublication {
 
 /// F-164: each flag (`want`) the add-on confirms; otherwise the value it
 /// serves (for the domain, preferring the one already `published`); where
-/// it cannot be told (r2), the last `published` value. `Err` (the refused
-/// flags): a value is unconfirmed and none was published, so nothing is.
+/// it cannot be told (r2), the last `published` value. F-250: while the
+/// Corefile's routing is partly unchecked, a published domain is kept as it
+/// is (a different flag is refused); with none published, the visible
+/// blocks decide. `Err` (the refused flags): a value is unconfirmed and
+/// none was published, so nothing is.
 fn dns_publication(
     want: (IpAddr, &str),
     served: &ServedDns,
@@ -417,7 +339,16 @@ fn dns_publication(
         .map(String::as_str)
         .filter(|z| !z.ends_with(".arpa") && *z != "arpa")
         .collect();
-    let domain = if forward.contains(&want.1) {
+    let domain = if let (Some(why), Some(p)) = (&served.unchecked, published) {
+        if p.1 != want.1 {
+            refused.push(format!(
+                "--cluster-domain {} (the routing of ConfigMap kube-system/coredns cannot be \
+                 fully checked: {why}; the last published domain {} is kept)",
+                want.1, p.1
+            ));
+        }
+        Some(p.1)
+    } else if forward.contains(&want.1) {
         Some(want.1)
     } else if forward.is_empty() {
         refused.push(format!(
@@ -496,6 +427,9 @@ pub(crate) async fn publish_node_config<C: RkClient>(
             )));
         }
     };
+    if let (Some(why), None) = (&served.unchecked, &published) {
+        Box::pin(warn_unchecked(client, ctx, why)).await;
+    }
     let pubd = match dns_publication(
         (want.cluster_dns, &want.cluster_domain),
         &served,
@@ -539,6 +473,67 @@ pub(crate) async fn publish_node_config<C: RkClient>(
     kept.cluster_dns = Some(pubd.ip);
     kept.cluster_domain = pubd.domain;
     crate::node_config::ensure(client, ctx, &kept).await
+}
+
+/// F-250: nothing was published yet and the Corefile's routing is partly
+/// unchecked (`why`), so workers are told what the visible server blocks
+/// serve. Logged, and recorded as a [`REASON_COREFILE_UNCHECKED`] Warning
+/// Event on `ConfigMap kube-system/coredns` (one per term at most: a fixed
+/// name, so a repeat finds it). A failed write is only logged.
+async fn warn_unchecked<C: RkClient>(client: &C, ctx: &RequestContext, why: &str) {
+    let message = format!(
+        "{}/{}: the CoreDNS routing could not be fully checked ({why}); workers are told the \
+         cluster domain the server blocks it could read serve; the rest were not checked",
+        crate::node_config::NAMESPACE,
+        crate::node_config::NAME,
+    );
+    crate::log::warn(
+        "node-config",
+        "corefile_unchecked",
+        format!("message={}", crate::log::quote_value(&message)),
+    );
+    let at = rk_api_meta::Time::from_unix_seconds(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX)),
+    );
+    let mut ev = rk_api_core::Event::default();
+    "coredns.rk-corefile-routing-unchecked".clone_into(&mut ev.metadata.name);
+    "kube-system".clone_into(&mut ev.metadata.namespace);
+    ev.involved_object = rk_api_core::ObjectReference {
+        kind: "ConfigMap".to_owned(),
+        namespace: "kube-system".to_owned(),
+        name: "coredns".to_owned(),
+        api_version: "v1".to_owned(),
+        ..rk_api_core::ObjectReference::default()
+    };
+    REASON_COREFILE_UNCHECKED.clone_into(&mut ev.reason);
+    ev.message = message;
+    ev.source.component = "rustkube-server".to_owned();
+    ev.first_timestamp = at;
+    ev.last_timestamp = at;
+    ev.count = 1;
+    "Warning".clone_into(&mut ev.type_);
+    "rustkube-server".clone_into(&mut ev.reporting_component);
+    match client
+        .create_typed(
+            ctx,
+            &Kube::new(ev),
+            &rk_client_api::CreateOptions::default(),
+        )
+        .await
+    {
+        Ok(_) => {}
+        Err(e) if e.is_already_exists() => {}
+        Err(e) => crate::log::warn(
+            "node-config",
+            "event_failed",
+            format!(
+                "reason={REASON_COREFILE_UNCHECKED} error={}",
+                crate::log::quote_value(&e.to_string())
+            ),
+        ),
+    }
 }
 
 /// `true` when an HA controller-manager term has anything to write
@@ -1051,6 +1046,13 @@ mod tests {
         );
     }
 
+    /// What [`served_dns`] reads from a Corefile without imports.
+    fn corefile_zones(text: &str) -> Option<Vec<String>> {
+        corefile::parse(text)
+            .map(|c| c.served_zones())
+            .filter(|z| !z.is_empty())
+    }
+
     /// The zones a Corefile serves, explicit or (F-164 r2) inherited from
     /// the server block.
     #[test]
@@ -1132,6 +1134,7 @@ mod tests {
             ip: Some(ip("10.96.0.53")),
             zones: Some(vec!["rk.test".into(), "in-addr.arpa".into()]),
             installed: true,
+            ..ServedDns::default()
         };
         assert_eq!(
             ok(dns_publication(want, &served, last)),
@@ -1146,6 +1149,7 @@ mod tests {
                 "cluster.local".into(),
             ]),
             installed: true,
+            ..ServedDns::default()
         };
         let p = dns_publication(want, &served, last).unwrap();
         assert_eq!(p.refused.len(), 2, "{:?}", p.refused);
@@ -1173,16 +1177,19 @@ mod tests {
                 ip: None,
                 zones: Some(vec!["rk.test".into()]),
                 installed: true,
+                ..ServedDns::default()
             },
             ServedDns {
                 ip: Some(ip("10.96.0.53")),
                 zones: Some(vec!["in-addr.arpa".into()]),
                 installed: true,
+                ..ServedDns::default()
             },
             ServedDns {
                 ip: Some(ip("10.96.0.53")),
                 zones: None,
                 installed: true,
+                ..ServedDns::default()
             },
         ];
         let kept = [
@@ -1390,6 +1397,137 @@ mod tests {
             term("other.test").await.cluster_domain,
             "rk.test",
             "a Corefile with no recognizable zone keeps the last verified domain"
+        );
+    }
+
+    /// F-250: while the routing is partly unchecked, a published domain is
+    /// kept as it is; with none published, the visible blocks decide.
+    #[test]
+    fn unchecked_routing_keeps_the_published_domain() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let served = ServedDns {
+            ip: Some(ip("10.96.0.10")),
+            zones: Some(vec!["rk.test".into()]),
+            installed: true,
+            unchecked: Some("import x cannot be followed".into()),
+        };
+        let want = (ip("10.96.0.10"), "rk.test");
+        let p = dns_publication(want, &served, Some((ip("10.96.0.10"), "cluster.local"))).unwrap();
+        assert_eq!(
+            p.domain, "cluster.local",
+            "a change is never made unchecked"
+        );
+        assert_eq!(p.refused.len(), 1, "{:?}", p.refused);
+        assert!(
+            p.refused[0].contains("cannot be fully checked: import x"),
+            "{:?}",
+            p.refused
+        );
+        let p = dns_publication(want, &served, Some((ip("10.96.0.10"), "rk.test"))).unwrap();
+        assert_eq!(
+            (p.domain.as_str(), p.refused.len()),
+            ("rk.test", 0),
+            "unchanged: kept"
+        );
+        let p = dns_publication(want, &served, None).unwrap();
+        assert_eq!(
+            (p.domain.as_str(), p.refused.len()),
+            ("rk.test", 0),
+            "visible blocks decide"
+        );
+    }
+
+    /// The scoped add-on term client and an admin client over one store, with
+    /// `kube-system` created.
+    async fn term_clients() -> (
+        rk_apiserver::LoopbackClient<rk_raft_store::RaftStore>,
+        rk_apiserver::LoopbackClient<rk_raft_store::RaftStore>,
+    ) {
+        use std::sync::Arc;
+
+        use rk_api_core::Namespace;
+        use rk_client_api::{CreateOptions, Identity};
+
+        let store = mem_store();
+        let admin = rk_apiserver::LoopbackClient::new(Arc::new(rk_apiserver::ApiPipeline::new(
+            store.clone(),
+        )));
+        let actx = RequestContext::new(Identity::apiserver());
+        let mut ns = Namespace::default();
+        "kube-system".clone_into(&mut ns.metadata.name);
+        admin
+            .create_typed(&actx, &Kube::new(ns), &CreateOptions::default())
+            .await
+            .unwrap();
+        let scoped = rk_apiserver::LoopbackClient::new(Arc::new(
+            rk_apiserver::ApiPipeline::new(store)
+                .with_authorizer(crate::authz::CorednsAddonAuthorizer),
+        ));
+        (admin, scoped)
+    }
+
+    /// K3s's stock Corefile shape, serving `zone`.
+    fn k3s_corefile(zone: &str) -> String {
+        format!(
+            ".:53 {{\n    errors\n    kubernetes {zone} in-addr.arpa ip6.arpa {{\n      \
+             pods insecure\n      fallthrough in-addr.arpa ip6.arpa\n    }}\n    \
+             forward . /etc/resolv.conf\n    import /etc/coredns/custom/*.override\n}}\n\
+             import /etc/coredns/custom/*.server\n"
+        )
+    }
+
+    /// F-250: nothing published yet and a top-level import (a migrated K3s
+    /// Corefile): the visible blocks decide, and a Warning Event on ConfigMap kube-system/coredns
+    /// says imported blocks were not checked.
+    #[tokio::test]
+    async fn first_publication_with_an_unfollowable_import_warns() {
+        use rk_api_core::Event;
+        use rk_client_api::{CreateOptions, Identity};
+        use rk_informer::ShutdownController;
+
+        use crate::node_config::NodeClusterConfig;
+
+        let (admin, scoped) = term_clients().await;
+        let actx = RequestContext::new(Identity::apiserver());
+        let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
+        let opts = GetOptions::default();
+        // A migrated K3s Corefile, present before the first term.
+        let mut cm = ConfigMap::default();
+        "coredns".clone_into(&mut cm.metadata.name);
+        "kube-system".clone_into(&mut cm.metadata.namespace);
+        cm.data = Some(
+            [("Corefile".to_owned(), k3s_corefile("cluster.local"))]
+                .into_iter()
+                .collect(),
+        );
+        admin
+            .create_typed(&actx, &Kube::new(cm), &CreateOptions::default())
+            .await
+            .unwrap();
+        let mut cfg = ServerConfig::new("/var/lib/rustkube");
+        cfg.ha = Some(crate::config::HaClusterConfig::default());
+        cfg.disable_agent = true;
+        let ctl = ShutdownController::new();
+        assert!(Box::pin(reconcile_for_term(scoped, cfg, ctl.signal())).await);
+
+        let published = admin
+            .get_typed::<Kube<ConfigMap>>(&actx, ks(), crate::node_config::NAME, &opts)
+            .await
+            .unwrap();
+        let published =
+            NodeClusterConfig::from_data(&published.0.data.unwrap_or_default()).unwrap();
+        assert_eq!(published.cluster_domain, "cluster.local");
+        let ev = admin
+            .get_typed::<Kube<Event>>(&actx, ks(), "coredns.rk-corefile-routing-unchecked", &opts)
+            .await
+            .unwrap();
+        assert_eq!(ev.0.reason, REASON_COREFILE_UNCHECKED);
+        assert_eq!(ev.0.type_, "Warning");
+        assert_eq!(ev.0.involved_object.name, "coredns");
+        assert!(
+            ev.0.message.contains("/etc/coredns/custom"),
+            "{}",
+            ev.0.message
         );
     }
 
