@@ -1,0 +1,53 @@
+# Branch-only (never lands) verify for the crate-perf zstd + miniz_oxide dedup
+# e60a4097 (t3/dep-dedup-zstd-miniz): verify-crate rustkube-oci rk-stream
+# (fmt, ci-fast, clippy -D warnings, nextest, doctests) with the hand-edited
+# Cargo.lock under --locked; one zstd / one miniz_oxide in the rustkube graph;
+# rk-raft-store snapshot + golden tests (Raft snapshot zstd must be unchanged).
+name: dep-dedup verify
+
+on:
+  push:
+    branches:
+      - t3/dep-dedup-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    name: dep-dedup verify-crate rustkube-oci rk-stream @ e60a4097
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e60a4097d9b0276a8ab99d967d0b8127bb360210
+          fetch-depth: 0
+      - name: swap 16G
+        run: |
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+          free -g
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: lockfile is exact and deduped
+        run: |
+          test "$(git rev-parse HEAD)" = "e60a4097d9b0276a8ab99d967d0b8127bb360210"
+          cargo metadata --locked --format-version 1 >/dev/null
+          if cargo tree --locked -i ruzstd >/dev/null 2>&1; then echo "ruzstd still in the graph"; exit 1; fi
+          dups=$(cargo tree --locked -d -e normal,build -p rustkube | grep -E '^(miniz_oxide|zstd|zstd-safe|zstd-sys|ruzstd) ' || true)
+          if [ -n "$dups" ]; then echo "duplicate versions: $dups"; exit 1; fi
+          cargo tree --locked -e normal -p rustkube -i zstd | head -20
+          cargo tree --locked -e normal -p rustkube -i miniz_oxide | head -20
+      - name: verify-crate rustkube-oci rk-stream
+        run: ./scripts/verify-crate.sh rustkube-oci rk-stream
+      - name: rk-raft-store snapshot / seed / golden tests (zstd unchanged)
+        run: cargo nextest run --locked -p rk-raft-store --retries 0 --no-fail-fast -E 'test(/snapshot/) | test(/seed/) | test(/golden/)'
