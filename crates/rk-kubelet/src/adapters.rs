@@ -127,6 +127,14 @@ impl CniAddGate {
     pub fn is_open(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
+
+    /// The admission check every gated [`PodNetwork`] applies: no gate, or
+    /// an open one, admits a new `ADD` (shared with
+    /// [`crate::fake::FakeNetwork::set_add_gate`]).
+    #[must_use]
+    pub fn admits(gate: Option<&Self>) -> bool {
+        gate.is_none_or(Self::is_open)
+    }
 }
 
 /// Fence of one sandbox's `teardown` (released on drop — also when the
@@ -279,7 +287,7 @@ impl CniNetwork {
     }
 
     fn add_admitted(&self) -> bool {
-        self.add_gate.as_ref().is_none_or(CniAddGate::is_open)
+        CniAddGate::admits(self.add_gate.as_ref())
     }
 
     fn lock_cache(&self) -> std::sync::MutexGuard<'_, IpCache> {

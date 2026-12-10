@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
+use rk_kubelet::adapters::CniAddGate;
 use rk_kubelet::node::PodNetworkHold;
-use rk_kubelet::runtime::{PodRuntime, SandboxConfig};
+use rk_kubelet::runtime::{PodNetwork as _, PodRuntime, SandboxConfig};
 
 use crate::harness::{HOST_IP, Harness, config, container, pod, wait_until};
 
@@ -462,6 +463,64 @@ async fn a_held_pod_network_runs_no_cni_add_until_released() {
         .release_pod_network(PodNetworkHold::BridgeFilter);
     wait_until("released pod running", Duration::from_secs(600), || {
         h.pod("held").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    assert_eq!(h.net.setups().len(), 1);
+    h.kubelet.shutdown().await;
+}
+
+/// F-208 x F-158: the node's reason-keyed pod-network hold (F-208) and the
+/// CNI `ADD` gate of pod-CIDR ownership (F-158) block new pod networks
+/// independently: with both active, releasing either one alone still runs
+/// no `ADD` (and never reports the network ready); only once both are
+/// released does the pod start. `hostNetwork` pods are never blocked.
+#[tokio::test(start_paused = true)]
+async fn both_pod_network_holds_must_clear_before_a_cni_add() {
+    let h = Harness::start().await;
+    let gate = CniAddGate::closed();
+    h.net.set_add_gate(gate.clone());
+    h.kubelet
+        .health()
+        .hold_pod_network(PodNetworkHold::BridgeFilter);
+    let mut hostnet = pod("both-hostnet", vec![container("app")]);
+    hostnet.spec.host_network = true;
+    h.create_pod(&hostnet);
+    h.create_pod(&pod("both", vec![container("app")]));
+    wait_until("hostNetwork pod running", Duration::from_secs(10), || {
+        h.pod("both-hostnet")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let not_running = || h.pod("both").is_none_or(|p| p.status.phase != "Running");
+
+    // Release the F-208 hold: the F-158 gate still blocks ADD.
+    h.kubelet
+        .health()
+        .release_pod_network(PodNetworkHold::BridgeFilter);
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(
+        h.net.setups().is_empty(),
+        "the closed gate still blocks ADD"
+    );
+    assert!(not_running());
+    assert!(!h.net.ready().await, "a closed gate is not network-ready");
+
+    // Hold again, then open the gate: the F-208 hold still blocks ADD.
+    h.kubelet
+        .health()
+        .hold_pod_network(PodNetworkHold::BridgeFilter);
+    gate.open();
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert!(h.net.setups().is_empty(), "the F-208 hold still blocks ADD");
+    assert!(not_running());
+    assert!(h.kubelet.health().snapshot().pod_network_held());
+
+    // Both cleared: the pod starts with exactly one ADD.
+    h.kubelet
+        .health()
+        .release_pod_network(PodNetworkHold::BridgeFilter);
+    wait_until("released pod running", Duration::from_secs(600), || {
+        h.pod("both").is_some_and(|p| p.status.phase == "Running")
     })
     .await;
     assert_eq!(h.net.setups().len(), 1);

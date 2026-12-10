@@ -3918,6 +3918,9 @@ pub struct FakeNetwork {
     op_log: Mutex<Option<Arc<FakeRuntime>>>,
     /// `hostPort` forwards of the latest `ADD` of each pod UID.
     port_mappings: Mutex<BTreeMap<String, Vec<crate::runtime::HostPortMapping>>>,
+    /// F-158's `ADD` gate, applied exactly as [`crate::adapters::CniNetwork`]
+    /// applies it ([`crate::adapters::CniAddGate::admits`]).
+    add_gate: Mutex<Option<crate::adapters::CniAddGate>>,
 }
 
 impl FakeNetwork {
@@ -3990,6 +3993,18 @@ impl FakeNetwork {
     #[must_use]
     pub fn deleting(&self) -> BTreeSet<String> {
         lock(&self.deleting).clone()
+    }
+
+    /// Gates new `ADD`s like [`crate::adapters::CniNetwork::with_add_gate`]:
+    /// while `gate` is closed, `setup` is refused before it reaches the
+    /// plugin (not recorded in [`Self::setups`]) and `ready` is `false`;
+    /// `teardown` is never gated.
+    pub fn set_add_gate(&self, gate: crate::adapters::CniAddGate) {
+        *lock(&self.add_gate) = Some(gate);
+    }
+
+    fn add_admitted(&self) -> bool {
+        crate::adapters::CniAddGate::admits(lock(&self.add_gate).as_ref())
     }
 
     /// Default-network readiness reported by [`PodNetwork::ready`].
@@ -4066,6 +4081,12 @@ impl FakeNetwork {
 
 impl PodNetwork for FakeNetwork {
     fn setup(&self, att: &NetworkAttachment) -> impl Future<Output = Result<PodIps>> + Send {
+        if !self.add_admitted() {
+            return ready(Err(err(
+                ErrorKind::Network,
+                "CNI ADD withheld: the node's pod-CIDR ownership is not confirmed yet (retry)",
+            )));
+        }
         self.log_op("cni_add", &att.pod_uid);
         lock(&self.setups).push(att.pod_uid.clone());
         lock(&self.port_mappings).insert(att.pod_uid.clone(), att.port_mappings.clone());
@@ -4165,7 +4186,7 @@ impl PodNetwork for FakeNetwork {
     }
 
     fn ready(&self) -> impl Future<Output = bool> + Send {
-        ready(!*lock(&self.not_ready))
+        ready(!*lock(&self.not_ready) && self.add_admitted())
     }
 }
 
