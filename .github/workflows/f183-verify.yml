@@ -51,7 +51,7 @@ jobs:
           cargo test --locked -p rk-controller-manager --test suite -- f183_ 2>&1 | tee repro.txt || true
           grep -F 'f183_a_watch_opened_during_a_hold_gets_held_events_only_on_release ... FAILED' repro.txt
           grep -F 'a watch opened during the hold replayed the held write' repro.txt
-          git checkout -q f8cf50759
+          git checkout -q 869273c40
 
       - name: rustfmt
         run: cargo fmt -p rk-controller-manager -- --check
@@ -59,8 +59,15 @@ jobs:
       - name: clippy (all targets)
         run: cargo clippy --locked -p rk-controller-manager --no-deps --all-targets -- -D warnings
 
-      - name: full rk-controller-manager suite (nextest, no retries)
-        run: cargo nextest run --locked -p rk-controller-manager --retries 0 --no-fail-fast
+      - name: full rk-controller-manager suite (nextest, no retries) x3
+        shell: bash {0}
+        run: |
+          fails=0
+          for i in 1 2 3; do
+            cargo nextest run --locked -p rk-controller-manager --retries 0 --no-fail-fast > "s-$i.log" 2>&1 || { fails=$((fails+1)); echo "suite run $i FAILED"; grep -aE 'FAIL \[|panicked' -A2 "s-$i.log" | head -20; }
+          done
+          echo "F183 SUITE RESULT: $fails of 3 runs failed"
+          [ "$fails" = 0 ]
 
       - name: stress r8 + f183 (300x at -P8)
         run: |
