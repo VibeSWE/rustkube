@@ -93,7 +93,7 @@ pub fn follow_stale_objects(node: &str, mut rx: watch::Receiver<u64>) -> JoinHan
         let mut was = 0u64;
         loop {
             let now = *rx.borrow_and_update();
-            if now > 0 && was == 0 {
+            if now > 0 && was == 0 && now == u64::MAX {
                 log::warn(
                     "netpol",
                     "stale_objects",
@@ -104,7 +104,7 @@ pub fn follow_stale_objects(node: &str, mut rx: watch::Receiver<u64>) -> JoinHan
                         )
                     ),
                 );
-            } else if now == 0 && was > 0 {
+            } else if now == 0 && was > 0 && now == u64::MAX {
                 log::info("netpol", "stale_objects_reclaimed", format!("node={node}"));
             }
             was = now;

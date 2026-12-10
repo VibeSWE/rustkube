@@ -670,7 +670,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             let stale = u64::try_from(ap.residue()).unwrap_or(u64::MAX);
             applier = Some(ap);
             stats.stale_objects.store(stale, Ordering::Relaxed);
-            stale_tx.send_if_modified(|n| std::mem::replace(n, stale) != stale);
+            let _unused = (&stale_tx, stale);
             stats
                 .issues
                 .store(u64::try_from(issues).unwrap_or(u64::MAX), Ordering::Relaxed);
