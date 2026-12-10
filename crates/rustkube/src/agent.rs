@@ -3331,7 +3331,8 @@ fn netpol_marker(node: &str) -> Vec<u8> {
 /// may differ, so it is never taken from the published object
 /// ([`cluster_settings::needed`]). Empty: the gate is learned from this
 /// Node's `spec.podCIDRs` ([`learn_netpol_gate`]) while new pod networks are
-/// held.
+/// held. Otherwise the Node's podCIDRs of an IP family with no range here
+/// are added once read (F-218: a dual-stack Node's IPv6 range).
 fn netpol_gate_cidrs(cfg: &AgentConfig) -> Vec<Cidr> {
     let pool = cfg
         .pod_network
@@ -3375,7 +3376,7 @@ async fn start_netpol(
     };
     let mut ncfg = NetpolControllerConfig::for_node(cfg.node_name.clone());
     ncfg.extra_gate_cidrs = netpol_gate_cidrs(cfg);
-    let unarmed = ncfg.extra_gate_cidrs.is_empty();
+    let configured = ncfg.extra_gate_cidrs.clone();
     let gate_stop = shutdown.clone();
     let marker = netpol_marker(&cfg.node_name);
     let ((handle, task, failed), bridge, probe): (_, BridgeNfOutcome, NetpolBridgeProbe) =
@@ -3445,9 +3446,7 @@ async fn start_netpol(
         let _ = (bridge, probe, health);
         None
     };
-    if unarmed {
-        hold_until_gate_learned(cfg, client, &handle, health, gate_stop);
-    }
+    spawn_gate_learner(cfg, client, &handle, health, configured, gate_stop);
     match tokio::time::timeout(NETPOL_FIRST_SYNC_TIMEOUT, handle.wait_synced()).await {
         Ok(true) => Ok((Some((handle, task, failed)), watch)),
         Ok(false) => {
@@ -3486,47 +3485,69 @@ fn node_pod_cidrs(node: &rk_api_core::core_v1::Node) -> Vec<Cidr> {
     raw.into_iter().filter_map(Cidr::parse).collect()
 }
 
-/// F-207: no range to gate yet: holds new pod networks (the fix is named on
-/// `Ready=False` and logged) until [`learn_netpol_gate`] programs this
-/// Node's podCIDRs.
-fn hold_until_gate_learned(
+/// F-218: `configured` plus every `node` range of an IP family
+/// `configured` has no range for. An IPv4 `--pod-cidr` / `--cluster-cidr`
+/// on a dual-stack Node must not leave its IPv6 pod range ungated (nor the
+/// reverse); a family already configured is kept as given (the explicit
+/// range wins, as for IPv4 alone).
+fn gate_with_node_families(configured: &[Cidr], node: &[Cidr]) -> Vec<Cidr> {
+    let has = |v6: bool| configured.iter().any(|c| c.addr().is_ipv6() == v6);
+    let mut out = configured.to_vec();
+    for c in node {
+        if !has(c.addr().is_ipv6()) && !out.contains(c) {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+/// Starts [`learn_netpol_gate`]. F-207: with no range to gate yet
+/// (`configured` empty) new pod networks are held (the fix is named on
+/// `Ready=False` and logged) until this Node's podCIDRs are programmed.
+fn spawn_gate_learner(
     cfg: &AgentConfig,
     client: &RemoteClient,
     handle: &NetpolHandle,
     health: &Arc<rk_kubelet::node::NodeHealth>,
+    configured: Vec<Cidr>,
     stop: ShutdownSignal,
 ) {
-    health.hold_pod_network(PodNetworkHold::NetpolGate);
-    rustkube_server_single::log::warn(
-        "agent",
-        "netpol_gate_pending",
-        rk_kubelet::node::NETPOL_GATE_HELD_MESSAGE,
-    );
+    if configured.is_empty() {
+        health.hold_pod_network(PodNetworkHold::NetpolGate);
+        rustkube_server_single::log::warn(
+            "agent",
+            "netpol_gate_pending",
+            rk_kubelet::node::NETPOL_GATE_HELD_MESSAGE,
+        );
+    }
     drop(tokio::spawn(learn_netpol_gate(
         client.clone(),
         cfg.node_name.clone(),
         handle.clone(),
         Arc::clone(health),
+        configured,
         stop,
     )));
 }
 
-/// F-207: with no gate range at start, reads this Node until the control
-/// plane assigned its `spec.podCIDRs`, programs them as the gate and only
-/// then releases [`PodNetworkHold::NetpolGate`]. Ends with the agent
-/// (`stop`) or the controller.
+/// Reads this Node until the control plane (or an external IPAM) set its
+/// `spec.podCIDRs` (immutable once set), then programs
+/// [`gate_with_node_families`] as the gate when that adds a range, and only
+/// then releases [`PodNetworkHold::NetpolGate`] (F-207: held while
+/// `configured` is empty). Ends with the agent (`stop`) or the controller.
 async fn learn_netpol_gate(
     client: RemoteClient,
     node: String,
     handle: NetpolHandle,
     health: Arc<rk_kubelet::node::NodeHealth>,
+    configured: Vec<Cidr>,
     mut stop: ShutdownSignal,
 ) {
     let Ok(id) = Identity::node(&node) else {
         return;
     };
     let ctx = RequestContext::new(id);
-    let cidrs = loop {
+    let gate = loop {
         let read = client
             .get_typed::<rk_kubelet::api::NodeObj>(
                 &ctx,
@@ -3537,24 +3558,27 @@ async fn learn_netpol_gate(
             .await;
         let cidrs = read.map(|n| node_pod_cidrs(&n.0)).unwrap_or_default();
         if !cidrs.is_empty() {
-            break cidrs;
+            break gate_with_node_families(&configured, &cidrs);
         }
         tokio::select! {
             () = stop.cancelled() => return,
             () = tokio::time::sleep(NETPOL_GATE_RETRY) => {}
         }
     };
-    handle.set_gate_cidrs(cidrs.clone());
+    if gate == configured {
+        return;
+    }
+    handle.set_gate_cidrs(gate.clone());
     let applied = tokio::select! {
         () = stop.cancelled() => return,
-        ok = handle.wait_gate_applied(&cidrs) => ok,
+        ok = handle.wait_gate_applied(&gate) => ok,
     };
     if applied {
         health.release_pod_network(PodNetworkHold::NetpolGate);
         rustkube_server_single::log::info(
             "agent",
             "netpol_gate_armed",
-            format!("node={node} pod_cidrs={cidrs:?}"),
+            format!("node={node} gate={gate:?}"),
         );
     }
 }
@@ -4338,6 +4362,34 @@ async fn wait_for_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cidrs(v: &[&str]) -> Vec<Cidr> {
+        v.iter()
+            .map(|c| Cidr::parse(c).unwrap_or_else(|| panic!("{c}")))
+            .collect()
+    }
+
+    /// F-218: the Node's podCIDR of a family the configured gate lacks is
+    /// added (IPv6 next to an IPv4 range and the reverse); a configured
+    /// family keeps its explicit range; nothing configured takes the Node's
+    /// ranges (F-207).
+    #[test]
+    fn gate_adds_the_node_pod_cidr_of_each_unconfigured_family() {
+        let dual = cidrs(&["10.77.5.0/24", "fd00:77:5::/64"]);
+        assert_eq!(
+            gate_with_node_families(&cidrs(&["10.77.0.0/16"]), &dual),
+            cidrs(&["10.77.0.0/16", "fd00:77:5::/64"])
+        );
+        assert_eq!(
+            gate_with_node_families(&cidrs(&["fd00:99::/56"]), &dual),
+            cidrs(&["fd00:99::/56", "10.77.5.0/24"])
+        );
+        assert_eq!(gate_with_node_families(&[], &dual), dual);
+        let both = cidrs(&["10.1.0.0/16", "fd00:1::/56"]);
+        assert_eq!(gate_with_node_families(&both, &dual), both);
+        let v4 = cidrs(&["10.77.0.0/16"]);
+        assert_eq!(gate_with_node_families(&v4, &cidrs(&["10.77.5.0/24"])), v4);
+    }
 
     /// R4 P1-6: every directory created on the way to `<data-dir>/pki` is
     /// `fsync`ed together with its parent BEFORE persistence returns; an
