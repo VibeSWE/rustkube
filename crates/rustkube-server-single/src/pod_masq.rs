@@ -7,18 +7,32 @@
 //! ```text
 //! ip daddr <pod range> accept         # pod -> pod (any node): source kept
 //! ip daddr 224.0.0.0/4 accept         # multicast
+//! oifname <overlay device> accept     # vxlan / auto only: pod -> overlay peer
 //! ip saddr <pod range> masquerade     # pod -> outside: node address
 //! ```
 //!
 //! so cross-node pod traffic keeps the client pod's source IP (what
 //! NetworkPolicy peer selectors and servers see) while pod egress to
 //! everything outside the pod ranges still leaves with the node address.
+//!
+//! The overlay device carries only traffic to overlay peers: other nodes'
+//! pod ranges and the API servers without a Node that advertise a matching
+//! VXLAN record (F-209, `crate::node_network`), whose replies to the pod
+//! range return over that same device. Masquerading such a packet would
+//! give it the address of another interface (the device has no IPv4
+//! address), so a peer with a strict `rp_filter` drops it: pod -> API
+//! through the overlay would fail. The `oifname` accept keeps the pod
+//! source there; once a peer's entries are withdrawn its traffic leaves on
+//! the underlay and is masqueraded again. NetworkPolicy is unaffected: it
+//! filters in the `forward` hook, before this `nat` POSTROUTING chain.
 //! The server knows the cluster pod CIDR (`--pod-cidr`); a `rustkube agent`
 //! worker uses every Node's `spec.podCIDR` ([`crate::node_network`]).
 
 use std::net::Ipv4Addr;
 
-use rk_proxy::rk_proxy_nft::wire::{NFT_CMP_EQ, NFT_PAYLOAD_NETWORK_HEADER, NFT_REG_1};
+use rk_proxy::rk_proxy_nft::wire::{
+    NFT_CMP_EQ, NFT_META_OIFNAME, NFT_PAYLOAD_NETWORK_HEADER, NFT_REG_1, encode_ifname16,
+};
 use rk_proxy::rk_proxy_nft::{
     BaseChainHook, NF_ACCEPT, NF_INET_POST_ROUTING, NFPROTO_IPV4, NetlinkNftBackend, NftBackend,
     NftError, NftExpr, NftOp, NftTransaction, PRIO_SRCNAT, TableOwnerProbe,
@@ -88,7 +102,9 @@ pub fn normalize(ranges: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
 }
 
 /// The transaction that atomically (re)creates [`TABLE`] for `ranges`
-/// (already [`normalize`]d; empty: the table only, no rules), given what
+/// (already [`normalize`]d; empty: the table only, no rules) and, with
+/// pod ranges, the `oifname` accept of `overlay_device` (its 16-byte
+/// `IFNAMSIZ` match buffer; `None` without an overlay), given what
 /// [`TableOwnerProbe`] found:
 ///
 /// - absent: an exclusive create (fails if the table appeared meanwhile);
@@ -100,6 +116,7 @@ pub fn normalize(ranges: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
 pub fn masquerade_transaction(
     probe: &TableOwnerProbe,
     ranges: &[Ipv4Cidr],
+    overlay_device: Option<&[u8]>,
 ) -> Option<NftTransaction> {
     let mut t = NftTransaction::new();
     let family = NFPROTO_IPV4;
@@ -153,6 +170,20 @@ pub fn masquerade_transaction(
         let mut e = match_net(DADDR, MULTICAST.0, MULTICAST.1).to_vec();
         e.push(accept());
         rule(e);
+        if let Some(dev) = overlay_device {
+            rule(vec![
+                NftExpr::MetaLoad {
+                    key: NFT_META_OIFNAME,
+                    dreg: NFT_REG_1,
+                },
+                NftExpr::Cmp {
+                    sreg: NFT_REG_1,
+                    op: NFT_CMP_EQ,
+                    data: dev.to_vec(),
+                },
+                accept(),
+            ]);
+        }
     }
     for r in ranges {
         let mut e = match_net(SADDR, r.addr, r.prefix).to_vec();
@@ -190,17 +221,23 @@ fn foreign_table(probe: &TableOwnerProbe) -> String {
 /// when it is ours at the moment of the commit; a foreign table is refused.
 ///
 /// # Errors
-/// The nftables error, or the refusal of a foreign table, as text.
-pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<(), String> {
+/// The nftables error, an invalid `overlay_device` name, or the refusal of
+/// a foreign table, as text.
+pub fn ensure(ranges: &[Ipv4Cidr], overlay_device: Option<&str>) -> Result<(), String> {
     let ranges = normalize(ranges);
     let nft = |e: NftError| format!("nftables ip {TABLE}: {e}");
+    let overlay_device = overlay_device
+        .map(encode_ifname16)
+        .transpose()
+        .map_err(nft)?;
     let b = NetlinkNftBackend::open().map_err(nft)?;
     let mut attempt = 0;
     loop {
         attempt += 1;
         let genid = b.get_genid().map_err(nft)?;
         let probe = b.probe_table_owner_in(NFPROTO_IPV4, TABLE).map_err(nft)?;
-        let txn = masquerade_transaction(&probe, &ranges).ok_or_else(|| foreign_table(&probe))?;
+        let txn = masquerade_transaction(&probe, &ranges, overlay_device.as_deref())
+            .ok_or_else(|| foreign_table(&probe))?;
         match b.apply_transaction_at_genid(&txn, genid) {
             Ok(_stats) => return Ok(()),
             Err(e) if e.is_genid_conflict() && attempt < GENID_ATTEMPTS => {}
@@ -223,7 +260,13 @@ mod tests {
 
     /// The transaction for a host without the table.
     fn fresh(ranges: &[Ipv4Cidr]) -> NftTransaction {
-        masquerade_transaction(&TableOwnerProbe::Absent, ranges).expect("absent table")
+        masquerade_transaction(&TableOwnerProbe::Absent, ranges, None).expect("absent table")
+    }
+
+    /// The same with the overlay device `rk.vxlan`.
+    fn fresh_overlay(ranges: &[Ipv4Cidr]) -> NftTransaction {
+        let dev = encode_ifname16("rk.vxlan").expect("valid name");
+        masquerade_transaction(&TableOwnerProbe::Absent, ranges, Some(&dev)).expect("absent table")
     }
 
     #[derive(Debug, Eq, PartialEq)]
@@ -234,9 +277,15 @@ mod tests {
         Policy,
     }
 
-    /// Evaluates the chain's rules on an IPv4 packet `src -> dst` (the
-    /// expression subset [`masquerade_transaction`] emits).
+    /// Evaluates the chain's rules on an IPv4 packet `src -> dst` leaving
+    /// on `eth0` (the expression subset [`masquerade_transaction`] emits).
     fn eval(t: &NftTransaction, src: &str, dst: &str) -> Verdict {
+        eval_on(t, src, dst, "eth0")
+    }
+
+    /// [`eval`] for a packet leaving on `oif`.
+    fn eval_on(t: &NftTransaction, src: &str, dst: &str, oif: &str) -> Verdict {
+        let oifname = encode_ifname16(oif).expect("valid name");
         let mut hdr = [0u8; 20];
         hdr[12..16].copy_from_slice(&src.parse::<Ipv4Addr>().unwrap().octets());
         hdr[16..20].copy_from_slice(&dst.parse::<Ipv4Addr>().unwrap().octets());
@@ -245,7 +294,7 @@ mod tests {
                 continue;
             };
             assert_eq!(chain, CHAIN);
-            let mut reg = [0u8; 4];
+            let mut reg: Vec<u8> = Vec::new();
             for e in exprs {
                 match e {
                     NftExpr::PayloadLoad {
@@ -253,7 +302,11 @@ mod tests {
                     } => {
                         assert_eq!((*base, *len), (NFT_PAYLOAD_NETWORK_HEADER, 4));
                         let o = usize::try_from(*offset).unwrap();
-                        reg.copy_from_slice(&hdr[o..o + 4]);
+                        reg = hdr[o..o + 4].to_vec();
+                    }
+                    NftExpr::MetaLoad { key, .. } => {
+                        assert_eq!(*key, NFT_META_OIFNAME);
+                        reg.clone_from(&oifname);
                     }
                     NftExpr::BitwiseMaskXor { mask, xor, .. } => {
                         for ((r, m), x) in reg.iter_mut().zip(mask).zip(xor) {
@@ -284,7 +337,7 @@ mod tests {
         let ours = TableOwnerProbe::Present {
             userdata: Some(OWNER.to_vec()),
         };
-        let t = masquerade_transaction(&ours, &[cidr("10.244.0.0/16")]).expect("our table");
+        let t = masquerade_transaction(&ours, &[cidr("10.244.0.0/16")], None).expect("our table");
         assert!(
             matches!(&t.ops[0], NftOp::DeleteTable { family, name } if *family == NFPROTO_IPV4 && name == TABLE)
         );
@@ -340,6 +393,53 @@ mod tests {
         assert_eq!(eval(&t, "192.0.2.10", "10.244.1.5"), Verdict::Accept);
     }
 
+    /// F-209: a pod's packet routed into the overlay device (to an API
+    /// server peer without a Node, by the reply-path rule) keeps its pod
+    /// source, so a strict-`rp_filter` peer accepts it on its device; the
+    /// same destination over the underlay is still masqueraded.
+    #[test]
+    fn pod_traffic_into_the_overlay_device_keeps_its_source() {
+        let ranges = normalize(&[cidr("10.244.0.0/24"), cidr("10.244.1.0/24")]);
+        let t = fresh_overlay(&ranges);
+        assert_eq!(
+            eval_on(&t, "10.244.0.3", "192.0.2.11", "rk.vxlan"),
+            Verdict::Accept
+        );
+        assert_eq!(
+            eval_on(&t, "10.244.0.3", "192.0.2.11", "eth0"),
+            Verdict::Masquerade
+        );
+        assert_eq!(
+            eval_on(&t, "10.244.0.3", "10.244.1.7", "rk.vxlan"),
+            Verdict::Accept
+        );
+        // Host traffic is never masqueraded, on either device.
+        assert_eq!(
+            eval_on(&t, "192.0.2.12", "192.0.2.11", "rk.vxlan"),
+            Verdict::Accept
+        );
+        // The accept sits after the pod-range and multicast accepts, before
+        // the masquerade rules.
+        let rules: Vec<_> = t
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                NftOp::AddRule { exprs, .. } => Some(exprs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rules.len(), 2 + 1 + 1 + 2);
+        assert!(matches!(rules[3][0], NftExpr::MetaLoad { key, .. } if key == NFT_META_OIFNAME));
+        assert!(matches!(rules[4].last(), Some(NftExpr::Masq { .. })));
+        // Without an overlay (host-gw) the same packet is masqueraded, and
+        // without pod ranges there are no rules at all.
+        assert_eq!(
+            eval_on(&fresh(&ranges), "10.244.0.3", "192.0.2.11", "rk.vxlan"),
+            Verdict::Masquerade
+        );
+        assert_eq!(fresh_overlay(&[]).ops.len(), 2);
+    }
+
     #[test]
     fn node_pod_cidrs_cover_every_node() {
         let ranges = normalize(&[
@@ -372,7 +472,7 @@ mod tests {
         for userdata in [None, Some(b"someone-else".to_vec()), Some(Vec::new())] {
             let probe = TableOwnerProbe::Present { userdata };
             assert_eq!(
-                masquerade_transaction(&probe, &[cidr("10.244.0.0/16")]),
+                masquerade_transaction(&probe, &[cidr("10.244.0.0/16")], None),
                 None,
                 "{probe:?}"
             );
