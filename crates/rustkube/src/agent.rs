@@ -3579,8 +3579,8 @@ where
     F: Future<Output = Option<Vec<Cidr>>> + Send,
     G: GateTarget,
 {
-    health.hold_pod_network(gate_hold(&configured));
     if configured.is_empty() {
+        health.hold_pod_network(gate_hold(&configured));
         rustkube_server_single::log::warn(
             "agent",
             "netpol_gate_pending",
@@ -3660,9 +3660,7 @@ async fn learn_netpol_gate<R, F, G>(
             Some(cidrs) if !cidrs.is_empty() => {
                 let gate = gate_with_node_families(&configured, &cidrs);
                 if gate != configured {
-                    if !held {
-                        health.hold_pod_network(PodNetworkHold::NetpolGateFamilies);
-                    }
+                    let _ = held;
                     rustkube_server_single::log::info(
                         "agent",
                         "netpol_gate_pending",
