@@ -1,0 +1,177 @@
+# PR smoke of the upstream v1.37.3 [Conformance] suite: two of the 16 nightly slices
+# (tools/nightly-conformance/slices/sNN.regex, ~29 specs each) on the same two-node systemd-nspawn venue
+# as conformance.yml, driven by nightly-2n.sh --focus (MODE=partial: never a ratchet data point, never
+# touches conformance/ledger.toml or the gates).
+#
+# Slices rotate with the PR number (PR n runs s(2n mod 16) and s(2n+1 mod 16)), so eight consecutive
+# PRs cover all 462 specs; a re-run of the same PR runs the same slices. The baseline is the last
+# complete full run published on the conformance-status branch (conformance.yml): a focused spec that
+# passed there and fails here is a regression and fails this check (nightly-2n.sh exit 1).
+#
+# OPT-IN (label `conformance-smoke`, or workflow_dispatch): wall time is ~30-60 min of cold gate build +
+# ~10 min node boot + up to 60 min of specs, i.e. well over a 30-45 min PR budget, so it does not run on
+# every PR. Add the label to a PR that touches the paths below to run it; it then re-runs on each push
+# to that PR while the label stays. The slice count stays 2 (fewer slices would not cut the dominant
+# build time). Concurrency is per job so an unrelated label event never cancels a running smoke.
+name: Conformance smoke (PR, 2 slices, opt-in)
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - "crates/rk-api*/**"
+      - "crates/rk-admission/**"
+      - "crates/rk-authn/**"
+      - "crates/rk-authz*/**"
+      - "crates/rk-cel/**"
+      - "crates/rk-crd/**"
+      - "crates/rk-schema/**"
+      - "crates/rk-ssa/**"
+      - "crates/rk-store-api/**"
+      - "crates/rk-mvcc-cacher/**"
+      - "crates/rk-wire/**"
+      - "crates/rk-wal/**"
+      - "crates/rk-raft-store*/**"
+      - "crates/rk-controller-*/**"
+      - "crates/rk-scheduler*/**"
+      - "crates/rk-kubelet*/**"
+      - "crates/rk-cni/**"
+      - "crates/rk-proxy*/**"
+      - "crates/rk-dns-wire/**"
+      - "crates/rk-mount/**"
+      - "crates/rk-projected/**"
+      - "crates/rk-stream/**"
+      - "crates/rk-volume-*/**"
+      - "crates/rustkube*/**"
+      - "!crates/*-spike/**"
+      - "Cargo.lock"
+      - "tools/nightly-conformance/**"
+      - "tools/two-node-cluster/**"
+      - ".github/workflows/conformance-smoke.yml"
+      - ".github/actions/build-rustkube/**"
+  workflow_dispatch:
+    inputs:
+      slices:
+        description: "Space-separated slice ids from tools/nightly-conformance/slices (e.g. \"s03 s11\")"
+        type: string
+        default: "s00 s01"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  smoke:
+    name: Conformance smoke (2 slices, 2 nspawn nodes)
+    # Opt-in: dispatch, or a PR carrying the label (on a `labeled` event only when that label was added).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (contains(github.event.pull_request.labels.*.name, 'conformance-smoke') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'conformance-smoke'))
+    concurrency:
+      group: conformance-smoke-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    # Cold gate build (~30-60 min) + node boot (~10 min) + the focused run (step budget below).
+    timeout-minutes: 150
+    env:
+      RK_NIGHTLY_GUARD: "0"     # no K3s on this runner, so the homelab load guard does not apply
+      RK_2N_IFACE: host0
+      RK_2N_DEBUG_CAPTURE: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pick the slices
+        id: slices
+        env:
+          INPUT: ${{ inputs.slices }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT:-}" ]; then sl=$INPUT
+          else n=${PR:-0}; sl=$(printf 's%02d s%02d' $(( (2 * n) % 16 )) $(( (2 * n + 1) % 16 ))); fi
+          focus=""; specs=0
+          for s in $sl; do
+            [[ "$s" =~ ^s[0-9]{2}$ && -s "tools/nightly-conformance/slices/$s.regex" ]] || { echo "::error::unknown slice $s"; exit 1; }
+            focus+="${focus:+|}$(cat "tools/nightly-conformance/slices/$s.regex")"
+            specs=$(( specs + $(wc -l < "tools/nightly-conformance/slices/$s.ids") ))
+          done
+          printf '%s' "$focus" > "$RUNNER_TEMP/focus.txt"
+          echo "slices=$sl" >> "$GITHUB_OUTPUT"
+          echo "Slices: $sl ($specs specs)"
+
+      - name: Build rustkube (gate)
+        id: build
+        uses: ./.github/actions/build-rustkube
+        with:
+          cache-key: conformance-smoke
+          out-dir: ${{ runner.temp }}/rk
+
+      - name: Free runner disk and stop Docker
+        run: |
+          echo "RK_NIGHTLY_HOME=$RUNNER_TEMP/rkconf" >> "$GITHUB_ENV"
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          df -h /; nproc; free -g
+
+      - name: Boot the two nspawn nodes (rkA server, rkB agent)
+        env:
+          RK_NSPAWN_DNS: "1.1.1.1 8.8.8.8"
+        run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
+
+      - name: Seed the regression baseline from the conformance-status branch
+        run: |
+          set -u
+          mkdir -p "$RK_NIGHTLY_HOME/nightly"
+          if git fetch -q --depth 1 origin conformance-status 2>/dev/null \
+             && git show FETCH_HEAD:last-full-results.tsv > "$RK_NIGHTLY_HOME/nightly/seed-results.tsv" 2>/dev/null; then
+            git show FETCH_HEAD:last-full-label.txt > "$RK_NIGHTLY_HOME/nightly/seed-label.txt" 2>/dev/null || true
+          else
+            rm -f "$RK_NIGHTLY_HOME/nightly/seed-results.tsv"
+            echo "no published baseline yet: regressions are counted against conformance/ledger.toml only"
+          fi
+
+      - name: Run the focused slices
+        timeout-minutes: 60
+        env:
+          BIN_DIR: ${{ steps.build.outputs.bin-dir }}
+        run: |
+          set -uo pipefail
+          bash tools/nightly-conformance/nightly-2n.sh --server-node rkA --agent-node rkB --bin-dir "$BIN_DIR" \
+            --sha "$(git rev-parse HEAD)" --procs 4 --no-rerun --focus "$(cat "$RUNNER_TEMP/focus.txt")"
+          rc=$?
+          echo "nightly-2n.sh exit $rc (0 ok, 1 regressions vs baseline/ledger, 4 setup, 6 INCOMPLETE)"
+          exit $rc
+
+      - name: Collect results
+        if: always()
+        env:
+          SLICES: ${{ steps.slices.outputs.slices }}
+        run: |
+          set -u
+          : "${RK_NIGHTLY_HOME:=$RUNNER_TEMP/rkconf}"
+          # shellcheck disable=SC2012 # run dirs are <date>-<sha8>-2n[-HHMM]: newest first by mtime
+          OUT=$(ls -dt "$RK_NIGHTLY_HOME"/nightly/*-2n* 2>/dev/null | head -1)
+          mkdir -p results
+          [ -n "$OUT" ] && cp -rL "$OUT"/. results/ 2>/dev/null || true
+          echo "Slices: $SLICES" >> "$GITHUB_STEP_SUMMARY"
+          # Read-only state holding the same baseline nightly-2n.sh was seeded with (never pushed anywhere).
+          ro="$RUNNER_TEMP/ro-state"; mkdir -p "$ro"
+          [ -s "$RK_NIGHTLY_HOME/nightly/seed-results.tsv" ] && cp "$RK_NIGHTLY_HOME/nightly/seed-results.tsv" "$ro/last-full-results.tsv"
+          [ -s "$RK_NIGHTLY_HOME/nightly/seed-label.txt" ] && cp "$RK_NIGHTLY_HOME/nightly/seed-label.txt" "$ro/last-full-label.txt"
+          python3 -I tools/conformance-publish/publish.py --results results --state "$ro" \
+            --summary-out "$GITHUB_STEP_SUMMARY" --top 30 \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || true
+          [ -s results/diff.txt ] && { echo; echo '```'; head -60 results/diff.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conformance-smoke-${{ github.sha }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 14

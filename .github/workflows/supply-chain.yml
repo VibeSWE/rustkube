@@ -1,0 +1,45 @@
+# Supply chain: RustSec advisory scan of Cargo.lock (cargo-audit). Fails on a known vulnerability in a
+# locked dependency; unmaintained/yanked notices are reported as warnings only. License/source policy
+# (cargo-deny) needs a reviewed deny.toml first and is not wired here.
+name: Supply chain
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ["Cargo.lock", "**/Cargo.toml", ".github/workflows/supply-chain.yml"]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 7 * * 1"   # Monday 07:00 UTC: new advisories against an unchanged lockfile
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supply-chain-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit Cargo.lock
+        run: |
+          set -o pipefail
+          cargo audit --file Cargo.lock | tee "$RUNNER_TEMP/audit.txt"
+          rc=${PIPESTATUS[0]}
+          { echo "### cargo audit: $([ "$rc" = 0 ] && echo clean || echo "FAIL (exit $rc)")"; echo '```'; tail -60 "$RUNNER_TEMP/audit.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

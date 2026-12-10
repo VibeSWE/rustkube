@@ -1,0 +1,88 @@
+# Shared "build the single rustkube binary and stage the multicall layout" step for the proof
+# workflows (conformance-smoke, ha-3node, portability, upgrade-migration). Same build and staging as
+# conformance.yml's build job: one `rustkube` ELF, the four historical names as symlinks to it, and a
+# SHA256SUMS that names every one (nightly-2n.sh and the gate tools verify it).
+#
+# Non-qualifying builds use `--profile gate` (build profile policy); `release` is available for a
+# workflow that needs the shipped profile. Expects actions/checkout to have run already.
+name: Build rustkube
+description: Build the rustkube multicall binary and stage it with alias symlinks + SHA256SUMS
+
+inputs:
+  profile:
+    description: "Cargo profile (gate or release)"
+    default: gate
+  target:
+    description: "Optional --target triple (empty = host)"
+    default: ""
+  cache-key:
+    description: "Swatinem/rust-cache key suffix"
+    default: proof
+  out-dir:
+    description: "Directory that receives bin/ (rustkube + aliases + SHA256SUMS)"
+    default: stage
+
+outputs:
+  bin-dir:
+    description: "Absolute path of the staged bin directory"
+    value: ${{ steps.stage.outputs.bin-dir }}
+
+runs:
+  using: composite
+  steps:
+    - name: Free runner disk and add swap
+      shell: bash
+      run: |
+        timeout 180 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+        if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx /swapfile-ci; then
+          timeout 60 sudo fallocate -l 16G /swapfile-ci \
+            && timeout 60 sudo chmod 600 /swapfile-ci \
+            && timeout 60 sudo mkswap /swapfile-ci >/dev/null \
+            && timeout 60 sudo swapon /swapfile-ci \
+            || echo "WARNING: swap setup failed or timed out; continuing without extra swap"
+        fi
+        df -h /; nproc; free -g
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ inputs.target }}
+
+    - name: Cache Cargo registry and target
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: ${{ inputs.cache-key }}-${{ inputs.profile }}-${{ inputs.target }}
+        cache-targets: ${{ inputs.profile == 'gate' }}
+
+    - name: Build the single binary
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        TARGET: ${{ inputs.target }}
+        CARGO_BUILD_JOBS: "2"
+        CARGO_INCREMENTAL: "0"
+      run: |
+        set -euo pipefail
+        args=(--locked --profile "$PROFILE" -p rustkube --bin rustkube)
+        [ -z "$TARGET" ] || args+=(--target "$TARGET")
+        cargo build "${args[@]}"
+
+    - name: Stage the multicall layout
+      id: stage
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        TARGET: ${{ inputs.target }}
+        OUT: ${{ inputs.out-dir }}
+      run: |
+        set -euo pipefail
+        src="target/${TARGET:+$TARGET/}$PROFILE/rustkube"
+        S="$OUT/bin"; mkdir -p "$S"
+        install -m 0755 "$src" "$S/rustkube"
+        h=$(sha256sum "$S/rustkube" | cut -c1-64)
+        for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$S/$a"; done
+        ( cd "$S"
+          for n in rustkube-server-single rustkube rustkube-anchor rustkube-rt rustkube-launch; do echo "$h  $n"; done > SHA256SUMS
+          sha256sum -c --quiet SHA256SUMS )
+        echo "bin-dir=$(cd "$S" && pwd)" >> "$GITHUB_OUTPUT"
+        ls -l "$S"

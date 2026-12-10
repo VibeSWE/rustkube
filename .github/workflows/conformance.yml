@@ -6,6 +6,31 @@
 # `conformance-<sha8>` artifact and the summary is written to the job page. A run here is an
 # ITERATION run (no RC manifest): it never updates conformance/ledger.toml or the gates, and it is
 # not a CNCF submission by itself.
+#
+# Regression baseline + publishing (tools/conformance-publish/publish.py): full runs on main append a
+# ratchet line and update status.json + a shields.io badge.json on the `conformance-status` branch
+# (artifacts expire; that branch keeps the history). The last complete full run's results.tsv there
+# seeds nightly-analyze.py, so a spec that passed last time and fails now is a regression candidate.
+# Every run writes counts, gates.py's verdict and the top failing specs to the job summary.
+#
+# Flake policy (exactly one retry; see publish.py's docstring for the full rule):
+#   - nightly-2n.sh re-runs the main run's failed specs ONCE, alone (--procs 1, <= 25 specs, <= 40 min).
+#     That re-run is the retry: this workflow never passes --no-rerun.
+#   - A regression candidate that passes on the retry is FLAKY: listed in the summary, status.json and the
+#     ratchet line (flaky=N), not counted, and the run stays green.
+#   - One that fails twice (or could not be retried) is a CONFIRMED regression: counted in the ratchet
+#     line's regressions= (gates.py's two-consecutive-runs rule reads it), opens or updates the
+#     `conformance-regression` issue, and fails the `Publish status` job of that run. The baseline then
+#     records it as failing, so later runs do not re-fail on it: the open issue tracks the residual
+#     failure until it passes again. The badge and pass count always come from the main run, never the retry.
+#   - The conformance job itself only fails on harness trouble (setup exit 4, INCOMPLETE exit 6, ...),
+#     never on regressions: the regression verdict is the publish job's.
+#
+# Status branch: `status-branch` creates `conformance-status` (placeholder badge.json "no complete run")
+# before anything reads it; the README badge 404s until that first happens on main. If pushing the
+# branch is refused (branch protection / rulesets), publishing degrades instead of failing: the state is
+# kept in the Actions cache (key conformance-status-*, read back by the next run as the baseline) and the
+# summary goes to one `conformance-status` tracking issue; the badge then stays at its last pushed value.
 name: Conformance (two-node)
 
 on:
@@ -24,13 +49,22 @@ on:
         description: "ginkgo --procs for the parallel-safe specs ([Serial] specs always run alone)"
         type: string
         default: "4"
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md", "docs/**"]
   schedule:
-    # Weekly, Sunday 06:00 UTC (scheduled runs use the default branch).
+    # Weekly, Sunday 06:00 UTC (scheduled runs use the default branch). With push-to-main this is the
+    # only schedule: a second full run on an unchanged main is the same-build confirmation run that
+    # conformance-100 needs. No daily run (it duplicated the push runs' load).
     - cron: "0 6 * * 0"
 
 permissions:
   contents: read
 
+# One group per ref for push, schedule and dispatch alike. With cancel-in-progress: false GitHub keeps at
+# most ONE running and ONE pending run per group: a newer pending run replaces (cancels) the older
+# pending one, so a burst of pushes to main queues a single full run of the latest commit, never several.
+# In-progress runs are not cancelled so a 4-hour run on main can finish and publish its data point.
 concurrency:
   group: conformance-${{ github.ref }}
   cancel-in-progress: false
@@ -55,6 +89,34 @@ jobs:
             [ -e "$f" ] || { echo "::notice::$f missing on ${GITHUB_REF_NAME}: skipping conformance (run it on a ref that has the two-node harness)"; ok=false; }
           done
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
+
+  # Create the conformance-status branch (placeholder badge + status) before anything reads it, so the
+  # README badge and the baseline seed have a target from the first run on main. Never fails the run.
+  status-branch:
+    name: Ensure the conformance-status branch
+    needs: preflight
+    if: needs.preflight.outputs.ok == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create the branch if missing
+        run: |
+          set -uo pipefail
+          if git ls-remote --exit-code --heads origin conformance-status >/dev/null 2>&1; then
+            echo "conformance-status exists"; exit 0
+          fi
+          git worktree add -q --detach state HEAD && cd state || exit 0
+          git checkout -q --orphan conformance-status && git rm -rfq . || exit 0
+          echo '{"color": "lightgrey", "label": "conformance v1.37.3", "message": "no complete run", "schemaVersion": 1}' > badge.json
+          echo '{"latest": null, "last_complete": null, "note": "created by conformance.yml; filled by the first full run on main", "schema": 1}' > status.json
+          git add badge.json status.json
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "conformance-status: initialize (badge placeholder)"
+          git push -q origin HEAD:refs/heads/conformance-status \
+            || echo "::warning::cannot create conformance-status (branch protection?): publishing will fall back to the Actions cache + a tracking issue"
 
   build:
     name: Build rustkube (${{ inputs.profile || 'gate' }})
@@ -144,23 +206,61 @@ jobs:
         # sudo -E is ignored on GitHub runners (env_reset), so pass the variable explicitly.
         run: sudo env RK_NSPAWN_DNS="$RK_NSPAWN_DNS" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
 
+      - name: Restore the cached status (fallback when the status branch cannot be pushed)
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/status-cache
+          key: conformance-status-${{ github.run_id }}
+          restore-keys: conformance-status-
+
+      - name: Seed the regression baseline from the conformance-status branch
+        run: |
+          set -u
+          mkdir -p "$RK_NIGHTLY_HOME/nightly"
+          N="$RK_NIGHTLY_HOME/nightly"; C="$RUNNER_TEMP/status-cache"
+          # A cache-only state (pushes to the branch were refused) is newer than the branch: prefer it.
+          if [ "$(cat "$C/.source" 2>/dev/null)" = cache-only ] && [ -s "$C/last-full-results.tsv" ]; then
+            cp "$C/last-full-results.tsv" "$N/seed-results.tsv"
+            cp "$C/last-full-label.txt" "$N/seed-label.txt" 2>/dev/null || true
+            echo "baseline (Actions cache, branch push refused): $(cat "$N/seed-label.txt" 2>/dev/null)"
+          elif git fetch -q --depth 1 origin conformance-status 2>/dev/null \
+             && git show FETCH_HEAD:last-full-results.tsv > "$N/seed-results.tsv" 2>/dev/null; then
+            git show FETCH_HEAD:last-full-label.txt > "$N/seed-label.txt" 2>/dev/null || true
+            echo "baseline (branch): $(cat "$N/seed-label.txt" 2>/dev/null)"
+          elif [ -s "$C/last-full-results.tsv" ]; then
+            cp "$C/last-full-results.tsv" "$N/seed-results.tsv"
+            cp "$C/last-full-label.txt" "$N/seed-label.txt" 2>/dev/null || true
+            echo "baseline (Actions cache fallback): $(cat "$N/seed-label.txt" 2>/dev/null)"
+          else
+            rm -f "$N/seed-results.tsv"
+            echo "no published baseline yet: regressions are counted against conformance/ledger.toml only"
+          fi
+
       - name: Run the conformance suite
         env:
           FOCUS: ${{ inputs.focus }}
           PROCS: ${{ inputs.procs || '4' }}
+        # The harness's re-run of the failed specs (on by default; never --no-rerun here) is the single
+        # flake retry publish.py classifies with. Exit 1 (regressions vs baseline/ledger, main run only)
+        # does not fail this job: the publish job fails the run on CONFIRMED (failed-twice) regressions.
         run: |
           set -uo pipefail
           args=(--server-node rkA --agent-node rkB --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$GITHUB_SHA" --procs "$PROCS")
           [ -z "$FOCUS" ] || args+=(--focus "$FOCUS")
           bash tools/nightly-conformance/nightly-2n.sh "${args[@]}"
           rc=$?
-          echo "nightly-2n.sh exit $rc (0 ok, 1 regressions vs ledger, 4 setup, 6 INCOMPLETE)"
+          echo "nightly-2n.sh exit $rc (0 ok, 1 regressions in the main run, 4 setup, 6 INCOMPLETE)"
+          if [ "$rc" = 1 ]; then
+            echo "::notice::main-run regressions: the publish job classifies them with the retry (flaky vs confirmed)"
+            exit 0
+          fi
           exit $rc
 
       - name: Collect results
         if: always()
         run: |
           set -u
+          # shellcheck disable=SC2012 # run dirs are <date>-<sha8>-2n[-HHMM]: newest first by mtime
           OUT=$(ls -dt "$RK_NIGHTLY_HOME"/nightly/*-2n* 2>/dev/null | head -1)
           [ -n "$OUT" ] || { echo "no run directory"; exit 0; }
           mkdir -p results
@@ -180,3 +280,156 @@ jobs:
           path: results/
           if-no-files-found: warn
           retention-days: 90
+
+  # Job summary for every run; status branch, badge and regression issue for full runs on main.
+  publish:
+    name: Publish status
+    needs: [build, conformance]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write   # push the conformance-status branch
+      issues: write     # open/update the regression issue
+    concurrency:
+      group: conformance-publish
+      cancel-in-progress: false
+    env:
+      # Only full runs of the default branch move the published status (partial/focus runs and other refs
+      # only get the job summary).
+      UPDATE: ${{ github.ref == 'refs/heads/main' && !inputs.focus }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download results
+        id: dl
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: conformance-${{ github.sha }}
+          path: run-${{ github.run_id }}
+
+      - name: Restore the cached status (fallback when the status branch cannot be pushed)
+        uses: actions/cache/restore@v4
+        with:
+          path: status-cache
+          key: conformance-status-${{ github.run_id }}
+          restore-keys: conformance-status-
+
+      - name: Check out the conformance-status branch
+        run: |
+          set -euo pipefail
+          if git fetch -q --depth 1 origin conformance-status 2>/dev/null; then
+            git worktree add -q --detach state FETCH_HEAD
+            # A cache newer than the branch means earlier pushes were refused: continue from the cache.
+            if [ -s status-cache/status.json ] && [ "$(cat status-cache/.source 2>/dev/null)" = cache-only ]; then
+              find state -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+              cp -a status-cache/. state/ && rm -f state/.source
+              echo "state: Actions cache (newer than the branch)"
+            fi
+          else
+            git worktree add -q --detach state HEAD
+            git -C state checkout -q --orphan conformance-status
+            git -C state rm -rfq .
+            if [ -s status-cache/status.json ]; then cp -a status-cache/. state/ && rm -f state/.source; echo "state: Actions cache"; fi
+          fi
+
+      - name: Summarize and update the status
+        id: pub
+        run: |
+          set -euo pipefail
+          args=(--results "run-$GITHUB_RUN_ID" --state state --top 25
+                --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+                --summary-out summary.md --github-output "$GITHUB_OUTPUT" --issue-body-out issue.md)
+          [ "$UPDATE" = true ] && args+=(--update-state)
+          python3 -I tools/conformance-publish/publish.py "${args[@]}"
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      # Branch protection / rulesets may refuse the bot push: degrade to the cache + tracking issue below.
+      - name: Push the conformance-status branch
+        id: push
+        if: steps.pub.outputs.published == 'true'
+        env:
+          STATUS: ${{ steps.pub.outputs.status }}
+          PASS: ${{ steps.pub.outputs.pass }}
+          TOTAL: ${{ steps.pub.outputs.total }}
+        run: |
+          set -uo pipefail
+          cd state
+          git add -A
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "conformance: ${GITHUB_SHA:0:8} $STATUS $PASS/$TOTAL (run $GITHUB_RUN_ID)"
+          ok=false
+          for _ in 1 2; do
+            if git push -q origin HEAD:refs/heads/conformance-status; then ok=true; break; fi
+            # A racing push is retried once rebased; a protection refusal is not fixable here.
+            if ! { git fetch -q origin conformance-status 2>/dev/null && git rebase -q FETCH_HEAD 2>/dev/null; }; then break; fi
+          done
+          echo "pushed=$ok" >> "$GITHUB_OUTPUT"
+          [ "$ok" = true ] || echo "::warning::push to conformance-status refused: state kept in the Actions cache and the conformance-status tracking issue (badge not updated)"
+
+      # Always mirror the published state into the cache (newest key wins on restore). `.source` says whether
+      # the branch has it too (branch) or only the cache does (cache-only: the next run continues from here).
+      - name: Mirror the state into the Actions cache
+        if: steps.pub.outputs.published == 'true'
+        env:
+          PUSHED: ${{ steps.push.outputs.pushed }}
+        run: |
+          rm -rf status-cache && mkdir -p status-cache
+          tar -C state --exclude=.git -cf - . | tar -C status-cache -xf -
+          if [ "$PUSHED" = true ]; then echo branch; else echo cache-only; fi > status-cache/.source
+
+      - name: Save the state cache
+        if: steps.pub.outputs.published == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: status-cache
+          key: conformance-status-${{ github.run_id }}
+
+      - name: Post the status to the tracking issue (push refused)
+        if: steps.pub.outputs.published == 'true' && steps.push.outputs.pushed != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          gh label create conformance-status --color 0E8A16 \
+            --description "Latest conformance.yml status (fallback when the status branch is protected)" 2>/dev/null || true
+          { cat summary.md; echo; echo "Badge JSON (badge.json):"; echo; echo '```json'; cat state/badge.json; echo '```'; } > status-issue.md
+          n=$(gh issue list --label conformance-status --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then gh issue edit "$n" --body-file status-issue.md
+          else gh issue create --label conformance-status --title "Conformance status (main)" --body-file status-issue.md; fi \
+            || echo "::warning::could not update the conformance-status issue either; see this job summary"
+
+      - name: Open or update the regression issue
+        if: steps.pub.outputs.published == 'true' && steps.pub.outputs.regressed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh label create conformance-regression --color B60205 \
+            --description "Upstream conformance spec regressed on main (conformance.yml)" 2>/dev/null || true
+          n=$(gh issue list --label conformance-regression --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" --body-file issue.md
+          else
+            gh issue create --label conformance-regression --body-file issue.md \
+              --title "Conformance regression on main (${{ steps.pub.outputs.regressions }} spec(s), ${GITHUB_SHA:0:8})"
+          fi
+
+      # The run's verdict: red only for CONFIRMED regressions (failed in the main run and again on the
+      # retry, or not retried). Flakes and residual failures already tracked by the issue stay green.
+      - name: Verdict
+        if: always()
+        env:
+          REGRESSED: ${{ steps.pub.outputs.regressed }}
+          N: ${{ steps.pub.outputs.regressions }}
+          FLAKY: ${{ steps.pub.outputs.flaky }}
+        run: |
+          echo "confirmed regressions: ${N:-?}; flaky (passed on the retry): ${FLAKY:-?}"
+          if [ "$REGRESSED" = true ]; then
+            echo "::error::$N conformance spec(s) regressed and failed again on the retry (see the summary / conformance-regression issue)"
+            exit 1
+          fi

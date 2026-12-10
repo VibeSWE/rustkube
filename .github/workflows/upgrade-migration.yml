@@ -1,0 +1,154 @@
+# Upgrade + migration proofs on a GitHub-hosted runner (unprivileged, loopback only):
+#   import-snapshot   tools/import-snapshot: `rustkube migrate import-snapshot` of a synthetic etcd v3 /
+#                     K3s kine / JSON-bundle source (28-CRD replay), then the release server boots on the
+#                     imported data dir and pinned kubectl v1.37.3 reads every CRD, CR and built-in back,
+#                     GC behaves, and a restart keeps exactly the same identities.
+#   upgrade-format    tools/upgrade-rollback-format: N -> N+1 upgrade and rollback on one data dir with
+#                     on-disk format compatibility, gated on the 3-voter mixed-version quorum proof
+#                     (--mixed-quorum: old + new voters, a > 1 MiB write forcing a WAL v3 segment,
+#                     leader loss, downgrade). N defaults to this build (self-upgrade); set
+#                     `previous_tag` to use a published release's x86_64 gnu tarball as N.
+# Not here: the K3s corpus round-trip needs a captured private corpus (never synced to cloud runners),
+# the K3s etcd-snapshot round-trip (tools/k3s-rollback-roundtrip) needs a pinned K3s binary, and the
+# snapshot save/restore suites (rk-raft-store-snapshot, rustkube export/ha_save) already run in ci.yml's
+# Tier-1 workspace tests.
+name: Upgrade + migration
+
+on:
+  workflow_dispatch:
+    inputs:
+      previous_tag:
+        description: "Optional published release tag whose x86_64 gnu binary is version N (empty = self-upgrade)"
+        type: string
+        default: ""
+  schedule:
+    - cron: "0 9 * * 5"   # Friday 09:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upgrade-migration-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build rustkube (gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build rustkube
+        uses: ./.github/actions/build-rustkube
+        with:
+          cache-key: upgrade-migration
+
+      - name: Pack binaries (upload-artifact drops symlinks)
+        run: tar -C stage -cJf rk-bin.tar.xz bin
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rk-upg-bin-${{ github.sha }}
+          path: rk-bin.tar.xz
+          retention-days: 7
+
+  suite:
+    name: ${{ matrix.suite }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [import-snapshot, upgrade-format]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: rk-upg-bin-${{ github.sha }}
+
+      - name: Unpack binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/rk"
+          tar -C "$RUNNER_TEMP/rk" -xJf rk-bin.tar.xz
+          cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l
+
+      - name: Cache pinned kubectl skew-harness binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rustkube/kubectl-skew-harness
+          key: kubectl-skew-harness-${{ runner.os }}-${{ hashFiles('tools/kubectl-skew-harness/versions.json') }}
+
+      - name: Install pinned kubectl (sha256-verified)
+        run: SKEW_HARNESS_CACHE="${HOME}/.cache/rustkube/kubectl-skew-harness" python3 tools/kubectl-skew-harness/run.py install
+
+      - name: Version N from a published release
+        if: matrix.suite == 'upgrade-format' && inputs.previous_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PREV: ${{ inputs.previous_tag }}
+        run: |
+          set -euo pipefail
+          id=$(echo "${PREV}-x86_64-unknown-linux-gnu" | tr '[:upper:]' '[:lower:]')
+          mkdir -p "$RUNNER_TEMP/prev"
+          gh release download "$PREV" -p "rustkube-$id.tar.gz" -p SHA256SUMS -D "$RUNNER_TEMP/prev"
+          ( cd "$RUNNER_TEMP/prev" && grep " rustkube-$id.tar.gz\$" SHA256SUMS | sha256sum -c - )
+          tar -C "$RUNNER_TEMP/prev" -xzf "$RUNNER_TEMP/prev/rustkube-$id.tar.gz"
+          d=$(dirname "$(find "$RUNNER_TEMP/prev" -name rustkube-server-single | head -1)")
+          [ -x "$d/rustkube-server-single" ] || { echo "::error::no rustkube-server-single in $PREV"; exit 1; }
+          echo "BIN_N=$d" >> "$GITHUB_ENV"
+
+      - name: Run ${{ matrix.suite }}
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -uo pipefail
+          B="$RUNNER_TEMP/rk/bin"; N="${BIN_N:-$B}"; R="$RUNNER_TEMP/reports"; mkdir -p "$R"
+          case "$SUITE" in
+            import-snapshot)
+              tools/import-snapshot/run.sh --bin-dir "$B" --work-dir "$RUNNER_TEMP" ;;
+            upgrade-format)
+              echo "N = $N, N+1 = $B"
+              tools/upgrade-rollback-format/run.sh --mixed-quorum --bin-dir-n "$N" --bin-dir-n1 "$B" --report-out "$R/mixed-quorum.json"
+              mq=$?
+              echo "mixed-quorum exit $mq"
+              tools/upgrade-rollback-format/run.sh --bin-dir-n "$N" --bin-dir-n1 "$B" \
+                --mixed-quorum-report "$R/mixed-quorum.json" --report-out "$R/upgrade-rollback.json"
+              rc=$?
+              echo "upgrade-rollback exit $rc"
+              [ "$mq" = 0 ] && [ "$rc" = 0 ] ;;
+          esac
+          rc=$?
+          {
+            echo "### $SUITE: $([ "$rc" = 0 ] && echo PASS || echo "FAIL (exit $rc)")"
+            [ -z "${BIN_N:-}" ] || echo "- version N from release ${{ inputs.previous_tag }}"
+            for f in "$R"/*.json; do
+              [ -s "$f" ] || continue
+              python3 -I - "$f" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          keys = [k for k in ("ok", "passed", "pass", "verdict", "outcome", "counts_for_gate", "error", "reasons") if k in r]
+          print(f"- {sys.argv[1].rsplit('/', 1)[-1]}: " + "; ".join(f"{k}={json.dumps(r[k])[:300]}" for k in keys))
+          PY
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upgrade-migration-${{ matrix.suite }}-${{ github.sha }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: ignore
+          retention-days: 30
