@@ -6,8 +6,11 @@
 # every forwarded packet with a pod-range source or destination (10.244.0.0/16): pod traffic between the
 # subnets only passes inside VXLAN. Egress to the internet (image pulls) is masqueraded. A fork of
 # tools/multinode-quickstart/setup-nodes.sh (the venue there stays one bridge).
+# RK_OVR_LAYOUT=onlink (overlay r3, proof-r3.sh MODE=onlink) puts rkW on br-rkv too ($NET.1.12): one L2
+# segment, so `auto` picks host-gw between them.
 # Usage: setup.sh <driver-user>
-# Env: RK_NSPAWN_MIRROR, RK_NSPAWN_DNS as in setup-nodes.sh; RK_OVR_NET (first two octets, default 10.78).
+# Env: RK_NSPAWN_MIRROR, RK_NSPAWN_DNS as in setup-nodes.sh; RK_OVR_NET (first two octets, default 10.78);
+# RK_OVR_LAYOUT (routed, the default, or onlink).
 set -euo pipefail
 exec 9>/var/tmp/setup-nspawn.lock; flock -n 9 || { echo "another nspawn setup is running"; exit 75; }
 DRV=${1:?driver user}
@@ -22,6 +25,13 @@ DNS=${RK_NSPAWN_DNS:-169.254.169.254}
 NET=${RK_OVR_NET:-10.78}
 [[ "$NET" =~ ^[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "bad RK_OVR_NET '$NET'"; exit 2; }
 PODS=10.244.0.0/16
+LAYOUT=${RK_OVR_LAYOUT:-routed}
+case "$LAYOUT" in
+  routed) WSPEC=rkW:2:11:br-rkw ;;
+  onlink) WSPEC=rkW:1:12:br-rkv ;;
+  *) echo "bad RK_OVR_LAYOUT '$LAYOUT'"; exit 2 ;;
+esac
+WIP=$NET.$(cut -d: -f2 <<<"$WSPEC").$(cut -d: -f3 <<<"$WSPEC")
 apt-get update -q >/dev/null
 apt-get install -y -q systemd-container debootstrap >/dev/null
 # vxlan: the nodes share the host kernel and cannot load modules themselves.
@@ -67,9 +77,9 @@ mkdir -p /etc/systemd/nspawn /etc/systemd/system/systemd-nspawn@.service.d
 printf '[Service]\nDelegate=yes\nCPUWeight=100\nEnvironment=SYSTEMD_NSPAWN_API_VFS_WRITABLE=yes\n' \
   > /etc/systemd/system/systemd-nspawn@.service.d/10-rk-venue.conf
 systemctl daemon-reload
-for spec in rkV:1:br-rkv rkW:2:br-rkw; do
-  IFS=: read -r M sub br <<<"$spec"
-  R=/var/lib/machines/$M; IP=$NET.$sub.11
+for spec in rkV:1:11:br-rkv "$WSPEC"; do
+  IFS=: read -r M sub host br <<<"$spec"
+  R=/var/lib/machines/$M; IP=$NET.$sub.$host
   machinectl terminate "$M" 2>/dev/null || true
   rm -rf "$R"; cp -a "$B" "$R"
   echo "$M" > "$R/etc/hostname"; printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$M" > "$R/etc/hosts"
@@ -87,7 +97,7 @@ for spec in rkV:1:br-rkv rkW:2:br-rkw; do
 done
 chown "$DRV:$DRV" "$S/known_hosts_rk"
 {
-  printf 'Host rkV\n  HostName %s.1.11\nHost rkW\n  HostName %s.2.11\n' "$NET" "$NET"
+  printf 'Host rkV\n  HostName %s.1.11\nHost rkW\n  HostName %s\n' "$NET" "$WIP"
   printf 'Host rkV rkW\n  User rk\n  IdentityFile %s/id_ed25519\n  UserKnownHostsFile %s/known_hosts_rk\n  StrictHostKeyChecking yes\n  CheckHostIP no\n' "$S" "$S"
 } > "$S/config"
 chown "$DRV:$DRV" "$S/config"; chmod 0600 "$S/config"
@@ -96,6 +106,10 @@ for M in rkV rkW; do
   for i in $(seq 1 60); do sudo -u "$DRV" ssh -o BatchMode=yes -o ConnectTimeout=3 "$M" true 2>/dev/null && break; sleep 2; done
   sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'echo "$(hostname) up: $(systemctl is-system-running)"; ip -4 -o addr show host0 | awk "{print \$4}"; ip route'
 done
-# Not on-link: each node reaches the other only through its gateway.
-sudo -u "$DRV" ssh -o BatchMode=yes rkW "ip route get $NET.1.11" | grep -q " via $NET.2.1 " || { echo "VENUE_BROKEN: rkV is on-link from rkW"; exit 1; }
+if [ "$LAYOUT" = routed ]; then
+  # Not on-link: each node reaches the other only through its gateway.
+  sudo -u "$DRV" ssh -o BatchMode=yes rkW "ip route get $NET.1.11" | grep -q " via $NET.2.1 " || { echo "VENUE_BROKEN: rkV is on-link from rkW"; exit 1; }
+else
+  sudo -u "$DRV" ssh -o BatchMode=yes rkW "ip route get $NET.1.11" | grep -q " via " && { echo "VENUE_BROKEN: rkV is not on-link from rkW"; exit 1; }
+fi
 echo SETUP_OVERLAY_ROUTED_OK
