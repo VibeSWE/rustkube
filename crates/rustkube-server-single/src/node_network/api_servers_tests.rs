@@ -12,10 +12,18 @@ use crate::node_network::{
     ConflistMode, Masquerade, RT_TABLE_LOCAL, RT_TABLE_MAIN, route_only_config,
 };
 use crate::pod_overlay::{
-    OverlayKernel, PodNetworkBackend, REPLY_TABLE, VxlanSettings, diff_overlay, vtep_mac,
+    ANNOTATION_VXLAN_VTEPS, OverlayKernel, PodNetworkBackend, REPLY_TABLE, VtepRecord,
+    VxlanSettings, diff_overlay, vtep_mac,
 };
 
 const DEV: u32 = 7;
+/// The default VNI / port every test node runs.
+const R: VtepRecord = VtepRecord { vni: 1, port: 8472 };
+
+/// An API server advertising `vtep`.
+fn api(addr: &str, vtep: Option<VtepRecord>) -> ApiServer {
+    ApiServer { ip: ip(addr), vtep }
+}
 
 fn ip(s: &str) -> Ipv4Addr {
     s.parse().unwrap_or_else(|e| panic!("{s}: {e}"))
@@ -86,19 +94,39 @@ fn endpoints(addrs: &[&str]) -> Endpoints {
     }
 }
 
+fn annotated(addrs: &[&str], vteps: &str) -> Endpoints {
+    let mut ep = endpoints(addrs);
+    ep.metadata.annotations = Some(
+        [(ANNOTATION_VXLAN_VTEPS.to_owned(), vteps.to_owned())]
+            .into_iter()
+            .collect(),
+    );
+    ep
+}
+
 const UP: Option<Onlink> = Some(Onlink {
     oif: DEV,
     src: Ipv4Addr::new(192, 0, 2, 10),
 });
 
 #[test]
-fn published_api_servers_are_the_ipv4_addresses_deduped() {
-    let ep = endpoints(&["198.51.100.3", "fd00::1", "192.0.2.21", "198.51.100.3"]);
+fn published_api_servers_are_the_ipv4_addresses_deduped_with_their_own_records() {
+    let addrs = ["198.51.100.3", "fd00::1", "192.0.2.21", "198.51.100.3"];
     assert_eq!(
-        published_api_servers(&ep),
-        [ip("192.0.2.21"), ip("198.51.100.3")]
+        published_api_servers(&endpoints(&addrs)),
+        [api("192.0.2.21", None), api("198.51.100.3", None)]
     );
     assert!(published_api_servers(&Endpoints::default()).is_empty());
+    // A record is trusted only for an address the object lists: one for an
+    // address that is not (stale, forged) is ignored, never planned.
+    let ep = annotated(
+        &addrs,
+        "192.0.2.21=1:8472,203.0.113.9=1:8472,198.51.100.3=x",
+    );
+    assert_eq!(
+        published_api_servers(&ep),
+        [api("192.0.2.21", Some(R)), api("198.51.100.3", None)]
+    );
 }
 
 #[test]
@@ -106,34 +134,70 @@ fn workers_take_api_servers_without_a_node_as_overlay_peers() {
     let rt = host();
     // .10 is this worker, .11 a Node (its annotation is the source of
     // truth), .21 an on-link voter and 198.51.100.3 a voter behind a router.
-    let api = [
-        ip("192.0.2.10"),
-        ip("192.0.2.11"),
-        ip("192.0.2.21"),
-        ip("198.51.100.3"),
-    ];
+    let api = ["192.0.2.10", "192.0.2.11", "192.0.2.21", "198.51.100.3"].map(|a| api(a, Some(R)));
     let peers = [node("w1", "192.0.2.10"), node("cp-node", "192.0.2.11")];
     let names = |v: &[OverlayPeer]| v.iter().map(|p| p.node_ip).collect::<Vec<_>>();
     let vx = cfg("w1", PodNetworkBackend::Vxlan, None);
-    let got = plan_api_servers(&vx, &api, &peers, &rt, UP);
+    let (got, problems) = plan_api_servers(&vx, &api, &peers, &rt, UP);
     assert_eq!(names(&got), [ip("192.0.2.21"), ip("198.51.100.3")]);
+    assert!(problems.is_empty(), "{problems:?}");
     let far = got.get(1).unwrap_or_else(|| panic!("{got:?}"));
     assert_eq!(far.mac, vtep_mac(ip("198.51.100.3")));
     assert_eq!((far.dst, far.dst_len), (ip("198.51.100.3"), 32));
     // auto: only the voter that is not on-link.
     let auto = cfg("w1", PodNetworkBackend::Auto, None);
-    let got = plan_api_servers(&auto, &api, &peers, &rt, UP);
+    let (got, _) = plan_api_servers(&auto, &api, &peers, &rt, UP);
     assert_eq!(names(&got), [ip("198.51.100.3")]);
     // No device this pass, a route-only API server itself, or host-gw: none.
-    assert!(plan_api_servers(&vx, &api, &peers, &rt, None).is_empty());
-    let route_only = cfg("", PodNetworkBackend::Vxlan, Some("192.0.2.10"));
-    assert!(plan_api_servers(&route_only, &api, &peers, &rt, UP).is_empty());
-    let gw = cfg("w1", PodNetworkBackend::HostGw, None);
-    assert!(plan_api_servers(&gw, &api, &peers, &rt, UP).is_empty());
+    let none = |c: &NodeNetworkConfig, o| {
+        let (e, p) = plan_api_servers(c, &api, &peers, &rt, o);
+        e.is_empty() && p.is_empty()
+    };
+    assert!(none(&vx, None));
+    assert!(none(
+        &cfg("", PodNetworkBackend::Vxlan, Some("192.0.2.10")),
+        UP
+    ));
+    assert!(none(&cfg("w1", PodNetworkBackend::HostGw, None), UP));
 }
 
 #[test]
-fn an_api_server_leaving_default_kubernetes_loses_its_entries_and_regains_them() {
+fn api_servers_without_a_matching_record_stay_on_the_underlay_with_a_problem() {
+    let rt = host();
+    let peers = [node("w1", "192.0.2.10")];
+    let vx = cfg("w1", PodNetworkBackend::Vxlan, None);
+    let plan = |vtep| plan_api_servers(&vx, &[api("198.51.100.3", vtep)], &peers, &rt, UP);
+    // Matching VNI and port: an overlay peer, no problem.
+    let (entries, problems) = plan(Some(R));
+    assert_eq!(entries.len(), 1);
+    assert!(problems.is_empty());
+    // No record (not up, refused, another backend), another VNI, another
+    // port: no entries at all (pod to API stays on the underlay), and a
+    // problem naming the API server (a deduped Warning Event).
+    let cases = [
+        (None, "advertises no VXLAN overlay"),
+        (
+            Some(VtepRecord { vni: 4096, ..R }),
+            "VNI 4096 UDP port 8472",
+        ),
+        (Some(VtepRecord { port: 8473, ..R }), "VNI 1 UDP port 8473"),
+    ];
+    for (vtep, why) in cases {
+        let (entries, problems) = plan(vtep);
+        assert!(entries.is_empty(), "{vtep:?}: {entries:?}");
+        let [(peer, msg)] = problems.as_slice() else {
+            panic!("{vtep:?}: {problems:?}");
+        };
+        assert_eq!(peer, "api-server 198.51.100.3");
+        assert!(
+            msg.contains(why) && msg.contains("stays on the underlay"),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn an_api_server_leaving_or_losing_its_record_loses_its_entries_and_regains_them() {
     let rt = host();
     let peers = [node("w1", "192.0.2.10")];
     let vx = cfg("w1", PodNetworkBackend::Vxlan, None);
@@ -143,15 +207,13 @@ fn an_api_server_leaving_default_kubernetes_loses_its_entries_and_regains_them()
     });
     let voter = ip("198.51.100.3");
     let mac = vtep_mac(voter);
-    let plan = |api: &[Ipv4Addr]| plan_api_servers(&vx, api, &peers, &rt, UP);
+    let plan = |api: &[ApiServer]| plan_api_servers(&vx, api, &peers, &rt, UP).0;
+    let up = [ApiServer {
+        ip: voter,
+        vtep: Some(R),
+    }];
     // Added: neighbour, FDB and the reply route.
-    let d = diff_overlay(
-        &plan(&[voter]),
-        Some(DEV),
-        own,
-        &OverlayKernel::default(),
-        82,
-    );
+    let d = diff_overlay(&plan(&up), Some(DEV), own, &OverlayKernel::default(), 82);
     assert_eq!(d.neigh_set, [(voter, mac)]);
     assert_eq!(d.fdb_set, [(mac, voter)]);
     assert_eq!(d.reply_set, [voter]);
@@ -183,20 +245,26 @@ fn an_api_server_leaving_default_kubernetes_loses_its_entries_and_regains_them()
         routes: &reply,
         rules: &[],
     };
-    let d = diff_overlay(&plan(&[voter]), Some(DEV), own, &k, 82);
+    let d = diff_overlay(&plan(&up), Some(DEV), own, &k, 82);
     assert!(d.neigh_set.is_empty() && d.fdb_set.is_empty() && d.reply_set.is_empty());
-    let d = diff_overlay(&plan(&[]), Some(DEV), own, &k, 82);
-    assert_eq!(d.neigh_del, [(voter, mac)]);
-    assert_eq!(d.fdb_del, [(mac, voter)]);
-    assert_eq!(d.reply_del, [(voter, 32)]);
+    // It leaves default/kubernetes (lease expired), withdraws its record, or
+    // turns up on another VNI: all three entries go (back to the underlay).
+    let withdrawn = [ApiServer {
+        vtep: None,
+        ..up[0]
+    }];
+    let moved = [ApiServer {
+        vtep: Some(VtepRecord { vni: 4096, ..R }),
+        ..up[0]
+    }];
+    for gone in [&[][..], &withdrawn, &moved] {
+        let d = diff_overlay(&plan(gone), Some(DEV), own, &k, 82);
+        assert_eq!(d.neigh_del, [(voter, mac)], "{gone:?}");
+        assert_eq!(d.fdb_del, [(mac, voter)], "{gone:?}");
+        assert_eq!(d.reply_del, [(voter, 32)], "{gone:?}");
+    }
     // Back again: re-installed.
-    let d = diff_overlay(
-        &plan(&[voter]),
-        Some(DEV),
-        own,
-        &OverlayKernel::default(),
-        82,
-    );
+    let d = diff_overlay(&plan(&up), Some(DEV), own, &OverlayKernel::default(), 82);
     assert_eq!(d.reply_set, [voter]);
 }
 
