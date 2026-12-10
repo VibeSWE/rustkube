@@ -2992,9 +2992,24 @@ async fn concurrent_sibling_volume_sync_always_fsyncs_shared_parent_after_mkdir(
 /// remove-then-rename swap leaves exactly that window, and under CPU load a
 /// re-scan tick landed in it (flaky
 /// `rescan_adopts_readable_pod_while_retaining_unreadable_sibling_hold`).
+///
+/// Filesystems without `RENAME_EXCHANGE` (`EINVAL`, e.g. FUSE test venues)
+/// fall back to a three-rename swap: non-atomic (the old, rarely racy
+/// behaviour) but never a false red.
 fn exchange(a: &Path, b: &Path) {
     use rk_mount::rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).unwrap();
+    use rk_mount::rustix::io::Errno;
+    match renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE) {
+        Ok(()) => {}
+        Err(Errno::INVAL) => {
+            let tmp =
+                a.with_file_name(format!("{}.swap", a.file_name().unwrap().to_str().unwrap()));
+            std::fs::rename(a, &tmp).unwrap();
+            std::fs::rename(b, a).unwrap();
+            std::fs::rename(&tmp, b).unwrap();
+        }
+        Err(e) => panic!("renameat2(RENAME_EXCHANGE) {}: {e}", a.display()),
+    }
 }
 
 /// Turns `dir` into a regular file (`ENOTDIR` on enumeration, independent
