@@ -2440,8 +2440,10 @@ impl Drop for BootstrapActiveGuard<'_> {
 /// `default`: `kubernetes`, plus (F-220) `delete` of the canonical per-port
 /// `kubernetes-<port>` names and a `list` with exactly
 /// [`crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR`]. Core `events`:
-/// `create` in `default` only (F-234: the `EndpointSliceConflict` Warning
-/// about a foreign `kubernetes` slice; no other verb, no `events.k8s.io`).
+/// collection `create` in `default` (F-234: the `EndpointSliceConflict`
+/// Warning about a foreign `kubernetes` slice) and `kube-system` (F-250: the
+/// CoreDNS add-on's `CorefileRoutingUnchecked` Warning) only; no other verb,
+/// no `events.k8s.io`.
 struct BootstrapPhaseAuthorizer {
     gate: BootstrapPhaseGate,
 }
@@ -2504,10 +2506,13 @@ impl BootstrapPhaseAuthorizer {
                         l.raw_selector == crate::bootstrap::KUBERNETES_OWNED_SLICES_SELECTOR
                     })
             }
-            // F-234: the `EndpointSliceConflict` Warning Event (collection
-            // POST of core Events in `default` only).
+            // Collection POST of core Events in two namespaces only: F-234's
+            // `EndpointSliceConflict` Warning in `default`, and F-250's
+            // CoreDNS add-on `CorefileRoutingUnchecked` Warning in
+            // `kube-system`.
             ("", "events", "", "create") => {
-                attrs.request.namespace == "default" && res.name.is_empty()
+                (attrs.request.namespace == "default" || attrs.request.namespace == "kube-system")
+                    && res.name.is_empty()
             }
             // Read-only: start-up validation of persisted ClusterIPs against
             // `--service-cidr` (`bootstrap::validate_persisted_service_ips`).
@@ -3866,6 +3871,11 @@ impl CorednsAddonAuthorizer {
                         _ => false,
                     }
             }
+            // F-250: the `CorefileRoutingUnchecked` Warning Event
+            // (collection POST of core Events in `kube-system` only).
+            ("", "events") => {
+                attrs.namespace == "kube-system" && attrs.verb == "create" && attrs.name.is_empty()
+            }
             ("rbac.authorization.k8s.io", "clusterroles" | "clusterrolebindings") => {
                 attrs.namespace.is_empty()
                     && crate::coredns::is_addon_cluster_object(attrs.resource, attrs.name)
@@ -4543,10 +4553,11 @@ mod tests {
     }
 
     /// F-234: the single-node start may create core Events in `default`
-    /// (the `EndpointSliceConflict` Warning), and nothing else on Events,
-    /// only while the gate is active.
+    /// (the `EndpointSliceConflict` Warning) and, F-250, in `kube-system`
+    /// (the CoreDNS add-on's `CorefileRoutingUnchecked` Warning), and nothing
+    /// else on Events, only while the gate is active.
     #[test]
-    fn bootstrap_phase_grants_only_event_create_in_default() {
+    fn bootstrap_phase_grants_only_event_create_in_default_and_kube_system() {
         let gate = BootstrapPhaseGate::new();
         let authz = BootstrapPhaseAuthorizer { gate: gate.clone() };
         let decide_res = |resource: &'static str, ns: &'static str| {
@@ -4588,14 +4599,12 @@ mod tests {
         let _active = gate.activate();
         assert!(decide(USER_BOOTSTRAP, "create", "", "default", ""));
         assert!(!decide("someone", "create", "", "default", ""));
-        assert!(!decide(USER_BOOTSTRAP, "create", "", "kube-system", ""));
-        assert!(!decide(
-            USER_BOOTSTRAP,
-            "create",
-            "events.k8s.io",
-            "default",
-            ""
-        ));
+        assert!(decide(USER_BOOTSTRAP, "create", "", "kube-system", ""));
+        assert!(!decide("someone", "create", "", "kube-system", ""));
+        assert!(!decide(USER_BOOTSTRAP, "create", "", "kube-system", "x"));
+        for ns in ["default", "kube-system"] {
+            assert!(!decide(USER_BOOTSTRAP, "create", "events.k8s.io", ns, ""));
+        }
         for verb in ["get", "list", "watch", "update", "patch", "delete"] {
             assert!(!decide(USER_BOOTSTRAP, verb, "", "default", ""), "{verb}");
             assert!(
@@ -4603,9 +4612,9 @@ mod tests {
                 "{verb}"
             );
         }
-        // Never outside `default` (cluster scope included), and the grant
+        // Never outside those two (cluster scope included), and the grant
         // adds no other resource there.
-        for ns in ["", "kube-system", "kube-public", "other"] {
+        for ns in ["", "kube-public", "other"] {
             assert!(
                 !decide(USER_BOOTSTRAP, "create", "", ns, ""),
                 "events in {ns:?}"
@@ -5114,6 +5123,19 @@ mod tests {
                 ("get", "", "pods", "", "kube-system", "coredns"),
             ),
         ]);
+        // F-250: the `CorefileRoutingUnchecked` Event is a kube-system
+        // collection POST.
+        cases.push((false, true, ("create", "", "events", "", "kube-system", "")));
+        cases.push((true, false, ("create", "", "events", "", "kube-system", "")));
+        cases.push((false, false, ("create", "", "events", "", "default", "")));
+        cases.push((
+            false,
+            false,
+            ("create", "", "events", "", "kube-system", "x"),
+        ));
+        for verb in ["get", "update", "patch", "delete", "list"] {
+            cases.push((false, false, (verb, "", "events", "", "kube-system", "x")));
+        }
         assert_coredns_cases(&cases);
     }
 
