@@ -793,6 +793,44 @@ mod tests {
         assert_eq!(one.full_verifications(), 1);
     }
 
+    /// The memo path keeps the "anonymous is always rejected" contract: a
+    /// CA-signed certificate naming `system:anonymous` or the
+    /// `system:unauthenticated` group is refused on every request of a
+    /// connection (audit2 on F-256).
+    #[test]
+    fn chain_authenticator_memo_path_rejects_anonymous_certificates() {
+        use rk_authn::{CaBootstrapConfig, CaBundle, ClusterCa, LeafCertSpec, X509Authenticator};
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let x509 = Arc::new(X509Authenticator::new(
+            CaBundle::from_single_der(ca.cert_der()).unwrap(),
+        ));
+        let auth = ChainAuthenticator::new(
+            Arc::new(AuthenticatorChain::new().with_x509(x509)),
+            Arc::new(InMemoryBoundObjectStore::new()),
+        );
+        for (cn, groups) in [
+            ("system:anonymous", vec![]),
+            ("mallory", vec![GROUP_SYSTEM_UNAUTHENTICATED.to_owned()]),
+        ] {
+            let cert = ca
+                .sign_leaf(&LeafCertSpec::client(cn, groups), &SystemClock)
+                .unwrap();
+            let certs: [&[u8]; 1] = [&cert.cert_der];
+            let memo = X509ConnCache::new();
+            for i in 0..2 {
+                let creds = Credentials {
+                    client_cert_chain: &certs,
+                    authorization_header: None,
+                    x509_cache: Some(&memo),
+                };
+                assert!(
+                    auth.authenticate(&creds).is_err(),
+                    "{cn}: request {i} on the memo path must be rejected as anonymous"
+                );
+            }
+        }
+    }
+
     #[test]
     fn chain_authenticator_rejects_anonymous_even_when_chain_enables_it() {
         let lookup = Arc::new(InMemoryBoundObjectStore::new());
