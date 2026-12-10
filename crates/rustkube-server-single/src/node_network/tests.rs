@@ -1,4 +1,5 @@
 use super::*;
+use crate::default_cni::{PodMtu, render, write_owned};
 
 fn ip(s: &str) -> Ipv4Addr {
     s.parse().unwrap_or_else(|e| panic!("{s}: {e}"))
@@ -512,6 +513,16 @@ fn own_block_problem_gates_the_worker_default_conflist() {
     );
 }
 
+/// F-158's conflist step at the host-gw pod MTU (these nodes run no
+/// overlay; the overlay MTU cases live in `conflist.rs`).
+fn conflist_pass(
+    cfg: &NodeNetworkConfig,
+    own_cidr: &str,
+    peers: &[PeerNode],
+) -> (Option<Result<WriteOutcome, String>>, bool) {
+    super::conflist::conflist_pass(cfg, own_cidr, peers, PodMtu::Default)
+}
+
 /// The conflist path of a [`conflist_pass`] node under `root`.
 fn conflist_at(root: &std::path::Path) -> PathBuf {
     conf_dir(root).join(crate::default_cni::FILE_NAME)
@@ -607,7 +618,7 @@ fn embedded_node_quiesces_on_lost_claim_and_rewrites_only_its_claim() {
     // What startup wrote (`default_cni::effective`).
     let dir = conf_dir(tmp.path());
     assert_eq!(
-        write_owned(&dir, &render(tmp.path(), claim)).ok(),
+        write_owned(&dir, &render(tmp.path(), claim, None)).ok(),
         Some(WriteOutcome::Written)
     );
     let ok = [peer("cp", claim, None), peer("w1", "10.244.1.0/24", None)];
