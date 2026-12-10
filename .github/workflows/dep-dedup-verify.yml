@@ -1,5 +1,5 @@
 # Branch-only (never lands) verify for the crate-perf zstd + miniz_oxide dedup
-# e60a4097 (t3/dep-dedup-zstd-miniz): verify-crate rustkube-oci rk-stream
+# 84f65cc2 (t3/dep-dedup-zstd-miniz): verify-crate rustkube-oci rk-stream
 # (fmt, ci-fast, clippy -D warnings, nextest, doctests) with the hand-edited
 # Cargo.lock under --locked; one zstd / one miniz_oxide in the rustkube graph;
 # rk-raft-store snapshot + golden tests (Raft snapshot zstd must be unchanged).
@@ -19,13 +19,13 @@ env:
 
 jobs:
   verify:
-    name: dep-dedup verify-crate rustkube-oci rk-stream @ e60a4097
+    name: dep-dedup verify-crate rustkube-oci rk-stream @ 84f65cc2
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e60a4097d9b0276a8ab99d967d0b8127bb360210
+          ref: 84f65cc2b7a45d9e50eab05dc8a9abdb9d159ebe
           fetch-depth: 0
       - name: swap 16G
         run: |
@@ -40,7 +40,7 @@ jobs:
           tool: cargo-nextest
       - name: lockfile is exact and deduped
         run: |
-          test "$(git rev-parse HEAD)" = "e60a4097d9b0276a8ab99d967d0b8127bb360210"
+          test "$(git rev-parse HEAD)" = "84f65cc2b7a45d9e50eab05dc8a9abdb9d159ebe"
           cargo metadata --locked --format-version 1 >/dev/null
           if cargo tree --locked -i ruzstd >/dev/null 2>&1; then echo "ruzstd still in the graph"; exit 1; fi
           dups=$(cargo tree --locked -d -e normal,build -p rustkube | grep -E '^(miniz_oxide|zstd|zstd-safe|zstd-sys|ruzstd) ' || true)
