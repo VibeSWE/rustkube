@@ -995,6 +995,66 @@ pub fn rbac_syncer_cluster_role_binding() -> ClusterRoleBinding {
     single_user_binding(ROLE_RBAC_SYNCER, USER_RBAC_SYNCER)
 }
 
+/// `ClusterRole` + `Group("system:nodes")` binding letting every node agent
+/// read what native NetworkPolicy enforcement (`--network-policy=native`,
+/// `rk_proxy::netpol`) compiles from: NetworkPolicies, Namespaces and Pods
+/// (read-only). Nodes are deliberately not granted: `system:node` is bound per
+/// node name, so a stale node identity must keep getting 403 on Nodes.
+pub const ROLE_NETWORK_POLICY_AGENT: &str = "system:rk-network-policy-agent";
+
+/// See [`ROLE_NETWORK_POLICY_AGENT`].
+#[must_use]
+pub fn network_policy_agent_cluster_role() -> ClusterRole {
+    let read = || {
+        Some(vec![
+            "get".to_owned(),
+            "list".to_owned(),
+            "watch".to_owned(),
+        ])
+    };
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_NETWORK_POLICY_AGENT),
+        rules: Some(vec![
+            PolicyRule {
+                verbs: read(),
+                api_groups: vec!["networking.k8s.io".to_owned()],
+                resources: vec!["networkpolicies".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+            PolicyRule {
+                verbs: read(),
+                api_groups: vec![String::new()],
+                resources: vec!["namespaces".to_owned(), "pods".to_owned()],
+                resource_names: Vec::new(),
+                non_resource_urls: Vec::new(),
+            },
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// See [`ROLE_NETWORK_POLICY_AGENT`]. Bound to every node identity, which is a
+/// deliberate widening of the NodeRestriction model (cluster-wide read of
+/// Pods and Namespaces, as K3s grants its embedded kube-router): it exists
+/// only while the server runs `--network-policy=native` and bootstrap deletes
+/// it under `off` (pre-cutover security review item; a dedicated netpol
+/// identity or server-side per-node rule sets would remove it).
+#[must_use]
+pub fn network_policy_agent_cluster_role_binding() -> ClusterRoleBinding {
+    ClusterRoleBinding {
+        type_meta: ClusterRoleBinding::type_meta(),
+        metadata: rbac_meta(ROLE_NETWORK_POLICY_AGENT),
+        subjects: vec![rbac_bootstrap::group("system:nodes")],
+        role_ref: RoleRef {
+            api_group: "rbac.authorization.k8s.io".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            name: ROLE_NETWORK_POLICY_AGENT.to_owned(),
+        },
+    }
+}
+
 /// Returns the narrow persisted `ClusterRole` for `system:rk-bootstrap`
 /// (no Secrets, no Pods, no Nodes, no `escalate`/`bind` after startup).
 #[must_use]
@@ -2062,6 +2122,7 @@ pub fn bootstrap_cluster_roles() -> Vec<ClusterRole> {
     roles.push(resourceclaim_controller_cluster_role());
     roles.push(rbac_syncer_cluster_role());
     roles.push(bootstrap_cluster_role());
+    roles.push(network_policy_agent_cluster_role());
     roles
 }
 

@@ -140,6 +140,8 @@ Options:
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
   --no-coredns                 Do not create the built-in CoreDNS add-on (kube-system/coredns
                                + Service kube-dns at --cluster-dns), e.g. to deploy your own DNS
+  --network-policy <MODE>      NetworkPolicy enforcement: native (built-in nftables)
+                               or off (default; the CNI enforces, e.g. Cilium/Calico)
   --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
                                socket-LB fast path over nftables; falls back to nftables
                                when BPF is unavailable)
@@ -801,6 +803,15 @@ fn apply_extra_flag(
         "--event-ttl" => Some(parse_duration(flag, value).map(|d| {
             cfg.event_ttl = d;
         })),
+        "--network-policy" => Some(
+            rk_proxy::NetworkPolicyMode::parse(value)
+                .map(|m| cfg.network_policy = m)
+                .ok_or_else(|| {
+                    err_config(format!(
+                        "invalid --network-policy {value:?}: expected native or off"
+                    ))
+                }),
+        ),
         "--proxy-mode" => Some(
             rk_proxy::ProxyMode::parse(value)
                 .map(|m| cfg.proxy_mode = m)
@@ -2025,6 +2036,27 @@ fn read_bootstrap_token_file(path: &std::path::Path) -> Result<Vec<String>, Serv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_policy_flag() {
+        let base = ["server", "--single-node", "--fake-runtime", "--ephemeral"];
+        let mode = |extra: &[&str]| match parse_args(base.iter().chain(extra).copied()) {
+            Ok(Command::RunSingleNode(cfg)) => Ok(cfg.network_policy),
+            Ok(_) => panic!("expected RunSingleNode"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(mode(&[]).unwrap(), rk_proxy::NetworkPolicyMode::Off);
+        assert_eq!(
+            mode(&["--network-policy", "off"]).unwrap(),
+            rk_proxy::NetworkPolicyMode::Off
+        );
+        assert_eq!(
+            mode(&["--network-policy=native"]).unwrap(),
+            rk_proxy::NetworkPolicyMode::Native
+        );
+        assert!(mode(&["--network-policy", "calico"]).is_err());
+        assert!(USAGE.contains("--network-policy"));
+    }
 
     #[test]
     fn proxy_mode_flag() {
