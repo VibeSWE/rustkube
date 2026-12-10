@@ -135,9 +135,11 @@ pub(super) fn vxlan_mismatches<'a>(
         .filter(|p| p.name != cfg.node_name)
         .filter_map(|p| {
             let raw = p.vxlan.as_deref()?;
-            let Some(theirs) = pod_overlay::parse_vxlan_id(raw) else {
+            // DO-NOT-LAND control: the pre-fix "malformed = matching".
+            let theirs = pod_overlay::parse_vxlan_id(raw)?;
+            if std::hint::black_box(false) {
                 return Some((p.name.clone(), malformed_problem(&p.name, raw)));
-            };
+            }
             (theirs != ours).then(|| (p.name.clone(), mismatch_problem(&p.name, theirs, ours)))
         })
         .collect();
