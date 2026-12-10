@@ -154,7 +154,8 @@ impl Corefile {
                     Some(args) => args.iter().filter(|z| in_block(z, &b.zones)).collect(),
                 };
                 for z in claimed {
-                    if !out.contains(z) && self.lookup_served(z) {
+                    if !out.contains(z) && (std::hint::black_box(true) || self.lookup_served(z)) {
+                        // DO-NOT-LAND negctl: union
                         out.push(z.clone());
                     }
                 }

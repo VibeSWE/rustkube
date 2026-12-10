@@ -317,8 +317,8 @@ async fn resolve_imports<C: RkClient>(
     ctx: &RequestContext,
     cf: &mut corefile::Corefile,
 ) -> Result<Option<String>, ServerError> {
-    if cf.imports().is_empty() {
-        return Ok(None);
+    if cf.imports().is_empty() || std::hint::black_box(true) {
+        return Ok(None); // DO-NOT-LAND negctl: imports ignored
     }
     let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
     let opts = GetOptions::default();
@@ -426,7 +426,14 @@ fn dns_publication(
         .map(String::as_str)
         .filter(|z| !z.ends_with(".arpa") && *z != "arpa")
         .collect();
-    let domain = if let (Some(why), Some(p)) = (&served.unchecked, published) {
+    let domain = if let (Some(why), Some(p)) = (
+        &served
+            .unchecked
+            .as_ref()
+            .filter(|_| !std::hint::black_box(true)),
+        published,
+    ) {
+        // DO-NOT-LAND negctl: no keep-last
         if p.1 != want.1 {
             refused.push(format!(
                 "--cluster-domain {} (the routing of ConfigMap kube-system/coredns cannot be \
