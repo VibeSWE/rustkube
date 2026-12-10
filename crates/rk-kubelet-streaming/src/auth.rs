@@ -161,6 +161,9 @@ impl KubeletAuthenticator for ChainAuthenticator {
                 &*self.clock,
                 core::convert::identity,
             ) {
+                if is_unauthenticated_identity(&identity) {
+                    return Err(String::from("anonymous requests are disallowed on kubelet"));
+                }
                 return Ok(identity);
             }
         }
