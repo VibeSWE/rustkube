@@ -1291,13 +1291,18 @@ where
         let mut leaders = Vec::new();
         for id in [1u64, 2, 3] {
             let addr = cluster.api_addrs[&id];
-            let mut is_ready = false;
-            if let Ok((200, _, _)) =
-                https_call(addr, "GET", "/readyz", &kc.ca_cert_pem, creds, None, None).await
-            {
+            // F-187: a voter that is not ready says why (`/readyz` code and
+            // first body line, or the transport error).
+            let readyz =
+                https_call(addr, "GET", "/readyz", &kc.ca_cert_pem, creds, None, None).await;
+            let is_ready = match &readyz {
+                Ok((200, _, _)) => "ok".to_owned(),
+                Ok((code, _, body)) => format!("{code}:{:?}", body.lines().next().unwrap_or("")),
+                Err(e) => format!("err:{e:?}"),
+            };
+            if matches!(readyz, Ok((200, _, _))) {
                 Box::pin(on_ready(addr)).await;
                 ready += 1;
-                is_ready = true;
             }
             let st = raft_status(addr, kc).await;
             history.push(match &st {
