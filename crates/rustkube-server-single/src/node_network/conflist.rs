@@ -120,6 +120,7 @@ mod tests {
             vxlan: VxlanSettings::default(),
             add_gate: None,
             underlay: None,
+            advert: None,
         }
     }
 
