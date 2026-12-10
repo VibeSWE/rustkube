@@ -1883,4 +1883,7 @@ mod tests {
         ctl.shutdown();
         task.await.unwrap();
     }
+
+    /// F-252: the standalone per-port slice clean-up retry.
+    mod port_slice_cleanup;
 }
