@@ -2714,9 +2714,26 @@ impl FakeServer {
         self.check_version(ks, &collection.gvr)?;
         let ns = scope_ns(&collection.namespace);
         let from = opts.resource_version.parse::<u64>().unwrap_or(current);
+        // F-183: events still HELD for this watcher's version are not
+        // replayed; the release delivers them to it (it is registered
+        // below). Otherwise a watch opened late (an informer's watch after
+        // its LIST, under load) would see a held event at once.
+        let version = collection.gvr.version.as_str();
+        let held: Vec<u64> = ks
+            .held
+            .iter()
+            .flatten()
+            .chain(
+                ks.held_version
+                    .iter()
+                    .filter(|(v, _)| v == version)
+                    .flat_map(|(_, q)| q.iter()),
+            )
+            .map(|e| e.0)
+            .collect();
         let (handle, stream) = MockWatchStream::pair();
         for (rv, ev, ev_ns, name, body) in &ks.events {
-            if *rv <= from || ns.as_ref().is_some_and(|n| n != ev_ns) {
+            if *rv <= from || held.contains(rv) || ns.as_ref().is_some_and(|n| n != ev_ns) {
                 continue;
             }
             if ks.codec_watch.contains(name) {
