@@ -188,6 +188,36 @@ fn our_own_device_with_the_old_vni_is_recreated_not_refused() {
     assert!(msg.contains("ip link del rk.old"), "{msg}");
 }
 
+/// F-198: a vxlan device under our name without our MAC prefix (an
+/// administrator's) is refused, never deleted to make room, even on our
+/// exact VNI and port.
+#[test]
+fn a_same_named_vxlan_device_that_is_not_ours_is_refused_not_recreated() {
+    let s = VxlanSettings::default();
+    let want = DeviceWant {
+        settings: &s,
+        local: ip("192.0.2.2"),
+        underlay_index: 2,
+        mtu: 1450,
+    };
+    for vni in [1, 42] {
+        let theirs = vxlan_link("rk.vxlan", 7, vni, 8472, "192.0.2.2", [2, 0, 0, 0, 0, 9]);
+        let DevicePlan::Refuse(msg) = plan_device(&want, std::slice::from_ref(&theirs)) else {
+            panic!("VNI {vni}: a foreign rk.vxlan must be refused");
+        };
+        assert!(
+            msg.contains("ip link del rk.vxlan") && msg.contains("0e:6b"),
+            "{msg}"
+        );
+    }
+    let mut no_mac = vxlan_link("rk.vxlan", 7, 1, 8472, "192.0.2.2", vtep_mac(want.local));
+    no_mac.mac = None;
+    assert!(matches!(
+        plan_device(&want, &[no_mac]),
+        DevicePlan::Refuse(_)
+    ));
+}
+
 /// A `/proc/net/udp` table: kernel vxlan sockets are bound with inode 0
 /// and no owner process.
 fn udp_table(ports: &[u16]) -> String {
