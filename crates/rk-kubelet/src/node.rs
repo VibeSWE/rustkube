@@ -149,13 +149,18 @@ pub enum PodNetworkHold {
     /// The node's pod-CIDR ownership is not confirmed yet (the node-network
     /// reconciler, F-158).
     NodeNetworkOwnership,
+    /// Native NetworkPolicy gates the configured pod ranges but has not yet
+    /// confirmed every IP family this Node allocates (F-245: a dual-stack
+    /// Node's other family is programmed before any pod network starts).
+    NetpolGateFamilies,
 }
 
 impl PodNetworkHold {
     /// Every reason, in `Ready` message precedence order.
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::BridgeFilter,
         Self::NetpolGate,
+        Self::NetpolGateFamilies,
         Self::NodeNetworkOwnership,
     ];
 
@@ -169,6 +174,7 @@ impl PodNetworkHold {
         match self {
             Self::BridgeFilter => POD_NETWORK_HELD_MESSAGE,
             Self::NetpolGate => NETPOL_GATE_HELD_MESSAGE,
+            Self::NetpolGateFamilies => NETPOL_GATE_FAMILIES_HELD_MESSAGE,
             Self::NodeNetworkOwnership => {
                 "pod network held: this node's pod-CIDR ownership is not confirmed yet \
                  (the node-network reconciler retries)"
@@ -219,6 +225,15 @@ pub const NETPOL_GATE_HELD_MESSAGE: &str = "pod network held: NetworkPolicy has 
      to gate on this node yet (waiting for this Node's spec.podCIDRs); fix: pass --pod-cidr \
      (this node's pod range) or --cluster-cidr, or run with --network-policy=off if another \
      CNI enforces NetworkPolicy";
+
+/// `Ready=False` message of [`PodNetworkHold::NetpolGateFamilies`]: ranges
+/// are configured, so the fix is not a flag (normally a moment at start; a
+/// long hold means this Node cannot be read or a new family is not applied
+/// yet, which the node agent log names).
+pub const NETPOL_GATE_FAMILIES_HELD_MESSAGE: &str = "pod network held: NetworkPolicy is \
+     confirming every IP family this Node allocates (waiting to read this Node's \
+     spec.podCIDRs and to gate any family the configured ranges lack); the node agent log \
+     names what it is waiting for";
 
 /// `Ready=False` message while [`HealthSnapshot::pod_network_held`].
 pub const POD_NETWORK_HELD_MESSAGE: &str = "pod network held: NetworkPolicy enforcement is not \
