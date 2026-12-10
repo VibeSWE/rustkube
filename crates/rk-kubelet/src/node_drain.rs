@@ -290,9 +290,9 @@ pub(crate) async fn drain<E: KubeletEnv>(
 ) -> Result<DrainReport> {
     // Admission first, so no pod becomes active after the kill snapshot
     // without being rejected.
-    if !sh.node_shutdown.begin_drain() {
+    let Some(generation) = sh.node_shutdown.begin_drain() else {
         return Err(err(ErrorKind::Invalid, "the node is shutting down"));
-    }
+    };
     sh.drain_cordon.set(true);
     let cordon = bounded_cordon(sh).await;
     let budget: Duration = groups.iter().map(|g| g.grace).sum();
@@ -305,7 +305,8 @@ pub(crate) async fn drain<E: KubeletEnv>(
         ),
     )
     .await;
-    let (requested, terminated) = crate::node_shutdown::drain(sh, groups, LeaveMode::Drain).await;
+    let (requested, terminated) =
+        crate::node_shutdown::drain(sh, groups, LeaveMode::Drain, Some(generation)).await;
     Ok(DrainReport {
         requested,
         terminated,
@@ -385,7 +386,7 @@ mod tests {
     fn a_shutdown_overrides_a_drain() {
         let g = ShutdownGate::default();
         assert_eq!(g.mode(), None);
-        assert!(g.begin_drain());
+        assert!(g.begin_drain().is_some());
         assert_eq!(g.mode(), Some(LeaveMode::Drain));
         assert_eq!(g.admit_message(), ADMIT_MESSAGE);
         g.set_active(true);
@@ -402,7 +403,36 @@ mod tests {
         assert_eq!(g.mode(), None);
         assert_eq!(g.end_drain(), Some((false, 0)), "rejoin is idempotent");
         g.set_active(true);
-        assert!(!g.begin_drain(), "no drain during a shutdown");
+        assert!(g.begin_drain().is_none(), "no drain during a shutdown");
+    }
+
+    /// F-212: a rejoin ends the drain generation before admission reopens;
+    /// a drain of the ended generation (a logind sleep drain still in
+    /// flight) can queue no kill afterwards, a new drain can.
+    #[test]
+    fn a_rejoin_ends_the_drain_generation() {
+        let g = ShutdownGate::default();
+        let grace = Duration::from_secs(20);
+        let first = g.begin_drain().expect("drain");
+        assert!(g.request_kill("a", grace, LeaveMode::Drain, Some(first)));
+        assert_eq!(g.end_drain(), Some((true, 1)));
+        assert!(g.superseded(first));
+        assert!(
+            !g.request_kill("b", grace, LeaveMode::Drain, Some(first)),
+            "stale drain queues nothing after the rejoin"
+        );
+        assert_eq!(g.take_kill("b"), None);
+        assert_eq!(g.mode(), None, "admission stays open");
+
+        // A host shutdown's kills are not generation-bound.
+        assert!(g.request_kill("c", grace, LeaveMode::Shutdown, None));
+        assert_eq!(g.take_kill("c"), Some((grace, LeaveMode::Shutdown)));
+
+        let second = g.begin_drain().expect("drain again");
+        assert_ne!(first, second);
+        assert!(!g.request_kill("d", grace, LeaveMode::Drain, Some(first)));
+        assert!(g.request_kill("d", grace, LeaveMode::Drain, Some(second)));
+        assert_eq!(g.take_kill("d"), Some((grace, LeaveMode::Drain)));
     }
 
     #[test]

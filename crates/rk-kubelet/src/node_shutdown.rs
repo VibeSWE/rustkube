@@ -33,7 +33,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -536,10 +536,23 @@ impl NodeShutdownHandle {
 /// Per-kubelet state the pod workers consult: whether new pods are
 /// rejected (a host shutdown, or a [`crate::node_drain`] drain; the shutdown
 /// wins) and the pending terminations.
+///
+/// F-212: every drain, whichever source started it (`rustkube agent drain`
+/// over the control socket, or a logind `PrepareForSleep(true)` run by the
+/// shutdown manager), belongs to the drain generation it read in
+/// [`Self::begin_drain`]. A rejoin ([`Self::end_drain`]) bumps the generation
+/// under the kills lock BEFORE it reopens admission, so a drain still in
+/// flight cannot queue another kill afterwards ([`Self::request_kill`]
+/// refuses a stale generation) and stops waiting out its current group.
 #[derive(Debug, Default)]
 pub(crate) struct ShutdownGate {
     shutdown: AtomicBool,
     drain: AtomicBool,
+    /// Changed only under the `kills` lock (with `drain` in
+    /// [`Self::begin_drain`] / [`Self::end_drain`]).
+    drain_gen: AtomicU64,
+    /// Woken by every [`Self::end_drain`].
+    rejoined: tokio::sync::Notify,
     kills: Mutex<HashMap<String, (Duration, LeaveMode)>>,
 }
 
@@ -578,31 +591,70 @@ impl ShutdownGate {
         }
     }
 
-    /// Starts (or keeps) a drain; `false` while a host shutdown is in
-    /// progress.
-    pub(crate) fn begin_drain(&self) -> bool {
+    /// Starts (or keeps) a drain: the drain generation its kills belong to;
+    /// `None` while a host shutdown is in progress.
+    pub(crate) fn begin_drain(&self) -> Option<u64> {
         if self.shutdown.load(Ordering::SeqCst) {
-            return false;
+            return None;
         }
+        // Under the kills lock: a concurrent rejoin either precedes this
+        // (and the drain gets the new generation with admission closed) or
+        // follows it (and invalidates the generation returned here).
+        let _kills = self.kills();
         self.drain.store(true, Ordering::SeqCst);
-        true
+        Some(self.drain_gen.load(Ordering::SeqCst))
     }
 
     /// Ends a drain: `(was draining, pending kills dropped)`; `None` (and
-    /// nothing changes) while a host shutdown is in progress.
+    /// nothing changes) while a host shutdown is in progress. Invalidates
+    /// every drain in flight before admission reopens.
     pub(crate) fn end_drain(&self) -> Option<(bool, usize)> {
         if self.shutdown.load(Ordering::SeqCst) {
             return None;
         }
-        let was = self.drain.swap(false, Ordering::SeqCst);
         let mut kills = self.kills();
+        self.drain_gen.fetch_add(1, Ordering::SeqCst);
+        let was = self.drain.swap(false, Ordering::SeqCst);
         let dropped = kills.len();
         kills.clear();
+        drop(kills);
+        self.rejoined.notify_waiters();
         Some((was, dropped))
     }
 
-    fn request_kill(&self, uid: &str, grace: Duration, mode: LeaveMode) {
-        self.kills().insert(uid.to_owned(), (grace, mode));
+    /// Whether drain generation `generation` was ended by a rejoin.
+    pub(crate) fn superseded(&self, generation: u64) -> bool {
+        self.drain_gen.load(Ordering::SeqCst) != generation
+    }
+
+    /// Resolves once drain generation `generation` was ended by a rejoin.
+    async fn rejoined_since(&self, generation: u64) {
+        loop {
+            let mut notified = std::pin::pin!(self.rejoined.notified());
+            notified.as_mut().enable();
+            if self.superseded(generation) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Queues a kill; a drain's kill (`generation: Some`) only while its
+    /// generation is current (`false`: refused, the drain was ended by a
+    /// rejoin). A host shutdown's kill (`None`) is never refused.
+    pub(crate) fn request_kill(
+        &self,
+        uid: &str,
+        grace: Duration,
+        mode: LeaveMode,
+        generation: Option<u64>,
+    ) -> bool {
+        let mut kills = self.kills();
+        if generation.is_some_and(|g| self.superseded(g)) {
+            return false;
+        }
+        kills.insert(uid.to_owned(), (grace, mode));
+        true
     }
 
     /// The grace (and why) a worker must terminate its pod with, once.
@@ -716,7 +768,7 @@ impl<E: KubeletEnv> Manager<E> {
             ),
         )
         .await;
-        drain(&self.sh, &self.groups, LeaveMode::Shutdown).await;
+        drain(&self.sh, &self.groups, LeaveMode::Shutdown, None).await;
         self.phase.send_replace(NodeShutdownPhase::Drained);
         if self.release_after_drain {
             self.lock.release();
@@ -743,6 +795,8 @@ impl<E: KubeletEnv> Manager<E> {
     /// `PrepareForSleep(true)`: drain like [`crate::node_drain`] (the node
     /// stays `Ready` and cordons itself) within the groups' budget, then
     /// release the lock so the host can suspend. Ignored during a shutdown.
+    /// A rejoin over the control socket meanwhile ends the drain (F-212:
+    /// its later groups queue no kills).
     async fn sleep(&mut self) {
         if self.asleep.is_some()
             || matches!(
@@ -794,10 +848,16 @@ impl<E: KubeletEnv> Manager<E> {
 /// gated and already-terminating ones) group by group (lowest priority
 /// first); each group is waited for at most its grace. Returns how many pods were asked
 /// to terminate and how many of them finished in time.
+///
+/// A drain (`generation: Some`, from [`ShutdownGate::begin_drain`]) stops
+/// as soon as a rejoin ends its generation: no later group is queued and
+/// the current group is no longer waited for. A host shutdown (`None`) is
+/// not ended by a rejoin (which it refuses).
 pub(crate) async fn drain<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
     groups: &[PriorityGrace],
     mode: LeaveMode,
+    generation: Option<u64>,
 ) -> (usize, usize) {
     let mut buckets: Vec<Vec<(String, Duration)>> = vec![Vec::new(); groups.len()];
     for pod in crate::manager::shutdown_pods(sh) {
@@ -809,28 +869,42 @@ pub(crate) async fn drain<E: KubeletEnv>(
         let grace = crate::lifecycle::pod_grace(&pod).min(g.grace);
         bucket.push((pod.metadata.uid.clone(), grace));
     }
-    let mut done = 0;
+    let (mut requested, mut done) = (0, 0);
     for (g, bucket) in groups.iter().zip(&buckets) {
         if bucket.is_empty() {
             continue;
         }
         for (uid, grace) in bucket {
-            sh.node_shutdown.request_kill(uid, *grace, mode);
+            if !sh.node_shutdown.request_kill(uid, *grace, mode, generation) {
+                // Ended by a rejoin (which dropped this group's earlier
+                // kills): admission is open again, queue nothing more.
+                return (requested, done);
+            }
+            requested += 1;
             if let Some(w) = sh.registry.waker(uid) {
                 w.notify_one();
             }
         }
         let deadline = tokio::time::Instant::now() + g.grace;
         for (uid, _) in bucket {
-            if tokio::time::timeout_at(deadline, sh.registry.wait_cleaned_up(uid))
-                .await
-                .is_ok()
-            {
-                done += 1;
+            let cleaned = async {
+                let Some(generation) = generation else {
+                    sh.registry.wait_cleaned_up(uid).await;
+                    return true;
+                };
+                tokio::select! {
+                    () = sh.registry.wait_cleaned_up(uid) => true,
+                    () = sh.node_shutdown.rejoined_since(generation) => false,
+                }
+            };
+            match tokio::time::timeout_at(deadline, cleaned).await {
+                Ok(true) => done += 1,
+                Ok(false) => return (requested, done),
+                Err(_) => {}
             }
         }
     }
-    (buckets.iter().map(Vec::len).sum(), done)
+    (requested, done)
 }
 
 #[cfg(test)]

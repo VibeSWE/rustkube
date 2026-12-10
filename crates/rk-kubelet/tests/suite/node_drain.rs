@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_client_api::ClientError;
-use rk_kubelet::fake::FakeVerb;
+use rk_kubelet::fake::{ContainerScript, FakeVerb};
 use rk_kubelet::node_drain::{ADMIT_MESSAGE, CordonState, DRAINED_ANNOTATION, POD_MESSAGE};
 use rk_kubelet::node_shutdown::{
     ADMIT_REASON, ChannelShutdownSource, LeaveMode, NOT_READY_MESSAGE, NodeShutdownConfig,
-    NodeShutdownPhase, POD_REASON,
+    NodeShutdownPhase, POD_REASON, SYSTEM_CRITICAL_PRIORITY,
 };
 
 use crate::harness::{Harness, NODE, condition, config, container, pod, wait_until};
@@ -297,5 +297,63 @@ async fn a_manual_drain_survives_a_sleep() {
     assert_eq!(cordon(&h), (true, true));
     let back = h.kubelet.rejoin().await.expect("rejoin");
     assert!(back.was_draining);
+    h.kubelet.shutdown().await;
+}
+
+/// F-212 (rc6 RC6-SLEEP-REJOIN): a logind sleep drain runs in the shutdown
+/// manager, not in the socket-owned task a rejoin aborts. While it waits out
+/// the regular group (a pod ignoring SIGTERM), `rustkube agent rejoin`
+/// reopens admission; the sleep drain must then queue no kill for the
+/// critical group, and the critical pod keeps running.
+#[tokio::test(start_paused = true)]
+async fn a_rejoin_ends_an_in_flight_sleep_drain() {
+    let mut c = config();
+    c.node_shutdown = budget();
+    let h = Harness::start_with(c).await;
+    h.rt.script("slow", ContainerScript::default().ignoring_sigterm());
+    let mut slow = pod("slow", vec![container("slow")]);
+    slow.spec.termination_grace_period_seconds = Some(30);
+    h.create_pod(&slow);
+    let mut crit = pod("crit", vec![container("crit")]);
+    crit.spec.priority = Some(SYSTEM_CRITICAL_PRIORITY);
+    h.create_pod(&crit);
+    ready(&h, "slow").await;
+    ready(&h, "crit").await;
+    let (source, _shutdown_tx) = ChannelShutdownSource::pair();
+    let (source, sleep_tx) = source.with_sleep();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), false)
+        .expect("enabled");
+    wait_until("armed", Duration::from_secs(60), || handle.lock().is_held()).await;
+
+    sleep_tx.send(true).await.expect("sleep");
+    // The regular group (20 s cap) is in flight; the critical one is next.
+    wait_until("regular group stopping", Duration::from_secs(10), || {
+        h.op_index("stop slow#0 grace=20s").is_some()
+    })
+    .await;
+    assert_eq!(h.kubelet.leave_mode(), Some(LeaveMode::Drain));
+    let back = h.kubelet.rejoin().await.expect("rejoin");
+    assert!(back.was_draining);
+    assert_eq!(h.kubelet.leave_mode(), None, "admission reopened");
+
+    // The sleep drain ends instead of moving on to the critical group.
+    wait_until("lock released", Duration::from_secs(60), || {
+        !handle.lock().is_held()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(
+        h.ops_matching("stop crit").is_empty(),
+        "critical group killed after the rejoin: {:?}",
+        h.rt.op_names()
+    );
+    let p = h.pod("crit").expect("crit");
+    assert_eq!(p.status.phase, "Running");
+    assert_eq!(condition(&p, "Ready").as_deref(), Some("True"));
+    assert_eq!(h.kubelet.leave_mode(), None, "still admitting");
+    h.create_pod(&pod("after", vec![container("after")]));
+    ready(&h, "after").await;
     h.kubelet.shutdown().await;
 }
