@@ -43,7 +43,23 @@ fn isolated_parent(name: &str) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn rb3_and_rb4_shipped_server_rbac_semantics() {
-    if isolated_parent("rbac_semantics::rb3_and_rb4_shipped_server_rbac_semantics") {
+    // VERIFY-ONLY (never lands): fill this process's request_total table to its
+    // cap, and optionally skip the isolation, to prove the isolation matters.
+    if std::env::var_os("RK_F195_PREFILL").is_some()
+        && std::env::var_os(ISOLATED_CHILD_ENV).is_none()
+    {
+        let t = &rk_metrics::global().apiserver().request_total;
+        for i in 0..600 {
+            let r = format!("f195-fill-{i}");
+            let _ = t.get_or_register(
+                ["GET", "", "", "v1", &r, "", "resource", "apiserver", "200"],
+                rk_metrics::Counter::new,
+            );
+        }
+    }
+    if std::env::var_os("RK_F195_NO_ISOLATE").is_none()
+        && isolated_parent("rbac_semantics::rb3_and_rb4_shipped_server_rbac_semantics")
+    {
         return;
     }
     let dir = TempDir::new().unwrap();
