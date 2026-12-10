@@ -145,6 +145,25 @@ impl ChainAuthenticator {
 
 impl KubeletAuthenticator for ChainAuthenticator {
     fn authenticate(&self, creds: &Credentials<'_>) -> Result<Identity, String> {
+        // X.509 first, through the TLS connection's memo when the listener
+        // hands one (exact chain, CA snapshot and validity window; failures
+        // never memoized), like the API server; a failure falls through to
+        // the whole chain exactly as before (F-244 follow-up).
+        if let (Some(memo), Some(x509), Some((leaf, intermediates))) = (
+            creds.x509_cache,
+            self.chain.x509(),
+            creds.client_cert_chain.split_first(),
+        ) {
+            if let Ok(identity) = x509.authenticate_der_cached(
+                memo,
+                leaf,
+                intermediates,
+                &*self.clock,
+                core::convert::identity,
+            ) {
+                return Ok(identity);
+            }
+        }
         let req = AuthRequest {
             client_cert_chain: creds.client_cert_chain,
             authorization_header: creds.authorization_header,
