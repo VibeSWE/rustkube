@@ -1,7 +1,9 @@
 //! Native NetworkPolicy enforcement add-on (`--network-policy=native|off`).
 //!
 //! * `native` (the default): ensures the `br_netfilter` precondition for bridged CNIs
-//!   ([`rk_proxy::bridge_nf`]; degraded, never claimed, when it cannot), an
+//!   ([`rk_proxy::bridge_nf`]; when it cannot, F-208: new pod networks are
+//!   held and the node is `Ready=False` while it is retried, see
+//!   [`hold_until_bridge_filtering`]), an
 //!   exclusive [`TableOwnership`] lock on `inet rustkube_netpol`, then
 //!   [`NetpolController`] over the netlink backend; startup waits for its
 //!   first successful sync (readiness gate).
@@ -18,8 +20,9 @@
 //! is detected, so operators can pick `off`.
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rk_client_api::RkClient;
 use rk_informer::{SharedInformerFactory, ShutdownController};
@@ -42,6 +45,9 @@ pub(crate) struct NetpolRuntime {
     stop: ShutdownController,
     task: JoinHandle<Result<(), rk_proxy::ProxyError>>,
     degraded: watch::Receiver<Option<String>>,
+    /// The bridge prerequisite at start (F-208) and where to retry it.
+    bridge: BridgeNfOutcome,
+    conf_dir: PathBuf,
     _ownership: TableOwnership,
 }
 
@@ -89,6 +95,83 @@ pub fn follow_degraded(
             }
         }
     })
+}
+
+impl NetpolRuntime {
+    /// F-208: holds the kubelet's new pod networks while the bridge
+    /// prerequisite failed at start, retrying it until enforcement covers
+    /// bridged traffic ([`hold_until_bridge_filtering`]).
+    pub(crate) fn hold_pod_network(&self, node: &str, health: &Arc<NodeHealth>) {
+        let conf_dir = self.conf_dir.clone();
+        let probe: BridgeProbe =
+            Arc::new(move || bridge_nf::ensure(&mut SysBridgeHost::new(conf_dir.clone())));
+        drop(hold_until_bridge_filtering(
+            node,
+            &self.bridge,
+            probe,
+            health,
+            BRIDGE_RETRY_BASE,
+        ));
+    }
+}
+
+/// Re-runs the bridge prerequisite ([`bridge_nf::ensure`] on the enforcer's
+/// host or netns).
+pub type BridgeProbe = Arc<dyn Fn() -> BridgeNfOutcome + Send + Sync>;
+
+/// First wait of [`hold_until_bridge_filtering`] (doubling, capped at
+/// [`BRIDGE_RETRY_MAX`]).
+pub const BRIDGE_RETRY_BASE: Duration = Duration::from_secs(1);
+/// Longest wait between two bridge prerequisite attempts.
+pub const BRIDGE_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// F-208: when native NetworkPolicy owns this node's policy but `first`
+/// (the bridge prerequisite) failed, bridged pod-to-pod traffic would pass
+/// unfiltered. New pod networks are held instead (`health`'s
+/// `pod_network_held`: `Ready=False`, no CNI `ADD`) and `probe` is retried
+/// with back-off from `base` until it succeeds, which releases them.
+/// `None` when nothing is held.
+pub fn hold_until_bridge_filtering(
+    node: &str,
+    first: &BridgeNfOutcome,
+    probe: BridgeProbe,
+    health: &Arc<NodeHealth>,
+    base: Duration,
+) -> Option<JoinHandle<()>> {
+    let why = first.failure()?;
+    let node = log::quote_value(node);
+    log::error(
+        "netpol",
+        "pod_network_held",
+        format!(
+            "node={node} error={} impact={} fix={}",
+            log::quote_value(why),
+            log::quote_value("new pods get no network until bridged traffic is filtered"),
+            log::quote_value(BRIDGE_NF_FIX)
+        ),
+    );
+    health.set_pod_network_held(true);
+    let health = Arc::clone(health);
+    Some(tokio::spawn(async move {
+        let mut wait = base;
+        loop {
+            tokio::time::sleep(wait).await;
+            let p = Arc::clone(&probe);
+            let outcome = tokio::task::spawn_blocking(move || p())
+                .await
+                .unwrap_or_else(|e| BridgeNfOutcome::Failed(e.to_string()));
+            if outcome.failure().is_none() {
+                health.set_pod_network_held(false);
+                log::info(
+                    "netpol",
+                    "pod_network_released",
+                    format!("node={node} bridge={outcome:?}"),
+                );
+                return;
+            }
+            wait = wait.saturating_mul(2).min(BRIDGE_RETRY_MAX.max(base));
+        }
+    }))
 }
 
 /// This node's owner marker: stable across restarts (so a restarted agent
@@ -236,6 +319,8 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
         stop,
         task,
         degraded,
+        bridge: bridge.clone(),
+        conf_dir: config.cni.conf_dir.clone(),
         _ownership: ownership,
     };
     tokio::select! {
@@ -249,7 +334,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
                     "netpol",
                     "started_degraded",
                     format!(
-                        "node={} mode=native enforced=routed-only hint={}",
+                        "node={} mode=native pod_network=held-until-bridge-filtering hint={}",
                         log::quote_value(node),
                         log::quote_value(BRIDGE_NF_FIX)
                     ),
@@ -332,5 +417,48 @@ mod tests {
             .expect("bridge ends with the controller")
             .expect("join");
         assert!(health.snapshot().netpol_degraded, "last state kept");
+    }
+
+    /// F-208: a failed bridge prerequisite holds new pod networks until a
+    /// retry succeeds; a met one holds nothing.
+    #[tokio::test]
+    async fn a_failed_bridge_prerequisite_holds_pod_networks_until_a_retry_succeeds() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let health = Arc::new(NodeHealth::default());
+        let ok: BridgeProbe = Arc::new(|| BridgeNfOutcome::AlreadyEnabled);
+        assert!(
+            hold_until_bridge_filtering(
+                "n",
+                &BridgeNfOutcome::NotNeeded,
+                ok,
+                &health,
+                Duration::ZERO
+            )
+            .is_none()
+        );
+        assert!(!health.snapshot().pod_network_held);
+
+        let tries = Arc::new(AtomicUsize::new(0));
+        let t = Arc::clone(&tries);
+        let probe: BridgeProbe = Arc::new(move || {
+            if t.fetch_add(1, Ordering::SeqCst) < 2 {
+                BridgeNfOutcome::Failed("br_netfilter missing".to_owned())
+            } else {
+                BridgeNfOutcome::Enabled {
+                    loaded_module: true,
+                }
+            }
+        });
+        let first = BridgeNfOutcome::Failed("br_netfilter missing".to_owned());
+        let task =
+            hold_until_bridge_filtering("n", &first, probe, &health, Duration::from_millis(1))
+                .expect("held");
+        assert!(health.snapshot().pod_network_held, "held from the start");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("released after the retries")
+            .expect("join");
+        assert!(!health.snapshot().pod_network_held);
+        assert_eq!(tries.load(Ordering::SeqCst), 3);
     }
 }

@@ -62,6 +62,8 @@ pub mod reason {
     pub const FILE_SYSTEM_RESIZE_FAILED: &str = "FileSystemResizeFailed";
     /// CSI node expansion of a running pod's volume failed.
     pub const VOLUME_RESIZE_FAILED: &str = "VolumeResizeFailed";
+    /// The pod network is not ready (no CNI `ADD` attempted).
+    pub const NETWORK_NOT_READY: &str = "NetworkNotReady";
     /// Sandbox / network setup error.
     pub const FAILED_CREATE_SANDBOX: &str = "FailedCreatePodSandBox";
     /// `postStart` hook failed.
