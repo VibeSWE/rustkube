@@ -58,10 +58,10 @@ jobs:
           python3 -I - <<'EOF' >> "$GITHUB_OUTPUT"
           import json
           excl = {"rk-etcd-shim", "rk-raft-spike", "rk-apigen-spike", "rk-runtime-spike", "rk-wal-spike", "rk-proxy-spike"}
-          heavy = ["rk-dst"]
-          # rk-apiserver (~31-33 GB peak) never fits a 16 GB runner: it runs NON-ROOT on Colab High-RAM
-          # (rk-colab-job crate-test-nonroot) and is merged by assemble.py as an extra crate.
-          colab = {"rk-apiserver"}
+          heavy = []
+          # rk-apiserver (~31-33 GB peak) and rk-dst (lost the runner on rc6) never fit a 16 GB runner: they run
+          # NON-ROOT on Colab High-RAM (rk-colab-job crate-test-nonroot) and assemble.py merges them as extra crates.
+          colab = {"rk-apiserver", "rk-dst"}
           names = sorted(p["name"] for p in json.load(open("/tmp/meta.json"))["packages"] if p["name"] not in excl | colab)
           rest = [n for n in names if n not in heavy]
           n = 6
