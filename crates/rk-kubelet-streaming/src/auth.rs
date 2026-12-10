@@ -18,7 +18,9 @@
 use std::sync::Arc;
 
 use http::Method;
-use rk_authn::{AuthRequest, AuthenticatorChain, BoundObjectLookup, Clock, SystemClock};
+use rk_authn::{
+    AuthRequest, AuthenticatorChain, BoundObjectLookup, Clock, SystemClock, X509ConnCache,
+};
 use rk_authz::{Attributes, Authorizer, AuthzRequest, Decision, ResourceAttrs, sar::Extra};
 use rk_client_api::{GROUP_SYSTEM_UNAUTHENTICATED, Identity};
 
@@ -49,6 +51,13 @@ pub struct Credentials<'a> {
     pub client_cert_chain: &'a [&'a [u8]],
     /// Raw `Authorization` HTTP header value, if present.
     pub authorization_header: Option<&'a str>,
+    /// The serving TLS connection's X.509 memo (one per connection, never
+    /// shared across connections; the peer chain is fixed for its lifetime):
+    /// an authenticator may reuse a verified success through
+    /// [`rk_authn::X509Authenticator::authenticate_der_cached`], which keys it
+    /// to the exact presented chain, the active CA bundle snapshot and the
+    /// chain's intersected validity window. `None`: verify from scratch.
+    pub x509_cache: Option<&'a X509ConnCache>,
 }
 
 impl core::fmt::Debug for Credentials<'_> {
@@ -59,6 +68,7 @@ impl core::fmt::Debug for Credentials<'_> {
                 "authorization_header",
                 &self.authorization_header.map(|_| "[REDACTED]"),
             )
+            .field("x509_cache", &self.x509_cache.is_some())
             .finish()
     }
 }
@@ -729,6 +739,7 @@ mod tests {
         let creds = Credentials {
             client_cert_chain: &[],
             authorization_header: None,
+            x509_cache: None,
         };
         assert!(auth.authenticate(&creds).is_err());
     }
@@ -763,6 +774,7 @@ mod tests {
         let creds = Credentials {
             client_cert_chain: &[],
             authorization_header: Some(&header),
+            x509_cache: None,
         };
         let id = auth.authenticate(&creds).unwrap();
         assert_eq!(id.username, "system:serviceaccount:default:app-sa");

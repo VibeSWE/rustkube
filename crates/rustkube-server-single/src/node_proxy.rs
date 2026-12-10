@@ -416,9 +416,10 @@ impl KubeletAuthenticator for ClusterKubeletAuthn {
             let api_creds = ApiCredentials {
                 client_cert_chain: creds.client_cert_chain,
                 authorization: creds.authorization_header,
-                // The kubelet streaming listener has no per-connection
-                // memo plumbed through; verify from scratch.
-                x509_cache: None,
+                // F-059: the kubelet connection's own memo, with the API
+                // server path's semantics (exact chain, CA bundle snapshot,
+                // the chain's intersected validity window).
+                x509_cache: creds.x509_cache,
             };
             let identity = self
                 .0
@@ -453,5 +454,66 @@ impl KubeletAuthorizer for NodeSubresourceAuthz {
             field_selector: "",
             label_selector: "",
         }) == Decision::Allow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use rk_authn::X509ConnCache;
+
+    use super::*;
+
+    /// Records the X.509 memo each request handed the cluster chain.
+    #[derive(Default)]
+    struct SeenMemo(Mutex<Vec<Option<usize>>>);
+
+    impl Authenticator for SeenMemo {
+        fn authenticate<'a>(
+            &'a self,
+            creds: &'a ApiCredentials<'a>,
+        ) -> rk_apiserver::auth::AuthFuture<'a> {
+            let memo = creds.x509_cache.map(|m| std::ptr::from_ref(m).addr());
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(memo);
+            Box::pin(async {
+                Ok(Identity::new("alice").with_group(rk_client_api::GROUP_SYSTEM_AUTHENTICATED))
+            })
+        }
+    }
+
+    /// F-059: the bridge hands the cluster authenticator the kubelet
+    /// connection's own X.509 memo (the API server path then keys it to the
+    /// exact chain and the chain's validity window), never another one and
+    /// never none.
+    #[tokio::test]
+    async fn bridge_hands_the_cluster_chain_the_connection_memo() {
+        let seen = Arc::new(SeenMemo::default());
+        let bridge = ClusterKubeletAuthn(Arc::clone(&seen) as Arc<dyn Authenticator>);
+        let (one, two) = (X509ConnCache::new(), X509ConnCache::new());
+        let chain: [&[u8]; 1] = [b"leaf"];
+        for memo in [&one, &two, &one] {
+            let creds = KubeletCredentials {
+                client_cert_chain: &chain,
+                authorization_header: None,
+                x509_cache: Some(memo),
+            };
+            let id = bridge
+                .authenticate_async(&creds)
+                .await
+                .expect("authenticated");
+            assert_eq!(id.username, "alice");
+        }
+        let addr = |m: &X509ConnCache| Some(std::ptr::from_ref(m).addr());
+        assert_eq!(
+            *seen
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![addr(&one), addr(&two), addr(&one)]
+        );
     }
 }

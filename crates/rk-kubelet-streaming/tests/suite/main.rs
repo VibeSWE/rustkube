@@ -36,8 +36,9 @@ use rk_authn::{
 use rk_authz::{Authorizer, AuthorizerChain, Decision, PrivilegedGroups};
 use rk_client_api::Identity;
 use rk_kubelet_streaming::auth::{
-    AuthzAdapter, AuthzAttrs, ChainAuthenticator, KubeletAuthorizer, SUBRESOURCE_HEALTHZ,
-    SUBRESOURCE_LOG, SUBRESOURCE_METRICS, SUBRESOURCE_PROXY, SUBRESOURCE_STATS,
+    AuthzAdapter, AuthzAttrs, ChainAuthenticator, Credentials as KubeletCredentials,
+    KubeletAuthenticator, KubeletAuthorizer, SUBRESOURCE_HEALTHZ, SUBRESOURCE_LOG,
+    SUBRESOURCE_METRICS, SUBRESOURCE_PROXY, SUBRESOURCE_STATS,
 };
 use rk_kubelet_streaming::backend::{
     AttemptState, BoxFuture, ConfinedLogTarget, ContainerLogState, ContainerLogStatus,
@@ -6135,5 +6136,170 @@ async fn port_forward_pins_sandbox_id_under_same_pod_uid() {
     session.close();
     let _ = spdy_task.await;
     echo_task.abort();
+    handle.shutdown().await;
+}
+
+// -----------------------------------------------------------------------------
+// F-059: one X.509 memo per kubelet TLS connection.
+// -----------------------------------------------------------------------------
+
+/// Authenticates the client certificate through the connection's memo
+/// ([`X509Authenticator::authenticate_der_cached`], the API server path) at
+/// `clock`, recording `(memo address, full verifications)` per request.
+struct MemoAuthn {
+    x509: X509Authenticator,
+    clock: Arc<rk_authn::FixedClock>,
+    seen: std::sync::Mutex<Vec<(usize, u64)>>,
+}
+
+impl MemoAuthn {
+    fn last(&self) -> (usize, u64) {
+        *self
+            .seen
+            .lock()
+            .unwrap()
+            .last()
+            .expect("a request was authenticated")
+    }
+}
+
+impl KubeletAuthenticator for MemoAuthn {
+    fn authenticate(&self, creds: &KubeletCredentials<'_>) -> Result<Identity, String> {
+        let memo = creds.x509_cache.ok_or("no per-connection X.509 memo")?;
+        let (leaf, intermediates) = creds
+            .client_cert_chain
+            .split_first()
+            .ok_or("no client certificate")?;
+        let res = self
+            .x509
+            .authenticate_der_cached(memo, leaf, intermediates, &*self.clock, |id| id)
+            .map_err(|e| e.to_string());
+        self.seen
+            .lock()
+            .unwrap()
+            .push((std::ptr::from_ref(memo).addr(), memo.full_verifications()));
+        res
+    }
+}
+
+/// One mTLS HTTP/1.1 keep-alive connection presenting `client`.
+async fn keep_alive_conn(
+    pki: &TestPki,
+    addr: SocketAddr,
+    client: &SignedCertificate,
+) -> client_http1::SendRequest<Empty<Bytes>> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls = pki
+        .tls_connector(Some(client))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+    drop(tokio::spawn(async move {
+        let _ = conn.await;
+    }));
+    sender
+}
+
+/// `GET /healthz` on `conn`, draining the body so the connection is reused.
+async fn healthz_on(conn: &mut client_http1::SendRequest<Empty<Bytes>>) -> StatusCode {
+    conn.ready().await.unwrap();
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/healthz")
+        .header(HOST, "localhost")
+        .body(Empty::<Bytes>::new())
+        .unwrap();
+    let resp = conn.send_request(req).await.unwrap();
+    let status = resp.status();
+    drop(resp.into_body().collect().await);
+    status
+}
+
+/// F-059: the kubelet endpoint hands every request the memo of ITS TLS
+/// connection: repeated requests on one connection verify the chain once;
+/// a different certificate on a new connection gets its own memo; a chain
+/// past its validity window, or one whose CA was removed, is rejected on
+/// every request and never served from the memo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kubelet_x509_memo_is_per_connection_and_never_serves_an_invalid_chain() {
+    let pki = TestPki::new();
+    let now = rk_authn::Clock::now_unix_secs(&SystemClock);
+    let authn = Arc::new(MemoAuthn {
+        x509: X509Authenticator::new(
+            rk_authn::CaBundle::from_single_der(pki.ca.cert_der()).unwrap(),
+        ),
+        clock: Arc::new(rk_authn::FixedClock::new(now)),
+        seen: std::sync::Mutex::default(),
+    });
+    let handle = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        Arc::clone(&authn) as Arc<dyn KubeletAuthenticator>,
+        test_authorizer(),
+        Arc::new(NoBackend),
+    )
+    .unwrap()
+    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    .await
+    .unwrap();
+    let addr = handle.local_addr();
+
+    // One connection: verified once, then served from its memo.
+    let mut admin = keep_alive_conn(&pki, addr, &pki.admin_client).await;
+    for _ in 0..3 {
+        assert_eq!(healthz_on(&mut admin).await, StatusCode::OK);
+    }
+    let (admin_memo, verified) = authn.last();
+    assert_eq!(verified, 1, "one chain verification per connection");
+    assert!(
+        authn
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|&(m, _)| m == admin_memo),
+        "every request of a connection uses its memo"
+    );
+
+    // Another certificate on a new connection: a separate memo.
+    let mut other = keep_alive_conn(&pki, addr, &pki.healthz_only_client).await;
+    assert_eq!(healthz_on(&mut other).await, StatusCode::OK);
+    let (other_memo, verified) = authn.last();
+    assert_ne!(
+        other_memo, admin_memo,
+        "memos are never shared across connections"
+    );
+    assert_eq!(verified, 1);
+    assert_eq!(healthz_on(&mut admin).await, StatusCode::OK);
+    assert_eq!(
+        authn.last(),
+        (admin_memo, 1),
+        "untouched by the other connection"
+    );
+
+    // Past the chain's notAfter: rejected on every request, never the memo.
+    authn.clock.set(pki.admin_client.not_after_unix + 1);
+    for n in 2..4 {
+        assert_eq!(
+            healthz_on(&mut admin).await,
+            StatusCode::UNAUTHORIZED,
+            "an expired chain is never served from the memo"
+        );
+        assert_eq!(authn.last(), (admin_memo, n), "re-verified, not memoized");
+    }
+
+    // The issuing CA removed (revoked trust): rejected, never the memo.
+    authn.clock.set(now);
+    let other_ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    authn
+        .x509
+        .reload_ca_bundle(rk_authn::CaBundle::from_single_der(other_ca.cert_der()).unwrap());
+    assert_eq!(
+        healthz_on(&mut other).await,
+        StatusCode::UNAUTHORIZED,
+        "a chain whose CA is no longer trusted is never served from the memo"
+    );
+    assert_eq!(authn.last(), (other_memo, 2));
     handle.shutdown().await;
 }

@@ -609,6 +609,9 @@ async fn serve_connection(
             .unwrap_or_default(),
     );
 
+    // F-059: the connection's X.509 memo, dropped with it.
+    let x509_cache = Arc::new(rk_authn::X509ConnCache::new());
+
     let io = TokioIo::new(tls_stream);
     let mut builder = http1::Builder::new();
     builder
@@ -619,8 +622,11 @@ async fn serve_connection(
     let svc = service_fn(move |req: Request<Incoming>| {
         let st = Arc::clone(&state);
         let certs = Arc::clone(&peer_certs);
+        let memo = Arc::clone(&x509_cache);
         let permit = Arc::clone(&conn_permit);
-        async move { Ok::<_, Infallible>(Box::pin(handle_request(req, &certs, st, permit)).await) }
+        async move {
+            Ok::<_, Infallible>(Box::pin(handle_request(req, &certs, &memo, st, permit)).await)
+        }
     });
 
     let conn = builder.serve_connection(io, svc).with_upgrades();
@@ -642,6 +648,7 @@ async fn serve_connection(
 async fn handle_request(
     req: Request<Incoming>,
     peer_certs: &[Vec<u8>],
+    x509_cache: &rk_authn::X509ConnCache,
     state: Arc<SharedState>,
     conn_permit: Arc<OwnedSemaphorePermit>,
 ) -> Response<ResBody> {
@@ -654,6 +661,7 @@ async fn handle_request(
     let creds = Credentials {
         client_cert_chain: &cert_slices,
         authorization_header: auth_header,
+        x509_cache: Some(x509_cache),
     };
     let identity = match state.authn.authenticate_async(&creds).await {
         Ok(id) if !is_unauthenticated_identity(&id) => id,
