@@ -159,7 +159,8 @@ fn a_same_named_vxlan_device_that_is_not_ours_is_refused_not_recreated() {
     };
     for vni in [1, 42] {
         let theirs = vxlan_link("rk.vxlan", 7, vni, 8472, "192.0.2.2", [2, 0, 0, 0, 0, 9]);
-        let DevicePlan::Refuse(msg) = plan_device(&want, std::slice::from_ref(&theirs)) else {
+        let DevicePlan::RefuseForeign(msg) = plan_device(&want, std::slice::from_ref(&theirs))
+        else {
             panic!("VNI {vni}: a foreign rk.vxlan must be refused");
         };
         assert!(
@@ -171,7 +172,7 @@ fn a_same_named_vxlan_device_that_is_not_ours_is_refused_not_recreated() {
     no_mac.mac = None;
     assert!(matches!(
         plan_device(&want, &[no_mac]),
-        DevicePlan::Refuse(_)
+        DevicePlan::RefuseForeign(_)
     ));
 }
 

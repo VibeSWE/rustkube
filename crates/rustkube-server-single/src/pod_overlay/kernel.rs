@@ -51,6 +51,9 @@ pub struct DeviceOutcome {
     pub created: bool,
     /// Errors and warnings to report.
     pub errors: Vec<String>,
+    /// F-226: the refusal of a vxlan device under our name that RustKube
+    /// did not create ([`DevicePlan::RefuseForeign`]; also in `errors`).
+    pub foreign: Option<String>,
 }
 
 /// Creates, adopts or recreates the overlay device for `local` (blocking).
@@ -90,6 +93,11 @@ pub fn ensure_device(
         DevicePlan::Keep(i) => i,
         DevicePlan::Refuse(msg) => {
             out.errors.push(format!("vxlan: {msg}"));
+            return out;
+        }
+        DevicePlan::RefuseForeign(msg) => {
+            out.errors.push(format!("vxlan: {msg}"));
+            out.foreign = Some(msg);
             return out;
         }
         plan @ (DevicePlan::Create | DevicePlan::Recreate(_)) => {

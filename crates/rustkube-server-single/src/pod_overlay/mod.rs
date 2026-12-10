@@ -300,6 +300,10 @@ pub enum DevicePlan {
     Recreate(u32),
     /// Not ours, or the VNI/port is taken: refuse with this message.
     Refuse(String),
+    /// A vxlan device under our name that RustKube did not create (F-198):
+    /// left alone; refuse with this message, which names the device and
+    /// the `ip link del` hint (also posted as a Node Warning Event, F-226).
+    RefuseForeign(String),
 }
 
 /// [`VTEP_MAC_PREFIX`] as `aa:bb`.
@@ -341,7 +345,7 @@ pub fn plan_device(want: &DeviceWant<'_>, links: &[LinkDetails]) -> DevicePlan {
     // F-198: a vxlan device under our name is only ours (kept, or deleted
     // and recreated) with our MAC prefix; an administrator's is left alone.
     if !is_owned_device(link, &s.device) {
-        return DevicePlan::Refuse(format!(
+        return DevicePlan::RefuseForeign(format!(
             "vxlan device {} exists but was not created by RustKube (its MAC {} lacks our {} \
              prefix): not ours, left alone; delete it with `ip link del {}` if it is a leftover, \
              or pass another --vxlan-device",
