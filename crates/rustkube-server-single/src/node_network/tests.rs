@@ -241,6 +241,11 @@ fn a_peer_on_another_vni_or_port_gets_a_problem_and_no_overlay_route() {
             vxlan: None,
             ..annotated("old", "10.244.5.0/24", "203.0.113.11")
         },
+        // D 6/7 (c): a malformed annotation is unknown, never matching.
+        PeerNode {
+            vxlan: Some("garbage".to_owned()),
+            ..annotated("bad", "10.244.6.0/24", "203.0.113.12")
+        },
     ];
     let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
     for backend in [PodNetworkBackend::Auto, PodNetworkBackend::Vxlan] {
@@ -251,7 +256,7 @@ fn a_peer_on_another_vni_or_port_gets_a_problem_and_no_overlay_route() {
         let cfg = worker_config("me", tmp.path().to_path_buf(), policy(), &overlay);
         let (planned, mismatched) = vxlan_mismatches(&cfg, &peers);
         let names: Vec<&str> = mismatched.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["near", "far2"], "{backend:?}");
+        assert_eq!(names, ["near", "far2", "bad"], "{backend:?}");
         let plan = plan_peers("me", own, None, &planned, &host(), backend, Some(dev));
         let mut out = Applied {
             problems: plan.problems.clone(),
@@ -263,12 +268,18 @@ fn a_peer_on_another_vni_or_port_gets_a_problem_and_no_overlay_route() {
         let flagged: Vec<&str> = out.problems.iter().map(|(p, _)| p.as_str()).collect();
         let via_overlay: Vec<&str> = plan.overlay.iter().map(|o| o.name.as_str()).collect();
         if backend == PodNetworkBackend::Auto {
-            assert_eq!(flagged, ["far2"]);
+            assert_eq!(flagged, ["far2", "bad"]);
             assert_eq!(via_overlay, ["far", "old"]);
         } else {
-            assert_eq!(flagged, ["near", "far2"]);
+            assert_eq!(flagged, ["near", "far2", "bad"]);
             assert_eq!(via_overlay, ["far", "old"]);
         }
+        let bad = out.problems.iter().find(|(p, _)| p == "bad");
+        let bad = bad.map(|(_, m)| m.as_str()).unwrap_or_default();
+        assert!(
+            bad.contains("invalid rustkube.io/vxlan annotation \"garbage\""),
+            "{bad}"
+        );
         let far2 = out
             .problems
             .iter()
