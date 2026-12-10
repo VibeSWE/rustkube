@@ -14,7 +14,12 @@
 //! credential mode: `--cluster-cidr` / `--node-cidr-mask-size`, else the
 //! published object. Without either the agent refuses to start rather
 //! than program routes and masquerade from Node objects alone. An external
-//! CNI (`--cni-conf-dir`, an installed conflist) never needs it.
+//! CNI (`--cni-conf-dir`, an installed conflist) never needs it for routing.
+//!
+//! F-207: native NetworkPolicy enforcement needs the cluster pod pool too,
+//! whatever the CNI: its fail-closed gate (unprogrammed pod addresses drop
+//! while a policy exists) covers that pool, so without `--cluster-cidr` the
+//! agent reads it from the published object and refuses to start without it.
 
 use std::time::Duration;
 
@@ -23,7 +28,7 @@ use rk_client_api::{GetOptions, NamespaceScope, RkClient};
 use rk_controller_manager::resource::Kube;
 use rustkube_server_single::node_config::{NAME, NAMESPACE, NodeClusterConfig};
 
-use super::{AgentConfig, AgentError, agent_err, enroll_ctx};
+use super::{AgentConfig, AgentError, AgentNetpol, BootstrapSource, agent_err, enroll_ctx};
 
 /// How long the agent waits for a control plane that has not published the
 /// settings yet (an HA control plane writes them once a controller manager
@@ -73,8 +78,20 @@ pub fn needed(cfg: &AgentConfig, managed: bool) -> Needs {
     Needs {
         dns: cfg.cluster_settings_from_server
             && (cfg.cluster_dns.is_empty() || !cfg.cluster_domain_explicit),
-        pod_network: managed && cfg.pod_network.is_none(),
+        pod_network: (managed || enforces_netpol(cfg)) && cfg.pod_network.is_none(),
     }
+}
+
+/// Native NetworkPolicy enforcement runs on this node (F-207: its
+/// fail-closed gate covers the cluster pod pool). A `--kubeconfig` node
+/// (K3s / kubeadm) has no published settings to read.
+#[must_use]
+pub fn enforces_netpol(cfg: &AgentConfig) -> bool {
+    !matches!(cfg.bootstrap, BootstrapSource::NodeKubeconfig(_))
+        && matches!(
+            cfg.network_policy,
+            AgentNetpol::Native | AgentNetpol::NativeInNetns(_) | AgentNetpol::Fake(_)
+        )
 }
 
 /// Reads the published settings, waiting up to `wait` for them to appear.
@@ -214,8 +231,20 @@ mod tests {
             "--cluster-domain",
             "example.org",
         ];
-        // An external CNI (or none) with both DNS flags: nothing to read.
-        assert!(!needed(&parse(&both), false).any(), "nothing left to fetch");
+        // An external CNI (or none) with both DNS flags and no native
+        // enforcement: nothing to read.
+        let mut off = both.to_vec();
+        off.extend(["--network-policy", "off"]);
+        assert!(!needed(&parse(&off), false).any(), "nothing left to fetch");
+        // F-207: native enforcement (the default) needs the cluster pool for
+        // its fail-closed gate, whatever the CNI.
+        assert_eq!(
+            needed(&parse(&both), false),
+            Needs {
+                dns: false,
+                pod_network: true
+            }
+        );
         // The managed default network still needs the pod network policy.
         let mut cfg = parse(&both);
         let needs = needed(&cfg, true);
@@ -248,7 +277,7 @@ mod tests {
             ("10.50.0.0/16".to_owned(), 25)
         );
 
-        let mut cfg = parse(&["--cluster-domain", "example.org"]);
+        let mut cfg = parse(&["--cluster-domain", "example.org", "--network-policy", "off"]);
         let needs = needed(&cfg, false);
         assert!(needs.dns && !needs.pod_network);
         apply(&mut cfg, &published(), needs);
