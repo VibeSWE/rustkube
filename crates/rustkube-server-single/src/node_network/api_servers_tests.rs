@@ -290,6 +290,112 @@ fn an_api_server_leaving_or_losing_its_record_loses_its_entries_and_regains_them
     assert_eq!(d.reply_set, [voter]);
 }
 
+/// F-237: an API server's entries coming or going moves its pod flows
+/// between the overlay and the underlay: the pass names it, and conntrack
+/// forgets this node's pod flows answered by it (also behind the
+/// `kubernetes` Service VIP), never other pods' or other peers' flows.
+#[test]
+fn an_api_server_entries_transition_evicts_its_pod_flows_only() {
+    use rk_proxy::rk_proxy_nft::{CtEntry, CtTuple};
+
+    use crate::node_network::overlay::{moved_flow, reply_path_moves};
+
+    let rt = host();
+    let peers = [node("w1", "192.0.2.10")];
+    let vx = cfg("w1", PodNetworkBackend::Vxlan, None);
+    let pods = Ipv4Cidr {
+        addr: ip("10.244.1.0"),
+        prefix: 24,
+    };
+    let own = Some(pods);
+    let voter = ip("198.51.100.3");
+    let plan = |api: &[ApiServer]| plan_api_servers(&vx, api, &peers, &rt, UP).0;
+    let up = [ApiServer {
+        ip: voter,
+        vtep: Some(R),
+    }];
+    // Added: moved.
+    let d = diff_overlay(&plan(&up), Some(DEV), own, &OverlayKernel::default(), 82);
+    assert_eq!(reply_path_moves(&d), [voter]);
+    let reply = [HostRoute {
+        table: u32::from(REPLY_TABLE),
+        protocol: RTPROT_RUSTKUBE,
+        route_type: 1,
+        dst: Some(voter),
+        dst_len: 32,
+        gateway: Some(voter),
+        oif: Some(DEV),
+        onlink: true,
+        prefsrc: None,
+    }];
+    let k = OverlayKernel {
+        routes: &reply,
+        ..OverlayKernel::default()
+    };
+    // Installed and unchanged (also after a restart): nothing moves.
+    let d = diff_overlay(&plan(&up), Some(DEV), own, &k, 82);
+    assert!(reply_path_moves(&d).is_empty());
+    // Withdrawn (record gone), or the device gone: moved.
+    let withdrawn = [ApiServer {
+        vtep: None,
+        ..up[0]
+    }];
+    let d = diff_overlay(&plan(&withdrawn), Some(DEV), own, &k, 82);
+    assert_eq!(reply_path_moves(&d), [voter]);
+    let d = diff_overlay(&plan(&up), None, own, &k, 82);
+    assert_eq!(reply_path_moves(&d), [voter]);
+    // Replaced (the device was recreated under another index): moved.
+    let d = diff_overlay(&plan(&up), Some(DEV + 1), own, &k, 82);
+    assert_eq!(reply_path_moves(&d), [voter]);
+
+    let tcp = |src: &str, dst: &str, reply_src: &str| CtEntry {
+        family: 2,
+        orig: CtTuple {
+            src_ip: IpAddr::V4(ip(src)),
+            dst_ip: IpAddr::V4(ip(dst)),
+            proto: 6,
+            src_port: 40_000,
+            dst_port: 443,
+        },
+        reply: CtTuple {
+            src_ip: IpAddr::V4(ip(reply_src)),
+            dst_ip: IpAddr::V4(ip(src)),
+            proto: 6,
+            src_port: 6443,
+            dst_port: 40_000,
+        },
+        id: None,
+    };
+    let moved = [voter];
+    // A pod here to the voter, directly or through the Service VIP.
+    assert!(moved_flow(
+        &tcp("10.244.1.5", "198.51.100.3", "198.51.100.3"),
+        pods,
+        &moved
+    ));
+    assert!(moved_flow(
+        &tcp("10.244.1.5", "10.96.0.1", "198.51.100.3"),
+        pods,
+        &moved
+    ));
+    // Another node's pod, the host itself, or another API server: kept.
+    assert!(!moved_flow(
+        &tcp("10.244.2.5", "10.96.0.1", "198.51.100.3"),
+        pods,
+        &moved
+    ));
+    assert!(!moved_flow(
+        &tcp("192.0.2.10", "10.96.0.1", "198.51.100.3"),
+        pods,
+        &moved
+    ));
+    assert!(!moved_flow(
+        &tcp("10.244.1.5", "10.96.0.1", "198.51.100.4"),
+        pods,
+        &moved
+    ));
+}
+
 #[test]
 fn a_route_only_api_server_runs_the_overlay_only_on_its_own_published_address() {
     let mut rt = host();

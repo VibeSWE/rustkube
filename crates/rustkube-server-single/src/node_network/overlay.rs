@@ -264,6 +264,86 @@ pub(super) fn apply_overlay_entries(
     let (n, errors) = pod_overlay::apply_diff(&d, index, RTPROT_RUSTKUBE);
     out.changed += n;
     out.errors.extend(errors);
+    if let Some(own) = own_pods {
+        evict_moved_flows(own, &reply_path_moves(&d));
+    }
+}
+
+/// F-237: the peer IPs whose reply-path `/32` (pod-sourced traffic to them
+/// through the overlay: Nodes' InternalIPs, and the API servers without a
+/// Node, F-209) this pass installs, replaces or withdraws.
+#[must_use]
+pub(super) fn reply_path_moves(d: &pod_overlay::OverlayDiff) -> Vec<Ipv4Addr> {
+    let withdrawn = d.reply_del.iter().filter(|(_, len)| *len == 32);
+    let mut ips: Vec<Ipv4Addr> = d
+        .reply_set
+        .iter()
+        .copied()
+        .chain(withdrawn.map(|(ip, _)| *ip))
+        .collect();
+    ips.sort_unstable();
+    ips.dedup();
+    ips
+}
+
+/// F-237: a flow from this node's pods (`own`) whose replies come from one
+/// of `moved` (directly, or behind a Service VIP's DNAT: the reply tuple
+/// names the real peer). Its NAT was decided on its first packet, on the
+/// path of that time: kept unmasqueraded through the overlay, or
+/// masqueraded on the underlay. Once its route moves, that state sends
+/// the pod's address out on the underlay (no way back) or the node's
+/// address into the overlay (a strict `rp_filter` peer drops it): the flow
+/// is stuck until conntrack forgets it.
+#[must_use]
+pub(super) fn moved_flow(
+    e: &rk_proxy::rk_proxy_nft::CtEntry,
+    own: Ipv4Cidr,
+    moved: &[Ipv4Addr],
+) -> bool {
+    use std::net::IpAddr;
+    let (IpAddr::V4(src), IpAddr::V4(peer)) = (e.orig.src_ip, e.reply.src_ip) else {
+        return false;
+    };
+    own.contains_cidr(Ipv4Cidr {
+        addr: src,
+        prefix: 32,
+    }) && moved.contains(&peer)
+}
+
+/// F-237: deletes the conntrack entries of [`moved_flow`] (blocking
+/// netlink), so their next packet is NATed afresh on the new path: a TCP
+/// connection carries on (picked up mid-stream), or its client reconnects.
+/// Never fatal for the pass: a failure (no `nf_conntrack_netlink`...) is a
+/// warning and those flows wait for their conntrack timeout.
+fn evict_moved_flows(own: Ipv4Cidr, moved: &[Ipv4Addr]) {
+    use rk_proxy::rk_proxy_nft::{NFPROTO_IPV4, NetlinkConntrackCleaner};
+    if moved.is_empty() {
+        return;
+    }
+    let peers = moved
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let res = NetlinkConntrackCleaner::open()
+        .and_then(|ct| ct.evict_matching(NFPROTO_IPV4, |e| moved_flow(e, own, moved)));
+    match res {
+        Ok(0) => {}
+        Ok(n) => log::info(
+            "node-network",
+            "overlay_flows_evicted",
+            format!("peers={} flows={n}", log::quote_value(&peers)),
+        ),
+        Err(e) => log::warn(
+            "node-network",
+            "overlay_flows_evict_failed",
+            format!(
+                "peers={} error={}",
+                log::quote_value(&peers),
+                log::quote_value(&e.to_string())
+            ),
+        ),
+    }
 }
 
 /// What this node's Node shows: the published vtep MAC, backend and VXLAN
