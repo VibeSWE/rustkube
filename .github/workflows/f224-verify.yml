@@ -1,0 +1,62 @@
+# Branch-only (never lands) verify for F-224 (boat cap was full):
+# fix on t3/f224-conflict-event-refresh: scripts/verify-crate.sh rustkube-server-single
+# negative control t3/f224-negative-control: the F-224 lib tests (must FAIL at runtime).
+name: f224 verify
+
+on:
+  push:
+    branches:
+      - t3/f224-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fix:
+    name: f224 verify-crate rustkube-server-single @ 917edc31c
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: 917edc31cc6f0a275fcecbc0dd6897a2c0811bee
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: f224 verify-crate rustkube-server-single
+        run: |
+          test "$(git rev-parse HEAD)" = "917edc31cc6f0a275fcecbc0dd6897a2c0811bee"
+          rustc --version
+          ./scripts/verify-crate.sh rustkube-server-single
+  control224:
+    name: f224 negative control (expect FAIL) @ 57903e9de
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: 57903e9dec17286f665d30a828932c7bb792264a
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: f224 negative control (expect FAIL)
+        run: |
+          test "$(git rev-parse HEAD)" = "57903e9dec17286f665d30a828932c7bb792264a"
+          rustc --version
+          cargo nextest run -p rustkube-server-single --lib --no-fail-fast -E 'test(/conflict_event|foreign_per_port/)'
