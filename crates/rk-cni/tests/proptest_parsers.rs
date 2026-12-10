@@ -584,7 +584,15 @@ mod proptest_netlink {
             let mut links = Vec::new();
             drop(rk_cni::overlay::parse_link_dump(&bytes, seq, &mut links));
             prop_assert!(links.len() <= bytes.len() / (NLMSG_HDRLEN + 16));
+            let mut neighs = Vec::new();
+            drop(rk_cni::overlay::parse_neigh_dump(&bytes, seq, &mut neighs));
+            prop_assert!(neighs.len() <= bytes.len() / (NLMSG_HDRLEN + 12));
+            prop_assert!(rk_cni::overlay::parse_ndmsg(&bytes).is_some() == (bytes.len() >= 12));
             prop_assert!(rk_cni::overlay::parse_link_details(&bytes).is_none() || bytes.len() >= 16);
+            let mut rules = Vec::new();
+            drop(rk_cni::overlay::parse_rule_dump(&bytes, seq, &mut rules));
+            prop_assert!(rules.len() <= bytes.len() / (NLMSG_HDRLEN + 12));
+            prop_assert!(rk_cni::overlay::parse_fib_rule(&bytes).is_some() == (bytes.len() >= 12));
         }
 
         #[test]
