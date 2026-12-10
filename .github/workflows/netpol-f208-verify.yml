@@ -2,12 +2,12 @@
 # ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each listed SHA, plus negative controls
 # (a DO-NOT-LAND SHA whose named tests must FAIL). Non-landing: lives only on its own t3/* branch and runs on
 # pushes to exactly that branch. ubuntu-24.04: ubuntu-26.04's uutils sleep breaks a managed_rt test (F-177).
-name: netpol follow-up verify
+name: netpol F-208 verify
 
 on:
   push:
     branches:
-      - t3/netpol-r6-verify
+      - t3/netpol-f208-verify
 
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f207", sha: 1b4f406d391893c8f152aeda20239a1999f671e8, crates: "rustkube" }
+          - { id: "f208", sha: 902e13dc654b2c78bc95b96a8ef35b8c3413aa10, crates: "rk-kubelet rustkube-server-single rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f207", sha: 235040fa02b9f4c906729e1f6e3d665d696468eb, pkgs: "rustkube", filter: "test(/netpol_gate::|explicit_flags_win_over_the_published_settings/)" }
+          - { id: "f208", sha: 6f9f7c6f7dd11a1c7dc5695675a8e6cee8673d6a, pkgs: "rk-kubelet rustkube-server-single rustkube", filter: "test(/a_held_pod_network|failed_bridge_prerequisite_holds|netpol_bridge::/)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
