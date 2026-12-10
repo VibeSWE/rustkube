@@ -534,6 +534,16 @@ fn gate_add_after_pass(cfg: &NodeNetworkConfig, conflist: Option<&Result<WriteOu
     }
 }
 
+/// After a pass that died (its blocking task panicked or was cancelled):
+/// nothing it did is known, so any VTEP record is withdrawn (F-209) and
+/// the CNI `ADD` gate closes, as its quiesce may not have run (F-158).
+fn after_dead_pass(cfg: &NodeNetworkConfig) {
+    if let Some(adv) = &cfg.advert {
+        adv.set(None);
+    }
+    gate_add_after_pass(cfg, None);
+}
+
 /// Test hook: one host-gw conflist pass of `cfg` over `peers` (this
 /// node's range from its own entry) followed by the gate update
 /// [`watch_once`] makes; returns the outcome and whether to retry.
@@ -877,12 +887,7 @@ where
                     Box::pin(report(client, ctx, cfg, &own_cidr, a, reported)).await;
                 }
                 Err(e) => {
-                    // The pass died: nothing it did is known (withdraw any
-                    // VTEP record), and its quiesce may not have run.
-                    if let Some(adv) = &cfg.advert {
-                        adv.set(None);
-                    }
-                    gate_add_after_pass(cfg, None);
+                    after_dead_pass(cfg);
                     retry_quiesce = cfg.conflist != ConflistMode::Off;
                     log::warn(
                         "node-network",
