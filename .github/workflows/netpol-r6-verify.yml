@@ -1,4 +1,4 @@
-# Branch-only verify runner for netpol follow-ups (F-189..F-192): scripts/verify-crate.sh (fmt, xtask
+# Branch-only verify runner for netpol follow-ups (F-189, F-191): scripts/verify-crate.sh (fmt, xtask
 # ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each listed SHA, plus negative controls
 # (a DO-NOT-LAND SHA whose named tests must FAIL). Non-landing: lives only on its own t3/* branch and runs on
 # pushes to exactly that branch. ubuntu-24.04: ubuntu-26.04's uutils sleep breaks a managed_rt test (F-177).
@@ -29,7 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f189", sha: dd3ede8f48003856d96299487554d04f45285a42, crates: "rustkube-server-single rustkube" }
+          - { id: "f189", sha: 1577410a6817fd8f0d4bdd5539b24348c142047c, crates: "rustkube-server-single rustkube" }
+          - { id: "f191", sha: 6e6a509e56faefb851a4ae77da2b5ab478b3ba64, crates: "rk-netpol rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -62,7 +63,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f189", sha: b0c23aee79375a4a3a8f4bc81ff977955621853b, pkg: rustkube, filter: "test(/netpol_mode::|netpol_follows_the_published_mode/)" }
+          - { id: "f189", sha: b0c23aee79375a4a3a8f4bc81ff977955621853b, pkgs: "rustkube", filter: "test(/netpol_mode::|netpol_follows_the_published_mode/)" }
+          - { id: "f191", sha: 4b1e766f425f3e38a642c26461f6941b568d2574, pkgs: "rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube", filter: "test(/oversized_cutover_is_retryable|degraded_watch_|netpol_degraded_condition_is_reported|node_health_follows_the_degraded_watch|netpol_degraded::/)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
@@ -76,13 +78,18 @@ jobs:
       - name: Named tests fail without the fix
         env:
           FILTER: ${{ matrix.filter }}
+          PKGS: ${{ matrix.pkgs }}
+          CARGO_TERM_COLOR: never
         run: |
           set +e
           git log --oneline -1
-          cargo nextest run --locked -p "${{ matrix.pkg }}" --no-fail-fast -E "$FILTER" 2>&1 | tee nc.log
+          # shellcheck disable=SC2046
+          cargo nextest run --locked $(printf -- '-p %s ' $PKGS) --no-fail-fast -E "$FILTER" 2>&1 | tee nc.raw
           rc=${PIPESTATUS[0]}
-          grep -E '^\s+(PASS|FAIL) ' nc.log | sed 's/\x1b\[[0-9;]*m//g'
-          ran=$(grep -cE '^\s+(PASS|FAIL) ' nc.log); failed=$(grep -cE '^\s+FAIL ' nc.log)
+          sed 's/\x1b\[[0-9;]*m//g' nc.raw > nc.log
+          # Per-test result lines only (the summary repeats FAIL lines; PASS lines appear once).
+          grep -E '^\s+(PASS|FAIL) \[' nc.log
+          ran=$(grep -cE '^\s+(PASS|FAIL) \[' nc.log); failed=$(grep -cE '^\s+FAIL \[' nc.log)
           echo "ran=$ran failed=$failed rc=$rc"
           [ "$ran" -gt 0 ] && [ "$failed" = "$ran" ] && { echo "NEGATIVE CONTROL OK: every named test fails without the fix"; exit 0; }
           echo "NEGATIVE CONTROL BROKEN"; exit 1
