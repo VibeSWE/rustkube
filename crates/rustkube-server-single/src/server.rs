@@ -3569,17 +3569,23 @@ where
     };
     // F-158: the same ownership check and network watcher as healthy
     // startup, BEFORE the kubelet starts (its ADDs stay gated until the
-    // watcher's first authoritative pass).
-    let claim = node_ipam
-        .as_ref()
-        .and_then(|ipam| degraded_local_claim(&config, ipam));
-    tasks.extend(spawn_embedded_network(
-        &config,
-        &loopback,
-        claim.as_deref(),
-        add_gate,
-        &bg_signal,
-    ));
+    // watcher's first authoritative pass); a withheld claim is retried.
+    match (node_ipam, add_gate) {
+        (Some(ipam), Some(gate)) => {
+            let claim = degraded_local_claim(&config, &ipam);
+            tasks.push(tokio::spawn(Box::pin(run_embedded_network_reclaiming(
+                config.clone(),
+                loopback.clone(),
+                ipam,
+                claim,
+                gate,
+                bg_signal.clone(),
+            ))));
+        }
+        (_, gate) => tasks.extend(spawn_embedded_network(
+            &config, &loopback, None, gate, &bg_signal,
+        )),
+    }
     let mut backoff = DEGRADED_RETRY_INITIAL;
     let mut logged_kubelet_err = false;
     loop {
@@ -4803,8 +4809,9 @@ where
 /// F-158: the degraded bring-up's local claim, through the same ownership
 /// check as healthy startup ([`quiesce_invalid_local_claim`]) but never
 /// fatal (startup already returned): no free block, an invalid claim or a
-/// failed quiesce are logged and withhold the claim (`None`), so the
-/// watcher keeps quiescing and `ADD` stays gated until a restart re-claims.
+/// failed quiesce are logged and withhold the claim (`None`): the watcher
+/// keeps quiescing with `ADD` gated while [`run_embedded_network_reclaiming`]
+/// retries.
 fn degraded_local_claim(config: &ServerConfig, ipam: &SharedIpam) -> Option<String> {
     let claim = ipam.allocate(&config.node_name);
     if claim.is_none() {
@@ -4822,6 +4829,83 @@ fn degraded_local_claim(config: &ServerConfig, ipam: &SharedIpam) -> Option<Stri
     }
     // DO-NOT-LAND negative control: no ownership check (pre-fix).
     claim
+}
+
+/// First and longest wait between two degraded-path claim retries
+/// ([`retry_local_claim`]).
+const CLAIM_RETRY_INITIAL: Duration = Duration::from_secs(1);
+const CLAIM_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// F-158 (P3 liveness): retries `try_claim` (the degraded path's
+/// [`degraded_local_claim`]) with bounded exponential backoff until it
+/// yields a validated claim (`Some`) or `signal` fires (`None`).
+async fn retry_local_claim(
+    signal: &mut ShutdownSignal,
+    mut try_claim: impl FnMut() -> Option<String>,
+) -> Option<String> {
+    let mut backoff = CLAIM_RETRY_INITIAL;
+    loop {
+        let wait = backoff;
+        backoff = (wait * 2).min(CLAIM_RETRY_MAX);
+        tokio::select! {
+            () = signal.cancelled() => return None,
+            () = tokio::time::sleep(wait) => {}
+        }
+        if let Some(claim) = try_claim() {
+            return Some(claim);
+        }
+    }
+}
+
+/// The degraded bring-up's embedded network watcher (F-158). While the
+/// claim is withheld (`claim == None`: no free block, an invalid claim or
+/// a failed quiesce), a withheld-pinned watcher keeps quiescing with
+/// `ADD` closed and the claim is retried ([`retry_local_claim`]) through
+/// the same ownership check; once one validates, that watcher stops and
+/// one pinned to the claim runs until `signal`, opening `ADD` only on an
+/// authoritative pass ([`crate::node_network::admits_add`]). A transient
+/// failure therefore never leaves the node `NotReady` until a restart.
+async fn run_embedded_network_reclaiming<S>(
+    config: ServerConfig,
+    loopback: AuditingLoopback<S>,
+    ipam: SharedIpam,
+    claim: Option<String>,
+    gate: CniAddGate,
+    mut signal: ShutdownSignal,
+) where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let claim = match claim {
+        Some(claim) => claim,
+        None => {
+            let withheld_ctl = ShutdownController::new();
+            let withheld = tokio::spawn(Box::pin(crate::node_network::run(
+                loopback.clone(),
+                crate::node_network::embedded_config(&config, None).with_add_gate(gate.clone()),
+                withheld_ctl.signal(),
+            )));
+            let claim =
+                retry_local_claim(&mut signal, || degraded_local_claim(&config, &ipam)).await;
+            withheld_ctl.shutdown();
+            let _joined = withheld.await;
+            let Some(claim) = claim else {
+                return;
+            };
+            log::info(
+                "node-ipam",
+                "pod_cidr_reclaimed",
+                format!(
+                    "node={} claim={}",
+                    log::quote_value(&config.node_name),
+                    log::quote_value(&claim)
+                ),
+            );
+            claim
+        }
+    };
+    let cfg = crate::node_network::embedded_config(&config, Some(&claim)).with_add_gate(gate);
+    Box::pin(crate::node_network::run(loopback, cfg, signal)).await;
 }
 
 /// F-141: the claim the local default CNI config may hand out addresses
@@ -5598,5 +5682,79 @@ mod local_claim_quiesce_tests {
         // A failed quiesce withholds it too (the watcher keeps retrying).
         std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
         assert_eq!(degraded_local_claim(&config, &ipam), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_transiently_withheld_degraded_claim_is_retried_and_add_opens() {
+        // F-158 (P3 liveness): a blip (here a colliding Node plus an
+        // unremovable stale config) withholds the degraded claim once; it is
+        // retried through the same ownership check, and ADD opens only on
+        // the first authoritative pass over the re-validated claim.
+        use crate::node_network::{PeerNode, conflist_pass_and_gate, embedded_config};
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut config = ServerConfig::for_tests(tmp.path());
+        config.node_name = "cp".to_owned();
+        let claim = "10.244.0.0/24";
+        let ipam = SharedIpam::for_config(&config);
+        ipam.with(|a| {
+            a.observe("cp", claim);
+            a.observe("w1", claim);
+        });
+        let dir = conf_dir(&config.data_dir);
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let first = degraded_local_claim(&config, &ipam);
+        assert_eq!(first, None, "withheld by the blip");
+        let peer = |name: &str, cidr: &str| PeerNode {
+            name: name.to_owned(),
+            pod_cidr: cidr.to_owned(),
+            internal_ip: None,
+            vtep_mac: None,
+            backend: None,
+        };
+        let gate = CniAddGate::closed();
+        let withheld = embedded_config(&config, first.as_deref()).with_add_gate(gate.clone());
+        let (_res, failed) = conflist_pass_and_gate(&withheld, &[peer("cp", claim)]);
+        assert!(
+            failed && !gate.is_open(),
+            "the withheld watcher keeps ADD closed"
+        );
+
+        let ctl = ShutdownController::new();
+        let mut signal = ctl.signal();
+        let mut attempts = 0_u32;
+        let started = tokio::time::Instant::now();
+        let reclaimed = retry_local_claim(&mut signal, || {
+            attempts += 1;
+            if attempts == 3 {
+                // The blip clears: the other Node is gone, the path is free.
+                ipam.with(|a| a.release("w1"));
+                let _gone = std::fs::remove_dir(dir.join(FILE_NAME));
+            }
+            degraded_local_claim(&config, &ipam)
+        })
+        .await;
+        assert_eq!(reclaimed.as_deref(), Some(claim));
+        assert_eq!(attempts, 3);
+        assert!(
+            started.elapsed() >= CLAIM_RETRY_INITIAL * 7,
+            "bounded exponential backoff (1 + 2 + 4 s)"
+        );
+        assert!(!gate.is_open(), "a validated claim alone does not open ADD");
+        let pinned = embedded_config(&config, reclaimed.as_deref()).with_add_gate(gate.clone());
+        assert_eq!(
+            conflist_pass_and_gate(&pinned, &[peer("cp", claim)]),
+            (Some(Ok(crate::default_cni::WriteOutcome::Written)), false)
+        );
+        assert!(gate.is_open(), "ADD opens on the authoritative pass");
+
+        // A shutdown while still withheld ends the retry loop.
+        ipam.with(|a| {
+            a.observe("w1", claim);
+        });
+        ctl.shutdown();
+        assert_eq!(
+            retry_local_claim(&mut signal, || degraded_local_claim(&config, &ipam)).await,
+            None
+        );
     }
 }
