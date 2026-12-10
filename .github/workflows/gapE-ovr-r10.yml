@@ -1,28 +1,28 @@
 # Branch-only (never lands): the overlay r3 proof, tools/overlay-routed/proof-r3.sh at the r3 head
-# (t3/overlay-r3h 4d0faca2: F-209 r5 656b1408 + r3 slices 1-17). The r3 head's shipped gate binary
+# (t3/overlay-r3k b2f08a9a: r3 slices 1-21 replayed onto tip ca83dd1f, the rc7 cut). The r3 head's shipped gate binary
 # (`--profile gate -p rustkube --bin rustkube`, built here) runs MODE=routed (two routed subnets, the worker
 # without backend flags takes the cluster's vxlan; pod <-> pod; an explicit --vxlan-vni 4242 refuses to start)
 # and MODE=onlink (auto beside a flannel.1 on VNI 1 / 8472: device refused, default conflist written, pods
-# over host-gw) with EXPECT=pass. Two DO-NOT-LAND negative controls run the same harness with EXPECT=fail on
-# the pre-r3 F-209 gate binary 17a54913 built by run 48517226615 (graded POD_TO_POD / POD_READY, green only
+# over host-gw) with EXPECT=pass. The DO-NOT-LAND onlink negative control (re-graded on WORKER_READY; the routed one ran in r9) runs the same harness with EXPECT=fail on
+# the pre-r3 F-209 gate binary 17a54913 built by run 48517226615 (graded WORKER_READY, green only
 # when every precondition passes and the graded check fails).
-name: gapE ovr r9
+name: gapE ovr r10
 
 on:
   push:
     branches:
-      - t3/gapE-gha-ovr-r9
+      - t3/gapE-gha-ovr-r10
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: gapE-ovr-r9-${{ github.ref }}
+  group: gapE-ovr-r10-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  HARNESS: 4d0faca234ff555d561449ad12d0a0e5878bb0c3
+  HARNESS: b2f08a9a2c6005279900acebedb758c26ad421c9
 
 jobs:
   build:
@@ -33,7 +33,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: fix, sha: 4d0faca234ff555d561449ad12d0a0e5878bb0c3 }
+          - { id: fix, sha: b2f08a9a2c6005279900acebedb758c26ad421c9 }
     steps:
       - name: Free runner disk
         run: |
@@ -113,7 +113,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: ctl-routed, bin: fix, run: "48517226615", mode: routed, expect: fail }
           - { id: ctl-onlink, bin: fix, run: "48517226615", mode: onlink, expect: fail }
     steps:
       - name: Free runner disk and stop Docker
