@@ -158,8 +158,8 @@ fn mismatch_problem(peer: &str, theirs: (u32, u16), ours: (u32, u16)) -> String 
     format!(
         "default pod network: peer node {peer} runs VXLAN VNI {} / UDP port {}, this node VNI {} \
          / UDP port {}: no overlay route to its pods (VXLAN packets between them would be \
-         dropped); give every node the same --vxlan-vni / --vxlan-port (the control plane \
-         publishes its own in kube-system/rustkube-node-config)",
+         dropped); give every node that runs the overlay, the control plane included, the \
+         same --vxlan-vni / --vxlan-port",
         theirs.0, theirs.1, ours.0, ours.1
     )
 }
