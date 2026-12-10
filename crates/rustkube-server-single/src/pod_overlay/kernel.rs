@@ -45,6 +45,8 @@ pub fn ensure_loose_rp_filter(device: &str) -> Result<(), String> {
 pub struct DeviceOutcome {
     /// The device index (`None`: no usable device this pass).
     pub index: Option<u32>,
+    /// Its MTU (`plan_device` keeps a device only at the wanted MTU).
+    pub mtu: Option<u32>,
     /// Created or recreated this pass.
     pub created: bool,
     /// Errors and warnings to report.
@@ -131,6 +133,7 @@ pub fn ensure_device(
     }
     tune_device(settings, index, &mut out.errors);
     out.index = Some(index);
+    out.mtu = Some(want.mtu);
     out
 }
 

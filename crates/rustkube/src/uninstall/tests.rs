@@ -351,8 +351,11 @@ fn hostport_leftovers_are_planned_after_the_cni_del() {
 
 #[test]
 fn cni_network_is_the_default_conflist_name() {
-    let conf =
-        rustkube_server_single::default_cni::render(Path::new("/var/lib/rustkube"), "10.42.0.0/24");
+    let conf = rustkube_server_single::default_cni::render(
+        Path::new("/var/lib/rustkube"),
+        "10.42.0.0/24",
+        None,
+    );
     let v: serde_json::Value = serde_json::from_str(&conf).unwrap();
     assert_eq!(
         v.get("name").and_then(serde_json::Value::as_str),
