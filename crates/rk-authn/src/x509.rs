@@ -228,20 +228,41 @@ impl X509Authenticator {
         clock: &dyn Clock,
         finish: impl FnOnce(Identity) -> Identity,
     ) -> AuthResult<Identity> {
+        self.authenticate_der_memo(cache, leaf_der, intermediates, clock, finish)
+            .0
+    }
+
+    /// [`Self::authenticate_der_cached`], also reporting whether THIS call
+    /// was served from the memo ([`MemoLookup::Hit`]) or not
+    /// ([`MemoLookup::Miss`]: it ran a full verification, or was refused
+    /// before any lookup). The decision is the lookup's own, so concurrent
+    /// calls on one connection (HTTP/2 streams) never misreport each other
+    /// (F-254).
+    pub fn authenticate_der_memo(
+        &self,
+        cache: &X509ConnCache,
+        leaf_der: &[u8],
+        intermediates: &[&[u8]],
+        clock: &dyn Clock,
+        finish: impl FnOnce(Identity) -> Identity,
+    ) -> (AuthResult<Identity>, MemoLookup) {
         let now_secs = clock.now_unix_secs();
         if now_secs < 0 {
             // Never consult the memo for a pre-epoch clock (fail closed).
             cache.clear();
-            return Err(AuthError::not_yet_valid(
-                "clock timestamp precedes Unix epoch",
-            ));
+            return (
+                Err(AuthError::not_yet_valid(
+                    "clock timestamp precedes Unix epoch",
+                )),
+                MemoLookup::Miss,
+            );
         }
         let bundle = self.current_bundle();
         if let Some(identity) = cache.lookup(&bundle, now_secs, leaf_der, intermediates) {
-            return Ok(identity);
+            return (Ok(identity), MemoLookup::Hit);
         }
         cache.full_verifications.fetch_add(1, Ordering::Relaxed);
-        match verify_at(&bundle, leaf_der, intermediates, now_secs) {
+        let result = match verify_at(&bundle, leaf_der, intermediates, now_secs) {
             Ok(verified) => {
                 let identity = finish(verified.identity);
                 cache.store(CachedX509 {
@@ -257,7 +278,8 @@ impl X509Authenticator {
                 cache.clear();
                 Err(err)
             }
-        }
+        };
+        (result, MemoLookup::Miss)
     }
 
     /// Authenticates a PEM-encoded client certificate chain (leaf first, intermediates after).
@@ -356,6 +378,17 @@ fn verify_at(
         vec![x509_credential_id(leaf_der)],
     );
     Ok(Verified { identity, window })
+}
+
+/// Whether one [`X509Authenticator::authenticate_der_memo`] call was
+/// served from its connection's [`X509ConnCache`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoLookup {
+    /// Served from the memo: no chain verification ran.
+    Hit,
+    /// Not served from the memo (a full verification ran, or the call was
+    /// refused before any lookup).
+    Miss,
 }
 
 /// Per-connection memo of one successful X.509 authentication.
