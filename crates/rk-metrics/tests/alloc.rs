@@ -515,8 +515,9 @@ fn f196_request_tables_are_bounded_at_the_cap_and_report_once() {
 
 /// F-196: the shipped caps (8192 request / 4096 duration tuples) bound the
 /// API server request metrics' memory: filling both tables to their caps with
-/// realistic label values stays under 8 MiB, the first series costs a few KiB
-/// (chunked storage), and the fill stays fast (bucketed lookups, no O(n²) scan).
+/// realistic label values stays under 8 MiB, the first request (one series in
+/// each table) costs < 32 KiB (chunked storage; eager slot tables cost
+/// 192 KiB), and the fill stays fast (bucketed lookups, no O(n²) scan).
 #[test]
 fn f196_shipped_caps_fill_within_a_memory_bound() {
     const MAX_FILL_BYTES: usize = 8 * 1024 * 1024;
@@ -535,8 +536,8 @@ fn f196_shipped_caps_fill_within_a_memory_bound() {
     };
     let ((), _calls, first_bytes) = measure_allocs(|| record("customresources-first"));
     assert!(
-        first_bytes < 16 * 1024,
-        "first series of an 8192-cap table allocated {first_bytes} B"
+        first_bytes < 32 * 1024,
+        "first request series (both tables) allocated {first_bytes} B"
     );
     let ((), _calls, fill_bytes) = measure_allocs(|| resources.iter().for_each(|r| record(r)));
     assert_eq!(m.request_total.len(), cap);
