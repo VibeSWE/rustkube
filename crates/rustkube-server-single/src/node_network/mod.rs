@@ -339,9 +339,15 @@ pub fn route_only_peer(cfg: &ServerConfig) -> bool {
     cfg.disable_agent && cfg.agent_join.is_some() && cfg.cni.default_config
 }
 
-/// [`NodeNetworkConfig`] of a route-only peer ([`route_only_peer`]).
+/// [`NodeNetworkConfig`] of a route-only peer ([`route_only_peer`]). On an
+/// overlay backend with a published IPv4 address it carries a fresh
+/// [`crate::pod_overlay::VtepAdvert`] for its publisher (F-209); on
+/// host-gw (the default) it has none, so its passes never wait on one.
 #[must_use]
 pub fn route_only_config(cfg: &ServerConfig) -> NodeNetworkConfig {
+    let underlay = cfg.kubernetes_endpoint_ip();
+    let advert = (cfg.pod_overlay.backend.uses_overlay() && underlay.is_some())
+        .then(crate::pod_overlay::VtepAdvert::new);
     NodeNetworkConfig {
         node_name: String::new(),
         data_dir: cfg.data_dir.clone(),
@@ -354,9 +360,15 @@ pub fn route_only_config(cfg: &ServerConfig) -> NodeNetworkConfig {
         vxlan: cfg.pod_overlay.vxlan.clone(),
         // F-209: an IPv4 address (the overlay is IPv4-only), never a guess
         // workers could not see.
-        underlay: cfg.kubernetes_endpoint_ip(),
-        advert: None,
+        underlay,
+        advert,
     }
+}
+
+/// F-209: whether `cfg`'s next pass waits for its VTEP publisher's first
+/// publish (only a route-only server on an overlay backend ever does).
+fn waits_for_publisher(cfg: &NodeNetworkConfig) -> bool {
+    cfg.backend.uses_overlay() && cfg.advert.as_ref().is_some_and(|a| !a.published_once())
 }
 
 /// [`NodeNetworkConfig`] of the server's embedded node on the default
@@ -765,7 +777,7 @@ where
         // reconciler published once (withdrawing any VTEP record an earlier
         // process left behind), so no worker keeps steering into a device
         // this pass may recreate or remove (retried every few seconds).
-        let gated = cfg.advert.as_ref().is_some_and(|a| !a.published_once());
+        let gated = waits_for_publisher(cfg);
         if !gated && (force || !unchanged) {
             last = Some((own_cidr.clone(), peers.clone(), api_servers.clone()));
             let published = peers
@@ -790,7 +802,11 @@ where
                     Box::pin(report(client, ctx, cfg, &own_cidr, a, reported)).await;
                 }
                 Err(e) => {
-                    // The pass died: its quiesce may not have run.
+                    // The pass died: nothing it did is known (withdraw any
+                    // VTEP record), and its quiesce may not have run.
+                    if let Some(adv) = &cfg.advert {
+                        adv.set(None);
+                    }
                     retry_quiesce = cfg.conflist != ConflistMode::Off;
                     log::warn(
                         "node-network",

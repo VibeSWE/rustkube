@@ -626,12 +626,10 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     // webhooks / aggregated APIs / port-forwards reach worker pods.
     // F-209: its lease carries its VXLAN VTEP record while its overlay is up
     // (workers only peer with a voter that advertises theirs).
-    let route_only = crate::node_network::route_only_peer(&config);
-    let advert = (route_only && config.kubernetes_endpoint_ip().is_some())
-        .then(crate::pod_overlay::VtepAdvert::new);
-    if route_only {
-        let mut net = crate::node_network::route_only_config(&config);
-        net.advert.clone_from(&advert);
+    let mut advert = None;
+    if crate::node_network::route_only_peer(&config) {
+        let net = crate::node_network::route_only_config(&config);
+        advert.clone_from(&net.advert);
         tasks.spawn(Box::pin(crate::node_network::run(
             loopback.clone(),
             net,

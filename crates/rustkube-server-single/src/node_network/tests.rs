@@ -709,6 +709,30 @@ fn route_only_peer_needs_disable_agent_joins_and_the_default_network() {
 }
 
 #[test]
+fn only_an_overlay_route_only_server_waits_for_its_vtep_publisher() {
+    use crate::pod_overlay::{PodNetworkBackend, VtepAdvert};
+    let mut c = ServerConfig::for_tests("/tmp/x");
+    c.disable_agent = true;
+    c.agent_join = Some(crate::config::AgentJoin::default());
+    c.advertise_host = Some("192.0.2.50".to_owned());
+    // The default host-gw path: no advert, so its passes (and routes) never
+    // wait, even when a publisher never publishes.
+    let gw = route_only_config(&c);
+    assert_eq!(gw.backend, PodNetworkBackend::HostGw);
+    assert!(gw.advert.is_none() && !waits_for_publisher(&gw));
+    let mut forced = gw.clone();
+    forced.advert = Some(VtepAdvert::new());
+    assert!(!waits_for_publisher(&forced));
+    // vxlan: waits until the publisher published once (its withdrawal).
+    c.pod_overlay.backend = PodNetworkBackend::Vxlan;
+    let vx = route_only_config(&c);
+    let advert = vx.advert.clone().unwrap_or_default();
+    assert!(vx.advert.is_some() && waits_for_publisher(&vx));
+    advert.mark_published(None);
+    assert!(!waits_for_publisher(&vx));
+}
+
+#[test]
 fn diff_touches_only_owned_routes_and_respects_foreign_ones() {
     let gw = |dst: &str, via: &str| GatewayRoute {
         dst: ip(dst),
