@@ -78,7 +78,7 @@ use rk_kubelet_streaming::{KubeletServer, ReloadableServingCert, ServerHandle, T
 use rustkube_server_single::node_metrics::UsageMode;
 use rustkube_server_single::{NodeKubeletSources, NodeRuntime, node_kubelet_server};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -114,6 +114,22 @@ const _: () = assert!(SERVING_PENDING_HINT_AFTER.as_secs() < CSR_ISSUE_TIMEOUT.a
 const SERVING_RETRY_MIN: Duration = Duration::from_secs(1);
 /// Largest retry pause after failed serving-certificate attempts.
 const SERVING_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// F-230: a TLS fatal `internal_error` alert record. While the endpoint has
+/// no serving certificate it answers every `ClientHello` with this at once,
+/// as upstream does (`pkg/kubelet/kubelet.go:962-967` v1.37.3: `GetCertificate`
+/// fails with "no serving certificate available for the kubelet", so Go's
+/// `crypto/tls` aborts the handshake with `alertInternalError`). The API
+/// server's dial then fails at once ("error dialing backend: received fatal
+/// alert: InternalError", plus the pending CSR it finds) instead of waiting
+/// for its dial timeout on a socket nobody accepts on.
+pub const NO_SERVING_CERT_ALERT: [u8; 7] = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50];
+/// Most connections being refused at once while pending (excess ones are
+/// just closed).
+const PENDING_REFUSALS_MAX: usize = 64;
+/// How long a refused connection may take to send its `ClientHello`, and
+/// then to close after the alert.
+const PENDING_REFUSAL_IO: Duration = Duration::from_secs(2);
 
 /// Where the endpoint stands (see [`super::AgentHandle::kubelet_endpoint`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -878,22 +894,60 @@ fn build_server(
     Ok((server, serving))
 }
 
-/// Obtains the first certificate (with backoff), builds and starts the
-/// server. `None` on shutdown or a non-retryable server construction error.
-async fn start(
+/// F-230: until the first serving certificate is installed, answers every
+/// connection on `listener` with [`NO_SERVING_CERT_ALERT`] (after reading
+/// its `ClientHello`, so the close never resets the connection under the
+/// alert). No TLS session is ever established and nothing else is sent.
+/// Runs until dropped.
+pub(super) async fn refuse_while_pending(listener: &TcpListener) -> core::convert::Infallible {
+    let slots = Arc::new(tokio::sync::Semaphore::new(PENDING_REFUSALS_MAX));
+    loop {
+        let Ok((conn, _peer)) = listener.accept().await else {
+            // e.g. out of file descriptors: retry shortly.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
+            continue;
+        };
+        tokio::spawn(async move {
+            refuse_one(conn).await;
+            drop(slot);
+        });
+    }
+}
+
+async fn refuse_one(mut conn: TcpStream) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut buf = [0_u8; 2048];
+    if tokio::time::timeout(PENDING_REFUSAL_IO, conn.read(&mut buf))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if conn.write_all(&NO_SERVING_CERT_ALERT).await.is_err() {
+        return;
+    }
+    drop(conn.shutdown().await);
+    let drain = async { while matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {} };
+    drop(tokio::time::timeout(PENDING_REFUSAL_IO, drain).await);
+}
+
+/// The first serving pair (with backoff); `None` on shutdown.
+async fn first_pair(
     p: &EndpointParams,
-    listener: TcpListener,
     tx: &watch::Sender<EndpointState>,
     shutdown: &mut ShutdownSignal,
-) -> Option<(ServerHandle, Arc<ReloadableServingCert>, CertInfo)> {
+) -> Option<ServingPair> {
     let mut retry = SERVING_RETRY_MIN;
-    let pair = loop {
+    loop {
         let got = tokio::select! {
             () = shutdown.cancelled() => return None,
             r = Box::pin(obtain(p, true)) => r,
         };
         match got {
-            Ok(pair) => break pair,
+            Ok(pair) => return Some(pair),
             Err(e) => {
                 tx.send_replace(EndpointState::Failed(e.to_string()));
                 if !pause(retry, shutdown).await {
@@ -902,6 +956,21 @@ async fn start(
                 retry = next_backoff(retry);
             }
         }
+    }
+}
+
+/// Obtains the first certificate (with backoff; meanwhile every connection
+/// is refused at once, [`refuse_while_pending`]), builds and starts the
+/// server. `None` on shutdown or a non-retryable server construction error.
+async fn start(
+    p: &EndpointParams,
+    listener: TcpListener,
+    tx: &watch::Sender<EndpointState>,
+    shutdown: &mut ShutdownSignal,
+) -> Option<(ServerHandle, Arc<ReloadableServingCert>, CertInfo)> {
+    let pair = tokio::select! {
+        pair = Box::pin(first_pair(p, tx, shutdown)) => pair?,
+        never = refuse_while_pending(&listener) => match never {},
     };
     let (server, serving) = match build_server(p, &pair) {
         Ok(b) => b,
@@ -931,6 +1000,53 @@ mod tests {
     fn ca() -> rk_authn::ClusterCa {
         rk_authn::ClusterCa::generate(&rk_authn::CaBootstrapConfig::default(), &SystemClock)
             .expect("ca")
+    }
+
+    /// F-230: while the serving certificate is pending, a TLS client is
+    /// refused at once with upstream's `internal_error` alert, never left
+    /// hanging until its own dial timeout (and never handed a session).
+    #[tokio::test]
+    async fn pending_endpoint_refuses_tls_at_once() {
+        let listener = reserve(IpAddr::from([127, 0, 0, 1]), 0)
+            .await
+            .expect("bind")
+            .expect("loopback");
+        let addr = listener.local_addr().expect("addr");
+        let refusing = tokio::spawn(async move { refuse_while_pending(&listener).await });
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca().cert_der().to_vec()))
+            .expect("root");
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(cfg));
+        for attempt in 1..=3 {
+            let started = tokio::time::Instant::now();
+            let tcp = TcpStream::connect(addr).await.expect("connect");
+            let name = ServerName::IpAddress(addr.ip().into());
+            let res =
+                tokio::time::timeout(Duration::from_secs(5), connector.connect(name, tcp)).await;
+            let waited = started.elapsed();
+            let err = match res {
+                Err(_elapsed) => panic!(
+                    "a pending kubelet endpoint must refuse the TLS handshake at once, not hang \
+                     (attempt {attempt}, waited {waited:?})"
+                ),
+                Ok(Ok(_)) => panic!("no TLS session may be established without a serving cert"),
+                Ok(Err(e)) => e,
+            };
+            assert!(
+                waited < Duration::from_secs(2),
+                "refused only after {waited:?} (attempt {attempt})"
+            );
+            assert!(err.to_string().contains("InternalError"), "{err}");
+        }
+        refusing.abort();
     }
 
     /// F-152: a pending serving request names what it blocks and the

@@ -3029,6 +3029,106 @@ async fn rogue_kubelet(cert: &SignedCertificate) -> (u16, Arc<AtomicUsize>, Arc<
     (port, handshakes, bytes)
 }
 
+/// F-230: a kubelet endpoint still waiting for its serving certificate (the
+/// agent's `refuse_while_pending`, upstream `pkg/kubelet/kubelet.go:962-967`):
+/// answers every `ClientHello` with a fatal `internal_error` alert.
+async fn pending_kubelet() -> u16 {
+    let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0_u8; 2048];
+                drop(s.read(&mut buf).await);
+                drop(
+                    s.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x50])
+                        .await,
+                );
+                drop(s.shutdown().await);
+                while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    port
+}
+
+/// F-230: `kubectl exec` / `logs` to a pod whose node has no approved
+/// kubelet serving certificate fail at once (upstream: the kubelet refuses
+/// the TLS handshake) with `502 error dialing backend`, naming the node's
+/// pending kubelet-serving CSR.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unapproved_kubelet_serving_cert_fails_fast_naming_the_csr() {
+    use base64::Engine as _;
+
+    // A dial timeout far above the bound asserted below.
+    let rig = Rig::start_with(KubeletOpts {
+        tune: |c, _| c.dial_timeout = Duration::from_secs(30),
+        ..KubeletOpts::DEFAULT
+    })
+    .await;
+    let node = "unapproved-node";
+    rig.add_node(node, pending_kubelet().await).await;
+    rig.add_pod("unapproved-pod", Some(node), &[("app", &[])])
+        .await;
+    let csr = rk_authn::generate_node_serving_csr(
+        node,
+        &[node.to_owned()],
+        &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    )
+    .unwrap();
+    let request = base64::engine::general_purpose::STANDARD.encode(csr.csr_pem.as_bytes());
+    rig.admin_json(
+        "POST",
+        "/apis/certificates.k8s.io/v1/certificatesigningrequests",
+        &json!({
+            "metadata": {"name": "node-serving-unapproved-node-1"},
+            "spec": {
+                "request": request,
+                "signerName": "kubernetes.io/kubelet-serving",
+                "usages": ["digital signature", "server auth"],
+            },
+        }),
+    )
+    .await;
+    let key = generate_key();
+    for (path, upgrade) in [
+        (
+            "/api/v1/namespaces/default/pods/unapproved-pod/exec?command=ls&stdout=true",
+            true,
+        ),
+        ("/api/v1/namespaces/default/pods/unapproved-pod/log", false),
+    ] {
+        let hdrs: Vec<(&str, &str)> = if upgrade {
+            ws_headers(&key, "v5.channel.k8s.io").to_vec()
+        } else {
+            Vec::new()
+        };
+        let started = std::time::Instant::now();
+        let (code, _, body) = rig.call(Some("streamer"), "GET", path, &hdrs, b"").await;
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(5),
+            "{path}: must fail at once, not at the dial timeout (waited {waited:?})"
+        );
+        assert_eq!(
+            code,
+            StatusCode::BAD_GATEWAY,
+            "{path}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let st = Rig::status_of(&body);
+        let msg = st["message"].as_str().unwrap();
+        assert!(msg.starts_with("error dialing backend: "), "{path}: {msg}");
+        assert!(
+            msg.contains(
+                "kubelet serving certificate for node \"unapproved-node\" not approved \
+                 (CSR node-serving-unapproved-node-1 pending"
+            ),
+            "{path}: the error must name the pending serving CSR: {msg}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn kubelet_serving_cert_is_verified_and_client_cert_presented() {
     let rig = Rig::start().await;

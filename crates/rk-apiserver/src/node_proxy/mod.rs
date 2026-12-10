@@ -130,6 +130,7 @@ use self::transport::{
 use crate::aggregation::IdentityHeaders;
 use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult, gr};
+use crate::kind::types::CertificateSigningRequest;
 use crate::pipeline::ApiPipeline;
 use crate::registry;
 use crate::server::ResBody;
@@ -310,6 +311,68 @@ struct Located {
     kubelet_websockets: bool,
     /// API-resolved Pod UID for `/containerLogs` requests (forwarded as [`POD_UID_HEADER`]).
     pod_uid: Option<String>,
+}
+
+/// F-230: a kubelet dial that failed (`502 error dialing backend`, e.g. the
+/// node's kubelet endpoint still waits for its serving certificate and
+/// refuses the TLS handshake at once, like upstream's) names the node's
+/// kubelet-serving CSR that is not issued yet, and how to approve it.
+/// Anything else, a lookup failure, or no such CSR leaves `e` unchanged; the
+/// status code and reason are always kept. Error path only (one CSR list).
+async fn with_serving_csr_hint<S: KvStore>(
+    p: &ApiPipeline<S>,
+    node: &str,
+    e: ApiError,
+) -> ApiError {
+    if e.code() != 502 || !e.message().starts_with("error dialing backend") {
+        return e;
+    }
+    let Ok(csrs) = p.list_all::<CertificateSigningRequest>("").await else {
+        return e;
+    };
+    let Some((name, approved)) = unissued_serving_csr(&csrs, node) else {
+        return e;
+    };
+    let state = if approved {
+        "approved but not issued yet"
+    } else {
+        "pending; approve it with `kubectl certificate approve` once its SANs are checked"
+    };
+    ApiError::from_status(Status::failure(
+        i32::from(e.code()),
+        e.reason(),
+        format!(
+            "{}: kubelet serving certificate for node {node:?} not approved (CSR {name} {state})",
+            e.message()
+        ),
+    ))
+}
+
+/// The newest `kubernetes.io/kubelet-serving` request for `node` (subject
+/// `system:node:<node>`) with no certificate that is neither denied nor
+/// failed: `(name, approved)`.
+fn unissued_serving_csr(csrs: &[CertificateSigningRequest], node: &str) -> Option<(String, bool)> {
+    let cn = format!("system:node:{node}");
+    let has =
+        |c: &CertificateSigningRequest, t: &str| c.status.conditions.iter().any(|k| k.type_ == t);
+    csrs.iter()
+        .filter(|c| c.spec.signer_name == rk_authn::SIGNER_KUBELET_SERVING)
+        .filter(|c| c.status.certificate.as_ref().is_none_or(Vec::is_empty))
+        .filter(|c| !has(c, "Denied") && !has(c, "Failed"))
+        .filter(|c| {
+            c.spec
+                .request
+                .as_deref()
+                .and_then(|pem| rk_authn::parse_csr_pem_first(pem).ok())
+                .is_some_and(|r| r.subject_cn.as_deref() == Some(cn.as_str()))
+        })
+        .max_by(|a, b| {
+            a.metadata
+                .creation_timestamp
+                .cmp(&b.metadata.creation_timestamp)
+                .then_with(|| a.metadata.name.cmp(&b.metadata.name))
+        })
+        .map(|c| (c.metadata.name.clone(), has(c, "Approved")))
 }
 
 fn join_query(path: &str, query: &str) -> String {
@@ -531,7 +594,7 @@ impl NodeProxy {
             }
             (None, None) => &[],
         };
-        match (upgrade, opts) {
+        let res = match (upgrade, opts) {
             (Some(Upgrade::WebSocket { key, protocols }), Decoded::Log(_)) => {
                 let framing = LogFraming::negotiate(&protocols)?;
                 Box::pin(self.ws_logs(&route, &loc, &key, framing, extra_identities, req, stop))
@@ -564,6 +627,12 @@ impl NodeProxy {
                 Box::pin(self.forward(&route, &method, &loc, upgrade, extra_identities, req, stop))
                     .await
             }
+        };
+        match (&loc.up.via, res) {
+            (Via::Kubelet { node }, Err(e)) => {
+                Err(Box::pin(with_serving_csr_hint(p, node, e)).await)
+            }
+            (_, res) => res,
         }
     }
 
