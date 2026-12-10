@@ -1,5 +1,5 @@
-# F-202 verify (branch-only, never lands). HEAD~2 = the fix on the rc6 tip;
-# HEAD~1 = DO-NOT-LAND control delaying history cleanup by 300 ms.
+# F-202 verify (branch-only, never lands). d2d1fe3e = the fix on the rc6 tip
+# 04f72c07; 316c87c8 = fix + DO-NOT-LAND control delaying history cleanup 300 ms.
 # Control: with the delay, the OLD test (rc6 tip's regress.rs) must fail with
 # "recreated same-name ReplicaSet survives cleanup"; the FIXED test must pass.
 # Fix alone: fmt, clippy, full rk-controller-manager suite, 300 runs under load.
@@ -41,12 +41,12 @@ jobs:
       - name: Control - delayed cleanup, OLD test must fail by its assertion
         run: |
           set -euo pipefail
-          git checkout -q HEAD~1
-          git checkout -q HEAD~2 -- "$F"
+          git checkout -q 316c87c8e
+          git checkout -q 04f72c07e -- "$F"
           cargo test --locked -p rk-controller-manager --test suite -- "$T" --exact 2>&1 | tee neg.txt || true
           grep -F "$T ... FAILED" neg.txt
           grep -F 'recreated same-name ReplicaSet survives cleanup' neg.txt
-          git checkout -q HEAD -- "$F"
+          git checkout -q 316c87c8e -- "$F"
       - name: Control - delayed cleanup, FIXED test must pass (x5)
         run: |
           set -euo pipefail
@@ -54,7 +54,7 @@ jobs:
       - name: Fix commit - fmt + clippy
         run: |
           set -euo pipefail
-          git checkout -q HEAD~1
+          git checkout -q d2d1fe3ed
           cargo fmt -p rk-controller-manager -- --check
           cargo clippy --locked -p rk-controller-manager --no-deps --all-targets -- -D warnings
       - name: Fix commit - full suite (nextest, no retries)
