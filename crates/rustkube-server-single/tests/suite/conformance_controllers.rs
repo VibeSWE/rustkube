@@ -228,13 +228,14 @@ async fn rest_replication_controller_defaults_validates_scales_adopts_and_releas
     .await;
 
     // 3. Relabel the adopted pod -> RC releases it and creates a replacement.
-    update_retrying_conflicts::<PodKube>(
+    // Boxed: the retry future is ~6 KiB (clippy::large_futures).
+    Box::pin(update_retrying_conflicts::<PodKube>(
         &remote,
         &ctx,
         "rc-orphan",
         |p| p.0.metadata.resource_version.clone(),
         |p| p.0.metadata.labels = Some(lbl(&[("app", "detached")])),
-    )
+    ))
     .await;
 
     Box::pin(eventually(
@@ -271,13 +272,14 @@ async fn rest_replication_controller_defaults_validates_scales_adopts_and_releas
     .await;
 
     // 4. Scale down from 2 -> 1.
-    update_retrying_conflicts::<RcObj>(
+    // Boxed: the retry future is ~6 KiB (clippy::large_futures).
+    Box::pin(update_retrying_conflicts::<RcObj>(
         &remote,
         &ctx,
         "rc-demo",
         |rc| rc.0.metadata.resource_version.clone(),
         |rc| rc.0.spec.replicas = Some(1),
-    )
+    ))
     .await;
 
     eventually(
