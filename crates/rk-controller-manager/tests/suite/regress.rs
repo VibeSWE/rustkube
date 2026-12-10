@@ -762,6 +762,16 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
     let swapped = Arc::new(AtomicBool::new(false));
     let swapped_in_hook = Arc::clone(&swapped);
     server.on_write("apps", "replicasets", &old_rs, move |s| {
+        eprintln!(
+            "F202 DIAG hook fired:\n{}",
+            std::backtrace::Backtrace::force_capture()
+                .to_string()
+                .lines()
+                .filter(|l| l.contains("rk_controller_manager::") && !l.contains("tests"))
+                .take(12)
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
         s.delete_now::<ReplicaSet>("uidp", &foreign_rs);
         let mut rs = ReplicaSet {
             metadata: meta("uidp", &foreign_rs),
@@ -796,9 +806,29 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
         "recreated same-name ReplicaSet survives cleanup",
         Duration::from_millis(400),
         || {
-            server
-                .get::<ReplicaSet>("uidp", &old_rs)
-                .is_some_and(|rs| rs.metadata.owner_references.is_empty())
+            let rs = server.get::<ReplicaSet>("uidp", &old_rs);
+            let ok = rs
+                .as_ref()
+                .is_some_and(|rs| rs.metadata.owner_references.is_empty());
+            if !ok {
+                eprintln!(
+                    "F202 DIAG violated: swapped={} rs={:?}",
+                    swapped.load(Ordering::SeqCst),
+                    rs.as_ref().map(|r| (
+                        r.metadata.uid.clone(),
+                        r.metadata.resource_version.clone(),
+                        r.metadata.labels.clone(),
+                        r.metadata
+                            .owner_references
+                            .iter()
+                            .map(|o| (o.kind.clone(), o.name.clone()))
+                            .collect::<Vec<_>>(),
+                        r.spec.replicas,
+                        r.metadata.deletion_timestamp.is_some()
+                    ))
+                );
+            }
+            ok
         },
     )
     .await;
