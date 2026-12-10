@@ -529,3 +529,7 @@ pub async fn scan_tolerating_daemonsets<C: RkClient>(
     let dss: Vec<DaemonSet> = dss.into_iter().map(|k| k.0).collect();
     DaemonSetScan::Listed(tolerating_daemonsets(holder, &hostname, &dss, &pods))
 }
+
+#[cfg(test)]
+#[path = "pod_cidr_migration_tests.rs"]
+mod tests;
