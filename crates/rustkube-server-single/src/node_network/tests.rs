@@ -607,7 +607,7 @@ fn embedded_node_quiesces_on_lost_claim_and_rewrites_only_its_claim() {
     // What startup wrote (`default_cni::effective`).
     let dir = conf_dir(tmp.path());
     assert_eq!(
-        write_owned(&dir, &render(tmp.path(), claim)).ok(),
+        write_owned(&dir, &render(tmp.path(), claim, None)).ok(),
         Some(WriteOutcome::Written)
     );
     let ok = [peer("cp", claim, None), peer("w1", "10.244.1.0/24", None)];

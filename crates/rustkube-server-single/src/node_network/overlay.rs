@@ -98,6 +98,7 @@ pub(super) fn ensure_overlay(
         out.changed += 1;
     }
     let oif = dev.index?;
+    out.overlay_mtu = dev.mtu;
     out.vtep_mac = Some(pod_overlay::vtep_mac(local));
     Some(Onlink { oif, src: local })
 }

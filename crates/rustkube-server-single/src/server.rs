@@ -5353,7 +5353,7 @@ mod local_claim_quiesce_tests {
             a.observe("w1", claim);
         });
         let dir = conf_dir(&config.data_dir);
-        assert!(write_owned(&dir, &render(&config.data_dir, claim)).is_ok());
+        assert!(write_owned(&dir, &render(&config.data_dir, claim, None)).is_ok());
         assert_eq!(
             quiesce_invalid_local_claim(&config, &ipam, Some(claim)).ok(),
             Some(true)
