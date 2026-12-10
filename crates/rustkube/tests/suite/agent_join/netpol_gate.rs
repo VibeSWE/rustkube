@@ -278,7 +278,7 @@ async fn dual_stack_node_gates_its_ipv6_pod_range_next_to_the_configured_ipv4() 
         async move { hit.then_some(()) }
     })
     .await;
-    eventually(
+    Box::pin(eventually(
         "the external IPAM sets dual-stack podCIDRs",
         WAIT,
         || async {
@@ -290,7 +290,7 @@ async fn dual_stack_node_gates_its_ipv6_pod_range_next_to_the_configured_ipv4() 
                 .await
                 .ok()
         },
-    )
+    ))
     .await;
     let mut v6_mask = vec![0xff_u8; 8];
     v6_mask.extend([0_u8; 8]);
