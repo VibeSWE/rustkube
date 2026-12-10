@@ -19,6 +19,18 @@ pub(super) fn pod_mtu(cfg: &NodeNetworkConfig, device_mtu: Option<u32>) -> PodMt
     PodMtu::for_backend(backend, device_mtu)
 }
 
+/// [`pod_mtu`] for one pass: with `auto`, an overlay device refused for a
+/// UDP port clash ([`crate::pod_overlay::port_clash`]) does not hold back
+/// the conflist (peers on the same L2 keep host-gw at the default MTU; each
+/// peer that needs the overlay is reported, never routed). `vxlan` stays
+/// [`PodMtu::Pending`]: no pod starts without its overlay.
+pub(super) fn pass_mtu(cfg: &NodeNetworkConfig, device_mtu: Option<u32>, refused: bool) -> PodMtu {
+    match pod_mtu(cfg, device_mtu) {
+        PodMtu::Pending if refused && cfg.backend == PodNetworkBackend::Auto => PodMtu::Default,
+        mtu => mtu,
+    }
+}
+
 /// The default conflist step of one pass ([`ConflistMode`]): `None` when
 /// nothing is reported (mode off, or no range yet and nothing to remove);
 /// `true` when quiescing failed and must be retried soon.
@@ -200,6 +212,23 @@ mod tests {
         let mtu = pod_mtu(&c, Some(overlay_mtu("tailscale0", 1500)));
         assert_eq!(pass(&c, mtu), Some(Ok(WriteOutcome::Written)));
         assert_eq!(written_mtu(&c), Some(1230));
+    }
+
+    #[test]
+    fn a_port_clash_holds_back_vxlan_pods_but_not_auto_ones() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let auto = cfg(tmp.path(), PodNetworkBackend::Auto, ConflistMode::Follow);
+        assert_eq!(pass_mtu(&auto, None, true), PodMtu::Default);
+        assert_eq!(pass_mtu(&auto, None, false), PodMtu::Pending, "not up yet");
+        assert_eq!(pass_mtu(&auto, Some(1450), false), PodMtu::Overlay(1450));
+        let vx = cfg(tmp.path(), PodNetworkBackend::Vxlan, ConflistMode::Follow);
+        assert_eq!(pass_mtu(&vx, None, true), PodMtu::Pending);
+        assert_eq!(
+            pass(&auto, pass_mtu(&auto, None, true)),
+            Some(Ok(WriteOutcome::Written))
+        );
+        assert!(network_ready(&auto));
+        assert_eq!(written_mtu(&auto), None);
     }
 
     #[test]

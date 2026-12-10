@@ -124,9 +124,15 @@ fn device_plan_creates_adopts_recreates_and_refuses() {
         "{msg}"
     );
     assert!(!is_owned_device(&flannel, "flannel.1"));
-    // Another VNI on the same port is fine.
+    // Another VNI on the same port is refused too (a node-by-node cutover
+    // runs K3s and RustKube on one host); another port is fine.
     let other = vxlan_link("flannel.1", 4, 4096, 8472, "192.0.2.2", [2, 0, 0, 0, 0, 1]);
-    assert_eq!(plan_device(&want, &[other]), DevicePlan::Create);
+    assert!(matches!(
+        plan_device(&want, &[other]),
+        DevicePlan::Refuse(_)
+    ));
+    let elsewhere = vxlan_link("flannel.1", 4, 1, 8473, "192.0.2.2", [2, 0, 0, 0, 0, 1]);
+    assert_eq!(plan_device(&want, &[elsewhere]), DevicePlan::Create);
     // Something else under our name is never taken over.
     let dummy = LinkDetails {
         index: 9,
@@ -143,6 +149,87 @@ fn device_plan_creates_adopts_recreates_and_refuses() {
     ));
     assert!(!is_owned_device(&dummy, "rk.vxlan"));
     assert_eq!(want.spec().mac, mac);
+}
+
+/// A `/proc/net/udp` table: kernel vxlan sockets are bound with inode 0
+/// and no owner process.
+fn udp_table(ports: &[u16]) -> String {
+    use std::fmt::Write as _;
+    let mut t = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   \
+                 uid  timeout inode ref pointer drops\n"
+        .to_owned();
+    for (i, p) in ports.iter().enumerate() {
+        writeln!(
+            t,
+            "  {i}: 00000000:{p:04X} 00000000:0000 07 00000000:00000000 00:00000000 00000000     \
+             0        0 0 2 0000000000000000 0"
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+    t
+}
+
+#[test]
+fn proc_net_udp_tables_parse_to_bound_ports() {
+    assert_eq!(
+        parse_udp_ports(&udp_table(&[8472, 53])),
+        BTreeSet::from([53, 8472])
+    );
+    let v6 = "  sl  local_address                         remote_address  st\n   0: \
+              00000000000000000000000000000000:2118 00000000000000000000000000000000:0000 07\n";
+    assert_eq!(parse_udp_ports(v6), BTreeSet::from([8472]));
+    assert!(parse_udp_ports("").is_empty());
+    assert!(parse_udp_ports("header only\n  0: garbage\n").is_empty());
+}
+
+#[test]
+fn port_clash_flags_a_bound_port_and_a_foreign_device_but_not_our_stale_one() {
+    let s = VxlanSettings::default();
+    let flannel = vxlan_link("flannel.1", 4, 1, 8472, "192.0.2.2", [2, 0, 0, 0, 0, 1]);
+    let stale_ours = vxlan_link(
+        "rk.vxlan",
+        7,
+        1,
+        8472,
+        "192.0.2.9",
+        vtep_mac(ip("192.0.2.9")),
+    );
+    let bound = udp_table(&[8472]);
+    let free = udp_table(&[53]);
+    // Bound by a non-vxlan program (no device explains it): clash.
+    let e = clash_from_tables(&s, &[], &[&bound]).unwrap_or_else(|| panic!("bound port"));
+    assert!(
+        e.contains("UDP port 8472 is already bound") && e.contains("--vxlan-port"),
+        "{e}"
+    );
+    // flannel.1 on our port: clash, whatever is bound.
+    let e =
+        clash_from_tables(&s, &[flannel.clone()], &[&bound]).unwrap_or_else(|| panic!("flannel"));
+    assert!(
+        e.contains("flannel.1") && e.contains("--vxlan-port 8473"),
+        "{e}"
+    );
+    // ... and the hint's own fix works: flannel.1 stays, we move to 8473.
+    let moved = VxlanSettings {
+        port: 8473,
+        ..VxlanSettings::default()
+    };
+    assert_eq!(clash_from_tables(&moved, &[flannel], &[&bound]), None);
+    // Our own device from a previous run holds the port: not a clash.
+    assert_eq!(
+        clash_from_tables(&s, &[stale_ours.clone()], &[&bound]),
+        None
+    );
+    // An earlier RustKube device under another --vxlan-device name is named.
+    let renamed = VxlanSettings {
+        device: "rk.vx2".to_owned(),
+        ..VxlanSettings::default()
+    };
+    let e =
+        clash_from_tables(&renamed, &[stale_ours], &[&bound]).unwrap_or_else(|| panic!("renamed"));
+    assert!(e.contains("ip link del rk.vxlan"), "{e}");
+    // Nothing on our port.
+    assert_eq!(clash_from_tables(&s, &[], &[&free]), None);
 }
 
 fn peer(name: &str, cidr_s: &str, node: &str) -> OverlayPeer {
