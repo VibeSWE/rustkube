@@ -89,6 +89,44 @@ mod served_surface;
 mod stats_summary;
 mod workloads;
 
+/// F-188: a loopback address for a TCP listener that a test must name before
+/// the server binds it (Raft peers in `--initial-cluster`, a subprocess
+/// `--bind-addr`). A listener the test can let the server bind itself uses
+/// port `0` and reads the bound address back instead.
+///
+/// `bind 127.0.0.1:0` and drop draws from the kernel's ephemeral range, the
+/// pool every outbound `connect()` takes its source port from (Raft dials,
+/// HTTP clients of parallel tests), so another socket could hold the port by
+/// the time the server binds it (`bind 127.0.0.1:45053: Address already in
+/// use`). This draws below the ephemeral range instead, where only explicit
+/// binds land, spreads parallel test processes by pid, and probes every
+/// candidate with a real bind before returning it.
+fn free_addr_outside_ephemeral() -> SocketAddr {
+    const FLOOR: usize = 20_000;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let ephemeral_lo = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<usize>().ok())
+        .unwrap_or(32_768);
+    let span = ephemeral_lo.saturating_sub(FLOOR);
+    if span >= 1_000 {
+        let seed = (std::process::id() as usize).wrapping_mul(7_919);
+        for _ in 0..span {
+            let offset = seed.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed)) % span;
+            let Ok(port) = u16::try_from(FLOOR + offset) else {
+                continue;
+            };
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            if std::net::TcpListener::bind(addr).is_ok() {
+                return addr;
+            }
+        }
+    }
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+}
+
 macro_rules! test_obj {
     ($name:ident, $inner:ty, $group:expr, $version:expr, $resource:expr, $kind:expr, $ns:expr) => {
         #[derive(Clone, Debug, Default)]

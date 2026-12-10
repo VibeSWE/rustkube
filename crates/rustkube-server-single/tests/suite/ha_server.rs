@@ -14,7 +14,7 @@
 //!    zero lost committed K8s objects and clean post-failover writes & Lease takeover.
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -37,9 +37,9 @@ mod ha_seed;
 
 const BIN: &str = env!("CARGO_BIN_EXE_rustkube-server-single");
 
+/// Named-before-bound loopback address (F-188): see [`crate::free_addr_outside_ephemeral`].
 fn free_addr() -> SocketAddr {
-    let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap()
+    crate::free_addr_outside_ephemeral()
 }
 
 fn write_kms_key(dir: &Path, name: &str, bytes: [u8; 32]) -> PathBuf {
@@ -1725,7 +1725,7 @@ async fn ha_zero_ttl_event_survives_failover_to_positive_ttl_voter() {
     let make_cfg = |id: u64, event_ttl: Duration| {
         let mut cfg = ServerConfig::for_tests(root.path().join(format!("node-{id}")));
         cfg.node_name = format!("cp-{id}");
-        cfg.bind_addr = free_addr();
+        // F-188: the API listener binds `127.0.0.1:0` (`for_tests`) once; tests read `local_addr()`.
         cfg.metrics_bind_addr = None;
         cfg.disable_agent = true;
         cfg.storage = StorageMode::Durable;
