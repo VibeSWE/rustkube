@@ -4074,6 +4074,7 @@ pub(crate) fn kubernetes_service_endpoints_loopback<S>(
     store: &S,
     service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
     audit: &Arc<AuditSink>,
+    event_ttl: Duration,
 ) -> AuditingLoopback<S>
 where
     S: KvStore + Clone + 'static,
@@ -4084,7 +4085,7 @@ where
         service_alloc,
         AuditingAuthorizer::new(KubernetesServiceEndpointsAuthorizer, Arc::clone(audit)),
         &PodSecurityExemptions::default(),
-        crate::config::DEFAULT_EVENT_TTL,
+        event_ttl,
     ));
     pipeline.mark_not_ready();
     AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))

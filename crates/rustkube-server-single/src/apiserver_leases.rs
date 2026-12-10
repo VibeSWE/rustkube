@@ -23,6 +23,9 @@
 //! then missing from the EndpointSlices (still listed in `Endpoints`), which
 //! is reported once per blocking object as a WARN log plus a Warning Event
 //! [`REASON_ENDPOINT_SLICE_CONFLICT`] on `Service/default/kubernetes` (F-221).
+//! While the conflict persists the Event is re-posted under its same name
+//! every [`conflict_event_refresh_interval`] (F-224), so it never ages out
+//! of `--event-ttl` silently; refreshing stops once the conflict clears.
 //!
 //! The backend set never goes empty while a voter is alive: a voter only
 //! reconciles right after its own renewal committed (so its own address is
@@ -103,6 +106,10 @@ pub(crate) const REASON_ENDPOINT_SLICE_CONFLICT: &str = "EndpointSliceConflict";
 /// Event source / reporting component of [`REASON_ENDPOINT_SLICE_CONFLICT`]
 /// (the slices' `managed-by` value).
 const EVENT_COMPONENT: &str = "rustkube-apiserver";
+/// Cap of [`conflict_event_refresh_interval`].
+const CONFLICT_EVENT_REFRESH_MAX: Duration = Duration::from_secs(30 * 60);
+
+const _: () = assert!(MASTER_LEASE_RENEW_INTERVAL.as_secs() < CONFLICT_EVENT_REFRESH_MAX.as_secs());
 
 const _: () = assert!(MASTER_LEASE_RENEW_INTERVAL.as_secs() < MASTER_LEASE_TTL.as_secs());
 
@@ -169,6 +176,32 @@ fn conflict_event_name(name: &str, uid: &str) -> String {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("kubernetes.{h:016x}")
+}
+
+/// F-224: how often a voter re-posts the [`REASON_ENDPOINT_SLICE_CONFLICT`]
+/// Event of a conflict that persists, for an Event storage TTL of
+/// `event_ttl` (`--event-ttl`): half the TTL, capped at 30 min, never more
+/// often than the forced reconcile passes ([`MASTER_LEASE_RENEW_INTERVAL`]).
+/// `None` for `event_ttl == 0` (Events never expire: posted once).
+///
+/// The private loopback may only `create` Events (no get/update/patch), so a
+/// refresh is a create under the same deterministic name: `AlreadyExists`
+/// while the Event lives (left as is), a new Event (count 1) once it expired.
+/// An expired Event is therefore missing for at most one interval.
+#[must_use]
+pub(crate) fn conflict_event_refresh_interval(event_ttl: Duration) -> Option<Duration> {
+    if event_ttl.is_zero() {
+        return None;
+    }
+    Some((event_ttl / 2).clamp(MASTER_LEASE_RENEW_INTERVAL, CONFLICT_EVENT_REFRESH_MAX))
+}
+
+/// One reported conflict: the blocking slice's `uid` and when this voter
+/// last posted (or re-posted) its Event.
+#[derive(Clone, Debug)]
+struct ConflictReport {
+    uid: String,
+    posted_at: Instant,
 }
 
 /// Storage key of `ip`'s lease record.
@@ -281,9 +314,12 @@ pub(crate) struct ApiserverLeaseReconciler<S, C> {
     port: u16,
     tracker: LeaseTracker,
     published: Option<Backends>,
-    /// Per-port slice name -> `uid` of the foreign slice blocking it, as last
-    /// reported (F-221: one WARN + Event per blocking object).
-    conflicts: BTreeMap<String, String>,
+    /// Per-port slice name -> the foreign slice blocking it, as last reported
+    /// (F-221: one WARN + Event per blocking object; F-224: re-posted every
+    /// `event_refresh` while it persists).
+    conflicts: BTreeMap<String, ConflictReport>,
+    /// [`conflict_event_refresh_interval`] of the Event TTL.
+    event_refresh: Option<Duration>,
 }
 
 impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
@@ -300,7 +336,16 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             tracker: LeaseTracker::default(),
             published: None,
             conflicts: BTreeMap::new(),
+            event_refresh: conflict_event_refresh_interval(crate::config::DEFAULT_EVENT_TTL),
         }
+    }
+
+    /// Sets the Event storage TTL (`--event-ttl`, which `client` must apply
+    /// too) that the conflict Event refresh is paced by (F-224).
+    #[must_use]
+    pub(crate) fn with_event_ttl(mut self, event_ttl: Duration) -> Self {
+        self.event_refresh = conflict_event_refresh_interval(event_ttl);
+        self
     }
 
     /// Writes this voter's lease record with a fresh [`MASTER_LEASE_TTL`].
@@ -373,7 +418,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             }
         }
         let blocked = res?;
-        Box::pin(self.report_conflicts(&desired, &blocked)).await;
+        Box::pin(self.report_conflicts(&desired, &blocked, now)).await;
         if self.published.as_ref() != Some(&desired) {
             crate::log::info(
                 "apiserver-leases",
@@ -458,9 +503,13 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
     /// `Service/default/kubernetes`; the slice itself is never touched. The
     /// Event name is derived from the slice name + `uid`, so every voter
     /// reporting the same object creates ONE Event (the others get
-    /// `AlreadyExists`). Best-effort: a failed read or Event is logged only.
-    async fn report_conflicts(&mut self, desired: &Backends, blocked: &[u16]) {
-        let mut now = BTreeMap::new();
+    /// `AlreadyExists`). F-224: while the same object keeps blocking, the
+    /// Event is re-posted under that name once per `event_refresh` (at most
+    /// one create per blocking object per interval per voter; a conflict
+    /// that cleared is forgotten, so its refresh stops). Best-effort: a
+    /// failed read or Event is logged only.
+    async fn report_conflicts(&mut self, desired: &Backends, blocked: &[u16], now: Instant) {
+        let mut next = BTreeMap::new();
         for &port in blocked {
             let name = kubernetes_port_slice_name(port);
             let get = Box::pin(self.client.get_typed::<EndpointSliceObj>(
@@ -475,45 +524,74 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
                 Err(_) => {
                     // Gone or unreadable: decided again on the next pass.
                     if let Some(prev) = self.conflicts.remove(&name) {
-                        now.insert(name, prev);
+                        next.insert(name, prev);
                     }
                     continue;
                 }
             };
             let uid = slice.metadata.uid;
-            if self.conflicts.get(&name) != Some(&uid) {
-                let manager = slice
-                    .metadata
-                    .labels
-                    .as_ref()
-                    .and_then(|l| l.get("endpointslice.kubernetes.io/managed-by"))
-                    .map_or("<none>", String::as_str);
-                let ips: &[Ipv4Addr] = desired
-                    .groups
-                    .iter()
-                    .find(|g| g.port == port)
-                    .map_or(&[][..], |g| g.ips.as_slice());
-                let message = format!(
-                    "EndpointSlice default/{name} (uid {uid}, managed-by {manager}) is not managed by {EVENT_COMPONENT}: the API servers serving on port {port} {ips:?} are not published in any EndpointSlice until it is deleted"
-                );
+            let refresh = match self.conflicts.remove(&name) {
+                Some(prev) if prev.uid == uid => {
+                    let due = self.event_refresh.is_some_and(|every| {
+                        now.saturating_duration_since(prev.posted_at) >= every
+                    });
+                    if !due {
+                        next.insert(name, prev);
+                        continue;
+                    }
+                    true
+                }
+                _ => false,
+            };
+            let manager = slice
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("endpointslice.kubernetes.io/managed-by"))
+                .map_or("<none>", String::as_str);
+            let ips: &[Ipv4Addr] = desired
+                .groups
+                .iter()
+                .find(|g| g.port == port)
+                .map_or(&[][..], |g| g.ips.as_slice());
+            let message = format!(
+                "EndpointSlice default/{name} (uid {uid}, managed-by {manager}) is not managed by {EVENT_COMPONENT}: the API servers serving on port {port} {ips:?} are not published in any EndpointSlice until it is deleted"
+            );
+            let warn = |reposted: bool| {
                 crate::log::warn(
                     "apiserver-leases",
                     "endpointslice_conflict",
                     format!(
-                        "slice=default/{name} uid={uid} port={port} message={}",
+                        "slice=default/{name} uid={uid} port={port} reposted={reposted} message={}",
                         crate::log::quote_value(&message)
                     ),
                 );
-                Box::pin(self.post_conflict_event(&name, &uid, message)).await;
+            };
+            if !refresh {
+                warn(false);
             }
-            now.insert(name, uid);
+            let created = Box::pin(self.post_conflict_event(&name, &uid, message.clone())).await;
+            if refresh && created {
+                // The previous Event expired (or was deleted) while the
+                // conflict persisted: log it again, once per re-post.
+                warn(true);
+            }
+            next.insert(
+                name,
+                ConflictReport {
+                    uid,
+                    posted_at: now,
+                },
+            );
         }
-        self.conflicts = now;
+        self.conflicts = next;
     }
 
     /// Creates the [`REASON_ENDPOINT_SLICE_CONFLICT`] Warning Event about
-    /// slice `name` / `uid` on `Service/default/kubernetes`.
-    async fn post_conflict_event(&self, name: &str, uid: &str, message: String) {
+    /// slice `name` / `uid` on `Service/default/kubernetes`. Returns whether
+    /// this call created it (`false`: it already existed, or the write failed
+    /// and was logged).
+    async fn post_conflict_event(&self, name: &str, uid: &str, message: String) -> bool {
         let svc_uid = Box::pin(self.client.get_typed::<ServiceObj>(
             &self.ctx,
             NamespaceScope::Namespaced("default".to_owned()),
@@ -553,16 +631,19 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         let ev = Kube::new(ev);
         let opts = CreateOptions::default();
         match Box::pin(self.client.create_typed(&self.ctx, &ev, &opts)).await {
-            Ok(_) => {}
-            Err(e) if e.is_already_exists() => {}
-            Err(e) => crate::log::warn(
-                "apiserver-leases",
-                "event_failed",
-                format!(
-                    "reason={REASON_ENDPOINT_SLICE_CONFLICT} slice=default/{name} error={}",
-                    crate::log::quote_value(&e.to_string())
-                ),
-            ),
+            Ok(_) => true,
+            Err(e) if e.is_already_exists() => false,
+            Err(e) => {
+                crate::log::warn(
+                    "apiserver-leases",
+                    "event_failed",
+                    format!(
+                        "reason={REASON_ENDPOINT_SLICE_CONFLICT} slice=default/{name} error={}",
+                        crate::log::quote_value(&e.to_string())
+                    ),
+                );
+                false
+            }
         }
     }
 
@@ -823,10 +904,22 @@ mod tests {
         last_octet: u8,
         port: u16,
     ) -> ApiserverLeaseReconciler<RaftStore, crate::audit::AuditingLoopback<RaftStore>> {
+        voter_on_ttl(store, last_octet, port, crate::config::DEFAULT_EVENT_TTL)
+    }
+
+    /// [`voter_on`] with `--event-ttl` `event_ttl` (loopback + refresh).
+    fn voter_on_ttl(
+        store: &RaftStore,
+        last_octet: u8,
+        port: u16,
+        event_ttl: Duration,
+    ) -> ApiserverLeaseReconciler<RaftStore, crate::audit::AuditingLoopback<RaftStore>> {
         let audit = Arc::new(crate::audit::AuditSink::new(64, None).unwrap());
         let alloc = voter_config(last_octet).service_alloc_config();
-        let client = crate::server::kubernetes_service_endpoints_loopback(store, alloc, &audit);
+        let client =
+            crate::server::kubernetes_service_endpoints_loopback(store, alloc, &audit, event_ttl);
         ApiserverLeaseReconciler::new(store.clone(), client, ip(last_octet), port)
+            .with_event_ttl(event_ttl)
     }
 
     /// `(port, addresses)` of every `Endpoints/default/kubernetes` subset, in
@@ -1142,6 +1235,139 @@ mod tests {
         }
         assert_eq!(conflict_events(&client).await.len(), 2);
         assert_eq!(slice_groups(&client).await[1].1, 9443, "still untouched");
+    }
+
+    /// One pass at `now`: every voter renews first (so no voter sees another's
+    /// record unchanged), then each reconciles (forced, as every interval).
+    async fn pass_at<C: RkClient>(
+        voters: &mut [ApiserverLeaseReconciler<RaftStore, C>],
+        now: Instant,
+    ) {
+        for v in voters.iter() {
+            v.renew().await.unwrap();
+        }
+        for v in voters.iter_mut() {
+            v.reconcile_once(now, true).await.unwrap();
+        }
+    }
+
+    /// Names of every `EndpointSliceConflict` Event in `default`, sorted.
+    async fn conflict_event_names(client: &Client) -> Vec<String> {
+        let mut names: Vec<String> = conflict_events(client)
+            .await
+            .into_iter()
+            .map(|e| e.metadata.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn conflict_event_refresh_interval_is_half_the_ttl_capped_and_floored() {
+        let s = Duration::from_secs;
+        assert_eq!(conflict_event_refresh_interval(Duration::ZERO), None);
+        assert_eq!(conflict_event_refresh_interval(s(3600)), Some(s(1800)));
+        assert_eq!(conflict_event_refresh_interval(s(24 * 3600)), Some(s(1800)));
+        assert_eq!(conflict_event_refresh_interval(s(900)), Some(s(450)));
+        assert_eq!(conflict_event_refresh_interval(s(120)), Some(s(60)));
+        assert_eq!(
+            conflict_event_refresh_interval(s(5)),
+            Some(MASTER_LEASE_RENEW_INTERVAL)
+        );
+        for ttl in [1, 20, 21, 59, 61, 3599, 7200, u64::from(u32::MAX)] {
+            let every = conflict_event_refresh_interval(s(ttl)).unwrap();
+            assert!(every >= MASTER_LEASE_RENEW_INTERVAL, "{ttl}");
+            assert!(every <= CONFLICT_EVENT_REFRESH_MAX, "{ttl}");
+            assert!(ttl < 20 || every <= s(ttl) / 2, "{ttl}");
+        }
+    }
+
+    /// F-224: while a foreign slice keeps blocking a per-port name, its
+    /// Warning Event is re-posted under the SAME name once the old one
+    /// expired (`--event-ttl`), never before the refresh interval, and no
+    /// longer once the conflict cleared.
+    #[tokio::test]
+    async fn a_persisting_conflict_event_is_reposted_under_the_same_name_after_it_expires() {
+        let (store, client, clock) = cluster().await;
+        let ttl = Duration::from_secs(120);
+        let every = conflict_event_refresh_interval(ttl).unwrap();
+        create_lookalike_slice(&client, "kubernetes-7443", "admin-tool").await;
+        let mut voters =
+            [(11, 6443), (12, 6443), (13, 7443)].map(|(o, p)| voter_on_ttl(&store, o, p, ttl));
+        let t0 = Instant::now();
+        pass_at(&mut voters, t0).await;
+        let first = conflict_event_names(&client).await;
+        assert_eq!(first.len(), 1, "{first:?}");
+
+        // The Event ages out of its storage TTL; the conflict persists.
+        clock.advance(ttl + Duration::from_secs(1));
+        for v in &voters {
+            v.renew().await.unwrap();
+        }
+        store.wake_ttl_sweep();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !conflict_event_names(&client).await.is_empty() {
+            assert!(Instant::now() < deadline, "Event never expired");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Not before the refresh interval (no per-pass write storm).
+        pass_at(&mut voters, t0 + every - Duration::from_secs(1)).await;
+        assert_eq!(conflict_event_names(&client).await, Vec::<String>::new());
+        pass_at(&mut voters, t0 + every).await;
+        assert_eq!(
+            conflict_event_names(&client).await,
+            first,
+            "the persisting conflict's Event was not re-posted under the same name"
+        );
+        let ev = conflict_events(&client).await.remove(0);
+        assert_eq!(ev.type_, "Warning");
+        assert!(
+            ev.message.contains("default/kubernetes-7443"),
+            "{}",
+            ev.message
+        );
+
+        // The conflict clears: the per-port slice becomes ours, and the
+        // refresh stops (a deleted Event stays gone).
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = || NamespaceScope::Namespaced("default".to_owned());
+        let get = GetOptions::default();
+        let blocker = client.get_typed::<EndpointSliceObj>(&ctx, ns(), "kubernetes-7443", &get);
+        let blocker = blocker.await.unwrap().0.metadata;
+        let opts = crate::bootstrap::observed_delete_preconditions(&blocker);
+        let del = client.delete_typed::<EndpointSliceObj>(&ctx, ns(), "kubernetes-7443", &opts);
+        del.await.unwrap();
+        pass_at(&mut voters, t0 + every + Duration::from_secs(1)).await;
+        let groups = slice_groups(&client).await;
+        assert_eq!(groups[1], ("kubernetes-7443".to_owned(), 7443, ips(&[13])));
+        let opts = rk_client_api::DeleteOptions::default();
+        let del = client.delete_typed::<Kube<Event>>(&ctx, ns(), &first[0], &opts);
+        del.await.unwrap();
+        for k in 2..5 {
+            pass_at(&mut voters, t0 + every * k).await;
+        }
+        assert_eq!(conflict_event_names(&client).await, Vec::<String>::new());
+    }
+
+    /// F-224: with `--event-ttl 0` Events never expire, so the conflict
+    /// Event is posted once and never refreshed.
+    #[tokio::test]
+    async fn a_conflict_event_without_an_event_ttl_is_posted_once() {
+        let (store, client, _clock) = cluster().await;
+        create_lookalike_slice(&client, "kubernetes-7443", "admin-tool").await;
+        let mut voters =
+            [(11, 6443), (13, 7443)].map(|(o, p)| voter_on_ttl(&store, o, p, Duration::ZERO));
+        let t0 = Instant::now();
+        pass_at(&mut voters, t0).await;
+        let first = conflict_event_names(&client).await;
+        assert_eq!(first.len(), 1, "{first:?}");
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = NamespaceScope::Namespaced("default".to_owned());
+        let opts = rk_client_api::DeleteOptions::default();
+        let del = client.delete_typed::<Kube<Event>>(&ctx, ns, &first[0], &opts);
+        del.await.unwrap();
+        pass_at(&mut voters, t0 + Duration::from_secs(10 * 24 * 3600)).await;
+        assert_eq!(conflict_event_names(&client).await, Vec::<String>::new());
     }
 
     #[test]
