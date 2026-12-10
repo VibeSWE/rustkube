@@ -41,6 +41,10 @@ use rk_cni::overlay::{
 use crate::config::Ipv4Cidr;
 use crate::node_network::HostRoute;
 
+mod kernel;
+
+pub use kernel::*;
+
 /// Default overlay device name.
 pub const DEFAULT_DEVICE: &str = "rk.vxlan";
 /// Default VNI (Flannel's).
