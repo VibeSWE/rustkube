@@ -1,18 +1,18 @@
-# Branch-only (never lands) verify for the gap-worker-E F-258 handoff head 01f421cd (508a8500 + doc-only residual note): scripts/verify-crate.sh
+# Branch-only (never lands) verify for the gap-worker-E F-261 (rc9 Astra RC9-03) head 09ef9521 on tip b757c8fe plus the nextest-only DO-NOT-LAND control 29b2947e: scripts/verify-crate.sh
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r44 verify
+name: gapE r45 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r44
+      - t3/gapE-gha-verify-r45
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r44-verify-${{ github.ref }}
+  group: gapE-r45-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,7 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f258-head2", sha: 01f421cdd2aae96b1ba248c819ebe8ed382bc07e, crates: "rustkube-server-single" }
+          - { id: "f261-head", sha: 09ef9521aed7cd872994cd5f3f6567f15c19154c, crates: "rustkube" }
+          - { id: "ctl", sha: 29b2947e795680ba7c4edea6d95bd05ff30d4a8a, crates: "rustkube", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
