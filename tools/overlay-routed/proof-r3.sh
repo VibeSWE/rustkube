@@ -37,8 +37,10 @@ IMG_AG=registry.k8s.io/e2e-test-images/agnhost:2.52
 V=$NET.1.11
 TOKEN="ovrrr3.$(openssl rand -hex 8)"   # id: exactly 6 [a-z0-9]
 FAILS=0
-on() { local n=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "$n" "$@"; }
-k() { "$KIT/kubectl" --kubeconfig "$KIT/admin.kubeconfig" --request-timeout=20s "$@"; }
+# Hard bounds (the F-209 control once hung a kubectl call until the job timeout): 200 s per ssh command
+# (the refusal step's agent runs up to 150 s), 60 s per kubectl call (`k wait` passes its own).
+on() { local n=$1; shift; timeout 200 ssh -o BatchMode=yes -o ConnectTimeout=10 "$n" "$@"; }
+k() { local t=60; [ "${1:-}" = wait ] && t=330; timeout "$t" "$KIT/kubectl" --kubeconfig "$KIT/admin.kubeconfig" --request-timeout=20s "$@"; }
 step() { echo; echo "=== $(date -u +%T) $*"; }
 check() { local n=$1 r=$2; shift 2; echo "CHECK $n $r $*" | tee -a "$REPORT"; [ "$r" = PASS ] || FAILS=$((FAILS + 1)); }
 pass_if() { local n=$1 d=$2; shift 2; if "$@"; then check "$n" PASS "$d"; else check "$n" FAIL "$d"; fi; }
