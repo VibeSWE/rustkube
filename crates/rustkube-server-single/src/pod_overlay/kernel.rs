@@ -37,18 +37,22 @@ pub fn probe_port_clash(settings: &VxlanSettings) -> Result<(), String> {
 /// # Errors
 /// [`crate::ServerError`] (`Config`) with the clash and its fix.
 pub fn check_startup_port(cfg: &ServerConfig) -> Result<(), crate::ServerError> {
-    let runs_vxlan = cfg.pod_overlay.backend == PodNetworkBackend::Vxlan
-        && cfg.agent_join.is_some()
-        && !cfg.disable_agent
-        && matches!(
-            crate::default_cni::plan(cfg),
-            crate::default_cni::Plan::Write(_)
-        );
-    if !runs_vxlan {
+    if !startup_port_check_due(cfg, &crate::default_cni::plan(cfg)) {
         return Ok(());
     }
     probe_port_clash(&cfg.pod_overlay.vxlan)
         .map_err(|e| crate::ServerError::new(crate::ErrorKind::Config, e))
+}
+
+/// D 6/7 (b): whether [`check_startup_port`] probes, given the server's
+/// default CNI `plan`: only an embedded node (agent join, not
+/// `--disable-agent`) that writes the default network with `vxlan`.
+#[must_use]
+pub fn startup_port_check_due(cfg: &ServerConfig, plan: &crate::default_cni::Plan) -> bool {
+    cfg.pod_overlay.backend == PodNetworkBackend::Vxlan
+        && cfg.agent_join.is_some()
+        && !cfg.disable_agent
+        && matches!(plan, crate::default_cni::Plan::Write(_))
 }
 
 /// `net.ipv4.conf.<device>.rp_filter` path.
