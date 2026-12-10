@@ -27,7 +27,7 @@ use rk_proxy_nft::wire::{
 };
 use rk_proxy_nft::{
     FakeNftBackend, FakeTableState, NF_ACCEPT, NF_DROP, NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6,
-    NftError, NftErrorKind, NftExpr, SetElemData,
+    NftBackend, NftError, NftErrorKind, NftExpr, SetElemData,
 };
 
 // ---------------------------------------------------------------- interpreter
@@ -545,6 +545,147 @@ fn repeated_oversized_cutovers_leave_no_generation_behind() {
     assert_kernel_matches_plan(ap.backend(), &small);
 }
 
+/// `plan` with `n` more cluster pod IPs in its fail-closed known set.
+fn with_extra_ips(plan: &Ruleset, n: u32) -> Ruleset {
+    let mut big = plan.clone();
+    big.known_ips
+        .extend((0..n).map(|i| IpAddr::from(std::net::Ipv4Addr::from(0x0a80_0000 + i))));
+    big.known_ips.sort();
+    big.known_ips.dedup();
+    big
+}
+
+/// The cutover of `plan` as generation `generation`: (pinned, unpinned)
+/// wire lengths.
+fn cutover_lens(plan: &Ruleset, generation: u64) -> (usize, usize) {
+    let mut cut = rk_proxy_nft::NftTransaction::new();
+    for op in rk_netpol_nft::render::render(plan, generation).cutover {
+        cut.push(op);
+    }
+    (
+        cut.encode(Some(7)).unwrap().wire.len(),
+        cut.encode(None).unwrap().wire.len(),
+    )
+}
+
+/// F-246 (rc7 Astra RC7-05): the cutover is sized exactly as it is sent,
+/// pinned to a generation (an 8-byte `NFNL_BATCH_GENID` more than an
+/// unpinned encoding). At the boundary, one byte over the datagram limit
+/// pinned but within it unpinned, the sync fails as the retryable
+/// `EMSGSIZE` before preparing anything, never as the backend's permanent
+/// `InvalidInput`; a smaller ruleset then programs normally.
+#[test]
+fn cutover_one_byte_over_the_limit_pinned_is_retryable() {
+    let deny = plan_for(0, &default_deny_x());
+    let big = with_extra_ips(&deny, 200);
+    // `deny` is generation 1 on a fresh table, so `big` is generation 2.
+    let (pinned, unpinned) = cutover_lens(&big, 2);
+    assert_eq!(pinned, unpinned + 8, "the pin is one 8-byte attribute");
+    let mut ap = NetpolApplier::new(
+        FakeNftBackend::new().with_max_datagram_bytes(pinned - 1),
+        marker(),
+    )
+    .unwrap();
+    assert_eq!(ap.sync(&deny).unwrap().generation, 1);
+    let live = generation_objects(ap.backend());
+    let enforcing = enforced(ap.backend());
+    let e = ap.sync(&big).unwrap_err();
+    assert!(
+        rk_netpol_nft::is_cutover_too_large(&e) && !e.is_permanent(),
+        "a cutover over the limit as sent (pinned) must be the retryable EMSGSIZE: {e}"
+    );
+    assert_eq!(generation_objects(ap.backend()), live, "nothing prepared");
+    assert_eq!(enforced(ap.backend()), enforcing);
+    let open = plan_for(0, &[]);
+    assert!(!ap.sync(&open).unwrap().unchanged);
+    assert_kernel_matches_plan(ap.backend(), &open);
+}
+
+/// A backend whose datagram limit shrinks to `shrink_to` at its next
+/// pinned send (as a reopened socket re-derives it), after the applier sized
+/// its batches against the old limit; `inner` enforces the small one.
+struct ShrinkingLimit {
+    inner: FakeNftBackend,
+    reported: std::sync::atomic::AtomicUsize,
+    shrink_to: std::sync::atomic::AtomicUsize,
+}
+
+impl NftBackend for ShrinkingLimit {
+    fn apply_transaction(
+        &self,
+        txn: &rk_proxy_nft::NftTransaction,
+    ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+        self.inner.apply_transaction(txn)
+    }
+    fn get_genid(&self) -> Result<u32, NftError> {
+        self.inner.get_genid()
+    }
+    fn list_table_objects(&self, table: &str) -> Result<rk_proxy_nft::TableInventory, NftError> {
+        self.inner.list_table_objects(table)
+    }
+    fn probe_table_owner(&self, table: &str) -> Result<rk_proxy_nft::TableOwnerProbe, NftError> {
+        self.inner.probe_table_owner(table)
+    }
+    fn apply_transaction_at_genid(
+        &self,
+        txn: &rk_proxy_nft::NftTransaction,
+        genid: u32,
+    ) -> Result<rk_proxy_nft::CommitStats, NftError> {
+        use std::sync::atomic::Ordering;
+        let to = self.shrink_to.swap(0, Ordering::SeqCst);
+        if to != 0 {
+            self.reported.store(to, Ordering::SeqCst);
+        }
+        self.inner.apply_transaction_at_genid(txn, genid)
+    }
+    fn max_datagram_bytes(&self) -> usize {
+        self.reported.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// F-246: a batch the backend refuses as over its datagram limit
+/// (`InvalidInput`, permanent at the backend) because the limit shrank after
+/// the applier sized it is the retryable `EMSGSIZE`, so the controller
+/// retries instead of exiting, and a smaller ruleset then programs.
+#[test]
+fn batch_over_a_limit_that_shrank_after_sizing_is_retryable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let deny = plan_for(0, &default_deny_x());
+    let big = with_extra_ips(&deny, 400);
+    let small = 4096;
+    let (pinned, _) = cutover_lens(&big, 2);
+    assert!(
+        pinned > small,
+        "the big cutover needs more than {small} bytes"
+    );
+    let backend = ShrinkingLimit {
+        inner: FakeNftBackend::new().with_max_datagram_bytes(small),
+        reported: AtomicUsize::new(small),
+        shrink_to: AtomicUsize::new(0),
+    };
+    let mut ap = NetpolApplier::new(backend, marker()).unwrap();
+    ap.sync(&deny).unwrap();
+    let live = generation_objects(&ap.backend().inner);
+    // Sized against a large limit; the socket is reopened (small limit)
+    // before the first send.
+    ap.backend().reported.store(1 << 18, Ordering::SeqCst);
+    ap.backend().shrink_to.store(small, Ordering::SeqCst);
+    let e = ap.sync(&big).unwrap_err();
+    assert!(
+        rk_netpol_nft::is_cutover_too_large(&e) && !e.is_permanent(),
+        "a batch refused as over a shrunk limit must be the retryable EMSGSIZE: {e}"
+    );
+    assert_eq!(
+        generation_objects(&ap.backend().inner),
+        live,
+        "the failed generation is discarded"
+    );
+    assert_kernel_matches_plan(&ap.backend().inner, &deny);
+    let open = plan_for(0, &[]);
+    ap.sync(&open).unwrap();
+    assert_kernel_matches_plan(&ap.backend().inner, &open);
+}
+
 /// Prepare batches of a resync of `plan` on `fake` (`None` when it does not
 /// program there).
 fn prepare_batches(plan: &Ruleset, fake: FakeNftBackend) -> Option<usize> {
@@ -872,4 +1013,66 @@ fn real_kernel_accepts_every_generation() {
     );
     assert!(NetpolApplier::remove_table(&open()).unwrap());
     assert!(nft_list().is_none());
+}
+
+/// `plan` with `v4` more IPv4 and `v6` more IPv6 cluster pod IPs.
+fn with_extra_ips_v4_v6(plan: &Ruleset, v4: u32, v6: u32) -> Ruleset {
+    let mut big = with_extra_ips(plan, v4);
+    big.known_ips.extend((0..v6).map(|i| {
+        IpAddr::from(std::net::Ipv6Addr::from(
+            0xfd00_0000_0000_0000_0000_0000_0000_0000_u128 + u128::from(i),
+        ))
+    }));
+    big.known_ips.sort();
+    big.known_ips.dedup();
+    big
+}
+
+/// F-246 on the real backend: a ruleset whose cutover, as generation
+/// `generation`, is 1..=8 bytes over `max` pinned (so within it unpinned).
+fn boundary_ruleset(plan: &Ruleset, generation: u64, max: usize) -> Ruleset {
+    (0..16u32)
+        .find_map(|v6| {
+            let over =
+                |v4: u32| cutover_lens(&with_extra_ips_v4_v6(plan, v4, v6), generation).0 > max;
+            let (mut lo, mut hi) = (0u32, 1u32 << 16);
+            if !over(hi) {
+                return None;
+            }
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                if over(mid) { hi = mid } else { lo = mid }
+            }
+            let rs = with_extra_ips_v4_v6(plan, hi, v6);
+            let (pinned, unpinned) = cutover_lens(&rs, generation);
+            (pinned > max && unpinned <= max).then_some(rs)
+        })
+        .expect("a ruleset at the pinned-size boundary")
+}
+
+/// F-246 (rc7 Astra RC7-05) against the real netlink backend and kernel: at
+/// the boundary (over the socket's datagram limit only once pinned) the sync
+/// fails as the retryable `EMSGSIZE`, not the backend's permanent
+/// `InvalidInput`, and a smaller ruleset then programs. Run like
+/// [`real_kernel_accepts_every_generation`]: `sudo unshare -n <suite exe>
+/// --ignored --exact real_kernel_cutover_at_the_pinned_size_boundary_is_retryable`.
+#[test]
+#[ignore = "needs CAP_NET_ADMIN in a private network namespace (sudo unshare -n)"]
+fn real_kernel_cutover_at_the_pinned_size_boundary_is_retryable() {
+    use rk_proxy_nft::NetlinkNftBackend;
+    let backend = NetlinkNftBackend::open().unwrap_or_else(|e| panic!("netlink: {e}"));
+    let max = backend.max_datagram_bytes();
+    let mut ap = NetpolApplier::new(backend, marker()).unwrap();
+    let deny = plan_for(0, &default_deny_x());
+    let generation = ap.sync(&deny).unwrap().generation;
+    let big = boundary_ruleset(&deny, generation + 1, max);
+    let e = ap.sync(&big).unwrap_err();
+    assert!(
+        rk_netpol_nft::is_cutover_too_large(&e) && !e.is_permanent(),
+        "the real backend: a cutover over the limit as sent (pinned) must be the retryable \
+         EMSGSIZE: {e}"
+    );
+    let open = plan_for(0, &[]);
+    assert!(!ap.sync(&open).unwrap().unchanged);
+    assert!(NetpolApplier::remove_table(ap.backend()).unwrap());
 }
