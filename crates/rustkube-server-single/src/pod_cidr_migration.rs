@@ -52,6 +52,8 @@ pub const MIGRATION_TAINT_KEY: &str = "rustkube.io/pod-cidr-migration";
 pub const MAX_NAMED_DAEMONSETS: usize = 5;
 /// Node label the exclusion matches (upstream well-known label).
 pub const HOSTNAME_LABEL: &str = "kubernetes.io/hostname";
+/// F-223b negative control: the new constant only, old logic.
+pub const HOSTNAME_PLACEHOLDER: &str = "<hostname-label-value>";
 const AFFINITY: &str = "/spec/template/spec/affinity";
 const REQUIRED: &str =
     "/spec/template/spec/affinity/nodeAffinity/requiredDuringSchedulingIgnoredDuringExecution";
