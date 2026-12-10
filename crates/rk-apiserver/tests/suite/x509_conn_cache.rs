@@ -187,3 +187,62 @@ fn bearer_path_unchanged_and_failed_certs_never_memoized() {
         );
     }
 }
+
+/// RC7-13 (F-254): with concurrent requests on ONE connection (HTTP/2
+/// streams), every request is counted exactly once and as what it was:
+/// `rustkube_x509_conn_cache_misses_total` grows by exactly the chain
+/// verifications the connection ran and the hits by the rest, although
+/// another stream's verification moves the connection-wide count while
+/// this stream is served from the memo. Two streams presenting different
+/// valid chains keep replacing each other's memo, so each one's
+/// verifications run while the other is being served hits.
+#[test]
+fn concurrent_streams_count_x509_memo_hits_and_misses_exactly() {
+    let f = Arc::new(fixture());
+    let (alice, bob) = (leaf(&f.ca, "alice"), leaf(&f.ca, "bob"));
+    let conn = Arc::new(ConnPeer::new(vec![alice.cert_der.clone()]));
+    let m = rk_metrics::global().rustkube();
+    let (hits0, misses0) = (m.x509_conn_cache_hits.get(), m.x509_conn_cache_misses.get());
+
+    const VERIFICATIONS: u64 = 400;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let streams: Vec<_> = [alice.cert_der, bob.cert_der]
+        .into_iter()
+        .map(|der| {
+            let (f, conn, stop) = (Arc::clone(&f), Arc::clone(&conn), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                let chain: [&[u8]; 1] = [&der];
+                let mut calls = 0_u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    auth(&f.authn, Some(&conn), &chain, None).expect("valid chain");
+                    calls += 1;
+                }
+                calls
+            })
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while conn.x509_cache().full_verifications() < VERIFICATIONS
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let calls: u64 = streams.into_iter().map(|t| t.join().unwrap()).sum();
+    let verified = conn.x509_cache().full_verifications();
+    let (hits, misses) = (
+        m.x509_conn_cache_hits.get() - hits0,
+        m.x509_conn_cache_misses.get() - misses0,
+    );
+    assert!(
+        verified >= 2 && hits > 0,
+        "precondition: both streams verified and were served from the memo \
+         (verified {verified}, hits {hits}, calls {calls})"
+    );
+    assert_eq!(hits + misses, calls, "every request counted exactly once");
+    assert_eq!(
+        misses, verified,
+        "misses must be exactly the chain verifications run (hits misread as \
+         misses under concurrency): hits {hits}, calls {calls}"
+    );
+}
