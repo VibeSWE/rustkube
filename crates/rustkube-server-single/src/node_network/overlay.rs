@@ -226,6 +226,7 @@ pub(super) fn record_device(
 ) -> Option<Onlink> {
     out.errors.extend(dev.errors);
     out.device_refused = dev.foreign.map(|m| (device.to_owned(), m));
+    out.device_plan_refused = dev.refused;
     out.overlay_failed = dev.index.is_none();
     if dev.created {
         out.changed += 1;
@@ -312,7 +313,9 @@ pub(super) fn moved_flow(
 
 /// F-237: deletes the conntrack entries of [`moved_flow`] (blocking
 /// netlink), so their next packet is NATed afresh on the new path: a TCP
-/// connection carries on (picked up mid-stream), or its client reconnects.
+/// connection carries on (picked up mid-stream) or is reset (behind the
+/// `kubernetes` Service VIP it may be DNATed to another API server, which
+/// answers with a RST), and its client reconnects.
 /// Never fatal for the pass: a failure (no `nf_conntrack_netlink`...) is a
 /// warning and those flows wait for their conntrack timeout.
 fn evict_moved_flows(own: Ipv4Cidr, moved: &[Ipv4Addr]) {
