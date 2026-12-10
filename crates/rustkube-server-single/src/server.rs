@@ -1714,6 +1714,7 @@ where
                 }
             };
             addons.report_netpol_degraded(&config.node_name, kubelet.health());
+            addons.hold_pod_network_until_netpol_verified(&config.node_name, kubelet.health());
             let kubelet_start_res = tokio::select! {
                 () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
                 res = Box::pin(kubelet.start()) => res,
@@ -3562,6 +3563,7 @@ where
         return (tasks, addons);
     };
     addons.report_netpol_degraded(&config.node_name, kubelet.health());
+    addons.hold_pod_network_until_netpol_verified(&config.node_name, kubelet.health());
     let mut backoff = DEGRADED_RETRY_INITIAL;
     let mut logged_kubelet_err = false;
     loop {

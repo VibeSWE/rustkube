@@ -422,3 +422,43 @@ async fn corrupt_or_missing_host_network_sidecar_starts_cleanly_and_skips_cni_de
         h.kubelet.shutdown().await;
     }
 }
+
+/// F-208: while native NetworkPolicy enforcement is unverified the node
+/// holds new pod networks: no CNI `ADD` (a `NetworkNotReady` event, the pod
+/// stays pending), `hostNetwork` pods are unaffected; releasing the hold
+/// lets the pod start.
+#[tokio::test(start_paused = true)]
+async fn a_held_pod_network_runs_no_cni_add_until_released() {
+    let h = Harness::start().await;
+    h.kubelet.health().set_pod_network_held(true);
+    let mut hostnet = pod("held-hostnet", vec![container("app")]);
+    hostnet.spec.host_network = true;
+    h.create_pod(&hostnet);
+    h.create_pod(&pod("held", vec![container("app")]));
+    wait_until("hostNetwork pod running", Duration::from_secs(10), || {
+        h.pod("held-hostnet")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    wait_until("NetworkNotReady event", Duration::from_secs(10), || {
+        h.has_event(
+            "NetworkNotReady",
+            "NetworkPolicy enforcement is not verified",
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(h.net.setups().is_empty(), "no CNI ADD while held");
+    assert_ne!(
+        h.pod("held").map(|p| p.status.phase),
+        Some("Running".to_owned())
+    );
+
+    h.kubelet.health().set_pod_network_held(false);
+    wait_until("released pod running", Duration::from_secs(600), || {
+        h.pod("held").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    assert_eq!(h.net.setups().len(), 1);
+    h.kubelet.shutdown().await;
+}
