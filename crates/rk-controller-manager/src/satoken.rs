@@ -102,16 +102,19 @@ pub fn needs_update(s: &Secret, root_ca: &[u8]) -> bool {
 }
 
 /// What a deleted token Secret named (upstream's secret queue key carries
-/// the Secret's UID and its `saName` / `saUID`).
+/// the Secret's UID, here the [`DeletedTokens`] key, and its `saName` /
+/// `saUID`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DeletedToken {
-    secret_uid: String,
     sa_name: String,
     sa_uid: String,
 }
 
-/// Deleted token Secrets awaiting reference removal, by `(namespace, name)`.
-type DeletedTokens = Arc<Mutex<BTreeMap<(String, String), DeletedToken>>>;
+/// Deleted token Secrets awaiting reference removal, by `(namespace, name)`
+/// and then by the deleted Secret's UID: each lifetime of a reused name is
+/// its own tombstone (upstream's queue key carries the UID), retired only
+/// once ITS cleanup succeeded (F-253).
+type DeletedTokens = Arc<Mutex<BTreeMap<(String, String), BTreeMap<String, DeletedToken>>>>;
 
 /// Populates legacy ServiceAccount token Secrets.
 pub struct ServiceAccountTokenController<C, S> {
@@ -176,10 +179,11 @@ where
                 deleted
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
+                    .entry((ns.clone(), name.clone()))
+                    .or_default()
                     .insert(
-                        (ns.clone(), name.clone()),
+                        s.metadata.uid.clone(),
                         DeletedToken {
-                            secret_uid: s.metadata.uid.clone(),
                             sa_name: annotation(s, SA_NAME_ANNOTATION).to_owned(),
                             sa_uid: annotation(s, SA_UID_ANNOTATION).to_owned(),
                         },
@@ -239,26 +243,35 @@ where
             .deleted
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(ns.to_owned(), name.to_owned()));
+            .remove(&(ns.to_owned(), name.to_owned()))
+            .unwrap_or_default();
         let cached = self.secrets.get(ns, name);
-        if let Some(gone) = gone {
+        let mut retry: Option<Result<ReconcileAction, ControllerError>> = None;
+        for (uid, tomb) in gone {
             // Upstream `getSecret(.., uid)`: a Secret recreated under the
             // name since is another Secret; the deleted one's reference goes.
-            if cached
-                .as_ref()
-                .is_none_or(|c| c.metadata.uid != gone.secret_uid)
-            {
-                let action = self.remove_secret_reference(ns, name, &gone).await;
-                if !matches!(action, Ok(ReconcileAction::Done)) {
-                    // Retried: keep what the deleted Secret named.
-                    self.deleted
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .entry((ns.to_owned(), name.to_owned()))
-                        .or_insert(gone);
-                    return action;
-                }
+            if cached.as_ref().is_some_and(|c| c.metadata.uid == uid) {
+                continue;
             }
+            let action = self.remove_secret_reference(ns, name, &tomb).await;
+            if matches!(action, Ok(ReconcileAction::Done)) {
+                continue;
+            }
+            // Retried: keep THIS deleted Secret's tombstone (a newer
+            // deletion under the name never replaces it).
+            self.deleted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry((ns.to_owned(), name.to_owned()))
+                .or_default()
+                .entry(uid)
+                .or_insert(tomb);
+            if !matches!(retry, Some(Err(_))) {
+                retry = Some(action);
+            }
+        }
+        if let Some(action) = retry {
+            return action;
         }
         let Some(cached) = cached else {
             return Ok(ReconcileAction::Done);
