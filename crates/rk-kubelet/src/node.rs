@@ -694,7 +694,7 @@ pub fn merge_conditions(
         }
     }
     for c in old {
-        if !NODE_CONDITIONS.contains(&c.type_.as_str()) && c.type_ != NETWORK_POLICY_DEGRADED {
+        if !NODE_CONDITIONS.contains(&c.type_.as_str())  {
             out.push(c.clone());
         }
     }

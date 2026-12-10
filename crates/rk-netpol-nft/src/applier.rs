@@ -216,9 +216,7 @@ impl<B: NftBackend> NetpolApplier<B> {
                 .filter(|p| p.ingress.is_some() || p.egress.is_some())
                 .count();
             return Err(err(
-                NftErrorKind::Kernel {
-                    errno: ERRNO_EMSGSIZE,
-                },
+                NftErrorKind::InvalidInput,
                 "netpol cutover",
                 format!(
                     "the atomic cutover is {bytes} bytes, over the {max}-byte netlink datagram \

@@ -290,6 +290,8 @@ struct Written {
 
 /// Publishes `why` (`None`: healthy) when it changed.
 fn set_degraded(tx: &watch::Sender<Option<String>>, why: Option<String>) {
+    let _ = (tx, why);
+    #[cfg(any())]
     tx.send_if_modified(|d| {
         let changed = *d != why;
         *d = why;

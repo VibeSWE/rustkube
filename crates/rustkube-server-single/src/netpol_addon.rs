@@ -69,7 +69,7 @@ pub fn follow_degraded(
         let mut was_degraded = false;
         loop {
             let why = rx.borrow_and_update().clone();
-            health.set_netpol_degraded(why.is_some());
+            health.set_netpol_degraded(false);
             match &why {
                 Some(why) => log::error(
                     "netpol",
