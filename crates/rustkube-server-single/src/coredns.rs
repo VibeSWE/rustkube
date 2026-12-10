@@ -1051,8 +1051,10 @@ mod tests {
         );
     }
 
+    /// The zones a Corefile serves, explicit or (F-164 r2) inherited from
+    /// the server block.
     #[test]
-    fn served_zones_and_the_dns_values_workers_are_told() {
+    fn served_corefile_zones() {
         fn some(z: &[&str]) -> Option<Vec<String>> {
             Some(z.iter().map(|z| (*z).to_owned()).collect())
         }
@@ -1112,7 +1114,12 @@ mod tests {
             some(&["svc.rk.test"]),
             "an explicit zone the block never receives is not served"
         );
+    }
 
+    /// F-164 (r2): each DNS value workers are told is one the add-on
+    /// confirms, else the one it serves, else the last published one.
+    #[test]
+    fn dns_values_workers_are_told() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         let want = (ip("10.96.0.53"), "rk.test");
         let last = Some((ip("10.96.0.10"), "cluster.local"));
