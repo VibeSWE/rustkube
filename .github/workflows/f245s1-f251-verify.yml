@@ -1,0 +1,102 @@
+# Branch-only verify runner for F-245 slice 1 (agent first sync) and F-251 (exact legacy-token stamp):
+# scripts/verify-crate.sh (fmt, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
+# listed SHA, plus negative controls (a DO-NOT-LAND SHA whose named tests must FAIL). Non-landing: lives only
+# on its own t3/* branch and runs on pushes to exactly that branch. ubuntu-24.04 (F-177).
+name: F-245 s1 + F-251 verify
+
+on:
+  push:
+    branches:
+      - t3/f245s1-f251-gha-verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f245s1-f251-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: verify ${{ matrix.id }} @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: "f245s1", sha: 37828ed9b93781b29c6772aa6c99b98c9d68888e, crates: "rk-kubelet rustkube", jobs: "4" }
+          - { id: "f251-apiserver", sha: dd31d76db4689ffc80e6fc755076f4d87f991255, crates: "rk-apiserver", jobs: "2" }
+          - { id: "f251-server", sha: dd31d76db4689ffc80e6fc755076f4d87f991255, crates: "rustkube-server-single", jobs: "2" }
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+          df -h /; nproc; free -g
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh
+        env:
+          CRATES: ${{ matrix.crates }}
+          CARGO_BUILD_JOBS: ${{ matrix.jobs }}
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          # shellcheck disable=SC2086
+          ./scripts/verify-crate.sh $CRATES
+
+  negative-control:
+    name: negative control ${{ matrix.id }} @ ${{ matrix.sha }} (tests must FAIL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: "f245s1", sha: 802eb2f1190a25772926578b4bdf4b0d4e36aa90, pkgs: "rustkube", filter: "test(a_dual_stack_node_holds_pod_networks_until_its_second_family_is_gated) | test(the_gate_hold_follows_what_the_node_allocates)", want: "2" }
+          - { id: "f251", sha: 295a6937c8ff770e528ceb6f1416f47902c7285a, pkgs: "rk-apiserver", filter: "test(legacy_stamp_is_abandoned_when_admission_changes_the_secret) | test(a_mutating_webhook_cannot_ride_the_legacy_token_stamp)", want: "2" }
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Named tests fail without the fix
+        env:
+          FILTER: ${{ matrix.filter }}
+          PKGS: ${{ matrix.pkgs }}
+          WANT: ${{ matrix.want }}
+          CARGO_BUILD_JOBS: "2"
+          CARGO_TERM_COLOR: never
+        run: |
+          set +e
+          git log --oneline -1
+          # shellcheck disable=SC2046
+          cargo nextest run --locked $(printf -- '-p %s ' $PKGS) --no-fail-fast -E "$FILTER" 2>&1 | tee nc.raw
+          rc=${PIPESTATUS[0]}
+          sed 's/\x1b\[[0-9;]*m//g' nc.raw > nc.log
+          grep -E '^\s+(PASS|FAIL) \[' nc.log
+          grep -E 'panicked at|^\s+(left|right):|assertion' nc.log | head -40
+          ran=$(grep -cE '^\s+(PASS|FAIL) \[' nc.log); failed=$(grep -cE '^\s+FAIL \[' nc.log)
+          echo "ran=$ran failed=$failed rc=$rc want=$WANT"
+          [ "$ran" = "$WANT" ] && [ "$failed" = "$ran" ] && { echo "NEGATIVE CONTROL OK: every named test fails without the fix"; exit 0; }
+          echo "NEGATIVE CONTROL BROKEN"; exit 1
