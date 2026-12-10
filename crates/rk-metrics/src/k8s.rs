@@ -1022,9 +1022,20 @@ impl LabelEnum for Subsystem {
     }
 }
 
+/// Maximum distinct `apiserver_request_total` label tuples (F-196).
+///
+/// Upstream has no cap. A long-running server serving many resources, verbs and
+/// codes (CRD churn, conformance) passed the old 512 and then silently dropped
+/// every new tuple. The cap stays as the cardinality-bomb guard; the slot table
+/// (16 B per slot) is allocated on the first request, entries on first use.
+pub const APISERVER_REQUEST_SERIES_CAP: usize = 8192;
+/// Maximum distinct `apiserver_request_duration_seconds` label tuples (no `code`
+/// label, so fewer than [`APISERVER_REQUEST_SERIES_CAP`]); F-196.
+pub const APISERVER_DURATION_SERIES_CAP: usize = 4096;
+
 /// Default maximum distinct label series for bounded open-domain tables.
-const DEFAULT_APISERVER_REQUEST_SERIES: usize = 512;
-const DEFAULT_APISERVER_DURATION_SERIES: usize = 256;
+const DEFAULT_APISERVER_REQUEST_SERIES: usize = APISERVER_REQUEST_SERIES_CAP;
+const DEFAULT_APISERVER_DURATION_SERIES: usize = APISERVER_DURATION_SERIES_CAP;
 const DEFAULT_ETCD_DURATION_SERIES: usize = 256;
 const DEFAULT_SCHEDULER_SERIES: usize = 64;
 const DEFAULT_RESOURCE_SERIES: usize = 128;

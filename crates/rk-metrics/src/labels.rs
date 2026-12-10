@@ -9,7 +9,7 @@
 //!   series cap so arbitrary resource or queue names can never OOM the control plane.
 
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::borrow::Cow;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -234,6 +234,21 @@ struct LabeledEntry<T, const K: usize> {
     metric: T,
 }
 
+/// Process-wide callback for a [`LabeledTable`] that reaches its series cap.
+type SeriesCapHook = fn(label_names: &[&'static str], capacity: usize);
+
+static SERIES_CAP_HOOK: OnceLock<SeriesCapHook> = OnceLock::new();
+
+/// Installs the process-wide hook run ONCE per [`LabeledTable`] the first time it
+/// drops a new label tuple because it holds `capacity` series (F-196). This crate
+/// has no logger: the binary installs a hook that logs a warning, so a long-running
+/// server says when it stops recording new series instead of only counting the
+/// drops in `rustkube_metrics_cardinality_dropped_total`. Returns `false` if a hook
+/// was already installed (the first one stays).
+pub fn set_series_cap_hook(hook: SeriesCapHook) -> bool {
+    SERIES_CAP_HOOK.set(hook).is_ok()
+}
+
 type SlotSlice<T, const K: usize> = Box<[OnceLock<Box<LabeledEntry<T, K>>>]>;
 
 /// Direct-mapped lookup-cache slots per [`LabeledTable`] (must be a power of two).
@@ -293,6 +308,8 @@ pub struct LabeledTable<T, const K: usize> {
     len: AtomicUsize,
     reg_lock: Mutex<()>,
     dropped: Counter,
+    /// Set on the first dropped registration so [`set_series_cap_hook`] runs once.
+    cap_reported: AtomicBool,
     /// Direct-mapped hint cache: `slot + 1` for the last series seen at each hash
     /// index (`0` = empty). Purely an accelerator: every hit is re-validated.
     lookup_cache: [AtomicUsize; LOOKUP_CACHE_SLOTS],
@@ -310,6 +327,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             len: AtomicUsize::new(0),
             reg_lock: Mutex::new(()),
             dropped: Counter::new(),
+            cap_reported: AtomicBool::new(false),
             lookup_cache: [const { AtomicUsize::new(0) }; LOOKUP_CACHE_SLOTS],
         }
     }
@@ -340,6 +358,25 @@ impl<T, const K: usize> LabeledTable<T, K> {
     #[must_use]
     pub const fn capacity(&self) -> usize {
         self.capacity
+    }
+
+    /// Counts a registration dropped because the table is full; the first one
+    /// also runs the [`set_series_cap_hook`] hook.
+    #[inline]
+    fn note_drop(&self) {
+        self.dropped.inc();
+        if !self.cap_reported.load(Ordering::Relaxed) {
+            self.report_cap();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_cap(&self) {
+        let first = !self.cap_reported.swap(true, Ordering::AcqRel);
+        if let (true, Some(hook)) = (first, SERIES_CAP_HOOK.get()) {
+            hook(&self.label_names, self.capacity);
+        }
     }
 
     /// Returns the number of registration attempts dropped because the table was full.
@@ -373,7 +410,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             return Some(id);
         }
         if scanned >= self.capacity {
-            self.dropped.inc();
+            self.note_drop();
             return None;
         }
         self.register_slow(scanned, &values, || {
@@ -396,7 +433,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             return Some(id);
         }
         if scanned >= self.capacity {
-            self.dropped.inc();
+            self.note_drop();
             return None;
         }
         self.register_slow(scanned, &values, || {
@@ -420,7 +457,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             return Some(metric);
         }
         if n >= self.capacity {
-            self.dropped.inc();
+            self.note_drop();
             return None;
         }
         let id = self.register_slow(n, &values, || {
@@ -562,7 +599,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             }
         }
         if cur_n >= self.capacity {
-            self.dropped.inc();
+            self.note_drop();
             return None;
         }
         let slots = self.slots.get_or_init(|| {

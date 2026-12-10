@@ -461,3 +461,56 @@ fn f196_apiserver_records_request_series_past_512() {
     assert_eq!(m.request_duration_seconds.len(), 600);
     assert_eq!(m.request_duration_seconds.dropped_count(), 0);
 }
+
+/// F-196: at their caps the API server request tables stop growing. Filling
+/// `apiserver_request_total` to [`rk_metrics::APISERVER_REQUEST_SERIES_CAP`]
+/// (which also fills the duration table to its own cap) costs a bounded number
+/// of bytes; every later new tuple is dropped with zero allocations and counted;
+/// the series-cap hook runs exactly once per full table.
+#[test]
+fn f196_request_tables_are_bounded_at_the_cap_and_report_once() {
+    static HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn hook(_labels: &[&'static str], _capacity: usize) {
+        HOOK_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    assert!(rk_metrics::set_series_cap_hook(hook));
+
+    /// Upper bound for both tables filled to their caps (measured ~1/3 of it).
+    const MAX_FILL_BYTES: usize = 16 * 1024 * 1024;
+    const EXTRA: usize = 1000;
+    let cap = rk_metrics::APISERVER_REQUEST_SERIES_CAP;
+    let m = ApiserverMetrics::new();
+    let resources: Vec<String> = (0..cap + EXTRA).map(|i| format!("f196-cap-{i}")).collect();
+    let record = |r: &str| {
+        let labels = ApiRequestLabels::new(ApiVerb::Get, "", "v1", r, RequestScope::Resource);
+        m.record_request(labels, HttpCode::Ok, Duration::from_millis(1));
+    };
+
+    let ((), _calls, fill_bytes) =
+        measure_allocs(|| resources.iter().take(cap).for_each(|r| record(r)));
+    assert_eq!(m.request_total.len(), cap);
+    assert_eq!(m.request_total.dropped_count(), 0);
+    assert_eq!(
+        m.request_duration_seconds.len(),
+        rk_metrics::APISERVER_DURATION_SERIES_CAP
+    );
+    assert!(
+        fill_bytes <= MAX_FILL_BYTES,
+        "filling the request tables to their caps allocated {fill_bytes} B (bound {MAX_FILL_BYTES} B)"
+    );
+
+    assert_zero_allocs("new request tuples past the cap", || {
+        resources.iter().skip(cap).for_each(|r| record(r));
+    });
+    assert_eq!(
+        m.request_total.len(),
+        cap,
+        "the table never grows past its cap"
+    );
+    assert_eq!(m.request_total.dropped_count(), u64::try_from(EXTRA).unwrap());
+    assert_eq!(
+        HOOK_CALLS.load(Ordering::Relaxed),
+        2,
+        "the series-cap hook runs once for each full table (request + duration)"
+    );
+}
