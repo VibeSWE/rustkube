@@ -18,6 +18,9 @@
 # succeeds only when every precondition PASSES (VOTER_READY, WORKER_READY, POD_READY, WORKER_HOST_TO_POD) and
 # the graded check FAILS: APISERVER_POD_PROXY for match, POD_TO_API for mismatch. So a broken venue, image
 # pull or pod never reads as a red control.
+# Both modes also approve rkw's kubelet-serving CSR exactly as tools/two-node-cluster does (subject + SANs
+# checked by approve_serving_csr.py, UID/RV-bound /approval) and grade `kubectl logs` and `kubectl exec` on a
+# pod on rkw: the API server -> kubelet :10250 stream path across the routed subnets (KUBECTL_LOGS/_EXEC).
 # Env: KIT (bin/rustkube + kubectl), RK_OVR_NET (as setup.sh), EXPECT, MODE.
 # Output: $KIT/overlay-routed-report.txt ("CHECK <name> PASS|FAIL <detail>") and $KIT/logs/.
 set -uo pipefail
@@ -101,6 +104,20 @@ nready() { [ "$(k get node rkw -o jsonpath='{.status.conditions[?(@.type=="Ready
 waitfor 240 nready
 pass_if WORKER_READY "rkw Ready (vxlan, VNI $WVNI)" nready
 nready || { on rkW 'sudo -n tail -n 20 /var/log/rk-agent.log'; finish; }
+
+step "approve rkw's kubelet-serving CSR (SAN-checked, as tools/two-node-cluster)"
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+CSR_NAME=""
+approve_csr() {
+  local rc=0
+  CSR_NAME=$(k get csr -o json | python3 "$HERE/approve_serving_csr.py" rkw "$W" "$KIT/csr-approval.json") || rc=$?
+  [ "$rc" = 0 ] || return "$rc"
+  k replace --raw "/apis/certificates.k8s.io/v1/certificatesigningrequests/$CSR_NAME/approval" -f "$KIT/csr-approval.json" >/dev/null
+}
+csr_issued() { [ -n "$(k get csr "$CSR_NAME" -o jsonpath='{.status.certificate}' 2>/dev/null)" ]; }
+waitfor 120 approve_csr
+waitfor 60 csr_issued
+pass_if SERVING_CSR_APPROVED "rkw kubelet-serving CSR ${CSR_NAME:-<none pending>} (CN system:node:rkw, SANs rkw, $W) approved and issued" csr_issued
 CW=$(k get node rkw -o jsonpath='{.spec.podCIDR}')
 MACV=$(printf '0e:6b:%02x:%02x:%02x:%02x' ${V//./ })
 
@@ -144,6 +161,14 @@ host_to_pod() { [ "$(on rkW "curl -sS -m 5 http://$PIP:8080/hostname" 2>/dev/nul
 waitfor 30 host_to_pod
 pass_if WORKER_HOST_TO_POD "rkW -> $PIP:8080/hostname" host_to_pod
 grep -qE '^CHECK (POD_READY|WORKER_HOST_TO_POD) FAIL' "$REPORT" && { k describe pod agn | tail -n 20; finish; }
+# API server ($V) -> kubelet on rkW ($W:10250) across the routed subnets: logs and an exec stream.
+LAST_LOGS=""; LAST_EXEC=""
+logs_ok() { LAST_LOGS=$(k logs agn 2>&1 | tail -n 1 | head -c 160); k logs agn 2>/dev/null | grep -q .; }
+exec_ok() { local out rc=0; out=$(k exec agn -- /agnhost connect --timeout=5s 127.0.0.1:8080 2>&1) || rc=$?; LAST_EXEC="rc=$rc ${out:0:160}"; [ "$rc" = 0 ]; }
+waitfor 90 logs_ok
+pass_if KUBECTL_LOGS "kubectl logs agn (API server $V -> kubelet $W:10250): $LAST_LOGS" logs_ok
+waitfor 60 exec_ok
+pass_if KUBECTL_EXEC "kubectl exec agn -- /agnhost connect 127.0.0.1:8080 (API server $V -> kubelet $W:10250): $LAST_EXEC" exec_ok
 SVC=$(k get svc kubernetes -o jsonpath='{.spec.clusterIP}')
 # pod -> API without `kubectl exec` (that needs the API server -> kubelet stream path, which is not what
 # is graded here): a one-shot pod on rkw runs `agnhost connect` and its phase is the verdict.
