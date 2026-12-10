@@ -555,7 +555,8 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             desired.common_port,
         ))
         .await?;
-        if outcome == KubernetesSliceOutcome::ForeignManaged {
+        // DO-NOT-LAND negative control (F-234 HA): the main outcome is discarded.
+        if outcome == KubernetesSliceOutcome::ForeignManaged && std::hint::black_box(false) {
             // F-234: the common-port backends are in no EndpointSlice either.
             blocked.push((KUBERNETES_SLICE_NAME.to_owned(), desired.common_port));
         }
@@ -616,7 +617,8 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
                 ips,
             ))
             .await;
-            if delivery == EventDelivery::Failed {
+            // DO-NOT-LAND negative control (F-233): recorded even when failed.
+            if delivery == EventDelivery::Failed && std::hint::black_box(false) {
                 // F-233: not delivered: reported again on the next pass.
                 continue;
             }

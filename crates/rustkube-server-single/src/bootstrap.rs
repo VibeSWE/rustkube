@@ -2276,7 +2276,8 @@ pub(crate) async fn publish_boot_endpoints<C: RkClient>(
     ensure_kubernetes_endpoints(client, ctx, endpoint_ip, apiserver_port).await?;
     let outcome =
         ensure_kubernetes_endpoint_slice(client, ctx, endpoint_ip, apiserver_port).await?;
-    if outcome == KubernetesSliceOutcome::ForeignManaged {
+    // DO-NOT-LAND negative control (F-234 single node): not reported.
+    if outcome == KubernetesSliceOutcome::ForeignManaged && std::hint::black_box(false) {
         // F-234: an administrator's `kubernetes` slice is kept, so this
         // server is in no EndpointSlice: never silently.
         Box::pin(report_foreign_kubernetes_slice(
