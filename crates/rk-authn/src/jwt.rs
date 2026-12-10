@@ -694,6 +694,15 @@ pub struct BoundObjectRecord {
     pub node_name: Option<String>,
     /// For `Pod` objects: scheduled Node UID (if resolved).
     pub node_uid: Option<String>,
+    /// For `Secret` objects: `type`.
+    pub secret_type: Option<String>,
+    /// For `Secret` objects: `data["token"]` (compared against a presented
+    /// legacy token; never logged).
+    pub secret_token: Option<Vec<u8>>,
+    /// For `Secret` objects: the
+    /// [`LEGACY_TOKEN_INVALID_SINCE_LABEL`](crate::legacy::LEGACY_TOKEN_INVALID_SINCE_LABEL)
+    /// label is set.
+    pub legacy_token_invalidated: bool,
 }
 
 impl BoundObjectRecord {
@@ -706,6 +715,9 @@ impl BoundObjectRecord {
             service_account_name: None,
             node_name: None,
             node_uid: None,
+            secret_type: None,
+            secret_token: None,
+            legacy_token_invalidated: false,
         }
     }
 
@@ -1088,11 +1100,14 @@ pub struct VerifiedToken {
 /// [`ServiceAccountTokenAuthenticator::verify_bound_objects`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignatureVerifiedToken {
-    identity: Identity,
-    claims: Box<ServiceAccountClaims>,
-    matched_audiences: Vec<String>,
-    kid: String,
-    now: i64,
+    pub(crate) identity: Identity,
+    pub(crate) claims: Box<ServiceAccountClaims>,
+    pub(crate) matched_audiences: Vec<String>,
+    pub(crate) kid: String,
+    pub(crate) now: i64,
+    /// SHA-256 of the presented token when it is a legacy Secret-based
+    /// token ([`crate::legacy`]); `None` for a bound token.
+    pub(crate) legacy_token_sha256: Option<[u8; 32]>,
 }
 
 impl SignatureVerifiedToken {
@@ -1406,6 +1421,18 @@ impl ServiceAccountTokenAuthenticator {
             },
         };
 
+        let (token, kid) = self.sign_claims(&claims)?;
+        Ok(IssuedToken {
+            token,
+            kid,
+            exp_unix: exp,
+            claims,
+        })
+    }
+
+    /// Signs `claims` as a compact ES256 JWS with the active key; returns
+    /// `(token, kid)`.
+    pub(crate) fn sign_claims<T: Serialize>(&self, claims: &T) -> AuthResult<(String, String)> {
         let snap = self.key_ring.snapshot();
         let active_key = Arc::clone(&snap.active);
         let kid = active_key.kid().to_owned();
@@ -1419,7 +1446,7 @@ impl ServiceAccountTokenAuthenticator {
 
         let header_json = serde_json::to_vec(&header)
             .map_err(|e| AuthError::crypto(format!("failed to encode JWT header: {e}")))?;
-        let payload_json = serde_json::to_vec(&claims)
+        let payload_json = serde_json::to_vec(claims)
             .map_err(|e| AuthError::crypto(format!("failed to encode JWT claims: {e}")))?;
 
         let header_b64 = B64URL.encode(&header_json);
@@ -1445,13 +1472,7 @@ impl ServiceAccountTokenAuthenticator {
                 MAX_JWT_BYTES
             )));
         }
-
-        Ok(IssuedToken {
-            token,
-            kid,
-            exp_unix: exp,
-            claims,
-        })
+        Ok((token, kid))
     }
 
     /// Strictly verifies a compact ES256 bound ServiceAccount JWT.
@@ -1547,6 +1568,15 @@ impl ServiceAccountTokenAuthenticator {
         let payload_bytes = B64URL
             .decode(payload_b64.as_bytes())
             .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT payload"))?;
+        if crate::legacy::has_legacy_issuer(&payload_bytes) {
+            return self.verify_legacy_claims(
+                token,
+                &payload_bytes,
+                verified_kid,
+                required_audiences,
+                clock,
+            );
+        }
         let claims: ServiceAccountClaims = serde_json::from_slice(&payload_bytes).map_err(|e| {
             AuthError::invalid_token(format!("malformed or unsupported JWT claims JSON: {e}"))
         })?;
@@ -1603,6 +1633,7 @@ impl ServiceAccountTokenAuthenticator {
             matched_audiences,
             kid: verified_kid,
             now,
+            legacy_token_sha256: None,
         })
     }
 
@@ -1621,14 +1652,18 @@ impl ServiceAccountTokenAuthenticator {
             matched_audiences,
             kid,
             now,
+            legacy_token_sha256,
         } = verified;
-        let identity = verify_bound_sa_identity(
-            identity,
-            &claims,
-            lookup,
-            now,
-            self.deletion_grace_period_secs,
-        )?;
+        let identity = match legacy_token_sha256 {
+            Some(sha) => crate::legacy::verify_legacy_bound(identity, &claims, &sha, lookup)?,
+            None => verify_bound_sa_identity(
+                identity,
+                &claims,
+                lookup,
+                now,
+                self.deletion_grace_period_secs,
+            )?,
+        };
         Ok(VerifiedToken {
             identity,
             claims: *claims,
@@ -1896,7 +1931,7 @@ fn validate_optional_node_ref(obj: Option<&NodeRef>, require_uid: bool) -> AuthR
 /// `authenticator.Audiences(tokenAudiences).Intersect(requestedAudiences)`
 /// (`pkg/serviceaccount/jwt.go:402`,
 /// `staging/src/k8s.io/apiserver/pkg/authentication/authenticator/audiences.go:55`).
-fn match_audiences(
+pub(crate) fn match_audiences(
     token_auds: &[String],
     required_audiences: &[&str],
     default_audiences: &[String],

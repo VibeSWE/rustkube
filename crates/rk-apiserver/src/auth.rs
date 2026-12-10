@@ -384,12 +384,19 @@ impl<S: KvStore> BoundObjectSource for ApiPipeline<S> {
             }
             if let Some(s) = &c.secret {
                 if let Some(o) = self.lookup::<Secret>(ns, &s.name).await? {
-                    out.insert(
-                        BoundObjectKind::Secret,
-                        ns,
-                        &s.name,
-                        bound_record(&o.metadata),
-                    );
+                    // Legacy Secret-based tokens are checked against the
+                    // Secret's type, `data["token"]` and invalid-since label.
+                    let mut r = bound_record(&o.metadata);
+                    r.secret_type = Some(o.type_.clone());
+                    r.secret_token = o
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("token"))
+                        .and_then(Clone::clone);
+                    r.legacy_token_invalidated = o.metadata.labels.as_ref().is_some_and(|l| {
+                        l.contains_key(rk_authn::LEGACY_TOKEN_INVALID_SINCE_LABEL)
+                    });
+                    out.insert(BoundObjectKind::Secret, ns, &s.name, r);
                 }
             }
             if let Some(p) = &c.pod {

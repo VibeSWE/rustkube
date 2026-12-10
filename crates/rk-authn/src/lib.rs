@@ -44,6 +44,7 @@ pub mod der;
 pub mod error;
 pub mod jwt;
 pub mod kubeconfig;
+pub mod legacy;
 pub mod oidc;
 pub mod x509;
 
@@ -86,6 +87,9 @@ pub use jwt::{
 pub use kubeconfig::{
     AdminKubeconfig, AdminKubeconfigOptions, DEFAULT_ADMIN_CN, DEFAULT_CLUSTER_NAME,
     DEFAULT_CONTEXT_NAME,
+};
+pub use legacy::{
+    LEGACY_ISSUER, LEGACY_TOKEN_INVALID_SINCE_LABEL, SECRET_TYPE_SERVICE_ACCOUNT_TOKEN,
 };
 pub use oidc::{
     Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument,

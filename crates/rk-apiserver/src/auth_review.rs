@@ -794,6 +794,129 @@ pub(crate) mod tests {
         pipe
     }
 
+    /// Legacy Secret-based tokens review through the pipeline's own live
+    /// bound-object prefetch: accepted while the Secret holds the token,
+    /// rejected once it is labelled invalid, holds another token, or is
+    /// deleted (upstream `legacyValidator.Validate`).
+    #[tokio::test]
+    async fn legacy_secret_token_follows_the_live_secret() {
+        use std::collections::BTreeMap;
+
+        use rk_api_authentication::{TokenReview, TokenReviewSpec};
+
+        use crate::pipeline::UpdateMode;
+
+        let issuer = Arc::new(
+            ServiceAccountTokenAuthenticator::new(
+                "https://kubernetes.default.svc.cluster.local",
+                Arc::new(SigningKeyRing::new(SigningKey::generate().expect("key"))),
+            )
+            .expect("issuer"),
+        );
+        let pipe = ApiPipeline::new(MvccCacher::new()).with_token_issuer(Arc::clone(&issuer));
+        let admin = Identity::new("admin").with_group("system:masters");
+        let opts = WriteOpts::new(&admin, false);
+        let meta = |ns: &str, name: &str| ObjectMeta {
+            name: name.to_owned(),
+            namespace: ns.to_owned(),
+            ..ObjectMeta::default()
+        };
+        Box::pin(pipe.create::<Namespace>(
+            "",
+            Namespace {
+                metadata: meta("", "demo"),
+                ..Namespace::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("ns");
+        let sa = Box::pin(pipe.create::<ServiceAccount>(
+            "demo",
+            ServiceAccount {
+                metadata: meta("demo", "builder"),
+                ..ServiceAccount::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("sa");
+        let token = issuer
+            .issue_legacy_token("demo", "builder", &sa.metadata.uid, "builder-token")
+            .expect("token");
+        let mut secret = Secret {
+            metadata: meta("demo", "builder-token"),
+            type_: rk_authn::SECRET_TYPE_SERVICE_ACCOUNT_TOKEN.to_owned(),
+            data: Some(BTreeMap::from([(
+                "token".to_owned(),
+                Some(token.as_bytes().to_vec()),
+            )])),
+            ..Secret::default()
+        };
+        secret.metadata.annotations = Some(BTreeMap::from([(
+            "kubernetes.io/service-account.name".to_owned(),
+            "builder".to_owned(),
+        )]));
+        let stored = Box::pin(pipe.create::<Secret>("demo", secret, &opts))
+            .await
+            .expect("secret");
+        let (p, o) = (&pipe, &opts);
+        let review = |t: String| async move {
+            let r = TokenReview {
+                spec: TokenReviewSpec {
+                    token: t,
+                    ..TokenReviewSpec::default()
+                },
+                ..TokenReview::default()
+            };
+            p.evaluate_token_review_fallback(r)
+                .await
+                .expect("review")
+                .status
+        };
+        let ok = review(token.clone()).await;
+        assert!(ok.authenticated, "{}", ok.error);
+        assert_eq!(ok.user.username, "system:serviceaccount:demo:builder");
+        assert_eq!(ok.user.uid, sa.metadata.uid);
+
+        let update = |s: Secret| async move {
+            Box::pin(p.update::<Secret>("demo", "builder-token", s, UpdateMode::Main, o))
+                .await
+                .expect("update")
+                .0
+        };
+        let mut labelled = stored.clone();
+        labelled.metadata.labels = Some(BTreeMap::from([(
+            rk_authn::LEGACY_TOKEN_INVALID_SINCE_LABEL.to_owned(),
+            "2026-12-01".to_owned(),
+        )]));
+        let labelled = update(labelled).await;
+        assert!(
+            !review(token.clone()).await.authenticated,
+            "invalid-since label"
+        );
+
+        let mut other = labelled;
+        other.metadata.labels = None;
+        other.data = Some(BTreeMap::from([(
+            "token".to_owned(),
+            Some(b"another-token".to_vec()),
+        )]));
+        let mut restored = update(other).await;
+        assert!(!review(token.clone()).await.authenticated, "token mismatch");
+        restored.data = Some(BTreeMap::from([(
+            "token".to_owned(),
+            Some(token.as_bytes().to_vec()),
+        )]));
+        update(restored).await;
+        assert!(review(token.clone()).await.authenticated, "restored");
+
+        Box::pin(pipe.delete::<Secret>("demo", "builder-token", &DeleteOptions::default(), &opts))
+            .await
+            .expect("delete");
+        assert!(!review(token.clone()).await.authenticated, "secret deleted");
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn auth_reviews_token_request_and_live_rbac_sync() {
