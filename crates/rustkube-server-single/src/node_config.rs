@@ -79,8 +79,12 @@ pub struct NodeClusterConfig {
     /// server that predates [`KEY_NETWORK_POLICY`]).
     pub network_policy: Option<rk_proxy::NetworkPolicyMode>,
     /// How the pod network reaches other Nodes (`None`: an older server
-    /// that does not publish it).
+    /// that does not publish it, or keys [`Self::overlay_invalid`] names).
     pub overlay: Option<PublishedOverlay>,
+    /// D 4/7: why the published overlay keys were ignored (some missing, or
+    /// one invalid): [`Self::overlay`] is then `None` and a reader keeps its
+    /// own flags, while every other setting still parses.
+    pub overlay_invalid: Option<String>,
 }
 
 /// The cluster-wide pod network backend and VXLAN identity: a worker takes
@@ -117,6 +121,7 @@ impl NodeClusterConfig {
                 vni: cfg.pod_overlay.vxlan.vni,
                 port: cfg.pod_overlay.vxlan.port,
             }),
+            overlay_invalid: None,
         })
     }
 
@@ -146,7 +151,7 @@ impl NodeClusterConfig {
     }
 
     /// Parses the ConfigMap `data` (every key required, each validated; the
-    /// overlay keys all or none).
+    /// overlay keys all or none, else ignored: [`Self::overlay_invalid`]).
     ///
     /// # Errors
     /// A message naming the missing or invalid key.
@@ -184,13 +189,18 @@ impl NodeClusterConfig {
                 rk_proxy::NetworkPolicyMode::parse(v).ok_or_else(|| bad(KEY_NETWORK_POLICY, v))?,
             ),
         };
+        let (overlay, overlay_invalid) = match overlay_from_data(data) {
+            Ok(o) => (o, None),
+            Err(e) => (None, Some(e)),
+        };
         Ok(Self {
             cluster_dns,
             cluster_domain: domain,
             cluster_cidr,
             node_cidr_mask_size,
             network_policy,
-            overlay: overlay_from_data(data)?,
+            overlay,
+            overlay_invalid,
         })
     }
 
@@ -214,10 +224,14 @@ impl NodeClusterConfig {
 }
 
 /// The overlay keys of `data`: all three or none (an older server).
+///
+/// # Errors
+/// Why they are unusable (some missing, or one invalid), without the
+/// object's name.
 fn overlay_from_data(data: &BTreeMap<String, String>) -> Result<Option<PublishedOverlay>, String> {
     let keys = [KEY_POD_NETWORK_BACKEND, KEY_VXLAN_VNI, KEY_VXLAN_PORT];
     let vals = keys.map(|k| data.get(k).map(|v| v.trim()).filter(|v| !v.is_empty()));
-    let bad = |k: &str, e: String| format!("{NAMESPACE}/{NAME}: invalid {k}: {e}");
+    let bad = |k: &str, e: String| format!("invalid {k}: {e}");
     match vals {
         [None, None, None] => Ok(None),
         [Some(b), Some(v), Some(p)] => Ok(Some(PublishedOverlay {
@@ -226,8 +240,8 @@ fn overlay_from_data(data: &BTreeMap<String, String>) -> Result<Option<Published
             port: parse_port(p).map_err(|e| bad(KEY_VXLAN_PORT, e))?,
         })),
         _ => Err(format!(
-            "{NAMESPACE}/{NAME}: {KEY_POD_NETWORK_BACKEND}, {KEY_VXLAN_VNI} and {KEY_VXLAN_PORT} \
-             come together (some are missing)"
+            "{KEY_POD_NETWORK_BACKEND}, {KEY_VXLAN_VNI} and {KEY_VXLAN_PORT} come together (some \
+             are missing)"
         )),
     }
 }
@@ -473,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn the_overlay_keys_round_trip_and_come_all_or_none() {
+    fn the_overlay_keys_round_trip_and_a_bad_set_is_ignored_alone() {
         let mut cfg = ServerConfig::new("/x");
         cfg.pod_overlay.backend = PodNetworkBackend::Vxlan;
         cfg.pod_overlay.vxlan.vni = 4096;
@@ -500,10 +514,14 @@ mod tests {
         let parsed = NodeClusterConfig::from_data(&old).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(parsed.overlay, None);
         assert_eq!(parsed.cluster_cidr, c.cluster_cidr);
-        // Some but not all: refused.
+        assert_eq!(parsed.overlay_invalid, None);
+        // D 4/7: some but not all, or one invalid: the overlay alone is
+        // ignored (named), every other setting still parses.
         let mut partial = data.clone();
         partial.remove(KEY_VXLAN_PORT);
-        let e = NodeClusterConfig::from_data(&partial).expect_err("partial");
+        let p = NodeClusterConfig::from_data(&partial).unwrap_or_else(|e| panic!("partial: {e}"));
+        assert_eq!((p.overlay, p.cluster_cidr), (None, c.cluster_cidr));
+        let e = p.overlay_invalid.unwrap_or_default();
         assert!(e.contains("come together"), "{e}");
         for (key, v) in [
             (KEY_POD_NETWORK_BACKEND, "flannel"),
@@ -514,7 +532,13 @@ mod tests {
         ] {
             let mut d = data.clone();
             d.insert(key.to_owned(), v.to_owned());
-            let e = NodeClusterConfig::from_data(&d).expect_err(key);
+            let p = NodeClusterConfig::from_data(&d).unwrap_or_else(|e| panic!("{key}: {e}"));
+            assert_eq!(
+                (p.overlay, p.cluster_dns),
+                (None, c.cluster_dns),
+                "{key}={v:?}"
+            );
+            let e = p.overlay_invalid.unwrap_or_default();
             assert!(e.contains(key), "{key}={v:?}: {e}");
         }
     }
