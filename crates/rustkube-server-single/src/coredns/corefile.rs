@@ -294,9 +294,8 @@ impl ImportSource {
             Some((pre, suf)) if !meta(pre) && !meta(suf) => {
                 Some((pre.to_owned(), Some(suf.to_owned())))
             }
-            Some(_) => None,
             None if !meta(file) => Some((file.to_owned(), None)),
-            None => None,
+            Some(_) | None => None,
         };
         let Some(pattern) = pattern else {
             return Err(format!(
