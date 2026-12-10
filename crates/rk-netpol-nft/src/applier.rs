@@ -14,8 +14,15 @@
 //! leaks unreferenced objects until the next sync. The cutover is rendered
 //! and sized BEFORE any prepare batch (an oversized one programs nothing),
 //! and any failure after a prepare batch committed deletes exactly the
-//! just-prepared generation (F-228), so a retried failure never piles up
-//! unreferenced generations in kernel memory. The table is never
+//! just-prepared generation (F-228; F-247: even after an ambiguous prepare,
+//! as the cutover was never sent; only an ambiguous cutover, which may have
+//! made it live, leaves it to the next cleanup), so a retried failure never
+//! piles up unreferenced generations in kernel memory. F-247: every reclaim
+//! deletes in bounded batches, each within the datagram limit, every chain
+//! (whose rules reference the sets) before any set, so a backlog of any size
+//! is reclaimable; what a failed reclaim leaves is counted
+//! ([`SyncReport::residue`]) and retried at every sync, an unchanged one
+//! included. The table is never
 //! deleted on shutdown: rules keep enforcing while the agent is down, and the
 //! fail-closed gate keeps new pods unreachable until an agent programs them.
 //! Only [`NetpolApplier::remove_table`] (`--network-policy=off`) removes it.
@@ -72,6 +79,20 @@ pub struct SyncReport {
     pub unchanged: bool,
     /// Per-generation objects cleanup failed to delete (retried next sync).
     pub cleanup_failed: bool,
+    /// Per-generation chains and sets of no live generation still in the
+    /// table after this sync (F-247): retried at every sync, an unchanged
+    /// one included, until `0`.
+    pub residue: usize,
+}
+
+/// Where a sync failed: what a failed generation may be (F-247).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailedPhase {
+    /// A prepare batch: the cutover was never sent, so the generation is
+    /// unreferenced, even after an ambiguous prepare commit.
+    Prepare,
+    /// The cutover: after an ambiguous commit the generation may be live.
+    Cutover,
 }
 
 /// Programs [`Ruleset`]s into `inet rustkube_netpol`.
@@ -80,6 +101,8 @@ pub struct NetpolApplier<B: NftBackend> {
     marker: Vec<u8>,
     generation: u64,
     applied: Option<Ruleset>,
+    /// Objects of no live generation known left in the table (F-247).
+    residue: usize,
 }
 
 #[cold]
@@ -107,6 +130,7 @@ impl<B: NftBackend> NetpolApplier<B> {
             marker,
             generation: 0,
             applied: None,
+            residue: 0,
         })
     }
 
@@ -207,10 +231,17 @@ impl<B: NftBackend> NetpolApplier<B> {
     /// too (said in the error; reclaimed by the next successful sync).
     pub fn sync(&mut self, rs: &Ruleset) -> Result<SyncReport, NftError> {
         if self.applied.as_ref() == Some(rs) {
+            // F-247: residue is retried even while nothing changes; the
+            // confirmed `self.generation` is the one enforcing.
+            let mut batches = 0usize;
+            let cleanup_failed =
+                self.residue > 0 && self.cleanup(self.generation, &mut batches).is_err();
             return Ok(SyncReport {
                 generation: self.generation,
+                batches,
                 unchanged: true,
-                ..SyncReport::default()
+                cleanup_failed,
+                residue: self.residue,
             });
         }
         let confirmed = self.applied.take();
@@ -301,8 +332,8 @@ impl<B: NftBackend> NetpolApplier<B> {
         let mut prepare = stable;
         prepare.extend(rendered.prepare);
         let packed = pack_ops_into_batches(prepare, max)?;
-        if let Err(e) = self.prepare_and_cut(&packed, &cut, &mut batches) {
-            return Err(self.discard_failed_generation(generation, e));
+        if let Err((phase, e)) = self.prepare_and_cut(&packed, &cut, &mut batches) {
+            return Err(self.discard_failed_generation(generation, phase, e));
         }
         self.generation = generation;
         let cleanup_failed = self.cleanup(generation, &mut batches).is_err();
@@ -311,6 +342,7 @@ impl<B: NftBackend> NetpolApplier<B> {
             batches,
             unchanged: false,
             cleanup_failed,
+            residue: self.residue,
         })
     }
 
@@ -328,35 +360,49 @@ impl<B: NftBackend> NetpolApplier<B> {
         self.sync(rs)
     }
 
-    /// Commits the prepare batches, then the atomic cutover.
+    /// Commits the prepare batches, then the atomic cutover; an error says
+    /// which phase failed.
     fn prepare_and_cut(
         &self,
         prepare: &[NftTransaction],
         cut: &NftTransaction,
         batches: &mut usize,
-    ) -> Result<(), NftError> {
+    ) -> Result<(), (FailedPhase, NftError)> {
         for txn in prepare {
-            self.commit_owned(txn)?;
+            self.commit_owned(txn)
+                .map_err(|e| (FailedPhase::Prepare, e))?;
             *batches += 1;
         }
-        self.commit_owned(cut)?;
+        self.commit_owned(cut)
+            .map_err(|e| (FailedPhase::Cutover, e))?;
         *batches += 1;
         Ok(())
     }
 
     /// F-228: after `cause` failed the prepare or cutover of `generation`,
     /// deletes exactly that generation's chains and sets (best effort: a
-    /// failure is appended to `cause`, and the next successful sync's cleanup
-    /// reclaims them). The live generation is never touched: `generation` is
-    /// newer than every generation in the table, and nothing is deleted when
-    /// the cutover's outcome is unknown (an ambiguous commit may have made
-    /// `generation` the live one). Returns `cause`, keeping its kind.
-    fn discard_failed_generation(&self, generation: u64, cause: NftError) -> NftError {
-        if cause.is_ambiguous_commit() {
+    /// failure is appended to `cause` and counted as residue, reclaimed by
+    /// the next sync). The live generation is never touched: `generation` is
+    /// newer than every generation in the table. F-247: only an ambiguous
+    /// CUTOVER skips the delete (it may have made `generation` the live
+    /// one); after a failed prepare, ambiguous or not, the cutover was never
+    /// sent and the generation is unreferenced. Returns `cause`, keeping its
+    /// kind.
+    fn discard_failed_generation(
+        &mut self,
+        generation: u64,
+        phase: FailedPhase,
+        cause: NftError,
+    ) -> NftError {
+        if phase == FailedPhase::Cutover && cause.is_ambiguous_commit() {
             return cause;
         }
-        match self.delete_generations(|g| g == generation) {
-            Ok(_) => cause,
+        let mut batches = 0usize;
+        let mut remaining = 0usize;
+        let res = self.delete_generations(|g| g == generation, &mut batches, &mut remaining);
+        self.residue = self.residue.saturating_add(remaining);
+        match res {
+            Ok(()) => cause,
             Err(e) => err(
                 cause.kind(),
                 cause.context(),
@@ -370,12 +416,20 @@ impl<B: NftBackend> NetpolApplier<B> {
     }
 
     /// Deletes every per-generation chain and set whose generation matches
-    /// `doomed` (chains first: their rules reference the sets). Returns
-    /// whether a batch was committed.
-    fn delete_generations(&self, doomed: impl Fn(u64) -> bool) -> Result<bool, NftError> {
+    /// `doomed` in bounded batches (each within the datagram limit), every
+    /// chain (whose rules reference the sets) before any set; `batches`
+    /// counts the committed ones and `remaining` is what is left matching
+    /// (`1` at least when the table could not even be listed).
+    fn delete_generations(
+        &self,
+        doomed: impl Fn(u64) -> bool,
+        batches: &mut usize,
+        remaining: &mut usize,
+    ) -> Result<(), NftError> {
+        *remaining = (*remaining).max(1);
         let inv = self.backend.list_table_objects(NETPOL_TABLE)?;
         let hit = |n: &&String| generation_of(n).is_some_and(&doomed);
-        let mut ops: Vec<NftOp> = inv
+        let chains: Vec<NftOp> = inv
             .regular_chains
             .iter()
             .filter(hit)
@@ -385,27 +439,42 @@ impl<B: NftBackend> NetpolApplier<B> {
                 name: c.clone(),
             })
             .collect();
-        ops.extend(inv.sets.iter().filter(hit).map(|s| NftOp::DeleteSet {
-            family: NFPROTO_INET,
-            table: NETPOL_TABLE.to_owned(),
-            name: s.clone(),
-        }));
-        if ops.is_empty() {
-            return Ok(false);
-        }
-        let mut txn = NftTransaction::new();
-        for op in ops {
-            txn.push(op);
-        }
-        self.commit_owned(&txn)?;
-        Ok(true)
-    }
-
-    fn cleanup(&self, keep: u64, batches: &mut usize) -> Result<(), NftError> {
-        if self.delete_generations(|g| g != keep)? {
-            *batches += 1;
+        let sets: Vec<NftOp> = inv
+            .sets
+            .iter()
+            .filter(hit)
+            .map(|s| NftOp::DeleteSet {
+                family: NFPROTO_INET,
+                table: NETPOL_TABLE.to_owned(),
+                name: s.clone(),
+            })
+            .collect();
+        *remaining = chains.len() + sets.len();
+        let max = self.backend.max_datagram_bytes();
+        for ops in [chains, sets] {
+            for txn in pack_ops_into_batches(ops, max)? {
+                self.commit_owned(&txn)?;
+                *batches += 1;
+                *remaining = remaining.saturating_sub(txn.len());
+            }
         }
         Ok(())
+    }
+
+    /// Reclaims every generation but `keep`; [`Self::residue`] is what is
+    /// left.
+    fn cleanup(&mut self, keep: u64, batches: &mut usize) -> Result<(), NftError> {
+        let mut remaining = self.residue;
+        let res = self.delete_generations(|g| g != keep, batches, &mut remaining);
+        self.residue = remaining;
+        res
+    }
+
+    /// Per-generation objects of no live generation known left in the table
+    /// (F-247).
+    #[must_use]
+    pub fn residue(&self) -> usize {
+        self.residue
     }
 
     /// `--network-policy=off`: deletes a table left by an earlier native run
