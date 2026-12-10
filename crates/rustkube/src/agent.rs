@@ -447,6 +447,9 @@ pub struct AgentConfig {
     /// How the default pod network reaches other Nodes
     /// (`--pod-network-backend`, `--vxlan-*`).
     pub pod_overlay: PodNetworkSettings,
+    /// Which of those were given (the rest come from the control plane,
+    /// [`cluster_settings::apply_overlay`]).
+    pub pod_overlay_given: cluster_settings::OverlayGiven,
     /// Cluster DNS Service IPs for `ClusterFirst` pods (`--cluster-dns`;
     /// empty: those pods fall back to the host's resolvers, as upstream).
     pub cluster_dns: Vec<String>,
@@ -498,6 +501,7 @@ impl AgentConfig {
             proxy: AgentProxy::Off,
             lease_renew_interval: None,
             pod_overlay: PodNetworkSettings::default(),
+            pod_overlay_given: cluster_settings::OverlayGiven::default(),
             cluster_dns: Vec::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
             cluster_domain_explicit: false,
@@ -626,6 +630,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut fake = false;
     let mut no_default_cni = false;
     let mut pod_overlay = PodNetworkSettings::default();
+    let mut overlay_given = cluster_settings::OverlayGiven::default();
     let mut proxy: Option<bool> = None;
     let mut socket = None;
     let mut cni_conf = None;
@@ -730,9 +735,18 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cni-conf-dir" => cni_conf = Some(PathBuf::from(value)),
             "--cni-bin-dir" => cni_bin = Some(PathBuf::from(value)),
-            "--pod-network-backend" => pod_overlay.backend = value.parse()?,
-            "--vxlan-vni" => pod_overlay.vxlan.vni = pod_overlay::parse_vni(&value)?,
-            "--vxlan-port" => pod_overlay.vxlan.port = pod_overlay::parse_port(&value)?,
+            "--pod-network-backend" => {
+                pod_overlay.backend = value.parse()?;
+                overlay_given.backend = true;
+            }
+            "--vxlan-vni" => {
+                pod_overlay.vxlan.vni = pod_overlay::parse_vni(&value)?;
+                overlay_given.vni = true;
+            }
+            "--vxlan-port" => {
+                pod_overlay.vxlan.port = pod_overlay::parse_port(&value)?;
+                overlay_given.port = true;
+            }
             "--vxlan-device" => pod_overlay.vxlan.device = pod_overlay::parse_device(&value)?,
             "--cluster-dns" => {
                 for ip in value.split(',').map(str::trim).filter(|v| !v.is_empty()) {
@@ -838,6 +852,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 fake,
                 no_default_cni,
                 pod_overlay,
+                overlay_given,
                 proxy,
                 socket,
                 cni_conf,
@@ -895,6 +910,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             fake,
             no_default_cni,
             pod_overlay,
+            overlay_given,
             proxy,
             socket,
             cni_conf,
@@ -922,6 +938,7 @@ struct CommonFlags {
     fake: bool,
     no_default_cni: bool,
     pod_overlay: PodNetworkSettings,
+    overlay_given: cluster_settings::OverlayGiven,
     proxy: Option<bool>,
     socket: Option<PathBuf>,
     cni_conf: Option<PathBuf>,
@@ -949,6 +966,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     }
     cfg.pod_cidr = f.pod_cidr;
     cfg.pod_overlay = f.pod_overlay;
+    cfg.pod_overlay_given = f.overlay_given;
     cfg.taints = f.taints;
     cfg.labels = f.labels;
     cfg.cluster_dns = f.cluster_dns;
@@ -3264,7 +3282,7 @@ async fn resolve_from_server(
     // RustKube-managed default network needs the pod network policy.
     let managed = net.is_some_and(|p| p.default_network);
     let needs = cluster_settings::needed(cfg, managed);
-    if needs.any() {
+    let published = if needs.any() {
         let s = Box::pin(cluster_settings::fetch(
             client,
             cluster_settings::WAIT,
@@ -3279,6 +3297,45 @@ async fn resolve_from_server(
                 "cluster_dns={} cluster_domain={}",
                 cfg.cluster_dns.join(","),
                 cfg.cluster_domain
+            ),
+        );
+        s.overlay
+    } else if cluster_settings::overlay_check(cfg, managed) {
+        // Only the overlay identity is left to check: never fatal.
+        match Box::pin(cluster_settings::fetch(
+            client,
+            cluster_settings::OVERLAY_WAIT,
+            needs,
+        ))
+        .await
+        {
+            Ok(s) => s.overlay,
+            Err(e) => {
+                rustkube_server_single::log::warn(
+                    "agent",
+                    "cluster_overlay_unknown",
+                    format!(
+                        "keeping the pod network flags: {}",
+                        rustkube_server_single::log::quote_value(&e.to_string())
+                    ),
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    if managed {
+        if let Some(w) = cluster_settings::apply_overlay(cfg, published).map_err(agent_err)? {
+            rustkube_server_single::log::warn("agent", "pod_network_backend", w);
+        }
+        let o = &cfg.pod_overlay;
+        rustkube_server_single::log::info(
+            "agent",
+            "pod_network",
+            format!(
+                "backend={} vxlan_vni={} vxlan_port={}",
+                o.backend, o.vxlan.vni, o.vxlan.port
             ),
         );
     }
