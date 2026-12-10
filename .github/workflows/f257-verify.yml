@@ -3,7 +3,7 @@ name: F-257 verify
 
 on:
   push:
-    branches: ["t3/f257-gha-verify*"]
+    branches: ["t3/f257-gha-verify-r2*"]
 
 permissions:
   contents: read
@@ -21,9 +21,7 @@ jobs:
       matrix:
         include:
           - leg: gate
-            sha: b68e504c3b0244451797735ce61055f8cb770e00
-          - leg: ctl
-            sha: b20242a8e3cba31e6da5961649995827ac3813af
+            sha: ddaff56ebbe297ad9c98648a9d76188e6012e47f
     name: ${{ matrix.leg }}
     steps:
       - name: Free runner disk and add swap
