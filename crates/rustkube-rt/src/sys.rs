@@ -19,6 +19,9 @@
 //!   `execve`. The process stays non-dumpable from before `setns(pid)` through that
 //!   `execve` (an `execve` would reset dumpability while still in the host mount
 //!   namespace), and no container-supplied library is ever loaded into host code.
+//! * `madvise(MADV_DONTNEED)` ([`release_clean_exe_pages`], F-096) — `rustix::mm::madvise`
+//!   is `unsafe` because dropping pages can change memory; it is applied only to private,
+//!   read-only executable mappings with no copy-on-write page, which refault identically.
 //!
 //! Sanctioned exception to the workspace `unsafe_code = "forbid"` (this crate sets
 //! `deny` and allows it only here). Removal path: upstream a safe `pidfd_get_info` and a
@@ -816,6 +819,50 @@ pub fn ns_get_userns<Fd: AsFd>(ns: Fd) -> io::Result<std::os::fd::OwnedFd> {
     }
 }
 
+/// Releases this process's resident pages of its own executable that are clean
+/// file pages (F-096, see `rustkube_anchor::trim`): `MADV_DONTNEED` on every
+/// mapping [`crate::exetrim::clean_exe_ranges`] selects. Returns the bytes advised.
+/// Best effort: any failure releases less, or nothing.
+///
+/// Durability: none affected. The mappings are private, read-only, and hold no
+/// copy-on-write page. Their file is the running executable, which cannot be
+/// written (`ETXTBSY`). Dropping them leaves the page cache untouched, and the
+/// next access refaults the identical bytes. Writable mappings (`.data`, `.bss`,
+/// heap, stacks) and the relocated `RELRO` pages are never selected. `smaps` and
+/// `exe` are read through the procfs-verified [`crate::userns::open_trusted_proc_task`]
+/// handle, so a foreign `/proc` cannot point this at other memory.
+pub fn release_clean_exe_pages() -> usize {
+    let Ok(task) = crate::userns::open_trusted_proc_task() else {
+        return 0;
+    };
+    // The executable's name exactly as `smaps` prints its mappings.
+    let Ok(exe) = rustix::fs::readlinkat(&task, "exe", Vec::new()) else {
+        return 0;
+    };
+    let Ok(exe) = exe.into_string() else {
+        return 0;
+    };
+    let Ok(smaps) = crate::userns::read_task_file(task.as_fd(), "smaps") else {
+        return 0;
+    };
+    let mut released = 0usize;
+    for (start, len) in crate::exetrim::clean_exe_ranges(&smaps, &exe) {
+        let addr = std::ptr::with_exposed_provenance_mut::<std::ffi::c_void>(start);
+        // SAFETY: `[start, start + len)` is exactly one mapping of this process,
+        // as `smaps` described it: the private, read-only executable mapping with
+        // no anonymous page. Nothing in this process can make it writable or
+        // replace it in the meantime: no code here `mprotect`s, and `mmap`
+        // without `MAP_FIXED` never replaces a mapping. `MADV_DONTNEED` then only
+        // drops page-table entries for unmodified file pages. Every later read
+        // (code fetch, `&'static` data) refaults the same bytes from the page
+        // cache, so no Rust-visible memory changes.
+        if unsafe { rustix::mm::madvise(addr, len, rustix::mm::Advice::LinuxDontNeed) }.is_ok() {
+            released = released.saturating_add(len);
+        }
+    }
+    released
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +929,23 @@ mod tests {
         // Not a namespace descriptor: refused, never misread.
         let plain = std::fs::File::open("/proc/self/status").unwrap();
         assert!(ns_get_userns(&plain).is_err());
+    }
+
+    #[test]
+    fn releasing_clean_exe_pages_keeps_the_process_running() {
+        static PROBE: &str = "rustkube-rt F-096 read-only probe";
+        let before = (PROBE.len(), parse_threads("Threads:\t3\n").unwrap());
+        // The test binary's own text and read-only data are clean exe pages.
+        assert!(
+            release_clean_exe_pages() > 0,
+            "no clean executable mapping released"
+        );
+        // Code and `&'static` data refault from the page cache, unchanged.
+        assert_eq!(PROBE, "rustkube-rt F-096 read-only probe");
+        assert_eq!(
+            (PROBE.len(), parse_threads("Threads:\t3\n").unwrap()),
+            before
+        );
     }
 
     #[test]

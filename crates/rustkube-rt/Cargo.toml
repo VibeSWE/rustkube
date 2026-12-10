@@ -25,7 +25,8 @@ rk-mount.workspace = true
 # The rotated-log naming contract shared with the kubelet log follower (zero deps).
 rk-crilog.workspace = true
 # `termios`: the initial `TIOCSWINSZ` of an exec pty (`--tty-size`).
-rustix = { workspace = true, features = ["event", "pipe", "system", "pty", "stdio", "termios"] }
+# `mm`: `MADV_DONTNEED` of clean executable pages (F-096, `sys::release_clean_exe_pages`).
+rustix = { workspace = true, features = ["event", "mm", "pipe", "system", "pty", "stdio", "termios"] }
 
 [dev-dependencies]
 proptest.workspace = true

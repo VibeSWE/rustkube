@@ -49,6 +49,7 @@ pub fn maybe_run_anchor() -> Option<ExitCode> {
         respawn_max: Duration::from_millis(400),
         max_slots: 256,
         client_sndbuf: None,
+        idle_trim: None,
     };
     while let Some(a) = it.next() {
         match a.to_str() {
