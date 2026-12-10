@@ -1,13 +1,13 @@
-# Branch-only verify runner for netpol follow-ups (F-189, F-191, F-207, F-208, F-219): scripts/verify-crate.sh (fmt, xtask
+# Branch-only verify runner for netpol follow-ups (F-189, F-191, F-207, F-208, F-218, F-219): scripts/verify-crate.sh (fmt, xtask
 # ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each listed SHA, plus negative controls
 # (a DO-NOT-LAND SHA whose named tests must FAIL). Non-landing: lives only on its own t3/* branch and runs on
 # pushes to exactly that branch. ubuntu-24.04: ubuntu-26.04's uutils sleep breaks a managed_rt test (F-177).
-name: netpol F-219 verify
+name: netpol F-218 verify
 
 on:
   push:
     branches:
-      - t3/netpol-f219-verify
+      - t3/netpol-f218-verify
 
 permissions:
   contents: read
@@ -29,8 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f219-a", sha: baa548ef99801f0e2b300d947e3869be652ef2fb, crates: "rk-proxy rk-kubelet rustkube-server-single" }
-          - { id: "f219-b", sha: baa548ef99801f0e2b300d947e3869be652ef2fb, crates: "rustkube" }
+          - { id: "f218", sha: c5440c27273237f4c29dc89a6bd01038f50df202, crates: "rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -63,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f219", sha: aa5486be56850c66f9a84e90c074674838a04485, pkgs: "rk-proxy rk-kubelet rustkube", filter: "test(/gate_coverage_|pod_addresses_outside_the_gate_are_a_degraded_condition/)" }
+          - { id: "f218", sha: 7b7ab9f656532342517626f6b73f98d0d78c11e7, pkgs: "rustkube", filter: "test(/gate_adds_the_node_pod_cidr_of_each_unconfigured_family|dual_stack_node_gates_its_ipv6_pod_range_next_to_the_configured_ipv4/)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
