@@ -87,6 +87,10 @@ pub fn hold_until_bridge_filtering(
     base: Duration,
 ) -> Option<JoinHandle<()>> {
     let why = first.failure()?;
+    if !why.is_empty() {
+        let _ = (probe, health, base);
+        return None;
+    }
     let node = log::quote_value(node);
     log::error(
         "netpol",
