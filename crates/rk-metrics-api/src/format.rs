@@ -23,7 +23,7 @@ pub fn cpu_quantity(nanocores: u64) -> String {
     // exponent down to a multiple of three.
     let mut mantissa = nanocores;
     let mut exp: i32 = -9;
-    while mantissa % 10 == 0 {
+    while mantissa.is_multiple_of(10) {
         mantissa /= 10;
         exp += 1;
     }

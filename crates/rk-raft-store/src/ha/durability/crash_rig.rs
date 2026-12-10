@@ -1380,7 +1380,11 @@ impl<'a> Rig<'a> {
         copy_tree(&pristine, &v);
         let clean = check_open(&v, &req, at);
         self.checks.verified += 1;
-        if self.checks.verified % env_u64("RK_CRASH_RIG_CORRUPT_EVERY", 3).max(1) == 0 {
+        if self
+            .checks
+            .verified
+            .is_multiple_of(env_u64("RK_CRASH_RIG_CORRUPT_EVERY", 3).max(1))
+        {
             let c = self.work.join("corrupt");
             corruption_suite(&pristine, &c, &req, &clean, at, self.checks);
         }
@@ -2103,7 +2107,7 @@ pub(super) fn soak(test: &str) {
         drop(kid);
         // Post-ack loss on one voter at a time, and only once all three caught up: two
         // voters behind their own watermarks would only cost liveness.
-        if quiet && xs(&mut rng) % 2 == 0 {
+        if quiet && xs(&mut rng).is_multiple_of(2) {
             let dir = root.join(format!("n{v}"));
             if let Some(&(slot, off, len)) = read_extents(&dir.join(WRITE_LOG)).last() {
                 xor_range(

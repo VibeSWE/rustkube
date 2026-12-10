@@ -974,7 +974,7 @@ fn clone_from_a_live_volume_is_consistency_checked() {
             let mut n = 0u64;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 // Alternating sizes: detectable even with coarse timestamps.
-                let len = if n % 2 == 0 { 8 } else { 16 };
+                let len = if n.is_multiple_of(2) { 8 } else { 16 };
                 std::fs::write(src.join(format!("f{}", n % 64)), vec![0u8; len]).unwrap();
                 n += 1;
             }

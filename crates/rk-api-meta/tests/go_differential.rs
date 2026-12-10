@@ -72,7 +72,7 @@ impl Report {
 
 fn hex(field: &str) -> Vec<u8> {
     let h = field.strip_prefix('x').expect("hex field");
-    assert!(h.len() % 2 == 0, "odd hex {field}");
+    assert!(h.len().is_multiple_of(2), "odd hex {field}");
     (0..h.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&h[i..i + 2], 16).expect("hex digit"))

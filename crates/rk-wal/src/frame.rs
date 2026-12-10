@@ -107,8 +107,8 @@ pub const MAX_SEGMENT_LEN: u64 = 1 << 30;
 /// Smallest accepted segment: the header block plus one frame block.
 pub const MIN_SEGMENT_LEN: u64 = 2 * BLOCK_U64;
 
-const _: () = assert!(MAX_FRAME_BYTES % BLOCK == 0 && MAX_FRAME_BYTES > FRAME_HEADER_LEN);
-const _: () = assert!(LEGACY_MAX_FRAME_BYTES % BLOCK == 0);
+const _: () = assert!(MAX_FRAME_BYTES.is_multiple_of(BLOCK) && MAX_FRAME_BYTES > FRAME_HEADER_LEN);
+const _: () = assert!(LEGACY_MAX_FRAME_BYTES.is_multiple_of(BLOCK));
 const _: () = assert!(LEGACY_MAX_FRAME_BYTES > FRAME_HEADER_LEN);
 const _: () = assert!(LEGACY_MAX_FRAME_BYTES <= MAX_FRAME_BYTES);
 // A 1.5 MiB object + 512 KiB envelope (a 2 MiB Raft entry) fits one maximal frame.

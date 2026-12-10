@@ -1216,7 +1216,7 @@ impl Walk<'_> {
             if self.entries > self.max_entries || !self.ctx.take_entry() {
                 return Ok(false);
             }
-            if self.entries % DEADLINE_CHECK_EVERY == 0 {
+            if self.entries.is_multiple_of(DEADLINE_CHECK_EVERY) {
                 self.ctx.check()?;
             }
             let st = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {

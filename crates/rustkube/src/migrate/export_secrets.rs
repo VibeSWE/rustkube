@@ -1014,7 +1014,7 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
-    if b.is_empty() || b.len() % 2 != 0 {
+    if b.is_empty() || !b.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(b.len() / 2);
@@ -1040,7 +1040,7 @@ fn b64_val(b: u8) -> Option<u8> {
 
 fn decode_base64_std(input: &str) -> Result<Vec<u8>, &'static str> {
     let s = input.trim().as_bytes();
-    if s.is_empty() || s.len() % 4 != 0 {
+    if s.is_empty() || !s.len().is_multiple_of(4) {
         return Err("length must be a non-zero multiple of 4");
     }
     let mut out = Vec::with_capacity((s.len() / 4) * 3);
@@ -1119,7 +1119,7 @@ pub(crate) fn aes_cbc_decrypt(
     iv: &[u8; AES_BLOCK],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, String> {
-    if ciphertext.is_empty() || ciphertext.len() % AES_BLOCK != 0 {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(AES_BLOCK) {
         return Err("AES-CBC ciphertext must be a non-empty multiple of 16 bytes".to_owned());
     }
     let res = match key.len() {

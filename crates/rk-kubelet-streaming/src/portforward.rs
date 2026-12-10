@@ -1207,7 +1207,7 @@ fn b64_decode(input: &[u8]) -> Option<Vec<u8>> {
             _ => None,
         }
     };
-    if input.len() % 4 != 0 {
+    if !input.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity((input.len() / 4) * 3);

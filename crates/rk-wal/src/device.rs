@@ -835,8 +835,8 @@ impl DurableFile {
     fn debug_assert_aligned(&self, buf: &[u8], offset: u64) {
         debug_assert!(
             !self.mode.is_direct()
-                || (offset % BLOCK as u64 == 0
-                    && buf.len() % BLOCK == 0
+                || (offset.is_multiple_of(BLOCK as u64)
+                    && buf.len().is_multiple_of(BLOCK)
                     && buf.as_ptr().align_offset(BLOCK) == 0),
             "O_DIRECT transfer must be BLOCK-aligned (offset, length and buffer)"
         );
@@ -844,7 +844,7 @@ impl DurableFile {
 
     /// `true` when a partial transfer of `n` bytes leaves the next position misaligned.
     fn misaligned_short(&self, n: usize) -> bool {
-        self.mode.is_direct() && n % BLOCK != 0
+        self.mode.is_direct() && !n.is_multiple_of(BLOCK)
     }
 
     /// The bound mode.

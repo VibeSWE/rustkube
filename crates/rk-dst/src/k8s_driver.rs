@@ -213,7 +213,7 @@ impl WireMode {
             Self::Json => WirePreference::JsonOnly,
             Self::Protobuf => WirePreference::ProtobufPreferred,
             Self::Mixed => {
-                if index % 2 == 0 {
+                if index.is_multiple_of(2) {
                     WirePreference::JsonOnly
                 } else {
                     WirePreference::ProtobufPreferred

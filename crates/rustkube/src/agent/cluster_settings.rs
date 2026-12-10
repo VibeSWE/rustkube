@@ -74,7 +74,7 @@ pub async fn fetch<C: RkClient>(
                 wait.as_secs()
             )));
         }
-        if attempt % LOG_EVERY == 0 {
+        if attempt.is_multiple_of(LOG_EVERY) {
             rustkube_server_single::log::info(
                 "agent",
                 "cluster_settings_wait",

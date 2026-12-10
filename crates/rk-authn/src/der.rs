@@ -840,7 +840,7 @@ fn is_printable_string_byte(b: u8) -> bool {
 }
 
 fn decode_bmp_string(bytes: &[u8]) -> AuthResult<String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(AuthError::invalid_certificate(
             "X.509 BMPString has odd byte length",
         ));

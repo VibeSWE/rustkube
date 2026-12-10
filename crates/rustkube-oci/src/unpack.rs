@@ -54,9 +54,8 @@ use rustix::fs::{
     fchown, fremovexattr, fsetxattr, futimens, linkat, makedev, mkdirat, mkfifoat, mknodat, openat,
     readlinkat, statat, symlinkat, unlinkat, utimensat,
 };
-use ruzstd::frame::ReadFrameHeaderError;
-use ruzstd::frame_decoder::FrameDecoderError;
-use ruzstd::{BlockDecodingStrategy, FrameDecoder};
+use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 
 use crate::digest::{Digest, Sha256Hasher};
 use crate::error::{Error, Result};
@@ -75,6 +74,14 @@ pub const DEFAULT_MAX_DEFERRED_DIRS: usize = 65_536;
 pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Default maximum total uncompressed bytes summed across all layers of a single image (16 GiB).
 pub const DEFAULT_MAX_IMAGE_UNPACKED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Largest zstd window (back-reference buffer) a layer frame may declare: 100 MiB.
+///
+/// The frame header's window size drives the decoder's buffer allocation, so a
+/// hostile 20-byte frame could otherwise ask for gigabytes. 100 MiB is the cap
+/// ruzstd 0.7 hard-coded; ruzstd 0.9 defaults to 128 MiB, so it is pinned here
+/// explicitly to keep the pre-upgrade bound. `zstd --long=27` (128 MiB) layers
+/// are rejected, as before.
+pub const MAX_ZSTD_WINDOW_BYTES: u64 = 100 * 1024 * 1024;
 /// Maximum symlink dereference hops while resolving intra-layer parent paths.
 const MAX_SYMLINK_HOPS: usize = 32;
 /// OCI explicit whiteout prefix.
@@ -561,6 +568,7 @@ struct MultiZstdDecoder<R: BufRead> {
 impl<R: BufRead> MultiZstdDecoder<R> {
     fn new(mut source: R) -> Result<Self> {
         let mut decoder = FrameDecoder::new();
+        decoder.set_max_window_size(MAX_ZSTD_WINDOW_BYTES);
         // Advance through any leading skippable frames and validate the first frame header.
         loop {
             let avail = source

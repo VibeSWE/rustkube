@@ -891,7 +891,7 @@ mod tests {
                 .collect();
             persist_all(&mut mem, &mut ck, &batch);
             writes += batch.len();
-            if rng % 4 == 0 {
+            if rng.is_multiple_of(4) {
                 // Tear the last mark write: keep a prefix of it, restore the old rest.
                 let (slot, old) = ck.replaced.take().unwrap();
                 let cut = usize::try_from((rng >> 8) % 41).unwrap();

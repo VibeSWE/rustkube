@@ -100,7 +100,7 @@ impl SimBlockDevice {
     /// When `sector` is zero or `file_len` is not a multiple of `sector`.
     #[allow(clippy::panic)]
     pub fn new(cfg: SimBlockConfig, rng: DstRng, trace: Trace, faults: FaultPlan) -> Self {
-        if cfg.sector == 0 || cfg.file_len % cfg.sector != 0 {
+        if cfg.sector == 0 || !cfg.file_len.is_multiple_of(cfg.sector) {
             panic!("SimBlockConfig: file_len must be a non-zero multiple of sector");
         }
         let sectors = cfg.file_len / cfg.sector;
@@ -209,7 +209,7 @@ impl SimBlockDevice {
 
     fn check_aligned(&self, offset: usize, len: usize) -> Result<(), SimIoError> {
         let sector = self.lock().cfg.sector;
-        if offset % sector != 0 || len % sector != 0 {
+        if !offset.is_multiple_of(sector) || !len.is_multiple_of(sector) {
             return Err(SimIoError::Misaligned);
         }
         Ok(())

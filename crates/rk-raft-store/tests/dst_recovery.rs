@@ -133,7 +133,7 @@ impl BlockStore for SimWalStore {
             return Err(err(WalErrorKind::Io, "powered off"));
         }
         assert!(
-            offset % BLOCK as u64 == 0 && data.len() % BLOCK == 0,
+            offset.is_multiple_of(BLOCK as u64) && data.len().is_multiple_of(BLOCK),
             "BLOCK contract"
         );
         let (file, off) = (slot as usize, offset as usize);

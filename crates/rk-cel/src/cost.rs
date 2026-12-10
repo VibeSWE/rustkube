@@ -318,7 +318,7 @@ fn type_relies_on_object_size_cap(ty: &CelType, depth: usize) -> bool {
 const fn string_traversal_cost(len: u64) -> u64 {
     // KEP-2876 charges ceil(len / 10) for linear string traversals (min 1).
     let q = len / 10;
-    let r = if len % 10 != 0 { 1 } else { 0 };
+    let r = if !len.is_multiple_of(10) { 1 } else { 0 };
     let c = q.saturating_add(r);
     if c == 0 { 1 } else { c }
 }

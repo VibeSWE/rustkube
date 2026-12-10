@@ -215,7 +215,7 @@ fn stalled_follower_fsync_does_not_slow_the_quorum() {
             }
             other => panic!("write during stall: {other:?}"),
         }
-        let reader = if i % 2 == 0 { leader } else { healthy };
+        let reader = if i.is_multiple_of(2) { leader } else { healthy };
         let t0 = c.now;
         match call(&mut c, reader, Request::Read, &mut ids, 5_000) {
             Some(Response::Read(Ok(_))) => reads.push(c.now - t0),

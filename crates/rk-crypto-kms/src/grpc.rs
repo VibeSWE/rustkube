@@ -604,7 +604,7 @@ impl Conn {
     }
 
     fn on_settings(&mut self, flags: u8, stream: u32, payload: &[u8]) -> Result<(), KmsError> {
-        if stream != 0 || payload.len() % 6 != 0 {
+        if stream != 0 || !payload.len().is_multiple_of(6) {
             return Err(proto_err("malformed SETTINGS frame"));
         }
         if flags & F_ACK != 0 {

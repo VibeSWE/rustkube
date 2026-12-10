@@ -45,7 +45,7 @@ impl Geometry {
     /// Validates the geometry.
     pub fn validate(self) -> Result<Self> {
         if self.slots < 2
-            || self.segment_len % BLOCK as u64 != 0
+            || !self.segment_len.is_multiple_of(BLOCK as u64)
             || self.segment_len < MIN_SEGMENT_LEN
             || self.segment_len > MAX_SEGMENT_LEN
         {

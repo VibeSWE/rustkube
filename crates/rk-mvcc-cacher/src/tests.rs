@@ -177,7 +177,7 @@ fn historical_reads_match_version_model() {
                 .get(&k)
                 .and_then(|c| c.last())
                 .is_some_and(|(_, v)| v.is_some());
-            let rev = if exists && mix(&mut rng) % 3 == 0 {
+            let rev = if exists && mix(&mut rng).is_multiple_of(3) {
                 (del(&s, &k).get(), None)
             } else {
                 let v = format!("v{step}");
@@ -191,7 +191,7 @@ fn historical_reads_match_version_model() {
             if step % 7 == 0 {
                 let head = s.current_revision().get();
                 let floor = s.compacted_revision().get();
-                let at = if mix(&mut rng) % 4 == 0 {
+                let at = if mix(&mut rng).is_multiple_of(4) {
                     head
                 } else {
                     floor + mix(&mut rng) % (head - floor + 1)
@@ -2994,10 +2994,10 @@ fn churn(s: &MvccCacher, seed: &mut u64) {
     let n = mix(seed);
     let k = format!(
         "/{}/{:03}",
-        if n % 3 == 0 { 'b' } else { 'a' },
+        if n.is_multiple_of(3) { 'b' } else { 'a' },
         (n >> 8) % 61
     );
-    if n % 5 == 0 && s.get_sync(k.as_bytes(), None).unwrap().0.is_some() {
+    if n.is_multiple_of(5) && s.get_sync(k.as_bytes(), None).unwrap().0.is_some() {
         del(s, &k);
     } else {
         put(s, &k, &format!("v{n}"));
