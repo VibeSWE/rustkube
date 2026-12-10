@@ -3913,7 +3913,7 @@ mod netpol_controller {
         drop(keep);
     }
 
-    /// F-191: a failed sync (here a transient kernel error on the periodic
+    /// F-191: a failed sync (here a transient I/O error on the periodic
     /// resync) is published with its reason on the degraded watch the node's
     /// `NetworkPolicyDegraded` condition follows, and cleared by the retry.
     #[tokio::test]
@@ -3933,10 +3933,12 @@ mod netpol_controller {
             None,
             "healthy after the first sync"
         );
-        backend.inject_error(rk_proxy_nft::NftError::kernel(
-            16,
+        // Transient and not a genid conflict (EBUSY would be retried inside
+        // the applier and never surface).
+        backend.inject_error(rk_proxy_nft::NftError::new(
+            rk_proxy_nft::NftErrorKind::Io,
             "netpol cutover",
-            "injected EBUSY",
+            "injected io failure",
         ));
         let failed = tokio::time::timeout(Duration::from_secs(5), rx.wait_for(Option::is_some))
             .await
@@ -3945,7 +3947,7 @@ mod netpol_controller {
             .clone()
             .expect("some");
         assert!(
-            failed.contains("NetworkPolicy sync failed") && failed.contains("injected EBUSY"),
+            failed.contains("NetworkPolicy sync failed") && failed.contains("injected io failure"),
             "{failed}"
         );
         tokio::time::timeout(Duration::from_secs(5), rx.wait_for(Option::is_none))

@@ -1,5 +1,5 @@
 //! F-191: a NetworkPolicy sync the node cannot program (here transient
-//! kernel errors the fake `nf_tables` backend injects; in production e.g. a
+//! I/O errors the fake `nf_tables` backend injects; in production e.g. a
 //! cutover over the netlink datagram limit) keeps the previous generation
 //! enforcing and is retried. While it fails, the node reports
 //! `NetworkPolicyDegraded=True` instead of only a metric; the condition is
@@ -7,7 +7,7 @@
 
 use rk_kubelet::node::NETWORK_POLICY_DEGRADED;
 use rk_proxy::NetworkPolicyResource;
-use rk_proxy::rk_proxy_nft::NftError;
+use rk_proxy::rk_proxy_nft::{NftError, NftErrorKind};
 use rustkube::agent::AgentNetpol;
 
 use super::*;
@@ -49,7 +49,11 @@ async fn failing_netpol_sync_is_a_node_condition_until_a_retry_succeeds() {
 
     // The next syncs fail (200 ms, 400 ms, ... backoff: seconds of failure).
     for _ in 0..6 {
-        nft.inject_error(NftError::kernel(16, "netpol cutover", "injected EBUSY"));
+        nft.inject_error(NftError::new(
+            NftErrorKind::Io,
+            "netpol cutover",
+            "injected io",
+        ));
     }
     let mut deny = NetworkPolicyResource::default();
     deny.0.metadata = meta("deny-all", NS);
