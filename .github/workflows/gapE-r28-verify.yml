@@ -1,18 +1,18 @@
-# Branch-only (never lands) verify for the gap-worker-E heads (overlay r3h: r3 slices 7 (fixed), 8, 9, 10 stacked on F-209 r5 656b1408, plus the DO-NOT-LAND control of 9+10 per crate): scripts/verify-crate.sh
+# Branch-only (never lands) verify for the gap-worker-E heads (overlay r3h: r3 slices 11-14 + the R8 pin stacked on F-209 r5 656b1408, plus the DO-NOT-LAND control of slice 12): scripts/verify-crate.sh
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r27 verify
+name: gapE r28 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r27
+      - t3/gapE-gha-verify-r28
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r27-verify-${{ github.ref }}
+  group: gapE-r28-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,12 +29,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "r3-7", sha: 1688a24cdc50f8d72a3ff4f090718330a3923844, crates: "rustkube-server-single rustkube" }
-          - { id: "r3-8", sha: dba8a1267b6a2ec6a023eb134d17ac19cdd219bc, crates: "rustkube-server-single rustkube" }
-          - { id: "r3-9", sha: c1783dde73973596a54ba7de9aa72ae33f83da1e, crates: "rustkube-server-single rustkube" }
-          - { id: "r3-10", sha: 075c7ff7fefaab1c905f656f65bf8ae763a91024, crates: "rustkube-server-single rustkube" }
-          - { id: "ctl-ss", sha: 675bc7af9e111c957bfe293bd67192036e280bed, crates: "rustkube-server-single" }
-          - { id: "ctl-rk", sha: 675bc7af9e111c957bfe293bd67192036e280bed, crates: "rustkube" }
+          - { id: "r3-11", sha: 8e5ea7c56d94335057072da9db84ed7dcdc11a5b, crates: "rustkube-server-single" }
+          - { id: "r3-12", sha: b3b397fa745d876139c5e628c3c6c785484c12c2, crates: "rustkube-server-single" }
+          - { id: "r3-13", sha: 2b16a93e5f797308ddd55e45e2f1dcf562b2bbc5, crates: "rustkube" }
+          - { id: "r3-14", sha: f0db30c5d9de054a670bd96dc406851be9c55963, crates: "rustkube-server-single rustkube" }
+          - { id: "ctl2-ss", sha: a546c56396e7b1a374a5445fb124d2d3cc2f3d0e, crates: "rustkube-server-single" }
     steps:
       - name: Free runner disk
         run: |
