@@ -87,6 +87,14 @@
 //! with its lease; the key of a voter that died stays until an apiserver
 //! at that address starts again (it is read only for a live lease).
 //!
+//! Residual: a voter rolled back to a binary that predates F-248 keeps
+//! renewing its lease and record but never rewrites or removes its key, so
+//! the key it last wrote is published with that record until the voter is
+//! upgraded again or its key is deleted (`/registry/masterleases-vtep-
+//! peers/<ip>`). Workers it no longer routes back to then trust its record
+//! as before F-248 (no worse than a pre-F-248 cluster); a per-process
+//! nonce tying the key to the lease would close it if that ever matters.
+//!
 //! Durability: one more replicated single-key put per voter per change of
 //! its routed set (a worker joining or leaving the overlay), through the
 //! same durable commit path; the per-renewal write load is unchanged. No
