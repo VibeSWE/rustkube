@@ -1390,6 +1390,21 @@ impl ServerConfig {
         }
         self.validate_wal()?;
         self.validate_service_account_urls()?;
+        self.validate_compaction()?;
+        self.history.validate()?;
+        if self.admission_webhook_client_cert.is_some()
+            != self.admission_webhook_client_key.is_some()
+        {
+            return Err(err_config(
+                "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
+            ));
+        }
+        self.validate_event_ttl()
+    }
+
+    /// `--compaction-interval` / `--compaction-retention` range checks and
+    /// the F-062 rule (retention never shorter than the interval).
+    fn validate_compaction(&self) -> Result<(), ServerError> {
         if self.compaction.interval > rk_apiserver::MAX_COMPACTION_DURATION {
             return Err(err_config(
                 "--compaction-interval exceeds maximum supported duration (365d)",
@@ -1400,15 +1415,17 @@ impl ServerConfig {
                 "--compaction-retention exceeds maximum supported duration (365d)",
             ));
         }
-        self.history.validate()?;
-        if self.admission_webhook_client_cert.is_some()
-            != self.admission_webhook_client_key.is_some()
-        {
-            return Err(err_config(
-                "--admission-webhook-client-cert and --admission-webhook-client-key must be set together",
-            ));
+        if self.compaction.retention_shorter_than_interval() {
+            // F-062: history always spans at least one interval (upstream's
+            // minimum), so a shorter retention would be silently raised.
+            return Err(err_config(format!(
+                "--compaction-retention ({:?}) is shorter than --compaction-interval ({:?}): \
+                 at least one interval of history is always kept; set the retention to at \
+                 least the interval, or shorten the interval",
+                self.compaction.retention, self.compaction.interval,
+            )));
         }
-        self.validate_event_ttl()
+        Ok(())
     }
 
     /// `--service-account-issuer` (each valid, none repeated) and
@@ -1847,6 +1864,20 @@ mod tests {
         c.compaction = rk_apiserver::CompactionConfig::default();
         c.compaction.retention = rk_apiserver::MAX_COMPACTION_DURATION + Duration::from_secs(1);
         assert!(c.validate().is_err());
+        // F-062: retention below the interval is a config error, never ignored.
+        c.compaction =
+            rk_apiserver::CompactionConfig::new(Duration::from_secs(600), Duration::from_secs(60));
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("--compaction-retention"), "{err}");
+        c.compaction.retention = c.compaction.interval;
+        assert!(c.validate().is_ok());
+        c.compaction.interval = Duration::ZERO;
+        c.compaction.retention = Duration::from_secs(1);
+        assert!(
+            c.validate().is_ok(),
+            "disabled compaction ignores retention"
+        );
+        c.compaction = rk_apiserver::CompactionConfig::default();
     }
 
     /// Opus P2 (rk-controllers-workloads): with the controller manager the
