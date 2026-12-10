@@ -4004,7 +4004,10 @@ impl FakeNetwork {
     }
 
     fn add_admitted(&self) -> bool {
-        crate::adapters::CniAddGate::admits(lock(&self.add_gate).as_ref())
+        // DO-NOT-LAND negative control: the gate is ignored, as if the two
+        // holds shared one flag that F-208's release cleared.
+        let _ignored = crate::adapters::CniAddGate::admits(lock(&self.add_gate).as_ref());
+        true
     }
 
     /// Default-network readiness reported by [`PodNetwork::ready`].
