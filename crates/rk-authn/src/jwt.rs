@@ -682,7 +682,11 @@ impl fmt::Display for BoundObjectKind {
 }
 
 /// Live metadata record returned by [`BoundObjectLookup::get`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+///
+/// `Debug` is hand-written: it shows `secret_token` only as its length, so
+/// a record (or a store holding one) in a log line, error or test failure
+/// never leaks a live bearer token.
+#[derive(Clone, Default, Eq, PartialEq)]
 pub struct BoundObjectRecord {
     /// Kubernetes object UID.
     pub uid: String,
@@ -703,6 +707,33 @@ pub struct BoundObjectRecord {
     /// [`LEGACY_TOKEN_INVALID_SINCE_LABEL`](crate::legacy::LEGACY_TOKEN_INVALID_SINCE_LABEL)
     /// label is set.
     pub legacy_token_invalidated: bool,
+}
+
+/// `Debug` stand-in for secret bytes: only their length.
+struct RedactedLen(usize);
+
+impl fmt::Debug for RedactedLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<redacted {} bytes>", self.0)
+    }
+}
+
+impl fmt::Debug for BoundObjectRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundObjectRecord")
+            .field("uid", &self.uid)
+            .field("deletion_timestamp", &self.deletion_timestamp)
+            .field("service_account_name", &self.service_account_name)
+            .field("node_name", &self.node_name)
+            .field("node_uid", &self.node_uid)
+            .field("secret_type", &self.secret_type)
+            .field(
+                "secret_token",
+                &self.secret_token.as_ref().map(|t| RedactedLen(t.len())),
+            )
+            .field("legacy_token_invalidated", &self.legacy_token_invalidated)
+            .finish()
+    }
 }
 
 impl BoundObjectRecord {
