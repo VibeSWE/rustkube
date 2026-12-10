@@ -207,38 +207,9 @@ jobs:
             --server-arg=--cni-conf-dir="$CNI_CONF" --server-arg=--cni-bin-dir="$CNI_BIN" \
             --rc "$RCD/manifest.json" --report-out "$GITHUB_WORKSPACE/out/report.json" 2>&1 | tee "$GITHUB_WORKSPACE/out/gate.log"
           exit ${PIPESTATUS[0]}
-      - name: served-reachability (definition of done - the shipped release server answers discovery + a real request)
+      - name: served-reachability (definition of done - the shipped release server answers discovery + real requests incl. new rc features)
         if: env.GATE == 'served-reachability'
-        run: |
-          set -uo pipefail
-          O=$GITHUB_WORKSPACE/out; D=$RUNNER_TEMP/served; mkdir -p "$D"
-          "$B/rustkube" --version | tee "$O/version.txt"
-          "$B/rustkube" server --single-node --data-dir "$D/data" --bind-addr 127.0.0.1:16443 \
-            --node-name rk-served --fake-runtime --no-proxy > "$O/server.log" 2>&1 &
-          SP=$!; KC=$D/data/admin.kubeconfig; ok=0
-          for i in $(seq 1 180); do
-            if [ -s "$KC" ] && [ "$(kubectl --kubeconfig "$KC" get --raw /readyz 2>/dev/null)" = ok ]; then ok=1; break; fi
-            kill -0 "$SP" 2>/dev/null || { echo "server exited early"; break; }
-            sleep 1
-          done
-          echo "readyz_ok=$ok after ${i}s" | tee "$O/checks.txt"
-          [ "$ok" = 1 ] || { tail -50 "$O/server.log"; exit 1; }
-          K=(kubectl --kubeconfig "$KC"); rc=0
-          chk() { local n=$1; shift; if "$@" > "$O/$n.out" 2>&1; then echo "PASS $n" | tee -a "$O/checks.txt"; else echo "FAIL $n" | tee -a "$O/checks.txt"; rc=1; fi; }
-          chk version "${K[@]}" version -o json
-          chk raw-version "${K[@]}" get --raw /version
-          chk api-versions "${K[@]}" api-versions
-          chk api-resources "${K[@]}" api-resources
-          chk openapi-v3 "${K[@]}" get --raw /openapi/v3
-          chk namespace-create "${K[@]}" create namespace served-check
-          chk configmap-create "${K[@]}" -n served-check create configmap probe --from-literal=k=v
-          chk configmap-read bash -c '[ "$("$0" --kubeconfig "$1" -n served-check get configmap probe -o jsonpath={.data.k})" = v ]' kubectl "$KC"
-          chk configmap-watch-list "${K[@]}" -n served-check get configmaps --watch-only=false -o name
-          chk configmap-delete "${K[@]}" -n served-check delete configmap probe --wait=true
-          chk node-listed "${K[@]}" get nodes -o wide
-          echo "api-resources: $(grep -vc '^NAME' "$O/api-resources.out")  api-versions: $(wc -l < "$O/api-versions.out")" | tee -a "$O/checks.txt"
-          kill -TERM "$SP"; wait "$SP"; echo "server exit=$?" | tee -a "$O/checks.txt"
-          exit $rc
+        run: bash "$GITHUB_WORKSPACE/wf/.github/rc-gates/served-checks.sh" "$B" "$GITHUB_WORKSPACE/out"
       - uses: actions/download-artifact@v4
         if: env.GATE == 'test-upgrade-rollback-format'
         with:
