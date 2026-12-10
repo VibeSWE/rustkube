@@ -237,7 +237,8 @@ pub fn apply(cfg: &mut AgentConfig, s: &NodeClusterConfig, needs: Needs) {
             cfg.cluster_domain.clone_from(&s.cluster_domain);
         }
     }
-    if needs.pod_network && cfg.pod_network.is_none() {
+    // DO-NOT-LAND negative control (F-242): any read takes the pool.
+    if (needs.pod_network || std::hint::black_box(true)) && cfg.pod_network.is_none() {
         cfg.pod_network = s.pod_network();
     }
 }
