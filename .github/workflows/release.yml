@@ -25,6 +25,12 @@
 # GLIBC_ABI_* tag (objdump -p version references), or, for musl, any DT_NEEDED entry at all (static),
 # and (b) runs `rustkube --version` and `rk-shadow-mirror --help` inside ubuntu:22.04 and debian:12
 # containers on the runner (no root inside the binary is needed for either).
+#
+# Dry run (workflow_dispatch with dry_run=true): builds every target, enforces the glibc floor / musl
+# static linkage and runs the ubuntu:22.04 + debian:12 container smoke, then uploads the bare binaries
+# as a `dry-run-<target>` artifact. It SKIPS the RC manifest, packaging, qualification and the
+# publish job, so it never creates or edits a GitHub Release and needs no v* tag: without `tag` it
+# builds the dispatched ref (a branch), and the tag/workspace-version check is reported, not enforced.
 name: Release
 
 on:
@@ -33,9 +39,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing v* tag to (re)build and (re)publish"
+        description: "Existing v* tag to (re)build and (re)publish (optional with dry_run: defaults to the dispatched ref)"
         type: string
-        required: true
+        required: false
+        default: ""
+      dry_run:
+        description: "Build + glibc floor + ubuntu:22.04/debian:12 smoke only; no RC packaging, qualification or GitHub Release"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -47,6 +59,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   TAG: ${{ inputs.tag || github.ref_name }}
+  # 'true' only for a workflow_dispatch dry run (inputs are empty on a tag push).
+  DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
   # Oldest glibc a released gnu binary may require (Ubuntu 22.04). Debian 12 = 2.36, RHEL 9 = 2.34 is
   # NOT supported by the gnu artifacts: use the static musl tarball there.
   GLIBC_FLOOR: "2.35"
@@ -88,13 +102,22 @@ jobs:
 
       - name: Tag must match the workspace version
         id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9] ]] || { echo "::error::tag $TAG is not v<semver>"; exit 1; }
           ws=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
           v=${TAG#v}
           # v0.1.0 or a pre-release of it (v0.1.0-rc1); --version provenance is checked against Cargo.toml.
-          [[ "$v" == "$ws" || "$v" == "$ws"-* ]] || { echo "::error::tag $TAG does not match workspace version $ws"; exit 1; }
+          if [[ "$TAG" =~ ^v[0-9] ]] && [[ "$v" == "$ws" || "$v" == "$ws"-* ]]; then
+            echo "tag $TAG matches workspace version $ws"
+          elif [ "$DRY_RUN" = true ]; then
+            echo "::notice::dry run: $TAG is not a v* tag matching workspace version $ws (not enforced)"
+          elif [ -z "$INPUT_TAG" ] && [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "::error::workflow_dispatch needs a tag input unless dry_run is set"; exit 1
+          else
+            echo "::error::tag $TAG is not v<semver> matching workspace version $ws"; exit 1
+          fi
           rc_id=$(echo "${TAG}-${TARGET}" | tr '[:upper:]' '[:lower:]')
           echo "rc_id=$rc_id" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -165,7 +188,17 @@ jobs:
               echo "ok on $(. /etc/os-release && echo "$PRETTY_NAME") ($(ldd --version 2>&1 | head -1))"'
           done
 
+      - name: Upload dry-run binaries
+        if: ${{ inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: dry-run-${{ matrix.target }}
+          path: ${{ runner.temp }}/bin/
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Pin an RC manifest (tools/release-candidate cut --from-bin-dir)
+        if: ${{ !inputs.dry_run }}
         env:
           RC_ID: ${{ steps.ver.outputs.rc_id }}
           COMMIT: ${{ steps.ver.outputs.commit }}
@@ -178,6 +211,7 @@ jobs:
             --bin-dir "$RUNNER_TEMP/rk-rc/$RC_ID/bin" --commit "$COMMIT"
 
       - name: Package tarball + SBOM + SHA256SUMS (release-artifact-qualify --package-rc package)
+        if: ${{ !inputs.dry_run }}
         env:
           RC_ID: ${{ steps.ver.outputs.rc_id }}
         run: |
@@ -188,6 +222,7 @@ jobs:
 
       - name: Qualify the exact tarball
         id: qualify
+        if: ${{ !inputs.dry_run }}
         env:
           RC_ID: ${{ steps.ver.outputs.rc_id }}
         run: |
@@ -212,6 +247,10 @@ jobs:
           VERDICT: ${{ steps.qualify.outputs.verdict }}
         run: |
           set -u
+          if [ "$DRY_RUN" = true ]; then
+            echo "### $TARGET: dry run (built, glibc floor + distro smoke only; not packaged or qualified)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           [ -d dist ] || exit 0
           [ -f dist/SHA256SUMS ] && mv dist/SHA256SUMS "dist/rustkube-$RC_ID.SHA256SUMS"
           [ -f dist/package.json ] && mv dist/package.json "dist/rustkube-$RC_ID.package.json"
@@ -231,7 +270,7 @@ jobs:
           ls -l dist
 
       - name: Upload per-target release files
-        if: always()
+        if: ${{ always() && !inputs.dry_run }}
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
@@ -242,6 +281,8 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    # Never on a dry run: nothing is packaged, and no release may be created or edited.
+    if: ${{ !inputs.dry_run }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
