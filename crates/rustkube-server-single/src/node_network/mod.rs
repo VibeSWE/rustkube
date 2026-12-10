@@ -588,7 +588,11 @@ fn apply(
     let cluster = cfg.pod_network.map(|p| p.cluster);
     let ranges = masquerade_ranges(cfg.masquerade, cluster, peers);
     if !ranges.is_empty() {
-        if let Err(e) = crate::pod_masq::ensure(&ranges) {
+        let overlay_device = cfg
+            .backend
+            .uses_overlay()
+            .then_some(cfg.vxlan.device.as_str());
+        if let Err(e) = crate::pod_masq::ensure(&ranges, overlay_device) {
             out.errors.push(e);
         }
     }
