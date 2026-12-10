@@ -418,12 +418,22 @@ pub(crate) fn kubernetes_endpoints_for(
     ips: &[std::net::Ipv4Addr],
     apiserver_port: u16,
 ) -> EndpointsObj {
+    kubernetes_endpoints_grouped(&[(apiserver_port, ips)])
+}
+
+/// `Endpoints/default/kubernetes` with one subset per `(port, ips)` group, in
+/// the given order (the HA lease reconciler passes them ascending by port);
+/// groups without an address are left out. One group is exactly
+/// [`kubernetes_endpoints_for`].
+pub(crate) fn kubernetes_endpoints_grouped(
+    groups: &[(u16, &[std::net::Ipv4Addr])],
+) -> EndpointsObj {
     let mut labels = BTreeMap::new();
     labels.insert(LABEL_SKIP_MIRROR.to_owned(), "true".to_owned());
-    let subsets = if ips.is_empty() {
-        Vec::new()
-    } else {
-        vec![EndpointSubset {
+    let subsets = groups
+        .iter()
+        .filter(|(_, ips)| !ips.is_empty())
+        .map(|&(port, ips)| EndpointSubset {
             addresses: ips
                 .iter()
                 .map(|ip| EndpointAddress {
@@ -434,12 +444,12 @@ pub(crate) fn kubernetes_endpoints_for(
             not_ready_addresses: Vec::new(),
             ports: vec![CoreEndpointPort {
                 name: "https".to_owned(),
-                port: i32::from(apiserver_port),
+                port: i32::from(port),
                 protocol: "TCP".to_owned(),
                 app_protocol: None,
             }],
-        }]
-    };
+        })
+        .collect();
     EndpointsObj(Endpoints {
         type_meta: Endpoints::type_meta(),
         metadata: ObjectMeta {
@@ -490,7 +500,17 @@ pub(crate) async fn ensure_kubernetes_endpoints_for<C: RkClient>(
     ips: &[std::net::Ipv4Addr],
     apiserver_port: u16,
 ) -> Result<(), ServerError> {
-    let desired = kubernetes_endpoints_for(ips, apiserver_port);
+    ensure_kubernetes_endpoints_grouped(client, ctx, &[(apiserver_port, ips)]).await
+}
+
+/// [`ensure_kubernetes_endpoints_for`] with one subset per `(port, ips)` group
+/// ([`kubernetes_endpoints_grouped`]).
+pub(crate) async fn ensure_kubernetes_endpoints_grouped<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    groups: &[(u16, &[std::net::Ipv4Addr])],
+) -> Result<(), ServerError> {
+    let desired = kubernetes_endpoints_grouped(groups);
     let existing = match client
         .get_typed::<EndpointsObj>(
             ctx,
@@ -613,6 +633,42 @@ pub(crate) fn kubernetes_endpoint_slice_for(
     ips: &[std::net::Ipv4Addr],
     apiserver_port: u16,
 ) -> EndpointSliceObj {
+    kubernetes_endpoint_slice_named(KUBERNETES_SLICE_NAME, ips, apiserver_port)
+}
+
+/// Name of the main apiserver-owned slice of `Service/default/kubernetes`.
+const KUBERNETES_SLICE_NAME: &str = "kubernetes";
+
+/// Label selector of every apiserver-owned slice of `Service/default/kubernetes`
+/// (the only `list` the private endpoints loopback may run,
+/// [`crate::authz::KubernetesServiceEndpointsAuthorizer`]).
+pub(crate) const KUBERNETES_OWNED_SLICES_SELECTOR: &str = "kubernetes.io/service-name=kubernetes,endpointslice.kubernetes.io/managed-by=rustkube-apiserver";
+
+/// Name of the extra apiserver-owned slice listing the HA voters that serve on
+/// `port` when that is not the voters' common port
+/// ([`crate::apiserver_leases`]); the common port keeps `kubernetes`.
+#[must_use]
+pub(crate) fn kubernetes_port_slice_name(port: u16) -> String {
+    format!("{KUBERNETES_SLICE_NAME}-{port}")
+}
+
+/// The port of a [`kubernetes_port_slice_name`] (canonical form only).
+#[must_use]
+pub(crate) fn kubernetes_port_slice_port(name: &str) -> Option<u16> {
+    let port = name
+        .strip_prefix(KUBERNETES_SLICE_NAME)?
+        .strip_prefix('-')?
+        .parse::<u16>()
+        .ok()?;
+    (port != 0 && kubernetes_port_slice_name(port) == name).then_some(port)
+}
+
+/// [`kubernetes_endpoint_slice_for`] under slice name `name`.
+fn kubernetes_endpoint_slice_named(
+    name: &str,
+    ips: &[std::net::Ipv4Addr],
+    apiserver_port: u16,
+) -> EndpointSliceObj {
     let mut labels = BTreeMap::new();
     labels.insert(LABEL_SERVICE_NAME.to_owned(), "kubernetes".to_owned());
     labels.insert(
@@ -634,7 +690,7 @@ pub(crate) fn kubernetes_endpoint_slice_for(
     EndpointSliceObj(EndpointSlice {
         type_meta: EndpointSlice::type_meta(),
         metadata: ObjectMeta {
-            name: "kubernetes".to_owned(),
+            name: name.to_owned(),
             namespace: "default".to_owned(),
             labels: Some(labels),
             ..ObjectMeta::default()
@@ -1556,13 +1612,27 @@ pub(crate) async fn ensure_kubernetes_endpoint_slice_for<C: RkClient>(
     ips: &[std::net::Ipv4Addr],
     apiserver_port: u16,
 ) -> Result<KubernetesSliceOutcome, ServerError> {
-    let desired = kubernetes_endpoint_slice_for(ips, apiserver_port);
+    ensure_kubernetes_endpoint_slice_named(client, ctx, KUBERNETES_SLICE_NAME, ips, apiserver_port)
+        .await
+}
+
+/// [`ensure_kubernetes_endpoint_slice_for`] for the slice named `name` (the
+/// HA lease reconciler's per-port slices, [`kubernetes_port_slice_name`]);
+/// same ownership, `addressType` and conflict rules.
+pub(crate) async fn ensure_kubernetes_endpoint_slice_named<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    name: &str,
+    ips: &[std::net::Ipv4Addr],
+    apiserver_port: u16,
+) -> Result<KubernetesSliceOutcome, ServerError> {
+    let desired = kubernetes_endpoint_slice_named(name, ips, apiserver_port);
     for _ in 0..RBAC_REFRESH_MAX_RETRIES {
         let existing = match client
             .get_typed::<EndpointSliceObj>(
                 ctx,
                 NamespaceScope::Namespaced("default".to_owned()),
-                "kubernetes",
+                name,
                 &GetOptions::default(),
             )
             .await
@@ -1571,7 +1641,7 @@ pub(crate) async fn ensure_kubernetes_endpoint_slice_for<C: RkClient>(
             Err(e) if e.is_not_found() => None,
             Err(e) => {
                 return Err(err_bootstrap(format!(
-                    "get default/kubernetes EndpointSlice: {e}"
+                    "get default/{name} EndpointSlice: {e}"
                 )));
             }
         };
@@ -1584,7 +1654,7 @@ pub(crate) async fn ensure_kubernetes_endpoint_slice_for<C: RkClient>(
                 Err(e) if e.is_already_exists() => continue,
                 Err(e) => {
                     return Err(err_bootstrap(format!(
-                        "create default/kubernetes EndpointSlice: {e}"
+                        "create default/{name} EndpointSlice: {e}"
                     )));
                 }
             }
@@ -1601,7 +1671,7 @@ pub(crate) async fn ensure_kubernetes_endpoint_slice_for<C: RkClient>(
                 .delete_typed::<EndpointSliceObj>(
                     ctx,
                     NamespaceScope::Namespaced("default".to_owned()),
-                    "kubernetes",
+                    name,
                     &opts,
                 )
                 .await
@@ -1614,7 +1684,7 @@ pub(crate) async fn ensure_kubernetes_endpoint_slice_for<C: RkClient>(
                 Err(e) if e.is_conflict() => continue,
                 Err(e) => {
                     return Err(err_bootstrap(format!(
-                        "delete default/kubernetes EndpointSlice for addressType replacement: {e}"
+                        "delete default/{name} EndpointSlice for addressType replacement: {e}"
                     )));
                 }
             }
@@ -1626,7 +1696,7 @@ pub(crate) async fn ensure_kubernetes_endpoint_slice_for<C: RkClient>(
                 Err(e) if e.is_already_exists() => continue,
                 Err(e) => {
                     return Err(err_bootstrap(format!(
-                        "recreate default/kubernetes EndpointSlice after addressType replacement: {e}"
+                        "recreate default/{name} EndpointSlice after addressType replacement: {e}"
                     )));
                 }
             }
@@ -1642,14 +1712,68 @@ pub(crate) async fn ensure_kubernetes_endpoint_slice_for<C: RkClient>(
             Err(e) if e.is_conflict() || e.is_not_found() => continue,
             Err(e) => {
                 return Err(err_bootstrap(format!(
-                    "update default/kubernetes EndpointSlice: {e}"
+                    "update default/{name} EndpointSlice: {e}"
                 )));
             }
         }
     }
-    Err(err_bootstrap(
-        "reconcile default/kubernetes EndpointSlice: it kept changing (409 Conflict)",
-    ))
+    Err(err_bootstrap(format!(
+        "reconcile default/{name} EndpointSlice: it kept changing (409 Conflict)"
+    )))
+}
+
+/// Deletes every apiserver-owned per-port slice ([`kubernetes_port_slice_name`])
+/// whose port is not in `keep_ports` (a port group of HA voters that went
+/// away). Foreign-managed, terminating and differently named slices are never
+/// touched; each delete is pinned to the observed `uid` + `resourceVersion`,
+/// so a slice another voter rewrote meanwhile survives until the next pass.
+///
+/// # Errors
+/// [`ServerError`] on an API failure (the caller retries).
+pub(crate) async fn delete_stale_kubernetes_port_slices<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    keep_ports: &[u16],
+) -> Result<(), ServerError> {
+    let opts = ListOptions {
+        label_selector: KUBERNETES_OWNED_SLICES_SELECTOR.to_owned(),
+        ..ListOptions::default()
+    };
+    let listed = client
+        .list_typed::<EndpointSliceObj>(
+            ctx,
+            NamespaceScope::Namespaced("default".to_owned()),
+            &opts,
+        )
+        .await
+        .map_err(|e| err_bootstrap(format!("list default/kubernetes EndpointSlices: {e}")))?;
+    for slice in listed.items {
+        let meta = &slice.0.metadata;
+        let stale =
+            kubernetes_port_slice_port(&meta.name).is_some_and(|p| !keep_ports.contains(&p));
+        if !stale || !is_owned_kubernetes_slice(&slice.0) || meta.deletion_timestamp.is_some() {
+            continue;
+        }
+        match client
+            .delete_typed::<EndpointSliceObj>(
+                ctx,
+                NamespaceScope::Namespaced("default".to_owned()),
+                &meta.name,
+                &observed_delete_preconditions(meta),
+            )
+            .await
+        {
+            Ok(_) => {}
+            Err(e) if e.is_not_found() || e.is_conflict() => {}
+            Err(e) => {
+                return Err(err_bootstrap(format!(
+                    "delete stale default/{} EndpointSlice: {e}",
+                    meta.name
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
