@@ -1,0 +1,312 @@
+# Release: on a `v*` tag, build the shipped binaries with scripts/build-release.sh (release profile,
+# fat LTO, portable CPU baseline) per target, pin them in a policy-18 RC manifest
+# (tools/release-candidate `cut --from-bin-dir`), produce the deterministic tarball + CycloneDX SBOM
+# + SHA256SUMS (tools/release-artifact-qualify --package-rc package), qualify that exact tarball
+# (ELF hardening/linkage, digests, --version provenance, live loopback smoke) and publish a GitHub
+# Release with everything attached.
+#
+# What it does NOT prove: a GitHub-built RC is `builder: pre-built` with no workspace evidence, and the
+# conformance / chaos / three-node evidence comes from the RC venues, so qualification here is normally
+# PARTIAL-PASS (missing_evidence is listed in the notes) and the release is marked a PRE-RELEASE. Only a
+# qualification PASS with counts_for_gate=true (all evidence bound to the artifact digest) publishes a
+# full release. A qualification FAIL fails the workflow and publishes nothing.
+#
+# Targets: x86_64 + aarch64 gnu are required; the musl targets are best-effort (continue-on-error)
+# until the workspace is known to build and smoke-test on musl.
+#
+# glibc floor (GLIBC_FLOOR below): the gnu binaries must run on the oldest supported distro, Ubuntu
+# 22.04 (glibc 2.35); Debian 12 (2.36) is newer. A gnu binary requires the glibc of the host it was
+# linked on, so every target builds on ubuntu-22.04(-arm), and with RUSTKUBE_USE_LLD=0: the system
+# linker on 22.04 (binutils 2.38) cannot emit -z pack-relative-relocs, and DT_RELR would add a
+# GLIBC_ABI_DT_RELR (glibc >= 2.36) requirement anyway. build-release.sh keeps --gc-sections, the
+# portable CPU baseline and the release profile (fat LTO); only the lld-only extras (safe ICF, RELR,
+# text-section-prefix ordering) are dropped, which costs a little binary size, not correctness.
+# Each build then (a) fails if any binary requires a GLIBC_x.y version newer than the floor or any
+# GLIBC_ABI_* tag (objdump -p version references), or, for musl, any DT_NEEDED entry at all (static),
+# and (b) runs `rustkube --version` and `rk-shadow-mirror --help` inside ubuntu:22.04 and debian:12
+# containers on the runner (no root inside the binary is needed for either).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing v* tag to (re)build and (re)publish"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+  # Oldest glibc a released gnu binary may require (Ubuntu 22.04). Debian 12 = 2.36, RHEL 9 = 2.34 is
+  # NOT supported by the gnu artifacts: use the static musl tarball there.
+  GLIBC_FLOOR: "2.35"
+
+jobs:
+  build:
+    name: Build + qualify (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest supported glibc host for every target (see the glibc floor note above).
+          - { target: x86_64-unknown-linux-gnu,   runner: ubuntu-22.04,     experimental: false }
+          - { target: aarch64-unknown-linux-gnu,  runner: ubuntu-22.04-arm, experimental: false }
+          - { target: x86_64-unknown-linux-musl,  runner: ubuntu-22.04,     experimental: true }
+          - { target: aarch64-unknown-linux-musl, runner: ubuntu-22.04-arm, experimental: true }
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          timeout 180 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx /swapfile-ci; then
+            timeout 60 sudo fallocate -l 16G /swapfile-ci \
+              && timeout 60 sudo chmod 600 /swapfile-ci \
+              && timeout 60 sudo mkswap /swapfile-ci >/dev/null \
+              && timeout 60 sudo swapon /swapfile-ci \
+              || echo "WARNING: swap setup failed or timed out; continuing without extra swap"
+          fi
+          df -h /; nproc; free -g
+
+      - name: Checkout the tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Tag must match the workspace version
+        id: ver
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9] ]] || { echo "::error::tag $TAG is not v<semver>"; exit 1; }
+          ws=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
+          v=${TAG#v}
+          # v0.1.0 or a pre-release of it (v0.1.0-rc1); --version provenance is checked against Cargo.toml.
+          [[ "$v" == "$ws" || "$v" == "$ws"-* ]] || { echo "::error::tag $TAG does not match workspace version $ws"; exit 1; }
+          rc_id=$(echo "${TAG}-${TARGET}" | tr '[:upper:]' '[:lower:]')
+          echo "rc_id=$rc_id" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install linker tools
+        if: contains(matrix.target, 'musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Build release binaries (scripts/build-release.sh)
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+          RUSTKUBE_TARGET_CPU: portable
+          # No lld/RELR on any target: RELR needs glibc >= 2.36 (GLIBC_ABI_DT_RELR) and 22.04's linker
+          # cannot emit it; musl links with its own toolchain.
+          RUSTKUBE_USE_LLD: "0"
+          CARGO_BUILD_JOBS: "2"
+        # The shipped set (tools/release-candidate SHIPPED_BINARIES): the multicall `rustkube` and the
+        # rk-shadow-mirror soak tool. build-release.sh forwards these to `cargo build --workspace ...`.
+        run: scripts/build-release.sh --bin rustkube --bin rk-shadow-mirror
+
+      - name: Stage binaries
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          for b in rustkube rk-shadow-mirror; do install -m 0755 "target/$TARGET/release/$b" "$RUNNER_TEMP/bin/$b"; done
+          file "$RUNNER_TEMP"/bin/* || true
+          ls -l "$RUNNER_TEMP/bin"
+
+      - name: glibc floor (gnu) / static linkage (musl)
+        run: |
+          set -euo pipefail
+          bad=0
+          for b in "$RUNNER_TEMP"/bin/*; do
+            refs=$(objdump -p "$b" | grep -oE 'GLIBC_(ABI_[A-Z_]+|[0-9]+(\.[0-9]+)+)' | sort -uV || true)
+            needed=$(objdump -p "$b" | awk '$1 == "NEEDED" {print $2}' | tr '\n' ' ')
+            if [[ "$TARGET" == *-musl ]]; then
+              # Static (static-pie or plain static): no shared library dependency at all.
+              [ -z "$needed" ] || { echo "::error::$(basename "$b") ($TARGET) is not static: NEEDED $needed"; bad=1; }
+              continue
+            fi
+            max=$(echo "$refs" | grep -E '^GLIBC_[0-9]' | sed 's/^GLIBC_//' | sort -V | tail -1 || true)
+            echo "$(basename "$b"): needs ${needed:-nothing}; newest glibc version ${max:-none}"
+            if echo "$refs" | grep -q '^GLIBC_ABI_'; then
+              echo "::error::$(basename "$b") requires $(echo "$refs" | grep '^GLIBC_ABI_' | tr '\n' ' ')(GLIBC_ABI_* tags postdate the floor, e.g. DT_RELR = glibc 2.36: build without lld RELR)"; bad=1
+            fi
+            if [ -n "$max" ] && [ "$(printf '%s\n%s\n' "$max" "$GLIBC_FLOOR" | sort -V | tail -1)" != "$GLIBC_FLOOR" ]; then
+              echo "::error::$(basename "$b") requires GLIBC_$max > floor $GLIBC_FLOOR:"
+              echo "$refs" | grep -E '^GLIBC_[0-9]' | sed 's/^GLIBC_//' | sort -V | tail -5
+              bad=1
+            fi
+          done
+          exit $bad
+
+      - name: Run the binaries on the oldest supported distros (ubuntu:22.04, debian:12)
+        run: |
+          set -euo pipefail
+          for img in ubuntu:22.04 debian:12; do
+            docker run --rm --network none -v "$RUNNER_TEMP/bin:/rk:ro" "$img" sh -ec '
+              /rk/rustkube --version
+              /rk/rk-shadow-mirror --help >/dev/null
+              echo "ok on $(. /etc/os-release && echo "$PRETTY_NAME") ($(ldd --version 2>&1 | head -1))"'
+          done
+
+      - name: Pin an RC manifest (tools/release-candidate cut --from-bin-dir)
+        env:
+          RC_ID: ${{ steps.ver.outputs.rc_id }}
+          COMMIT: ${{ steps.ver.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tools/release-candidate/run.sh cut --rc-id "$RC_ID" --commit "$COMMIT" --branch "refs/tags/$TAG" \
+            --repo "$GITHUB_WORKSPACE" --from-bin-dir "$RUNNER_TEMP/bin" --copy-bins --out-dir "$RUNNER_TEMP/rk-rc" \
+            | tee "$RUNNER_TEMP/cut.json"
+          tools/release-candidate/run.sh verify --rc "$RUNNER_TEMP/rk-rc/$RC_ID/manifest.json" \
+            --bin-dir "$RUNNER_TEMP/rk-rc/$RC_ID/bin" --commit "$COMMIT"
+
+      - name: Package tarball + SBOM + SHA256SUMS (release-artifact-qualify --package-rc package)
+        env:
+          RC_ID: ${{ steps.ver.outputs.rc_id }}
+        run: |
+          set -euo pipefail
+          tools/release-artifact-qualify/run.sh --package-rc package --rc "$RUNNER_TEMP/rk-rc/$RC_ID/manifest.json" \
+            --repo "$GITHUB_WORKSPACE" --out-dir dist
+          ls -l dist
+
+      - name: Qualify the exact tarball
+        id: qualify
+        env:
+          RC_ID: ${{ steps.ver.outputs.rc_id }}
+        run: |
+          set -uo pipefail
+          digest=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["artifact_digest"])' dist/package.json)
+          tools/release-artifact-qualify/run.sh \
+            --tarball "dist/rustkube-$RC_ID.tar.gz" --sbom "dist/rustkube-$RC_ID.cdx.json" \
+            --rc "$RUNNER_TEMP/rk-rc/$RC_ID/manifest.json" --expect-artifact-digest "$digest" \
+            --report-out "dist/rustkube-$RC_ID.qualify.json" --work-dir "$RUNNER_TEMP"
+          rc=$?
+          verdict=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("verdict","FAIL"))' \
+            "dist/rustkube-$RC_ID.qualify.json" 2>/dev/null || echo FAIL)
+          echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+          echo "qualify exit $rc, verdict $verdict"
+          # 0 PASS; 1 = FAIL or PARTIAL-PASS (missing RC-venue evidence: published as a pre-release); 2 usage.
+          [ "$verdict" = PASS ] || [ "$verdict" = PARTIAL-PASS ] || exit 1
+
+      - name: Name per-target files and summarize
+        if: always()
+        env:
+          RC_ID: ${{ steps.ver.outputs.rc_id }}
+          VERDICT: ${{ steps.qualify.outputs.verdict }}
+        run: |
+          set -u
+          [ -d dist ] || exit 0
+          [ -f dist/SHA256SUMS ] && mv dist/SHA256SUMS "dist/rustkube-$RC_ID.SHA256SUMS"
+          [ -f dist/package.json ] && mv dist/package.json "dist/rustkube-$RC_ID.package.json"
+          [ -f "$RUNNER_TEMP/rk-rc/$RC_ID/manifest.json" ] && cp "$RUNNER_TEMP/rk-rc/$RC_ID/manifest.json" "dist/rustkube-$RC_ID.rc-manifest.json"
+          {
+            echo "### $TARGET: qualification ${VERDICT:-not run}"
+            q="dist/rustkube-$RC_ID.qualify.json"
+            [ -s "$q" ] && python3 -I - "$q" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          print(f"- counts_for_gate: {r.get('counts_for_gate')}")
+          print(f"- missing evidence: {', '.join(r.get('missing_evidence') or []) or 'none'}")
+          for f in (r.get("failures") or [])[:20]:
+              print(f"- FAIL {f.get('gate', '')}/{f.get('code', '')} {f.get('binary', '')}: {str(f.get('detail', ''))[:300]}")
+          PY
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -l dist
+
+      - name: Upload per-target release files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 30
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Download every target's files
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: SHA256SUMS + release notes
+        id: notes
+        run: |
+          set -euo pipefail
+          cd dist
+          # Only targets that produced a qualification report ship (a failed best-effort musl build has none).
+          shopt -s nullglob
+          reports=(*.qualify.json)
+          [ ${#reports[@]} -gt 0 ] || { echo "::error::no qualified target"; exit 1; }
+          pre=false; [[ "$TAG" == *-* ]] && pre=true
+          {
+            echo "RustKube $TAG"
+            echo
+            echo "| artifact | qualification | counts_for_gate | missing evidence |"
+            echo "|---|---|---|---|"
+          } > ../notes.md
+          for r in "${reports[@]}"; do
+            line=$(python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r.get("verdict","FAIL"), r.get("counts_for_gate") is True, ", ".join(r.get("missing_evidence") or []) or "none", sep="\t")' "$r")
+            IFS=$'\t' read -r verdict counts missing <<< "$line"
+            [ "$verdict" = PASS ] && [ "$counts" = True ] || pre=true
+            echo "| ${r%.qualify.json}.tar.gz | $verdict | $counts | $missing |" >> ../notes.md
+          done
+          rm -f SHA256SUMS
+          sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS SHA256SUMS
+          {
+            echo
+            echo "Each tarball holds one \`rustkube\` binary (plus rk-shadow-mirror), its alias symlinks and SHA256SUMS;"
+            echo "\`*.cdx.json\` is its CycloneDX SBOM, \`*.qualify.json\` the qualification report, \`*.rc-manifest.json\` the pinned digests."
+            echo "Verify downloads with \`sha256sum -c SHA256SUMS\`."
+            echo
+            echo "**Platform floor**: the \`*-linux-gnu\` tarballs need glibc >= $GLIBC_FLOOR (Ubuntu 22.04, Debian 12 or newer;"
+            echo "checked at build time from the binaries' symbol versions and by running them in ubuntu:22.04 and debian:12)."
+            echo "On older or non-glibc systems (RHEL/Rocky 9 = glibc 2.34, Alpine) use a \`*-linux-musl\` tarball if one is"
+            echo "attached: those binaries are fully static."
+            echo
+            if [ "$pre" = true ]; then
+              echo "**Pre-release**: built on GitHub Actions without the RC-venue evidence (conformance, chaos, three-node), so"
+              echo "qualification is not a gate PASS. See the conformance status on the \`conformance-status\` branch."
+            fi
+          } >> ../notes.md
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+          ls -l; cat ../notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRE: ${{ steps.notes.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file notes.md --prerelease="$PRE"
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "RustKube $TAG" --notes-file notes.md --prerelease="$PRE"
+          fi

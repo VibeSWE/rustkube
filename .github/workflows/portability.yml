@@ -1,0 +1,169 @@
+# Portability: the same rustkube binary on several Ubuntu releases and on ext4 vs btrfs state, through the
+# two user-facing single-node proofs:
+#   first-pod   tools/first-pod-single-node (root): one `rustkube server --single-node --spawn-runtime`
+#               runs a real busybox httpd pod in Linux namespaces on the pinned stock CNI plugins; EC1-EC6
+#               (pod Running with a CNI IP, kubectl status, no K3s component, clean teardown, SIGTERM
+#               with a live pod, runtime supervision after kill -9 of the anchor).
+#   quickstart  tools/quickstart-gate: README's quick-start (`sudo rustkube server`, distro CNI package)
+#               to a Running pod with working cluster DNS inside the time budget, then a clean exit.
+# The gnu binary is built ONCE on the oldest runner (ubuntu-22.04, glibc 2.35 floor) and run everywhere;
+# a musl build runs on ubuntu-latest (best-effort until musl is known-good). On the btrfs cells the
+# server data dir (/var/lib/rustkube) and the first-pod work root live on a loopback btrfs filesystem.
+name: Portability
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 9 * * 4"   # Thursday 09:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portability-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.libc }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    continue-on-error: ${{ matrix.libc == 'musl' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { libc: gnu,  target: "" }
+          - { libc: musl, target: x86_64-unknown-linux-musl }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install musl tools
+        if: matrix.libc == 'musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build rustkube (gate)
+        uses: ./.github/actions/build-rustkube
+        with:
+          target: ${{ matrix.target }}
+          cache-key: portability-${{ matrix.libc }}
+
+      - name: Pack binaries (upload-artifact drops symlinks)
+        run: |
+          file stage/bin/rustkube
+          tar -C stage -cJf rk-bin.tar.xz bin
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rk-port-bin-${{ matrix.libc }}-${{ github.sha }}
+          path: rk-bin.tar.xz
+          retention-days: 7
+
+  run:
+    name: ${{ matrix.os }} / ${{ matrix.fs }} / ${{ matrix.libc }}
+    needs: build
+    if: always()
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    continue-on-error: ${{ matrix.libc == 'musl' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-latest]
+        fs: [ext4, btrfs]
+        libc: [gnu]
+        include:
+          - { os: ubuntu-latest, fs: ext4, libc: musl }
+    env:
+      RKFS: /srv/rkfs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: rk-port-bin-${{ matrix.libc }}-${{ github.sha }}
+
+      - name: Unpack binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/rk"
+          tar -C "$RUNNER_TEMP/rk" -xJf rk-bin.tar.xz
+          cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l
+
+      - name: Host prep (stop Docker/containerd, packages)
+        env:
+          FS: ${{ matrix.fs }}
+        run: |
+          set -euo pipefail
+          # quickstart-gate refuses a host running containerd/dockerd (another Kubernetes runtime).
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update
+          pkgs=(busybox-static containernetworking-plugins)
+          [ "$FS" != btrfs ] || pkgs+=(btrfs-progs)
+          sudo apt-get install -y "${pkgs[@]}"
+          # rootless fallbacks stay off: both proofs run as root here.
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: State filesystem (${{ matrix.fs }})
+        env:
+          FS: ${{ matrix.fs }}
+        run: |
+          set -euo pipefail
+          sudo mkdir -p "$RKFS"
+          if [ "$FS" = btrfs ]; then
+            sudo truncate -s 20G /rkfs.img
+            sudo mkfs.btrfs -q /rkfs.img
+            sudo mount -o loop /rkfs.img "$RKFS"
+          fi
+          sudo mkdir -p "$RKFS/var-lib-rustkube" "$RKFS/first-pod" /var/lib/rustkube
+          sudo mount --bind "$RKFS/var-lib-rustkube" /var/lib/rustkube
+          findmnt -T /var/lib/rustkube -o TARGET,SOURCE,FSTYPE
+          [ "$(findmnt -n -T /var/lib/rustkube -o FSTYPE)" = "$FS" ] || { echo "::error::/var/lib/rustkube is not $FS"; exit 1; }
+
+      - name: Pinned kubectl v1.37 (tools/kubectl-skew-harness/versions.json, sha256-verified)
+        run: |
+          set -euo pipefail
+          read -r url sum < <(python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1]))["kubectl"]["1.37"]["artifacts"]["linux/amd64"]; print(a["url"], a["sha256"])' tools/kubectl-skew-harness/versions.json)
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kubectl" "$url"
+          echo "$sum  $RUNNER_TEMP/kubectl" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/kubectl"
+
+      - name: first-pod-single-node
+        id: firstpod
+        run: |
+          set -uo pipefail
+          sudo env "PATH=$PATH" RK_FIRST_POD_BIN_DIR="$RUNNER_TEMP/rk/bin" RK_REQUIRE_PRIVILEGED=1 \
+            RK_FIRST_POD_WORK="$RKFS/first-pod" RK_FIRST_POD_CACHE="$RUNNER_TEMP/first-pod-cache" \
+            KUBECTL="$RUNNER_TEMP/kubectl" BUSYBOX=/bin/busybox \
+            bash tools/first-pod-single-node/run.sh
+          rc=$?; echo "rc=$rc" >> "$GITHUB_OUTPUT"; exit "$rc"
+
+      - name: quickstart-gate
+        id: quickstart
+        if: always()
+        run: |
+          set -uo pipefail
+          sudo python3 -I tools/quickstart-gate/run.py --rustkube "$RUNNER_TEMP/rk/bin/rustkube" \
+            --kubectl "$RUNNER_TEMP/kubectl" --budget-secs 180 --work "$RKFS/quickstart" | tee "$RUNNER_TEMP/quickstart.out"
+          rc=${PIPESTATUS[0]}; echo "rc=$rc" >> "$GITHUB_OUTPUT"; exit "$rc"
+
+      - name: Summary
+        if: always()
+        env:
+          CELL: ${{ matrix.os }} / ${{ matrix.fs }} / ${{ matrix.libc }}
+          FP: ${{ steps.firstpod.outputs.rc }}
+          QS: ${{ steps.quickstart.outputs.rc }}
+        run: |
+          {
+            echo "### $CELL"
+            echo "- kernel $(uname -r); $(ldd --version 2>/dev/null | head -1); state fs $(findmnt -n -T /var/lib/rustkube -o FSTYPE 2>/dev/null)"
+            echo "- first-pod-single-node: exit ${FP:-not run} (0 pass)"
+            echo "- quickstart-gate: exit ${QS:-not run} (0 pass, 1 fail, 77 skipped)"
+            [ -s "$RUNNER_TEMP/quickstart.out" ] && echo "- quickstart: \`$(tail -1 "$RUNNER_TEMP/quickstart.out" | head -c 600)\`"
+          } >> "$GITHUB_STEP_SUMMARY"

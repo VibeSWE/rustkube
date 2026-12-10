@@ -1,0 +1,155 @@
+# Three-voter HA proof on a GitHub-hosted runner. Every tool here starts real `rustkube-server-single`
+# processes on loopback (127.0.0.1, distinct ports and data dirs) as an unprivileged user, so no
+# nspawn/VM venue is needed:
+#   three-node-ha       tools/three-node-ha: 3 --ha-cluster voters + a joined fake-runtime agent under
+#                       continuous kubectl/HTTPS load; rolling restart of every voter with zero failed
+#                       client ops, graceful hand-off < 5 s, leader SIGKILL failover < 5 s, no split
+#                       brain, every acknowledged write on every voter.
+#   leader-kills        tools/three-node-ha --leader-kills 20: p99 failover < 5 s over >= 20 SIGKILLs.
+#   ha-chaos            tools/ha-chaos: leader SIGKILL, SIGSTOP/WAL stalls, leader isolation, Lease
+#                       fencing of scheduler/controller-manager (exit 3 = passed but not gate-eligible).
+#   crash-powerloss     tools/crash-powerloss: crash-point injection into the WAL (kill, watch,
+#                       torn-tail, midfile) on the runner's ext4 disk with --wal-fdatasync.
+#                       --kill-cycles defaults to 30 here (bounded job time). The gate target is 1000
+#                       (TARGET_INJECTED_CRASHES), so a passing run below it reports outcome prep-pass
+#                       with gate_gaps kill-cycles-below-target: a durability smoke, not the gate run.
+#                       The full 1000-cycle qualification stays on the RC venues (or dispatch with a
+#                       larger kill_cycles; the job timeout caps it).
+# Each suite runs in its own job (timing-sensitive: no co-scheduled suites), writes its JSON report to
+# the job summary and uploads it. Iteration runs: no RC manifest, so nothing is recorded against an RC.
+name: HA (three voters)
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Cargo profile for the rustkube binary"
+        type: choice
+        options: [gate, release]
+        default: gate
+      kill_cycles:
+        description: "crash-powerloss --kill-cycles (1..1000; 1000 = the gate target, may hit the 240-min job timeout)"
+        type: string
+        default: "30"
+  schedule:
+    - cron: "0 9 * * 2"   # Tuesday 09:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ha-3node-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build rustkube (${{ inputs.profile || 'gate' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build rustkube
+        uses: ./.github/actions/build-rustkube
+        with:
+          profile: ${{ inputs.profile || 'gate' }}
+          cache-key: ha-3node
+
+      - name: Pack binaries (upload-artifact drops symlinks)
+        run: tar -C stage -cJf rk-bin.tar.xz bin
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: rk-ha-bin-${{ github.sha }}
+          path: rk-bin.tar.xz
+          retention-days: 7
+
+  suite:
+    name: ${{ matrix.suite }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [three-node-ha, leader-kills, ha-chaos, crash-powerloss]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: rk-ha-bin-${{ github.sha }}
+
+      - name: Unpack binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/rk"
+          tar -C "$RUNNER_TEMP/rk" -xJf rk-bin.tar.xz
+          cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l
+
+      - name: Cache pinned kubectl skew-harness binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rustkube/kubectl-skew-harness
+          key: kubectl-skew-harness-${{ runner.os }}-${{ hashFiles('tools/kubectl-skew-harness/versions.json') }}
+
+      - name: Run ${{ matrix.suite }}
+        env:
+          SUITE: ${{ matrix.suite }}
+          KILL_CYCLES: ${{ inputs.kill_cycles || '30' }}
+        run: |
+          set -uo pipefail
+          [[ "$KILL_CYCLES" =~ ^[0-9]{1,4}$ ]] && [ "$KILL_CYCLES" -ge 1 ] && [ "$KILL_CYCLES" -le 1000 ] \
+            || { echo "::error::kill_cycles must be 1..1000 (got '$KILL_CYCLES')"; exit 2; }
+          B="$RUNNER_TEMP/rk/bin"; R="$RUNNER_TEMP/report.json"
+          case "$SUITE" in
+            three-node-ha)   tools/three-node-ha/run.sh --bin-dir "$B" --report-out "$R" ;;
+            leader-kills)    tools/three-node-ha/run.sh --leader-kills 20 --bin-dir "$B" --report-out "$R" ;;
+            ha-chaos)        tools/ha-chaos/run.sh --bin-dir "$B" --report-out "$R" ;;
+            crash-powerloss) mkdir -p "$HOME/rk-crash-work" && chmod 700 "$HOME/rk-crash-work"
+                             tools/crash-powerloss/run.sh --bin-dir "$B" --work-dir "$HOME/rk-crash-work" \
+                               --kill-cycles "$KILL_CYCLES" --report-out "$R" ;;
+          esac
+          rc=$?
+          echo "$SUITE exit $rc"
+          exit $rc
+
+      - name: Summarize the report
+        if: always()
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -u
+          R="$RUNNER_TEMP/report.json"
+          { echo "### $SUITE"
+            if [ -s "$R" ]; then
+              python3 -I - "$R" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          for k in ("ok", "passed", "outcome", "status", "counts_for_gate", "gate_gaps", "gate_exclusions", "error"):
+              if k in r and r[k] not in (None, [], {}, ""):
+                  print(f"- {k}: {json.dumps(r[k])[:600]}")
+          ec = r.get("exit_criteria")
+          if isinstance(ec, dict):
+              for k, v in ec.items():
+                  print(f"- {k}: {json.dumps(v)[:300]}")
+          PY
+            else
+              echo "- no report written (see the job log)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ha-${{ matrix.suite }}-${{ github.sha }}
+          path: ${{ runner.temp }}/report.json
+          if-no-files-found: warn
+          retention-days: 30
