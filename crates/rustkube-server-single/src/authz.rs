@@ -4549,6 +4549,20 @@ mod tests {
     fn bootstrap_phase_grants_only_event_create_in_default() {
         let gate = BootstrapPhaseGate::new();
         let authz = BootstrapPhaseAuthorizer { gate: gate.clone() };
+        let decide_res = |resource: &'static str, ns: &'static str| {
+            let attrs = Attributes::new(AuthzRequest {
+                user: UserInfo::new(USER_BOOTSTRAP, &[]),
+                verb: "create",
+                namespace: ns,
+                target: Target::Resource(ResourceAttrs {
+                    group: "",
+                    resource,
+                    subresource: "",
+                    name: "",
+                }),
+            });
+            authz.decide(&attrs) == RbacDecision::Allow
+        };
         let decide = |user: &'static str,
                       verb: &'static str,
                       group: &'static str,
@@ -4587,6 +4601,20 @@ mod tests {
             assert!(
                 !decide(USER_BOOTSTRAP, verb, "", "default", "kubernetes.x"),
                 "{verb}"
+            );
+        }
+        // Never outside `default` (cluster scope included), and the grant
+        // adds no other resource there.
+        for ns in ["", "kube-system", "kube-public", "other"] {
+            assert!(
+                !decide(USER_BOOTSTRAP, "create", "", ns, ""),
+                "events in {ns:?}"
+            );
+        }
+        for resource in ["pods", "secrets", "configmaps", "nodes", "leases"] {
+            assert!(
+                !decide_res(resource, "default"),
+                "create {resource} in default"
             );
         }
     }
