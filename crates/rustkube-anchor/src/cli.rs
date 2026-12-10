@@ -20,6 +20,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<AnchorConfig, Strin
         respawn_max: Duration::from_secs(10),
         max_slots: 1024,
         client_sndbuf: None,
+        idle_trim: None,
     };
     while let Some(a) = it.next() {
         let num = |v: Option<OsString>| {
@@ -57,7 +58,29 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<AnchorConfig, Strin
 /// returns the process exit code.
 #[must_use]
 pub fn main_with_args(args: impl IntoIterator<Item = OsString>) -> u8 {
-    match parse(args).and_then(|cfg| run(cfg).map_err(|e| e.to_string())) {
+    main_with(args, None)
+}
+
+/// [`main_with_args`], with the anchor also calling `release` on the
+/// [`crate::trim::TrimSchedule`] cadence (F-096: the multicall `rustkube`
+/// passes `rustkube_rt::sys::release_clean_exe_pages`).
+#[must_use]
+pub fn main_with_args_releasing(
+    args: impl IntoIterator<Item = OsString>,
+    release: crate::trim::ReleaseFn,
+) -> u8 {
+    main_with(args, Some(release))
+}
+
+fn main_with(
+    args: impl IntoIterator<Item = OsString>,
+    idle_trim: Option<crate::trim::ReleaseFn>,
+) -> u8 {
+    let started = parse(args).and_then(|mut cfg| {
+        cfg.idle_trim = idle_trim;
+        run(cfg).map_err(|e| e.to_string())
+    });
+    match started {
         Ok(()) => 0,
         Err(e) => {
             drop(writeln!(std::io::stderr(), "rustkube-anchor: {e}"));

@@ -102,6 +102,7 @@ pub mod cgroup;
 pub mod client;
 pub mod codec;
 pub mod crilog;
+pub mod exetrim;
 pub mod exitinfo;
 pub mod handlers;
 pub mod ids;

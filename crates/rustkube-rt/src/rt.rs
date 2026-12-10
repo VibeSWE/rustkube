@@ -371,6 +371,8 @@ pub struct Rt {
     /// R4 P1-1: the `--isolation` mode each container was created under
     /// (durable, next to the journal); start / exec refuse a weaker mode.
     pub(crate) iso_ledger: crate::isoledger::IsolationLedger,
+    /// F-096: when [`crate::sys::release_clean_exe_pages`] runs next.
+    pub(crate) exe_trim: rustkube_anchor::trim::TrimSchedule,
 }
 
 /// Name of the API socket inside the run dir.
@@ -606,6 +608,7 @@ impl Rt {
                 .as_deref()
                 .and_then(|p| crate::launch::PinnedVolumeRoot::pin(p).ok()),
             pending_mount_fds: BTreeMap::new(),
+            exe_trim: rustkube_anchor::trim::TrimSchedule::new(Instant::now()),
             cfg,
         };
         epoll::add(
@@ -1287,15 +1290,20 @@ impl Rt {
         let mut events: Vec<epoll::Event> = Vec::with_capacity(256);
         let mut hits = Vec::new();
         while !self.reexec {
-            let ts = self.timeout().map(|d| rustix::event::Timespec {
-                tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-                tv_nsec: i64::from(d.subsec_nanos()),
-            });
+            // The F-096 release deadline bounds the wait, so that an idle rt
+            // also releases (one extra wakeup per `trim::EVERY`). It stays
+            // out of `timeout()`, which holds only container work.
+            let trim_in = self.exe_trim.until(Instant::now());
+            let wait = self.timeout().map_or(trim_in, |d| d.min(trim_in));
+            let ts = rustix::event::Timespec {
+                tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
+                tv_nsec: i64::from(wait.subsec_nanos()),
+            };
             events.clear();
             match epoll::wait(
                 &self.epoll,
                 rustix::buffer::spare_capacity(&mut events),
-                ts.as_ref(),
+                Some(&ts),
             ) {
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
@@ -1325,6 +1333,9 @@ impl Rt {
                 hits.clear();
             }
             self.tick();
+            if self.exe_trim.due(Instant::now()) {
+                crate::sys::release_clean_exe_pages();
+            }
             if self.anchor_broken {
                 emit!(
                     "RK rt anchor_link_broken gen={} exiting (anchor respawns + replays)",
