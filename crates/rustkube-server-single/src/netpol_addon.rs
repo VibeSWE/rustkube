@@ -47,6 +47,8 @@ pub(crate) struct NetpolRuntime {
     degraded: watch::Receiver<Option<String>>,
     /// Local pod addresses outside the gate ranges (F-219).
     coverage: watch::Receiver<Option<String>>,
+    /// Stale per-generation nft objects (F-247).
+    stale: watch::Receiver<u64>,
     /// The bridge prerequisite at start (F-208) and where to retry it.
     bridge: BridgeNfOutcome,
     conf_dir: PathBuf,
@@ -63,6 +65,7 @@ impl NetpolRuntime {
     pub(crate) fn report_degraded(&self, node: &str, health: &Arc<NodeHealth>) {
         drop(follow_degraded(node, self.degraded.clone(), health));
         drop(follow_gate_coverage(node, self.coverage.clone(), health));
+        drop(follow_stale_objects(node, self.stale.clone()));
     }
 }
 
@@ -76,6 +79,40 @@ pub fn follow_netpol_health(node: &str, handle: &rk_proxy::NetpolHandle, health:
         handle.gate_coverage_watch(),
         health,
     ));
+    drop(follow_stale_objects(node, handle.stale_objects_watch()));
+}
+
+/// F-247: logs a `WARN` when the controller starts leaving stale
+/// per-generation nft objects behind
+/// ([`rk_proxy::NetpolHandle::stale_objects_watch`] going from `0` to more)
+/// and an `INFO` once they are reclaimed, until the controller drops its
+/// sender. Not a node condition: they cost kernel memory, never enforcement.
+pub fn follow_stale_objects(node: &str, mut rx: watch::Receiver<u64>) -> JoinHandle<()> {
+    let node = log::quote_value(node);
+    tokio::spawn(async move {
+        let mut was = 0u64;
+        loop {
+            let now = *rx.borrow_and_update();
+            if now > 0 && was == 0 {
+                log::warn(
+                    "netpol",
+                    "stale_objects",
+                    format!(
+                        "node={node} objects={now} impact={}",
+                        log::quote_value(
+                            "kernel memory only, enforcement unaffected; the reclaim is retried"
+                        )
+                    ),
+                );
+            } else if now == 0 && was > 0 {
+                log::info("netpol", "stale_objects_reclaimed", format!("node={node}"));
+            }
+            was = now;
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    })
 }
 
 /// F-219: mirrors a controller's gate coverage
@@ -403,6 +440,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
     let handle = ctl.handle();
     let degraded = handle.degraded_watch();
     let coverage = handle.gate_coverage_watch();
+    let stale = handle.stale_objects_watch();
     let stop = ShutdownController::new();
     let sig = stop.signal();
     let client = client.clone();
@@ -415,6 +453,7 @@ pub(crate) async fn start_netpol<C: RkClient + Clone + 'static>(
         task,
         degraded,
         coverage,
+        stale,
         bridge: bridge.clone(),
         conf_dir: config.cni.conf_dir.clone(),
         bridge_watch: None,
@@ -517,6 +556,48 @@ mod tests {
             .expect("bridge ends with the controller")
             .expect("join");
         assert!(health.snapshot().netpol_degraded, "last state kept");
+    }
+
+    /// F-247: stale objects appearing are a `WARN` (once, not per count
+    /// change) and their reclaim an `INFO`.
+    #[tokio::test]
+    async fn stale_objects_are_logged_when_they_appear_and_when_reclaimed() {
+        let node = "f247-stale-objects-node";
+        let mine = |since: u64| {
+            log::entries_since(since)
+                .into_iter()
+                .filter(|e| e.component == "netpol" && e.detail.contains(node))
+                .map(|e| (e.level, e.event, e.detail))
+                .collect::<Vec<_>>()
+        };
+        let mark = log::cursor();
+        let (tx, rx) = watch::channel(0u64);
+        let task = follow_stale_objects(node, rx);
+        tx.send_replace(7);
+        eventually("the WARN", || !mine(mark).is_empty()).await;
+        tx.send_replace(3);
+        tx.send_replace(0);
+        eventually("the INFO", || mine(mark).len() >= 2).await;
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("ends with the controller")
+            .expect("join");
+        let got = mine(mark);
+        let [warn, info] = got.as_slice() else {
+            panic!("one WARN and one INFO: {got:?}");
+        };
+        assert_eq!(
+            (warn.0, warn.1),
+            (log::LogLevel::Warn, "stale_objects"),
+            "stale objects appearing must be a WARN: {got:?}"
+        );
+        assert!(warn.2.contains("objects=7"), "{got:?}");
+        assert_eq!(
+            (info.0, info.1),
+            (log::LogLevel::Info, "stale_objects_reclaimed"),
+            "{got:?}"
+        );
     }
 
     async fn eventually(what: &str, cond: impl Fn() -> bool) {

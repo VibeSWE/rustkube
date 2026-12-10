@@ -3784,6 +3784,12 @@ mod netpol_controller {
     /// A synced controller on `node-1` enforcing `deny-a` over pods a, b
     /// (local) and c (remote).
     async fn start(resync: Duration) -> Running {
+        start_with(resync, Duration::from_secs(10)).await
+    }
+
+    /// [`start`] with the retry ceiling (also the stale-object reclaim
+    /// period, F-247) set to `retry_max`.
+    async fn start_with(resync: Duration, retry_max: Duration) -> Running {
         let mock = MockClient::with_format(ContentFormat::Protobuf);
         let mut node = Node {
             metadata: meta("", "node-1", &[]),
@@ -3840,6 +3846,7 @@ mod netpol_controller {
         let mut cfg = NetpolControllerConfig::for_node("node-1");
         cfg.debounce = Duration::from_millis(10);
         cfg.resync_interval = resync;
+        cfg.retry_max = retry_max;
         cfg.extra_gate_cidrs =
             vec![rk_proxy::rk_netpol::Cidr::parse("10.244.0.0/16").expect("cidr")];
         let marker = format!("{NETPOL_OWNER_PREFIX}node-1").into_bytes();
@@ -3958,6 +3965,73 @@ mod netpol_controller {
         shutdown.shutdown();
         task.await.expect("join").expect("clean exit");
         drop((np_tx, keep));
+    }
+
+    /// F-247: a cleanup that fails after a successful cutover leaves stale
+    /// per-generation objects. They are published on the stale-objects
+    /// watch (not as degraded: enforcement is unaffected) and reclaimed by
+    /// the controller's retry while nothing else changes.
+    #[tokio::test]
+    async fn stale_objects_are_surfaced_and_reclaimed_while_nothing_changes() {
+        let Running {
+            backend,
+            handle,
+            shutdown,
+            task,
+            np_tx,
+            keep,
+            ..
+        } = start_with(Duration::ZERO, Duration::from_millis(200)).await;
+        let mut rx = handle.stale_objects_watch();
+        assert_eq!(
+            *rx.borrow_and_update(),
+            0,
+            "nothing stale after the first sync"
+        );
+        // Deleting the last policy: the allow-all generation's only batch is
+        // its cutover; the cleanup of the deny generation after it fails.
+        backend.inject_error_after(
+            1,
+            rk_proxy_nft::NftError::new(
+                rk_proxy_nft::NftErrorKind::Io,
+                "netpol cleanup",
+                "injected io failure",
+            ),
+        );
+        let mut gone = deny_a();
+        gone.0.metadata.resource_version = "2".to_owned();
+        assert!(np_tx.push_event(ClientWatchEvent::Deleted(encode_raw(
+            &gone,
+            ContentFormat::Protobuf
+        ))));
+        let stale = *tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|n| *n > 0))
+            .await
+            .expect("stale objects a failed cleanup left must be surfaced on the watch")
+            .expect("controller alive");
+        assert!(stale > 0);
+        assert_eq!(
+            *handle.degraded_watch().borrow(),
+            None,
+            "stale objects are not a sync failure"
+        );
+        tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|n| *n == 0))
+            .await
+            .expect("the controller's retry must reclaim the stale objects")
+            .expect("controller alive");
+        assert_eq!(handle.stats().stale_objects, 0);
+        let st = backend.state_snapshot();
+        let t = &st.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+        assert!(
+            t.chains
+                .keys()
+                .chain(t.sets.keys())
+                .all(|n| rk_proxy::rk_netpol_nft::render::generation_of(n).is_none()),
+            "every per-generation object reclaimed: {:?}",
+            t.chains.keys().collect::<Vec<_>>()
+        );
+        shutdown.shutdown();
+        task.await.expect("join").expect("clean exit");
+        drop(keep);
     }
 
     /// An unmet node precondition is reported with its reason from the start.

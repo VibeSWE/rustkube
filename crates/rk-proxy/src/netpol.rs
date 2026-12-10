@@ -209,6 +209,7 @@ pub struct NetpolHandle {
     gate: Arc<watch::Sender<Vec<Cidr>>>,
     gate_applied: watch::Receiver<Vec<Cidr>>,
     coverage: watch::Receiver<Option<String>>,
+    stale: watch::Receiver<u64>,
     stats: Arc<Stats>,
 }
 
@@ -232,6 +233,16 @@ impl NetpolHandle {
     #[must_use]
     pub fn gate_coverage_watch(&self) -> watch::Receiver<Option<String>> {
         self.coverage.clone()
+    }
+
+    /// F-247: per-generation nft objects of no live generation left in the
+    /// table ([`NetpolStatsSnapshot::stale_objects`]), updated after every
+    /// sync, failed ones included. Not a sync failure: they cost kernel
+    /// memory, never enforcement, and the controller retries the reclaim
+    /// every [`NetpolControllerConfig::retry_max`] until `0`.
+    #[must_use]
+    pub fn stale_objects_watch(&self) -> watch::Receiver<u64> {
+        self.stale.clone()
     }
 
     /// Resolves `true` once a successful sync programmed exactly `want` as
@@ -438,10 +449,6 @@ fn record_success(
             m.observe_network_policy_program(w.took);
         }
     }
-    stats.stale_objects.store(
-        u64::try_from(w.rep.residue).unwrap_or(u64::MAX),
-        Ordering::Relaxed,
-    );
     if w.rep.unchanged {
         return;
     }
@@ -499,6 +506,8 @@ pub struct NetpolController<B: NftBackend> {
     gate_tx: Arc<watch::Sender<Vec<Cidr>>>,
     /// [`gate_coverage`] of the last successful sync.
     coverage_tx: watch::Sender<Option<String>>,
+    /// [`NetpolApplier::residue`] after the last sync (F-247).
+    stale_tx: watch::Sender<u64>,
     /// The gate ranges of the last successful sync.
     gate_applied_tx: watch::Sender<Vec<Cidr>>,
     stats: Arc<Stats>,
@@ -541,6 +550,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             gate_tx: Arc::new(gate_tx),
             gate_applied_tx: watch::channel(Vec::new()).0,
             coverage_tx: watch::channel(None).0,
+            stale_tx: watch::channel(0).0,
             stats: Arc::default(),
             metrics: None,
             precondition: None,
@@ -586,6 +596,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             gate: Arc::clone(&self.gate_tx),
             gate_applied: self.gate_applied_tx.subscribe(),
             coverage: self.coverage_tx.subscribe(),
+            stale: self.stale_tx.subscribe(),
             stats: Arc::clone(&self.stats),
         }
     }
@@ -608,6 +619,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             degraded_tx,
             gate_tx,
             coverage_tx,
+            stale_tx,
             gate_applied_tx,
             stats,
             metrics,
@@ -655,7 +667,10 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             .map_err(|e| {
                 ProxyError::new(ProxyErrorKind::Dataplane, format!("netpol sync task: {e}"))
             })?;
+            let stale = u64::try_from(ap.residue()).unwrap_or(u64::MAX);
             applier = Some(ap);
+            stats.stale_objects.store(stale, Ordering::Relaxed);
+            stale_tx.send_if_modified(|n| std::mem::replace(n, stale) != stale);
             stats
                 .issues
                 .store(u64::try_from(issues).unwrap_or(u64::MAX), Ordering::Relaxed);
