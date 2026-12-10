@@ -2356,4 +2356,7 @@ mod tests {
             "a failed refresh must be retried on the next pass"
         );
     }
+
+    /// F-252: the standalone per-port slice clean-up retry.
+    mod port_slice_cleanup;
 }
