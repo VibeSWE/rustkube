@@ -1610,6 +1610,22 @@ impl FakeServer {
         ));
     }
 
+    /// Installs a one-shot hook fired when a main-resource PUT (not
+    /// `/status`) of `group/resource` `name` arrives, before it is applied.
+    pub(crate) fn on_update(
+        &self,
+        group: &str,
+        resource: &str,
+        name: &str,
+        f: impl FnOnce(&FakeServer) + Send + 'static,
+    ) {
+        self.write_hooks.lock().unwrap().push((
+            format!("{}#update", gvr_key(group, resource)),
+            name.to_owned(),
+            Box::new(f),
+        ));
+    }
+
     fn fire_write_hook(&self, key: &str, name: &str) {
         let hook = {
             let mut hooks = self.write_hooks.lock().unwrap();
@@ -2242,6 +2258,12 @@ impl FakeServer {
                 &format!("{}/status", target.gvr.resource),
             );
             self.fire_write_hook(&status_key, &target.name);
+        } else if sub.is_none() {
+            let update_key = format!(
+                "{}#update",
+                gvr_key(&target.gvr.group, &target.gvr.resource)
+            );
+            self.fire_write_hook(&update_key, &target.name);
         }
         if self.update_faults.lock().unwrap().contains(&key) {
             return Err(status_err(
