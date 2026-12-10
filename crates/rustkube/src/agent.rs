@@ -145,6 +145,7 @@ pub mod control;
 pub mod default_network;
 pub mod kubelet_endpoint;
 pub mod node_ip;
+pub mod overlay_identity;
 pub mod server_lb;
 
 use kubelet_endpoint::EndpointState;
@@ -3777,6 +3778,8 @@ async fn resolve_from_server(
     } else {
         None
     };
+    // F-239: kept across starts; reused when this start cannot read it.
+    let published = overlay_identity::remember(&cfg.data_dir, published, overlay_check);
     if managed {
         if let Some(w) = cluster_settings::apply_overlay(cfg, published).map_err(agent_err)? {
             rustkube_server_single::log::warn("agent", "pod_network_backend", w);
