@@ -6798,3 +6798,73 @@ async fn admissionregistration_disallows_unconditional_put() {
         assert_eq!(r.code, 409, "{res} stale PUT: {}", r.body);
     }
 }
+
+/// F-251 (rc7 Astra RC7-10): a mutating webhook matching Secret updates
+/// cannot commit another Secret change with the API server's legacy-token
+/// last-used stamp: the stamp is abandoned uncommitted (same
+/// `resourceVersion`, neither the webhook's annotation nor the label).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mutating_webhook_cannot_ride_the_legacy_token_stamp() {
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_path, review| {
+            ok(patch(
+                review,
+                &json!([{"op": "add", "path": "/metadata/annotations",
+                         "value": {"example.com/injected": "x"}}]),
+            ))
+        }),
+    )
+    .await;
+    let api = pipeline(&p, mock.port, true);
+    let ca = ca_b64(&p);
+    let mut hook = webhook(
+        "secrets.example.com",
+        url_client(&mock, "/mutate-secret", &ca),
+        &json!({}),
+    );
+    hook["rules"] = json!([{"operations": ["UPDATE"], "apiGroups": [""],
+                            "apiVersions": ["v1"], "resources": ["secrets"]}]);
+    api.set_mutating_webhook_configurations(&[mutating("secret-mutator", vec![hook])])
+        .unwrap();
+    let r = req(
+        &api,
+        Method::Post,
+        "/api/v1/namespaces/default/secrets",
+        &json!({"apiVersion": "v1", "kind": "Secret",
+                "metadata": {"name": "tok", "namespace": "default"}}),
+    )
+    .await;
+    assert_eq!(r.code, 201, "{}", r.body);
+    let uid = r.body["metadata"]["uid"].as_str().unwrap().to_owned();
+    let rv = r.body["metadata"]["resourceVersion"].clone();
+    let used = rk_apiserver::auth::LegacySecretUse {
+        namespace: "default".to_owned(),
+        name: "tok".to_owned(),
+        uid,
+        ..rk_apiserver::auth::LegacySecretUse::default()
+    };
+    let stamped = api
+        .mark_legacy_token_used(&used, std::time::SystemTime::now())
+        .await;
+    assert!(
+        matches!(stamped, Ok(false)),
+        "abandoned, not committed: {stamped:?}"
+    );
+    assert_eq!(mock.count("/mutate-secret"), 1, "the webhook was consulted");
+    let r = req(
+        &api,
+        Method::Get,
+        "/api/v1/namespaces/default/secrets/tok",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(
+        r.body["metadata"]["resourceVersion"], rv,
+        "nothing committed"
+    );
+    assert!(r.body["metadata"]["annotations"].is_null(), "{}", r.body);
+    assert!(r.body["metadata"]["labels"].is_null(), "{}", r.body);
+}

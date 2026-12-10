@@ -26,6 +26,10 @@ struct Inner {
 
 const _: () = assert!(core::mem::size_of::<ApiError>() <= 24);
 
+/// Reason text of [`ApiError::admission_changed_exact_write`].
+pub const ADMISSION_CHANGED_EXACT_WRITE: &str = "mutating admission changed an internal write \
+     that allows no other change; the write was abandoned";
+
 /// etcd's `rpctypes.ErrRequestTooLarge` text: the `413` message of a write whose object is
 /// over [`rk_store_api::MAX_OBJECT_BYTES`] ([`StoreError::EntityTooLarge`]).
 pub const ETCD_TOO_LARGE: &str = "etcdserver: request is too large";
@@ -337,6 +341,22 @@ impl ApiError {
     #[must_use]
     pub fn unauthorized(msg: &str) -> Self {
         boxed(Status::unauthorized(msg))
+    }
+
+    /// F-251: mutating admission changed an [`crate::pipeline::WriteOpts::exact`]
+    /// internal write, which is abandoned uncommitted (`409`, message
+    /// [`ADMISSION_CHANGED_EXACT_WRITE`]).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn admission_changed_exact_write(qr: GroupResource<'_>, name: &str) -> Self {
+        boxed(Status::conflict(qr, name, ADMISSION_CHANGED_EXACT_WRITE))
+    }
+
+    /// `true` for [`Self::admission_changed_exact_write`].
+    #[must_use]
+    pub fn is_admission_changed_exact_write(&self) -> bool {
+        self.code() == 409 && self.message().ends_with(ADMISSION_CHANGED_EXACT_WRITE)
     }
 
     /// `errors.NewInternalError`.

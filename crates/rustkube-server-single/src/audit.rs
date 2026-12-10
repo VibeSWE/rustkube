@@ -827,6 +827,25 @@ impl AuditSink {
 /// and latency (`504` when abandoned at the authenticating request's
 /// deadline, its commit then uncertain).
 impl rk_apiserver::InternalWriteAudit for AuditSink {
+    /// F-251: operator-visible, since `last-used` stops advancing (a policy
+    /// engine that mutates every Secret abandons every stamp).
+    fn legacy_stamp_abandoned(&self, namespace: &str, name: &str) {
+        crate::log::warn(
+            "apiserver",
+            "legacy_token_stamp_abandoned",
+            format!(
+                "secret={}/{} reason={} impact={}",
+                crate::log::quote_value(namespace),
+                crate::log::quote_value(name),
+                crate::log::quote_value(rk_apiserver::error::ADMISSION_CHANGED_EXACT_WRITE),
+                crate::log::quote_value(
+                    "the legacy token's last-used label is not updated while mutating admission \
+                     changes this Secret; retried after the stamp backoff"
+                )
+            ),
+        );
+    }
+
     fn record(&self, w: rk_apiserver::InternalWrite) {
         let path = format!(
             "/api/v1/namespaces/{}/{}/{}",
