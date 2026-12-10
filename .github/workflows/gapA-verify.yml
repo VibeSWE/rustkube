@@ -27,13 +27,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Run 2 (48443799323): expander 87152f1f GREEN; resizer 7c869975 test-target clippy (fixed in ee9168c8);
-          # 063d1b38 authn+apiserver runner lost again; cm+server red only on the pre-existing
-          # psa_audit_annotations_reach_shipped_audit_log... race (matches the pods/binding record).
-          - { id: "sa-token-secret/authn", sha: 063d1b3820c4c050a8e5c154554b1191a46d48a1, crates: "rk-authn", threads: "num-cpus", jobs: "4" }
-          - { id: "sa-token-secret/apiserver", sha: 063d1b3820c4c050a8e5c154554b1191a46d48a1, crates: "rk-apiserver", threads: "1", jobs: "2" }
-          - { id: "sa-token-secret/cm+server", sha: 063d1b3820c4c050a8e5c154554b1191a46d48a1, crates: "rk-controller-manager rustkube-server-single", threads: "num-cpus", jobs: "4" }
-          - { id: "pv-resizer-r2", sha: ee9168c849dbd37726e4b03a4a64d93eb2cdfdec, crates: "rustkube-server-single", threads: "num-cpus", jobs: "4" }
+          # Round 4: the gap-A stack rebased onto wave5 21355013 for the MQ (ordered slices).
+          - { id: "1-ephemeral-r4", sha: 2708e8b7b576a9b69a2cf1759511fec7889b60f7, crates: "rk-controller-manager rustkube-server-single", threads: "num-cpus", jobs: "4" }
+          - { id: "2-agg-r2", sha: d799bcc94d35f193208c1a58c4731de1051ebde2, crates: "rk-controller-manager rustkube-server-single", threads: "num-cpus", jobs: "4" }
+          - { id: "3-expander-r3", sha: 9b032f43530d62f25d0b2fb1cd32aedec4ec5f6a, crates: "rk-controller-manager rustkube-server-single", threads: "num-cpus", jobs: "4" }
+          - { id: "4-resizer-rbac", sha: 0409db1a91a80fd1ea0148feb1fbe1f00af7d420, crates: "rustkube-server-single", threads: "num-cpus", jobs: "4" }
+          - { id: "5-resizer-r4", sha: 62a525bf4f1610461f71e2a889578952e313f3a4, crates: "rustkube-server-single", threads: "num-cpus", jobs: "4" }
+          - { id: "6a-legacy-authn-r3", sha: bcf5edac422ea708042423b9a87ad1b4de0407d2, crates: "rk-authn", threads: "num-cpus", jobs: "4" }
+          - { id: "6b-legacy-authn-r3/apiserver", sha: bcf5edac422ea708042423b9a87ad1b4de0407d2, crates: "rk-apiserver", threads: "1", jobs: "2" }
+          - { id: "7-sa-token-r3", sha: 7fac2229c73a2bb6ddb727838629c4b3b7fa4344, crates: "rk-controller-manager rustkube-server-single rk-authn", threads: "num-cpus", jobs: "4" }
     steps:
       - name: Free runner disk
         run: |
