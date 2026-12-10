@@ -2936,6 +2936,46 @@ pub async fn refresh_rbac_snapshot_with_ctx<C: RkClient>(
 mod kubernetes_slice_tests {
     use super::*;
 
+    /// Upgrades never rewrite a built-in StorageClass: an existing
+    /// `local-path` (an operator's `allowVolumeExpansion: false`, or one
+    /// created before expansion was the default) is kept as is on every boot;
+    /// only a missing class is created, with the current defaults.
+    #[tokio::test]
+    async fn local_csi_bootstrap_never_rewrites_an_existing_class() {
+        use rk_api_storage::StorageClass;
+        let client =
+            rk_client_api::mock::MockClient::with_format(rk_client_api::ContentFormat::Json);
+        let ctx = RequestContext::default();
+        let [mut lp, _] = crate::csi_provisioner::default_storage_classes();
+        lp.allow_volume_expansion = Some(false);
+        client
+            .create_typed(&ctx, &Kube::new(lp), &CreateOptions::default())
+            .await
+            .expect("seed operator class");
+        for _boot in 0..2 {
+            create_local_csi_objects(&client, &ctx)
+                .await
+                .expect("bootstrap");
+        }
+        let get = |name: &'static str| {
+            let (client, ctx) = (&client, &ctx);
+            async move {
+                client
+                    .get_typed::<Kube<StorageClass>>(
+                        ctx,
+                        NamespaceScope::Cluster,
+                        name,
+                        &GetOptions::default(),
+                    )
+                    .await
+                    .expect("class")
+                    .0
+            }
+        };
+        assert_eq!(get("local-path").await.allow_volume_expansion, Some(false));
+        assert_eq!(get("local-csi").await.allow_volume_expansion, Some(true));
+    }
+
     #[test]
     fn default_sa_leaves_automount_unset_by_default() {
         let default_sa = default_service_account("default", true);

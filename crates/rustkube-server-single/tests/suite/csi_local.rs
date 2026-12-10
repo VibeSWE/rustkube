@@ -13,7 +13,10 @@
 //! * a `WaitForFirstConsumer` `local-path` claim is provisioned only once a
 //!   pod is scheduled with it;
 //! * a symlink planted at a volume's future path is never followed, and a
-//!   forged PV cannot delete another volume's data.
+//!   forged PV cannot delete another volume's data;
+//! * growing a bound claim of an expandable class expands the volume, the
+//!   PV and the claim's status in-process (no node step); a class without
+//!   `allowVolumeExpansion` rejects the growth at admission.
 
 use super::*;
 use std::os::unix::fs::MetadataExt as _;
@@ -2348,4 +2351,144 @@ async fn adopt_k3s_local_path_lifts_d7g_guard_and_enforces_per_pv_retain() {
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"k3s-cutover-payload");
         handle.shutdown().await.unwrap();
     }
+}
+
+/// The in-process resizer through the shipped server: the built-in classes
+/// allow expansion; a bound claim grown from 16Mi to 32Mi gets its volume's
+/// quota raised (`ControllerExpandVolume`), the PV's capacity and the claim's
+/// `status.capacity` set to 32Mi with no resize state left behind, and a
+/// `VolumeResizeSuccessful` Event. The claim `/status` writes run as the
+/// provisioner's user, so this also proves the V17 grant. A class without
+/// `allowVolumeExpansion` refuses the growth at admission and nothing moves.
+#[allow(clippy::too_many_lines)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_local_expands_a_grown_claim_in_the_server() {
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_path_buf();
+    let mut cfg = ServerConfig::for_tests(&data);
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = NODE.to_owned();
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let driver = handle
+        .local_csi_driver()
+        .expect("built-in driver open")
+        .clone();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let r = &remote;
+    for name in ["local-path", "local-csi"] {
+        let sc = get::<LcScObj>(r, name).await.expect("built-in class");
+        assert_eq!(sc.0.allow_volume_expansion, Some(true), "{name}");
+    }
+    let mut grow = class("imm-grow", "Immediate", "Delete");
+    grow.0.allow_volume_expansion = Some(true);
+    create(r, &grow).await;
+    create(r, &class("imm-fixed", "Immediate", "Delete")).await;
+    create(r, &claim("c-grow", "imm-grow")).await;
+    create(r, &claim("c-fixed", "imm-fixed")).await;
+    let c = bound(r, "c-grow").await;
+    let fixed = bound(r, "c-fixed").await;
+    let pv_name = c.0.spec.volume_name.clone();
+    eventually("claim status capacity 16Mi", move || async move {
+        get::<PvcObj>(r, "c-grow").await.filter(|c| {
+            c.0.status
+                .capacity
+                .as_ref()
+                .and_then(|m| m.get("storage"))
+                .is_some_and(|q| q.as_bytes_i64() == Some(16 << 20))
+        })
+    })
+    .await;
+
+    let set_request = |mut claim: PvcObj, bytes: i64| {
+        claim.0.spec.resources.requests = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            Quantity::new(bytes, Format::BinarySI),
+        )]));
+        claim
+    };
+    let refused = remote
+        .update_typed(
+            &admin(),
+            &set_request(fixed, 32 << 20),
+            &UpdateOptions::default(),
+        )
+        .await
+        .expect_err("growth of a non-expandable class");
+    assert_eq!(refused.status_code(), Some(403), "{refused}");
+
+    let live = get::<PvcObj>(r, "c-grow").await.expect("claim");
+    remote
+        .update_typed(
+            &admin(),
+            &set_request(live, 32 << 20),
+            &UpdateOptions::default(),
+        )
+        .await
+        .expect("grow claim to 32Mi");
+    let done = eventually("claim status capacity 32Mi", move || async move {
+        get::<PvcObj>(r, "c-grow").await.filter(|c| {
+            c.0.status
+                .capacity
+                .as_ref()
+                .and_then(|m| m.get("storage"))
+                .is_some_and(|q| q.as_bytes_i64() == Some(32 << 20))
+        })
+    })
+    .await;
+    assert_eq!(done.0.status.allocated_resource_statuses, None);
+    assert_eq!(
+        done.0
+            .status
+            .allocated_resources
+            .as_ref()
+            .and_then(|m| m.get("storage"))
+            .and_then(rk_api_meta::Quantity::as_bytes_i64),
+        Some(32 << 20)
+    );
+    assert!(
+        done.0.status.conditions.is_empty(),
+        "{:?}",
+        done.0.status.conditions
+    );
+    let pv = get::<LcPvObj>(r, &pv_name).await.expect("pv");
+    assert_eq!(
+        pv.0.spec
+            .capacity
+            .as_ref()
+            .and_then(|m| m.get("storage"))
+            .and_then(rk_api_meta::Quantity::as_bytes_i64),
+        Some(32 << 20)
+    );
+    assert_eq!(
+        driver.volume(&pv_name).map(|v| v.capacity_bytes),
+        Some(32 << 20)
+    );
+    let events = events_for(r, "c-grow").await;
+    let enforced = driver.volume(&pv_name).is_some_and(|v| v.quota_enforced);
+    let honest = if enforced {
+        "quota limit raised to 32Mi"
+    } else {
+        "capacity 32Mi is nominal"
+    };
+    assert!(
+        events
+            .iter()
+            .any(|e| e.reason == "VolumeResizeSuccessful" && e.message.contains(honest)),
+        "{events:?}"
+    );
+    let fixed_pv = get::<LcPvObj>(r, &bound(r, "c-fixed").await.0.spec.volume_name)
+        .await
+        .expect("fixed pv");
+    assert_eq!(
+        fixed_pv
+            .0
+            .spec
+            .capacity
+            .as_ref()
+            .and_then(|m| m.get("storage"))
+            .and_then(rk_api_meta::Quantity::as_bytes_i64),
+        Some(16 << 20)
+    );
+    handle.shutdown().await.unwrap();
 }

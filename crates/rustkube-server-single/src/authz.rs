@@ -336,7 +336,7 @@ pub const MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER: &[u8] = b"v15-ephemeral-vol
 pub const MIGRATION_V16_CLUSTERROLE_AGGREGATION: &[u8] = b"v16-clusterrole-aggregation-controller";
 /// Migration marker (current): on top of
 /// [`MIGRATION_V16_CLUSTERROLE_AGGREGATION`], the in-process local CSI
-/// resizer (`csi_provisioner::resize`, next slice) is granted `update` on
+/// resizer ([`crate::csi_provisioner::resize`]) is granted `update` on
 /// `persistentvolumeclaims/status` through the additive
 /// [`ROLE_LOCAL_CSI_RESIZER`] role bound to the provisioner's user
 /// ([`local_csi_resizer_cluster_role`]); the provisioner's own one-time role
@@ -1204,7 +1204,7 @@ pub fn local_csi_provisioner_cluster_role() -> ClusterRole {
 /// Additive `ClusterRole` of the in-process local CSI resizer.
 pub const ROLE_LOCAL_CSI_RESIZER: &str = "system:rk-local-csi-provisioner:resizer";
 
-/// What the in-process resizer (`csi_provisioner::resize`, next slice) needs
+/// What the in-process resizer ([`crate::csi_provisioner::resize`]) needs
 /// on top of [`local_csi_provisioner_cluster_role`] (upstream
 /// `external-resizer-runner`'s `persistentvolumeclaims/status` rule, `update`
 /// only: every write is an RV-guarded replace). Claims, PVs and Events are
