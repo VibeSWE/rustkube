@@ -462,10 +462,10 @@ mod tests {
         assert!(cf.served_zones().is_empty(), "a snippet is no server block");
     }
 
-    fn pod(
-        mounts: &[(&str, &str, &str)],
-        volumes: &[(&str, &str, bool, &[(&str, &str)])],
-    ) -> PodSpec {
+    /// `(volume name, ConfigMap name or "" for none, optional, items)`.
+    type TestVolume<'a> = (&'a str, &'a str, bool, &'a [(&'a str, &'a str)]);
+
+    fn pod(mounts: &[(&str, &str, &str)], volumes: &[TestVolume<'_>]) -> PodSpec {
         let c = rk_api_core::Container {
             name: "coredns".into(),
             volume_mounts: mounts
