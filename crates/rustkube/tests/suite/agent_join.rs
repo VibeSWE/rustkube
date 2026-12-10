@@ -23,6 +23,7 @@ mod drain;
 mod endpoint;
 mod netpol_bridge;
 mod netpol_degraded;
+mod netpol_gate;
 mod netpol_mode;
 mod proxy_restart;
 
@@ -1286,6 +1287,8 @@ async fn node_config_is_published_and_readable_only_by_nodes() {
     .to_string();
     assert!(err.contains("--cluster-dns"), "{err}");
     assert!(err.contains("--cluster-cidr"), "{err}");
+    // F-207: an older control plane is named per the version-skew rule.
+    assert!(err.contains("upgrade the control plane first"), "{err}");
     server.shutdown().await.unwrap();
 }
 

@@ -128,10 +128,11 @@ pub const DEFAULT_NETPOL_RESYNC_INTERVAL: Duration = Duration::from_secs(60);
 pub struct NetpolControllerConfig {
     /// This node (`spec.nodeName` of the pods it enforces for).
     pub node_name: String,
-    /// Pod ranges the fail-closed gate covers: the cluster's `--pod-cidr`,
-    /// which the default CNI allocates every node's pods from. Node objects
+    /// Pod ranges the fail-closed gate covers at start: the cluster pool the
+    /// default CNI allocates from, or this node's own range. Node objects
     /// are not read (no cluster-wide Node access for node identities); empty
     /// means no gate, so pods not yet programmed are reachable meanwhile.
+    /// Replaced at runtime by [`NetpolHandle::set_gate_cidrs`].
     pub extra_gate_cidrs: Vec<Cidr>,
     /// Debounce window.
     pub debounce: Duration,
@@ -200,10 +201,37 @@ pub struct NetpolStatsSnapshot {
 pub struct NetpolHandle {
     synced: watch::Receiver<bool>,
     degraded: watch::Receiver<Option<String>>,
+    gate: Arc<watch::Sender<Vec<Cidr>>>,
+    gate_applied: watch::Receiver<Vec<Cidr>>,
     stats: Arc<Stats>,
 }
 
 impl NetpolHandle {
+    /// Replaces the fail-closed gate's pod ranges
+    /// ([`NetpolControllerConfig::extra_gate_cidrs`]); the controller
+    /// reprograms on the change (F-207: a range learned after start, such as
+    /// this Node's `spec.podCIDRs`).
+    pub fn set_gate_cidrs(&self, cidrs: Vec<Cidr>) {
+        self.gate.send_if_modified(|g| {
+            let changed = *g != cidrs;
+            *g = cidrs;
+            changed
+        });
+    }
+
+    /// Resolves `true` once a successful sync programmed exactly `want` as
+    /// the gate's ranges, `false` if the controller exits first.
+    pub async fn wait_gate_applied(&self, want: &[Cidr]) -> bool {
+        let mut rx = self.gate_applied.clone();
+        rx.wait_for(|g| g.as_slice() == want).await.is_ok()
+    }
+
+    /// The gate's requested pod ranges.
+    #[must_use]
+    pub fn gate_cidrs(&self) -> Vec<Cidr> {
+        self.gate.borrow().clone()
+    }
+
     /// True once the first sync succeeded.
     #[must_use]
     pub fn is_synced(&self) -> bool {
@@ -263,6 +291,16 @@ pub fn build_ruleset(
     let compiled = compile(&policies, &pods, &nss, Scope::Node(&config.node_name));
     let issues = compiled.issues.len();
     (Ruleset::plan(&compiled, &pods, &gate), issues)
+}
+
+/// The back-off before retry `attempt` (then counted).
+fn retry_delay(config: &NetpolControllerConfig, attempt: &mut u32) -> Duration {
+    let shift = (*attempt).min(16);
+    *attempt = attempt.saturating_add(1);
+    config
+        .retry_base
+        .saturating_mul(1u32 << shift)
+        .min(config.retry_max)
 }
 
 /// When the drift-repairing resync is next due (`None`: disabled).
@@ -385,6 +423,9 @@ pub struct NetpolController<B: NftBackend> {
     applier: NetpolApplier<B>,
     synced_tx: watch::Sender<bool>,
     degraded_tx: watch::Sender<Option<String>>,
+    gate_tx: Arc<watch::Sender<Vec<Cidr>>>,
+    /// The gate ranges of the last successful sync.
+    gate_applied_tx: watch::Sender<Vec<Cidr>>,
     stats: Arc<Stats>,
     metrics: Option<&'static ProxyMetrics>,
     /// The unmet node precondition, if any ([`Self::with_precondition_reason`]).
@@ -416,11 +457,14 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             .map_err(|e| ProxyError::new(ProxyErrorKind::InvalidConfig, e.to_string()))?;
         let (synced_tx, _) = watch::channel(false);
         let (degraded_tx, _) = watch::channel(None);
+        let (gate_tx, _) = watch::channel(config.extra_gate_cidrs.clone());
         Ok(Self {
             config,
             applier,
             synced_tx,
             degraded_tx,
+            gate_tx: Arc::new(gate_tx),
+            gate_applied_tx: watch::channel(Vec::new()).0,
             stats: Arc::default(),
             metrics: None,
             precondition: None,
@@ -463,6 +507,8 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
         NetpolHandle {
             synced: self.synced_tx.subscribe(),
             degraded: self.degraded_tx.subscribe(),
+            gate: Arc::clone(&self.gate_tx),
+            gate_applied: self.gate_applied_tx.subscribe(),
             stats: Arc::clone(&self.stats),
         }
     }
@@ -479,10 +525,12 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
         mut shutdown: ShutdownSignal,
     ) -> Result<(), ProxyError> {
         let Self {
-            config,
+            mut config,
             applier,
             synced_tx,
             degraded_tx,
+            gate_tx,
+            gate_applied_tx,
             stats,
             metrics,
             precondition: pre,
@@ -493,6 +541,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
             pod: sub(factory, cap)?,
             ns: sub(factory, cap)?,
         };
+        let mut gate = gate_tx.subscribe();
         let handle = factory.start()?;
         tokio::select! {
             biased;
@@ -507,6 +556,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
         let mut resync_at = None;
         loop {
             inf.drain();
+            config.extra_gate_cidrs = gate.borrow_and_update().clone();
             let (rs, issues) = build_ruleset(
                 &config,
                 &inf.np.0.list_all(),
@@ -554,6 +604,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                         isolated,
                     };
                     record_success(&stats, metrics, pre.as_deref(), &degraded_tx, &written);
+                    gate_applied_tx.send_replace(config.extra_gate_cidrs.clone());
                     synced_tx.send_replace(true);
                 }
                 Err(e) => {
@@ -561,12 +612,7 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                     if e.is_permanent() {
                         return Err(ProxyError::from(e));
                     }
-                    let shift = attempt.min(16);
-                    attempt = attempt.saturating_add(1);
-                    let delay = config
-                        .retry_base
-                        .saturating_mul(1u32 << shift)
-                        .min(config.retry_max);
+                    let delay = retry_delay(&config, &mut attempt);
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => return Ok(()),
@@ -581,6 +627,8 @@ impl<B: NftBackend + Send + 'static> NetpolController<B> {
                 open = inf.changed() => if !open {
                     return Err(ProxyError::new(ProxyErrorKind::Informer, "netpol informer closed"));
                 },
+                // `gate_tx` is held here, so this never errs.
+                Ok(()) = gate.changed() => {}
                 () = sleep_until_or_never(resync_at) => {
                     repair = true;
                     woke = Instant::now();
