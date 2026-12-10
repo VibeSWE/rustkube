@@ -26,11 +26,15 @@
 //! overlay entry and the device ([`teardown`]).
 //!
 //! The device is only ever adopted by name and kind: a non-`vxlan` link of
-//! that name, or another `vxlan` device on the same UDP port (K3s Flannel's
-//! `flannel.1` on 8472, whatever its VNI), is refused with a hint, never
+//! that name, another `vxlan` device on the same UDP port AND VNI (K3s
+//! Flannel's `flannel.1` on VNI 1 / 8472, our defaults), or the port bound
+//! by something that is no `vxlan` device, is refused with a hint, never
 //! taken over ([`port_clash`]). With `vxlan` that refusal stops startup;
 //! with `auto` it is reported per peer that needs the overlay, and peers on
-//! the same L2 keep their host-gw routes.
+//! the same L2 keep their host-gw routes. The kernel shares one UDP socket
+//! between `vxlan` devices on different VNIs, so another VNI on the same
+//! port is no clash (rc6's rule): the device is created, and a kernel
+//! refusal (socket options that differ) is reported with the hint.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -325,7 +329,7 @@ fn format_mac_prefix() -> String {
 #[must_use]
 pub fn plan_device(want: &DeviceWant<'_>, links: &[LinkDetails]) -> DevicePlan {
     let s = want.settings;
-    if let Some(other) = foreign_on_port(s, links) {
+    if let Some(other) = foreign_on_vni_port(s, links) {
         return DevicePlan::Refuse(foreign_device_message(s, other));
     }
     let Some(link) = links.iter().find(|l| l.name == s.device) else {
@@ -372,11 +376,15 @@ fn on_port(link: &LinkDetails, port: u16) -> bool {
         && link.vxlan.as_ref().is_some_and(|v| v.port == Some(port))
 }
 
-/// Another `vxlan` device (not ours by name) on our UDP port, any VNI.
-fn foreign_on_port<'a>(s: &VxlanSettings, links: &'a [LinkDetails]) -> Option<&'a LinkDetails> {
-    links
-        .iter()
-        .find(|l| l.name != s.device && on_port(l, s.port))
+/// Another `vxlan` device (not ours by name) on our UDP port AND VNI: the
+/// kernel would deliver our VNI's packets to one of the two. Another VNI on
+/// the same port shares the socket and is no clash.
+fn foreign_on_vni_port<'a>(s: &VxlanSettings, links: &'a [LinkDetails]) -> Option<&'a LinkDetails> {
+    links.iter().find(|l| {
+        l.name != s.device
+            && on_port(l, s.port)
+            && l.vxlan.as_ref().is_some_and(|v| v.vni == Some(s.vni))
+    })
 }
 
 fn foreign_device_message(s: &VxlanSettings, other: &LinkDetails) -> String {
@@ -391,14 +399,15 @@ fn foreign_device_message(s: &VxlanSettings, other: &LinkDetails) -> String {
         "K3s Flannel's flannel.1? not taking it over:".to_owned()
     };
     format!(
-        "vxlan device {} already uses UDP port {} ({whose} pass another --vxlan-port, e.g. \
-         --vxlan-port 8473, the same on every node), or --pod-network-backend host-gw",
-        other.name, s.port
+        "vxlan device {} already uses VNI {} on UDP port {} ({whose} pass another --vxlan-vni, \
+         e.g. --vxlan-vni 4096, or --vxlan-port, e.g. --vxlan-port 8473, the same on every node), \
+         or --pod-network-backend host-gw",
+        other.name, s.vni, s.port
     )
 }
 
 /// Why this host cannot run our overlay on `s.port`, if it cannot: another
-/// `vxlan` device on that port ([`foreign_on_port`]), or the port `bound`
+/// `vxlan` device on that port and VNI ([`foreign_on_vni_port`]), or the port `bound`
 /// by something that is no `vxlan` device at all. Kernel `vxlan` sockets
 /// (ours from a previous run, Flannel's) show up bound without an owner
 /// process, so a bound port is a clash only when no `vxlan` device of this
@@ -409,7 +418,7 @@ pub fn port_clash(
     links: &[LinkDetails],
     bound: &BTreeSet<u16>,
 ) -> Option<String> {
-    if let Some(other) = foreign_on_port(s, links) {
+    if let Some(other) = foreign_on_vni_port(s, links) {
         return Some(foreign_device_message(s, other));
     }
     let explained = links.iter().any(|l| on_port(l, s.port));
