@@ -1,7 +1,7 @@
 # F-153b verify (branch-only, never lands): the Colab verify-crate gate per slice
 # (fmt, xtask ci-fast, clippy -D warnings, nextest) while the Colab queue is starved.
-#   slice1 274a6fc3  rustkube-server-single
-#   slice2 225dbc9b  rustkube-server-single + rustkube
+#   slice1 272a74aa  rustkube-server-single
+#   slice2 6cdaa616  rustkube-server-single + rustkube
 name: F-153b verify
 
 on:
@@ -24,8 +24,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { leg: slice1, ref: 274a6fc3548b3dda684bf19fda4f9b5944149067, pkgs: "-p rustkube-server-single" }
-          - { leg: slice2, ref: 225dbc9ba7f5f6d5266f5f6bbd71b45078889fbe, pkgs: "-p rustkube-server-single -p rustkube" }
+          - { leg: slice1, ref: 272a74aaa388aed2254c33619b5d59fc7a7f1859, pkgs: "-p rustkube-server-single" }
+          - { leg: slice2, ref: 6cdaa616c4e56c700a85363d008b434c32cdf183, pkgs: "-p rustkube-server-single -p rustkube" }
     steps:
       - name: Free runner disk and add swap
         run: |
