@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f191", sha: eba10e5a5c3b29b279a43ad65996f0ddd165dee6, crates: "rk-netpol rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube" }
+          - { id: "f191", sha: 0c63acb15b37cc5ea2e109dffb54c7dcd608d21a, crates: "rk-netpol rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube" }
     steps:
       - name: Free runner disk
         run: |
