@@ -46,12 +46,14 @@
 
 pub mod cycle;
 pub mod diagnosis;
+pub mod dra;
 pub mod error;
 pub mod extension;
 pub mod info;
 pub mod input;
 pub mod intern;
 pub mod plugins;
+pub mod preemption;
 pub mod selector;
 pub mod snapshot;
 
@@ -64,14 +66,72 @@ pub use diagnosis::{
     Diagnosis, ERR_NO_NODES_AVAILABLE, ERR_REASON_NODE_AFFINITY_CONFLICT, FailReason, Plugin,
     PluginSet,
 };
+pub use dra::{
+    AcceptAllSelectors, DELETE_PROTECTION_FINALIZER, DeviceClassInput, DeviceKey,
+    DeviceSelectorEval, DraAllocError, DraAllocatedDevice, DraAllocatedDeviceStatus,
+    DraAllocationMode, DraAttributeValue, DraBindingClock, DraBindingState, DraCapacity,
+    DraClaimAllocation, DraConstraintInput, DraConsumerRef, DraCounterConsumption, DraCounterSet,
+    DraDeviceInput, DraDeviceTaint, DraDeviceToleration, DraDeviceView, DraExtendedAllocation,
+    DraExtendedResourceRequest, DraNodeSelection, DraNodeSolution, DraPodAllocationPlan,
+    DraPodPreFilter, DraRequestInput, DraRequestMode, DraRequestPolicy, DraScratch, DraState,
+    DraSubRequestInput, DraUsage, DraValidRange, EXTENDED_RESOURCE_CLAIM_ANNOTATION,
+    FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE, MAX_ALLOCATION_RESULTS, NANO, PodDraClaimRef, PoolKey,
+    RESOURCE_CLAIM_MAX_RESERVED_FOR, RESOURCE_DEVICE_CLASS_PREFIX, ResourceClaimInput,
+    ResourceSliceInput, claim_binding_state, is_lowercase_uuid, lookup_device_attribute,
+    share_uuid,
+};
 pub use error::{Error, ErrorKind};
 pub use extension::{ExtVerdict, NoExtension, NodeExtension};
-pub use info::{LABEL_TOPOLOGY_ZONE, MAX_AMOUNT, NodeInfo, PodInfo, ResourceVec};
+pub use info::{LABEL_TOPOLOGY_ZONE, MAX_AMOUNT, NodeInfo, PdbInfo, PodInfo, ResourceVec};
 pub use input::{
-    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput,
-    PodAffinityInput, PodAffinityTermInput, PodInput, RequirementInput, ResourceList, TaintInput,
-    TolerationInput, TopologySpreadInput, units,
+    ContainerInput, HostPortInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
+    PodAffinityInput, PodAffinityTermInput, PodInput, PreemptionPolicy, RequirementInput,
+    ResourceList, TaintInput, TolerationInput, TopologySpreadInput, units,
 };
 pub use intern::{Interner, Sym};
 pub use plugins::{MAX_NODE_SCORE, ScorePlugin};
+pub use preemption::{
+    PreemptionCandidate, PreemptionOutcome, VictimPod, cmp_candidate, select_preemption_candidate,
+    select_preemption_candidate_with,
+};
+pub use selector::matches_node_selector_terms;
 pub use snapshot::{ClusterSnapshot, IndexDigest, NodeDigest, NodeId};
+
+/// Test-only per-thread work counters read by the scheduling-cycle probes
+/// (`cycle::perf_probe`); compiled out of every non-test build.
+#[cfg(test)]
+pub(crate) mod work {
+    use core::cell::Cell;
+
+    /// `ClusterSnapshot::namespace_labels` lookups.
+    pub(crate) const NS_LABEL_LOOKUPS: usize = 0;
+    /// `LabelSelector::matches` evaluations.
+    pub(crate) const SELECTOR_EVALS: usize = 1;
+    /// `matchNodeInclusionPolicies` (`Cycle::included`) evaluations.
+    pub(crate) const INCLUDED_EVALS: usize = 2;
+    /// `(topologyKey, value)` probes of the `InterPodAffinity` Score.
+    pub(crate) const IPA_SCORE_PROBES: usize = 3;
+    /// Number of counters.
+    pub(crate) const N: usize = 4;
+
+    thread_local! {
+        static COUNTS: Cell<[usize; N]> = const { Cell::new([0; N]) };
+    }
+
+    /// Adds one unit of work to `counter`.
+    #[inline]
+    pub(crate) fn bump(counter: usize) {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            if let Some(x) = v.get_mut(counter) {
+                *x = x.saturating_add(1);
+            }
+            c.set(v);
+        });
+    }
+
+    /// Returns and zeroes this thread's counters.
+    pub(crate) fn take() -> [usize; N] {
+        COUNTS.with(|c| c.replace([0; N]))
+    }
+}

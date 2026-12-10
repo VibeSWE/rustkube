@@ -16,11 +16,16 @@
 //! update), exactly like upstream `shouldRatchetError`.
 //!
 //! Cost: the static estimate of every rule is multiplied by the maximum
-//! cardinality of its placement (`maxItems` / `maxProperties` of every
-//! enclosing list / map, or the bound implied by the maximum request size)
-//! and checked per rule ([`PER_RULE_CARDINALITY_COST_LIMIT`]) and per CRD
-//! ([`PER_CRD_COST_LIMIT`]); at runtime one shared budget
-//! ([`RUNTIME_COST_BUDGET`]) is threaded through the whole object.
+//! cardinality of its placement and checked per rule
+//! ([`PER_RULE_CARDINALITY_COST_LIMIT`]) and per CRD ([`PER_CRD_COST_LIMIT`]);
+//! at runtime one shared budget ([`RUNTIME_COST_BUDGET`]) is threaded
+//! through the whole object. The cardinality is upstream's
+//! (`apiextensions-apiserver` `getExpressionCost`): the product of the
+//! `maxItems` / `maxProperties` of every enclosing list / map when all of
+//! them are bounded, otherwise the number of values of the rule's own
+//! schema that fit in one request (`max_cardinality`) — every nesting
+//! level shares that one 3 MiB body, so two unbounded levels are never
+//! multiplied together.
 
 use rk_api_meta::StatusCause;
 use rk_api_meta::validation::FieldPath;
@@ -142,36 +147,67 @@ struct Compiler<'a> {
 /// whether its values correlate with a previous version (`oldSelf`).
 #[derive(Clone)]
 struct Placement {
-    /// Product of the maximum cardinalities of the enclosing lists / maps.
-    cardinality: u64,
+    /// Product of the `maxItems` / `maxProperties` of the enclosing lists /
+    /// maps; `None` once any of them is unbounded (upstream
+    /// `CELSchemaContext.MaxCardinality == nil`).
+    cardinality: Option<u64>,
     /// Path of the closest enclosing atomic / set list (`None` =
     /// correlatable).
     uncorrelatable: Option<String>,
 }
 
-/// Minimum serialized size of a value of schema `s` (upstream
-/// `estimateMinSizeJSON`).
-fn min_size(s: &Value) -> u64 {
+/// Minimum serialized JSON size of a value of schema `s` (upstream
+/// `SchemaDeclType` `MinSerializedSize`): `{}` plus `"name":<min>,` for
+/// every required property without a default, `[]` / `{}` for lists and
+/// maps, `""` (or the shortest RFC 3339 form of a `date` / `date-time` /
+/// `duration`) for strings, `true` for booleans, `0` for numbers.
+fn min_size(s: &Value, depth: usize) -> u64 {
+    if depth > MAX_DEPTH
+        || s.get("x-kubernetes-int-or-string").and_then(Value::as_bool) == Some(true)
+    {
+        return 1;
+    }
     match s.get("type").and_then(Value::as_str) {
-        Some("string" | "object" | "array") => 2,
+        Some("object") if s.get("additionalProperties").is_some_and(Value::is_object) => 2,
+        Some("object") => {
+            let (Some(Value::Object(props)), Some(Value::Array(req))) =
+                (s.get("properties"), s.get("required"))
+            else {
+                return 2;
+            };
+            req.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|n| props.get(n).map(|p| (n, p)))
+                .filter(|(_, p)| p.get("default").is_none())
+                .fold(2u64, |acc, (n, p)| {
+                    acc.saturating_add(n.len() as u64)
+                        .saturating_add(min_size(p, depth + 1))
+                        .saturating_add(4)
+                })
+        }
+        Some("string") => match s.get("format").and_then(Value::as_str) {
+            Some("duration") => 3,
+            Some("date") => 12,
+            Some("date-time") => 21,
+            _ => 2,
+        },
+        Some("array") => 2,
         Some("boolean") => 4,
         _ => 1,
     }
 }
 
-fn bound(s: &Value, key: &str) -> Option<u64> {
-    s.get(key).and_then(Value::as_u64)
+/// Upstream `maxCardinality`: how many values of minimum serialized size
+/// `min_size` (each followed by at least a `,`) fit in one request body.
+const fn max_cardinality(min_size: u64) -> u64 {
+    MAX_K8S_OBJECT_BYTES / min_size.saturating_add(1)
 }
 
-/// Maximum number of items of list `s` with item schema `items`.
-fn list_cardinality(s: &Value, items: &Value) -> u64 {
-    bound(s, "maxItems").unwrap_or_else(|| (MAX_K8S_OBJECT_BYTES - 2) / (min_size(items) + 1))
-}
-
-/// Maximum number of entries of map `s` with value schema `ap`.
-fn map_cardinality(s: &Value, ap: &Value) -> u64 {
-    // `"":<value>,` per entry.
-    bound(s, "maxProperties").unwrap_or_else(|| (MAX_K8S_OBJECT_BYTES - 2) / (min_size(ap) + 4))
+/// `parent` times the explicit bound `key` of `s`; `None` (unbounded) when
+/// either is.
+fn child_cardinality(parent: Option<u64>, s: &Value, key: &str) -> Option<u64> {
+    let own = s.get(key).and_then(Value::as_u64)?;
+    parent.map(|p| p.saturating_mul(own))
 }
 
 impl Compiler<'_> {
@@ -204,7 +240,7 @@ impl Compiler<'_> {
         let additional = match s.get("additionalProperties") {
             Some(ap @ Value::Object(_)) => {
                 let child = Placement {
-                    cardinality: at.cardinality.saturating_mul(map_cardinality(s, ap)),
+                    cardinality: child_cardinality(at.cardinality, s, "maxProperties"),
                     uncorrelatable: at.uncorrelatable.clone(),
                 };
                 self.node(
@@ -222,7 +258,7 @@ impl Compiler<'_> {
         let items = match s.get("items") {
             Some(it @ Value::Object(_)) => {
                 let child = Placement {
-                    cardinality: at.cardinality.saturating_mul(list_cardinality(s, it)),
+                    cardinality: child_cardinality(at.cardinality, s, "maxItems"),
                     uncorrelatable: match (&at.uncorrelatable, list_type) {
                         (Some(u), _) => Some(u.clone()),
                         (None, Some("map")) => None,
@@ -283,8 +319,14 @@ impl Compiler<'_> {
         at: &Placement,
     ) -> Option<CompiledRuleSet> {
         let rules_path = path.child("x-kubernetes-validations");
-        let self_schema = if root { root_cel_schema(s) } else { s.clone() };
-        let ty = match CelType::from_openapi_json(&self_schema.to_string()) {
+        // Only the root's CEL view differs from the schema node itself: any
+        // other node is serialized in place (no deep clone of its subtree).
+        let self_json = if root {
+            root_cel_schema(s).to_string()
+        } else {
+            s.to_string()
+        };
+        let ty = match CelType::from_openapi_json(&self_json) {
             Ok(t) => t,
             Err(e) => {
                 self.errs.push(CelCompileError {
@@ -337,6 +379,11 @@ impl Compiler<'_> {
         ) {
             Ok(set) => {
                 let mut ok = true;
+                // Upstream `getExpressionCost`: the bounded product of the
+                // enclosing lists / maps, else how many values of this
+                // schema fit in one request.
+                let request_bound = || max_cardinality(min_size(s, 0));
+                let cardinality = at.cardinality.unwrap_or_else(request_bound);
                 for (i, r) in set.rules().iter().enumerate() {
                     let rule = specs.get(i).map(|x| x.rule.clone()).unwrap_or_default();
                     let rp = rules_path.index(i).child("rule").as_str().to_owned();
@@ -359,7 +406,7 @@ impl Compiler<'_> {
                             .as_ref()
                             .map_or(0, |m| m.estimated_cost().max),
                     );
-                    let cost = per_eval.saturating_mul(at.cardinality);
+                    let cost = per_eval.saturating_mul(cardinality);
                     if cost > PER_RULE_CARDINALITY_COST_LIMIT {
                         ok = false;
                         self.errs.push(CelCompileError {
@@ -406,7 +453,7 @@ impl CelTree {
             cost: 0,
         };
         let at = Placement {
-            cardinality: 1,
+            cardinality: Some(1),
             uncorrelatable: None,
         };
         let root = c.node(schema, path, 0, true, &at);
@@ -478,10 +525,11 @@ impl CelTree {
         };
         let mut st = Walk {
             scratch: EvalScratch::new(),
+            path: String::new(),
             remaining: budget,
             exhausted: false,
         };
-        root.validate(new, old, "", out, &mut st, 0);
+        root.validate(new, old, false, out, &mut st, 0);
         st.remaining
     }
 }
@@ -489,8 +537,35 @@ impl CelTree {
 /// Shared state of one validation walk.
 struct Walk {
     scratch: EvalScratch,
+    /// Field path of the node being validated (`spec.ports[3]`), grown on
+    /// the way down and truncated on the way back up: one buffer for the
+    /// whole walk instead of one `String` per visited node.
+    path: String,
     remaining: u64,
     exhausted: bool,
+}
+
+/// Appends `.name` (or `name` at the root) to `path`, exactly like
+/// [`child_path`].
+fn push_field(path: &mut String, name: &str) {
+    if !path.is_empty() {
+        path.push('.');
+    }
+    path.push_str(name);
+}
+
+/// Appends `[key]` to `path` (an `additionalProperties` entry).
+fn push_key(path: &mut String, key: &str) {
+    path.push('[');
+    path.push_str(key);
+    path.push(']');
+}
+
+/// Appends `[i]` to `path` (a list element).
+fn push_index(path: &mut String, i: usize) {
+    use core::fmt::Write as _;
+    // Writing to a `String` cannot fail.
+    let _ok = write!(path, "[{i}]");
 }
 
 #[allow(clippy::cast_precision_loss)]
@@ -498,8 +573,16 @@ fn cost_factor(total: u64, limit: u64) -> f64 {
     total as f64 / limit as f64
 }
 
+/// Deep equality (`DynDoc::subtree_eq`, exact numeric kinds).
 fn same(a: ValueRef<'_>, b: ValueRef<'_>) -> bool {
-    a.doc().subtree_eq(a.node_id(), b.doc(), b.node_id())
+    // Allocation-free fast path for string leaves and list-map keys:
+    // `subtree_eq` compares two strings by content and never equates a
+    // string with any other kind, but always allocates its work stack.
+    match (a.as_str(), b.as_str()) {
+        (Some(x), Some(y)) => x == y,
+        (Some(_), None) | (None, Some(_)) => false,
+        (None, None) => a.doc().subtree_eq(a.node_id(), b.doc(), b.node_id()),
+    }
 }
 
 fn child_path(path: &str, name: &str) -> String {
@@ -554,11 +637,17 @@ fn cause(path: &str, type_name: &str, f: &RuleFailure) -> StatusCause {
 }
 
 impl CelNode {
+    /// Validates `new` (at field path `st.path`) and its subtree.
+    ///
+    /// `old_same`: the caller already proved `old` deep-equal to `new` (a
+    /// property or map value of an unchanged object correlates by key with
+    /// an equal value), so the subtree is not compared again at every level
+    /// below an unchanged object.
     fn validate(
         &self,
         new: ValueRef<'_>,
         old: Option<ValueRef<'_>>,
-        path: &str,
+        old_same: bool,
         out: &mut Vec<StatusCause>,
         st: &mut Walk,
         depth: usize,
@@ -568,14 +657,14 @@ impl CelNode {
         }
         // KEP-4008: errors of plain rules on an unchanged value are
         // ratcheted; transition rules still run.
-        let unchanged = old.is_some_and(|o| same(new, o));
+        let unchanged = old.is_some_and(|o| old_same || same(new, o));
         if unchanged && !self.transition {
             return;
         }
         if let Some(rules) = &self.rules {
             if st.remaining == 0 {
                 st.exhausted = true;
-                out.push(budget_cause(path));
+                out.push(budget_cause(&st.path));
                 return;
             }
             let (failures, remaining) =
@@ -593,27 +682,31 @@ impl CelNode {
                     // Reported once, as the shared-budget exhaustion below.
                     continue;
                 }
-                out.push(cause(path, &self.type_name, &f));
+                out.push(cause(&st.path, &self.type_name, &f));
             }
             if st.remaining == 0 {
                 st.exhausted = true;
-                out.push(budget_cause(path));
+                out.push(budget_cause(&st.path));
                 return;
             }
         }
+        let len = st.path.len();
         match new.kind() {
             ValueKind::Object => {
                 for (name, child) in &self.props {
                     if let Some(nv) = new.field(name) {
                         let ov = old.and_then(|o| o.field(name));
-                        child.validate(nv, ov, &child_path(path, name), out, st, depth + 1);
+                        push_field(&mut st.path, name);
+                        child.validate(nv, ov, unchanged, out, st, depth + 1);
+                        st.path.truncate(len);
                     }
                 }
                 if let Some(ap) = &self.additional {
                     for (k, nv) in new.object_entries() {
                         let ov = old.and_then(|o| o.field(k));
-                        let p = format!("{path}[{k}]");
-                        ap.validate(nv, ov, &p, out, st, depth + 1);
+                        push_key(&mut st.path, k);
+                        ap.validate(nv, ov, unchanged, out, st, depth + 1);
+                        st.path.truncate(len);
                     }
                 }
             }
@@ -627,8 +720,9 @@ impl CelNode {
                             }
                             _ => None,
                         };
-                        let p = format!("{path}[{i}]");
-                        it.validate(nv, ov, &p, out, st, depth + 1);
+                        push_index(&mut st.path, i);
+                        it.validate(nv, ov, false, out, st, depth + 1);
+                        st.path.truncate(len);
                     }
                 }
             }
@@ -729,6 +823,51 @@ mod tests {
         let bad = DynDoc::parse_str(r#"{"spec":{"min":9,"max":1,"mode":"a"}}"#).unwrap();
         t.validate(bad.root_ref(), Some(bad.root_ref()), &mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn same_matches_subtree_eq() {
+        let a = DynDoc::parse_str(
+            r#"["x", "", "y", 1, 1.0, null, true, {"a": "x"}, ["x"], "1", 18446744073709551615]"#,
+        )
+        .unwrap();
+        let b =
+            DynDoc::parse_str(r#"["x", "x", "", 1, 1, "null", "true", {"a": "x"}, ["x"], 1, -1]"#)
+                .unwrap();
+        for x in a.root_ref().array_iter() {
+            for y in b.root_ref().array_iter().chain(a.root_ref().array_iter()) {
+                assert_eq!(
+                    same(x, y),
+                    x.doc().subtree_eq(x.node_id(), y.doc(), y.node_id())
+                );
+                assert_eq!(
+                    same(y, x),
+                    y.doc().subtree_eq(y.node_id(), x.doc(), x.node_id())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn path_buffer_matches_formatted_paths() {
+        let mut p = String::new();
+        push_field(&mut p, "spec");
+        assert_eq!(p, child_path("", "spec"));
+        let base = p.clone();
+        push_field(&mut p, "ports");
+        assert_eq!(p, child_path(&base, "ports"));
+        let base = p.clone();
+        push_index(&mut p, 12);
+        assert_eq!(p, format!("{base}[12]"));
+        let base = p.clone();
+        push_key(&mut p, "a b");
+        assert_eq!(p, format!("{base}[a b]"));
+        p.truncate(base.len());
+        assert_eq!(p, base);
+        let mut root = String::new();
+        push_key(&mut root, "k");
+        push_index(&mut root, 0);
+        assert_eq!(root, "[k][0]");
     }
 
     #[test]
@@ -868,12 +1007,151 @@ mod tests {
         assert!(per_rule > 0);
         let t = CelTree::compile(&mk(Some(10), Some(3)), &FieldPath::new("s")).unwrap();
         assert_eq!(t.total_cost(), per_rule * 30);
-        // Unbounded list inside an unbounded map: rejected by the budget.
-        let errs = CelTree::compile(&mk(None, None), &FieldPath::new("s")).unwrap_err();
+        // Any unbounded level: how many `"",` fit in one 3 MiB request, never
+        // the product of two request-size bounds.
+        for (items, props) in [(None, None), (Some(10), None), (None, Some(3))] {
+            let t = CelTree::compile(&mk(items, props), &FieldPath::new("s")).unwrap();
+            assert_eq!(t.total_cost(), per_rule * 1_048_576, "{items:?} {props:?}");
+        }
+    }
+
+    /// Static cost of the rules of `node` placed once (as `spec`).
+    fn cel_cost_at_root(node: &Value) -> u64 {
+        let s = serde_json::json!({"type": "object", "properties": {"spec": node}});
+        CelTree::compile(&s, &FieldPath::new("s"))
+            .unwrap()
+            .total_cost()
+    }
+
+    /// `pushsecrets.external-secrets.io` (external-secrets v2.15.0):
+    /// `spec.dataTo[].rewrite[]`, two nested unbounded lists of objects.
+    fn push_secret_schema() -> (Value, Value) {
+        let rewrite = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "regexp": {"type": "object", "required": ["source", "target"],
+                    "properties": {"source": {"type": "string"}, "target": {"type": "string"}}},
+                "transform": {"type": "object", "required": ["template"],
+                    "properties": {"template": {"type": "string"}}}
+            },
+            "x-kubernetes-validations": [{
+                "rule": "(has(self.regexp) && !has(self.transform)) || (!has(self.regexp) && has(self.transform))",
+                "message": "exactly one of regexp or transform must be set"
+            }]
+        });
+        let s = serde_json::json!({
+            "type": "object",
+            "properties": {"spec": {"type": "object", "properties": {
+                "dataTo": {"type": "array", "items": {"type": "object", "properties": {
+                    "remoteKey": {"type": "string"},
+                    "storeRef": {"type": "object", "properties": {"name": {"type": "string"}}},
+                    "rewrite": {"type": "array", "items": rewrite}
+                }}}
+            }}}
+        });
+        (s, rewrite)
+    }
+
+    #[test]
+    fn nested_unbounded_lists_share_one_request_size_bound() {
+        let (s, rewrite) = push_secret_schema();
+        let t = CelTree::compile(&s, &FieldPath::new("s")).unwrap();
+        assert_eq!(t.rule_count(), 1);
+        // `rewrite[]` elements are at least `{},` (3 B): at most 1 048 576
+        // of them in one 3 MiB request across every `dataTo[]`, not
+        // 1 048 575 * 1 048 575.
+        let per_eval = cel_cost_at_root(&rewrite);
+        assert_eq!(t.total_cost(), per_eval * 1_048_576);
+        assert!(t.total_cost() <= PER_RULE_CARDINALITY_COST_LIMIT);
+        let doc = DynDoc::parse_str(
+            r#"{"spec":{"dataTo":[{"rewrite":[
+                {"regexp":{"source":"a","target":"b"}},
+                {"regexp":{"source":"a","target":"b"},"transform":{"template":"x"}}
+            ]}]}}"#,
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        t.validate(doc.root_ref(), None, &mut out);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].field, "spec.dataTo[0].rewrite[1]");
         assert!(
-            errs.iter().any(|e| e.message.contains("exceeds budget")),
-            "{errs:?}"
+            out[0]
+                .message
+                .contains("exactly one of regexp or transform")
         );
+    }
+
+    #[test]
+    fn three_level_nesting_uses_the_rule_schemas_request_bound() {
+        let leaf = serde_json::json!({
+            "type": "object",
+            "required": ["name", "port"],
+            "properties": {
+                "name": {"type": "string"},
+                "port": {"type": "integer", "default": 80},
+                "v": {"type": "integer"}
+            },
+            "x-kubernetes-validations": [{"rule": "has(self.v) || self.name != ''"}]
+        });
+        let mk = |outer: Option<u64>, props: Option<u64>, inner: Option<u64>| {
+            let mut list = serde_json::json!({"type": "array", "items": leaf});
+            if let Some(m) = inner {
+                list["maxItems"] = m.into();
+            }
+            let mut map = serde_json::json!({"type": "object", "additionalProperties": list});
+            if let Some(m) = props {
+                map["maxProperties"] = m.into();
+            }
+            let mut top = serde_json::json!({"type": "array", "items": {
+                "type": "object", "properties": {"byKey": map}}});
+            if let Some(m) = outer {
+                top["maxItems"] = m.into();
+            }
+            serde_json::json!({"type": "object", "properties": {"spec": {
+                "type": "object", "properties": {"outer": top}}}})
+        };
+        let per_eval = cel_cost_at_root(&leaf);
+        // `{"name":""}` = `{}` + len("name") + `""` + 4 (`"":,`) = 12 B, plus
+        // a `,`; `port` has a default so it is not counted.
+        let bound = MAX_K8S_OBJECT_BYTES / 13;
+        assert_eq!(bound, 241_979);
+        let unbounded = [
+            (None, None, None),
+            (Some(10), None, None),
+            (None, Some(3), Some(2)),
+            (Some(10), Some(3), None),
+        ];
+        for (o, p, i) in unbounded {
+            let t = CelTree::compile(&mk(o, p, i), &FieldPath::new("s")).unwrap();
+            assert_eq!(t.total_cost(), per_eval * bound, "{o:?} {p:?} {i:?}");
+        }
+        // Every level bounded: the explicit product.
+        let t = CelTree::compile(&mk(Some(10), Some(3), Some(2)), &FieldPath::new("s")).unwrap();
+        assert_eq!(t.total_cost(), per_eval * 60);
+    }
+
+    #[test]
+    fn quadratic_rule_on_unbounded_list_is_still_rejected() {
+        let quadratic = serde_json::json!({"type": "array", "items": {"type": "integer"},
+            "x-kubernetes-validations": [{"rule": "self.all(x, self.all(y, x == y))"}]});
+        let at_root = serde_json::json!({"type": "object", "properties": {"spec": {
+            "type": "object", "properties": {"xs": quadratic}}}});
+        let nested = serde_json::json!({"type": "object", "properties": {"spec": {
+            "type": "array", "items": {"type": "object", "properties": {
+                "inner": {"type": "array", "items": {
+                    "type": "object", "properties": {"xs": quadratic}}}}}}}});
+        for s in [at_root, nested] {
+            let errs = CelTree::compile(&s, &FieldPath::new("s")).unwrap_err();
+            assert!(
+                errs.iter().any(|e| e.message.contains("exceeds budget")),
+                "{errs:?}"
+            );
+        }
+        // The same rule on a small bounded list fits.
+        let bounded = serde_json::json!({"type": "array", "maxItems": 16,
+            "items": {"type": "integer"},
+            "x-kubernetes-validations": [{"rule": "self.all(x, self.all(y, x == y))"}]});
+        assert!(cel_cost_at_root(&bounded) > 0);
     }
 
     #[test]

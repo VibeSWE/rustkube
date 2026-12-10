@@ -66,7 +66,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::auth::{AnonymousAuthenticator, Authenticator, Credentials, ImpersonationRequest};
+use crate::auth::{
+    AnonymousAuthenticator, Authenticator, ConnPeer, Credentials, ImpersonationRequest,
+};
+use crate::compaction::{CompactionConfig, CompactionHooks, CompactionStats, run_compaction_loop};
 use crate::error::ApiError;
 use crate::node_proxy::{NodeProxy, ProxyRoute};
 use crate::pipeline::ApiPipeline;
@@ -74,11 +77,80 @@ use crate::rest::{RestReply, RestRequest, RestResponse, WatchOut, WatchResponse,
 
 /// Maximum request body (`3 MiB`, upstream `MaxRequestBodyBytes`).
 pub const MAX_BODY_BYTES: usize = 3 * 1024 * 1024;
-/// Default watch lifetime when `timeoutSeconds` is unset (upstream picks a
-/// random value in `[30m, 60m)`; we use the lower bound).
+/// Upstream's default `minRequestTimeout` (30 m). Built-in and custom
+/// resource watches with `timeoutSeconds` unset or `0` live a random
+/// `[30m, 60m)` derived from it (`rest::watch_timeout`); a stream
+/// that sets no timeout at all uses it as is.
 pub const DEFAULT_WATCH_TIMEOUT: Duration = Duration::from_secs(1800);
 /// Progress-bookmark cadence for `allowWatchBookmarks=true` watches.
 pub const BOOKMARK_INTERVAL: Duration = Duration::from_secs(60);
+/// Pre-deadline bookmark lead time (upstream `cache_watcher.go:261`:
+/// `c.deadline.Add(-2 * time.Second)`), so clients receive a bookmark near head
+/// shortly before the watch expires and avoid a `410` relist
+/// (`reflector.go:588,1058`).
+pub const PRE_DEADLINE_BOOKMARK_LEAD: Duration = Duration::from_secs(2);
+/// Upper bound on finite timer durations (30 years) so wrapping/huge positive
+/// `timeoutSeconds` values never overflow `Instant::now() + timeout`.
+const MAX_WATCH_TIMER: Duration = Duration::from_secs(30 * 365 * 86_400);
+
+/// Computes a safe Tokio deadline from `start` + `timeout`, returning `None`
+/// when `timeout` exceeds [`MAX_WATCH_TIMER`] (effectively unbounded).
+#[must_use]
+pub fn watch_deadline(start: Instant, timeout: Duration) -> Option<Instant> {
+    (timeout <= MAX_WATCH_TIMER)
+        .then(|| start.checked_add(timeout))
+        .flatten()
+}
+
+/// Computes a safe `std::time::Instant` deadline from `start` + `timeout`,
+/// returning `None` when `timeout` exceeds [`MAX_WATCH_TIMER`].
+#[must_use]
+pub(crate) fn std_watch_deadline(
+    start: std::time::Instant,
+    timeout: Duration,
+) -> Option<std::time::Instant> {
+    (timeout <= MAX_WATCH_TIMER)
+        .then(|| start.checked_add(timeout))
+        .flatten()
+}
+
+/// Next scheduled periodic or pre-deadline bookmark time (upstream
+/// `cache_watcher.go:233-269`): the earlier of `now + every` and
+/// `deadline - 2s`, or `None` once that target is no longer strictly in the
+/// future.
+#[must_use]
+pub fn next_bookmark_time(
+    now: Instant,
+    deadline: Option<Instant>,
+    every: Duration,
+) -> Option<Instant> {
+    let mut target = now.checked_add(every);
+    if let Some(dl) = deadline {
+        let pretimeout = dl.checked_sub(PRE_DEADLINE_BOOKMARK_LEAD)?;
+        if target.is_none_or(|h| pretimeout < h) {
+            target = Some(pretimeout);
+        }
+    }
+    target.filter(|&at| at > now)
+}
+
+/// `std::time::Instant` variant of [`next_bookmark_time`] for
+/// executor-independent timers ([`crate::loopback::LoopbackWatch`]).
+#[must_use]
+pub(crate) fn next_bookmark_std(
+    now: std::time::Instant,
+    deadline: Option<std::time::Instant>,
+    every: Duration,
+) -> Option<std::time::Instant> {
+    let mut target = now.checked_add(every);
+    if let Some(dl) = deadline {
+        let pretimeout = dl.checked_sub(PRE_DEADLINE_BOOKMARK_LEAD)?;
+        if target.is_none_or(|h| pretimeout < h) {
+            target = Some(pretimeout);
+        }
+    }
+    target.filter(|&at| at > now)
+}
 /// Bounded graceful-shutdown drain (one deadline shared by every connection).
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// TLS handshake bound (upstream `http.Server` `TLSHandshakeTimeout`-style
@@ -276,6 +348,7 @@ pub struct ApiServer<S: KvStore> {
     bookmark_interval: Duration,
     observer: Option<RequestObserver>,
     body_read_timeout: Duration,
+    compaction: Option<CompactionConfig>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
@@ -285,6 +358,7 @@ impl<S: KvStore> core::fmt::Debug for ApiServer<S> {
             .field("node_proxy", &self.node_proxy.is_some())
             .field("bookmark_interval", &self.bookmark_interval)
             .field("body_read_timeout", &self.body_read_timeout)
+            .field("compaction", &self.compaction)
             .finish_non_exhaustive()
     }
 }
@@ -295,6 +369,9 @@ pub struct ServerHandle {
     addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
+    /// The periodic MVCC compactor ([`ApiServer::with_compaction`]); it stops on
+    /// the same drain signal as the accept loop and is joined by [`Self::shutdown`].
+    compactor: Option<JoinHandle<CompactionStats>>,
 }
 
 impl ServerHandle {
@@ -304,12 +381,19 @@ impl ServerHandle {
         self.addr
     }
 
-    /// Graceful shutdown: readiness off, stop accepting, drain.
+    /// Graceful shutdown: readiness off, stop accepting, drain, then join the
+    /// periodic compactor (it never outlives the returned future, so the store
+    /// can be closed right after).
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _sent = tx.send(());
         }
         drop((&mut self.task).await);
+        // The accept loop raised the stop signal while draining (and dropped its
+        // sender on exit, which also stops the compactor if it died early).
+        if let Some(compactor) = self.compactor.take() {
+            drop(compactor.await);
+        }
     }
 }
 
@@ -317,6 +401,9 @@ impl Drop for ServerHandle {
     fn drop(&mut self) {
         if self.shutdown.is_some() {
             self.task.abort();
+            if let Some(compactor) = &self.compactor {
+                compactor.abort();
+            }
         }
     }
 }
@@ -338,6 +425,7 @@ where
             bookmark_interval: BOOKMARK_INTERVAL,
             observer: None,
             body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            compaction: None,
         }
     }
 
@@ -403,6 +491,14 @@ where
         self
     }
 
+    /// Enables periodic time-based MVCC compaction over the server's store for
+    /// the lifetime of this [`ApiServer`].
+    #[must_use]
+    pub const fn with_compaction(mut self, cfg: CompactionConfig) -> Self {
+        self.compaction = Some(cfg);
+        self
+    }
+
     /// Binds `addr` and serves. With the aggregation layer, the stored
     /// `APIService` routes are published before the listener accepts (a
     /// failure is retried before the first request is routed).
@@ -436,6 +532,23 @@ where
                 Arc::clone(&self.pipeline).run_aggregation_controller(shared.stop.clone()),
             ));
         }
+        let compactor = self.compaction.filter(|c| c.is_enabled()).map(|cfg| {
+            let pipeline = Arc::clone(&self.pipeline);
+            let mut stop = shared.stop.clone();
+            tokio::spawn(async move {
+                // Resolves on the drain signal, or once the accept loop is gone.
+                let stop_fut = async move {
+                    let _stopped = stop.wait_for(Option::is_some).await;
+                };
+                Box::pin(run_compaction_loop(
+                    pipeline.store(),
+                    cfg,
+                    CompactionHooks::default(),
+                    stop_fut,
+                ))
+                .await
+            })
+        });
         let acceptor = self.tls.map(tokio_rustls::TlsAcceptor::from);
         let task = tokio::spawn(accept_loop(
             listener,
@@ -448,6 +561,7 @@ where
             addr,
             shutdown: Some(shutdown_tx),
             task,
+            compactor,
         })
     }
 }
@@ -468,7 +582,7 @@ async fn accept_loop<S>(
             biased;
             _ = &mut shutdown => break,
             res = listener.accept() => {
-                let Ok((stream, _)) = res else {
+                let Ok((stream, peer_addr)) = res else {
                     // PERF-ALLOW(fast-polling-timer): transient accept error backoff
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
@@ -480,7 +594,15 @@ async fn accept_loop<S>(
                 // PERF-ALLOW(spawn-in-loop): one task per accepted connection
                 conns.push(tokio::spawn(async move {
                     match acceptor {
-                        None => Box::pin(serve_conn(TokioIo::new(stream), Vec::new(), shared)).await,
+                        None => {
+                            Box::pin(serve_conn(
+                                TokioIo::new(stream),
+                                peer_addr,
+                                Vec::new(),
+                                shared,
+                            ))
+                            .await;
+                        }
                         Some(a) => {
                             let Ok(Ok(tls)) =
                                 tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, a.accept(stream)).await
@@ -493,7 +615,7 @@ async fn accept_loop<S>(
                                 .peer_certificates()
                                 .map(|c| c.iter().map(|d| d.as_ref().to_vec()).collect())
                                 .unwrap_or_default();
-                            Box::pin(serve_conn(TokioIo::new(tls), certs, shared)).await;
+                            Box::pin(serve_conn(TokioIo::new(tls), peer_addr, certs, shared)).await;
                         }
                     }
                 }));
@@ -511,14 +633,18 @@ async fn accept_loop<S>(
     }
 }
 
-async fn serve_conn<S, I>(io: TokioIo<I>, certs: Vec<Vec<u8>>, shared: Arc<Shared<S>>)
-where
+async fn serve_conn<S, I>(
+    io: TokioIo<I>,
+    peer_addr: SocketAddr,
+    certs: Vec<Vec<u8>>,
+    shared: Arc<Shared<S>>,
+) where
     S: KvStore + 'static,
     S::Watch: 'static,
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut stop = shared.stop.clone();
-    let certs: Arc<[Vec<u8>]> = certs.into();
+    let peer = Arc::new(ConnPeer::new(certs));
     let mut builder = AutoBuilder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new());
     builder
@@ -527,10 +653,11 @@ where
         .max_concurrent_streams(1024)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
-    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+    let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
         let shared = Arc::clone(&shared);
-        let certs = Arc::clone(&certs);
-        async move { Ok::<_, Infallible>(Box::pin(handle(shared, certs, req)).await) }
+        let peer = Arc::clone(&peer);
+        req.extensions_mut().insert(peer_addr);
+        async move { Ok::<_, Infallible>(Box::pin(handle(shared, peer, req)).await) }
     });
     let conn = builder.serve_connection_with_upgrades(io, svc);
     tokio::pin!(conn);
@@ -706,6 +833,54 @@ fn apf_rejected_response(err: &ApfError, head: bool) -> Response<ResBody> {
     resp
 }
 
+/// Drops any response body when the request's classified authorization verb is
+/// `head`, matching `rustkube-server-single`'s HTTPS listener.
+///
+/// Canonical `HEAD` (`preserve_content_length == true`) retains any
+/// representation `Content-Length` on buffered/already-stripped responses
+/// (RFC 9110 §9.3.2); non-canonical spellings (`head`, `Head`, `hEaD`, …)
+/// normalize framing headers to `Content-Length: 0` (omitted on
+/// `1xx`/`204`/`304`) with an empty body so HTTP/1.1 and HTTP/2 emit zero body
+/// bytes cleanly.
+fn strip_head_body(
+    mut resp: Response<ResBody>,
+    preserve_content_length: bool,
+) -> Response<ResBody> {
+    let status = resp.status();
+    let has_body_length = !status.is_informational()
+        && status != StatusCode::NO_CONTENT
+        && status != StatusCode::NOT_MODIFIED;
+    let empty_body = if preserve_content_length {
+        ResBody::Empty
+    } else {
+        ResBody::Full(None)
+    };
+    let (len, dropped_stream) = match core::mem::replace(resp.body_mut(), empty_body) {
+        ResBody::Full(body) => (body.map(|b| b.len()), false),
+        ResBody::Stream(_) | ResBody::Proxied(_) => (None, true),
+        ResBody::Empty => (None, false),
+    };
+    if dropped_stream {
+        resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
+    }
+    if preserve_content_length {
+        if let Some(len) = len {
+            if has_body_length {
+                resp.headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from(len));
+            }
+        }
+    } else {
+        resp.headers_mut().remove(CONTENT_LENGTH);
+        resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
+        if has_body_length {
+            resp.headers_mut()
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        }
+    }
+    resp
+}
+
 /// Every impersonation header (`Impersonate-User`, `-Uid`, `-Group`,
 /// `-Extra-*`) starts with this (lower-cased) prefix.
 const IMPERSONATE_PREFIX: &str = "impersonate-";
@@ -719,6 +894,7 @@ fn resp_header(resp: &Response<ResBody>, name: http::header::HeaderName) -> Stri
 }
 
 struct RequestMeta<'a> {
+    raw_method: &'a str,
     method: Method,
     head: bool,
     target: &'a str,
@@ -731,23 +907,22 @@ struct RequestMeta<'a> {
 
 async fn handle<S>(
     shared: Arc<Shared<S>>,
-    certs: Arc<[Vec<u8>]>,
+    peer: Arc<ConnPeer>,
     req: Request<Incoming>,
 ) -> Response<ResBody>
 where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let method = Method::parse(req.method().as_str());
-    let observed_method = shared
-        .observer
-        .is_some()
-        .then(|| req.method().as_str().to_owned());
+    let raw_method = req.method().as_str().to_owned();
+    let method = Method::parse(&raw_method);
+    let observed_method = shared.observer.is_some().then(|| raw_method.clone());
     let target = req
         .uri()
         .path_and_query()
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let head = method == Method::Head;
+    let is_head_verb = rk_wire::non_resource_verb(&raw_method) == "head";
     let accept = header_list(&req, &http::header::ACCEPT);
     let content_type = header(&req, CONTENT_TYPE).to_owned();
     let user_agent = header(&req, http::header::USER_AGENT).to_owned();
@@ -785,6 +960,7 @@ where
         String::new()
     };
     let meta = RequestMeta {
+        raw_method: &raw_method,
         method,
         head,
         target: &target,
@@ -794,7 +970,10 @@ where
         if_none_match: &if_none_match,
         accept_encoding: &accept_encoding,
     };
-    let (resp, dry_run) = handle_request(&shared, &certs, req, &meta).await;
+    let (mut resp, dry_run) = handle_request(&shared, &peer, req, &meta).await;
+    if is_head_verb {
+        resp = strip_head_body(resp, head);
+    }
     if let (Some(obs), Some(method_str)) = (&shared.observer, observed_method) {
         let response_upgrade = resp_header(&resp, http::header::UPGRADE);
         let protocol = {
@@ -862,7 +1041,7 @@ pub fn extract_authorization_header(headers: &http::HeaderMap) -> Option<String>
 #[allow(clippy::too_many_lines)]
 async fn handle_request<S>(
     shared: &Arc<Shared<S>>,
-    certs: &[Vec<u8>],
+    peer: &ConnPeer,
     req: Request<Incoming>,
     meta: &RequestMeta<'_>,
 ) -> (Response<ResBody>, bool)
@@ -871,36 +1050,15 @@ where
     S::Watch: 'static,
 {
     let authorization = extract_authorization_header(req.headers());
-    let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
-    let mut imp = ImpersonationRequest::default();
-    let mut imp_err: Option<ApiError> = None;
-    for (name, value) in req.headers() {
-        let name = name.as_str();
-        if !name.starts_with(IMPERSONATE_PREFIX) {
-            continue;
-        }
-        // A malformed (non-UTF-8) `Impersonate-*` value must never be
-        // skipped: that would run the request as the original caller. Save
-        // the parse error in `imp_err` so it is returned after authentication
-        // succeeds (never masking a 401). Valid non-ASCII UTF-8 (`Renée`) is
-        // accepted like Go's string headers; `HeaderValue::to_str` would reject it.
-        let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            if imp_err.is_none() {
-                imp_err = Some(ApiError::bad_request(format!(
-                    "invalid {name} header value"
-                )));
-            }
-            continue;
-        };
-        if let Err(e) = imp.add_header(name, v) {
-            if imp_err.is_none() {
-                imp_err = Some(e);
-            }
-        }
-    }
+    let chain: Vec<&[u8]> = peer.certs().iter().map(Vec::as_slice).collect();
+    let (imp, imp_err) = match ImpersonationRequest::from_http_headers(req.headers()) {
+        Ok(i) => (i, None),
+        Err(e) => (ImpersonationRequest::default(), Some(e)),
+    };
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
+        x509_cache: Some(peer.x509_cache()),
     };
     let identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
@@ -910,8 +1068,17 @@ where
             if imp.is_empty() {
                 caller
             } else {
-                match shared.pipeline.impersonate_fresh(&caller, &imp).await {
-                    Ok(i) => i,
+                match shared
+                    .pipeline
+                    .impersonate_for_request_with_method(
+                        &caller,
+                        &imp,
+                        meta.raw_method,
+                        meta.target,
+                    )
+                    .await
+                {
+                    Ok(o) => o.identity,
                     Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
                 }
             }
@@ -924,19 +1091,18 @@ where
     // `503`: never routed by stale routes, never served locally (the
     // pipeline refuses percent-encoded spellings the same way); other paths
     // are never aggregated.
-    let mut routable = true;
-    if shared.pipeline.aggregation_needs_load() {
-        if let Err(e) = Box::pin(shared.pipeline.aggregation_load()).await {
-            if req.uri().path().starts_with("/apis") {
-                return (build(error_response(meta.accept, &e), meta.head), false);
+    // Only a current snapshot (loaded, epoch current) routes.
+    let route = match shared.pipeline.aggregation_route(req.uri().path()) {
+        Ok(r) => r,
+        Err(_not_loaded) => {
+            match Box::pin(shared.pipeline.aggregation_resolve(req.uri().path())).await {
+                Ok(r) => r,
+                Err(e) if req.uri().path().starts_with("/apis") => {
+                    return (build(error_response(meta.accept, &e), meta.head), false);
+                }
+                Err(_) => None,
             }
-            routable = false;
         }
-    }
-    let route = if routable {
-        shared.pipeline.aggregation_route(req.uri().path())
-    } else {
-        None
     };
     if let Some(route) = route {
         return (
@@ -988,7 +1154,11 @@ where
         if_none_match: meta.if_none_match,
         accept_encoding: meta.accept_encoding,
     };
-    let resp = match shared.pipeline.handle(&rest).await {
+    let resp = match shared
+        .pipeline
+        .handle_with_method(meta.raw_method, &rest)
+        .await
+    {
         RestReply::Response(r) => {
             let mut resp = build(r, meta.head);
             permit.write_http_headers(resp.headers_mut());
@@ -1139,11 +1309,15 @@ enum Step {
 /// shuts down. Every `send` (bounded channel backpressure) races the same
 /// deadline and shutdown signal.
 ///
-/// For watches waiting on WatchList freshness (`WaitFresh`), the stream
-/// timeout starts once freshness resolves (matching upstream `get.go:283` +
-/// `watch.go:404`) so a short `timeoutSeconds` does not discard the `504
-/// ResourceVersionTooLarge` frame; client disconnect and server shutdown are
-/// still honored during the wait.
+/// For watches waiting on WatchList freshness (`WaitFresh`), the watch
+/// deadline is captured once when the watch starts (upstream `get.go:281`) and
+/// armed once freshness resolves without resetting the timeout budget, so a
+/// short `timeoutSeconds` does not discard the `504 ResourceVersionTooLarge`
+/// frame while a successful freshness wait keeps the original timeout budget.
+/// Client disconnect and server shutdown are still honored during the wait.
+///
+/// Periodic and pre-deadline (`deadline - 2s`) bookmarks follow upstream
+/// `cache_watcher.go:233-269` (`reflector.go:588,1058`).
 ///
 /// For watches carrying an initial snapshot (`sendInitialEvents=true` or
 /// unset-RV initial-snapshot watches), `init_permit` stays held until the
@@ -1151,6 +1325,25 @@ enum Step {
 /// finishes, checked before every live frame's send so a stalled live event
 /// never keeps the seat) and is released automatically if the stream
 /// terminates early.
+fn reset_bookmark_timer(
+    bm_sleep: Pin<&mut tokio::time::Sleep>,
+    now: Instant,
+    deadline_at: Option<Instant>,
+    every: Duration,
+) -> Option<Instant> {
+    let next = next_bookmark_time(now, deadline_at, every);
+    if let Some(at) = next {
+        bm_sleep.reset(at);
+    }
+    next
+}
+
+fn release_init_permit(init_permit: &mut Option<Permit>) {
+    if let Some(permit) = init_permit.take() {
+        permit.finish_watch_init();
+    }
+}
+
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
@@ -1160,21 +1353,21 @@ async fn pump(
     mut init_permit: Option<Permit>,
 ) {
     let timeout = w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT);
+    let start = Instant::now();
+    let deadline_at = watch_deadline(start, timeout);
+    let has_deadline = deadline_at.is_some();
     let mut timer_armed = !w.stream.is_waiting_fresh();
-    let deadline = tokio::time::sleep(timeout);
+    let deadline = tokio::time::sleep_until(deadline_at.unwrap_or(start));
     tokio::pin!(deadline);
-    let mut tick = tokio::time::interval_at(Instant::now() + every, every);
+    let mut next_bm = next_bookmark_time(start, deadline_at, every);
+    let bm_sleep = tokio::time::sleep_until(next_bm.unwrap_or(start));
+    tokio::pin!(bm_sleep);
     loop {
         let step = tokio::select! {
             ev = core::future::poll_fn(|cx| {
                 let p = w.stream.poll_out(cx);
-                if matches!(p, Poll::Pending)
-                    && init_permit.is_some()
-                    && w.stream.initial_events_done()
-                {
-                    if let Some(permit) = init_permit.take() {
-                        permit.finish_watch_init();
-                    }
+                if matches!(p, Poll::Pending) && w.stream.initial_events_done() {
+                    release_init_permit(&mut init_permit);
                 }
                 match p {
                     Poll::Ready(ev) => Poll::Ready(Step::Event(ev)),
@@ -1184,8 +1377,8 @@ async fn pump(
                     Poll::Pending => Poll::Pending,
                 }
             }) => ev,
-            _ = tick.tick(), if timer_armed => Step::Tick,
-            () = &mut deadline, if timer_armed => Step::Stop,
+            () = &mut bm_sleep, if timer_armed && next_bm.is_some() => Step::Tick,
+            () = &mut deadline, if timer_armed && has_deadline => Step::Stop,
             () = tx.closed() => Step::Stop,
             _ = stopped(&mut stop) => Step::Stop,
         };
@@ -1194,36 +1387,40 @@ async fn pump(
             Step::Event(Some(ev)) => {
                 if rearm && ev.event != EventType::Error {
                     timer_armed = true;
-                    deadline.set(tokio::time::sleep(timeout));
+                    next_bm =
+                        reset_bookmark_timer(bm_sleep.as_mut(), Instant::now(), deadline_at, every);
                 }
                 ev
             }
             Step::FreshReady => {
                 if rearm {
                     timer_armed = true;
-                    deadline.set(tokio::time::sleep(timeout));
+                    next_bm =
+                        reset_bookmark_timer(bm_sleep.as_mut(), Instant::now(), deadline_at, every);
                 }
                 continue;
             }
             // Sampled before the drain check inside `progress_bookmark_at`.
-            Step::Tick => match w.stream.progress_bookmark_at(progress()) {
-                Some(ev) => ev,
-                None => continue,
-            },
+            Step::Tick => {
+                let fired_at = next_bm.unwrap_or_else(Instant::now);
+                next_bm = reset_bookmark_timer(
+                    bm_sleep.as_mut(),
+                    Instant::now().max(fired_at),
+                    deadline_at,
+                    every,
+                );
+                let Some(ev) = w.stream.progress_bookmark_at(progress()) else {
+                    continue;
+                };
+                ev
+            }
             Step::Event(None) | Step::Stop => break,
         };
         let terminal = ev.event == EventType::Error;
         let initial_end = ev.initial_events_end;
-        // R5 P1-2: a single poll may consume a *hidden* initial-events-end
-        // bookmark and return the first live event; the snapshot is then
-        // already complete, so the watch-init seat is released BEFORE that
-        // live frame's (possibly stalled) send. A visible
-        // `k8s.io/initial-events-end` bookmark is still delivered first and
-        // releases the seat right after its send below.
-        if !initial_end && init_permit.is_some() && w.stream.initial_events_done() {
-            if let Some(permit) = init_permit.take() {
-                permit.finish_watch_init();
-            }
+        // R5 P1-2: release the watch-init seat before a stalled live frame send.
+        if !initial_end && w.stream.initial_events_done() {
+            release_init_permit(&mut init_permit);
         }
         let mut buf = Vec::with_capacity(ev.body.len() + 32);
         if !frame(w.format, &ev, &mut buf) {
@@ -1231,16 +1428,54 @@ async fn pump(
         }
         let sent = tokio::select! {
             r = tx.send(Bytes::from(buf)) => r.is_ok(),
-            () = &mut deadline, if timer_armed => false,
+            () = &mut deadline, if timer_armed && has_deadline => false,
             _ = stopped(&mut stop) => false,
         };
         if !sent || terminal {
             break;
         }
         if initial_end {
-            if let Some(permit) = init_permit.take() {
-                permit.finish_watch_init();
-            }
+            release_init_permit(&mut init_permit);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod bookmark_schedule_tests {
+    use super::{PRE_DEADLINE_BOOKMARK_LEAD, next_bookmark_time, watch_deadline};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[test]
+    fn schedules_periodic_and_pre_deadline_bookmarks_like_upstream() {
+        let t0 = Instant::now();
+        let every = Duration::from_secs(60);
+
+        // timeoutSeconds=10 -> pre-deadline bookmark at t0 + 8s, then None.
+        let dl10 = watch_deadline(t0, Duration::from_secs(10)).unwrap();
+        let first = next_bookmark_time(t0, Some(dl10), every);
+        assert_eq!(first, Some(dl10 - PRE_DEADLINE_BOOKMARK_LEAD));
+        assert_eq!(next_bookmark_time(first.unwrap(), Some(dl10), every), None);
+
+        // timeoutSeconds=125 -> 60s, 120s, 123s (pre-deadline), then None.
+        let dl125 = watch_deadline(t0, Duration::from_secs(125)).unwrap();
+        let b1 = next_bookmark_time(t0, Some(dl125), every).unwrap();
+        assert_eq!(b1, t0 + Duration::from_secs(60));
+        let b2 = next_bookmark_time(b1, Some(dl125), every).unwrap();
+        assert_eq!(b2, t0 + Duration::from_secs(120));
+        let b3 = next_bookmark_time(b2, Some(dl125), every).unwrap();
+        assert_eq!(b3, t0 + Duration::from_secs(123));
+        assert_eq!(next_bookmark_time(b3, Some(dl125), every), None);
+
+        // timeoutSeconds <= 2s -> no pre-deadline bookmark.
+        let dl2 = watch_deadline(t0, Duration::from_secs(2)).unwrap();
+        assert_eq!(next_bookmark_time(t0, Some(dl2), every), None);
+        let dl1 = watch_deadline(t0, Duration::from_secs(1)).unwrap();
+        assert_eq!(next_bookmark_time(t0, Some(dl1), every), None);
+
+        // Huge positive timeout (> 30y) -> unbounded deadline, periodic 60s ticks.
+        assert!(watch_deadline(t0, Duration::from_secs(9_223_372_036)).is_none());
+        assert_eq!(next_bookmark_time(t0, None, every), Some(t0 + every));
     }
 }

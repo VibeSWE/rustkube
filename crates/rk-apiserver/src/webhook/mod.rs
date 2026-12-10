@@ -20,8 +20,11 @@
 //! * `conversion` — the [`rk_crd::ConversionTransport`] of `strategy:
 //!   Webhook` CRDs.
 //!
-//! Serving the `admissionregistration.k8s.io` REST API is a separate
-//! concern: configurations are installed programmatically
+//! The `admissionregistration.k8s.io/v1` REST resources are served by the
+//! generic pipeline ([`crate::registry::ADMISSION_CONFIGURATION`]); the
+//! embedding server feeds the stored objects back in with
+//! [`crate::ApiPipeline::install_stored_admission_config`] (a store watch),
+//! and tests can install configurations programmatically
 //! ([`crate::ApiPipeline::set_mutating_webhook_configurations`] & co.).
 
 pub mod client;
@@ -49,7 +52,8 @@ use serde_json::Value;
 pub use client::{
     CallError, ClientIdentity, Endpoint, MAX_RESPONSE_BYTES, WebhookClient, check_destination,
 };
-pub(crate) use dispatch::collect_warnings;
+pub use dispatch::scope_audit_annotations;
+pub(crate) use dispatch::{collect_warnings, push_audit_annotations, push_warnings};
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
@@ -199,6 +203,7 @@ impl AdmissionHooks {
         if rec.annotations.is_empty() {
             return;
         }
+        push_audit_annotations(&rec.annotations);
         let mut log = self.audit.lock().unwrap_or_else(PoisonError::into_inner);
         if log.len() >= MAX_AUDIT_RECORDS {
             log.pop_front();
@@ -330,19 +335,68 @@ impl<S: KvStore> ApiPipeline<S> {
         Ok(())
     }
 
-    /// Installs every `ValidatingAdmissionPolicy` and binding (replacing the
-    /// previous set). Policies are compiled through a bounded cache keyed by
-    /// `uid` / `resourceVersion`: an unchanged policy is never recompiled.
-    /// Expression compile errors do not fail the install: they surface per
-    /// request under the policy's `failurePolicy` (upstream behaviour).
+    /// Installs the stored `admissionregistration.k8s.io/v1` configuration
+    /// (everything served through the REST API), replacing every installed
+    /// hook in ONE atomic swap.
     ///
-    /// # Errors
-    /// `400` for an invalid binding (nothing is installed).
-    pub fn set_validating_admission_policies(
+    /// Unlike the `set_*` installers (and like upstream API validation) a
+    /// webhook's `caBundle` is not required to parse here: an empty or
+    /// malformed bundle makes every call of that webhook fail with a trust
+    /// error under its `failurePolicy` (`Fail` rejects, `Ignore` admits) —
+    /// the transport never falls back to system roots and never skips
+    /// verification. Policy expression compile errors likewise surface per
+    /// request under the policy's `failurePolicy`.
+    ///
+    /// A webhook configuration or binding the engine refuses (never stored
+    /// by this server: REST validation runs the same compile step) is
+    /// skipped; the returned list names each skipped object and why.
+    pub fn install_stored_admission_config(&self, cfg: &StoredAdmissionConfig) -> Vec<String> {
+        let mut skipped = Vec::new();
+        let mutating_webhooks = compile_stored(
+            &cfg.mutating_webhooks,
+            |c| c.metadata.name.as_str(),
+            webhook::compile_mutating,
+            "MutatingWebhookConfiguration",
+            &mut skipped,
+        );
+        let validating_webhooks = compile_stored(
+            &cfg.validating_webhooks,
+            |c| c.metadata.name.as_str(),
+            webhook::compile_validating,
+            "ValidatingWebhookConfiguration",
+            &mut skipped,
+        );
+        let vap_bindings = compile_stored_bindings(
+            &cfg.validating_bindings,
+            validating::compile_binding,
+            &mut skipped,
+        );
+        let map_bindings = compile_stored_bindings(
+            &cfg.mutating_bindings,
+            mutating::compile_binding,
+            &mut skipped,
+        );
+        let validating_policies =
+            self.validating_policy_set(&cfg.validating_policies, vap_bindings);
+        let mutating_policies = self.mutating_policy_set(&cfg.mutating_policies, map_bindings);
+        self.hooks.publish(|s| {
+            *s = HookSet {
+                mutating_webhooks,
+                validating_webhooks,
+                mutating_policies,
+                validating_policies,
+            };
+        });
+        skipped
+    }
+
+    /// Compiles `policies` through the bounded `uid` / `resourceVersion`
+    /// cache (an unchanged policy is never recompiled).
+    fn validating_policy_set(
         &self,
         policies: &[ValidatingAdmissionPolicy],
-        bindings: &[ValidatingAdmissionPolicyBinding],
-    ) -> ApiResult<()> {
+        bindings: Vec<validating::CompiledBinding>,
+    ) -> ValidatingPolicySet {
         let compiled = {
             let mut cache = self
                 .hooks
@@ -359,26 +413,15 @@ impl<S: KvStore> ApiPipeline<S> {
             cache.retain(|n| policies.iter().any(|p| p.metadata.name == n));
             out
         };
-        let bindings = bindings
-            .iter()
-            .map(validating::compile_binding)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| config_error("ValidatingAdmissionPolicyBinding", &e))?;
-        let set = ValidatingPolicySet::new(compiled, bindings);
-        self.hooks.publish(|s| s.validating_policies = set);
-        Ok(())
+        ValidatingPolicySet::new(compiled, bindings)
     }
 
-    /// Installs every `MutatingAdmissionPolicy` and binding (replacing the
-    /// previous set; cached compilation as for validating policies).
-    ///
-    /// # Errors
-    /// `400` for an invalid binding (nothing is installed).
-    pub fn set_mutating_admission_policies(
+    /// [`Self::validating_policy_set`] for mutating policies.
+    fn mutating_policy_set(
         &self,
         policies: &[MutatingAdmissionPolicy],
-        bindings: &[MutatingAdmissionPolicyBinding],
-    ) -> ApiResult<()> {
+        bindings: Vec<mutating::CompiledMutatingBinding>,
+    ) -> MutatingPolicySet {
         let compiled = {
             let mut cache = self
                 .hooks
@@ -395,12 +438,48 @@ impl<S: KvStore> ApiPipeline<S> {
             cache.retain(|n| policies.iter().any(|p| p.metadata.name == n));
             out
         };
+        MutatingPolicySet::new(&compiled, bindings)
+    }
+
+    /// Installs every `ValidatingAdmissionPolicy` and binding (replacing the
+    /// previous set). Policies are compiled through a bounded cache keyed by
+    /// `uid` / `resourceVersion`: an unchanged policy is never recompiled.
+    /// Expression compile errors do not fail the install: they surface per
+    /// request under the policy's `failurePolicy` (upstream behaviour).
+    ///
+    /// # Errors
+    /// `400` for an invalid binding (nothing is installed).
+    pub fn set_validating_admission_policies(
+        &self,
+        policies: &[ValidatingAdmissionPolicy],
+        bindings: &[ValidatingAdmissionPolicyBinding],
+    ) -> ApiResult<()> {
+        let bindings = bindings
+            .iter()
+            .map(validating::compile_binding)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| config_error("ValidatingAdmissionPolicyBinding", &e))?;
+        let set = self.validating_policy_set(policies, bindings);
+        self.hooks.publish(|s| s.validating_policies = set);
+        Ok(())
+    }
+
+    /// Installs every `MutatingAdmissionPolicy` and binding (replacing the
+    /// previous set; cached compilation as for validating policies).
+    ///
+    /// # Errors
+    /// `400` for an invalid binding (nothing is installed).
+    pub fn set_mutating_admission_policies(
+        &self,
+        policies: &[MutatingAdmissionPolicy],
+        bindings: &[MutatingAdmissionPolicyBinding],
+    ) -> ApiResult<()> {
         let bindings = bindings
             .iter()
             .map(mutating::compile_binding)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| config_error("MutatingAdmissionPolicyBinding", &e))?;
-        let set = MutatingPolicySet::new(&compiled, bindings);
+        let set = self.mutating_policy_set(policies, bindings);
         self.hooks.publish(|s| s.mutating_policies = set);
         Ok(())
     }
@@ -597,6 +676,55 @@ impl<S: KvStore> ApiPipeline<S> {
         let v = dispatch::to_value(&n).map_err(ApiError::internal)?;
         Ok(Some((labels, v)))
     }
+}
+
+/// Every stored `admissionregistration.k8s.io/v1` configuration object
+/// ([`ApiPipeline::install_stored_admission_config`]).
+#[derive(Clone, Debug, Default)]
+pub struct StoredAdmissionConfig {
+    /// `mutatingwebhookconfigurations`.
+    pub mutating_webhooks: Vec<MutatingWebhookConfiguration>,
+    /// `validatingwebhookconfigurations`.
+    pub validating_webhooks: Vec<ValidatingWebhookConfiguration>,
+    /// `validatingadmissionpolicies`.
+    pub validating_policies: Vec<ValidatingAdmissionPolicy>,
+    /// `validatingadmissionpolicybindings`.
+    pub validating_bindings: Vec<ValidatingAdmissionPolicyBinding>,
+    /// `mutatingadmissionpolicies`.
+    pub mutating_policies: Vec<MutatingAdmissionPolicy>,
+    /// `mutatingadmissionpolicybindings`.
+    pub mutating_bindings: Vec<MutatingAdmissionPolicyBinding>,
+}
+
+/// Compiles stored webhook configurations in name order, skipping (and
+/// reporting) any the engine refuses.
+fn compile_stored<C>(
+    cfgs: &[C],
+    name: impl Fn(&C) -> &str,
+    compile: fn(&C) -> Result<Vec<CompiledWebhook>, String>,
+    what: &str,
+    skipped: &mut Vec<String>,
+) -> Vec<Arc<CompiledWebhook>> {
+    let mut hooks = Vec::new();
+    for c in sorted_by_name(cfgs, &name) {
+        match compile(c) {
+            Ok(compiled) => hooks.extend(compiled.into_iter().map(Arc::new)),
+            Err(e) => skipped.push(format!("{what} {:?}: {e}", name(c))),
+        }
+    }
+    hooks
+}
+
+/// Compiles stored bindings, skipping (and reporting) any the engine refuses.
+fn compile_stored_bindings<B, C>(
+    bindings: &[B],
+    compile: fn(&B) -> Result<C, String>,
+    skipped: &mut Vec<String>,
+) -> Vec<C> {
+    bindings
+        .iter()
+        .filter_map(|b| compile(b).map_err(|e| skipped.push(e)).ok())
+        .collect()
 }
 
 /// Install-time `caBundle` validation of compiled webhooks: an empty,

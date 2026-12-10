@@ -19,7 +19,6 @@
 //! ([`super::object::splice_storage`]).
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
 use rk_admission::{AdmissionObject, AdmissionOperation, CustomObject};
@@ -32,44 +31,49 @@ use rk_crd::table::{TableListMeta, TableOpts};
 use rk_crd::{CompiledCrd, CompiledVersion};
 use rk_meta_soa::LabelSelector;
 use rk_store_api::{
-    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, Revision, StoreError, TxnReturnFlags,
-    WriteOp,
+    BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, ListBound, ListPageOpts, Revision,
+    StoreError, TxnReturnFlags, WriteOp, check_batch_object_size,
 };
 use rk_wire::{
     EndpointKind, Negotiated, NegotiationContext, RequestInfo, ServedFormats, Target, Verb,
-    WireFormat,
+    WireError, WireFormat,
 };
 use serde_json::{Map, Value};
 
 use super::convert_ctx::with_conversions;
 use super::object::{
-    Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, encode_storage, field_of,
-    get_path, meta_of, put_status, set_meta, set_path, set_rv, spec_view, splice_storage,
+    CrRetype, Splice, check_gvk, convert, cr_gr, decode_body, decode_storage, encode_storage,
+    field_of, get_path, meta_of, put_status, set_meta, set_path, set_rv, spec_view, splice_storage,
     status_replays, stored_meta, validate,
 };
 use super::terminating_error;
 use super::watch::WatchTarget;
 use crate::admission::{Admit, Gvr};
+use crate::alloc::{ALLOC_ATTEMPTS, alloc_exhausted};
 use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, ListParams, MAX_RETRIES, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
-    encode_continue, mark_as_deleting, parse_rv, rel_key, rv_string, validate_list_params,
+    ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, MAX_RETRIES, NS_FENCE_ATTEMPTS,
+    NamespaceFence, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
+    check_delete_collection_options, dedup_owner_references, encode_continue,
+    encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting, parse_rv, rel_key,
+    rv_string, validate_delete_options, validate_list_params,
 };
+use crate::quota::{ChargeReq, QuotaCharge};
 use crate::rest::{
     Call, RawItem, RawList, RestReply, RestRequest, RestResponse, WatchResponse, check_apply_rv,
     check_create_uid, decode_body as decode_typed, delete_options, encode_msg,
-    list_options_invalid, list_params, named_watch_info, named_watch_selector, patch_kind,
-    request_dry_run, validate_watch, with_warnings,
+    list_options_invalid, list_params, named_watch_selector, patch_kind, request_dry_run,
+    validate_watch, with_warnings,
 };
 use crate::selector::FieldSelector;
 use crate::ssa::{
     ApplyRequest, CrLive, CrTarget, Tracking, check_patch_options, check_write_options, cr_apply,
     cr_track, manager_or_user_agent,
 };
-use crate::watch::WatchParams;
-use crate::webhook::dispatch::CrVersions;
+use crate::watch::{WatchParams, watch_needs_read_index};
+use crate::webhook::dispatch::{CrVersions, Retype};
 
 const NO_RETURN: TxnReturnFlags = TxnReturnFlags {
     return_prev: false,
@@ -87,8 +91,23 @@ enum Fence {
     Create,
     /// Any other client write: reload the CRD and re-encode.
     Write,
-    /// The cleanup controller: never reload, report the race (`Ok(None)`).
+    /// The cleanup controller: never reload, report the race (`ObjectConflict`).
     Strict,
+}
+
+/// Result of a fenced custom resource write ([`ApiPipeline::cr_put`]).
+enum PutOutcome {
+    /// Committed at `Put::rev`.
+    Committed(Put),
+    /// The custom resource's own precondition (`expect`) failed (or the CRD
+    /// raced under `Fence::Strict`).
+    ObjectConflict,
+    /// The object and CRD are both unchanged, but a side op (e.g. a
+    /// `ResourceQuota` or namespace quota generation key) raced.
+    SideConflict,
+    /// A create's namespace moved off its [`NamespaceFence`] (see
+    /// [`ApiPipeline::cr_create`]): nothing was written; re-admit.
+    NamespaceChanged,
 }
 
 /// What one cleanup pass ([`ApiPipeline::delete_all_custom_resources`])
@@ -143,6 +162,20 @@ impl CrRef {
         }
         k.push_str(name);
         k
+    }
+
+    /// The etcd key upstream reports for this object in storage error text
+    /// (`customresource/etcd.go` `NewStorage`: prefix `/<group>/<plural>`
+    /// under the `/registry` storage root, so
+    /// `/registry/<group>/<plural>[/<ns>]/<name>`). RustKube isolates CRs
+    /// under [`rk_crd::CR_STORAGE_ROOT`] internally; that layout must not
+    /// leak into client-visible messages.
+    fn upstream_key(&self, ns: &str, name: &str) -> String {
+        let key = self.key(ns, name);
+        match key.strip_prefix(rk_crd::CR_STORAGE_ROOT) {
+            Some(rest) => format!("/registry/{rest}"),
+            None => key,
+        }
     }
 
     fn collection(&self, ns: &str) -> String {
@@ -207,7 +240,14 @@ impl<'a> CrWrite<'a> {
             identity,
             dry_run: self.dry_run,
             tracking: Tracking::Off,
+            patch: false,
         }
+    }
+
+    /// [`WriteOpts::storage_rewrite`] for a custom resource write.
+    fn storage_rewrite(&self) -> bool {
+        self.identity
+            .is_some_and(|id| id.username == crate::pipeline::STORAGE_VERSION_MIGRATOR_USER)
     }
 }
 
@@ -251,6 +291,20 @@ impl Redone {
             None => encode_storage(&self.obj, crd),
         }
     }
+}
+
+/// A namespaced custom-resource count charge that [`ApiPipeline::cr_put`]
+/// evaluates on every attempt **after** the storage encoding (and any
+/// conversion webhook call it makes) and right before the commit, so the
+/// pipeline-wide quota lock is never held across conversion-webhook
+/// network I/O (a slow webhook cannot stall quota-bearing writes in other
+/// namespaces, and a webhook writing back into this API server cannot
+/// deadlock on it).
+#[derive(Clone, Copy, Debug)]
+struct CrQuota<'a> {
+    req: ChargeReq<'a>,
+    /// `true` for a create, `false` for a removal.
+    created: bool,
 }
 
 /// A committed fenced write ([`ApiPipeline::cr_put`]).
@@ -486,13 +540,7 @@ pub(crate) struct CrSelectors {
 
 impl CrSelectors {
     pub(crate) fn parse(ver: &CompiledVersion, label: &str, field: &str) -> ApiResult<Self> {
-        let labels = if label.trim().is_empty() {
-            None
-        } else {
-            let sel = LabelSelector::parse(label)
-                .map_err(|e| ApiError::bad_request(format!("unable to parse requirement: {e}")))?;
-            (!sel.is_everything()).then_some(sel)
-        };
+        let labels = crate::selector::parse_label_selector(label)?;
         let fields = FieldSelector::parse(field)?;
         for t in &fields.terms {
             let ok = matches!(t.field.as_str(), "metadata.name" | "metadata.namespace")
@@ -511,6 +559,54 @@ impl CrSelectors {
         self.labels.is_none() && self.fields.is_empty()
     }
 
+    /// Evaluates ONLY the immutable storage-identity subset (`metadata.name`
+    /// and `metadata.namespace`), which conversion webhooks may never change
+    /// (`rk-crd/src/conversion.rs:353`). Safe to run BEFORE webhook dispatch so
+    /// name- or namespace-restricted LIST / DeleteCollection requests never
+    /// convert unrelated objects.
+    pub(crate) fn matches_immutable_identity(&self, ver: &CompiledVersion, obj: &Value) -> bool {
+        self.fields.terms.iter().all(|t| {
+            if !matches!(t.field.as_str(), "metadata.name" | "metadata.namespace") {
+                return true;
+            }
+            let v = field_of(ver, obj, &t.field);
+            (v.as_deref() == Some(t.value.as_str())) != t.negate
+        })
+    }
+
+    fn exact_field(&self, field: &str) -> Option<&str> {
+        let mut target: Option<&str> = None;
+        for t in &self.fields.terms {
+            if t.field != field {
+                continue;
+            }
+            if !t.negate {
+                if t.value.is_empty() || t.value.contains('/') {
+                    return None;
+                }
+                match target {
+                    Some(prev) if prev != t.value => return None,
+                    _ => target = Some(t.value.as_str()),
+                }
+            }
+        }
+        let val = target?;
+        let contradicted = self
+            .fields
+            .terms
+            .iter()
+            .any(|t| t.field == field && t.negate && t.value == val);
+        (!contradicted).then_some(val)
+    }
+
+    pub(crate) fn exact_name(&self) -> Option<&str> {
+        self.exact_field("metadata.name")
+    }
+
+    pub(crate) fn exact_namespace(&self) -> Option<&str> {
+        self.exact_field("metadata.namespace")
+    }
+
     pub(crate) fn matches(&self, ver: &CompiledVersion, obj: &Value) -> bool {
         let labels = obj.get("metadata").and_then(|m| m.get("labels"));
         let label_ok = self.labels.as_ref().is_none_or(|l| {
@@ -522,6 +618,161 @@ impl CrSelectors {
                 (v.as_deref() == Some(t.value.as_str())) != t.negate
             })
     }
+}
+
+/// Maximum candidates decoded and converted in a single `cr_list` batch.
+/// Matches `convert_ctx::MAX_BATCH_OBJECTS` so cross-version webhook lists
+/// send full bounded `ConversionReview`s while keeping peak decoded memory
+/// bounded even for unpaginated or sparse filtered scans.
+const CR_LIST_CONVERT_BATCH_MAX: usize = 64;
+
+/// Decodes and converts a bounded batch of stored CR entries to `r.ver` in
+/// key order (`apiextensions-apiserver/pkg/apiserver/customresource_handler.go:874`,
+/// `conversion/webhook_converter.go:433`, `storage/etcd3/store.go:1039`).
+///
+/// Cross-version entries needing webhook conversion are converted together in
+/// ONE `with_conversions` pass (preserving one bounded `ConversionReview` per
+/// page and avoiding one sequential webhook call per candidate), while
+/// same-version / `strategy: None` entries convert synchronously without
+/// cloning. Callers evaluate label and field selectors AFTER conversion so
+/// webhook-returned labels and version-specific fields are honored identically
+/// for `LIST` and `DeleteCollection`.
+async fn convert_cr_list_batch(
+    batch: Vec<(usize, Bytes, Revision, Value)>,
+    r: &CrRef,
+    desired_api_version: &str,
+) -> ApiResult<Vec<(usize, Bytes, Value)>> {
+    let needs_webhook = r.crd.conversion.is_some()
+        && batch.iter().any(|(_, _, _, stored)| {
+            stored.get("apiVersion").and_then(Value::as_str) != Some(desired_api_version)
+        });
+    if needs_webhook {
+        let converted = with_conversions(|| {
+            batch
+                .iter()
+                .map(|(_, _, mod_rev, stored)| {
+                    let mut obj = convert(stored.clone(), &r.crd, &r.ver)?;
+                    set_rv(&mut obj, &rv_string(*mod_rev));
+                    Ok(obj)
+                })
+                .collect::<ApiResult<Vec<_>>>()
+        })
+        .await?;
+        Ok(batch
+            .into_iter()
+            .zip(converted)
+            .map(|((i, key, _, _), obj)| (i, key, obj))
+            .collect())
+    } else {
+        batch
+            .into_iter()
+            .map(|(i, key, mod_rev, stored)| {
+                let mut obj = convert(stored, &r.crd, &r.ver)?;
+                set_rv(&mut obj, &rv_string(mod_rev));
+                Ok((i, key, obj))
+            })
+            .collect()
+    }
+}
+
+/// Decodes, converts (in batches bounded by the remaining page slots), and
+/// filters a storage page of CR entries in key order
+/// (`customresource_handler.go:874`, `webhook_converter.go:433`,
+/// `etcd3/store.go:1039,1065-1079`).
+///
+/// Stopping once `items.len() >= limit` drops the remaining fetched raw rows
+/// undecoded and unconverted.
+#[allow(clippy::too_many_arguments)]
+async fn collect_cr_list_page(
+    page: rk_store_api::ListPage,
+    prefix: &str,
+    r: &CrRef,
+    sel: &CrSelectors,
+    desired_api_version: &str,
+    limit: usize,
+    items: &mut Vec<Value>,
+    cont: &mut Option<String>,
+    remaining: &mut Option<u64>,
+) -> ApiResult<(Option<Bytes>, Option<Bytes>)> {
+    let rk_store_api::ListPage {
+        entries,
+        continue_after,
+        remaining_item_count,
+        ..
+    } = page;
+    let n = entries.len();
+    let mut last_key: Option<Bytes> = None;
+    if r.crd.conversion.is_none() {
+        for (i, e) in entries.into_iter().enumerate() {
+            let key = e.key;
+            let mod_rev = e.mod_rev;
+            let stored: Value = serde_json::from_slice(&e.value).map_err(|err| {
+                ApiError::internal(format!("failed to decode stored object: {err}"))
+            })?;
+            drop(e.value);
+            last_key = Some(key.clone());
+            let mut obj = convert(stored, &r.crd, &r.ver)?;
+            set_rv(&mut obj, &rv_string(mod_rev));
+            if sel.matches(&r.ver, &obj) {
+                items.push(obj);
+                if limit > 0 && items.len() >= limit {
+                    if i + 1 < n || continue_after.is_some() {
+                        *cont = Some(rel_key(&key, prefix));
+                        *remaining = remaining_item_count
+                            .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
+                    }
+                    break;
+                }
+            }
+        }
+        return Ok((continue_after, last_key));
+    }
+
+    let mut iter = entries.into_iter().enumerate().peekable();
+    'batches: while iter.peek().is_some() {
+        let batch_cap = if limit == 0 {
+            CR_LIST_CONVERT_BATCH_MAX
+        } else {
+            let remaining_slots = limit.saturating_sub(items.len());
+            if remaining_slots == 0 {
+                break;
+            }
+            remaining_slots.min(CR_LIST_CONVERT_BATCH_MAX)
+        };
+        let mut batch = Vec::with_capacity(batch_cap.min(n));
+        while batch.len() < batch_cap {
+            let Some((i, e)) = iter.next() else {
+                break;
+            };
+            let stored: Value = serde_json::from_slice(&e.value).map_err(|err| {
+                ApiError::internal(format!("failed to decode stored object: {err}"))
+            })?;
+            drop(e.value);
+            if !sel.matches_immutable_identity(&r.ver, &stored) {
+                last_key = Some(e.key);
+                continue;
+            }
+            batch.push((i, e.key, e.mod_rev, stored));
+        }
+        if batch.is_empty() {
+            break;
+        }
+        for (i, key, obj) in convert_cr_list_batch(batch, r, desired_api_version).await? {
+            last_key = Some(key.clone());
+            if sel.matches(&r.ver, &obj) {
+                items.push(obj);
+                if limit > 0 && items.len() >= limit {
+                    if i + 1 < n || continue_after.is_some() {
+                        *cont = Some(rel_key(&key, prefix));
+                        *remaining = remaining_item_count
+                            .map(|rem| rem.saturating_add(n.saturating_sub(i + 1) as u64));
+                    }
+                    break 'batches;
+                }
+            }
+        }
+    }
+    Ok((continue_after, last_key))
 }
 
 /// JSON-only content negotiation of a custom resource endpoint.
@@ -605,7 +856,7 @@ fn check_preconditions(c: &CrRef, meta: &ObjectMeta, opts: &DeleteOptions) -> Ap
         return Ok(());
     };
     if let Some(uid) = p.uid.as_deref().filter(|u| *u != meta.uid) {
-        return Err(ApiError::precondition_uid(
+        return Err(ApiError::delete_precondition_uid(
             &c.crd.group,
             &c.crd.names.kind,
             &meta.name,
@@ -627,6 +878,35 @@ fn check_preconditions(c: &CrRef, meta: &ObjectMeta, opts: &DeleteOptions) -> Ap
         ));
     }
     Ok(())
+}
+
+/// Split a CRD `specReplicasPath` (e.g. `.spec.replicas`) into field segments.
+fn scale_path_segments(spec_replicas_path: &str) -> Vec<&str> {
+    spec_replicas_path
+        .trim_start_matches('.')
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Per-version `(apiVersion, Option<specReplicasPath segments>)` map across
+/// every declared CRD version (`Some(path)` when `subresources.scale` is
+/// enabled, `None` when disabled; retired/undeclared versions are absent so
+/// `scalehandler.go:112-125` drops retired entries and preserves declared
+/// non-scale entries), per `apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708-725`.
+fn cr_scale_version_paths(r: &CrRef) -> Vec<(String, Option<Vec<&str>>)> {
+    r.crd
+        .versions
+        .iter()
+        .map(|v| {
+            (
+                r.crd.api_version(&v.name),
+                v.scale
+                    .as_ref()
+                    .map(|scale| scale_path_segments(&scale.spec_replicas_path)),
+            )
+        })
+        .collect()
 }
 
 /// The `Scale` of a custom resource (`scaleFromCustomResource`); `strict`
@@ -691,6 +971,77 @@ fn validate_scale(c: &CrRef, s: &Scale) -> ApiResult<()> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cr_merge_update_fields(
+    r: &CrRef,
+    sub: &str,
+    new: Value,
+    nmeta: ObjectMeta,
+    old: &Value,
+    ometa: &ObjectMeta,
+    tracking: Tracking<'_>,
+    now: rk_api_meta::Time,
+) -> ApiResult<(Value, ObjectMeta)> {
+    let (mut obj, mut meta) = if sub == "status" {
+        let mut o = old.clone();
+        put_status(&mut o, new.get("status").cloned());
+        let mut m = ometa.clone();
+        m.managed_fields.clone_from(&nmeta.managed_fields);
+        m.resource_version.clone_from(&nmeta.resource_version);
+        (o, m)
+    } else {
+        let mut o = new;
+        if r.ver.status {
+            put_status(&mut o, old.get("status").cloned());
+        }
+        let mut m = nmeta;
+        m.generation = ometa.generation;
+        if spec_view(&o, r.ver.status) != spec_view(old, r.ver.status) {
+            m.generation = ometa.generation.saturating_add(1);
+        }
+        (o, m)
+    };
+    // `fillObjectMetaSystemFields` / `BeforeUpdate` identity.
+    if meta.uid.is_empty() {
+        meta.uid.clone_from(&ometa.uid);
+    }
+    meta.creation_timestamp = ometa.creation_timestamp;
+    meta.deletion_timestamp = ometa.deletion_timestamp;
+    if meta.deletion_grace_period_seconds.is_none() {
+        meta.deletion_grace_period_seconds = ometa.deletion_grace_period_seconds;
+    }
+    meta.self_link.clear();
+    match tracking {
+        Tracking::Off => meta.managed_fields.clone_from(&ometa.managed_fields),
+        Tracking::Applied => {}
+        Tracking::Update(manager) => {
+            set_meta(&mut obj, &meta)?;
+            let o = r.ssa();
+            let live = CrLive {
+                obj: old,
+                managed: &ometa.managed_fields,
+                uid: &ometa.uid,
+            };
+            match cr_track(
+                &r.target(&o),
+                Some(&live),
+                &obj,
+                &meta.managed_fields,
+                manager,
+                sub,
+                now,
+            ) {
+                Some(m) => meta.managed_fields = m,
+                None if meta.managed_fields.is_empty() => {
+                    meta.managed_fields.clone_from(&ometa.managed_fields);
+                }
+                None => {}
+            }
+        }
+    }
+    Ok((obj, meta))
+}
+
 impl<S: KvStore> ApiPipeline<S>
 where
     S::Watch: 'static,
@@ -699,6 +1050,7 @@ where
     pub(crate) async fn cr_resource(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<WireError>,
         req: &RestRequest<'_>,
         c: CrRef,
     ) -> ApiResult<RestReply> {
@@ -708,34 +1060,27 @@ where
             "scale" => c.ver.scale.is_some(),
             _ => false,
         };
-        let collection = matches!(info.verb, Verb::List | Verb::Watch | Verb::DeleteCollection);
+        // Upstream `staging/src/k8s.io/apiextensions-apiserver/pkg/apiserver/customresource_handler.go:226,278`:
+        // for namespaced CRDs, only `list` and `watch` (`possiblyAcrossAllNamespacesVerbs`)
+        // are allowed without a namespace segment; every other verb (including
+        // `deletecollection` and `patch`) delegates to a `404`.
+        let across_all_namespaces = matches!(info.verb, Verb::List | Verb::Watch);
         let scope_ok = if c.crd.namespaced {
-            collection || !info.namespace.is_empty()
+            across_all_namespaces || !info.namespace.is_empty()
         } else {
             info.namespace.is_empty()
         };
-        if !sub_ok || !scope_ok {
+        if !sub_ok || !scope_ok || !info.rest.is_empty() {
             return Err(ApiError::route_not_found());
         }
-        let mut qbuf = Vec::new();
-        let watch_info;
-        let info = match named_watch_info(info, req.target, &mut qbuf)? {
-            Some(w) => {
-                watch_info = w;
-                &watch_info
-            }
-            None => info,
-        };
         let verb = info.verb;
-        let not_allowed = match verb {
-            Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
-            Verb::DeleteCollection => c.crd.namespaced && info.namespace.is_empty(),
-            _ => false,
-        };
-        if not_allowed {
-            return Err(ApiError::method_not_supported(c.gr(), verb.as_str()));
-        }
         let ns = if c.crd.namespaced { info.namespace } else { "" };
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -743,13 +1088,61 @@ where
                 verb: verb.as_str(),
                 resource_request: true,
                 api_group: &c.crd.group,
+                api_version: info.api_version,
                 resource: &c.crd.names.plural,
                 subresource: info.subresource,
                 namespace: ns,
                 name: &info.name,
                 path: info.path,
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
+        let verb_sub_ok = matches!(
+            (verb, info.subresource),
+            (
+                Verb::Get | Verb::Update | Verb::Patch,
+                "" | "status" | "scale"
+            ) | (
+                Verb::List | Verb::Watch | Verb::Create | Verb::Delete | Verb::DeleteCollection,
+                ""
+            )
+        );
+        let not_allowed = !verb_sub_ok
+            || match verb {
+                Verb::Create => info.subresource.is_empty() && !info.name.is_empty(),
+                Verb::Update => info.name.is_empty(),
+                _ => false,
+            };
+        if not_allowed {
+            return Err(ApiError::method_not_allowed());
+        }
+        // Upstream `endpoints/handlers/patch.go:86-96`: reject unsupported patch
+        // media types (`415`, including strategic-merge on CRDs) and missing
+        // object names (`400`) before converting query parameters (`PatchOptions`).
+        if verb == Verb::Patch {
+            let kind = patch_kind(req.content_type)?;
+            if kind == Some(PatchKind::Strategic) {
+                return Err(ApiError::unsupported_patch(NO_STRATEGIC_MERGE));
+            }
+            if info.name.is_empty() {
+                return Err(ApiError::bad_request("name must be provided"));
+            }
+        }
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(&e));
+        }
+        if !info.name.is_empty() && !matches!(verb, Verb::List | Verb::Watch) {
+            if let Some(err) = ApiError::invalid_name_param(&info.name) {
+                return Err(err);
+            }
+        }
+        if c.crd.namespaced
+            && !ns.is_empty()
+            && (ApiError::has_dot_segment(ns) || ApiError::has_dot_segment(&info.name))
+        {
+            ApiError::validate_storage_key(&c.key(ns, &info.name))?;
+        }
         let call = Call {
             info,
             req,
@@ -779,6 +1172,7 @@ where
         match (c.verb, c.info.subresource) {
             (Verb::Get, "" | "status") => {
                 let n = negotiate(c.req.accept, EndpointKind::Get)?;
+                Self::validate_table_opts(c, n)?;
                 self.read_barrier(c.q().resource_version).await?;
                 let (_, obj) = self.cr_fetch(r, ns, c.name()).await?;
                 self.cr_object_reply(c, r, n, 200, &obj, Vec::new())
@@ -797,7 +1191,7 @@ where
             (Verb::Patch, "scale") => self.cr_patch_scale_reply(c, r).await,
             (Verb::Delete, "") => self.cr_delete_reply(c, r).await,
             (Verb::DeleteCollection, "") => self.cr_delete_collection_reply(c, r).await,
-            (verb, _) => Err(ApiError::method_not_supported(r.gr(), verb.as_str())),
+            (_, _) => Err(ApiError::method_not_allowed()),
         }
     }
 
@@ -831,10 +1225,11 @@ where
     }
 
     /// The fenced write of a custom resource: ONE atomic batch puts the
-    /// object (or, with `enc == None`, deletes it) under `expect` **and**
-    /// compares the CRD's storage key against exactly the `mod_revision`
-    /// the request resolved it at ([`CompiledCrd::mod_rev`]). `Ok(None)` is
-    /// a compare-and-swap conflict on the object itself.
+    /// object (or, with `enc == None`, deletes it) under `expect`, compares
+    /// the CRD's storage key against exactly the `mod_revision` the request
+    /// resolved it at ([`CompiledCrd::mod_rev`]), and applies any `side` ops
+    /// (such as `ResourceQuota` usage updates and the namespace generation
+    /// fence).
     ///
     /// When the CRD key moved on (deletion marking, a storage-version
     /// switch, a delete + recreate, any spec / status write) nothing was
@@ -858,32 +1253,70 @@ where
         expect: ExpectRev,
         enc: Option<Encode<'_>>,
         old: Option<&[u8]>,
+        side: &[BatchOp],
         mode: Fence,
-    ) -> ApiResult<Option<Put>> {
+        quota: Option<&CrQuota<'_>>,
+        ns_fence: Option<&NamespaceFence>,
+    ) -> ApiResult<PutOutcome> {
         let mut crd = Arc::clone(&r.crd);
         let mut ver = Arc::clone(&r.ver);
         let mut redone: Option<Redone> = None;
+        // Lease-fenced controller writes: the leader-election fence joins the
+        // same atomic batch (see `crate::fence`).
+        let lease_fence = crate::fence::current_storage_fence();
         for _ in 0..FENCE_RETRIES {
+            // Storage encoding may call a conversion webhook: never under
+            // the quota lock (taken just below, released after the commit).
             let op = match (enc, &redone) {
                 (Some(_), Some(d)) => Self::put(with_conversions(|| d.bytes(&crd)).await?),
                 (Some(e), None) => Self::put(with_conversions(|| e.bytes(&crd, &ver)).await?),
                 (None, _) => WriteOp::Delete,
             };
-            let ops = vec![
-                BatchOp {
-                    key: Bytes::copy_from_slice(key.as_bytes()),
-                    op,
-                    expect,
-                },
-                BatchOp::check(
-                    Bytes::copy_from_slice(crd.key.as_bytes()),
-                    ExpectRev::Exact(Revision(crd.mod_rev)),
-                ),
-            ];
+            let charge = if let Some(q) = quota {
+                Box::pin(self.quota_charge_cr(&q.req, &r.crd.group, &r.crd.spec_plural, q.created))
+                    .await?
+            } else {
+                QuotaCharge::none()
+            };
+            // the primary custom-resource write labels the commit (the CRD
+            // check / fence / quota keys are companions)
+            let kind = crate::pipeline::StorageCommit::of_txn(expect, &op);
+            let mut ops = Vec::with_capacity(
+                3 + usize::from(lease_fence.is_some()) + side.len() + charge.ops.len(),
+            );
+            ops.push(BatchOp {
+                key: Bytes::copy_from_slice(key.as_bytes()),
+                op,
+                expect,
+            });
+            ops.push(BatchOp::check(
+                Bytes::copy_from_slice(crd.key.as_bytes()),
+                ExpectRev::Exact(Revision(crd.mod_rev)),
+            ));
+            if let Some(f) = &lease_fence {
+                ops.push(f.check_op());
+                // Re-checked before EVERY attempt (CRD-race retries too): an
+                // expired / revoked term never proposes, even when the Lease
+                // revision is unchanged.
+                f.ensure_live(r.gr(), name)?;
+            }
+            ops.extend_from_slice(side);
+            ops.extend(charge.ops.iter().cloned());
+            if let Some(f) = ns_fence {
+                ops.push(BatchOp::check(
+                    Bytes::copy_from_slice(f.key.as_bytes()),
+                    f.expect,
+                ));
+            }
             let req = BatchTxnRequest::new(ops).with_return_flags(NO_RETURN);
-            match self.store.batch_txn(req).await {
+            check_batch_object_size(&req).map_err(|e| ApiError::store(r.gr(), name, &e))?;
+            let started = self.commit_clock();
+            let committed = self.store.batch_txn(req).await;
+            drop(charge);
+            match committed {
                 Ok(resp) => {
-                    return Ok(Some(Put {
+                    self.observe_commit(kind, r.gr(), started);
+                    return Ok(PutOutcome::Committed(Put {
                         rev: resp.rev,
                         obj: redone.map(|d| d.obj),
                     }));
@@ -891,8 +1324,19 @@ where
                 Err(StoreError::Conflict { .. }) => {}
                 Err(e) => return Err(ApiError::store(r.gr(), name, &e)),
             }
+            if let Some(f) = &lease_fence {
+                f.ensure_live(r.gr(), name)?;
+                if self.fence_lost(f).await? {
+                    return Err(crate::fence::fence_conflict(r.gr(), name));
+                }
+            }
+            if let Some(f) = ns_fence {
+                if !self.cr_namespace_unchanged(r, name, f).await? {
+                    return Ok(PutOutcome::NamespaceChanged);
+                }
+            }
             if mode == Fence::Strict {
-                return Ok(None);
+                return Ok(PutOutcome::ObjectConflict);
             }
             let (live, _) = self
                 .store
@@ -900,7 +1344,23 @@ where
                 .await
                 .map_err(|e| ApiError::store(r.gr(), name, &e))?;
             if live.is_some_and(|e| e.mod_rev == Revision(crd.mod_rev)) {
-                return Ok(None);
+                if !side.is_empty() || quota.is_some() {
+                    let (cur, _) = self
+                        .store
+                        .get(key.as_bytes(), None)
+                        .await
+                        .map_err(|e| ApiError::store(r.gr(), name, &e))?;
+                    let cur_rev = cur.map(|e| e.mod_rev);
+                    let unchanged = match expect {
+                        ExpectRev::Any => true,
+                        ExpectRev::Absent => cur_rev.is_none(),
+                        ExpectRev::Exact(rev) => cur_rev == Some(rev),
+                    };
+                    if unchanged {
+                        return Ok(PutOutcome::SideConflict);
+                    }
+                }
+                return Ok(PutOutcome::ObjectConflict);
             }
             crd = self.reload_crd(r, &crd, name, mode).await?;
             // The live CRD must still serve the request version, and the
@@ -925,6 +1385,29 @@ where
             };
         }
         Err(ApiError::conflict_modified(r.gr(), name).storage_race())
+    }
+
+    /// Whether the namespace a create fenced (see [`Self::cr_put`]) is
+    /// still at the fenced revision (or still absent).
+    #[cold]
+    #[inline(never)]
+    async fn cr_namespace_unchanged(
+        &self,
+        r: &CrRef,
+        name: &str,
+        f: &NamespaceFence,
+    ) -> ApiResult<bool> {
+        let (cur, _) = self
+            .store
+            .get(f.key.as_bytes(), None)
+            .await
+            .map_err(|e| ApiError::store(r.gr(), name, &e))?;
+        let cur = cur.map(|e| e.mod_rev);
+        Ok(match f.expect {
+            ExpectRev::Any => true,
+            ExpectRev::Absent => cur.is_none(),
+            ExpectRev::Exact(rev) => cur == Some(rev),
+        })
     }
 
     /// The live CRD behind a stale snapshot entry, re-pointed at its
@@ -981,7 +1464,8 @@ where
     }
 
     /// `create` permission for a server-side apply that would create
-    /// (checked on its own: `patch` alone never creates, dry run or not).
+    /// (checked on its own: `patch` alone never creates, dry run or not;
+    /// upstream `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go:214-225`).
     fn authorize_cr_create(
         &self,
         r: &CrRef,
@@ -996,11 +1480,14 @@ where
                 verb: "create",
                 resource_request: true,
                 api_group: &r.crd.group,
+                api_version: &r.ver.name,
                 resource: &r.crd.names.plural,
                 subresource: "",
                 namespace: ns,
                 name,
                 path: "",
+                field_selector: "",
+                label_selector: "",
             },
         )
     }
@@ -1044,7 +1531,18 @@ where
             let mut full = full_object(r, obj, meta)?;
             let old_full = old.map(|(o, m)| full_object(r, o, m)).transpose()?;
             let versions = Some(CrVersions { crd: &r.crd });
-            if Box::pin(self.hooks_mutate(&req, &mut full, old_full.as_ref(), versions)).await? {
+            // Structural defaulting at the REQUEST version after every
+            // mutation (upstream's CR `unstructuredDefaulter`).
+            let retype: &dyn Retype = &CrRetype { ver: &r.ver };
+            if Box::pin(self.hooks_mutate_retyped(
+                &req,
+                &mut full,
+                old_full.as_ref(),
+                versions,
+                Some(retype),
+            ))
+            .await?
+            {
                 let m = stored_meta(&full)?;
                 let mut o = with_conversions(|| convert(full.clone(), &r.crd, &r.ver)).await?;
                 set_meta(&mut o, &m)?;
@@ -1104,6 +1602,7 @@ where
             ns: &meta.namespace,
             name,
             sub: "",
+            ns_pin: None,
         };
         let opts = w.opts(id);
         if self.static_admits() {
@@ -1133,7 +1632,11 @@ where
     /// on another such version's `/scale`; a version without `/scale` can
     /// neither match nor, through an exclusion, suppress enforcement). Returns the admitted `Scale` (its
     /// `spec.replicas` is what gets written).
-    async fn cr_admit_scale(
+    /// Mutating admission phase of a custom resource `/scale` write
+    /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:336`):
+    /// built-in mutating plugins then dynamic mutating hooks. Runs BEFORE the
+    /// RV comparison on client PUT.
+    async fn cr_admit_scale_mutate(
         &self,
         r: &CrRef,
         ns: &str,
@@ -1150,6 +1653,7 @@ where
             ns,
             name,
             sub: "scale",
+            ns_pin: None,
         };
         let old_ao = AdmissionObject::scale(old.clone());
         let opts = w.opts(id);
@@ -1160,11 +1664,11 @@ where
                 .await?;
             scale = crate::subresource::scale_of_admission(&ao)?;
         }
-        let hooks = self.hooks.active().then(|| {
+        if self.hooks.active() {
             let mut req = cr_hook_request(self, r, &a, &opts);
-            // `Equivalent` candidates: only served versions exposing
-            // `/scale` (a rule or exclusion naming a version WITHOUT
-            // `/scale` can neither match nor suppress this request).
+            // `Equivalent` candidates: only served versions exposing `/scale`
+            // (a rule or exclusion naming a version WITHOUT `/scale` can
+            // neither match nor suppress this request).
             req.served_versions = r
                 .crd
                 .served_versions()
@@ -1174,43 +1678,84 @@ where
                 .collect();
             "Scale".clone_into(&mut req.kind);
             req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
-            req
-        });
-        let ov = match &hooks {
-            Some(_) => Some(crate::subresource::scale_value(old)?),
-            None => None,
-        };
-        if let Some(req) = &hooks {
+            let ov = crate::subresource::scale_value(old)?;
             let mut v = crate::subresource::scale_value(&scale)?;
-            Box::pin(self.hooks_mutate(req, &mut v, ov.as_ref(), None)).await?;
+            Box::pin(self.hooks_mutate(&req, &mut v, Some(&ov), None)).await?;
             scale = crate::webhook::dispatch::from_value(&v).map_err(|e| {
                 ApiError::internal(format!("mutating admission produced an invalid Scale: {e}"))
             })?;
         }
+        Ok(scale)
+    }
+
+    /// Validating admission phase of a custom resource `/scale` write
+    /// (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:230`):
+    /// static validating plugins then dynamic validating hooks. Runs AFTER the
+    /// RV comparison.
+    async fn cr_admit_scale_validate(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        old: &Scale,
+        scale: &Scale,
+        w: CrWrite<'_>,
+    ) -> ApiResult<()> {
+        let Some(id) = w.identity.filter(|_| self.admits()) else {
+            return Ok(());
+        };
+        let a = Admit {
+            op: AdmissionOperation::Update,
+            ns,
+            name,
+            sub: "scale",
+            ns_pin: None,
+        };
+        let old_ao = AdmissionObject::scale(old.clone());
+        let opts = w.opts(id);
         if self.static_admits() {
-            let ao = AdmissionObject::scale(scale);
+            let ao = AdmissionObject::scale(scale.clone());
             self.admit_validate_gvr(gvr(r), &a, &ao, Some(&old_ao), &opts)
                 .await?;
-            scale = crate::subresource::scale_of_admission(&ao)?;
         }
-        if let Some(req) = &hooks {
-            let v = crate::subresource::scale_value(&scale)?;
-            Box::pin(self.hooks_validate(req, Some(&v), ov.as_ref(), None)).await?;
+        if self.hooks.active() {
+            let mut req = cr_hook_request(self, r, &a, &opts);
+            req.served_versions = r
+                .crd
+                .served_versions()
+                .into_iter()
+                .filter(|v| v.scale.is_some())
+                .map(|v| v.name.clone())
+                .collect();
+            "Scale".clone_into(&mut req.kind);
+            req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
+            let ov = crate::subresource::scale_value(old)?;
+            let v = crate::subresource::scale_value(scale)?;
+            Box::pin(self.hooks_validate(&req, Some(&v), Some(&ov), None)).await?;
         }
-        Ok(scale)
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
     // Replies
     // -----------------------------------------------------------------------
 
-    fn cr_table_opts<'m>(&self, c: &Call<'_, '_>, n: Negotiated) -> TableOpts<'m> {
-        TableOpts {
+    /// Validates negotiated `Table` query options (upstream
+    /// `handlers/response.go:288`: invalid `includeObject` -> `400 BadRequest`).
+    fn cr_table_opts<'m>(&self, c: &Call<'_, '_>, n: Negotiated) -> ApiResult<TableOpts<'m>> {
+        let include_object = if n.target == Target::Table {
+            c.q()
+                .table_include_object()
+                .map_err(|e| ApiError::wire(&e))?
+        } else {
+            c.q().include_object
+        };
+        Ok(TableOpts {
             meta_api_version: n.meta_version.api_version(),
-            include_object: c.q().include_object,
+            include_object,
             no_headers: false,
             now_unix: self.now().unix_seconds(),
-        }
+        })
     }
 
     fn cr_object_reply(
@@ -1226,16 +1771,22 @@ where
         let body = match n.target {
             Target::Object => json(obj, pretty)?,
             Target::Table => {
-                let t = rk_crd::table::table(
-                    &r.ver,
-                    core::iter::once(obj),
-                    &TableListMeta::default(),
-                    &self.cr_table_opts(c, n),
-                );
+                let opts = self.cr_table_opts(c, n)?;
+                let meta = TableListMeta {
+                    resource_version: rv_of(obj),
+                    ..TableListMeta::default()
+                };
+                let t = rk_crd::table::table(&r.ver, core::iter::once(obj), &meta, &opts);
                 json(&t, pretty)?
             }
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+            Target::PartialObjectMetadata => {
                 json(&partial(obj, n.meta_version.api_version()), pretty)?
+            }
+            // Upstream `endpoints/handlers/response.go:438`.
+            Target::PartialObjectMetadataList => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadataList, but the requested object is not a list (*unstructured.Unstructured)",
+                ));
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -1291,10 +1842,17 @@ where
                 json(&Value::Object(l), pretty)?
             }
             Target::Table => {
-                let t = rk_crd::table::table(&r.ver, &items, meta, &self.cr_table_opts(c, n));
+                let opts = self.cr_table_opts(c, n)?;
+                let t = rk_crd::table::table(&r.ver, &items, meta, &opts);
                 json(&t, pretty)?
             }
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+            // Upstream `endpoints/handlers/response.go:418`.
+            Target::PartialObjectMetadata => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadata, but the requested object is a list (*unstructured.UnstructuredList)",
+                ));
+            }
+            Target::PartialObjectMetadataList => {
                 let mav = n.meta_version.api_version();
                 let mut l = Map::new();
                 l.insert("kind".into(), Value::from("PartialObjectMetadataList"));
@@ -1320,6 +1878,7 @@ where
     // -----------------------------------------------------------------------
 
     /// LIST of custom resources at the request version.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn cr_list(
         &self,
         r: &CrRef,
@@ -1329,62 +1888,139 @@ where
         validate_list_params(p)?;
         let sel = CrSelectors::parse(&r.ver, &p.label_selector, &p.field_selector)?;
         let prefix = r.collection(ns);
-        let (at, mut start_after) = self.list_start(p, &prefix).await?;
+        let (at, start_from) = self.list_start(p, &prefix).await?;
+        let is_continuation = start_from.is_some();
+        let mut require_lease = at.is_some() && is_continuation;
         let limit = usize::try_from(p.limit).unwrap_or(0);
-        let mut items = Vec::new();
-        let mut pinned = at;
-        let mut cont: Option<String> = None;
-        loop {
-            let page_limit = if limit == 0 {
-                0
-            } else {
-                (limit - items.len()).max(1)
-            };
-            let page = self
-                .store
-                .list_page(
-                    prefix.as_bytes(),
-                    start_after.as_deref(),
-                    page_limit,
-                    pinned,
-                )
-                .await
-                .map_err(|e| ApiError::store(r.gr(), "", &e))?;
-            pinned = Some(page.rev);
-            let mut last_key: Option<Bytes> = None;
-            let n = page.entries.len();
-            // One conversion pass per page: a cross-version page of a
-            // `strategy: Webhook` CRD is ONE ConversionReview.
-            let objs = with_conversions(|| {
-                page.entries
-                    .iter()
-                    .map(|e| decode_storage(&e.value, &r.crd, &r.ver, &rv_string(e.mod_rev)))
-                    .collect::<ApiResult<Vec<_>>>()
-            })
-            .await?;
-            for ((i, e), obj) in page.entries.iter().enumerate().zip(objs) {
-                last_key = Some(e.key.clone());
-                if sel.matches(&r.ver, &obj) {
-                    items.push(obj);
-                    if limit > 0 && items.len() >= limit {
-                        if i + 1 < n || page.continue_after.is_some() {
-                            cont = Some(rel_key(&e.key, &prefix));
+        let desired_api_version = r.crd.api_version(&r.ver.name);
+        // Upstream `registry/generic/registry/store.go:474-489`: narrow an
+        // exact-name LIST without a continue token to a single storage key
+        // before decoding or webhook conversion so unrelated objects in the
+        // namespace are never sent to a conversion webhook.
+        if !is_continuation {
+            if let Some(exact_name) = sel.exact_name() {
+                let eff_ns = if !r.crd.namespaced {
+                    ""
+                } else if !ns.is_empty() {
+                    ns
+                } else {
+                    sel.exact_namespace().unwrap_or("")
+                };
+                if !r.crd.namespaced || !eff_ns.is_empty() {
+                    let single_key = r.key(eff_ns, exact_name);
+                    let (entry, rev) = self
+                        .store
+                        .get(single_key.as_bytes(), at)
+                        .await
+                        .map_err(|e| ApiError::store(r.gr(), "", &e))?;
+                    let mut items = Vec::new();
+                    if let Some(e) = entry {
+                        let stored: Value = serde_json::from_slice(&e.value).map_err(|err| {
+                            ApiError::internal(format!("failed to decode stored object: {err}"))
+                        })?;
+                        drop(e.value);
+                        if sel.matches_immutable_identity(&r.ver, &stored) {
+                            for (_, _, obj) in convert_cr_list_batch(
+                                vec![(0, e.key, e.mod_rev, stored)],
+                                r,
+                                &desired_api_version,
+                            )
+                            .await?
+                            {
+                                if sel.matches(&r.ver, &obj) {
+                                    items.push(obj);
+                                }
+                            }
                         }
-                        break;
                     }
+                    let meta = TableListMeta {
+                        resource_version: rv_string(rev),
+                        ..TableListMeta::default()
+                    };
+                    return Ok((meta, items));
                 }
             }
-            if cont.is_some()
-                || page.continue_after.is_none()
-                || (limit > 0 && items.len() >= limit)
-            {
-                break;
-            }
-            start_after = page
-                .continue_after
-                .map(|b| b.to_vec())
-                .or_else(|| last_key.map(|b| b.to_vec()));
         }
+        let mut fresh_retries = 0u8;
+        let (pinned, cont, remaining, items) = 'fresh: loop {
+            let mut cursor = start_from.clone();
+            let mut items: Vec<Value> = Vec::new();
+            let mut pinned = at;
+            let mut cont: Option<String> = None;
+            let mut remaining: Option<u64> = None;
+            // Start at the caller's requested `limit` (`0` = unbounded) and double
+            // on selector-miss refills up to `LIST_REFILL_MAX_LIMIT`
+            // (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:909-916`).
+            let mut fetch_limit = limit;
+            loop {
+                let page = match self
+                    .list_page_with_lease_fallback(
+                        prefix.as_bytes(),
+                        ListPageOpts {
+                            bound: cursor.as_deref().map_or(ListBound::Prefix, ListBound::From),
+                            limit: fetch_limit,
+                            at: pinned,
+                            require_lease,
+                        },
+                        &mut require_lease,
+                    )
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(StoreError::Compacted { .. })
+                        if at.is_none() && fresh_retries < FRESH_LIST_RETRIES =>
+                    {
+                        fresh_retries += 1;
+                        continue 'fresh;
+                    }
+                    Err(e) => {
+                        return Err(
+                            if let (true, StoreError::Compacted { .. }) = (is_continuation, &e) {
+                                // Encode the incoming continuation cursor (`start_from`,
+                                // strictly after the last RETURNED item) — never the
+                                // advanced internal refill cursor, because buffered
+                                // matches in `items` are discarded on 410
+                                // (`etcd3/store.go:880-906`, `errors.go:66-89`).
+                                let rel = start_from
+                                    .as_deref()
+                                    .map(|b| rel_key(b, &prefix))
+                                    .unwrap_or_default();
+                                ApiError::expired_with_continue(
+                                    CONTINUE_EXPIRED,
+                                    encode_inconsistent_continue(&rel),
+                                )
+                            } else {
+                                ApiError::store(r.gr(), "", &e)
+                            },
+                        );
+                    }
+                };
+                pinned = Some(page.rev);
+                let (continue_after, last_key) = collect_cr_list_page(
+                    page,
+                    &prefix,
+                    r,
+                    &sel,
+                    &desired_api_version,
+                    limit,
+                    &mut items,
+                    &mut cont,
+                    &mut remaining,
+                )
+                .await?;
+                if cont.is_some() || continue_after.is_none() || (limit > 0 && items.len() >= limit)
+                {
+                    break;
+                }
+                cursor = continue_after.or(last_key).map(|b| {
+                    let mut next = b.to_vec();
+                    next.push(0);
+                    next
+                });
+                fetch_limit = grow_list_fetch_limit(fetch_limit);
+            }
+            break 'fresh (pinned, cont, remaining, items);
+        };
         let rev = pinned.unwrap_or_else(|| self.store.current_revision());
         let mut meta = TableListMeta {
             resource_version: rv_string(rev),
@@ -1392,16 +2028,18 @@ where
         };
         if let Some(start) = cont {
             if sel.is_everything() {
-                meta.remaining_item_count = self.count_after(&prefix, &start, rev).await?;
+                meta.remaining_item_count = remaining
+                    .filter(|&n| n <= REMAINING_COUNT_BUDGET as u64)
+                    .and_then(|n| i64::try_from(n).ok());
             }
             meta.continue_ = encode_continue(rev, &start);
         }
-        let _ = REMAINING_COUNT_BUDGET;
         Ok((meta, items))
     }
 
     async fn cr_list_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
+        Self::validate_table_opts(c, n)?;
         if c.q().send_initial_events().is_some() {
             let mut errs = ErrorList::new();
             errs.push(FieldError::forbidden(
@@ -1428,15 +2066,18 @@ where
         };
         let target = match n.target {
             Target::Object => WatchTarget::Object,
-            Target::Table => {
-                let o = self.cr_table_opts(c, n);
-                WatchTarget::Table(o.include_object, o.now_unix, n.meta_version.api_version())
-            }
+            Target::Table => WatchTarget::Table(
+                self.cr_table_opts(c, n)?.include_object,
+                n.meta_version.api_version(),
+            ),
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
                 WatchTarget::Partial(n.meta_version.api_version())
             }
         };
-        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
+        // Unset RV (omitted or `""`) is a linearizable "most recent" watch —
+        // with or without `sendInitialEvents` — so a restarted replica never
+        // serves initial events below what the cluster already served.
+        let linear_rev = if watch_needs_read_index(&p) {
             Some(
                 self.store
                     .read_index()
@@ -1447,10 +2088,8 @@ where
             None
         };
         let stream = self.cr_watch_with_min_rev(r.clone(), c.ns, &p, target, linear_rev)?;
-        let timeout = q
-            .timeout_seconds()
-            .and_then(|s| u64::try_from(s).ok())
-            .map(Duration::from_secs);
+        let jitter = u64::from_le_bytes(self.random_bytes());
+        let timeout = Some(crate::rest::watch_timeout(q.timeout_seconds(), jitter));
         Ok(RestReply::Watch(WatchResponse {
             content_type: n.content_type(),
             format: WireFormat::Json,
@@ -1469,9 +2108,13 @@ where
         check_write_options("CreateOptions", c.q().field_manager)?;
         Self::check_not_terminating(&r.crd, "create")?;
         let fv = c.q().field_validation;
-        let (obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        let (mut obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
         check_gvk(&obj, &r.crd, &r.ver)?;
-        let meta = meta_of(&obj, fv, &mut warnings)?;
+        let mut meta = meta_of(&obj, fv, &mut warnings)?;
+        if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
+            warnings.push(w_msg);
+            set_meta(&mut obj, &meta)?;
+        }
         let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
@@ -1483,11 +2126,22 @@ where
 
     /// CREATE: mutating admission, `BeforeCreate`, validation, validating
     /// admission and the fenced `RetryGenerateName` store write.
+    ///
+    /// A namespaced create (admitted, not a dry run) reads its namespace
+    /// ONCE, exactly like a built-in create (`ApiPipeline::create`):
+    /// admission (`NamespaceLifecycle`) evaluates that pinned read and the
+    /// create transaction asserts the namespace's storage revision next to
+    /// the object and CRD revisions. A namespace that started terminating,
+    /// or was finalized and deleted, between admission and commit fails the
+    /// commit atomically; the whole create is re-admitted against the fresh
+    /// namespace and rejected (`403` terminating / `404` gone), so no
+    /// orphaned custom resource survives. Benign namespace updates merely
+    /// retry (a bounded number of times, then `409`).
     pub(crate) async fn cr_create(
         &self,
         r: &CrRef,
         ns: &str,
-        mut obj: Value,
+        obj: Value,
         mut meta: ObjectMeta,
         w: CrWrite<'_>,
     ) -> ApiResult<Value> {
@@ -1501,15 +2155,70 @@ where
             }
             meta.resource_version.clear();
         }
+        for _ in 1..NS_FENCE_ATTEMPTS {
+            let Some(fence) = self.cr_namespace_fence(r, ns, w).await? else {
+                return Box::pin(self.cr_create_admitted(r, ns, obj, meta, w, None))
+                    .await?
+                    .ok_or_else(|| cr_namespace_kept_changing(r, ns));
+            };
+            let attempt = Box::pin(self.cr_create_admitted(
+                r,
+                ns,
+                obj.clone(),
+                meta.clone(),
+                w,
+                Some(&fence),
+            ))
+            .await?;
+            if let Some(out) = attempt {
+                return Ok(out);
+            }
+        }
+        let fence = self.cr_namespace_fence(r, ns, w).await?;
+        Box::pin(self.cr_create_admitted(r, ns, obj, meta, w, fence.as_ref()))
+            .await?
+            .ok_or_else(|| cr_namespace_kept_changing(r, ns))
+    }
+
+    /// The namespace fence of a custom-resource create in `ns` (see
+    /// [`Self::cr_create`]); `None` for cluster-scoped CRDs, dry runs,
+    /// unadmitted internal writes and pipelines without built-in admission
+    /// (nothing consults the namespace then).
+    async fn cr_namespace_fence(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Option<NamespaceFence>> {
+        if !r.crd.namespaced || w.dry_run || w.identity.is_none() {
+            return Ok(None);
+        }
+        self.namespace_fence_in(r.gr(), ns).await
+    }
+
+    /// One attempt of [`Self::cr_create`]; `Ok(None)` when the namespace
+    /// moved off `ns_fence` before the commit (nothing was written;
+    /// re-admit).
+    async fn cr_create_admitted(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        mut obj: Value,
+        mut meta: ObjectMeta,
+        w: CrWrite<'_>,
+        ns_fence: Option<&NamespaceFence>,
+    ) -> ApiResult<Option<Value>> {
         let name = meta.name.clone();
         let a = Admit {
             op: AdmissionOperation::Create,
             ns,
             name: &name,
             sub: "",
+            ns_pin: ns_fence.map(|f| &f.pin),
         };
         self.cr_admit_mutate(r, &a, &mut obj, &mut meta, None, w)
             .await?;
+        let _ = dedup_owner_references(&mut meta.owner_references, true);
         ensure_ns(&r.crd, ns, &mut meta)?;
         let now = self.now();
         meta.resource_version.clear();
@@ -1547,15 +2256,58 @@ where
         }
         validate(&r.crd, &r.ver, &obj, &meta, None)?;
         self.cr_admit_validate(r, &a, &obj, &meta, None, w).await?;
-        for _ in 0..8 {
+        Box::pin(self.cr_store_create(r, obj, meta, generated, w.dry_run, ns_fence)).await
+    }
+
+    /// Commits a validated custom-resource create with `ResourceQuota` count
+    /// charging and bounded retries on `generateName` or quota races.
+    /// `Ok(None)`: the namespace moved off `ns_fence` (nothing was written;
+    /// re-admit, see [`Self::cr_create`]).
+    async fn cr_store_create(
+        &self,
+        r: &CrRef,
+        mut obj: Value,
+        mut meta: ObjectMeta,
+        generated: bool,
+        dry_run: bool,
+        ns_fence: Option<&NamespaceFence>,
+    ) -> ApiResult<Option<Value>> {
+        let (mut renames, mut quota_races) = (0usize, 0usize);
+        loop {
             let key = r.key(&meta.namespace, &meta.name);
-            if w.dry_run {
+            let quota = r.crd.namespaced.then(|| CrQuota {
+                req: ChargeReq {
+                    ns: &meta.namespace,
+                    name: &meta.name,
+                    key: &key,
+                    enforce: true,
+                    dry_run,
+                    bump_gen: false,
+                },
+                created: true,
+            });
+            if dry_run {
+                if let Some(q) = &quota {
+                    // Evaluate (and reject); a dry run never writes.
+                    drop(
+                        Box::pin(self.quota_charge_cr(
+                            &q.req,
+                            &r.crd.group,
+                            &r.crd.spec_plural,
+                            true,
+                        ))
+                        .await?,
+                    );
+                }
                 if self.cr_entry(r, &key, &meta.name).await?.is_some() {
                     return Err(ApiError::already_exists(r.gr(), &meta.name));
                 }
-                return Ok(obj);
+                return Ok(Some(obj));
             }
-            match self
+            // The count charge is evaluated inside `cr_put`, after the
+            // storage encoding's conversion webhook call (never under the
+            // quota lock).
+            let res = self
                 .cr_put(
                     r,
                     &meta.name,
@@ -1563,25 +2315,37 @@ where
                     ExpectRev::Absent,
                     Some(Encode::Full(&obj)),
                     None,
+                    &[],
                     Fence::Create,
+                    quota.as_ref(),
+                    ns_fence,
                 )
-                .await?
-            {
-                Some(put) => {
+                .await?;
+            match res {
+                PutOutcome::Committed(put) => {
                     if let Some(o) = put.obj {
                         obj = o;
                     }
                     set_rv(&mut obj, &rv_string(put.rev));
-                    return Ok(obj);
+                    return Ok(Some(obj));
                 }
-                None if generated => {
+                PutOutcome::NamespaceChanged => return Ok(None),
+                PutOutcome::SideConflict => {
+                    quota_races += 1;
+                    if quota_races >= ALLOC_ATTEMPTS {
+                        return Err(alloc_exhausted());
+                    }
+                }
+                PutOutcome::ObjectConflict if generated && renames + 1 < 8 => {
+                    renames += 1;
                     meta.name = self.generate_name(&meta.generate_name);
                     set_meta(&mut obj, &meta)?;
                 }
-                None => return Err(ApiError::already_exists(r.gr(), &meta.name)),
+                PutOutcome::ObjectConflict => {
+                    return Err(ApiError::already_exists(r.gr(), &meta.name));
+                }
             }
         }
-        Err(ApiError::already_exists(r.gr(), &meta.name))
     }
 
     // -----------------------------------------------------------------------
@@ -1592,27 +2356,72 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_write_options("UpdateOptions", c.q().field_manager)?;
         let fv = c.q().field_validation;
-        let (obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
+        let (mut obj, mut warnings) = decode_body(&r.ver, c.req.body, fv)?;
         check_gvk(&obj, &r.crd, &r.ver)?;
-        let meta = meta_of(&obj, fv, &mut warnings)?;
+        let mut meta = meta_of(&obj, fv, &mut warnings)?;
+        if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, false) {
+            warnings.push(w_msg);
+            set_meta(&mut obj, &meta)?;
+        }
         let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
         };
         let out = self
-            .cr_update(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
+            .cr_update_put(r, c.ns, c.name(), obj, meta, c.info.subresource, w)
             .await?;
         self.cr_object_reply(c, r, n, 200, &out, warnings)
     }
 
-    /// PUT on the main resource, `/status` or (internally) `/scale`:
-    /// mutating admission on the submitted object, the strategy (status /
-    /// spec reset, generation), validation, validating admission, then the
-    /// fenced write (`/status` and `/scale` splice into the stored object).
-    /// `/scale` writes were admitted on their `Scale` objects already.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    /// HTTP PUT on the main resource or `/status`: runs the `GuaranteedUpdate`
+    /// loop (`is_put = true`, upstream
+    /// `apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-142`,
+    /// `apiserver/pkg/registry/generic/registry/store.go:697-860`,
+    /// `apiserver/pkg/registry/rest/update.go:202-217`,
+    /// `apiserver/pkg/storage/etcd3/store.go:493-525, 617`), enforcing a
+    /// non-empty body `metadata.uid` as the storage UID precondition (`409`),
+    /// running mutating admission before the RV check, and retrying from the
+    /// original input on CAS conflict.
+    #[allow(clippy::too_many_arguments)]
+    async fn cr_update_put(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        new: Value,
+        nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Value> {
+        self.cr_update_with(r, ns, name, new, nmeta, sub, w, true)
+            .await
+    }
+
+    /// Non-PUT update on the main resource, `/status`, or `/scale` (PATCH /
+    /// SSA / `/scale` commit / internal tests): single pinned attempt returning
+    /// `storage_race` to the caller's outer retry loop.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn cr_update(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        new: Value,
+        nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Value> {
+        self.cr_update_with(r, ns, name, new, nmeta, sub, w, false)
+            .await
+    }
+
+    /// Shared `GuaranteedUpdate` loop for CR main and `/status` PUTs
+    /// (`is_put = true`, upstream `registry/generic/registry/store.go:709-860`,
+    /// `storage/etcd3/store.go:510, 617`) and single-attempt non-PUT callers
+    /// (`is_put = false`).
+    #[allow(clippy::too_many_arguments)]
+    async fn cr_update_with(
         &self,
         r: &CrRef,
         ns: &str,
@@ -1621,6 +2430,7 @@ where
         mut nmeta: ObjectMeta,
         sub: &str,
         w: CrWrite<'_>,
+        is_put: bool,
     ) -> ApiResult<Value> {
         ensure_ns(&r.crd, ns, &mut nmeta)?;
         if nmeta.name != name {
@@ -1629,93 +2439,105 @@ where
                 nmeta.name
             )));
         }
-        let Some(want) = parse_rv(&nmeta.resource_version)? else {
-            return Err(cr_unconditional_update_invalid(r, name));
-        };
+        if !is_put {
+            let Some(want) = parse_rv(&nmeta.resource_version)? else {
+                return Err(cr_unconditional_update_invalid(r, name));
+            };
+            return self
+                .cr_update_attempt(r, ns, name, new, nmeta, sub, w, Some(want), false)
+                .await?
+                .ok_or_else(|| ApiError::conflict_modified(r.gr(), name).storage_race());
+        }
+        for _ in 0..MAX_RETRIES {
+            if let Some(out) = self
+                .cr_update_attempt(r, ns, name, new.clone(), nmeta.clone(), sub, w, None, true)
+                .await?
+            {
+                return Ok(out);
+            }
+        }
+        Err(ApiError::conflict_modified(r.gr(), name))
+    }
+
+    /// Executes one CR `GuaranteedUpdate` attempt. Returns `Ok(None)` on a CAS
+    /// conflict during a client PUT (`is_put = true`) so the caller retries
+    /// from the original input against the winning stored object
+    /// (`etcd3/store.go:617`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn cr_update_attempt(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        mut new: Value,
+        mut nmeta: ObjectMeta,
+        sub: &str,
+        w: CrWrite<'_>,
+        pre_want: Option<Revision>,
+        is_put: bool,
+    ) -> ApiResult<Option<Value>> {
         let key = r.key(ns, name);
         let entry = self
             .cr_entry(r, &key, name)
             .await?
             .ok_or_else(|| ApiError::not_found(r.gr(), name).storage_race())?;
-        if entry.mod_rev != want {
-            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+        if let Some(want) = pre_want {
+            if entry.mod_rev != want {
+                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            }
         }
         let rv = rv_string(entry.mod_rev);
         let old = with_conversions(|| decode_storage(&entry.value, &r.crd, &r.ver, &rv)).await?;
         let ometa = stored_meta(&old)?;
+        if is_put && !nmeta.uid.is_empty() && nmeta.uid != ometa.uid {
+            return Err(ApiError::update_precondition_uid(
+                r.gr(),
+                name,
+                &r.upstream_key(ns, name),
+                &nmeta.uid,
+                &ometa.uid,
+            ));
+        }
         let a = Admit {
             op: AdmissionOperation::Update,
             ns,
             name,
             sub,
+            ns_pin: None,
         };
-        let (mut new, mut nmeta) = (new, nmeta);
         if sub != "scale" {
             self.cr_admit_mutate(r, &a, &mut new, &mut nmeta, Some((&old, &ometa)), w)
                 .await?;
+            let _ = dedup_owner_references(&mut nmeta.owner_references, true);
+        }
+        if is_put {
+            // Upstream `registry/generic/registry/store.go:730-809`:
+            // RV check runs AFTER mutating admission on client PUT.
+            let Some(want) = parse_rv(&nmeta.resource_version)? else {
+                return Err(cr_unconditional_update_invalid(r, name));
+            };
+            if entry.mod_rev != want {
+                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            }
+        }
+        if sub != "scale" {
             nmeta.resource_version = rv_string(entry.mod_rev);
         }
-        let now = self.now();
-        let (mut obj, mut meta) = if sub == "status" {
-            let mut o = old.clone();
-            put_status(&mut o, new.get("status").cloned());
-            let mut m = ometa.clone();
-            m.managed_fields.clone_from(&nmeta.managed_fields);
-            m.resource_version.clone_from(&nmeta.resource_version);
-            (o, m)
-        } else {
-            let mut o = new;
-            if r.ver.status {
-                put_status(&mut o, old.get("status").cloned());
-            }
-            let mut m = nmeta;
-            m.generation = ometa.generation;
-            if spec_view(&o, r.ver.status) != spec_view(&old, r.ver.status) {
-                m.generation = ometa.generation.saturating_add(1);
-            }
-            (o, m)
-        };
-        // `fillObjectMetaSystemFields` / `BeforeUpdate` identity.
-        if meta.uid.is_empty() {
-            meta.uid.clone_from(&ometa.uid);
-        }
-        meta.creation_timestamp = ometa.creation_timestamp;
-        meta.deletion_timestamp = ometa.deletion_timestamp;
-        if meta.deletion_grace_period_seconds.is_none() {
-            meta.deletion_grace_period_seconds = ometa.deletion_grace_period_seconds;
-        }
-        meta.self_link.clear();
-        match w.tracking {
-            Tracking::Off => meta.managed_fields.clone_from(&ometa.managed_fields),
-            Tracking::Applied => {}
-            Tracking::Update(manager) => {
-                set_meta(&mut obj, &meta)?;
-                let o = r.ssa();
-                let live = CrLive {
-                    obj: &old,
-                    managed: &ometa.managed_fields,
-                    uid: &ometa.uid,
-                };
-                match cr_track(
-                    &r.target(&o),
-                    Some(&live),
-                    &obj,
-                    &meta.managed_fields,
-                    manager,
-                    sub,
-                    now,
-                ) {
-                    Some(m) => meta.managed_fields = m,
-                    None if meta.managed_fields.is_empty() => {
-                        meta.managed_fields.clone_from(&ometa.managed_fields);
-                    }
-                    None => {}
-                }
-            }
-        }
+        let (mut obj, meta) =
+            cr_merge_update_fields(r, sub, new, nmeta, &old, &ometa, w.tracking, self.now())?;
         set_meta(&mut obj, &meta)?;
         validate(&r.crd, &r.ver, &obj, &meta, Some((&old, &ometa)))?;
-        if sub != "scale" {
+        if sub == "scale" {
+            // Upstream `store.go:825` (parent CRD schema validation) ->
+            // `store.go:849` (`toScaleUpdateValidation`,
+            // `customresource/etcd.go:230-241`): project `Scale` from the
+            // updated CR AFTER parent schema validation, then run validating
+            // admission.
+            let new_scale = scale_of(r, &obj, false)?;
+            let old_scale = scale_of(r, &old, false)?;
+            self.cr_admit_scale_validate(r, ns, name, &old_scale, &new_scale, w)
+                .await?;
+        } else {
             self.cr_admit_validate(r, &a, &obj, &meta, Some((&old, &ometa)), w)
                 .await?;
         }
@@ -1724,20 +2546,69 @@ where
             && ometa.deletion_timestamp.is_some()
             && ometa.deletion_grace_period_seconds.is_none_or(|g| g == 0);
         if delete_now {
-            if !w.dry_run
-                && self
-                    .cr_put(r, name, &key, expect, None, None, Fence::Write)
-                    .await?
-                    .is_none()
-            {
-                return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            if !w.dry_run {
+                let mut deleted = false;
+                for _ in 0..ALLOC_ATTEMPTS {
+                    let charge = if r.crd.namespaced {
+                        let req = ChargeReq {
+                            ns,
+                            name,
+                            key: &key,
+                            enforce: false,
+                            dry_run: false,
+                            bump_gen: false,
+                        };
+                        Box::pin(self.quota_charge_cr(
+                            &req,
+                            &r.crd.group,
+                            &r.crd.spec_plural,
+                            false,
+                        ))
+                        .await?
+                    } else {
+                        QuotaCharge::none()
+                    };
+                    let res = self
+                        .cr_put(
+                            r,
+                            name,
+                            &key,
+                            expect,
+                            None,
+                            None,
+                            &charge.ops,
+                            Fence::Write,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    drop(charge);
+                    match res {
+                        PutOutcome::Committed(_) => {
+                            deleted = true;
+                            break;
+                        }
+                        // No namespace fence on an update: unreachable.
+                        PutOutcome::SideConflict | PutOutcome::NamespaceChanged => {}
+                        PutOutcome::ObjectConflict => {
+                            return if is_put {
+                                Ok(None)
+                            } else {
+                                Err(ApiError::conflict_modified(r.gr(), name).storage_race())
+                            };
+                        }
+                    }
+                }
+                if !deleted {
+                    return Err(alloc_exhausted());
+                }
             }
             set_rv(&mut obj, &rv_string(entry.mod_rev));
-            return Ok(obj);
+            return Ok(Some(obj));
         }
         if w.dry_run {
             set_rv(&mut obj, &rv_string(entry.mod_rev));
-            return Ok(obj);
+            return Ok(Some(obj));
         }
         let enc = match sub {
             "status" => Encode::Splice {
@@ -1752,10 +2623,15 @@ where
             },
             _ => Encode::Full(&obj),
         };
-        if with_conversions(|| enc.bytes(&r.crd, &r.ver)).await? == entry.value.as_ref() {
-            return Ok(old);
+        // A storage migration rewrite always commits (see
+        // `WriteOpts::storage_rewrite`); a changed storage version already
+        // differs in bytes, a rotated KMS key does not.
+        if !w.storage_rewrite()
+            && with_conversions(|| enc.bytes(&r.crd, &r.ver)).await? == entry.value.as_ref()
+        {
+            return Ok(Some(old));
         }
-        let Some(put) = self
+        let PutOutcome::Committed(put) = self
             .cr_put(
                 r,
                 name,
@@ -1763,30 +2639,45 @@ where
                 expect,
                 Some(enc),
                 Some(&entry.value),
+                &[],
                 Fence::Write,
+                None,
+                None,
             )
             .await?
         else {
-            return Err(ApiError::conflict_modified(r.gr(), name).storage_race());
+            return if is_put {
+                Ok(None)
+            } else {
+                Err(ApiError::conflict_modified(r.gr(), name).storage_race())
+            };
         };
         if let Some(o) = put.obj {
             obj = o;
         }
         set_rv(&mut obj, &rv_string(put.rev));
-        Ok(obj)
+        Ok(Some(obj))
     }
 
     // -----------------------------------------------------------------------
     // PATCH / APPLY
     // -----------------------------------------------------------------------
 
+    /// Upstream `staging/src/k8s.io/apiextensions-apiserver/pkg/apiserver/customresource_handler.go:397`
+    /// -> `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go:86-96`:
+    /// check patch content-type (`415` for strategic-merge or unsupported) first,
+    /// then require a non-empty object name (`400 "name must be provided"`),
+    /// before negotiating output and validating `PatchOptions`.
     async fn cr_patch_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
-        let n = negotiate(c.req.accept, EndpointKind::Other)?;
         let kind = patch_kind(c.req.content_type)?;
         if kind == Some(PatchKind::Strategic) {
             // Before anything is read: an absent object is `415`, not `404`.
             return Err(ApiError::unsupported_patch(NO_STRATEGIC_MERGE));
         }
+        if c.name().is_empty() {
+            return Err(ApiError::bad_request("name must be provided"));
+        }
+        let n = negotiate(c.req.accept, EndpointKind::Other)?;
         check_patch_options(kind.is_none(), c.q().field_manager, c.q().force())?;
         match kind {
             Some(kind) => self.cr_merge_patch(c, r, n, kind).await,
@@ -1826,6 +2717,10 @@ where
             let mut meta = meta_of(&obj, fv, &mut warnings).map_err(|e| {
                 map_cr_patch_decode_err(c.req.body, "failed to decode patched object metadata", e)
             })?;
+            if let Some(w_msg) = dedup_owner_references(&mut meta.owner_references, true) {
+                warnings.push(w_msg);
+                set_meta(&mut obj, &meta)?;
+            }
             if c.info.subresource == "status" {
                 if decode_ver.name != r.ver.name {
                     if let Some(map) = obj.as_object_mut() {
@@ -1999,7 +2894,7 @@ where
             let cur = scale_of(r, &obj, false)?;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
             let (patched, mut warnings) = patch::apply::<Scale>(kind, &cur_json, c.req.body, fv)?;
-            let mut scale: Scale = crate::rest::decode_patched_typed(
+            let scale: Scale = crate::rest::decode_patched_typed(
                 kind,
                 &patched,
                 c.req.body,
@@ -2009,9 +2904,9 @@ where
                 ("autoscaling/v1", "Scale"),
                 crate::rest::MissingApiVersionPolicy::StampCanonical,
             )?;
-            if !pinned {
-                scale.metadata.resource_version.clear();
-            }
+            // Preserve the patched object's inherited `metadata.resourceVersion`
+            // independently of the client's retry precondition (`pinned`), matching
+            // upstream `endpoints/handlers/patch.go:334`.
             match self.cr_write_scale(c, r, &scale, Some((entry, obj))).await {
                 Ok(out) => return with_warnings(scale_reply(c, n, 200, &out), warnings),
                 Err(e) if e.is_storage_race() && !pinned => {}
@@ -2023,66 +2918,157 @@ where
 
     /// Writes `scale.spec.replicas` through the `specReplicasPath` (onto
     /// `base`, the object the scale was computed from, when given).
+    ///
+    /// For client PUT (`base.is_none()`), follows upstream
+    /// `apiextensions-apiserver/pkg/registry/customresource/etcd.go:188-368` +
+    /// `store.go:721-809` + `etcd3/store.go:617`: each attempt reads the
+    /// current CR, checks the UID precondition, runs `Scale` mutating admission
+    /// once, validates `Scale` and checks RV (`409` / explicit `"0"` `422`),
+    /// runs `Scale` validating admission, and commits with retry on CAS conflict.
+    #[allow(clippy::too_many_lines)]
     async fn cr_write_scale(
         &self,
         c: &Call<'_, '_>,
         r: &CrRef,
         scale: &Scale,
-        base: Option<(KvEntry, Value)>,
+        mut base: Option<(KvEntry, Value)>,
     ) -> ApiResult<Scale> {
-        validate_scale(r, scale)?;
         let Some(paths) = r.ver.scale.as_ref() else {
             return Err(ApiError::route_not_found());
         };
-        let (entry, mut obj) = match base {
-            Some(b) => b,
-            None => self.cr_fetch(r, c.ns, c.name()).await?,
-        };
-        let rv = rv_string(entry.mod_rev);
-        let pinned = check_apply_rv(
-            r.gr(),
-            c.name(),
-            Some(&scale.metadata.resource_version),
-            entry.mod_rev,
-        )?;
-        if !scale.metadata.resource_version.is_empty() && !pinned {
-            return Err(cr_unconditional_update_invalid(r, c.name()));
-        }
+        // Upstream `endpoints/handlers/update.go:145-154` + `registry/rest/meta.go:47`:
+        // fill an omitted namespace from the URL (clear on cluster-scoped) and
+        // reject mismatched namespace or name with `400` BEFORE admission runs.
+        let mut scale = scale.clone();
+        ensure_ns(&r.crd, c.ns, &mut scale.metadata)?;
+        crate::subresource::check_scale_name(c.name(), &scale)?;
+        let is_put = base.is_none();
         let w = CrWrite {
             dry_run: c.q().dry_run(),
             tracking: Tracking::Update(&c.manager),
             identity: Some(c.req.identity),
         };
-        let old = scale_of(r, &obj, false)?;
-        let mut proposed = scale.clone();
-        proposed.status = old.status.clone();
-        if proposed.metadata.resource_version.is_empty() {
-            proposed.metadata.resource_version.clone_from(&rv);
+        let segs = scale_path_segments(&paths.spec_replicas_path);
+        let version_paths_owned = cr_scale_version_paths(r);
+        let version_paths: Vec<(&str, Option<&[&str]>)> = version_paths_owned
+            .iter()
+            .map(|(v, p)| (v.as_str(), p.as_deref()))
+            .collect();
+        let api_version = r.crd.api_version(&r.ver.name);
+        let max_attempts = if is_put { MAX_RETRIES } else { 1 };
+        for _ in 0..max_attempts {
+            let (entry, mut obj) = match base.take() {
+                Some(b) => b,
+                None => self.cr_fetch(r, c.ns, c.name()).await?,
+            };
+            let ometa = stored_meta(&obj)?;
+            // `ScaleREST.Update` (`customresource/etcd.go:188-206, 308-310`):
+            // `scaleUpdatedObjectInfo.Preconditions` forwards the PUT body's
+            // `metadata.uid` to `genericregistry.Store.Update`.
+            if !scale.metadata.uid.is_empty() && scale.metadata.uid != ometa.uid {
+                return if is_put {
+                    Err(ApiError::update_precondition_uid(
+                        r.gr(),
+                        c.name(),
+                        &r.upstream_key(c.ns, c.name()),
+                        &scale.metadata.uid,
+                        &ometa.uid,
+                    ))
+                } else {
+                    Err(ApiError::conflict(
+                        r.gr(),
+                        c.name(),
+                        &format!(
+                            "Precondition failed: UID in precondition: {}, UID in object meta: {}",
+                            scale.metadata.uid, ometa.uid
+                        ),
+                    ))
+                };
+            }
+            if !is_put {
+                validate_scale(r, &scale)?;
+                let pinned = check_apply_rv(
+                    r.gr(),
+                    c.name(),
+                    Some(&scale.metadata.resource_version),
+                    entry.mod_rev,
+                )?;
+                if !scale.metadata.resource_version.is_empty() && !pinned {
+                    return Err(cr_unconditional_update_invalid(r, c.name()));
+                }
+            }
+            let old = scale_of(r, &obj, false)?;
+            // Upstream `apiextensions-apiserver/pkg/registry/customresource/etcd.go:336`:
+            // pass the submitted `Scale` (with URL namespace filled) to mutating
+            // admission (never copy the parent's `status.replicas` or RV in beforehand).
+            let mut admitted = self
+                .cr_admit_scale_mutate(r, c.ns, c.name(), &old, &scale, w)
+                .await?;
+            ensure_ns(&r.crd, c.ns, &mut admitted.metadata)?;
+            crate::subresource::check_scale_name(c.name(), &admitted)?;
+            validate_scale(r, &admitted)?;
+            if !admitted.metadata.uid.is_empty() && admitted.metadata.uid != ometa.uid {
+                return Err(ApiError::conflict(
+                    r.gr(),
+                    c.name(),
+                    &format!(
+                        "Precondition failed: UID in precondition: {}, UID in object meta: {}",
+                        admitted.metadata.uid, ometa.uid
+                    ),
+                ));
+            }
+            let post_pinned = check_apply_rv(
+                r.gr(),
+                c.name(),
+                Some(&admitted.metadata.resource_version),
+                entry.mod_rev,
+            )?;
+            if !admitted.metadata.resource_version.is_empty() && !post_pinned {
+                return Err(cr_unconditional_update_invalid(r, c.name()));
+            }
+            // Upstream `apiextensions-apiserver/pkg/apiserver/customresource_handler.go:708`
+            // + `etcd.go:316-367`: track `/scale` updates in `autoscaling/v1.Scale`
+            // space via `ScaleHandler` mapping the replicas path of every served
+            // CRD version so cross-version ownership transfers cleanly, unowned
+            // replicas stay untracked, and new entries sort without a timestamp.
+            let mut attempt_w = w;
+            let mut new_scale = old.clone();
+            new_scale.spec.replicas = admitted.spec.replicas;
+            let mut meta = stored_meta(&obj)?;
+            match crate::ssa::track_scale_at(
+                &api_version,
+                &meta.managed_fields,
+                &old,
+                &new_scale,
+                &c.manager,
+                self.now(),
+                &segs,
+                &version_paths,
+            ) {
+                Some(m) => {
+                    meta.managed_fields = m;
+                    attempt_w.tracking = Tracking::Applied;
+                }
+                None => attempt_w.tracking = Tracking::Off,
+            }
+            set_path(
+                &mut obj,
+                &paths.spec_replicas_path,
+                Value::from(admitted.spec.replicas),
+            );
+            set_meta(&mut obj, &meta)?;
+            // `cr_update` runs parent CRD schema validation (`422`, `store.go:825`)
+            // BEFORE `cr_admit_scale_validate` (`store.go:849`, projected `Scale`).
+            match self
+                .cr_update(r, c.ns, c.name(), obj, meta, "scale", attempt_w)
+                .await
+            {
+                Ok(out) => return scale_of(r, &out, false),
+                Err(e) if is_put && e.is_storage_race() => {}
+                Err(e) => return Err(e),
+            }
         }
-        let admitted = self
-            .cr_admit_scale(r, c.ns, c.name(), &old, &proposed, w)
-            .await?;
-        let scale = &admitted;
-        validate_scale(r, scale)?;
-        let post_pinned = check_apply_rv(
-            r.gr(),
-            c.name(),
-            Some(&scale.metadata.resource_version),
-            entry.mod_rev,
-        )?;
-        if !scale.metadata.resource_version.is_empty() && !post_pinned {
-            return Err(cr_unconditional_update_invalid(r, c.name()));
-        }
-        set_path(
-            &mut obj,
-            &paths.spec_replicas_path,
-            Value::from(scale.spec.replicas),
-        );
-        let meta = stored_meta(&obj)?;
-        let out = self
-            .cr_update(r, c.ns, c.name(), obj, meta, "scale", w)
-            .await?;
-        scale_of(r, &out, false)
+        Err(ApiError::conflict_modified(r.gr(), c.name()))
     }
 
     /// Server-side apply of an `autoscaling/v1.Scale` through `/scale`:
@@ -2098,11 +3084,11 @@ where
         let Some(paths) = r.ver.scale.as_ref() else {
             return Err(ApiError::route_not_found());
         };
-        let segs: Vec<&str> = paths
-            .spec_replicas_path
-            .trim_start_matches('.')
-            .split('.')
-            .filter(|s| !s.is_empty())
+        let segs = scale_path_segments(&paths.spec_replicas_path);
+        let version_paths_owned = cr_scale_version_paths(r);
+        let version_paths: Vec<(&str, Option<&[&str]>)> = version_paths_owned
+            .iter()
+            .map(|(v, p)| (v.as_str(), p.as_deref()))
             .collect();
         let api_version = r.crd.api_version(&r.ver.name);
         let name = c.name();
@@ -2124,8 +3110,14 @@ where
             let mut meta = stored_meta(&obj)?;
             let mut live = scale_of(r, &obj, false)?;
             live.metadata.managed_fields.clear();
-            let out =
-                crate::ssa::apply_scale_at(&api_version, &meta.managed_fields, &live, &req, &segs)?;
+            let out = crate::ssa::apply_cr_scale(
+                &api_version,
+                &meta.managed_fields,
+                &live,
+                &req,
+                &segs,
+                &version_paths,
+            )?;
             let scale = &out.obj.scale;
             validate_scale(r, scale)?;
             if !scale.metadata.name.is_empty() && scale.metadata.name != name {
@@ -2145,7 +3137,7 @@ where
                 .resource_version
                 .clone_from(&rv_string(entry.mod_rev));
             let scale = &self
-                .cr_admit_scale(r, c.ns, name, &live, &proposed, w)
+                .cr_admit_scale_mutate(r, c.ns, name, &live, &proposed, w)
                 .await?;
             validate_scale(r, scale)?;
             let post_pinned = check_apply_rv(
@@ -2181,6 +3173,133 @@ where
     // DELETE
     // -----------------------------------------------------------------------
 
+    /// Removes a corrupt (undecodable) custom resource entry under
+    /// `ignoreStoreReadErrorWithClusterBreakingPotential: true`; returns
+    /// `Ok(None)` on CAS race. Re-checks `unsafe-delete-ignore-read-errors`
+    /// (with fresh RBAC) and any pinned `preconditions.resourceVersion` on
+    /// every retry as defense-in-depth.
+    #[allow(clippy::too_many_arguments)]
+    async fn cr_unsafe_delete_corrupt(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        key: &str,
+        entry: &KvEntry,
+        opts: &DeleteOptions,
+        w: CrWrite<'_>,
+    ) -> ApiResult<Option<Value>> {
+        self.authorize_cr_unsafe_delete(r, ns, name, w.identity)
+            .await?;
+        if let Some(want) = opts
+            .preconditions
+            .as_deref()
+            .and_then(|p| p.resource_version.as_deref())
+        {
+            let have = rv_string(entry.mod_rev);
+            if want != have {
+                return Err(ApiError::precondition_rv(
+                    &r.crd.group,
+                    &r.crd.names.kind,
+                    name,
+                    want,
+                    &have,
+                ));
+            }
+        }
+        if !w.dry_run
+            && !matches!(
+                self.cr_put(
+                    r,
+                    name,
+                    key,
+                    ExpectRev::Exact(entry.mod_rev),
+                    None,
+                    None,
+                    &[],
+                    Fence::Write,
+                    None,
+                    None,
+                )
+                .await?,
+                PutOutcome::Committed(_)
+            )
+        {
+            return Ok(None);
+        }
+        let mut meta = Map::new();
+        meta.insert("name".to_owned(), Value::from(name));
+        if !ns.is_empty() {
+            meta.insert("namespace".to_owned(), Value::from(ns));
+        }
+        meta.insert(
+            "resourceVersion".to_owned(),
+            Value::from(rv_string(entry.mod_rev)),
+        );
+        let mut synth = Map::new();
+        synth.insert(
+            "apiVersion".to_owned(),
+            Value::from(r.crd.api_version(&r.ver.name)),
+        );
+        synth.insert("kind".to_owned(), Value::from(r.crd.names.kind.clone()));
+        synth.insert("metadata".to_owned(), Value::Object(meta));
+        Ok(Some(Value::Object(synth)))
+    }
+
+    /// Authorizes the extra `unsafe-delete-ignore-read-errors` verb up front
+    /// before reading storage (`endpoints/handlers/delete.go:157`).
+    async fn authorize_cr_unsafe_delete(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        identity: Option<&Identity>,
+    ) -> ApiResult<()> {
+        let Some(id) = identity else {
+            return Ok(());
+        };
+        self.ensure_rbac_fresh().await?;
+        check(
+            &*self.authz,
+            &AuthzAttributes {
+                identity: id,
+                verb: "unsafe-delete-ignore-read-errors",
+                resource_request: true,
+                api_group: &r.crd.group,
+                api_version: &r.ver.name,
+                resource: &r.crd.names.plural,
+                subresource: "",
+                namespace: ns,
+                name,
+                path: "",
+                field_selector: "",
+                label_selector: "",
+            },
+        )
+    }
+
+    /// Computes the quota release ops for deleting a namespaced custom resource.
+    async fn cr_delete_quota_charge(
+        &self,
+        r: &CrRef,
+        ns: &str,
+        name: &str,
+        key: &str,
+    ) -> ApiResult<QuotaCharge<'_>> {
+        if !r.crd.namespaced {
+            return Ok(QuotaCharge::none());
+        }
+        let req = ChargeReq {
+            ns,
+            name,
+            key,
+            enforce: false,
+            dry_run: false,
+            bump_gen: false,
+        };
+        Box::pin(self.quota_charge_cr(&req, &r.crd.group, &r.crd.spec_plural, false)).await
+    }
+
     /// DELETE of one custom resource: `(object, deleted)` (`false` =
     /// finalizers pending). `identity` is the admitted caller (`None`: the
     /// finalization controller).
@@ -2193,6 +3312,13 @@ where
         dry_run: bool,
         identity: Option<&Identity>,
     ) -> ApiResult<(Value, bool)> {
+        validate_delete_options(opts)?;
+        let unsafe_ignore_read_errors =
+            opts.ignore_store_read_error_with_cluster_breaking_potential == Some(true);
+        if unsafe_ignore_read_errors {
+            self.authorize_cr_unsafe_delete(r, ns, name, identity)
+                .await?;
+        }
         let key = r.key(ns, name);
         let w = CrWrite {
             dry_run,
@@ -2200,11 +3326,47 @@ where
             identity,
         };
         for _ in 0..MAX_RETRIES {
-            let (entry, mut obj) = self.cr_fetch(r, ns, name).await?;
+            let entry = self
+                .cr_entry(r, &key, name)
+                .await?
+                .ok_or_else(|| ApiError::not_found(r.gr(), name))?;
+            let rv = rv_string(entry.mod_rev);
+            let mut obj = match with_conversions(|| {
+                decode_storage(&entry.value, &r.crd, &r.ver, &rv)
+            })
+            .await
+            {
+                // Upstream `storage/etcd3/store.go:1233-1235` +
+                // `corrupt_obj_deleter.go:135`: a decodable object returns
+                // 409 Conflict even for a fully authorized caller.
+                Ok(_) if unsafe_ignore_read_errors => {
+                    return Err(ApiError::storage_invalid_obj_conflict(
+                        r.gr(),
+                        name,
+                        &key,
+                        "unsafe deletion is not allowed because the object is decodable from storage",
+                    ));
+                }
+                Ok(obj) => obj,
+                Err(_) if unsafe_ignore_read_errors => {
+                    match self
+                        .cr_unsafe_delete_corrupt(r, ns, name, &key, &entry, opts, w)
+                        .await?
+                    {
+                        Some(synth) => return Ok((synth, true)),
+                        None => continue,
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             let mut meta = stored_meta(&obj)?;
             check_preconditions(r, &meta, opts)?;
             self.cr_admit_delete(r, name, &obj, &meta, w).await?;
-            let gc_changed = apply_gc_finalizers(&mut meta, opts, false);
+            let gc_changed = apply_gc_finalizers(
+                &mut meta,
+                opts,
+                crate::kind::GarbageCollectionPolicy::DeleteDependents,
+            );
             if !meta.finalizers.is_empty() {
                 let was_deleting = meta.deletion_timestamp.is_some();
                 mark_as_deleting(&mut meta, self.now());
@@ -2224,18 +3386,24 @@ where
                             expect,
                             Some(enc),
                             Some(&entry.value),
+                            &[],
                             Fence::Write,
+                            None,
+                            None,
                         )
                         .await?
                     {
-                        Some(put) => set_rv(&mut obj, &rv_string(put.rev)),
-                        None => continue,
+                        PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
+                        PutOutcome::ObjectConflict
+                        | PutOutcome::SideConflict
+                        | PutOutcome::NamespaceChanged => continue,
                     }
                 }
                 return Ok((obj, false));
             }
-            if !dry_run
-                && self
+            if !dry_run {
+                let charge = self.cr_delete_quota_charge(r, ns, name, &key).await?;
+                let res = self
                     .cr_put(
                         r,
                         name,
@@ -2243,12 +3411,22 @@ where
                         ExpectRev::Exact(entry.mod_rev),
                         None,
                         None,
+                        &charge.ops,
                         Fence::Write,
+                        None,
+                        None,
                     )
-                    .await?
-                    .is_none()
-            {
-                continue;
+                    .await?;
+                drop(charge);
+                match res {
+                    // Upstream `etcd3/store.go:462`: stamp the deleted object
+                    // with the delete transaction's revision (for named DELETE;
+                    // `DeleteCollection` returns items as originally listed).
+                    PutOutcome::Committed(put) => set_rv(&mut obj, &rv_string(put.rev)),
+                    PutOutcome::ObjectConflict
+                    | PutOutcome::SideConflict
+                    | PutOutcome::NamespaceChanged => continue,
+                }
             }
             return Ok((obj, true));
         }
@@ -2268,7 +3446,28 @@ where
                 Some(c.req.identity),
             )
             .await?;
-        let code = if !deleted && opts.orphan_dependents == Some(false) {
+        if deleted {
+            // DL6: custom resource stores keep `ReturnDeletedObject: false`
+            // (`apiextensions-apiserver/pkg/registry/customresource/etcd.go:46-80`),
+            // so a completed delete returns `Status{Success}` naming the
+            // group and plural resource (`store.go:1458-1483`).
+            let m = stored_meta(&obj)?;
+            let gr = r.gr();
+            let status = rk_api_meta::Status {
+                type_meta: TypeMeta::new("v1", "Status"),
+                status: "Success".to_owned(),
+                details: Some(Box::new(rk_api_meta::StatusDetails {
+                    name: m.name,
+                    group: gr.group.to_owned(),
+                    kind: gr.resource.to_owned(),
+                    uid: m.uid,
+                    ..rk_api_meta::StatusDetails::default()
+                })),
+                ..rk_api_meta::Status::default()
+            };
+            return crate::rest::status_reply(n, c.pretty(n), 200, &status);
+        }
+        let code = if opts.orphan_dependents == Some(false) {
             202
         } else {
             200
@@ -2282,12 +3481,18 @@ where
         r: &CrRef,
     ) -> ApiResult<RestReply> {
         let n = negotiate(c.req.accept, EndpointKind::List)?;
+        Self::validate_table_opts(c, n)?;
+        // Upstream `endpoints/handlers/delete.go:242-247` validates
+        // `ListOptions` (including `sendInitialEvents`) before decoding
+        // `DeleteOptions` and before listing.
+        let list = list_params(c.q());
+        validate_list_params(&list)?;
         let opts = delete_options(c.req, c.q())?;
+        check_delete_collection_options(&opts)?;
         let dry_run = !opts.dry_run.is_empty();
-        let (meta, items) = self.cr_list(r, c.ns, &list_params(c.q())).await?;
-        let mut out = Vec::with_capacity(items.len());
-        for it in items {
-            let m = stored_meta(&it)?;
+        let (meta, items) = self.cr_list(r, c.ns, &list).await?;
+        for it in &items {
+            let m = stored_meta(it)?;
             match self
                 .cr_delete(
                     r,
@@ -2299,12 +3504,14 @@ where
                 )
                 .await
             {
-                Ok((o, _)) => out.push(o),
+                Ok(_) => {}
                 Err(e) if e.code() == 404 => {}
                 Err(e) => return Err(e),
             }
         }
-        self.cr_items_reply(c, r, n, &meta, out)
+        // Return the original list snapshot (upstream
+        // `staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:1353,1452`).
+        self.cr_items_reply(c, r, n, &meta, items)
     }
 
     /// Whether any custom resource is stored under `crd`'s own isolated
@@ -2368,10 +3575,42 @@ where
                 continue;
             };
             let expect = ExpectRev::Exact(e.mod_rev);
-            apply_gc_finalizers(&mut m, &opts, false);
+            apply_gc_finalizers(
+                &mut m,
+                &opts,
+                crate::kind::GarbageCollectionPolicy::DeleteDependents,
+            );
             let committed = if m.finalizers.is_empty() {
-                self.cr_put(&r, &m.name, key, expect, None, None, Fence::Strict)
-                    .await?
+                let charge = if r.crd.namespaced {
+                    let req = ChargeReq {
+                        ns: &m.namespace,
+                        name: &m.name,
+                        key,
+                        enforce: false,
+                        dry_run: false,
+                        bump_gen: false,
+                    };
+                    Box::pin(self.quota_charge_cr(&req, &r.crd.group, &r.crd.spec_plural, false))
+                        .await?
+                } else {
+                    QuotaCharge::none()
+                };
+                let res = self
+                    .cr_put(
+                        &r,
+                        &m.name,
+                        key,
+                        expect,
+                        None,
+                        None,
+                        &charge.ops,
+                        Fence::Strict,
+                        None,
+                        None,
+                    )
+                    .await?;
+                drop(charge);
+                res
             } else {
                 mark_as_deleting(&mut m, self.now());
                 set_meta(&mut obj, &m)?;
@@ -2381,10 +3620,21 @@ where
                     obj: &obj,
                     part: Splice::Metadata,
                 };
-                self.cr_put(&r, &m.name, key, expect, Some(enc), None, Fence::Strict)
-                    .await?
+                self.cr_put(
+                    &r,
+                    &m.name,
+                    key,
+                    expect,
+                    Some(enc),
+                    None,
+                    &[],
+                    Fence::Strict,
+                    None,
+                    None,
+                )
+                .await?
             };
-            if committed.is_none() {
+            if !matches!(committed, PutOutcome::Committed(_)) {
                 out.raced = true;
                 return Ok(out);
             }
@@ -2413,6 +3663,18 @@ fn isolated_prefix(crd: &CompiledCrd) -> ApiResult<String> {
         return Err(foreign_prefix(&prefix, &crd.name));
     }
     Ok(prefix)
+}
+
+/// `409` after [`NS_FENCE_ATTEMPTS`] namespace changes during one
+/// custom-resource create.
+#[cold]
+#[inline(never)]
+fn cr_namespace_kept_changing(r: &CrRef, ns: &str) -> ApiError {
+    ApiError::conflict(
+        r.gr(),
+        ns,
+        "the namespace kept changing while the object was being created; retry",
+    )
 }
 
 #[cold]

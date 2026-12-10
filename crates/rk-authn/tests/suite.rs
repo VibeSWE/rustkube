@@ -16,15 +16,16 @@ use rk_api_authentication::{
 };
 use rk_authn::{
     AdminKubeconfig, AdminKubeconfigOptions, AllowAllBoundObjects, AuthError, AuthErrorKind,
-    AuthMethod, AuthRequest, AuthenticatorChain, BootstrapToken, BootstrapTokenAuthenticator,
-    BoundObjectKind, BoundObjectRecord, CaBootstrapConfig, CaBundle, ClusterCa, DEFAULT_ADMIN_CN,
-    DEFAULT_DELETION_GRACE_PERIOD_SECS, DEFAULT_TOKEN_EXPIRATION_SECS, EXTRA_CREDENTIAL_ID,
-    EXTRA_NODE_NAME, EXTRA_NODE_UID, EXTRA_POD_NAME, EXTRA_POD_UID, FixedClock,
-    GROUP_SYSTEM_BOOTSTRAPPERS, InMemoryBoundObjectStore, IssueTokenParams, JwksDocument,
-    LeafCertSpec, LeafKeyUsage, MAX_TOKEN_EXPIRATION_SECS, MIN_TOKEN_EXPIRATION_SECS, NodeRef,
-    OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, ObjectRef, OidcDiscoveryDocument,
-    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, X509Authenticator,
-    decode_pem_all, parse_bearer_header, parse_certificate,
+    AuthMethod, AuthRequest, AuthenticatorChain, BearerStep, BootstrapToken,
+    BootstrapTokenAuthenticator, BoundObjectKind, BoundObjectRecord, CaBootstrapConfig, CaBundle,
+    ClusterCa, DEFAULT_ADMIN_CN, DEFAULT_DELETION_GRACE_PERIOD_SECS, DEFAULT_TOKEN_EXPIRATION_SECS,
+    EXTRA_CREDENTIAL_ID, EXTRA_NODE_NAME, EXTRA_NODE_UID, EXTRA_POD_NAME, EXTRA_POD_UID,
+    FixedClock, GROUP_SYSTEM_BOOTSTRAPPERS, InMemoryBoundObjectStore, IssueTokenParams,
+    JwksDocument, LeafCertSpec, LeafKeyUsage, MAX_TOKEN_EXPIRATION_SECS, MIN_TOKEN_EXPIRATION_SECS,
+    NodeRef, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, ObjectRef, OidcDiscoveryDocument,
+    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, VerificationKey,
+    X509Authenticator, decode_pem_all, key_id_from_spki_der, parse_bearer_header,
+    parse_certificate,
 };
 use rk_client_api::{
     GROUP_SYSTEM_AUTHENTICATED, GROUP_SYSTEM_MASTERS, GROUP_SYSTEM_SERVICE_ACCOUNTS, Identity,
@@ -629,10 +630,17 @@ fn oidc_discovery_and_jwks_roundtrip() {
     assert_eq!(OIDC_DISCOVERY_PATH, "/.well-known/openid-configuration");
     assert_eq!(OIDC_JWKS_PATH, "/openid/v1/jwks");
 
-    let disc_json = authn.oidc_discovery().to_json().expect("discovery json");
+    authn
+        .set_external_address("10.0.0.1:6443")
+        .expect("external address");
+    let disc_json = authn
+        .oidc_discovery()
+        .expect("discovery")
+        .to_json()
+        .expect("discovery json");
     let disc = OidcDiscoveryDocument::from_json(&disc_json).expect("parse discovery");
     assert_eq!(disc.issuer, ISSUER);
-    assert_eq!(disc.jwks_uri, format!("{ISSUER}/openid/v1/jwks"));
+    assert_eq!(disc.jwks_uri, "https://10.0.0.1:6443/openid/v1/jwks");
     assert_eq!(disc.response_types_supported, vec!["id_token"]);
     assert_eq!(disc.subject_types_supported, vec!["public"]);
     assert_eq!(disc.id_token_signing_alg_values_supported, vec!["ES256"]);
@@ -979,6 +987,115 @@ fn sign_raw_jwt(key: &SigningKey, header_json: &str, payload_json: &str) -> Stri
     let signing_input = format!("{h}.{p}");
     let sig = kp.sign(&rng, signing_input.as_bytes()).expect("sign");
     format!("{signing_input}.{}", B64URL.encode(sig.as_ref()))
+}
+
+/// Two-phase chain authentication: only a ServiceAccount JWT whose
+/// signature and standard claims verified ever asks for bound objects
+/// (`BearerStep::NeedsBoundObjects`); forged / wrong-key / malformed-identity
+/// tokens fail in the lookup-free phase, and non-JWT credentials never need
+/// bound objects.
+#[test]
+fn chain_begin_requests_bound_objects_only_for_verified_sa_jwts() {
+    let clock = FixedClock::new(BASE_TIME);
+    let key = SigningKey::generate().expect("key");
+    let sa = Arc::new(
+        ServiceAccountTokenAuthenticator::new(
+            ISSUER,
+            Arc::new(SigningKeyRing::new(
+                SigningKey::from_pkcs8_der(zeroize::Zeroizing::new(key.pkcs8_der().to_vec()), None)
+                    .expect("key copy"),
+            )),
+        )
+        .expect("SA authn"),
+    );
+    let bs = BootstrapToken::new("abc123", "0123456789abcdef").expect("bootstrap token");
+    let chain = AuthenticatorChain::new()
+        .with_service_account(Arc::clone(&sa))
+        .with_bootstrap(Arc::new(BootstrapTokenAuthenticator::new(vec![bs.clone()])));
+    let begin = |token: &str| {
+        let hdr = format!("Bearer {token}");
+        chain.authenticate_begin(
+            &AuthRequest {
+                authorization_header: Some(&hdr),
+                ..AuthRequest::default()
+            },
+            &clock,
+        )
+    };
+    let params = IssueTokenParams::new("prod", "api-sa", "sa-uid-1")
+        .with_pod(ObjectRef::new("api-pod-0", "pod-uid-1"));
+    let token = sa.issue_token(&params, &clock).expect("issue").token;
+
+    // Valid: bound objects requested, naming exactly the signed claims.
+    let Ok(BearerStep::NeedsBoundObjects(verified)) = begin(&token) else {
+        panic!("valid SA JWT must request bound objects");
+    };
+    assert_eq!(verified.kubernetes_claims().namespace, "prod");
+    assert_eq!(
+        verified
+            .kubernetes_claims()
+            .pod
+            .as_ref()
+            .map(|p| p.name.as_str()),
+        Some("api-pod-0")
+    );
+    // Finishing against an empty lookup revokes; against live records succeeds.
+    let empty = InMemoryBoundObjectStore::new();
+    assert_eq!(
+        chain
+            .finish_bound(verified.clone(), &empty)
+            .expect_err("revoked")
+            .kind(),
+        AuthErrorKind::RevokedBoundObject
+    );
+    let live = InMemoryBoundObjectStore::new();
+    live.insert(
+        BoundObjectKind::ServiceAccount,
+        "prod",
+        "api-sa",
+        "sa-uid-1",
+    );
+    live.insert_pod("prod", "api-pod-0", "pod-uid-1", "api-sa", None);
+    let outcome = chain.finish_bound(verified, &live).expect("live");
+    assert_eq!(outcome.method, AuthMethod::ServiceAccountJwt);
+    assert_eq!(
+        outcome.identity.username,
+        "system:serviceaccount:prod:api-sa"
+    );
+
+    // Wrong key, same claims shape: rejected before any lookup.
+    let other = SigningKey::generate().expect("other key");
+    let payload = serde_json::to_string(&serde_json::json!({
+        "iss": ISSUER, "sub": "system:serviceaccount:prod:api-sa", "aud": [ISSUER],
+        "exp": BASE_TIME + 600, "nbf": BASE_TIME, "iat": BASE_TIME,
+        "kubernetes.io": {"namespace": "prod", "serviceaccount": {"name": "api-sa", "uid": "sa-uid-1"}}
+    }))
+    .expect("json");
+    let wrong_key = sign_raw_jwt(&other, r#"{"alg":"ES256","typ":"JWT"}"#, &payload);
+    assert!(begin(&wrong_key).is_err());
+    // Signed by the trusted key but with an empty namespace: still rejected
+    // lookup-free (identity claims are validated in the first phase).
+    let empty_ns = payload
+        .replace(r#""namespace":"prod""#, r#""namespace":"""#)
+        .replace("system:serviceaccount:prod:", "system:serviceaccount::");
+    assert_ne!(empty_ns, payload);
+    let signed_empty_ns = sign_raw_jwt(&key, r#"{"alg":"ES256","typ":"JWT"}"#, &empty_ns);
+    assert_eq!(
+        begin(&signed_empty_ns).expect_err("empty ns").kind(),
+        AuthErrorKind::InvalidToken
+    );
+    // Sanity: the same payload with a real namespace is accepted by that key.
+    let signed_ok = sign_raw_jwt(&key, r#"{"alg":"ES256","typ":"JWT"}"#, &payload);
+    assert!(matches!(
+        begin(&signed_ok),
+        Ok(BearerStep::NeedsBoundObjects(_))
+    ));
+
+    // Bootstrap tokens authenticate without bound objects.
+    let Ok(BearerStep::Authenticated(o)) = begin(bs.as_token_str()) else {
+        panic!("bootstrap token must authenticate in the first phase");
+    };
+    assert_eq!(o.method, AuthMethod::BootstrapToken);
 }
 
 #[test]
@@ -1746,7 +1863,10 @@ fn p2_kubeconfig_quoting_multi_context_and_oidc_url_validation() {
             .expect("SA authn")
             .with_jwks_uri("https://keys.example.com/custom/jwks.json")
             .expect("explicit jwks_uri");
-    let disc = authn.oidc_discovery();
+    authn
+        .set_external_address("[2001:db8::1]:6443")
+        .expect("external address");
+    let disc = authn.oidc_discovery().expect("discovery");
     assert_eq!(disc.issuer, "https://issuer.example.com/clusters/prod");
     assert_eq!(disc.jwks_uri, "https://keys.example.com/custom/jwks.json");
 }
@@ -2435,4 +2555,693 @@ fn token_review_sanitizes_internal_error_details() {
         assert!(!resp.status.error.contains("sensitive-sa-uid-999"));
         assert!(!resp.status.error.contains("billing-sa"));
     }
+}
+
+// ============================================================================
+// Audit round 2 DO1: ServiceAccount issuer discovery parity with upstream
+// ============================================================================
+
+/// A fixed P-256 key. Its expected `kid` was computed independently with
+/// `openssl pkey -pubout -outform DER | openssl dgst -sha256 -binary |
+/// base64url` (upstream `keyIDFromPublicKey`, `pkg/serviceaccount/jwt.go:102`).
+const KAT_SA_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgP0/XYlvn58/4sJcD
+EsKT6t6N+B3+DOntzrlzSeqVfBOhRANCAAQZmfLP8/hxxviAtGGGEALrPhLhRZgj
+E90PVJlQwi3nj55hM6KwHjDS0Jv5sArrrdnW3YLMW30T9pe4SNajthlW
+-----END PRIVATE KEY-----
+";
+const KAT_SA_KID: &str = "48587pBXCsWzKDYp_GVfFza6L1TjgUxjHfcD4ikkTAk";
+/// RustKube's previous (RFC 7638 thumbprint) `kid` of the same key.
+const KAT_SA_LEGACY_KID: &str = "uZcceHJZCAVU5XhUi_U29oUhGbUyIpqcLwJvPJl3dpg";
+
+#[test]
+fn do1_sa_kid_is_upstream_spki_sha256_and_matches_jwks() {
+    let clock = FixedClock::new(BASE_TIME);
+    let key = SigningKey::from_pem(KAT_SA_KEY_PEM, None).expect("kat key");
+    assert_eq!(key.kid(), KAT_SA_KID, "kid = b64url(sha256(PKIX DER))");
+    assert_eq!(key.verification_key().jwk_thumbprint(), KAT_SA_LEGACY_KID);
+    assert_eq!(
+        key_id_from_spki_der(b""),
+        "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+    );
+
+    let vk = key.verification_key().clone();
+    let ring = Arc::new(SigningKeyRing::new(key));
+    // The pre-upgrade kid stays a verification-only alias.
+    let legacy = VerificationKey::from_p256_coordinates(KAT_SA_LEGACY_KID, *vk.x(), *vk.y())
+        .expect("legacy alias")
+        .excluded_from_oidc_discovery();
+    assert!(legacy.is_excluded_from_oidc_discovery());
+    ring.add_verification_key(legacy).expect("add alias");
+
+    let authn = ServiceAccountTokenAuthenticator::new("https://kubernetes.default.svc", ring)
+        .expect("SA authn")
+        .with_additional_issuers(vec!["https://old-issuer.example".to_owned()])
+        .expect("extra issuers");
+    let issued = authn
+        .issue_token(&IssueTokenParams::new("ns", "sa", "sa-uid"), &clock)
+        .expect("issue");
+    assert_eq!(issued.kid, KAT_SA_KID);
+    let header: serde_json::Value = serde_json::from_slice(
+        &B64URL
+            .decode(issued.token.split('.').next().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["kid"], KAT_SA_KID);
+
+    // JWKS: exactly the published key, go-jose member order, upstream kid.
+    let jwks_json = authn.jwks().to_json().expect("jwks json");
+    assert_eq!(
+        jwks_json,
+        format!(
+            r#"{{"keys":[{{"use":"sig","kty":"EC","kid":"{KAT_SA_KID}","crv":"P-256","alg":"ES256","x":"GZnyz_P4ccb4gLRhhhAC6z4S4UWYIxPdD1SZUMIt548","y":"nmEzorAeMNLQm_mwCuut2dbdgsxbfRP2l7hI1qO2GVY"}}]}}"#
+        )
+    );
+
+    // Discovery: not installable without a JWKS URI or external address.
+    assert!(authn.oidc_discovery().is_none());
+    authn.set_external_address("127.0.0.1:6443").expect("addr");
+    authn
+        .set_external_address("127.0.0.1:6443")
+        .expect("idempotent");
+    assert!(authn.set_external_address("127.0.0.1:1").is_err());
+    let disc = authn
+        .oidc_discovery()
+        .expect("discovery")
+        .to_json()
+        .unwrap();
+    assert_eq!(
+        disc,
+        r#"{"issuer":"https://kubernetes.default.svc","jwks_uri":"https://127.0.0.1:6443/openid/v1/jwks","response_types_supported":["id_token"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["ES256"]}"#
+    );
+    for bad in ["", "a/b:1", "h:1?x", "user@h:1", "h:0"] {
+        let a = ServiceAccountTokenAuthenticator::new(
+            ISSUER,
+            Arc::new(SigningKeyRing::new(SigningKey::generate().unwrap())),
+        )
+        .unwrap();
+        assert!(a.set_external_address(bad).is_err(), "{bad:?}");
+    }
+
+    // A token signed under the legacy kid (minted before the upgrade) and
+    // one carrying a second accepted issuer both verify.
+    let relabeled = SigningKey::from_pem(KAT_SA_KEY_PEM, Some(KAT_SA_LEGACY_KID.to_owned()))
+        .expect("relabeled");
+    let old_ring = Arc::new(SigningKeyRing::new(relabeled));
+    for iss in [
+        "https://kubernetes.default.svc",
+        "https://old-issuer.example",
+    ] {
+        let old = ServiceAccountTokenAuthenticator::new(iss, Arc::clone(&old_ring)).unwrap();
+        let tok = old
+            .issue_token(
+                &IssueTokenParams::new("ns", "sa", "sa-uid")
+                    .with_audiences(vec!["https://kubernetes.default.svc".to_owned()]),
+                &clock,
+            )
+            .unwrap();
+        let v = authn
+            .verify_token(&tok.token, &[], &AllowAllBoundObjects, &clock)
+            .unwrap_or_else(|e| panic!("{iss}: {e}"));
+        assert_eq!(v.kid, KAT_SA_LEGACY_KID);
+    }
+    let foreign = ServiceAccountTokenAuthenticator::new("https://evil.example", old_ring).unwrap();
+    let tok = foreign
+        .issue_token(
+            &IssueTokenParams::new("ns", "sa", "sa-uid")
+                .with_audiences(vec!["https://kubernetes.default.svc".to_owned()]),
+            &clock,
+        )
+        .unwrap();
+    assert!(
+        authn
+            .verify_token(&tok.token, &[], &AllowAllBoundObjects, &clock)
+            .is_err()
+    );
+}
+
+/// Audit round 2 DO1 review P0-2(a): a token without a `kid` header (omitted
+/// or empty) is tried against all trusted verification keys, matching upstream
+/// `staticPublicKeysGetter.GetPublicKeys` (`pkg/serviceaccount/jwt.go:315, :366`).
+/// Unknown non-empty `kid`s and untrusted signatures remain rejected.
+#[test]
+fn do1_p0_2a_missing_kid_tries_all_trusted_keys() {
+    let clock = FixedClock::new(BASE_TIME);
+    let key1 = SigningKey::generate().expect("k1");
+    let key2 = SigningKey::generate().expect("k2");
+    let untrusted = SigningKey::generate().expect("untrusted");
+    let k1_kid = key1.kid().to_owned();
+    let k2_kid = key2.kid().to_owned();
+
+    let ring = Arc::new(SigningKeyRing::new(
+        SigningKey::from_pkcs8_der(
+            zeroize::Zeroizing::new(key1.pkcs8_der().to_vec()),
+            Some(k1_kid.clone()),
+        )
+        .expect("clone k1"),
+    ));
+    ring.rotate_signing_key(
+        SigningKey::from_pkcs8_der(
+            zeroize::Zeroizing::new(key2.pkcs8_der().to_vec()),
+            Some(k2_kid.clone()),
+        )
+        .expect("clone k2"),
+    )
+    .expect("rotate k2");
+    let authn = ServiceAccountTokenAuthenticator::new(ISSUER, ring).expect("SA authn");
+
+    let payload = format!(
+        r#"{{"iss":"{ISSUER}","sub":"system:serviceaccount:ns:sa","aud":["{ISSUER}"],"exp":{},"nbf":{},"iat":{},"kubernetes.io":{{"namespace":"ns","serviceaccount":{{"name":"sa","uid":"sa-uid"}}}}}}"#,
+        BASE_TIME + 600,
+        BASE_TIME,
+        BASE_TIME
+    );
+
+    // Omitted `kid` signed with either key1 (inactive retained) or key2 (active) verifies.
+    for (k, expected_kid) in [(&key1, &k1_kid), (&key2, &k2_kid)] {
+        for hdr in [
+            r#"{"alg":"ES256","typ":"JWT"}"#,
+            r#"{"alg":"ES256","kid":""}"#,
+        ] {
+            let tok = sign_raw_jwt(k, hdr, &payload);
+            let verified = authn
+                .verify_token(&tok, &[], &AllowAllBoundObjects, &clock)
+                .unwrap_or_else(|e| panic!("missing/empty kid for {expected_kid}: {e}"));
+            assert_eq!(verified.kid, *expected_kid);
+            assert_eq!(verified.identity.username, "system:serviceaccount:ns:sa");
+        }
+    }
+
+    // Missing `kid` signed with an untrusted key is rejected.
+    let bad_sig = sign_raw_jwt(&untrusted, r#"{"alg":"ES256"}"#, &payload);
+    assert_eq!(
+        authn
+            .verify_token(&bad_sig, &[], &AllowAllBoundObjects, &clock)
+            .expect_err("untrusted signature without kid must fail")
+            .kind(),
+        AuthErrorKind::InvalidToken
+    );
+
+    // Unknown non-empty `kid` (even when signed by a trusted key) MUST fail closed.
+    let wrong_kid = sign_raw_jwt(&key2, r#"{"alg":"ES256","kid":"wrong-kid"}"#, &payload);
+    assert_eq!(
+        authn
+            .verify_token(&wrong_kid, &[], &AllowAllBoundObjects, &clock)
+            .expect_err("unknown non-empty kid must fail")
+            .kind(),
+        AuthErrorKind::UnknownKeyId
+    );
+}
+
+/// Audit round 2 DO1 review P0-2(b): a token with an empty (or omitted) `aud`
+/// receives the authenticator's implicit default API audiences, matching
+/// upstream `pkg/serviceaccount/jwt.go:388-394`.
+#[test]
+fn do1_p0_2b_empty_aud_receives_implicit_api_audiences() {
+    let clock = FixedClock::new(BASE_TIME);
+    let key = SigningKey::generate().expect("k");
+    let kid = key.kid().to_owned();
+    let ring = Arc::new(SigningKeyRing::new(
+        SigningKey::from_pkcs8_der(
+            zeroize::Zeroizing::new(key.pkcs8_der().to_vec()),
+            Some(kid.clone()),
+        )
+        .expect("clone k"),
+    ));
+    let authn = ServiceAccountTokenAuthenticator::new(ISSUER, ring)
+        .expect("SA authn")
+        .with_default_audiences(vec![
+            ISSUER.to_owned(),
+            "https://api-alt.example".to_owned(),
+        ])
+        .expect("default auds");
+    let hdr = format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"JWT"}}"#);
+
+    let empty_aud_payload = format!(
+        r#"{{"iss":"{ISSUER}","sub":"system:serviceaccount:ns:sa","aud":[],"exp":{},"nbf":{},"iat":{},"kubernetes.io":{{"namespace":"ns","serviceaccount":{{"name":"sa","uid":"sa-uid"}}}}}}"#,
+        BASE_TIME + 600,
+        BASE_TIME,
+        BASE_TIME
+    );
+    let omitted_aud_payload = format!(
+        r#"{{"iss":"{ISSUER}","sub":"system:serviceaccount:ns:sa","exp":{},"nbf":{},"iat":{},"kubernetes.io":{{"namespace":"ns","serviceaccount":{{"name":"sa","uid":"sa-uid"}}}}}}"#,
+        BASE_TIME + 600,
+        BASE_TIME,
+        BASE_TIME
+    );
+
+    for payload in [&empty_aud_payload, &omitted_aud_payload] {
+        let tok = sign_raw_jwt(&key, &hdr, payload);
+        // Default request receives all implicit API audiences.
+        let v = authn
+            .verify_token(&tok, &[], &AllowAllBoundObjects, &clock)
+            .expect("empty/omitted aud must verify against implicit audiences");
+        assert_eq!(
+            v.matched_audiences,
+            vec![ISSUER.to_owned(), "https://api-alt.example".to_owned()]
+        );
+        // Requesting one of the implicit audiences succeeds.
+        let v2 = authn
+            .verify_token(
+                &tok,
+                &["https://api-alt.example"],
+                &AllowAllBoundObjects,
+                &clock,
+            )
+            .expect("implicit audience intersection must succeed");
+        assert_eq!(v2.matched_audiences, vec!["https://api-alt.example"]);
+        // Requesting a non-implicit audience fails.
+        assert_eq!(
+            authn
+                .verify_token(
+                    &tok,
+                    &["https://foreign.example"],
+                    &AllowAllBoundObjects,
+                    &clock
+                )
+                .expect_err("non-implicit audience must fail")
+                .kind(),
+            AuthErrorKind::InvalidAudience
+        );
+    }
+}
+
+/// Audit round 2 DO1 review P2-a: `TokenReview` `status.audiences` preserves
+/// requested-audience order (upstream `authenticator.Audiences.Intersect`,
+/// `pkg/serviceaccount/jwt.go:402`, `authenticator/audiences.go:55`).
+#[test]
+fn do1_p2a_token_review_audiences_follow_request_order() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ring = Arc::new(SigningKeyRing::new(SigningKey::generate().expect("k")));
+    let authn = ServiceAccountTokenAuthenticator::new(ISSUER, ring)
+        .expect("SA authn")
+        .with_default_audiences(vec![
+            "aud-c".to_owned(),
+            "aud-a".to_owned(),
+            "aud-b".to_owned(),
+        ])
+        .expect("defaults");
+    let issued = authn
+        .issue_token(
+            &IssueTokenParams::new("ns", "sa", "sa-uid").with_audiences(vec![
+                "aud-a".to_owned(),
+                "aud-b".to_owned(),
+                "aud-c".to_owned(),
+            ]),
+            &clock,
+        )
+        .expect("issue");
+
+    // Explicit TokenReview audiences: returned in request order, not token order.
+    let review = TokenReview {
+        spec: TokenReviewSpec {
+            token: issued.token.clone(),
+            audiences: vec![
+                "aud-c".to_owned(),
+                "aud-missing".to_owned(),
+                "aud-a".to_owned(),
+            ],
+        },
+        ..TokenReview::default()
+    };
+    let resp = authn.handle_token_review(&review, &AllowAllBoundObjects, &clock);
+    assert!(resp.status.authenticated);
+    assert_eq!(
+        resp.status.audiences,
+        vec!["aud-c".to_owned(), "aud-a".to_owned()]
+    );
+
+    // Empty TokenReview audiences: intersects in default_audiences order.
+    let default_review = TokenReview {
+        spec: TokenReviewSpec {
+            token: issued.token,
+            audiences: Vec::new(),
+        },
+        ..TokenReview::default()
+    };
+    let resp_def = authn.handle_token_review(&default_review, &AllowAllBoundObjects, &clock);
+    assert!(resp_def.status.authenticated);
+    assert_eq!(
+        resp_def.status.audiences,
+        vec!["aud-c".to_owned(), "aud-a".to_owned(), "aud-b".to_owned()]
+    );
+}
+
+/// Audit round 2 DO1 review P1-1 & P1-2: non-URL issuers (`legacy-cluster`)
+/// issue and verify tokens while disabling OIDC discovery; unparseable URL
+/// additional issuers (`https://old.example/%ZZ`) fail validation; empty
+/// `jwks_uri` derives from external address, fragments (`#v1`) are allowed,
+/// and `http://` stays rejected.
+#[test]
+fn do1_p1_1_and_p1_2_issuer_and_jwks_uri_validation() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ring = Arc::new(SigningKeyRing::new(SigningKey::generate().expect("k")));
+
+    // Non-URL issuer works for token mint/verify, but disables OIDC discovery.
+    let legacy = ServiceAccountTokenAuthenticator::new("legacy-cluster", Arc::clone(&ring))
+        .expect("non-URL issuer must be accepted");
+    legacy
+        .set_external_address("127.0.0.1:6443")
+        .expect("ext addr");
+    assert!(
+        legacy.oidc_discovery().is_none(),
+        "non-URL issuer must not publish OIDC discovery"
+    );
+    let tok = legacy
+        .issue_token(&IssueTokenParams::new("ns", "sa", "uid-1"), &clock)
+        .expect("mint for legacy-cluster");
+    assert_eq!(tok.claims.iss, "legacy-cluster");
+    let v = legacy
+        .verify_token(&tok.token, &[], &AllowAllBoundObjects, &clock)
+        .expect("verify for legacy-cluster");
+    assert_eq!(v.claims.iss, "legacy-cluster");
+
+    // Unparseable URL issuers (primary or additional) are rejected.
+    for bad in [
+        "",
+        "https://old.example/%ZZ",
+        "https://old.example/%2",
+        "://no-scheme",
+        "https://host:notaport/x",
+        "bad scheme:foo",
+    ] {
+        assert!(
+            ServiceAccountTokenAuthenticator::new(bad, Arc::clone(&ring)).is_err(),
+            "primary issuer {bad:?} must fail"
+        );
+        let base = ServiceAccountTokenAuthenticator::new(ISSUER, Arc::clone(&ring)).unwrap();
+        assert!(
+            base.with_additional_issuers(vec![bad.to_owned()]).is_err(),
+            "additional issuer {bad:?} must fail"
+        );
+    }
+
+    // Duplicate issuer rejected.
+    let dup = ServiceAccountTokenAuthenticator::new(ISSUER, Arc::clone(&ring)).unwrap();
+    assert!(
+        dup.with_additional_issuers(vec![ISSUER.to_owned()])
+            .is_err()
+    );
+
+    // P1-2: empty jwks_uri clears override (derives from external address);
+    // fragment (#v1) allowed; http:// rejected.
+    let derived = ServiceAccountTokenAuthenticator::new(ISSUER, Arc::clone(&ring))
+        .unwrap()
+        .with_jwks_uri("")
+        .expect("empty jwks_uri means derive");
+    assert!(!derived.has_explicit_jwks_uri());
+    derived
+        .set_external_address("127.0.0.1:6443")
+        .expect("ext addr");
+    assert_eq!(
+        derived.oidc_discovery().unwrap().jwks_uri,
+        "https://127.0.0.1:6443/openid/v1/jwks"
+    );
+
+    let with_frag = ServiceAccountTokenAuthenticator::new(ISSUER, Arc::clone(&ring))
+        .unwrap()
+        .with_jwks_uri("https://keys.example/keys#v1")
+        .expect("fragment in jwks_uri must be allowed");
+    assert!(with_frag.has_explicit_jwks_uri());
+    assert_eq!(
+        with_frag.oidc_discovery().unwrap().jwks_uri,
+        "https://keys.example/keys#v1"
+    );
+    assert!(
+        OidcDiscoveryDocument::for_issuer_with_jwks_uri(ISSUER, "https://keys.example/keys#v1")
+            .is_ok()
+    );
+    assert!(
+        ServiceAccountTokenAuthenticator::new(ISSUER, ring)
+            .unwrap()
+            .with_jwks_uri("http://keys.example/keys")
+            .is_err()
+    );
+}
+
+// ============================================================================
+// Per-connection X.509 memo (`X509ConnCache`)
+// ============================================================================
+
+fn short_ca(clock: &FixedClock) -> ClusterCa {
+    ClusterCa::generate(&CaBootstrapConfig::default(), clock).expect("CA")
+}
+
+fn bundle_of(ca: &ClusterCa) -> CaBundle {
+    CaBundle::from_single_der(ca.cert_der()).expect("bundle")
+}
+
+/// Repeated requests on one connection verify the chain once, return an
+/// identity byte-identical to a fresh verification (incl. the
+/// `X509SHA256=` credential id and whatever `finish` stamps), and a second
+/// connection (its own cache) verifies again.
+#[test]
+fn x509_conn_cache_verifies_once_per_connection_with_identical_identity() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ca = short_ca(&clock);
+    let leaf = ca
+        .sign_leaf(
+            &LeafCertSpec::client("alice", vec!["devs".to_owned()]).with_uid("alice-uid"),
+            &clock,
+        )
+        .expect("leaf");
+    let authn = X509Authenticator::new(bundle_of(&ca));
+    let stamp = |mut id: Identity| {
+        id.extra
+            .insert("stamped".to_owned(), vec!["once".to_owned()]);
+        id
+    };
+    let fresh = stamp(
+        authn
+            .authenticate_der(&leaf.cert_der, &[], &clock)
+            .expect("fresh"),
+    );
+    assert!(
+        fresh.extra[EXTRA_CREDENTIAL_ID]
+            .iter()
+            .any(|v| v.starts_with("X509SHA256=")),
+        "{fresh:?}"
+    );
+
+    let conn = rk_authn::X509ConnCache::new();
+    assert!(!conn.is_warm());
+    let finishes = core::cell::Cell::new(0_u32);
+    for _ in 0..5 {
+        let id = authn
+            .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| {
+                finishes.set(finishes.get() + 1);
+                stamp(id)
+            })
+            .expect("cached");
+        assert_eq!(id, fresh);
+        clock.advance(1);
+    }
+    assert_eq!(
+        conn.full_verifications(),
+        1,
+        "one verification per connection"
+    );
+    assert_eq!(finishes.get(), 1, "finish runs once per verification");
+    assert!(conn.is_warm());
+
+    // A second connection never sees the first one's memo.
+    let other = rk_authn::X509ConnCache::new();
+    let id = authn
+        .authenticate_der_cached(&other, &leaf.cert_der, &[], &clock, stamp)
+        .expect("second connection");
+    assert_eq!(id, fresh);
+    assert_eq!(other.full_verifications(), 1);
+    assert_eq!(conn.full_verifications(), 1);
+
+    // A different chain presented through the same memo is never served
+    // the memoized identity (defensive: the key is the exact chain bytes).
+    let bob = ca
+        .sign_leaf(&LeafCertSpec::client("bob", Vec::new()), &clock)
+        .expect("bob");
+    let id = authn
+        .authenticate_der_cached(&conn, &bob.cert_der, &[], &clock, stamp)
+        .expect("bob");
+    assert_eq!(id.username, "bob");
+    assert_eq!(conn.full_verifications(), 2);
+}
+
+/// The memo is bounded by the verified path's validity: an expired leaf
+/// stops authenticating as soon as the clock passes `notAfter`, even with a
+/// warm cache, and the failure clears the slot.
+#[test]
+fn x509_conn_cache_expired_leaf_fails_despite_warm_cache() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ca = short_ca(&clock);
+    let leaf = ca
+        .sign_leaf(
+            &LeafCertSpec::client("alice", Vec::new())
+                .with_validity_secs(60)
+                .with_not_before_skew_secs(0),
+            &clock,
+        )
+        .expect("leaf");
+    let authn = X509Authenticator::new(bundle_of(&ca));
+    let conn = rk_authn::X509ConnCache::new();
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("warm");
+
+    // Exactly at notAfter the certificate is still valid (inclusive bound).
+    clock.set(leaf.not_after_unix);
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("still valid at notAfter");
+    assert_eq!(conn.full_verifications(), 1);
+
+    clock.set(leaf.not_after_unix + 1);
+    for n in 2..4 {
+        let err = authn
+            .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+            .unwrap_err();
+        assert_eq!(err.kind(), AuthErrorKind::ExpiredToken, "{err}");
+        assert_eq!(conn.full_verifications(), n, "expired => full re-verify");
+        assert!(!conn.is_warm(), "failures are never memoized");
+    }
+
+    // Rewinding before notBefore is never served from a memo either.
+    let conn = rk_authn::X509ConnCache::new();
+    clock.set(BASE_TIME);
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("warm again");
+    clock.set(leaf.not_before_unix - 1);
+    assert!(
+        authn
+            .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+            .is_err()
+    );
+    assert_eq!(conn.full_verifications(), 2);
+}
+
+/// `reload_ca_bundle` invalidates every warm memo: dropping the issuing CA
+/// fails the next request; restoring it (a new bundle snapshot) verifies
+/// afresh instead of trusting the old memo.
+#[test]
+fn x509_conn_cache_invalidated_by_ca_bundle_reload() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ca = short_ca(&clock);
+    let other_ca = short_ca(&clock);
+    let leaf = ca
+        .sign_leaf(&LeafCertSpec::client("alice", Vec::new()), &clock)
+        .expect("leaf");
+    let authn = X509Authenticator::new(bundle_of(&ca));
+    let conn = rk_authn::X509ConnCache::new();
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("warm");
+    assert_eq!(conn.full_verifications(), 1);
+
+    authn.reload_ca_bundle(bundle_of(&other_ca));
+    let err = authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .unwrap_err();
+    assert_eq!(err.kind(), AuthErrorKind::InvalidCertificate, "{err}");
+    assert_eq!(conn.full_verifications(), 2);
+    assert!(!conn.is_warm());
+
+    // Same trust, new snapshot: re-verified (pointer identity, not content).
+    authn.reload_ca_bundle(bundle_of(&ca));
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("restored");
+    assert_eq!(conn.full_verifications(), 3);
+    authn.reload_ca_bundle(bundle_of(&ca));
+    authn
+        .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+        .expect("re-verified against the new snapshot");
+    assert_eq!(conn.full_verifications(), 4);
+}
+
+/// Failures are never memoized (an untrusted leaf re-verifies and fails on
+/// every request), and a bundle carrying an out-of-window CA still memoizes
+/// successes from the in-window issuer.
+#[test]
+fn x509_conn_cache_never_memoizes_failures_and_handles_mixed_window_bundles() {
+    let clock = FixedClock::new(BASE_TIME);
+    let ca = short_ca(&clock);
+    let rogue = short_ca(&clock);
+    let rogue_leaf = rogue
+        .sign_leaf(&LeafCertSpec::client("mallory", Vec::new()), &clock)
+        .expect("rogue leaf");
+    let authn = X509Authenticator::new(bundle_of(&ca));
+    let conn = rk_authn::X509ConnCache::new();
+    for n in 1..4 {
+        assert!(
+            authn
+                .authenticate_der_cached(&conn, &rogue_leaf.cert_der, &[], &clock, |id| id)
+                .is_err()
+        );
+        assert_eq!(conn.full_verifications(), n);
+        assert!(!conn.is_warm());
+    }
+
+    let expired_ca = ClusterCa::generate(
+        &CaBootstrapConfig {
+            validity_secs: 60,
+            not_before_skew_secs: 0,
+            ..CaBootstrapConfig::default()
+        },
+        &FixedClock::new(BASE_TIME - 3600),
+    )
+    .expect("expired CA");
+    let leaf = ca
+        .sign_leaf(&LeafCertSpec::client("alice", Vec::new()), &clock)
+        .expect("leaf");
+    let mixed = X509Authenticator::new(
+        CaBundle::from_der_certs(&[expired_ca.cert_der(), ca.cert_der()]).expect("bundle"),
+    );
+    let fresh = mixed
+        .authenticate_der(&leaf.cert_der, &[], &clock)
+        .expect("fresh");
+    let conn = rk_authn::X509ConnCache::new();
+    for _ in 0..3 {
+        let id = mixed
+            .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+            .expect("mixed bundle");
+        assert_eq!(id, fresh);
+    }
+    assert_eq!(conn.full_verifications(), 1);
+}
+
+/// root -> intermediate -> leaf chains memoize too, keyed on the exact
+/// presented chain (dropping the intermediate is a miss and fails).
+#[test]
+fn x509_conn_cache_intermediate_chain_keyed_on_presented_chain() {
+    let clock = FixedClock::new(BASE_TIME);
+    let root = short_ca(&clock);
+    let inter = root
+        .sign_intermediate_ca(
+            &CaBootstrapConfig {
+                common_name: "rustkube-intermediate".to_owned(),
+                organization: None,
+                ..CaBootstrapConfig::default()
+            },
+            &clock,
+        )
+        .expect("intermediate");
+    let leaf = inter
+        .sign_leaf(&LeafCertSpec::client("chained", Vec::new()), &clock)
+        .expect("leaf");
+    let authn = X509Authenticator::new(bundle_of(&root));
+    let conn = rk_authn::X509ConnCache::new();
+    let chain: [&[u8]; 1] = [inter.cert_der()];
+    for _ in 0..3 {
+        let id = authn
+            .authenticate_der_cached(&conn, &leaf.cert_der, &chain, &clock, |id| id)
+            .expect("chained");
+        assert_eq!(id.username, "chained");
+    }
+    assert_eq!(conn.full_verifications(), 1);
+    assert!(
+        authn
+            .authenticate_der_cached(&conn, &leaf.cert_der, &[], &clock, |id| id)
+            .is_err()
+    );
+    assert_eq!(conn.full_verifications(), 2);
 }

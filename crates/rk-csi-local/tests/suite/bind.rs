@@ -54,6 +54,7 @@ fn bind_mount_publish_readonly_and_local_path_zero_copy() {
     let dir = local_path_dir(&lp, "pvc-b", "default", "data");
     let before = fingerprint(&dir);
     d.adopt_local_path("pvc-b", &dir, 0).unwrap();
+    d.handoff_adopted_volume("pvc-b").unwrap();
     create(&d, "rw", MIB);
 
     let k = tmp.path().join("kubelet");

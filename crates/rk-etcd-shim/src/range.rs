@@ -51,7 +51,7 @@ impl KeyRange {
         if key >= range_end {
             return Ok(KeyRange::Empty);
         }
-        if prefix_end(key).as_deref() == Some(range_end) {
+        if is_prefix_end(key, range_end) {
             return Ok(KeyRange::Prefix(key.to_vec()));
         }
         let lcp = longest_common_prefix(key, range_end);
@@ -102,6 +102,18 @@ pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
         end.pop();
     }
     None
+}
+
+/// Returns `true` when `range_end` is exactly `prefix_end(prefix)`, without
+/// materializing the bound (classification runs on every etcd request).
+fn is_prefix_end(prefix: &[u8], range_end: &[u8]) -> bool {
+    let Some(pos) = prefix.iter().rposition(|&b| b < 0xff) else {
+        return false;
+    };
+    if range_end.len() != pos + 1 {
+        return false;
+    }
+    range_end[..pos] == prefix[..pos] && range_end[pos] == prefix[pos] + 1
 }
 
 /// Longest byte prefix shared by `a` and `b`.
@@ -171,27 +183,40 @@ pub fn sort_kvs(
         // Already ascending by key.
         return Ok(());
     }
-    kvs.sort_by(|a, b| {
-        let ord = match target {
-            SortTarget::Key => a.key.cmp(&b.key),
-            SortTarget::Version => a.version.cmp(&b.version),
-            SortTarget::Create => a.create_revision.cmp(&b.create_revision),
-            SortTarget::Mod => a.mod_revision.cmp(&b.mod_revision),
-            SortTarget::Value => a.value.cmp(&b.value),
-        };
-        let ord = if effective_order == SortOrder::Descend {
-            ord.reverse()
-        } else {
-            ord
-        };
+    let descending = effective_order == SortOrder::Descend;
+    // Hoist the `sort_target` branch out of the comparator (static dispatch) and
+    // sort in place: `sort_unstable_by` allocates nothing, while the stable merge
+    // sort reserves a scratch buffer for large responses. The key tie-break makes
+    // the order total (keys are unique within a range response), so the result is
+    // deterministic and identical to the stable sort.
+    match target {
+        SortTarget::Key => sort_with(kvs, descending, |a, b| a.key.cmp(&b.key)),
+        SortTarget::Version => sort_with(kvs, descending, |a, b| a.version.cmp(&b.version)),
+        SortTarget::Create => sort_with(kvs, descending, |a, b| {
+            a.create_revision.cmp(&b.create_revision)
+        }),
+        SortTarget::Mod => sort_with(kvs, descending, |a, b| a.mod_revision.cmp(&b.mod_revision)),
+        SortTarget::Value => sort_with(kvs, descending, |a, b| a.value.cmp(&b.value)),
+    }
+    Ok(())
+}
+
+/// Sort `kvs` by `cmp`, applying `descending`, with a deterministic ascending-key
+/// tie-break (matching etcd). In place: no scratch allocation.
+fn sort_with(
+    kvs: &mut [KeyValue],
+    descending: bool,
+    cmp: impl Fn(&KeyValue, &KeyValue) -> Ordering,
+) {
+    kvs.sort_unstable_by(|a, b| {
+        let ord = cmp(a, b);
+        let ord = if descending { ord.reverse() } else { ord };
         if ord == Ordering::Equal {
-            // Tie-break deterministically by key ascending (matching etcd).
             a.key.cmp(&b.key)
         } else {
             ord
         }
     });
-    Ok(())
 }
 
 #[cfg(test)]
@@ -235,5 +260,94 @@ mod tests {
         assert_eq!(prefix_end(b"a\xff"), Some(b"b".to_vec()));
         assert_eq!(prefix_end(b"\xff\xff"), None);
         assert_eq!(prefix_end(b""), None);
+    }
+
+    #[test]
+    fn is_prefix_end_agrees_with_prefix_end() {
+        for prefix in [
+            &b""[..],
+            b"a",
+            b"a\xff",
+            b"\xff\xff",
+            b"/registry/pods/",
+            b"/x\xff\xff",
+        ] {
+            let bound = prefix_end(prefix);
+            // The exact bound, plus neighbours that must not classify as a prefix.
+            if let Some(end) = &bound {
+                assert!(is_prefix_end(prefix, end), "prefix {prefix:?} end {end:?}");
+                let mut shorter = end.clone();
+                shorter.pop();
+                assert!(!is_prefix_end(prefix, &shorter));
+                let mut longer = end.clone();
+                longer.push(0);
+                assert!(!is_prefix_end(prefix, &longer));
+                let mut off_by_one = end.clone();
+                *off_by_one.last_mut().unwrap() ^= 1;
+                assert!(!is_prefix_end(prefix, &off_by_one));
+            } else {
+                assert!(!is_prefix_end(prefix, b"\0"));
+                assert!(!is_prefix_end(prefix, prefix));
+            }
+        }
+    }
+
+    fn kv(key: &[u8], version: i64, create: i64, mod_rev: i64) -> KeyValue {
+        KeyValue {
+            key: bytes::Bytes::copy_from_slice(key),
+            create_revision: create,
+            mod_revision: mod_rev,
+            version,
+            value: bytes::Bytes::copy_from_slice(key),
+            lease: 0,
+        }
+    }
+
+    fn stable_reference(kvs: &[KeyValue], order: SortOrder, target: SortTarget) -> Vec<KeyValue> {
+        let mut out = kvs.to_vec();
+        let descending = order == SortOrder::Descend;
+        out.sort_by(|a, b| {
+            let ord = match target {
+                SortTarget::Key => a.key.cmp(&b.key),
+                SortTarget::Version => a.version.cmp(&b.version),
+                SortTarget::Create => a.create_revision.cmp(&b.create_revision),
+                SortTarget::Mod => a.mod_revision.cmp(&b.mod_revision),
+                SortTarget::Value => a.value.cmp(&b.value),
+            };
+            let ord = if descending { ord.reverse() } else { ord };
+            if ord == Ordering::Equal {
+                a.key.cmp(&b.key)
+            } else {
+                ord
+            }
+        });
+        out
+    }
+
+    #[test]
+    fn sort_kvs_matches_stable_reference_for_every_target_and_order() {
+        // Unique keys, deliberately duplicated sort targets, pre-sorted by key as
+        // the `KvStore` invariant guarantees (`sort_kvs` documents this).
+        let mut base: Vec<KeyValue> = (0..97i64)
+            .map(|i| {
+                let k = format!("/k/{:03}", (i * 37) % 97);
+                kv(k.as_bytes(), i % 5, i % 3, i % 11)
+            })
+            .collect();
+        base.sort_by(|a, b| a.key.cmp(&b.key));
+        for target in [
+            SortTarget::Key,
+            SortTarget::Version,
+            SortTarget::Create,
+            SortTarget::Mod,
+            SortTarget::Value,
+        ] {
+            for order in [SortOrder::None, SortOrder::Ascend, SortOrder::Descend] {
+                let mut got = base.clone();
+                let expected = stable_reference(&base, order, target);
+                sort_kvs(&mut got, order as i32, target as i32).unwrap();
+                assert_eq!(got, expected, "target {target:?} order {order:?}");
+            }
+        }
     }
 }

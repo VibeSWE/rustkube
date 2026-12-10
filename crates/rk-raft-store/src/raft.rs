@@ -65,10 +65,11 @@ use rk_wal::{
 
 use crate::checkpoint::{
     CHECKPOINT_HEADER_LEN, Checkpoint, CheckpointMeta, CheckpointStore,
-    DEFAULT_MAX_CHECKPOINT_BYTES, encode_checkpoint, load_latest, too_large,
+    DEFAULT_MAX_CHECKPOINT_BYTES, encode_checkpoint_with_ttls, load_latest, too_large,
 };
 use crate::codec::{BatchMutation, EntryKind, LogEntry, PutEntry};
 use crate::error::{Error, ErrorKind, Result, codec_err, err, io_err, wal_err};
+use crate::ttl::{MAX_TTL_EXPIRE_BATCH, TtlIndex};
 
 /// Store tuning knobs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +230,11 @@ pub struct OpenReport {
     pub term: u64,
     /// What `rk-wal` recovery found.
     pub wal: RecoveryReport,
+    /// What the production block store found and chose at open: filesystem, NOCOW
+    /// status, the selected sync mode and, when it ran, the full start-up probe.
+    /// `Some` only from [`crate::RaftStore::open_linux`] /
+    /// [`crate::RaftStore::open_linux_pinned`]; `None` for every other block store.
+    pub wal_store: Option<rk_wal::StoreReport>,
 }
 
 /// Process-unique [`RaftCore`] instance ids (`0` is never minted).
@@ -289,15 +295,19 @@ impl PublishGate {
     }
 }
 
-/// A pinned, immutable checkpoint to serialize off the writer thread.
 #[derive(Debug)]
-pub struct CheckpointJob {
+struct CheckpointJobInner {
     meta: CheckpointMeta,
     snapshot: Arc<Snapshot>,
+    ttls: Option<Arc<BTreeMap<Bytes, u32>>>,
     gate: Arc<PublishGate>,
     retain: u32,
     max_bytes: u64,
 }
+
+/// A pinned, immutable checkpoint to serialize off the writer thread.
+#[derive(Debug)]
+pub struct CheckpointJob(Box<CheckpointJobInner>);
 
 /// Opaque proof that a checkpoint is durable on disk. Minted **only** by
 /// [`CheckpointJob::run`] after the publish succeeded, bound to the [`RaftCore`]
@@ -348,7 +358,9 @@ pub enum CheckpointRun {
     Superseded(u64),
 }
 
-const _: () = assert!(core::mem::size_of::<RaftConfig>() <= 128);
+// +24 B: the F-075 history budget (`MvccConfig` min age + hard caps); read once per open.
+// +24 B: the F-106 retained-snapshot / watch-buffer / WatchList-cursor budgets (3 x usize).
+const _: () = assert!(core::mem::size_of::<RaftConfig>() <= 176);
 const _: () = assert!(core::mem::size_of::<CheckpointDone>() <= 40);
 const _: () = assert!(core::mem::size_of::<CheckpointRun>() <= 48);
 const _: () = assert!(core::mem::size_of::<CheckpointJob>() <= 64);
@@ -358,7 +370,7 @@ impl CheckpointJob {
     /// Applied index this job covers.
     #[must_use]
     pub fn index(&self) -> u64 {
-        self.meta.applied_index
+        self.0.meta.applied_index
     }
 
     /// Serializes the pinned snapshot, publishes it atomically and durably, then prunes
@@ -383,41 +395,42 @@ impl CheckpointJob {
     /// [`ErrorKind::ForeignCheckpoint`] before anything is written, so a job can never
     /// publish into another core's directory and mint a token its own core accepts.
     pub fn run(self, store: &mut dyn CheckpointStore) -> Result<CheckpointRun> {
-        if store.bound_owner() != self.gate.instance_id {
+        let inner = self.0;
+        if store.bound_owner() != inner.gate.instance_id {
             return Err(err(
                 ErrorKind::ForeignCheckpoint,
                 "checkpoint job run against a store its core is not bound to",
             ));
         }
-        let index = self.meta.applied_index;
-        let newest = self.gate.high_water.load(Ordering::Acquire);
+        let index = inner.meta.applied_index;
+        let newest = inner.gate.high_water.load(Ordering::Acquire);
         if index < newest {
             return Ok(CheckpointRun::Superseded(newest));
         }
-        let mut buf = Vec::with_capacity(64 + self.snapshot.len() * 64);
-        let mut entries = self.snapshot.iter_prefix(b"").map(|e| &**e);
-        encode_checkpoint(&self.meta, &mut entries, &mut buf)
+        let mut buf = Vec::with_capacity(64 + inner.snapshot.len() * 64);
+        let mut entries = inner.snapshot.iter_prefix(b"").map(|e| &**e);
+        encode_checkpoint_with_ttls(&inner.meta, &mut entries, inner.ttls.as_deref(), &mut buf)
             .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "encode checkpoint", e))?;
-        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > self.max_bytes {
+        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > inner.max_bytes {
             // Never publish what a later open would refuse to read.
             return Err(io_err("publish checkpoint", too_large()));
         }
         // Re-check right before the write (still under the exclusive store borrow).
-        let newest = self.gate.high_water.load(Ordering::Acquire);
+        let newest = inner.gate.high_water.load(Ordering::Acquire);
         if index < newest {
             return Ok(CheckpointRun::Superseded(newest));
         }
         store
             .publish(index, &buf)
             .map_err(|e| io_err("publish checkpoint", e))?;
-        self.gate.high_water.fetch_max(index, Ordering::AcqRel);
+        inner.gate.high_water.fetch_max(index, Ordering::AcqRel);
         // A corrupt file open could not remove at `index` was just replaced by this
         // valid checkpoint: retention of later jobs must count (and keep) it.
-        self.gate.mark_verified(index);
+        inner.gate.mark_verified(index);
         let mut all = store.list().map_err(|e| io_err("list checkpoints", e))?;
         all.sort_unstable_by(|a, b| b.cmp(a));
         all.dedup();
-        let keep = usize::try_from(self.retain.max(1)).unwrap_or(usize::MAX);
+        let keep = usize::try_from(inner.retain.max(1)).unwrap_or(usize::MAX);
         // `index` itself is always retained and counts as the first kept checkpoint.
         let mut kept = 1usize;
         let mut floor = index;
@@ -425,7 +438,7 @@ impl CheckpointJob {
         // Strictly older entries only (`all` is descending): `index` and anything named
         // above it are never counted toward `retain` nor removed.
         for &old in all.iter().filter(|&&i| i < index) {
-            if kept < keep && !self.gate.is_unverified(old) {
+            if kept < keep && !inner.gate.is_unverified(old) {
                 kept += 1;
                 floor = floor.min(old);
                 continue;
@@ -439,7 +452,7 @@ impl CheckpointJob {
             }
         }
         Ok(CheckpointRun::Published(CheckpointDone {
-            store_instance_id: self.gate.instance_id,
+            store_instance_id: inner.gate.instance_id,
             applied_index: index,
             floor: floor.min(index),
             bytes: u64::try_from(buf.len()).unwrap_or(u64::MAX),
@@ -568,6 +581,9 @@ pub struct RaftCore<S: BlockStore> {
     gate: Arc<PublishGate>,
     since_checkpoint: u64,
     poisoned: bool,
+    ttls: TtlIndex,
+    now_ms: u64,
+    clock_initialized: bool,
     batch: BatchBuf,
     scratch: Vec<u8>,
     staged: Vec<Staged>,
@@ -665,7 +681,14 @@ impl<S: BlockStore> RaftCore<S> {
     ) -> Result<(Self, OpenReport)> {
         let cfg = cfg.validated()?;
         let instance_id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
-        let loaded = load_latest(ckpts, cfg.retain_checkpoints, cfg.max_checkpoint_bytes)?;
+        let loaded =
+            load_latest(ckpts, cfg.retain_checkpoints, cfg.max_checkpoint_bytes).map_err(|e| {
+                if cfg.strict_checkpoint_recovery && e.kind() == ErrorKind::CheckpointIo {
+                    strict_refusal(e.to_string())
+                } else {
+                    e
+                }
+            })?;
         if cfg.strict_checkpoint_recovery {
             strict_newest_loaded(&loaded, cfg.required_checkpoint_index)?;
         }
@@ -692,7 +715,22 @@ impl<S: BlockStore> RaftCore<S> {
             chain_break: cfg.chain_break,
             compacted_index: floor,
         };
-        let wal = WalEngine::open(wal_store, opts).map_err(|e| wal_err("open WAL", e))?;
+        let mut format_err: Option<Error> = None;
+        let wal = WalEngine::open_checked(wal_store, opts, |rec| {
+            match check_single_entry_format(rec) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => {
+                    format_err = Some(e);
+                    ControlFlow::Break(())
+                }
+            }
+        })
+        .map_err(|e| wal_err("open WAL", e))?;
+        let Some(wal) = wal else {
+            return Err(format_err.unwrap_or_else(|| {
+                err(ErrorKind::UnsupportedFormat, "unsupported WAL entry format")
+            }));
+        };
         if base.index > wal.durable_index() {
             return Err(err(
                 ErrorKind::Replay,
@@ -711,6 +749,9 @@ impl<S: BlockStore> RaftCore<S> {
             gate: Arc::new(PublishGate::new(instance_id, base_index, Vec::new())),
             since_checkpoint: 0,
             poisoned: false,
+            ttls: base.ttls,
+            now_ms: 0,
+            clock_initialized: false,
             batch: BatchBuf::new(),
             scratch: Vec::new(),
             staged: Vec::new(),
@@ -719,6 +760,12 @@ impl<S: BlockStore> RaftCore<S> {
         // Only now that the WAL accepted (its exclusive lock is held) and replayed is
         // the handle bound: a refused open never touched the live owner's binding.
         let mut bound = BindGuard::bind(ckpts, instance_id);
+        // Sweep any crash-left `.tmp` files only after checkpoint + WAL format checks
+        // succeeded under the store lock.
+        bound
+            .ckpts
+            .sweep_tmp()
+            .map_err(|e| io_err("sweep stale .tmp", e))?;
         // Drop corrupt checkpoints and those older than the retained window. One that
         // refuses removal stays at or above `floor`, keeping the invariant, and is
         // remembered as unverified so retention never counts it toward `retain`.
@@ -745,6 +792,7 @@ impl<S: BlockStore> RaftCore<S> {
             last_replayed_index: base.index + replayed,
             term: core.term,
             wal: *core.wal.recovery(),
+            wal_store: None,
         };
         Ok((core, report))
     }
@@ -755,6 +803,8 @@ impl<S: BlockStore> RaftCore<S> {
             expect: from_index.saturating_add(1),
             term: self.term,
             compacted: self.replicated_compacted_rev,
+            ttls: &mut self.ttls,
+            now_ms: self.now_ms,
             failure: None,
         };
         let mvcc = &self.mvcc;
@@ -765,6 +815,9 @@ impl<S: BlockStore> RaftCore<S> {
             return Err(e);
         }
         let last = st.expect - 1;
+        let term = st.term;
+        let compacted = st.compacted;
+        drop(st);
         if last != self.wal.durable_index().max(from_index) {
             return Err(err(
                 ErrorKind::Replay,
@@ -772,8 +825,8 @@ impl<S: BlockStore> RaftCore<S> {
             ));
         }
         self.applied_index = last;
-        self.term = st.term;
-        self.set_replicated_compacted(st.compacted);
+        self.term = term;
+        self.set_replicated_compacted(compacted);
         Ok(last - from_index)
     }
 
@@ -1118,7 +1171,8 @@ impl<S: BlockStore> RaftCore<S> {
             kind,
         };
         self.scratch.clear();
-        let too_large = StoreError::Transient("entry exceeds the WAL record limit");
+        // Over the WAL record limit: deterministic, never applied, never retryable (`413`).
+        let too_large = StoreError::EntityTooLarge;
         if entry.encode_into(&mut self.scratch).is_err() {
             return Err(too_large);
         }
@@ -1175,6 +1229,7 @@ impl<S: BlockStore> RaftCore<S> {
                     count += 1;
                     match apply_entry(&self.mvcc, &kind, flags) {
                         Ok(Applied::Result(r)) => {
+                            self.ttls.apply_kind(&kind, self.now_ms);
                             if let EntryKind::Compact { compacted_rev } = kind {
                                 self.set_replicated_compacted(
                                     self.replicated_compacted_rev.max(compacted_rev),
@@ -1196,7 +1251,20 @@ impl<S: BlockStore> RaftCore<S> {
         }
         self.applied_index = last_index;
         self.since_checkpoint = self.since_checkpoint.saturating_add(count);
+        self.clear_round_buffers();
+    }
+
+    /// Clears the round's WAL batch, dropping the batch / entry scratch an oversized
+    /// (`> 1 MiB`, large-frame) entry grew, so an idle store never keeps a copy of a
+    /// 1.5 MiB object (template 4). Rounds of `<= 1 MiB` keep their capacity as before.
+    fn clear_round_buffers(&mut self) {
         self.batch.clear();
+        if self.batch.capacity() > rk_wal::LEGACY_MAX_FRAME_BYTES {
+            self.batch = BatchBuf::new();
+        }
+        if self.scratch.capacity() > rk_wal::LEGACY_MAX_FRAME_BYTES {
+            self.scratch = Vec::new();
+        }
     }
 
     /// Answers every staged slot without applying: `fail` for entries (or `Done` for an
@@ -1220,7 +1288,7 @@ impl<S: BlockStore> RaftCore<S> {
                 s.outcome = Some(outcome);
             }
         }
-        self.batch.clear();
+        self.clear_round_buffers();
     }
 
     /// Runs rounds until every slot is answered, checkpointing into `ckpts` whenever the
@@ -1295,6 +1363,82 @@ impl<S: BlockStore> RaftCore<S> {
         }
     }
 
+    /// Updates the monotonic clock sample used for TTL tracking.
+    pub(crate) fn set_now_ms(&mut self, now_ms: u64) {
+        if !self.clock_initialized {
+            self.clock_initialized = true;
+            self.ttls.shift_deadlines(now_ms);
+        }
+        self.now_ms = self.now_ms.max(now_ms);
+    }
+
+    /// Captures the live `key -> ttl_secs` map (`None` when empty) for consistent snapshots.
+    #[must_use]
+    pub(crate) fn snapshot_ttls(&self) -> Option<Arc<std::collections::BTreeMap<Bytes, u32>>> {
+        self.ttls.snapshot_ttls()
+    }
+
+    /// Earliest TTL expiry deadline in monotonic milliseconds (`None` if poisoned or empty).
+    #[must_use]
+    pub(crate) fn next_ttl_deadline_ms(&self) -> Option<u64> {
+        if self.poisoned {
+            return None;
+        }
+        self.ttls.next_deadline_ms()
+    }
+
+    /// Builds at most one bounded deletion proposal for expired TTL keys at `now_ms`.
+    pub(crate) fn build_expiry_proposal(&mut self, now_ms: u64) -> Option<Proposal> {
+        self.now_ms = now_ms;
+        if self.poisoned || !self.ttls.has_due(now_ms) {
+            return None;
+        }
+        let due = self.ttls.collect_due(now_ms, MAX_TTL_EXPIRE_BATCH);
+        if due.is_empty() {
+            return None;
+        }
+        let snap = self.mvcc.snapshot();
+        let max_bytes = usize::try_from(self.wal.max_record_len() / 2)
+            .unwrap_or(64 << 10)
+            .max(1024);
+        let mut ops = Vec::with_capacity(due.len());
+        let mut approx_bytes = 64usize;
+        for (key, mod_rev) in due {
+            let live = snap.get(key.as_ref()).is_some_and(|e| e.mod_rev == mod_rev);
+            if !live {
+                self.ttls.on_delete(key.as_ref());
+                continue;
+            }
+            let cost = key.len().saturating_add(16);
+            if !ops.is_empty() && approx_bytes.saturating_add(cost) > max_bytes {
+                break;
+            }
+            approx_bytes = approx_bytes.saturating_add(cost);
+            ops.push(BatchOp {
+                key,
+                op: WriteOp::Delete,
+                expect: ExpectRev::Exact(mod_rev),
+            });
+        }
+        if ops.is_empty() {
+            return None;
+        }
+        if ops.len() == 1 {
+            let op = ops.pop()?;
+            return Some(Proposal::Txn(TxnRequest {
+                key: op.key,
+                expect: op.expect,
+                op: WriteOp::Delete,
+                return_flags: TxnReturnFlags::default(),
+            }));
+        }
+        Some(Proposal::Batch(BatchTxnRequest {
+            ops,
+            return_flags: TxnReturnFlags::default(),
+            expect_head: None,
+        }))
+    }
+
     // ------------------------------------------------------------------ checkpoints
 
     /// `true` when the periodic checkpoint threshold was reached.
@@ -1313,7 +1457,7 @@ impl<S: BlockStore> RaftCore<S> {
     fn begin_checkpoint_retaining(&mut self, retain: usize) -> CheckpointJob {
         self.since_checkpoint = 0;
         let snapshot = self.mvcc.snapshot();
-        CheckpointJob {
+        CheckpointJob(Box::new(CheckpointJobInner {
             meta: CheckpointMeta {
                 term: self.term,
                 applied_index: self.applied_index,
@@ -1321,10 +1465,11 @@ impl<S: BlockStore> RaftCore<S> {
                 compacted_rev: self.replicated_compacted_rev,
             },
             snapshot,
+            ttls: self.ttls.snapshot_ttls(),
             gate: Arc::clone(&self.gate),
             retain: u32::try_from(retain).unwrap_or(u32::MAX),
             max_bytes: self.cfg.max_checkpoint_bytes,
-        }
+        }))
     }
 
     /// Records a durable checkpoint and raises the WAL compaction floor to the oldest
@@ -1416,6 +1561,7 @@ impl Drop for BindGuard<'_> {
 /// Restored starting point of an open.
 struct Base {
     mvcc: MvccCacher,
+    ttls: TtlIndex,
     index: u64,
     term: u64,
     compacted_rev: Revision,
@@ -1427,10 +1573,13 @@ fn restore_base(cfg: MvccConfig, latest: Option<Checkpoint>) -> Result<Base> {
         return Ok(Base {
             compacted_rev: NEVER_COMPACTED,
             mvcc,
+            ttls: TtlIndex::new(),
             index: 0,
             term: 0,
         });
     };
+    let mut ttls = TtlIndex::new();
+    ttls.restore_from_checkpoint(&c, 0);
     let mvcc = MvccCacher::builder()
         .config(cfg)
         .restore(c.meta.current_rev, c.entries)
@@ -1442,20 +1591,41 @@ fn restore_base(cfg: MvccConfig, latest: Option<Checkpoint>) -> Result<Base> {
         })?;
     Ok(Base {
         mvcc,
+        ttls,
         index: c.meta.applied_index,
         term: c.meta.term,
         compacted_rev: c.meta.compacted_rev,
     })
 }
 
-struct ReplayState {
+struct ReplayState<'a> {
     expect: u64,
     term: u64,
     compacted: Revision,
+    ttls: &'a mut TtlIndex,
+    now_ms: u64,
     failure: Option<Error>,
 }
 
-fn replay_one(mvcc: &MvccCacher, st: &mut ReplayState, rec: RecordRef<'_>) -> ControlFlow<()> {
+/// Pre-scrub format check run under the store lock before `rk-wal` prepares or scrubs
+/// any slot: surfaces CRC-valid future `RE` entries as [`ErrorKind::UnsupportedFormat`]
+/// with zero writes.
+fn check_single_entry_format(rec: RecordRef<'_>) -> Result<()> {
+    if rec.kind != WalRecordKind::Entry {
+        return Ok(());
+    }
+    match LogEntry::decode(rec.data) {
+        Err(e) if e.is_unsupported_format() => Err(codec_err(
+            ErrorKind::UnsupportedFormat,
+            "log entry was written in another on-disk format (a newer RustKube); refusing \
+             to start before any record is written: run the newer binary again",
+            e,
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn replay_one(mvcc: &MvccCacher, st: &mut ReplayState<'_>, rec: RecordRef<'_>) -> ControlFlow<()> {
     match replay_record(mvcc, st, rec) {
         Ok(()) => {
             st.expect += 1;
@@ -1468,12 +1638,22 @@ fn replay_one(mvcc: &MvccCacher, st: &mut ReplayState, rec: RecordRef<'_>) -> Co
     }
 }
 
-fn replay_record(mvcc: &MvccCacher, st: &mut ReplayState, rec: RecordRef<'_>) -> Result<()> {
+fn replay_record(mvcc: &MvccCacher, st: &mut ReplayState<'_>, rec: RecordRef<'_>) -> Result<()> {
     if rec.kind != WalRecordKind::Entry {
         return Err(err(ErrorKind::Replay, "unexpected WAL record kind"));
     }
-    let entry = LogEntry::decode(rec.data)
-        .map_err(|e| codec_err(ErrorKind::EntryCorrupt, "decode log entry", e))?;
+    let entry = LogEntry::decode(rec.data).map_err(|e| {
+        if e.is_unsupported_format() {
+            codec_err(
+                ErrorKind::UnsupportedFormat,
+                "log entry was written in another on-disk format (a newer RustKube); refusing \
+                 to start before any record is written: run the newer binary again",
+                e,
+            )
+        } else {
+            codec_err(ErrorKind::EntryCorrupt, "decode log entry", e)
+        }
+    })?;
     if entry.index != rec.index || entry.index != st.expect {
         return Err(err(ErrorKind::Replay, "log index not contiguous"));
     }
@@ -1486,6 +1666,7 @@ fn replay_record(mvcc: &MvccCacher, st: &mut ReplayState, rec: RecordRef<'_>) ->
         return_current: false,
     };
     apply_entry(mvcc, &entry.kind, flags)?;
+    st.ttls.apply_kind(&entry.kind, st.now_ms);
     if let EntryKind::Compact { compacted_rev } = entry.kind {
         st.compacted = st.compacted.max(compacted_rev);
     }
@@ -1761,7 +1942,7 @@ mod tests {
     use rk_wal::{Geometry, MemStore};
 
     use super::*;
-    use crate::checkpoint::MemCheckpointStore;
+    use crate::checkpoint::{MemCheckpointStore, encode_checkpoint};
 
     fn mem(segment_len: u64, slots: u32) -> MemStore {
         MemStore::new(Geometry { segment_len, slots }).unwrap()
@@ -2229,8 +2410,21 @@ mod tests {
         assert_eq!(report.last_replayed_index, durable);
         assert!(report.skipped_checkpoints.is_empty());
         drop(core);
-        // Lenient default: the same `EIO` is skipped (older checkpoint + WAL replay).
+        // Lenient default: a read error (`EIO`) still refuses open without pruning so an
+        // uninspected (potentially future-format) checkpoint is never deleted; genuine CRC
+        // corruption is still skipped via older checkpoint + WAL replay.
         ck.broken = vec![newest];
+        ck.removed.clear();
+        let e = RaftCore::open(&mut wal, &mut ck, cfg(2)).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert!(
+            ck.removed.is_empty(),
+            "EIO must not prune: {:?}",
+            ck.removed
+        );
+        assert!(ck.inner.list().unwrap().contains(&newest));
+        ck.broken.clear();
+        ck.inner.bytes_mut(newest).unwrap()[10] ^= 0x01;
         let (_core, lenient) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
         assert_eq!(lenient.skipped_checkpoints, vec![newest]);
         // No checkpoint at all: a strict open refuses before creating anything.
@@ -2790,6 +2984,127 @@ mod tests {
         assert!(
             took < std::time::Duration::from_secs(5),
             "aligning {N}-op batches took {took:?}"
+        );
+    }
+
+    /// Blocker 1 regression (single-voter): with `retain_checkpoints = 1`, a valid newer
+    /// checkpoint and an older CRC-valid v3 checkpoint above `max_checkpoint_bytes` — or
+    /// an older checkpoint returning a read error (`EIO`) — must refuse open and leave
+    /// every checkpoint file intact and the WAL untouched.
+    #[test]
+    fn open_refuses_oversize_v3_or_unreadable_stale_checkpoint_and_preserves_all_files() {
+        let mut wal = mem(64 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let (old_idx, new_idx) = {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(2)).unwrap();
+            put(&mut core, &mut ck, "/big", &[b'x'; 512]);
+            let old_idx = core.checkpoint_sync(&mut ck).unwrap().index();
+            // Delete the large key so the newer checkpoint is much smaller than the older one.
+            let mut del = vec![Slot::new(Proposal::Txn(TxnRequest::delete("/big", None)))];
+            core.propose(&mut del, &mut ck);
+            let new_idx = core.checkpoint_sync(&mut ck).unwrap().index();
+            (old_idx, new_idx)
+        };
+        assert!(new_idx > old_idx);
+        let old_raw = ck.read(old_idx, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap();
+        let new_raw = ck.read(new_idx, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap();
+        assert!(old_raw.len() > new_raw.len() + 256);
+
+        // Turn the older (large) checkpoint into a CRC-valid v3 checkpoint.
+        let mut old_v3 = old_raw;
+        old_v3[4..6].copy_from_slice(&3u16.to_le_bytes());
+        let body = old_v3.len() - 4;
+        let crc = rk_wal::crc32c(&old_v3[..body]);
+        old_v3[body..].copy_from_slice(&crc.to_le_bytes());
+        ck.publish(old_idx, &old_v3).unwrap();
+
+        let cap = u64::try_from(new_raw.len() + 64).unwrap();
+        let before_writes = wal.writes();
+        let tight = RaftConfig {
+            retain_checkpoints: 1,
+            max_checkpoint_bytes: cap,
+            ..cfg(1)
+        };
+        let e = RaftCore::open(&mut wal, &mut ck, tight).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert_eq!(wal.writes(), before_writes, "WAL untouched");
+        let mut files = ck.list().unwrap();
+        files.sort_unstable();
+        assert_eq!(files, vec![old_idx, new_idx], "every checkpoint survives");
+        assert_eq!(
+            ck.read(old_idx, DEFAULT_MAX_CHECKPOINT_BYTES).unwrap(),
+            old_v3
+        );
+
+        // Read error (`EIO`) on the older checkpoint outside `retain_checkpoints = 1` also
+        // refuses open without pruning or writing the WAL.
+        let mut eio = EioCkpts {
+            inner: ck,
+            broken: vec![old_idx],
+            removed: Vec::new(),
+        };
+        let e = RaftCore::open(&mut wal, &mut eio, cfg(1)).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
+        assert!(eio.removed.is_empty(), "nothing pruned: {:?}", eio.removed);
+        assert_eq!(wal.writes(), before_writes, "WAL untouched on EIO");
+        let mut files = eio.inner.list().unwrap();
+        files.sort_unstable();
+        assert_eq!(files, vec![old_idx, new_idx]);
+    }
+
+    /// Blocker 3 regression (single-voter): under `TruncateToPrefix`, when the surviving
+    /// WAL prefix contains a CRC-valid future `RE` entry while another slot has a corrupt
+    /// header, open must detect `UnsupportedFormat` before preparing or scrubbing the WAL
+    /// (zero writes, every slot byte-identical).
+    #[test]
+    fn open_under_truncate_to_prefix_detects_future_entry_before_scrubbing() {
+        let mut wal = mem(2 * 4096, 4);
+        let mut ck = MemCheckpointStore::default();
+        {
+            let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+            put(&mut core, &mut ck, "/a", b"1");
+            put(&mut core, &mut ck, "/b", b"2");
+        }
+        // Replace slot 0's record (index 1, epoch 1, seq 1) with a CRC-valid future RE v2
+        // entry, and corrupt slot 1's header so `TruncateToPrefix` would otherwise scrub it.
+        let mut future_re = Vec::new();
+        LogEntry {
+            term: 1,
+            index: 1,
+            kind: EntryKind::Noop,
+        }
+        .encode_into(&mut future_re)
+        .unwrap();
+        future_re[2] = 2;
+        let body = future_re.len() - 4;
+        let ecrc = rk_wal::crc32c(&future_re[..body]);
+        future_re[body..].copy_from_slice(&ecrc.to_le_bytes());
+
+        let mut batch = BatchBuf::new();
+        assert!(batch.push(WalRecordKind::Entry, &future_re));
+        let mut frame = vec![0u8; rk_wal::frame::BLOCK];
+        rk_wal::frame::encode_frame(&mut frame, 1, 1, 1, 1, batch.as_bytes()).unwrap();
+        wal.image_mut(0).unwrap()[rk_wal::frame::BLOCK..2 * rk_wal::frame::BLOCK]
+            .copy_from_slice(&frame);
+        wal.image_mut(1).unwrap()[9] ^= 1;
+
+        let before_images = wal.images().to_vec();
+        let before_writes = wal.writes();
+        let trunc = RaftConfig {
+            chain_break: ChainBreakPolicy::TruncateToPrefix,
+            ..cfg(1)
+        };
+        let e = RaftCore::open(&mut wal, &mut ck, trunc).err().unwrap();
+        assert_eq!(e.kind(), ErrorKind::UnsupportedFormat, "{e}");
+        assert_eq!(
+            wal.writes(),
+            before_writes,
+            "zero WAL writes before refusal"
+        );
+        assert_eq!(
+            wal.images(),
+            before_images.as_slice(),
+            "damaged slot must not be scrubbed"
         );
     }
 }

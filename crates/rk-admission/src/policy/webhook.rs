@@ -25,13 +25,14 @@ use rk_api_admissionregistration::{
     MatchCondition, MutatingWebhook, MutatingWebhookConfiguration, RuleWithOperations,
     ValidatingWebhook, ValidatingWebhookConfiguration, WebhookClientConfig,
 };
+use rk_api_meta::validation::{ErrorList, FieldPath, first_webhook_service_path_error};
 use rk_api_meta::{LabelSelector, Status};
 use serde_json::{Map, Value, json};
 
 use super::cel::{Activation, CompiledExpr, Evaluator};
 use super::matching::{
     MatchInputs, RequestAttrs, namespace_selector_matches, object_selector_matches,
-    rules_match_version,
+    rules_match_version, validate_rule_with_operations,
 };
 use super::validating::{compile_match_conditions, eval_match_conditions};
 use super::{FailurePolicy, MatchPolicy, ReinvocationPolicy};
@@ -163,6 +164,35 @@ impl WebhookTarget {
             Self::Url { path, .. } | Self::Service { path, .. } => path,
         }
     }
+
+    /// Re-checks a Service target's `path` against the upstream
+    /// `ValidateWebhookService` rule before any byte is sent (a stored
+    /// configuration compiles whatever its path — REST validation refuses
+    /// bad paths on every write — so this per-call guard is what keeps a
+    /// legacy relative / traversal / query / fragment / control-character
+    /// path off the request line). Allocation-free when the path is valid;
+    /// the error never echoes the path (a legacy query may carry
+    /// credentials). `Url` targets were checked by [`parse_webhook_url`].
+    ///
+    /// # Errors
+    /// A fixed reason, for the caller to treat as a call failure under the
+    /// webhook's `failurePolicy` (only that webhook fails; its siblings
+    /// stay installed and active).
+    pub fn checked_service_path(&self) -> Result<(), String> {
+        match self {
+            Self::Url { .. } => Ok(()),
+            Self::Service { path, .. } => match first_webhook_service_path_error(path) {
+                None => Ok(()),
+                Some(why) => Err(invalid_service_path(why)),
+            },
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_service_path(why: &'static str) -> String {
+    format!("configured webhook service path is invalid: {why}")
 }
 
 /// Parses and validates an `https` webhook URL (upstream
@@ -221,12 +251,17 @@ fn parse_target(c: &WebhookClientConfig) -> Result<WebhookTarget, String> {
                         .to_owned(),
                 );
             }
-            let path = svc.path.clone().unwrap_or_else(|| "/".to_owned());
-            if !path.starts_with('/') {
-                return Err(format!(
-                    "clientConfig.service.path: Invalid value: {path:?}: must start with a '/'"
-                ));
-            }
+            // `""` / unset → `/` (upstream `ValidateWebhookService` accepts
+            // both). Any other path compiles AS IS: the upstream rule is
+            // enforced by REST validation on every write and again per call
+            // ([`WebhookTarget::checked_service_path`], under this webhook's
+            // `failurePolicy`) — never here, where a refusal would skip the
+            // whole stored configuration (its valid siblings included) and
+            // fail open.
+            let path = match svc.path.as_deref() {
+                None | Some("") => "/".to_owned(),
+                Some(p) => p.to_owned(),
+            };
             let port = svc.port.unwrap_or(443);
             let port = u16::try_from(port).ok().filter(|p| *p > 0).ok_or_else(|| {
                 format!("clientConfig.service.port: Invalid value: {port}: port is not valid: must be between 1 and 65535, inclusive")
@@ -339,6 +374,14 @@ fn compile_common(
     {
         sel.validate()
             .map_err(|e| format!("selector: Invalid value: {e}"))?;
+    }
+    let mut rule_errs = ErrorList::new();
+    let rules_path = FieldPath::new("rules");
+    for (i, r) in c.rules.iter().enumerate() {
+        validate_rule_with_operations(r, &rules_path.index(i), &mut rule_errs);
+    }
+    if let Some(first) = rule_errs.iter().next() {
+        return Err(first.to_string());
     }
     Ok(CompiledWebhook {
         name: c.name.to_owned(),

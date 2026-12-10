@@ -10,6 +10,8 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use rk_api_meta::{Duration, Quantity, Time};
+
+use crate::semver::SemVer;
 use rk_dyndoc::{DynNode, ValueRef};
 
 use crate::cost::CostTracker;
@@ -24,9 +26,10 @@ use crate::schema::{CelListType, CelType, ListSchema, ObjectSchema};
 ///   `x-kubernetes-preserve-unknown-fields: true` alone).
 #[inline]
 pub(crate) fn is_visible_object_entry(obj: &ObjectSchema, k: &str, fv: ValueRef<'_>) -> bool {
-    if obj.field(k).is_some() {
-        !(obj.is_field_nullable(k) && matches!(fv.raw(), DynNode::Null))
-    } else if obj.is_embedded_resource() && ObjectSchema::embedded_resource_field(k).is_some() {
+    if let Some(ft) = obj.field(k) {
+        // Only an explicit JSON `null` can hide a declared property: test that first.
+        !(matches!(fv.raw(), DynNode::Null) && obj.is_declared_field_nullable(k, ft))
+    } else if obj.is_embedded_resource() && ObjectSchema::embedded_resource_field_ref(k).is_some() {
         true
     } else {
         obj.additional_properties().is_some()
@@ -62,6 +65,8 @@ pub enum CelTypeKind {
     Timestamp,
     /// `kubernetes.Quantity`
     Quantity,
+    /// `kubernetes.Semver`
+    Semver,
     /// `kubernetes.URL`
     Url,
     /// `kubernetes.IP`
@@ -92,6 +97,7 @@ impl CelTypeKind {
             Self::Duration => "google.protobuf.Duration",
             Self::Timestamp => "google.protobuf.Timestamp",
             Self::Quantity => "kubernetes.Quantity",
+            Self::Semver => "kubernetes.Semver",
             Self::Url => "kubernetes.URL",
             Self::Ip => "kubernetes.IP",
             Self::Cidr => "kubernetes.CIDR",
@@ -388,6 +394,7 @@ pub(crate) enum CelValue<'a> {
     Duration(Duration),
     Timestamp(Time),
     Quantity(Quantity),
+    Semver(Box<SemVer>),
     Url(Box<ParsedUrl>),
     Ip(IpAddr),
     Cidr(ParsedCidr),
@@ -461,6 +468,14 @@ impl<'a> CelValue<'a> {
                 match ty {
                     CelType::Timestamp => parse_openapi_timestamp(s).map(Self::Timestamp),
                     CelType::Duration => parse_openapi_duration(s).map(Self::Duration),
+                    CelType::Quantity => rk_api_meta::Quantity::parse(s)
+                        .map(Self::Quantity)
+                        .map_err(|_err| {
+                            err_cold(CelErrorKind::InvalidArgument, "invalid quantity")
+                        }),
+                    CelType::Semver => SemVer::parse(s)
+                        .map(|v| Self::Semver(Box::new(v)))
+                        .ok_or_else(|| err_cold(CelErrorKind::InvalidArgument, "invalid semver")),
                     CelType::Bytes { .. } => {
                         let start = scratch_bytes.len();
                         if let Err(e) = decode_base64_into(s, scratch_bytes) {
@@ -533,6 +548,7 @@ impl<'a> CelValue<'a> {
             Self::Duration(_) => CelTypeKind::Duration,
             Self::Timestamp(_) => CelTypeKind::Timestamp,
             Self::Quantity(_) => CelTypeKind::Quantity,
+            Self::Semver(_) => CelTypeKind::Semver,
             Self::Url(_) => CelTypeKind::Url,
             Self::Ip(_) => CelTypeKind::Ip,
             Self::Cidr(_) => CelTypeKind::Cidr,
@@ -607,6 +623,7 @@ impl<'a> CelValue<'a> {
             Self::Duration(d) => EvalValue::Duration(d),
             Self::Timestamp(t) => EvalValue::Timestamp(t),
             Self::Quantity(q) => EvalValue::Quantity(q),
+            Self::Semver(v) => EvalValue::Semver(v),
             Self::Url(u) => EvalValue::Url(u),
             Self::Ip(ip) => EvalValue::Ip(ip),
             Self::Cidr(c) => EvalValue::Cidr(c),
@@ -692,6 +709,8 @@ pub enum EvalValue {
     Timestamp(Time),
     /// Kubernetes `Quantity`
     Quantity(Quantity),
+    /// Kubernetes CEL `Semver`
+    Semver(Box<SemVer>),
     /// Parsed `URL`
     Url(Box<ParsedUrl>),
     /// Parsed `IP`
@@ -750,6 +769,7 @@ impl PartialEq for EvalValue {
             (Self::Duration(a), Self::Duration(b)) => a == b,
             (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
             (Self::Quantity(a), Self::Quantity(b)) => a == b,
+            (Self::Semver(a), Self::Semver(b)) => a == b,
             (Self::Url(a), Self::Url(b)) => a == b,
             (Self::Ip(a), Self::Ip(b)) => a == b,
             (Self::Cidr(a), Self::Cidr(b)) => a == b,
@@ -860,6 +880,7 @@ pub(crate) fn cel_eq_metered(
         (CelValue::Duration(x), CelValue::Duration(y)) => Ok(x == y),
         (CelValue::Timestamp(x), CelValue::Timestamp(y)) => Ok(x == y),
         (CelValue::Quantity(x), CelValue::Quantity(y)) => Ok(x == y),
+        (CelValue::Semver(x), CelValue::Semver(y)) => Ok(x == y),
         (CelValue::Url(x), CelValue::Url(y)) => Ok(x == y),
         (CelValue::Ip(x), CelValue::Ip(y)) => Ok(x == y),
         (CelValue::Cidr(x), CelValue::Cidr(y)) => Ok(x == y),
@@ -1621,6 +1642,7 @@ pub(crate) fn cel_cmp(
         (CelValue::Duration(x), CelValue::Duration(y)) => Some(x.cmp(y)),
         (CelValue::Timestamp(x), CelValue::Timestamp(y)) => Some(x.cmp(y)),
         (CelValue::Quantity(x), CelValue::Quantity(y)) => Some(x.cmp(y)),
+        (CelValue::Semver(x), CelValue::Semver(y)) => Some(x.precedence(y)),
         _ => None,
     };
     ord.ok_or_else(|| err_cold(CelErrorKind::TypeError, "values are not order-comparable"))

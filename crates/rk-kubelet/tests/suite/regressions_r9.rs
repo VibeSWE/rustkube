@@ -29,6 +29,7 @@ fn attachment(fx: &CniFixture, uid: &str) -> NetworkAttachment {
         name: "web".to_owned(),
         namespace: NS.to_owned(),
         netns: fx.dir.join("netns").join(uid),
+        ..NetworkAttachment::default()
     }
 }
 
@@ -583,6 +584,7 @@ async fn restart_sandbox_adoption_enforces_runtime_handler_provenance() {
             name: "adopt-legacy-unsup".to_owned(),
             namespace: NS.to_owned(),
             netns: std::path::PathBuf::from("/tmp/fake-netns"),
+            ..NetworkAttachment::default()
         })
         .await
         .expect("seed legacy net");

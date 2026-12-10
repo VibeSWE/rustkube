@@ -11,6 +11,13 @@ use crate::error::{CelError, CelErrorKind, err_cold};
 /// Sentinel representing an unbounded `maxLength` / `maxItems` / `maxProperties`.
 pub const UNBOUNDED: u64 = u64::MAX;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: [`ObjectSchema`] property-table searches (`field` and
+    /// `lookup_cel_field`) made on this thread.
+    pub(crate) static FIELD_LOOKUPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Kubernetes `x-kubernetes-list-type` metadata used by CEL type/cost analysis.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum CelListType {
@@ -43,6 +50,10 @@ pub enum CelStringFormat {
 const OBJ_FLAG_PRESERVE_UNKNOWN: u8 = 1 << 0;
 const OBJ_FLAG_EMBEDDED_RESOURCE: u8 = 1 << 1;
 const OBJ_FLAG_NULLABLE: u8 = 1 << 2;
+/// When set, indexing/selecting an absent key on this object returns an empty
+/// map `{}` instead of a missing-key error (Kubernetes DRA `device.attributes`
+/// / `device.capacity` domain lookup semantics).
+const OBJ_FLAG_DEFAULT_EMPTY_MAP: u8 = 1 << 3;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 struct ListMapKeys(Vec<String>);
@@ -191,14 +202,28 @@ impl ObjectSchema {
     /// Returns `true` if `name` is declared `nullable: true` (or its object schema is nullable).
     #[must_use]
     pub fn is_field_nullable(&self, name: &str) -> bool {
-        if self.meta.as_deref().is_some_and(|m| {
-            m.nullable_fields
-                .binary_search_by(|k| k.as_str().cmp(name))
-                .is_ok()
-        }) {
+        if self.is_listed_nullable(name) {
             return true;
         }
         matches!(self.field(name), Some(CelType::Object(o)) if o.is_nullable())
+    }
+
+    /// [`Self::is_field_nullable`] for a declared property whose type `ty` the caller already
+    /// resolved through [`Self::field`] / `lookup_cel_field` (property names are unique, so
+    /// that is the entry `field(name)` would find again): skips the repeated table search.
+    #[inline]
+    pub(crate) fn is_declared_field_nullable(&self, name: &str, ty: &CelType) -> bool {
+        self.is_listed_nullable(name) || matches!(ty, CelType::Object(o) if o.is_nullable())
+    }
+
+    /// `true` if `name` is in the sorted `nullable: true` property list.
+    #[inline]
+    fn is_listed_nullable(&self, name: &str) -> bool {
+        self.meta.as_deref().is_some_and(|m| {
+            m.nullable_fields
+                .binary_search_by(|k| k.as_str().cmp(name))
+                .is_ok()
+        })
     }
 
     /// Inserts or replaces a named property in sorted order.
@@ -246,6 +271,21 @@ impl ObjectSchema {
         self
     }
 
+    /// When enabled, looking up an absent key on this object returns an empty
+    /// map `{}` (Kubernetes DRA domain-map semantics for `device.attributes`
+    /// and `device.capacity`). As upstream, this applies to field selection,
+    /// indexing, optional selection and the `has(m.key)` presence test (which
+    /// is therefore always `true`); `key in m` still tests real membership.
+    #[must_use]
+    pub fn with_default_empty_map(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.flags |= OBJ_FLAG_DEFAULT_EMPTY_MAP;
+        } else {
+            self.flags &= !OBJ_FLAG_DEFAULT_EMPTY_MAP;
+        }
+        self
+    }
+
     /// Sets typed `additionalProperties`.
     #[must_use]
     pub fn with_additional_properties(mut self, val_ty: CelType) -> Self {
@@ -263,6 +303,8 @@ impl ObjectSchema {
     /// Looks up a declared property type by raw OpenAPI field name.
     #[must_use]
     pub fn field(&self, name: &str) -> Option<&CelType> {
+        #[cfg(test)]
+        FIELD_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
         let idx = self
             .fields
             .binary_search_by(|(k, _)| k.as_str().cmp(name))
@@ -275,6 +317,8 @@ impl ObjectSchema {
     /// `(raw_json_key, field_type)` with zero allocations on the common unescaped path.
     #[must_use]
     pub(crate) fn lookup_cel_field(&self, cel_name: &str) -> Option<(&str, &CelType)> {
+        #[cfg(test)]
+        FIELD_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
         if !cel_name.contains("__") {
             let idx = self
                 .fields
@@ -379,6 +423,12 @@ impl ObjectSchema {
         (self.flags & OBJ_FLAG_NULLABLE) != 0
     }
 
+    /// Returns `true` if absent keys default to an empty map `{}`.
+    #[must_use]
+    pub const fn is_default_empty_map(&self) -> bool {
+        (self.flags & OBJ_FLAG_DEFAULT_EMPTY_MAP) != 0
+    }
+
     /// Returns the `maxProperties` bound (`None` when unbounded).
     #[must_use]
     pub const fn max_properties(&self) -> Option<u64> {
@@ -422,6 +472,8 @@ pub enum CelType {
     Timestamp,
     /// Kubernetes `resource.Quantity` (`rk_api_meta::Quantity`).
     Quantity,
+    /// Kubernetes CEL `Semver` (`semver(s)`; DRA `DeviceAttribute.version`).
+    Semver,
     /// Kubernetes CEL `URL` object (`url(s)`).
     Url,
     /// Kubernetes CEL `IP` address (`ip(s)`).
@@ -613,6 +665,7 @@ impl CelType {
             Self::Duration => h.byte(8),
             Self::Timestamp => h.byte(9),
             Self::Quantity => h.byte(10),
+            Self::Semver => h.byte(30),
             Self::Url => h.byte(11),
             Self::Ip => h.byte(12),
             Self::Cidr => h.byte(13),
@@ -700,6 +753,7 @@ impl fmt::Display for CelType {
             Self::Duration => f.write_str("google.protobuf.Duration"),
             Self::Timestamp => f.write_str("google.protobuf.Timestamp"),
             Self::Quantity => f.write_str("kubernetes.Quantity"),
+            Self::Semver => f.write_str("kubernetes.Semver"),
             Self::Url => f.write_str("kubernetes.URL"),
             Self::Ip => f.write_str("kubernetes.IP"),
             Self::Cidr => f.write_str("kubernetes.CIDR"),

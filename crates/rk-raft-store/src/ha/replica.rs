@@ -14,6 +14,40 @@
 //! leader answers a retryable `503` (it can never commit), a proposal whose fate is
 //! unknown at timeout answers `504`.
 //!
+//! ## Write forwarding ([`HaConfig::forward_writes`])
+//! A non-leader hands a write to the leader of its current term over the peer
+//! transport ([`crate::ha::MsgBody::Forward`]) instead of answering `503`, once that
+//! leader acknowledged a capability probe (a leader that never answers — e.g. an older
+//! binary during a rolling upgrade — keeps the plain `503`). The leader stages it like
+//! any local proposal; the follower answers only once its own state machine applied the
+//! index the leader's answer covers. Fail-closed rules:
+//!
+//! * every forward is addressed to the leader of one term (the frame's term) and named
+//!   by `(origin, boot nonce, ctx)`. While it leads a term, a leader records every frame
+//!   of that term it accepts (per origin incarnation, never evicting an incarnation in
+//!   the term): each is staged at most once, a duplicate is dropped unanswered, and a
+//!   frame of a term this process does not hold the record of (another term, or a term
+//!   it led before a restart) is dropped unanswered — never staged, never refused;
+//! * the origin re-routes a write **only** on a refusal certificate
+//!   ([`fwd::Reply::Refused`]) for exactly the `(leader, term)` that attempt was sent
+//!   to, issued from that record (accepted, never staged — or staged and overwritten in
+//!   the log — and every later copy is dropped). Any other answer is definite, and a
+//!   lost, late or mismatched one is `504` (unknown outcome), never a retry;
+//! * a refusal parks the queue only for the `(leader, term)` it certifies, so a delayed
+//!   refusal never stalls writes to a later term of the same replica;
+//! * only voters forward and are served (never a learner or a removed member); a
+//!   forwarded write is never forwarded again;
+//! * held forwards (queued + in flight) are bounded in count and bytes
+//!   (`MAX_FWD_PENDING*`): a full budget is a retryable `503`; a queued write whose
+//!   client went away is dropped before it is ever sent
+//!   ([`Replica::cancel_queued_forward`]);
+//! * a forward whose leader lost leadership before answering is `504` after two
+//!   election timeouts (not the whole proposal timeout) unless that leader answers;
+//! * a write never sent (no leader, or one that refused it in the current term) is a
+//!   retryable `503` at timeout; the leader's own writes waiting out a leadership
+//!   transfer follow the new leader the same way, so a graceful stop
+//!   ([`HaConfig::forward_writes`] + [`TRANSFER_TO_BEST`]) drops no write.
+//!
 //! ## Reads and non-mutating outcomes
 //! `Read` requests and every outcome that *reads* tentative state (CAS `Conflict`,
 //! `NotFound`, no-op batch / compaction) are linearizable: they wait for a ReadIndex
@@ -87,7 +121,7 @@
 //! the periodic entry count). Neither ever suppresses an explicit
 //! [`Replica::request_snapshot`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -101,12 +135,13 @@ use rk_store_api::{
 use rk_wal::{BlockStore, ChainBreakPolicy, RecoveryReport};
 
 use crate::checkpoint::{CheckpointStore, is_ambiguous_publish};
-use crate::codec::EntryKind;
+use crate::codec::{BatchMutation, EntryKind};
 use crate::error::{ErrorKind, Result, codec_err, err, io_err};
 use crate::ha::conf::{ConfChange, Membership, NodeId};
+use crate::ha::fwd;
 use crate::ha::lineage;
 use crate::ha::log::{HaEntry, HaPayload};
-use crate::ha::msg::Message;
+use crate::ha::msg::{MAX_MESSAGE_BYTES, Message};
 use crate::ha::node::{
     DEFAULT_MAX_SNAPSHOT_BYTES, NodeConfig, NodeEvent, NodeState, PersistJob, RaftNode,
 };
@@ -116,23 +151,113 @@ use crate::ha::persist::{
 };
 use crate::ha::snapshot::{
     HaSnapMeta, RunOutcome, SnapshotBlob, SnapshotLimits, SnapshotRun, SnapshotTask,
-    carries_local_membership_flags, decode_snapshot, decode_snapshot_meta, encode_bounded,
-    load_snapshots, publish_blob, rewrite_local_meta, rewrite_min_replay_lsn, rewrite_wal_floor,
-    wire_blob,
+    carries_local_membership_flags, decode_snapshot, decode_snapshot_meta,
+    encode_bounded_with_ttls, publish_blob, rewrite_local_meta, rewrite_min_replay_lsn,
+    rewrite_wal_floor, scan_snapshots, wire_blob,
 };
 use crate::raft::{
     Applied, Tentative, apply_entry, kv_of, next_instance_id, plan_batch, put_entry,
 };
+use crate::ttl::{MAX_TTL_EXPIRE_BATCH, TtlIndex};
 use crate::{Proposal, ProposalOutcome, ProposalResult};
 
 /// `503` answered by a replica that is not the leader.
-pub const NOT_LEADER: StoreError = StoreError::Transient("not the raft leader");
+pub const NOT_LEADER: StoreError = StoreError::Transient(fwd::NOT_LEADER_MSG);
+
+/// [`Request::Transfer`] target meaning "the best caught-up reachable voter"
+/// ([`RaftNode::best_transfer_target`]): a graceful stop of the leader.
+pub const TRANSFER_TO_BEST: NodeId = 0;
+
+/// `503` of a forwarded write no leader accepted before the proposal timeout (never
+/// sent, so definitely not applied).
+const NO_LEADER_TIMEOUT: StoreError =
+    StoreError::Transient("no raft leader accepted the forwarded write (timeout)");
+/// Ticks a capability probe waits for its acknowledgement before the leader of that
+/// term is treated as not forwarding-capable (plain `503`).
+const FWD_PROBE_TICKS: u32 = 10;
+/// Ticks before a leader that never acknowledged a probe is probed again.
+const FWD_REPROBE_TICKS: u32 = 50;
+/// Request ids of forwarded writes a leader serves: disjoint from driver ids (which
+/// count up from 1 and never reach the top bit).
+const REMOTE_ID_BIT: ReqId = 1 << 63;
+/// Largest forwarded payload (leaves headroom for the frame header in one message).
+const MAX_FORWARD_BYTES: usize = MAX_MESSAGE_BYTES - 4096;
+
+/// Ceiling of the automatic entry limit ([`HaConfig::max_entry_bytes`] `0`): one
+/// [`rk_store_api::MAX_OBJECT_BYTES`] (1.5 MiB) object plus 512 KiB of Raft / MVCC / batch
+/// envelope, so no write the API accepts can reach the entry limit. Headroom below it:
+/// one `rk-wal` record (4 MiB frame cap) and one forwarded proposal or reply carrying the
+/// object twice (`prev` + `current`) within one transport message (8 MiB).
+pub const DEFAULT_MAX_ENTRY_BYTES: usize = 2 << 20;
+const _: () = assert!(DEFAULT_MAX_ENTRY_BYTES >= rk_store_api::MAX_OBJECT_BYTES + (256 << 10));
+const _: () = assert!(DEFAULT_MAX_ENTRY_BYTES + 4096 <= rk_wal::MAX_FRAME_BYTES);
+const _: () = assert!(2 * DEFAULT_MAX_ENTRY_BYTES <= MAX_FORWARD_BYTES);
+/// `413` of a write whose entry is over [`HaConfig::max_entry_bytes`] (never applied).
+const TOO_LARGE: StoreError = StoreError::EntityTooLarge;
+
+/// Largest log entry every `rk-wal` reader persists: one record in one legacy
+/// ([`rk_wal::LEGACY_MAX_FRAME_BYTES`]) frame. A longer entry is written into a WAL
+/// format-v3 segment, which a pre-v3 release can neither append nor open.
+pub const LEGACY_WAL_ENTRY_BYTES: usize = rk_wal::LEGACY_MAX_FRAME_BYTES
+    - rk_wal::frame::FRAME_HEADER_LEN
+    - rk_wal::frame::RECORD_PREFIX_LEN;
+/// `503` of a write whose entry is over [`LEGACY_WAL_ENTRY_BYTES`] while a configured
+/// member has not advertised WAL v3 ([`Replica::set_wal_v3_capable`]): replicating it
+/// would stop that member's replica (F-022). Never applied; retryable once every member
+/// runs a v3-capable release.
+const NEEDS_WAL_V3: StoreError = StoreError::Transient(fwd::NEEDS_WAL_V3_MSG);
+
+/// Forward `ctx`s remembered per origin incarnation (reordering tolerance; anything
+/// below the window is dropped as a possible duplicate).
+const SEEN_WINDOW: usize = 1024;
+/// Origin incarnations (boot nonces) a leader records per origin per led term. The
+/// record of a term never evicts one, so a frame of an incarnation that did not fit is
+/// refused (not re-routable) every time it arrives in that term.
+const MAX_ORIGIN_BOOTS: usize = 16;
+/// Forwarded writes an origin holds (queued + in flight) at once.
+const MAX_FWD_PENDING: usize = 4096;
+/// Encoded bytes of the forwarded writes an origin holds at once.
+const MAX_FWD_PENDING_BYTES: usize = 64 << 20;
+/// `503` of a write refused for the forwarding budget (never queued or sent).
+const FWD_BUDGET_FULL: StoreError = StoreError::Transient("raft write forwarding queue full");
+/// `503` of a queued forward whose client went away (never sent).
+const FWD_CANCELLED: StoreError = StoreError::Transient("forwarded write cancelled");
+
+const fn is_remote(id: ReqId) -> bool {
+    id & REMOTE_ID_BIT != 0
+}
+
+/// Whether a forwarded write's answer of `reply` encoded bytes may be retained (until
+/// the local apply it waits for) beside `held_bytes` other held bytes
+/// ([`MAX_FWD_PENDING_BYTES`]).
+const fn retained_reply_fits(held_bytes: usize, reply: usize) -> bool {
+    held_bytes.saturating_add(reply) <= MAX_FWD_PENDING_BYTES
+}
+
+/// Whether the forwarding budget admits one more held write of `len` encoded bytes
+/// beside `held` writes of `held_bytes` bytes ([`MAX_FWD_PENDING`],
+/// [`MAX_FWD_PENDING_BYTES`]).
+const fn fwd_budget_admits(held: usize, held_bytes: usize, len: usize) -> bool {
+    held < MAX_FWD_PENDING && held_bytes.saturating_add(len) <= MAX_FWD_PENDING_BYTES
+}
 
 /// Largest snapshot file [`Replica::open`] reads back, whatever
 /// [`HaConfig::max_snapshot_file_bytes`] says: the cap of earlier releases, so a snapshot
 /// published before the upgrade (up to 8 GiB) still recovers. New publications and
 /// transfers stay bounded by [`HaConfig::max_snapshot_file_bytes`].
 pub const MAX_RECOVERY_SNAPSHOT_BYTES: u64 = 8 << 30;
+
+/// F-098: what a replica opened on a seeded data dir (`restore --ha-seed`) must recover:
+/// an authoritative snapshot of the seeded lineage at or above the archived head. Its
+/// absence (empty media) or another lineage (a foreign copy) is refused before the WAL
+/// is opened, so a seeded voter never falls back to genesis or serves another history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeedFence {
+    /// The seeded lineage (`lineage::seeded`).
+    pub lineage: u64,
+    /// The archive's head revision.
+    pub min_rev: u64,
+}
 
 /// Replica configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,7 +270,10 @@ pub struct HaConfig {
     pub initial_voters: Vec<NodeId>,
     /// `rk-mvcc-cacher` configuration.
     pub mvcc: MvccConfig,
-    /// Largest encoded log entry accepted (must fit one `rk-wal` record).
+    /// Largest encoded log entry accepted (must fit one `rk-wal` record and a quarter of
+    /// the WAL ring). `0` (the default) is automatic: the largest the WAL geometry allows,
+    /// capped at [`DEFAULT_MAX_ENTRY_BYTES`] (2 MiB: a 1.5 MiB object + envelope), resolved
+    /// at [`Replica::open`]. A larger write answers `413` ([`StoreError::EntityTooLarge`]).
     pub max_entry_bytes: usize,
     /// Snapshot after this many applied entries (`0`: only on demand).
     pub checkpoint_every_entries: u64,
@@ -172,6 +300,17 @@ pub struct HaConfig {
     pub max_snapshot_raw_bytes: u64,
     /// `rk-wal` chain-break policy at open (HA: keep the valid prefix).
     pub chain_break: ChainBreakPolicy,
+    /// A non-leader forwards client writes to the leader of its term instead of
+    /// answering `503` (see the module docs). Serving forwarded writes as the leader is
+    /// always on; this only controls originating them.
+    pub forward_writes: bool,
+    /// Use design-C mark slots from the first watermark on (the explicit format
+    /// transition of `persist`'s module docs). Default `false`: the replica keeps the
+    /// pre-design-C `"HL"` sidecar until it commits its first WAL format-v3 record, so a
+    /// stopped voter can return in place to the pre-design-C release until then (F-050).
+    pub mark_slots_from_start: bool,
+    /// F-098: set for a seeded data dir (see [`SeedFence`]); `None` otherwise.
+    pub seed_fence: Option<SeedFence>,
 }
 
 impl HaConfig {
@@ -182,7 +321,7 @@ impl HaConfig {
             node: NodeConfig::new(cluster_id, id),
             initial_voters: voters.to_vec(),
             mvcc: MvccConfig::default(),
-            max_entry_bytes: 512 << 10,
+            max_entry_bytes: 0,
             checkpoint_every_entries: 16_384,
             log_retain_entries: 4096,
             retain_snapshots: 2,
@@ -192,6 +331,9 @@ impl HaConfig {
             max_snapshot_file_bytes: DEFAULT_MAX_SNAPSHOT_BYTES,
             max_snapshot_raw_bytes: 8 << 30,
             chain_break: ChainBreakPolicy::TruncateToPrefix,
+            forward_writes: false,
+            mark_slots_from_start: false,
+            seed_fence: None,
         }
     }
 
@@ -200,12 +342,27 @@ impl HaConfig {
             || self.node.election_ticks <= self.node.heartbeat_ticks
             || self.node.heartbeat_ticks == 0
             || self.retain_snapshots == 0
-            || self.max_entry_bytes < 64
+            || (self.max_entry_bytes != 0 && self.max_entry_bytes < 64)
             || self.proposal_timeout_ticks == 0
         {
             return Err(err(ErrorKind::InvalidConfig, "invalid HaConfig"));
         }
         Ok(self)
+    }
+
+    /// The entry limit this config takes on a WAL whose record limit and ring payload are
+    /// `(max_record, ring)`: the explicit [`Self::max_entry_bytes`], or for `0` (automatic)
+    /// the largest entry the WAL accepts (one record; a quarter of the ring minus one block,
+    /// see `validate_wal_limits`) capped at [`DEFAULT_MAX_ENTRY_BYTES`].
+    #[must_use]
+    pub fn effective_max_entry_bytes(&self, (max_record, ring): (u64, u64)) -> usize {
+        if self.max_entry_bytes != 0 {
+            return self.max_entry_bytes;
+        }
+        let fit = max_record.min((ring / 4).saturating_sub(4096));
+        usize::try_from(fit)
+            .unwrap_or(usize::MAX)
+            .min(DEFAULT_MAX_ENTRY_BYTES)
     }
 }
 
@@ -275,6 +432,20 @@ pub struct ReplicaStats {
     pub proposal_timeouts: u64,
     /// Snapshot tasks that failed (e.g. over the size limits: nothing published).
     pub snapshot_failures: u64,
+    /// Client writes this replica forwarded to a leader.
+    pub writes_forwarded: u64,
+    /// Forwarded writes this replica staged as the leader.
+    pub forwards_served: u64,
+    /// Forwarded writes re-routed on a refusal certificate.
+    pub forwards_rerouted: u64,
+    /// Forward frames this replica dropped as the leader (duplicates, or frames of a
+    /// term it holds no record of).
+    pub forwards_dropped: u64,
+    /// Writes refused for the forwarding budget or cancelled before being sent.
+    pub forwards_shed: u64,
+    /// Local linearizable read barriers that failed for lack of a confirmed leader
+    /// (no leader known, leadership lost, or the ReadIndex round failed / timed out).
+    pub read_barriers_failed: u64,
 }
 
 #[derive(Debug)]
@@ -320,6 +491,107 @@ struct Pending {
     term: u64,
     kind: PendingKind,
     age: u32,
+}
+
+/// A client write held for forwarding, encoded once ([`fwd::encode_proposal`]).
+#[derive(Debug)]
+struct FwdItem {
+    id: ReqId,
+    enc: Bytes,
+    age: u32,
+    /// Re-queued during this [`Replica::advance`] (re-routed after a refusal, or a
+    /// deposed leader's own write): not dispatched before the next one, so the driver
+    /// re-checks first whether its client is still there
+    /// ([`Replica::cancel_queued_forward`]).
+    parked: bool,
+}
+
+/// A write forwarded to `to` as the leader of `term`, waiting for its answer and then
+/// for the local apply of the index that answer covers.
+#[derive(Debug)]
+struct FwdWait {
+    item: FwdItem,
+    to: NodeId,
+    /// The term the attempt was addressed to (a refusal must certify exactly it).
+    term: u64,
+    answer: Option<(u64, ProposalOutcome)>,
+    /// Bytes charged to the forwarding budget: the encoded request until answered,
+    /// then the retained answer (its encoded size) until resolved.
+    charged: usize,
+}
+
+/// A forwarded write this leader serves under a remote-tagged id.
+#[derive(Clone, Copy, Debug)]
+struct RemoteReq {
+    from: NodeId,
+    ctx: u64,
+    boot: u64,
+    /// The term the frame was addressed to (and staged in).
+    term: u64,
+}
+
+/// Leader side: the forward `ctx`s accepted from one origin incarnation, as a sliding
+/// window — a duplicated delivery is never accepted twice, a reordered one still is
+/// (anything at or below `floor` is dropped: possibly accepted, evicted since).
+#[derive(Debug, Default)]
+struct SeenCtx {
+    floor: u64,
+    recent: BTreeSet<u64>,
+}
+
+impl SeenCtx {
+    fn accept(&mut self, ctx: u64) -> bool {
+        if ctx <= self.floor || !self.recent.insert(ctx) {
+            return false;
+        }
+        if self.recent.len() > SEEN_WINDOW {
+            if let Some(oldest) = self.recent.pop_first() {
+                self.floor = self.floor.max(oldest);
+            }
+        }
+        true
+    }
+}
+
+/// Leader side: every forward frame of `term` this process accepted while leading it,
+/// per origin and origin incarnation (see the module docs). Replaced only by the record
+/// of a higher term this process leads.
+#[derive(Debug)]
+struct LedTerm {
+    term: u64,
+    origins: BTreeMap<NodeId, BTreeMap<u64, SeenCtx>>,
+}
+
+/// What a leader's record says about one forward frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    /// First delivery: stage it (or refuse it with a certificate).
+    Fresh,
+    /// A duplicate, an evicted `ctx`, or a term without a record: drop unanswered.
+    Drop,
+    /// An origin incarnation over [`MAX_ORIGIN_BOOTS`]: refused, never re-routable.
+    OverLimit,
+}
+
+/// Forwarding capability of one `(leader, term)` (anything else is `Unknown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FwdCap {
+    Unknown,
+    Probing {
+        leader: NodeId,
+        term: u64,
+        ctx: u64,
+        age: u32,
+    },
+    Capable {
+        leader: NodeId,
+        term: u64,
+    },
+    Incapable {
+        leader: NodeId,
+        term: u64,
+        age: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -454,6 +726,26 @@ pub struct Replica {
     reads: BTreeMap<u64, ReadWait>,
     next_ctx: u64,
     transfers: Vec<(ReqId, NodeId, u32)>,
+    /// Writes to forward once a capable leader is known.
+    fwd_queue: VecDeque<FwdItem>,
+    /// Forwarded writes by forward `ctx`.
+    fwd_inflight: BTreeMap<u64, FwdWait>,
+    /// Last forward / probe `ctx` (strictly increasing for this boot nonce).
+    fwd_ctx: u64,
+    /// Forwarding capability of the current leader.
+    fwd_cap: FwdCap,
+    /// `(leader, term)` certified a refusal of a write sent to it in that term: nothing
+    /// more is sent to it until the leader or term changes (no ping-pong).
+    fwd_refused: Option<(NodeId, u64)>,
+    /// Encoded bytes of `fwd_queue` + `fwd_inflight` (bounded by
+    /// [`MAX_FWD_PENDING_BYTES`]).
+    fwd_held_bytes: usize,
+    /// Leader side: forwarded writes being served, by remote-tagged id.
+    remote: BTreeMap<ReqId, RemoteReq>,
+    /// Leader side: the record of the forward frames of the newest term this process
+    /// led.
+    led: Option<LedTerm>,
+    next_remote: u64,
     latest: Option<Arc<SnapshotBlob>>,
     retained: BTreeMap<u64, u64>,
     snap_in_flight: bool,
@@ -503,6 +795,15 @@ pub struct Replica {
     /// A peer needs a snapshot and no eligible send source exists.
     transfer_wanted: bool,
     poisoned: bool,
+    /// Why the replica stopped ([`Self::poison_with`]).
+    poison_reason: Option<String>,
+    /// Configured members (other than this replica) that have not advertised WAL v3 on
+    /// their current connection; non-empty refuses entries over [`LEGACY_WAL_ENTRY_BYTES`].
+    wal_v3_missing: Vec<NodeId>,
+    ttls: TtlIndex,
+    now_ms: u64,
+    clock_initialized: bool,
+    expiry_in_flight: Option<(u64, u64)>,
     stats: ReplicaStats,
     /// Process-unique instance id: the snapshot store is bound to it, every
     /// [`SnapshotTask`] carries it and [`Self::on_snapshot_done`] checks it.
@@ -529,9 +830,13 @@ struct Base {
     origin: BaseOrigin,
     membership: Membership,
     mvcc: MvccCacher,
+    ttls: TtlIndex,
     compacted_rev: Revision,
     blob: Option<Arc<SnapshotBlob>>,
     retained: BTreeMap<u64, u64>,
+    /// Genuinely corrupt (CRC/magic/structure) checkpoints skipped during `scan_snapshots`;
+    /// removed only once the WAL open, replay and config checks have all succeeded.
+    skipped: Vec<u64>,
     wal_floor: u64,
     published_upgrade_snapshot: bool,
     /// Persisted lineage (sidecar or authoritative snapshot), then the resolved one.
@@ -551,7 +856,7 @@ impl Replica {
     /// re-apply the committed prefix. Binds `ckpts` to the new replica instance.
     /// Returns the replica and its WAL writer.
     pub fn open<S: BlockStore>(
-        cfg: HaConfig,
+        mut cfg: HaConfig,
         mut wal_store: S,
         ckpts: &mut dyn CheckpointStore,
     ) -> Result<(Self, WalWriter<S>)> {
@@ -559,6 +864,7 @@ impl Replica {
         // rejection never removes a corrupt snapshot file (`restore_base`), runs
         // destructive WAL recovery or scrubs orphan segments.
         let limits = WalWriter::<S>::limits_for_geometry(wal_store.geometry())?;
+        cfg.max_entry_bytes = cfg.effective_max_entry_bytes(limits);
         Self::validate_wal_limits(&cfg, limits)?;
         let (cfg, mut base) = Self::restore_base(cfg, ckpts)?;
         let replay = ReplayBase {
@@ -573,6 +879,9 @@ impl Replica {
         let limits = (writer.max_record_len(), writer.ring_bytes());
         if let Some(floor) = Self::prepare_post_replay(&cfg, &mut base, &mut rec, limits, ckpts)? {
             writer.advance_floor(floor)?;
+        }
+        if cfg.mark_slots_from_start {
+            writer.enable_mark_slots();
         }
         writer.adopt_recovered_tip(&mut rec, ckpts)?;
         let base = Self::clamp_replay_floor(base, writer.wal().durable_index(), ckpts)?;
@@ -593,6 +902,13 @@ impl Replica {
     ) -> Result<Option<u64>> {
         let needs_upgrade_snapshot = Self::finalize_base(cfg, base, rec)?;
         Self::validate_wal_limits(cfg, limits)?;
+        ckpts
+            .sweep_tmp()
+            .map_err(|e| io_err("sweep stale .tmp", e))?;
+        for &bad in &base.skipped {
+            drop(ckpts.remove(bad));
+        }
+        base.skipped.clear();
         if needs_upgrade_snapshot {
             let floor = Self::publish_single_node_upgrade_snapshot(cfg, base, rec, ckpts)?;
             return Ok(Some(floor));
@@ -653,7 +969,7 @@ impl Replica {
         let sidecar = load_hard_state(ckpts)?;
         // Pre-upgrade snapshots (up to the legacy cap) always recover; only new
         // publications and transfers obey `max_snapshot_file_bytes`.
-        let loaded = load_snapshots(
+        let loaded = scan_snapshots(
             ckpts,
             cfg.node.cluster_id,
             cfg.max_snapshot_file_bytes.max(MAX_RECOVERY_SNAPSHOT_BYTES),
@@ -692,6 +1008,8 @@ impl Replica {
                         "checkpoint lacks authoritative membership",
                     ));
                 };
+                let mut ttls = TtlIndex::new();
+                ttls.restore_from_checkpoint(&ck, 0);
                 Base {
                     at: (meta.index, meta.term),
                     requires_reset: meta.requires_reset,
@@ -706,9 +1024,11 @@ impl Replica {
                         .map_err(|_bad| {
                             err(ErrorKind::CheckpointCorrupt, "snapshot refused by restore")
                         })?,
+                    ttls,
                     compacted_rev: ck.meta.compacted_rev,
                     blob,
                     retained: loaded.retained,
+                    skipped: loaded.skipped,
                     wal_floor,
                     published_upgrade_snapshot: false,
                     lineage_id,
@@ -736,15 +1056,45 @@ impl Replica {
                     membership: Membership::default(),
                     compacted_rev: mvcc.compacted_revision(),
                     mvcc,
+                    ttls: TtlIndex::new(),
                     blob: None,
                     retained: loaded.retained,
+                    skipped: loaded.skipped,
                     wal_floor,
                     published_upgrade_snapshot: false,
                     lineage_id: sidecar.lineage_id,
                 }
             }
         };
+        if let Some(fence) = cfg.seed_fence {
+            Self::check_seed_fence(fence, &base)?;
+        }
         Ok((cfg, base))
+    }
+
+    /// F-098: [`SeedFence`] against the recovered base (before the WAL is opened).
+    fn check_seed_fence(fence: SeedFence, base: &Base) -> Result<()> {
+        if !matches!(base.origin, BaseOrigin::Authoritative(_)) {
+            return Err(err(
+                ErrorKind::CheckpointCorrupt,
+                "seeded HA data dir holds no authoritative snapshot (incomplete copy or \
+                 empty media): refusing to start an empty history",
+            ));
+        }
+        if base.lineage_id != fence.lineage {
+            return Err(err(
+                ErrorKind::InvalidConfig,
+                "seeded HA data dir holds a snapshot of another lineage than its seed \
+                 record (a foreign copy)",
+            ));
+        }
+        if base.mvcc.current_revision().get() < fence.min_rev {
+            return Err(err(
+                ErrorKind::CheckpointCorrupt,
+                "seeded HA data dir's snapshot is older than the archived head",
+            ));
+        }
+        Ok(())
     }
 
     /// The lineage persisted by the newest authoritative snapshot and / or the sidecar.
@@ -842,6 +1192,12 @@ impl Replica {
     }
 
     fn validate_wal_limits(cfg: &HaConfig, (max_record, ring): (u64, u64)) -> Result<()> {
+        if cfg.max_entry_bytes < 64 {
+            return Err(err(
+                ErrorKind::InvalidConfig,
+                "WAL geometry too small for any log entry (max_entry_bytes < 64)",
+            ));
+        }
         let max_entry = u64::try_from(cfg.max_entry_bytes).unwrap_or(u64::MAX);
         if max_entry > max_record {
             return Err(err(
@@ -889,6 +1245,7 @@ impl Replica {
             match e.payload() {
                 Ok(HaPayload::Store(kind)) => match apply_entry(&base.mvcc, &kind, flags) {
                     Ok(Applied::Result(_)) => {
+                        base.ttls.apply_kind(&kind, 0);
                         if let EntryKind::Compact { compacted_rev } = kind {
                             base.compacted_rev = base.compacted_rev.max(compacted_rev);
                         }
@@ -942,11 +1299,13 @@ impl Replica {
             max_raw: cfg.max_snapshot_raw_bytes,
             max_file: cfg.max_snapshot_file_bytes.min(cfg.node.max_snapshot_bytes),
         };
-        let blob = Arc::new(encode_bounded(
+        let upgrade_ttls = base.ttls.snapshot_ttls();
+        let blob = Arc::new(encode_bounded_with_ttls(
             &meta,
             KvStore::current_revision(&base.mvcc),
             base.compacted_rev,
             &base.mvcc.snapshot(),
+            upgrade_ttls.as_deref(),
             cfg.zstd_level,
             snap_limits,
         )?);
@@ -1113,6 +1472,15 @@ impl Replica {
             reads: BTreeMap::new(),
             next_ctx: 0,
             transfers: Vec::new(),
+            fwd_queue: VecDeque::new(),
+            fwd_inflight: BTreeMap::new(),
+            fwd_ctx: 0,
+            fwd_cap: FwdCap::Unknown,
+            fwd_refused: None,
+            fwd_held_bytes: 0,
+            remote: BTreeMap::new(),
+            led: None,
+            next_remote: 0,
             latest: None,
             retained: base.retained,
             snap_in_flight: false,
@@ -1136,6 +1504,12 @@ impl Replica {
             explicit_snapshot: false,
             transfer_wanted: false,
             poisoned: false,
+            poison_reason: None,
+            wal_v3_missing: Vec::new(),
+            ttls: base.ttls,
+            now_ms: 0,
+            clock_initialized: false,
+            expiry_in_flight: None,
             stats,
             owner: base.owner,
             cfg,
@@ -1228,6 +1602,33 @@ impl Replica {
         self.poisoned
     }
 
+    /// Why the replica stopped (`None` while it runs).
+    #[must_use]
+    pub fn poison_reason(&self) -> Option<&str> {
+        self.poison_reason.as_deref()
+    }
+
+    /// Configured members that have not advertised WAL v3 (see
+    /// [`Self::set_wal_v3_capable`]); entries over [`LEGACY_WAL_ENTRY_BYTES`] are refused
+    /// while it is non-empty.
+    #[must_use]
+    pub fn wal_v3_missing(&self) -> &[NodeId] {
+        &self.wal_v3_missing
+    }
+
+    /// Records which configured members (voters and learners, this replica excluded)
+    /// `capable` reports as persisting WAL format-v3 segments (the transport's
+    /// per-connection advertisement, [`crate::ha::driver::RaftTransport::peer_wal_v3`]).
+    pub fn set_wal_v3_capable(&mut self, capable: impl Fn(NodeId) -> bool) {
+        let me = self.node.id();
+        self.wal_v3_missing.clear();
+        for id in self.node.membership().members() {
+            if id != me && !capable(id) {
+                self.wal_v3_missing.push(id);
+            }
+        }
+    }
+
     /// Counters.
     #[must_use]
     pub fn stats(&self) -> ReplicaStats {
@@ -1243,6 +1644,18 @@ impl Replica {
         &self.cfg
     }
 
+    /// [`ReplicaStats::read_barriers_failed`] without copying every counter.
+    #[must_use]
+    pub fn read_barriers_failed(&self) -> u64 {
+        self.stats.read_barriers_failed
+    }
+
+    /// Pops the oldest unreported role / term / leader transition of the consensus core
+    /// ([`RaftNode::pop_transition`]).
+    pub fn pop_transition(&mut self) -> Option<crate::ha::observe::RoleTransition> {
+        self.node.pop_transition()
+    }
+
     // ------------------------------------------------------------------ inputs
 
     /// Logical clock tick.
@@ -1253,6 +1666,7 @@ impl Replica {
         self.node.tick();
         self.snap_retry_wait = self.snap_retry_wait.saturating_sub(1);
         self.age_requests();
+        self.age_forwards();
     }
 
     /// One peer message.
@@ -1311,12 +1725,24 @@ impl Replica {
         }
     }
 
+    /// [`Self::poison`] recording why (reported by [`Self::poison_reason`]; the first
+    /// reason wins).
+    pub fn poison_with(&mut self, why: String) {
+        if !self.poisoned {
+            self.poison_reason = Some(why);
+        }
+        self.poison();
+    }
+
     /// A fatal persistence / state-machine failure: stop participating, fail closed.
     pub fn poison(&mut self) {
         if self.poisoned {
             return;
         }
         self.poisoned = true;
+        if self.poison_reason.is_none() {
+            self.poison_reason = Some("stopped after a fatal error".to_owned());
+        }
         self.mvcc.close_watches();
         for (_, p) in core::mem::take(&mut self.proposals) {
             self.responses
@@ -1461,15 +1887,8 @@ impl Replica {
         }
         match req {
             Request::Read => self.read_barrier(id, None, (0, 0)),
-            Request::Transfer(target) => match self.node.transfer_leader(target) {
-                Err(why) => self
-                    .responses
-                    .push((id, Response::Transfer(Err(StoreError::Transient(why))))),
-                Ok(()) if target == self.node.id() => {
-                    self.responses.push((id, Response::Transfer(Ok(target))));
-                }
-                Ok(()) => self.transfers.push((id, target, 0)),
-            },
+            Request::Transfer(target) => self.transfer(id, target),
+            Request::Propose(p) if !self.node.is_leader() => self.route_write(id, &p, 0, false),
             req @ (Request::Propose(_) | Request::Conf { .. }) => {
                 if !self.node.is_leader() {
                     self.respond_err(id, &req, NOT_LEADER);
@@ -1482,6 +1901,44 @@ impl Replica {
         }
     }
 
+    fn transfer(&mut self, id: ReqId, target: NodeId) {
+        let target = if target == TRANSFER_TO_BEST {
+            match self.node.best_transfer_target() {
+                Some(t) => t,
+                None => {
+                    let why = if self.node.is_leader() {
+                        "no reachable voter to hand leadership to"
+                    } else {
+                        "not the raft leader"
+                    };
+                    let resp = Response::Transfer(Err(StoreError::Transient(why)));
+                    self.responses.push((id, resp));
+                    return;
+                }
+            }
+        } else {
+            target
+        };
+        match self.node.transfer_leader(target) {
+            Err(why) => self
+                .responses
+                .push((id, Response::Transfer(Err(StoreError::Transient(why))))),
+            Ok(()) if target == self.node.id() => {
+                self.responses.push((id, Response::Transfer(Ok(target))));
+            }
+            Ok(()) => self.transfers.push((id, target, 0)),
+        }
+    }
+
+    /// Updates the monotonic clock sample used for TTL expiry (driven by [`crate::ha::HaDriver`]).
+    pub(crate) fn set_now_ms(&mut self, now_ms: u64) {
+        if !self.clock_initialized {
+            self.clock_initialized = true;
+            self.ttls.shift_deadlines(now_ms);
+        }
+        self.now_ms = self.now_ms.max(now_ms);
+    }
+
     /// Processes everything pending and returns the effects to carry out.
     pub fn advance(&mut self, ckpts: &mut dyn CheckpointStore) -> HaReady {
         if !self.poisoned {
@@ -1491,6 +1948,11 @@ impl Replica {
                 // since the newest, re-encode that one for transfer ([`Self::maybe_snapshot`]).
                 self.force_snapshot = true;
                 self.transfer_wanted = true;
+            }
+            // Writes re-queued by the previous advance were visible to the driver's
+            // abandonment check since: dispatchable now.
+            for item in &mut self.fwd_queue {
+                item.parked = false;
             }
             loop {
                 let events = self.node.take_events();
@@ -1504,14 +1966,20 @@ impl Replica {
                     break;
                 }
             }
+            self.pump_forwards();
             self.process_waiting();
+            self.maybe_expire_ttls();
             self.resolve_reads();
+            self.resolve_forwards();
         }
         let snapshot = if self.poisoned {
             None
         } else {
             self.maybe_snapshot(ckpts)
         };
+        if !self.poisoned {
+            self.answer_remote();
+        }
         let (messages, persist) = if self.poisoned {
             (Vec::new(), Vec::new())
         } else {
@@ -1554,6 +2022,18 @@ impl Replica {
             self.responses
                 .push((id, Response::Transfer(Err(e.clone()))));
         }
+        for item in core::mem::take(&mut self.fwd_queue) {
+            self.responses
+                .push((item.id, Response::Proposal(Err(e.clone()))));
+        }
+        // Sent: the leader may still commit them.
+        for (_, w) in core::mem::take(&mut self.fwd_inflight) {
+            self.responses.push((
+                w.item.id,
+                Response::Proposal(Err(StoreError::UncertainWrite)),
+            ));
+        }
+        self.fwd_held_bytes = 0;
     }
 
     fn leader_ready(&self) -> bool {
@@ -1621,7 +2101,7 @@ impl Replica {
             return;
         }
         if !self.node.is_leader() {
-            self.fail_waiting(&NOT_LEADER);
+            self.reroute_waiting();
             return;
         }
         if !self.leader_ready() {
@@ -1632,9 +2112,14 @@ impl Replica {
         }
     }
 
-    fn fail_waiting(&mut self, e: &StoreError) {
-        for (id, req, _) in core::mem::take(&mut self.waiting) {
-            self.respond_err(id, &req, e.clone());
+    /// Leadership is gone: writes queued for it follow the new leader
+    /// ([`Self::route_write`]); membership changes answer `503`.
+    fn reroute_waiting(&mut self) {
+        for (id, req, age) in core::mem::take(&mut self.waiting) {
+            match req {
+                Request::Propose(p) => self.route_write(id, &p, age, true),
+                other => self.respond_err(id, &other, NOT_LEADER),
+            }
         }
     }
 
@@ -1644,6 +2129,466 @@ impl Replica {
             Request::Conf { change, force } => self.propose_conf(id, change, force),
             other => self.respond_err(id, &other, StoreError::Transient("not a write")),
         }
+    }
+
+    // ------------------------------------------------------------------ forwarding
+
+    /// A write this replica cannot stage (not the leader): queued for the leader when
+    /// [`HaConfig::forward_writes`] allows it (this replica a voter, the write within
+    /// the forwarding budget), else `503`. A forwarded write is never forwarded again:
+    /// its origin re-routes it.
+    fn route_write(&mut self, id: ReqId, p: &Proposal, age: u32, parked: bool) {
+        if !self.cfg.forward_writes
+            || is_remote(id)
+            || !self.node.membership().is_voter(self.node.id())
+        {
+            self.responses
+                .push((id, Response::Proposal(Err(NOT_LEADER))));
+            return;
+        }
+        let mut buf = Vec::new();
+        if fwd::encode_proposal(p, &mut buf).is_err() || buf.len() > MAX_FORWARD_BYTES {
+            // Deterministic and never sent (definitely not applied): `413`, never `503`.
+            self.responses
+                .push((id, Response::Proposal(Err(TOO_LARGE))));
+            return;
+        }
+        if !fwd_budget_admits(self.fwd_held(), self.fwd_held_bytes, buf.len()) {
+            self.stats.forwards_shed += 1;
+            self.responses
+                .push((id, Response::Proposal(Err(FWD_BUDGET_FULL))));
+            return;
+        }
+        self.fwd_held_bytes += buf.len();
+        self.fwd_queue.push_back(FwdItem {
+            id,
+            enc: Bytes::from(buf),
+            age,
+            parked,
+        });
+    }
+
+    /// Forwarded writes held (queued + in flight).
+    fn fwd_held(&self) -> usize {
+        self.fwd_queue.len() + self.fwd_inflight.len()
+    }
+
+    /// Releases the budget an item held (its encoded bytes).
+    fn fwd_release(&mut self, enc: &Bytes) {
+        self.fwd_held_bytes = self.fwd_held_bytes.saturating_sub(enc.len());
+    }
+
+    /// Ids of the writes queued for forwarding and not sent yet (the driver cancels
+    /// the ones whose client went away, [`Self::cancel_queued_forward`]).
+    pub fn queued_forwards(&self) -> impl Iterator<Item = ReqId> + '_ {
+        self.fwd_queue.iter().map(|i| i.id)
+    }
+
+    /// Drops a queued forwarded write (its client went away) — one never sent, or one
+    /// re-queued after a refusal certificate (never staged): it is not dispatched, its
+    /// budget is released and it is answered `503`. `false` when `id` is not queued
+    /// (in flight, answered, or never forwarded). Re-queued writes stay parked until
+    /// the next [`Self::advance`], so the driver always gets to check first.
+    pub fn cancel_queued_forward(&mut self, id: ReqId) -> bool {
+        let Some(pos) = self.fwd_queue.iter().position(|i| i.id == id) else {
+            return false;
+        };
+        let Some(item) = self.fwd_queue.remove(pos) else {
+            return false;
+        };
+        self.fwd_release(&item.enc);
+        self.stats.forwards_shed += 1;
+        self.responses
+            .push((id, Response::Proposal(Err(FWD_CANCELLED))));
+        true
+    }
+
+    /// The capability known for `(leader, term)` (`Unknown` for any other pair).
+    fn cap(&self, leader: NodeId, term: u64) -> FwdCap {
+        match self.fwd_cap {
+            FwdCap::Probing {
+                leader: l, term: t, ..
+            }
+            | FwdCap::Capable { leader: l, term: t }
+            | FwdCap::Incapable {
+                leader: l, term: t, ..
+            } if l == leader && t == term => self.fwd_cap,
+            _ => FwdCap::Unknown,
+        }
+    }
+
+    /// Probes the current leader once per term (an empty `Forward`).
+    fn maybe_probe(&mut self) {
+        let (leader, term) = (self.node.leader(), self.node.term());
+        if !self.cfg.forward_writes
+            || self.node.is_leader()
+            || leader == 0
+            || leader == self.node.id()
+            || self.cap(leader, term) != FwdCap::Unknown
+        {
+            return;
+        }
+        self.fwd_ctx += 1;
+        let ctx = self.fwd_ctx;
+        let term = self.node.send_forward(leader, ctx, Bytes::new());
+        self.fwd_cap = FwdCap::Probing {
+            leader,
+            term,
+            ctx,
+            age: 0,
+        };
+    }
+
+    fn pump_forwards(&mut self) {
+        if self.fwd_queue.is_empty() {
+            return;
+        }
+        if self.node.is_leader() {
+            // Became the leader meanwhile: stage locally, in arrival order (never sent,
+            // so nothing else can stage them); parked ones on the next advance.
+            for item in self.take_dispatchable() {
+                self.fwd_release(&item.enc);
+                match fwd::decode_proposal(&item.enc) {
+                    Ok(p) => self
+                        .waiting
+                        .push_back((item.id, Request::Propose(p), item.age)),
+                    Err(_) => {
+                        let e = StoreError::Transient(fwd::GENERIC_TRANSIENT);
+                        self.responses.push((item.id, Response::Proposal(Err(e))));
+                    }
+                }
+            }
+            return;
+        }
+        let (leader, term) = (self.node.leader(), self.node.term());
+        if leader == 0 || leader == self.node.id() || self.fwd_refused == Some((leader, term)) {
+            return;
+        }
+        self.maybe_probe();
+        match self.cap(leader, term) {
+            FwdCap::Capable { .. } => {
+                for item in self.take_dispatchable() {
+                    self.send_forward_write(leader, item);
+                }
+            }
+            FwdCap::Incapable { .. } => {
+                for item in core::mem::take(&mut self.fwd_queue) {
+                    self.fwd_release(&item.enc);
+                    self.responses
+                        .push((item.id, Response::Proposal(Err(NOT_LEADER))));
+                }
+            }
+            FwdCap::Unknown | FwdCap::Probing { .. } => {}
+        }
+    }
+
+    /// Takes the queued writes that may be dispatched now (in order), leaving the
+    /// parked ones queued.
+    fn take_dispatchable(&mut self) -> Vec<FwdItem> {
+        let (ready, parked): (Vec<_>, Vec<_>) = core::mem::take(&mut self.fwd_queue)
+            .into_iter()
+            .partition(|i| !i.parked);
+        self.fwd_queue = parked.into();
+        ready
+    }
+
+    /// Sends a held write to `leader` as the leader of this replica's current term (the
+    /// frame's term, recorded: only a refusal certificate of exactly it re-routes).
+    fn send_forward_write(&mut self, leader: NodeId, item: FwdItem) {
+        self.fwd_ctx += 1;
+        let ctx = self.fwd_ctx;
+        let term = self.node.send_forward(leader, ctx, item.enc.clone());
+        self.stats.writes_forwarded += 1;
+        let charged = item.enc.len();
+        self.fwd_inflight.insert(
+            ctx,
+            FwdWait {
+                item,
+                to: leader,
+                term,
+                answer: None,
+                charged,
+            },
+        );
+    }
+
+    /// Origin side: the leader answered `ctx` (an answer to nothing outstanding, or
+    /// from another replica than the one the attempt went to, is ignored).
+    fn forward_answered(&mut self, from: NodeId, ctx: u64, index: u64, data: &[u8]) {
+        if let FwdCap::Probing {
+            leader,
+            term,
+            ctx: probe,
+            ..
+        } = self.fwd_cap
+        {
+            if probe == ctx && leader == from && data.is_empty() {
+                self.fwd_cap = FwdCap::Capable { leader, term };
+                return;
+            }
+        }
+        let Some(w) = self.fwd_inflight.get(&ctx) else {
+            self.stats.forwards_dropped += 1;
+            return;
+        };
+        if w.to != from || w.answer.is_some() {
+            self.stats.forwards_dropped += 1;
+            return;
+        }
+        let sent_term = w.term;
+        let outcome = match fwd::decode_reply(data) {
+            Ok(fwd::Reply::Refused { term }) if term == sent_term => {
+                // Certified by the leader of exactly the term this attempt addressed:
+                // never staged, and every later copy of the frame is dropped there.
+                // Hand it to the current leader, never back to that `(leader, term)`.
+                self.fwd_refused = Some((from, sent_term));
+                if let Some(w) = self.fwd_inflight.remove(&ctx) {
+                    self.stats.forwards_rerouted += 1;
+                    // Still charged its encoded bytes (`charged == enc.len()`).
+                    let mut item = w.item;
+                    item.parked = true;
+                    self.fwd_queue.push_back(item);
+                }
+                return;
+            }
+            Ok(fwd::Reply::Outcome(o)) => match o {
+                // Never a re-route proof as plain text, and no longer a definite
+                // "not applied" either: the outcome is unknown.
+                Err(ref e) if fwd::is_refusal(e) => Err(StoreError::UncertainWrite),
+                o => o,
+            },
+            // A certificate of another term, or an undecodable answer, says nothing
+            // about this attempt: unknown outcome.
+            Ok(fwd::Reply::Refused { .. }) | Err(_) => Err(StoreError::UncertainWrite),
+        };
+        // The request bytes are no longer needed; the retained answer is charged instead
+        // until the waiter resolves — only within the budget.
+        let charged = self.fwd_inflight.get(&ctx).map_or(0, |w| w.charged);
+        let without = self.fwd_held_bytes.saturating_sub(charged);
+        if !retained_reply_fits(without, data.len()) {
+            // Retaining it would exceed the budget: release the request, keep nothing,
+            // and answer unknown (`504`) — never a retry.
+            if let Some(w) = self.fwd_inflight.remove(&ctx) {
+                self.fwd_held_bytes = without;
+                self.stats.forwards_shed += 1;
+                self.responses.push((
+                    w.item.id,
+                    Response::Proposal(Err(StoreError::UncertainWrite)),
+                ));
+            }
+            return;
+        }
+        if let Some(w) = self.fwd_inflight.get_mut(&ctx) {
+            drop(core::mem::take(&mut w.item.enc));
+            w.charged = data.len();
+            w.answer = Some((index, outcome));
+            self.fwd_held_bytes = without.saturating_add(data.len());
+        }
+    }
+
+    /// Origin side: answers every forwarded write whose covering index is applied here.
+    fn resolve_forwards(&mut self) {
+        let applied = self.applied;
+        let done: Vec<u64> = self
+            .fwd_inflight
+            .iter()
+            .filter(|(_, w)| w.answer.as_ref().is_some_and(|(i, _)| *i <= applied))
+            .map(|(&c, _)| c)
+            .collect();
+        for ctx in done {
+            if let Some(w) = self.fwd_inflight.remove(&ctx) {
+                self.fwd_held_bytes = self.fwd_held_bytes.saturating_sub(w.charged);
+                if let Some((_, o)) = w.answer {
+                    self.responses.push((w.item.id, Response::Proposal(o)));
+                }
+            }
+        }
+    }
+
+    /// Leader side: what the record of led terms says about a frame of `term`, creating
+    /// the record of `term` when this replica leads it (see the module docs).
+    fn admit_forward(&mut self, from: NodeId, term: u64, (ctx, boot): (u64, u64)) -> Admit {
+        if self.node.is_leader()
+            && self.node.term() == term
+            && self.led.as_ref().is_none_or(|l| l.term < term)
+        {
+            self.led = Some(LedTerm {
+                term,
+                origins: BTreeMap::new(),
+            });
+        }
+        let Some(led) = self.led.as_mut().filter(|l| l.term == term) else {
+            // Not a term this process holds the record of: never staged, never refused.
+            return Admit::Drop;
+        };
+        let boots = led.origins.entry(from).or_default();
+        if !boots.contains_key(&boot) && boots.len() >= MAX_ORIGIN_BOOTS {
+            return Admit::OverLimit;
+        }
+        if boots.entry(boot).or_default().accept(ctx) {
+            Admit::Fresh
+        } else {
+            Admit::Drop
+        }
+    }
+
+    /// Leader side: stages a member's forwarded write under a remote-tagged id (or
+    /// acknowledges a capability probe). Each `(origin, boot, ctx)` of a led term is
+    /// staged at most once; a frame accepted while no longer leading its term is
+    /// refused with a certificate.
+    fn serve_forward(&mut self, from: NodeId, term: u64, (ctx, boot): (u64, u64), data: &[u8]) {
+        match self.admit_forward(from, term, (ctx, boot)) {
+            Admit::Drop => {
+                self.stats.forwards_dropped += 1;
+                return;
+            }
+            Admit::OverLimit => {
+                if !data.is_empty() {
+                    let e = Err(StoreError::Transient(fwd::ORIGIN_LIMIT_MSG));
+                    let reply = fwd::encode_reply(&e, MAX_FORWARD_BYTES);
+                    self.node.send_forward_resp(from, (ctx, boot), 0, reply);
+                }
+                return;
+            }
+            Admit::Fresh => {}
+        }
+        let leading = self.node.is_leader() && self.node.term() == term;
+        if data.is_empty() {
+            if leading {
+                self.node
+                    .send_forward_resp(from, (ctx, boot), 0, Bytes::new());
+            }
+            return;
+        }
+        if !leading {
+            self.node
+                .send_forward_resp(from, (ctx, boot), 0, fwd::refused_reply(term));
+            return;
+        }
+        self.next_remote += 1;
+        let id = REMOTE_ID_BIT | self.next_remote;
+        self.remote.insert(
+            id,
+            RemoteReq {
+                from,
+                ctx,
+                boot,
+                term,
+            },
+        );
+        match fwd::decode_proposal(data) {
+            Ok(p) => {
+                self.stats.forwards_served += 1;
+                self.submit(id, Request::Propose(p));
+            }
+            Err(_malformed) => {
+                let e = StoreError::Transient(fwd::MALFORMED);
+                self.responses.push((id, Response::Proposal(Err(e))));
+            }
+        }
+    }
+
+    /// Leader side: turns every answer to a forwarded write into its `ForwardResp`
+    /// (covering the current applied index); local answers stay for the driver. A
+    /// "not the leader" (never staged) or "overwritten by another term" (never
+    /// committed) answer becomes the refusal certificate of the frame's term.
+    fn answer_remote(&mut self) {
+        if self.remote.is_empty() {
+            return;
+        }
+        let applied = self.applied;
+        let mut local = Vec::with_capacity(self.responses.len());
+        for (id, resp) in core::mem::take(&mut self.responses) {
+            let Some(r) = self.remote.remove(&id) else {
+                local.push((id, resp));
+                continue;
+            };
+            let outcome = match resp {
+                Response::Proposal(o) => o,
+                _ => Err(StoreError::Transient(fwd::GENERIC_TRANSIENT)),
+            };
+            let data = match outcome {
+                Err(ref e) if fwd::is_refusal(e) => fwd::refused_reply(r.term),
+                ref o => fwd::encode_reply(o, MAX_FORWARD_BYTES),
+            };
+            self.node
+                .send_forward_resp(r.from, (r.ctx, r.boot), applied, data);
+        }
+        self.responses = local;
+    }
+
+    /// The leader a forward went to is no longer the leader: a deposed but live one
+    /// still answers promptly (often a refusal certificate), but a forward to a crashed
+    /// one turns into `504` after two election timeouts instead of the whole proposal
+    /// timeout.
+    fn expedite_orphaned_forwards(&mut self, leader: NodeId) {
+        let grace = self.cfg.node.election_ticks.saturating_mul(2);
+        let floor = self.cfg.proposal_timeout_ticks.saturating_sub(grace);
+        for w in self.fwd_inflight.values_mut() {
+            if w.to != leader && w.answer.is_none() {
+                w.item.age = w.item.age.max(floor);
+            }
+        }
+    }
+
+    fn age_forwards(&mut self) {
+        let limit = self.cfg.proposal_timeout_ticks;
+        let mut keep = VecDeque::new();
+        for mut item in core::mem::take(&mut self.fwd_queue) {
+            if item.age + 1 >= limit {
+                self.fwd_release(&item.enc);
+                self.responses
+                    .push((item.id, Response::Proposal(Err(NO_LEADER_TIMEOUT))));
+            } else {
+                item.age += 1;
+                keep.push_back(item);
+            }
+        }
+        self.fwd_queue = keep;
+        let mut expired = Vec::new();
+        for (&ctx, w) in &mut self.fwd_inflight {
+            w.item.age += 1;
+            if w.item.age >= limit {
+                expired.push(ctx);
+            }
+        }
+        for ctx in expired {
+            if let Some(w) = self.fwd_inflight.remove(&ctx) {
+                self.fwd_held_bytes = self.fwd_held_bytes.saturating_sub(w.charged);
+                self.stats.proposal_timeouts += 1;
+                self.responses.push((
+                    w.item.id,
+                    Response::Proposal(Err(StoreError::UncertainWrite)),
+                ));
+            }
+        }
+        self.fwd_cap = match self.fwd_cap {
+            FwdCap::Probing {
+                leader, term, age, ..
+            } if age + 1 >= FWD_PROBE_TICKS => FwdCap::Incapable {
+                leader,
+                term,
+                age: 0,
+            },
+            FwdCap::Probing {
+                leader,
+                term,
+                ctx,
+                age,
+            } => FwdCap::Probing {
+                leader,
+                term,
+                ctx,
+                age: age + 1,
+            },
+            FwdCap::Incapable { age, .. } if age + 1 >= FWD_REPROBE_TICKS => FwdCap::Unknown,
+            FwdCap::Incapable { leader, term, age } => FwdCap::Incapable {
+                leader,
+                term,
+                age: age + 1,
+            },
+            c @ (FwdCap::Unknown | FwdCap::Capable { .. }) => c,
+        };
     }
 
     // ------------------------------------------------------------------ events
@@ -1656,19 +2601,25 @@ impl Replica {
                 }
             }
             NodeEvent::ReadFailed { ctx } => {
+                if self.reads.contains_key(&ctx) {
+                    self.stats.read_barriers_failed += 1;
+                }
                 self.fail_read(
                     ctx,
                     "linearizable read barrier failed (no confirmed leader)",
                 );
             }
             NodeEvent::LeaderChanged { leader, .. } => {
+                self.expedite_orphaned_forwards(leader);
                 if leader != self.node.id() {
                     self.tent = None;
+                    self.expiry_in_flight = None;
                     // Events are drained late: a stale "leader unknown" event (e.g. the boot
                     // campaign of a sole voter, leader before `open` returned) never fails
                     // writes queued to the leader this replica is now.
                     if !self.node.is_leader() {
-                        self.fail_waiting(&NOT_LEADER);
+                        self.reroute_waiting();
+                        self.maybe_probe();
                     }
                 }
                 let (done, rest): (Vec<_>, Vec<_>) = core::mem::take(&mut self.transfers)
@@ -1687,6 +2638,19 @@ impl Replica {
             NodeEvent::SnapshotReceived { index, term, data } => {
                 self.install(index, term, &data, ckpts);
             }
+            NodeEvent::Forwarded {
+                from,
+                term,
+                ctx,
+                boot,
+                data,
+            } => self.serve_forward(from, term, (ctx, boot), &data),
+            NodeEvent::ForwardAnswered {
+                from,
+                ctx,
+                index,
+                data,
+            } => self.forward_answered(from, ctx, index, &data),
         }
     }
 
@@ -1726,6 +2690,7 @@ impl Replica {
                     };
                     match apply_entry(&self.mvcc, &kind, flags) {
                         Ok(Applied::Result(r)) => {
+                            self.ttls.apply_kind(&kind, self.now_ms);
                             if let EntryKind::Compact { compacted_rev } = kind {
                                 self.compacted_rev = self.compacted_rev.max(compacted_rev);
                             }
@@ -1752,6 +2717,12 @@ impl Replica {
                 }
             };
             self.applied = index;
+            if self
+                .expiry_in_flight
+                .is_some_and(|(idx, term)| index >= idx || e.term != term)
+            {
+                self.expiry_in_flight = None;
+            }
             self.node.set_applied(index);
             self.since_snapshot += 1;
             self.stats.applied_entries += 1;
@@ -1771,7 +2742,7 @@ impl Replica {
             let resp = if p.term == term {
                 result.unwrap_or(Response::Proposal(Err(StoreError::UncertainWrite)))
             } else {
-                let e = StoreError::Transient("leadership changed; the proposal was not committed");
+                let e = StoreError::Transient(fwd::LEADERSHIP_CHANGED_MSG);
                 match p.kind {
                     PendingKind::Write(..) => Response::Proposal(Err(e)),
                     PendingKind::Conf => Response::Conf(Err(e)),
@@ -1915,6 +2886,95 @@ impl Replica {
         self.tent = Some(tent);
     }
 
+    /// Leader-driven, bounded, replicated TTL expiry sweep.
+    ///
+    /// Only the confirmed Raft leader proposes expiry deletions (at most
+    /// [`MAX_TTL_EXPIRE_BATCH`] keys per Raft entry, and at most one expiry
+    /// batch in flight at a time); followers never sweep and only apply the
+    /// replicated delete entries so state machines never diverge.
+    fn maybe_expire_ttls(&mut self) {
+        if !self.leader_ready() {
+            return;
+        }
+        if let Some((idx, term)) = self.expiry_in_flight {
+            if term == self.node.term() && self.applied < idx {
+                return;
+            }
+            self.expiry_in_flight = None;
+        }
+        if !self.ttls.has_due(self.now_ms) {
+            return;
+        }
+        let due = self.ttls.collect_due(self.now_ms, MAX_TTL_EXPIRE_BATCH);
+        if due.is_empty() {
+            return;
+        }
+        let mut tent = self.take_tent();
+        // Expiry batches stay small (<= 256 KiB of keys) whatever the entry limit.
+        let max_bytes = (self.cfg.max_entry_bytes / 2).clamp(1024, 256 << 10);
+        let mut keys = Vec::with_capacity(due.len());
+        let mut approx_bytes = 64usize;
+        for (key, mod_rev) in due {
+            let live = tent
+                .t
+                .get(key.as_ref())
+                .is_some_and(|e| e.mod_rev == mod_rev);
+            if !live {
+                continue;
+            }
+            let cost = key.len().saturating_add(16);
+            if !keys.is_empty() && approx_bytes.saturating_add(cost) > max_bytes {
+                break;
+            }
+            approx_bytes = approx_bytes.saturating_add(cost);
+            keys.push(key);
+        }
+        if keys.is_empty() {
+            self.tent = Some(tent);
+            return;
+        }
+        let Some(rev) = tent.t.next_rev() else {
+            self.tent = Some(tent);
+            return;
+        };
+        let kind = if keys.len() == 1 {
+            let Some(key) = keys.first().cloned() else {
+                self.tent = Some(tent);
+                return;
+            };
+            EntryKind::Delete {
+                key,
+                mod_rev: Revision(rev),
+            }
+        } else {
+            EntryKind::Batch {
+                rev: Revision(rev),
+                ops: keys
+                    .iter()
+                    .map(|k| BatchMutation::Delete { key: k.clone() })
+                    .collect(),
+            }
+        };
+        let (term, index) = self.node.next_entry_pos();
+        let Ok(entry) = HaEntry::store(term, index, kind) else {
+            self.tent = Some(tent);
+            return;
+        };
+        if entry.len() > self.cfg.max_entry_bytes || self.node.append(entry).is_err() {
+            self.tent = Some(tent);
+            return;
+        }
+        tent.t.rev = rev;
+        tent.last_index = index;
+        for k in &keys {
+            tent.key_index.insert(k.clone(), index);
+            tent.t.overlay.insert(k.clone(), None);
+        }
+        tent.by_index.push_back((index, keys));
+        self.expiry_in_flight = Some((index, term));
+        self.tent = Some(tent);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn append_write(
         &mut self,
@@ -1927,15 +2987,19 @@ impl Replica {
         (flags, checks): (TxnReturnFlags, CheckSlots),
     ) {
         let (term, index) = self.node.next_entry_pos();
-        let too_large = StoreError::Transient("entry exceeds the WAL record limit");
         let entry = match HaEntry::store(term, index, kind) {
             Ok(e) if e.len() <= self.cfg.max_entry_bytes => e,
             _ => {
                 self.responses
-                    .push((id, Response::Proposal(Err(too_large))));
+                    .push((id, Response::Proposal(Err(TOO_LARGE))));
                 return;
             }
         };
+        if entry.len() > LEGACY_WAL_ENTRY_BYTES && !self.wal_v3_missing.is_empty() {
+            self.responses
+                .push((id, Response::Proposal(Err(NEEDS_WAL_V3))));
+            return;
+        }
         if let Err(why) = self.node.append(entry) {
             self.responses
                 .push((id, Response::Proposal(Err(StoreError::Transient(why)))));
@@ -2145,6 +3209,7 @@ impl Replica {
             current_rev: KvStore::current_revision(&self.mvcc),
             compacted_rev: self.compacted_rev,
             snapshot: self.mvcc.snapshot(),
+            ttls: self.ttls.snapshot_ttls(),
             level: self.cfg.zstd_level,
             keep,
             gate: Arc::clone(&self.gate),
@@ -2244,6 +3309,7 @@ impl Replica {
             current_rev: KvStore::current_revision(&self.mvcc),
             compacted_rev: self.compacted_rev,
             snapshot: self.mvcc.snapshot(),
+            ttls: self.ttls.snapshot_ttls(),
             level: self.cfg.zstd_level,
             keep: Vec::new(),
             gate: Arc::clone(&self.gate),
@@ -2288,11 +3354,13 @@ impl Replica {
             authoritative_membership: true,
             lineage_id: self.node.lineage_id(),
         };
-        let built = encode_bounded(
+        let snap_ttls = self.ttls.snapshot_ttls();
+        let built = encode_bounded_with_ttls(
             &meta,
             KvStore::current_revision(&self.mvcc),
             self.compacted_rev,
             &self.mvcc.snapshot(),
+            snap_ttls.as_deref(),
             self.cfg.zstd_level,
             self.snapshot_limits(),
         );
@@ -2365,6 +3433,8 @@ impl Replica {
             self.node.reject_snapshot();
             return;
         };
+        let mut restored_ttls = TtlIndex::new();
+        restored_ttls.restore_from_checkpoint(&ck, self.now_ms);
         let Ok(mvcc) = MvccCacher::builder()
             .config(self.cfg.mvcc)
             .restore(ck.meta.current_rev, ck.entries)
@@ -2425,6 +3495,8 @@ impl Replica {
             }
         }
         self.publish_replacement(mvcc);
+        self.ttls = restored_ttls;
+        self.expiry_in_flight = None;
         self.applied = index;
         self.compacted_rev = ck.meta.compacted_rev;
         self.tent = None;
@@ -2782,5 +3854,260 @@ mod snapshot_swap_tests {
         // New watches attach to the replacement.
         let fresh = r.mvcc().subscribe(b"/s/", Revision(s)).unwrap();
         assert!(!fresh.is_closed());
+    }
+}
+
+#[cfg(test)]
+mod forward_budget_tests {
+    //! The origin's forwarding budget and the cancellation of never-sent forwards
+    //! (Astra R1 P1 of `three-node-ha`).
+    #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+
+    use rk_wal::{Geometry, MemStore};
+
+    use super::*;
+    use crate::checkpoint::MemCheckpointStore;
+
+    fn follower(id: NodeId) -> (Replica, MemCheckpointStore) {
+        let mut cfg = HaConfig::new(0x5_4a91, id, &[1, 2, 3]);
+        cfg.node.boot_nonce = 7;
+        cfg.forward_writes = true;
+        // A 64 KiB WAL segment admits entries up to 8 KiB (`Replica::open` refuses
+        // the 512 KiB default).
+        cfg.max_entry_bytes = 8 << 10;
+        let wal = MemStore::new(Geometry {
+            segment_len: 64 << 10,
+            slots: 4,
+        })
+        .unwrap();
+        let mut ck = MemCheckpointStore::default();
+        let (r, _w) = Replica::open(cfg, wal, &mut ck).unwrap();
+        (r, ck)
+    }
+
+    fn put(i: usize) -> Request {
+        Request::Propose(Proposal::Txn(TxnRequest::put(format!("/b/{i}"), "v")))
+    }
+
+    fn answers(r: &mut Replica, ck: &mut MemCheckpointStore) -> Vec<(ReqId, Response)> {
+        r.advance(ck).responses
+    }
+
+    #[test]
+    fn budget_bounds_count_and_bytes() {
+        assert!(fwd_budget_admits(0, 0, MAX_FWD_PENDING_BYTES));
+        assert!(!fwd_budget_admits(0, 1, MAX_FWD_PENDING_BYTES));
+        assert!(!fwd_budget_admits(MAX_FWD_PENDING, 0, 1));
+        assert!(fwd_budget_admits(MAX_FWD_PENDING - 1, 0, 1));
+        assert!(!fwd_budget_admits(0, usize::MAX, 1));
+    }
+
+    #[test]
+    fn writes_beyond_the_count_budget_are_refused_retryably() {
+        let (mut r, mut ck) = follower(2);
+        for i in 0..MAX_FWD_PENDING {
+            r.submit(i as ReqId + 1, put(i));
+        }
+        assert_eq!(r.queued_forwards().count(), MAX_FWD_PENDING);
+        let held = r.fwd_held_bytes;
+        assert!(held > 0);
+        r.submit(9_999_999, put(0));
+        let out = answers(&mut r, &mut ck);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(
+            out.first().map(|(id, resp)| (*id, resp.clone())),
+            Some((9_999_999, Response::Proposal(Err(FWD_BUDGET_FULL))))
+        );
+        assert_eq!(r.fwd_held_bytes, held);
+        assert_eq!(r.stats().forwards_shed, 1);
+    }
+
+    #[test]
+    fn writes_beyond_the_byte_budget_are_refused_retryably() {
+        let (mut r, mut ck) = follower(2);
+        r.submit(1, put(1));
+        let one = r.fwd_held_bytes;
+        // Simulate held bytes right below the cap: the next write does not fit.
+        r.fwd_held_bytes = MAX_FWD_PENDING_BYTES - one + 1;
+        r.submit(2, put(2));
+        let out = answers(&mut r, &mut ck);
+        assert!(
+            out.iter()
+                .any(|(id, resp)| *id == 2 && *resp == Response::Proposal(Err(FWD_BUDGET_FULL))),
+            "{out:?}"
+        );
+        assert_eq!(r.queued_forwards().collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn cancelling_a_queued_forward_never_sends_it_and_frees_its_budget() {
+        let (mut r, mut ck) = follower(3);
+        r.submit(1, put(1));
+        r.submit(2, put(2));
+        let both = r.fwd_held_bytes;
+        assert!(r.cancel_queued_forward(1));
+        assert!(!r.cancel_queued_forward(1), "cancelled once");
+        assert!(!r.cancel_queued_forward(42), "never queued");
+        assert_eq!(r.queued_forwards().collect::<Vec<_>>(), vec![2]);
+        assert!(r.fwd_held_bytes < both && r.fwd_held_bytes > 0);
+        let out = answers(&mut r, &mut ck);
+        assert!(
+            out.iter()
+                .any(|(id, resp)| *id == 1 && *resp == Response::Proposal(Err(FWD_CANCELLED))),
+            "{out:?}"
+        );
+        assert!(out.iter().all(|(id, _)| *id != 2));
+        assert!(r.cancel_queued_forward(2));
+        assert_eq!(r.fwd_held_bytes, 0);
+    }
+
+    #[test]
+    fn a_requeued_write_waits_one_advance_for_the_abandonment_check() {
+        let (mut r, mut ck) = follower(2);
+        r.submit(1, put(1));
+        r.fwd_queue.front_mut().unwrap().parked = true;
+        let held = r.fwd_held_bytes;
+        // Parked: nothing dispatches it in this advance (`take_dispatchable`).
+        assert!(r.take_dispatchable().is_empty());
+        assert_eq!(r.queued_forwards().collect::<Vec<_>>(), vec![1]);
+        // The driver sees it queued and cancels it before it is ever dispatched.
+        assert!(r.cancel_queued_forward(1));
+        assert_eq!(r.fwd_held_bytes, 0);
+        assert!(held > 0);
+        let out = answers(&mut r, &mut ck);
+        assert!(
+            out.iter()
+                .any(|(id, resp)| *id == 1 && *resp == Response::Proposal(Err(FWD_CANCELLED))),
+            "{out:?}"
+        );
+        // An unparked write is dispatchable; `advance` unparks the rest.
+        r.submit(2, put(2));
+        r.fwd_queue.front_mut().unwrap().parked = true;
+        let _ = answers(&mut r, &mut ck);
+        assert!(r.fwd_queue.iter().all(|i| !i.parked));
+        assert_eq!(r.take_dispatchable().len(), 1);
+    }
+
+    #[test]
+    fn a_retained_answer_is_charged_until_its_waiter_resolves() {
+        let (mut r, _ck) = follower(2);
+        r.submit(1, put(1));
+        let item = r.fwd_queue.pop_front().unwrap();
+        let req_len = item.enc.len();
+        assert_eq!(r.fwd_held_bytes, req_len);
+        r.fwd_inflight.insert(
+            9,
+            FwdWait {
+                item,
+                to: 1,
+                term: 0,
+                answer: None,
+                charged: req_len,
+            },
+        );
+        let reply = fwd::encode_reply(
+            &Err(StoreError::Transient(fwd::GENERIC_TRANSIENT)),
+            MAX_FORWARD_BYTES,
+        );
+        // Not yet applied locally (index far ahead): the answer is retained.
+        r.forward_answered(1, 9, u64::MAX, &reply);
+        assert_eq!(r.fwd_held_bytes, reply.len());
+        assert_eq!(r.fwd_inflight.get(&9).map(|w| w.charged), Some(reply.len()));
+        assert!(
+            r.fwd_inflight
+                .get(&9)
+                .is_some_and(|w| w.item.enc.is_empty())
+        );
+        // Resolving the waiter releases the charge.
+        r.fwd_inflight
+            .get_mut(&9)
+            .unwrap()
+            .answer
+            .as_mut()
+            .unwrap()
+            .0 = 0;
+        r.resolve_forwards();
+        assert!(r.fwd_inflight.is_empty());
+        assert_eq!(r.fwd_held_bytes, 0);
+    }
+
+    #[test]
+    fn a_retained_answer_over_the_budget_is_unknown_and_never_retained() {
+        let (mut r, mut ck) = follower(2);
+        r.submit(1, put(1));
+        let item = r.fwd_queue.pop_front().unwrap();
+        let req_len = item.enc.len();
+        r.fwd_inflight.insert(
+            9,
+            FwdWait {
+                item,
+                to: 1,
+                term: 0,
+                answer: None,
+                charged: req_len,
+            },
+        );
+        let reply = fwd::encode_reply(
+            &Err(StoreError::Transient(fwd::GENERIC_TRANSIENT)),
+            MAX_FORWARD_BYTES,
+        );
+        // Other held bytes leave less room than the answer needs.
+        let others = MAX_FWD_PENDING_BYTES - reply.len() + 1;
+        r.fwd_held_bytes = others + req_len;
+        r.forward_answered(1, 9, u64::MAX, &reply);
+        assert!(r.fwd_inflight.is_empty(), "never retained");
+        assert_eq!(r.fwd_held_bytes, others, "request bytes released");
+        assert!(r.fwd_held_bytes <= MAX_FWD_PENDING_BYTES);
+        let out = answers(&mut r, &mut ck);
+        assert!(
+            out.iter().any(|(id, resp)| *id == 1
+                && *resp == Response::Proposal(Err(StoreError::UncertainWrite))),
+            "{out:?}"
+        );
+        assert!(retained_reply_fits(0, MAX_FWD_PENDING_BYTES));
+        assert!(!retained_reply_fits(1, MAX_FWD_PENDING_BYTES));
+        assert!(!retained_reply_fits(usize::MAX, 1));
+    }
+
+    #[test]
+    fn a_learner_or_non_member_never_forwards() {
+        let (mut r, mut ck) = follower(4);
+        r.submit(1, put(1));
+        assert_eq!(r.queued_forwards().count(), 0);
+        let out = answers(&mut r, &mut ck);
+        assert!(
+            out.iter()
+                .any(|(id, resp)| *id == 1 && *resp == Response::Proposal(Err(NOT_LEADER))),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn the_led_term_record_admits_each_frame_once_and_bounds_incarnations() {
+        let (mut r, _ck) = follower(2);
+        // Not leading any term: every frame is dropped unanswered.
+        assert_eq!(r.admit_forward(1, 0, (1, 1)), Admit::Drop);
+        r.led = Some(LedTerm {
+            term: 5,
+            origins: BTreeMap::new(),
+        });
+        assert_eq!(r.admit_forward(1, 5, (1, 1)), Admit::Fresh);
+        assert_eq!(r.admit_forward(1, 5, (1, 1)), Admit::Drop, "duplicate");
+        assert_eq!(r.admit_forward(1, 4, (2, 1)), Admit::Drop, "older term");
+        assert_eq!(r.admit_forward(1, 6, (2, 1)), Admit::Drop, "term not led");
+        for boot in 2..=MAX_ORIGIN_BOOTS as u64 {
+            assert_eq!(r.admit_forward(1, 5, (1, boot)), Admit::Fresh);
+        }
+        let over = MAX_ORIGIN_BOOTS as u64 + 1;
+        assert_eq!(r.admit_forward(1, 5, (1, over)), Admit::OverLimit);
+        assert_eq!(
+            r.admit_forward(1, 5, (1, over)),
+            Admit::OverLimit,
+            "never admitted later"
+        );
+        // The first incarnation is never evicted: its old frame stays a duplicate.
+        assert_eq!(r.admit_forward(1, 5, (1, 1)), Admit::Drop);
+        // Another origin has its own budget.
+        assert_eq!(r.admit_forward(3, 5, (1, over)), Admit::Fresh);
     }
 }

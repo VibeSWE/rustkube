@@ -2,6 +2,7 @@
 //! graceful deletion with reverse sidecar shutdown, and the delete + recreate
 //! (same name, new UID) race.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
@@ -9,7 +10,9 @@ use rk_kubelet::WorkerStage;
 use rk_kubelet::fake::ContainerScript;
 use rk_kubelet::runtime::ContainerInfo;
 
-use crate::harness::{Harness, condition, container, pod, status_of, wait_until, waiting_reason};
+use crate::harness::{
+    Harness, NS, condition, container, pod, status_of, wait_until, waiting_reason,
+};
 
 fn sidecar(name: &str) -> v1::Container {
     v1::Container {
@@ -166,12 +169,31 @@ async fn job_with_sidecar_succeeds_and_sidecar_is_terminated() {
         h.op_index("stop proxy#0").is_some(),
         "sidecar killed after the job finished"
     );
-    assert!(h.rt.sandbox_uids().is_empty());
+    // Completed pod retains its stopped sandbox and exited container records
+    // until the pod itself is deleted (so `pods/log` remains readable).
+    assert_eq!(h.rt.sandbox_ready(&uid), Some(false));
+    assert!(
+        h.containers_named(&uid, "app")
+            .iter()
+            .any(|c| c.state == rk_kubelet::runtime::ContainerRunState::Exited),
+        "exited app container record retained for completed pod logs"
+    );
     let app = status_of(&p, "app").expect("app");
     assert_eq!(
         app.state.terminated.as_ref().map(|t| t.reason.as_str()),
         Some("Completed")
     );
+
+    // Deleting the completed pod removes the retained sandbox and container records.
+    h.api
+        .delete::<v1::Pod>("default", "job", None)
+        .expect("delete completed job");
+    wait_until("deleted and cleaned up", Duration::from_secs(30), || {
+        h.pod("job").is_none() && h.kubelet.stage(&uid).is_none()
+    })
+    .await;
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(h.containers_named(&uid, "app").is_empty());
     h.kubelet.shutdown().await;
 }
 
@@ -267,8 +289,9 @@ async fn waiting_reasons_while_creating() {
 
 /// P1-6 (first-pod R1): a process that owns its runtime tears every pod's
 /// runtime state down on shutdown — containers stopped, CNI `DEL`, sandbox
-/// removed — while the Pod object stays in the API and volumes stay in
-/// place, so a restarted kubelet recreates the sandbox.
+/// removed, tmpfs-backed volumes unmounted — while the Pod object stays in
+/// the API and volume directories stay in place, so a restarted kubelet
+/// recreates the sandbox.
 #[tokio::test(start_paused = true)]
 async fn shutdown_teardown_releases_every_sandbox_and_keeps_the_pod_object() {
     let mut h = Harness::start().await;
@@ -299,6 +322,14 @@ async fn shutdown_teardown_releases_every_sandbox_and_keeps_the_pod_object() {
     assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
     assert!(!h.net.attached().contains(&uid), "attachment released");
     assert_eq!(h.vols.teardowns().len(), vol_teardowns, "volumes kept");
+    // Rule 6: ... but no tmpfs-backed payload volume (projected
+    // `kube-api-access-*` token, Secret) stays mounted past the shutdown (a
+    // `Memory` emptyDir is kept: `volumes::managed_tests`).
+    assert!(
+        h.vols.memory_releases().contains(&uid),
+        "memory-backed volumes released: {:?}",
+        h.vols.memory_releases()
+    );
     let p = h.pod("web").expect("Pod object preserved in the API");
     assert_eq!(p.metadata.uid, uid);
     assert!(p.metadata.deletion_timestamp.is_none());
@@ -313,6 +344,69 @@ async fn shutdown_teardown_releases_every_sandbox_and_keeps_the_pod_object() {
     })
     .await;
     h.kubelet.shutdown().await;
+}
+
+/// Astra R11 P1 #2: the manager's shutdown release hands each pod's TRUSTED
+/// `medium: Memory` `emptyDir` names (from the kubelet's own pod cache) to
+/// `release_memory_volumes` — exactly the memory `emptyDir`, never a Secret
+/// or a disk `emptyDir` — so a kubelet upgraded across a crash keeps an
+/// unmarked memory `emptyDir` mounted (R9).
+#[tokio::test(start_paused = true)]
+async fn shutdown_release_passes_trusted_memory_empty_dir_names() {
+    let h = Harness::start().await;
+    let mut secret = v1::Secret::default();
+    secret.metadata.name = "app-secret".to_owned();
+    secret.metadata.namespace = NS.to_owned();
+    secret.data = Some(BTreeMap::from([(
+        "password".to_owned(),
+        Some(b"hunter2".to_vec()),
+    )]));
+    h.api.create(&secret).expect("secret");
+    let empty_dir = |medium: &str| v1::VolumeSource {
+        empty_dir: Some(Box::new(v1::EmptyDirVolumeSource {
+            medium: medium.to_owned(),
+            ..v1::EmptyDirVolumeSource::default()
+        })),
+        ..v1::VolumeSource::default()
+    };
+    let vol = |name: &str, volume_source: v1::VolumeSource| v1::Volume {
+        name: name.to_owned(),
+        volume_source,
+    };
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.volumes = vec![
+        vol("cache", empty_dir("Memory")),
+        vol("scratch", empty_dir("")),
+        vol(
+            "creds",
+            v1::VolumeSource {
+                secret: Some(Box::new(v1::SecretVolumeSource {
+                    secret_name: "app-secret".to_owned(),
+                    ..v1::SecretVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("web")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+    assert_eq!(
+        h.vols.memory_release_trusted(&uid),
+        None,
+        "not yet released"
+    );
+
+    h.kubelet.shutdown().await;
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 1);
+    assert_eq!(
+        h.vols.memory_release_trusted(&uid),
+        Some(BTreeSet::from(["cache".to_owned()])),
+        "only the memory emptyDir is trusted to stay mounted"
+    );
 }
 
 /// P1-6 (first-pod R2): the node-owned runtime died WITH a live pod (its
@@ -453,4 +547,518 @@ async fn shutdown_teardown_with_a_wedged_runtime_goes_offline_promptly() {
     );
     assert!(h.rt.sandbox_uids().is_empty());
     assert!(h.net.teardowns().contains(&uid), "CNI DEL ran");
+}
+
+#[tokio::test(start_paused = true)]
+async fn completed_pod_retains_records_and_logs_until_deleted() {
+    let base =
+        std::env::temp_dir().join(format!("rk-kubelet-completed-logs-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    let mut cfg = crate::harness::config();
+    cfg.log_root = base.join("logs");
+    let h = Harness::start_with(cfg).await;
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(1), 0),
+    );
+    let mut p = pod("done", vec![container("app")]);
+    p.spec.restart_policy = "Never".to_owned();
+    let created = h.create_pod(&p);
+    let uid = created.metadata.uid.clone();
+
+    let pod_log_dir = base.join("logs").join(format!("default_done_{uid}"));
+    let ctr_log_dir = pod_log_dir.join("app");
+    std::fs::create_dir_all(&ctr_log_dir).unwrap();
+    std::fs::write(
+        ctr_log_dir.join("0.log"),
+        b"2026-01-01T00:00:00Z stdout F hello completed\n",
+    )
+    .unwrap();
+
+    wait_until("Succeeded + Terminated", Duration::from_secs(30), || {
+        h.pod("done").is_some_and(|p| p.status.phase == "Succeeded")
+            && h.kubelet.stage(&uid) == Some(WorkerStage::Terminated)
+    })
+    .await;
+
+    // Sandbox stopped, CNI detached, volumes torn down — but sandbox/container
+    // records AND on-disk log files are retained while the pod exists in API.
+    assert_eq!(h.rt.sandbox_ready(&uid), Some(false));
+    assert_eq!(h.containers_named(&uid, "app").len(), 1);
+    assert!(ctr_log_dir.join("0.log").exists());
+    assert!(h.net.teardowns().contains(&uid));
+    assert!(h.vols.teardowns().contains(&uid));
+    // Astra R1 P1 (rule 6): the writable container filesystems (overlay
+    // rootfs + upper layers) are released at completion — independently of
+    // the retained sandbox / records / logs — exactly once, and the sandbox
+    // is NOT removed yet.
+    assert_eq!(
+        h.ops_matching(&format!("release_container_filesystems {uid}"))
+            .len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(h.op_index(&format!("remove_sandbox {uid}")).is_none());
+    // Status and logs stay readable after the release.
+    let st = h.pod("done").expect("pod");
+    assert!(
+        status_of(&st, "app").is_some_and(|c| c.state.terminated.is_some()),
+        "terminated container status retained"
+    );
+    assert_eq!(
+        std::fs::read(ctr_log_dir.join("0.log")).expect("log readable"),
+        b"2026-01-01T00:00:00Z stdout F hello completed\n"
+    );
+
+    // Once deleted, retained sandbox, container records, and log directory are all cleaned up.
+    h.api
+        .delete::<v1::Pod>("default", "done", None)
+        .expect("delete");
+    wait_until("deleted and cleaned up", Duration::from_secs(30), || {
+        h.pod("done").is_none() && h.kubelet.stage(&uid).is_none()
+    })
+    .await;
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(h.containers_named(&uid, "app").is_empty());
+    assert!(
+        !pod_log_dir.exists(),
+        "pod log directory must be removed after pod deletion"
+    );
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Astra R1 P1 (rule 6): a pod whose runtime records, rootfs and volumes
+/// are already gone but whose log directory survived (a failed log removal)
+/// is still discovered by the orphan sweep through its validated
+/// `<ns>_<name>_<uid>` log directory and reaped, while an active pod's log
+/// directory is never touched.
+#[tokio::test(start_paused = true)]
+async fn orphan_sweep_reaps_a_pod_whose_logs_are_its_only_state() {
+    let base = std::env::temp_dir().join(format!("rk-kubelet-orphan-logs-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    let mut cfg = crate::harness::config();
+    cfg.log_root = base.join("logs");
+    let h = Harness::build(cfg);
+    let live = h.create_pod(&pod("live", vec![container("app")]));
+    let live_dir = base
+        .join("logs")
+        .join(format!("default_live_{}", live.metadata.uid));
+    let orphan_uid = "orphan-logs-uid-1";
+    let orphan_dir = base.join("logs").join(format!("default_gone_{orphan_uid}"));
+    let unrelated = base.join("logs").join("not-a-pod-dir");
+    for d in [&live_dir, &orphan_dir, &unrelated] {
+        std::fs::create_dir_all(d.join("app")).expect("mkdir");
+        std::fs::write(d.join("app").join("0.log"), b"x\n").expect("log");
+    }
+    // Nothing but the log directory is left of the orphan.
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(!h.vols.teardowns().contains(&orphan_uid.to_owned()));
+    h.kubelet.start().await.expect("start");
+    wait_until("orphan log dir reaped", Duration::from_secs(30), || {
+        !orphan_dir.exists()
+    })
+    .await;
+    wait_until("live pod Running", Duration::from_secs(30), || {
+        h.pod("live").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    assert!(
+        live_dir.join("app").join("0.log").exists(),
+        "an active pod's logs are never touched"
+    );
+    assert!(unrelated.join("app").join("0.log").exists());
+    assert_eq!(h.kubelet.stats().orphans_cleaned, 1);
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&base).ok();
+}
+
+/// Astra R1 P1 (rule 3): a valid 211-byte pod name in `default` makes the
+/// `<ns>_<name>_<uid>` log directory name 256 bytes (> `NAME_MAX`); its
+/// removal (`ENAMETOOLONG`: it can never have existed) must not wedge the
+/// deletion.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_pod_with_a_211_byte_name_finalizes() {
+    let base = std::env::temp_dir().join(format!("rk-kubelet-long-name-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    std::fs::create_dir_all(base.join("logs")).expect("log root");
+    let mut cfg = crate::harness::config();
+    cfg.log_root = base.join("logs");
+    let h = Harness::start_with(cfg).await;
+    let name = "a".repeat(211);
+    h.api
+        .force_next_uid("pods", "0b7c3a1e-6f2d-4c55-9a43-2d8f1e0c9b11");
+    let created = h.create_pod(&pod(&name, vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    assert_eq!(format!("default_{name}_{uid}").len(), 256);
+    wait_until("Running", Duration::from_secs(30), || {
+        h.pod(&name).is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    h.api
+        .delete::<v1::Pod>("default", &name, None)
+        .expect("delete");
+    wait_until("deleted and finalized", Duration::from_secs(60), || {
+        h.pod(&name).is_none() && h.kubelet.stage(&uid).is_none()
+    })
+    .await;
+    assert!(h.rt.sandbox_uids().is_empty());
+    assert!(
+        !h.has_event("FailedKillPod", "pod log directory cleanup failed"),
+        "log cleanup never failed"
+    );
+    h.kubelet.shutdown().await;
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_pod_name_truncates_sandbox_hostname_to_63_chars_without_trailing_dash() {
+    let h = Harness::start().await;
+    let long_name = format!("{}-x", "a".repeat(62));
+    assert_eq!(long_name.len(), 64);
+    let created = h.create_pod(&pod(&long_name, vec![container("app")]));
+    let uid = created.metadata.uid.clone();
+    wait_until("Running", Duration::from_secs(30), || {
+        h.pod(&long_name)
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let sb = h.rt.sandbox_config(&uid).expect("sandbox config");
+    assert_eq!(sb.hostname, "a".repeat(62));
+    assert!(sb.hostname.len() <= 63);
+    assert!(!sb.hostname.ends_with('-'));
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pod_status_observed_generation_converges_across_updates() {
+    let h = Harness::start().await;
+    h.create_pod(&pod("genpod", vec![container("app")]));
+    wait_until("observedGeneration=1", Duration::from_secs(30), || {
+        h.pod("genpod")
+            .is_some_and(|p| p.status.phase == "Running" && p.status.observed_generation == 1)
+    })
+    .await;
+
+    for target_gen in [2_i64, 5, 42] {
+        let mut cur = h.pod("genpod").expect("pod");
+        cur.metadata.generation = target_gen;
+        cur.spec.active_deadline_seconds = Some(3600 + target_gen);
+        h.api.force_update(&cur).expect("update generation");
+        wait_until(
+            "observedGeneration converged",
+            Duration::from_secs(30),
+            || {
+                h.pod("genpod")
+                    .is_some_and(|p| p.status.observed_generation == target_gen)
+            },
+        )
+        .await;
+    }
+    h.kubelet.shutdown().await;
+}
+
+/// Conformance "Pods Extended (pod generation) … should start at 1 and
+/// increment per update" (`test/e2e/node/pods.go:531`, 20 s budget): an
+/// image update must be observed (`observedGeneration`) BEFORE the new
+/// image's pull completes — upstream `SyncPod` publishes the status ahead of
+/// the runtime's kill / pull / start. The pull is held for 300 s of tokio
+/// time, far beyond the 10 s budget, so a status published only after the
+/// pull fails deterministically.
+#[tokio::test(start_paused = true)]
+async fn observed_generation_published_before_slow_image_pull() {
+    const NEXT: &str = "registry.local/app:2.0";
+    let h = Harness::start().await;
+    h.create_pod(&pod("genpull", vec![container("app")]));
+    wait_until("Running at generation 1", Duration::from_secs(30), || {
+        h.pod("genpull")
+            .is_some_and(|p| p.status.phase == "Running" && p.status.observed_generation == 1)
+    })
+    .await;
+    h.images.delay_pulls(NEXT, Duration::from_secs(300));
+
+    let mut cur = h.pod("genpull").expect("pod");
+    cur.metadata.generation = 2;
+    if let Some(c) = cur.spec.containers.as_mut().and_then(|cs| cs.first_mut()) {
+        c.image = NEXT.to_owned();
+    }
+    h.api.force_update(&cur).expect("image update");
+    wait_until(
+        "observedGeneration=2 while the new image is still pulling",
+        Duration::from_secs(10),
+        || {
+            h.pod("genpull")
+                .is_some_and(|p| p.status.observed_generation == 2)
+        },
+    )
+    .await;
+    let p = h.pod("genpull").expect("pod");
+    assert!(
+        status_of(&p, "app").is_none_or(|s| s.image != NEXT || s.state.running.is_none()),
+        "the observed generation must not wait for the new container: {:?}",
+        status_of(&p, "app")
+    );
+    for c in &p.status.conditions {
+        if rk_kubelet::status::KUBELET_CONDITIONS.contains(&c.type_.as_str()) {
+            assert_eq!(c.observed_generation, 2, "condition {}", c.type_);
+        }
+    }
+    wait_until(
+        "the slow pull is in flight",
+        Duration::from_secs(10),
+        || h.images.pulls().iter().any(|i| i == NEXT),
+    )
+    .await;
+
+    // The held pull completes and the pod converges on the new image.
+    wait_until("running the new image", Duration::from_secs(400), || {
+        h.pod("genpull").is_some_and(|p| {
+            p.status.observed_generation == 2
+                && status_of(&p, "app")
+                    .is_some_and(|s| s.image == NEXT && s.state.running.is_some())
+        })
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_teardown_unstages_all_pods_before_stopping_any_sandbox() {
+    let h = Harness::start().await;
+    let uid_a = h
+        .create_pod(&pod("pod-a", vec![container("app")]))
+        .metadata
+        .uid;
+    let uid_b = h
+        .create_pod(&pod("pod-b", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("both pods Ready", Duration::from_secs(30), || {
+        h.pod("pod-a")
+            .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+            && h.pod("pod-b")
+                .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+
+    h.kubelet.shutdown().await;
+    let ops_before = h.rt.op_names().len();
+    assert_eq!(h.kubelet.teardown_all_pods_for_shutdown().await.unwrap(), 2);
+
+    let op_names = h.rt.op_names();
+    let ops = op_names.get(ops_before..).unwrap_or_default();
+    let unstage_all = ops
+        .iter()
+        .position(|o| o == "unstage_all_staging_mounts")
+        .expect("unstage_all_staging_mounts");
+    let stop_a = ops
+        .iter()
+        .position(|o| o == &format!("stop_sandbox {uid_a}"))
+        .expect("stop_sandbox pod-a");
+    let stop_b = ops
+        .iter()
+        .position(|o| o == &format!("stop_sandbox {uid_b}"))
+        .expect("stop_sandbox pod-b");
+    assert!(
+        unstage_all < stop_a && unstage_all < stop_b,
+        "staging mounts must be unstaged before any sandbox stops: {ops:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pod_deletion_drops_cached_volume_handles_before_teardown() {
+    let h = Harness::start().await;
+    h.vols.with_pinned_host_paths();
+    let mut p = pod("csi-like", vec![container("app")]);
+    p.spec.volumes.push(v1::Volume {
+        name: "data".to_owned(),
+        volume_source: v1::VolumeSource {
+            host_path: Some(Box::new(v1::HostPathVolumeSource {
+                path: "/tmp".to_owned(),
+                type_: None,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    });
+    p.spec
+        .containers
+        .as_mut()
+        .and_then(|c| c.first_mut())
+        .expect("container")
+        .volume_mounts
+        .push(v1::VolumeMount {
+            name: "data".to_owned(),
+            mount_path: "/data".to_owned(),
+            ..v1::VolumeMount::default()
+        });
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("pod Ready", Duration::from_secs(30), || {
+        h.pod("csi-like")
+            .is_some_and(|pod| condition(&pod, "Ready").as_deref() == Some("True"))
+    })
+    .await;
+
+    h.api
+        .delete::<v1::Pod>("default", "csi-like", None)
+        .expect("delete");
+    wait_until("volumes torn down", Duration::from_secs(30), || {
+        h.vols.teardowns().contains(&uid)
+    })
+    .await;
+    assert_eq!(
+        h.vols.live_handles_at_teardown(&uid),
+        Some(0),
+        "PodWorker must drop every cached O_PATH VolumeHandle before vols.teardown"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// F-119: the runtime started the container but the `StartContainer` reply
+/// was lost (adapter receive timeout / runtime restart between commit and
+/// reply). `ops` must show exactly one create and one start of attempt 0.
+fn assert_single_start(h: &Harness, uid: &str, name: &str) {
+    assert_eq!(
+        h.ops_matching(&format!("start_reply_lost {name}#0")).len(),
+        1
+    );
+    assert_eq!(
+        h.ops_matching(&format!("create {name}#")).len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert_eq!(
+        h.ops_matching(&format!("start {name}#")).len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(
+        h.ops_matching(&format!("remove {name}#")).is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    let incs = h.containers_named(uid, name);
+    assert_eq!(incs.len(), 1, "{incs:?}");
+    assert!(
+        incs.iter().all(|c| c.attempt == 0 && c.is_running()),
+        "{incs:?}"
+    );
+}
+
+fn pod_ready(h: &Harness, name: &str) -> bool {
+    h.pod(name)
+        .is_some_and(|p| condition(&p, "Ready").as_deref() == Some("True"))
+}
+
+/// Answers every exec (probes and hooks) with success.
+fn exec_ok() -> ContainerScript {
+    ContainerScript::default().with_exec(|_| (Duration::ZERO, 0, String::new()))
+}
+
+fn with_post_start(mut c: v1::Container, cmd: &[&str]) -> v1::Container {
+    c.lifecycle = Some(Box::new(v1::Lifecycle {
+        post_start: Some(Box::new(v1::LifecycleHandler {
+            exec: crate::harness::exec_handler(cmd),
+            ..v1::LifecycleHandler::default()
+        })),
+        ..v1::Lifecycle::default()
+    }));
+    c
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_start_reply_still_probes_and_never_double_starts() {
+    let h = Harness::start().await;
+    h.rt.refuse_remove_running(true);
+    h.rt.lose_start_replies("app", 1);
+    h.rt.script("app", exec_ok());
+    let mut c = with_post_start(container("app"), &["hook"]);
+    c.readiness_probe = Some(crate::harness::exec_probe(&["ready"], 1, 3));
+    let uid = h.create_pod(&pod("web", vec![c])).metadata.uid;
+    wait_until("pod Ready", Duration::from_secs(60), || {
+        pod_ready(&h, "web")
+    })
+    .await;
+    // Stays up: no second instance is ever started.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_single_start(&h, &uid, "app");
+    assert!(
+        !h.ops_matching("exec app ready").is_empty(),
+        "readiness probe ran"
+    );
+    assert!(
+        h.ops_matching("exec app hook").is_empty(),
+        "postStart is not run for a start whose reply was lost: {:?}",
+        h.rt.op_names()
+    );
+    let p = h.pod("web").expect("pod");
+    let s = status_of(&p, "app").expect("status");
+    assert_eq!(s.started, Some(true));
+    assert!(s.ready);
+    assert!(s.state.running.is_some(), "{s:?}");
+    assert_eq!(waiting_reason(&p, "app"), None);
+    assert!(pod_ready(&h, "web"));
+    h.kubelet.shutdown().await;
+}
+
+/// The runtime is still unreachable right after the lost reply: the start
+/// error path cannot see the container running (and the runtime refuses to
+/// remove it), so the next sync confirms the start; liveness probes run.
+#[tokio::test(start_paused = true)]
+async fn lost_start_reply_during_runtime_outage_is_confirmed_by_the_next_sync() {
+    let h = Harness::start().await;
+    h.rt.refuse_remove_running(true);
+    h.rt.lose_start_replies("app", 1);
+    h.rt.list_outage_after_lost_start(1);
+    h.rt.script("app", exec_ok());
+    let mut c = with_post_start(container("app"), &["hook"]);
+    c.liveness_probe = Some(crate::harness::exec_probe(&["live"], 1, 3));
+    let uid = h.create_pod(&pod("web", vec![c])).metadata.uid;
+    wait_until("pod Ready", Duration::from_secs(60), || {
+        pod_ready(&h, "web")
+    })
+    .await;
+    wait_until("liveness probed", Duration::from_secs(10), || {
+        !h.ops_matching("exec app live").is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_single_start(&h, &uid, "app");
+    assert!(
+        !h.ops_matching("remove_refused").is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    assert!(
+        h.ops_matching("exec app hook").is_empty(),
+        "{:?}",
+        h.rt.op_names()
+    );
+    let p = h.pod("web").expect("pod");
+    assert_eq!(status_of(&p, "app").and_then(|s| s.started), Some(true));
+    assert_eq!(waiting_reason(&p, "app"), None);
+    h.kubelet.shutdown().await;
+}
+
+/// A KEP-753 sidecar whose start reply was lost no longer blocks init: the
+/// app container starts after it.
+#[tokio::test(start_paused = true)]
+async fn lost_sidecar_start_reply_does_not_block_init() {
+    let h = Harness::start().await;
+    h.rt.refuse_remove_running(true);
+    h.rt.lose_start_replies("proxy", 1);
+    h.rt.list_outage_after_lost_start(1);
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.init_containers = vec![sidecar("proxy")];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("pod Ready", Duration::from_secs(60), || {
+        pod_ready(&h, "web")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_single_start(&h, &uid, "proxy");
+    assert_eq!(h.ops_matching("start app#").len(), 1);
+    h.kubelet.shutdown().await;
 }

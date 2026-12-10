@@ -11,6 +11,7 @@ use base64::engine::general_purpose::STANDARD as B64_STANDARD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use zeroize::Zeroizing;
 
+use crate::ca::KeyUsageBits;
 use crate::error::{AuthError, AuthResult};
 
 /// Standard Base64 decoder matching Go's non-strict `base64.StdEncoding`
@@ -540,8 +541,13 @@ impl CertFlags {
 pub struct ParsedCertificate {
     /// Positive serial number bytes.
     pub serial: Vec<u8>,
-    /// Subject Common Name (`CN`), if present.
+    /// Subject Common Name (`CN`), if present (the LAST one when the
+    /// Subject carries several: see [`Self::subject_cn_count`]).
     pub subject_cn: Option<String>,
+    /// How many Common Name (`CN`) attributes the Subject carries; an
+    /// identity check must reject a certificate with more than one, whose
+    /// "the" CN is ambiguous.
+    pub subject_cn_count: usize,
     /// All Subject Organization (`O`) values in certificate order.
     pub subject_orgs: Vec<String>,
     /// Subject Kubernetes User `UID` (`1.3.6.1.4.1.57683.2`), if present.
@@ -566,6 +572,8 @@ pub struct ParsedCertificate {
     pub subject_public_key: Vec<u8>,
     /// Exact raw DER bytes of the `SubjectPublicKeyInfo` TLV (`SEQUENCE`).
     pub subject_public_key_info_der: Vec<u8>,
+    /// Parsed X.509 `KeyUsage` extension bits (empty if extension is absent).
+    key_usage: KeyUsageBits,
     flags: CertFlags,
 }
 
@@ -582,6 +590,13 @@ impl ParsedCertificate {
     #[must_use]
     pub const fn has_key_usage_extension(&self) -> bool {
         self.flags.has_key_usage_extension()
+    }
+
+    /// Parsed X.509 `KeyUsage` extension bits ([`KeyUsageBits::EMPTY`] if absent).
+    #[inline]
+    #[must_use]
+    pub const fn key_usage(&self) -> KeyUsageBits {
+        self.key_usage
     }
 
     /// `true` when `KeyUsage` sets the `keyCertSign` bit.
@@ -654,8 +669,8 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
     let (subject_body, subject_raw) = tbs.expect_tag_with_raw(TAG_SEQUENCE)?;
     let (spki_body, spki_raw) = tbs.expect_tag_with_raw(TAG_SEQUENCE)?;
 
-    let (issuer_cn, issuer_orgs, _issuer_uid) = parse_name(issuer_body)?;
-    let (subject_cn, subject_orgs, subject_uid) = parse_name(subject_body)?;
+    let (issuer_cn, _issuer_cn_count, issuer_orgs, _issuer_uid) = parse_name(issuer_body)?;
+    let (subject_cn, subject_cn_count, subject_orgs, subject_uid) = parse_name(subject_body)?;
     let subject_der = subject_raw.to_vec();
     let (not_before_unix, not_after_unix) = parse_validity(validity_body)?;
     let subject_public_key = parse_spki_key_bytes(spki_body)?;
@@ -670,6 +685,7 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
     }
 
     let mut flags = CertFlags::default();
+    let mut key_usage = KeyUsageBits::EMPTY;
     let mut dns_names = Vec::new();
     let mut ip_addresses = Vec::new();
     let mut subject_key_id = None;
@@ -682,6 +698,7 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
         parse_extensions(
             exts_body,
             &mut flags,
+            &mut key_usage,
             &mut dns_names,
             &mut ip_addresses,
             &mut subject_key_id,
@@ -692,6 +709,7 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
     Ok(ParsedCertificate {
         serial,
         subject_cn,
+        subject_cn_count,
         subject_orgs,
         subject_uid,
         subject_der,
@@ -704,13 +722,18 @@ pub fn parse_certificate(der: &[u8]) -> AuthResult<ParsedCertificate> {
         subject_key_id,
         subject_public_key,
         subject_public_key_info_der,
+        key_usage,
         flags,
     })
 }
 
-fn parse_name(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>, Option<String>)> {
+/// `(CN (the last one), number of CNs, O values, Kubernetes User UID)`.
+type ParsedName = (Option<String>, usize, Vec<String>, Option<String>);
+
+fn parse_name(body: &[u8]) -> AuthResult<ParsedName> {
     let mut r = DerReader::new(body);
     let mut cn: Option<String> = None;
+    let mut cn_count = 0usize;
     let mut orgs: Vec<String> = Vec::new();
     let mut uid: Option<String> = None;
 
@@ -728,6 +751,7 @@ fn parse_name(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>, Option<St
                 let text = decode_directory_string(val_tag, val_bytes)?;
                 if oid == OID_COMMON_NAME {
                     cn = Some(text);
+                    cn_count += 1;
                 } else if oid == OID_ORGANIZATION {
                     orgs.push(text);
                 } else {
@@ -746,7 +770,7 @@ fn parse_name(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>, Option<St
             }
         }
     }
-    Ok((cn, orgs, uid))
+    Ok((cn, cn_count, orgs, uid))
 }
 
 fn decode_directory_string(tag: u8, bytes: &[u8]) -> AuthResult<String> {
@@ -951,7 +975,7 @@ pub(crate) fn parse_x509_time(tag: u8, bytes: &[u8]) -> AuthResult<i64> {
     Ok(days * 86_400 + i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))
 }
 
-fn parse_spki_key_bytes(spki_body: &[u8]) -> AuthResult<Vec<u8>> {
+pub(crate) fn parse_spki_key_bytes(spki_body: &[u8]) -> AuthResult<Vec<u8>> {
     let mut r = DerReader::new(spki_body);
     let _alg = r.expect_tag(TAG_SEQUENCE)?;
     let bits = r.expect_tag(TAG_BIT_STRING)?;
@@ -970,6 +994,7 @@ fn parse_spki_key_bytes(spki_body: &[u8]) -> AuthResult<Vec<u8>> {
 fn parse_extensions(
     exts_body: &[u8],
     flags: &mut CertFlags,
+    key_usage: &mut KeyUsageBits,
     dns_names: &mut Vec<String>,
     ip_addresses: &mut Vec<IpAddr>,
     subject_key_id: &mut Option<Vec<u8>>,
@@ -987,7 +1012,7 @@ fn parse_extensions(
 
         match oid {
             OID_BASIC_CONSTRAINTS => parse_basic_constraints(val, flags)?,
-            OID_KEY_USAGE => parse_key_usage(val, flags)?,
+            OID_KEY_USAGE => parse_key_usage(val, flags, key_usage)?,
             OID_EXT_KEY_USAGE => parse_eku(val, flags)?,
             OID_SUBJECT_ALT_NAME => {
                 parse_san(val, dns_names, ip_addresses)?;
@@ -1022,7 +1047,11 @@ fn parse_basic_constraints(val: &[u8], flags: &mut CertFlags) -> AuthResult<()> 
     Ok(())
 }
 
-fn parse_key_usage(val: &[u8], flags: &mut CertFlags) -> AuthResult<()> {
+fn parse_key_usage(
+    val: &[u8],
+    flags: &mut CertFlags,
+    key_usage: &mut KeyUsageBits,
+) -> AuthResult<()> {
     flags.0 |= CertFlags::HAS_KEY_USAGE_EXTENSION;
     let mut r = DerReader::new(val);
     let bits = r.expect_tag(TAG_BIT_STRING)?;
@@ -1035,16 +1064,10 @@ fn parse_key_usage(val: &[u8], flags: &mut CertFlags) -> AuthResult<()> {
             "invalid unused bit count in KeyUsage",
         ));
     }
-    // Bit 5 (MSB-first) is keyCertSign = 0x04 in the first octet.
-    if let Some(&first) = octets.first() {
-        let valid_bits_in_first = if octets.len() == 1 {
-            8u8.saturating_sub(unused)
-        } else {
-            8
-        };
-        if valid_bits_in_first >= 6 && (first & 0x04) != 0 {
-            flags.0 |= CertFlags::HAS_KEY_CERT_SIGN;
-        }
+    let parsed = KeyUsageBits::from_der_bit_string_octets(octets, unused);
+    *key_usage = key_usage.union(parsed);
+    if parsed.contains(KeyUsageBits::KEY_CERT_SIGN) {
+        flags.0 |= CertFlags::HAS_KEY_CERT_SIGN;
     }
     Ok(())
 }

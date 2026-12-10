@@ -93,6 +93,14 @@ pub mod names {
 
     /// RustKube self-reported resident memory bytes per subsystem (`subsystem`).
     pub const RUSTKUBE_MEMORY_BYTES: &str = "rustkube_memory_bytes";
+    /// MVCC history revisions evicted younger than the minimum age by the hard
+    /// history budget (F-075: watches / `continue`s from them may get `410`).
+    pub const RUSTKUBE_MVCC_RING_FORCED_EVICTIONS_TOTAL: &str =
+        "rustkube_mvcc_ring_forced_evictions_total";
+    /// MVCC `continue` leases evicted at the lease capacity (that client's next
+    /// page gets `410`).
+    pub const RUSTKUBE_MVCC_LEASE_CAPACITY_EVICTIONS_TOTAL: &str =
+        "rustkube_mvcc_lease_capacity_evictions_total";
     /// RustKube dropped metric series registrations due to cardinality cap.
     pub const RUSTKUBE_METRICS_CARDINALITY_DROPPED_TOTAL: &str =
         "rustkube_metrics_cardinality_dropped_total";
@@ -143,10 +151,63 @@ pub const APISERVER_DURATION_BUCKETS: BucketSpec<23> = BucketSpec::new_nanos(
     ],
 );
 
-/// Upstream Kubernetes 23-bucket etcd / storage request latency ladder (5 ms to 60 s).
+/// Storage commit latency ladder (24 buckets, 5 ms to 60 s): the upstream Kubernetes
+/// 23-bucket etcd ladder (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/metrics/metrics.go`)
+/// plus an **exact `0.25` s boundary** ([`ETCD_COMMIT_SLO_BUCKET_NANOS`]).
 ///
-/// Matches `staging/src/k8s.io/apiserver/pkg/storage/etcd3/metrics/metrics.go`.
-pub const ETCD_DURATION_BUCKETS: BucketSpec<23> = APISERVER_DURATION_BUCKETS;
+/// The shadow-soak control-plane gate signs off "p95 commit <= 250 ms" by counting the
+/// commits in the `le="0.25"` bucket. Upstream jumps from `0.2` to `0.4`, where any
+/// interpolated p95 inside that bucket is a guess (94 commits at 100 ms + 6 at 390 ms
+/// interpolate to ~233 ms although the true p95 is 390 ms), so the bound must exist.
+pub const ETCD_DURATION_BUCKETS: BucketSpec<24> = BucketSpec::new_nanos(
+    [
+        5 * MS,
+        25 * MS,
+        50 * MS,
+        100 * MS,
+        200 * MS,
+        ETCD_COMMIT_SLO_BUCKET_NANOS,
+        400 * MS,
+        600 * MS,
+        800 * MS,
+        SEC,
+        1_250 * MS,
+        1_500 * MS,
+        2 * SEC,
+        3 * SEC,
+        4 * SEC,
+        5 * SEC,
+        6 * SEC,
+        8 * SEC,
+        10 * SEC,
+        15 * SEC,
+        20 * SEC,
+        30 * SEC,
+        45 * SEC,
+        60 * SEC,
+    ],
+    [
+        "0.005", "0.025", "0.05", "0.1", "0.2", "0.25", "0.4", "0.6", "0.8", "1", "1.25", "1.5",
+        "2", "3", "4", "5", "6", "8", "10", "15", "20", "30", "45", "60",
+    ],
+);
+
+/// The `250 ms` storage commit SLO boundary (`le="0.25"`) of [`ETCD_DURATION_BUCKETS`].
+pub const ETCD_COMMIT_SLO_BUCKET_NANOS: u64 = 250 * MS;
+
+const _: () = assert!(matches!(
+    ETCD_DURATION_BUCKETS.bounds,
+    [
+        _,
+        _,
+        _,
+        _,
+        200_000_000,
+        ETCD_COMMIT_SLO_BUCKET_NANOS,
+        400_000_000,
+        ..
+    ]
+));
 
 /// Upstream Kubernetes `ExponentialBuckets(0.001, 2, 15)` latency ladder (1 ms to 16.384 s).
 ///
@@ -1135,6 +1196,17 @@ impl ApiserverMetrics {
         self.flowcontrol_rejected_total.inc(reason);
     }
 
+    /// Resets all resettable API server counters, gauges, and histograms to zero
+    /// (matching upstream `legacyregistry.Reset()` on `DELETE /metrics`).
+    pub fn reset(&self) {
+        self.request_total.reset_with(Counter::reset);
+        self.request_duration_seconds.reset_with(Histogram64::reset);
+        self.inflight_requests.reset();
+        self.watch_events_total.reset_with(Counter::reset);
+        self.registered_watchers.reset_with(Gauge::reset);
+        self.flowcontrol_rejected_total.reset();
+    }
+
     fn dropped_count(&self) -> u64 {
         self.request_total.dropped_count()
             + self.request_duration_seconds.dropped_count()
@@ -1276,7 +1348,7 @@ impl ApiserverMetrics {
 #[derive(Debug)]
 pub struct EtcdMetrics {
     /// `etcd_request_duration_seconds{operation,group,resource}`.
-    pub request_duration_seconds: LabeledTable<Histogram64<23>, 3>,
+    pub request_duration_seconds: LabeledTable<Histogram64<24>, 3>,
     /// `apiserver_storage_objects{resource}`.
     pub object_counts: LabeledTable<Gauge, 1>,
     /// `apiserver_storage_db_total_size_in_bytes`.
@@ -1347,6 +1419,14 @@ impl EtcdMetrics {
         if let Some(g) = self.object_counts.get_or_register([resource], Gauge::new) {
             g.set(count);
         }
+    }
+
+    /// Resets resettable storage vectors (`etcd_request_duration_seconds`,
+    /// `apiserver_storage_objects`). Scalar `db_total_size_in_bytes` is left
+    /// untouched (upstream non-vec `metrics.Gauge` is not a `ResettableCollector`).
+    pub fn reset(&self) {
+        self.request_duration_seconds.reset_with(Histogram64::reset);
+        self.object_counts.reset_with(Gauge::reset);
     }
 
     fn dropped_count(&self) -> u64 {
@@ -1519,6 +1599,14 @@ impl SchedulerMetrics {
     #[must_use]
     pub fn pending_pods(&self, queue: PendingQueue) -> &Gauge {
         self.pending_pods.get(queue)
+    }
+
+    /// Resets all resettable scheduler vectors to zero.
+    pub fn reset(&self) {
+        self.scheduling_attempt_duration_seconds
+            .reset_with(Histogram64::reset);
+        self.schedule_attempts_total.reset_with(Counter::reset);
+        self.pending_pods.reset();
     }
 
     fn dropped_count(&self) -> u64 {
@@ -1696,6 +1784,15 @@ impl WorkqueueMetrics {
         if let Some(h) = self.work_duration_seconds.get_by_id(handle.work_duration) {
             h.observe_duration(&WORKQUEUE_DURATION_BUCKETS, duration);
         }
+    }
+
+    /// Resets all resettable workqueue vectors to zero.
+    pub fn reset(&self) {
+        self.depth.reset_with(Gauge::reset);
+        self.adds_total.reset_with(Counter::reset);
+        self.retries_total.reset_with(Counter::reset);
+        self.queue_duration_seconds.reset_with(Histogram64::reset);
+        self.work_duration_seconds.reset_with(Histogram64::reset);
     }
 
     fn dropped_count(&self) -> u64 {
@@ -1880,6 +1977,18 @@ impl KubeletMetrics {
         }
     }
 
+    /// Resets resettable kubelet counters, histograms, and labeled gauges.
+    /// Scalar `running_pods` is left untouched (upstream non-vec `metrics.Gauge`
+    /// is not a `ResettableCollector`).
+    pub fn reset(&self) {
+        self.pleg_relist_duration_seconds.reset();
+        self.running_containers.reset();
+        self.pod_start_duration_seconds.reset();
+        self.runtime_operations_total.reset_with(Counter::reset);
+        self.runtime_operations_errors_total
+            .reset_with(Counter::reset);
+    }
+
     fn dropped_count(&self) -> u64 {
         self.runtime_operations_total.dropped_count()
             + self.runtime_operations_errors_total.dropped_count()
@@ -2009,6 +2118,12 @@ impl ProxyMetrics {
             .observe_duration(&PROXY_DURATION_BUCKETS, duration);
     }
 
+    /// Resets all resettable proxy histograms to zero.
+    pub fn reset(&self) {
+        self.sync_proxy_rules_duration_seconds.reset();
+        self.network_programming_duration_seconds.reset();
+    }
+
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
         if !self.sync_proxy_rules_duration_seconds.is_empty() {
             w.write_header(
@@ -2047,6 +2162,10 @@ impl ProxyMetrics {
 pub struct RustKubeMetrics {
     /// `rustkube_memory_bytes{subsystem}`.
     pub memory_bytes: EnumGaugeTable<Subsystem, 9>,
+    /// `rustkube_mvcc_ring_forced_evictions_total`.
+    pub mvcc_ring_forced_evictions: Counter,
+    /// `rustkube_mvcc_lease_capacity_evictions_total`.
+    pub mvcc_lease_capacity_evictions: Counter,
 }
 
 impl Default for RustKubeMetrics {
@@ -2061,6 +2180,8 @@ impl RustKubeMetrics {
     pub const fn new() -> Self {
         Self {
             memory_bytes: EnumGaugeTable::new(),
+            mvcc_ring_forced_evictions: Counter::new(),
+            mvcc_lease_capacity_evictions: Counter::new(),
         }
     }
 
@@ -2077,6 +2198,13 @@ impl RustKubeMetrics {
         self.memory_bytes.get(subsystem)
     }
 
+    /// Resets labeled RustKube self-telemetry gauges to zero.
+    pub fn reset(&self) {
+        self.memory_bytes.reset();
+        self.mvcc_ring_forced_evictions.reset();
+        self.mvcc_lease_capacity_evictions.reset();
+    }
+
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
         w.write_header(
             names::RUSTKUBE_MEMORY_BYTES,
@@ -2089,6 +2217,21 @@ impl RustKubeMetrics {
                 &[("subsystem", subsystem.as_str())],
                 g.get(),
             )?;
+        }
+        for (name, help, c) in [
+            (
+                names::RUSTKUBE_MVCC_RING_FORCED_EVICTIONS_TOTAL,
+                "MVCC history revisions evicted before the minimum age by the hard history budget.",
+                &self.mvcc_ring_forced_evictions,
+            ),
+            (
+                names::RUSTKUBE_MVCC_LEASE_CAPACITY_EVICTIONS_TOTAL,
+                "MVCC list continue leases evicted at the lease capacity.",
+                &self.mvcc_lease_capacity_evictions,
+            ),
+        ] {
+            w.write_header(name, help, MetricType::Counter)?;
+            w.write_counter_sample(name, &[], c.get())?;
         }
         Ok(())
     }
@@ -2186,6 +2329,37 @@ impl MetricsRegistry {
             .get_or_init(|| Box::new(RustKubeMetrics::new()))
     }
 
+    /// Resets all resettable counters, histograms, and labeled gauge vectors
+    /// across already-initialized subsystems without allocating or forcing lazy
+    /// initialization of unused subsystems (upstream
+    /// `staging/src/k8s.io/component-base/metrics/http.go:81` /
+    /// `legacyregistry.Reset()`). Scalar non-vec gauges (`db_total_size_in_bytes`,
+    /// `running_pods`) are left untouched, matching upstream's `ResettableCollector`
+    /// boundary.
+    pub fn reset(&self) {
+        if let Some(a) = self.apiserver.get() {
+            a.reset();
+        }
+        if let Some(e) = self.etcd.get() {
+            e.reset();
+        }
+        if let Some(s) = self.scheduler.get() {
+            s.reset();
+        }
+        if let Some(w) = self.workqueue.get() {
+            w.reset();
+        }
+        if let Some(k) = self.kubelet.get() {
+            k.reset();
+        }
+        if let Some(p) = self.proxy.get() {
+            p.reset();
+        }
+        if let Some(r) = self.rustkube.get() {
+            r.reset();
+        }
+    }
+
     /// Returns total cardinality-capped registration drops across all active subsystems.
     #[must_use]
     pub fn total_cardinality_dropped(&self) -> u64 {
@@ -2270,9 +2444,24 @@ mod tests {
     }
 
     #[test]
+    fn etcd_ladder_is_upstream_plus_exact_commit_slo_bound() {
+        let upstream: Vec<u64> = APISERVER_DURATION_BUCKETS.bounds.to_vec();
+        let mut expected = upstream;
+        expected.push(ETCD_COMMIT_SLO_BUCKET_NANOS);
+        expected.sort_unstable();
+        assert_eq!(ETCD_DURATION_BUCKETS.bounds.to_vec(), expected);
+        let pos = ETCD_DURATION_BUCKETS
+            .bounds
+            .iter()
+            .position(|&b| b == 250 * MS)
+            .expect("exact 250 ms bound");
+        assert_eq!(ETCD_DURATION_BUCKETS.le_labels.get(pos), Some(&"0.25"));
+    }
+
+    #[test]
     fn all_canonical_bucket_specs_match_le_labels_and_lengths() {
         assert_eq!(APISERVER_DURATION_BUCKETS.bounds.len(), 23);
-        assert_eq!(ETCD_DURATION_BUCKETS.bounds.len(), 23);
+        assert_eq!(ETCD_DURATION_BUCKETS.bounds.len(), 24);
         assert_eq!(SCHEDULER_DURATION_BUCKETS.bounds.len(), 15);
         assert_eq!(PROMETHEUS_DEF_BUCKETS.bounds.len(), 11);
         assert_eq!(KUBELET_PLEG_RELIST_BUCKETS.bounds.len(), 11);
@@ -2312,5 +2501,97 @@ mod tests {
         }
         assert_eq!(HttpCode::Ok, HttpCode::Code(200));
         assert_eq!(ApiVerb::Apply.as_str(), "APPLY");
+    }
+
+    #[test]
+    fn registry_reset_clears_resettable_collectors_and_leaves_scalar_gauges() {
+        let reg = MetricsRegistry::new();
+        let labels = ApiRequestLabels::new(ApiVerb::Get, "", "v1", "pods", RequestScope::Namespace);
+        reg.apiserver()
+            .record_request(labels, HttpCode::Ok, Duration::from_millis(5));
+        reg.apiserver()
+            .record_request(labels, HttpCode::Ok, Duration::from_millis(10));
+        reg.apiserver()
+            .inc_flowcontrol_rejected(FlowControlRejectReason::ConcurrencyLimit);
+        reg.etcd().set_object_count("pods", 42);
+        reg.etcd().db_total_size_in_bytes.set(8192);
+        reg.kubelet().running_pods.set(7);
+        reg.kubelet()
+            .running_containers
+            .set(ContainerState::Running, 11);
+
+        assert_eq!(
+            reg.apiserver()
+                .request_total
+                .get_by_labels([
+                    "GET",
+                    "",
+                    "",
+                    "v1",
+                    "pods",
+                    "",
+                    "namespace",
+                    "apiserver",
+                    "200"
+                ])
+                .unwrap()
+                .get(),
+            2
+        );
+
+        reg.reset();
+
+        assert_eq!(
+            reg.apiserver()
+                .request_total
+                .get_by_labels([
+                    "GET",
+                    "",
+                    "",
+                    "v1",
+                    "pods",
+                    "",
+                    "namespace",
+                    "apiserver",
+                    "200"
+                ])
+                .unwrap()
+                .get(),
+            0
+        );
+        assert!(
+            reg.apiserver()
+                .request_duration_seconds
+                .iter()
+                .all(|(_, h)| h.is_empty())
+        );
+        assert_eq!(
+            reg.apiserver()
+                .flowcontrol_rejected_total
+                .get(FlowControlRejectReason::ConcurrencyLimit)
+                .get(),
+            0
+        );
+        assert_eq!(
+            reg.etcd()
+                .object_counts
+                .get_by_labels(["pods"])
+                .unwrap()
+                .get(),
+            0
+        );
+        assert_eq!(
+            reg.kubelet()
+                .running_containers
+                .get(ContainerState::Running)
+                .get(),
+            0
+        );
+        // Scalar non-vec gauges are not ResettableCollector upstream.
+        assert_eq!(reg.etcd().db_total_size_in_bytes.get(), 8192);
+        assert_eq!(reg.kubelet().running_pods.get(), 7);
+        // Uninitialized subsystems stay lazy after reset.
+        assert!(reg.scheduler.get().is_none());
+        assert!(reg.proxy.get().is_none());
     }
 }

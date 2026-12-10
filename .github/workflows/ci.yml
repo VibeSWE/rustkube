@@ -35,8 +35,32 @@ jobs:
     runs-on: ubuntu-latest
     # A cold rust-cache build of the 80+ crate workspace takes >10 min on a hosted runner
     # (rustkube-server-single alone ~5 min); the in-script budget below still applies to warm runs.
-    timeout-minutes: 30
+    # Wave 5 outgrew 30 min, then 60 min: run 48430717416 was cancelled at the 60 min
+    # cap while still in "Free runner disk", and 48413192081 needed 58m39s just to
+    # reach the tests. Give the gate real headroom.
+    timeout-minutes: 120
     steps:
+      # The clippy + bins + nextest target dir of the wave5 workspace outgrows the
+      # hosted runner's free disk: twice on PR #16 the runner was shut down mid-build
+      # (exit 143). Same cleanup as conformance.yml / e2e-extended.yml.
+      - name: Free runner disk
+        run: |
+          # Bound every destructive command: a wedged runner must fail the step, not
+          # consume the whole job timeout (PR #16 run 48430717416 sat here for 60 min).
+          timeout 180 sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+          # Disk is not the limit (110 GB free), memory is: with 15 GB RAM + 2 GB swap the
+          # runner was shut down three times on PR #16 while compiling rustkube-server-single.
+          # Swap is best-effort: if the runner refuses or wedges swapon, continue with
+          # CARGO_BUILD_JOBS=2 rather than hanging the gate.
+          if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx /swapfile-ci; then
+            timeout 60 sudo fallocate -l 16G /swapfile-ci \
+              && timeout 60 sudo chmod 600 /swapfile-ci \
+              && timeout 60 sudo mkswap /swapfile-ci >/dev/null \
+              && timeout 60 sudo swapon /swapfile-ci \
+              || echo "WARNING: swap setup failed or timed out; continuing without extra swap"
+          fi
+          df -h /; nproc; free -g
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -57,9 +81,22 @@ jobs:
           CI_CONFORMANCE_REPORT: ${{ inputs.conformance_report || vars.CI_CONFORMANCE_REPORT || '' }}
           CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_CHECK_FMT: "1"
-          # Track 10 §3 targets < 90s; warm GitHub-hosted runs take ~384s at the
-          # wave-4 workspace size (79 crates), so enforce a realistic ceiling for now.
-          CI_TIER1_MAX_SECS: "480"
+          # Two parallel rustc processes keep the wave5 workspace build inside the
+          # runner's memory (see "Free runner disk").
+          CARGO_BUILD_JOBS: "2"
+          # The gate does not need debuginfo: dropping it cuts rustc memory and the
+          # target size (the 16 GB runner lost communication at 75 min on 4da7335a).
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_INCREMENTAL: "0"
+          # cargo test is the fallback here (nextest is not installed); cap the
+          # per-binary test threads so a heavy suite cannot OOM the runner.
+          RUST_TEST_THREADS: "2"
+          # Track 10 §3 targets < 90s; warm GitHub-hosted runs took ~384s at the
+          # wave-4 workspace size (79 crates). Wave 5 is larger and this 100-commit
+          # PR recompiles more, so 480s was already marginal; give the warm run
+          # 15 min of headroom instead of failing only after every check passed.
+          CI_TIER1_MAX_SECS: "900"
           CI_ENFORCE_BUDGET: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: ./scripts/ci-tier1.sh
 

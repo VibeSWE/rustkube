@@ -54,17 +54,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
-use rk_api_batch::Job;
+use rk_api_batch::{CronJob, Job};
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Event, Namespace, Node, Pod, ReplicationController, Secret, Service, ServiceAccount,
+    ConfigMap, Endpoints, Namespace, Node, Pod, ReplicationController, ResourceQuota, Secret,
+    Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
+use rk_api_storagemigration::StorageVersionMigration;
 use rk_client_api::{
-    CreateOptions, GroupVersionResource, Identity, NamespaceScope, RequestContext, ResourceObject,
-    RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
+    CreateOptions, GroupVersionResource, Identity, NamespaceScope, PatchBody, PatchOptions,
+    RequestContext, ResourceObject, RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
 };
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ControllerStats,
@@ -72,20 +74,31 @@ use rk_controller_runtime::{
     LiveWriteSink, Reconciler, RecordedWrite, RuntimeClock, WriteSink,
 };
 use rk_informer::{
-    FactoryHandle, InformerConfig, SharedIndexInformer, SharedInformerFactory, ShutdownController,
-    ShutdownSignal,
+    FactoryHandle, InformerConfig, ObjectKey, SharedIndexInformer, SharedInformerFactory,
+    ShutdownController, ShutdownSignal,
 };
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::deployment::DeploymentController;
+use crate::endpoints::{EndpointsController, EndpointsInformers};
 use crate::endpointslice::{DEFAULT_MAX_ENDPOINTS_PER_SLICE, EndpointSliceController};
-use crate::gc::{GarbageCollector, GcKey, GcState, watch_kind};
+use crate::endpointslice_mirroring::{
+    EndpointSliceMirroringController, EndpointSliceMirroringInformers,
+};
+use crate::gc::{
+    GarbageCollector, GcKey, GcState, default_ignored_resources, is_ignored_resource, watch_kind,
+};
 use crate::gc_monitor;
 use crate::namespace::{DEFAULT_CONTENT_REQUEUE, NamespaceController};
+use crate::podautoscaler::metrics::{MetricsFetch, RestMetricsClient};
+use crate::podautoscaler::{HorizontalController, HpaInformers, HpaObj};
+use crate::podgc::{PodGcConfig, PodGcController};
 use crate::registry::{RegisterHookGuard, ResourceRegistry};
 use crate::replicaset::ReplicaSetController;
 use crate::resource::{ApiKind, Kube};
+use crate::resourceclaim::{ResourceClaimController, ResourceClaimInformers};
+use crate::resourcequota::{QuotaInformers, ResourceQuotaController};
 use crate::rootca::RootCaPublisher;
 use crate::serviceaccount::ServiceAccountController;
 use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
@@ -94,16 +107,81 @@ use crate::storage::{
     DEFAULT_MAX_WAIT_FOR_UNMOUNT, PersistentVolumeController, PvObj, PvProtectionController,
     PvcObj, PvcProtectionController, VacProtectionController,
 };
-use crate::util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder};
+use crate::storageversionmigrator::StorageVersionMigrator;
+use crate::util::{
+    ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventCorrelator, EventRecorder,
+    EventSourceObjectSpamFilter, RecordedEvent, is_not_found,
+};
 use crate::workloads::disruption::DEFAULT_DELETION_TIMEOUT;
 use crate::workloads::nodelifecycle::NODE_LEASE_NAMESPACE;
 use crate::workloads::{
-    DaemonSetController, DaemonSetInformers, DisruptionController, DisruptionInformers,
-    JobController, JobInformers, NodeLifecycleConfig, NodeLifecycleController,
-    NodeLifecycleInformers, StatefulSetController, StatefulSetInformers,
+    CronJobController, CronJobInformers, DaemonSetController, DaemonSetInformers,
+    DisruptionController, DisruptionInformers, JobController, JobInformers, NodeLifecycleConfig,
+    NodeLifecycleController, NodeLifecycleInformers, ReplicationControllerController,
+    ReplicationControllerInformers, StatefulSetController, StatefulSetInformers,
 };
 
 /// Controllers the manager can run (upstream `--controllers` names).
+///
+/// # Inventory against upstream `kube-controller-manager` v1.37.3
+///
+/// Every controller upstream registers (`cmd/kube-controller-manager/names`),
+/// by what this crate does about it.
+///
+/// **Run by this manager** (a [`ControllerName`] variant):
+/// `replicaset`, `deployment`, `endpointslice`, `namespace`,
+/// `serviceaccount`, `root-ca-certificate-publisher`, `garbage-collector`,
+/// `daemonset`, `statefulset`, `job`, `cronjob` (`rk-controllers-rest`),
+/// `horizontal-pod-autoscaler` (`rk-controllers-rest`), `resourcequota`
+/// (`rk-controllers-rest`; usage recalculation only — RustKube has no
+/// quota admission plugin, so nothing enforces `hard`), `disruption`,
+/// `node-lifecycle`, `persistentvolume-binder`,
+/// `persistentvolumeclaim-protection`, `persistentvolume-protection`,
+/// `persistentvolume-attach-detach`, `replicationcontroller`
+/// (`rk-controllers-rest`), `endpoints` (`rk-controllers-rest`),
+/// `endpointslice-mirroring` (`rk-controllers-rest`),
+/// `storage-version-migrator` (`rk-controllers-rest`; opt-in, see
+/// [`crate::storageversionmigrator`]), `pod-garbage-collector`
+/// (`rk-controllers-rest`, [`crate::podgc`]).
+///
+/// **Covered inside another controller here:**
+/// * `ttl-after-finished` — the `job` controller deletes finished Jobs
+///   (`workloads::job`);
+/// * `taint-eviction` — part of `node-lifecycle` (`workloads::nodelifecycle`);
+/// * `certificatesigningrequest-approving`, `-signing` and `-cleaner` —
+///   [`crate::csr`], started by the embedding server with its CA (not a
+///   variant: the signer needs key material the manager config never
+///   carries). Signers: `kubernetes.io/kube-apiserver-client-kubelet` and
+///   `kubernetes.io/kubelet-serving`.
+///
+/// **Not implemented (owned by this node, `rk-controllers-rest`; still to
+/// do):** `clusterrole-aggregation`, `ttl` (node TTL annotation),
+/// `serviceaccount-token` and `legacy-serviceaccount-token-cleaner`
+/// (legacy Secret-based tokens), `ephemeral-volume`,
+/// `persistentvolume-expander`, `validatingadmissionpolicy-status`,
+/// `service-cidr`, and the `kubernetes.io/kube-apiserver-client` CSR
+/// signer. (`kubernetes.io/legacy-unknown` is intentionally excluded for new
+/// CSRs: upstream v1 validation rejects new `legacy-unknown` requests and
+/// retains the name only for compatibility with pre-v1 stored data.)
+///
+/// **Left out on purpose:**
+/// * `bootstrap-signer`, `token-cleaner` — disabled by default upstream
+///   (kubeadm `cluster-info` flow; agent join uses its own token store);
+/// * `node-ipam` — one node, the pod CIDR is server configuration; the
+///   multi-node allocator belongs to the networking node of the graph;
+/// * `storageversion-garbage-collector` — one API server, one storage
+///   version per kind (no `internal.apiserver.k8s.io` `StorageVersion`s);
+/// * `resourceclaim`, `resourcepoolstatusrequest`, `device-taint-eviction`
+///   — Dynamic Resource Allocation, whose API group is not served;
+/// * `podgroup-protection`, `podcertificaterequest-cleaner`,
+///   `kube-apiserver-serving-clustertrustbundle-publisher`,
+///   `volumeattributesclass-protection`, `selinux-warning` — guard API
+///   kinds (PodGroup, PodCertificateRequest, ClusterTrustBundle,
+///   VolumeAttributesClass) or a kubelet feature (SELinux mount
+///   relabeling) that this server does not have;
+/// * cloud-provider controllers (`cloud-node`, `cloud-node-lifecycle`,
+///   `service-lb`, `node-route`) — not part of `kube-controller-manager`
+///   since the cloud-controller-manager split.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum ControllerName {
     /// `replicaset`.
@@ -136,15 +214,38 @@ pub enum ControllerName {
     StatefulSet,
     /// `job` (also runs TTL-after-finished cleanup).
     Job,
+    /// `cronjob` (`batch/v1` CronJobs: creates Jobs on schedule).
+    CronJob,
+    /// `horizontal-pod-autoscaler` (`autoscaling/v2`).
+    HorizontalPodAutoscaler,
+    /// `resourcequota` (recalculates `ResourceQuota.status`).
+    ResourceQuota,
     /// `disruption` (PodDisruptionBudget status).
     Disruption,
     /// `node-lifecycle` (node health, condition taints, taint eviction).
     NodeLifecycle,
+    /// `resourceclaim` (DRA `ResourceClaim` template creation, consumer
+    /// cleanup, deallocation, and delete-protection finalizer; opt-in because
+    /// `resource.k8s.io/v1` is opt-in on the API server).
+    ResourceClaim,
+    /// `replicationcontroller` (`core/v1` ReplicationController).
+    ReplicationController,
+    /// `endpoints` (legacy `core/v1` selector-backed Endpoints).
+    Endpoints,
+    /// `endpointslice-mirroring` (mirrors selector-less `v1` Endpoints into `EndpointSlice`s).
+    EndpointSliceMirroring,
+    /// `storage-version-migrator` (`storagemigration.k8s.io/v1`
+    /// `StorageVersionMigration`s; opt-in: it watches a group an API server
+    /// may not serve).
+    StorageVersionMigrator,
+    /// `pod-garbage-collector` (terminated, orphaned, unscheduled-terminating
+    /// and out-of-service pods; [`crate::podgc`]).
+    PodGarbageCollector,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 26] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -155,6 +256,9 @@ impl ControllerName {
         Self::DaemonSet,
         Self::StatefulSet,
         Self::Job,
+        Self::CronJob,
+        Self::HorizontalPodAutoscaler,
+        Self::ResourceQuota,
         Self::Disruption,
         Self::NodeLifecycle,
         Self::PersistentVolumeBinder,
@@ -162,6 +266,12 @@ impl ControllerName {
         Self::PvProtection,
         Self::VacProtection,
         Self::AttachDetach,
+        Self::ResourceClaim,
+        Self::ReplicationController,
+        Self::Endpoints,
+        Self::EndpointSliceMirroring,
+        Self::StorageVersionMigrator,
+        Self::PodGarbageCollector,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -169,7 +279,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 12] = [
+    pub const DEFAULT: [Self; 19] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -180,8 +290,15 @@ impl ControllerName {
         Self::DaemonSet,
         Self::StatefulSet,
         Self::Job,
+        Self::CronJob,
+        Self::HorizontalPodAutoscaler,
+        Self::ResourceQuota,
         Self::Disruption,
         Self::NodeLifecycle,
+        Self::ReplicationController,
+        Self::Endpoints,
+        Self::EndpointSliceMirroring,
+        Self::PodGarbageCollector,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -216,8 +333,17 @@ impl ControllerName {
             Self::DaemonSet => "daemonset-controller",
             Self::StatefulSet => "statefulset-controller",
             Self::Job => "job-controller",
+            Self::CronJob => "cronjob-controller",
+            Self::HorizontalPodAutoscaler => "horizontal-pod-autoscaler-controller",
+            Self::ResourceQuota => "resourcequota-controller",
             Self::Disruption => "disruption-controller",
             Self::NodeLifecycle => "node-lifecycle-controller",
+            Self::ResourceClaim => "resourceclaim-controller",
+            Self::ReplicationController => "replicationcontroller-controller",
+            Self::Endpoints => "endpoints-controller",
+            Self::EndpointSliceMirroring => "endpointslice-mirroring-controller",
+            Self::StorageVersionMigrator => crate::storageversionmigrator::CONTROLLER_NAME,
+            Self::PodGarbageCollector => "pod-garbage-collector-controller",
         }
     }
 
@@ -256,18 +382,27 @@ pub struct ControllerManagerConfig {
     pub namespace_requeue: Duration,
     /// Wall/monotonic clock injected into every controller.
     pub clock: RuntimeClock,
-    /// Request identity for every API call.
+    /// Default request identity for shared informers and controllers without an
+    /// explicit entry in [`Self::controller_requests`].
     pub request: RequestContext,
     /// Controllers that act as their OWN principal instead of
-    /// [`Self::request`] (upstream runs each controller under its own
-    /// `system:controller:*` role). Honoured for the Namespace controller
-    /// and the garbage collector — the two that work on every served
-    /// resource, custom ones included, and therefore need wildcard rules no
-    /// other controller should hold. Their shared informers (built-in kinds)
-    /// and Events still use [`Self::request`].
+    /// [`Self::request`] (upstream `--use-service-account-credentials` /
+    /// `system:controller:*` model, `controller_policy.go`), scoping each
+    /// controller's direct reads, writes and events to its own least-privilege
+    /// RBAC role. Shared informers still use [`Self::request`].
     pub controller_requests: Vec<(ControllerName, RequestContext)>,
     /// Resource registry (namespace deleter + GC).
     pub registry: ResourceRegistry,
+    /// `(group, resource)` pairs ignored by the garbage collector (upstream
+    /// `GarbageCollectorController.GCIgnoredResources`, defaulting to
+    /// [`crate::gc::DEFAULT_IGNORED_RESOURCES`]: `("", "events")` and
+    /// `("events.k8s.io", "events")` per
+    /// `cmd/kube-controller-manager/app/options/options.go:241-246` and
+    /// `pkg/controller/garbagecollector/graph_builder.go:411-421`).
+    ///
+    /// Only the garbage collector excludes these resources; the Namespace
+    /// controller and other registry consumers are unaffected.
+    pub gc_ignored_resources: Vec<(String, String)>,
     /// Upper bound on draining a controller once its leadership term is lost
     /// (lease loss or shutdown); work still running afterwards is aborted.
     pub lease_shutdown_grace: Duration,
@@ -284,6 +419,14 @@ pub struct ControllerManagerConfig {
     pub node_lifecycle: NodeLifecycleConfig,
     /// Disruption: how long an eviction's `disruptedPods` entry lasts.
     pub pdb_deletion_timeout: Duration,
+    /// HPA: transport for the metrics APIs. `None` reads them through the
+    /// manager's client; a server embedding the manager passes a fetch over
+    /// its own HTTP surface so aggregated (external / custom) metrics APIs
+    /// are reachable.
+    pub hpa_metrics: Option<MetricsFetch>,
+    /// Pod GC: `--terminated-pod-gc-threshold` and its pass / quarantine
+    /// periods.
+    pub pod_gc: PodGcConfig,
 }
 
 /// Default [`ControllerManagerConfig::lease_shutdown_grace`].
@@ -304,11 +447,14 @@ impl Default for ControllerManagerConfig {
                 .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             controller_requests: Vec::new(),
             registry: ResourceRegistry::builtin(),
+            gc_ignored_resources: default_ignored_resources(),
             lease_shutdown_grace: DEFAULT_LEASE_SHUTDOWN_GRACE,
             max_wait_for_unmount: DEFAULT_MAX_WAIT_FOR_UNMOUNT,
             ambiguous_create_fence: DEFAULT_AMBIGUOUS_CREATE_FENCE,
             node_lifecycle: NodeLifecycleConfig::default(),
             pdb_deletion_timeout: DEFAULT_DELETION_TIMEOUT,
+            hpa_metrics: None,
+            pod_gc: PodGcConfig::default(),
         }
     }
 }
@@ -600,6 +746,9 @@ struct Entry {
     pre_term: Option<Hook>,
     /// Run once the term's workqueue is active (e.g. GC reseed).
     post_activate: Option<Hook>,
+    /// Run once the workqueue is active, with or without leader election
+    /// (seeds a controller that has no informer-driven keys).
+    kick: Option<Hook>,
 }
 
 /// Results of a finished controller run.
@@ -706,6 +855,11 @@ struct Informers {
     storage: StorageInformers,
     /// Workload caches, created only for enabled workload controllers.
     workloads: WorkloadInformers,
+    /// DRA `ResourceClaim` caches, created only when `ResourceClaim` is enabled.
+    resourceclaim: Option<ResourceClaimInformers>,
+    /// `StorageVersionMigration`s, created only when the storage version
+    /// migrator is enabled (listed and watched as that controller).
+    svms: Option<SharedIndexInformer<Kube<StorageVersionMigration>>>,
 }
 
 /// Workload-controller caches (each kind only when a controller needs it,
@@ -718,8 +872,12 @@ struct WorkloadInformers {
     statefulsets: Option<SharedIndexInformer<Kube<StatefulSet>>>,
     pvcs: Option<SharedIndexInformer<PvcObj>>,
     jobs: Option<SharedIndexInformer<Kube<Job>>>,
+    cronjobs: Option<SharedIndexInformer<Kube<CronJob>>>,
+    hpas: Option<SharedIndexInformer<HpaObj>>,
+    quotas: Option<SharedIndexInformer<Kube<ResourceQuota>>>,
     pdbs: Option<SharedIndexInformer<Kube<PodDisruptionBudget>>>,
     rcs: Option<SharedIndexInformer<Kube<ReplicationController>>>,
+    endpoints: Option<SharedIndexInformer<Kube<Endpoints>>>,
     /// `kube-node-lease` Leases (NodeLifecycle heartbeats).
     node_leases: Option<SharedIndexInformer<Kube<Lease>>>,
 }
@@ -735,22 +893,33 @@ impl WorkloadInformers {
             on(ControllerName::StatefulSet),
         );
         let pdb = on(ControllerName::Disruption);
+        let quota = on(ControllerName::ResourceQuota);
+        let rc = on(ControllerName::ReplicationController);
+        let ep = on(ControllerName::Endpoints) || on(ControllerName::EndpointSliceMirroring);
         let opt = |want: bool| want.then_some(());
         Ok(Self {
             revisions: opt(ds || sts).map(|()| f.informer()).transpose()?,
             daemonsets: opt(ds).map(|()| f.informer()).transpose()?,
             statefulsets: opt(sts || pdb).map(|()| f.informer()).transpose()?,
-            pvcs: opt(sts).map(|()| f.informer()).transpose()?,
-            jobs: opt(on(ControllerName::Job))
+            pvcs: opt(sts || quota).map(|()| f.informer()).transpose()?,
+            jobs: opt(on(ControllerName::Job) || on(ControllerName::CronJob))
                 .map(|()| f.informer())
                 .transpose()?,
+            cronjobs: opt(on(ControllerName::CronJob))
+                .map(|()| f.informer())
+                .transpose()?,
+            hpas: opt(on(ControllerName::HorizontalPodAutoscaler))
+                .map(|()| f.informer())
+                .transpose()?,
+            quotas: opt(quota).map(|()| f.informer()).transpose()?,
             pdbs: opt(pdb).map(|()| f.informer()).transpose()?,
-            rcs: opt(pdb).map(|()| f.informer()).transpose()?,
+            rcs: opt(pdb || quota || rc).map(|()| f.informer()).transpose()?,
+            endpoints: opt(ep).map(|()| f.informer()).transpose()?,
             node_leases: opt(on(ControllerName::NodeLifecycle))
                 .map(|()| {
                     f.informer_with(
                         InformerConfig::default()
-                            .with_request_context(cfg.request.clone())
+                            .with_request_context(cfg.request_for(ControllerName::NodeLifecycle))
                             .with_scope(NamespaceScope::namespaced(
                                 NODE_LEASE_NAMESPACE.to_owned(),
                             )),
@@ -834,6 +1003,24 @@ impl Informers {
         let nodes = f.informer()?;
         let storage = StorageInformers::new(f, cfg, &pods, &nodes)?;
         let workloads = WorkloadInformers::new(f, cfg)?;
+        let resourceclaim = if cfg.is_enabled(ControllerName::ResourceClaim) {
+            Some(ResourceClaimInformers {
+                pods: pods.clone(),
+                claims: f.informer()?,
+                templates: f.informer()?,
+            })
+        } else {
+            None
+        };
+        let svms = if cfg.is_enabled(ControllerName::StorageVersionMigrator) {
+            Some(
+                f.informer_with(InformerConfig::default().with_request_context(
+                    cfg.request_for(ControllerName::StorageVersionMigrator),
+                ))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             pods,
             rss: f.informer()?,
@@ -847,6 +1034,8 @@ impl Informers {
             secrets: f.informer()?,
             storage,
             workloads,
+            resourceclaim,
+            svms,
         })
     }
 }
@@ -873,6 +1062,7 @@ where
         last: Arc::default(),
         pre_term: None,
         post_activate: None,
+        kick: None,
     }
 }
 
@@ -880,13 +1070,18 @@ fn gc_watch<T, C, S>(
     ctrl: &Controller<GcKey, GarbageCollector<C, S>>,
     inf: &SharedIndexInformer<Kube<T>>,
     typed: &mut Vec<GroupVersionResource>,
+    ignored: &[(String, String)],
 ) where
     T: ApiKind,
     C: RkClient + Clone + 'static,
     S: rk_controller_runtime::WriteSink + Clone + 'static,
 {
+    let gvr = Kube::<T>::gvr();
+    if is_ignored_resource(&gvr, ignored) {
+        return;
+    }
     watch_kind(ctrl, inf);
-    typed.push(Kube::<T>::gvr());
+    typed.push(gvr);
 }
 
 /// Garbage-collector wiring produced by [`ControllerManager::build_controllers`].
@@ -933,6 +1128,7 @@ where
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one dispatch arm per controller
     fn build_controllers(
         &self,
         inf: &Informers,
@@ -955,6 +1151,7 @@ where
             .filter(|n| cfg.is_enabled(*n))
         {
             let config = controller_config(name, w);
+            let ctrl_ctx = ctx.clone().with_request(cfg.request_for(name));
             let e = match name {
                 ControllerName::ReplicaSet => {
                     // Expectations run on the manager's clock, so their expiry
@@ -964,15 +1161,14 @@ where
                         DEFAULT_EXPECTATIONS_TIMEOUT,
                         cfg.clock.clone(),
                     )?;
-                    let r =
-                        ReplicaSetController::new(ctx.clone(), &inf.rss, &inf.pods, expectations);
+                    let r = ReplicaSetController::new(ctrl_ctx, &inf.rss, &inf.pods, expectations);
                     let reset = r.term_reset_hook();
                     let mut e = entry(name, r.into_controller(config, &inf.rss, &inf.pods)?);
                     e.pre_term = Some(Arc::new(reset));
                     e
                 }
                 ControllerName::Deployment => {
-                    let r = DeploymentController::new(ctx.clone(), &inf.deps, &inf.rss, &inf.pods);
+                    let r = DeploymentController::new(ctrl_ctx, &inf.deps, &inf.rss, &inf.pods);
                     entry(
                         name,
                         r.into_controller(config, &inf.deps, &inf.rss, &inf.pods)?,
@@ -980,7 +1176,7 @@ where
                 }
                 ControllerName::EndpointSlice => {
                     let r = EndpointSliceController::new(
-                        ctx.clone(),
+                        ctrl_ctx,
                         &inf.svcs,
                         &inf.pods,
                         &inf.nodes,
@@ -993,36 +1189,35 @@ where
                     )
                 }
                 ControllerName::Namespace => {
-                    let ctx = ctx.clone().with_request(cfg.request_for(name));
-                    let r = NamespaceController::new(ctx, &inf.nss, cfg.registry.clone())
+                    let r = NamespaceController::new(ctrl_ctx, &inf.nss, cfg.registry.clone())
                         .with_requeue(cfg.namespace_requeue);
                     entry(name, r.into_controller(config, &inf.nss)?)
                 }
                 ControllerName::ServiceAccount => {
-                    let r = ServiceAccountController::new(ctx.clone(), &inf.nss, &inf.sas);
+                    let r = ServiceAccountController::new(ctrl_ctx, &inf.nss, &inf.sas);
                     entry(name, r.into_controller(config, &inf.nss, &inf.sas)?)
                 }
                 ControllerName::RootCaPublisher => {
                     let pem = cfg.root_ca_pem.clone().unwrap_or_default();
-                    let r = RootCaPublisher::new(ctx.clone(), &inf.nss, &inf.cms, pem);
+                    let r = RootCaPublisher::new(ctrl_ctx, &inf.nss, &inf.cms, pem);
                     entry(name, r.into_controller(config, &inf.nss, &inf.cms)?)
                 }
                 ControllerName::GarbageCollector => {
-                    let ctx = ctx.clone().with_request(cfg.request_for(name));
-                    let gc = GarbageCollector::new(ctx, cfg.registry.clone());
+                    let gc = GarbageCollector::new(ctrl_ctx, cfg.registry.clone());
                     let state = gc.state();
                     let ctrl = gc.into_controller(config)?;
                     let mut typed = Vec::new();
-                    gc_watch(&ctrl, &inf.pods, &mut typed);
-                    gc_watch(&ctrl, &inf.rss, &mut typed);
-                    gc_watch(&ctrl, &inf.deps, &mut typed);
-                    gc_watch(&ctrl, &inf.svcs, &mut typed);
-                    gc_watch(&ctrl, &inf.nodes, &mut typed);
-                    gc_watch(&ctrl, &inf.slices, &mut typed);
-                    gc_watch(&ctrl, &inf.nss, &mut typed);
-                    gc_watch(&ctrl, &inf.sas, &mut typed);
-                    gc_watch(&ctrl, &inf.cms, &mut typed);
-                    gc_watch(&ctrl, &inf.secrets, &mut typed);
+                    let ignored = &cfg.gc_ignored_resources;
+                    gc_watch(&ctrl, &inf.pods, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.rss, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.deps, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.svcs, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.nodes, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.slices, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.nss, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.sas, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.cms, &mut typed, ignored);
+                    gc_watch(&ctrl, &inf.secrets, &mut typed, ignored);
                     let reseed = state.clone();
                     let mut e = entry_arc(name, ctrl);
                     e.post_activate = Some(Arc::new(move || {
@@ -1034,9 +1229,33 @@ where
                 ControllerName::DaemonSet
                 | ControllerName::StatefulSet
                 | ControllerName::Job
+                | ControllerName::CronJob
+                | ControllerName::HorizontalPodAutoscaler
+                | ControllerName::ResourceQuota
                 | ControllerName::Disruption
-                | ControllerName::NodeLifecycle => build_workload(name, &ctx, config, inf, cfg)?,
-                storage => build_storage(storage, &ctx, config, inf, cfg)?,
+                | ControllerName::NodeLifecycle => {
+                    build_workload(name, &ctrl_ctx, config, inf, cfg)?
+                }
+                ControllerName::ResourceClaim => {
+                    let rc_inf = inf
+                        .resourceclaim
+                        .as_ref()
+                        .ok_or_else(|| missing_informer(name))?;
+                    let r = ResourceClaimController::new(ctrl_ctx, rc_inf);
+                    entry_arc(name, r.into_controller(config, rc_inf)?)
+                }
+                ControllerName::ReplicationController
+                | ControllerName::Endpoints
+                | ControllerName::EndpointSliceMirroring => {
+                    build_conformance(name, &ctrl_ctx, config, inf, cfg)?
+                }
+                ControllerName::PodGarbageCollector => build_pod_gc(ctrl_ctx, config, inf, cfg)?,
+                ControllerName::StorageVersionMigrator => {
+                    let svms = inf.svms.as_ref().ok_or_else(|| missing_informer(name))?;
+                    let m = StorageVersionMigrator::new(ctrl_ctx, svms, cfg.registry.clone());
+                    entry(name, m.into_controller(config, svms)?)
+                }
+                storage => build_storage(storage, &ctrl_ctx, config, inf, cfg)?,
             };
             out.push(e);
         }
@@ -1084,29 +1303,33 @@ where
         let event_recorder = Some(tokio::spawn(run_event_recorder(
             sink.clone(),
             self.config.request.clone(),
+            self.config.clock.clone(),
             event_recorder_rx,
             global.signal(),
         )));
         let mut gc_gate = None;
         let gc_monitors = gc_wiring.as_ref().map(|w| {
+            let filter = gc_monitor::MonitorFilter::new(
+                w.typed.clone(),
+                self.config.gc_ignored_resources.clone(),
+            );
             // Raise the gate for every monitored kind BEFORE any controller
             // runs — and, through a synchronous registry hook, inside every
             // later `register()` / `refresh()` — so the collector is gated
             // until the whole graph (including any replacement CRD monitor) is
             // populated.
             let (guard, tracker) =
-                gc_monitor::install_gate_with_tracker(&self.config.registry, &w.state, &w.typed);
+                gc_monitor::install_gate_with_tracker(&self.config.registry, &w.state, &filter);
             gc_gate = Some(guard);
             let client = self.client.clone();
             let request = self.config.request_for(ControllerName::GarbageCollector);
             let registry = self.config.registry.clone();
             let state = w.state.clone();
-            let typed = w.typed.clone();
             let shutdown = global.signal();
             let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
             tokio::spawn(async move {
                 let _guard = alive_guard;
-                gc_monitor::supervise(client, request, registry, state, typed, tracker, shutdown)
+                gc_monitor::supervise(client, request, registry, state, filter, tracker, shutdown)
                     .await;
             })
         });
@@ -1179,6 +1402,10 @@ where
             for e in entries.iter() {
                 let ctrl = Arc::clone(&e.ctrl);
                 let signal = e.stop.signal();
+                if let Some(hook) = e.kick.clone() {
+                    // PERF-ALLOW(spawn-in-loop): at most one short-lived seeding task per enabled controller
+                    tokio::spawn(after_activation(Arc::clone(&ctrl), hook, e.stop.signal()));
+                }
                 let alive_guard = ManagerAliveGuard(Arc::clone(&alive));
                 // PERF-ALLOW(spawn-in-loop): one long-lived task per enabled controller (<= ControllerName::ALL.len()), each individually stoppable
                 let handle = tokio::spawn(async move {
@@ -1212,27 +1439,77 @@ where
 }
 
 /// Drains the bounded asynchronous Event queue into `sink` until `stop` fires
-/// or every sender is dropped. Cancels any in-flight Event write promptly when
-/// `stop` fires so a slow or hanging Event sink never stalls manager shutdown.
+/// or every sender is dropped, deduplicating repeated identical events into a
+/// single server-side `Event` via [`EventCorrelator`] (`client-go/tools/record`
+/// `event.go:294-352`, `events_cache.go:327-387`). Cancels any in-flight Event
+/// write promptly when `stop` fires so a slow or hanging Event sink never
+/// stalls manager shutdown.
 async fn run_event_recorder<S: WriteSink>(
     sink: S,
     request: RequestContext,
-    mut rx: tokio::sync::mpsc::Receiver<Kube<Event>>,
+    clock: RuntimeClock,
+    mut rx: tokio::sync::mpsc::Receiver<RecordedEvent>,
     mut stop: ShutdownSignal,
 ) {
-    let opts = CreateOptions::default();
+    let create_opts = CreateOptions::default();
+    let patch_opts = PatchOptions::default();
+    let mut spam_filter = EventSourceObjectSpamFilter::new();
+    let mut correlator = EventCorrelator::new();
     loop {
         tokio::select! {
             biased;
             () = stop.cancelled() => return,
             maybe_ev = rx.recv() => {
-                let Some(ev) = maybe_ev else { return; };
-                tokio::select! {
-                    biased;
-                    () = stop.cancelled() => return,
-                    res = sink.create_typed(&request, &ev, &opts) => {
-                        drop(res);
+                let Some(rec) = maybe_ev else { return; };
+                let req = rec.request.as_ref().unwrap_or(&request);
+                // Upstream `client-go/tools/record/events_cache.go:514-518`:
+                // aggregate and observe/count the event BEFORE checking the
+                // spam filter so suppressed observations still advance the
+                // cached count when tokens later refill.
+                let mut correlated = correlator.correlate(rec.event.0);
+                if spam_filter.filter(&correlated.event, clock.now_monotonic()) {
+                    continue;
+                }
+                let saved = if let Some(patch_bytes) = correlated.patch {
+                    let ns = NamespaceScope::namespaced(correlated.event.metadata.namespace.clone());
+                    let name = correlated.event.metadata.name.clone();
+                    let patch_res = tokio::select! {
+                        biased;
+                        () = stop.cancelled() => return,
+                        res = sink.patch_typed::<Kube<rk_api_core::Event>>(
+                            req,
+                            ns,
+                            &name,
+                            PatchBody::merge_patch(patch_bytes),
+                            &patch_opts,
+                        ) => res,
+                    };
+                    match patch_res {
+                        Ok(raw) => Kube::<rk_api_core::Event>::decode(&raw.body)
+                            .map_err(|e| ControllerError::reconcile(e.to_string())),
+                        // Upstream `event.go:343`: if the cached Event was
+                        // deleted / TTL-expired, clear RV and re-create it.
+                        Err(e) if is_not_found(&e) => {
+                            correlated.event.metadata.resource_version.clear();
+                            let obj = Kube::new(correlated.event);
+                            tokio::select! {
+                                biased;
+                                () = stop.cancelled() => return,
+                                res = sink.create_typed(req, &obj, &create_opts) => res,
+                            }
+                        }
+                        Err(e) => Err(e),
                     }
+                } else {
+                    let obj = Kube::new(correlated.event);
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => return,
+                        res = sink.create_typed(req, &obj, &create_opts) => res,
+                    }
+                };
+                if let Ok(ev) = saved {
+                    correlator.update_state(correlated.key, &ev.0);
                 }
             }
         }
@@ -1299,6 +1576,53 @@ where
             e.pre_term = Some(Arc::new(reset));
             e
         }
+        ControllerName::CronJob => {
+            let i = CronJobInformers {
+                cronjobs: w.cronjobs.clone().ok_or_else(missing)?,
+                jobs: w.jobs.clone().ok_or_else(missing)?,
+            };
+            entry_arc(
+                name,
+                CronJobController::new(ctx.clone(), &i).into_controller(config, &i)?,
+            )
+        }
+        ControllerName::HorizontalPodAutoscaler => {
+            let i = HpaInformers {
+                hpas: w.hpas.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+            };
+            let metrics = cfg.hpa_metrics.clone().map_or_else(
+                || {
+                    RestMetricsClient::from_client(
+                        ctx.client.clone(),
+                        ctx.request.clone(),
+                        cfg.registry.clone(),
+                    )
+                },
+                |fetch| RestMetricsClient::new(fetch, cfg.registry.clone()),
+            );
+            entry_arc(
+                name,
+                HorizontalController::new(ctx.clone(), &i, metrics, cfg.registry.clone())
+                    .into_controller(config, &i)?,
+            )
+        }
+        ControllerName::ResourceQuota => {
+            let i = QuotaInformers {
+                quotas: w.quotas.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+                services: inf.svcs.clone(),
+                claims: w.pvcs.clone().ok_or_else(missing)?,
+                config_maps: inf.cms.clone(),
+                secrets: inf.secrets.clone(),
+                replication_controllers: w.rcs.clone().ok_or_else(missing)?,
+            };
+            entry(
+                name,
+                ResourceQuotaController::new(ctx.clone(), &i, cfg.registry.clone())
+                    .into_controller(config, &i)?,
+            )
+        }
         ControllerName::Disruption => {
             let i = DisruptionInformers {
                 pdbs: w.pdbs.clone().ok_or_else(missing)?,
@@ -1321,6 +1645,79 @@ where
             };
             let r = NodeLifecycleController::new(ctx.clone(), &i, cfg.node_lifecycle.clone());
             entry_arc(name, r.into_controller(config, &i)?)
+        }
+    })
+}
+
+/// Builds the pod garbage collector: upstream
+/// `wait.UntilWithContext(gc, gcCheckPeriod)`, i.e. one pass once the
+/// workqueue is active, then one every period (`RequeueAfter`).
+fn build_pod_gc<C, F>(
+    ctx: ControllerContext<C, ManagerWriteSink<C, F>>,
+    config: ControllerConfig,
+    inf: &Informers,
+    cfg: &ControllerManagerConfig,
+) -> Result<Entry, ControllerError>
+where
+    C: RkClient + Clone + 'static,
+    F: FencedCollectionWriteClient + Clone + 'static,
+{
+    let r = PodGcController::new(ctx, &inf.pods, &inf.nodes, cfg.pod_gc.clone());
+    let ctrl = Arc::new(r.into_controller(config, &inf.pods, &inf.nodes)?);
+    let kick = Arc::clone(&ctrl);
+    let mut e = entry_arc(ControllerName::PodGarbageCollector, ctrl);
+    e.kick = Some(Arc::new(move || {
+        kick.enqueue(ObjectKey::cluster(crate::podgc::PASS_KEY));
+    }));
+    Ok(e)
+}
+
+/// Builds one conformance controller (ReplicationController, Endpoints,
+/// EndpointSliceMirroring).
+fn build_conformance<C, F>(
+    name: ControllerName,
+    ctx: &ControllerContext<C, ManagerWriteSink<C, F>>,
+    config: ControllerConfig,
+    inf: &Informers,
+    cfg: &ControllerManagerConfig,
+) -> Result<Entry, ControllerError>
+where
+    C: RkClient + Clone + 'static,
+    F: FencedCollectionWriteClient + Clone + 'static,
+{
+    let w = &inf.workloads;
+    let missing = || missing_workload_informer(name);
+    Ok(match name {
+        ControllerName::ReplicationController => {
+            let expectations =
+                ControllerExpectations::with_ttl(DEFAULT_EXPECTATIONS_TIMEOUT, cfg.clock.clone())?;
+            let i = ReplicationControllerInformers {
+                replication_controllers: w.rcs.clone().ok_or_else(missing)?,
+                pods: inf.pods.clone(),
+            };
+            let r = ReplicationControllerController::new(ctx.clone(), &i, expectations);
+            let reset = r.term_reset_hook();
+            let mut e = entry(name, r.into_controller(config, &i)?);
+            e.pre_term = Some(Arc::new(reset));
+            e
+        }
+        ControllerName::Endpoints => {
+            let i = EndpointsInformers {
+                services: inf.svcs.clone(),
+                pods: inf.pods.clone(),
+                endpoints: w.endpoints.clone().ok_or_else(missing)?,
+            };
+            let r = EndpointsController::new(ctx.clone(), &i);
+            entry(name, r.into_controller(config, &i)?)
+        }
+        _ => {
+            let i = EndpointSliceMirroringInformers {
+                endpoints: w.endpoints.clone().ok_or_else(missing)?,
+                slices: inf.slices.clone(),
+                services: inf.svcs.clone(),
+            };
+            let r = EndpointSliceMirroringController::new(ctx.clone(), &i);
+            entry(name, r.into_controller(config, &i)?)
         }
     })
 }
@@ -1442,6 +1839,7 @@ async fn lead_term(entries: &[Entry], term: LeaseTerm, grace: Duration) -> RunRe
         let mut stop = e.stop.signal();
         let term = term.clone();
         let post = e.post_activate.clone();
+        let kick = e.kick.clone();
         let (stopped, idle, last) = (
             Arc::clone(&e.stopped),
             Arc::clone(&e.idle),
@@ -1450,7 +1848,7 @@ async fn lead_term(entries: &[Entry], term: LeaseTerm, grace: Duration) -> RunRe
         let name = e.name;
         let handle = set.spawn(async move {
             let run_ctl = ShutdownController::new();
-            if let Some(hook) = post {
+            for hook in [post, kick].into_iter().flatten() {
                 tokio::spawn(after_activation(Arc::clone(&ctrl), hook, run_ctl.signal()));
             }
             let mut fut = Arc::clone(&ctrl).run(run_ctl.signal());
@@ -1832,6 +2230,7 @@ mod tests {
             ControllerName::DaemonSet,
             ControllerName::StatefulSet,
             ControllerName::Job,
+            ControllerName::CronJob,
             ControllerName::Disruption,
             ControllerName::NodeLifecycle,
         ] {
@@ -1841,7 +2240,7 @@ mod tests {
         assert!(!without.contains(&ControllerName::NodeLifecycle));
         assert!(star.iter().all(|c| !c.is_storage()));
         let with = parse_controllers(
-            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,volumeattributesclass-protection,persistentvolume-attach-detach",
+            "*,persistentvolume-binder,persistentvolumeclaim-protection,persistentvolume-protection,volumeattributesclass-protection,persistentvolume-attach-detach,resourceclaim,storage-version-migrator",
         )
         .unwrap_or_default();
         assert_eq!(with, ControllerName::ALL.to_vec());

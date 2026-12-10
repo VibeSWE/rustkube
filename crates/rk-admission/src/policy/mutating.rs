@@ -97,8 +97,12 @@ fn compile_spec(
                 ));
             }
         };
-        let e = cel::compile(src, &names)
-            .map_err(|e| format!("spec.mutations[{i}].expression: {e}"))?;
+        let e = match ty {
+            PatchType::ApplyConfiguration => cel::compile_apply_configuration(src, &names)
+                .map_err(|e| format!("spec.mutations[{i}].applyConfiguration.expression: {e}"))?,
+            PatchType::JsonPatch => cel::compile_json_patch(src, &names)
+                .map_err(|e| format!("spec.mutations[{i}].jsonPatch.expression: {e}"))?,
+        };
         out.mutations.push((ty, e));
     }
     Ok(())
@@ -183,6 +187,35 @@ pub struct MutateInputs<'a> {
     pub merge_schema: &'a dyn MergeSchema,
     /// The `authorizer` library's authorizer (the requesting user).
     pub authorizer: Option<&'a dyn CelAuthorizer>,
+    /// Scheme / CRD re-typing applied to the object after EVERY single
+    /// mutation (upstream `policy/mutating/dispatcher.go` `dispatchOne`:
+    /// decode + `Default` per mutation), so the next mutation of the same
+    /// policy sees defaulted fields. An error (the mutated object no longer
+    /// decodes) is a policy failure under its `failurePolicy`. `None`:
+    /// no defaulting, a mutation changed the object iff its bytes differ.
+    pub defaulter: Option<&'a MutationDefaulter<'a>>,
+}
+
+/// Re-types the object after one mutation ([`MutateInputs::defaulter`]):
+/// `(before, after)` — `after` is decoded, defaulted and re-encoded in
+/// place; returns whether its decoded, NOT-yet-defaulted form differs from
+/// `before` (that mutation changed the object). `Err` when `after` no
+/// longer decodes. Request-scoped (`'a`): it may borrow the request's
+/// schema / codec.
+pub type MutationDefaulter<'a> = dyn Fn(&Value, &mut Value) -> Result<bool, String> + Sync + 'a;
+
+/// What one `MutatingAdmissionPolicy` invocation produced
+/// ([`MutatingPolicyHook::invoke_matched_tracked`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mutated {
+    /// The mutated (and, with a [`MutateInputs::defaulter`], re-defaulted)
+    /// object.
+    pub object: Value,
+    /// Whether ANY single mutation changed the object — compared decoded
+    /// and BEFORE defaulting when a defaulter is set. The `IfNeeded`
+    /// reinvocation signal: a mutation removing a defaulted field counts
+    /// even though defaulting restores it.
+    pub changed: bool,
 }
 
 impl core::fmt::Debug for MutateInputs<'_> {
@@ -190,6 +223,7 @@ impl core::fmt::Debug for MutateInputs<'_> {
         f.debug_struct("MutateInputs")
             .field("inp", &self.inp)
             .field("authorizer", &self.authorizer.is_some())
+            .field("defaulter", &self.defaulter.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -294,7 +328,9 @@ impl MutatingPolicyHook {
         m: &MutateInputs<'_>,
         src: &dyn ParamSource,
     ) -> Result<Option<Value>, AdmissionError> {
-        self.finish(self.try_invoke(object, m, src, true))
+        Ok(self
+            .finish(self.try_invoke(object, m, src, true))?
+            .map(|r| r.object))
     }
 
     /// [`Self::invoke`] for a hook already matched against the original
@@ -311,10 +347,26 @@ impl MutatingPolicyHook {
         m: &MutateInputs<'_>,
         src: &dyn ParamSource,
     ) -> Result<Option<Value>, AdmissionError> {
+        Ok(self
+            .invoke_matched_tracked(object, m, src)?
+            .map(|r| r.object))
+    }
+
+    /// [`Self::invoke_matched`], also reporting whether any single mutation
+    /// changed the object ([`Mutated::changed`]).
+    ///
+    /// # Errors
+    /// A failure under `failurePolicy: Fail`.
+    pub fn invoke_matched_tracked(
+        &self,
+        object: &Value,
+        m: &MutateInputs<'_>,
+        src: &dyn ParamSource,
+    ) -> Result<Option<Mutated>, AdmissionError> {
         self.finish(self.try_invoke(object, m, src, false))
     }
 
-    fn finish(&self, r: Result<Option<Value>, String>) -> Result<Option<Value>, AdmissionError> {
+    fn finish<T>(&self, r: Result<Option<T>, String>) -> Result<Option<T>, AdmissionError> {
         match r {
             Ok(v) => Ok(v),
             Err(_) if self.policy.failure_policy == FailurePolicy::Ignore => Ok(None),
@@ -328,7 +380,7 @@ impl MutatingPolicyHook {
         m: &MutateInputs<'_>,
         src: &dyn ParamSource,
         check_match: bool,
-    ) -> Result<Option<Value>, String> {
+    ) -> Result<Option<Mutated>, String> {
         let p = &self.policy;
         let inp = MatchInputs {
             object: Some(object),
@@ -357,6 +409,7 @@ impl MutatingPolicyHook {
         };
         let mut cur = object.clone();
         let mut applied = false;
+        let mut changed = false;
         // One runtime cost budget for the whole evaluation: every match
         // condition and every mutation of every parameter set.
         let mut cost = 0;
@@ -385,10 +438,18 @@ impl MutatingPolicyHook {
                 let out = ev.eval(e);
                 cost = ev.cost_used();
                 let out = eval_to_json(out?)?;
+                let before = cur.clone();
                 apply_mutation(&mut cur, *ty, &out, m.merge_schema)?;
+                changed |= match m.defaulter {
+                    Some(retype) => retype(&before, &mut cur)?,
+                    None => cur != before,
+                };
             }
         }
-        Ok(applied.then_some(cur))
+        Ok(applied.then_some(Mutated {
+            object: cur,
+            changed,
+        }))
     }
 }
 

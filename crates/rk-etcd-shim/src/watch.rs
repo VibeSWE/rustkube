@@ -1118,11 +1118,11 @@ fn convert_watch_event<S: KvStore>(
             Some(mvccpb::Event {
                 r#type: EventType::Delete as i32,
                 kv: Some(KeyValue {
-                    key: prev.key.to_vec(),
+                    key: prev.key.clone(),
                     create_revision: 0,
                     mod_revision: del_rev.get() as i64,
                     version: 0,
-                    value: Vec::new(),
+                    value: bytes::Bytes::new(),
                     lease: 0,
                 }),
                 prev_kv: ctx.prev_kv.then(|| ctx.backend.entry_to_kv(prev)),
@@ -1206,14 +1206,17 @@ async fn emit_batch_with_limit<S: KvStore>(
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> SendOutcome {
     let batch_max_rev = batch.iter().map(|e| e.rev().get()).max().unwrap_or(0);
-    let mut out_events: Vec<mvccpb::Event> = Vec::new();
+    let mut out_events: Vec<mvccpb::Event> = Vec::with_capacity(batch.len());
     let mut out_bytes = 0usize;
     let mut out_max_rev = 0u64;
+    // Reused across revision groups: the common case is one revision per group,
+    // so a fresh `Vec` per group would allocate per event.
+    let mut rev_events: Vec<mvccpb::Event> = Vec::new();
 
     let mut i = 0usize;
     while i < batch.len() {
         let rev = batch[i].rev().get();
-        let mut rev_events = Vec::new();
+        rev_events.clear();
         let mut rev_bytes = 0usize;
         while i < batch.len() && batch[i].rev().get() == rev {
             if let Some(proto_ev) = convert_watch_event(ctx, &batch[i], last_notified_rev) {
@@ -1247,13 +1250,14 @@ async fn emit_batch_with_limit<S: KvStore>(
         }
 
         if rev_bytes <= max_response_bytes {
-            out_events.extend(rev_events);
+            out_events.append(&mut rev_events);
             out_bytes = out_bytes.saturating_add(rev_bytes);
             out_max_rev = out_max_rev.max(rev);
         } else {
             // Single revision alone exceeds `max_response_bytes`: emit non-final
             // chunks with `fragment: true` and the final chunk with `fragment: false`.
-            let chunks = split_single_revision_chunks(rev_events, max_response_bytes);
+            let chunks =
+                split_single_revision_chunks(std::mem::take(&mut rev_events), max_response_bytes);
             let total_chunks = chunks.len();
             let header_rev = rev.max(*last_notified_rev);
             for (idx, chunk) in chunks.into_iter().enumerate() {
@@ -1641,18 +1645,20 @@ mod tests {
         )
         .await;
 
-        let mut responses = Vec::new();
+        let mut items = Vec::new();
         while let Some((item, _permit)) = rx.recv().await {
-            responses.push(item.unwrap());
+            items.push(item);
         }
         assert_eq!(
-            responses.len(),
+            items.len(),
             1,
-            "must emit ONLY cancellation, 0 partial events: {responses:?}"
+            "must emit ONLY stream reset, 0 partial events: {items:?}"
         );
-        assert!(responses[0].events.is_empty());
-        assert!(responses[0].canceled);
-        assert_eq!(responses[0].compact_revision, ov_rev as i64);
+        let status = items[0]
+            .as_ref()
+            .expect_err("slow-consumer overflow resets stream instead of false compaction");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+        let _ = ov_rev;
     }
 
     #[tokio::test]
@@ -1710,18 +1716,19 @@ mod tests {
         assert_eq!(outcome, FlushOutcome::Terminated);
         drop(ctx);
 
-        let mut responses = Vec::new();
+        let mut items = Vec::new();
         while let Some((item, _permit)) = rx.recv().await {
-            responses.push(item.unwrap());
+            items.push(item);
         }
         assert_eq!(
-            responses.len(),
+            items.len(),
             1,
-            "flush_to_barrier must emit ONLY cancellation, 0 partial events: {responses:?}"
+            "flush_to_barrier must emit ONLY stream reset, 0 partial events: {items:?}"
         );
-        assert!(responses[0].events.is_empty());
-        assert!(responses[0].canceled);
-        assert_eq!(responses[0].compact_revision, ov_rev as i64);
+        let status = items[0]
+            .as_ref()
+            .expect_err("slow-consumer overflow resets stream instead of false compaction");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
     }
 
     #[tokio::test]
@@ -1785,7 +1792,10 @@ mod tests {
             .unwrap();
         let mut peeked = None;
         let err = drain_complete_revisions(&mut cursor, &mut batch, &mut peeked, u64::MAX);
-        assert!(matches!(err, Some(StoreError::Compacted { .. })));
+        assert!(matches!(
+            err,
+            Some(StoreError::Transient(why)) if why == rk_store_api::WATCH_OVERFLOWED
+        ));
         assert_eq!(batch.len(), 1, "completed rev r1 kept, partial r2 dropped");
         assert_eq!(batch[0].rev().get(), r1);
     }

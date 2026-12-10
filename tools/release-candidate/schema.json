@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rustkube.invalid/schemas/release-candidate-v1.json",
+  "title": "RustKube Release Candidate Manifest and Gate Results Schema",
+  "description": "Sanitized schema for Policy 18 release-candidate manifests (stored privately outside the repo) and gate result records.",
+  "$defs": {
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "commitHex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "rcId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"
+    },
+    "binaryRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["package", "bin", "sha256", "size_bytes"],
+      "properties": {
+        "package": { "type": "string", "minLength": 1 },
+        "bin": { "type": "string", "minLength": 1 },
+        "sha256": { "$ref": "#/$defs/sha256Hex" },
+        "size_bytes": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "cargoProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lto", "codegen_units"],
+      "properties": {
+        "lto": { "const": "fat" },
+        "codegen_units": { "const": 1 },
+        "opt_level": { "type": "string" },
+        "panic": { "type": "string" },
+        "strip": { "type": "string" }
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "rc_id",
+        "commit",
+        "branch",
+        "created_at",
+        "builder",
+        "profile",
+        "cargo_profile",
+        "binaries",
+        "results_file"
+      ],
+      "properties": {
+        "schema": { "const": 1 },
+        "rc_id": { "$ref": "#/$defs/rcId" },
+        "commit": { "$ref": "#/$defs/commitHex" },
+        "branch": {
+          "type": "string",
+          "minLength": 1,
+          "not": { "const": "main" }
+        },
+        "created_at": { "type": "string", "format": "date-time" },
+        "builder": { "enum": ["colab", "gboat", "pre-built"] },
+        "profile": { "const": "release" },
+        "cargo_profile": { "$ref": "#/$defs/cargoProfile" },
+        "binaries": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": { "$ref": "#/$defs/binaryRecord" }
+        },
+        "results_file": { "type": "string", "minLength": 1 },
+        "multicall_aliases": {
+          "description": "Historical names served by the single multicall `rustkube` exe (argv[0] roles); verified as symlinks to, or byte-identical copies of, the pinned `rustkube`.",
+          "type": "array",
+          "uniqueItems": true,
+          "minItems": 1,
+          "items": { "enum": ["rustkube-server-single", "rustkube-anchor", "rustkube-rt", "rustkube-launch"] }
+        },
+        "workspace_tests": {
+          "description": "F-083 cut criterion: non-root full-workspace nextest on the candidate commit (workspace-test.sh); reds allowed only when registered to an open, owned finding.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["commit", "runner_euid", "junit_sha256", "tests", "failed", "allowed_reds", "finished_utc"],
+          "properties": {
+            "commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+            "runner_euid": { "type": "integer", "minimum": 1 },
+            "junit_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "tests": { "type": "integer", "minimum": 1 },
+            "failed": { "type": "integer", "minimum": 0 },
+            "allowed_reds": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["test", "finding", "owner"],
+                "properties": {
+                  "test": { "type": "string", "minLength": 1 },
+                  "finding": { "type": "string", "pattern": "^F-[0-9]+$" },
+                  "owner": { "type": "string", "minLength": 1 }
+                }
+              }
+            },
+            "finished_utc": { "type": "string" }
+          }
+        }
+      }
+    },
+    "resultEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "rc_id",
+        "manifest_sha256",
+        "commit",
+        "gate",
+        "date_utc",
+        "verdict",
+        "counts_for_gate",
+        "log_ref"
+      ],
+      "properties": {
+        "schema": { "const": 1 },
+        "rc_id": { "$ref": "#/$defs/rcId" },
+        "manifest_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "commit": { "$ref": "#/$defs/commitHex" },
+        "gate": { "type": "string", "minLength": 1 },
+        "date_utc": { "type": "string", "format": "date-time" },
+        "verdict": { "enum": ["PASS", "FAIL", "INCOMPLETE"] },
+        "counts_for_gate": { "type": "boolean" },
+        "log_ref": { "type": "string", "minLength": 1 },
+        "verified_binaries": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "notes": { "type": "string" }
+      }
+    },
+    "waiverEntry": {
+      "description": "Supervisor waiver of ONE recorded FAIL (rc.py waive); status is fail-closed on every unwaived FAIL.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema", "kind", "rc_id", "manifest_sha256", "commit", "gate", "waives", "reason", "waived_by", "date_utc"],
+      "properties": {
+        "schema": { "const": 1 },
+        "kind": { "const": "waiver" },
+        "rc_id": { "$ref": "#/$defs/rcId" },
+        "manifest_sha256": { "$ref": "#/$defs/sha256Hex" },
+        "commit": { "$ref": "#/$defs/commitHex" },
+        "gate": { "type": "string", "minLength": 1 },
+        "waives": { "type": "string", "pattern": "^[0-9a-f]{16}$" },
+        "reason": { "type": "string", "minLength": 20 },
+        "waived_by": { "type": "string", "minLength": 1 },
+        "date_utc": { "type": "string", "format": "date-time" }
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/manifest" },
+    { "$ref": "#/$defs/resultEntry" },
+    { "$ref": "#/$defs/waiverEntry" }
+  ]
+}

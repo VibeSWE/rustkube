@@ -35,6 +35,7 @@ const MAX_VOLUME_ERROR_MESSAGE_SIZE: usize = 1024;
 const CSI_NODE_ID_MAX_LENGTH: usize = 256;
 const MAX_STORAGE_HEALTH_CONDITIONS: usize = 16;
 const CSI_DRIVER_NAME_MAX_LENGTH: usize = 63;
+const MAX_TOPOLOGY_VALIDATION_ERRORS: usize = 256;
 
 fn metadata_path() -> FieldPath {
     FieldPath::new("metadata")
@@ -191,22 +192,31 @@ fn validate_topology_selector_term(
 }
 
 /// `validateAllowedTopologies`: every term valid and no two terms equal.
-/// Upstream pre-sizes its "seen" slice with one `nil` map per term, so a
-/// term without expressions is reported as a duplicate of each of them.
+/// Uses a deduplicated `BTreeSet` and bounds error accumulation to prevent
+/// quadratic memory/CPU blowups on adversarial inputs (e.g. hundreds of
+/// repeated empty terms).
 fn validate_allowed_topologies(terms: &[TopologySelectorTerm], path: &FieldPath) -> ErrorList {
     let mut errs = ErrorList::new();
-    let mut seen: Vec<BTreeMap<String, BTreeSet<String>>> = vec![BTreeMap::new(); terms.len()];
+    let mut seen: BTreeSet<BTreeMap<String, BTreeSet<String>>> = BTreeSet::new();
     for (i, term) in terms.iter().enumerate() {
         let ip = path.index(i);
         let (expr_map, term_errs) = validate_topology_selector_term(term, &ip);
-        errs.append(term_errs);
-        for _ in seen.iter().filter(|t| **t == expr_map) {
+        for e in term_errs {
+            if errs.len() < MAX_TOPOLOGY_VALIDATION_ERRORS {
+                errs.push(e);
+            }
+        }
+        if (expr_map.is_empty() || !seen.insert(expr_map))
+            && errs.len() < MAX_TOPOLOGY_VALIDATION_ERRORS
+        {
             errs.push(FieldError::duplicate(
                 &ip.child("matchLabelExpressions"),
                 "",
             ));
         }
-        seen.push(expr_map);
+        if errs.len() >= MAX_TOPOLOGY_VALIDATION_ERRORS {
+            break;
+        }
     }
     errs
 }
@@ -954,6 +964,26 @@ mod tests {
     }
 
     #[test]
+    fn storage_class_repeated_empty_topologies_are_linear_and_bounded() {
+        let mut c = sc("many-empty");
+        c.allowed_topologies = vec![TopologySelectorTerm::default(); 1000];
+        let start = std::time::Instant::now();
+        let errs = validate_storage_class(&c);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "topology validation took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(!errs.is_empty(), "empty topology terms must be rejected");
+        assert!(
+            errs.len() <= MAX_TOPOLOGY_VALIDATION_ERRORS,
+            "error count {} exceeded bound {}",
+            errs.len(),
+            MAX_TOPOLOGY_VALIDATION_ERRORS
+        );
+    }
+
+    #[test]
     fn storage_class_update_keeps_fields_immutable() {
         let old = sc("fast");
         let mut new = old.clone();
@@ -1017,6 +1047,36 @@ mod tests {
             [
                 "status.attachError.errorCode: Invalid value: -1: must be between 0 and 2147483647, inclusive"
             ]
+        );
+
+        // Empty inlineVolumeSpec must be rejected (requires accessModes + CSI source).
+        let mut empty_inline = va("inline-empty");
+        empty_inline.spec.source.persistent_volume_name = None;
+        empty_inline.spec.source.inline_volume_spec = Some(Box::default());
+        let errs = validate_volume_attachment(&empty_inline);
+        assert!(errs.contains(
+            FieldErrorType::Required,
+            "spec.source.inlineVolumeSpec.accessModes"
+        ));
+        assert!(errs.contains(FieldErrorType::Required, "spec.source.inlineVolumeSpec.csi"));
+
+        // Valid CSI inlineVolumeSpec passes validation.
+        let mut good_inline = va("inline-ok");
+        good_inline.spec.source.persistent_volume_name = None;
+        let mut pv_spec = rk_api_core::core_v1::PersistentVolumeSpec {
+            access_modes: vec!["ReadWriteOnce".to_owned()],
+            ..rk_api_core::core_v1::PersistentVolumeSpec::default()
+        };
+        pv_spec.persistent_volume_source.csi =
+            Some(Box::new(rk_api_core::core_v1::CSIPersistentVolumeSource {
+                driver: "csi.example.com".to_owned(),
+                volume_handle: "vol-inline-1".to_owned(),
+                ..rk_api_core::core_v1::CSIPersistentVolumeSource::default()
+            }));
+        good_inline.spec.source.inline_volume_spec = Some(Box::new(pv_spec));
+        assert_eq!(
+            bodies(&validate_volume_attachment(&good_inline)),
+            Vec::<String>::new()
         );
     }
 

@@ -1,0 +1,1137 @@
+// BCE: unit test module only (`#[cfg(test)]`); never compiled into shipped binaries.
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::too_many_lines)]
+
+use bytes::Bytes;
+use rk_api_certificates::{ClusterTrustBundle, ClusterTrustBundleSpec, certificates_v1beta1};
+use rk_api_core::{
+    CSIPersistentVolumeSource, ConfigMap, Event, NodeSelector, NodeSelectorRequirement,
+    NodeSelectorTerm, ObjectReference, PersistentVolume, PersistentVolumeSource,
+    PersistentVolumeSpec, Secret, VolumeNodeAffinity,
+};
+use rk_api_meta::{ObjectMeta, OwnerReference, TypeMeta};
+use rk_apiserver::ApiKind;
+use rk_apiserver::kind::types::{
+    CustomResourceDefinition, HorizontalPodAutoscaler, HorizontalPodAutoscalerV2,
+};
+use rk_raft_store_snapshot::{
+    InventoryBuilder, SnapshotHeader, SnapshotWriter, SourceIdentity, SourceKind,
+};
+use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
+
+use super::*;
+use crate::migrate::export_bolt::SHA_TRAILER_LEN;
+use crate::migrate::export_convert::{
+    LOCAL_CSI_DRIVER, LOCAL_CSI_FINALIZER, LOCAL_CSI_ORIGIN_ATTR, LOCAL_CSI_PATH_ATTR,
+    LOCAL_PATH_PROVISIONER, PROVISIONED_BY_ANNOTATION, storage_opts,
+};
+
+fn pb<K: ApiKind>(mut obj: K) -> Vec<u8> {
+    obj.stamp_type_meta();
+    let mut out = Vec::new();
+    obj.encode_for_storage(&mut out).unwrap();
+    out
+}
+
+fn make_rksnap(entries: Vec<KvEntry>, head: u64, compacted: u64) -> Vec<u8> {
+    make_rksnap_ttl(entries, &[], head, compacted)
+}
+
+/// [`make_rksnap`] with archived lease TTLs (`(key, ttl_secs)`).
+fn make_rksnap_ttl(
+    mut entries: Vec<KvEntry>,
+    ttls: &[(&str, u32)],
+    head: u64,
+    compacted: u64,
+) -> Vec<u8> {
+    entries.sort_by(|a, b| a.key.cmp(&b.key));
+    let mut inv = InventoryBuilder::default();
+    let mut val_bytes = 0u64;
+    for e in &entries {
+        inv.observe(&e.key, &e.value);
+        val_bytes += e.value.len() as u64;
+    }
+    let header = SnapshotHeader {
+        format_version: rk_raft_store_snapshot::FORMAT_VERSION,
+        created_unix_secs: 1_700_000_000,
+        head_rev: Revision(head),
+        compacted_rev: Revision(compacted),
+        source_term: 1,
+        source_applied_index: 5,
+        key_count: entries.len() as u64,
+        value_bytes: val_bytes,
+        source: SourceKind::DataDir,
+        identity: SourceIdentity::default(),
+        tool: "test".to_owned(),
+        inventory: inv.finish(),
+    };
+    let mut buf = Vec::new();
+    let mut w = SnapshotWriter::begin(&mut buf, &header).unwrap();
+    for e in &entries {
+        let ttl = ttls
+            .iter()
+            .find(|(k, _)| k.as_bytes() == &e.key[..])
+            .map(|&(_, t)| t);
+        w.push(e, ttl).unwrap();
+    }
+    w.finish().unwrap();
+    buf
+}
+
+fn kv(key: &str, value: Vec<u8>, rev: u64) -> KvEntry {
+    KvEntry {
+        key: Bytes::from(key.to_owned()),
+        value: Bytes::from(value),
+        create_rev: Revision(rev),
+        mod_rev: Revision(rev),
+        version: 1,
+    }
+}
+
+fn sample_crd_and_cr(r0: u64) -> (KvEntry, KvEntry) {
+    let crd_json = serde_json::json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": { "name": "widgets.example.com", "uid": "uid-crd-1" },
+        "spec": {
+            "group": "example.com",
+            "names": { "plural": "widgets", "singular": "widget", "kind": "Widget", "listKind": "WidgetList" },
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": { "openAPIV3Schema": { "type": "object", "properties": {
+                    "spec": { "type": "object", "properties": { "color": { "type": "string" } } }
+                }}}
+            }]
+        },
+        "status": {
+            "storedVersions": ["v1"]
+        }
+    });
+    let mut warnings = Vec::new();
+    let crd: CustomResourceDefinition = rk_wire::decode_json(
+        &serde_json::to_vec(&crd_json).unwrap(),
+        &storage_opts(),
+        &mut warnings,
+    )
+    .unwrap();
+    let cr_json = serde_json::json!({
+        "apiVersion": "example.com/v1",
+        "kind": "Widget",
+        "metadata": {
+            "name": "w1", "namespace": "default", "uid": "uid-cr-1",
+            "ownerReferences": [{ "apiVersion": "v1", "kind": "ConfigMap", "name": "cm1", "uid": "uid-cm-1" }]
+        },
+        "spec": { "color": "teal" }
+    });
+    (
+        kv(
+            "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com",
+            pb(crd),
+            r0,
+        ),
+        kv(
+            "/registry/crds/example.com/widgets/default/w1",
+            serde_json::to_vec(&cr_json).unwrap(),
+            r0 + 1,
+        ),
+    )
+}
+
+fn sample_rksnap() -> Vec<u8> {
+    let r0 = INITIAL_REVISION + 10;
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "cm1".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-cm-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([("k".to_owned(), "v".to_owned())])),
+        ..ConfigMap::default()
+    };
+    let sec = Secret {
+        metadata: ObjectMeta {
+            name: "s1".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-sec-1".to_owned(),
+            owner_references: vec![OwnerReference {
+                api_version: "v1".to_owned(),
+                kind: "ConfigMap".to_owned(),
+                name: "cm1".to_owned(),
+                uid: "uid-cm-1".to_owned(),
+                ..OwnerReference::default()
+            }],
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([(
+            "pw".to_owned(),
+            Some(b"hunter2".to_vec()),
+        )])),
+        type_: "Opaque".to_owned(),
+        ..Secret::default()
+    };
+    let ctb = ClusterTrustBundle {
+        type_meta: TypeMeta::new("certificates.k8s.io/v1", "ClusterTrustBundle"),
+        metadata: ObjectMeta {
+            name: "example.com:root".to_owned(),
+            uid: "uid-ctb-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: ClusterTrustBundleSpec {
+            signer_name: "example.com/root".to_owned(),
+            trust_bundle: "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+                .to_owned(),
+        },
+    };
+    let hpa_v1 = HorizontalPodAutoscaler {
+        type_meta: TypeMeta::new("autoscaling/v1", "HorizontalPodAutoscaler"),
+        metadata: ObjectMeta {
+            name: "web".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-hpa-1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: rk_api_autoscaling::HorizontalPodAutoscalerSpec {
+            scale_target_ref: rk_api_autoscaling::CrossVersionObjectReference {
+                kind: "Deployment".to_owned(),
+                name: "web".to_owned(),
+                api_version: "apps/v1".to_owned(),
+            },
+            min_replicas: Some(2),
+            max_replicas: 6,
+            target_cpu_utilization_percentage: Some(75),
+        },
+        ..HorizontalPodAutoscaler::default()
+    };
+    let mut hpa_v1_raw = Vec::new();
+    rk_wire::encode_protobuf(&hpa_v1, &mut hpa_v1_raw).unwrap();
+
+    let node_aff = Some(Box::new(VolumeNodeAffinity {
+        required: Some(Box::new(NodeSelector {
+            node_selector_terms: Some(vec![NodeSelectorTerm {
+                match_expressions: vec![NodeSelectorRequirement {
+                    key: "kubernetes.io/hostname".to_owned(),
+                    operator: "In".to_owned(),
+                    values: vec!["node-a".to_owned()],
+                }],
+                match_fields: Vec::new(),
+            }]),
+        })),
+    }));
+    let pv_provisioned = PersistentVolume {
+        metadata: ObjectMeta {
+            name: "pvc-new-1".to_owned(),
+            uid: "uid-pv-new".to_owned(),
+            finalizers: vec![LOCAL_CSI_FINALIZER.to_owned()],
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeSpec {
+            persistent_volume_source: PersistentVolumeSource {
+                csi: Some(Box::new(CSIPersistentVolumeSource {
+                    driver: LOCAL_CSI_DRIVER.to_owned(),
+                    volume_handle: "pvc-new-1".to_owned(),
+                    volume_attributes: Some(BTreeMap::from([(
+                        LOCAL_CSI_PATH_ATTR.to_owned(),
+                        "/var/lib/rustkube/volumes/pvc-new-1".to_owned(),
+                    )])),
+                    ..CSIPersistentVolumeSource::default()
+                })),
+                ..PersistentVolumeSource::default()
+            },
+            claim_ref: Some(Box::new(ObjectReference {
+                kind: "PersistentVolumeClaim".to_owned(),
+                namespace: "default".to_owned(),
+                name: "data-0".to_owned(),
+                uid: "uid-pvc-0".to_owned(),
+                ..ObjectReference::default()
+            })),
+            persistent_volume_reclaim_policy: "Delete".to_owned(),
+            node_affinity: node_aff.clone(),
+            ..PersistentVolumeSpec::default()
+        },
+        ..PersistentVolume::default()
+    };
+    let pv_adopted = PersistentVolume {
+        metadata: ObjectMeta {
+            name: "pvc-old-1".to_owned(),
+            uid: "uid-pv-old".to_owned(),
+            finalizers: vec![LOCAL_CSI_FINALIZER.to_owned()],
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeSpec {
+            persistent_volume_source: PersistentVolumeSource {
+                csi: Some(Box::new(CSIPersistentVolumeSource {
+                    driver: LOCAL_CSI_DRIVER.to_owned(),
+                    volume_handle: "pvc-old-1".to_owned(),
+                    volume_attributes: Some(BTreeMap::from([
+                        (
+                            LOCAL_CSI_PATH_ATTR.to_owned(),
+                            "/opt/local-path-provisioner/pvc-old-1_default_old".to_owned(),
+                        ),
+                        (LOCAL_CSI_ORIGIN_ATTR.to_owned(), "local-path".to_owned()),
+                    ])),
+                    ..CSIPersistentVolumeSource::default()
+                })),
+                ..PersistentVolumeSource::default()
+            },
+            node_affinity: node_aff,
+            ..PersistentVolumeSpec::default()
+        },
+        ..PersistentVolume::default()
+    };
+    let pv_seaweed = PersistentVolume {
+        metadata: ObjectMeta {
+            name: "pv-seaweed-1".to_owned(),
+            uid: "uid-pv-sw".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: PersistentVolumeSpec {
+            persistent_volume_source: PersistentVolumeSource {
+                csi: Some(Box::new(CSIPersistentVolumeSource {
+                    driver: "seaweedfs-csi-driver".to_owned(),
+                    volume_handle: "vol-sw-1".to_owned(),
+                    volume_attributes: Some(BTreeMap::from([(
+                        "path".to_owned(),
+                        "/buckets/app".to_owned(),
+                    )])),
+                    ..CSIPersistentVolumeSource::default()
+                })),
+                ..PersistentVolumeSource::default()
+            },
+            ..PersistentVolumeSpec::default()
+        },
+        ..PersistentVolume::default()
+    };
+    let (crd_kv, cr_kv) = sample_crd_and_cr(r0 + 2);
+    let entries = vec![
+        kv("/registry/configmaps/default/cm1", pb(cm), r0),
+        kv("/registry/secrets/default/s1", pb(sec), r0 + 1),
+        crd_kv,
+        cr_kv,
+        kv(
+            "/registry/clustertrustbundles/example.com:root",
+            pb(ctb),
+            r0 + 4,
+        ),
+        kv(
+            "/registry/horizontalpodautoscalers/default/web",
+            hpa_v1_raw,
+            r0 + 5,
+        ),
+        kv(
+            "/registry/persistentvolumes/pvc-new-1",
+            pb(pv_provisioned),
+            r0 + 6,
+        ),
+        kv(
+            "/registry/persistentvolumes/pvc-old-1",
+            pb(pv_adopted),
+            r0 + 7,
+        ),
+        kv(
+            "/registry/persistentvolumes/pv-seaweed-1",
+            pb(pv_seaweed),
+            r0 + 8,
+        ),
+        kv(
+            "/registry/rustkube.internal/single-node-bootstrap",
+            b"v3-complete".to_vec(),
+            r0 + 9,
+        ),
+        kv(
+            "/registry/ranges/serviceips/10.96.0.10",
+            b"default/uid-svc".to_vec(),
+            r0 + 9,
+        ),
+        kv(
+            "/registry/leases/kube-system/kube-controller-manager",
+            b"lease".to_vec(),
+            r0 + 9,
+        ),
+        kv(
+            "/registry/events/default/ev1",
+            pb(sample_event("ev1")),
+            r0 + 9,
+        ),
+    ];
+    make_rksnap_ttl(
+        entries,
+        &[("/registry/events/default/ev1", 3600)],
+        r0 + 20,
+        r0,
+    )
+}
+
+fn sample_event(name: &str) -> Event {
+    Event {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            namespace: "default".to_owned(),
+            uid: format!("uid-{name}"),
+            ..ObjectMeta::default()
+        },
+        involved_object: ObjectReference {
+            kind: "ConfigMap".to_owned(),
+            namespace: "default".to_owned(),
+            name: "cm1".to_owned(),
+            ..ObjectReference::default()
+        },
+        reason: "F047".to_owned(),
+        message: "default-TTL Event".to_owned(),
+        ..Event::default()
+    }
+}
+
+/// F-036: the RustKube-provisioned PV carries a truthful RustKube marker
+/// (`<node>:<path>` + uid), never local-path's provisioned-by; the adopted
+/// local-path PV goes back unmarked.
+fn assert_f036_export_markers(pv_new: &PersistentVolume, pv_old: &PersistentVolume) {
+    let new_anns = pv_new.metadata.annotations.as_ref().unwrap();
+    assert_eq!(
+        new_anns
+            .get("rustkube.io/exported-local-pv")
+            .map(String::as_str),
+        Some("node-a:/var/lib/rustkube/volumes/pvc-new-1")
+    );
+    assert_eq!(
+        new_anns
+            .get("rustkube.io/exported-local-pv-uid")
+            .map(String::as_str),
+        Some("uid-pv-new")
+    );
+    assert_ne!(
+        new_anns.get(PROVISIONED_BY_ANNOTATION).map(String::as_str),
+        Some(LOCAL_PATH_PROVISIONER)
+    );
+    assert!(
+        !pv_old
+            .metadata
+            .annotations
+            .as_ref()
+            .unwrap()
+            .contains_key("rustkube.io/exported-local-pv"),
+        "an adopted local-path PV goes back to local-path unmarked"
+    );
+}
+
+#[test]
+#[allow(clippy::cognitive_complexity)] // one end-to-end scenario, asserted step by step
+fn exports_all_kinds_converts_ctb_hpa_local_pvs_remaps_crs_and_preserves_uids() {
+    let rksnap = sample_rksnap();
+    let src = read_rksnap_bytes(&rksnap).unwrap();
+    let mut policy = SecretPolicy::identity();
+    let plan = plan_export(&src, &[], &mut policy);
+    assert!(plan.report.rejects.is_empty(), "{:?}", plan.report.rejects);
+    assert_eq!(plan.report.skipped.len(), 3);
+    assert_eq!(plan.report.exported_keys, 10);
+    assert_eq!(plan.report.leased_events, 1);
+    assert_eq!(plan.report.converted_ctbs, vec!["example.com:root"]);
+    assert_eq!(plan.report.converted_hpas, vec!["default/web"]);
+    assert_eq!(plan.report.converted_local_pvs.len(), 2);
+
+    let exported = encode_and_verify(plan, false).unwrap();
+    let back = bolt::read_etcd(&exported.bytes).unwrap();
+    assert_eq!(back.kvs.len(), 10);
+    // F-047: the live Event is exported bound to a lease of its TTL.
+    let ev = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/events/default/ev1")
+        .unwrap();
+    assert_ne!(ev.lease, 0);
+    assert_eq!(
+        bolt::read_etcd_leases(&exported.bytes).unwrap(),
+        BTreeMap::from([(ev.lease, 3600)])
+    );
+    assert!(back.kvs.iter().all(|k| k.lease == 0 || k.key == ev.key));
+    assert_eq!(back.head_rev, INITIAL_REVISION + 30);
+
+    let cr = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/example.com/widgets/default/w1")
+        .unwrap();
+    let cr_val: Value = serde_json::from_slice(&cr.value).unwrap();
+    assert_eq!(cr_val["metadata"]["uid"], "uid-cr-1");
+    assert_eq!(cr_val["metadata"]["ownerReferences"][0]["uid"], "uid-cm-1");
+
+    let ctb_kv = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/clustertrustbundles/example.com:root")
+        .unwrap();
+    assert_eq!(
+        rk_wire::parse_unknown(&ctb_kv.value).unwrap().api_version,
+        "certificates.k8s.io/v1beta1"
+    );
+    let ctb_dec: certificates_v1beta1::ClusterTrustBundle =
+        rk_wire::decode_protobuf(&ctb_kv.value, &storage_opts()).unwrap();
+    assert_eq!(ctb_dec.metadata.uid, "uid-ctb-1");
+
+    let hpa_kv = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/horizontalpodautoscalers/default/web")
+        .unwrap();
+    assert_eq!(
+        rk_wire::parse_unknown(&hpa_kv.value).unwrap().api_version,
+        "autoscaling/v2"
+    );
+    let hpa_dec =
+        HorizontalPodAutoscalerV2::decode_from_storage(&hpa_kv.value, &storage_opts()).unwrap();
+    assert_eq!(hpa_dec.metadata.uid, "uid-hpa-1");
+
+    let pv_new_kv = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/persistentvolumes/pvc-new-1")
+        .unwrap();
+    let pv_new = PersistentVolume::decode_from_storage(&pv_new_kv.value, &storage_opts()).unwrap();
+    assert_eq!(pv_new.metadata.uid, "uid-pv-new");
+    assert!(pv_new.metadata.finalizers.is_empty());
+    assert!(pv_new.spec.persistent_volume_source.csi.is_none());
+    assert_eq!(
+        pv_new
+            .spec
+            .persistent_volume_source
+            .local
+            .as_ref()
+            .unwrap()
+            .path,
+        "/var/lib/rustkube/volumes/pvc-new-1"
+    );
+    assert_eq!(pv_new.spec.persistent_volume_reclaim_policy, "Retain");
+    assert_eq!(pv_new.spec.claim_ref.as_ref().unwrap().uid, "uid-pvc-0");
+
+    let pv_old_kv = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/persistentvolumes/pvc-old-1")
+        .unwrap();
+    let pv_old = PersistentVolume::decode_from_storage(&pv_old_kv.value, &storage_opts()).unwrap();
+    assert_eq!(pv_old.metadata.uid, "uid-pv-old");
+    assert_eq!(
+        pv_old
+            .spec
+            .persistent_volume_source
+            .host_path
+            .as_ref()
+            .unwrap()
+            .path,
+        "/opt/local-path-provisioner/pvc-old-1_default_old"
+    );
+    assert_eq!(
+        pv_old
+            .metadata
+            .annotations
+            .as_ref()
+            .unwrap()
+            .get(PROVISIONED_BY_ANNOTATION)
+            .map(String::as_str),
+        Some(LOCAL_PATH_PROVISIONER)
+    );
+    assert_f036_export_markers(&pv_new, &pv_old);
+
+    let pv_sw_kv = back
+        .kvs
+        .iter()
+        .find(|k| k.key == b"/registry/persistentvolumes/pv-seaweed-1")
+        .unwrap();
+    let pv_sw = PersistentVolume::decode_from_storage(&pv_sw_kv.value, &storage_opts()).unwrap();
+    assert_eq!(
+        pv_sw
+            .spec
+            .persistent_volume_source
+            .csi
+            .as_ref()
+            .unwrap()
+            .driver,
+        "seaweedfs-csi-driver"
+    );
+}
+
+/// Policy 21 negative test: tampered or partial exports are refused at BOTH
+/// export time (damaged/truncated RKSNAP, undecrypted KMS Secret) AND
+/// restore-prep time (checksum mismatch, flipped trailer, truncation,
+/// extension, missing `exported_keys` manifest, wrong key count).
+#[test]
+fn negative_tampered_or_partial_export_refused_at_export_and_restore_prep() {
+    let rksnap = sample_rksnap();
+
+    // Export-time refusals: tampered byte, truncated RKSNAP, undecrypted KMS Secret.
+    let mut tampered_in = rksnap.clone();
+    let mid = tampered_in.len() / 2;
+    tampered_in[mid] ^= 0xff;
+    assert_eq!(
+        read_rksnap_bytes(&tampered_in).unwrap_err().kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(
+        read_rksnap_bytes(&rksnap[..rksnap.len() - 10])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+    let enc_snap = make_rksnap(
+        vec![kv(
+            "/registry/secrets/default/locked",
+            b"k8s:enc:kms:v2:local-kms:ciphertext".to_vec(),
+            INITIAL_REVISION + 1,
+        )],
+        INITIAL_REVISION + 1,
+        0,
+    );
+    let enc_src = read_rksnap_bytes(&enc_snap).unwrap();
+    let mut policy = SecretPolicy::identity();
+    let enc_plan = plan_export(&enc_src, &[], &mut policy);
+    assert_eq!(enc_plan.report.rejects.len(), 1);
+    assert!(enc_plan.report.rejects[0].mandatory);
+    assert_eq!(
+        encode_and_verify(enc_plan, true).unwrap_err().kind(),
+        ErrorKind::Rejected
+    );
+
+    // Restore-prep refusals: checksum, trailer, truncation, extension, manifest.
+    let src = read_rksnap_bytes(&rksnap).unwrap();
+    let plan = plan_export(&src, &[], &mut policy);
+    let exported = encode_and_verify(plan, false).unwrap();
+    let manifest_json = exported.manifest.to_json();
+    assert_eq!(
+        verify_export_bytes(&exported.bytes, manifest_json.as_bytes())
+            .unwrap()
+            .key_count,
+        10 // 9 objects + the TTL-leased Event (F-047)
+    );
+
+    let mut bad_body = exported.bytes.clone();
+    bad_body[4096 * 3 + 32] ^= 0x01;
+    assert_eq!(
+        verify_export_bytes(&bad_body, manifest_json.as_bytes())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+
+    let mut bad_trailer = exported.bytes.clone();
+    let last = bad_trailer.len() - 1;
+    bad_trailer[last] ^= 0x80;
+    assert_eq!(
+        verify_export_bytes(&bad_trailer, manifest_json.as_bytes())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+
+    assert_eq!(
+        verify_export_bytes(
+            &exported.bytes[..exported.bytes.len() - 1],
+            manifest_json.as_bytes()
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Corrupt
+    );
+    assert_eq!(
+        verify_export_bytes(
+            &exported.bytes[..exported.bytes.len() - SHA_TRAILER_LEN],
+            manifest_json.as_bytes()
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::Corrupt
+    );
+
+    let mut ext = exported.bytes.clone();
+    ext.push(0);
+    assert_eq!(
+        verify_export_bytes(&ext, manifest_json.as_bytes())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corrupt
+    );
+
+    let mut mdoc: Value = serde_json::from_str(&manifest_json).unwrap();
+    mdoc.as_object_mut().unwrap().remove("exported_keys");
+    let missing_kc = serde_json::to_vec(&mdoc).unwrap();
+    let err = verify_export_bytes(&exported.bytes, &missing_kc).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert!(err.to_string().contains("exported_keys"), "{err}");
+
+    let mut wrong_kc = exported.manifest.clone();
+    wrong_kc.exported_keys = 9;
+    let err = verify_export_bytes(&exported.bytes, wrong_kc.to_json().as_bytes()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert!(err.to_string().contains("live key count"), "{err}");
+}
+
+/// Policy 21 negative test: omitting the K3s Secrets target (`SecretPolicy::NoTarget`)
+/// fails closed whenever any Secret is to be exported (even plaintext Secrets and
+/// even with `skip_rejects = true`), while still allowing Secret-free snapshots.
+#[test]
+fn negative_missing_target_refused_when_secrets_present() {
+    // Snapshot with a plaintext Secret: must fail closed under `NoTarget`.
+    let rksnap = sample_rksnap();
+    let src = read_rksnap_bytes(&rksnap).unwrap();
+    let mut no_target = SecretPolicy::NoTarget;
+    let plan = plan_export(&src, &[], &mut no_target);
+    assert_eq!(plan.report.rejects.len(), 1);
+    assert!(plan.report.rejects[0].mandatory);
+    assert!(
+        plan.report.rejects[0]
+            .reason
+            .contains("no K3s Secrets target"),
+        "{:?}",
+        plan.report.rejects[0]
+    );
+    assert_eq!(
+        encode_and_verify(plan, true).unwrap_err().kind(),
+        ErrorKind::Rejected
+    );
+
+    // Snapshot with zero Secrets: `NoTarget` succeeds cleanly (`mode == "none"`).
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "only-cm".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-only-cm".to_owned(),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([("a".to_owned(), "b".to_owned())])),
+        ..ConfigMap::default()
+    };
+    let cm_snap = make_rksnap(
+        vec![kv(
+            "/registry/configmaps/default/only-cm",
+            pb(cm),
+            INITIAL_REVISION + 1,
+        )],
+        INITIAL_REVISION + 1,
+        0,
+    );
+    let cm_src = read_rksnap_bytes(&cm_snap).unwrap();
+    let cm_plan = plan_export(&cm_src, &[], &mut no_target);
+    assert!(cm_plan.report.rejects.is_empty());
+    let exported = encode_and_verify(cm_plan, false).unwrap();
+    assert_eq!(exported.manifest.secrets_encryption_mode, "none");
+}
+
+fn api_service_json(name: &str, uid: &str, labels: Option<&str>, service: bool) -> Vec<u8> {
+    let (version, group) = name.split_once('.').unwrap();
+    let mut obj = serde_json::json!({
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": { "name": name, "uid": uid },
+        "spec": {
+            "group": group, "version": version,
+            "groupPriorityMinimum": 1000, "versionPriority": 15
+        }
+    });
+    if let Some(l) = labels {
+        obj["metadata"]["labels"] =
+            serde_json::json!({ "kube-aggregator.kubernetes.io/automanaged": l });
+    }
+    if service {
+        obj["spec"]["service"] =
+            serde_json::json!({ "namespace": "wardle", "name": "api", "port": 8443 });
+        obj["spec"]["caBundle"] = serde_json::json!("Q0EtQlVORExFLUYwNDQ=");
+    }
+    serde_json::to_vec(&obj).unwrap()
+}
+
+/// F-044 (Astra rc1 #4): user-created `APIService`s (remote backend + CA,
+/// a user-owned local one, a metrics-style takeover of an `onstart` name)
+/// are exported verbatim; only individually identified automanaged local
+/// registrations are skipped.
+#[test]
+fn exports_user_api_services_and_skips_only_automanaged_local_ones() {
+    let r0 = INITIAL_REVISION;
+    let p = "/registry/apiregistration.k8s.io/apiservices/";
+    let entries = vec![
+        kv(
+            &format!("{p}v1.apps"),
+            api_service_json("v1.apps", "uid-apps", Some("onstart"), false),
+            r0 + 1,
+        ),
+        kv(
+            &format!("{p}v1.example.com"),
+            api_service_json("v1.example.com", "uid-crd-gv", Some("true"), false),
+            r0 + 2,
+        ),
+        kv(
+            &format!("{p}v1alpha1.wardle.example.com"),
+            api_service_json("v1alpha1.wardle.example.com", "uid-wardle", None, true),
+            r0 + 3,
+        ),
+        kv(
+            &format!("{p}v1beta1.metrics.k8s.io"),
+            api_service_json(
+                "v1beta1.metrics.k8s.io",
+                "uid-metrics",
+                Some("onstart"),
+                true,
+            ),
+            r0 + 4,
+        ),
+        kv(
+            &format!("{p}v1.local.example.com"),
+            api_service_json("v1.local.example.com", "uid-local-user", None, false),
+            r0 + 5,
+        ),
+    ];
+    let src = read_rksnap_bytes(&make_rksnap(entries, r0 + 5, 0)).unwrap();
+    let plan = plan_export(&src, &[], &mut SecretPolicy::NoTarget);
+    assert!(plan.report.rejects.is_empty(), "{:?}", plan.report.rejects);
+    let skipped: Vec<&str> = plan.report.skipped.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(
+        skipped,
+        vec![
+            "/registry/apiregistration.k8s.io/apiservices/v1.apps",
+            "/registry/apiregistration.k8s.io/apiservices/v1.example.com",
+        ]
+    );
+    let exported = encode_and_verify(plan, false).unwrap();
+    let back = bolt::read_etcd(&exported.bytes).unwrap();
+    assert_eq!(back.kvs.len(), 3);
+    let get = |name: &str| {
+        let k = format!("{p}{name}");
+        let e = back.kvs.iter().find(|e| e.key == k.as_bytes()).unwrap();
+        APIService::decode_from_storage(&e.value, &storage_opts()).unwrap()
+    };
+    let wardle = get("v1alpha1.wardle.example.com");
+    assert_eq!(wardle.metadata.uid, "uid-wardle");
+    let svc = wardle.spec.service.as_ref().unwrap();
+    assert_eq!(
+        (svc.namespace.as_str(), svc.name.as_str()),
+        ("wardle", "api")
+    );
+    assert_eq!(
+        wardle.spec.ca_bundle.as_deref(),
+        Some(&b"CA-BUNDLE-F044"[..])
+    );
+    assert_eq!(get("v1beta1.metrics.k8s.io").metadata.uid, "uid-metrics");
+    assert_eq!(get("v1.local.example.com").metadata.uid, "uid-local-user");
+}
+
+/// F-047 (Astra rc1 #7): a TTL-bound key that is not an Event (or an Event
+/// with a zero TTL) stays fail-closed as a mandatory reject.
+#[test]
+fn negative_unknown_ttl_bearing_keys_fail_closed() {
+    let r0 = INITIAL_REVISION;
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "leased".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-leased".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    };
+    let snap = make_rksnap_ttl(
+        vec![
+            kv("/registry/configmaps/default/leased", pb(cm), r0 + 1),
+            kv(
+                "/registry/events/default/ev0",
+                pb(sample_event("ev0")),
+                r0 + 2,
+            ),
+        ],
+        &[
+            ("/registry/configmaps/default/leased", 60),
+            ("/registry/events/default/ev0", 0),
+        ],
+        r0 + 2,
+        0,
+    );
+    let src = read_rksnap_bytes(&snap).unwrap();
+    let plan = plan_export(&src, &[], &mut SecretPolicy::NoTarget);
+    assert_eq!(plan.report.rejects.len(), 2, "{:?}", plan.report.rejects);
+    assert!(plan.report.rejects.iter().all(|r| r.mandatory));
+    assert!(
+        plan.report.rejects[0]
+            .reason
+            .contains("not a Kubernetes Event")
+            && plan.report.rejects[1].reason.contains("zero lease TTL"),
+        "{:?}",
+        plan.report.rejects
+    );
+    assert_eq!(
+        encode_and_verify(plan, true).unwrap_err().kind(),
+        ErrorKind::Rejected
+    );
+}
+
+/// F-048 (Astra rc1 #8): with a K3s `EncryptionConfiguration` whose core
+/// wildcard (`*.`) follows unrelated group wildcards (incl. the `*.secrets`
+/// decoy), the protected ConfigMap marker is written encrypted (absent from
+/// the raw export bytes, decryptable with the target key), a CR uses its
+/// own rule with the remapped target key as AES-GCM AAD, and the manifest
+/// records the prefixes verify-export enforces.
+#[test]
+fn every_resource_uses_its_first_matching_target_encryption_rule() {
+    use crate::migrate::export_secrets::{K3sEncryptionConfig, SecretPipeline};
+
+    let r0 = INITIAL_REVISION + 10;
+    let marker = "F048-PROTECTED-CONFIGMAP-MARKER";
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "protected".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-protected".to_owned(),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([("m".to_owned(), marker.to_owned())])),
+        ..ConfigMap::default()
+    };
+    let sec = Secret {
+        metadata: ObjectMeta {
+            name: "s1".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-s1".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..Secret::default()
+    };
+    let (crd, cr) = sample_crd_and_cr(r0 + 2);
+    let snap = make_rksnap(
+        vec![
+            kv("/registry/configmaps/default/protected", pb(cm), r0),
+            kv("/registry/secrets/default/s1", pb(sec), r0 + 1),
+            crd,
+            cr,
+        ],
+        r0 + 3,
+        0,
+    );
+    let b64_32 = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
+    let cfg = serde_json::json!({
+        "apiVersion": "apiserver.config.k8s.io/v1",
+        "kind": "EncryptionConfiguration",
+        "resources": [
+            { "resources": ["*.apps", "*.secrets"],
+              "providers": [{ "secretbox": { "keys": [{ "name": "sb", "secret": b64_32 }] } }] },
+            { "resources": ["widgets.example.com"],
+              "providers": [{ "aesgcm": { "keys": [{ "name": "gcm", "secret": b64_32 }] } }] },
+            { "resources": ["*."],
+              "providers": [{ "aescbc": { "keys": [{ "name": "cbc", "secret": b64_32 }] } }, { "identity": {} }] }
+        ]
+    });
+    let cfg = K3sEncryptionConfig::parse_json(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let mut policy = SecretPolicy::Configured(Box::new(
+        SecretPipeline::with_encryption_config(None, cfg.clone()).unwrap(),
+    ));
+    let src = read_rksnap_bytes(&snap).unwrap();
+    let plan = plan_export(&src, &[], &mut policy);
+    assert!(plan.report.rejects.is_empty(), "{:?}", plan.report.rejects);
+    let exported = encode_and_verify(plan, false).unwrap();
+    assert!(
+        !exported
+            .bytes
+            .windows(marker.len())
+            .any(|w| w == marker.as_bytes()),
+        "the protected marker must never appear in plaintext"
+    );
+    assert_eq!(exported.manifest.secrets_encryption_mode, "aescbc:v1:cbc");
+    assert_eq!(
+        exported.manifest.encrypted_prefixes,
+        BTreeMap::from([
+            (
+                "/registry/configmaps/".to_owned(),
+                "k8s:enc:aescbc:v1:cbc:".to_owned()
+            ),
+            (
+                "/registry/example.com/widgets/".to_owned(),
+                "k8s:enc:aesgcm:v1:gcm:".to_owned()
+            ),
+        ])
+    );
+    let back = bolt::read_etcd(&exported.bytes).unwrap();
+    let get = |k: &str| {
+        &back
+            .kvs
+            .iter()
+            .find(|e| e.key == k.as_bytes())
+            .unwrap()
+            .value
+    };
+    let cbc = cfg.resolve("", "configmaps").unwrap();
+    let cm_key = "/registry/configmaps/default/protected";
+    let plain = cbc.decrypt(cm_key.as_bytes(), get(cm_key)).unwrap();
+    assert!(plain.windows(marker.len()).any(|w| w == marker.as_bytes()));
+    assert!(get("/registry/secrets/default/s1").starts_with(b"k8s:enc:aescbc:v1:cbc:"));
+    let cr_key = "/registry/example.com/widgets/default/w1";
+    let gcm = cfg.resolve("example.com", "widgets").unwrap();
+    let cr_plain = gcm.decrypt(cr_key.as_bytes(), get(cr_key)).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cr_plain).unwrap()["spec"]["color"],
+        "teal"
+    );
+    // No rule selects CRDs: plaintext.
+    assert!(
+        get("/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com")
+            .starts_with(b"k8s\0")
+    );
+
+    // verify-export enforces the recorded prefixes: a manifest claiming
+    // ConfigMaps use another key is refused.
+    let mut lying = exported.manifest.clone();
+    lying.encrypted_prefixes.insert(
+        "/registry/configmaps/".to_owned(),
+        "k8s:enc:secretbox:v1:sb:".to_owned(),
+    );
+    let err = verify_export_bytes(&exported.bytes, lying.to_json().as_bytes()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Corrupt);
+    assert!(
+        err.to_string().contains("target encryption prefix"),
+        "{err}"
+    );
+}
+
+/// F-051 (Astra rc1 #11): the db + manifest pair is published under ONE
+/// commit point. A manifest collision is refused before anything is written
+/// (and a retry then succeeds); a publication terminated before or after the
+/// commit leaves the complete old or the complete new pair; a retry at the
+/// same paths succeeds and leaves one generation.
+#[test]
+fn export_pair_publishes_atomically_and_survives_termination() {
+    use crate::migrate::export_manifest::{PublishStage, publish_pair, verify_export_files};
+
+    let dir = std::env::temp_dir().join(format!("rk-f051-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let export = |snap: &[u8]| {
+        let src = read_rksnap_bytes(snap).unwrap();
+        encode_and_verify(plan_export(&src, &[], &mut SecretPolicy::identity()), false).unwrap()
+    };
+    let a = export(&sample_rksnap());
+    let cm = ConfigMap {
+        metadata: ObjectMeta {
+            name: "b".to_owned(),
+            namespace: "default".to_owned(),
+            uid: "uid-b".to_owned(),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    };
+    let b = export(&make_rksnap(
+        vec![kv(
+            "/registry/configmaps/default/b",
+            pb(cm),
+            INITIAL_REVISION + 1,
+        )],
+        INITIAL_REVISION + 1,
+        0,
+    ));
+    assert_ne!(a.manifest.snapshot_sha256, b.manifest.snapshot_sha256);
+    let out = dir.join("x.db");
+    let man = dir.join("x.db.manifest.json");
+    let root = dir.join("x.db.d");
+    let publish = |e: &ExportedSnapshot, force: bool, stop: Option<PublishStage>| {
+        publish_pair(&out, &man, &e.bytes, &e.manifest, force, stop)
+    };
+    let current = || verify_export_files(&out, &man).map(|v| v.manifest.snapshot_sha256);
+
+    // Manifest collision: refused, nothing written; the retry succeeds.
+    std::fs::write(&man, b"foreign").unwrap();
+    assert_eq!(
+        publish(&a, false, None).unwrap_err().kind(),
+        ErrorKind::Refused
+    );
+    assert!(std::fs::symlink_metadata(&out).is_err() && !root.exists());
+    assert_eq!(std::fs::read(&man).unwrap(), b"foreign");
+    std::fs::remove_file(&man).unwrap();
+    publish(&a, false, None).unwrap();
+    assert_eq!(current().unwrap(), a.manifest.snapshot_sha256);
+    assert_eq!(
+        publish(&b, false, None).unwrap_err().kind(),
+        ErrorKind::Refused
+    );
+
+    // Terminated before the commit: the complete old pair.
+    assert!(publish(&b, true, Some(PublishStage::GenerationWritten)).is_err());
+    assert_eq!(current().unwrap(), a.manifest.snapshot_sha256);
+    // Terminated after the commit: the complete new pair.
+    assert!(publish(&b, true, Some(PublishStage::Switched)).is_err());
+    assert_eq!(current().unwrap(), b.manifest.snapshot_sha256);
+    // Retry: succeeds, prunes to one generation.
+    publish(&a, true, None).unwrap();
+    assert_eq!(current().unwrap(), a.manifest.snapshot_sha256);
+    let gens = std::fs::read_dir(&root)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("gen-")
+        })
+        .count();
+    assert_eq!(gens, 1);
+
+    // A first publication terminated before its commit leaves no output;
+    // its retry (no --force needed) succeeds.
+    let y = dir.join("y.db");
+    let ym = dir.join("y.db.manifest.json");
+    for stop in [PublishStage::GenerationWritten, PublishStage::Switched] {
+        assert!(publish_pair(&y, &ym, &b.bytes, &b.manifest, false, Some(stop)).is_err());
+        assert!(std::fs::symlink_metadata(&y).is_err());
+    }
+    publish_pair(&y, &ym, &b.bytes, &b.manifest, false, None).unwrap();
+    assert_eq!(
+        verify_export_files(&y, &ym)
+            .unwrap()
+            .manifest
+            .snapshot_sha256,
+        b.manifest.snapshot_sha256
+    );
+
+    // A foreign symlink is still refused by verify-export.
+    let elsewhere = dir.join("elsewhere.db");
+    std::os::unix::fs::symlink("/etc/hostname", &elsewhere).unwrap();
+    assert_eq!(
+        verify_export_files(&elsewhere, &ym).unwrap_err().kind(),
+        ErrorKind::Refused
+    );
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+/// F-129 (Astra rc3 P1): pruning deletes nothing unless `current` still
+/// names the generation the publication verified. An unreadable `current`
+/// (missing, or not a symlink) or one naming another generation is an
+/// error, and every generation stays; once confirmed, only the others and
+/// stale temporary links go.
+#[test]
+fn prune_keeps_every_generation_unless_current_names_the_verified_one() {
+    use crate::migrate::export_manifest::prune;
+
+    let root = std::env::temp_dir().join(format!("rk-f129-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(root.join("gen-a")).unwrap();
+    std::fs::create_dir_all(root.join("gen-b")).unwrap();
+    std::fs::write(root.join(".rk-export-link-x.tmp"), b"").unwrap();
+    let cur = root.join("current");
+    let both = || root.join("gen-a").is_dir() && root.join("gen-b").is_dir();
+
+    let err = prune(&root, "gen-b").unwrap_err();
+    assert!(err.contains("old generations kept"), "{err}");
+    assert!(both(), "missing current: nothing pruned");
+
+    std::fs::write(&cur, b"gen-b").unwrap();
+    let err = prune(&root, "gen-b").unwrap_err();
+    assert!(err.contains("old generations kept"), "{err}");
+    assert!(both(), "unreadable current: nothing pruned");
+
+    std::fs::remove_file(&cur).unwrap();
+    std::os::unix::fs::symlink("gen-a", &cur).unwrap();
+    let err = prune(&root, "gen-b").unwrap_err();
+    assert!(err.contains("not the verified `gen-b`"), "{err}");
+    assert!(both(), "current names another generation: nothing pruned");
+
+    std::fs::remove_file(&cur).unwrap();
+    std::os::unix::fs::symlink("gen-b", &cur).unwrap();
+    prune(&root, "gen-b").unwrap();
+    assert!(!root.join("gen-a").exists(), "old generation pruned");
+    assert!(root.join("gen-b").is_dir(), "verified generation kept");
+    assert!(!root.join(".rk-export-link-x.tmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}

@@ -32,7 +32,9 @@ fn create_never_adopts_a_legacy_same_name_reservation() {
     for explicit in [false, true] {
         let store = FaultStore::default();
         let a = ApiPipeline::new(store.clone());
-        let (c, old) = req(&a, Method::Post, SVCS, node_port("s", 30000));
+        let mut old_req = node_port("s", 30000);
+        old_req["spec"]["clusterIP"] = json!("10.96.0.1");
+        let (c, old) = req(&a, Method::Post, SVCS, old_req);
         assert_eq!(c, 201, "{old}");
         assert_eq!(old["spec"]["clusterIP"], "10.96.0.1", "{old}");
         // Pre-R6 (R3) storage: the reservations are owned by `<ns>/<name>`.
@@ -44,7 +46,9 @@ fn create_never_adopts_a_legacy_same_name_reservation() {
         store.hook(NODE_PORTS.to_owned(), move || {
             let (c, o) = req(&side, Method::Delete, &format!("{SVCS}/s"), Value::Null);
             assert_eq!(c, 200, "{o}");
-            let (c, o) = req(&side, Method::Post, SVCS, node_port("t", 30000));
+            let mut t_req = node_port("t", 30000);
+            t_req["spec"]["clusterIP"] = json!("10.96.0.1");
+            let (c, o) = req(&side, Method::Post, SVCS, t_req);
             assert_eq!(c, 201, "{o}");
             assert_eq!(o["spec"]["clusterIP"], "10.96.0.1", "{o}");
         });
@@ -160,6 +164,9 @@ fn update_racing_recreate_onto_the_requested_port() {
             let meta = put["metadata"].as_object_mut().unwrap();
             meta.remove("resourceVersion");
             meta.remove("uid");
+            let spec = put["spec"].as_object_mut().unwrap();
+            spec.remove("clusterIP");
+            spec.remove("clusterIPs");
         }
         put["spec"]["ports"][0]["nodePort"] = json!(30100);
         let (c, o) = req(&a, Method::Put, &format!("{SVCS}/s"), put);
@@ -258,8 +265,9 @@ fn auto_node_port_sharing_never_duplicates_a_protocol_node_port() {
     assert_eq!(c, 200, "{o}");
     assert_eq!(o["spec"]["ports"][0]["nodePort"], 30053, "{o}");
     assert_eq!(o["spec"]["ports"][1]["nodePort"], 30053, "{o}");
-    assert_eq!(o["spec"]["ports"][2]["nodePort"], 30000, "{o}");
-    assert!(reserved(&a, &port(30000)));
+    let p2 = o["spec"]["ports"][2]["nodePort"].as_i64().unwrap();
+    assert!(p2 != 30053 && (30086..=32767).contains(&p2), "{o}");
+    assert!(reserved(&a, &port(p2)));
     assert_consistent(&a);
     // Same on create.
     let mut s = dns("dns2", "NodePort", 0, 0);
@@ -268,7 +276,11 @@ fn auto_node_port_sharing_never_duplicates_a_protocol_node_port() {
     s["spec"]["ports"][1]["nodePort"] = json!(30054);
     let (c, o) = req(&a, Method::Post, SVCS, s);
     assert_eq!(c, 201, "{o}");
-    assert_eq!(o["spec"]["ports"][2]["nodePort"], 30001, "{o}");
+    let p2b = o["spec"]["ports"][2]["nodePort"].as_i64().unwrap();
+    assert!(
+        p2b != 30054 && p2b != p2 && (30086..=32767).contains(&p2b),
+        "{o}"
+    );
     assert_consistent(&a);
 }
 

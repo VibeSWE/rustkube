@@ -24,7 +24,7 @@ use crate::mtu::{
     apply_plugin_config_mtu, apply_pod_route_mtu_clamp, resolve_mtu_plan,
     validate_network_for_underlay_with_flannel_conf,
 };
-use crate::netns::{DEFAULT_NETNS_DIR, NetnsManager};
+use crate::netns::{DEFAULT_NETNS_DIR, NetnsManager, classify_del_netns};
 use crate::types::{Attachment, CniCommand, CniResult, CniVersion, ValidAttachment, VersionInfo};
 
 /// Default CNI configuration directory.
@@ -428,8 +428,10 @@ impl CniRuntime {
     /// Detach a sandbox from `config` by executing the plugin chain in **strict
     /// reverse order** (`N-1` down to `0`), persisting a durable `.deleting` intent
     /// before teardown and replaying saved journaled `config_list`, `prevResult`,
-    /// `pod_args`, `runtime_config`, and `netns` (omitting `CNI_NETNS` if the
-    /// netns path no longer exists).
+    /// `pod_args`, `runtime_config`, and `netns` (omitting `CNI_NETNS` when the
+    /// netns path is missing or a detached pin — the empty mountpoint file of
+    /// a gone `nsfs` bind mount — as decided once per attempt by
+    /// [`crate::classify_del_netns`]; a live or unprovable path is passed).
     ///
     /// Normal `DEL` stops on the first plugin error, retaining journal records so
     /// retries or [`Self::recover_pending`] can complete teardown cleanly.
@@ -1028,13 +1030,17 @@ impl CniRuntime {
         }
         let max_idx = from_idx.min(config.plugins.len() - 1);
 
-        // For DEL, omit `CNI_NETNS` when the path is empty OR no longer exists on disk
-        // so plugins (like `bridge` / `host-local`) tear down IPAM cleanly after netns removal.
-        let netns_opt = if !attachment.netns.as_os_str().is_empty() && attachment.netns.exists() {
-            Some(attachment.netns.to_string_lossy().into_owned())
-        } else {
-            None
-        };
+        // Decided ONCE, before the chain (each plugin runs at most once per
+        // attempt; CNI: the reverse chain halts on its first error): a live
+        // namespace (or an unprovable lookup, e.g. `EACCES`) is passed; an
+        // empty / missing path (`ENOENT` / `ENOTDIR`) or a DETACHED pin —
+        // the empty mountpoint file of a gone `nsfs` bind mount, which every
+        // stock plugin rejects ("unknown FS magic") on every retry — is
+        // omitted, so plugins (`ptp` / `bridge` / `host-local`) still release
+        // IPAM and host-side state for a namespace that no longer exists.
+        let netns_opt = classify_del_netns(&attachment.netns)
+            .passes()
+            .then(|| attachment.netns.to_string_lossy().into_owned());
 
         let mut first_err: Option<CniError> = None;
 

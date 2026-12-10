@@ -12,10 +12,17 @@
 
 mod harness;
 
+mod advanced;
+mod burst_start;
+mod cni_dead_netns;
+
 mod containers;
+mod kubelet_status;
 mod lifecycle;
 mod network;
 mod node_lease;
+mod pod_certificate;
+mod pod_os;
 mod probes;
 mod regressions;
 mod regressions_r10;
@@ -31,5 +38,8 @@ mod regressions_r7;
 mod regressions_r8;
 mod regressions_r9;
 mod restart;
+mod runtime_class;
+mod stale_sandbox;
 mod termination;
+mod volume_expansion;
 mod volumes;

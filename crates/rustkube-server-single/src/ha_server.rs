@@ -1,0 +1,1199 @@
+//! 3-voter HA control-plane bringup and Lease-fenced controller/scheduler loops
+//! (`kube-system/kube-controller-manager` and `kube-system/kube-scheduler`).
+//!
+//! Every HA voter runs its own HTTPS API server (`ApiPipeline<ServerStore>` with
+//! `with_crds()`), RBAC syncer, and NodeGraph feeder against its local replicated
+//! [`HaRaftStore`]. Cluster bootstrap runs ONLY on the Raft leader (with
+//! automatic failover if the initial leader dies mid-bootstrap); followers observe
+//! `MARKER_V3_COMPLETE`, publish the replicated RBAC snapshot, and flip `/readyz`
+//! to `200 ok`.
+//!
+//! Cluster-wide controllers and `rk-scheduler` are strictly Lease-fenced via
+//! `rk_controller_runtime::LeaseElector`: only the single active holder of
+//! `coordination.k8s.io/v1` `Lease/kube-system/kube-controller-manager` runs
+//! controllers, and only the single active holder of
+//! `Lease/kube-system/kube-scheduler` runs `rk-scheduler`. Every mutation they
+//! issue goes through a [`LeaseFencedClient`] bound to the active term, so a
+//! reconciliation already in flight when the term is revoked can never commit.
+//! On every controller-manager term (bootstrap or takeover) the holder
+//! re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
+//! its own apiserver listener and creates any missing CoreDNS add-on object
+//! (`crate::coredns::reconcile_for_term`).
+//!
+//! Both electors campaign ONLY while this voter is the Raft leader
+//! (`campaign_while_raft_leader`): voters forward follower writes to the
+//! leader, so without this gate a follower could win a Lease and run every
+//! controller write through an extra forwarding hop. When Raft leadership moves
+//! (graceful hand-off on SIGTERM, check-quorum step-down) the old holder ends
+//! its term and releases the Lease at once, so the new leader takes over after
+//! one retry period instead of a full Lease duration. Correctness never depends
+//! on this placement: every fenced write is still checked against the Lease
+//! term on the Raft leader.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use rk_apiserver::ApiPipeline;
+use rk_authn::ClusterCa;
+use rk_authz::RbacObjectCache;
+use rk_client_api::{
+    Identity, NODE_USER_PREFIX, RequestContext, USER_AGENT_KUBE_CONTROLLER_MANAGER,
+};
+use rk_controller_manager::csr::run_csr_controller;
+use rk_controller_manager::endpointslice::{
+    endpointslice_controller_identity, run_endpointslice_controller,
+};
+use rk_controller_runtime::{LeaseElector, LeaseTerm};
+use rk_informer::{ShutdownController, ShutdownSignal};
+use rk_raft_store::ha::HaRaftStore;
+use rk_scheduler::{
+    DraOptions, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
+};
+use rk_store_api::{KvStore as _, Revision};
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+
+use crate::admission_sync::run_admission_config_sync;
+use crate::audit::{AuditSink, AuditingLoopback};
+use crate::authz::{
+    BootstrapPhaseGate, BootstrapPlan, PREFIX_CLUSTERROLEBINDINGS, PREFIX_CLUSTERROLES,
+    PREFIX_ROLEBINDINGS, PREFIX_ROLES, StartupRbac, load_rbac_for_startup,
+    load_rbac_snapshot_from_store, read_rbac_migration_marker,
+};
+use crate::bootstrap::{
+    bootstrap_cluster_with_outcome, reconcile_kubernetes_service_endpoints,
+    reconcile_steady_system_node_binding, run_default_service_cidr_reconciler,
+    run_kubernetes_endpoint_slice_reconciler,
+};
+use crate::config::{HaClusterConfig, ServerConfig};
+use crate::controllers::{
+    NodeHealthOwner, RbacSnapshotPublisher, RbacSnapshotSource, run_default_sa_controller,
+    run_device_taint_eviction_controller, run_node_controller_with_join,
+    run_rbac_syncer_with_source, run_resourceclaim_controller,
+};
+use crate::error::{ServerError, err_cancelled, err_config, err_storage};
+use crate::lease_fence::LeaseFencedClient;
+use crate::server::{
+    ComponentHealthTracker, ComponentTaskGuard, ENDPOINTSLICE_WORKERS, coredns_addon_loopback,
+    default_service_cidr_reconciler_loopback, kubernetes_service_endpoints_loopback,
+    run_flowcontrol, runs_standalone_endpointslice, start_core_controllers,
+};
+use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
+use crate::store::{EncryptionMarkerCheck, ServerStore, check_or_init_encryption_marker};
+use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
+
+/// `true` while the store's RBAC migration marker is behind this binary's
+/// [`crate::rbac_migration::latest_marker`] (an unreadable marker counts as
+/// pending: the caller re-checks after its backoff).
+async fn rbac_migrations_pending<S: rk_store_api::KvStore>(store: &S) -> bool {
+    match read_rbac_migration_marker(store).await {
+        Ok(marker) => crate::rbac_migration::pending(marker.as_deref()),
+        Err(_) => true,
+    }
+}
+
+/// Lease name for the HA controller-manager (upstream Kubernetes standard).
+pub const CONTROLLER_MANAGER_LEASE_NAME: &str = "kube-controller-manager";
+/// Lease name for the HA scheduler (upstream Kubernetes standard).
+pub const SCHEDULER_LEASE_NAME: &str = "kube-scheduler";
+/// Namespace of both HA leader-election Leases
+/// (`LeaderElectionConfig::kube_system`).
+const LEASE_NAMESPACE: &str = "kube-system";
+
+const HA_BOOTSTRAP_POLL: Duration = Duration::from_millis(100);
+const HA_BOOTSTRAP_RETRY_MAX: Duration = Duration::from_millis(500);
+/// Consecutive completed pre-marker audits whose head-fenced marker create
+/// lost to a concurrent write before admission fails closed (each one already
+/// scanned every Secret; a store that never stops moving needs an operator).
+const HA_MARKER_MAX_REAUDITS: u32 = 8;
+/// Backoff ceiling of the per-term `default/kubernetes` endpoint reconciler.
+const ENDPOINTS_RETRY_MAX: Duration = Duration::from_secs(2);
+
+/// Blocks HA startup (cancellably) until the durable cluster Secrets
+/// encryption marker exists in the replicated store and MATCHES this voter's
+/// KMS configuration; the Raft leader of a brand-new cluster compare-and-creates
+/// it from its own configuration first.
+///
+/// # Errors
+/// Fails closed with [`crate::ErrorKind::Config`] on any encryption drift (KMS
+/// dropped, different key / provider, or KMS added to a plaintext cluster), or
+/// [`crate::ErrorKind::Cancelled`] when `shutdown` fires first.
+pub(crate) async fn admit_encryption_marker(
+    store: &ServerStore,
+    ha_store: &HaRaftStore,
+    shutdown: &mut ShutdownSignal,
+) -> Result<(), ServerError> {
+    let mut backoff = HA_BOOTSTRAP_POLL;
+    let mut reaudits = 0_u32;
+    loop {
+        if shutdown.is_triggered() {
+            return Err(err_cancelled(
+                "startup cancelled while verifying the cluster Secrets encryption marker",
+            ));
+        }
+        let is_leader = ha_store.leader_hint() == ha_store.id();
+        // Every store call inside the attempt (each Secret audit page included)
+        // is individually bounded by `MARKER_RPC_TIMEOUT`; the multi-page
+        // audit as a whole is NOT, so a large healthy R1 store always finishes.
+        let attempt = tokio::select! {
+            () = shutdown.cancelled() => {
+                return Err(err_cancelled(
+                    "startup cancelled while verifying the cluster Secrets encryption marker",
+                ));
+            }
+            r = Box::pin(check_or_init_encryption_marker(store, is_leader)) => r?,
+        };
+        match attempt {
+            EncryptionMarkerCheck::Verified => return Ok(()),
+            EncryptionMarkerCheck::Pending => reaudits = 0,
+            EncryptionMarkerCheck::Raced => {
+                reaudits += 1;
+                if reaudits >= HA_MARKER_MAX_REAUDITS {
+                    return Err(err_storage(format!(
+                        "Secrets encryption upgrade: {reaudits} consecutive pre-marker Secret audits completed but every head-fenced marker create lost to a concurrent store write; refusing to start (stop writers to the store, then restart)"
+                    )));
+                }
+            }
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => {
+                return Err(err_cancelled(
+                    "startup cancelled while verifying the cluster Secrets encryption marker",
+                ));
+            }
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(HA_BOOTSTRAP_RETRY_MAX);
+    }
+}
+
+/// Both HA Lease electors plus validated scheduler options, constructed BEFORE
+/// startup returns so construction errors fail startup.
+pub(crate) struct HaElectors {
+    controller_manager: LeaseElector<AuditingLoopback<ServerStore>>,
+    scheduler: LeaseElector<AuditingLoopback<ServerStore>>,
+    scheduler_options: SchedulerOptions,
+}
+
+/// Builds the `kube-system/kube-controller-manager` and
+/// `kube-system/kube-scheduler` [`LeaseElector`]s and the scheduler options,
+/// propagating every construction / validation error.
+///
+/// # Errors
+/// [`crate::ErrorKind::Config`] if either elector or the scheduler options
+/// reject the configuration.
+pub(crate) fn build_ha_electors(
+    config: &ServerConfig,
+    ha_cfg: &HaClusterConfig,
+    loopback: &AuditingLoopback<ServerStore>,
+) -> Result<HaElectors, ServerError> {
+    let holder_id = format!("node-{}-{}", ha_cfg.node_id, config.node_name);
+    let jitter_base = ha_cfg
+        .node_id
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(u64::from(std::process::id()));
+    let cm_cfg = ha_cfg
+        .leader_election_config(CONTROLLER_MANAGER_LEASE_NAME, holder_id.clone())
+        .with_release_on_cancel(false)
+        .with_request_context(RequestContext::new(Identity::kube_controller_manager()))
+        .with_jitter_seed(jitter_base ^ 0x1111_2222_3333_4444);
+    let controller_manager = LeaseElector::new(loopback.clone(), cm_cfg).map_err(|e| {
+        err_config(format!(
+            "construct Lease elector kube-system/{CONTROLLER_MANAGER_LEASE_NAME}: {e}"
+        ))
+    })?;
+    let sched_cfg = ha_cfg
+        .leader_election_config(SCHEDULER_LEASE_NAME, holder_id)
+        .with_release_on_cancel(false)
+        .with_request_context(RequestContext::new(Identity::kube_scheduler()))
+        .with_jitter_seed(jitter_base ^ 0x5555_6666_7777_8888);
+    let scheduler = LeaseElector::new(loopback.clone(), sched_cfg).map_err(|e| {
+        err_config(format!(
+            "construct Lease elector kube-system/{SCHEDULER_LEASE_NAME}: {e}"
+        ))
+    })?;
+    let allowed_node =
+        (!config.disable_agent && config.agent_join.is_none()).then(|| config.node_name.clone());
+    let scheduler_options = SchedulerOptions {
+        allowed_node,
+        volume_binding: Some(VolumeBindingOptions::default()),
+        preemption: Some(PreemptionOptions {
+            watch_pdbs: true,
+            watch_priority_classes: false,
+        }),
+        dra: Some(DraOptions::default()),
+        ..SchedulerOptions::default()
+    };
+    scheduler_options
+        .validate()
+        .map_err(|e| err_config(format!("invalid HA scheduler options: {e}")))?;
+    Ok(HaElectors {
+        controller_manager,
+        scheduler,
+        scheduler_options,
+    })
+}
+
+/// `--disable-agent` only: the number of `User` `system:node:*` subjects (node
+/// credentials, e.g. the retired local node of an R1 cluster first booted WITH
+/// the agent) still bound by `ClusterRoleBinding/system:node` in `rbac`. Always
+/// `0` when the local agent is enabled. `rbac` is left unchanged.
+fn retired_node_subjects(rbac: &mut RbacObjectCache, config: &ServerConfig) -> usize {
+    if !config.disable_agent {
+        return 0;
+    }
+    let Some(crb) = rbac.remove_cluster_role_binding("system:node") else {
+        return 0;
+    };
+    let retired = crb
+        .subjects
+        .iter()
+        .filter(|s| s.kind == "User" && s.name.starts_with(NODE_USER_PREFIX))
+        .count();
+    rbac.upsert_cluster_role_binding(crb);
+    retired
+}
+
+/// RAII flag guard: sets `flag` to `true` while a leadership term is active and
+/// resets it to `false` on every exit path (normal return, cancellation, panic).
+struct LeadingGuard(Arc<AtomicBool>);
+
+impl LeadingGuard {
+    fn enter(flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for LeadingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The HA RBAC syncer's snapshot source: `store`, plus the
+/// `--fault-rbac-publish-delay-ms` chaos hook
+/// ([`HaClusterConfig::fault_rbac_publish_delay`]): every load after the first
+/// returns only `delay` later, so the syncer publishes what it loaded late while this
+/// voter keeps applying newer revisions — a lagging policy publisher (F-042).
+struct HaRbacSource {
+    store: ServerStore,
+    delay: Option<Duration>,
+    loaded_once: AtomicBool,
+}
+
+impl HaRbacSource {
+    fn new(store: &ServerStore, config: &ServerConfig) -> Self {
+        Self {
+            store: store.clone(),
+            delay: config.ha.as_ref().and_then(|h| h.fault_rbac_publish_delay),
+            loaded_once: AtomicBool::new(false),
+        }
+    }
+}
+
+impl RbacSnapshotSource for HaRbacSource {
+    async fn load_snapshot(&self) -> Result<(RbacObjectCache, Revision), ServerError> {
+        let loaded = Box::pin(load_rbac_snapshot_from_store(&self.store)).await;
+        if let Some(delay) = self.delay {
+            if self.loaded_once.swap(true, Ordering::AcqRel) {
+                let rev = loaded.as_ref().map_or(0, |(_, rev)| rev.0);
+                crate::log::warn(
+                    "rbac-syncer",
+                    "fault_publish_delay",
+                    format!("rev={rev} delay_ms={}", delay.as_millis()),
+                );
+                tokio::time::sleep(delay).await;
+            }
+        }
+        loaded
+    }
+}
+
+/// Inputs for [`run_ha_bringup`].
+pub(crate) struct HaBringupArgs {
+    pub(crate) config: ServerConfig,
+    pub(crate) ha_store: Arc<HaRaftStore>,
+    pub(crate) store: ServerStore,
+    pub(crate) pipeline: Arc<ApiPipeline<ServerStore>>,
+    pub(crate) loopback: AuditingLoopback<ServerStore>,
+    pub(crate) bootstrap_loopback: AuditingLoopback<ServerStore>,
+    pub(crate) audit: Arc<AuditSink>,
+    pub(crate) bootstrap_gate: BootstrapPhaseGate,
+    pub(crate) rbac_publisher: Arc<RbacSnapshotPublisher>,
+    pub(crate) rbac_syncer_healthy: Arc<AtomicBool>,
+    pub(crate) admission_syncer_healthy: Arc<AtomicBool>,
+    pub(crate) bootstrap_reconciled: Arc<AtomicBool>,
+    /// Latched once the initial persisted admission configuration is installed (gates
+    /// mutations, [`RbacFreshness`]).
+    pub(crate) admission_installed: Arc<AtomicBool>,
+    pub(crate) controllers_leading: Arc<AtomicBool>,
+    pub(crate) scheduler_leading: Arc<AtomicBool>,
+    pub(crate) component_health: Arc<ComponentHealthTracker>,
+    pub(crate) root_ca_pem: String,
+    pub(crate) csr_ca: Option<Arc<ClusterCa>>,
+    pub(crate) apiserver_port: u16,
+    pub(crate) electors: HaElectors,
+    pub(crate) bg_signal: ShutdownSignal,
+}
+
+/// Coordinates HA cluster bootstrap, RBAC snapshot sync, `/readyz` readiness,
+/// and Lease-fenced controller-manager & scheduler tasks until `args.bg_signal`
+/// triggers, then drains every spawned task and releases any held Leases cleanly.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
+    let HaBringupArgs {
+        config,
+        ha_store,
+        store,
+        pipeline,
+        loopback,
+        bootstrap_loopback,
+        audit,
+        bootstrap_gate,
+        rbac_publisher,
+        rbac_syncer_healthy,
+        admission_syncer_healthy,
+        bootstrap_reconciled,
+        admission_installed,
+        controllers_leading,
+        scheduler_leading,
+        component_health,
+        root_ca_pem,
+        csr_ca,
+        apiserver_port,
+        electors,
+        mut bg_signal,
+    } = *args;
+
+    let mut tasks: JoinSet<()> = JoinSet::new();
+    let mut rbac_syncer_started = false;
+    let mut rbac_ready_rx: Option<oneshot::Receiver<bool>> = None;
+
+    // Phase 1: Wait for Raft quorum, reconcile bootstrap (leader writes; followers
+    // observe `BootstrapPlan::Steady`), and publish the initial authoritative RBAC
+    // snapshot.
+    let mut backoff = HA_BOOTSTRAP_POLL;
+    loop {
+        if bg_signal.is_triggered() {
+            drain_join_set(&mut tasks).await;
+            return;
+        }
+        let startup_rbac = tokio::select! {
+            () = bg_signal.cancelled() => {
+                drain_join_set(&mut tasks).await;
+                return;
+            }
+            res = Box::pin(load_rbac_for_startup(&store)) => res,
+        };
+        let migrations_pending = matches!(
+            startup_rbac,
+            Ok(StartupRbac::Loaded(_, BootstrapPlan::Steady, _))
+        ) && Box::pin(rbac_migrations_pending(&store)).await;
+        match startup_rbac {
+            Ok(StartupRbac::Loaded(_rbac, BootstrapPlan::Steady, _)) if migrations_pending => {
+                // An already bootstrapped cluster restarted on a binary with
+                // newer one-time RBAC migrations (`rbac_migration::MIGRATIONS`,
+                // e.g. the grants of controllers this binary runs): ONLY the
+                // Raft leader applies them, through the same `Steady`
+                // bootstrap a single-node server runs on every boot (it
+                // creates nothing else that is absent). EVERY voter keeps
+                // re-checking until the replicated marker is current before
+                // publishing its snapshot / readiness, so no controller runs
+                // without its grant. A leader on an older binary leaves the
+                // marker alone; the voters wait for the next leader.
+                if ha_store.leader_hint() == ha_store.id() {
+                    let _active = bootstrap_gate.activate();
+                    let _outcome = tokio::select! {
+                        () = bg_signal.cancelled() => {
+                            drain_join_set(&mut tasks).await;
+                            return;
+                        }
+                        res = Box::pin(bootstrap_cluster_with_outcome(
+                            &bootstrap_loopback,
+                            &store,
+                            &config,
+                            apiserver_port,
+                            BootstrapPlan::Steady,
+                        )) => res,
+                    };
+                }
+            }
+            Ok(StartupRbac::Loaded(mut rbac, BootstrapPlan::Steady, loaded_rev)) => {
+                // Already bootstrapped (steady-state follower or cluster restart).
+                // Under `--disable-agent` the loaded snapshot must NOT still bind
+                // a retired `system:node:<name>` credential (an R1 cluster first
+                // booted WITH the local agent): the Raft leader strips it, and
+                // EVERY voter (leader included) re-loads until the replicated
+                // binding is observed clean before publishing / readiness.
+                if retired_node_subjects(&mut rbac, &config) == 0 {
+                    // Published under the exact revision the loader pinned (never a
+                    // later head it did not read).
+                    rbac_publisher.publish(&rbac, loaded_rev);
+                    bootstrap_reconciled.store(true, Ordering::Release);
+                    break;
+                }
+                if ha_store.leader_hint() == ha_store.id() {
+                    let _active = bootstrap_gate.activate();
+                    let _stripped = tokio::select! {
+                        () = bg_signal.cancelled() => {
+                            drain_join_set(&mut tasks).await;
+                            return;
+                        }
+                        res = Box::pin(reconcile_steady_system_node_binding(
+                            &bootstrap_loopback,
+                            &config,
+                        )) => res,
+                    };
+                }
+            }
+            Ok(StartupRbac::Loaded(_rbac, plan, _)) => {
+                // Cluster needs first-boot / upgrade bootstrap: ONLY the Raft leader
+                // writes so followers never race or error with NotLeader.
+                if ha_store.leader_hint() == ha_store.id() {
+                    let outcome = {
+                        let _active = bootstrap_gate.activate();
+                        tokio::select! {
+                            () = bg_signal.cancelled() => {
+                                drain_join_set(&mut tasks).await;
+                                return;
+                            }
+                            res = Box::pin(bootstrap_cluster_with_outcome(
+                                &bootstrap_loopback,
+                                &store,
+                                &config,
+                                apiserver_port,
+                                plan,
+                            )) => res,
+                        }
+                    };
+                    // A pending `default/kubernetes` slice finalization is
+                    // finished by the controller-manager term's endpoint
+                    // reconciler (which re-runs on every term).
+                    if outcome.is_ok() {
+                        if let Ok((cache, rev)) =
+                            Box::pin(load_rbac_snapshot_from_store(&store)).await
+                        {
+                            rbac_publisher.publish(&cache, rev);
+                            bootstrap_reconciled.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
+            }
+            Ok(StartupRbac::Corrupt { .. }) => {
+                // Corrupt persisted RBAC: start the live RBAC syncer once so a
+                // `system:masters` admin can repair it over HTTPS, then re-check.
+                if !rbac_syncer_started {
+                    let (tx, rx) = oneshot::channel();
+                    rbac_ready_rx = Some(rx);
+                    tasks.spawn(run_rbac_syncer_with_source(
+                        store.clone(),
+                        HaRbacSource::new(&store, &config),
+                        Arc::clone(&rbac_publisher),
+                        Arc::clone(&rbac_syncer_healthy),
+                        Some(tx),
+                        bg_signal.clone(),
+                    ));
+                    rbac_syncer_started = true;
+                }
+            }
+            Err(_) => {
+                // Quorum still forming or leader election in progress.
+            }
+        }
+        tokio::select! {
+            () = bg_signal.cancelled() => {
+                drain_join_set(&mut tasks).await;
+                return;
+            }
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(HA_BOOTSTRAP_RETRY_MAX);
+    }
+    drop(bootstrap_loopback);
+
+    // Phase 2: Ensure live RBAC syncer is running and wait for its first healthy
+    // consistent snapshot + watch subscription before flipping `/readyz` to `200`.
+    if !rbac_syncer_started {
+        let (tx, rx) = oneshot::channel();
+        rbac_ready_rx = Some(rx);
+        tasks.spawn(run_rbac_syncer_with_source(
+            store.clone(),
+            HaRbacSource::new(&store, &config),
+            Arc::clone(&rbac_publisher),
+            Arc::clone(&rbac_syncer_healthy),
+            Some(tx),
+            bg_signal.clone(),
+        ));
+    }
+    if let Some(rx) = rbac_ready_rx {
+        let ok = tokio::select! {
+            () = bg_signal.cancelled() => false,
+            res = rx => matches!(res, Ok(true)),
+        };
+        if !ok {
+            drain_join_set(&mut tasks).await;
+            return;
+        }
+    }
+
+    let (admission_tx, admission_rx) = oneshot::channel();
+    tasks.spawn(run_admission_config_sync(
+        store.clone(),
+        Arc::clone(&pipeline),
+        Arc::clone(&admission_syncer_healthy),
+        Some(admission_tx),
+        bg_signal.clone(),
+    ));
+    let admission_ok = tokio::select! {
+        () = bg_signal.cancelled() => false,
+        res = admission_rx => matches!(res, Ok(true)),
+    };
+    if !admission_ok {
+        drain_join_set(&mut tasks).await;
+        return;
+    }
+    admission_installed.store(true, Ordering::Release);
+
+    // Reload persisted CRDs and reconcile any uninitialized ResourceQuotas
+    // before flipping `/readyz` to `200 ok`.
+    let _retried_lazily = pipeline.load_crds().await;
+    if ha_store.leader_hint() == ha_store.id() {
+        let _ignored = Box::pin(pipeline.reconcile_uninitialized_quotas()).await;
+    }
+
+    // Bootstrap local APIServices and `kube-system/extension-apiserver-authentication`
+    // before flipping `/readyz` to `200 ok`, retrying across transient leader
+    // elections until cancelled.
+    if config.enable_aggregation {
+        let mut agg_backoff = HA_BOOTSTRAP_POLL;
+        loop {
+            let agg_res = tokio::select! {
+                () = bg_signal.cancelled() => {
+                    drain_join_set(&mut tasks).await;
+                    return;
+                }
+                r = Box::pin(pipeline.bootstrap_aggregation()) => r,
+            };
+            if agg_res.is_ok() {
+                break;
+            }
+            tokio::select! {
+                () = bg_signal.cancelled() => {
+                    drain_join_set(&mut tasks).await;
+                    return;
+                }
+                () = tokio::time::sleep(agg_backoff) => {}
+            }
+            agg_backoff = (agg_backoff * 2).min(HA_BOOTSTRAP_RETRY_MAX);
+        }
+    }
+
+    // Maintain bootstrap FlowSchemas / PriorityLevelConfigurations and load
+    // them into live APF before flipping `/readyz` to `200 ok`, retrying across
+    // transient leader elections until cancelled.
+    {
+        let mut apf_backoff = HA_BOOTSTRAP_POLL;
+        loop {
+            let apf_res = tokio::select! {
+                () = bg_signal.cancelled() => {
+                    drain_join_set(&mut tasks).await;
+                    return;
+                }
+                r = Box::pin(pipeline.flowcontrol_pass(true)) => r,
+            };
+            if apf_res.is_ok() {
+                break;
+            }
+            tokio::select! {
+                () = bg_signal.cancelled() => {
+                    drain_join_set(&mut tasks).await;
+                    return;
+                }
+                () = tokio::time::sleep(apf_backoff) => {}
+            }
+            apf_backoff = (apf_backoff * 2).min(HA_BOOTSTRAP_RETRY_MAX);
+        }
+    }
+    tasks.spawn(run_flowcontrol(Arc::clone(&pipeline), bg_signal.clone()));
+    // Every voter (not only the leader) routes worker pod CIDRs so
+    // webhooks / aggregated APIs / port-forwards reach worker pods.
+    if crate::node_network::route_only_peer(&config) {
+        tasks.spawn(Box::pin(crate::node_network::run(
+            loopback.clone(),
+            crate::node_network::route_only_config(&config),
+            bg_signal.clone(),
+        )));
+    }
+
+    // Flip `/readyz` from `503` -> `200 ok` on this voter (both leader and
+    // followers serve linearizable ReadIndex reads and watches).
+    pipeline.mark_ready();
+
+    // Phase 3: Start Lease-fenced controller-manager (`kube-system/kube-controller-manager`)
+    // and Lease-fenced scheduler (`kube-system/kube-scheduler`) with the electors
+    // constructed (and validated) before startup returned.
+    let HaElectors {
+        controller_manager: cm_elector,
+        scheduler: sched_elector,
+        scheduler_options,
+    } = electors;
+    let service_alloc = config.service_alloc_config();
+    let cm_args = Arc::new(ControllerTermArgs {
+        endpoints_loopback: kubernetes_service_endpoints_loopback(&store, service_alloc, &audit),
+        cidr_loopback: default_service_cidr_reconciler_loopback(&store, &audit),
+        coredns_loopback: crate::coredns::term_reconcile_needed(&config)
+            .then(|| coredns_addon_loopback(&store, service_alloc, &audit)),
+        pipeline: Arc::clone(&pipeline),
+        config,
+        store,
+        loopback: loopback.clone(),
+        component_health: Arc::clone(&component_health),
+        root_ca_pem,
+        csr_ca,
+        apiserver_port,
+        leading_flag: Arc::clone(&controllers_leading),
+    });
+    let cm_sig = bg_signal.clone();
+    let cm_raft = Arc::clone(&ha_store);
+    tasks.spawn(async move {
+        campaign_while_raft_leader(&cm_elector, &cm_raft, cm_sig, move |term| {
+            let args = Arc::clone(&cm_args);
+            async move {
+                Box::pin(run_controller_manager_term(term, args)).await;
+            }
+        })
+        .await;
+    });
+
+    let sched_sig = bg_signal.clone();
+    let sched_raft = Arc::clone(&ha_store);
+    tasks.spawn(async move {
+        campaign_while_raft_leader(&sched_elector, &sched_raft, sched_sig, move |term| {
+            let fenced = LeaseFencedClient::new(
+                loopback.clone(),
+                term.clone(),
+                LEASE_NAMESPACE,
+                SCHEDULER_LEASE_NAME,
+            );
+            let opts = scheduler_options.clone();
+            let leading_flag = Arc::clone(&scheduler_leading);
+            let health = Arc::clone(&component_health);
+            async move {
+                let _guard = LeadingGuard::enter(leading_flag);
+                let sched_alive = health.start_scheduler();
+                let _health_guard = ComponentTaskGuard(sched_alive);
+                match Scheduler::new(fenced, opts) {
+                    Ok(scheduler) => {
+                        let _stats = scheduler.run(term.shutdown_signal()).await;
+                    }
+                    // Options were validated before startup; never hold the
+                    // Lease without scheduling.
+                    Err(_invalid) => term.revoke(),
+                }
+            }
+        })
+        .await;
+    });
+
+    bg_signal.cancelled().await;
+    drain_join_set(&mut tasks).await;
+}
+
+/// How often [`campaign_while_raft_leader`] re-checks Raft leadership.
+const RAFT_LEADER_POLL: Duration = Duration::from_millis(50);
+
+/// Bound on one Lease release by [`campaign_while_raft_leader`] (without a
+/// reachable Raft leader the release cannot commit; the Lease then simply
+/// expires).
+const LEASE_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runs `elector` (campaign, then lead terms via `on_leading`) only while this
+/// voter is the Raft leader, until `shutdown` triggers.
+///
+/// Losing Raft leadership ends the elector's run (revoking and draining the
+/// active term, so no controller write of that term is issued afterwards) and
+/// releases the Lease (a compare-and-swap update forwarded to the new Raft
+/// leader, bounded by [`LEASE_RELEASE_TIMEOUT`]), which the new leader's elector
+/// then acquires within one retry period. The elector re-campaigns when this
+/// voter becomes leader again. On shutdown the Lease is released last, after
+/// the term drained.
+async fn campaign_while_raft_leader<F, Fut>(
+    elector: &LeaseElector<AuditingLoopback<ServerStore>>,
+    ha: &HaRaftStore,
+    mut shutdown: ShutdownSignal,
+    mut on_leading: F,
+) where
+    F: FnMut(LeaseTerm) -> Fut + Send,
+    Fut: Future<Output = ()> + Send,
+{
+    loop {
+        while ha.leader_hint() != ha.id() {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(RAFT_LEADER_POLL) => {}
+            }
+        }
+        let gate = ShutdownController::new();
+        let run = elector.run_loop(gate.signal(), &mut on_leading);
+        let watch = async {
+            while ha.leader_hint() == ha.id() {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(RAFT_LEADER_POLL) => {}
+                }
+            }
+            gate.shutdown();
+        };
+        let (_res, ()) = tokio::join!(run, watch);
+        let _released = tokio::time::timeout(LEASE_RELEASE_TIMEOUT, elector.release()).await;
+        if shutdown.is_triggered() {
+            return;
+        }
+    }
+}
+
+struct ControllerTermArgs {
+    config: ServerConfig,
+    store: ServerStore,
+    pipeline: Arc<ApiPipeline<ServerStore>>,
+    loopback: AuditingLoopback<ServerStore>,
+    /// Private loopback authorized ONLY for `default/kubernetes` Service /
+    /// Endpoints / EndpointSlice (see `KubernetesServiceEndpointsAuthorizer`).
+    endpoints_loopback: AuditingLoopback<ServerStore>,
+    /// Private loopback authorized ONLY for `ServiceCIDR/kubernetes`
+    /// (see `DefaultServiceCidrReconcilerAuthorizer`).
+    cidr_loopback: AuditingLoopback<ServerStore>,
+    /// Private loopback authorized ONLY for the CoreDNS add-on objects (see
+    /// `CorednsAddonAuthorizer`) and the worker settings ConfigMap; `None`
+    /// unless [`crate::coredns::term_reconcile_needed`].
+    coredns_loopback: Option<AuditingLoopback<ServerStore>>,
+    component_health: Arc<ComponentHealthTracker>,
+    root_ca_pem: String,
+    csr_ca: Option<Arc<ClusterCa>>,
+    apiserver_port: u16,
+    leading_flag: Arc<AtomicBool>,
+}
+
+/// Re-publishes `default/kubernetes` Service / Endpoints / EndpointSlice for
+/// this voter's listener at the start of every controller-manager term
+/// (retrying while the term lasts), then finishes any pending owned-slice
+/// finalization.
+async fn reconcile_kubernetes_endpoints_for_term(
+    client: LeaseFencedClient<AuditingLoopback<ServerStore>>,
+    store: ServerStore,
+    config: ServerConfig,
+    apiserver_port: u16,
+    mut shutdown: ShutdownSignal,
+) {
+    let mut backoff = HA_BOOTSTRAP_POLL;
+    let pending = loop {
+        let res = tokio::select! {
+            () = shutdown.cancelled() => return,
+            r = Box::pin(reconcile_kubernetes_service_endpoints(&client, &config, apiserver_port)) => r,
+        };
+        if let Ok(pending) = res {
+            break pending;
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(ENDPOINTS_RETRY_MAX);
+    };
+    if let Some(pending) = pending {
+        Box::pin(run_kubernetes_endpoint_slice_reconciler(
+            store, client, pending, shutdown,
+        ))
+        .await;
+    }
+}
+
+async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermArgs>) {
+    let _guard = LeadingGuard::enter(Arc::clone(&args.leading_flag));
+    let term_ctl = ShutdownController::new();
+    let term_sig = term_ctl.signal();
+    let mut term_tasks: JoinSet<()> = JoinSet::new();
+    // Every mutation of every term task is checked against THIS term
+    // immediately before dispatch (fails closed once revoked / expired) AND
+    // fenced on the term's Lease `mod_rev` atomically at the store commit.
+    let fenced = LeaseFencedClient::new(
+        args.loopback.clone(),
+        term.clone(),
+        LEASE_NAMESPACE,
+        CONTROLLER_MANAGER_LEASE_NAME,
+    );
+
+    // Publish THIS voter's apiserver address behind `default/kubernetes` so
+    // in-cluster clients follow Lease takeover.
+    term_tasks.spawn(Box::pin(reconcile_kubernetes_endpoints_for_term(
+        LeaseFencedClient::new(
+            args.endpoints_loopback.clone(),
+            term.clone(),
+            LEASE_NAMESPACE,
+            CONTROLLER_MANAGER_LEASE_NAME,
+        ),
+        args.store.clone(),
+        args.config.clone(),
+        args.apiserver_port,
+        term_sig.clone(),
+    )));
+
+    // Maintain the cluster's default `ServiceCIDR/kubernetes` under the
+    // active controller-manager Lease term.
+    term_tasks.spawn(run_default_service_cidr_reconciler(
+        args.store.clone(),
+        LeaseFencedClient::new(
+            args.cidr_loopback.clone(),
+            term.clone(),
+            LEASE_NAMESPACE,
+            CONTROLLER_MANAGER_LEASE_NAME,
+        ),
+        args.config.default_service_cidrs(),
+        term_sig.clone(),
+    ));
+
+    // The cluster DNS add-on, created when absent by exactly one voter (the
+    // Lease holder) and repaired by whichever voter takes over (F-104).
+    if let Some(lb) = &args.coredns_loopback {
+        let client = LeaseFencedClient::new(
+            lb.clone(),
+            term.clone(),
+            LEASE_NAMESPACE,
+            CONTROLLER_MANAGER_LEASE_NAME,
+        );
+        let cfg = args.config.clone();
+        let sig = term_sig.clone();
+        term_tasks.spawn(async move {
+            let _done = Box::pin(crate::coredns::reconcile_for_term(client, cfg, sig)).await;
+        });
+    }
+
+    // Default ServiceAccount controller.
+    term_tasks.spawn(run_default_sa_controller(
+        fenced.clone(),
+        args.config.automount_default_sa_token,
+        term_sig.clone(),
+    ));
+
+    // DRA ResourceClaim lifecycle controller.
+    term_tasks.spawn(run_resourceclaim_controller(
+        fenced.clone(),
+        term_sig.clone(),
+    ));
+
+    // DRA device taint eviction controller (KEP-5055, default-on upstream).
+    term_tasks.spawn(run_device_taint_eviction_controller(
+        fenced.clone(),
+        term_sig.clone(),
+    ));
+
+    // Node lifecycle controller (only when managing a local node or joined agents;
+    // skipped in `--disable-agent` control-plane-only mode without agent join so
+    // externally mirrored Nodes are never cordoned as abandoned single-node).
+    if !args.config.disable_agent || args.config.agent_join.is_some() {
+        let local_name = if args.config.disable_agent {
+            String::new()
+        } else {
+            args.config.node_name.clone()
+        };
+        let health = if args.config.enable_controllers {
+            NodeHealthOwner::NodeLifecycle
+        } else {
+            NodeHealthOwner::Server
+        };
+        term_tasks.spawn(run_node_controller_with_join(
+            fenced.clone(),
+            local_name,
+            crate::node_ipam::SharedIpam::for_config(&args.config),
+            args.config.agent_join.as_ref().map(|j| j.node_lease_grace),
+            health,
+            None,
+            term_sig.clone(),
+        ));
+    }
+
+    if let (Some(ca), Some(csr_cfg)) = (args.csr_ca.clone(), args.config.csr_controller_config()) {
+        term_tasks.spawn(run_csr_controller(
+            fenced.clone(),
+            ca,
+            csr_cfg,
+            None,
+            term_sig.clone(),
+        ));
+    }
+
+    // F-113: the term's core manager then runs no EndpointSlice controller.
+    if runs_standalone_endpointslice(&args.config) {
+        term_tasks.spawn(run_endpointslice_controller(
+            fenced.clone(),
+            RequestContext::new(endpointslice_controller_identity())
+                .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ENDPOINTSLICE_WORKERS,
+            None,
+            term_sig.clone(),
+        ));
+    }
+
+    let controllers = TermControllers::start(&args, &fenced, &term).await;
+
+    // Wait until this Lease term is revoked, expires, or server shutdown fires.
+    term.wait_until_lost().await;
+    term_ctl.shutdown();
+    controllers.shutdown().await;
+    while term_tasks.join_next().await.is_some() {}
+}
+
+type HaFencedClient = LeaseFencedClient<AuditingLoopback<ServerStore>>;
+
+#[derive(Default)]
+struct TermControllers {
+    core_mgr: Option<rk_controller_manager::ManagerHandle>,
+    storage_protection: Option<StorageProtectionHandle<HaFencedClient>>,
+    volume_controllers: Option<VolumeControllersHandle<HaFencedClient>>,
+}
+
+impl TermControllers {
+    async fn start(args: &ControllerTermArgs, fenced: &HaFencedClient, term: &LeaseTerm) -> Self {
+        if !args.config.enable_controllers {
+            return Self::default();
+        }
+        let Ok(mgr) = start_core_controllers(
+            &args.config,
+            fenced,
+            &args.pipeline,
+            &args.root_ca_pem,
+            args.config.hpa_metrics.clone(),
+        ) else {
+            // Never hold the Lease without running the controllers: give
+            // it up so a healthy standby can take over.
+            term.revoke();
+            return Self::default();
+        };
+        let Ok(sp) = start_storage_protection_controllers(fenced) else {
+            let _report = Box::pin(mgr.shutdown()).await;
+            term.revoke();
+            return Self::default();
+        };
+        let Ok(vc) = start_volume_controllers(fenced) else {
+            Box::pin(sp.shutdown()).await;
+            let _report = Box::pin(mgr.shutdown()).await;
+            term.revoke();
+            return Self::default();
+        };
+        args.component_health.attach_controller_manager(vec![
+            mgr.liveness(),
+            sp.liveness(),
+            vc.liveness(),
+        ]);
+        Self {
+            core_mgr: Some(mgr),
+            storage_protection: Some(sp),
+            volume_controllers: Some(vc),
+        }
+    }
+
+    async fn shutdown(self) {
+        if let Some(vc) = self.volume_controllers {
+            Box::pin(vc.shutdown()).await;
+        }
+        if let Some(sp) = self.storage_protection {
+            Box::pin(sp.shutdown()).await;
+        }
+        if let Some(mgr) = self.core_mgr {
+            let _report = Box::pin(mgr.shutdown()).await;
+        }
+    }
+}
+
+/// Upper bound of one follower RBAC freshness barrier ([`RbacFreshness`]); past it the
+/// write answers a retryable `503`.
+const RBAC_FRESH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The RBAC object prefixes the authorizer snapshot is compiled from.
+const RBAC_PREFIXES: [&[u8]; 4] = [
+    PREFIX_CLUSTERROLES,
+    PREFIX_CLUSTERROLEBINDINGS,
+    PREFIX_ROLES,
+    PREFIX_ROLEBINDINGS,
+];
+
+/// Linearizable RBAC freshness barrier (plus the initial admission configuration
+/// gate) for the requests an HA voter authorizes only against current policy:
+/// mutations and connect / upgrade subresources (Astra R1/R2 of `three-node-ha`),
+/// and — barrier only, [`Self::ensure_rbac_fresh`] — every RBAC-authorized read,
+/// new watch and impersonated request (F-042).
+///
+/// A follower's RBAC snapshot follows its own (possibly lagging) apply stream, and a
+/// write it forwards is staged by the leader without re-authorization: authorizing it
+/// (or the impersonation it carries) against that snapshot could let a grant already
+/// revoked on the leader still act. Before authentication-time impersonation and
+/// authorization, the voter therefore takes a ReadIndex `need` (linearizable: every
+/// write acknowledged before this request is applied locally once it returns) and
+/// requires the published RBAC snapshot to reflect at least `need`:
+///
+/// * published at `>= need`: fresh;
+/// * else (single-flight) the RBAC objects live at `need` are compared with those of
+///   the published revision `p` — none modified after `p` and the same count means the
+///   identical set (a key alive at `need` with `mod_rev <= p` is unchanged since `p`) —
+///   and the publisher's revision advances to `need` atomically with its stale-check
+///   ([`RbacSnapshotPublisher::certify_current`]), so the RBAC syncer can never
+///   install an older snapshot afterwards;
+/// * else the snapshot is reloaded at a ReadIndex `>= need` and published.
+///
+/// The Raft leader runs the same quorum-backed barrier as a follower (no shortcut on
+/// a local leadership hint: a partitioned ex-leader must never admit stale policy
+/// after a failover). Every request is refused until this voter installed its
+/// persisted admission configuration. An authenticated, non-impersonating
+/// `system:masters` caller (authorized without RBAC) skips the freshness barrier, and
+/// waits for the admission configuration only — except its explicit break-glass
+/// `DELETE` of a named RBAC object whose stored entry fails to decode (the corrupt-RBAC
+/// repair path, see `https::break_glass_repair_body`). Anything else (no quorum,
+/// timeout, storage error) fails closed: `503` + `Retry-After`.
+pub(crate) struct RbacFreshness {
+    ha: Arc<HaRaftStore>,
+    publisher: Arc<RbacSnapshotPublisher>,
+    /// Set once this voter installed its initial persisted admission configuration.
+    admission_installed: Arc<AtomicBool>,
+    /// Single-flight slot: `(revision, RBAC object count at it)` of the last published
+    /// revision counted.
+    counted: tokio::sync::Mutex<Option<(Revision, u64)>>,
+}
+
+impl std::fmt::Debug for RbacFreshness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RbacFreshness")
+            .field("admission_installed", &self.admission_installed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RbacFreshness {
+    pub(crate) fn new(
+        ha: Arc<HaRaftStore>,
+        publisher: Arc<RbacSnapshotPublisher>,
+        admission_installed: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            ha,
+            publisher,
+            admission_installed,
+            counted: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    fn fresh_for(&self, need: Revision) -> bool {
+        self.publisher
+            .published_revision()
+            .is_some_and(|p| p >= need)
+    }
+
+    /// `Ok` once this voter installed its initial persisted admission configuration
+    /// (until then every gated request answers `503`).
+    pub(crate) fn admission_ready(&self) -> Result<(), &'static str> {
+        if self.admission_installed.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err("initial admission configuration not installed yet")
+        }
+    }
+
+    /// `Ok` once this voter installed its admission configuration and the RBAC
+    /// snapshot it authorizes with is at least as new as a linearizable read issued
+    /// now (leader or follower); `Err` (a reason, answer `503`) when that cannot be
+    /// established in time.
+    pub(crate) async fn ensure_fresh(&self) -> Result<(), &'static str> {
+        self.admission_ready()?;
+        self.ensure_rbac_fresh().await
+    }
+
+    /// The RBAC half of [`Self::ensure_fresh`] (no admission gate): the barrier every
+    /// RBAC-authorized read, new watch and impersonated read passes (F-042). `Ok`
+    /// when the published snapshot already covers the read index (the fast path:
+    /// one ReadIndex, no store scan); else it is certified or reloaded here, never
+    /// waiting for the (possibly lagging) RBAC syncer; `Err` (answer `503`) when
+    /// that cannot be established in [`RBAC_FRESH_TIMEOUT`].
+    pub(crate) async fn ensure_rbac_fresh(&self) -> Result<(), &'static str> {
+        // Leader and follower alike: a quorum-backed ReadIndex, never an unverified
+        // local leadership hint (a partitioned ex-leader must not admit stale policy).
+        tokio::time::timeout(RBAC_FRESH_TIMEOUT, self.barrier())
+            .await
+            .unwrap_or(Err("RBAC freshness barrier timed out"))
+    }
+
+    async fn barrier(&self) -> Result<(), &'static str> {
+        let need = self
+            .ha
+            .read_index()
+            .await
+            .map_err(|_err| "RBAC freshness barrier: no linearizable read (raft quorum)")?;
+        if self.fresh_for(need) {
+            return Ok(());
+        }
+        self.refresh(need).await
+    }
+
+    /// Makes the published snapshot current through `need` (applied locally):
+    /// single-flight digest proof + atomic certification, else a full reload.
+    async fn refresh(&self, need: Revision) -> Result<(), &'static str> {
+        let mut counted = self.counted.lock().await;
+        if self.fresh_for(need) {
+            return Ok(());
+        }
+        if let Some(p) = self.publisher.published_revision() {
+            let base = match *counted {
+                Some((r, n)) if r == p => Some(n),
+                _ => rbac_digest(&*self.ha, p).await.ok().map(|(n, _)| n),
+            };
+            if let Some(base) = base {
+                *counted = Some((p, base));
+                if let Ok((n, newest)) = rbac_digest(&*self.ha, need).await {
+                    if n == base && newest <= p && self.publisher.certify_current(p, need) {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let (cache, rev) = load_rbac_snapshot_from_store(&*self.ha)
+            .await
+            .map_err(|_err| "RBAC freshness barrier: snapshot reload failed")?;
+        self.publisher.publish(&cache, rev);
+        if self.fresh_for(need) {
+            Ok(())
+        } else {
+            Err("RBAC freshness barrier: reload behind the read index")
+        }
+    }
+}
+
+/// `(live RBAC objects, newest mod revision among them)` at `at`.
+async fn rbac_digest<S: rk_store_api::KvStore>(
+    store: &S,
+    at: Revision,
+) -> Result<(u64, Revision), rk_store_api::StoreError> {
+    let mut count = 0u64;
+    let mut newest = Revision(0);
+    for prefix in RBAC_PREFIXES {
+        let mut start_after: Option<bytes::Bytes> = None;
+        loop {
+            let page = store
+                .list_page(prefix, start_after.as_deref(), 256, Some(at))
+                .await?;
+            for e in &page.entries {
+                count += 1;
+                newest = newest.max(e.mod_rev);
+            }
+            match page.continue_after {
+                Some(next) => start_after = Some(next),
+                None => break,
+            }
+        }
+    }
+    Ok((count, newest))
+}
+
+async fn drain_join_set(tasks: &mut JoinSet<()>) {
+    while tasks.join_next().await.is_some() {}
+}

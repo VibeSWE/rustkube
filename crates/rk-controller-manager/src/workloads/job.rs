@@ -1501,23 +1501,25 @@ where
         }
     }
 
+    /// Writes `status` over `job`; an unchanged status returns the same
+    /// shared handle (no deep clone).
     async fn write_status(
         &self,
-        job: &JobObj,
+        job: &Arc<JobObj>,
         status: JobStatus,
-    ) -> Result<JobObj, ControllerError> {
+    ) -> Result<Arc<JobObj>, ControllerError> {
         if status == job.status {
-            return Ok(job.clone());
+            return Ok(Arc::clone(job));
         }
-        let mut updated = job.clone();
+        let mut updated = (**job).clone();
         updated.status = status;
-        let written = self
+        let written: JobObj = self
             .ctx
             .sink
             .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
             .await?;
         self.own_writes.record(&written);
-        Ok(written)
+        Ok(Arc::new(written))
     }
 
     /// Upstream `trackJobStatusAndRemoveFinalizers`: record newly finished
@@ -1534,12 +1536,12 @@ where
     async fn track(
         &self,
         key: &ObjectKey,
-        job: JobObj,
+        job: Arc<JobObj>,
         pods: &[Arc<PodObj>],
         removing: &HashSet<String>,
         delayed: &HashSet<String>,
         budget: &mut FinalizerBudget,
-    ) -> Result<(JobObj, JobStatus, Finished, Option<Finished>), ControllerError> {
+    ) -> Result<(Arc<JobObj>, JobStatus, Finished, Option<Finished>), ControllerError> {
         let mut st = job.status.clone();
         let mut uncounted = st
             .uncounted_terminated_pods
@@ -2102,7 +2104,7 @@ where
         let expire = time_add_secs(finished, i64::from(ttl.max(0)));
         let now = self.ctx.now();
         if expire > now {
-            self.timer.schedule_after(key.clone(), until(now, expire));
+            self.timer.schedule_after_ref(key, until(now, expire));
             return Ok(());
         }
         let fresh: JobObj = self
@@ -2127,7 +2129,7 @@ where
         let expire = time_add_secs(finished, i64::from(ttl.max(0)));
         if expire > now {
             // Extended (or the finish moved): not yet.
-            self.timer.schedule_after(key.clone(), until(now, expire));
+            self.timer.schedule_after_ref(key, until(now, expire));
             return Ok(());
         }
         let opts = DeleteOptions {
@@ -2323,7 +2325,7 @@ where
         let (persisted, desired, fin, full) = self
             .track(
                 key,
-                (*cached).clone(),
+                Arc::clone(&cached),
                 &pods,
                 &removing,
                 &delayed_uids,
@@ -2401,7 +2403,7 @@ where
         result?;
         self.schedule_deadline(key, &job);
         if let Some(d) = backoff_wake {
-            self.timer.schedule_after(key.clone(), d);
+            self.timer.schedule_after_ref(key, d);
         }
         if is_finished(&job) {
             self.backoff.forget(key);
@@ -2545,7 +2547,7 @@ where
         {
             let at = time_add_secs(start, ads);
             self.timer
-                .schedule_after(key.clone(), until(self.ctx.now(), at));
+                .schedule_after_ref(key, until(self.ctx.now(), at));
         }
     }
 }

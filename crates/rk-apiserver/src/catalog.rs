@@ -32,8 +32,8 @@ use crate::error::ApiError;
 use crate::httpcache::Artifact;
 use crate::openapi::{OpenApiBundle, OpenApiDocs, tables};
 use crate::registry::{
-    self, ResourceDef, ResourceId, SUB_APPROVAL, SUB_BINDING, SUB_EVICTION, SUB_FINALIZE,
-    SUB_SCALE, SUB_STATUS,
+    self, ResourceDef, ResourceId, SUB_APPROVAL, SUB_BINDING, SUB_EPHEMERAL_CONTAINERS,
+    SUB_EVICTION, SUB_FINALIZE, SUB_RESIZE, SUB_SCALE, SUB_STATUS,
 };
 
 /// One served subresource (`pods/status`, `deployments/scale`).
@@ -237,6 +237,8 @@ pub fn group_priority(group: &str) -> i32 {
         "discovery.k8s.io" => 16200,
         "flowcontrol.apiserver.k8s.io" => 16100,
         "resource.k8s.io" => 15900,
+        // Upstream `pkg/controlplane/apiserver/aggregator.go` (`apiVersionPriorities`).
+        "storagemigration.k8s.io" => 15800,
         _ => 1000,
     }
 }
@@ -321,7 +323,7 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
     let verbs: Vec<String> = CRUD_VERBS
         .iter()
         // Upstream `namespaces` storage is not a `CollectionDeleter`.
-        .filter(|v| !(d.id == ResourceId::Namespaces && **v == "deletecollection"))
+        .filter(|v| d.allows_delete_collection() || **v != "deletecollection")
         .map(|v| (*v).to_owned())
         .collect();
     let categories = tables::group_version(d.group, d.version)
@@ -335,6 +337,9 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
     // `events.k8s.io/v1` events cohabit with (and are stored as) core/v1.
     let (sg, sv, sk) = if d.id == ResourceId::EventsV1 {
         ("", "v1", "Event")
+    } else if d.id == ResourceId::HorizontalPodAutoscalers {
+        // `autoscaling/v1` HPAs are stored as `autoscaling/v2`.
+        ("autoscaling", "v2", "HorizontalPodAutoscaler")
     } else {
         (d.group, d.version, d.kind)
     };
@@ -345,11 +350,23 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
     if d.has(SUB_BINDING) {
         subresources.push(sub("binding", "", "", "Binding", &["create"]));
     }
+    if d.has(SUB_EPHEMERAL_CONTAINERS) {
+        subresources.push(sub(
+            "ephemeralcontainers",
+            "",
+            "",
+            d.kind,
+            &["get", "patch", "update"],
+        ));
+    }
     if d.has(SUB_EVICTION) {
         subresources.push(sub("eviction", "policy", "v1", "Eviction", &["create"]));
     }
     if d.has(SUB_FINALIZE) {
         subresources.push(sub("finalize", "", "", d.kind, &["update"]));
+    }
+    if d.has(SUB_RESIZE) {
+        subresources.push(sub("resize", "", "", d.kind, &["get", "patch", "update"]));
     }
     if d.has(SUB_SCALE) {
         subresources.push(sub(
@@ -565,6 +582,9 @@ struct State {
     overridden: BTreeSet<(String, String)>,
     /// The aggregation overlay ([`ApiCatalog::set_remote`]).
     remote: RemoteVersions,
+    /// Whether ServiceAccount issuer OIDC discovery (`/.well-known/openid-configuration`
+    /// and `/openid/v1/jwks`) is installed (upstream `routes.NewOpenIDMetadataServer`).
+    oidc_discovery: bool,
 }
 
 /// An immutable view of the served APIs.
@@ -578,6 +598,7 @@ pub struct CatalogSnapshot {
     remote: RemoteVersions,
     bundle: Option<Arc<OpenApiBundle>>,
     overridden: BTreeSet<(String, String)>,
+    oidc_discovery: bool,
     pub(crate) caches: SnapshotCaches,
 }
 
@@ -591,6 +612,7 @@ impl CatalogSnapshot {
             remote: st.remote,
             bundle: st.bundle,
             overridden: st.overridden,
+            oidc_discovery: st.oidc_discovery,
             caches: SnapshotCaches::default(),
         }
     }
@@ -601,7 +623,15 @@ impl CatalogSnapshot {
             bundle: self.bundle.clone(),
             overridden: self.overridden.clone(),
             remote: self.remote.clone(),
+            oidc_discovery: self.oidc_discovery,
         }
+    }
+
+    /// Whether ServiceAccount issuer OIDC discovery (`/.well-known/openid-configuration`
+    /// and `/openid/v1/jwks`) is served and advertised in OpenAPI v2/v3.
+    #[must_use]
+    pub const fn oidc_discovery(&self) -> bool {
+        self.oidc_discovery
     }
 
     /// Every group discovery serves (local groups merged with the remote
@@ -919,6 +949,23 @@ impl ApiCatalog {
         })
     }
 
+    /// Serves (`true`) or withdraws (`false`) the ServiceAccount issuer OIDC
+    /// discovery operations (`/.well-known/openid-configuration/` and
+    /// `/openid/v1/jwks/`) in `/openapi/v2` and `/openapi/v3`; `false` when
+    /// nothing changed.
+    pub fn set_oidc_discovery(&self, served: bool) -> bool {
+        if self.snapshot().oidc_discovery == served {
+            return false;
+        }
+        self.update(|st| {
+            if st.oidc_discovery == served {
+                return false;
+            }
+            st.oidc_discovery = served;
+            true
+        })
+    }
+
     /// Serves (`true`) or withdraws (`false`) `authentication.k8s.io/v1` and
     /// `authorization.k8s.io/v1` in legacy and aggregated discovery and OpenAPI.
     pub fn set_auth_apis(&self, served: bool) -> bool {
@@ -1089,10 +1136,13 @@ mod tests {
                 "policy",
                 "rbac.authorization.k8s.io",
                 "storage.k8s.io",
+                "admissionregistration.k8s.io",
                 "scheduling.k8s.io",
                 "coordination.k8s.io",
                 "node.k8s.io",
-                "discovery.k8s.io"
+                "discovery.k8s.io",
+                "flowcontrol.apiserver.k8s.io",
+                "storagemigration.k8s.io",
             ]
         );
         assert!(
@@ -1135,11 +1185,13 @@ mod tests {
             [
                 "attach",
                 "binding",
+                "ephemeralcontainers",
                 "eviction",
                 "exec",
                 "log",
                 "portforward",
                 "proxy",
+                "resize",
                 "status"
             ]
         );
@@ -1147,21 +1199,49 @@ mod tests {
         assert_eq!(subs(&c, "nodes"), ["proxy", "status"]);
         assert!(!c.set_connect_subresources(true));
         assert!(c.set_connect_subresources(false));
-        assert_eq!(subs(&c, "pods"), ["binding", "eviction", "status"]);
+        assert_eq!(
+            subs(&c, "pods"),
+            [
+                "binding",
+                "ephemeralcontainers",
+                "eviction",
+                "resize",
+                "status"
+            ]
+        );
         assert!(is_connect_subresource("", "v1", "pods", "exec"));
         assert!(!is_connect_subresource("", "v1", "pods", "status"));
         assert!(!is_connect_subresource("apps", "v1", "pods", "exec"));
 
         // One of them alone (a server that proxies only `pods/log`).
         assert!(c.set_connect_subresource("pods", "log", true));
-        assert_eq!(subs(&c, "pods"), ["binding", "eviction", "log", "status"]);
+        assert_eq!(
+            subs(&c, "pods"),
+            [
+                "binding",
+                "ephemeralcontainers",
+                "eviction",
+                "log",
+                "resize",
+                "status"
+            ]
+        );
         assert_eq!(subs(&c, "services"), ["status"]);
         assert_eq!(subs(&c, "nodes"), ["status"]);
         assert!(!c.set_connect_subresource("pods", "log", true));
         assert!(!c.set_connect_subresource("pods", "status", true));
         assert!(!c.set_connect_subresource("pods", "nosuch", true));
         assert!(c.set_connect_subresource("pods", "log", false));
-        assert_eq!(subs(&c, "pods"), ["binding", "eviction", "status"]);
+        assert_eq!(
+            subs(&c, "pods"),
+            [
+                "binding",
+                "ephemeralcontainers",
+                "eviction",
+                "resize",
+                "status"
+            ]
+        );
     }
 
     #[test]

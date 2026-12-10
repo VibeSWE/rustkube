@@ -29,6 +29,22 @@ use rk_wal::{BlockStore, Geometry, MemStore};
 pub const CLUSTER: u64 = 0xC1u64 << 32 | 0x5eed;
 pub const TICK_MS: u64 = 10;
 
+/// Per-replica election-timer seed. `RaftNode` XORs `id * 0x9E37_79B9_7F4A_7C15` (and
+/// the cluster ID) into `NodeConfig::seed` itself, so a seed derived with that same
+/// linear term cancels it and hands EVERY replica the same jitter stream: identical
+/// randomized timeouts, so two surviving voters keep splitting their votes (terms
+/// climbing for many rounds after a leader crash). A non-linear mix keeps the streams
+/// independent.
+fn election_seed(seed: u64, id: u64) -> u64 {
+    fn splitmix64(mut x: u64) -> u64 {
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^ (x >> 31)
+    }
+    splitmix64(seed ^ splitmix64(id))
+}
+
 // ---------------------------------------------------------------------- network
 
 #[derive(Debug)]
@@ -39,6 +55,9 @@ pub struct NetFaults {
     pub drop_pm: u64,
     /// Duplicate probability (per mille).
     pub dup_pm: u64,
+    /// Replicas whose connections advertise no WAL v3 support (a pre-v3 release in a
+    /// rolling upgrade, [`RaftTransport::peer_wal_v3`]).
+    pub pre_wal_v3: BTreeSet<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +92,10 @@ impl RaftTransport for SimTransport {
             self.net.send(self.me, to, m.clone());
         }
         self.net.send(self.me, to, m);
+    }
+
+    fn peer_wal_v3(&self, id: u64) -> bool {
+        !self.faults.lock().unwrap().pre_wal_v3.contains(&id)
     }
 }
 
@@ -133,6 +156,9 @@ pub struct SimCkpts {
     /// A snapshot `publish` (not the hard-state sidecar) fails before anything becomes
     /// visible, like `ENOSPC` while writing the temporary file (a transient failure).
     pub fail_publish: bool,
+    /// Forwards the design-C hard-state mark slots to `inner` (off by default: every
+    /// other test keeps the sidecar-republish path of a store without mark slots).
+    pub marks: bool,
 }
 
 impl CheckpointStore for SimCkpts {
@@ -174,6 +200,23 @@ impl CheckpointStore for SimCkpts {
             return Err(io::Error::other("injected remove failure"));
         }
         self.inner.remove(index)
+    }
+    fn supports_mark_slots(&self) -> bool {
+        self.marks
+    }
+    fn read_mark_slots(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.marks {
+            self.inner.read_mark_slots()
+        } else {
+            Ok(None)
+        }
+    }
+    fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> io::Result<()> {
+        if self.marks {
+            self.inner.write_mark_slot(slot, bytes)
+        } else {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
     }
 }
 
@@ -265,6 +308,9 @@ impl SimNode {
         x ^= x >> 31;
         x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
         cfg.node.boot_nonce = (x ^ (x >> 29)) | 1;
+        // The simulated cluster exercises design C from the first watermark on (the
+        // explicit F-050 transition); `persist`'s unit tests cover the `"HL"` default.
+        cfg.mark_slots_from_start = true;
         cfg
     }
 
@@ -341,6 +387,8 @@ pub struct ClusterSpec {
     /// WAL geometry `(segment_len, slots)` of every replica.
     pub disk: (u64, u32),
     pub tune: fn(&mut HaConfig),
+    /// Every replica's snapshot store holds the design-C mark slots ([`SimCkpts::marks`]).
+    pub marks: bool,
 }
 
 impl ClusterSpec {
@@ -354,11 +402,18 @@ impl ClusterSpec {
             disk_latency: (1, 3),
             disk: (256 * 1024, 64),
             tune: |_| {},
+            marks: false,
         }
     }
 }
 
+/// Delivery hook: sees every message about to be delivered (after partitions);
+/// returning `false` drops it.
+pub type Intercept = Box<dyn FnMut(&Message) -> bool>;
+
 pub struct Cluster {
+    /// Test hook on delivery ([`Intercept`]).
+    pub intercept: Option<Intercept>,
     pub clock: SimClock,
     pub net: SimNetwork<Message>,
     pub faults: Arc<Mutex<NetFaults>>,
@@ -396,9 +451,11 @@ impl Cluster {
             enabled: false,
             drop_pm: 0,
             dup_pm: 0,
+            pre_wal_v3: BTreeSet::new(),
         }));
         let clock = SimClock::new(1_000_000_000, 1_700_000_000_000_000_000);
         let mut c = Cluster {
+            intercept: None,
             clock,
             net,
             faults,
@@ -418,14 +475,17 @@ impl Cluster {
             .chain(spec.joiners.iter().map(|id| (id, &[][..])))
         {
             let mut cfg = HaConfig::new(CLUSTER, id, voters);
-            cfg.node.seed = spec.seed ^ id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            cfg.node.seed = election_seed(spec.seed, id);
             cfg.max_entry_bytes = 64 << 10;
             (spec.tune)(&mut cfg);
             let node = SimNode {
                 id,
                 cfg,
                 disk: Disk::new(spec.disk.0, spec.disk.1),
-                ckpts: SimCkpts::default(),
+                ckpts: SimCkpts {
+                    marks: spec.marks,
+                    ..SimCkpts::default()
+                },
                 driver: None,
                 wal: None,
                 disk_q: VecDeque::new(),
@@ -475,6 +535,16 @@ impl Cluster {
         }
         n.wal = Some(wal);
         n.driver = Some(HaDriver::new(replica, t, clock, TICK_MS));
+    }
+
+    /// Replaces stopped replica `id`'s WAL disk and snapshot store (an offline seed or
+    /// restore): its pre-crash durability no longer applies.
+    pub fn replace_storage(&mut self, id: u64, ckpts: SimCkpts, disk: Disk) {
+        let n = self.nodes.get_mut(&id).unwrap();
+        assert!(n.driver.is_none(), "replica {id} must be stopped");
+        n.ckpts = ckpts;
+        n.disk = disk;
+        n.durable_at_crash = None;
     }
 
     /// Power cut: everything not yet durable is lost.
@@ -529,6 +599,19 @@ impl Cluster {
         match self.nodes.get_mut(&id).and_then(|n| n.driver.as_mut()) {
             Some(d) => {
                 d.submit(req_id, req);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Delivers `m` to `m.to` now (a replayed or forged frame), bypassing the network
+    /// and the [`Intercept`]; `false` when that replica is down.
+    pub fn inject(&mut self, m: Message) -> bool {
+        let to = m.to;
+        match self.nodes.get_mut(&to).and_then(|n| n.driver.as_mut()) {
+            Some(d) => {
+                d.on_message(m);
                 true
             }
             None => false,
@@ -620,6 +703,11 @@ impl Cluster {
         while let Some((_, m)) = self.net.recv(idx) {
             if n.cut_from.contains(&m.from) {
                 continue;
+            }
+            if let Some(hook) = self.intercept.as_mut() {
+                if !hook(&m) {
+                    continue;
+                }
             }
             d.on_message(m);
         }

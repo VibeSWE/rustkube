@@ -3020,6 +3020,7 @@ impl RbacChainAdapter {
         let mut full = Attributes::new(req);
         full.uid = &attrs.identity.uid;
         full.extra = rk_authz::sar::Extra::Identity(&attrs.identity.extra);
+        full.api_version = attrs.api_version;
         full
     }
 }
@@ -3031,7 +3032,10 @@ impl Authorizer for RbacChainAdapter {
             RbacDecision::Allow => Decision::Allow,
             RbacDecision::Deny | RbacDecision::NoOpinion => {
                 let res = self.chain.explain(&full);
-                Decision::Deny(res.reason)
+                Decision::Deny(rk_apiserver::auth::format_authz_denial_reason(
+                    &res.reason,
+                    &res.error,
+                ))
             }
         }
     }
@@ -3300,7 +3304,7 @@ async fn seed_bootstrap_rbac(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), S
     }
     for crb in bootstrap::cluster_role_bindings() {
         let name = crb.metadata.name.clone();
-        match pipeline.create::<ClusterRoleBinding>("", crb, &opts).await {
+        match Box::pin(pipeline.create::<ClusterRoleBinding>("", crb, &opts)).await {
             Ok(_) => {}
             Err(e) if e.code() == 409 => {}
             Err(e) => return Err(format!("seed ClusterRoleBinding {name}: {e}")),
@@ -3318,7 +3322,7 @@ async fn seed_bootstrap_rbac(pipeline: &ApiPipeline<MvccCacher>) -> Result<(), S
     for rb in bootstrap::role_bindings() {
         let ns = rb.metadata.namespace.clone();
         let name = rb.metadata.name.clone();
-        match pipeline.create::<RoleBinding>(&ns, rb, &opts).await {
+        match Box::pin(pipeline.create::<RoleBinding>(&ns, rb, &opts)).await {
             Ok(_) => {}
             Err(e) if e.code() == 409 => {}
             Err(e) => return Err(format!("seed RoleBinding {ns}/{name}: {e}")),

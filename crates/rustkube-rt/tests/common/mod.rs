@@ -166,6 +166,12 @@ pub struct Opts {
     pub isolation: &'static str,
     pub extra_rt: Vec<String>,
     pub cgroup: bool,
+    /// Always run the anchor compiled into this test binary (the current
+    /// `rustkube-anchor` source), never a `rustkube-anchor` binary that happens
+    /// to sit next to `rustkube-rt`: `cargo test -p rustkube-rt` does not
+    /// rebuild that sibling, so it can predate the anchor protocol a test
+    /// exercises (e.g. the 4-fd `Store` parking a container's stdin writer).
+    pub in_tree_anchor: bool,
 }
 
 /// anchor + rt under test.
@@ -225,7 +231,8 @@ impl Stack {
         let real_anchor = explicit_anchor
             .clone()
             .unwrap_or_else(|| rt.with_file_name("rustkube-anchor"));
-        let use_real_anchor = explicit_anchor.is_some() || real_anchor.exists();
+        let use_real_anchor =
+            !o.in_tree_anchor && (explicit_anchor.is_some() || real_anchor.exists());
         let (mut cmd, anchor_bin) = if use_real_anchor {
             (
                 Command::new(&real_anchor),
@@ -391,6 +398,10 @@ impl Stack {
             namespace: "default".into(),
             hostname: host.into(),
             share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
         })
         .unwrap();
         p
@@ -403,6 +414,20 @@ impl Stack {
         pod: &PodUid,
         id: &str,
         script: &str,
+        tweak: impl FnOnce(&mut ContainerSpec),
+    ) -> ContainerId {
+        self.run_sh_with_fds(c, pod, id, script, &[], tweak)
+    }
+
+    /// Like [`Self::run_sh`], attaching `SCM_RIGHTS` mount source fds to
+    /// `CreateContainer`.
+    pub fn run_sh_with_fds(
+        &mut self,
+        c: &mut Client,
+        pod: &PodUid,
+        id: &str,
+        script: &str,
+        fds: &[std::os::fd::BorrowedFd<'_>],
         tweak: impl FnOnce(&mut ContainerSpec),
     ) -> ContainerId {
         let cid = ContainerId::new(id).unwrap();
@@ -418,7 +443,7 @@ impl Stack {
             ..ContainerSpec::default()
         };
         tweak(&mut spec);
-        c.create_container(spec).unwrap();
+        c.create_container_with_fds(spec, fds).unwrap();
         c.start_container(cid).unwrap();
         let st = c.container_status(cid).unwrap();
         self.track(st.pid);
@@ -446,7 +471,14 @@ pub fn wait_exit(c: &mut Client, id: ContainerId, timeout: Duration) -> Event {
 fn umount_tree(dir: &Path) {
     if let Ok(rd) = fs::read_dir(dir) {
         for pod in rd.flatten() {
-            for ns in ["net", "ipc", "uts"] {
+            for ns in [
+                rustkube_rt::launch::PROC_PIN_NAME,
+                rustkube_rt::launch::PID_PIN_NAME,
+                "net",
+                "ipc",
+                "uts",
+                rustkube_rt::userns::USERNS_PIN_NAME,
+            ] {
                 let _ = rustix::mount::unmount(
                     pod.path().join(ns),
                     rustix::mount::UnmountFlags::DETACH,

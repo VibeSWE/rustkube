@@ -11,12 +11,11 @@
 //! loses its selector, or becomes `ExternalName`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_core::{Node, ObjectReference, Pod, Service, ServicePort};
 use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
-use rk_api_meta::{DeleteOptions, Preconditions};
-use rk_client_api::{CreateOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, ListOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -26,6 +25,7 @@ use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 use crate::resource::Kube;
 use crate::util::{
     ControllerContext, is_conflict, is_not_found, is_pod_ready, labels_contain, new_controller_ref,
+    observed_delete_options,
 };
 
 /// `kubernetes.io/service-name`.
@@ -55,12 +55,25 @@ pub fn service_wants_slices(svc: &Service) -> bool {
     svc.spec.type_ != "ExternalName" && svc.spec.selector.as_ref().is_some_and(|s| !s.is_empty())
 }
 
-/// Upstream `getAddressTypesForService`.
+/// Upstream `staging/src/k8s.io/endpointslice/utils.go:279-335`
+/// (`getAddressTypesForService`).
+///
+/// Honors explicit `spec.ipFamilies` (`"IPv4"` / `"IPv6"`), then infers the
+/// family from any allocated `spec.clusterIPs` / `spec.clusterIP`. For a
+/// legacy headless Service whose `ipFamilies` were not stored on an older
+/// revision, respects `spec.ipFamilyPolicy == "SingleStack"` (defaulting to
+/// `["IPv4"]` instead of emitting a stray empty IPv6 slice) and falls back to
+/// `["IPv4", "IPv6"]` only when neither `ipFamilies` nor `SingleStack` policy
+/// is present.
 #[must_use]
 pub fn address_types(svc: &Service) -> Vec<&'static str> {
     let mut out = Vec::new();
     for fam in &svc.spec.ip_families {
-        let t = if fam == "IPv6" { "IPv6" } else { "IPv4" };
+        let t = match fam.as_str() {
+            "IPv4" => "IPv4",
+            "IPv6" => "IPv6",
+            _ => continue,
+        };
         if !out.contains(&t) {
             out.push(t);
         }
@@ -68,9 +81,18 @@ pub fn address_types(svc: &Service) -> Vec<&'static str> {
     if !out.is_empty() {
         return out;
     }
-    let ip = svc.spec.cluster_ip.as_str();
-    if !ip.is_empty() && ip != "None" {
+    if let Some(ip) = svc
+        .spec
+        .cluster_ips
+        .iter()
+        .chain([&svc.spec.cluster_ip])
+        .map(String::as_str)
+        .find(|ip| !ip.is_empty() && *ip != "None")
+    {
         return vec![if ip.contains(':') { "IPv6" } else { "IPv4" }];
+    }
+    if svc.spec.ip_family_policy.as_deref() == Some("SingleStack") {
+        return vec!["IPv4"];
     }
     vec!["IPv4", "IPv6"]
 }
@@ -319,6 +341,155 @@ pub fn is_managed_slice(slice: &EndpointSlice) -> bool {
         && slice.metadata.label(SERVICE_NAME_LABEL).is_some()
 }
 
+/// Consecutive stale-cache syncs of one Service after which [`SliceTracker`]
+/// stops waiting for its informer (about 20 s of rate-limited requeues), so a
+/// write whose watch event never arrives cannot wedge the Service. F-133: the
+/// count proves nothing about the cache, so that sync reads the Service's
+/// slices from the API server instead ([`CacheView::Unproven`]).
+const MAX_STALE_SYNCS: u32 = 12;
+
+/// What [`SliceTracker::view`] says about the informer's slices of a Service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheView {
+    /// The cache shows every write of this controller: sync from it.
+    Fresh,
+    /// The cache predates one of this controller's writes: retry later.
+    Stale,
+    /// Still stale after [`MAX_STALE_SYNCS`] retries: sync from an
+    /// authoritative list instead (never from this cache, F-133).
+    Unproven,
+}
+
+/// This controller's own slice writes for one Service, not yet seen in the cache.
+#[derive(Debug, Default)]
+struct TrackedService {
+    /// Slice UID -> `resourceVersion` this controller wrote (`None`: it deleted it).
+    slices: BTreeMap<String, Option<u64>>,
+    /// Consecutive syncs that found the cache older than these writes.
+    stale_syncs: u32,
+}
+
+/// Upstream `EndpointSliceTracker` (`staging/src/k8s.io/endpointslice/
+/// endpointslice_tracker.go`, `StaleSlices`): remembers the slices this
+/// controller created, updated or deleted until its informer cache shows them.
+///
+/// F-113 (rc2 conformance, `endpointslice.go:776`): without it a sync that runs
+/// before the watch delivered the controller's own create sees the slice
+/// missing and creates it again, publishing duplicate endpoints for one Pod
+/// while another Pod's slice is still missing.
+#[derive(Debug, Default)]
+struct SliceTracker(Mutex<BTreeMap<ObjectKey, TrackedService>>);
+
+/// A numeric `resourceVersion` (`None` when unset or opaque).
+fn slice_rv(slice: &EndpointSlice) -> Option<u64> {
+    slice.metadata.resource_version.parse().ok()
+}
+
+impl SliceTracker {
+    fn with<R>(&self, f: impl FnOnce(&mut BTreeMap<ObjectKey, TrackedService>) -> R) -> R {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Records a slice this controller created or updated (as the server returned it).
+    fn wrote(&self, key: &ObjectKey, slice: &EndpointSlice) {
+        if let (Some(rv), false) = (slice_rv(slice), slice.metadata.uid.is_empty()) {
+            self.with(|m| {
+                let t = m.entry(key.clone()).or_default();
+                t.slices.insert(slice.metadata.uid.clone(), Some(rv));
+            });
+        }
+    }
+
+    /// Records a slice this controller deleted.
+    fn deleted(&self, key: &ObjectKey, slice: &EndpointSlice) {
+        if !slice.metadata.uid.is_empty() {
+            self.with(|m| {
+                let t = m.entry(key.clone()).or_default();
+                t.slices.insert(slice.metadata.uid.clone(), None);
+            });
+        }
+    }
+
+    /// The informer observed `slice`'s deletion (upstream `HandleDeletion`).
+    fn observed_deletion(&self, slice: &EndpointSlice) {
+        let Some(key) = slice_service_key(slice) else {
+            return;
+        };
+        self.with(|m| {
+            if let Some(t) = m.get_mut(&key) {
+                t.slices.remove(&slice.metadata.uid);
+                if t.slices.is_empty() {
+                    m.remove(&key);
+                }
+            }
+        });
+    }
+
+    /// F-133: an authoritative list of `key`'s slices replaced the cache for
+    /// one sync. The cache must show exactly those (at least at their listed
+    /// revisions) before a later sync trusts it again, so its stale absence
+    /// can never re-create one of them; earlier writes the list supersedes are
+    /// dropped and the stale count restarts.
+    fn track_listed(&self, key: &ObjectKey, listed: &[Arc<SliceObj>]) {
+        self.with(|m| {
+            let slices: BTreeMap<String, Option<u64>> = listed
+                .iter()
+                .filter(|s| !s.metadata.uid.is_empty())
+                .filter_map(|s| Some((s.metadata.uid.clone(), Some(slice_rv(s)?))))
+                .collect();
+            if slices.is_empty() {
+                m.remove(key);
+            } else {
+                m.insert(
+                    key.clone(),
+                    TrackedService {
+                        slices,
+                        stale_syncs: 0,
+                    },
+                );
+            }
+        });
+    }
+
+    /// Drops everything tracked for `key` (its Service is gone).
+    fn forget(&self, key: &ObjectKey) {
+        self.with(|m| m.remove(key));
+    }
+
+    /// Whether `cached` (the informer's slices of `key`) shows this
+    /// controller's own writes. Writes the cache already shows are pruned; the
+    /// rest stay tracked (also when [`CacheView::Unproven`]: the caller then
+    /// syncs from an authoritative list and [`Self::track_listed`]s it).
+    fn view(&self, key: &ObjectKey, cached: &[Arc<SliceObj>]) -> CacheView {
+        self.with(|m| {
+            let Some(t) = m.get_mut(key) else {
+                return CacheView::Fresh;
+            };
+            let mut stale = false;
+            t.slices.retain(|uid, wrote| {
+                let seen = cached.iter().find(|s| s.metadata.uid == *uid);
+                let pending = match (*wrote, seen) {
+                    // Shown once the cache holds at least the written revision.
+                    (Some(rv), Some(s)) => slice_rv(s).is_some_and(|c| c < rv),
+                    (Some(_), None) | (None, Some(_)) => true,
+                    (None, None) => false,
+                };
+                stale |= pending;
+                pending
+            });
+            if !stale {
+                m.remove(key);
+                return CacheView::Fresh;
+            }
+            t.stale_syncs += 1;
+            if t.stale_syncs > MAX_STALE_SYNCS {
+                return CacheView::Unproven;
+            }
+            CacheView::Stale
+        })
+    }
+}
+
 /// `EndpointSlice` reconciler.
 pub struct EndpointSliceController<C, S> {
     ctx: ControllerContext<C, S>,
@@ -327,6 +498,7 @@ pub struct EndpointSliceController<C, S> {
     node_lister: Lister<NodeObj>,
     slice_lister: Lister<SliceObj>,
     max_per_slice: usize,
+    tracker: Arc<SliceTracker>,
 }
 
 impl<C, S> core::fmt::Debug for EndpointSliceController<C, S> {
@@ -450,6 +622,7 @@ where
             node_lister: node_informer.lister(),
             slice_lister: slice_informer.lister(),
             max_per_slice: max_per_slice.clamp(1, MAX_ENDPOINTS_PER_SLICE_LIMIT),
+            tracker: Arc::default(),
         }
     }
 
@@ -464,14 +637,49 @@ where
     ) -> Result<Controller<ObjectKey, Self>, ControllerError> {
         let svc_lister = self.svc_lister.clone();
         let (node_svcs, node_pods) = (self.svc_lister.clone(), self.pod_lister.clone());
+        let tracker = Arc::clone(&self.tracker);
         let ctrl = Controller::new(self, config)?;
         ctrl.watch_informer_keys(svc_informer);
         ctrl.watch_informer_many(pod_informer, move |ev| map_pod_event(&svc_lister, ev));
-        ctrl.watch_informer_many(slice_informer, map_slice_event);
+        ctrl.watch_informer_many(slice_informer, move |ev| {
+            if let InformerEvent::Deleted(slice) = ev {
+                tracker.observed_deletion(slice);
+            }
+            map_slice_event(ev)
+        });
         ctrl.watch_informer_many(node_informer, move |ev| {
             map_node_event(&node_svcs, &node_pods, ev)
         });
         Ok(ctrl)
+    }
+
+    /// The Service's managed slices as the API server holds them now (a
+    /// consistent list, F-133).
+    async fn live_slices(&self, key: &ObjectKey) -> Result<Vec<Arc<SliceObj>>, ControllerError> {
+        let opts = ListOptions {
+            label_selector: format!(
+                "{MANAGED_BY_LABEL}={MANAGED_BY_VALUE},{SERVICE_NAME_LABEL}={}",
+                key.name()
+            ),
+            ..ListOptions::default()
+        };
+        let list = self
+            .ctx
+            .client
+            .list_typed::<SliceObj>(
+                &self.ctx.request,
+                NamespaceScope::namespaced(key.namespace().to_owned()),
+                &opts,
+            )
+            .await?;
+        Ok(list
+            .items
+            .into_iter()
+            .filter(|s| {
+                is_managed_slice(s) && s.metadata.label(SERVICE_NAME_LABEL) == Some(key.name())
+            })
+            .map(Arc::new)
+            .collect())
     }
 
     fn existing_slices(&self, ns: &str, svc_name: &str) -> Vec<Arc<SliceObj>> {
@@ -484,16 +692,14 @@ where
             .collect()
     }
 
-    /// Deletes a stale slice with a `uid` precondition so a same-name slice
-    /// recreated after the cache snapshot is never deleted.
-    async fn delete_slice(&self, slice: &EndpointSlice) -> Result<(), ControllerError> {
-        let opts = DeleteOptions {
-            preconditions: Some(Box::new(Preconditions {
-                uid: Some(slice.metadata.uid.clone()),
-                resource_version: None,
-            })),
-            ..DeleteOptions::default()
-        };
+    /// Deletes a stale slice pinned to exactly the observed object (`uid`
+    /// AND `resourceVersion`), so neither a same-name slice recreated after
+    /// the cache snapshot nor a slice whose `managed-by` / `service-name`
+    /// labels were rewritten under the same UID is ever deleted. `Ok(false)`
+    /// on `409` (changed since observed): the caller requeues and re-evaluates
+    /// ownership from fresh state.
+    async fn delete_slice(&self, slice: &EndpointSlice) -> Result<bool, ControllerError> {
+        let opts = observed_delete_options(&slice.metadata);
         match self
             .ctx
             .sink
@@ -505,8 +711,9 @@ where
             )
             .await
         {
-            Ok(_) => Ok(()),
-            Err(e) if is_not_found(&e) || is_conflict(&e) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(e) if is_not_found(&e) => Ok(true),
+            Err(e) if is_conflict(&e) => Ok(false),
             Err(e) => Err(e),
         }
     }
@@ -535,10 +742,28 @@ where
             .get(key.namespace(), key.name())
             .filter(|s| s.metadata.deletion_timestamp.is_none() && service_wants_slices(s));
         let Some(svc) = svc else {
+            self.tracker.forget(key);
+            let mut action = ReconcileAction::Done;
             for slice in &existing {
-                self.delete_slice(slice).await?;
+                if !self.delete_slice(slice).await? {
+                    action = ReconcileAction::Requeue;
+                }
             }
-            return Ok(ReconcileAction::Done);
+            return Ok(action);
+        };
+        let existing = match self.tracker.view(key, &existing) {
+            CacheView::Fresh => existing,
+            // Upstream `NewStaleInformerCache`: retry (rate-limited) once the
+            // informer shows this controller's own last writes.
+            CacheView::Stale => return Ok(ReconcileAction::Requeue),
+            // F-133: a cache that never caught up is never proof that a slice
+            // is missing; this sync works from the API server's current list
+            // (a failed list retries, creating nothing).
+            CacheView::Unproven => {
+                let live = self.live_slices(key).await?;
+                self.tracker.track_listed(key, &live);
+                live
+            }
         };
         let pods = self.pod_lister.list_namespace(key.namespace());
         let node_lister = &self.node_lister;
@@ -581,10 +806,12 @@ where
                     updated.metadata.owner_references = vec![new_controller_ref(&svc.0)];
                     updated.endpoints = Some(want.endpoints.clone());
                     updated.ports = Some(want.ports.clone());
-                    self.ctx
+                    let written = self
+                        .ctx
                         .sink
                         .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
                         .await?;
+                    self.tracker.wrote(key, &written);
                 }
                 None => to_create.push(want),
             }
@@ -592,13 +819,21 @@ where
         // 3. Create missing slices, then delete stale ones.
         for want in to_create {
             let slice = Kube::new(self.build_slice(&svc, want, &labels));
-            self.ctx
+            let written = self
+                .ctx
                 .sink
                 .create_typed(&self.ctx.request, &slice, &CreateOptions::default())
                 .await?;
+            self.tracker.wrote(key, &written);
         }
+        let mut action = ReconcileAction::Done;
         for stale in unmatched_existing {
-            self.delete_slice(&stale).await?;
+            if self.delete_slice(&stale).await? {
+                self.tracker.deleted(key, &stale);
+            } else {
+                // Changed since observed: re-evaluate ownership next sync.
+                action = ReconcileAction::Requeue;
+            }
         }
         if missing_node > 0 {
             // Upstream returns an error so the Service is retried until the
@@ -608,7 +843,7 @@ where
                 svc.metadata.namespace, svc.metadata.name
             )));
         }
-        Ok(ReconcileAction::Done)
+        Ok(action)
     }
 }
 
@@ -688,9 +923,10 @@ pub async fn run_endpointslice_controller<C>(
             &slices,
         )
     })();
-    let started = built
-        .ok()
-        .and_then(|ctrl| factory.start().ok().map(|h| (ctrl, h)));
+    let started = match built {
+        Ok(ctrl) => factory.start().ok().map(|h| (ctrl, h)),
+        Err(_) => None,
+    };
     let Some((ctrl, handle)) = started else {
         if let Some(tx) = ready_tx {
             let _sent = tx.send(false);
@@ -872,6 +1108,107 @@ mod tests {
         assert_eq!(out.iter().map(|d| d.endpoints.len()).sum::<usize>(), 2);
     }
 
+    fn tracked_slice(uid: &str, rv: &str) -> Arc<SliceObj> {
+        let mut s = EndpointSlice::default();
+        s.metadata.namespace = "default".to_owned();
+        s.metadata.uid = uid.to_owned();
+        s.metadata.resource_version = rv.to_owned();
+        s.metadata.labels = Some(BTreeMap::from([(
+            SERVICE_NAME_LABEL.to_owned(),
+            "web".to_owned(),
+        )]));
+        Arc::new(Kube::new(s))
+    }
+
+    /// F-113: a sync never acts on a cache that predates the controller's
+    /// own creates, updates or deletes; writes the cache shows (or whose
+    /// deletion the informer observed) stop counting, and a write whose
+    /// event never arrives stops blocking after [`MAX_STALE_SYNCS`] (then an
+    /// authoritative list decides, F-133).
+    #[test]
+    fn f113_tracker_waits_for_the_cache_to_show_its_own_writes() {
+        let t = SliceTracker::default();
+        let key = ObjectKey::namespaced("default", "web");
+        let (a, b) = (tracked_slice("a", "10"), tracked_slice("b", "11"));
+        assert_eq!(t.view(&key, &[]), CacheView::Fresh, "nothing written yet");
+
+        t.wrote(&key, &a);
+        t.wrote(&key, &b);
+        assert_eq!(
+            t.view(&key, &[]),
+            CacheView::Stale,
+            "own creates not cached yet"
+        );
+        assert_eq!(
+            t.view(&key, &[Arc::clone(&a)]),
+            CacheView::Stale,
+            "one create still missing"
+        );
+        assert_eq!(
+            t.view(&key, &[Arc::clone(&a), Arc::clone(&b)]),
+            CacheView::Fresh
+        );
+        assert_eq!(
+            t.view(&key, &[]),
+            CacheView::Fresh,
+            "shown writes are pruned"
+        );
+
+        let b12 = tracked_slice("b", "12");
+        t.wrote(&key, &b12);
+        assert_eq!(
+            t.view(&key, &[Arc::clone(&b)]),
+            CacheView::Stale,
+            "cache older than the update"
+        );
+        assert_eq!(t.view(&key, &[Arc::clone(&b12)]), CacheView::Fresh);
+
+        t.deleted(&key, &a);
+        assert_eq!(
+            t.view(&key, &[Arc::clone(&a)]),
+            CacheView::Stale,
+            "own delete not cached yet"
+        );
+        assert_eq!(t.view(&key, &[]), CacheView::Fresh);
+
+        let c = tracked_slice("c", "20");
+        t.wrote(&key, &c);
+        t.observed_deletion(&c);
+        assert_eq!(
+            t.view(&key, &[]),
+            CacheView::Fresh,
+            "created then deleted before any sync"
+        );
+
+        // F-133: a lost watch event never wedges the Service, and the retry
+        // limit is never taken as proof that the cache is current.
+        t.wrote(&key, &tracked_slice("d", "30"));
+        for _ in 0..MAX_STALE_SYNCS {
+            assert_eq!(t.view(&key, &[]), CacheView::Stale);
+        }
+        assert_eq!(t.view(&key, &[]), CacheView::Unproven);
+        assert_eq!(
+            t.view(&key, &[]),
+            CacheView::Unproven,
+            "the write stays tracked until an authoritative list replaced the cache"
+        );
+        // The listed slices replace it: the still-empty cache stays untrusted.
+        let d = tracked_slice("d", "31");
+        t.track_listed(&key, &[Arc::clone(&d)]);
+        assert_eq!(t.view(&key, &[]), CacheView::Stale);
+        assert_eq!(t.view(&key, &[Arc::clone(&d)]), CacheView::Fresh);
+        t.track_listed(&key, &[]);
+        assert_eq!(t.view(&key, &[]), CacheView::Fresh, "nothing listed");
+
+        t.wrote(&key, &c);
+        t.forget(&key);
+        assert_eq!(
+            t.view(&key, &[]),
+            CacheView::Fresh,
+            "a deleted Service drops its writes"
+        );
+    }
+
     #[test]
     fn slice_relabel_enqueues_old_and_new_service() {
         let mut old = EndpointSlice::default();
@@ -918,5 +1255,32 @@ mod tests {
         let out = desired_slices(&s, &[], &none, 100);
         assert_eq!(out.len(), 2);
         assert!(out.iter().all(|d| d.endpoints.is_empty()));
+    }
+
+    #[test]
+    fn sn5_headless_with_defaulted_ipv4_family_creates_only_ipv4_slice() {
+        let mut s = svc(&[("app", "web")]);
+        s.spec.cluster_ip = "None".to_owned();
+        s.spec.cluster_ips = vec!["None".to_owned()];
+        s.spec.ip_families = vec!["IPv4".to_owned()];
+        s.spec.ip_family_policy = Some("SingleStack".to_owned());
+        assert_eq!(address_types(&s), ["IPv4"]);
+        let none = |_: &str| None;
+        let out = desired_slices(&s, &[], &none, 100);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].address_type, "IPv4");
+    }
+
+    #[test]
+    fn p1_2_legacy_headless_single_stack_without_ip_families_creates_only_ipv4_slice() {
+        let mut s = svc(&[("app", "web")]);
+        s.spec.cluster_ip = "None".to_owned();
+        s.spec.ip_family_policy = Some("SingleStack".to_owned());
+        assert!(s.spec.ip_families.is_empty());
+        assert_eq!(address_types(&s), ["IPv4"]);
+        let none = |_: &str| None;
+        let out = desired_slices(&s, &[], &none, 100);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].address_type, "IPv4");
     }
 }

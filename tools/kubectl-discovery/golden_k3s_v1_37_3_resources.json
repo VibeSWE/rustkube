@@ -1,11 +1,183 @@
 {
   "kubernetesVersion": "v1.37.3",
-  "source": "Independent frozen K3s v1.37.3 / upstream Kubernetes v1.37.3 per-version /apis/{group}/{version} APIResourceList metadata for the 12 served groups beyond core v1 (api-resources-core / raw-api-v1-resources) and apps/v1 (raw-apis-apps-v1).",
+  "source": "Independent frozen K3s v1.37.3 / upstream Kubernetes v1.37.3 per-version /apis/{group}/{version} APIResourceList metadata for the 15 served group-versions beyond core v1 (api-resources-core / raw-api-v1-resources) and apps/v1 (raw-apis-apps-v1).",
   "groupVersions": {
+    "admissionregistration.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "admissionregistration.k8s.io/v1",
+      "resources": [
+        {
+          "name": "mutatingadmissionpolicies",
+          "singularName": "mutatingadmissionpolicy",
+          "namespaced": false,
+          "kind": "MutatingAdmissionPolicy",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "categories": [
+            "api-extensions"
+          ]
+        },
+        {
+          "name": "mutatingadmissionpolicybindings",
+          "singularName": "mutatingadmissionpolicybinding",
+          "namespaced": false,
+          "kind": "MutatingAdmissionPolicyBinding",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "categories": [
+            "api-extensions"
+          ]
+        },
+        {
+          "name": "mutatingwebhookconfigurations",
+          "singularName": "mutatingwebhookconfiguration",
+          "namespaced": false,
+          "kind": "MutatingWebhookConfiguration",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "categories": [
+            "api-extensions"
+          ]
+        },
+        {
+          "name": "validatingadmissionpolicies",
+          "singularName": "validatingadmissionpolicy",
+          "namespaced": false,
+          "kind": "ValidatingAdmissionPolicy",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "categories": [
+            "api-extensions"
+          ]
+        },
+        {
+          "name": "validatingadmissionpolicies/status",
+          "singularName": "",
+          "namespaced": false,
+          "kind": "ValidatingAdmissionPolicy",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "name": "validatingadmissionpolicybindings",
+          "singularName": "validatingadmissionpolicybinding",
+          "namespaced": false,
+          "kind": "ValidatingAdmissionPolicyBinding",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "categories": [
+            "api-extensions"
+          ]
+        },
+        {
+          "name": "validatingwebhookconfigurations",
+          "singularName": "validatingwebhookconfiguration",
+          "namespaced": false,
+          "kind": "ValidatingWebhookConfiguration",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "categories": [
+            "api-extensions"
+          ]
+        }
+      ]
+    },
     "autoscaling/v1": {
       "kind": "APIResourceList",
       "apiVersion": "v1",
       "groupVersion": "autoscaling/v1",
+      "resources": [
+        {
+          "name": "horizontalpodautoscalers",
+          "singularName": "horizontalpodautoscaler",
+          "namespaced": true,
+          "kind": "HorizontalPodAutoscaler",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ],
+          "shortNames": [
+            "hpa"
+          ],
+          "categories": [
+            "all"
+          ]
+        },
+        {
+          "name": "horizontalpodautoscalers/status",
+          "singularName": "",
+          "namespaced": true,
+          "kind": "HorizontalPodAutoscaler",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        }
+      ]
+    },
+    "autoscaling/v2": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "autoscaling/v2",
       "resources": [
         {
           "name": "horizontalpodautoscalers",
@@ -271,6 +443,67 @@
           ],
           "shortNames": [
             "ev"
+          ]
+        }
+      ]
+    },
+    "flowcontrol.apiserver.k8s.io/v1": {
+      "kind": "APIResourceList",
+      "apiVersion": "v1",
+      "groupVersion": "flowcontrol.apiserver.k8s.io/v1",
+      "resources": [
+        {
+          "name": "flowschemas",
+          "singularName": "flowschema",
+          "namespaced": false,
+          "kind": "FlowSchema",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "flowschemas/status",
+          "singularName": "",
+          "namespaced": false,
+          "kind": "FlowSchema",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
+          ]
+        },
+        {
+          "name": "prioritylevelconfigurations",
+          "singularName": "prioritylevelconfiguration",
+          "namespaced": false,
+          "kind": "PriorityLevelConfiguration",
+          "verbs": [
+            "create",
+            "delete",
+            "deletecollection",
+            "get",
+            "list",
+            "patch",
+            "update",
+            "watch"
+          ]
+        },
+        {
+          "name": "prioritylevelconfigurations/status",
+          "singularName": "",
+          "namespaced": false,
+          "kind": "PriorityLevelConfiguration",
+          "verbs": [
+            "get",
+            "patch",
+            "update"
           ]
         }
       ]

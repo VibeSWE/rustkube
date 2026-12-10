@@ -21,6 +21,16 @@
 //!   code); the session joins every container namespace with its identity.
 //! * A sticky `log_incomplete` survives rt restarts (running and exited).
 //! * Recovery sweeps orphan pod cgroups and adopts pre-R2 `<pod>/<id>` leaves.
+//! * B4 `hostNetwork` sandboxes: no `net` pin is created, containers run in the
+//!   host network namespace (private ipc, node hostname) before and after an rt
+//!   restart, and stop / remove never touch a netns.
+//! * `mountPropagation`: a privileged `Bidirectional` bind returns a mount made
+//!   in the container to the host, `HostToContainer` only receives host mounts,
+//!   `None` neither; unauthorized / private-source `Bidirectional` fails closed.
+//! * Device access (SeaweedFS CSI `hostPath: /dev` → `/dev`): only an explicitly
+//!   privileged, fully capable bind with `devices` keeps device nodes usable
+//!   (`nosuid`, no `nodev`); without it start fails on `/dev/null` (`EACCES`),
+//!   and an unauthorized request is refused at create.
 
 #![allow(
     clippy::unwrap_used,
@@ -38,7 +48,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use common::{MountGuard, Opts, Stack, count_comm, fd_count, wait_exit, wait_until};
-use rustkube_rt::api::{ContainerState, Event, EventKind, ExitReason, ExitVia};
+use rustkube_rt::api::{ContainerState, Event, EventKind, ExitReason, ExitVia, SandboxSpec};
 use rustkube_rt::client::Client;
 use rustkube_rt::crilog::parse_cri_line;
 use rustkube_rt::ids::{ContainerId, PodUid};
@@ -51,6 +61,7 @@ fn stack(tag: &str, extra: &[&str]) -> Stack {
             isolation: "full",
             extra_rt: extra.iter().map(|s| (*s).to_owned()).collect(),
             cgroup: true,
+            in_tree_anchor: false,
         },
     )
 }
@@ -464,6 +475,10 @@ fn vol_mount(src: &Path, sub: &str, dst: &str, ro: bool) -> rustkube_rt::api::Mo
         read_only: ro,
         subpath_symlinks_beneath: false,
         root_identity: Some((m.dev(), m.ino())),
+        host_path: false,
+        propagation: Default::default(),
+        devices: false,
+        source_fd: false,
     }
 }
 
@@ -549,8 +564,46 @@ fn check_volume_rejections(
     let err = c.start_container(alias).unwrap_err().to_string();
     println!("RK e2e volume_bind_mounts procfs alias refused: {err}");
     assert!(err.contains("/proc"), "{err}");
-    // `/proc` destinations and sources outside --volume-root: refused at create.
+    // Astra R1 #3: a symlink alias onto the read-only `cgroup2` view
+    // (`/cglnk -> /sys/fs`) is refused at launch after in-root resolution.
+    for (n, dst) in [("vcg1", "/cglnk/cgroup"), ("vcg2", "/cglnk")] {
+        let alias = ContainerId::new(n).unwrap();
+        c.create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(alias),
+            pod_uid: Some(pod.clone()),
+            name: n.into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            mounts: vec![vol_mount(rw_vol, "", dst, false)],
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .unwrap();
+        let err = c.start_container(alias).unwrap_err().to_string();
+        println!("RK e2e volume_bind_mounts cgroup alias {dst} refused: {err}");
+        assert!(err.contains("/sys/fs/cgroup"), "{err}");
+    }
+    // Astra R2 #3: a destination on sysfs that is neither `/sys/fs/cgroup`
+    // lexically nor after resolution is still refused on the pinned target's
+    // `f_type` right before the attach.
+    let onsys = ContainerId::new("vsys").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(onsys),
+        pod_uid: Some(pod.clone()),
+        name: "vsys".into(),
+        argv: vec!["/bin/true".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        mounts: vec![vol_mount(rw_vol, "", "/sys/kernel", false)],
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    let err = c.start_container(onsys).unwrap_err().to_string();
+    println!("RK e2e volume_bind_mounts sysfs target refused: {err}");
+    assert!(err.contains("sysfs"), "{err}");
+    // `/proc` / cgroup-view destinations and sources outside --volume-root:
+    // refused at create.
     for (src, dst) in [
+        (rw_vol, "/sys/fs/cgroup"),
+        (rw_vol, "/sys"),
         (rw_vol, "/proc/self/mountinfo"),
         (rw_vol, "/proc"),
         (host_secret, "/leak"),
@@ -596,6 +649,7 @@ fn volume_bind_mounts() {
     std::fs::create_dir_all(root.join("x")).unwrap();
     std::os::unix::fs::symlink("/x", root.join("a/b")).unwrap();
     std::os::unix::fs::symlink("/proc", root.join("lnk")).unwrap();
+    std::os::unix::fs::symlink("/sys/fs", root.join("cglnk")).unwrap();
     let ro_vol = vroot.join("u1/volumes/kubernetes.io~configmap/cfg");
     let rw_vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/data");
     let a_vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/a");
@@ -683,6 +737,869 @@ fn volume_bind_mounts() {
     drop(root);
     common::remove_tree_unless_mounted(&scratch).unwrap();
     println!("RK e2e volume_bind_mounts ok");
+}
+
+/// Lazily detaches host mounts made by a test case (reverse order) on every
+/// exit, including an assertion panic.
+struct Detach(Vec<PathBuf>);
+
+impl Drop for Detach {
+    fn drop(&mut self) {
+        while let Some(m) = self.0.pop() {
+            if let Err(e) = rustix::mount::unmount(&m, rustix::mount::UnmountFlags::DETACH) {
+                println!("RK e2e Detach: umount {} failed: {e}", m.display());
+            }
+        }
+    }
+}
+
+/// `mountPropagation` end to end, on real launches (privileged, fails
+/// closed): the `--volume-root` is its own **shared** peer group (inside a
+/// private self-bind of the scratch dir, so nothing leaks into the host's
+/// real peer groups). Per mode, a container mounts a `tmpfs` beneath its
+/// volume, then the host mounts one beneath the source and only **then**
+/// publishes a `go-<id>` file (a plain file in the volume directory, seen
+/// in every mode): the container's probe for the host mount runs strictly
+/// after the host mount completed, so a negative result is meaningful.
+///
+/// * `Bidirectional` (explicitly privileged): the container's mount **is**
+///   visible on the host, the host's is visible in the container, `/vol` is
+///   `shared:N`;
+/// * `HostToContainer`: the host's mount propagates in, the container's
+///   never reaches the host, `/vol` is `master:N` (never `shared:`);
+/// * `None`: neither direction, `/vol` is listed without `shared:` /
+///   `master:`.
+///
+/// rt refuses at create: **any** propagating mode (`Bidirectional` or
+/// `HostToContainer`, for any volume type including shared CSI publishes,
+/// `emptyDir`, `hostPath`, or passed-fd) without the explicit `privileged`
+/// flag **and** every capability or on a read-only bind, path-only `hostPath`
+/// without a passed fd, and `source_fd: true` without an attached fd. The
+/// launcher refuses a private source mount (nothing could propagate) and any
+/// bind beneath a `Bidirectional` one (it would land on the host). For
+/// non-privileged `None`, the bind is `rprivate` with runtime-enforced
+/// `nodev,nosuid` so no late host mount can arrive.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+fn volume_mount_propagation() {
+    use rk_mount::MountPropagation as P;
+    use rustix::mount::{MountFlags, MountPropagationFlags};
+    // Canonical so `vroot` matches `/proc/self/mountinfo` mountpoint entries.
+    let scratch = std::fs::canonicalize(common::private_tempdir("prop")).unwrap();
+    let mut mounts = Detach(Vec::new());
+    rustix::mount::mount_bind(&scratch, &scratch).unwrap();
+    mounts.0.push(scratch.clone());
+    rustix::mount::mount_change(
+        &scratch,
+        MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+    )
+    .unwrap();
+    let vroot = scratch.join("pods");
+    std::fs::create_dir_all(&vroot).unwrap();
+    // Dedicated tmpfs mounted WITHOUT `nodev`/`nosuid` so `pnone`'s flag
+    // assertion proves the runtime itself hardened `/vol` rather than
+    // inheriting flags from the host's temporary filesystem.
+    rustix::mount::mount("tmpfs", &vroot, "tmpfs", MountFlags::empty(), c"size=16m").unwrap();
+    mounts.0.push(vroot.clone());
+    rustix::mount::mount_change(&vroot, MountPropagationFlags::SHARED).unwrap();
+    let vol = vroot.join("u1/volumes/kubernetes.io~host-path/plugins");
+    std::fs::create_dir_all(&vol).unwrap();
+    std::fs::set_permissions(&vol, std::fs::Permissions::from_mode(0o777)).unwrap();
+    // Prove both `nodev` and `nosuid` are ABSENT on the dedicated shared
+    // source before container launch (both `statvfs` and `/proc/self/mountinfo`).
+    let src_vfs = rustix::fs::statvfs(&vol).unwrap().f_flag;
+    assert!(
+        !src_vfs.contains(rustix::fs::StatVfsMountFlags::NODEV)
+            && !src_vfs.contains(rustix::fs::StatVfsMountFlags::NOSUID),
+        "dedicated source tmpfs must not carry nodev/nosuid before launch: {src_vfs:?}"
+    );
+    let host_mi = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let vroot_str = vroot.to_string_lossy();
+    let src_mi = host_mi
+        .lines()
+        .find(|l| l.split(' ').nth(4) == Some(vroot_str.as_ref()))
+        .unwrap_or_else(|| panic!("no mountinfo line for dedicated tmpfs source {vroot_str}"));
+    let src_opts: Vec<&str> = src_mi.split(' ').nth(5).unwrap_or("").split(',').collect();
+    assert!(
+        !src_opts.contains(&"nodev") && !src_opts.contains(&"nosuid"),
+        "dedicated source tmpfs mountinfo must not carry nodev/nosuid before launch: {src_mi}"
+    );
+    let vol2 = vroot.join("u1/volumes/kubernetes.io~empty-dir/scratch");
+    std::fs::create_dir_all(&vol2).unwrap();
+    // A private submount of the shared root: never a valid
+    // `Bidirectional` source.
+    let private_vol = vroot.join("u1/volumes/kubernetes.io~host-path/private");
+    std::fs::create_dir_all(&private_vol).unwrap();
+    rustix::mount::mount_bind(&private_vol, &private_vol).unwrap();
+    mounts.0.push(private_vol.clone());
+    rustix::mount::mount_change(&private_vol, MountPropagationFlags::PRIVATE).unwrap();
+    // A `hostPath` outside `--volume-root` on its own shared mount: how
+    // `rustkube-kubelet-rt` forwards a propagating `hostPath` (never staged,
+    // passed as a pinned `O_PATH` fd over `SCM_RIGHTS` with `source_fd: true`).
+    let host_root = scratch.join("host");
+    std::fs::create_dir_all(&host_root).unwrap();
+    rustix::mount::mount_bind(&host_root, &host_root).unwrap();
+    mounts.0.push(host_root.clone());
+    rustix::mount::mount_change(&host_root, MountPropagationFlags::SHARED).unwrap();
+    let host_vol = host_root.join("var/lib/kubelet/plugins");
+    std::fs::create_dir_all(&host_vol).unwrap();
+    std::fs::set_permissions(&host_vol, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("prop", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    std::fs::create_dir_all(root.join("vol")).unwrap();
+    let pod = Stack::sandbox(&mut c, "pprop", "prop-host");
+    let with = |p: P, ro: bool| rustkube_rt::api::MountSpec {
+        propagation: p,
+        ..vol_mount(&vol, "", "/vol", ro)
+    };
+    let spec_for = |id: &str, privileged: bool, caps: u64, ms: Vec<rustkube_rt::api::MountSpec>| {
+        rustkube_rt::api::ContainerSpec {
+            id: Some(ContainerId::new(id).unwrap()),
+            pod_uid: Some(pod.clone()),
+            name: id.into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            capabilities: caps,
+            privileged,
+            mounts: ms,
+            ..rustkube_rt::api::ContainerSpec::default()
+        }
+    };
+    const CAP_SYS_ADMIN: u64 = 1 << 21;
+    let all = rustkube_rt::launch::PRIVILEGED_CAPS;
+
+    // Create-time authorization (before anything is journaled).
+    let path_only_hp = rustkube_rt::api::MountSpec {
+        host_path: true,
+        source_fd: false,
+        ..vol_mount(&host_vol, "", "/vol", false)
+    };
+    let missing_fd_hp = rustkube_rt::api::MountSpec {
+        host_path: true,
+        source_fd: true,
+        ..vol_mount(&host_vol, "", "/vol", false)
+    };
+    for (id, privileged, caps, m, why) in [
+        (
+            "bidi-unpriv",
+            false,
+            CAP_SYS_ADMIN,
+            with(P::Bidirectional, false),
+            "privileged",
+        ),
+        // Every capability is not the explicit `privileged` authorization.
+        (
+            "bidi-caps-only",
+            false,
+            all,
+            with(P::Bidirectional, false),
+            "privileged",
+        ),
+        (
+            "bidi-ro",
+            true,
+            all,
+            with(P::Bidirectional, true),
+            "read-only",
+        ),
+        // B1 (Astra R2 P0): a writable, shared CSI-style host bind under
+        // `--volume-root` (`host_path: false, source_fd: false`) consumed by a
+        // non-privileged pod with `HostToContainer` is refused at create — even
+        // when all capabilities are set without `privileged: true`.
+        (
+            "csi-h2c-unpriv",
+            false,
+            CAP_SYS_ADMIN,
+            with(P::HostToContainer, false),
+            "privileged",
+        ),
+        (
+            "csi-h2c-caps-only",
+            false,
+            all,
+            with(P::HostToContainer, false),
+            "privileged",
+        ),
+        (
+            "h2c-ro",
+            true,
+            all,
+            with(P::HostToContainer, true),
+            "read-only",
+        ),
+        // Path-based hostPath (no passed fd) is rejected, never exempted.
+        ("hp-path-only", true, all, path_only_hp, "passed source fd"),
+        // source_fd: true without an attached fd is rejected.
+        (
+            "hp-missing-fd",
+            true,
+            all,
+            missing_fd_hp,
+            "source_fd count mismatch",
+        ),
+    ] {
+        let e = c
+            .create_container_with_fds(spec_for(id, privileged, caps, vec![m]), &[])
+            .unwrap_err()
+            .to_string();
+        println!("RK e2e propagation refused {id}: {e}");
+        assert!(e.contains(why), "{id}: {e}");
+    }
+    // B1 (Astra R1 P0): non-privileged `HostToContainer` on a passed-fd
+    // `hostPath` is refused at create even when all capabilities are set
+    // (late host submounts arriving via `MS_SLAVE` cannot be hardened).
+    let hp_h2c_spec = rustkube_rt::api::MountSpec {
+        propagation: P::HostToContainer,
+        host_path: true,
+        source_fd: true,
+        ..vol_mount(&host_vol, "", "/vol", false)
+    };
+    for (id, caps) in [("hp-h2c-unpriv", CAP_SYS_ADMIN), ("hp-h2c-caps-only", all)] {
+        let hp_fd = rustix::fs::openat2(
+            rustix::fs::CWD,
+            &host_vol,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_MAGICLINKS,
+        )
+        .unwrap();
+        let e = c
+            .create_container_with_fds(
+                spec_for(id, false, caps, vec![hp_h2c_spec.clone()]),
+                &[std::os::fd::AsFd::as_fd(&hp_fd)],
+            )
+            .unwrap_err()
+            .to_string();
+        drop(hp_fd);
+        println!("RK e2e propagation refused {id}: {e}");
+        assert!(e.contains("privileged"), "{id}: {e}");
+    }
+    // Launch-time: a private source can never propagate back.
+    let bp = ContainerId::new("bidi-private").unwrap();
+    c.create_container(spec_for(
+        "bidi-private",
+        true,
+        all,
+        vec![rustkube_rt::api::MountSpec {
+            propagation: P::Bidirectional,
+            ..vol_mount(&private_vol, "", "/vol", false)
+        }],
+    ))
+    .unwrap();
+    let e = c.start_container(bp).unwrap_err().to_string();
+    println!("RK e2e propagation private source refused: {e}");
+    assert!(e.contains("source mount to be shared"), "{e}");
+    // Launch-time: no bind beneath a `Bidirectional` one (it would be
+    // published into the host source tree).
+    let bn = ContainerId::new("bidi-nested").unwrap();
+    c.create_container(spec_for(
+        "bidi-nested",
+        true,
+        all,
+        vec![
+            with(P::Bidirectional, false),
+            vol_mount(&vol2, "", "/vol/nested", false),
+        ],
+    ))
+    .unwrap();
+    let e = c.start_container(bn).unwrap_err().to_string();
+    println!("RK e2e propagation nested bind refused: {e}");
+    assert!(e.contains("shared mount"), "{e}");
+    let nested = vol.join("nested");
+    assert!(
+        !(nested.exists() && is_mount_point(&nested)),
+        "nothing reached the host"
+    );
+
+    // `go-$T` is published by the host only after its mount completed.
+    let script = "T=$RK_ID; \
+        mount -t tmpfs -o size=1m tmpfs /vol/from-ctr-$T && echo x > /vol/from-ctr-$T/marker \
+          && echo ctr-mounted || echo CTR_MOUNT_FAILED; \
+        echo \"MI:$(awk '$5==\"/vol\" {print}' /proc/self/mountinfo)\"; \
+        echo ready; \
+        i=0; while [ ! -f /vol/go-$T ] && [ $i -lt 30 ]; do sleep 1; i=$((i+1)); done; \
+        [ -f /vol/go-$T ] && echo go-seen || echo GO_MISSING; \
+        [ -f /vol/from-host-$T/marker ] && echo host-seen || echo host-not-seen; \
+        echo \"SUBMI:$(awk -v p=\"/vol/from-host-$T\" '$5==p {print}' /proc/self/mountinfo)\"; \
+        echo done; sleep 30";
+    for (id, p, privileged, caps, host_path) in [
+        ("pbidi", P::Bidirectional, true, all, false),
+        ("phpbidi", P::Bidirectional, true, all, true),
+        ("ph2c", P::HostToContainer, true, all, false),
+        ("phph2c", P::HostToContainer, true, all, true),
+        ("pnone", P::None, false, CAP_SYS_ADMIN, false),
+    ] {
+        let src = if host_path { &host_vol } else { &vol };
+        let ctr_dir = src.join(format!("from-ctr-{id}"));
+        let host_dir = src.join(format!("from-host-{id}"));
+        for d in [&ctr_dir, &host_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let pinned = if host_path {
+            Some(
+                rustix::fs::openat2(
+                    rustix::fs::CWD,
+                    src,
+                    rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                    rustix::fs::ResolveFlags::NO_MAGICLINKS,
+                )
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+        let borrowed: Vec<std::os::fd::BorrowedFd<'_>> =
+            pinned.iter().map(std::os::fd::AsFd::as_fd).collect();
+        let cid = s.run_sh_with_fds(&mut c, &pod, id, script, &borrowed, |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+            sp.capabilities = caps;
+            sp.privileged = privileged;
+            sp.mounts = vec![rustkube_rt::api::MountSpec {
+                propagation: p,
+                host_path,
+                source_fd: host_path,
+                ..vol_mount(src, "", "/vol", false)
+            }];
+        });
+        drop(pinned);
+        Stack::wait_log(&mut c, cid, "ready");
+        // Container -> host: only `Bidirectional`. The container mounted
+        // before printing `ready`, so the host view is settled here.
+        let ctr_on_host = ctr_dir.join("marker").is_file();
+        if ctr_on_host {
+            mounts.0.push(ctr_dir.clone());
+        }
+        // Host -> container: `Bidirectional` and `HostToContainer` (both
+        // privileged-only in RustKube; upstream permits raw host late mounts
+        // for privileged pods, while non-privileged pods are either rejected
+        // above or isolated `rprivate` under `None`).
+        rustix::mount::mount("tmpfs", &host_dir, "tmpfs", MountFlags::empty(), c"size=1m").unwrap();
+        mounts.0.push(host_dir.clone());
+        std::fs::write(host_dir.join("marker"), b"host\n").unwrap();
+        std::fs::write(src.join(format!("go-{id}")), b"go\n").unwrap();
+        Stack::wait_log(&mut c, cid, "done");
+        let text = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+        println!("RK e2e propagation {id} ({}) log:\n{text}", p.as_str());
+        assert!(text.contains("ctr-mounted"), "{id}: {text}");
+        assert!(text.contains("go-seen"), "{id}: barrier: {text}");
+        // The container's own `/vol` mountinfo line must really be there
+        // (an empty `MI:` would make every absence check vacuous). Each CRI
+        // log line is `<timestamp> <stream> <F|P> <payload>`: match the
+        // payload only.
+        let mi = text
+            .lines()
+            .filter_map(|l| l.splitn(4, ' ').nth(3))
+            .find_map(|l| l.strip_prefix("MI:"))
+            .map(str::trim)
+            .filter(|l| l.split(' ').nth(4) == Some("/vol"))
+            .unwrap_or_else(|| panic!("{id}: no /vol mountinfo line: {text}"));
+        let sub_target = format!("/vol/from-host-{id}");
+        let sub_mi = text
+            .lines()
+            .filter_map(|l| l.splitn(4, ' ').nth(3))
+            .find_map(|l| l.strip_prefix("SUBMI:"))
+            .map(str::trim)
+            .filter(|l| l.split(' ').nth(4) == Some(sub_target.as_str()));
+        let (shared, master) = (mi.contains(" shared:"), mi.contains(" master:"));
+        match p {
+            P::Bidirectional => {
+                assert!(ctr_on_host, "{id}: container mount must reach the host");
+                assert!(text.contains("host-seen"), "{id}: {text}");
+                assert!(shared, "{id}: {mi}");
+                assert!(
+                    sub_mi.is_some(),
+                    "{id}: late submount missing in mountinfo: {text}"
+                );
+            }
+            P::HostToContainer => {
+                assert!(!ctr_on_host, "{id}: container mount leaked to the host");
+                assert!(text.contains("host-seen"), "{id}: {text}");
+                assert!(master && !shared, "{id}: {mi}");
+                assert!(
+                    sub_mi.is_some(),
+                    "{id}: late submount missing in mountinfo: {text}"
+                );
+            }
+            P::None => {
+                assert!(!ctr_on_host, "{id}: container mount leaked to the host");
+                assert!(text.contains("host-not-seen"), "{id}: {text}");
+                assert!(!master && !shared, "{id}: {mi}");
+                assert!(
+                    sub_mi.is_none(),
+                    "{id}: unexpected submount under None: {sub_mi:?}"
+                );
+                let opts: Vec<&str> = mi.split(' ').nth(5).unwrap_or("").split(',').collect();
+                assert!(
+                    opts.contains(&"nodev") && opts.contains(&"nosuid"),
+                    "{id}: runtime must enforce nodev,nosuid on private bind: {mi}"
+                );
+            }
+        }
+        c.stop_container(cid, 0).unwrap();
+        exit_of(&wait_exit(&mut ev, cid, Duration::from_secs(10)));
+    }
+    // The propagated container mount outlives its container (namespace
+    // teardown never propagates an unmount), like a CSI publish.
+    assert!(vol.join("from-ctr-pbidi/marker").is_file());
+    assert!(host_vol.join("from-ctr-phpbidi/marker").is_file());
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    drop(mounts);
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    println!("RK e2e volume_mount_propagation ok");
+}
+
+/// SeaweedFS CSI regression end to end (privileged, real launches): the
+/// host's `/dev`, staged beneath `--volume-root` the way
+/// `rustkube-kubelet-rt` forwards a non-propagating `hostPath: /dev`
+/// (`host_path: false`), bound over the container's `/dev`:
+/// * rt refuses `devices` at create for `privileged: false` (even with every
+///   capability) and for a privileged container missing `CAP_MKNOD`;
+/// * without `devices` (the verifier failure) start fails on the launcher's
+///   own `open /dev/null` with `EACCES`: the bind is `nodev`;
+/// * with `devices` (explicitly privileged, every capability, no user
+///   namespace) the container starts, writes `/dev/null`, and its `/dev`
+///   bind is `nosuid` but not `nodev`.
+fn privileged_host_dev_volume() {
+    use rustix::mount::MountPropagationFlags as Mp;
+    let scratch = std::fs::canonicalize(common::private_tempdir("hostdev")).unwrap();
+    let mut mounts = Detach(Vec::new());
+    rustix::mount::mount_bind(&scratch, &scratch).unwrap();
+    mounts.0.push(scratch.clone());
+    rustix::mount::mount_change(&scratch, Mp::PRIVATE | Mp::REC).unwrap();
+    let vroot = scratch.join("pods");
+    let vol = vroot.join("u1/rustkube-rt-staging/c1/0");
+    std::fs::create_dir_all(&vol).unwrap();
+    rustix::mount::mount_bind_recursive("/dev", &vol).unwrap();
+    mounts.0.push(vol.clone());
+    rustix::mount::mount_change(&vol, Mp::PRIVATE | Mp::REC).unwrap();
+
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("hostdev", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "phostdev", "hostdev-host");
+    let all = rustkube_rt::launch::PRIVILEGED_CAPS;
+    let dev = |devices: bool| rustkube_rt::api::MountSpec {
+        devices,
+        ..vol_mount(&vol, "", "/dev", false)
+    };
+    let spec_for =
+        |id: &str, privileged: bool, caps: u64, devices: bool| rustkube_rt::api::ContainerSpec {
+            id: Some(ContainerId::new(id).unwrap()),
+            pod_uid: Some(pod.clone()),
+            name: id.into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            capabilities: caps,
+            privileged,
+            mounts: vec![dev(devices)],
+            ..rustkube_rt::api::ContainerSpec::default()
+        };
+    for (id, privileged, caps) in [
+        ("dev-unpriv", false, all),
+        ("dev-nomknod", true, all & !(1 << 27)),
+    ] {
+        let e = c
+            .create_container(spec_for(id, privileged, caps, true))
+            .unwrap_err()
+            .to_string();
+        println!("RK e2e hostdev refused {id}: {e}");
+        assert!(e.contains("privileged"), "{id}: {e}");
+    }
+    let nd = ContainerId::new("dev-nodev").unwrap();
+    c.create_container(spec_for("dev-nodev", true, all, false))
+        .unwrap();
+    let e = c.start_container(nd).unwrap_err().to_string();
+    println!("RK e2e hostdev without devices: {e}");
+    assert!(
+        e.contains("/dev/null") && e.contains("Permission denied"),
+        "{e}"
+    );
+
+    let script = "echo x > /dev/null && echo null-ok || echo NULL_FAILED; \
+        awk '$5==\"/dev\" {l=$0} END {print \"MI:\" l}' /proc/self/mountinfo; echo done";
+    let cid = s.run_sh(&mut c, &pod, "dev-priv", script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.capabilities = all;
+        sp.privileged = true;
+        sp.mounts = vec![dev(true)];
+    });
+    let exit = exit_of(&wait_exit(&mut ev, cid, Duration::from_secs(10)));
+    // `ContainerExited` may precede the final CRI log flush: read only once
+    // rt reports the log drained.
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            c.container_status(cid).unwrap().logs_drained == Some(true)
+        }),
+        "dev-priv log never drained"
+    );
+    let text = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+    println!("RK e2e hostdev dev-priv log:\n{text}");
+    assert_eq!(exit.code, 0, "{text}");
+    assert!(text.contains("null-ok"), "{text}");
+    // Each CRI log line is `<timestamp> <stream> <F|P> <payload>`.
+    let mi = text
+        .lines()
+        .filter_map(|l| l.splitn(4, ' ').nth(3))
+        .find_map(|l| l.strip_prefix("MI:"))
+        .map(str::trim)
+        .filter(|l| l.split(' ').nth(4) == Some("/dev"))
+        .unwrap_or_else(|| panic!("no /dev mountinfo line: {text}"));
+    let opts: Vec<&str> = mi
+        .split(' ')
+        .nth(5)
+        .unwrap_or_default()
+        .split(',')
+        .collect();
+    assert!(opts.contains(&"nosuid"), "{mi}");
+    assert!(!opts.contains(&"nodev"), "{mi}");
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    drop(mounts);
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    println!("RK e2e privileged_host_dev_volume ok");
+}
+
+/// P0 #7 (privileged, real kernel): upstream runc fd-passing model for
+/// `hostPath` volumes outside `--volume-root`:
+/// * RT rejects path-based out-of-root mounts, path-based `host_path: true`
+///   mounts (no exemption), and `source_fd: true` mounts without an attached fd;
+/// * a `hostPath` outside `--volume-root` and a `hostPath` traversed through a
+///   symlink mount cleanly ONLY through passed `SCM_RIGHTS` fds;
+/// * host `/proc/self/mountinfo` is identical before pod start and after pod
+///   stop/removal (zero host mount-table mutation, zero hostPath teardown).
+#[allow(clippy::too_many_lines)]
+fn host_path_passed_fd_confinement_symlink_and_mountinfo() {
+    use std::os::fd::AsFd as _;
+    let scratch = std::fs::canonicalize(common::private_tempdir("hp-runc")).unwrap();
+    let vroot = scratch.join("pods");
+    let outside = scratch.join("outside-host");
+    let real_target = scratch.join("real-target");
+    let sym_link = scratch.join("sym-host");
+    for d in [&vroot, &outside, &real_target] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(outside.join("outside.txt"), b"from-outside\n").unwrap();
+    std::fs::write(real_target.join("sym.txt"), b"from-symlink\n").unwrap();
+    std::os::unix::fs::symlink(&real_target, &sym_link).unwrap();
+
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("hp-runc", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    // Snapshot host mountinfo BEFORE `make_rootfs` (matched after `drop(root)`),
+    // and again AFTER `make_rootfs` (matched before `drop(root)`) so every
+    // comparison uses identical fixture lifetimes.
+    let mountinfo_before_root = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let root = make_rootfs(&s.dir);
+    for d in ["mnt-rw", "mnt-ro", "mnt-sym"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+
+    // Snapshot host mountinfo with rootfs fixture present, before pod start.
+    let mountinfo_with_root = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+
+    let pod = Stack::sandbox(&mut c, "php-runc", "hp-runc-host");
+    let mountinfo_after_sandbox = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let mk_spec = |id: &str, m: rustkube_rt::api::MountSpec| rustkube_rt::api::ContainerSpec {
+        id: Some(ContainerId::new(id).unwrap()),
+        pod_uid: Some(pod.clone()),
+        name: id.into(),
+        argv: vec!["/bin/true".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        mounts: vec![m],
+        ..rustkube_rt::api::ContainerSpec::default()
+    };
+
+    // Reject path-based out-of-root, path-based hostPath, and fd-less source_fd.
+    assert!(
+        c.create_container(mk_spec("r-out", vol_mount(&outside, "", "/mnt-rw", false)))
+            .is_err()
+    );
+    assert!(
+        c.create_container(mk_spec(
+            "r-hp",
+            rustkube_rt::api::MountSpec {
+                host_path: true,
+                source_fd: false,
+                ..vol_mount(&outside, "", "/mnt-rw", false)
+            }
+        ))
+        .is_err()
+    );
+    let e = c
+        .create_container_with_fds(
+            mk_spec(
+                "r-nofd",
+                rustkube_rt::api::MountSpec {
+                    host_path: true,
+                    source_fd: true,
+                    ..vol_mount(&outside, "", "/mnt-rw", false)
+                },
+            ),
+            &[],
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("source_fd count mismatch"), "{e}");
+
+    let open_hp = |p: &Path| {
+        rustix::fs::openat2(
+            rustix::fs::CWD,
+            p,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_MAGICLINKS,
+        )
+        .unwrap()
+    };
+    let fd_rw = open_hp(&outside);
+    let fd_ro = open_hp(&outside);
+    let fd_sym = open_hp(&sym_link);
+    let script = "\
+        cat /mnt-rw/outside.txt; \
+        echo ctr-wrote > /mnt-rw/ctr.txt; \
+        cat /mnt-ro/outside.txt; \
+        (echo bad > /mnt-ro/nope 2>/dev/null && echo RO_WRITABLE || echo ro-enforced); \
+        cat /mnt-sym/sym.txt; \
+        echo done";
+    let cid = s.run_sh_with_fds(
+        &mut c,
+        &pod,
+        "hp-ok",
+        script,
+        &[fd_rw.as_fd(), fd_ro.as_fd(), fd_sym.as_fd()],
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+            sp.mounts = vec![
+                rustkube_rt::api::MountSpec {
+                    host_path: true,
+                    source_fd: true,
+                    ..vol_mount(&outside, "", "/mnt-rw", false)
+                },
+                rustkube_rt::api::MountSpec {
+                    host_path: true,
+                    source_fd: true,
+                    ..vol_mount(&outside, "", "/mnt-ro", true)
+                },
+                rustkube_rt::api::MountSpec {
+                    host_path: true,
+                    source_fd: true,
+                    ..vol_mount(&real_target, "", "/mnt-sym", true)
+                },
+            ];
+        },
+    );
+    drop((fd_rw, fd_ro, fd_sym));
+    let exit = exit_of(&wait_exit(&mut ev, cid, Duration::from_secs(10)));
+    let text = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+    assert_eq!(exit.code, 0, "log:\n{text}");
+    assert!(text.contains("from-outside"), "{text}");
+    assert!(
+        text.contains("ro-enforced") && !text.contains("RO_WRITABLE"),
+        "{text}"
+    );
+    assert!(text.contains("from-symlink"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(outside.join("ctr.txt")).unwrap(),
+        "ctr-wrote\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo_after_sandbox,
+        "host mountinfo must be unchanged during/after hostPath container run"
+    );
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo_with_root,
+        "host mountinfo must match pre-sandbox snapshot before dropping rootfs fixture"
+    );
+    drop(root);
+
+    // Host mountinfo must be unchanged across pod start and stop (identical fixture lifetime)!
+    let mountinfo_after = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert_eq!(
+        mountinfo_after, mountinfo_before_root,
+        "host mountinfo must be unchanged across hostPath pod start and stop"
+    );
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    println!("RK e2e host_path_passed_fd_confinement_symlink_and_mountinfo ok");
+}
+
+/// B3-coverage (privileged, real container launch): reproduces the Sonobuoy
+/// `systemd-logs` mount layout (passed-fd `hostPath` at `/node` outside
+/// `--volume-root` alongside an in-root `emptyDir` at `/tmp/sonobuoy/results`)
+/// with an injected bind/attach failure (`/node` is a regular file in rootfs):
+/// * `start_container` fails closed during launcher mount attach before the
+///   payload can execute (launcher rollback journals `Exited` with
+///   `START_FAILED_EXIT`, the sentinel file `PAYLOAD_RAN` is never created in
+///   the writable results volume, zero `rustkube-launch` processes remain, and
+///   host `/proc/self/mountinfo` is untouched);
+/// * control: once `/node` is a directory, the exact same `systemd-logs`
+///   passed-fd + in-root launch succeeds and exits 0 with host `mountinfo`
+///   identical after sandbox teardown.
+#[allow(clippy::too_many_lines)]
+fn systemd_logs_passed_fd_attach_failure_aborts_before_payload() {
+    use std::os::fd::AsFd as _;
+
+    let scratch = std::fs::canonicalize(common::private_tempdir("syslog-attach")).unwrap();
+    let vroot = scratch.join("pods");
+    let results = vroot.join("p-syslog/volumes/kubernetes.io~empty-dir/results");
+    let host_root = scratch.join("host-root");
+    for d in [&results, &host_root.join("var/log/journal")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(host_root.join("var/log/journal/host.log"), b"syslog-ok\n").unwrap();
+
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("syslog-attach", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let mountinfo_before_root = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let root = make_rootfs(&s.dir);
+    std::fs::create_dir_all(root.join("tmp/sonobuoy/results")).unwrap();
+    // Inject attach failure: `/node` is a regular file while the passed-fd
+    // `hostPath` source is a directory.
+    std::fs::write(root.join("node"), b"file-not-dir").unwrap();
+
+    let mountinfo_with_root = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    let pod = Stack::sandbox(&mut c, "p-syslog", "syslog-host");
+    let mountinfo_after_sandbox = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+
+    let open_hp = |p: &Path| {
+        rustix::fs::openat2(
+            rustix::fs::CWD,
+            p,
+            rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_MAGICLINKS,
+        )
+        .unwrap()
+    };
+    let all = rustkube_rt::launch::PRIVILEGED_CAPS;
+    let mounts = vec![
+        rustkube_rt::api::MountSpec {
+            host_path: true,
+            source_fd: true,
+            ..vol_mount(&host_root, "", "/node", false)
+        },
+        vol_mount(&results, "", "/tmp/sonobuoy/results", false),
+    ];
+
+    // 1. Injected attach failure: create succeeds, start MUST fail closed
+    //    before the payload executes.
+    let fail_id = ContainerId::new("syslog-fail").unwrap();
+    let fd_fail = open_hp(&host_root);
+    c.create_container_with_fds(
+        rustkube_rt::api::ContainerSpec {
+            id: Some(fail_id),
+            pod_uid: Some(pod.clone()),
+            name: "syslog-fail".into(),
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo RAN > /tmp/sonobuoy/results/PAYLOAD_RAN; exit 0".into(),
+            ],
+            rootfs: root.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            privileged: true,
+            capabilities: all,
+            mounts: mounts.clone(),
+            ..rustkube_rt::api::ContainerSpec::default()
+        },
+        &[fd_fail.as_fd()],
+    )
+    .unwrap();
+    drop(fd_fail);
+    let err = c.start_container(fail_id).unwrap_err();
+    println!("RK e2e systemd-logs attach failure aborted cleanly: {err}");
+    // Launcher rollback journals `ContainerExited` with `START_FAILED_EXIT` (128).
+    let st = c.container_status(fail_id).unwrap();
+    assert_eq!(st.state, ContainerState::Exited);
+    assert_eq!(
+        st.exit.map(|e| (e.code, e.reason, e.via)),
+        Some((
+            rustkube_rt::supervise::START_FAILED_EXIT,
+            ExitReason::Error,
+            ExitVia::Synthesized,
+        ))
+    );
+    assert!(
+        !results.join("PAYLOAD_RAN").exists(),
+        "payload must NEVER run when bind/attach fails"
+    );
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo_after_sandbox,
+        "host mountinfo must be unchanged after failed attach"
+    );
+    c.remove_container(fail_id).unwrap();
+
+    // 2. Control: replace `/node` with a directory and verify the same
+    //    `systemd-logs` passed-fd + in-root launch runs to exit 0.
+    std::fs::remove_file(root.join("node")).unwrap();
+    std::fs::create_dir(root.join("node")).unwrap();
+    let fd_ok = open_hp(&host_root);
+    let ok_id = s.run_sh_with_fds(
+        &mut c,
+        &pod,
+        "syslog-ok",
+        "cat /node/var/log/journal/host.log > /tmp/sonobuoy/results/ok.txt && echo done",
+        &[fd_ok.as_fd()],
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+            sp.privileged = true;
+            sp.capabilities = all;
+            sp.mounts = mounts;
+        },
+    );
+    drop(fd_ok);
+    let exit = exit_of(&wait_exit(&mut ev, ok_id, Duration::from_secs(10)));
+    assert_eq!(exit.code, 0);
+    assert_eq!(
+        std::fs::read_to_string(results.join("ok.txt")).unwrap(),
+        "syslog-ok\n"
+    );
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo_with_root,
+        "host mountinfo must match pre-sandbox snapshot before dropping rootfs fixture"
+    );
+    drop(root);
+    assert_eq!(
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap(),
+        mountinfo_before_root,
+        "host mountinfo must be unchanged across systemd-logs pod lifecycle"
+    );
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    println!("RK e2e systemd_logs_passed_fd_attach_failure_aborts_before_payload ok");
 }
 
 fn is_mount_point(p: &Path) -> bool {
@@ -1250,6 +2167,1603 @@ fn orphan_pod_cgroup_and_legacy_leaf() {
     println!("RK e2e orphan ok ghost_removed=1 legacy_leaf_removed=1");
 }
 
+/// In-place resize against a real cgroup v2 leaf: `memory.max` / `cpu.max` of the
+/// running container are rewritten, the process is the same one afterwards, a limit
+/// below the current usage is refused without touching anything, and sibling leaves
+/// are never written.
+fn resize_in_place() {
+    let mut s = stack("resize", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let pod = Stack::sandbox(&mut c, "p9", "resize-host");
+    let script = "trap 'exit 0' TERM; sleep 60 & wait";
+    let a = s.run_sh(&mut c, &pod, "a", script, |sp| sp.memory_max = 64 << 20);
+    let b = s.run_sh(&mut c, &pod, "b", script, |sp| sp.memory_max = 32 << 20);
+    let read = |id: &str, f: &str| {
+        std::fs::read_to_string(leaf(&s, "p9", id).join(f))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(read("a", "memory.max"), (64u64 << 20).to_string());
+    let pid = c.container_status(a).unwrap().pid;
+    let pids_max = read("a", "pids.max");
+    let has_cpu = leaf(&s, "p9", "a").join("cpu.max").exists();
+
+    let quota = if has_cpu { 20_000 } else { 0 };
+    c.update_container_resources(a, 128 << 20, quota, 100_000, 0)
+        .unwrap();
+    assert_eq!(read("a", "memory.max"), (128u64 << 20).to_string());
+    if has_cpu {
+        assert_eq!(read("a", "cpu.max"), "20000 100000");
+    } else {
+        println!("RK e2e resize_in_place cpu=skipped (cpu controller not delegated)");
+        let e = c
+            .update_container_resources(a, 128 << 20, 20_000, 100_000, 0)
+            .unwrap_err();
+        assert!(e.to_string().contains("cpu controller"), "{e}");
+    }
+    // Same process, still running, nothing else in the leaf or its sibling changed.
+    let st = c.container_status(a).unwrap();
+    assert_eq!((st.state, st.pid), (ContainerState::Running, pid));
+    assert_eq!(read("a", "pids.max"), pids_max);
+    assert_eq!(read("b", "memory.max"), (32u64 << 20).to_string());
+
+    // Below current usage: refused, nothing written, container untouched.
+    let e = c.update_container_resources(a, 4096, 0, 0, 0).unwrap_err();
+    assert!(e.to_string().contains("below current usage"), "{e}");
+    assert_eq!(read("a", "memory.max"), (128u64 << 20).to_string());
+    assert_eq!(c.container_status(a).unwrap().pid, pid);
+
+    // Unlimited again.
+    c.update_container_resources(a, 0, 0, 0, 0).unwrap();
+    assert_eq!(read("a", "memory.max"), "max");
+    if has_cpu {
+        assert_eq!(read("a", "cpu.max"), "max 100000");
+    }
+    for id in [a, b] {
+        c.stop_container(id, 2000).unwrap();
+        wait_exit(&mut ev, id, Duration::from_secs(10));
+    }
+    // An exited container is never resized.
+    let e = c
+        .update_container_resources(a, 1 << 30, 0, 0, 0)
+        .unwrap_err();
+    assert!(e.to_string().contains("container is not running"), "{e}");
+    println!("RK e2e resize_in_place ok");
+}
+
+/// Runs `script` via `exec` in container `id` and returns its trimmed stdout
+/// (exit code must be 0).
+fn exec_out(c: &mut Client, id: ContainerId, script: &str) -> String {
+    let mut x = c
+        .exec(
+            id,
+            vec!["/bin/sh".into(), "-c".into(), script.into()],
+            false,
+        )
+        .unwrap();
+    let err = read_all(x.stdio.remove(2));
+    let out = read_all(x.stdio.remove(1));
+    assert_eq!(x.wait(Duration::from_secs(5)), Some(0), "{script}: {err}");
+    out.trim().to_owned()
+}
+
+/// Conformance `Pod InPlace Resize Container` (upstream e2e reads
+/// `mount -t cgroup2`, then `head -n 1 /sys/fs/cgroup/{cpu.max,cpu.weight,memory.max}`
+/// from **inside** the container): a rootfs container sees exactly its own
+/// leaf, read-only, at `/sys/fs/cgroup` (cgroup namespace root `0::/`), and an
+/// in-place resize — adding, changing and removing CPU / memory limits and
+/// raising the BestEffort `cpu.weight` floor — is visible there live, through
+/// `exec`, with the same process. The payload can never write its own limits.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn cgroup2_view_and_live_resize() {
+    let mut s = stack("cgview", &[]);
+    let mut c = s.client();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "p10", "cgview-host");
+    let id = s.run_sh(&mut c, &pod, "a", "while :; do sleep 0.2; done", |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.memory_max = 64 << 20;
+        // No CPU request (`cpu_shares == 0`): best-effort `MinShares` floor,
+        // never requires `+cpu`.
+        sp.cpu_shares = 0;
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    });
+    let a = leaf(&s, "p10", "a");
+    let has_cpu = a.join("cpu.max").exists();
+    let pid = c.container_status(id).unwrap().pid;
+
+    let mi = exec_out(&mut c, id, "grep ' /sys/fs/cgroup ' /proc/self/mountinfo");
+    println!("RK e2e cgview mountinfo={mi:?}");
+    assert!(mi.contains(" - cgroup2 "), "{mi}");
+    let opts = mi.split_whitespace().nth(5).unwrap_or_default();
+    for want in ["ro", "nosuid", "nodev", "noexec"] {
+        assert!(opts.split(',').any(|o| o == want), "{want} missing: {mi}");
+    }
+    assert_eq!(exec_out(&mut c, id, "cat /proc/self/cgroup"), "0::/");
+    assert_eq!(
+        exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
+        (64u64 << 20).to_string()
+    );
+    // The view is the leaf itself: our pid is listed, no sibling or parent leaks.
+    let procs = exec_out(&mut c, id, "cat /sys/fs/cgroup/cgroup.procs");
+    assert!(procs.lines().any(|l| l == "1"), "{procs}");
+    let escape = exec_out(
+        &mut c,
+        id,
+        "echo max > /sys/fs/cgroup/memory.max 2>/dev/null && echo rw || echo ro; \
+         mkdir /sys/fs/cgroup/x 2>/dev/null && echo mk || echo nomk",
+    );
+    assert_eq!(escape, "ro\nnomk");
+    assert_eq!(
+        std::fs::read_to_string(a.join("memory.max"))
+            .unwrap()
+            .trim(),
+        (64u64 << 20).to_string()
+    );
+
+    if has_cpu {
+        assert_eq!(
+            exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
+            "max 100000"
+        );
+        assert_eq!(
+            exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.weight"),
+            "1"
+        );
+        let weight = |c: &mut Client| exec_out(c, id, "head -n 1 /sys/fs/cgroup/cpu.weight");
+        // Add a CPU request + limit (c1 of the 6-container case: 25m / 35m):
+        // 25 shares -> cpu.weight 6 exactly (upstream conversion).
+        c.update_container_resources(id, 64 << 20, 3500, 100_000, 25)
+            .unwrap();
+        assert_eq!(
+            exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
+            "3500 100000"
+        );
+        assert_eq!(weight(&mut c), "6");
+        // Equivalent resize (5m -> quota floor 1000; explicit 1m/2m -> 2
+        // shares -> weight 1), then remove the limit.
+        c.update_container_resources(id, 64 << 20, 1000, 100_000, 2)
+            .unwrap();
+        assert_eq!(
+            exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
+            "1000 100000"
+        );
+        assert_eq!(weight(&mut c), "1");
+        c.update_container_resources(id, 64 << 20, 0, 0, 25)
+            .unwrap();
+        assert_eq!(
+            exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/cpu.max"),
+            "max 100000"
+        );
+        assert_eq!(weight(&mut c), "6");
+        // Request removed again: back to the floor.
+        c.update_container_resources(id, 64 << 20, 0, 0, 0).unwrap();
+        assert_eq!(weight(&mut c), "1");
+    } else {
+        println!("RK e2e cgview cpu=skipped (cpu controller not delegated)");
+        // No CPU request is a no-op without `+cpu`; ANY explicit request —
+        // including `2` from `1m`/`2m` — fails closed, nothing written.
+        c.update_container_resources(id, 64 << 20, 0, 0, 0).unwrap();
+        for explicit in [2, 1024] {
+            let e = c
+                .update_container_resources(id, 96 << 20, 0, 0, explicit)
+                .unwrap_err();
+            assert!(e.to_string().contains("cpu controller"), "{e}");
+            assert_eq!(
+                exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
+                (64u64 << 20).to_string()
+            );
+        }
+        // ... and at launch.
+        let cid = ContainerId::new("a2").unwrap();
+        c.create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(cid),
+            pod_uid: Some(pod.clone()),
+            name: "a2".into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            cpu_shares: 2,
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .map_or_else(
+            |e| assert!(e.to_string().contains("cpu controller"), "{e}"),
+            |()| {
+                let e = c.start_container(cid).unwrap_err();
+                assert!(e.to_string().contains("cpu controller"), "{e}");
+            },
+        );
+    }
+    // Add / remove a memory limit.
+    c.update_container_resources(id, 128 << 20, 0, 0, 0)
+        .unwrap();
+    assert_eq!(
+        exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
+        (128u64 << 20).to_string()
+    );
+    c.update_container_resources(id, 0, 0, 0, 0).unwrap();
+    assert_eq!(
+        exec_out(&mut c, id, "head -n 1 /sys/fs/cgroup/memory.max"),
+        "max"
+    );
+    assert_eq!(c.container_status(id).unwrap().pid, pid);
+
+    // Read-only rootfs: the cgroup2 view stays read-only and present.
+    let ro = s.run_sh(&mut c, &pod, "b", "while :; do sleep 0.2; done", |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.readonly_rootfs = true;
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    });
+    assert_eq!(
+        exec_out(&mut c, ro, "head -n 1 /sys/fs/cgroup/memory.max"),
+        "max"
+    );
+    assert_eq!(exec_out(&mut c, ro, "cat /proc/self/cgroup"), "0::/");
+
+    assert_eq!(count_comm("rustkube-launch"), 0);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    println!("RK e2e cgroup2_view_and_live_resize ok");
+}
+
+/// Finding 20: ephemeral-container `pid_target` joins the target container's
+/// live PID namespace, and fails clearly when the target is exited or stops
+/// between create and start.
+fn ephemeral_target_pid_namespace() {
+    let mut s = stack("pidtarget", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "pt1", "pidtarget-host");
+
+    let target = s.run_sh(
+        &mut c,
+        &pod,
+        "target",
+        "trap 'exit 0' TERM; sleep 91827 & wait",
+        |sp| {
+            sp.rootfs = root.to_string_lossy().into_owned();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+
+    let probe = "echo SELF_PID=$$; \
+        for p in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < \"$p\" 2>/dev/null; echo; done | \
+        grep -q 91827 && echo TARGET_SEEN || echo TARGET_MISSING; exit 0";
+    let dbg_id = s.run_sh(&mut c, &pod, "debugger", probe, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.pid_target = Some(target);
+    });
+    let ex = wait_exit(&mut ev, dbg_id, Duration::from_secs(15));
+    assert_eq!(exit_of(&ex).code, 0, "debugger exited {ex:?}");
+    let dbg_log = c.container_status(dbg_id).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&dbg_log)
+                .is_ok_and(|t| t.contains("TARGET_SEEN") || t.contains("TARGET_MISSING"))
+        }),
+        "timed out waiting for debugger log at {dbg_log:?}"
+    );
+    let log = std::fs::read_to_string(&dbg_log).unwrap();
+    assert!(
+        log.contains("TARGET_SEEN"),
+        "debugger did not join target PID namespace: {log}"
+    );
+    assert!(
+        log.contains("SELF_PID=") && !log.contains("SELF_PID=1\n") && !log.contains("SELF_PID=1 "),
+        "debugger ran as PID 1 in its own PID namespace instead of target's: {log}"
+    );
+
+    // Target exits between create_container and start_container -> start must fail clearly.
+    let race = ContainerId::new("race").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(race),
+        pod_uid: Some(pod.clone()),
+        name: "race".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+        rootfs: root.to_string_lossy().into_owned(),
+        env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+        pid_target: Some(target),
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    c.stop_container(target, 2000).unwrap();
+    wait_exit(&mut ev, target, Duration::from_secs(10));
+    let start_err = c.start_container(race).unwrap_err().to_string();
+    assert!(
+        start_err.contains("not running") || start_err.contains("pid_target"),
+        "unexpected start_container error for exited pid_target: {start_err}"
+    );
+
+    // Creating a container targeting an already-exited container fails clearly.
+    let dead = ContainerId::new("dead").unwrap();
+    let create_err = c
+        .create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(dead),
+            pod_uid: Some(pod),
+            name: "dead".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            pid_target: Some(target),
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        create_err.contains("not running") || create_err.contains("pid_target"),
+        "unexpected create_container error for exited pid_target: {create_err}"
+    );
+    println!("RK e2e ephemeral_target_pid_namespace ok");
+}
+
+/// Highest `<tag><n>` counter in `log` (CRI-prefixed lines).
+fn max_count(log: &str, tag: &str) -> u64 {
+    log.lines()
+        .filter_map(|l| l.rsplit_once(tag).and_then(|(_, n)| n.trim().parse().ok()))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Highest `SCAN <n>` heartbeat the target watcher wrote to `log`: the
+/// number of VALID scans (every visible `/proc` entry actually read).
+fn max_scan(log: &str) -> u64 {
+    max_count(log, "SCAN ")
+}
+
+/// Exact `<tag>` result (`ok` / `errno:N`) of a seccomp probe line in `log`.
+fn probe_value<'a>(log: &'a str, tag: &str) -> Option<&'a str> {
+    log.lines()
+        .find_map(|l| l.rsplit_once(tag).map(|(_, v)| v.trim()))
+}
+
+/// Valid watcher scans that must observe the live debugger BEFORE it may
+/// exit (the debugger blocks on `/rwsub/watch-seen` until then).
+const REQUIRED_PRE_EXIT_SCANS: u64 = 3;
+
+/// Shell probe proving which seccomp decision the kernel applied to the
+/// container itself: `unshare(0)` (always permitted to an unprivileged task,
+/// denied by `RuntimeDefault`) and, on `x86_64`, the same call through the
+/// x32 ABI (`__X32_SYSCALL_BIT | nr`), both as RAW `syscall(2)`s (perl, else
+/// python3 `ctypes`) reporting the kernel's ACTUAL errno — never a guessed
+/// one. Prints `UNSHARE0=ok|errno:N` and (always on `x86_64`)
+/// `X32=ok|errno:N`, or `NO_PROBE_TOOL` when neither interpreter exists
+/// (the caller fails loudly on that).
+fn seccomp_probe_script() -> String {
+    #[cfg(target_arch = "x86_64")]
+    let (nr, x32) = (272u64, Some(0x4000_0000u64 | 272));
+    #[cfg(target_arch = "aarch64")]
+    let (nr, x32) = (97u64, None::<u64>);
+    let x32 = x32.map_or_else(|| "none".to_owned(), |v| v.to_string());
+    format!(
+        "if command -v perl >/dev/null 2>&1; then \
+           perl -e 'for my $c ([\"UNSHARE0\", $ARGV[0]], [\"X32\", $ARGV[1]]) {{ \
+             next if $c->[1] eq \"none\"; my $r = syscall($c->[1] + 0, 0); \
+             print $c->[0], \"=\", ($r == 0 ? \"ok\" : \"errno:\" . ($! + 0)), \"\\n\"; }}' {nr} {x32}; \
+         elif command -v python3 >/dev/null 2>&1; then \
+           python3 -c 'import ctypes, sys; \
+             f = ctypes.CDLL(None, use_errno=True).syscall; f.restype = ctypes.c_long; \
+             [print(n + \"=\" + (\"ok\" if f(ctypes.c_long(int(v)), ctypes.c_long(0)) == 0 \
+               else \"errno:%d\" % ctypes.get_errno())) \
+              for n, v in ((\"UNSHARE0\", sys.argv[1]), (\"X32\", sys.argv[2])) if v != \"none\"]' \
+             {nr} {x32}; \
+         else echo NO_PROBE_TOOL; fi; echo PROBE_DONE"
+    )
+}
+
+/// Blockers 1 & 4 E2E regression (positive evidence, R3 blocker 9):
+/// 1. Targeted ephemeral container startup never exposes a privileged host-view
+///    `rustkube-launch` / UID-0 setup process inside the target PID namespace —
+///    proven by a watcher whose log MUST be readable and show it started before
+///    the launch and kept completing full scans after the payload exited.
+/// 2. `SeccompProfile::RuntimeDefault` is enforced by the runtime's OWN filter:
+///    an unconfined baseline container in the same pod can `unshare(0)` (so no
+///    inherited host filter denies it), while the `RuntimeDefault` targeted
+///    ephemeral container gets `EPERM` for it (and for its x32-ABI variant), on
+///    top of `Seccomp: 2`; unsupported `Localhost` fails closed explicitly.
+#[allow(clippy::too_many_lines)]
+fn ephemeral_target_confinement_and_seccomp() {
+    let mut s = stack("ephem-confine", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "ec1", "ec-host");
+
+    // Baseline: same pod, Unconfined, unprivileged. Its verdicts show what the
+    // host (any inherited filter included) allows without the runtime filter.
+    let baseline_script = format!("{}; exit 0", seccomp_probe_script());
+    let baseline = s.run_sh(&mut c, &pod, "baseline", &baseline_script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.uid = 1000;
+        sp.gid = 1000;
+        sp.capabilities = 0;
+        sp.no_new_privs = true;
+    });
+    let ex = wait_exit(&mut ev, baseline, Duration::from_secs(15));
+    assert_eq!(exit_of(&ex).code, 0, "baseline exited {ex:?}");
+    let baseline_log_path = c.container_status(baseline).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&baseline_log_path).is_ok_and(|t| t.contains("PROBE_DONE"))
+        }),
+        "timed out waiting for baseline seccomp probe"
+    );
+    let baseline_log = std::fs::read_to_string(&baseline_log_path).unwrap();
+    assert!(
+        !baseline_log.contains("NO_PROBE_TOOL"),
+        "rootfs has neither perl nor unshare to probe seccomp: {baseline_log}"
+    );
+    assert!(
+        baseline_log.contains("UNSHARE0=ok"),
+        "unconfined baseline must be allowed unshare(0) (an inherited host filter \
+         would make the RuntimeDefault check meaningless): {baseline_log}"
+    );
+    // The baseline x32 verdict must be distinguishable from the confined
+    // `errno:1` (`ok` with x32 enabled, `errno:38` ENOSYS without it): an
+    // inherited filter already returning EPERM for x32 would let the
+    // RuntimeDefault x32 assertion pass without the runtime's own guard.
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        probe_value(&baseline_log, "X32=").is_some_and(|v| v != "errno:1"),
+        "x86_64 unconfined baseline must exercise the x32 ABI without EPERM \
+         (an inherited filter denying x32 makes the x32 check meaningless): {baseline_log}"
+    );
+
+    // Target continuously samples every visible process in its PID namespace
+    // (cmdline + Uid line), checking whether any `rustkube-launch` or UID-0
+    // foreign process ever appears during ephemeral container startup. It
+    // writes WATCH_START once and `SCAN <n>` only after a VALID scan — its
+    // own `/proc/$$/status` and every listed, still-existing `/proc/<pid>`
+    // status AND cmdline were actually read; any failed read of a live entry
+    // (only a vanished PID is a benign race) makes the scan `BLIND <n>`
+    // instead, which neither counts as a scan nor advances the handshake.
+    // Each valid scan that saw the live debugger (marker in its cmdline)
+    // bumps `SAW_DEBUGGER <n>` and publishes the count to the shared `/rwsub`
+    // tmpfs, which the debugger waits on before it may exit.
+    let watcher_script = concat!(
+        "trap 'echo WATCH_STOPPED; exit 0' TERM; ",
+        "echo WATCH_START; v=0; b=0; seen=0; ",
+        "while :; do ",
+        "  ok=1; dbg=0; ",
+        "  me=$(awk '/^Uid:/{print $2}' /proc/$$/status 2>/dev/null || true); ",
+        "  [ -n \"$me\" ] || ok=0; ",
+        "  for p in /proc/[0-9]*; do ",
+        "    [ -d \"$p\" ] || { ok=0; continue; }; ",
+        "    pid=${p#/proc/}; ",
+        "    [ \"$pid\" = \"1\" ] || [ \"$pid\" = \"$$\" ] && continue; ",
+        "    st=$(cat \"$p/status\" 2>/dev/null || true); ",
+        "    if [ -z \"$st\" ]; then [ -d \"$p\" ] && ok=0; continue; fi; ",
+        "    ppid=$(printf '%s\\n' \"$st\" | awk '/^PPid:/{print $2}'); ",
+        "    [ \"$ppid\" = \"1\" ] || [ \"$ppid\" = \"$$\" ] && continue; ",
+        "    uid=$(printf '%s\\n' \"$st\" | awk '/^Uid:/{print $2}'); ",
+        "    cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null) || { [ -d \"$p\" ] && ok=0; continue; }; ",
+        "    case \"$cmd\" in *rustkube-launch*) echo \"LEAK_LAUNCHER pid=$pid uid=$uid cmd=$cmd\" ;; esac; ",
+        "    if [ \"$uid\" = \"0\" ]; then echo \"LEAK_ROOT pid=$pid cmd=$cmd\"; fi; ",
+        "    case \"$cmd\" in *RK_DEBUGGER_MARK*) dbg=1 ;; esac; ",
+        "  done; ",
+        "  if [ \"$ok\" = 1 ]; then ",
+        "    v=$((v+1)); echo \"SCAN $v\"; ",
+        "    if [ \"$dbg\" = 1 ]; then ",
+        "      seen=$((seen+1)); echo \"SAW_DEBUGGER $seen\"; ",
+        "      echo \"$seen\" > /rwsub/.watch-seen.tmp && mv -f /rwsub/.watch-seen.tmp /rwsub/watch-seen; ",
+        "    fi; ",
+        "  else b=$((b+1)); echo \"BLIND $b\"; fi; ",
+        "  sleep 0.01; ",
+        "done"
+    );
+    let target = s.run_sh(&mut c, &pod, "target", watcher_script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    });
+    let target_log = c.container_status(target).unwrap().log_path;
+    // The watcher must be observably running BEFORE the launch window opens.
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            std::fs::read_to_string(&target_log)
+                .is_ok_and(|t| t.contains("WATCH_START") && max_scan(&t) >= 2)
+        }),
+        "target watcher never started scanning: {:?}",
+        std::fs::read_to_string(&target_log)
+    );
+    let scans_before_launch = max_scan(&std::fs::read_to_string(&target_log).unwrap());
+
+    // Launch a non-root targeted ephemeral container with dropped caps and
+    // RuntimeDefault seccomp; verify it runs confined with Seccomp: 2 AND that
+    // the runtime's own filter actually denies what the baseline was allowed.
+    // It stays alive (marker in its cmdline) until the watcher published
+    // REQUIRED_PRE_EXIT_SCANS valid scans that observed it, so the required
+    // scans provably happened BEFORE the debugger exits.
+    let probe = format!(
+        "awk '/^(Uid|Seccomp|CapEff):/{{print}}' /proc/self/status; {probe}; \
+         : RK_DEBUGGER_MARK; n=0; \
+         while [ $n -lt 750 ]; do \
+           w=$(cat /rwsub/watch-seen 2>/dev/null || true); \
+           [ \"${{w:-0}}\" -ge {need} ] && break; n=$((n+1)); sleep 0.02; \
+         done; \
+         echo \"WATCHER_SAW=$(cat /rwsub/watch-seen 2>/dev/null || echo 0)\"; exit 0",
+        probe = seccomp_probe_script(),
+        need = REQUIRED_PRE_EXIT_SCANS,
+    );
+    let dbg_id = s.run_sh(&mut c, &pod, "debugger", &probe, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.uid = 1000;
+        sp.gid = 1000;
+        sp.capabilities = 0;
+        sp.no_new_privs = true;
+        sp.pid_target = Some(target);
+        sp.seccomp_profile = rustkube_rt::api::SeccompProfile::RuntimeDefault;
+    });
+    let ex = wait_exit(&mut ev, dbg_id, Duration::from_secs(30));
+    assert_eq!(exit_of(&ex).code, 0, "debugger exited {ex:?}");
+    let dbg_log = c.container_status(dbg_id).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&dbg_log)
+                .is_ok_and(|t| t.contains("PROBE_DONE") && t.contains("WATCHER_SAW="))
+        }),
+        "timed out waiting for debugger seccomp probe"
+    );
+    let log = std::fs::read_to_string(&dbg_log).unwrap();
+    assert!(
+        log.contains("Seccomp:\t2"),
+        "expected Seccomp: 2 (filter mode) in ephemeral container: {log}"
+    );
+    assert!(
+        log.contains("Uid:\t1000\t"),
+        "expected non-root uid 1000 in ephemeral container: {log}"
+    );
+    assert_eq!(
+        probe_value(&log, "UNSHARE0="),
+        Some("errno:1"),
+        "RuntimeDefault must deny unshare(0) with EPERM (baseline allowed it): {log}"
+    );
+    // Never optional on x86_64: an omitted X32 line fails here.
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(
+        probe_value(&log, "X32="),
+        Some("errno:1"),
+        "RuntimeDefault must deny the x32-ABI unshare with EPERM: {log}"
+    );
+    let saw_before_exit = max_count(&log, "WATCHER_SAW=");
+    assert!(
+        saw_before_exit >= REQUIRED_PRE_EXIT_SCANS,
+        "debugger exited before the watcher completed {REQUIRED_PRE_EXIT_SCANS} valid \
+         scans observing it (saw {saw_before_exit}): {log}"
+    );
+
+    // The watcher must have kept completing full scans after the payload
+    // exited, i.e. it observed the whole launch window.
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            std::fs::read_to_string(&target_log)
+                .is_ok_and(|t| max_scan(&t) >= scans_before_launch + 3)
+        }),
+        "target watcher stopped scanning during the launch window"
+    );
+    c.stop_container(target, 2000).unwrap();
+    wait_exit(&mut ev, target, Duration::from_secs(10));
+    let tlog = std::fs::read_to_string(&target_log)
+        .unwrap_or_else(|e| panic!("target watcher log {target_log:?} must be readable: {e}"));
+    assert!(
+        tlog.contains("WATCH_START") && max_scan(&tlog) > scans_before_launch,
+        "target watcher log lacks positive heartbeat evidence: {tlog}"
+    );
+    assert!(
+        max_count(&tlog, "SAW_DEBUGGER ") >= REQUIRED_PRE_EXIT_SCANS,
+        "watcher never validly observed the live debugger: {tlog}"
+    );
+    assert!(
+        !tlog.contains("BLIND "),
+        "watcher had scans whose /proc reads failed (blind during launch): {tlog}"
+    );
+    assert!(
+        !tlog.contains("LEAK_LAUNCHER") && !tlog.contains("LEAK_ROOT"),
+        "target observed privileged setup process in its PID namespace: {tlog}"
+    );
+
+    // Unsupported Localhost seccomp profile must fail container creation explicitly.
+    let bad = ContainerId::new("bad-seccomp").unwrap();
+    let err = c
+        .create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(bad),
+            pod_uid: Some(pod),
+            name: "bad-seccomp".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            seccomp_profile: rustkube_rt::api::SeccompProfile::Localhost("custom.json".into()),
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::Unsupported, "{err}");
+    println!("RK e2e ephemeral_target_confinement_and_seccomp ok");
+}
+
+/// Findings 24 & 25: `hostUsers: false` sandbox runs containers and `exec`
+/// sessions inside the pod's 65536-ID user namespace with idmapped rootfs and
+/// volumes, reports real nsfs pin status, and cleans up userns pins on removal.
+fn userns_idmapped_rootfs_and_volume() {
+    use std::os::unix::fs::MetadataExt;
+    let scratch = common::private_tempdir("userns");
+    let vroot = scratch.join("pods");
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("userns", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+
+    let vol = vroot.join("u1/volumes/kubernetes.io~empty-dir/work");
+    std::fs::create_dir_all(&vol).unwrap();
+    std::fs::write(vol.join("seed.txt"), b"from-host\n").unwrap();
+
+    let pod = PodUid::new("pu1").unwrap();
+    let mapping = rustkube_rt::api::UserNsMapping {
+        host_start: 65_536,
+        length: 65_536,
+    };
+    c.create_sandbox(rustkube_rt::api::SandboxSpec {
+        pod_uid: pod.clone(),
+        name: "userns-pod".into(),
+        namespace: "default".into(),
+        hostname: "userns-host".into(),
+        share_pid: false,
+        host_network: false,
+        host_pid: false,
+        host_ipc: false,
+        user_ns: Some(mapping),
+    })
+    .unwrap();
+
+    let listed = c.list_sandboxes().unwrap();
+    let sb = listed.iter().find(|x| x.spec.pod_uid == pod).unwrap();
+    assert_eq!(sb.spec.user_ns, Some(mapping));
+    let sb_dir = s.dir.join("run/sandboxes/pu1");
+    assert!(sb_dir.join("user").exists(), "user nsfs pin missing");
+    assert!(sb_dir.join("userns.map").exists(), "userns.map missing");
+
+    let script = "echo UIDMAP=$(tr -s ' ' < /proc/self/uid_map); \
+        echo GIDMAP=$(tr -s ' ' < /proc/self/gid_map); \
+        echo SEED=$(stat -c '%u:%g' /work/seed.txt); \
+        echo ok > /work/written.txt && chown 1000:1000 /work/written.txt && \
+        echo WRITTEN=$(stat -c '%u:%g' /work/written.txt); \
+        echo READY; trap 'exit 0' TERM; sleep 60 & wait";
+    let app = s.run_sh(&mut c, &pod, "app", script, |sp| {
+        sp.rootfs = root.to_string_lossy().into_owned();
+        sp.capabilities = 1; // CAP_CHOWN inside the pod userns
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.mounts = vec![vol_mount(&vol, "", "/work", false)];
+    });
+    let app_log = c.container_status(app).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            std::fs::read_to_string(&app_log).is_ok_and(|t| t.contains("READY"))
+        }),
+        "timed out waiting for userns probe ready at {app_log:?}"
+    );
+    let log = std::fs::read_to_string(&app_log).unwrap();
+    assert!(log.contains("0 65536 65536"), "uid/gid map mismatch: {log}");
+    assert!(
+        log.contains("SEED=0:0"),
+        "seed file not idmapped to 0:0: {log}"
+    );
+    assert!(
+        log.contains("WRITTEN=1000:1000"),
+        "written file not 1000:1000 inside container: {log}"
+    );
+
+    // Host-side check: container PID runs at host UID 65536, and the file
+    // chowned to 1000:1000 inside the idmapped mount stores 1000:1000 on disk
+    // (`mapped_fsuid` translates kuid 66536 back to fs_id 1000).
+    let st = c.container_status(app).unwrap();
+    assert_eq!(st.state, ContainerState::Running);
+    let proc_status = std::fs::read_to_string(format!("/proc/{}/status", st.pid)).unwrap();
+    let uid_line = proc_status.lines().find(|l| l.starts_with("Uid:")).unwrap();
+    assert!(
+        uid_line.contains("65536"),
+        "host process not running under mapped host_start 65536: {uid_line}"
+    );
+    let written_meta = std::fs::metadata(vol.join("written.txt")).unwrap();
+    assert_eq!(
+        (written_meta.uid(), written_meta.gid()),
+        (1000, 1000),
+        "host-side on-disk ownership mismatch for idmapped volume write"
+    );
+
+    // `exec` into the userns container also joins the user namespace.
+    let mut sess = c
+        .exec(
+            app,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "cat /proc/self/uid_map".into(),
+            ],
+            false,
+        )
+        .unwrap();
+    let mut out = String::new();
+    std::fs::File::from(sess.stdio.remove(1))
+        .read_to_string(&mut out)
+        .unwrap();
+    assert_eq!(sess.wait(Duration::from_secs(5)), Some(0));
+    assert!(
+        out.split_whitespace().collect::<Vec<_>>() == ["0", "65536", "65536"],
+        "exec session uid_map mismatch: {out:?}"
+    );
+
+    c.stop_container(app, 2000).unwrap();
+    wait_exit(&mut ev, app, Duration::from_secs(10));
+    c.remove_container(app).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    assert!(
+        !sb_dir.exists(),
+        "sandbox directory with userns pin was not removed: {}",
+        sb_dir.display()
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+    println!("RK e2e userns_idmapped_rootfs_and_volume ok");
+}
+
+/// Prints the payload's `net` / `ipc` namespaces and UTS hostname, then idles.
+const NS_PROBE: &str = "echo \"probe net=$(readlink /proc/self/ns/net) \
+     ipc=$(readlink /proc/self/ns/ipc) uts=$(cat /proc/sys/kernel/hostname) end\"; \
+     while :; do sleep 0.2; done";
+
+/// The `probe ...` line a [`NS_PROBE`] container logged.
+fn probe_line(c: &mut Client, id: ContainerId) -> String {
+    Stack::wait_log(c, id, " end");
+    let path = c.container_status(id).unwrap().log_path;
+    let log = std::fs::read_to_string(path).unwrap();
+    let line = log.lines().find(|l| l.contains("probe net=")).unwrap();
+    line.split_once("probe ").unwrap().1.to_owned()
+}
+
+/// Astra R1 BLOCKER #1: rewrites the node's `net.ipv4.ip_forward` with its
+/// **current** value (a no-op on the host) and reports whether it could.
+const SYSCTL_PROBE: &str = "k=/proc/sys/net/ipv4/ip_forward; v=$(cat $k); \
+     if (echo \"$v\" > $k) 2>/dev/null; then r=rw; else r=ro; fi; \
+     echo \"sysctl=$r end\"; while :; do sleep 0.2; done";
+
+/// The `sysctl=rw|ro` verdict a [`SYSCTL_PROBE`] container logged.
+fn sysctl_verdict(c: &mut Client, id: ContainerId) -> String {
+    Stack::wait_log(c, id, " end");
+    let path = c.container_status(id).unwrap().log_path;
+    let log = std::fs::read_to_string(path).unwrap();
+    let line = log.lines().find(|l| l.contains("sysctl=")).unwrap();
+    line.split_once("sysctl=").unwrap().1.to_owned()
+}
+
+/// B4: a `hostNetwork` sandbox never creates, joins or unpins a network
+/// namespace (its containers share the host's, also after an rt restart),
+/// while ipc stays private and a regular sandbox still gets its own netns.
+fn host_network_sandbox() {
+    let mut s = stack("hostnet", &[]);
+    let mut c = s.client();
+    let host_net = std::fs::read_link("/proc/self/ns/net").unwrap();
+    let host_ipc = std::fs::read_link("/proc/self/ns/ipc").unwrap();
+    let node = rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned();
+    let want = format!(
+        "net={} ipc={} uts={node} end",
+        host_net.display(),
+        host_ipc.display()
+    );
+
+    let pod = PodUid::new("hn").unwrap();
+    c.create_sandbox(SandboxSpec {
+        pod_uid: pod.clone(),
+        name: "hn".into(),
+        namespace: "default".into(),
+        hostname: "hn-pod".into(),
+        share_pid: false,
+        host_network: true,
+        host_pid: false,
+        host_ipc: false,
+        user_ns: None,
+    })
+    .unwrap();
+    let dir = s.run_dir.join("sandboxes").join("hn");
+    assert!(
+        !dir.join("net").exists(),
+        "hostNetwork sandbox pins no netns"
+    );
+    assert!(dir.join("ipc").exists() && dir.join("uts").exists());
+    let sb = c.list_sandboxes().unwrap();
+    assert!(
+        sb.iter()
+            .any(|x| x.spec.pod_uid == pod && x.spec.host_network),
+        "host_network is journaled: {sb:?}"
+    );
+
+    let a = s.run_sh(&mut c, &pod, "hn-a", NS_PROBE, |_| {});
+    let got = probe_line(&mut c, a);
+    assert!(
+        got.starts_with(&format!("net={} ", host_net.display())),
+        "{got}"
+    );
+    assert!(got.ends_with(&format!(" uts={node} end")), "{got}");
+    assert_ne!(got, want, "ipc stays private: {got}");
+
+    // Astra R1 BLOCKER #1 + R2 Blocker #3: a default (euid 0, non-privileged)
+    // hostNetwork container — even with `capabilities.add: [ALL]` — sees the
+    // node's `/proc/sys/net` read-only; only `privileged: true` keeps it
+    // writable like upstream (kube-proxy, CNI).
+    let ro = s.run_sh(&mut c, &pod, "hn-sysctl", SYSCTL_PROBE, |_| {});
+    assert_eq!(sysctl_verdict(&mut c, ro), "ro end");
+    let ro_all = s.run_sh(&mut c, &pod, "hn-sysctl-allcaps", SYSCTL_PROBE, |sp| {
+        sp.capabilities = rustkube_rt::launch::PRIVILEGED_CAPS;
+    });
+    assert_eq!(sysctl_verdict(&mut c, ro_all), "ro end");
+    let rw = s.run_sh(&mut c, &pod, "hn-sysctl-priv", SYSCTL_PROBE, |sp| {
+        sp.privileged = true;
+        sp.capabilities = rustkube_rt::launch::PRIVILEGED_CAPS;
+    });
+    assert_eq!(sysctl_verdict(&mut c, rw), "rw end");
+
+    // Control: a regular sandbox still owns a fresh network namespace.
+    let reg = Stack::sandbox(&mut c, "hn-reg", "hn-reg");
+    let r = s.run_sh(&mut c, &reg, "hn-r", NS_PROBE, |_| {});
+    let got = probe_line(&mut c, r);
+    assert!(
+        !got.starts_with(&format!("net={} ", host_net.display())),
+        "{got}"
+    );
+    assert!(got.ends_with(" uts=hn-reg end"), "{got}");
+    assert!(s.run_dir.join("sandboxes/hn-reg/net").exists());
+
+    // Restart: `host_network` comes back from the journal.
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    let b = s.run_sh(&mut c, &pod, "hn-b", NS_PROBE, |_| {});
+    let got = probe_line(&mut c, b);
+    assert!(
+        got.starts_with(&format!("net={} ", host_net.display())),
+        "{got}"
+    );
+
+    for p in [&pod, &reg] {
+        c.stop_sandbox(p, 0).unwrap();
+        c.remove_sandbox(p).unwrap();
+    }
+    assert!(!dir.exists(), "hostNetwork sandbox dir removed");
+    assert!(!s.run_dir.join("sandboxes/hn-reg").exists());
+    assert_eq!(
+        std::fs::read_link("/proc/self/ns/net").unwrap(),
+        host_net,
+        "host netns untouched"
+    );
+}
+
+/// Reads `fd` until `needle` shows up, EOF, or `timeout`.
+fn read_until(fd: std::os::fd::OwnedFd, needle: &str, timeout: Duration) -> String {
+    let deadline = Instant::now() + timeout;
+    let mut f = std::fs::File::from(fd);
+    let mut got = Vec::new();
+    let mut buf = [0_u8; 512];
+    while Instant::now() < deadline && !String::from_utf8_lossy(&got).contains(needle) {
+        let ready = {
+            let mut p = [rustix::event::PollFd::new(&f, rustix::event::PollFlags::IN)];
+            let ts = rustix::event::Timespec {
+                tv_sec: 0,
+                tv_nsec: 200_000_000,
+            };
+            rustix::event::poll(&mut p, Some(&ts)).unwrap_or(0)
+        };
+        if ready == 0 {
+            continue;
+        }
+        match f.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got.extend_from_slice(buf.get(..n).unwrap_or_default()),
+        }
+    }
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+/// `field:` of `/proc/<pid>/status`, whitespace-normalized.
+/// The reaper's mount namespace is its own and holds exactly one mount
+/// (its empty tmpfs root): nothing of the host is reachable through
+/// `/proc/1/ns/mnt`.
+fn assert_reaper_mount_ns_is_empty(rp: i32) {
+    assert_ne!(
+        std::fs::read_link(format!("/proc/{rp}/ns/mnt")).unwrap(),
+        std::fs::read_link("/proc/self/ns/mnt").unwrap(),
+        "reaper shares the host mount namespace"
+    );
+    let mi = std::fs::read_to_string(format!("/proc/{rp}/mountinfo")).unwrap();
+    assert_eq!(mi.lines().count(), 1, "reaper mount namespace: {mi}");
+    assert!(mi.contains(" - tmpfs "), "{mi}");
+}
+
+fn status_field(pid: i32, key: &str) -> String {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .map(|v| v.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+}
+
+/// Probe of the shared-PID / hostPID cases: who the container sees.
+const PID_PROBE: &str = "echo \"SELF_PID=$$\"; \
+    echo \"PIDNS=$(readlink /proc/self/ns/pid) IPCNS=$(readlink /proc/self/ns/ipc)\"; \
+    for p in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < \"$p\" 2>/dev/null; echo; done > /rwsub/cmdlines; \
+    grep -q \"sleep $PEER_MARK\" /rwsub/cmdlines && echo PEER_SEEN || echo PEER_MISSING; \
+    tr '\\0' ' ' < /proc/1/cmdline | grep -q pidns-init && echo PID1_REAPER || echo PID1_OTHER; \
+    ls /proc/1/root/ >/dev/null 2>&1 && echo PID1_ROOT_OPEN || echo PID1_ROOT_DENIED; \
+    [ -d \"/proc/$HOST_MARK\" ] && echo HOST_PIDS_VISIBLE || echo HOST_PIDS_HIDDEN; \
+    [ -s /proc/kcore ] && echo KCORE_VISIBLE || echo KCORE_MASKED; \
+    [ -w /proc/sys/kernel/sysrq ] && echo PROC_SYS_RW || echo PROC_SYS_RO; \
+    [ -e \"/dev/shm/$SHM_MARK\" ] && echo HOST_SHM_SEEN || echo HOST_SHM_PRIVATE; \
+    grep ' /dev/shm ' /proc/self/mountinfo | grep -q 'nosuid,nodev,noexec' && echo SHM_HARDENED; \
+    sh -c 'sleep 0.2 & exit 0'; sleep 1; z=0; \
+    for st in /proc/[0-9]*/stat; do set -- $(cat \"$st\" 2>/dev/null); [ \"$3\" = Z ] && z=$((z+1)); done; \
+    echo \"ZOMBIES=$z\"; echo probe-end";
+
+/// `/dev/shm` entry the host-IPC case plants on the node.
+fn shm_mark() -> String {
+    format!("rk-e2e-shm-{}", std::process::id())
+}
+
+/// Host processes whose argv is EXACTLY `cmd` split on spaces (`argv[0]`
+/// compared by basename): `"sleep 91829"` counts the `sleep 91829` worker
+/// itself, never the `sh -c '... sleep 91829 & wait'` that forked it (Astra
+/// R2 P2-3: a whole-cmdline substring match double-counted it).
+fn host_procs_with(cmd: &str) -> usize {
+    let want: Vec<&str> = cmd.split(' ').collect();
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        })
+        .filter(|e| std::fs::read(e.path().join("cmdline")).is_ok_and(|c| argv_is(&c, &want)))
+        .count()
+}
+
+/// `true` when the NUL-separated `cmdline` is exactly `want` (`argv[0]` by
+/// basename).
+fn argv_is(cmdline: &[u8], want: &[&str]) -> bool {
+    let argv: Vec<String> = cmdline
+        .split(|&b| b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    // A trailing NUL terminates the last argument.
+    let argv = argv.strip_suffix(&[String::new()]).unwrap_or(&argv);
+    argv.len() == want.len()
+        && argv.iter().zip(want).enumerate().all(|(k, (a, w))| {
+            if k == 0 {
+                a.rsplit('/').next() == Some(*w)
+            } else {
+                a == w
+            }
+        })
+}
+
+/// [`argv_is`] self-check (this binary runs without the libtest harness:
+/// called from `shared_pid_namespace_sandbox`).
+fn argv_is_matches_exact_argv_only() {
+    let w = ["sleep", "91829"];
+    assert!(argv_is(b"sleep\091829\0", &w));
+    assert!(argv_is(b"/bin/sleep\091829\0", &w));
+    assert!(!argv_is(b"sh\0-c\0sleep 91829 & wait\0", &w));
+    assert!(!argv_is(b"sleep\0918290\0", &w));
+    assert!(!argv_is(b"sleep\091829\0x\0", &w));
+}
+
+/// Runs [`PID_PROBE`] in `pod` (rootfs, non-privileged, no capabilities;
+/// `target`: as an ephemeral `--target` container) and returns its log
+/// once complete.
+#[allow(clippy::too_many_arguments)]
+fn run_pid_probe(
+    s: &mut Stack,
+    c: &mut Client,
+    ev: &mut Client,
+    pod: &PodUid,
+    id: &str,
+    root: &Path,
+    peer_mark: &str,
+    target: Option<ContainerId>,
+) -> String {
+    let rootfs = root.to_string_lossy().into_owned();
+    let cid = s.run_sh(c, pod, id, PID_PROBE, |sp| {
+        sp.rootfs = rootfs;
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.env.push(format!("PEER_MARK={peer_mark}"));
+        sp.env.push(format!("HOST_MARK={}", std::process::id()));
+        sp.env.push(format!("SHM_MARK={}", shm_mark()));
+        sp.pid_target = target;
+    });
+    let ex = wait_exit(ev, cid, Duration::from_secs(20));
+    assert_eq!(exit_of(&ex).code, 0, "{id} exited {ex:?}");
+    let path = c.container_status(cid).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || std::fs::read_to_string(&path)
+            .is_ok_and(|t| t.contains("probe-end"))),
+        "no probe-end in {path:?}"
+    );
+    std::fs::read_to_string(&path).unwrap()
+}
+
+/// `kubectl debug --copy-to` (`--share-processes` defaults to true, i.e.
+/// `shareProcessNamespace: true`): ONE pod PID namespace whose PID 1 is the
+/// confined `pidns-init` reaper — uid/gid 65535, every capability set
+/// (bounding included) empty, `no_new_privs`, its `/proc/1/root` closed to a
+/// non-privileged container, alone in a `pids.max = 1` leaf. Two containers
+/// see each other's processes, neither is PID 1, orphans are reaped (no
+/// zombie), the mode survives an rt restart, and `StopPodSandbox` tears the
+/// reaper, the namespace and both pins down. `hostPID` with it is refused.
+#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+fn shared_pid_namespace_sandbox() {
+    argv_is_matches_exact_argv_only();
+    let mut s = stack("sharepid", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let host_pid = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    let spec = |pod: &str| SandboxSpec {
+        pod_uid: PodUid::new(pod).unwrap(),
+        name: pod.into(),
+        namespace: "default".into(),
+        hostname: format!("{pod}-host"),
+        share_pid: true,
+        host_network: false,
+        host_pid: false,
+        host_ipc: false,
+        user_ns: None,
+    };
+    // `hostPID` + `shareProcessNamespace`: refused, nothing created.
+    let e = c
+        .create_sandbox(SandboxSpec {
+            host_pid: true,
+            ..spec("sp-bad")
+        })
+        .unwrap_err();
+    assert!(e.to_string().contains("hostPID"), "{e}");
+    assert!(!s.run_dir.join("sandboxes/sp-bad").exists());
+
+    let pod = PodUid::new("sp").unwrap();
+    c.create_sandbox(spec("sp")).unwrap();
+    let dir = s.run_dir.join("sandboxes").join("sp");
+    assert!(dir.join("pid").exists(), "pod pid namespace pinned");
+    assert!(dir.join("proc/1").exists(), "pod procfs pinned");
+    let reaper_leaf = s
+        .cgroup
+        .as_ref()
+        .unwrap()
+        .join("pod-sp")
+        .join(rustkube_rt::ids::PIDNS_INIT_LEAF);
+    assert_eq!(
+        std::fs::read_to_string(reaper_leaf.join("pids.max"))
+            .unwrap()
+            .trim(),
+        "1"
+    );
+    let procs = std::fs::read_to_string(reaper_leaf.join("cgroup.procs")).unwrap();
+    let reaper: Vec<i32> = procs.lines().map(|l| l.trim().parse().unwrap()).collect();
+    assert_eq!(reaper.len(), 1, "exactly the reaper: {procs}");
+    let rp = reaper.first().copied().unwrap();
+    assert_eq!(status_field(rp, "Uid:"), "65535 65535 65535 65535");
+    assert_eq!(status_field(rp, "Gid:"), "65535 65535 65535 65535");
+    assert_eq!(status_field(rp, "Groups:"), "");
+    for cap in ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
+        assert_eq!(status_field(rp, cap), "0000000000000000", "{cap}");
+    }
+    assert_eq!(status_field(rp, "NoNewPrivs:"), "1");
+    assert!(
+        status_field(rp, "NSpid:").ends_with(" 1"),
+        "reaper is PID 1 of the pod namespace"
+    );
+    assert_reaper_mount_ns_is_empty(rp);
+    let pod_pid_ns = std::fs::read_link(format!("/proc/{rp}/ns/pid")).unwrap();
+    assert_ne!(pod_pid_ns, host_pid, "never the host PID namespace");
+
+    let rootfs = root.to_string_lossy().into_owned();
+    let a = s.run_sh(
+        &mut c,
+        &pod,
+        "sp-a",
+        "trap 'exit 0' TERM; sleep 91829 & wait",
+        |sp| {
+            sp.rootfs = rootfs.clone();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let a_pid = c.container_status(a).unwrap().pid;
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{a_pid}/ns/pid")).unwrap(),
+        pod_pid_ns,
+        "container A joined the pod PID namespace"
+    );
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "sp-b", &root, "91829", None);
+    let pidns_want = format!("PIDNS={}", pod_pid_ns.display());
+    for want in [
+        "PEER_SEEN",
+        "PID1_REAPER",
+        "PID1_ROOT_DENIED",
+        "HOST_PIDS_HIDDEN",
+        "KCORE_MASKED",
+        "PROC_SYS_RO",
+        "ZOMBIES=0",
+        pidns_want.as_str(),
+    ] {
+        assert!(log.contains(want), "missing {want}: {log}");
+    }
+    assert!(
+        !log.contains("SELF_PID=1\n"),
+        "no container is PID 1: {log}"
+    );
+
+    // Astra R1 P1-1: the entrypoint is not PID 1 here, so workers it forks
+    // (detached from the log pipes) must die with it — on a natural exit
+    // and on `StopContainer` alike — while sibling container A runs on.
+    let sh_spec = |sp: &mut rustkube_rt::api::ContainerSpec| {
+        sp.rootfs = rootfs.clone();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+    };
+    let w = s.run_sh(
+        &mut c,
+        &pod,
+        "sp-w",
+        "sleep 91833 >/dev/null 2>&1 & exit 0",
+        sh_spec,
+    );
+    let ex = wait_exit(&mut ev, w, Duration::from_secs(10));
+    assert_eq!(exit_of(&ex).code, 0, "{ex:?}");
+    assert!(
+        wait_until(Duration::from_secs(5), || host_procs_with("sleep 91833")
+            == 0),
+        "a worker outlived its (non-PID-1) entrypoint's exit"
+    );
+    let t = s.run_sh(
+        &mut c,
+        &pod,
+        "sp-t",
+        "trap 'exit 0' TERM; sleep 91834 >/dev/null 2>&1 & sleep 91835 & wait",
+        sh_spec,
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || host_procs_with("sleep 91834")
+            == 1),
+        "worker started"
+    );
+    c.stop_container(t, 30_000).unwrap();
+    // Astra R2 P1-7: `StopContainer` answers only once the container's own
+    // leaf is provably empty — no worker may be left at that point.
+    assert_eq!(
+        (
+            host_procs_with("sleep 91834"),
+            host_procs_with("sleep 91835")
+        ),
+        (0, 0),
+        "workers outlived StopContainer of their (non-PID-1) entrypoint"
+    );
+    let ex = wait_exit(&mut ev, t, Duration::from_secs(10));
+    assert_eq!(exit_of(&ex).code, 0, "entrypoint honoured SIGTERM: {ex:?}");
+    assert!(
+        wait_until(Duration::from_secs(10), || !leaf(&s, "sp", "sp-t").exists()),
+        "stopped container's leaf emptied and removed"
+    );
+    assert_eq!(
+        c.container_status(a).unwrap().state,
+        ContainerState::Running
+    );
+    assert_eq!(host_procs_with("sleep 91829"), 1, "sibling untouched");
+
+    // Astra R1 P2-8: the sandbox's POD mode wins over `--target` — an
+    // ephemeral container targeting an EXITED container still starts, in
+    // the pod PID namespace (no live target needed, no target procfs).
+    let log = run_pid_probe(
+        &mut s,
+        &mut c,
+        &mut ev,
+        &pod,
+        "sp-e",
+        &root,
+        "91829",
+        Some(w),
+    );
+    assert!(
+        log.contains(&pidns_want) && log.contains("PID1_REAPER"),
+        "{log}"
+    );
+
+    // Astra R1 P1-2: a shared-PID sandbox whose reaper died is NotReady.
+    let dead = PodUid::new("sp-dead").unwrap();
+    c.create_sandbox(spec("sp-dead")).unwrap();
+    let dead_leaf = s
+        .cgroup
+        .as_ref()
+        .unwrap()
+        .join("pod-sp-dead")
+        .join(rustkube_rt::ids::PIDNS_INIT_LEAF);
+    let dead_rp: i32 = std::fs::read_to_string(dead_leaf.join("cgroup.procs"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let ready = |c: &mut Client| {
+        c.list_sandboxes()
+            .unwrap()
+            .iter()
+            .find(|x| x.spec.pod_uid == dead)
+            .map(|x| x.state)
+    };
+    assert_eq!(ready(&mut c), Some(rustkube_rt::api::SandboxState::Ready));
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(dead_rp).unwrap(),
+        rustix::process::Signal::KILL,
+    )
+    .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || ready(&mut c)
+            == Some(rustkube_rt::api::SandboxState::NotReady)),
+        "dead shared-PID sandbox still reported Ready"
+    );
+    c.stop_sandbox(&dead, 0).unwrap();
+    c.remove_sandbox(&dead).unwrap();
+    assert!(!dead_leaf.exists());
+
+    // Restart: `share_pid` comes back from the journal.
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "sp-c", &root, "91829", None);
+    assert!(
+        log.contains("PEER_SEEN") && log.contains("PID1_REAPER"),
+        "{log}"
+    );
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    // Astra R1 P1-3: the stop answered only once the reaper leaf is gone;
+    // a retried stop re-verifies it (idempotent, still success).
+    assert!(
+        !reaper_leaf.exists(),
+        "reaper leaf removed by StopPodSandbox"
+    );
+    c.stop_sandbox(&pod, 0).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || !Path::new(&format!(
+            "/proc/{rp}"
+        ))
+        .exists()),
+        "reaper {rp} survived StopPodSandbox"
+    );
+    assert!(!dir.join("pid").exists() && !dir.join("proc").exists());
+    c.remove_sandbox(&pod).unwrap();
+    assert!(!dir.exists(), "shared-pid sandbox dir removed");
+    assert!(
+        wait_until(Duration::from_secs(10), || !reaper_leaf.exists()),
+        "reaper leaf removed"
+    );
+    println!("RK e2e shared_pid_namespace_sandbox ok");
+}
+
+/// `kubectl debug node/<name>` (`hostPID` + `hostIPC` + `hostNetwork`): the
+/// containers stay in the host PID / IPC / network namespaces (no `pid` /
+/// `ipc` / `net` pin), see host PIDs, yet a non-privileged one keeps the
+/// default `/proc` masks (`kcore`) and a read-only `/proc/sys`; a regular
+/// sandbox keeps isolated namespaces; the mode survives an rt restart; and
+/// `hostPID` / `hostIPC` with a pod user namespace are refused.
+#[allow(clippy::too_many_lines)]
+fn host_pid_and_ipc_sandbox() {
+    let mut s = stack("hostpid", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let host_pid = std::fs::read_link("/proc/self/ns/pid").unwrap();
+    let host_ipc = std::fs::read_link("/proc/self/ns/ipc").unwrap();
+    let spec = |pod: &str, host: bool| SandboxSpec {
+        pod_uid: PodUid::new(pod).unwrap(),
+        name: pod.into(),
+        namespace: "default".into(),
+        hostname: format!("{pod}-host"),
+        share_pid: false,
+        host_network: host,
+        host_pid: host,
+        host_ipc: host,
+        user_ns: None,
+    };
+    for (hp, hi) in [(true, false), (false, true)] {
+        let e = c
+            .create_sandbox(SandboxSpec {
+                host_network: false,
+                host_pid: hp,
+                host_ipc: hi,
+                user_ns: Some(rustkube_rt::api::UserNsMapping {
+                    host_start: 65_536,
+                    length: 65_536,
+                }),
+                ..spec("hp-bad", false)
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("user namespace"), "{e}");
+    }
+
+    let pod = PodUid::new("hp").unwrap();
+    c.create_sandbox(spec("hp", true)).unwrap();
+    let dir = s.run_dir.join("sandboxes").join("hp");
+    for pin in ["net", "ipc", "pid", "proc"] {
+        assert!(
+            !dir.join(pin).exists(),
+            "host-namespace sandbox pinned {pin}"
+        );
+    }
+    assert!(dir.join("uts").exists());
+    let sb = c.list_sandboxes().unwrap();
+    assert!(
+        sb.iter()
+            .any(|x| x.spec.pod_uid == pod && x.spec.host_pid && x.spec.host_ipc),
+        "host_pid / host_ipc journaled: {sb:?}"
+    );
+    let want_ns = format!("PIDNS={} IPCNS={}", host_pid.display(), host_ipc.display());
+    // Astra R1 P2-7: under hostIPC `/dev/shm` is the node's (POSIX shm is
+    // shared like SysV IPC), still `nosuid,nodev,noexec`.
+    let host_shm = Path::new("/dev/shm").join(shm_mark());
+    std::fs::write(&host_shm, b"node").unwrap();
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "hp-a", &root, "none", None);
+    for want in [
+        want_ns.as_str(),
+        "HOST_PIDS_VISIBLE",
+        "PID1_OTHER",
+        "KCORE_MASKED",
+        "PROC_SYS_RO",
+        "HOST_SHM_SEEN",
+        "SHM_HARDENED",
+    ] {
+        assert!(log.contains(want), "missing {want}: {log}");
+    }
+    assert!(!log.contains("SELF_PID=1\n"), "{log}");
+
+    // Astra R1 P1-1: a hostPID entrypoint is not PID 1 either — its
+    // detached worker dies with it.
+    let rootfs = root.to_string_lossy().into_owned();
+    let w = s.run_sh(
+        &mut c,
+        &pod,
+        "hp-w",
+        "sleep 91837 >/dev/null 2>&1 & exit 0",
+        |sp| {
+            sp.rootfs = rootfs.clone();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let ex = wait_exit(&mut ev, w, Duration::from_secs(10));
+    assert_eq!(exit_of(&ex).code, 0, "{ex:?}");
+    assert!(
+        wait_until(Duration::from_secs(5), || host_procs_with("sleep 91837")
+            == 0),
+        "a hostPID worker outlived its entrypoint's exit"
+    );
+    // Astra R1 P2-8: NODE mode wins over `--target` (an exited target).
+    let log = run_pid_probe(
+        &mut s,
+        &mut c,
+        &mut ev,
+        &pod,
+        "hp-e",
+        &root,
+        "none",
+        Some(w),
+    );
+    assert!(
+        log.contains(&want_ns) && log.contains("HOST_PIDS_VISIBLE"),
+        "{log}"
+    );
+
+    // Control: a regular sandbox keeps its own pid / ipc namespaces.
+    let reg = PodUid::new("hp-reg").unwrap();
+    c.create_sandbox(spec("hp-reg", false)).unwrap();
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &reg, "hp-r", &root, "none", None);
+    assert!(
+        !log.contains(&format!("PIDNS={} ", host_pid.display())),
+        "{log}"
+    );
+    assert!(
+        !log.contains(&format!("IPCNS={}", host_ipc.display())),
+        "{log}"
+    );
+    assert!(log.contains("HOST_PIDS_HIDDEN"), "{log}");
+    assert!(
+        log.contains("HOST_SHM_PRIVATE") && log.contains("SHM_HARDENED"),
+        "{log}"
+    );
+
+    // Restart: `host_pid` / `host_ipc` come back from the journal.
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "hp-b", &root, "none", None);
+    assert!(log.contains(&want_ns), "{log}");
+
+    for p in [&pod, &reg] {
+        c.stop_sandbox(p, 0).unwrap();
+        c.remove_sandbox(p).unwrap();
+    }
+    assert!(!dir.exists());
+    assert_eq!(std::fs::read_link("/proc/self/ns/ipc").unwrap(), host_ipc);
+    assert!(host_shm.exists(), "the node's /dev/shm entry survives");
+    std::fs::remove_file(&host_shm).unwrap();
+    println!("RK e2e host_pid_and_ipc_sandbox ok");
+}
+
+/// Astra R1 P1-4 (`hostUsers: false` + `shareProcessNamespace`): the pod
+/// PID namespace is created inside — and owned by (`NS_GET_USERNS`) — the
+/// pod's user namespace pinned at `<sandbox>/user`, never the host's; its
+/// reaper runs as the pod's mapped 65535 (host `host_start + 65535`) with no
+/// capabilities, and user-namespaced containers share it with each other.
+fn userns_shared_pid_namespace() {
+    use std::os::unix::fs::MetadataExt;
+    let mut s = stack("usernspid", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let mapping = rustkube_rt::api::UserNsMapping {
+        host_start: 131_072,
+        length: 65_536,
+    };
+    let pod = PodUid::new("usp").unwrap();
+    c.create_sandbox(SandboxSpec {
+        pod_uid: pod.clone(),
+        name: "usp".into(),
+        namespace: "default".into(),
+        hostname: "usp-host".into(),
+        share_pid: true,
+        host_network: false,
+        host_pid: false,
+        host_ipc: false,
+        user_ns: Some(mapping),
+    })
+    .unwrap();
+    let dir = s.run_dir.join("sandboxes").join("usp");
+    let reaper_leaf = s
+        .cgroup
+        .as_ref()
+        .unwrap()
+        .join("pod-usp")
+        .join(rustkube_rt::ids::PIDNS_INIT_LEAF);
+    let rp: i32 = std::fs::read_to_string(reaper_leaf.join("cgroup.procs"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let id = format!("{0} {0} {0} {0}", 131_072 + 65_535);
+    assert_eq!(status_field(rp, "Uid:"), id);
+    assert_eq!(status_field(rp, "Gid:"), id);
+    for cap in ["CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
+        assert_eq!(status_field(rp, cap), "0000000000000000", "{cap}");
+    }
+    assert!(status_field(rp, "NSpid:").ends_with(" 1"));
+    assert_reaper_mount_ns_is_empty(rp);
+    let pid_ns = std::fs::File::open(format!("/proc/{rp}/ns/pid")).unwrap();
+    let owner = rustkube_rt::sys::ns_get_userns(&pid_ns).unwrap();
+    let owner = rustix::fs::fstat(&owner).unwrap();
+    let pin = std::fs::metadata(dir.join("user")).unwrap();
+    assert_eq!(
+        (owner.st_dev, owner.st_ino),
+        (pin.dev(), pin.ino()),
+        "the pod PID namespace is owned by the pod user namespace"
+    );
+    let host_user = std::fs::metadata("/proc/self/ns/user").unwrap();
+    assert_ne!(
+        owner.st_ino,
+        host_user.ino(),
+        "never the host user namespace"
+    );
+
+    let rootfs = root.to_string_lossy().into_owned();
+    let a = s.run_sh(
+        &mut c,
+        &pod,
+        "usp-a",
+        "trap 'exit 0' TERM; sleep 91836 & wait",
+        |sp| {
+            sp.rootfs = rootfs.clone();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let a_pid = c.container_status(a).unwrap().pid;
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{a_pid}/ns/pid")).unwrap(),
+        std::fs::read_link(format!("/proc/{rp}/ns/pid")).unwrap(),
+        "user-namespaced container joined the pod PID namespace"
+    );
+    let log = run_pid_probe(&mut s, &mut c, &mut ev, &pod, "usp-b", &root, "91836", None);
+    for want in ["PEER_SEEN", "PID1_REAPER", "PID1_ROOT_DENIED", "ZOMBIES=0"] {
+        assert!(log.contains(want), "missing {want}: {log}");
+    }
+    c.stop_sandbox(&pod, 0).unwrap();
+    assert!(!reaper_leaf.exists());
+    c.remove_sandbox(&pod).unwrap();
+    assert!(!dir.exists());
+    println!("RK e2e userns_shared_pid_namespace ok");
+}
+
+/// Bug 3 (`kubectl debug -it --target=app`: exit 129 with empty attach
+/// output AND empty logs): a `tty` + `stdin` ephemeral container joining a
+/// target's PID namespace owns its terminal session — interactive input
+/// reaches it through attach, its output reaches both the attach stream and
+/// the CRI log, and it exits with its own code (never `SIGHUP`ed when the
+/// host-PID-namespace `init` exits after the commit).
+fn ephemeral_target_tty_attach_and_logs() {
+    let mut s = stack("pidtty", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let root = make_rootfs(&s.dir);
+    let rootfs = root.to_string_lossy().into_owned();
+    let pod = Stack::sandbox(&mut c, "ptt", "ptt-host");
+    let target = s.run_sh(
+        &mut c,
+        &pod,
+        "app",
+        "trap 'exit 0' TERM; sleep 91830 & wait",
+        |sp| {
+            sp.rootfs = rootfs.clone();
+            sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        },
+    );
+    let script = "[ -t 0 ] && [ -t 1 ] && echo IS_TTY; \
+        echo \"SID_OK=$( [ \"$(cut -d' ' -f6 /proc/$$/stat)\" = \"$$\" ] && echo 1 || echo 0)\"; \
+        read line; echo \"GOT=$line\"; \
+        for p in /proc/[0-9]*/cmdline; do tr '\\0' ' ' < \"$p\" 2>/dev/null; echo; done | \
+        grep -q 91830 && echo TARGET_PIDNS_OK; exit 7";
+    let dbg = s.run_sh(&mut c, &pod, "dbg1", script, |sp| {
+        sp.rootfs = rootfs.clone();
+        sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
+        sp.tty = true;
+        sp.stdin = true;
+        sp.pid_target = Some(target);
+    });
+    // Pre-fix the payload was SIGHUPed (exit 129) before printing anything.
+    Stack::wait_log(&mut c, dbg, "SID_OK=");
+    let at = c.attach_streams(dbg, true).unwrap();
+    let stdin = at
+        .stdin
+        .expect("tty + stdin: attach stdin is the pty master");
+    rustix::io::write(&stdin, b"hello-from-attach\n").unwrap();
+    let out = read_until(at.stdout, "TARGET_PIDNS_OK", Duration::from_secs(15));
+    let ex = wait_exit(&mut ev, dbg, Duration::from_secs(15));
+    assert_eq!(
+        (exit_of(&ex).code, exit_of(&ex).signal),
+        (7, 0),
+        "ephemeral tty payload was signalled (SIGHUP = 129): {ex:?}\nattach: {out:?}"
+    );
+    for want in ["GOT=hello-from-attach", "TARGET_PIDNS_OK"] {
+        assert!(out.contains(want), "attach output missing {want}: {out:?}");
+    }
+    let path = c.container_status(dbg).unwrap().log_path;
+    assert!(
+        wait_until(Duration::from_secs(5), || std::fs::read_to_string(&path)
+            .is_ok_and(|t| t.contains("TARGET_PIDNS_OK"))),
+        "CRI log of the ephemeral container is empty/incomplete: {:?}",
+        std::fs::read_to_string(&path)
+    );
+    let log = std::fs::read_to_string(&path).unwrap();
+    for want in ["IS_TTY", "SID_OK=1", "GOT=hello-from-attach"] {
+        assert!(log.contains(want), "CRI log missing {want}: {log}");
+    }
+    println!("RK e2e ephemeral_target_tty_attach_and_logs ok");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -1273,6 +3787,16 @@ fn main() -> ExitCode {
         ("ec2_exit_codes_oom_cleanup", ec2_exit_codes_oom_cleanup),
         ("ec2_rootfs_identity_exec", ec2_rootfs_identity_exec),
         ("volume_bind_mounts", volume_bind_mounts),
+        ("volume_mount_propagation", volume_mount_propagation),
+        ("privileged_host_dev_volume", privileged_host_dev_volume),
+        (
+            "host_path_passed_fd_confinement_symlink_and_mountinfo",
+            host_path_passed_fd_confinement_symlink_and_mountinfo,
+        ),
+        (
+            "systemd_logs_passed_fd_attach_failure_aborts_before_payload",
+            systemd_logs_passed_fd_attach_failure_aborts_before_payload,
+        ),
         ("ec1_crash_recovery", ec1_crash_recovery),
         ("ec3_journal_replay", ec3_journal_replay),
         ("cri_rotation", cri_rotation),
@@ -1284,6 +3808,28 @@ fn main() -> ExitCode {
         (
             "orphan_pod_cgroup_and_legacy_leaf",
             orphan_pod_cgroup_and_legacy_leaf,
+        ),
+        ("resize_in_place", resize_in_place),
+        ("cgroup2_view_and_live_resize", cgroup2_view_and_live_resize),
+        (
+            "ephemeral_target_pid_namespace",
+            ephemeral_target_pid_namespace,
+        ),
+        (
+            "ephemeral_target_confinement_and_seccomp",
+            ephemeral_target_confinement_and_seccomp,
+        ),
+        (
+            "userns_idmapped_rootfs_and_volume",
+            userns_idmapped_rootfs_and_volume,
+        ),
+        ("host_network_sandbox", host_network_sandbox),
+        ("shared_pid_namespace_sandbox", shared_pid_namespace_sandbox),
+        ("host_pid_and_ipc_sandbox", host_pid_and_ipc_sandbox),
+        ("userns_shared_pid_namespace", userns_shared_pid_namespace),
+        (
+            "ephemeral_target_tty_attach_and_logs",
+            ephemeral_target_tty_attach_and_logs,
         ),
     ])
 }

@@ -13,12 +13,13 @@
 //!   named like a checkpoint can never block a read.
 //! * [`ParentLock`] / [`DataDirLock`] / [`TargetLock`]: non-blocking exclusive
 //!   `flock(2)`s, always taken in one global order — the data dir's **parent**, the data
-//!   dir inode, its `rk-wal` directory (the lock `rk-wal`'s `LinuxDirectStore::open`
+//!   dir inode, its `store/wal` directory (the lock `rk-wal`'s `LinuxDirectStore::open`
 //!   takes). `restore` holds every target's parent lock across all of its swaps;
 //!   [`crate::open_restored_single_voter`] and a cold save hold parent + data-dir lock,
 //!   re-verify `stat(path) == fstat(fd)` under them and then open the store **through
-//!   descriptors** (`rk-wal` / `rk-checkpoints` `openat`ed relative to the locked fd), so
-//!   neither an exchange nor a re-pointed ancestor symlink can redirect an open.
+//!   descriptors** (`store/` → `wal` / `checkpoints` `openat`ed component-wise `O_NOFOLLOW`
+//!   relative to the locked fd), so neither an exchange nor a re-pointed ancestor symlink
+//!   can redirect an open.
 //! * [`rename_in`]: Linux `renameat2` (plain, `RENAME_EXCHANGE`, `RENAME_NOREPLACE`)
 //!   inside one pinned parent fd — the same fd that is `fsync`ed afterwards — so a forced
 //!   restore never has a window in which the data dir path is missing and re-pointing a
@@ -41,7 +42,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 
 use crate::error::{ErrorKind, Result, err, io_err};
-use crate::save::WAL_SUBDIR;
+use crate::save::{HA_SUBDIR, LEGACY_WAL_SUBDIR, STORE_SUBDIR, WAL_DIR_NAME, WAL_SUBDIR};
 
 static NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -568,21 +569,32 @@ impl SourceDir {
     /// missing or not a directory.
     pub(crate) fn subdir(&self, name: &str, what: &str) -> Result<OwnedFd> {
         let p = self.path.join(name);
-        match open_subdir_at(self.fd.as_fd(), name) {
-            Ok(fd) => Ok(fd),
-            Err(Errno::NOENT) => Err(err(
-                ErrorKind::Refused,
-                format!(
-                    "`{}` is missing: not an rk-raft-store data dir ({what})",
-                    p.display()
-                ),
-            )),
-            Err(Errno::NOTDIR | Errno::LOOP) => Err(err(
-                ErrorKind::Refused,
-                format!("`{}` is not a directory ({what})", p.display()),
-            )),
-            Err(e) => Err(io_err("open", &p, e.into())),
-        }
+        open_subdir_checked(self.fd.as_fd(), name, &p, what)
+    }
+}
+
+/// Opens sub-directory `name` relative to `dir` (`O_DIRECTORY | O_NOFOLLOW`):
+/// [`ErrorKind::Refused`] when it is missing, a symlink or not a directory.
+pub(crate) fn open_subdir_checked(
+    dir: BorrowedFd<'_>,
+    name: &str,
+    display: &Path,
+    what: &str,
+) -> Result<OwnedFd> {
+    match open_subdir_at(dir, name) {
+        Ok(fd) => Ok(fd),
+        Err(Errno::NOENT) => Err(err(
+            ErrorKind::Refused,
+            format!(
+                "`{}` is missing: not an rk-raft-store data dir ({what})",
+                display.display()
+            ),
+        )),
+        Err(Errno::NOTDIR | Errno::LOOP) => Err(err(
+            ErrorKind::Refused,
+            format!("`{}` is not a directory ({what})", display.display()),
+        )),
+        Err(e) => Err(io_err("open", display, e.into())),
     }
 }
 
@@ -888,25 +900,19 @@ fn try_flock(fd: &OwnedFd) -> rustix::io::Result<bool> {
 #[cold]
 #[inline(never)]
 fn busy_data_dir(dir: &Path) -> crate::Error {
-    err(
-        ErrorKind::Refused,
-        format!(
-            "`{}` is locked by a concurrent restore or a starting store: retry once it finished",
-            dir.display()
-        ),
-    )
+    crate::error::lock_busy(format!(
+        "`{}` is locked by a concurrent restore or a starting store: retry once it finished",
+        dir.display()
+    ))
 }
 
 #[cold]
 #[inline(never)]
 fn busy_parent(dir: &Path) -> crate::Error {
-    err(
-        ErrorKind::Refused,
-        format!(
-            "`{}` is locked by a concurrent restore, cold save or starting store operating in that directory: retry once it finished",
-            dir.display()
-        ),
-    )
+    crate::error::lock_busy(format!(
+        "`{}` is locked by a concurrent restore, cold save or starting store operating in that directory: retry once it finished",
+        dir.display()
+    ))
 }
 
 #[cold]
@@ -1017,9 +1023,10 @@ impl DataDirLock {
         Ok(lock)
     }
 
-    /// [`ErrorKind::Refused`] unless `dir`, its `..` and (when present) `dir/rk-wal` still
-    /// name the pinned directories — checked under the held locks when they are taken
-    /// (Astra 6.2 R3 P1-3); everything after that is descriptor-relative.
+    /// [`ErrorKind::Refused`] unless `dir`, its `..` and (when present) `dir/store`,
+    /// `dir/store/wal` and the `rk-etcd-shim` layout's `dir/rk-wal` still name the pinned
+    /// directories — checked under the held locks when they are taken (Astra 6.2 R3
+    /// P1-3); everything after that is descriptor-relative.
     pub(crate) fn verify_pinned(&self, dir: &Path) -> Result<()> {
         if path_id(dir)? != Some(self.id) {
             return Err(replaced(dir));
@@ -1030,46 +1037,218 @@ impl DataDirLock {
                 return Err(replaced(dir));
             }
         }
-        let wal_path = dir.join(WAL_SUBDIR);
-        match open_subdir_at(self.fd.as_fd(), WAL_SUBDIR) {
-            Ok(wal) => {
-                if path_id(&wal_path)? != Some(fd_id(wal.as_fd(), &wal_path)?) {
-                    return Err(replaced(dir));
-                }
-            }
-            Err(Errno::NOENT) => {}
-            Err(e) => return Err(io_err("open WAL directory", &wal_path, e.into())),
+        let store_path = dir.join(STORE_SUBDIR);
+        if let Some(store) = pinned_leaf(self.fd.as_fd(), STORE_SUBDIR, &store_path, dir)? {
+            pinned_leaf(store.as_fd(), WAL_DIR_NAME, &dir.join(WAL_SUBDIR), dir)?;
         }
+        let shim_wal = dir.join(LEGACY_WAL_SUBDIR);
+        pinned_leaf(self.fd.as_fd(), LEGACY_WAL_SUBDIR, &shim_wal, dir)?;
         Ok(())
     }
 
-    /// Creates `rk-wal` (`0700`, `fsync`ed with its parent) when it is missing.
+    /// Creates `store/` and `store/wal/` (`0700`, `fsync`ed with their parents) when missing.
     pub(crate) fn ensure_wal_dir(&self, dir: &Path) -> Result<()> {
-        let wal = dir.join(WAL_SUBDIR);
-        match rustix::fs::mkdirat(&self.fd, WAL_SUBDIR, Mode::from_raw_mode(0o700)) {
-            Ok(()) => {}
-            Err(Errno::EXIST) => return Ok(()),
-            Err(e) => return Err(io_err("create directory", &wal, e.into())),
+        let store_path = dir.join(STORE_SUBDIR);
+        let mut created_store = false;
+        match rustix::fs::mkdirat(&self.fd, STORE_SUBDIR, Mode::from_raw_mode(0o700)) {
+            Ok(()) => created_store = true,
+            Err(Errno::EXIST) => {}
+            Err(e) => return Err(io_err("create directory", &store_path, e.into())),
         }
-        let fd = open_subdir_at(self.fd.as_fd(), WAL_SUBDIR)
-            .map_err(|e| io_err("open directory", &wal, e.into()))?;
-        sync_fd(fd.as_fd(), &wal)?;
-        sync_fd(self.fd.as_fd(), dir)
+        let store_fd = open_subdir_at(self.fd.as_fd(), STORE_SUBDIR)
+            .map_err(|e| io_err("open directory", &store_path, e.into()))?;
+        let wal_path = dir.join(WAL_SUBDIR);
+        let mut created_wal = false;
+        match rustix::fs::mkdirat(&store_fd, WAL_DIR_NAME, Mode::from_raw_mode(0o700)) {
+            Ok(()) => created_wal = true,
+            Err(Errno::EXIST) => {}
+            Err(e) => return Err(io_err("create directory", &wal_path, e.into())),
+        }
+        if created_wal {
+            let wal_fd = open_subdir_at(store_fd.as_fd(), WAL_DIR_NAME)
+                .map_err(|e| io_err("open directory", &wal_path, e.into()))?;
+            sync_fd(wal_fd.as_fd(), &wal_path)?;
+        }
+        if created_wal || created_store {
+            sync_fd(store_fd.as_fd(), &store_path)?;
+        }
+        if created_store {
+            sync_fd(self.fd.as_fd(), dir)?;
+        }
+        Ok(())
     }
+}
+
+/// The parent and data-dir `flock`s of several pinned data dirs at once (the HA cold
+/// save of every voter), in the global lock order: each **distinct** parent once (voters
+/// are usually siblings, and a second `flock` of one directory through another
+/// descriptor would refuse), then every data dir, re-verified under the locks exactly
+/// like [`DataDirLock::lock_pinned`] (path still names the pinned directory, `..` still
+/// the locked parent). One directory given twice is [`ErrorKind::Refused`]. Field order
+/// is drop order: the data-dir locks go before their parents'.
+#[derive(Debug)]
+pub(crate) struct DataDirLocks {
+    _dirs: Vec<DataDirLock>,
+    _parents: Vec<ParentLock>,
+}
+
+impl DataDirLocks {
+    pub(crate) fn lock_pinned(pinned: Vec<(OwnedFd, PathBuf)>) -> Result<Self> {
+        let mut parents: Vec<ParentLock> = Vec::new();
+        let mut planned: Vec<(OwnedFd, PathBuf, FileId, Option<FileId>)> =
+            Vec::with_capacity(pinned.len());
+        for (fd, dir) in pinned {
+            let id = fd_id(fd.as_fd(), &dir)?;
+            if planned.iter().any(|(_, _, other, _)| *other == id) {
+                return Err(err(
+                    ErrorKind::Refused,
+                    format!("`{}` is given twice", dir.display()),
+                ));
+            }
+            let parent_path = parent_of(&dir);
+            let pfd = open_dir_at(fd.as_fd(), "..", &parent_path)?;
+            let pid = fd_id(pfd.as_fd(), &parent_path)?;
+            let parent = if pid == id {
+                None
+            } else {
+                if !parents.iter().any(|p| p.id == pid) {
+                    parents.push(ParentLock::lock(pfd, &parent_path)?);
+                }
+                Some(pid)
+            };
+            planned.push((fd, dir, id, parent));
+        }
+        let mut dirs = Vec::with_capacity(planned.len());
+        for (fd, dir, id, parent) in planned {
+            if !try_flock(&fd).map_err(|e| io_err("lock data dir", &dir, e.into()))? {
+                return Err(busy_data_dir(&dir));
+            }
+            let lock = DataDirLock {
+                fd,
+                id,
+                _parent: None,
+            };
+            lock.verify_pinned(&dir)?;
+            if let Some(pid) = parent {
+                let parent_path = parent_of(&dir);
+                let now = open_dir_at(lock.fd.as_fd(), "..", &parent_path)?;
+                if fd_id(now.as_fd(), &parent_path)? != pid {
+                    return Err(replaced(&dir));
+                }
+            }
+            dirs.push(lock);
+        }
+        Ok(DataDirLocks {
+            _dirs: dirs,
+            _parents: parents,
+        })
+    }
+}
+
+/// Opens directory `name` below `parent` (`O_NOFOLLOW`), creating it (`0700`) first when
+/// missing: `(None, _)` when it is a symlink or not a directory; `.1` = created here.
+fn open_or_create_dir(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    path: &Path,
+) -> Result<(Option<OwnedFd>, bool)> {
+    let mut created = false;
+    loop {
+        match open_subdir_at(parent, name) {
+            Ok(fd) => return Ok((Some(fd), created)),
+            Err(Errno::NOENT) => {
+                match rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => created = true,
+                    Err(Errno::EXIST) => {}
+                    Err(e) => return Err(io_err("create directory", path, e.into())),
+                }
+            }
+            Err(Errno::NOTDIR | Errno::LOOP) => return Ok((None, created)),
+            Err(e) => return Err(io_err("open directory", path, e.into())),
+        }
+    }
+}
+
+/// `flock`s the target's `store/wal` (`wal`, when it is a directory), then opens and
+/// `flock`s the existing HA voter WAL (`ha/wal`) and `rk-etcd-shim` WAL (`rk-wal`) of the
+/// locked target `dir`, creating neither: [`ErrorKind::Refused`] (`running_store`) when
+/// a running store / voter / shim holds one.
+fn lock_wals(
+    wal: Option<(&OwnedFd, &Path)>,
+    dir: BorrowedFd<'_>,
+    target: &Path,
+) -> Result<(Option<OwnedFd>, Option<OwnedFd>)> {
+    if let Some((fd, path)) = wal {
+        if !try_flock(fd).map_err(|e| io_err("lock WAL directory", path, e.into()))? {
+            return Err(running_store(path));
+        }
+    }
+    let ha_path = target.join(HA_SUBDIR);
+    let ha_wal_path = ha_path.join(WAL_DIR_NAME);
+    let ha_wal = match open_subdir_at(dir, HA_SUBDIR) {
+        Ok(ha_fd) => existing_dir_at(ha_fd.as_fd(), WAL_DIR_NAME, &ha_wal_path)?,
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+        Err(e) => return Err(io_err("open HA store directory", &ha_path, e.into())),
+    };
+    let shim_wal_path = target.join(LEGACY_WAL_SUBDIR);
+    let shim_wal = existing_dir_at(dir, LEGACY_WAL_SUBDIR, &shim_wal_path)?;
+    for (fd, path) in [(&ha_wal, &ha_wal_path), (&shim_wal, &shim_wal_path)] {
+        let Some(fd) = fd else { continue };
+        if !try_flock(fd).map_err(|e| io_err("lock WAL directory", path, e.into()))? {
+            return Err(running_store(path));
+        }
+    }
+    Ok((ha_wal, shim_wal))
+}
+
+/// Opens the existing directory `name` below `parent` (`O_NOFOLLOW`): `Ok(None)` when it
+/// is absent, a symlink or not a directory (nothing can lock it as a WAL then).
+fn existing_dir_at(parent: BorrowedFd<'_>, name: &str, path: &Path) -> Result<Option<OwnedFd>> {
+    match open_subdir_at(parent, name) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
+        Err(e) => Err(io_err("open WAL directory", path, e.into())),
+    }
+}
+
+/// Opens directory `name` below the pinned `parent` (`O_NOFOLLOW`; `Ok(None)` when
+/// absent) and checks that `path` — the caller-given path of that very entry — still
+/// resolves to it: [`ErrorKind::Refused`] (data dir `data_dir` replaced) otherwise.
+fn pinned_leaf(
+    parent: BorrowedFd<'_>,
+    name: &str,
+    path: &Path,
+    data_dir: &Path,
+) -> Result<Option<OwnedFd>> {
+    let fd = match open_subdir_at(parent, name) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(io_err("open directory", path, e.into())),
+    };
+    if path_id(path)? != Some(fd_id(fd.as_fd(), path)?) {
+        return Err(replaced(data_dir));
+    }
+    Ok(Some(fd))
 }
 
 /// The locks a forced restore holds on one existing **directory** target, from preflight
 /// until every target was swapped (lock-order levels 2 and 3): the target inode's own
 /// `flock` (excludes [`crate::open_restored_single_voter`], cold saves and other
-/// restores) and the `rk-wal` `flock` a store takes (excludes every store, also one
-/// starting right now). A target without `rk-wal` gets one created first, so no store can
-/// create-and-lock it in a window before the exchange; [`TargetLock::release`] removes it
-/// again, error-checked.
+/// restores), the `store/wal` `flock` a single-node store takes (excludes every store,
+/// also one starting right now), and — when an existing `ha/wal` or `rk-etcd-shim`
+/// `rk-wal` directory is present — its `flock` too (excludes a running HA voter or shim;
+/// neither is ever created here). A target without `store/wal` gets one
+/// created first, so no store can create-and-lock it in a window before the exchange;
+/// [`TargetLock::release`] removes what this lock created again, error-checked.
 #[derive(Debug)]
 pub(crate) struct TargetLock {
     pub(crate) id: FileId,
     dir: OwnedFd,
+    store: Option<OwnedFd>,
     _wal: Option<OwnedFd>,
+    _ha_wal: Option<OwnedFd>,
+    _shim_wal: Option<OwnedFd>,
+    created_store: bool,
     created_wal: bool,
     /// Where the locked directory is now: its target path, then (after the exchange) the
     /// staging path, then its `.pre-restore-*` backup.
@@ -1079,7 +1258,7 @@ pub(crate) struct TargetLock {
 impl TargetLock {
     /// Locks the existing directory `name` of the pinned (and locked) parent `parent`;
     /// `expect` (when given) must still be its identity. [`ErrorKind::Refused`] when a
-    /// store, a restore or a manifest-aware open holds either lock, or when the directory
+    /// store, a restore or a manifest-aware open holds any lock, or when the directory
     /// changed.
     pub(crate) fn acquire_at(
         parent: BorrowedFd<'_>,
@@ -1102,36 +1281,54 @@ impl TargetLock {
         if !try_flock(&dir).map_err(|e| io_err("lock data dir", target, e.into()))? {
             return Err(busy_data_dir(target));
         }
+        let store_path = target.join(STORE_SUBDIR);
+        // Not a directory (`None`): no single-node store can open (or lock) it.
+        let (store, created_store) = open_or_create_dir(dir.as_fd(), STORE_SUBDIR, &store_path)?;
         let wal_path = target.join(WAL_SUBDIR);
-        let mut created_wal = false;
-        let wal = loop {
-            match open_subdir_at(dir.as_fd(), WAL_SUBDIR) {
-                Ok(fd) => break Some(fd),
-                Err(Errno::NOENT) => {
-                    match rustix::fs::mkdirat(&dir, WAL_SUBDIR, Mode::from_raw_mode(0o700)) {
-                        Ok(()) => created_wal = true,
-                        Err(Errno::EXIST) => {}
-                        Err(e) => return Err(io_err("create directory", &wal_path, e.into())),
+        let (wal, created_wal) = match &store {
+            Some(store_fd) => match open_or_create_dir(store_fd.as_fd(), WAL_DIR_NAME, &wal_path) {
+                Ok(w) => w,
+                Err(e) => {
+                    if created_store {
+                        rustix::fs::unlinkat(&dir, STORE_SUBDIR, AtFlags::REMOVEDIR).ok();
                     }
+                    return Err(e);
                 }
-                // Not a directory: no store can ever open (or lock) it.
-                Err(Errno::NOTDIR | Errno::LOOP) => break None,
-                Err(e) => return Err(io_err("open WAL directory", &wal_path, e.into())),
+            },
+            None => (None, false),
+        };
+        // Lock `store/wal`, then an existing HA voter WAL (`ha/wal`) and `rk-etcd-shim`
+        // WAL (`rk-wal`), creating neither of those: a running store, HA voter or shim
+        // holds its `flock` and must never have its data dir exchanged under it.
+        let locked = lock_wals(
+            wal.as_ref().map(|fd| (fd, wal_path.as_path())),
+            dir.as_fd(),
+            target,
+        );
+        let (ha_wal, shim_wal) = match locked {
+            Ok(l) => l,
+            Err(e) => {
+                if created_wal || created_store {
+                    // Not ours to keep: remove what this attempt created, error-checked.
+                    remove_created_wal(
+                        dir.as_fd(),
+                        store.as_ref().map(AsFd::as_fd),
+                        created_store,
+                        created_wal,
+                        target,
+                    )?;
+                }
+                return Err(e);
             }
         };
-        if let Some(fd) = &wal {
-            if !try_flock(fd).map_err(|e| io_err("lock WAL directory", &wal_path, e.into()))? {
-                if created_wal {
-                    // Not ours to keep: remove what this attempt created, error-checked.
-                    remove_created_wal(dir.as_fd(), target)?;
-                }
-                return Err(running_store(&wal_path));
-            }
-        }
         Ok(TargetLock {
             id,
             dir,
+            store,
             _wal: wal,
+            _ha_wal: ha_wal,
+            _shim_wal: shim_wal,
+            created_store,
             created_wal,
             location: target.to_path_buf(),
         })
@@ -1143,17 +1340,26 @@ impl TargetLock {
         self.location = to.to_path_buf();
     }
 
-    /// Removes the `rk-wal` this lock created — explicitly and error-checked, from the
-    /// directory it locked (after a completed exchange: the swapped-out backup) — then
-    /// `fsync`s that directory and releases both locks, so a backup reported as holding
-    /// the previous contents never silently keeps a stray `rk-wal` (Astra 6.2 R3 P2-8).
-    /// The error names the exact directory to clean up by hand.
+    /// Removes the `store/wal` (and `store/`, if created) this lock created — explicitly
+    /// and error-checked, from the directory it locked (after a completed exchange: the
+    /// swapped-out backup) — then `fsync`s that directory and releases every lock, so a
+    /// backup reported as holding the previous contents never silently keeps stray dirs
+    /// (Astra 6.2 R3 P2-8). The error names the exact directory to clean up by hand.
     pub(crate) fn release(mut self) -> Result<()> {
-        if !self.created_wal {
+        if !self.created_wal && !self.created_store {
             return Ok(());
         }
+        let created_store = self.created_store;
+        let created_wal = self.created_wal;
+        self.created_store = false;
         self.created_wal = false;
-        remove_created_wal(self.dir.as_fd(), &self.location)
+        remove_created_wal(
+            self.dir.as_fd(),
+            self.store.as_ref().map(AsFd::as_fd),
+            created_store,
+            created_wal,
+            &self.location,
+        )
     }
 }
 
@@ -1162,46 +1368,93 @@ impl Drop for TargetLock {
     /// [`TargetLock::release`], which reports a failed removal instead.
     fn drop(&mut self) {
         if self.created_wal {
-            rustix::fs::unlinkat(&self.dir, WAL_SUBDIR, AtFlags::REMOVEDIR).ok();
+            if let Some(store) = &self.store {
+                rustix::fs::unlinkat(store, WAL_DIR_NAME, AtFlags::REMOVEDIR).ok();
+            }
+        }
+        if self.created_store {
+            rustix::fs::unlinkat(&self.dir, STORE_SUBDIR, AtFlags::REMOVEDIR).ok();
         }
     }
 }
 
-/// Removes the empty `rk-wal` a [`TargetLock`] created inside the locked directory
-/// `dir` (now at `location`) and `fsync`s `dir`. The two failures are told apart (Astra
-/// 6.2 R4 P2-8): a failed **removal** names the exact directory to remove by hand; a
-/// failed `fsync` **after** a successful removal says the removal happened but may not
-/// be durable yet (nothing to remove by hand — `sync` `location`).
-fn remove_created_wal(dir: BorrowedFd<'_>, location: &Path) -> Result<()> {
+/// Removes the empty `store/wal` (and `store/`, when created) a [`TargetLock`] created
+/// inside the locked directory `dir` (now at `location`) and `fsync`s the affected parent.
+/// The two failures are told apart (Astra 6.2 R4 P2-8): a failed **removal** names the
+/// exact directory to remove by hand; a failed `fsync` **after** a successful removal says
+/// the removal happened but may not be durable yet (nothing to remove by hand — `sync`
+/// `location`).
+fn remove_created_wal(
+    dir: BorrowedFd<'_>,
+    store: Option<BorrowedFd<'_>>,
+    created_store: bool,
+    created_wal: bool,
+    location: &Path,
+) -> Result<()> {
+    let store_path = location.join(STORE_SUBDIR);
     let wal_path = location.join(WAL_SUBDIR);
-    fault::hit("tlock:remove-wal", &wal_path)
-        .and_then(|()| {
-            rustix::fs::unlinkat(dir, WAL_SUBDIR, AtFlags::REMOVEDIR)
-                .map_err(|e| io_err("remove directory", &wal_path, e.into()))
-        })
-        .map_err(|e| {
-            err(
-                e.kind(),
-                format!(
-                    "the empty `{WAL_SUBDIR}` this restore created inside `{}` (to hold the store lock) could not be removed: remove `{}` by hand — everything else in `{}` is exactly the previous contents: {e}",
-                    location.display(),
-                    wal_path.display(),
-                    location.display()
-                ),
-            )
-        })?;
-    fault::hit("tlock:sync-after-remove", location)
-        .and_then(|()| sync_fd(dir, location))
-        .map_err(|e| {
-            err(
-                e.kind(),
-                format!(
-                    "the empty `{WAL_SUBDIR}` this restore created inside `{}` was removed, but `fsync` of `{}` failed, so the removal may not be durable yet (nothing to remove by hand; `sync` the directory): {e}",
-                    location.display(),
-                    location.display()
-                ),
-            )
-        })
+    if created_wal {
+        if let Some(store_fd) = store {
+            fault::hit("tlock:remove-wal", &wal_path)
+                .and_then(|()| {
+                    rustix::fs::unlinkat(store_fd, WAL_DIR_NAME, AtFlags::REMOVEDIR)
+                        .map_err(|e| io_err("remove directory", &wal_path, e.into()))
+                })
+                .map_err(|e| {
+                    err(
+                        e.kind(),
+                        format!(
+                            "the empty `{WAL_SUBDIR}` this restore created inside `{}` (to hold the store lock) could not be removed: remove `{}` by hand — everything else in `{}` is exactly the previous contents: {e}",
+                            location.display(),
+                            wal_path.display(),
+                            location.display()
+                        ),
+                    )
+                })?;
+        }
+    }
+    if created_store {
+        rustix::fs::unlinkat(dir, STORE_SUBDIR, AtFlags::REMOVEDIR)
+            .map_err(|e| io_err("remove directory", &store_path, e.into()))
+            .map_err(|e| {
+                err(
+                    e.kind(),
+                    format!(
+                        "the empty `{STORE_SUBDIR}` this restore created inside `{}` (to hold the store lock) could not be removed: remove `{}` by hand — everything else in `{}` is exactly the previous contents: {e}",
+                        location.display(),
+                        store_path.display(),
+                        location.display()
+                    ),
+                )
+            })?;
+        fault::hit("tlock:sync-after-remove", location)
+            .and_then(|()| sync_fd(dir, location))
+            .map_err(|e| {
+                err(
+                    e.kind(),
+                    format!(
+                        "the empty `{WAL_SUBDIR}` this restore created inside `{}` was removed, but `fsync` of `{}` failed, so the removal may not be durable yet (nothing to remove by hand; `sync` the directory): {e}",
+                        location.display(),
+                        location.display()
+                    ),
+                )
+            })
+    } else if let Some(store_fd) = store {
+        fault::hit("tlock:sync-after-remove", &store_path)
+            .and_then(|()| sync_fd(store_fd, &store_path))
+            .map_err(|e| {
+                err(
+                    e.kind(),
+                    format!(
+                        "the empty `{WAL_SUBDIR}` this restore created inside `{}` was removed, but `fsync` of `{}` failed, so the removal may not be durable yet (nothing to remove by hand; `sync` the directory): {e}",
+                        location.display(),
+                        store_path.display()
+                    ),
+                )
+            })
+    } else {
+        Ok(())
+    }
 }
 
 /// Every UTF-8 name in `dir` (`.` / `..` excluded), listed through the pinned fd.
@@ -1299,7 +1552,7 @@ mod tests {
         for overwrite in [false, true] {
             let dir = scratch("pinned-parent");
             let (safe, data) = (dir.join("safe"), dir.join("data"));
-            let ckpts = data.join("rk-checkpoints");
+            let ckpts = data.join("store/checkpoints");
             fs::create_dir_all(&safe).unwrap();
             fs::create_dir_all(&ckpts).unwrap();
             let link = dir.join("out");
@@ -1445,7 +1698,14 @@ mod tests {
             ErrorKind::Refused
         );
         lock.release().unwrap();
-        assert!(!t.join(WAL_SUBDIR).exists(), "created rk-wal removed again");
+        assert!(
+            !t.join(WAL_SUBDIR).exists(),
+            "created store/wal removed again"
+        );
+        assert!(
+            !t.join(STORE_SUBDIR).exists(),
+            "created store removed again"
+        );
         assert!(try_flock(&wal).unwrap());
         drop(fs::remove_dir_all(&dir));
     }
@@ -1460,16 +1720,16 @@ mod tests {
     fn subtree_scan_catches_a_same_inode_alias_of_a_source_subdirectory() {
         let dir = scratch("subtree");
         let data = dir.join("data");
-        let ckpts = data.join("rk-checkpoints");
+        let ckpts = data.join("store/checkpoints");
         let nested = ckpts.join("deeper").join("deepest");
         fs::create_dir_all(&nested).unwrap();
-        fs::create_dir_all(data.join("rk-wal")).unwrap();
+        fs::create_dir_all(data.join("store/wal")).unwrap();
         let elsewhere = dir.join("backup");
         fs::create_dir_all(&elsewhere).unwrap();
         let src = SourceDir::open(&data).unwrap();
         let scan = scan_tree(src.fd.as_fd(), &data, None).unwrap();
         let id_of = |p: &Path| fd_id(open_dir_path(p, true).unwrap().as_fd(), p).unwrap();
-        for d in [&data, &ckpts, &data.join("rk-wal"), &nested] {
+        for d in [&data, &ckpts, &data.join("store/wal"), &nested] {
             assert!(scan.dirs.contains(&id_of(d)), "{} not scanned", d.display());
         }
         // The real `..` chain of an unrelated backup dir: outside.
@@ -1527,15 +1787,29 @@ mod tests {
         });
         let res = DataDirLock::acquire(&a);
         fault::clear_hook();
-        assert_eq!(res.unwrap_err().kind(), ErrorKind::Refused);
+        let e = res.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused);
+        // F-061: a replaced data dir is final, never "retry once it finished".
+        assert!(!e.is_lock_busy(), "{e}");
         // Every lock taken was released again.
         let l = DataDirLock::acquire(&a).unwrap();
-        // While held, the parent is locked too: a second data dir in it is refused.
-        assert_eq!(
-            DataDirLock::acquire(&b).unwrap_err().kind(),
-            ErrorKind::Refused
-        );
+        // While held, the parent is locked too: a second data dir in it is refused,
+        // and only for the lock (F-061: a caller may retry it).
+        let e = DataDirLock::acquire(&b).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused);
+        assert!(e.is_lock_busy(), "{e}");
+        // The data dir's own lock is busy too (a concurrent restore of `a` itself).
+        let own = open_dir_path(&a, false).unwrap();
         drop(l);
+        assert!(try_flock(&own).unwrap());
+        assert!(DataDirLock::acquire(&a).unwrap_err().is_lock_busy());
+        // A missing data dir is refused for good.
+        assert!(
+            !DataDirLock::acquire(&dir.join("none"))
+                .unwrap_err()
+                .is_lock_busy()
+        );
+        drop(own);
         drop(DataDirLock::acquire(&b).unwrap());
         drop(fs::remove_dir_all(&dir));
     }

@@ -1569,8 +1569,14 @@ fn events_k8s_io_v1_cohabits_with_core_v1() {
     assert_eq!(tbl["rows"].as_array().unwrap().len(), 2);
 }
 
+/// PA-4: SSA across the cohabiting `Event` groups. Upstream's field
+/// manager cannot convert a managed-fields entry of the other group
+/// (`structured-merge-diff/v6/merge/update.go:96-116`,
+/// `IsMissingVersionError` -> `delete(managers, manager)`), so a write
+/// through one group drops the other group's managers instead of reporting
+/// conflicts, and entries are never re-versioned on read.
 #[test]
-fn events_ssa_cross_version_managed_fields_conflict_and_force_takeover() {
+fn events_ssa_cross_group_drops_other_group_managers() {
     let a = api();
     let v1_item = "/api/v1/namespaces/ns/events/ssa-ev";
     let ev1_item = "/apis/events.k8s.io/v1/namespaces/ns/events/ssa-ev";
@@ -1585,96 +1591,95 @@ fn events_ssa_cross_version_managed_fields_conflict_and_force_takeover() {
             "application/json",
         ))
     };
+    let managers = |obj: &Value| -> Vec<(String, String, String)> {
+        obj["metadata"]["managedFields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                (
+                    e["manager"].as_str().unwrap().to_owned(),
+                    e["operation"].as_str().unwrap().to_owned(),
+                    e["apiVersion"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let owned =
+        |mgr: &str, api_version: &str| (mgr.to_owned(), "Apply".to_owned(), api_version.to_owned());
 
-    // 1. Manager A applies via events.k8s.io/v1 with `note: "a"`.
-    let apply_a = json!({
-        "apiVersion": "events.k8s.io/v1",
-        "kind": "Event",
-        "metadata": {"name": "ssa-ev", "namespace": "ns"},
-        "eventTime": "2026-01-01T00:00:00.000000Z",
-        "reportingController": "ssa.rustkube.dev/a",
-        "reportingInstance": "inst-a",
-        "action": "Testing",
-        "reason": "CrossVersion",
-        "note": "a",
-        "type": "Normal",
-        "regarding": {
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "name": "cm-ssa",
-            "namespace": "ns",
-            "uid": "uid-cm-ssa"
-        }
-    });
-    let (c, created) = ssa(&format!("{ev1_item}?fieldManager=mgr-a"), apply_a);
-    assert_eq!(c, 201, "{created}");
-    assert_eq!(created["note"], "a");
-
-    // 2. Manager B applies via core/v1 with `message: "b"` WITHOUT force -> 409 Conflict naming mgr-a.
-    let apply_b = json!({
-        "apiVersion": "v1",
-        "kind": "Event",
-        "metadata": {"name": "ssa-ev", "namespace": "ns"},
-        "message": "b"
-    });
-    let (c, conflict) = ssa(&format!("{v1_item}?fieldManager=mgr-b"), apply_b.clone());
-    assert_eq!(c, 409, "expected 409 Conflict, got {c}: {conflict}");
-    let msg = conflict["message"].as_str().unwrap_or("");
-    assert!(
-        msg.contains("mgr-a") && msg.contains(".message"),
-        "conflict must name mgr-a and .message: {conflict}"
+    // 1. Manager A applies via events.k8s.io/v1.
+    let (c, created) = ssa(
+        &format!("{ev1_item}?fieldManager=mgr-a"),
+        json!({
+            "apiVersion": "events.k8s.io/v1",
+            "kind": "Event",
+            "metadata": {"name": "ssa-ev", "namespace": "ns", "labels": {"l": "1"}},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "reportingController": "ssa.rustkube.dev/a",
+            "reportingInstance": "inst-a",
+            "action": "Testing",
+            "reason": "CrossVersion",
+            "note": "a",
+            "type": "Normal",
+            "regarding": {"apiVersion": "v1", "kind": "ConfigMap", "name": "cm-ssa", "namespace": "ns"}
+        }),
     );
+    assert_eq!(c, 201, "{created}");
 
-    // 3. Manager B retries with `force=true` -> 200 OK and clean ownership transfer.
-    let (c, forced) = ssa(&format!("{v1_item}?fieldManager=mgr-b&force=true"), apply_b);
-    assert_eq!(c, 200, "{forced}");
-    assert_eq!(forced["message"], "b");
-
-    // Verify single owner for `message` in core/v1 and `note` in events.k8s.io/v1.
+    // 2. Read through core/v1: the entry keeps its apiVersion and field names.
     let (c, core_get) = req(&a, Method::Get, v1_item, Value::Null);
     assert_eq!(c, 200, "{core_get}");
-    assert_eq!(core_get["message"], "b");
-    let core_owners: Vec<&str> = core_get["metadata"]["managedFields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| {
-            e["fieldsV1"].get("f:message").is_some() || e["fieldsV1"].get("f:note").is_some()
-        })
-        .map(|e| e["manager"].as_str().unwrap())
-        .collect();
-    assert_eq!(core_owners, vec!["mgr-b"], "{core_get}");
-
-    let (c, ev1_get) = req(&a, Method::Get, ev1_item, Value::Null);
-    assert_eq!(c, 200, "{ev1_get}");
-    assert_eq!(ev1_get["note"], "b");
-    let ev1_owners: Vec<&str> = ev1_get["metadata"]["managedFields"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| {
-            e["fieldsV1"].get("f:note").is_some() || e["fieldsV1"].get("f:message").is_some()
-        })
-        .map(|e| e["manager"].as_str().unwrap())
-        .collect();
-    assert_eq!(ev1_owners, vec!["mgr-b"], "{ev1_get}");
-
-    // 4. Reverse direction: Manager A applying `note: "c"` via events.k8s.io/v1 without force
-    // must now conflict with mgr-b.
-    let apply_a_again = json!({
-        "apiVersion": "events.k8s.io/v1",
-        "kind": "Event",
-        "metadata": {"name": "ssa-ev", "namespace": "ns"},
-        "note": "c"
-    });
-    let (c, rev_conflict) = ssa(&format!("{ev1_item}?fieldManager=mgr-a"), apply_a_again);
-    assert_eq!(c, 409, "expected reverse 409 Conflict: {rev_conflict}");
+    assert_eq!(managers(&core_get), [owned("mgr-a", "events.k8s.io/v1")]);
+    let fields = &core_get["metadata"]["managedFields"][0]["fieldsV1"];
     assert!(
-        rev_conflict["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("mgr-b"),
-        "reverse conflict must name mgr-b: {rev_conflict}"
+        fields.get("f:note").is_some() && fields.get("f:message").is_none(),
+        "{fields}"
+    );
+
+    // 3. Manager B applies an overlapping label via core/v1 without force:
+    //    no conflict, A's events.k8s.io/v1 entry is dropped.
+    let (c, applied) = ssa(
+        &format!("{v1_item}?fieldManager=mgr-b"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": {"name": "ssa-ev", "namespace": "ns", "labels": {"l": "2"}},
+            "message": "b"
+        }),
+    );
+    assert_eq!(c, 200, "{applied}");
+    assert_eq!(applied["metadata"]["labels"]["l"], "2");
+    assert_eq!(managers(&applied), [owned("mgr-b", "v1")]);
+
+    // 4. Reverse direction: A applies via events.k8s.io/v1 without force.
+    let (c, applied) = ssa(
+        &format!("{ev1_item}?fieldManager=mgr-a"),
+        json!({
+            "apiVersion": "events.k8s.io/v1",
+            "kind": "Event",
+            "metadata": {"name": "ssa-ev", "namespace": "ns", "labels": {"l": "3"}}
+        }),
+    );
+    assert_eq!(c, 200, "{applied}");
+    assert_eq!(applied["metadata"]["labels"]["l"], "3");
+    assert_eq!(managers(&applied), [owned("mgr-a", "events.k8s.io/v1")]);
+
+    // 5. A non-apply write (merge patch) through core/v1 drops it too.
+    let (c, patched) = json_of(call_raw(
+        &a,
+        Method::Patch,
+        &format!("{v1_item}?fieldManager=mgr-c"),
+        br#"{"metadata":{"labels":{"m":"1"}}}"#,
+        "application/merge-patch+json",
+        "application/json",
+    ));
+    assert_eq!(c, 200, "{patched}");
+    let got = managers(&patched);
+    assert_eq!(
+        got,
+        [("mgr-c".to_owned(), "Update".to_owned(), "v1".to_owned())],
+        "{patched}"
     );
 }
 
@@ -1916,140 +1921,6 @@ fn events_core_source_field_selector_falls_back_to_reporting_controller() {
     assert!(
         list_other["items"].as_array().unwrap().is_empty(),
         "{list_other}"
-    );
-}
-
-#[test]
-fn events_managed_fields_cross_version_union_preserves_conflicts() {
-    use bytes::Bytes;
-    use rk_api_core::{Event as CoreEvent, ObjectReference};
-    use rk_api_meta::{FieldsV1, ManagedFieldsEntry, ObjectMeta, Time, TypeMeta};
-    use rk_dst::block_on;
-    use rk_store_api::{ExpectRev, KvStore, TxnRequest, TxnReturnFlags, WriteOp};
-
-    let a = api();
-    let v1_item = "/api/v1/namespaces/ns/events/ev-union";
-    let ev1_item = "/apis/events.k8s.io/v1/namespaces/ns/events/ev-union";
-
-    let t1 = Time::from_unix_seconds(1_700_000_100);
-    let t2 = Time::from_unix_seconds(1_700_000_200);
-    let seeded = CoreEvent {
-        type_meta: TypeMeta::new("v1", "Event"),
-        metadata: ObjectMeta {
-            name: "ev-union".to_owned(),
-            namespace: "ns".to_owned(),
-            uid: "uid-ev-union".to_owned(),
-            managed_fields: vec![
-                ManagedFieldsEntry {
-                    manager: "orig-mgr".to_owned(),
-                    operation: "Update".to_owned(),
-                    api_version: "events.k8s.io/v1".to_owned(),
-                    time: Some(t1),
-                    fields_type: "FieldsV1".to_owned(),
-                    fields_v1: Some(FieldsV1::new(br#"{"f:note":{}}"#.to_vec())),
-                    subresource: String::new(),
-                },
-                ManagedFieldsEntry {
-                    manager: "orig-mgr".to_owned(),
-                    operation: "Update".to_owned(),
-                    api_version: "v1".to_owned(),
-                    time: Some(t2),
-                    fields_type: "FieldsV1".to_owned(),
-                    fields_v1: Some(FieldsV1::new(br#"{"f:reason":{}}"#.to_vec())),
-                    subresource: String::new(),
-                },
-            ],
-            ..ObjectMeta::default()
-        },
-        involved_object: ObjectReference {
-            api_version: "v1".to_owned(),
-            kind: "ConfigMap".to_owned(),
-            name: "cm-u".to_owned(),
-            namespace: "ns".to_owned(),
-            ..ObjectReference::default()
-        },
-        reason: "OriginalReason".to_owned(),
-        message: "original note".to_owned(),
-        type_: "Normal".to_owned(),
-        ..CoreEvent::default()
-    };
-    let mut raw = Vec::new();
-    rk_wire::encode_protobuf(&seeded, &mut raw).unwrap();
-    block_on(a.store().txn(TxnRequest {
-        key: Bytes::from_static(b"/registry/events/ns/ev-union"),
-        expect: ExpectRev::Absent,
-        op: WriteOp::Put {
-            value: Bytes::from(raw),
-            ttl_secs: Some(3600),
-            rv_offset: None,
-        },
-        return_flags: TxnReturnFlags {
-            return_prev: false,
-            return_current: false,
-        },
-    }))
-    .unwrap();
-
-    // Reading via core/v1 must union both entries into one Update entry keeping latest time.
-    let (c, got) = req(&a, Method::Get, v1_item, Value::Null);
-    assert_eq!(c, 200, "{got}");
-    let mf = got["metadata"]["managedFields"].as_array().unwrap();
-    assert_eq!(mf.len(), 1, "colliding entries must be unioned: {got}");
-    assert_eq!(mf[0]["manager"], "orig-mgr");
-    assert_eq!(mf[0]["apiVersion"], "v1");
-    assert!(
-        mf[0]["fieldsV1"].get("f:message").is_some() && mf[0]["fieldsV1"].get("f:reason").is_some(),
-        "merged entry must retain both f:message and f:reason: {mf:?}"
-    );
-
-    // Non-force SSA from another manager modifying `message` must 409 naming `orig-mgr`.
-    let ssa = |url: &str, body: Value| -> (u16, Value) {
-        let bytes = serde_json::to_vec(&body).unwrap();
-        json_of(call_raw(
-            &a,
-            Method::Patch,
-            url,
-            &bytes,
-            "application/apply-patch+yaml",
-            "application/json",
-        ))
-    };
-
-    let (c, conflict) = ssa(
-        &format!("{v1_item}?fieldManager=other-mgr"),
-        json!({
-            "apiVersion": "v1",
-            "kind": "Event",
-            "metadata": {"name": "ev-union", "namespace": "ns"},
-            "message": "hijacked"
-        }),
-    );
-    assert_eq!(c, 409, "expected 409 Conflict, got {c}: {conflict}");
-    assert!(
-        conflict["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("orig-mgr"),
-        "conflict must name orig-mgr: {conflict}"
-    );
-
-    // Same conflict when applying via events.k8s.io/v1 against `note`.
-    let (c, ev1_conflict) = ssa(
-        &format!("{ev1_item}?fieldManager=other-mgr"),
-        json!({
-            "apiVersion": "events.k8s.io/v1",
-            "kind": "Event",
-            "metadata": {"name": "ev-union", "namespace": "ns"},
-            "note": "hijacked-v1"
-        }),
-    );
-    assert_eq!(c, 409, "expected 409 Conflict, got {c}: {ev1_conflict}");
-    assert!(
-        ev1_conflict["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("orig-mgr"),
-        "events.k8s.io/v1 conflict must name orig-mgr: {ev1_conflict}"
     );
 }
 
@@ -2951,11 +2822,11 @@ fn events_paginated_list_across_primary_and_legacy_is_linear() {
     assert!(m2.continue_.is_empty());
 }
 
-/// R3 P1-1 (REST): cross-version `managedFields` entries owning
-/// `metadata.labels` and `metadata.labels.a` union to the canonical
-/// `{".":{},"f:a":{}}` and keep that ownership across a non-force SSA.
+/// PA-4: stored `managedFields` of both `Event` groups are served verbatim
+/// through either endpoint; same-group ownership still conflicts, while a
+/// write drops the other group's entries.
 #[test]
-fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
+fn events_managed_fields_verbatim_and_same_group_conflicts() {
     use bytes::Bytes;
     use rk_api_core::{Event as CoreEvent, ObjectReference};
     use rk_api_meta::{FieldsV1, ManagedFieldsEntry, ObjectMeta, Time, TypeMeta};
@@ -2974,6 +2845,18 @@ fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
         fields_v1: Some(FieldsV1::new(fields.as_bytes().to_vec())),
         subresource: String::new(),
     };
+    let seeded_entries = vec![
+        entry(
+            "events.k8s.io/v1",
+            1_700_000_100,
+            r#"{"f:metadata":{"f:labels":{}},"f:note":{}}"#,
+        ),
+        entry(
+            "v1",
+            1_700_000_200,
+            r#"{"f:metadata":{"f:labels":{"f:a":{}}},"f:reason":{}}"#,
+        ),
+    ];
     let seeded = CoreEvent {
         type_meta: TypeMeta::new("v1", "Event"),
         metadata: ObjectMeta {
@@ -2981,18 +2864,7 @@ fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
             namespace: "ns".to_owned(),
             uid: "uid-ev-labels".to_owned(),
             labels: Some([("a".to_owned(), "1".to_owned())].into_iter().collect()),
-            managed_fields: vec![
-                entry(
-                    "events.k8s.io/v1",
-                    1_700_000_100,
-                    r#"{"f:metadata":{"f:labels":{}},"f:note":{}}"#,
-                ),
-                entry(
-                    "v1",
-                    1_700_000_200,
-                    r#"{"f:metadata":{"f:labels":{"f:a":{}}},"f:reason":{}}"#,
-                ),
-            ],
+            managed_fields: seeded_entries,
             ..ObjectMeta::default()
         },
         involved_object: ObjectReference {
@@ -3015,22 +2887,39 @@ fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
     )))
     .unwrap();
 
-    let orig_labels = |obj: &Value| -> Value {
-        let mf = obj["metadata"]["managedFields"].as_array().unwrap();
-        let orig: Vec<&Value> = mf.iter().filter(|e| e["manager"] == "orig-mgr").collect();
-        assert_eq!(orig.len(), 1, "orig-mgr entries must be unioned: {obj}");
-        orig[0]["fieldsV1"]["f:metadata"]["f:labels"].clone()
+    let versions = |obj: &Value| -> Vec<String> {
+        obj["metadata"]["managedFields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| {
+                format!(
+                    "{}@{}",
+                    e["manager"].as_str().unwrap(),
+                    e["apiVersion"].as_str().unwrap()
+                )
+            })
+            .collect()
     };
-    let canonical = json!({".": {}, "f:a": {}});
-
     for item in [v1_item, ev1_item] {
         let (c, got) = req(&a, Method::Get, item, Value::Null);
         assert_eq!(c, 200, "{got}");
-        assert_eq!(orig_labels(&got), canonical, "{item}: {got}");
+        assert_eq!(
+            versions(&got),
+            ["orig-mgr@events.k8s.io/v1", "orig-mgr@v1"],
+            "{item}: {got}"
+        );
+        let mf = &got["metadata"]["managedFields"];
+        assert_eq!(
+            mf[0]["fieldsV1"],
+            json!({"f:metadata": {"f:labels": {}}, "f:note": {}})
+        );
+        assert_eq!(
+            mf[1]["fieldsV1"],
+            json!({"f:metadata": {"f:labels": {"f:a": {}}}, "f:reason": {}})
+        );
     }
 
-    // A non-force SSA by another manager on an unrelated field succeeds and
-    // the stored orig-mgr entry still owns both `labels` and `labels.a`.
     let ssa = |url: &str, body: Value| -> (u16, Value) {
         let bytes = serde_json::to_vec(&body).unwrap();
         json_of(call_raw(
@@ -3042,6 +2931,25 @@ fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
             "application/json",
         ))
     };
+    // orig-mgr's core/v1 entry owns `labels.a`: a non-force core/v1 SSA
+    // changing it conflicts, naming the same-group manager.
+    let (c, conflict) = ssa(
+        &format!("{v1_item}?fieldManager=other-mgr"),
+        json!({
+            "apiVersion": "v1",
+            "kind": "Event",
+            "metadata": {"name": "ev-labels", "namespace": "ns", "labels": {"a": "2"}},
+        }),
+    );
+    assert_eq!(c, 409, "{conflict}");
+    assert_eq!(
+        conflict["message"],
+        "Apply failed with 1 conflict: conflict with \"orig-mgr\" using v1: .metadata.labels.a",
+        "{conflict}"
+    );
+
+    // A non-force core/v1 SSA of an unrelated field succeeds and drops only
+    // the events.k8s.io/v1 entry.
     let (c, applied) = ssa(
         &format!("{v1_item}?fieldManager=other-mgr"),
         json!({
@@ -3052,29 +2960,10 @@ fn events_managed_fields_union_keeps_parent_ownership_across_ssa() {
         }),
     );
     assert_eq!(c, 200, "{applied}");
-    assert_eq!(orig_labels(&applied), canonical, "{applied}");
-    for item in [v1_item, ev1_item] {
-        let (c, got) = req(&a, Method::Get, item, Value::Null);
-        assert_eq!(c, 200, "{got}");
-        assert_eq!(orig_labels(&got), canonical, "{item} after SSA: {got}");
-    }
-
-    // orig-mgr still owns `labels.a`: a non-force SSA changing it conflicts.
-    let (c, conflict) = ssa(
-        &format!("{v1_item}?fieldManager=other-mgr"),
-        json!({
-            "apiVersion": "v1",
-            "kind": "Event",
-            "metadata": {"name": "ev-labels", "namespace": "ns", "labels": {"a": "2"}},
-        }),
-    );
-    assert_eq!(c, 409, "{conflict}");
-    assert!(
-        conflict["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("orig-mgr"),
-        "{conflict}"
+    assert_eq!(
+        versions(&applied),
+        ["other-mgr@v1", "orig-mgr@v1"],
+        "{applied}"
     );
 }
 
@@ -3704,7 +3593,7 @@ mod events_dual_prefix {
     #[test]
     fn events_watch_propagates_watchlist_slot_exhaustion_and_subscribe_needs_none() {
         let p = ApiPipeline::new(MvccCacher::with_config(MvccConfig {
-            max_watchlist_cursors: 1,
+            max_watchlist_snapshots: 1,
             ..MvccConfig::default()
         }));
         let s = p.store();
@@ -3712,6 +3601,13 @@ mod events_dual_prefix {
         put(s, pkey("ev-sh"), primary_raw("ev-sh", "primary wins"));
 
         let hog = s.watch_list(b"/registry/configmaps/").unwrap();
+        // Move the head off the hog's pinned revision (cursors there would
+        // share its snapshot), so every WatchList below needs a new one.
+        put(
+            s,
+            "/unrelated/advance-head".to_owned(),
+            Bytes::from_static(b"x"),
+        );
         for params in [
             WatchParams {
                 send_initial_events: Some(true),
@@ -4347,6 +4243,8 @@ mod r2_audit_batch4 {
         inner: MvccCacher,
         leader_ahead: AtomicU64,
         read_index_calls: AtomicUsize,
+        /// `read_index()` fails (no confirmed leader) while set.
+        fail_read_index: AtomicBool,
     }
 
     impl KvStore for LaggingReplicaStore {
@@ -4360,6 +4258,11 @@ mod r2_audit_batch4 {
         }
         async fn read_index(&self) -> Result<Revision, StoreError> {
             self.read_index_calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail_read_index.load(Ordering::SeqCst) {
+                return Err(StoreError::Transient(
+                    "linearizable read barrier failed (no confirmed leader)",
+                ));
+            }
             let local = self.inner.current_revision().get();
             Ok(Revision(local + self.leader_ahead.load(Ordering::SeqCst)))
         }
@@ -4420,6 +4323,7 @@ mod r2_audit_batch4 {
             inner: MvccCacher::new(),
             leader_ahead: AtomicU64::new(0),
             read_index_calls: AtomicUsize::new(0),
+            fail_read_index: AtomicBool::new(false),
         };
         let a = ApiPipeline::new(store).with_crds();
         assert_eq!(json_of(call(&a, Method::Post, CRDS, &widget_crd())).0, 201);
@@ -4542,6 +4446,161 @@ mod r2_audit_batch4 {
             saw >= 1,
             "RV=0 WatchList must stream local snapshot immediately"
         );
+    }
+
+    /// A [`LaggingReplicaStore`] pipeline with the widget CRD and one
+    /// ConfigMap, core Event, and Widget already stored.
+    fn lagging_api_seeded() -> ApiPipeline<LaggingReplicaStore> {
+        let store = LaggingReplicaStore {
+            inner: MvccCacher::new(),
+            leader_ahead: AtomicU64::new(0),
+            read_index_calls: AtomicUsize::new(0),
+            fail_read_index: AtomicBool::new(false),
+        };
+        let a = ApiPipeline::new(store).with_crds();
+        assert_eq!(json_of(call(&a, Method::Post, CRDS, &widget_crd())).0, 201);
+        for (path, body) in [
+            (CMS, plain_watch_body(CMS, "seed")),
+            (EVENTS, plain_watch_body(EVENTS, "seed")),
+            (WIDGETS, plain_watch_body(WIDGETS, "seed")),
+        ] {
+            assert_eq!(json_of(call(&a, Method::Post, path, &body)).0, 201);
+        }
+        a
+    }
+
+    /// A minimal valid object named `name` for collection `path`.
+    fn plain_watch_body(path: &str, name: &str) -> Value {
+        match path {
+            CMS => json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}}),
+            EVENTS => json!({
+                "apiVersion": "v1",
+                "kind": "Event",
+                "metadata": {"name": name},
+                "involvedObject": {"kind": "Pod", "name": "p", "namespace": "ns"},
+                "message": "ok"
+            }),
+            _ => json!({
+                "apiVersion": "example.com/v1",
+                "kind": "Widget",
+                "metadata": {"name": name}
+            }),
+        }
+    }
+
+    /// P1 cutover (HA watch-RV regression): a plain watch (`sendInitialEvents`
+    /// unset) with `resourceVersion` omitted or `""` is "start at most recent"
+    /// and must obtain a linearizable `read_index()` revision before opening
+    /// its initial snapshot — a replica restarted after `kill -9` (local state
+    /// below what the cluster served) must not stream `ADDED` events at a
+    /// stale revision. Covers a single-prefix built-in (ConfigMap), the
+    /// dual-prefix core Event, and a custom resource.
+    #[test]
+    fn p1_cutover_plain_watch_unset_rv_uses_read_index_not_stale_local() {
+        let a = lagging_api_seeded();
+        let mut cx = Context::from_waker(Waker::noop());
+        for (i, path) in [CMS, EVENTS, WIDGETS].into_iter().enumerate() {
+            for (j, (rv_q, bm_q)) in [
+                ("", ""),
+                ("&resourceVersion=", ""),
+                ("", "&allowWatchBookmarks=true"),
+                ("&resourceVersion=", "&allowWatchBookmarks=true"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let name = format!("caught-up-{i}-{j}");
+                a.store().leader_ahead.store(1, Ordering::SeqCst);
+                let before = a.store().read_index_calls.load(Ordering::SeqCst);
+                let target = format!("{path}?watch=true{rv_q}{bm_q}");
+                let RestReply::Watch(mut w) = call(&a, Method::Get, &target, &Value::Null) else {
+                    panic!("expected Watch for {target}");
+                };
+                assert!(
+                    a.store().read_index_calls.load(Ordering::SeqCst) > before,
+                    "unset-RV plain watch must call read_index() ({target})"
+                );
+                assert!(
+                    matches!(w.stream.poll_out(&mut cx), Poll::Pending),
+                    "unset-RV plain watch must not open a stale local snapshot ({target})"
+                );
+                assert!(!w.stream.initial_events_done(), "{target}");
+
+                // The replica applies the leader's write: the snapshot opens
+                // at (or past) the linearizable revision and includes it.
+                a.store().leader_ahead.store(0, Ordering::SeqCst);
+                let body = plain_watch_body(path, &name);
+                assert_eq!(json_of(call(&a, Method::Post, path, &body)).0, 201);
+
+                let mut added = Vec::new();
+                while let Poll::Ready(Some(ev)) = w.stream.poll_out(&mut cx) {
+                    let o: Value = serde_json::from_slice(&ev.body).unwrap();
+                    assert_ne!(
+                        o["metadata"]["annotations"]["k8s.io/initial-events-end"], "true",
+                        "legacy watch must never emit initial-events-end ({target})"
+                    );
+                    if ev.event == EventType::Added {
+                        added.push(o["metadata"]["name"].as_str().unwrap().to_owned());
+                    }
+                }
+                assert!(
+                    added.iter().any(|x| x == "seed") && added.contains(&name),
+                    "initial ADDED must include pre-existing and caught-up objects \
+                     ({target}): {added:?}"
+                );
+            }
+        }
+    }
+
+    /// `resourceVersion=0` ("any") still serves the local snapshot at once and
+    /// never calls `read_index()` — even when the barrier would fail.
+    #[test]
+    fn p1_cutover_plain_watch_rv0_serves_local_without_read_index() {
+        let a = lagging_api_seeded();
+        a.store().leader_ahead.store(5, Ordering::SeqCst);
+        a.store().fail_read_index.store(true, Ordering::SeqCst);
+        let mut cx = Context::from_waker(Waker::noop());
+        for path in [CMS, EVENTS, WIDGETS] {
+            let before = a.store().read_index_calls.load(Ordering::SeqCst);
+            let target = format!("{path}?watch=true&resourceVersion=0");
+            let RestReply::Watch(mut w) = call(&a, Method::Get, &target, &Value::Null) else {
+                panic!("expected Watch for {target}");
+            };
+            assert_eq!(
+                a.store().read_index_calls.load(Ordering::SeqCst),
+                before,
+                "RV=0 must not call read_index() ({target})"
+            );
+            let mut added = 0usize;
+            while let Poll::Ready(Some(ev)) = w.stream.poll_out(&mut cx) {
+                if ev.event == EventType::Added {
+                    added += 1;
+                }
+            }
+            assert!(added >= 1, "RV=0 must stream local state ({target})");
+        }
+    }
+
+    /// A failed `read_index()` on an unset-RV watch is a retryable `503` (via
+    /// `ApiError::store`), never a silent downgrade to the stale local
+    /// snapshot — with `sendInitialEvents` unset, `true`, or `false`.
+    #[test]
+    fn p1_cutover_unset_rv_watch_read_index_failure_is_503() {
+        let a = lagging_api_seeded();
+        a.store().fail_read_index.store(true, Ordering::SeqCst);
+        for path in [CMS, EVENTS, WIDGETS] {
+            for q in [
+                "",
+                "&resourceVersion=",
+                "&sendInitialEvents=true&resourceVersionMatch=NotOlderThan",
+                "&sendInitialEvents=false&resourceVersionMatch=NotOlderThan",
+            ] {
+                let target = format!("{path}?watch=true{q}");
+                let (code, body) = json_of(call(&a, Method::Get, &target, &Value::Null));
+                assert_eq!(code, 503, "{target}: {body}");
+                assert_eq!(body["reason"], "ServiceUnavailable", "{target}: {body}");
+            }
+        }
     }
 
     #[test]
@@ -4761,6 +4820,7 @@ mod r2_audit_batch4 {
             inner: MvccCacher::new(),
             leader_ahead: AtomicU64::new(0),
             read_index_calls: AtomicUsize::new(0),
+            fail_read_index: AtomicBool::new(false),
         };
         let a = ApiPipeline::new(store);
         assert_eq!(
@@ -4867,6 +4927,793 @@ mod r2_audit_batch4 {
         assert!(
             saw_zero_end,
             "RV=0 WatchList must serve local snapshot immediately"
+        );
+    }
+}
+
+mod pod_validation_r2 {
+    use bytes::Bytes;
+    use rk_api_apps::Deployment;
+    use rk_api_core::Pod;
+    use rk_apiserver::{ApiPipeline, Authorizer, AuthzAttributes, Decision, registry};
+    use rk_client_api::Identity;
+    use rk_dst::block_on;
+    use rk_mvcc_cacher::MvccCacher;
+    use rk_store_api::{KvStore, TxnRequest};
+    use rk_wire::{Method, encode_protobuf};
+    use serde_json::{Value, json};
+
+    use crate::common::{call_as, json_of};
+
+    fn rest_call(
+        api: &ApiPipeline<MvccCacher>,
+        id: &Identity,
+        method: Method,
+        target: &str,
+        content_type: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let bytes = body
+            .map(|v| serde_json::to_vec(&v).unwrap())
+            .unwrap_or_default();
+        let ct = content_type.unwrap_or(if bytes.is_empty() {
+            ""
+        } else {
+            "application/json"
+        });
+        json_of(call_as(api, id, method, target, &bytes, ct))
+    }
+
+    fn seed_ns(api: &ApiPipeline<MvccCacher>, name: &str) {
+        let id = Identity::new("system:admin");
+        let (code, body) = rest_call(
+            api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces",
+            None,
+            Some(json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}})),
+        );
+        assert_eq!(code, 201, "{body}");
+    }
+
+    /// P1-1: pre-existing Pod and Deployment stored with `hostUsers: false` +
+    /// PVC `volumeDevice` accept image-only PUT updates while POST create fails.
+    #[test]
+    fn p1_1_legacy_host_users_volume_device_image_update_succeeds() {
+        let api = ApiPipeline::new(MvccCacher::new());
+        let id = Identity::new("system:admin");
+        seed_ns(&api, "default");
+
+        let pod_json = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "legacy-pod", "namespace": "default"},
+            "spec": {
+                "hostUsers": false,
+                "restartPolicy": "Always",
+                "dnsPolicy": "ClusterFirst",
+                "terminationGracePeriodSeconds": 30,
+                "volumes": [{"name": "blk", "persistentVolumeClaim": {"claimName": "pvc-blk"}}],
+                "containers": [{
+                    "name": "app",
+                    "image": "nginx:1.27",
+                    "imagePullPolicy": "IfNotPresent",
+                    "terminationMessagePath": "/dev/termination-log",
+                    "terminationMessagePolicy": "File",
+                    "volumeDevices": [{"name": "blk", "devicePath": "/dev/xvda"}]
+                }]
+            }
+        });
+        let (code, body) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(pod_json.clone()),
+        );
+        assert_eq!(code, 422, "create must reject: {body}");
+
+        // Seed the pre-upgrade Pod directly in storage.
+        let mut stored_pod: Pod = rk_wire::decode_json(
+            &serde_json::to_vec(&pod_json).unwrap(),
+            &Default::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        stored_pod.metadata.uid = "11111111-1111-1111-1111-111111111111".into();
+        stored_pod.metadata.generation = 1;
+        let mut raw = Vec::new();
+        encode_protobuf(&stored_pod, &mut raw).unwrap();
+        block_on(api.store().txn(TxnRequest::put(
+            Bytes::from(registry::PODS.key("default", "legacy-pod")),
+            Bytes::from(raw),
+        )))
+        .unwrap();
+
+        let (code, mut cur_pod) = rest_call(
+            &api,
+            &id,
+            Method::Get,
+            "/api/v1/namespaces/default/pods/legacy-pod",
+            None,
+            None,
+        );
+        assert_eq!(code, 200, "{cur_pod}");
+        cur_pod["spec"]["containers"][0]["image"] = json!("nginx:1.28");
+        let (code, updated) = rest_call(
+            &api,
+            &id,
+            Method::Put,
+            "/api/v1/namespaces/default/pods/legacy-pod",
+            None,
+            Some(cur_pod),
+        );
+        assert_eq!(code, 200, "image-only update must succeed: {updated}");
+        assert_eq!(updated["spec"]["containers"][0]["image"], "nginx:1.28");
+
+        // Same for Deployment template stored before upgrade.
+        let deploy_json = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "legacy-dep", "namespace": "default"},
+            "spec": {
+                "replicas": 1,
+                "selector": {"matchLabels": {"app": "a"}},
+                "template": {
+                    "metadata": {"labels": {"app": "a"}},
+                    "spec": {
+                        "hostUsers": false,
+                        "restartPolicy": "Always",
+                        "dnsPolicy": "ClusterFirst",
+                        "terminationGracePeriodSeconds": 30,
+                        "volumes": [{"name": "blk", "persistentVolumeClaim": {"claimName": "pvc-blk"}}],
+                        "containers": [{
+                            "name": "app",
+                            "image": "nginx:1.27",
+                            "imagePullPolicy": "IfNotPresent",
+                            "terminationMessagePath": "/dev/termination-log",
+                            "terminationMessagePolicy": "File",
+                            "volumeDevices": [{"name": "blk", "devicePath": "/dev/xvda"}]
+                        }]
+                    }
+                }
+            }
+        });
+        let (code, body) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/apis/apps/v1/namespaces/default/deployments",
+            None,
+            Some(deploy_json.clone()),
+        );
+        assert_eq!(code, 422, "deployment create must reject: {body}");
+
+        let mut stored_dep: Deployment = rk_wire::decode_json(
+            &serde_json::to_vec(&deploy_json).unwrap(),
+            &Default::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        rk_api_apps::defaults::apply_defaults_deployment(&mut stored_dep);
+        stored_dep.metadata.uid = "22222222-2222-2222-2222-222222222222".into();
+        stored_dep.metadata.generation = 1;
+        let mut raw_dep = Vec::new();
+        encode_protobuf(&stored_dep, &mut raw_dep).unwrap();
+        block_on(api.store().txn(TxnRequest::put(
+            Bytes::from(registry::DEPLOYMENTS.key("default", "legacy-dep")),
+            Bytes::from(raw_dep),
+        )))
+        .unwrap();
+
+        let (code, mut cur_dep) = rest_call(
+            &api,
+            &id,
+            Method::Get,
+            "/apis/apps/v1/namespaces/default/deployments/legacy-dep",
+            None,
+            None,
+        );
+        assert_eq!(code, 200, "{cur_dep}");
+        cur_dep["spec"]["template"]["spec"]["containers"][0]["image"] = json!("nginx:1.28");
+        let (code, updated_dep) = rest_call(
+            &api,
+            &id,
+            Method::Put,
+            "/apis/apps/v1/namespaces/default/deployments/legacy-dep",
+            None,
+            Some(cur_dep),
+        );
+        assert_eq!(
+            code, 200,
+            "deployment image-only update must succeed: {updated_dep}"
+        );
+        assert_eq!(
+            updated_dep["spec"]["template"]["spec"]["containers"][0]["image"],
+            "nginx:1.28"
+        );
+    }
+
+    /// P1-2: Pod create merges `matchLabelKeys` from `metadata.labels` into
+    /// `labelSelector.matchExpressions` before validation.
+    #[test]
+    fn p1_2_pod_create_merges_topology_match_label_keys() {
+        let api = ApiPipeline::new(MvccCacher::new());
+        let id = Identity::new("system:admin");
+        seed_ns(&api, "default");
+
+        // Empty selector + pod label `rev=one` -> 201 and stored object carries
+        // merged `rev In [one]` expression.
+        let (code, created) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "tsc-merge", "namespace": "default", "labels": {"rev": "one"}},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox:1.36"}],
+                    "topologySpreadConstraints": [{
+                        "maxSkew": 1,
+                        "topologyKey": "topology.kubernetes.io/zone",
+                        "whenUnsatisfiable": "DoNotSchedule",
+                        "labelSelector": {},
+                        "matchLabelKeys": ["rev"]
+                    }]
+                }
+            })),
+        );
+        assert_eq!(code, 201, "{created}");
+        assert_eq!(
+            created["spec"]["topologySpreadConstraints"][0]["labelSelector"]["matchExpressions"],
+            json!([{"key": "rev", "operator": "In", "values": ["one"]}]),
+            "{created}"
+        );
+
+        // Selector already has `matchLabels.rev: one` -> merge creates duplicate
+        // key and returns 422 at `spec.topologySpreadConstraints[0][0]`.
+        let (code, err) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "tsc-dup", "namespace": "default", "labels": {"rev": "one"}},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox:1.36"}],
+                    "topologySpreadConstraints": [{
+                        "maxSkew": 1,
+                        "topologyKey": "topology.kubernetes.io/zone",
+                        "whenUnsatisfiable": "DoNotSchedule",
+                        "labelSelector": {"matchLabels": {"rev": "one"}},
+                        "matchLabelKeys": ["rev"]
+                    }]
+                }
+            })),
+        );
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(
+            err["details"]["causes"][0]["field"], "spec.topologySpreadConstraints[0][0]",
+            "{err}"
+        );
+    }
+
+    struct SubresourceAuthz;
+    impl Authorizer for SubresourceAuthz {
+        fn authorize(&self, a: &AuthzAttributes<'_>) -> Decision {
+            match a.identity.username.as_str() {
+                "system:admin" => Decision::Allow,
+                // Only has `update`/`patch` on main `pods`, NOT `pods/ephemeralcontainers`.
+                "pod-only" if a.resource == "pods" && a.subresource.is_empty() => Decision::Allow,
+                // Has `get`/`update`/`patch` specifically on `pods/ephemeralcontainers`.
+                "debugger"
+                    if a.resource == "pods"
+                        && a.subresource == "ephemeralcontainers"
+                        && matches!(a.verb, "get" | "update" | "patch") =>
+                {
+                    Decision::Allow
+                }
+                _ => Decision::Deny("forbidden".into()),
+            }
+        }
+    }
+
+    /// P1-4: `pods/ephemeralcontainers` discovery, GET/PUT/PATCH, strategy
+    /// isolation, validation, immutability, and subresource RBAC.
+    #[test]
+    fn p1_4_ephemeral_containers_subresource_rest_and_authz() {
+        let api = ApiPipeline::new(MvccCacher::new()).with_authorizer(SubresourceAuthz);
+        let admin = Identity::new("system:admin");
+        let pod_only = Identity::new("pod-only");
+        let debugger = Identity::new("debugger");
+        seed_ns(&api, "default");
+
+        // Discovery lists `pods/ephemeralcontainers` with get/patch/update.
+        let (code, disc) = rest_call(&api, &admin, Method::Get, "/api/v1", None, None);
+        assert_eq!(code, 200, "{disc}");
+        let eph = disc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "pods/ephemeralcontainers")
+            .expect("pods/ephemeralcontainers must appear in /api/v1 discovery");
+        assert_eq!(eph["kind"], "Pod");
+        assert_eq!(eph["namespaced"], true);
+        assert_eq!(eph["verbs"], json!(["get", "patch", "update"]));
+
+        // Create Pod `x`.
+        let (code, pod) = rest_call(
+            &api,
+            &admin,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "x", "namespace": "default", "labels": {"tier": "app"}},
+                "spec": {"containers": [{"name": "app", "image": "nginx:1.27"}]}
+            })),
+        );
+        assert_eq!(code, 201, "{pod}");
+        assert_eq!(pod["metadata"]["generation"], 1);
+
+        let eph_path = "/api/v1/namespaces/default/pods/x/ephemeralcontainers";
+
+        // GET succeeds for debugger, 403 for pod-only.
+        let (code, got) = rest_call(&api, &debugger, Method::Get, eph_path, None, None);
+        assert_eq!(code, 200, "{got}");
+        let (code, _) = rest_call(&api, &pod_only, Method::Get, eph_path, None, None);
+        assert_eq!(code, 403);
+
+        // PUT with valid debug container + attempted unrelated changes (dropped
+        // by strategy) -> 403 for pod-only, 200 for debugger with generation 2.
+        let mut put_body = got.clone();
+        put_body["metadata"]["labels"]["tier"] = json!("tampered");
+        put_body["spec"]["containers"][0]["image"] = json!("nginx:tampered");
+        put_body["spec"]["ephemeralContainers"] = json!([{
+            "name": "dbg1",
+            "image": "busybox:1.36",
+            "targetContainerName": "app"
+        }]);
+        let (code, _) = rest_call(
+            &api,
+            &pod_only,
+            Method::Put,
+            eph_path,
+            None,
+            Some(put_body.clone()),
+        );
+        assert_eq!(code, 403);
+
+        let (code, updated) =
+            rest_call(&api, &debugger, Method::Put, eph_path, None, Some(put_body));
+        assert_eq!(code, 200, "{updated}");
+        assert_eq!(updated["metadata"]["generation"], 2);
+        assert_eq!(updated["metadata"]["labels"]["tier"], "app");
+        assert_eq!(updated["spec"]["containers"][0]["image"], "nginx:1.27");
+        assert_eq!(updated["spec"]["ephemeralContainers"][0]["name"], "dbg1");
+
+        // Invalid Downward API fieldPath inside ephemeral container -> 422.
+        let mut bad_put = updated.clone();
+        bad_put["spec"]["ephemeralContainers"] = json!([
+            updated["spec"]["ephemeralContainers"][0].clone(),
+            {
+                "name": "dbg-bad",
+                "image": "busybox:1.36",
+                "env": [{"name": "X", "valueFrom": {"fieldRef": {"fieldPath": "spec.bogus"}}}]
+            }
+        ]);
+        let (code, err) = rest_call(&api, &debugger, Method::Put, eph_path, None, Some(bad_put));
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(
+            err["details"]["causes"][0]["field"],
+            "spec.ephemeralContainers[1].env[0].valueFrom.fieldRef.fieldPath",
+            "{err}"
+        );
+
+        // Strategic merge PATCH adding a second debug container -> 200.
+        let (code, patched) = rest_call(
+            &api,
+            &debugger,
+            Method::Patch,
+            eph_path,
+            Some("application/strategic-merge-patch+json"),
+            Some(json!({
+                "spec": {
+                    "ephemeralContainers": [{
+                        "name": "dbg2",
+                        "image": "busybox:1.36",
+                        "targetContainerName": "app"
+                    }]
+                }
+            })),
+        );
+        assert_eq!(code, 200, "{patched}");
+        assert_eq!(patched["metadata"]["generation"], 3);
+        assert_eq!(
+            patched["spec"]["ephemeralContainers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Modifying existing ephemeral container -> 422 Forbidden.
+        let mut mutate_old = patched.clone();
+        mutate_old["spec"]["ephemeralContainers"][0]["image"] = json!("alpine:3");
+        let (code, err) = rest_call(
+            &api,
+            &debugger,
+            Method::Put,
+            eph_path,
+            None,
+            Some(mutate_old),
+        );
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(
+            err["details"]["causes"][0]["field"], "spec.ephemeralContainers",
+            "{err}"
+        );
+
+        // POST/DELETE on `/ephemeralcontainers` -> 405 Method Not Allowed.
+        let (code, _) = rest_call(&api, &admin, Method::Post, eph_path, None, Some(json!({})));
+        assert_eq!(code, 405);
+        let (code, _) = rest_call(&api, &admin, Method::Delete, eph_path, None, None);
+        assert_eq!(code, 405);
+    }
+
+    /// P2-2: JSON `securityContext.supplementalGroups: []` on a Windows pod is
+    /// decoded as present-but-empty and rejected with 422, while `null`/omitted
+    /// is accepted.
+    #[test]
+    fn p2_2_windows_supplemental_groups_empty_json_rest() {
+        let api = ApiPipeline::new(MvccCacher::new());
+        let id = Identity::new("system:admin");
+        seed_ns(&api, "default");
+
+        let (code, err) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "win-empty-sg", "namespace": "default"},
+                "spec": {
+                    "os": {"name": "windows"},
+                    "securityContext": {"supplementalGroups": []},
+                    "containers": [{"name": "app", "image": "mcr.microsoft.com/windows/nanoserver:ltsc2022"}]
+                }
+            })),
+        );
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(
+            err["details"]["causes"][0]["field"], "spec.securityContext.supplementalGroups",
+            "{err}"
+        );
+
+        let (code, ok) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "win-null-sg", "namespace": "default"},
+                "spec": {
+                    "os": {"name": "windows"},
+                    "securityContext": {"supplementalGroups": null},
+                    "containers": [{"name": "app", "image": "mcr.microsoft.com/windows/nanoserver:ltsc2022"}]
+                }
+            })),
+        );
+        assert_eq!(code, 201, "{ok}");
+    }
+
+    /// R4 P1-1: SSA apply to `/pods/x/ephemeralcontainers` matches live upstream
+    /// Kubernetes v1.37.3 `managedFields`: because `EphemeralContainersREST`
+    /// (`pkg/registry/core/pod/storage/storage.go:110-111, 395-422`) implements
+    /// neither `ResetFieldsStrategy` nor `ResetFieldsFilterStrategy`, upstream's
+    /// handler installer applies no reset filter (ignoring `strategy.go:359`), so
+    /// the `debugger` manager's `fieldsV1` records both `f:spec.f:containers` and
+    /// `f:spec.f:ephemeralContainers`.
+    #[test]
+    fn r4_p1_1_ephemeral_containers_ssa_managed_fields_matches_live_upstream() {
+        let api = ApiPipeline::new(MvccCacher::new());
+        let id = Identity::new("system:admin");
+        seed_ns(&api, "default");
+
+        let (code, created) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods?fieldManager=creator",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "ssa-eph", "namespace": "default"},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox:1.36"}]
+                }
+            })),
+        );
+        assert_eq!(code, 201, "{created}");
+
+        let (code, applied) = rest_call(
+            &api,
+            &id,
+            Method::Patch,
+            "/api/v1/namespaces/default/pods/ssa-eph/ephemeralcontainers?fieldManager=debugger",
+            Some("application/apply-patch+yaml"),
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "ssa-eph", "namespace": "default"},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox:1.36"}],
+                    "ephemeralContainers": [{"name": "dbg", "image": "busybox:1.36"}]
+                }
+            })),
+        );
+        assert_eq!(code, 200, "{applied}");
+
+        let mf = applied["metadata"]["managedFields"]
+            .as_array()
+            .expect("managedFields array");
+        let dbg_entry = mf
+            .iter()
+            .find(|e| e["manager"] == "debugger" && e["subresource"] == "ephemeralcontainers")
+            .unwrap_or_else(|| panic!("missing debugger managedFields entry: {mf:?}"));
+        assert_eq!(dbg_entry["operation"], "Apply");
+        assert_eq!(dbg_entry["apiVersion"], "v1");
+        assert_eq!(
+            dbg_entry["fieldsV1"],
+            json!({
+                "f:spec": {
+                    "f:containers": {
+                        "k:{\"name\":\"app\"}": {
+                            ".": {},
+                            "f:image": {},
+                            "f:name": {}
+                        }
+                    },
+                    "f:ephemeralContainers": {
+                        "k:{\"name\":\"dbg\"}": {
+                            ".": {},
+                            "f:image": {},
+                            "f:name": {}
+                        }
+                    }
+                }
+            }),
+            "debugger fieldsV1 must match live upstream v1.37.3, got: {dbg_entry}"
+        );
+    }
+
+    /// R3 P1-2: changing omitted `supplementalGroups` to `[]` (or omitted
+    /// `nodeSelector` to `{}`) on PUT does not falsely bump `metadata.generation`
+    /// on Pod, Deployment, ReplicaSet, DaemonSet, or StatefulSet.
+    #[test]
+    fn r3_p1_2_no_false_generation_bump_for_empty_supplemental_groups() {
+        let api = ApiPipeline::new(MvccCacher::new());
+        let id = Identity::new("system:admin");
+        seed_ns(&api, "default");
+
+        // 1. Pod
+        let (code, mut pod) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "gen-pod", "namespace": "default"},
+                "spec": {
+                    "containers": [{"name": "app", "image": "busybox:1.36"}]
+                }
+            })),
+        );
+        assert_eq!(code, 201, "{pod}");
+        assert_eq!(pod["metadata"]["generation"], 1);
+        pod["spec"]["securityContext"]["supplementalGroups"] = json!([]);
+        let (code, pod_after) = rest_call(
+            &api,
+            &id,
+            Method::Put,
+            "/api/v1/namespaces/default/pods/gen-pod",
+            None,
+            Some(pod),
+        );
+        assert_eq!(code, 200, "{pod_after}");
+        assert_eq!(
+            pod_after["metadata"]["generation"], 1,
+            "Pod generation must stay 1 on supplementalGroups: []"
+        );
+
+        // 2. Deployment, ReplicaSet, DaemonSet, StatefulSet
+        let workloads: [(&str, &str, Value); 4] = [
+            (
+                "/apis/apps/v1/namespaces/default/deployments",
+                "/apis/apps/v1/namespaces/default/deployments/gen-dep",
+                json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "metadata": {"name": "gen-dep", "namespace": "default"},
+                    "spec": {
+                        "selector": {"matchLabels": {"app": "gen"}},
+                        "template": {
+                            "metadata": {"labels": {"app": "gen"}},
+                            "spec": {"containers": [{"name": "app", "image": "busybox:1.36"}]}
+                        }
+                    }
+                }),
+            ),
+            (
+                "/apis/apps/v1/namespaces/default/replicasets",
+                "/apis/apps/v1/namespaces/default/replicasets/gen-rs",
+                json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "metadata": {"name": "gen-rs", "namespace": "default"},
+                    "spec": {
+                        "selector": {"matchLabels": {"app": "gen"}},
+                        "template": {
+                            "metadata": {"labels": {"app": "gen"}},
+                            "spec": {"containers": [{"name": "app", "image": "busybox:1.36"}]}
+                        }
+                    }
+                }),
+            ),
+            (
+                "/apis/apps/v1/namespaces/default/daemonsets",
+                "/apis/apps/v1/namespaces/default/daemonsets/gen-ds",
+                json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "DaemonSet",
+                    "metadata": {"name": "gen-ds", "namespace": "default"},
+                    "spec": {
+                        "selector": {"matchLabels": {"app": "gen"}},
+                        "template": {
+                            "metadata": {"labels": {"app": "gen"}},
+                            "spec": {"containers": [{"name": "app", "image": "busybox:1.36"}]}
+                        }
+                    }
+                }),
+            ),
+            (
+                "/apis/apps/v1/namespaces/default/statefulsets",
+                "/apis/apps/v1/namespaces/default/statefulsets/gen-sts",
+                json!({
+                    "apiVersion": "apps/v1",
+                    "kind": "StatefulSet",
+                    "metadata": {"name": "gen-sts", "namespace": "default"},
+                    "spec": {
+                        "serviceName": "gen-svc",
+                        "selector": {"matchLabels": {"app": "gen"}},
+                        "template": {
+                            "metadata": {"labels": {"app": "gen"}},
+                            "spec": {"containers": [{"name": "app", "image": "busybox:1.36"}]}
+                        }
+                    }
+                }),
+            ),
+        ];
+
+        for (create_path, item_path, body) in workloads {
+            let (code, mut obj) = rest_call(&api, &id, Method::Post, create_path, None, Some(body));
+            assert_eq!(code, 201, "{create_path}: {obj}");
+            assert_eq!(obj["metadata"]["generation"], 1);
+            obj["spec"]["template"]["spec"]["securityContext"]["supplementalGroups"] = json!([]);
+            obj["spec"]["template"]["spec"]["nodeSelector"] = json!({});
+            let (code, after) = rest_call(&api, &id, Method::Put, item_path, None, Some(obj));
+            assert_eq!(code, 200, "{item_path}: {after}");
+            assert_eq!(
+                after["metadata"]["generation"], 1,
+                "{item_path} generation must stay 1 on empty supplementalGroups/nodeSelector"
+            );
+        }
+    }
+
+    /// R3 P2-a & P2-b: explicitly empty forbidden lists on `/ephemeralcontainers`
+    /// return 422 Forbidden, and default-disabled `bindMountOptions` is dropped
+    /// by the ephemeral strategy before persistence.
+    #[test]
+    fn r3_p2_a_and_p2_b_ephemeral_empty_lists_and_drop_disabled_fields() {
+        let api = ApiPipeline::new(MvccCacher::new());
+        let id = Identity::new("system:admin");
+        seed_ns(&api, "default");
+
+        let (code, pod) = rest_call(
+            &api,
+            &id,
+            Method::Post,
+            "/api/v1/namespaces/default/pods",
+            None,
+            Some(json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": "eph-lists", "namespace": "default"},
+                "spec": {
+                    "volumes": [{"name": "v", "emptyDir": {}}],
+                    "containers": [{"name": "app", "image": "busybox:1.36"}]
+                }
+            })),
+        );
+        assert_eq!(code, 201, "{pod}");
+
+        // P2-a: explicitly empty ports / resizePolicy / restartPolicyRules -> 422 Forbidden.
+        let mut bad = pod.clone();
+        bad["spec"]["ephemeralContainers"] = json!([{
+            "name": "dbg",
+            "image": "busybox:1.36",
+            "ports": [],
+            "resizePolicy": [],
+            "restartPolicyRules": []
+        }]);
+        let (code, err) = rest_call(
+            &api,
+            &id,
+            Method::Put,
+            "/api/v1/namespaces/default/pods/eph-lists/ephemeralcontainers",
+            None,
+            Some(bad),
+        );
+        assert_eq!(code, 422, "{err}");
+        let causes = err["details"]["causes"].as_array().expect("causes");
+        for field in [
+            "spec.ephemeralContainers[0].ports",
+            "spec.ephemeralContainers[0].resizePolicy",
+            "spec.ephemeralContainers[0].restartPolicyRules",
+        ] {
+            assert!(
+                causes
+                    .iter()
+                    .any(|c| c["reason"] == "FieldValueForbidden" && c["field"] == field),
+                "missing Forbidden for {field}: {err}"
+            );
+        }
+
+        // P2-b: `bindMountOptions` on ephemeral container volumeMount is dropped.
+        let mut good = pod;
+        good["spec"]["ephemeralContainers"] = json!([{
+            "name": "dbg",
+            "image": "busybox:1.36",
+            "volumeMounts": [{
+                "name": "v",
+                "mountPath": "/mnt",
+                "bindMountOptions": ["ro"]
+            }]
+        }]);
+        let (code, saved) = rest_call(
+            &api,
+            &id,
+            Method::Put,
+            "/api/v1/namespaces/default/pods/eph-lists/ephemeralcontainers",
+            None,
+            Some(good),
+        );
+        assert_eq!(code, 200, "{saved}");
+        assert!(
+            saved["spec"]["ephemeralContainers"][0]["volumeMounts"][0]
+                .get("bindMountOptions")
+                .is_none(),
+            "bindMountOptions must be dropped by ephemeral strategy: {saved}"
         );
     }
 }

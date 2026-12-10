@@ -20,7 +20,8 @@ use rustkube_oci::{
 
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
-    ImageAccess, ImageRef, ImageService, NetworkAttachment, PodIps, PodNetwork, TeardownHold,
+    ImageAccess, ImageRef, ImageService, NetworkAttachment, PodIps, PodNetwork, RegistryAuth,
+    TeardownHold,
 };
 
 /// `IP/prefix` → `IP`.
@@ -240,8 +241,31 @@ impl CniNetwork {
                 pod_uid: att.pod_uid.clone(),
                 ..PodArgs::default()
             },
-            runtime_config: RuntimeConfigInput::default(),
+            runtime_config: cni_runtime_config(att),
         }
+    }
+}
+
+/// `runtimeConfig` of a sandbox's CNI attachment: its `hostPort` forwards
+/// as `portMappings` (only handed to plugins declaring the
+/// `portMappings` capability, e.g. `portmap`). `rk-cni` journals it with
+/// the `ADD`, so a later `DEL` — even one issued with only the pod UID
+/// known (orphan sweep, kubelet restart) — replays exactly the mappings the
+/// `ADD` installed and the plugin removes every forwarding rule it created.
+#[must_use]
+pub fn cni_runtime_config(att: &NetworkAttachment) -> RuntimeConfigInput {
+    RuntimeConfigInput {
+        port_mappings: att
+            .port_mappings
+            .iter()
+            .map(|m| rk_cni::types::PortMapping {
+                host_port: m.host_port,
+                container_port: m.container_port,
+                protocol: m.protocol.as_cni_str().to_owned(),
+                host_ip: m.host_ip.clone(),
+            })
+            .collect(),
+        ..RuntimeConfigInput::default()
     }
 }
 
@@ -1325,6 +1349,199 @@ pub fn oci_credential_ids(
     outcome_credential_ids(&PullAuthOutcome::from_selected(selected))
 }
 
+/// The credential a pull of `image` presents (the same selection as
+/// [`oci_credential_ids`]: most specific scope across the node credentials
+/// `node_auth` and the pod's `pull_secrets`, a pod Secret winning an exact
+/// tie), as a CRI-style [`RegistryAuth`]. `None` = anonymous.
+///
+/// `server_address` is an `https://` URL whose authority is exactly the
+/// selected registry's canonical `host[:port]` (e.g.
+/// `https://registry-1.docker.io`, `https://ghcr.io`,
+/// `https://registry.local:5000`). Containerd's `ParseAuth` runs Go's
+/// `url.Parse` on it and only presents the credential when `u.Host`
+/// equals the host it is contacting — never to a mirror or any other
+/// registry its resolver contacts. A bare authority would parse to an
+/// empty `u.Host` and the credential would reach nobody. Only `u.Host` is
+/// compared, so the scheme does not select the transport.
+#[must_use]
+pub fn oci_registry_auth(
+    node_auth: &AuthStore,
+    image: &str,
+    pull_secrets: &[Vec<u8>],
+) -> Option<RegistryAuth> {
+    let reference = ImageReference::parse(image).ok()?;
+    let cfg = RegistryConfig {
+        auth: node_auth.clone(),
+        pod_auth: merged_pull_auth(pull_secrets),
+        ..RegistryConfig::default()
+    };
+    let (creds, _source) = cfg.select_credentials(reference.registry(), reference.repository())?;
+    Some(RegistryAuth {
+        username: creds.username.clone(),
+        password: creds.password.clone(),
+        identity_token: creds.identity_token.clone().unwrap_or_default(),
+        server_address: format!("https://{}", reference.registry()),
+        ..RegistryAuth::default()
+    })
+}
+
+/// Extracts a JSON string value for `"key": "value"` in a flat/pretty manifest record.
+fn extract_json_string(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let after_key = text.split_once(&needle)?.1;
+    let after_colon = after_key.trim_start().strip_prefix(':')?;
+    let rest = after_colon.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+/// Collects every `sha256:<64 hex>` hex digest appearing in `text`.
+fn collect_sha256_hex(text: &str, out: &mut std::collections::HashSet<String>) {
+    let mut rest = text;
+    while let Some((_, after)) = rest.split_once("sha256:") {
+        if let Some(hex) = after.get(..64) {
+            if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                out.insert(hex.to_ascii_lowercase());
+            }
+        }
+        rest = after;
+    }
+}
+
+fn image_ref_matches_in_use(
+    reference: &str,
+    manifest_digest: Option<&str>,
+    in_use_raw: &std::collections::HashSet<String>,
+    in_use_canonical: &std::collections::HashSet<String>,
+) -> bool {
+    if in_use_raw.contains(reference) || in_use_canonical.contains(reference) {
+        return true;
+    }
+    if let Ok(parsed) = ImageReference::parse(reference) {
+        if in_use_canonical.contains(&parsed.canonical()) {
+            return true;
+        }
+    }
+    if let Some(digest) = manifest_digest {
+        if in_use_raw.iter().any(|u| u.ends_with(digest)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn reclaim_oci_store_unused(
+    store_root: &std::path::Path,
+    in_use: &std::collections::HashSet<String>,
+) -> Result<(usize, Vec<String>)> {
+    use std::collections::HashSet;
+    let in_use_canonical: HashSet<String> = in_use
+        .iter()
+        .filter_map(|r| ImageReference::parse(r).ok().map(|p| p.canonical()))
+        .collect();
+    let manifests_dir = store_root.join("manifests");
+    if !manifests_dir.exists() {
+        return Ok((0, Vec::new()));
+    }
+    // Acquire the store-wide GC coordination lock and scan live in-flight pull
+    // pins BEFORE scanning `manifests/*.json`: any layer/blob pinned by a
+    // concurrent pull (even one reusing a layer from a retiring image whose
+    // manifest we are about to remove) is added to `referenced_hex` and can
+    // never be unlinked before that pull publishes its manifest.
+    let store = ImageStore::open(store_root).map_err(|e| oci_err("open store for gc", &e))?;
+    let gc_lock = store
+        .acquire_gc_lock()
+        .map_err(|e| oci_err("acquire gc lock", &e))?;
+    let mut referenced_hex: HashSet<String> = HashSet::new();
+    let mut any_unparseable = false;
+    match gc_lock.collect_pinned_hex() {
+        Ok(pinned) => referenced_hex.extend(pinned),
+        Err(_) => any_unparseable = true,
+    }
+    // Every `sha256:<hex>` named by a GC root is pinned directly: the
+    // persisted image-volume records name each lower layer of a mounted
+    // overlay, which must survive even after its manifest is retired.
+    for root in in_use {
+        collect_sha256_hex(root, &mut referenced_hex);
+    }
+    let entries = match std::fs::read_dir(&manifests_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+        Err(e) => return Err(err(ErrorKind::Image, format!("read manifests dir: {e}"))),
+    };
+    let mut candidate_hex: HashSet<String> = HashSet::new();
+    let mut removed_refs: Vec<String> = Vec::new();
+    for ent in entries {
+        let Ok(ent) = ent else {
+            any_unparseable = true;
+            continue;
+        };
+        let path = ent.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            any_unparseable = true;
+            continue;
+        };
+        let Some(reference) = extract_json_string(&text, "reference") else {
+            any_unparseable = true;
+            continue;
+        };
+        let manifest_digest = extract_json_string(&text, "manifest_digest");
+        if image_ref_matches_in_use(
+            &reference,
+            manifest_digest.as_deref(),
+            in_use,
+            &in_use_canonical,
+        ) {
+            collect_sha256_hex(&text, &mut referenced_hex);
+        } else if std::fs::remove_file(&path).is_ok() {
+            collect_sha256_hex(&text, &mut candidate_hex);
+            removed_refs.push(reference);
+        }
+    }
+    // Only sweep digests that belonged to a manifest we just removed (and are
+    // not referenced by any kept manifest), and only when every manifest was
+    // readable — so a concurrent in-flight pull whose manifest is not written
+    // yet can never lose its newly downloaded blobs or unpacked layers.
+    if !any_unparseable && !candidate_hex.is_empty() {
+        let to_delete: HashSet<String> =
+            candidate_hex.difference(&referenced_hex).cloned().collect();
+        let sweep_dir = |rel: &str, is_dir: bool| {
+            let dir = store_root.join(rel);
+            for hex in &to_delete {
+                let p = dir.join(hex);
+                let _rm = if is_dir {
+                    std::fs::remove_dir_all(&p).is_err()
+                } else {
+                    std::fs::remove_file(&p).is_err()
+                };
+            }
+        };
+        sweep_dir("layers/sha256", true);
+        sweep_dir("blobs/sha256", false);
+        sweep_dir("blob_diff_links/sha256", false);
+    }
+    Ok((removed_refs.len(), removed_refs))
+}
+
 impl ImageService for OciImageService {
     async fn image_status(&self, image: &str) -> Result<Option<ImageRef>> {
         let cached = self
@@ -1407,6 +1624,27 @@ impl ImageService for OciImageService {
 
     fn credential_ids(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Vec<String> {
         oci_credential_ids(&self.base_config.auth, image, pull_secrets)
+    }
+
+    fn registry_auth(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Option<RegistryAuth> {
+        oci_registry_auth(&self.base_config.auth, image, pull_secrets)
+    }
+
+    async fn reclaim_unused(&self, in_use: &std::collections::HashSet<String>) -> Result<usize> {
+        let root = self.store_root.clone();
+        let in_use_owned = in_use.clone();
+        let (removed, removed_refs) =
+            tokio::task::spawn_blocking(move || reclaim_oci_store_unused(&root, &in_use_owned))
+                .await
+                .map_err(|e| err(ErrorKind::Image, format!("reclaim unused images task: {e}")))??;
+        let mut pulled = self.pulled.lock().unwrap_or_else(PoisonError::into_inner);
+        pulled.retain(|k, v| {
+            in_use.contains(k)
+                || in_use.contains(&v.image)
+                || in_use.contains(&v.image_id)
+                || !removed_refs.iter().any(|r| r == &v.image)
+        });
+        Ok(removed)
     }
 }
 
@@ -1732,6 +1970,148 @@ exit 0
         f.sync_all().expect("sync plugin");
         drop(f);
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// A chained plugin that appends `<CNI_COMMAND> <stdin>` to `log`.
+    fn write_stdin_logging_plugin(path: &std::path::Path, log: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}}'
+  exit 0
+fi
+{{ printf '%s ' "$CNI_COMMAND"; tr -d '\n'; echo; }} >> "{log}"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  echo '{{"cniVersion":"1.1.0","ips":[{{"address":"10.66.0.7/24"}}]}}'
+fi
+exit 0
+"#,
+            log = log.display()
+        );
+        std::fs::write(path, script).expect("plugin");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// Conformance `HostPort … same hostPort but different hostIP and
+    /// protocol`: the pod's `hostPort` forwards reach a `portMappings`
+    /// capable plugin (`portmap`) as `runtimeConfig.portMappings` with their
+    /// exact `hostIP` and lower-case protocol (and never reach a plugin
+    /// without the capability); a `DEL` issued with only the pod UID known
+    /// (orphan sweep / restart) replays the journaled mappings, so the
+    /// plugin removes the forwarding rules it installed.
+    #[tokio::test]
+    async fn host_port_mappings_reach_portmap_and_del_replays_them() {
+        use crate::runtime::{HostPortMapping, PortProtocol};
+        let dir = scratch("cni-portmap");
+        let cfg = cni_fixture(&dir);
+        let pm_log = dir.join("portmap.log");
+        let main_log = dir.join("main.log");
+        write_stdin_logging_plugin(&dir.join("bin").join("plug-pm"), &pm_log);
+        write_stdin_logging_plugin(&dir.join("bin").join("plug-main"), &main_log);
+        std::fs::write(
+            dir.join("net.d").join("10-a.conflist"),
+            r#"{"cniVersion":"1.1.0","name":"net-a","plugins":[{"type":"plug-main"},{"type":"plug-pm","capabilities":{"portMappings":true}}]}"#,
+        )
+        .expect("conflist");
+        let net = CniNetwork::new(CniRuntime::new(cfg.clone()));
+        let uid = "pod-hostport";
+        let att = NetworkAttachment {
+            port_mappings: vec![
+                HostPortMapping {
+                    host_port: 54323,
+                    container_port: 8080,
+                    protocol: PortProtocol::Udp,
+                    host_ip: "192.168.104.4".to_owned(),
+                },
+                HostPortMapping {
+                    host_port: 54323,
+                    container_port: 8080,
+                    protocol: PortProtocol::Tcp,
+                    host_ip: "127.0.0.1".to_owned(),
+                },
+            ],
+            ..natt(&dir, uid)
+        };
+        assert_eq!(
+            net.setup(&att).await.expect("ADD").ips,
+            vec!["10.66.0.7".to_owned()]
+        );
+        let pm = std::fs::read_to_string(&pm_log).expect("portmap log");
+        let add = pm.lines().find(|l| l.starts_with("ADD ")).expect("ADD");
+        for want in [
+            "\"portMappings\"",
+            "\"hostPort\":54323",
+            "\"containerPort\":8080",
+            "\"protocol\":\"udp\"",
+            "\"protocol\":\"tcp\"",
+            "\"hostIP\":\"192.168.104.4\"",
+            "\"hostIP\":\"127.0.0.1\"",
+        ] {
+            assert!(add.contains(want), "{want} missing in {add}");
+        }
+        let main = std::fs::read_to_string(&main_log).expect("main log");
+        assert!(
+            !main.contains("portMappings"),
+            "capability-less plugin got portMappings: {main}"
+        );
+        // The exact `portMappings` array (no nested arrays inside its objects).
+        fn port_mappings_array(line: &str) -> &str {
+            let key = "\"portMappings\":[";
+            let start = line.find(key).expect("portMappings key");
+            let rest = line.get(start..).expect("portMappings slice");
+            let end = rest.find(']').expect("portMappings end");
+            rest.get(..=end).expect("portMappings array")
+        }
+        let add_pm = port_mappings_array(add).to_owned();
+        // Teardown from a freshly constructed adapter (a restarted kubelet)
+        // knowing only the UID: the on-disk journal replays the exact array.
+        let net = CniNetwork::new(CniRuntime::new(cfg));
+        net.teardown(&natt(&dir, uid)).await.expect("DEL");
+        let pm = std::fs::read_to_string(&pm_log).expect("portmap log");
+        let del = pm.lines().find(|l| l.starts_with("DEL ")).expect("DEL");
+        assert_eq!(
+            port_mappings_array(del),
+            add_pm,
+            "DEL must replay the journaled portMappings verbatim: {del}"
+        );
+        assert!(!net.attached(uid).await.expect("attached"));
+        let _c = std::fs::remove_dir_all(&dir).is_err();
+    }
+
+    /// `cni_runtime_config` maps every forward 1:1 and carries nothing else.
+    #[test]
+    fn cni_runtime_config_maps_port_mappings_only() {
+        use crate::runtime::{HostPortMapping, PortProtocol};
+        assert_eq!(
+            cni_runtime_config(&NetworkAttachment::default()),
+            RuntimeConfigInput::default()
+        );
+        let rc = cni_runtime_config(&NetworkAttachment {
+            port_mappings: vec![HostPortMapping {
+                host_port: 80,
+                container_port: 8080,
+                protocol: PortProtocol::Sctp,
+                host_ip: String::new(),
+            }],
+            ..NetworkAttachment::default()
+        });
+        assert_eq!(
+            rc.port_mappings,
+            vec![rk_cni::types::PortMapping {
+                host_port: 80,
+                container_port: 8080,
+                protocol: "sctp".to_owned(),
+                host_ip: String::new(),
+            }]
+        );
+        assert_eq!(
+            RuntimeConfigInput {
+                port_mappings: Vec::new(),
+                ..rc
+            },
+            RuntimeConfigInput::default()
+        );
     }
 
     /// R3 P1.5/P1.6: an interrupted `DEL` on network A, then a kubelet
@@ -2359,6 +2739,100 @@ exit 0
     }
 
     #[test]
+    fn registry_auth_is_the_selected_credential_and_redacted() {
+        let none = AuthStore::new();
+        let secret =
+            br#"{"auths":{"registry.local":{"username":"u","password":"s3cret"}}}"#.to_vec();
+        let other = br#"{"auths":{"ghcr.io":{"username":"x","password":"y"}}}"#.to_vec();
+        let auth = oci_registry_auth(&none, "registry.local/app:1", &[other.clone(), secret])
+            .expect("matching Secret");
+        assert_eq!(
+            (auth.username.as_str(), auth.password.as_str()),
+            ("u", "s3cret")
+        );
+        let shown = format!("{auth:?}");
+        assert!(
+            !shown.contains("s3cret") && shown.contains("<redacted>"),
+            "{shown}"
+        );
+        assert_eq!(auth.server_address, "https://registry.local");
+        assert!(oci_registry_auth(&none, "registry.local/app:1", &[other]).is_none());
+        assert!(oci_registry_auth(&none, "registry.local/app:1", &[]).is_none());
+    }
+
+    /// `url.Parse(addr).Host` as Go computes it (a `scheme://` prefix is
+    /// required for an authority; `ghcr.io` or `host:5000` alone has none).
+    fn go_url_host(addr: &str) -> &str {
+        let Some((scheme, rest)) = addr.split_once(':') else {
+            return "";
+        };
+        let valid_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        match rest.strip_prefix("//") {
+            Some(after) if valid_scheme => after.split(['/', '?', '#']).next().unwrap_or(""),
+            _ => "",
+        }
+    }
+
+    /// Containerd `ParseAuth(auth, host)`: whether the credential is
+    /// presented to registry `host`.
+    fn containerd_presents(auth: &RegistryAuth, host: &str) -> bool {
+        auth.server_address.is_empty() || go_url_host(&auth.server_address) == host
+    }
+
+    /// Astra R3 P1-10 / R4 P1: the forwarded credential names the selected
+    /// registry (`AuthConfig.server_address`) as a URL whose Go-parsed host
+    /// is that registry's authority, so containerd presents it to that
+    /// registry and never to a mirror or another host.
+    #[test]
+    fn registry_auth_keeps_the_selected_registry_authority() {
+        let none = AuthStore::new();
+        let cases = [
+            (
+                br#"{"auths":{"https://index.docker.io/v1/":{"username":"d","password":"p"}}}"#
+                    .to_vec(),
+                "library/busybox:1.36",
+                "registry-1.docker.io",
+            ),
+            (
+                br#"{"auths":{"ghcr.io":{"username":"g","password":"p"}}}"#.to_vec(),
+                "ghcr.io/org/app:1",
+                "ghcr.io",
+            ),
+            (
+                br#"{"auths":{"myreg.local:5000":{"username":"m","password":"p"}}}"#.to_vec(),
+                "myreg.local:5000/team/app@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                "myreg.local:5000",
+            ),
+        ];
+        let mirrors = ["mirror.gcr.io", "registry.mirror.local:5000", "myreg.local"];
+        for (secret, image, authority) in cases {
+            let auth = oci_registry_auth(&none, image, &[secret]).expect(image);
+            assert_eq!(
+                auth.server_address,
+                format!("https://{authority}"),
+                "{image}"
+            );
+            assert_eq!(go_url_host(&auth.server_address), authority, "{image}");
+            assert!(
+                containerd_presents(&auth, authority),
+                "{image}: selected registry"
+            );
+            for mirror in mirrors {
+                assert!(
+                    !containerd_presents(&auth, mirror),
+                    "{image}: mirror {mirror}"
+                );
+            }
+            // The R4 regression: a bare authority has no Go URL host, so
+            // even the selected registry would get no credential.
+            assert_eq!(go_url_host(authority), "", "{authority}");
+        }
+    }
+
+    #[test]
     fn only_the_winning_credential_is_credited() {
         let none = AuthStore::new();
         let image = "registry.local/app:1";
@@ -2414,5 +2888,248 @@ exit 0
         let access = merge_access(None, &[node_id]);
         assert!(access.allows(&oci_credential_ids(&node, image, &[])));
         assert!(!access.allows(&oci_credential_ids(&AuthStore::new(), image, &[broad])));
+    }
+
+    #[tokio::test]
+    async fn oci_reclaim_unused_removes_unreferenced_manifests_layers_and_blobs() {
+        use std::collections::HashSet;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("rk-oci-reclaim-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        let _store = ImageStore::open(&root).expect("open store");
+        let keep_hex = "a".repeat(64);
+        let drop_hex = "b".repeat(64);
+        let keep_cfg = "c".repeat(64);
+        let drop_cfg = "d".repeat(64);
+        let inflight_blob = "e".repeat(64);
+        std::fs::create_dir_all(root.join("layers/sha256").join(&keep_hex)).unwrap();
+        std::fs::create_dir_all(root.join("layers/sha256").join(&drop_hex)).unwrap();
+        std::fs::write(root.join("blobs/sha256").join(&keep_cfg), b"keep").unwrap();
+        std::fs::write(root.join("blobs/sha256").join(&drop_cfg), b"drop").unwrap();
+        std::fs::write(root.join("blobs/sha256").join(&inflight_blob), b"pulling").unwrap();
+        std::fs::write(
+            root.join("manifests/keep.json"),
+            format!(
+                r#"{{"reference":"registry.local/keep:1","manifest_digest":"sha256:{keep_cfg}","config_digest":"sha256:{keep_cfg}","diff_ids":["sha256:{keep_hex}"]}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("manifests/drop.json"),
+            format!(
+                r#"{{"reference":"registry.local/drop:1","manifest_digest":"sha256:{drop_cfg}","config_digest":"sha256:{drop_cfg}","diff_ids":["sha256:{drop_hex}"]}}"#
+            ),
+        )
+        .unwrap();
+
+        let svc = OciImageService::new(&root, RegistryConfig::default()).unwrap();
+        let in_use = HashSet::from(["registry.local/keep:1".to_owned()]);
+        let removed = svc.reclaim_unused(&in_use).await.unwrap();
+        assert_eq!(removed, 1);
+        assert!(root.join("manifests/keep.json").exists());
+        assert!(!root.join("manifests/drop.json").exists());
+        assert!(root.join("layers/sha256").join(&keep_hex).exists());
+        assert!(!root.join("layers/sha256").join(&drop_hex).exists());
+        assert!(root.join("blobs/sha256").join(&keep_cfg).exists());
+        assert!(!root.join("blobs/sha256").join(&drop_cfg).exists());
+        assert!(
+            root.join("blobs/sha256").join(&inflight_blob).exists(),
+            "in-flight pull blob with no manifest yet must not be deleted"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A layer named only by an image-volume GC root (`sha256:<diff_id>`)
+    /// survives while the manifest that pulled it is reclaimed: the
+    /// read-only overlay of a still-mounted image volume keeps its lowers.
+    #[tokio::test]
+    async fn oci_reclaim_unused_keeps_layers_pinned_by_image_volume_roots() {
+        use std::collections::HashSet;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("rk-oci-ivroot-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        let _store = ImageStore::open(&root).expect("open store");
+        let mounted = "1".repeat(64);
+        let gone = "2".repeat(64);
+        let cfg = "3".repeat(64);
+        std::fs::create_dir_all(root.join("layers/sha256").join(&mounted)).unwrap();
+        std::fs::create_dir_all(root.join("layers/sha256").join(&gone)).unwrap();
+        std::fs::write(root.join("blobs/sha256").join(&cfg), b"cfg").unwrap();
+        std::fs::write(
+            root.join("manifests/vol.json"),
+            format!(
+                r#"{{"reference":"registry.local/vol:1","manifest_digest":"sha256:{cfg}","config_digest":"sha256:{cfg}","diff_ids":["sha256:{mounted}","sha256:{gone}"]}}"#
+            ),
+        )
+        .unwrap();
+        let svc = OciImageService::new(&root, RegistryConfig::default()).unwrap();
+        // The pod object is gone; only the persisted record's layer root is.
+        let in_use = HashSet::from([format!("sha256:{mounted}")]);
+        assert_eq!(svc.reclaim_unused(&in_use).await.unwrap(), 1);
+        assert!(!root.join("manifests/vol.json").exists());
+        assert!(
+            root.join("layers/sha256").join(&mounted).exists(),
+            "a lower layer of a mounted image volume must never be reclaimed"
+        );
+        assert!(!root.join("layers/sha256").join(&gone).exists());
+        assert!(!root.join("blobs/sha256").join(&cfg).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Blocker 9 regression: when a retiring image shares a layer with a
+    /// concurrent in-flight pull (whose manifest is not yet published), image
+    /// GC removes the retiring image and its exclusive layers while keeping
+    /// the pinned shared layer intact through manifest publication.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn oci_reclaim_unused_preserves_shared_layer_pinned_by_concurrent_pull() {
+        use rustkube_oci::{
+            Digest, LayerCompression, MANIFEST_RECORD_VERSION, Platform, StoredManifestRecord,
+            VerifiedLayerDescriptor, platform_record_key,
+        };
+        use std::collections::HashSet;
+
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = loop {
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p =
+                std::env::temp_dir().join(format!("rk-oci-reclaim-pin-{}-{n}", std::process::id()));
+            if std::fs::create_dir(&p).is_ok() {
+                break p;
+            }
+        };
+        let store = ImageStore::open(&root).expect("open store");
+        let shared_blob = Digest::sha256(b"shared-layer-compressed");
+        let shared_diff = Digest::sha256(b"shared-layer-uncompressed");
+        let old_blob = Digest::sha256(b"old-only-compressed");
+        let old_diff = Digest::sha256(b"old-only-uncompressed");
+        let old_cfg = Digest::sha256(b"old-config");
+        let old_manifest = Digest::sha256(b"old-manifest");
+        let new_cfg = Digest::sha256(b"new-config");
+        let new_manifest = Digest::sha256(b"new-manifest");
+
+        // Populate retiring image A sharing `shared_blob` / `shared_diff`.
+        for d in [shared_blob, old_blob, old_cfg, new_cfg] {
+            std::fs::write(store.blob_path(d), b"blob-bytes").unwrap();
+        }
+        for d in [shared_diff, old_diff] {
+            std::fs::create_dir_all(store.layer_rootfs_dir(d)).unwrap();
+            std::fs::write(store.layer_rootfs_dir(d).join("file.txt"), b"layer").unwrap();
+        }
+        for (blob, diff) in [(shared_blob, shared_diff), (old_blob, old_diff)] {
+            std::fs::write(store.blob_diff_link_path(blob), diff.hex().as_bytes()).unwrap();
+        }
+        let old_ref = ImageReference::parse("registry.local/retiring:1").unwrap();
+        let old_key = platform_record_key(&old_ref, &Platform::host_linux());
+        store
+            .write_manifest_record(
+                &old_key,
+                &StoredManifestRecord {
+                    record_version: MANIFEST_RECORD_VERSION,
+                    reference: old_ref.canonical(),
+                    platform: Some(Platform::host_linux()),
+                    manifest_digest: old_manifest,
+                    config_digest: old_cfg,
+                    diff_ids: vec![shared_diff, old_diff],
+                    verified_layers: vec![
+                        VerifiedLayerDescriptor {
+                            blob_digest: shared_blob,
+                            diff_id: shared_diff,
+                            compression: LayerCompression::Gzip,
+                            compressed_size: 10,
+                        },
+                        VerifiedLayerDescriptor {
+                            blob_digest: old_blob,
+                            diff_id: old_diff,
+                            compression: LayerCompression::Gzip,
+                            compressed_size: 10,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+
+        // Concurrent in-flight pull of image B reuses `shared_blob` / `shared_diff`
+        // and pins them BEFORE its manifest is published.
+        let mut pull_pin = store.begin_pull_pin().unwrap();
+        pull_pin
+            .pin_digests(&[new_manifest, new_cfg, shared_blob, shared_diff])
+            .unwrap();
+
+        // Image GC runs concurrently while image A is retiring (not in `in_use`)
+        // and image B's manifest is not yet on disk.
+        let svc = OciImageService::new(&root, RegistryConfig::default()).unwrap();
+        let removed = svc.reclaim_unused(&HashSet::new()).await.unwrap();
+        assert_eq!(removed, 1, "retiring image manifest must be removed");
+        // Retiring image's exclusive content is deleted.
+        assert!(!store.layer_dir(old_diff).exists());
+        assert!(!store.blob_path(old_blob).exists());
+        assert!(!store.blob_diff_link_path(old_blob).exists());
+        // Shared layer + blob pinned by the in-flight pull MUST survive GC!
+        assert!(
+            store
+                .layer_rootfs_dir(shared_diff)
+                .join("file.txt")
+                .exists(),
+            "shared unpacked layer must survive concurrent GC while pinned"
+        );
+        assert!(
+            store.blob_path(shared_blob).exists(),
+            "shared compressed blob must survive concurrent GC while pinned"
+        );
+        assert!(
+            store.blob_diff_link_path(shared_blob).exists(),
+            "shared blob_diff_link must survive concurrent GC while pinned"
+        );
+
+        // Image B publishes its manifest, then drops its pull pin.
+        let new_ref = ImageReference::parse("registry.local/incoming:2").unwrap();
+        let new_key = platform_record_key(&new_ref, &Platform::host_linux());
+        store
+            .write_manifest_record(
+                &new_key,
+                &StoredManifestRecord {
+                    record_version: MANIFEST_RECORD_VERSION,
+                    reference: new_ref.canonical(),
+                    platform: Some(Platform::host_linux()),
+                    manifest_digest: new_manifest,
+                    config_digest: new_cfg,
+                    diff_ids: vec![shared_diff],
+                    verified_layers: vec![VerifiedLayerDescriptor {
+                        blob_digest: shared_blob,
+                        diff_id: shared_diff,
+                        compression: LayerCompression::Gzip,
+                        compressed_size: 10,
+                    }],
+                },
+            )
+            .unwrap();
+        drop(pull_pin);
+
+        // Subsequent GC keeping incoming:2 preserves shared layer; GC with
+        // empty in_use removes incoming:2 and finally reclaims shared layer.
+        let keep_new = HashSet::from(["registry.local/incoming:2".to_owned()]);
+        assert_eq!(svc.reclaim_unused(&keep_new).await.unwrap(), 0);
+        assert!(
+            store
+                .layer_rootfs_dir(shared_diff)
+                .join("file.txt")
+                .exists()
+        );
+        assert_eq!(svc.reclaim_unused(&HashSet::new()).await.unwrap(), 1);
+        assert!(!store.layer_dir(shared_diff).exists());
+        assert!(!store.blob_path(shared_blob).exists());
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

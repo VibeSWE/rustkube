@@ -24,10 +24,13 @@ rustkube-anchor.workspace = true
 rk-mount.workspace = true
 # The rotated-log naming contract shared with the kubelet log follower (zero deps).
 rk-crilog.workspace = true
-rustix = { workspace = true, features = ["event", "pipe", "system", "pty", "stdio"] }
+# `termios`: the initial `TIOCSWINSZ` of an exec pty (`--tty-size`).
+rustix = { workspace = true, features = ["event", "pipe", "system", "pty", "stdio", "termios"] }
 
 [dev-dependencies]
 proptest.workspace = true
+# Tests only: `TIOCSWINSZ` on a tty container's master (lifecycle suite).
+rustix = { workspace = true, features = ["termios"] }
 
 # Lints mirror `[workspace.lints]` verbatim (Cargo cannot partially override
 # `workspace = true`).

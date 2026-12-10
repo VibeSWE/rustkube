@@ -35,6 +35,14 @@
 //!   to isolate `system:node:<node_name>` (`system:nodes`) callers across Nodes,
 //!   Pods (mirror create, status, delete, eviction), `serviceaccounts/token`,
 //!   `leases`, `persistentvolumeclaims`, `csinodes`, `resourceslices`, and CSRs.
+//! * [`plugins::pod_security`] — Pod Security Admission: namespace
+//!   `pod-security.kubernetes.io/{enforce,audit,warn}[-version]` labels over
+//!   the `privileged` / `baseline` / `restricted` Pod Security Standards
+//!   (enforce `403`, `Warning` headers, audit annotations; pod-template
+//!   controllers warn / audit only).
+//! * [`plugins::resource_quota`] — `ResourceQuota` usage evaluation, scope
+//!   matching and the `exceeded quota` check, committed by the API server
+//!   atomically with the object write.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -56,7 +64,9 @@ pub mod object;
 pub mod plugins;
 pub mod policy;
 
-pub use chain::{AdmissionChain, AdmissionConfig, AdmissionOutcome, BuiltinPlugin};
+pub use chain::{
+    AdmissionChain, AdmissionConfig, AdmissionOutcome, AdmissionPhase, BuiltinPlugin, StateNeeds,
+};
 pub use defaults::apply_object_defaults;
 pub use error::{AdmissionError, AdmissionErrorKind};
 pub use lookup::{
@@ -71,6 +81,7 @@ pub use object::{
     CustomObject, PriorityClass, canonicalize_subresource,
 };
 pub use plugins::MIRROR_POD_ANNOTATION_KEY;
+pub use plugins::pod_security::PodSecurityExemptions;
 
 #[cfg(test)]
 mod tests {

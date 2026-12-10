@@ -13,6 +13,8 @@
 #     crates/rk-api-<group> generated Phase-1 API groups (core, apps, authentication, authorization,
 #                           autoscaling, coordination, discovery, events, networking, policy, rbac)
 #                           + upstream defaulting & validation ports
+#     crates/rk-event-record client-go/tools/record EventCorrelator (Event dedup + aggregation),
+#                           shared by rk-controller-manager and rk-kubelet
 #   Tier 1 (in-memory state, no I/O):
 #     crates/rk-mvcc-cacher unified MVCC store + watch cache (ADR-013): CoW B+tree, DeltaRing, watch hub
 #     crates/rk-authz-eval  hot zero-dep RBAC evaluator kernel: interned RbacSnapshot, VerbMask index,
@@ -138,6 +140,7 @@ members = [
     "crates/rk-client-remote",
     "crates/rk-scheduler-core",
     "crates/rk-volume-binding",
+    "crates/rk-event-record",
     "crates/rk-scheduler",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
@@ -146,6 +149,7 @@ members = [
     "crates/rk-cni",
     "crates/rk-proxy-model",
     "crates/rk-proxy-nft",
+    "crates/rk-proxy-ebpf",
     "crates/rk-proxy",
     "crates/rk-dns-wire",
     "crates/rk-apigen-spike",
@@ -165,12 +169,15 @@ members = [
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
     "crates/rk-csi-local",
+    "crates/rk-shadow-mirror",
+    "crates/rustkube-cri-client",
 ]
 # Quarantine `rk-etcd-shim` (ADR-020 tonic/prost interop shim), `rk-raft-spike`
 # (Phase-0 ADR-001 consensus spike requiring `protoc` for `raft-proto`), and
 # superseded Phase-0 spikes (`rk-apigen-spike` -> xtask-apigen + rk-api-meta;
 # `rk-runtime-spike` -> rustkube-anchor + rustkube-rt + rustkube-oci;
-# `rk-wal-spike` -> rk-wal)
+# `rk-wal-spike` -> rk-wal), plus the opt-in `rustkube-cri-client` CRI backend
+# (tonic/prost; checked and tested by `--workspace` CI, never a default build),
 # out of default workspace builds while keeping `cargo test -p <crate>` working.
 default-members = [
     "crates/rk-metrics",
@@ -229,6 +236,7 @@ default-members = [
     "crates/rk-client-remote",
     "crates/rk-scheduler-core",
     "crates/rk-volume-binding",
+    "crates/rk-event-record",
     "crates/rk-scheduler",
     "crates/rk-apiserver",
     "crates/rk-crypto-kms",
@@ -237,6 +245,7 @@ default-members = [
     "crates/rk-cni",
     "crates/rk-proxy-model",
     "crates/rk-proxy-nft",
+    "crates/rk-proxy-ebpf",
     "crates/rk-proxy",
     "crates/rk-dns-wire",
     "crates/rk-proxy-spike",
@@ -251,6 +260,7 @@ default-members = [
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
     "crates/rk-csi-local",
+    "crates/rk-shadow-mirror",
 ]
 
 [workspace.package]
@@ -320,10 +330,12 @@ rk-workqueue = { path = "crates/rk-workqueue" }
 rk-controller-runtime = { path = "crates/rk-controller-runtime" }
 rk-scheduler-core = { path = "crates/rk-scheduler-core" }
 rk-volume-binding = { path = "crates/rk-volume-binding" }
+rk-event-record = { path = "crates/rk-event-record" }
 rk-scheduler = { path = "crates/rk-scheduler" }
 rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rk-proxy-model = { path = "crates/rk-proxy-model" }
 rk-proxy-nft = { path = "crates/rk-proxy-nft" }
+rk-proxy-ebpf = { path = "crates/rk-proxy-ebpf" }
 rk-proxy = { path = "crates/rk-proxy" }
 rk-dns-wire = { path = "crates/rk-dns-wire" }
 rk-controller-manager = { path = "crates/rk-controller-manager" }
@@ -337,10 +349,15 @@ rustkube-server-single = { path = "crates/rustkube-server-single" }
 rk-csi-node = { path = "crates/rk-csi-node" }
 rk-volume-manager = { path = "crates/rk-volume-manager" }
 rk-csi-local = { path = "crates/rk-csi-local" }
+rustkube-cri-client = { path = "crates/rustkube-cri-client" }
 # External crates — keep this list short. Every addition needs a reason.
 bytes = "1.11"
 # Safe Linux syscall bindings (openat2, open_tree/move_mount/fsmount, fchownat, netlink, netns)
 # so node crates keep `#![forbid(unsafe_code)]` (Track 08/09: rk-cni, rk-mount, rk-projected).
+# Hardware CRC32C (SSE4.2 / ARMv8 CRC) for rk-wal; pinned exactly. MIT OR Apache-2.0, no
+# features; only build-dep is `rustc_version` (-> `semver`, already in the graph). Renamed to
+# avoid clashing with `rk_wal::crc32c`.
+crc32c-hw = { package = "crc32c", version = "=0.6.9", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "mount", "net", "process", "rand", "thread"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
@@ -352,6 +369,11 @@ regex = "1.13"
 # Library code only needs I/O traits + bounded channels; runtimes are chosen by binaries.
 tokio = { version = "1.48", default-features = false }
 proptest = { version = "1.11", default-features = false, features = ["std"] }
+# Cold-only K3s Secrets rollback re-encryption (crates/rustkube): constant-time
+# RustCrypto AES-CBC and XSalsa20Poly1305 (secretbox) with key zeroization.
+aes = { version = "=0.8.4", features = ["zeroize"] }
+cbc = { version = "=0.1.2", features = ["alloc", "block-padding", "zeroize"] }
+crypto_secretbox = { version = "=0.1.1", default-features = false, features = ["alloc", "salsa20"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -462,6 +484,10 @@ opt-level = 3
 [profile.release.package.rk-wal]
 opt-level = 3
 
+# rk-wal's CRC32C backend (third-party; its SSE4.2 / ARMv8 kernels are on the WAL commit path).
+[profile.release.package.crc32c]
+opt-level = 3
+
 [profile.release.package.rk-wire]
 opt-level = 3
 
@@ -479,6 +505,21 @@ opt-level = 3
 
 [profile.release.package.rk-dns-wire]
 opt-level = 3
+
+# Fast gate build (`cargo build --profile gate`, binary in target/gate/; `RK_COLAB_PROFILE=gate`
+# in tools/colab-offload/rk-colab-job). For intermediate VM gates ONLY: the binary-size gate,
+# shadow/HA soaks, conformance-70/100, the cutover rehearsal and the cutover require the full
+# `release` profile above (see docs/build-graph/graph.yaml, node rustkube-server-single).
+# `inherits` also carries the `[profile.release.package.<name>] opt-level = 3` hot-kernel
+# overrides (Cargo merges the parent's per-package tables; cargo testsuite
+# profile_custom.rs::overrides_with_custom), so no `[profile.gate.package.*]` copies are
+# needed; xtask dep-lint/perf-lint read only the release tables.
+[profile.gate]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = false
+strip = "symbols"
 
 # Production PGO + post-link layout profile (ADR-020, transferred from Parseable PR A).
 # Leave symbols intact during build so BOLT/objcopy can split debuginfo and strip post-link.

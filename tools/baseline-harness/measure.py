@@ -49,6 +49,11 @@ HARNESS_VERSION = "1.0.0"
 MIB = 1024 * 1024
 KIB = 1024
 
+# Per-pod shares whose per-interval median a continuous capture records in `timeseries_stats.<field>.p50`
+# (the summary keeps it rounded to 2 decimals, the stats to 3; Astra R6 P1-1).
+PAIRED_MEDIAN_FIELDS = ("per_pod_shim_pss_bytes", "per_pod_runtime_amortized_pss_bytes")
+PAIRED_MEDIAN_TOL_BYTES = 0.011
+
 WRITE_VERBS = frozenset({"POST", "PUT", "PATCH", "DELETE", "DELETECOLLECTION"})
 READ_VERBS = frozenset({"GET", "LIST", "HEAD", "OPTIONS"})
 
@@ -56,6 +61,7 @@ K3S_CONTROL_NAMES = frozenset({"k3s", "k3s-server", "k3s-agent"})
 RUSTKUBE_CONTROL_NAMES = frozenset(
     {
         "rustkube",
+        "rustkube-server-single", "rustkube-server",  # shipped release binary (+ its 15-char /proc comm)
         "rk-apiserver",
         "rk-kubelet",
         "rk-scheduler",
@@ -186,6 +192,34 @@ def _is_sensitive_query_key(key: str) -> bool:
     if kl in _SENSITIVE_QUERY_KEYS:
         return True
     return any(kl.endswith(sfx) for sfx in _SENSITIVE_QUERY_SUFFIXES)
+
+
+ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+
+def validate_http_url(url: Optional[str]) -> Optional[str]:
+    """Require strict http:// or https:// URL with a valid non-empty host. Returns error or None."""
+    if not isinstance(url, str) or not url:
+        return "empty URL"
+    if any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return "URL contains whitespace or control characters"
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "malformed URL"
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ALLOWED_URL_SCHEMES:
+        return f"unsupported scheme {scheme!r} (only http:// and https:// are allowed)"
+    host = parts.hostname
+    if not host or not host.strip("."):
+        return "URL is missing a valid host"
+    try:
+        port = parts.port
+    except ValueError:
+        return "URL has an invalid port"
+    if port is not None and not (1 <= port <= 65535):
+        return "URL port out of range"
+    return None
 
 
 def sanitize_url(url: Optional[str]) -> Optional[str]:
@@ -1014,10 +1048,13 @@ def classify_process(
 
     # Identify RustKube processes
     rk_role: Optional[str] = None
-    if exe in RUSTKUBE_CONTROL_NAMES or comm in RUSTKUBE_CONTROL_NAMES:
-        rk_role = "control_plane"
-    elif exe in RUSTKUBE_RUNTIME_NAMES or comm in RUSTKUBE_RUNTIME_NAMES:
+    # Runtime names first: under the single `rustkube` executable, rustkube-rt runs as
+    # `<path>/rustkube __rt …` (argv[0] basename `rustkube`, a control-plane name) and is
+    # identified by its comm `rustkube-rt`.
+    if exe in RUSTKUBE_RUNTIME_NAMES or comm in RUSTKUBE_RUNTIME_NAMES:
         rk_role = "runtime_daemon"
+    elif exe in RUSTKUBE_CONTROL_NAMES or comm in RUSTKUBE_CONTROL_NAMES:
+        rk_role = "control_plane"
     elif exe == "rk-dns" or comm == "rk-dns":
         rk_role = "dns"
     elif exe.startswith("containerd-shim") or comm.startswith("containerd-shim"):
@@ -1529,11 +1566,73 @@ def probe_bpftool(bpftool_bin: str = "bpftool", timeout: float = 5.0) -> Dict[st
     }
 
 
+def _kubectl_running_pods(
+    base_cmd: Sequence[str], node_name: Optional[str], timeout: float
+) -> Tuple[Optional[int], Optional[str], List[str]]:
+    """Running pod count (node-scoped when `node_name` is valid). Returns (count, clean node name, reasons)."""
+    reasons: List[str] = []
+    running_pods: Optional[int] = None
+    field_sel = "status.phase=Running"
+    clean_node_name: Optional[str] = None
+    if node_name:
+        if any(ch.isspace() or ch in ",=" or ord(ch) < 32 for ch in node_name):
+            reasons.append("invalid_node_name")
+        else:
+            clean_node_name = node_name
+            field_sel += f",spec.nodeName={clean_node_name}"
+    if not node_name or clean_node_name is not None:
+        try:
+            pres = subprocess.run(
+                list(base_cmd) + ["get", "pods", "-A", f"--field-selector={field_sel}", "-o", "json"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if pres.returncode == 0 and pres.stdout.strip():
+                pdoc = json.loads(pres.stdout)
+                items = pdoc.get("items")
+                if isinstance(items, list):
+                    running_pods = len(items)
+            else:
+                reasons.append("kubectl_get_pods_failed")
+        except Exception as exc:
+            reasons.append(f"kubectl_pods_error:{type(exc).__name__}")
+    return running_pods, clean_node_name, reasons
+
+
+def probe_kubectl_node_pods(
+    kubeconfig: Optional[str],
+    node_name: Optional[str],
+    enabled: bool = True,
+    timeout: float = 4.0,
+    kubectl_bin: str = "kubectl",
+) -> Dict[str, Any]:
+    """Per-interval node-scoped running pod count (Astra R4 P1-5).
+
+    Continuous captures refresh this on EVERY snapshot so the per-pod denominator is paired with the
+    memory observed in the same interval (a startup-only count goes stale when pods leave mid-run).
+    """
+    if not enabled or not node_name:
+        return {"running_pods": None, "node_scoped": False, "reason": "disabled_or_unscoped"}
+    exe = shutil.which(kubectl_bin)
+    if not exe:
+        return {"running_pods": None, "node_scoped": False, "reason": f"{kubectl_bin} not found in PATH"}
+    base_cmd = [exe] + (["--kubeconfig", kubeconfig] if kubeconfig else [])
+    running_pods, clean_node_name, reasons = _kubectl_running_pods(base_cmd, node_name, timeout)
+    return {
+        "running_pods": running_pods if clean_node_name else None,
+        "node_scoped": bool(clean_node_name),
+        "reason": "; ".join(reasons) or None,
+    }
+
+
 def probe_kubectl_metadata(
     kubeconfig: Optional[str] = None,
     node_name: Optional[str] = None,
     enabled: bool = True,
     timeout: float = 4.0,
+    kubectl_bin: str = "kubectl",
 ) -> Dict[str, Any]:
     """Read-only kubectl probe for server version & running pod count (never mutates)."""
     if not enabled:
@@ -1545,11 +1644,11 @@ def probe_kubectl_metadata(
             "running_pods_scope": None,
             "node_scoped": bool(node_name),
         }
-    exe = shutil.which("kubectl")
+    exe = shutil.which(kubectl_bin)
     if not exe:
         return {
             "available": False,
-            "reason": "kubectl not found in PATH",
+            "reason": f"{kubectl_bin} not found in PATH",
             "server_version": None,
             "running_pods": None,
             "running_pods_scope": None,
@@ -1580,30 +1679,12 @@ def probe_kubectl_metadata(
     except Exception as exc:
         reasons.append(f"kubectl_version_error:{type(exc).__name__}")
 
-    field_sel = "status.phase=Running"
-    if node_name:
-        field_sel += f",spec.nodeName={node_name}"
-    try:
-        pres = subprocess.run(
-            base_cmd + ["get", "pods", "-A", f"--field-selector={field_sel}", "-o", "json"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        if pres.returncode == 0 and pres.stdout.strip():
-            pdoc = json.loads(pres.stdout)
-            items = pdoc.get("items")
-            if isinstance(items, list):
-                running_pods = len(items)
-        else:
-            reasons.append("kubectl_get_pods_failed")
-    except Exception as exc:
-        reasons.append(f"kubectl_pods_error:{type(exc).__name__}")
+    running_pods, clean_node_name, pod_reasons = _kubectl_running_pods(base_cmd, node_name, timeout)
+    reasons.extend(pod_reasons)
 
     avail = server_version is not None or running_pods is not None
     scope = (
-        ("node" if node_name else "cluster")
+        ("node" if clean_node_name else "cluster")
         if running_pods is not None
         else None
     )
@@ -1613,7 +1694,7 @@ def probe_kubectl_metadata(
         "server_version": server_version,
         "running_pods": running_pods,
         "running_pods_scope": scope,
-        "node_scoped": bool(node_name),
+        "node_scoped": bool(clean_node_name),
     }
 
 
@@ -1666,6 +1747,30 @@ def _build_ssl_context(
     return ctx
 
 
+class _RefuseRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow HTTP redirects on scrapes/probes (Astra R4 P1-6).
+
+    Every sample is attributed to the configured (validated, local) URL; following a 3xx to another
+    host would silently attribute remote measurements to this node and re-send the bearer token.
+    """
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        try:
+            fp.close()
+        except Exception:
+            pass
+        raise urllib.error.HTTPError(req.full_url, code, f"redirect_refused:{code}", headers, None)
+
+
+def _no_redirect_opener(ssl_ctx: ssl.SSLContext) -> urllib.request.OpenerDirector:
+    """urllib opener that refuses redirects and ignores *_proxy environment variables (no indirection)."""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl_ctx),
+        _RefuseRedirectHandler(),
+    )
+
+
 def scrape_metrics_endpoints(
     urls: Sequence[str],
     token: Optional[str] = None,
@@ -1701,6 +1806,7 @@ def scrape_metrics_endpoints(
     headers = {"Accept": "text/plain; version=0.0.4; charset=utf-8"}
     if token:
         headers["Authorization"] = f"Bearer {token.strip()}"
+    opener = _no_redirect_opener(ssl_ctx)
 
     seen_clean_counts: Dict[str, int] = {}
     for url in urls:
@@ -1708,10 +1814,24 @@ def scrape_metrics_endpoints(
         occ = seen_clean_counts.get(clean_url, 0)
         seen_clean_counts[clean_url] = occ + 1
         source_key = clean_url if occ == 0 else f"{clean_url}#{occ}"
+        uerr = validate_http_url(url)
+        if uerr is not None:
+            statuses.append(
+                {
+                    "url": clean_url,
+                    "source_key": source_key,
+                    "ok": False,
+                    "status": None,
+                    "scrape_ms": 0.0,
+                    "metric_families": 0,
+                    "error": f"invalid_url:{uerr}",
+                }
+            )
+            continue
         t0 = time.monotonic()
         try:
             req = urllib.request.Request(url, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
                 elapsed_ms = (time.monotonic() - t0) * 1000.0
                 parsed = parse_prometheus_text(body, source=source_key)
@@ -1730,6 +1850,8 @@ def scrape_metrics_endpoints(
                 )
         except Exception as exc:
             elapsed_ms = (time.monotonic() - t0) * 1000.0
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
             statuses.append(
                 {
                     "url": clean_url,
@@ -1767,6 +1889,18 @@ def run_synthetic_probe(
             "errors": 0,
         }
     clean_url = sanitize_url(url)
+    uerr = validate_http_url(url)
+    if uerr is not None:
+        return {
+            "available": False,
+            "reason": f"invalid_url:{uerr}",
+            "url": clean_url,
+            "p50_ms": None,
+            "p95_ms": None,
+            "p99_ms": None,
+            "samples": 0,
+            "errors": max(1, count),
+        }
     try:
         ssl_ctx = _build_ssl_context(cacert, cert, key, insecure)
     except Exception as exc:
@@ -1786,24 +1920,36 @@ def run_synthetic_probe(
 
     latencies_ms: List[float] = []
     errors = 0
+    redirect_refusals: List[str] = []
+    opener = _no_redirect_opener(ssl_ctx)
     for _ in range(max(1, count)):
         t0 = time.perf_counter()
         try:
             req = urllib.request.Request(url, headers=headers, method="GET")
-            with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 resp.read()
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 if getattr(resp, "status", 200) >= 500:
                     errors += 1
                 else:
                     latencies_ms.append(dt_ms)
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError):
+                if str(getattr(exc, "msg", "") or "").startswith("redirect_refused:"):
+                    redirect_refusals.append(f"redirect_refused:{exc.code}")
+                exc.close()
             errors += 1
 
     if not latencies_ms:
+        # Keep the diagnostic (Astra R5): a refused 3xx is reported as `redirect_refused:<code>`, never
+        # collapsed into the generic all-probes-failed summary (the redirect target is never recorded).
         return {
             "available": False,
-            "reason": f"all_{count}_probes_failed",
+            "reason": (
+                f"{redirect_refusals[0]} ({len(redirect_refusals)}/{max(1, count)} probes)"
+                if redirect_refusals
+                else f"all_{count}_probes_failed"
+            ),
             "url": clean_url,
             "p50_ms": None,
             "p95_ms": None,
@@ -1964,7 +2110,7 @@ def _source_url_host(source: str) -> Optional[str]:
         parts = urllib.parse.urlsplit(base)
     except ValueError:
         return None
-    if parts.scheme and parts.hostname:
+    if (parts.scheme or "").lower() in ALLOWED_URL_SCHEMES and parts.hostname and parts.hostname.strip("."):
         return parts.hostname.lower()
     return None
 
@@ -2017,7 +2163,9 @@ def _extract_local_running_pods(
             if not _is_local_host(lbl, effective_local):
                 continue
             src_host = _source_url_host(s.source)
-            if lbl in _LOOPBACK_HOSTS and src_host is not None and not _is_local_host(src_host, effective_local):
+            if src_host is None:
+                continue
+            if lbl in _LOOPBACK_HOSTS and not _is_local_host(src_host, effective_local):
                 continue
             matched.append(s)
             matched_nodes.add(lbl)
@@ -2045,7 +2193,9 @@ def _extract_local_running_pods(
 
     only_src = next(iter(by_source))
     src_host = _source_url_host(only_src)
-    if src_host is not None and not _is_local_host(src_host, effective_local):
+    if src_host is None:
+        return None, "unverified_metrics_endpoint"
+    if not _is_local_host(src_host, effective_local):
         return None, "remote_metrics_endpoint"
     return sum(s.value for s in by_source[only_src]), None
 
@@ -2357,6 +2507,7 @@ def compute_shim_accounting(
     kubectl_pod_count: Optional[int],
     metrics_pod_count: Optional[int],
     kubectl_node_scoped: bool = False,
+    pod_count_node_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     shim = mem_summary["by_role"]["pod_shim"]
     rt = mem_summary["by_role"]["runtime_daemon"]
@@ -2383,7 +2534,13 @@ def compute_shim_accounting(
         pod_count = shim_count
         pod_source = "shim_process_count"
 
-    model = "zero_shim" if (detected_target == "rustkube" and shim_count == 0) else "per_pod_shim"
+    shim_pss = shim["pss_bytes"]
+    shim_rss = shim["rss_bytes"]
+    model = (
+        "zero_shim"
+        if (detected_target == "rustkube" and shim_count == 0 and shim_pss == 0 and shim_rss == 0)
+        else "per_pod_shim"
+    )
 
     per_pod_shim_pss: Optional[float]
     per_pod_shim_rss: Optional[float]
@@ -2391,14 +2548,14 @@ def compute_shim_accounting(
         per_pod_shim_pss = 0.0
         per_pod_shim_rss = 0.0
     elif pod_count and pod_count > 0:
-        per_pod_shim_pss = round(shim["pss_bytes"] / pod_count, 2)
-        per_pod_shim_rss = round(shim["rss_bytes"] / pod_count, 2)
+        per_pod_shim_pss = round(shim_pss / pod_count, 2)
+        per_pod_shim_rss = round(shim_rss / pod_count, 2)
     elif shim_count > 0:
-        per_pod_shim_pss = round(shim["pss_bytes"] / shim_count, 2)
-        per_pod_shim_rss = round(shim["rss_bytes"] / shim_count, 2)
+        per_pod_shim_pss = round(shim_pss / shim_count, 2)
+        per_pod_shim_rss = round(shim_rss / shim_count, 2)
     else:
-        per_pod_shim_pss = 0.0 if detected_target == "rustkube" else None
-        per_pod_shim_rss = 0.0 if detected_target == "rustkube" else None
+        per_pod_shim_pss = 0.0 if (detected_target == "rustkube" and shim_pss == 0) else None
+        per_pod_shim_rss = 0.0 if (detected_target == "rustkube" and shim_rss == 0) else None
 
     per_pod_rt_amortized = (
         round(rt["pss_bytes"] / pod_count, 2) if (pod_count and pod_count > 0) else None
@@ -2408,6 +2565,9 @@ def compute_shim_accounting(
         "model": model,
         "pod_count": pod_count,
         "pod_count_source": pod_source,
+        # `--node-name` that scoped the kubectl / kubelet_running_pods pod count (None = this host's
+        # own hostname). Lets consumers prove a node-scoped pod count belongs to the measured host.
+        "pod_count_node_name": pod_count_node_name,
         "ignored_cluster_pod_count": ignored_cluster_pods,
         "shim_process_count": shim_count,
         "shim_total_pss_bytes": shim["pss_bytes"],
@@ -2967,10 +3127,10 @@ def evaluate_budgets(report: Dict[str, Any], allow_skips: bool = False) -> Dict[
     ebpf = s.get("ebpf_networking") or {}
     cpu = s.get("cpu_and_scheduling") or {}
 
-    # Scale ADR-019 ceilings cleanly: 96 MiB for 3 nodes (32 MiB/node avg)
+    # Scale ADR-019 ceilings cleanly: 384 MiB for 3 nodes (128 MiB/node avg; user decision 2026-12-08)
     # ADR-019 targets: ~76 MiB core (29.0 leader + 2 * 23.5 followers) / ~80.5 MiB with rk-dns
     # (30.5 leader + 2 * 25.0 followers).
-    plumbing_hard_mib = 32.0 * node_count
+    plumbing_hard_mib = 128.0 * node_count
     if node_count >= 3 or node_role == "cluster":
         plumbing_core_target_mib = 76.0 * (node_count / 3.0)
         plumbing_with_rk_dns_target_mib = 80.5 * (node_count / 3.0)
@@ -3807,6 +3967,15 @@ class HarnessRunner:
             insecure=self.args.insecure_skip_verify,
             timeout=self.args.probe_timeout,
         )
+        # Node-scoped pod count refreshed per snapshot (Astra R4 P1-5): never pair this interval's memory
+        # with a pod count fetched once at startup.
+        kubectl_pods = probe_kubectl_node_pods(
+            self.args.kubeconfig,
+            self.args.node_name,
+            enabled=not self.args.no_kubectl,
+            timeout=self.args.probe_timeout,
+            kubectl_bin=getattr(self.args, "kubectl_bin", "kubectl"),
+        )
         return {
             "ts_wall": ts_wall,
             "ts_mono": ts_mono,
@@ -3819,6 +3988,7 @@ class HarnessRunner:
             "scrape_statuses": scrape_statuses,
             "ebpf": ebpf,
             "synthetic_probe": syn,
+            "kubectl_pods": kubectl_pods,
         }
 
     def _build_interval_sample(
@@ -3833,13 +4003,26 @@ class HarnessRunner:
             if prev_snap is not None
             else None
         )
+        # Pair memory and pod count from the SAME snapshot (Astra R4 P1-5). The startup kubectl_meta
+        # count is used only for legacy snapshots that carry no per-interval count at all.
+        interval_pods = curr_snap.get("kubectl_pods")
+        if isinstance(interval_pods, dict):
+            kubectl_pod_count = interval_pods.get("running_pods")
+            kubectl_scoped = bool(interval_pods.get("node_scoped"))
+            if kubectl_pod_count is None and not kubectl_scoped:
+                # unscoped (no --node-name): keep the startup cluster-wide figure as ignored diagnostics only
+                kubectl_pod_count = kubectl_meta.get("running_pods") if not kubectl_meta.get("node_scoped") else None
+        else:
+            kubectl_pod_count = kubectl_meta.get("running_pods")
+            kubectl_scoped = bool(kubectl_meta.get("node_scoped"))
         shim = compute_shim_accounting(
             curr_snap["detected_target"],
             curr_snap["mem_summary"],
             cli_pod_count=self.args.pod_count,
-            kubectl_pod_count=kubectl_meta.get("running_pods"),
+            kubectl_pod_count=kubectl_pod_count,
             metrics_pod_count=curr_snap["raw_metrics"].get("running_pods_metric"),
-            kubectl_node_scoped=bool(kubectl_meta.get("node_scoped")),
+            kubectl_node_scoped=kubectl_scoped,
+            pod_count_node_name=self.args.node_name or None,
         )
         cpu = compute_cpu_and_scheduling(
             prev_snap["processes"] if prev_snap else None,
@@ -3892,6 +4075,7 @@ class HarnessRunner:
                 node_name=self.args.node_name,
                 enabled=not self.args.no_kubectl,
                 timeout=self.args.probe_timeout,
+                kubectl_bin=getattr(self.args, "kubectl_bin", "kubectl"),
             )
 
             started_wall = utc_now_iso()
@@ -4431,6 +4615,12 @@ class HarnessRunner:
             summary["shim_accounting"]["per_pod_shim_pss_bytes"] = round_opt(
                 med("per_pod_shim_pss_bytes"), 2
             )
+        # Per-pod runtime share = median of per-interval (runtime PSS / that interval's pod count) ratios, so
+        # the denominator is always the pod count observed alongside the memory (Astra R4 P1-5).
+        if med("per_pod_runtime_amortized_pss_bytes") is not None:
+            summary["shim_accounting"]["per_pod_runtime_amortized_pss_bytes"] = round_opt(
+                med("per_pod_runtime_amortized_pss_bytes"), 2
+            )
 
         # Keep cgroup v2 & eBPF steady-state gauges aligned with medians
         cg = summary["memory_cgroup_v2"]
@@ -4653,6 +4843,7 @@ def _create_ts_trackers() -> Dict[str, StreamingStats]:
         "total_plumbing_excl_dns_rss_bytes",
         "rk_dns_pss_bytes",
         "per_pod_shim_pss_bytes",
+        "per_pod_runtime_amortized_pss_bytes",
         "api_p50_ms",
         "api_p95_ms",
         "api_p99_ms",
@@ -4710,6 +4901,7 @@ def _record_ts_sample(trackers: Dict[str, StreamingStats], sample: Dict[str, Any
     trackers["total_plumbing_excl_dns_rss_bytes"].add(mp.get("total_plumbing_excl_dns_rss_bytes"))
     trackers["rk_dns_pss_bytes"].add(mp.get("rk_dns_pss_bytes"))
     trackers["per_pod_shim_pss_bytes"].add(sh.get("per_pod_shim_pss_bytes"))
+    trackers["per_pod_runtime_amortized_pss_bytes"].add(sh.get("per_pod_runtime_amortized_pss_bytes"))
 
     api_all = (lat.get("api") or {}).get("all") or {}
     trackers["api_p50_ms"].add(api_all.get("p50_ms"))
@@ -5009,12 +5201,108 @@ def merge_node_reports(
     rt_rss = sum(r["summary"]["shim_accounting"]["runtime_daemon_rss_bytes"] for r in reports)
     detected_targets = {r["target"]["detected"] for r in reports}
     detected = next(iter(detected_targets)) if len(detected_targets) == 1 else "mixed"
-    model = "zero_shim" if (detected == "rustkube" and shim_count == 0) else "per_pod_shim"
+    model = (
+        "zero_shim"
+        if (detected == "rustkube" and shim_count == 0 and shim_pss == 0 and shim_rss == 0)
+        else "per_pod_shim"
+    )
+
+    # Per-pod shares are PAIRED ratios (Astra R5 P1-1): each node's `per_pod_*` is the median of its own
+    # per-interval (memory / that interval's pod count) ratios, so the cluster figure is the worst node's
+    # paired ratio. Dividing the summed median memory by the summed final pod counts would pair memory
+    # with an unrelated denominator (e.g. 3 x 2 MiB/pod reported as ~89 KiB/pod). A node without a finite
+    # paired ratio makes the cluster figure unknown (None), never silently dropped from the aggregate.
+    # A zero paired ratio next to positive memory on a node with pods is a contradiction (it would hide that
+    # memory, Astra R3 P1-3): the ratio is unknown, never 0.
+    ratio_memory = {
+        "per_pod_shim_pss_bytes": "shim_total_pss_bytes",
+        "per_pod_shim_rss_bytes": "shim_total_rss_bytes",
+        "per_pod_runtime_amortized_pss_bytes": "runtime_daemon_pss_bytes",
+    }
+
+    def _node_ratio_evidence(r: Dict[str, Any], field: str) -> Tuple[Optional[float], Dict[str, Any]]:
+        """(node's paired per-pod share or None, what the merge verified about it).
+
+        The evidence (Astra R7 P1) persists the capture's recorded paired median and HOW the share was
+        verified as paired, so a consumer of the merged archive can re-run the median consistency check
+        without the per-node captures: `paired_by` is "recorded_median" (summary == recorded p50 within
+        rounding), "single_snapshot" (non-continuous capture without a recorded median: paired by
+        construction) or None (not verified: the share is unknown)."""
+        ev: Dict[str, Any] = {"recorded_p50": None, "paired_by": None}
+        sh = r["summary"]["shim_accounting"]
+        val = sh.get(field)
+        if isinstance(val, bool):
+            return None, ev
+        f = safe_float(val)
+        if f is None or not math.isfinite(f) or f < 0.0:
+            return None, ev
+        mem = safe_float(sh.get(ratio_memory[field]))
+        if f == 0.0 and (mem or 0.0) > 0.0 and (safe_float(sh.get("pod_count")) or 0.0) > 0.0:
+            return None, ev
+        if field in PAIRED_MEDIAN_FIELDS and (safe_float(sh.get("pod_count")) or 0.0) > 0.0:
+            # Astra R6 P1-1: only a share that IS the node's recorded paired per-interval median counts as a
+            # paired ratio. A continuous capture without that median (older harness: final-snapshot share
+            # only) or whose summary contradicts it is unknown, never relabelled "worst_node_paired_ratio".
+            ts = r.get("timeseries_stats") if isinstance(r.get("timeseries_stats"), dict) else {}
+            entry = ts.get(field) if isinstance(ts.get(field), dict) else {}
+            med = None if isinstance(entry.get("p50"), bool) else safe_float(entry.get("p50"))
+            if med is None or not math.isfinite(med):
+                if r.get("mode") == "continuous" or entry.get("p50") is not None:
+                    return None, ev
+                ev["paired_by"] = "single_snapshot"
+            else:
+                ev["recorded_p50"] = med
+                if abs(f - med) > PAIRED_MEDIAN_TOL_BYTES:
+                    return None, ev
+                ev["paired_by"] = "recorded_median"
+        return f, ev
+
+    def _node_ratio(r: Dict[str, Any], field: str) -> Optional[float]:
+        return _node_ratio_evidence(r, field)[0]
+
+    def _paired_median_evidence(r: Dict[str, Any]) -> Dict[str, Any]:
+        mode = r.get("mode")
+        out: Dict[str, Any] = {"capture_mode": mode if isinstance(mode, str) else None}
+        for field in PAIRED_MEDIAN_FIELDS:
+            out[field] = _node_ratio_evidence(r, field)[1]
+        return out
+
+    node_per_pod = [
+        {
+            "node_index": idx,
+            "pod_count": r["summary"]["shim_accounting"].get("pod_count"),
+            "pod_count_source": r["summary"]["shim_accounting"].get("pod_count_source"),
+            "per_pod_shim_pss_bytes": _node_ratio(r, "per_pod_shim_pss_bytes"),
+            "per_pod_shim_rss_bytes": _node_ratio(r, "per_pod_shim_rss_bytes"),
+            "per_pod_runtime_amortized_pss_bytes": _node_ratio(r, "per_pod_runtime_amortized_pss_bytes"),
+            # Astra R7 P1: the per-node median evidence survives the merge, so an archived merged report
+            # can be re-checked on its own; an archive without it must be judged from its source captures.
+            "paired_median_evidence": _paired_median_evidence(r),
+        }
+        for idx, r in enumerate(reports)
+    ]
+
+    def _worst_paired(field: str) -> Optional[float]:
+        vals = [n[field] for n in node_per_pod]
+        if not vals or any(v is None for v in vals):
+            return None
+        return round(max(vals), 2)
 
     shim_acc = {
         "model": model,
         "pod_count": pod_count,
         "pod_count_source": "merged_nodes",
+        # Per-node pod-count provenance survives the merge (consumers reject cli_override counts).
+        "node_pod_count_sources": [r["summary"]["shim_accounting"].get("pod_count_source") for r in reports],
+        "node_pod_count_node_names": [
+            r["summary"]["shim_accounting"].get("pod_count_node_name") for r in reports
+        ],
+        # Whether each node capture RECORDED its pod-count node scope (Astra R5 P1-4): a legacy capture
+        # without the field and a capture that recorded "no --node-name override" (null) must stay
+        # distinguishable after the merge; a missing scope is never filled in from the hostname.
+        "node_pod_count_node_name_recorded": [
+            "pod_count_node_name" in r["summary"]["shim_accounting"] for r in reports
+        ],
         "shim_process_count": shim_count,
         "shim_total_pss_bytes": shim_pss,
         "shim_total_rss_bytes": shim_rss,
@@ -5022,17 +5310,20 @@ def merge_node_reports(
             r["summary"]["shim_accounting"].get("shim_total_private_dirty_bytes") or 0 for r in reports
         ),
         "per_pod_shim_pss_bytes": 0.0
-        if model == "zero_shim"
-        else (round(shim_pss / pod_count, 2) if pod_count else None),
+        if (model == "zero_shim" and shim_pss == 0)
+        else _worst_paired("per_pod_shim_pss_bytes"),
         "per_pod_shim_rss_bytes": 0.0
-        if model == "zero_shim"
-        else (round(shim_rss / pod_count, 2) if pod_count else None),
+        if (model == "zero_shim" and shim_rss == 0)
+        else _worst_paired("per_pod_shim_rss_bytes"),
         "runtime_daemon_process_count": sum(
             r["summary"]["shim_accounting"]["runtime_daemon_process_count"] for r in reports
         ),
         "runtime_daemon_pss_bytes": rt_pss,
         "runtime_daemon_rss_bytes": rt_rss,
-        "per_pod_runtime_amortized_pss_bytes": round(rt_pss / pod_count, 2) if pod_count else None,
+        "per_pod_runtime_amortized_pss_bytes": _worst_paired("per_pod_runtime_amortized_pss_bytes"),
+        "per_pod_aggregation": "worst_node_paired_ratio",
+        # index-aligned with `merged_nodes` (no hostnames): consumers recompute the cluster figure from it
+        "node_per_pod": node_per_pod,
     }
 
     # Conservative cluster latency = worst-node (max) p50/p95/p99 across nodes
@@ -5045,6 +5336,25 @@ def merge_node_reports(
             "count": _int_sum(o.get("count") for o in objs) or 0,
             "rate_per_sec": round_opt(_sum_opt(o.get("rate_per_sec") for o in objs), 4),
         }
+
+    # Per-node API latency coverage (Astra R4 P1-3): the worst-node max / summed counts above lose which
+    # nodes actually contributed, so record every node's own window, counts, rates and percentiles
+    # (index-aligned with `merged_nodes`; no hostnames) for consumers to require full coverage.
+    def _node_api_coverage(idx: int, r: Dict[str, Any]) -> Dict[str, Any]:
+        api = (r.get("summary") or {}).get("latency", {}).get("api")
+        api = api if isinstance(api, dict) else {}
+        window = api.get("window")
+        entry: Dict[str, Any] = {
+            "node_index": idx,
+            "available": api.get("available") is True,
+            "window": window if isinstance(window, str) else None,
+        }
+        for fam in ("all", "writes", "reads"):
+            fobj = api.get(fam) if isinstance(api.get(fam), dict) else {}
+            entry[fam] = {k: fobj.get(k) for k in ("p50_ms", "p95_ms", "p99_ms", "count", "rate_per_sec")}
+        return entry
+
+    api_node_coverage = [_node_api_coverage(idx, r) for idx, r in enumerate(reports)]
 
     api_avail = any(r["summary"]["latency"]["api"]["available"] for r in reports)
     etcd_avail = any(r["summary"]["latency"]["etcd"]["available"] for r in reports)
@@ -5061,6 +5371,8 @@ def merge_node_reports(
             "error_5xx_rate_per_sec": round_opt(
                 _sum_opt(r["summary"]["latency"]["api"].get("error_5xx_rate_per_sec") for r in reports), 4
             ),
+            "all_nodes_available": all(c["available"] for c in api_node_coverage),
+            "node_coverage": api_node_coverage,
         },
         "etcd": {
             "available": etcd_avail,
@@ -5633,6 +5945,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit running pod count override for per-pod shim accounting.",
     )
     probes.add_argument("--kubeconfig", help="Optional kubeconfig path for read-only kubectl metadata.")
+    probes.add_argument(
+        "--kubectl-bin",
+        default="kubectl",
+        help="kubectl executable name or path (default: kubectl).",
+    )
     probes.add_argument("--node-name", help="Filter kubectl pod count to a specific Kubernetes node name.")
     probes.add_argument(
         "--no-kubectl",
@@ -5698,6 +6015,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     args.pretty = not args.compact
+
+    for u in args.metrics_url or []:
+        uerr = validate_http_url(u)
+        if uerr is not None:
+            parser.error(f"--metrics-url invalid: {uerr}")
+    if args.probe_url:
+        uerr = validate_http_url(args.probe_url)
+        if uerr is not None:
+            parser.error(f"--probe-url invalid: {uerr}")
 
     # Mode 1: --diff
     if args.diff:

@@ -34,15 +34,20 @@ use rk_proxy::rk_proxy_nft::{
     NftBackend, NftError, OwnedTeardown, ProxyNftApplier, TableOwnership,
 };
 
+use rk_raft_store::RaftStore;
+use rk_store_api::KvStore;
+
+use crate::audit::AuditingLoopback;
 use crate::config::ServerConfig;
 use crate::error::ServerError;
-use crate::server::SingleNodeLoopback;
+use crate::log;
 use crate::storage_protection::{StorageProtectionHandle, start_storage_protection_controllers};
+use crate::volume_controllers::{VolumeControllersHandle, start_volume_controllers};
 
 #[cfg(target_os = "linux")]
 use crate::config::RuntimeMode;
 #[cfg(target_os = "linux")]
-use crate::error::{err_cancelled, err_server};
+use crate::error::{ErrorCode, err_cancelled, err_server};
 #[cfg(target_os = "linux")]
 use rk_informer::{SharedInformerFactory, ShutdownController};
 #[cfg(target_os = "linux")]
@@ -55,12 +60,24 @@ use rk_proxy::{
 use tokio::task::JoinHandle;
 
 /// Running add-ons; [`Addons::none`] when nothing is enabled or started.
-#[derive(Default)]
-pub(crate) struct Addons {
+pub(crate) struct Addons<S: KvStore + 'static = RaftStore>
+where
+    S::Watch: 'static,
+{
     controller_mgr: Option<Box<ManagerHandle>>,
-    storage_protection: Option<Box<StorageProtectionHandle>>,
+    storage_protection: Option<Box<StorageProtectionHandle<AuditingLoopback<S>>>>,
+    volume_controllers: Option<Box<VolumeControllersHandle<AuditingLoopback<S>>>>,
     #[cfg(target_os = "linux")]
     proxy: Option<Box<ProxyRuntime>>,
+}
+
+impl<S: KvStore + 'static> Default for Addons<S>
+where
+    S::Watch: 'static,
+{
+    fn default() -> Self {
+        Self::none()
+    }
 }
 
 /// A started `rk-proxy` with everything needed to stop it and remove its
@@ -75,14 +92,23 @@ struct ProxyRuntime {
     ownership: TableOwnership,
 }
 
-impl Addons {
+impl<S: KvStore + 'static> Addons<S>
+where
+    S::Watch: 'static,
+{
     /// No add-ons running.
     pub(crate) fn none() -> Self {
-        Self::default()
+        Self {
+            controller_mgr: None,
+            storage_protection: None,
+            volume_controllers: None,
+            #[cfg(target_os = "linux")]
+            proxy: None,
+        }
     }
 
     /// Live liveness flags for the running controller-manager tasks (core
-    /// controller manager + storage-protection controllers).
+    /// controller manager, storage-protection and volume controllers).
     pub(crate) fn controller_liveness(&self) -> Vec<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         let mut out = Vec::new();
         if let Some(cm) = &self.controller_mgr {
@@ -91,11 +117,15 @@ impl Addons {
         if let Some(sp) = &self.storage_protection {
             out.push(sp.liveness());
         }
+        if let Some(vc) = &self.volume_controllers {
+            out.push(vc.liveness());
+        }
         out
     }
 
-    /// Starts the enabled add-ons: the core controller manager, then (in
-    /// production `RuntimeMode::Rt` on Linux) `rk-proxy`, waiting (bounded by
+    /// Starts the enabled add-ons: the core controller manager, then (with a
+    /// real node runtime — `RuntimeMode::Rt`, or the opt-in `RuntimeMode::Cri`
+    /// — on Linux) `rk-proxy`, waiting (bounded by
     /// `deadline`, cancellable via `cancel`) for its initial nftables sync.
     ///
     /// On error everything this call started is stopped again (including
@@ -106,17 +136,42 @@ impl Addons {
     /// times out before its initial sync, or `cancel` fires.
     pub(crate) async fn start(
         config: &ServerConfig,
-        loopback: &SingleNodeLoopback,
+        loopback: &AuditingLoopback<S>,
         root_ca_pem: &str,
+        hpa_metrics: Option<rk_controller_manager::podautoscaler::metrics::MetricsFetch>,
         cancel: &mut ShutdownSignal,
         deadline: tokio::time::Instant,
     ) -> Result<Self, ServerError> {
         let mut addons = Self::none();
         if config.enable_controllers {
-            addons.controller_mgr = Some(Box::new(crate::server::start_core_controllers(
+            match crate::server::start_core_controllers(
+                config,
                 loopback,
+                loopback.inner().pipeline(),
                 root_ca_pem,
-            )?));
+                hpa_metrics,
+            ) {
+                Ok(mgr) => {
+                    let names: Vec<&str> = crate::authz::CORE_CONTROLLERS
+                        .into_iter()
+                        .map(rk_controller_manager::ControllerName::as_str)
+                        .collect();
+                    log::info(
+                        "controller-manager",
+                        "started",
+                        format!("controllers={}", names.join(",")),
+                    );
+                    addons.controller_mgr = Some(Box::new(mgr));
+                }
+                Err(e) => {
+                    log::error(
+                        "controller-manager",
+                        "start_failed",
+                        format!("error={}", log::quote_value(&e.to_string())),
+                    );
+                    return Err(e);
+                }
+            }
             match start_storage_protection_controllers(loopback) {
                 Ok(h) => addons.storage_protection = Some(Box::new(h)),
                 Err(e) => {
@@ -124,14 +179,37 @@ impl Addons {
                     return Err(e);
                 }
             }
+            match start_volume_controllers(loopback) {
+                Ok(h) => addons.volume_controllers = Some(Box::new(h)),
+                Err(e) => {
+                    let _teardown = Box::pin(addons.stop()).await;
+                    return Err(e);
+                }
+            }
         }
         #[cfg(target_os = "linux")]
-        if config.enable_proxy && matches!(config.runtime, RuntimeMode::Rt { .. }) {
+        // A real node runtime (`rustkube-rt`, or an opt-in CRI runtime) when
+        // the local agent is enabled.
+        if !config.disable_agent && config.enable_proxy && config.runtime != RuntimeMode::Fake {
             if let Err(e) = addons.start_proxy(config, loopback, cancel, deadline).await {
+                log::error(
+                    "rk-proxy",
+                    "start_failed",
+                    format!(
+                        "node={} error={}",
+                        log::quote_value(&config.node_name),
+                        log::quote_value(&e.to_string())
+                    ),
+                );
                 // Best effort: the startup error is the one worth reporting.
                 let _teardown = Box::pin(addons.stop()).await;
                 return Err(e);
             }
+            log::info(
+                "rk-proxy",
+                "started",
+                format!("node={}", log::quote_value(&config.node_name)),
+            );
         }
         #[cfg(not(target_os = "linux"))]
         let _unused = (cancel, deadline);
@@ -142,11 +220,11 @@ impl Addons {
     async fn start_proxy(
         &mut self,
         config: &ServerConfig,
-        loopback: &SingleNodeLoopback,
+        loopback: &AuditingLoopback<S>,
         cancel: &mut ShutdownSignal,
         deadline: tokio::time::Instant,
     ) -> Result<(), ServerError> {
-        let proxy_cfg = ProxyControllerConfig::for_node(&config.node_name);
+        let proxy_cfg = proxy_controller_config(config);
         // Before any netlink write: a second live instance in this netns
         // (or any process holding the lock) makes startup fail here, never
         // share or later delete a table it did not create.
@@ -174,11 +252,11 @@ impl Addons {
         }));
         tokio::select! {
             () = cancel.cancelled() => Err(err_cancelled("startup cancelled during rk-proxy sync")),
-            () = tokio::time::sleep_until(deadline) => Err(err_server("timed out waiting for rk-proxy initial nftables sync")),
+            () = tokio::time::sleep_until(deadline) => Err(err_server("timed out waiting for rk-proxy initial nftables sync").with_code(ErrorCode::ProxyNotSynced)),
             ok = synced_handle.wait_synced() => if ok {
                 Ok(())
             } else {
-                Err(err_server("rk-proxy exited before initial nftables sync"))
+                Err(err_server("rk-proxy exited before initial nftables sync").with_code(ErrorCode::ProxyNotSynced))
             },
         }
     }
@@ -193,11 +271,15 @@ impl Addons {
     /// removed, or the run loop lost its applier (the table is then left in
     /// place, never deleted through a fresh applier).
     pub(crate) async fn stop(mut self) -> Result<(), ServerError> {
+        if let Some(vc) = self.volume_controllers.take() {
+            Box::pin(vc.shutdown()).await;
+        }
         if let Some(sp) = self.storage_protection.take() {
             Box::pin(sp.shutdown()).await;
         }
         if let Some(mgr) = self.controller_mgr.take() {
             let _report = Box::pin(mgr.shutdown()).await;
+            log::info("controller-manager", "stopped", "");
         }
         #[cfg(target_os = "linux")]
         if let Some(p) = self.proxy.take() {
@@ -216,13 +298,22 @@ impl Addons {
                     format!("rk-proxy run task failed: {e}"),
                 )),
             });
-            return tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 let out = finish_proxy_run(outcome, &ownership);
                 drop(ownership);
                 out
             })
             .await
             .unwrap_or_else(|e| Err(err_server(format!("rk-proxy teardown task failed: {e}"))));
+            match &res {
+                Ok(()) => log::info("rk-proxy", "stopped", ""),
+                Err(e) => log::error(
+                    "rk-proxy",
+                    "stop_failed",
+                    format!("error={}", log::quote_value(&e.to_string())),
+                ),
+            }
+            return res;
         }
         Ok(())
     }
@@ -300,6 +391,115 @@ pub(crate) fn teardown_owned_table<B: NftBackend>(
         OwnedTeardown::NotOwned => TableTeardown::NotProgrammed,
         OwnedTeardown::AlreadyAbsent => TableTeardown::AlreadyAbsent,
     })
+}
+
+/// The `rk-proxy` configuration the server runs with (the exact wiring the
+/// add-on startup uses):
+///
+/// * `--proxy-mode`, node name, and the node InternalIP as NodePort address;
+/// * P1-5 / R2 P1-6: socket LB scoped to the managed runtime's own owned
+///   pod cgroup subtree, attached through a `dup` of its identity-verified
+///   PINNED fd (never the path, never root `/sys/fs/cgroup`);
+/// * R2 P1-5: pod network namespaces only (the server's host netns denied);
+/// * R2 P1-4 / R3 P1-2: reverse translation pinned under
+///   [`ServerConfig::socket_lb_pin_dir`] (the bpffs-encoded node name below
+///   [`ServerConfig::proxy_bpf_pin_root`]), which the loader then requires.
+///   R5 P1: handed over as configured, never filtered by a lookup here; in
+///   `hybrid` mode it is exactly [`ServerConfig::socket_lb_loader_pin_dir`],
+///   which the managed runtime recorded at spawn (also when that lookup
+///   was denied then), so shutdown and crash recovery release whatever the
+///   loader pins there.
+///
+/// Without a pinned pod cgroup — or without a usable pin directory —
+/// `cgroup_path` stays `None` and `hybrid` degrades cleanly to
+/// nftables-only (no forward rewrite whose reverse translation could not
+/// survive a restart).
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn proxy_controller_config(config: &ServerConfig) -> ProxyControllerConfig {
+    let mut proxy_cfg =
+        ProxyControllerConfig::for_node(&config.node_name).with_mode(config.proxy_mode);
+    // NodePorts on the node InternalIP take the socket-LB fast path when admissible.
+    proxy_cfg.ebpf.node_addresses = vec![config.node_ip];
+    let cgroup = socket_lb_cgroup(
+        config.rt_pod_cgroup_parent.as_deref(),
+        config.rt_pod_cgroup_root.as_ref(),
+    );
+    if let (Some((path, fd)), Some(pin_dir)) = (cgroup, config.socket_lb_pin_dir()) {
+        proxy_cfg.ebpf.cgroup_path = Some(path);
+        // R2 P1-6: attach to the identity-verified fd, never the path.
+        proxy_cfg.ebpf.cgroup_fd = Some(fd);
+        // R2 P1-5: pod netns only (the host netns this server runs in is
+        // denied), so host-network workloads keep nftables masquerade.
+        proxy_cfg.ebpf.netns_scope = rk_proxy::rk_proxy_ebpf::NetnsScope::PodNetns {
+            host_netns_cookies: Vec::new(),
+        };
+        // R2 P1-4 / R3 P1-2: required pins, so established sockets keep
+        // their Service peer address across fallback and restart.
+        proxy_cfg.ebpf.pin_dir = Some(pin_dir);
+    }
+    proxy_cfg
+}
+
+/// R4 P1-2: one line describing the `rk-proxy` dataplane wiring of
+/// [`proxy_controller_config`] — what `rustkube-server-single` prints at
+/// startup (`rustkube-server-single proxy: ...`) once `--spawn-runtime`
+/// handed the add-ons its owned pod cgroup, so the shipped binary's wiring
+/// is observable from outside the process:
+///
+/// * `proxy=disabled` (`--disable-agent`, `--no-proxy`, or `--fake-runtime`);
+/// * `proxy-mode=nftables`;
+/// * `proxy-mode=hybrid socket-lb=on cgroup=<path> cgroup-id=<st_ino of the
+///   verified fd> pin-dir=<node pin dir>` — the loader attaches to that
+///   cgroup and pins under `<pin-dir>/cg-<cgroup-id>`;
+/// * `proxy-mode=hybrid socket-lb=off (...)` — nftables-only (no managed
+///   pod cgroup, or no bpffs-safe node pin directory).
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn describe_socket_lb_wiring(config: &ServerConfig) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if config.disable_agent || !config.enable_proxy || config.runtime == RuntimeMode::Fake {
+        return "proxy=disabled".to_owned();
+    }
+    if config.proxy_mode != rk_proxy::ProxyMode::Hybrid {
+        return format!("proxy-mode={}", config.proxy_mode.as_str());
+    }
+    let pc = proxy_controller_config(config);
+    let wired = (
+        pc.ebpf.cgroup_path.as_deref(),
+        pc.ebpf.cgroup_fd.as_ref(),
+        pc.ebpf.pin_dir.as_deref(),
+    );
+    let (Some(path), Some(fd), Some(pin_dir)) = wired else {
+        return "proxy-mode=hybrid socket-lb=off (nftables-only: no managed pod cgroup or no \
+                bpffs-safe node pin directory)"
+            .to_owned();
+    };
+    let id = fd
+        .fd()
+        .try_clone_to_owned()
+        .and_then(|fd| std::fs::File::from(fd).metadata())
+        .map_or_else(|e| format!("? ({e})"), |m| m.ino().to_string());
+    format!(
+        "proxy-mode=hybrid socket-lb=on cgroup={} cgroup-id={id} pin-dir={}",
+        path.display(),
+        pin_dir.display()
+    )
+}
+
+/// R2 P1-6: the managed pod cgroup for socket LB as its diagnostics path
+/// plus a `dup` of the server's identity-verified PINNED fd (`dup` shares the
+/// open file description: the same directory, never a fresh path lookup).
+/// `None` (hybrid degrades to nftables-only) without a pinned subtree.
+#[cfg(target_os = "linux")]
+fn socket_lb_cgroup(
+    parent: Option<&std::path::Path>,
+    pinned: Option<&rustkube_kubelet_rt::PinnedDir>,
+) -> Option<(std::path::PathBuf, rk_proxy::rk_proxy_ebpf::CgroupDirFd)> {
+    let path = parent?.to_path_buf();
+    let fd = pinned?.fd().try_clone_to_owned().ok()?;
+    Some((path, rk_proxy::rk_proxy_ebpf::CgroupDirFd::new(fd)))
 }
 
 #[cfg(test)]
@@ -608,5 +808,51 @@ mod tests {
             teardown_owned_table(Some(a), &own).unwrap(),
             TableTeardown::AlreadyAbsent
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod socket_lb_cgroup_tests {
+    use std::fs::File;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::MetadataExt;
+
+    use super::socket_lb_cgroup;
+
+    fn ino_of(fd: std::os::fd::BorrowedFd<'_>) -> u64 {
+        File::from(fd.try_clone_to_owned().expect("dup"))
+            .metadata()
+            .expect("fstat")
+            .ino()
+    }
+
+    /// R2 P1-6: socket LB receives the server's verified PINNED cgroup fd,
+    /// so swapping the pathname after verification never redirects the
+    /// `BPF_LINK_CREATE` target.
+    #[test]
+    fn socket_lb_uses_the_verified_pinned_fd_not_the_path() {
+        let base = std::env::temp_dir().join(format!("rk-sls-swap-{}", std::process::id()));
+        let path = base.join("owned");
+        std::fs::create_dir_all(&path).expect("mkdir");
+        let verified = File::open(&path).expect("open verified");
+        let verified_ino = verified.metadata().expect("meta").ino();
+        let pinned = rustkube_kubelet_rt::PinnedDir::new(OwnedFd::from(verified));
+
+        std::fs::rename(&path, base.join("owned.old")).expect("swap away");
+        std::fs::create_dir(&path).expect("swap in");
+        let swapped_ino = std::fs::metadata(&path).expect("meta").ino();
+
+        let (diag_path, fd) =
+            socket_lb_cgroup(Some(path.as_path()), Some(&pinned)).expect("cgroup");
+        assert_eq!(diag_path, path);
+        assert_eq!(ino_of(fd.fd()), verified_ino, "verified directory");
+        assert_ne!(ino_of(fd.fd()), swapped_ino, "never the swapped-in path");
+
+        assert!(
+            socket_lb_cgroup(Some(path.as_path()), None).is_none(),
+            "no verified fd: nftables-only"
+        );
+        assert!(socket_lb_cgroup(None, Some(&pinned)).is_none());
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }

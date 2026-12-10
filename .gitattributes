@@ -1,0 +1,4 @@
+# Generated `missing` list: merged set-wise by `cargo xtask regen-surface --merge`
+# (register once per clone: `cargo xtask regen-surface --install-merge-driver`;
+# an unregistered driver falls back to the normal text merge).
+tools/served-surface/surface.json merge=rk-served-surface

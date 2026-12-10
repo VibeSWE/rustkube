@@ -8,6 +8,7 @@
 //!  POST|GET-upgrade /attach/{ns}/{pod}[/{uid}]/{c}  exec::serve_*       (get|create nodes/proxy)
 //!  POST|GET-upgrade /portForward/{ns}/{pod}[/{uid}] portforward::serve_*(get|create nodes/proxy)
 //!  GET  /metrics/resource                           stats::encode       (get nodes/metrics)
+//!  GET|POST /stats/summary                          summary::encode_summary (get|create nodes/stats)
 //!  GET  /healthz                                    "ok"                (get nodes/healthz, fallback get nodes/proxy)
 //! ```
 //!
@@ -53,13 +54,16 @@ pub mod route;
 pub mod scm;
 pub mod server;
 pub mod stats;
+pub mod summary;
 mod sys;
 
 pub use backend::{
     AttemptState, ConfinedLogTarget, ContainerLogStatus, ContainerRef, ExitFuture, PodRef,
-    ProcessIo, ProcessStdio, StreamRequest, StreamingBackend,
+    PortForwardTarget, PreparedExec, ProcessIo, ProcessStdio, StreamRequest, StreamingBackend,
+    TerminalSize,
 };
 pub use error::{BackendError, ErrorKind};
 pub use server::{
-    KubeletServer, ObservedKubeletUpgrade, ServerHandle, ServerLimits, TlsMaterial, UpgradeObserver,
+    KubeletServer, ObservedKubeletUpgrade, ReloadableServingCert, ServerHandle, ServerLimits,
+    TlsMaterial, UpgradeObserver,
 };

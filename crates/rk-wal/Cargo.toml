@@ -12,6 +12,7 @@ publish.workspace = true
 # `WalError -> StoreError` contract consumed by rk-raft-store-single / rk-raft-store-ha.
 # CRC32C is an in-crate const-table slicing-by-8 kernel.
 [dependencies]
+crc32c-hw.workspace = true
 rustix.workspace = true
 rk-store-api.workspace = true
 
@@ -72,6 +73,11 @@ mem_forget = "deny"
 exit = "deny"
 print_stdout = "deny"
 print_stderr = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+map_err_ignore = "warn"
+cast_lossless = "deny"
+checked_conversions = "deny"
 
 too_many_lines = "warn"
 cognitive_complexity = "warn"

@@ -79,8 +79,9 @@ pub mod local_path;
 mod node;
 pub mod proto;
 pub mod publish;
-mod recovery;
+pub mod recovery;
 mod service;
+pub mod stamp;
 pub mod state;
 pub mod storage;
 pub mod testing;
@@ -88,12 +89,18 @@ pub mod testing;
 pub use backend::HybridBackend;
 pub use btrfs::{Btrfs, CmdOutput, CommandRunner, SubvolumeInfo, SystemRunner};
 pub use confine::InodeId;
+pub use controller::volume_capability_error;
 pub use driver::{
     AdoptedDeletePolicy, DEFAULT_KUBELET_ROOT, DEFAULT_MAX_BLOCKING_OPS, DRIVER_NAME, LocalDriver,
     LocalDriverConfig, RecoveryReport, TOPOLOGY_KEY,
 };
 pub use publish::{PublishMode, TargetMountState};
-pub use recovery::check_upgrade_ready;
+pub use recovery::{
+    AdoptedPublicationOutsideRoot, AdoptedRecordState, adopted_publications_at_storage_root,
+    adopted_publications_outside_enabled_roots,
+    check_no_adopted_publications_outside_enabled_roots, check_upgrade_ready,
+    clear_stale_publication, format_adopted_publications_refusal,
+};
 pub use service::{ControllerClient, RegistrationService, ServedDriver, serve};
 pub use state::{
     Origin, Phase, PublicationKind, PublicationRecord, RetainedRecord, SnapshotRecord, SourceRef,

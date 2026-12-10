@@ -24,6 +24,11 @@
 //! back (`ScaleHandler`), so a `Scale` apply conflicts with (or, forced,
 //! takes over from) the parent's `spec.replicas` manager.
 
+use std::any::TypeId;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+
 use rk_api_autoscaling::Scale;
 use rk_api_meta::schema::Message;
 use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
@@ -147,12 +152,57 @@ pub(crate) fn check_patch_options(
 }
 
 /// `ResetFieldsStrategy` of kind `K` for subresource `sub`.
+///
+/// For `"ephemeralcontainers"`, upstream defines `GetResetFieldsFilter()` on
+/// `podEphemeralContainersStrategy` (`pkg/registry/core/pod/strategy.go:359`),
+/// but `EphemeralContainersREST` (`pkg/registry/core/pod/storage/storage.go:395-422`)
+/// implements neither `rest.ResetFieldsStrategy` nor `rest.ResetFieldsFilterStrategy`,
+/// and `ephemeralContainersStore` (`storage.go:110-111`) only swaps `UpdateStrategy`
+/// onto a copy of the main store without exposing a reset filter on the REST wrapper.
+/// The handler installer (`k8s.io/apiserver/pkg/endpoints/installer.go:703-714`)
+/// therefore passes a `nil` reset-fields filter to `NewDefaultFieldManager`, so live
+/// v1.37.3 applies no ephemeral reset filter and `"ephemeralcontainers"` falls
+/// through to [`FieldScope::All`].
 fn scope<K: ApiKind>(sub: &str) -> FieldScope {
+    use rk_ssa::smd::PathMatcherStep::{Any, Field};
     const STATUS: &[&str] = &["status"];
+    // `podResizeStrategy.GetResetFieldsFilter` (+ pod-level `spec.resources`
+    // for `InPlacePodLevelResourcesVerticalScaling`).
+    const RESIZE_PATHS: &[&[rk_ssa::smd::PathMatcherStep]] = &[
+        &[Field("spec"), Field("containers"), Any, Field("resources")],
+        &[
+            Field("spec"),
+            Field("containers"),
+            Any,
+            Field("resizePolicy"),
+        ],
+        &[
+            Field("spec"),
+            Field("initContainers"),
+            Any,
+            Field("resources"),
+        ],
+        &[
+            Field("spec"),
+            Field("initContainers"),
+            Any,
+            Field("resizePolicy"),
+        ],
+        &[Field("spec"), Field("resources")],
+    ];
     match sub {
         "status" => K::STATUS_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
-        "approval" => FieldScope::Only(STATUS),
-        "" | "finalize" if K::DEF.sub & SUB_STATUS != 0 => FieldScope::Exclude(STATUS),
+        "approval" => K::APPROVAL_RESET.map_or(FieldScope::Only(STATUS), FieldScope::Reset),
+        "resize" => FieldScope::Include(RESIZE_PATHS),
+        "" | "finalize" => {
+            if let Some(reset) = K::MAIN_RESET {
+                FieldScope::Reset(reset)
+            } else if K::DEF.sub & SUB_STATUS != 0 {
+                FieldScope::Exclude(STATUS)
+            } else {
+                FieldScope::All
+            }
+        }
         _ => FieldScope::All,
     }
 }
@@ -161,6 +211,27 @@ fn scope<K: ApiKind>(sub: &str) -> FieldScope {
 pub(crate) fn to_value<M: Message>(m: &M) -> ApiResult<Value> {
     let json = encode_msg(m, WireFormat::Json, false)?;
     value_of(&json)
+}
+
+/// `to_value(&M::default())`, computed once per message type: the create-path
+/// "live" side of every tracked write and apply. One process-wide map keyed by
+/// [`TypeId`] (a `static` in a generic fn is shared by every instantiation, so
+/// the key is what keeps distinct types apart); a failed conversion is not
+/// cached and surfaces exactly like the uncached call.
+fn empty_value<M: Message + Default + 'static>() -> ApiResult<Arc<Value>> {
+    static CACHE: OnceLock<RwLock<HashMap<TypeId, Arc<Value>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(RwLock::default);
+    let key = TypeId::of::<M>();
+    if let Some(v) = cache
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok(Arc::clone(v));
+    }
+    let v = Arc::new(to_value(&M::default())?);
+    let mut map = cache.write().unwrap_or_else(PoisonError::into_inner);
+    Ok(Arc::clone(map.entry(key).or_insert(v)))
 }
 
 fn value_of(json: &[u8]) -> ApiResult<Value> {
@@ -197,7 +268,7 @@ fn target<'a, K: ApiKind>(
 
 /// One side of a tracked write.
 struct Side<'a> {
-    value: Value,
+    value: Cow<'a, Value>,
     managed: &'a [ManagedFieldsEntry],
     uid: &'a str,
 }
@@ -216,8 +287,21 @@ pub(crate) fn track<K: ApiKind>(
         return;
     };
     let empty = K::default();
-    let live = live.unwrap_or(&empty);
-    let (Ok(lv), Ok(nv)) = (to_value(live), to_value(&*new)) else {
+    let cached;
+    let (live, lv) = match live {
+        Some(l) => match to_value(l) {
+            Ok(v) => (l, Cow::Owned(v)),
+            Err(_) => return,
+        },
+        None => match empty_value::<K>() {
+            Ok(v) => {
+                cached = v;
+                (&empty, Cow::Borrowed(&*cached))
+            }
+            Err(_) => return,
+        },
+    };
+    let Ok(nv) = to_value(&*new) else {
         return;
     };
     let t = target::<K>(descriptor, manager, sub, now, None);
@@ -393,17 +477,20 @@ pub(crate) fn apply<K: ApiKind>(
     let descriptor = crate::patch::descriptor::<K>()
         .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
     let empty = K::default();
-    let empty_value = to_value(&empty)?;
-    let live = live.unwrap_or(&empty);
+    let empty_value = empty_value::<K>()?;
     let t = target::<K>(
         descriptor,
         req.manager,
         req.sub,
         req.now,
-        Some(&empty_value),
+        Some(&*empty_value),
     );
+    let (live, value) = match live {
+        Some(l) => (l, Cow::Owned(to_value(l)?)),
+        None => (&empty, Cow::Borrowed(&*empty_value)),
+    };
     let side = Side {
-        value: to_value(live)?,
+        value,
         managed: &live.meta().managed_fields,
         uid: &live.meta().uid,
     };
@@ -494,7 +581,7 @@ pub(crate) fn cr_track(
     };
     let nv = json_value(new).ok()?;
     let side = Side {
-        value: lv,
+        value: Cow::Owned(lv),
         managed,
         uid,
     };
@@ -526,12 +613,12 @@ pub(crate) fn cr_apply(
     let empty = serde_json::Value::Object(serde_json::Map::new());
     let side = match live {
         Some(l) => Side {
-            value: json_value(l.obj)?,
+            value: Cow::Owned(json_value(l.obj)?),
             managed: l.managed,
             uid: l.uid,
         },
         None => Side {
-            value: json_value(&empty)?,
+            value: Cow::Owned(json_value(&empty)?),
             managed: &[],
             uid: "",
         },
@@ -556,6 +643,92 @@ pub(crate) struct ScaleApplied {
     pub parent_managed: Vec<ManagedFieldsEntry>,
 }
 
+/// `ScaleHandler` + `FieldManager.UpdateNoErrors` for a non-apply `/scale`
+/// write (PUT or JSON/merge/strategic PATCH):
+///
+/// * `ScaleHandler.ToSubresource`
+///   (`staging/src/k8s.io/apimachinery/pkg/util/managedfields/scalehandler.go:62-90`)
+///   projects only parent entries owning `spec.replicas` into `autoscaling/v1.Scale`.
+/// * `skipNonAppliedManager.Update`
+///   (`staging/src/k8s.io/apimachinery/pkg/util/managedfields/internal/skipnonapplied.go:60-71`)
+///   skips update tracking when the projected `Scale` has no managed fields and
+///   a non-empty UID, so `/scale` never acquires an unowned `spec.replicas`.
+/// * `ScaleHandler.ToParent` (`scalehandler.go:94-162`) maps ownership back to
+///   the parent with `time = None` for a newly recorded `Update` entry and
+///   sorts via `encodeManagedFields` (`managedfields.go:202`), placing timeless
+///   entries ahead of timestamped entries of the same operation.
+pub(crate) fn track_scale<K: ApiKind>(
+    parent: &K,
+    old_scale: &Scale,
+    new_scale: &Scale,
+    manager: &str,
+    now: Time,
+) -> Option<Vec<ManagedFieldsEntry>> {
+    let ver = K::DEF.api_version();
+    track_scale_at(
+        ver,
+        &parent.meta().managed_fields,
+        old_scale,
+        new_scale,
+        manager,
+        now,
+        PARENT_REPLICAS,
+        &[(ver, Some(PARENT_REPLICAS))],
+    )
+}
+
+/// [`track_scale`] for any parent (including multi-version custom resources
+/// whose declared versions are listed in `parent_paths` with `Some(path)` when
+/// `/scale` is enabled and `None` when disabled, per
+/// `customresource_handler.go:708-725` and `scalehandler.go:62-162`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn track_scale_at(
+    parent_version: &str,
+    parent_managed: &[ManagedFieldsEntry],
+    old_scale: &Scale,
+    new_scale: &Scale,
+    manager: &str,
+    now: Time,
+    replicas: &[&str],
+    parent_paths: &[(&str, Option<&[&str]>)],
+) -> Option<Vec<ManagedFieldsEntry>> {
+    let descriptor = crate::patch::descriptor::<Scale>()?;
+    let scale_managed = smd::scale_to_subresource_versions(parent_managed, parent_paths).ok()?;
+    let (Ok(lv), Ok(nv)) = (to_value(old_scale), to_value(new_scale)) else {
+        return None;
+    };
+    let t = Target {
+        descriptor,
+        api_version: smd::SCALE_API_VERSION,
+        kind: "Scale",
+        manager,
+        subresource: "scale",
+        scope: FieldScope::All,
+        now,
+        empty: None,
+        registry: None,
+    };
+    let input = UpdateInput {
+        live: &lv,
+        live_managed: &scale_managed,
+        live_uid: &old_scale.metadata.uid,
+        new: &nv,
+        new_managed: &[],
+    };
+    let updated_scale_managed = match smd::track_update(&t, &input) {
+        Tracked::Managed(m) => m,
+        Tracked::Untouched => return None,
+    };
+    smd::scale_from_subresource_versions(
+        parent_managed,
+        &updated_scale_managed,
+        parent_version,
+        replicas,
+        parent_paths,
+    )
+    .ok()
+}
+
 /// Server-side apply of an `autoscaling/v1.Scale` configuration through
 /// the `/scale` subresource of `parent` (`ScaleHandler`): the parent's
 /// `spec.replicas` owners become `Scale` managers, the apply runs in
@@ -566,32 +739,74 @@ pub(crate) fn apply_scale<K: ApiKind>(
     scale: &Scale,
     req: &ApplyRequest<'_>,
 ) -> ApiResult<ApplyOutcome<ScaleApplied>> {
-    apply_scale_at(
-        K::DEF.api_version(),
+    let ver = K::DEF.api_version();
+    apply_scale_inner(
+        ver,
         &parent.meta().managed_fields,
         scale,
         req,
         PARENT_REPLICAS,
+        &[(ver, Some(PARENT_REPLICAS))],
+        false,
     )
 }
 
-/// [`apply_scale`] for any parent (custom resources): `parent_version` is
-/// the parent's `apiVersion` and `replicas` the path of its replicas field
-/// (the CRD's `specReplicasPath` segments), whose owners become `Scale`
-/// `spec.replicas` managers and back.
-pub(crate) fn apply_scale_at(
+/// Server-side apply of an `autoscaling/v1.Scale` through a custom resource's
+/// `/scale` subresource.
+///
+/// Matches upstream `structuredmerge.go:96,166-174` +
+/// `apiextensions-apiserver/pkg/apiserver/conversion/converter.go:195`:
+/// conflicts (`force=false`) still surface `409 Conflict`, and no-op applies
+/// (`newObjTyped == nil` at `structuredmerge.go:162`) return `200`, while any
+/// apply that produces a new unstructured `Scale` (or creates a
+/// `before-first-apply` manager on an unowned `Scale`) fails `500` before
+/// admission or storage because `crConverter` rejects `autoscaling/v1`.
+pub(crate) fn apply_cr_scale(
     parent_version: &str,
     parent_managed: &[ManagedFieldsEntry],
     scale: &Scale,
     req: &ApplyRequest<'_>,
     replicas: &[&str],
+    parent_paths: &[(&str, Option<&[&str]>)],
+) -> ApiResult<ApplyOutcome<ScaleApplied>> {
+    apply_scale_inner(
+        parent_version,
+        parent_managed,
+        scale,
+        req,
+        replicas,
+        parent_paths,
+        true,
+    )
+}
+
+fn apply_scale_inner(
+    parent_version: &str,
+    parent_managed: &[ManagedFieldsEntry],
+    scale: &Scale,
+    req: &ApplyRequest<'_>,
+    replicas: &[&str],
+    parent_paths: &[(&str, Option<&[&str]>)],
+    cr_converter: bool,
 ) -> ApiResult<ApplyOutcome<ScaleApplied>> {
     let descriptor = crate::patch::descriptor::<Scale>()
         .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
     let to_api = |e: smd::SsaError| ApiError::from_status(e.into_status());
     let scale_managed =
-        smd::scale_to_subresource(parent_managed, parent_version, replicas).map_err(to_api)?;
-    let empty = to_value(&Scale::default())?;
+        smd::scale_to_subresource_versions(parent_managed, parent_paths).map_err(to_api)?;
+    let (config, dups) = decode_config(req.body, req.validation)?;
+    if cr_converter && scale_managed.is_empty() && !scale.metadata.uid.is_empty() {
+        // Upstream `skipNonAppliedManager.Apply` -> `structuredmerge.go:96` ->
+        // `conversion/converter.go:195`: creating `before-first-apply` converts
+        // the live unstructured `Scale` to `autoscaling/v1` and fails 500
+        // (untyped Go error: `reason: ""`, no `details`).
+        return Err(ApiError::from_status(rk_api_meta::Status::failure(
+            500,
+            "",
+            "failed to create manager for existing fields: failed to convert live object (/; autoscaling/v1, Kind=Scale) to proper version: request to convert CR to an invalid group/version: autoscaling/v1",
+        )));
+    }
+    let empty = empty_value::<Scale>()?;
     let t = Target {
         descriptor,
         api_version: smd::SCALE_API_VERSION,
@@ -600,32 +815,71 @@ pub(crate) fn apply_scale_at(
         subresource: "scale",
         scope: FieldScope::All,
         now: req.now,
-        empty: Some(&empty),
+        empty: Some(&*empty),
         registry: None,
     };
-    let side = Side {
-        value: to_value(scale)?,
-        managed: &scale_managed,
-        uid: &scale.metadata.uid,
-    };
-    let out = apply_values(&t, &side, req)?;
-    let applied: Scale = decode_applied(&out.json)?;
-    let parent_managed =
-        smd::scale_from_subresource(parent_managed, &out.managed, parent_version, replicas)
-            .map_err(to_api)?;
+    let live_value = to_value(scale)?;
+    let out = smd::apply(&t, &live_value, &scale_managed, &config, req.force).map_err(to_api)?;
+    if cr_converter && out.object != live_value {
+        // Upstream `structuredmerge.go:166-174` -> `conversion/converter.go:195`:
+        // `TypedToObject` produces `*unstructured.Unstructured` (not typed
+        // `*autoscalingv1.Scale`), so `crConverter.ConvertToVersion` rejects
+        // `autoscaling/v1` with an untyped 500 before admission or storage.
+        let patch_ns = config_meta(&config, "namespace").unwrap_or_default();
+        let patch_name = config_meta(&config, "name").unwrap_or_default();
+        return Err(ApiError::from_status(rk_api_meta::Status::failure(
+            500,
+            "",
+            format!(
+                "failed to convert new object ({patch_ns}/{patch_name}; autoscaling/v1, Kind=Scale) to proper version: request to convert CR to an invalid group/version: autoscaling/v1"
+            ),
+        )));
+    }
+    let warnings = strict_check(req.validation, dups)?;
+    let pinned = config_meta(&config, "resourceVersion");
+    let applied: Scale = decode_applied(&out.object.to_json())?;
+    let parent_managed = smd::scale_from_subresource_versions(
+        parent_managed,
+        &out.managed_fields,
+        parent_version,
+        replicas,
+        parent_paths,
+    )
+    .map_err(to_api)?;
     Ok(ApplyOutcome {
         obj: ScaleApplied {
             scale: applied,
             parent_managed,
         },
-        warnings: out.warnings,
-        pinned: out.pinned,
+        warnings,
+        pinned,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cached create-path "live" value is exactly `to_value(&M::default())`
+    /// and is never shared between message types.
+    #[test]
+    fn empty_value_is_per_type_and_exact() {
+        use rk_api_core::{ConfigMap, Pod};
+        fn json(v: &Value) -> Vec<u8> {
+            v.to_json()
+        }
+        let pod = empty_value::<Pod>().unwrap();
+        let cm = empty_value::<ConfigMap>().unwrap();
+        let scale = empty_value::<Scale>().unwrap();
+        assert_eq!(json(&pod), json(&to_value(&Pod::default()).unwrap()));
+        assert_eq!(json(&cm), json(&to_value(&ConfigMap::default()).unwrap()));
+        assert_eq!(json(&scale), json(&to_value(&Scale::default()).unwrap()));
+        assert_ne!(json(&pod), json(&cm));
+        assert_ne!(json(&pod), json(&scale));
+        // Second lookup hits the cache and still yields that type's value.
+        assert!(Arc::ptr_eq(&pod, &empty_value::<Pod>().unwrap()));
+        assert!(Arc::ptr_eq(&cm, &empty_value::<ConfigMap>().unwrap()));
+    }
 
     #[test]
     fn manager_from_user_agent() {

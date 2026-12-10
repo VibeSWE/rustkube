@@ -12,7 +12,7 @@
 //!   requirements survived and whether a parse error dropped some or all.
 //! * [`selector_evaluation_errors`]: upstream `BuildEvaluationError` suffixes.
 
-use rk_api_authorization::{FieldSelectorAttributes, LabelSelectorAttributes};
+pub use rk_api_authorization::{FieldSelectorAttributes, LabelSelectorAttributes};
 use rk_api_meta::validation::{is_qualified_name, is_valid_label_value};
 
 use crate::sar::{FieldError, FieldErrorKind};
@@ -204,6 +204,44 @@ pub fn field_selector_status(selector: Option<&FieldSelectorAttributes>) -> Sele
         }
     }
     SelectorStatus::from_parts(ok, error)
+}
+
+/// `true` iff `selector` parses cleanly and one of its requirements pins
+/// `key` to exactly `value`: a raw `key=value` / `key==value` term, or an
+/// `In` requirement whose only value is `value`. The Node authorizer uses it
+/// to scope node `list` / `watch` requests (upstream
+/// `AuthorizeNodeWithSelectors`); anything else (absent, unparsable,
+/// `!=`, `NotIn`, multi-valued) pins nothing, failing closed.
+#[must_use]
+pub fn field_selector_pins(
+    selector: Option<&FieldSelectorAttributes>,
+    key: &str,
+    value: &str,
+) -> bool {
+    let Some(sel) = selector else {
+        return false;
+    };
+    if !sel.raw_selector.is_empty() {
+        if parse_raw_field_selector(&sel.raw_selector).is_err() {
+            return false;
+        }
+        return split_escaped_terms(&sel.raw_selector).any(|term| {
+            let Some((lhs, rhs)) = split_field_operator(term) else {
+                return false;
+            };
+            let negated = term.get(lhs.len()..).is_some_and(|op| op.starts_with("!="));
+            lhs == key && !negated && rhs == value
+        });
+    }
+    if !matches!(field_selector_status(Some(sel)), SelectorStatus::Parsed(_)) {
+        return false;
+    }
+    sel.requirements.iter().any(|r| {
+        r.key == key
+            && r.operator == "In"
+            && r.values.len() == 1
+            && r.values.first().is_some_and(|v| v == value)
+    })
 }
 
 /// Upstream `ResourceAttributesFrom` label-selector handling.
@@ -516,6 +554,40 @@ mod tests {
         assert_eq!(split_field_operator("a=b!=c"), Some(("a", "b!=c")));
         assert_eq!(split_field_operator(r"a\=b=c"), Some(("a\\", "b=c")));
         assert_eq!(parse_raw_field_selector(r"a=b\x"), Err(()));
+    }
+
+    #[test]
+    fn field_selector_pins_only_exact_equality() {
+        let raw = |r: &str| FieldSelectorAttributes {
+            raw_selector: r.into(),
+            requirements: Vec::new(),
+        };
+        let req = |op: &str, vs: &[&str]| FieldSelectorAttributes {
+            raw_selector: String::new(),
+            requirements: vec![FieldSelectorRequirement {
+                key: "spec.nodeName".into(),
+                operator: op.into(),
+                values: vs.iter().map(|v| (*v).to_owned()).collect(),
+            }],
+        };
+        let pins = |s: &FieldSelectorAttributes| field_selector_pins(Some(s), "spec.nodeName", "a");
+        assert!(pins(&raw("spec.nodeName=a")));
+        assert!(pins(&raw("spec.nodeName==a")));
+        assert!(pins(&raw("metadata.name=x,spec.nodeName=a")));
+        assert!(pins(&req("In", &["a"])));
+        for bad in [
+            "spec.nodeName!=a",
+            "spec.nodeName=b",
+            "spec.nodeName=ab",
+            "metadata.name=a",
+            "spec.nodeName=a,nonsense",
+        ] {
+            assert!(!pins(&raw(bad)), "{bad}");
+        }
+        assert!(!pins(&req("NotIn", &["a"])));
+        assert!(!pins(&req("In", &["a", "b"])));
+        assert!(!pins(&req("In", &["b"])));
+        assert!(!field_selector_pins(None, "spec.nodeName", "a"));
     }
 
     #[test]

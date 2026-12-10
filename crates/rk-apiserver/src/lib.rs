@@ -1,7 +1,7 @@
 //! # `rk-apiserver` — Tier-2 Kubernetes v1.37 API server core
 //!
-//! * [`registry`] — the built-in Phase-1 resource registry (35 resources over
-//!   10 API groups): storage prefixes, scope, subresources, short names,
+//! * [`registry`] — the built-in resource registry (52 resources over
+//!   16 API groups): storage prefixes, scope, subresources, short names,
 //!   generation tracking, field labels.
 //! * [`kind`] — per-kind strategies ([`ApiKind`]): defaulting,
 //!   `PrepareForCreate` / `PrepareForUpdate` (status/spec reset rules),
@@ -30,10 +30,15 @@
 //!   and the aggregation layer: availability, front-proxy mTLS proxying to
 //!   extension API servers, merged discovery / OpenAPI and the
 //!   `extension-apiserver-authentication` ConfigMap.
+//! * [`flowcontrol`] — opt-in live `flowcontrol.apiserver.k8s.io/v1`
+//!   configuration: bootstrap `FlowSchema` / `PriorityLevelConfiguration`
+//!   maintenance, API Priority and Fairness reload from storage and
+//!   `Dangling` status.
 //! * [`metrics_api`] — opt-in built-in `metrics.k8s.io/v1beta1`
 //!   ([`rk_metrics_api`]): read-only, never written to storage, and
 //!   yielding to a user `v1beta1.metrics.k8s.io` `APIService`.
 
+#![recursion_limit = "256"]
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![cfg_attr(
@@ -52,18 +57,26 @@ pub mod alloc;
 pub mod auth;
 mod auth_review;
 pub mod catalog;
+pub mod compaction;
 pub(crate) mod crd;
 pub mod discovery;
+pub mod dra;
 pub mod error;
+pub mod fence;
+pub mod flowcontrol;
+pub(crate) mod hpa;
 pub mod httpcache;
 pub mod kind;
 pub mod legacy_core;
 pub mod loopback;
 pub mod metrics_api;
 pub mod node_proxy;
+pub(crate) mod oidc;
 pub mod openapi;
 pub mod patch;
 pub mod pipeline;
+pub mod pod_resize_admission;
+mod quota;
 pub mod rbac;
 pub mod registry;
 pub mod rest;
@@ -77,28 +90,39 @@ pub mod webhook;
 
 pub use admission::AdmissionPlugin;
 pub use aggregation::{
-    AggregationConfig, ClusterIpResolver, EndpointResolver, IdentityHeaders, ResolveContext,
-    ServiceResolver, StaticResolver, Target, Unavailable,
+    AggregatedRoute, AggregationConfig, ClusterIpResolver, EndpointResolver, IdentityHeaders,
+    ResolveContext, ServiceResolver, StaticResolver, Target, Unavailable,
 };
 pub use auth::{
     AlwaysAllow, AnonymousAuthenticator, Authenticator, Authorizer, AuthzAttributes,
-    BoundObjectSource, BoundObjects, ChainAuthenticator, Credentials, Decision,
-    ImpersonationRequest,
+    BoundObjectSource, BoundObjects, ChainAuthenticator, ConnPeer, Credentials, Decision,
+    IMPERSONATION_CACHE_TTL, ImpersonationAudit, ImpersonationOutcome, ImpersonationRequest,
+    ImpersonationTarget, RESERVED_CLIENT_CERT_EXTRAS, scope_impersonation_audit,
 };
 pub use catalog::{
     ApiCatalog, CatalogSnapshot, GroupInfo, RemoteVersion, ResourceInfo, SubresourceInfo,
     VersionInfo,
 };
+pub use compaction::{
+    CompactionConfig, CompactionEvent, CompactionGate, CompactionHooks, CompactionMetrics,
+    CompactionObserver, CompactionStats, CompactionTracker, DEFAULT_COMPACTION_INTERVAL,
+    DEFAULT_COMPACTION_RETENTION, MAX_COMPACTION_DURATION, PeriodicCompactor, run_compaction_loop,
+};
 pub use discovery::KUBE_VERSION;
 pub use error::{ApiError, ApiResult};
+pub use fence::{FenceLiveness, StorageFence, current_storage_fence, with_storage_fence};
 pub use kind::ApiKind;
 pub use legacy_core::{COMPONENT_STATUS_DEPRECATION, ComponentHealth, ComponentStatusSource};
 pub use loopback::{LoopbackClient, LoopbackWatch};
-pub use node_proxy::{KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig};
+pub use node_proxy::{
+    EndpointTls, KUBELET_WEBSOCKETS_FEATURE, KubeletClientConfig, NodeProxy, NodeProxyConfig,
+};
 pub use openapi::{BundleError, OpenApiBundle};
 pub use pipeline::{
-    ApiPipeline, Clock, DeleteOutcome, ListParams, PipelineConfig, Readiness, SystemClock,
-    UpdateMode, WriteOpts,
+    ApiPipeline, Clock, CommitObserver, CreatePreconditions, DEFAULT_EVENT_TTL,
+    DEFAULT_EVENT_TTL_SECS, DeleteOutcome, ListParams, PipelineConfig, Readiness,
+    STORAGE_VERSION_MIGRATOR_USER, StorageCommit, SystemClock, UpdateMode, WriteOpts,
+    with_create_preconditions,
 };
 pub use registry::{ResourceDef, ResourceId};
 pub use rest::{
@@ -110,7 +134,10 @@ pub use server::{
 };
 pub use ssa::{Tracking, manager_or_user_agent};
 pub use watch::{KindWatch, WatchItem, WatchParams};
-pub use webhook::{AdmissionHooks, AuditRecord, ClientIdentity, DialOverride, WebhookOptions};
+pub use webhook::{
+    AdmissionHooks, AuditRecord, ClientIdentity, DialOverride, StoredAdmissionConfig,
+    WebhookOptions, scope_audit_annotations,
+};
 
 /// The default single-process pipeline over the in-memory MVCC store.
 pub type InMemoryPipeline = ApiPipeline<rk_mvcc_cacher::MvccCacher>;

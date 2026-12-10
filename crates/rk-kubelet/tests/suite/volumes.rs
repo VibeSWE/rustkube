@@ -416,6 +416,10 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
         container_path: "/etc/app.conf".to_owned(),
         read_only: true,
         atomic_writer: false,
+        kubelet_managed: false,
+        create_missing_sub_path: false,
+        is_host_path: true,
+        propagation: Default::default(),
     };
     let fd = mount("").open_source().expect("whole-file bind source");
     let got = std::fs::File::from(fd).metadata().expect("fstat");
@@ -464,7 +468,15 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
         container_path: "/data".to_owned(),
         read_only: false,
         atomic_writer: false,
+        kubelet_managed: false,
+        create_missing_sub_path: vols.kubelet_managed.contains("data"),
+        is_host_path: false,
+        propagation: Default::default(),
     };
+    assert!(
+        vols.kubelet_managed.contains("data"),
+        "emptyDir is kubelet-managed"
+    );
     assert!(mount("").open_source().is_ok());
     assert!(mount("app/conf/file").open_source().is_ok());
     std::os::unix::fs::symlink("conf", dir.join("app/in-tree")).expect("symlink");
@@ -483,6 +495,7 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     // symlinks but still reject every escape.
     let aw = |sub: &str| Mount {
         atomic_writer: true,
+        kubelet_managed: false,
         ..mount(sub)
     };
     assert!(aw("app/in-tree/file").open_source().is_ok());
@@ -496,10 +509,37 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     std::fs::rename(&dir, &moved).expect("rename");
     std::os::unix::fs::symlink("/etc", &dir).expect("swap in a symlink");
     assert!(mount("app/conf/file").open_source().is_ok());
+    // Read-only mount never creates missing subPaths and never follows `/etc`.
+    let ro = Mount {
+        read_only: true,
+        ..mount("passwd")
+    };
     assert_eq!(
-        mount("passwd").open_source().map_err(|e| e.kind()).err(),
+        ro.open_source().map_err(|e| e.kind()).err(),
         Some(ErrorKind::Config)
     );
+    // Writable mount auto-creates missing `subPath` beneath the *pinned* root
+    // (`moved-away/auto/sub`), never beneath the swapped `/etc` symlink.
+    let created = mount("auto/sub")
+        .open_source()
+        .expect("writable subPath auto-mkdir");
+    assert!(
+        std::fs::File::from(created)
+            .metadata()
+            .expect("fstat")
+            .is_dir()
+    );
+    assert!(moved.join("auto/sub").is_dir());
+    // Symlink / `..` escapes are still rejected on auto-mkdir paths.
+    for escape in [
+        "evil/newdir",
+        "app/up/newdir",
+        "app/in-tree/newdir",
+        "../newdir",
+    ] {
+        let e = mount(escape).open_source().expect_err(escape);
+        assert_eq!(e.kind(), ErrorKind::Config, "{escape}: {}", e.detail());
+    }
     let unpinned = Mount {
         root: None,
         ..mount("")
@@ -511,6 +551,173 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     std::fs::remove_file(&dir).ok();
     std::fs::rename(&moved, &dir).ok();
     mgr.teardown("pod-subpath-1").expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Astra R1 P1 (rule 2): a pod-supplied `hostPath` root (here a host
+/// directory outside any runtime `--volume-root`) is never written to by the
+/// kubelet: a missing writable `subPath` fails closed instead of being
+/// created on the host, both for a hand-built mount and through
+/// `container_mounts`, while an `emptyDir` of the same pod still gets it.
+#[test]
+fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::runtime::Mount;
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan, container_mounts};
+
+    let root = scratch("hostpath-subpath");
+    let host_dir = root.join("host-outside-volume-root");
+    std::fs::create_dir_all(&host_dir).expect("host dir");
+    std::fs::set_permissions(&host_dir, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
+    let plans = vec![
+        VolumePlan {
+            name: "host".to_owned(),
+            kind: VolumeKind::HostPath {
+                path: host_dir.to_str().expect("utf-8").to_owned(),
+                type_: "Directory".to_owned(),
+            },
+        },
+        VolumePlan {
+            name: "scratch".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+            },
+        },
+    ];
+    let vols = mgr.setup("pod-hostpath-subpath-1", &plans).expect("setup");
+    assert!(!vols.kubelet_managed.contains("host"));
+    assert!(vols.kubelet_managed.contains("scratch"));
+
+    let mut c = container("app");
+    c.volume_mounts = vec![
+        v1::VolumeMount {
+            name: "host".to_owned(),
+            mount_path: "/host".to_owned(),
+            sub_path: "created/by/kubelet".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+        v1::VolumeMount {
+            name: "scratch".to_owned(),
+            mount_path: "/scratch".to_owned(),
+            sub_path: "created/by/kubelet".to_owned(),
+            ..v1::VolumeMount::default()
+        },
+    ];
+    let mounts = container_mounts(
+        &c,
+        &vols,
+        &std::collections::BTreeSet::new(),
+        false,
+        &str::to_owned,
+    )
+    .expect("mounts");
+    let host = mounts
+        .iter()
+        .find(|m| m.container_path == "/host")
+        .expect("host mount");
+    assert!(!host.read_only && !host.atomic_writer);
+    assert!(
+        !host.create_missing_sub_path,
+        "hostPath is never kubelet-managed"
+    );
+    let e = host.open_source().expect_err("missing hostPath subPath");
+    assert_eq!(e.kind(), ErrorKind::Config, "{}", e.detail());
+    assert!(
+        !host_dir.join("created").exists(),
+        "the kubelet must never create a directory beneath a hostPath root"
+    );
+    // Even a hand-built writable mount of the hostPath handle without the
+    // kubelet-managed flag creates nothing.
+    let hand = Mount {
+        host_path: host_dir.clone(),
+        root: vols.handles.get("host").cloned(),
+        sub_path: "other".to_owned(),
+        container_path: "/h".to_owned(),
+        read_only: false,
+        atomic_writer: false,
+        kubelet_managed: false,
+        create_missing_sub_path: false,
+        is_host_path: true,
+        propagation: Default::default(),
+    };
+    assert_eq!(
+        hand.open_source().map_err(|e| e.kind()).err(),
+        Some(ErrorKind::Config)
+    );
+    assert_eq!(
+        std::fs::read_dir(&host_dir).expect("read host dir").count(),
+        0,
+        "host directory untouched"
+    );
+    // The kubelet-managed emptyDir of the same pod still auto-creates.
+    let scratch_mount = mounts
+        .iter()
+        .find(|m| m.container_path == "/scratch")
+        .expect("scratch mount");
+    assert!(scratch_mount.create_missing_sub_path);
+    scratch_mount
+        .open_source()
+        .expect("emptyDir subPath auto-mkdir");
+    let scratch_dir = vols.paths.get("scratch").cloned().expect("scratch path");
+    assert!(scratch_dir.join("created/by/kubelet").is_dir());
+
+    mgr.teardown("pod-hostpath-subpath-1").expect("teardown");
+    assert!(host_dir.exists(), "hostPath sources are never removed");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Astra R1 P1 (rule 3): on a volume root prepared as `02770` every created
+/// nested `subPath` component keeps `setgid` (and the root's group), so
+/// group inheritance survives the whole chain.
+#[test]
+fn nested_writable_sub_path_creation_preserves_setgid() {
+    use std::os::unix::fs::MetadataExt;
+
+    use rk_kubelet::runtime::{Mount, sub_path_dir_mode};
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan};
+
+    assert_eq!(sub_path_dir_mode(0o42770), 0o2770);
+    assert_eq!(sub_path_dir_mode(0o40777), 0o777);
+    assert_eq!(sub_path_dir_mode(0o42000), 0o750);
+    assert_eq!(sub_path_dir_mode(0o40000), 0o750);
+
+    let root = scratch("setgid-subpath");
+    let mgr = HostVolumeManager::new(&root, false);
+    let plans = vec![VolumePlan {
+        name: "data".to_owned(),
+        kind: VolumeKind::EmptyDir {
+            memory: false,
+            size_limit: None,
+        },
+    }];
+    let vols = mgr.setup("pod-setgid-1", &plans).expect("setup");
+    let dir = vols.paths.get("data").cloned().expect("path");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2770)).expect("chmod 02770");
+    let root_meta = std::fs::metadata(&dir).expect("stat root");
+    assert_eq!(root_meta.mode() & 0o7777, 0o2770, "setgid root prepared");
+    let m = Mount {
+        host_path: dir.clone(),
+        root: vols.handles.get("data").cloned(),
+        sub_path: "a/b/c".to_owned(),
+        container_path: "/data".to_owned(),
+        read_only: false,
+        atomic_writer: false,
+        kubelet_managed: true,
+        create_missing_sub_path: true,
+        is_host_path: false,
+        propagation: Default::default(),
+    };
+    m.open_source().expect("nested subPath auto-mkdir");
+    for p in ["a", "a/b", "a/b/c"] {
+        let md = std::fs::metadata(dir.join(p)).expect("stat");
+        assert!(md.is_dir(), "{p}");
+        assert_ne!(md.mode() & 0o2000, 0, "{p}: setgid lost ({:o})", md.mode());
+        assert_eq!(md.mode() & 0o7777, 0o2770, "{p}: mode {:o}", md.mode());
+        assert_eq!(md.gid(), root_meta.gid(), "{p}: group inherited");
+    }
+    mgr.teardown("pod-setgid-1").expect("teardown");
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -645,24 +852,234 @@ fn pvc_bound_csi_volumes_are_planned_and_published_through_the_csi_host() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// R1 P2: only `mountPropagation: None` is implemented; the others fail
-/// closed instead of silently running with private propagation.
+/// `mountPropagation` maps `None` / `HostToContainer` / `Bidirectional`
+/// onto `rprivate` / `rslave` / `rshared`; unknown spellings fail closed
+/// instead of silently running with private propagation, `Bidirectional`
+/// (container mounts propagate into the host) is refused for a
+/// non-privileged container, and any propagating mode is refused on a
+/// read-only mount or in a `hostUsers: false` pod (submounts propagated in
+/// later would be neither read-only nor idmapped) — independently of API
+/// admission (defense-in-depth).
 #[test]
-fn unsupported_mount_propagation_is_rejected() {
+fn mount_propagation_is_mapped_and_bidirectional_is_privileged_only() {
+    use rk_kubelet::ErrorKind;
     use rk_kubelet::volumes::validate_mount_propagation;
+    use rk_mount::{MountPropagation as M, Propagation as P};
     let vm = |p: Option<&str>| v1::VolumeMount {
         name: "data".to_owned(),
         mount_path: "/data".to_owned(),
         mount_propagation: p.map(str::to_owned),
         ..v1::VolumeMount::default()
     };
-    for ok in [None, Some(""), Some("None")] {
-        validate_mount_propagation(&vm(ok)).unwrap();
+    // (privileged, read_only, user_namespaced): every combination may use
+    // `None`.
+    let all = [false, true];
+    for (v, want, kernel) in [
+        (None, M::None, P::RPrivate),
+        (Some(""), M::None, P::RPrivate),
+        (Some("None"), M::None, P::RPrivate),
+    ] {
+        for priv_ in all {
+            for ro in all {
+                for userns in all {
+                    let got = validate_mount_propagation(&vm(v), priv_, ro, userns)
+                        .unwrap_or_else(|e| panic!("{v:?} {priv_} {ro} {userns}: {e}"));
+                    assert_eq!(got, want);
+                    assert_eq!(got.propagation(), kernel);
+                }
+            }
+        }
     }
-    for bad in ["HostToContainer", "Bidirectional", "none", "rshared"] {
-        let e = validate_mount_propagation(&vm(Some(bad))).unwrap_err();
-        assert!(e.to_string().contains("not supported"), "{bad}: {e}");
+    // `HostToContainer` and `Bidirectional`: privileged, writable, and without
+    // a user namespace (`None`/`rprivate` is the only mode for non-privileged
+    // containers on any volume type).
+    let h2c = vm(Some("HostToContainer"));
+    let got = validate_mount_propagation(&h2c, true, false, false).expect("privileged h2c");
+    assert_eq!(got, M::HostToContainer);
+    assert_eq!(got.propagation(), P::RSlave);
+    for (priv_, ro, userns, why) in [
+        (false, false, false, "privileged"),
+        (false, true, false, "privileged"),
+        (false, false, true, "privileged"),
+        (true, true, false, "read-only"),
+        (true, false, true, "hostUsers: false"),
+        (true, true, true, "read-only"),
+    ] {
+        let e = validate_mount_propagation(&h2c, priv_, ro, userns).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(
+            e.to_string().contains(why),
+            "h2c {priv_} {ro} {userns}: {e}"
+        );
     }
+    let bidi = vm(Some("Bidirectional"));
+    let got = validate_mount_propagation(&bidi, true, false, false).expect("privileged rw");
+    assert_eq!(got, M::Bidirectional);
+    assert_eq!(got.propagation(), P::RShared);
+    for (priv_, ro, userns, why) in [
+        (false, false, false, "privileged"),
+        (false, true, true, "privileged"),
+        (true, true, false, "read-only"),
+        (true, false, true, "hostUsers: false"),
+        (true, true, true, "read-only"),
+    ] {
+        let e = validate_mount_propagation(&bidi, priv_, ro, userns).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains(why), "{priv_} {ro} {userns}: {e}");
+    }
+    for bad in [
+        "none",
+        "bidirectional",
+        "rshared",
+        "rslave",
+        "Private",
+        "HostToContainer ",
+    ] {
+        for priv_ in all {
+            let e = validate_mount_propagation(&vm(Some(bad)), priv_, false, false).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Config);
+            assert!(e.to_string().contains("not supported"), "{bad}: {e}");
+        }
+    }
+}
+
+/// `container_mounts` derives the `Bidirectional` gate from the container's
+/// own `securityContext.privileged`, the **effective** read-only mode (a
+/// kubelet-forced read-only volume counts) and the pod's `hostUsers`, and
+/// carries the validated propagation on every runtime [`Mount`].
+#[test]
+fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan, container_mounts};
+
+    let root = scratch("propagation");
+    let plans = vec![
+        VolumePlan {
+            name: "plugins".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+            },
+        },
+        VolumePlan {
+            name: "host".to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+            },
+        },
+    ];
+    let mgr = HostVolumeManager::new(&root, false);
+    let vols = mgr.setup("pod-propagation-1", &plans).expect("setup");
+    let mk = |privileged: Option<bool>, ro: bool| v1::Container {
+        name: "csi".to_owned(),
+        security_context: privileged.map(|p| {
+            Box::new(v1::SecurityContext {
+                privileged: Some(p),
+                ..v1::SecurityContext::default()
+            })
+        }),
+        volume_mounts: vec![
+            v1::VolumeMount {
+                name: "plugins".to_owned(),
+                mount_path: "/plugins".to_owned(),
+                mount_propagation: Some("Bidirectional".to_owned()),
+                read_only: ro,
+                ..v1::VolumeMount::default()
+            },
+            v1::VolumeMount {
+                name: "host".to_owned(),
+                mount_path: "/host".to_owned(),
+                mount_propagation: Some("HostToContainer".to_owned()),
+                ..v1::VolumeMount::default()
+            },
+        ],
+        ..v1::Container::default()
+    };
+    let none = std::collections::BTreeSet::new();
+    let ok = container_mounts(&mk(Some(true), false), &vols, &none, false, &str::to_owned)
+        .expect("privileged Bidirectional");
+    let by = |p: &str| {
+        ok.iter()
+            .find(|m| m.container_path == p)
+            .map(|m| m.propagation)
+    };
+    assert_eq!(
+        by("/plugins"),
+        Some(rk_mount::MountPropagation::Bidirectional)
+    );
+    assert_eq!(
+        by("/host"),
+        Some(rk_mount::MountPropagation::HostToContainer)
+    );
+    // A non-privileged container is refused `HostToContainer` on any volume
+    // type (`None` is the only non-privileged mode); a privileged container
+    // keeps `HostToContainer` when writable and outside `hostUsers: false`.
+    let h2c_only = |c: v1::Container| v1::Container {
+        volume_mounts: c
+            .volume_mounts
+            .into_iter()
+            .filter(|vm| vm.name == "host")
+            .collect(),
+        ..c
+    };
+    let none_ro = std::collections::BTreeSet::new();
+    let e = container_mounts(
+        &h2c_only(mk(None, false)),
+        &vols,
+        &none_ro,
+        false,
+        &str::to_owned,
+    )
+    .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Config);
+    assert!(e.to_string().contains("privileged"), "unpriv h2c: {e}");
+    let h2c = container_mounts(
+        &h2c_only(mk(Some(true), false)),
+        &vols,
+        &none_ro,
+        false,
+        &str::to_owned,
+    )
+    .expect("privileged HostToContainer");
+    assert_eq!(
+        h2c.iter().map(|m| m.propagation).collect::<Vec<_>>(),
+        [rk_mount::MountPropagation::HostToContainer]
+    );
+    let forced: std::collections::BTreeSet<String> = std::iter::once("host".to_owned()).collect();
+    for (ro, userns, why) in [
+        (&forced, false, "read-only"),
+        (&none_ro, true, "hostUsers: false"),
+    ] {
+        let e = container_mounts(
+            &h2c_only(mk(Some(true), false)),
+            &vols,
+            ro,
+            userns,
+            &str::to_owned,
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains(why), "h2c {why}: {e}");
+    }
+    for (c, forced, userns, why) in [
+        (mk(None, false), false, false, "privileged"),
+        (mk(Some(false), false), false, false, "privileged"),
+        (mk(Some(true), true), false, false, "read-only"),
+        (mk(Some(true), false), true, false, "read-only"),
+        (mk(Some(true), false), false, true, "hostUsers: false"),
+    ] {
+        let ro: std::collections::BTreeSet<String> = if forced {
+            std::iter::once("plugins".to_owned()).collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let e = container_mounts(&c, &vols, &ro, userns, &str::to_owned).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Config);
+        assert!(e.to_string().contains(why), "{why}: {e}");
+    }
+    mgr.teardown("pod-propagation-1").expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
 }
 
 /// R1 P2: kubelet pod files are written descriptor-relative with an
@@ -717,4 +1134,1151 @@ fn pod_file_write_never_follows_planted_symlinks_and_keeps_unchanged_inode() {
     );
     assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none());
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Astra R1 P1-6: existing bound Rancher `local-path` (`hostPath` and `local`)
+/// PVs are translated by `claim_source` into `local.csi.rustkube.io` CSI
+/// volumes carrying the in-place adoption context (zero copy), while generic
+/// non-local-path hostPath PVs and dirty paths remain unsupported.
+#[test]
+fn claim_source_adopts_rancher_local_path_hostpath_and_local_pvs() {
+    use rk_kubelet::volumes::{ClaimSource, claim_source};
+
+    let make_pv = |provisioned_by: Option<&str>,
+                   class: &str,
+                   host_path: Option<&str>,
+                   local: Option<&str>| {
+        let mut pv = v1::PersistentVolume::default();
+        pv.metadata.name = "pvc-legacy-1".to_owned();
+        if let Some(p) = provisioned_by {
+            pv.metadata.annotations = Some(BTreeMap::from([(
+                "pv.kubernetes.io/provisioned-by".to_owned(),
+                p.to_owned(),
+            )]));
+        }
+        pv.spec.storage_class_name = class.to_owned();
+        pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+        pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        if let Some(hp) = host_path {
+            pv.spec.persistent_volume_source.host_path = Some(Box::new(v1::HostPathVolumeSource {
+                path: hp.to_owned(),
+                type_: Some("DirectoryOrCreate".to_owned()),
+            }));
+        }
+        if let Some(lp) = local {
+            pv.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+                path: lp.to_owned(),
+                fs_type: None,
+            }));
+        }
+        pv
+    };
+
+    // Rancher local-path hostPath PV.
+    let hp = make_pv(
+        Some("rancher.io/local-path"),
+        "local-path",
+        Some("/opt/local-path-provisioner/pvc-legacy-1_default_data"),
+        None,
+    );
+    let adopted_hp = match claim_source("pvc-legacy-1", &hp) {
+        ClaimSource::Csi(v) => Some(v),
+        _ => None,
+    }
+    .expect("Csi adoption for hostPath local-path PV");
+    assert_eq!(adopted_hp.driver, "local.csi.rustkube.io");
+    assert_eq!(adopted_hp.volume_handle, "pvc-legacy-1");
+    assert_eq!(
+        adopted_hp
+            .volume_attributes
+            .get("local.csi.rustkube.io/path")
+            .map(String::as_str),
+        Some("/opt/local-path-provisioner/pvc-legacy-1_default_data")
+    );
+    assert_eq!(
+        adopted_hp
+            .volume_attributes
+            .get("local.csi.rustkube.io/origin")
+            .map(String::as_str),
+        Some("local-path")
+    );
+    assert!(
+        !adopted_hp
+            .volume_attributes
+            .contains_key("local.csi.rustkube.io/ownership-handoff"),
+        "ownership handoff must never be synthesized without the explicit PV annotation"
+    );
+
+    // Explicit ownership-handoff annotation propagates into volume_attributes.
+    let mut handed_hp = hp.clone();
+    handed_hp
+        .metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(
+            "local.csi.rustkube.io/ownership-handoff".to_owned(),
+            "true".to_owned(),
+        );
+    let adopted_handed = match claim_source("pvc-legacy-1", &handed_hp) {
+        ClaimSource::Csi(v) => Some(v),
+        _ => None,
+    }
+    .expect("Csi adoption for handed-off hostPath local-path PV");
+    assert_eq!(
+        adopted_handed
+            .volume_attributes
+            .get("local.csi.rustkube.io/ownership-handoff")
+            .map(String::as_str),
+        Some("true")
+    );
+
+    // Astra R1 Blocker 1: for a native `local.csi.rustkube.io` CSI PV, a stale
+    // `local.csi.rustkube.io/ownership-handoff` key persisted in
+    // `spec.csi.volumeAttributes` MUST be stripped when the PV's CURRENT
+    // annotation is absent or false, and forwarded ONLY when the current
+    // annotation is `"true"`.
+    let mut csi_pv = v1::PersistentVolume::default();
+    csi_pv.metadata.name = "pvc-csi-stale".to_owned();
+    csi_pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+    csi_pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: "local.csi.rustkube.io".to_owned(),
+        volume_handle: "pvc-csi-stale".to_owned(),
+        volume_attributes: Some(BTreeMap::from([
+            (
+                "local.csi.rustkube.io/origin".to_owned(),
+                "local-path".to_owned(),
+            ),
+            (
+                "local.csi.rustkube.io/path".to_owned(),
+                "/tmp/local-path/pvc-csi-stale_default_data".to_owned(),
+            ),
+            (
+                "local.csi.rustkube.io/ownership-handoff".to_owned(),
+                "true".to_owned(),
+            ),
+        ])),
+        ..Default::default()
+    }));
+    let stripped = match claim_source("pvc-csi-stale", &csi_pv) {
+        ClaimSource::Csi(v) => v,
+        other => panic!("expected Csi claim source, got {other:?}"),
+    };
+    assert!(
+        !stripped
+            .volume_attributes
+            .contains_key("local.csi.rustkube.io/ownership-handoff"),
+        "stored spec.csi.volumeAttributes consent must be stripped when annotation is absent"
+    );
+    csi_pv.metadata.annotations = Some(BTreeMap::from([(
+        "local.csi.rustkube.io/ownership-handoff".to_owned(),
+        "false".to_owned(),
+    )]));
+    let stripped_false = match claim_source("pvc-csi-stale", &csi_pv) {
+        ClaimSource::Csi(v) => v,
+        other => panic!("expected Csi claim source, got {other:?}"),
+    };
+    assert!(
+        !stripped_false
+            .volume_attributes
+            .contains_key("local.csi.rustkube.io/ownership-handoff"),
+        "stored spec.csi.volumeAttributes consent must be stripped when annotation is false"
+    );
+    csi_pv.metadata.annotations = Some(BTreeMap::from([(
+        "local.csi.rustkube.io/ownership-handoff".to_owned(),
+        "true".to_owned(),
+    )]));
+    let restored = match claim_source("pvc-csi-stale", &csi_pv) {
+        ClaimSource::Csi(v) => v,
+        other => panic!("expected Csi claim source, got {other:?}"),
+    };
+    assert_eq!(
+        restored
+            .volume_attributes
+            .get("local.csi.rustkube.io/ownership-handoff")
+            .map(String::as_str),
+        Some("true"),
+        "live annotation restores consent"
+    );
+
+    // Rancher local-path `spec.local` PV.
+    let local = make_pv(
+        None,
+        "local-path",
+        None,
+        Some("/var/lib/rancher/k3s/storage/pvc-legacy-1_default_data"),
+    );
+    let adopted_local = match claim_source("pvc-legacy-1", &local) {
+        ClaimSource::Csi(v) => Some(v),
+        _ => None,
+    }
+    .expect("Csi adoption for local local-path PV");
+    assert_eq!(adopted_local.driver, "local.csi.rustkube.io");
+    assert_eq!(
+        adopted_local
+            .volume_attributes
+            .get("local.csi.rustkube.io/path")
+            .map(String::as_str),
+        Some("/var/lib/rancher/k3s/storage/pvc-legacy-1_default_data")
+    );
+
+    // Non-local-path hostPath PV stays Unsupported.
+    let foreign = make_pv(None, "manual", Some("/tmp/random"), None);
+    assert!(matches!(
+        claim_source("pvc-legacy-1", &foreign),
+        ClaimSource::Unsupported(_)
+    ));
+
+    // Dirty traversal path stays Unsupported.
+    let traversal = make_pv(
+        Some("rancher.io/local-path"),
+        "local-path",
+        Some("/opt/local-path-provisioner/../etc"),
+        None,
+    );
+    assert!(matches!(
+        claim_source("pvc-legacy-1", &traversal),
+        ClaimSource::Unsupported(_)
+    ));
+}
+
+/// B3: the exact volume shape of Sonobuoy's `systemd-logs` DaemonSet pod
+/// (`sonobuoy/systemd-logs:v0.4`; `hostNetwork` / `hostPID` / `hostIPC`,
+/// a privileged plugin container mounting `hostPath: {path: /}` (no
+/// `type`) read-write at `/node`, the `sonobuoy-worker` sidecar on a
+/// `results` `emptyDir`) plans, sets up and maps onto pinned mounts: the
+/// root mount is a pinned, unmanaged handle on `/` itself (so the runtime
+/// adapter stages it instead of handing over the path), the `results`
+/// volume a kubelet-managed one.
+#[test]
+fn sonobuoy_systemd_logs_root_host_path_plans_and_pins_slash() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use rk_kubelet::volumes::{VolumeKind, VolumeSources, container_mounts};
+
+    let mut plugin = container("systemd-logs");
+    plugin.security_context = Some(Box::new(v1::SecurityContext {
+        privileged: Some(true),
+        ..v1::SecurityContext::default()
+    }));
+    plugin.volume_mounts = vec![v1::VolumeMount {
+        name: "root".to_owned(),
+        mount_path: "/node".to_owned(),
+        read_only: false,
+        ..v1::VolumeMount::default()
+    }];
+    let mut worker = container("sonobuoy-worker");
+    worker.volume_mounts = vec![v1::VolumeMount {
+        name: "results".to_owned(),
+        mount_path: "/tmp/sonobuoy/results".to_owned(),
+        ..v1::VolumeMount::default()
+    }];
+    let mut p = pod(
+        "sonobuoy-systemd-logs",
+        vec![plugin.clone(), worker.clone()],
+    );
+    p.spec.host_network = true;
+    p.spec.host_pid = true;
+    p.spec.host_ipc = true;
+    p.spec.dns_policy = "ClusterFirstWithHostNet".to_owned();
+    p.spec.volumes = vec![
+        vol(
+            "root",
+            v1::VolumeSource {
+                host_path: Some(Box::new(v1::HostPathVolumeSource {
+                    path: "/".to_owned(),
+                    type_: None,
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "results",
+            v1::VolumeSource {
+                empty_dir: Some(Box::default()),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+
+    let plans =
+        plan_volumes(&p, &VolumeSources::default(), &PodRuntimeFacts::default()).expect("plans");
+    let root_plan = plans
+        .iter()
+        .find(|pl| pl.name == "root")
+        .expect("root plan");
+    assert_eq!(
+        root_plan.kind,
+        VolumeKind::HostPath {
+            path: "/".to_owned(),
+            type_: String::new(),
+        },
+        "hostPath / is planned untyped"
+    );
+
+    let root = scratch("systemd-logs");
+    let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
+    let vols = mgr
+        .setup("pod-systemd-logs-1", &plans)
+        .expect("setup of hostPath / never fails");
+    assert!(!vols.kubelet_managed.contains("root"));
+    assert!(vols.kubelet_managed.contains("results"));
+
+    let none = std::collections::BTreeSet::new();
+    let node =
+        container_mounts(&plugin, &vols, &none, false, &str::to_owned).expect("plugin mounts");
+    let [node] = node.as_slice() else {
+        panic!("one /node mount: {node:?}");
+    };
+    assert_eq!(node.host_path, PathBuf::from("/"));
+    assert_eq!(node.container_path, "/node");
+    assert!(node.sub_path.is_empty() && !node.read_only && !node.kubelet_managed);
+    node.verify_host_path()
+        .expect("the pinned root still names /");
+    let slash = std::fs::metadata("/").expect("stat /");
+    assert_eq!(node.pinned_id(), Some((slash.dev(), slash.ino())));
+    drop(node.open_source().expect("whole-volume bind source"));
+
+    let results =
+        container_mounts(&worker, &vols, &none, false, &str::to_owned).expect("worker mounts");
+    let [results] = results.as_slice() else {
+        panic!("one results mount: {results:?}");
+    };
+    assert!(results.kubelet_managed);
+    assert!(
+        results
+            .host_path
+            .starts_with(root.join("kubelet").join("pods")),
+        "{:?}",
+        results.host_path
+    );
+
+    mgr.teardown("pod-systemd-logs-1").expect("teardown");
+    assert!(
+        std::path::Path::new("/").is_dir(),
+        "teardown never touches the hostPath root"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test]
+async fn csi_claim_waits_for_volume_attachment_and_forwards_attachment_metadata() {
+    use rk_api_storage::{
+        CSIDriver, CSIDriverSpec, VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec,
+        VolumeAttachmentStatus,
+    };
+    use rk_kubelet::volumes::ClaimSource;
+
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let ctx = RequestContext::new(Identity::node("n1").expect("node identity"));
+    let driver = "attacher.csi.example.com";
+    let handle = "vol-meta-1";
+
+    let mut pvc = v1::PersistentVolumeClaim::default();
+    pvc.metadata.namespace = "default".to_owned();
+    pvc.metadata.name = "data".to_owned();
+    pvc.spec.volume_name = "pv-1".to_owned();
+    let mut pvc = api.create(&pvc).expect("create pvc");
+    pvc.status.phase = "Bound".to_owned();
+    let pvc = api.force_update_status(&pvc).expect("bind pvc");
+
+    let mut pv = v1::PersistentVolume::default();
+    pv.metadata.name = "pv-1".to_owned();
+    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: "default".to_owned(),
+        name: "data".to_owned(),
+        uid: pvc.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: driver.to_owned(),
+        volume_handle: handle.to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    api.create(&pv).expect("create pv");
+
+    let mut p = pod("app", vec![container("c")]);
+    p.spec.node_name = "n1".to_owned();
+    p.spec.volumes = vec![vol(
+        "data",
+        v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: "data".to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+
+    // Missing CSIDriver defaults attachRequired=true: missing VolumeAttachment => Pending.
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch missing va");
+    assert!(matches!(
+        src.claims.get("data"),
+        Some(ClaimSource::Pending(_))
+    ));
+
+    // VolumeAttachment present but attached=false => still Pending.
+    let va_name = rk_volume_binding::volume_attachment_name(handle, driver, "n1");
+    let va = VolumeAttachment {
+        metadata: rk_api_meta::ObjectMeta {
+            name: va_name,
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        spec: VolumeAttachmentSpec {
+            attacher: driver.to_owned(),
+            node_name: "n1".to_owned(),
+            source: VolumeAttachmentSource {
+                persistent_volume_name: Some("pv-1".to_owned()),
+                inline_volume_spec: None,
+            },
+        },
+        status: VolumeAttachmentStatus::default(),
+        ..VolumeAttachment::default()
+    };
+    let mut va = api.create(&va).expect("create va");
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch unattached va");
+    assert!(matches!(
+        src.claims.get("data"),
+        Some(ClaimSource::Pending(_))
+    ));
+
+    // Once external attacher marks attached=true with attachmentMetadata,
+    // kubelet resolves the CSI volume with publish_context populated.
+    va.status.attached = true;
+    va.status.attachment_metadata = Some(BTreeMap::from([
+        ("devicePath".to_owned(), "/dev/vdb".to_owned()),
+        ("lun".to_owned(), "7".to_owned()),
+    ]));
+    api.force_update_status(&va).expect("attach va");
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch attached va");
+    let csi = match src.claims.get("data") {
+        Some(ClaimSource::Csi(csi)) => Some(csi),
+        _ => None,
+    }
+    .expect("Csi with publish_context");
+    assert_eq!(
+        csi.publish_context.get("devicePath").map(String::as_str),
+        Some("/dev/vdb")
+    );
+    assert_eq!(
+        csi.publish_context.get("lun").map(String::as_str),
+        Some("7")
+    );
+
+    // CSIDriver with attachRequired=false bypasses VolumeAttachment lookup.
+    let no_attach_driver = "local.csi.example.com";
+    api.create(&CSIDriver {
+        metadata: rk_api_meta::ObjectMeta {
+            name: no_attach_driver.to_owned(),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            attach_required: Some(false),
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    })
+    .expect("create csidriver");
+    let mut pv2 = v1::PersistentVolume::default();
+    pv2.metadata.name = "pv-2".to_owned();
+    pv2.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    let mut pvc2 = v1::PersistentVolumeClaim::default();
+    pvc2.metadata.namespace = "default".to_owned();
+    pvc2.metadata.name = "local-data".to_owned();
+    pvc2.spec.volume_name = "pv-2".to_owned();
+    let mut pvc2 = api.create(&pvc2).expect("create pvc2");
+    pvc2.status.phase = "Bound".to_owned();
+    let pvc2 = api.force_update_status(&pvc2).expect("bind pvc2");
+    pv2.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: "default".to_owned(),
+        name: "local-data".to_owned(),
+        uid: pvc2.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv2.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: no_attach_driver.to_owned(),
+        volume_handle: "local-h".to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    api.create(&pv2).expect("create pv2");
+    let mut p2 = pod("local-app", vec![container("c")]);
+    p2.spec.node_name = "n1".to_owned();
+    p2.spec.volumes = vec![vol(
+        "local",
+        v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: "local-data".to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )];
+    let src2 = fetch_volume_sources(&api, &ctx, &p2, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch no-attach csi");
+    assert!(matches!(
+        src2.claims.get("local-data"),
+        Some(ClaimSource::Csi(c)) if c.publish_context.is_empty()
+    ));
+}
+
+#[test]
+fn plan_projected_cluster_trust_bundle_and_pod_certificate_semantics() {
+    use rk_api_core::core_v1 as v1;
+    use rk_api_meta::LabelSelector;
+    use rk_kubelet::downward::PodRuntimeFacts;
+    use rk_kubelet::volumes::{
+        ClusterTrustBundleEntry, PodCertState, VolumeKind, VolumeSources, plan_volumes,
+    };
+
+    let cert_a = "-----BEGIN CERTIFICATE-----\nQUFBQQ==\n-----END CERTIFICATE-----\n";
+    let cert_b = "-----BEGIN CERTIFICATE-----\nQkJCQg==\n-----END CERTIFICATE-----\n";
+
+    // 1. By signerName + empty {} selector combines all matching CTBs (including >100).
+    let mut entries = Vec::new();
+    for i in 0..105 {
+        entries.push(ClusterTrustBundleEntry {
+            name: format!("example.com:s:b-{i}"),
+            signer_name: "example.com/s".to_owned(),
+            labels: BTreeMap::from([("idx".to_owned(), i.to_string())]),
+            trust_bundle: if i % 2 == 0 {
+                cert_a.to_owned()
+            } else {
+                cert_b.to_owned()
+            },
+        });
+    }
+    let sources = VolumeSources {
+        cluster_trust_bundles_by_name: BTreeMap::from([(
+            "named".to_owned(),
+            Some(cert_a.to_owned()),
+        )]),
+        cluster_trust_bundles_list: Some(entries),
+        pod_certificates: BTreeMap::from([(
+            ("creds".to_owned(), 0),
+            PodCertState {
+                pcr_name: "pcr-1".to_owned(),
+                key_pem: "-----BEGIN PRIVATE KEY-----\nS0VZ\n-----END PRIVATE KEY-----\n"
+                    .to_owned(),
+                certificate_chain: Some(cert_a.to_owned()),
+                refresh_at: None,
+                pending: None,
+            },
+        )]),
+        ..VolumeSources::default()
+    };
+
+    let mut pod = v1::Pod::default();
+    pod.metadata.name = "p".to_owned();
+    pod.metadata.namespace = "default".to_owned();
+    pod.spec.volumes = vec![
+        v1::Volume {
+            name: "ctb-all".to_owned(),
+            volume_source: v1::VolumeSource {
+                projected: Some(Box::new(v1::ProjectedVolumeSource {
+                    sources: Some(vec![
+                        v1::VolumeProjection {
+                            cluster_trust_bundle: Some(Box::new(
+                                v1::ClusterTrustBundleProjection {
+                                    signer_name: Some("example.com/s".to_owned()),
+                                    label_selector: Some(Box::new(LabelSelector::default())),
+                                    path: "all.pem".to_owned(),
+                                    ..v1::ClusterTrustBundleProjection::default()
+                                },
+                            )),
+                            ..v1::VolumeProjection::default()
+                        },
+                        v1::VolumeProjection {
+                            cluster_trust_bundle: Some(Box::new(
+                                v1::ClusterTrustBundleProjection {
+                                    name: Some("named".to_owned()),
+                                    path: "single.pem".to_owned(),
+                                    ..v1::ClusterTrustBundleProjection::default()
+                                },
+                            )),
+                            ..v1::VolumeProjection::default()
+                        },
+                        // Nil labelSelector + optional=true matches nothing and writes empty file.
+                        v1::VolumeProjection {
+                            cluster_trust_bundle: Some(Box::new(
+                                v1::ClusterTrustBundleProjection {
+                                    signer_name: Some("example.com/s".to_owned()),
+                                    label_selector: None,
+                                    optional: Some(true),
+                                    path: "empty.pem".to_owned(),
+                                    ..v1::ClusterTrustBundleProjection::default()
+                                },
+                            )),
+                            ..v1::VolumeProjection::default()
+                        },
+                    ]),
+                    ..v1::ProjectedVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        },
+        v1::Volume {
+            name: "creds".to_owned(),
+            volume_source: v1::VolumeSource {
+                projected: Some(Box::new(v1::ProjectedVolumeSource {
+                    sources: Some(vec![v1::VolumeProjection {
+                        pod_certificate: Some(Box::new(v1::PodCertificateProjection {
+                            signer_name: "example.com/s".to_owned(),
+                            key_type: "ECDSAP256".to_owned(),
+                            credential_bundle_path: "cred.pem".to_owned(),
+                            ..v1::PodCertificateProjection::default()
+                        })),
+                        ..v1::VolumeProjection::default()
+                    }]),
+                    ..v1::ProjectedVolumeSource::default()
+                })),
+                ..v1::VolumeSource::default()
+            },
+        },
+    ];
+
+    let plans = plan_volumes(&pod, &sources, &PodRuntimeFacts::default()).expect("plan");
+    let VolumeKind::Payload { payload, .. } = &plans[0].kind else {
+        panic!("expected projected payload");
+    };
+    let all_pem = std::str::from_utf8(&payload["all.pem"].data).unwrap();
+    assert_eq!(all_pem.matches("BEGIN CERTIFICATE").count(), 2);
+    assert!(
+        std::str::from_utf8(&payload["single.pem"].data)
+            .unwrap()
+            .contains("QUFBQQ==")
+    );
+    assert!(payload["empty.pem"].data.is_empty());
+
+    let VolumeKind::Payload { payload: cp, .. } = &plans[1].kind else {
+        panic!("expected podCertificate payload");
+    };
+    let cred = std::str::from_utf8(&cp["cred.pem"].data).unwrap();
+    assert!(cred.contains("BEGIN PRIVATE KEY"));
+    assert!(cred.contains("BEGIN CERTIFICATE"));
+
+    // 2. Nil labelSelector + optional=false MUST fail so the pod does not start.
+    let mut pod_fail = v1::Pod::default();
+    pod_fail.spec.volumes = vec![v1::Volume {
+        name: "ctb-req".to_owned(),
+        volume_source: v1::VolumeSource {
+            projected: Some(Box::new(v1::ProjectedVolumeSource {
+                sources: Some(vec![v1::VolumeProjection {
+                    cluster_trust_bundle: Some(Box::new(v1::ClusterTrustBundleProjection {
+                        signer_name: Some("example.com/s".to_owned()),
+                        label_selector: None,
+                        optional: Some(false),
+                        path: "req.pem".to_owned(),
+                        ..v1::ClusterTrustBundleProjection::default()
+                    })),
+                    ..v1::VolumeProjection::default()
+                }]),
+                ..v1::ProjectedVolumeSource::default()
+            })),
+            ..v1::VolumeSource::default()
+        },
+    }];
+    assert!(plan_volumes(&pod_fail, &sources, &PodRuntimeFacts::default()).is_err());
+}
+
+/// P1: adopted Rancher `local-path` `hostPath` and `local` PVs are
+/// non-attachable volume plugins and must NEVER wait for a `VolumeAttachment`,
+/// even when the cluster-wide `local.csi.rustkube.io` `CSIDriver` object is
+/// absent (deleted while the node plugin stays registered).
+#[tokio::test]
+async fn adopted_local_path_hostpath_and_local_pvs_never_require_volume_attachment() {
+    use rk_kubelet::volumes::ClaimSource;
+
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let ctx = RequestContext::new(Identity::node("n1").expect("node identity"));
+
+    // Deliberately create NO `CSIDriver` and NO `VolumeAttachment` objects.
+    let mut pvc_hp = v1::PersistentVolumeClaim::default();
+    pvc_hp.metadata.namespace = "default".to_owned();
+    pvc_hp.metadata.name = "claim-hp".to_owned();
+    pvc_hp.spec.volume_name = "pv-adopted-hp".to_owned();
+    let mut pvc_hp = api.create(&pvc_hp).expect("create pvc_hp");
+    pvc_hp.status.phase = "Bound".to_owned();
+    let pvc_hp = api.force_update_status(&pvc_hp).expect("bind pvc_hp");
+
+    let mut pv_hp = v1::PersistentVolume::default();
+    pv_hp.metadata.name = "pv-adopted-hp".to_owned();
+    pv_hp.metadata.annotations = Some(BTreeMap::from([(
+        "pv.kubernetes.io/provisioned-by".to_owned(),
+        "rancher.io/local-path".to_owned(),
+    )]));
+    pv_hp.spec.storage_class_name = "local-path".to_owned();
+    // Upstream API defaulting sets Retain on static PVs; the D-7b guard requires it.
+    pv_hp.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+    pv_hp.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv_hp.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: "default".to_owned(),
+        name: "claim-hp".to_owned(),
+        uid: pvc_hp.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv_hp.spec.persistent_volume_source.host_path = Some(Box::new(v1::HostPathVolumeSource {
+        path: "/tmp/rk-test-adopted-hp".to_owned(),
+        type_: Some("DirectoryOrCreate".to_owned()),
+    }));
+    api.create(&pv_hp).expect("create pv_hp");
+
+    let mut pvc_loc = v1::PersistentVolumeClaim::default();
+    pvc_loc.metadata.namespace = "default".to_owned();
+    pvc_loc.metadata.name = "claim-loc".to_owned();
+    pvc_loc.spec.volume_name = "pv-adopted-loc".to_owned();
+    let mut pvc_loc = api.create(&pvc_loc).expect("create pvc_loc");
+    pvc_loc.status.phase = "Bound".to_owned();
+    let pvc_loc = api.force_update_status(&pvc_loc).expect("bind pvc_loc");
+
+    let mut pv_loc = v1::PersistentVolume::default();
+    pv_loc.metadata.name = "pv-adopted-loc".to_owned();
+    pv_loc.metadata.annotations = Some(BTreeMap::from([(
+        "pv.kubernetes.io/provisioned-by".to_owned(),
+        "rancher.io/local-path".to_owned(),
+    )]));
+    pv_loc.spec.storage_class_name = "local-path".to_owned();
+    // Upstream API defaulting sets Retain on static PVs; the D-7b guard requires it.
+    pv_loc.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+    pv_loc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+    pv_loc.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: "default".to_owned(),
+        name: "claim-loc".to_owned(),
+        uid: pvc_loc.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv_loc.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+        path: "/tmp/rk-test-adopted-loc".to_owned(),
+        fs_type: None,
+    }));
+    api.create(&pv_loc).expect("create pv_loc");
+
+    let mut p = pod("adopted-app", vec![container("c")]);
+    p.spec.node_name = "n1".to_owned();
+    p.spec.volumes = vec![
+        vol(
+            "v-hp",
+            v1::VolumeSource {
+                persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                    claim_name: "claim-hp".to_owned(),
+                    read_only: false,
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+        vol(
+            "v-loc",
+            v1::VolumeSource {
+                persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                    claim_name: "claim-loc".to_owned(),
+                    read_only: false,
+                })),
+                ..v1::VolumeSource::default()
+            },
+        ),
+    ];
+
+    let src = fetch_volume_sources(&api, &ctx, &p, None, std::time::SystemTime::now())
+        .await
+        .expect("fetch adopted local-path volumes");
+    assert!(
+        matches!(
+            src.claims.get("claim-hp"),
+            Some(ClaimSource::Csi(c))
+                if c.driver == "local.csi.rustkube.io" && c.publish_context.is_empty()
+        ),
+        "adopted hostPath PV must resolve directly without VolumeAttachment, got: {:?}",
+        src.claims.get("claim-hp")
+    );
+    assert!(
+        matches!(
+            src.claims.get("claim-loc"),
+            Some(ClaimSource::Csi(c))
+                if c.driver == "local.csi.rustkube.io" && c.publish_context.is_empty()
+        ),
+        "adopted local PV must resolve directly without VolumeAttachment, got: {:?}",
+        src.claims.get("claim-loc")
+    );
+}
+
+fn image_vol(name: &str, reference: &str, policy: &str) -> v1::Volume {
+    vol(
+        name,
+        v1::VolumeSource {
+            image: Some(Box::new(v1::ImageVolumeSource {
+                reference: reference.to_owned(),
+                pull_policy: policy.to_owned(),
+            })),
+            ..v1::VolumeSource::default()
+        },
+    )
+}
+
+fn mount_at(name: &str, path: &str, sub: &str) -> v1::VolumeMount {
+    v1::VolumeMount {
+        name: name.to_owned(),
+        mount_path: path.to_owned(),
+        sub_path: sub.to_owned(),
+        // Omitted `readOnly` (like the conformance pod): forced anyway.
+        read_only: false,
+        ..v1::VolumeMount::default()
+    }
+}
+
+/// Conformance `[sig-node] ImageVolume should succeed with pod and pull
+/// policy of Always`: the `image` volume is pulled through the kubelet's
+/// image service (`Always` re-pulls even a present image; an omitted policy
+/// on a tagged reference defaults to `IfNotPresent` and reuses it), planned
+/// as [`VolumeKind::Image`] with the pulled layers, and every bind of it —
+/// whole volume or `subPath` — is read-only, never atomic-writer (no
+/// symlink-following `subPath`) and never propagating. Deleting the pod
+/// tears its volumes down.
+#[tokio::test(start_paused = true)]
+async fn image_volumes_are_pulled_per_policy_and_bound_read_only() {
+    use rk_kubelet::fake::FakeImages;
+    use rk_kubelet::volumes::VolumeKind;
+
+    const KITTEN: &str = "registry.local/e2e-test-images/kitten:1.8";
+    const CACHED: &str = "registry.local/cached-vol:1.0";
+    let h = Harness::start().await;
+    h.images.preload(KITTEN);
+    h.images.preload(CACHED);
+    let mut c = container("test-container");
+    c.volume_mounts = vec![
+        mount_at("volume", "/volume", ""),
+        mount_at("volume", "/sub", "dir"),
+        mount_at("cached", "/cached", ""),
+    ];
+    let mut p = pod("test-pod", vec![c]);
+    p.spec.volumes = vec![
+        image_vol("volume", KITTEN, "Always"),
+        image_vol("cached", CACHED, ""),
+    ];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("running", Duration::from_secs(30), || {
+        h.pod("test-pod")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let pulls = h.images.pulls();
+    assert_eq!(
+        pulls.iter().filter(|i| *i == KITTEN).count(),
+        1,
+        "{pulls:?}"
+    );
+    assert!(
+        !pulls.iter().any(|i| i == CACHED),
+        "IfNotPresent reused: {pulls:?}"
+    );
+    assert!(h.has_event("Pulling", &format!("Pulling image \"{KITTEN}\"")));
+    assert!(h.has_event(
+        "Pulled",
+        &format!("Container image \"{CACHED}\" already present on machine")
+    ));
+
+    let plans = h.vols.plans(&uid).expect("planned");
+    let want = FakeImages::image_ref(KITTEN);
+    let iv = plans
+        .iter()
+        .find_map(|p| match &p.kind {
+            VolumeKind::Image(iv) if p.name == "volume" => Some(iv.as_ref().clone()),
+            _ => None,
+        })
+        .expect("image plan");
+    assert_eq!(
+        (iv.reference.as_str(), &iv.image_id, &iv.layers),
+        (KITTEN, &want.image_id, &want.layers)
+    );
+
+    let info = h
+        .containers_named(&uid, "test-container")
+        .pop()
+        .expect("container");
+    let cfg = h.rt.container_config(&info.id).expect("cfg");
+    for path in ["/volume", "/sub", "/cached"] {
+        let m = cfg
+            .mounts
+            .iter()
+            .find(|m| m.container_path == path)
+            .expect("image mount");
+        assert!(m.read_only, "{path} forced read-only");
+        assert!(!m.atomic_writer && !m.create_missing_sub_path, "{path}");
+        assert_eq!(m.propagation, rk_kubelet::runtime::MountPropagation::None);
+    }
+
+    h.api
+        .delete::<v1::Pod>("default", "test-pod", Some(1))
+        .expect("delete");
+    wait_until("deleted", Duration::from_secs(30), || {
+        h.pod("test-pod").is_none()
+    })
+    .await;
+    assert!(h.vols.teardowns().contains(&uid));
+    h.kubelet.shutdown().await;
+}
+
+/// Image-volume pull failures surface like container-image ones: a
+/// `FailedMount` event naming the volume and `ErrImagePull` →
+/// `ImagePullBackOff` as the waiting state of every container mounting it;
+/// the pull is retried after the back-off and the pod then starts.
+/// `pullPolicy: Never` with an absent image is `ErrImageNeverPull` (never
+/// pulled), and a propagating `mountPropagation` on an image volume is
+/// refused (read-only mounts never propagate).
+#[tokio::test(start_paused = true)]
+async fn image_volume_pull_failures_report_and_recover() {
+    const FLAKY: &str = "registry.local/flaky-vol:1.0";
+    const ABSENT: &str = "registry.local/absent-vol:1.0";
+    let h = Harness::start().await;
+    h.images.fail_pulls(FLAKY, 2);
+    let mut c = container("app");
+    c.volume_mounts = vec![mount_at("volume", "/volume", "")];
+    let mut sidecar_free = container("other");
+    sidecar_free.volume_mounts = Vec::new();
+    let mut p = pod("flaky", vec![c, sidecar_free]);
+    p.spec.volumes = vec![image_vol("volume", FLAKY, "Always")];
+    h.create_pod(&p);
+
+    let mut c = container("app");
+    c.volume_mounts = vec![mount_at("volume", "/volume", "")];
+    let mut never = pod("never", vec![c]);
+    never.spec.volumes = vec![image_vol("volume", ABSENT, "Never")];
+    h.create_pod(&never);
+
+    wait_until("ErrImageNeverPull", Duration::from_secs(10), || {
+        h.pod("never")
+            .is_some_and(|p| waiting_reason(&p, "app").as_deref() == Some("ErrImageNeverPull"))
+    })
+    .await;
+    assert!(h.has_event("FailedMount", "volume \"volume\": ErrImageNeverPull"));
+    assert!(!h.images.pulls().iter().any(|i| i == ABSENT));
+
+    wait_until("flaky running", Duration::from_secs(120), || {
+        h.pod("flaky").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let mut seen: Vec<String> = Vec::new();
+    for r in h
+        .api
+        .history::<v1::Pod>("default", "flaky")
+        .iter()
+        .filter_map(|p| waiting_reason(p, "app"))
+    {
+        if seen.last() != Some(&r) {
+            seen.push(r);
+        }
+    }
+    let pos = |r: &str| seen.iter().position(|s| s == r);
+    assert!(
+        pos("ErrImagePull").is_some_and(|a| pos("ImagePullBackOff").is_some_and(|b| a < b)),
+        "ErrImagePull then ImagePullBackOff: {seen:?}"
+    );
+    assert!(
+        h.api
+            .history::<v1::Pod>("default", "flaky")
+            .iter()
+            .all(|p| waiting_reason(p, "other").as_deref() != Some("ErrImagePull")),
+        "a container not mounting the volume never reports its pull"
+    );
+    assert_eq!(h.images.pulls().iter().filter(|i| *i == FLAKY).count(), 3);
+    assert!(h.has_event("FailedMount", "volume \"volume\": ErrImagePull"));
+    assert!(h.has_event("Failed", &format!("Failed to pull image \"{FLAKY}\"")));
+
+    let mut c = container("app");
+    c.volume_mounts = vec![v1::VolumeMount {
+        mount_propagation: Some("HostToContainer".to_owned()),
+        ..mount_at("volume", "/volume", "")
+    }];
+    h.images.preload(ABSENT);
+    let mut prop = pod("prop", vec![c]);
+    prop.spec.volumes = vec![image_vol("volume", ABSENT, "IfNotPresent")];
+    h.create_pod(&prop);
+    wait_until("propagation refused", Duration::from_secs(10), || {
+        h.pod("prop").is_some_and(|p| {
+            waiting_reason(&p, "app").as_deref() == Some("CreateContainerConfigError")
+        })
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// `plan_volumes` only plans an `image` volume once its image is resolved
+/// (for the very reference in the spec), and `forced_read_only` always
+/// lists it.
+#[test]
+fn image_volumes_plan_only_resolved_images_and_are_forced_read_only() {
+    use rk_kubelet::volumes::{ImageVolume, VolumeKind, VolumeSources, forced_read_only};
+    let mut p = pod("p", vec![container("app")]);
+    p.spec.volumes = vec![image_vol("volume", "registry.local/img:1", "")];
+    let facts = PodRuntimeFacts::default();
+    let e = plan_volumes(&p, &VolumeSources::default(), &facts).expect_err("unresolved");
+    assert!(e.to_string().contains("not pulled yet"), "{e}");
+    let resolved = |reference: &str, layers: Vec<PathBuf>| VolumeSources {
+        images: BTreeMap::from([(
+            "volume".to_owned(),
+            ImageVolume {
+                reference: reference.to_owned(),
+                image_id: "registry.local/img@sha256:00".to_owned(),
+                layers,
+            },
+        )]),
+        ..VolumeSources::default()
+    };
+    let layers = vec![PathBuf::from("/var/lib/oci/layers/a")];
+    let plans = plan_volumes(
+        &p,
+        &resolved("registry.local/img:1", layers.clone()),
+        &facts,
+    )
+    .expect("plan");
+    assert!(matches!(
+        &plans[0].kind,
+        VolumeKind::Image(iv) if iv.layers == layers
+    ));
+    assert!(
+        plan_volumes(&p, &resolved("registry.local/other:1", layers), &facts).is_err(),
+        "an image resolved for another reference is never mounted"
+    );
+    assert!(
+        plan_volumes(&p, &resolved("registry.local/img:1", Vec::new()), &facts).is_err(),
+        "an image without layers is never mounted"
+    );
+    assert!(forced_read_only(&p).contains("volume"));
+
+    // Fail closed: a volume the manager reports as an image volume is bound
+    // read-only (and strict) even when the caller's forced set misses it.
+    let mut vols = rk_kubelet::volumes::PodVolumes::default();
+    vols.paths
+        .insert("volume".to_owned(), PathBuf::from("/fake/volume"));
+    vols.images.insert("volume".to_owned());
+    let mut c = container("app");
+    c.volume_mounts = vec![
+        mount_at("volume", "/v", ""),
+        mount_at("volume", "/s", "dir"),
+    ];
+    let none = std::collections::BTreeSet::new();
+    let mounts = rk_kubelet::volumes::container_mounts(&c, &vols, &none, false, &str::to_owned)
+        .expect("mounts");
+    assert!(
+        mounts
+            .iter()
+            .all(|m| m.read_only && !m.atomic_writer && !m.create_missing_sub_path)
+    );
+}
+
+/// D-7b Item 5 (R1 B3): kubelet `claim_source` must refuse to adopt any
+/// `rancher.io/local-path` PV (hostPath, local, or migrated `spec.csi` with
+/// `origin=local-path`) whose `persistentVolumeReclaimPolicy != Retain`, while
+/// accepting `Retain` local-path PVs and non-adopted provisioned CSI PVs with
+/// `Delete`, and rejecting classless `spec.local` PVs without class/provisioner
+/// annotation.
+#[test]
+fn claim_source_refuses_non_retain_local_path_pv_and_migrated_csi_pv() {
+    use rk_kubelet::volumes::{ClaimSource, claim_source};
+
+    let mut hp_delete = v1::PersistentVolume::default();
+    hp_delete.metadata.name = "pvc-del-hp".to_owned();
+    hp_delete.spec.storage_class_name = "local-path".to_owned();
+    hp_delete.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+    hp_delete.spec.persistent_volume_source.host_path = Some(Box::new(v1::HostPathVolumeSource {
+        path: "/var/lib/rancher/k3s/storage/pvc-del-hp_default_db".to_owned(),
+        type_: Some("DirectoryOrCreate".to_owned()),
+    }));
+    match claim_source("pvc-del-hp", &hp_delete) {
+        ClaimSource::Unsupported(why) => {
+            assert!(why.contains("Retain"), "expected Retain refusal: {why}");
+        }
+        other => panic!("Delete local-path hostPath PV must be refused, got {other:?}"),
+    }
+
+    let mut local_unset = v1::PersistentVolume::default();
+    local_unset.metadata.name = "pvc-unset-local".to_owned();
+    local_unset.metadata.annotations = Some(BTreeMap::from([(
+        "pv.kubernetes.io/provisioned-by".to_owned(),
+        "rancher.io/local-path".to_owned(),
+    )]));
+    local_unset.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+        path: "/var/lib/rancher/k3s/storage/pvc-unset-local_default_db".to_owned(),
+        fs_type: None,
+    }));
+    match claim_source("pvc-unset-local", &local_unset) {
+        ClaimSource::Unsupported(why) => {
+            assert!(why.contains("Retain"), "expected Retain refusal: {why}");
+        }
+        other => panic!("unset-reclaim local-path PV must be refused, got {other:?}"),
+    }
+
+    // Migrated `spec.csi` PV carrying `local.csi.rustkube.io/origin=local-path`
+    // with `Delete` must also be refused.
+    let mut csi_adopted_del = v1::PersistentVolume::default();
+    csi_adopted_del.metadata.name = "pvc-csi-del".to_owned();
+    csi_adopted_del.spec.persistent_volume_reclaim_policy = "Delete".to_owned();
+    csi_adopted_del.spec.persistent_volume_source.csi =
+        Some(Box::new(v1::CSIPersistentVolumeSource {
+            driver: "local.csi.rustkube.io".to_owned(),
+            volume_handle: "pvc-csi-del".to_owned(),
+            volume_attributes: Some(BTreeMap::from([
+                (
+                    "local.csi.rustkube.io/origin".to_owned(),
+                    "local-path".to_owned(),
+                ),
+                (
+                    "local.csi.rustkube.io/path".to_owned(),
+                    "/var/lib/rancher/k3s/storage/pvc-csi-del_default_db".to_owned(),
+                ),
+            ])),
+            ..v1::CSIPersistentVolumeSource::default()
+        }));
+    match claim_source("pvc-csi-del", &csi_adopted_del) {
+        ClaimSource::Unsupported(why) => {
+            assert!(why.contains("Retain"), "expected Retain refusal: {why}");
+        }
+        other => panic!("Delete adopted CSI PV must be refused, got {other:?}"),
+    }
+
+    // Normal dynamically-provisioned `local.csi.rustkube.io` PV with `Delete`
+    // remains accepted.
+    let mut csi_prov_del = csi_adopted_del.clone();
+    csi_prov_del
+        .spec
+        .persistent_volume_source
+        .csi
+        .as_mut()
+        .unwrap()
+        .volume_attributes
+        .as_mut()
+        .unwrap()
+        .insert(
+            "local.csi.rustkube.io/origin".to_owned(),
+            "provisioned".to_owned(),
+        );
+    assert!(
+        matches!(
+            claim_source("pvc-csi-prov", &csi_prov_del),
+            ClaimSource::Csi(_)
+        ),
+        "provisioned Delete CSI PV must still be accepted"
+    );
+
+    // Classless `spec.local` PV with Retain (no class, no provisioner
+    // annotation) is not adoptable by local.csi.rustkube.io.
+    let mut classless_local = v1::PersistentVolume::default();
+    classless_local.metadata.name = "pv-classless".to_owned();
+    classless_local.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+    classless_local.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+        path: "/mnt/nvme/static-1".to_owned(),
+        fs_type: None,
+    }));
+    assert!(
+        matches!(
+            claim_source("pv-classless", &classless_local),
+            ClaimSource::Unsupported(_)
+        ),
+        "classless spec.local PV must return Unsupported"
+    );
 }

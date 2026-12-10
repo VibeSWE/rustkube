@@ -49,8 +49,8 @@ use rk_client_api::{
     Subresource, TraceContext, TransportClient, UpdateOptions, WatchOptions, WatchStream,
 };
 use rk_client_remote::{
-    CaTrust, ClientAuth, ClientCertSource, INITIAL_EVENTS_END_ANNOTATION, RelistOptions,
-    RemoteClient, RemoteClientConfig, TimeoutConfig, TokenSource, WirePreference,
+    CaTrust, ClientAuth, ClientCertSource, ClientCertValidator, INITIAL_EVENTS_END_ANNOTATION,
+    RelistOptions, RemoteClient, RemoteClientConfig, TimeoutConfig, TokenSource, WirePreference,
     decode_kube_message, encode_kube_message, relist_and_watch, relist_and_watch_with_options,
     watch_or_relist,
 };
@@ -1506,6 +1506,111 @@ async fn private_client_cert_reload_rejects_symlink_and_world_readable() {
             .await
             .is_ok()
     );
+}
+
+/// A [`ClientCertValidator`] runs on the initial load AND on EVERY reload of
+/// rotated certificate files, on the exact bytes that would be presented: a
+/// rotated pair for another identity (an admin `system:masters` pair deployed
+/// by mistake, or another node's pair) is refused BEFORE a TLS pool is built
+/// with it -- no request is sent -- and a passing rotation is installed again.
+#[tokio::test]
+async fn client_cert_validator_rejects_rotated_wrong_identity() {
+    let handler: HandlerFn = Arc::new(|req: ObservedRequest| {
+        let fmt = negotiate_wire_format(&req.headers);
+        let cn = req.peer_cert_cn.unwrap_or_default();
+        respond_msg(StatusCode::OK, fmt, &make_pod("default", "p", &cn, "1"))
+    });
+    let server = MockK8sServer::start(handler).await;
+    let sign = |cn: &str, org: &str| {
+        let c = server
+            .ca
+            .sign_leaf(
+                &LeafCertSpec::client(cn, vec![org.to_owned()]),
+                &SystemClock,
+            )
+            .unwrap();
+        format!("{}{}", c.cert_pem, c.key_pem.as_str())
+    };
+    let node = sign("system:node:w1", "system:nodes");
+    let admin = sign("kubernetes-admin", "system:masters");
+    let other_node = sign("system:node:w2", "system:nodes");
+    let node_rotated = sign("system:node:w1", "system:nodes");
+
+    let tmp = TempDir::new().unwrap();
+    let path = tmp.path().join("node.pem");
+    let install = |pem: &str| {
+        let staged = tmp.path().join("node.pem.new");
+        fs::write(&staged, pem).unwrap();
+        fs::rename(&staged, &path).unwrap();
+    };
+    let validator: ClientCertValidator = Arc::new(|raw: &[u8]| -> Result<(), String> {
+        let pem = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
+        let ders = rk_authn::decode_pem_all(pem, "CERTIFICATE").map_err(|e| e.to_string())?;
+        let leaf = ders.first().ok_or("no certificate")?;
+        let cert = parse_certificate(leaf).map_err(|e| e.to_string())?;
+        if cert.subject_cn.as_deref() == Some("system:node:w1")
+            && cert.subject_orgs == ["system:nodes"]
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "subject CN={:?} O={:?} is not system:node:w1",
+                cert.subject_cn, cert.subject_orgs
+            ))
+        }
+    });
+    let cfg = || {
+        RemoteClientConfig::new(server.url())
+            .unwrap()
+            .with_ca_pem(server.ca.cert_pem().as_bytes())
+            .with_client_cert_files(&path, &path, Duration::ZERO)
+            .with_client_cert_validator(Arc::clone(&validator))
+    };
+
+    // The initial load is validated too.
+    install(admin.as_str());
+    let err = RemoteClient::from_config(cfg()).unwrap_err().to_string();
+    assert!(err.contains("rejected by validator"), "{err}");
+
+    install(node.as_str());
+    let client = RemoteClient::from_config(cfg()).unwrap();
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+    let get = || async {
+        client
+            .get_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                "p",
+                &GetOptions::default(),
+            )
+            .await
+    };
+    assert_eq!(get().await.unwrap().0.status.phase, "system:node:w1");
+    let before = server.recorded().len();
+
+    // Rotated to an admin pair, then to another node's pair: both refused on
+    // reload, and nothing is sent with (or instead of) them -- fail closed.
+    for (bad, what) in [
+        (admin.as_str(), "admin"),
+        (other_node.as_str(), "other node"),
+    ] {
+        install(bad);
+        let err = get().await.unwrap_err().to_string();
+        assert!(
+            err.contains("refusing rotated client certificate"),
+            "{what}: {err}"
+        );
+    }
+    assert_eq!(
+        server.recorded().len(),
+        before,
+        "no request may be sent after a refused rotation"
+    );
+
+    // A passing rotation for the same identity is installed again.
+    install(node_rotated.as_str());
+    assert_eq!(get().await.unwrap().0.status.phase, "system:node:w1");
+    assert_eq!(server.recorded().len(), before + 1);
 }
 
 // ============================================================================
@@ -3517,4 +3622,167 @@ async fn r5_p1_inband_410_non_empty_relist_emits_items_then_bookmark_then_resume
     assert!(matches!(ev4, ClientWatchEvent::Modified(_)));
     let p4 = PodObj::decode(&ev4.into_object().unwrap().body).unwrap();
     assert_eq!(p4.0.metadata.name, "live-78");
+}
+
+#[tokio::test]
+async fn r7_p0_10_truncated_trailing_watch_frame_at_clean_eof_is_codec_error() {
+    use rk_client_api::ClientErrorKind;
+
+    // 1. Truncated JSON watch frame followed by clean HTTP EOF -> ClientErrorKind::Codec.
+    let json_handler: HandlerFn = Arc::new(|_req: ObservedRequest| {
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let pod = make_pod("default", "ok-1", "Running", "1");
+            let encoded = encode_kube_message(&pod, ContentFormat::Json).unwrap();
+            let mut line = Vec::new();
+            line.extend_from_slice(br#"{"type":"ADDED","object":"#);
+            line.extend_from_slice(encoded.as_slice());
+            line.extend_from_slice(b"}\n");
+            buf.extend_from_slice(&line);
+            // Append an incomplete trailing JSON frame and close cleanly.
+            buf.extend_from_slice(br#"{"type":"MODIFIED","object":{"metadata":{"name":"trunc"#);
+            drop(tx.send(Ok(Frame::data(Bytes::from(buf)))).await);
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json;stream=watch")
+            .body(streaming_body(rx))
+            .unwrap()
+    });
+    let server = MockK8sServer::start(json_handler).await;
+    let client = RemoteClient::from_config(
+        RemoteClientConfig::new(server.url())
+            .unwrap()
+            .with_ca_pem(server.ca.cert_pem().as_bytes())
+            .with_wire_format(WirePreference::JsonOnly),
+    )
+    .unwrap();
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+    let col = CollectionRef::namespaced(GroupVersionResource::core_v1("pods"), "default");
+    let mut watch = client
+        .watch(&ctx, &col, &WatchOptions::default())
+        .await
+        .expect("watch opens");
+    let ev1 = watch
+        .next_event()
+        .await
+        .unwrap()
+        .expect("first valid JSON event");
+    assert!(matches!(ev1, ClientWatchEvent::Added(_)));
+    let err = watch
+        .next_event()
+        .await
+        .expect("truncated trailing JSON frame must yield an error")
+        .expect_err("must be Err");
+    assert_eq!(
+        err.kind(),
+        ClientErrorKind::Codec,
+        "truncated JSON frame at clean HTTP EOF must be Codec, not StreamClosed: {err}"
+    );
+
+    // 2. Truncated Protobuf watch frame followed by clean HTTP EOF -> ClientErrorKind::Codec.
+    let proto_handler: HandlerFn = Arc::new(|_req: ObservedRequest| {
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let pod = make_pod("default", "ok-2", "Running", "2");
+            write_proto_event(EventType::Added, &pod, &mut buf).unwrap();
+            // Append a length header claiming 50 bytes, but send only 5 bytes and close cleanly.
+            buf.extend_from_slice(&50u32.to_be_bytes());
+            buf.extend_from_slice(b"short");
+            drop(tx.send(Ok(Frame::data(Bytes::from(buf)))).await);
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                CONTENT_TYPE,
+                "application/vnd.kubernetes.protobuf;stream=watch",
+            )
+            .body(streaming_body(rx))
+            .unwrap()
+    });
+    let server_p = MockK8sServer::start(proto_handler).await;
+    let client_p = RemoteClient::from_config(
+        RemoteClientConfig::new(server_p.url())
+            .unwrap()
+            .with_ca_pem(server_p.ca.cert_pem().as_bytes())
+            .with_wire_format(WirePreference::ProtobufPreferred),
+    )
+    .unwrap();
+    let mut watch_p = client_p
+        .watch(&ctx, &col, &WatchOptions::default())
+        .await
+        .expect("proto watch opens");
+    let ev_p1 = watch_p
+        .next_event()
+        .await
+        .unwrap()
+        .expect("first valid proto event");
+    assert!(matches!(ev_p1, ClientWatchEvent::Added(_)));
+    let err_p = watch_p
+        .next_event()
+        .await
+        .expect("truncated trailing proto frame must yield an error")
+        .expect_err("must be Err");
+    assert_eq!(
+        err_p.kind(),
+        ClientErrorKind::Codec,
+        "truncated protobuf frame at clean HTTP EOF must be Codec, not StreamClosed: {err_p}"
+    );
+
+    // 3. Genuine mid-stream HTTP body transport error remains StreamClosed (resumable).
+    let transport_handler: HandlerFn = Arc::new(|_req: ObservedRequest| {
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let pod = make_pod("default", "ok-3", "Running", "3");
+            write_proto_event(EventType::Added, &pod, &mut buf).unwrap();
+            drop(tx.send(Ok(Frame::data(Bytes::from(buf)))).await);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(
+                tx.send(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "simulated mid-stream reset",
+                )))
+                .await,
+            );
+        });
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                CONTENT_TYPE,
+                "application/vnd.kubernetes.protobuf;stream=watch",
+            )
+            .body(streaming_body(rx))
+            .unwrap()
+    });
+    let server_t = MockK8sServer::start(transport_handler).await;
+    let client_t = RemoteClient::from_config(
+        RemoteClientConfig::new(server_t.url())
+            .unwrap()
+            .with_ca_pem(server_t.ca.cert_pem().as_bytes())
+            .with_wire_format(WirePreference::ProtobufPreferred),
+    )
+    .unwrap();
+    let mut watch_t = client_t
+        .watch(&ctx, &col, &WatchOptions::default())
+        .await
+        .expect("transport watch opens");
+    let ev_t1 = watch_t
+        .next_event()
+        .await
+        .unwrap()
+        .expect("first event before reset");
+    assert!(matches!(ev_t1, ClientWatchEvent::Added(_)));
+    let err_t = watch_t
+        .next_event()
+        .await
+        .expect("transport error must surface")
+        .expect_err("must be Err");
+    assert_eq!(
+        err_t.kind(),
+        ClientErrorKind::StreamClosed,
+        "mid-stream HTTP transport error must remain StreamClosed (resumable): {err_t}"
+    );
 }

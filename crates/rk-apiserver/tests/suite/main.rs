@@ -1,14 +1,31 @@
 //! `rk-apiserver` integration suite (one test binary).
 //!
+//! * [`audit2_meta`] — round-2 audit batch A2-P2-META (finalizer names,
+//!   PUT uid preconditions, ControllerRevision validation, StatefulSet
+//!   claim-template type meta, DaemonSet template generation).
 //! * [`admission_policy_webhooks`] — admission / conversion webhooks over
 //!   real mTLS mock servers and `Validating` / `MutatingAdmissionPolicy`.
+//! * [`admission_prefetch`] — admission snapshot reads follow each
+//!   plugin's declared state needs (Pod status / resize / ephemeral writes).
+//! * [`admission_psa_quota`] — Pod Security Admission, `ResourceQuota`
+//!   (atomic accounting, no overshoot under concurrency) and `LimitRanger`
+//!   through the REST layer.
 //! * [`compat`] — all 7 upstream golden transcripts + `K8sModelOracle`
 //!   differential sweep over `MvccCacher` and `SimKvStore`.
 //! * [`semantics`] — REST-level v1.37 semantics.
 //! * [`loopback`] — in-process `RkClient`.
 //! * [`http`] — hyper HTTP/1.1 + HTTP/2 (+ TLS / mTLS) end-to-end.
+//! * [`pod_certificate`] — `PodCertificateRequest` proof of possession,
+//!   `sign`-gated issuance checks, `ClusterTrustBundle` `attest`, and the
+//!   Pod `podCertificate` `maxExpirationSeconds` / `userAnnotations` bounds.
+//! * [`list_delete_p2`] — round-2 audit P2 list / delete divergences
+//!   (field-label acceptance, selector error text, namespace routing,
+//!   `DELETE` replies).
 //! * [`conformance`] — regression tests for the upstream-conformance and
 //!   security fixes (authn/authz, admission, lifecycle, strategies).
+//! * [`create_on_update`] — `PUT` on a missing object creates it for every
+//!   upstream `AllowCreateOnUpdate` kind, through the full create path
+//!   (allocation, RBAC escalation / bind, admission as `CREATE`).
 //! * [`r3`] — regression tests for the R3 review findings (pinned RBAC
 //!   snapshots, eviction reconciliation, shared-storage Service
 //!   allocation, watch options, status invariants, legacy Secrets).
@@ -29,6 +46,8 @@
 //!   orphan reservation newly held on update is preconditioned, conflict
 //!   diagnosis at one pinned revision, `spec.clusterIP` vs
 //!   `spec.clusterIPs[0]` field paths of a lost ClusterIP).
+//! * [`flowcontrol`] — `flowcontrol.apiserver.k8s.io/v1` serving, bootstrap
+//!   maintenance (upstream ensurer rules) and live APF reload / PF headers.
 //! * [`ssa`] — server-side apply and `managedFields` tracking (conflicts,
 //!   `force`, pruning, status / scale isolation, create-on-apply RBAC,
 //!   option and YAML validation, protobuf round trips).
@@ -65,10 +84,11 @@
 //! * [`crd_r6`] — regression tests for the `rk-crd` R5 review findings
 //!   (`$ref`s into pruned `/status` paths, unbounded `$ref` chains,
 //!   `namespaces/{name}/<plural>` templates, literal `$ref` data).
-//! * [`node_proxy`] — `pods/{log,exec,attach,portforward,proxy}`,
-//!   `services/proxy`, `nodes/proxy` through a real mTLS
-//!   `rk-kubelet-streaming` kubelet (WebSocket v5 + SPDY/3.1 tunnels,
-//!   kubelet certificate verification, exact subresource RBAC).
+//! * `tests/node_proxy.rs` (separate binary to keep `rustc` RSS bounded) —
+//!   `pods/{log,exec,attach,portforward,proxy}`, `services/proxy`,
+//!   `nodes/proxy` through a real mTLS `rk-kubelet-streaming` kubelet.
+//! * [`pod_subresources`] — `pods/resize`, `pods/ephemeralcontainers` and
+//!   `hostUsers`: upstream strategies, defaulting and 422 causes.
 //! * [`aggregation`] — `apiregistration.k8s.io/v1` `APIService`s and the
 //!   aggregation layer in front of real mTLS mock extension servers
 //!   (`sample-apiserver` + KEDA external metrics): front-proxy identity,
@@ -77,6 +97,21 @@
 //!   `metrics.k8s.io/v1beta1` (`rk-metrics-api`) over HTTPS: RBAC, APF,
 //!   discovery / OpenAPI, selectors, Tables, zero storage writes, a
 //!   kubelet mTLS scrape, and metrics-server takeover / fallback.
+//! * [`dra_r4`] — regression tests for the `rk-scheduler-preemption-dra` R4
+//!   review findings on `resource.k8s.io/v1` (create / update / `/status`
+//!   validation, generation tracking, `ResourceSlice` field selectors).
+//! * [`dra_taint_rules`] — `resource.k8s.io/v1` `devicetaintrules` and
+//!   `devicetaintrules/status` (KEP-5055): discovery, CRUD, generation and
+//!   `timeAdded` tracking, status-only `/status` writes and validation.
+//! * [`storage_version_migrations`] — `storagemigration.k8s.io/v1`
+//!   `storageversionmigrations` and `/status` (KEP-4192): discovery, CRUD,
+//!   watch, immutable `spec.resource`, status-only `/status` writes and the
+//!   upstream status-update rules.
+//! * [`controllers_rest_r8`] — regression tests for the Astra R7 review of
+//!   `rk-controllers-rest` (single pinned namespace read for create
+//!   admission + commit, for built-in AND custom-resource creates; the
+//!   GC-only RBAC writer can neither make an owner reference blocking nor
+//!   change `managedFields`).
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -95,21 +130,33 @@
 
 mod admission_n4_w5;
 mod admission_policy_webhooks;
+mod admission_prefetch;
+mod admission_psa_quota;
 mod aggregation;
+mod audit2_meta;
 mod common;
 mod compat;
 mod conformance;
+mod controllers_rest_r8;
 mod crd;
 mod crd_r2;
 mod crd_r3;
 mod crd_r4;
 mod crd_r5;
 mod crd_r6;
+mod create_on_update;
 mod csr_signer;
 mod discovery_openapi;
+mod dra_r4;
+mod dra_r5;
+mod dra_smp;
+mod dra_taint_rules;
+mod flowcontrol;
 mod http;
+mod list_delete_p2;
 mod loopback;
-mod node_proxy;
+mod pod_certificate;
+mod pod_subresources;
 mod r3;
 mod r4;
 mod r5;
@@ -120,3 +167,6 @@ mod served_r2;
 mod ssa;
 mod ssa_r1;
 mod ssa_r2;
+mod storage_version_migrations;
+mod watch_parity;
+mod x509_conn_cache;

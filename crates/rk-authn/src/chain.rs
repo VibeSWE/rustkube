@@ -13,7 +13,10 @@ use zeroize::Zeroizing;
 
 use crate::clock::Clock;
 use crate::error::{AuthError, AuthResult};
-use crate::jwt::{BoundObjectLookup, ServiceAccountTokenAuthenticator, identity_to_user_info};
+use crate::jwt::{
+    BoundObjectLookup, ServiceAccountTokenAuthenticator, SignatureVerifiedToken,
+    identity_to_user_info,
+};
 use crate::x509::X509Authenticator;
 
 /// Built-in group assigned to Kubernetes bootstrap token callers.
@@ -342,6 +345,21 @@ pub struct AuthRequest<'a> {
     pub required_audiences: &'a [&'a str],
 }
 
+/// Result of the lookup-free first phase of chain authentication
+/// ([`AuthenticatorChain::authenticate_begin`],
+/// [`AuthenticatorChain::token_review_begin`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BearerStep {
+    /// Authenticated without consulting bound objects (X.509, bootstrap
+    /// token, permitted anonymous).
+    Authenticated(AuthOutcome),
+    /// A ServiceAccount JWT whose signature and standard claims verified;
+    /// resolve the objects named by
+    /// [`SignatureVerifiedToken::kubernetes_claims`] and finish with
+    /// [`AuthenticatorChain::finish_bound`].
+    NeedsBoundObjects(SignatureVerifiedToken),
+}
+
 impl fmt::Debug for AuthRequest<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthRequest")
@@ -378,6 +396,14 @@ impl AuthenticatorChain {
     pub fn with_x509(mut self, x509: Arc<X509Authenticator>) -> Self {
         self.x509 = Some(x509);
         self
+    }
+
+    /// The registered [`X509Authenticator`], if any (callers holding a
+    /// per-connection [`crate::X509ConnCache`] use it directly; the chain's
+    /// x509-first precedence is unchanged).
+    #[must_use]
+    pub fn x509(&self) -> Option<&Arc<X509Authenticator>> {
+        self.x509.as_ref()
     }
 
     /// Registers a [`ServiceAccountTokenAuthenticator`] for Bearer JWTs.
@@ -432,6 +458,22 @@ impl AuthenticatorChain {
         lookup: &dyn BoundObjectLookup,
         clock: &dyn Clock,
     ) -> AuthResult<AuthOutcome> {
+        match self.authenticate_begin(req, clock)? {
+            BearerStep::Authenticated(outcome) => Ok(outcome),
+            BearerStep::NeedsBoundObjects(verified) => self.finish_bound(verified, lookup),
+        }
+    }
+
+    /// Lookup-free first phase of [`Self::authenticate`] (identical
+    /// authenticator order and error semantics): a ServiceAccount JWT is
+    /// only returned as [`BearerStep::NeedsBoundObjects`] once its signature
+    /// and standard claims verified, so callers that resolve bound objects
+    /// asynchronously never read storage on behalf of a forged token.
+    pub fn authenticate_begin(
+        &self,
+        req: &AuthRequest<'_>,
+        clock: &dyn Clock,
+    ) -> AuthResult<BearerStep> {
         let mut presented_credential = false;
         let mut last_error: Option<AuthError> = None;
 
@@ -441,11 +483,11 @@ impl AuthenticatorChain {
             if let Some(x509) = &self.x509 {
                 match x509.authenticate_der(leaf, intermediates, clock) {
                     Ok(identity) => {
-                        return Ok(AuthOutcome {
+                        return Ok(BearerStep::Authenticated(AuthOutcome {
                             identity,
                             method: AuthMethod::X509,
                             audiences: Vec::new(),
-                        });
+                        }));
                     }
                     Err(err) => last_error = Some(err),
                 }
@@ -460,8 +502,8 @@ impl AuthenticatorChain {
         if let Some(header) = req.authorization_header {
             presented_credential = true;
             let token = parse_bearer_header(header)?;
-            match self.authenticate_bearer(token, req.required_audiences, lookup, clock) {
-                Ok(outcome) => return Ok(outcome),
+            match self.begin_bearer(token, req.required_audiences, clock) {
+                Ok(step) => return Ok(step),
                 Err(err) => last_error = Some(err),
             }
         }
@@ -475,11 +517,11 @@ impl AuthenticatorChain {
 
         // 3. Uncredentialed request: anonymous is DENIED by default.
         if self.allow_anonymous {
-            Ok(AuthOutcome {
+            Ok(BearerStep::Authenticated(AuthOutcome {
                 identity: Identity::anonymous(),
                 method: AuthMethod::Anonymous,
                 audiences: Vec::new(),
-            })
+            }))
         } else {
             Err(AuthError::unauthenticated(
                 "unauthenticated request denied (anonymous authentication is disabled)",
@@ -497,27 +539,44 @@ impl AuthenticatorChain {
         lookup: &dyn BoundObjectLookup,
         clock: &dyn Clock,
     ) -> TokenReview {
-        let mut resp = review.clone();
+        let result = match self.token_review_begin(review, clock) {
+            Ok(BearerStep::Authenticated(outcome)) => Ok(outcome),
+            Ok(BearerStep::NeedsBoundObjects(verified)) => self.finish_bound(verified, lookup),
+            Err(err) => Err(err),
+        };
+        token_review_response(review, result)
+    }
+
+    /// Lookup-free first phase of [`Self::handle_token_review`] (see
+    /// [`Self::authenticate_begin`]); render the final result with
+    /// [`token_review_response`].
+    pub fn token_review_begin(
+        &self,
+        review: &TokenReview,
+        clock: &dyn Clock,
+    ) -> AuthResult<BearerStep> {
         let req_auds: Vec<&str> = review.spec.audiences.iter().map(String::as_str).collect();
-        match self.authenticate_bearer(&review.spec.token, &req_auds, lookup, clock) {
-            Ok(outcome) => {
-                resp.status = TokenReviewStatus {
-                    authenticated: true,
-                    user: identity_to_user_info(&outcome.identity),
-                    audiences: outcome.audiences,
-                    error: String::new(),
-                };
-            }
-            Err(err) => {
-                resp.status = TokenReviewStatus {
-                    authenticated: false,
-                    user: UserInfo::default(),
-                    audiences: Vec::new(),
-                    error: err.kind().public_token_review_message().to_owned(),
-                };
-            }
-        }
-        resp
+        self.begin_bearer(&review.spec.token, &req_auds, clock)
+    }
+
+    /// Second phase: checks the bound objects of a signature-verified
+    /// ServiceAccount JWT against `lookup`.
+    pub fn finish_bound(
+        &self,
+        verified: SignatureVerifiedToken,
+        lookup: &dyn BoundObjectLookup,
+    ) -> AuthResult<AuthOutcome> {
+        let Some(sa) = &self.service_account else {
+            return Err(AuthError::invalid_token(
+                "no ServiceAccount token authenticator is configured",
+            ));
+        };
+        let verified = sa.verify_bound_objects(verified, lookup)?;
+        Ok(AuthOutcome {
+            identity: verified.identity,
+            method: AuthMethod::ServiceAccountJwt,
+            audiences: verified.matched_audiences,
+        })
     }
 
     fn match_bootstrap_audiences(&self, required_audiences: &[&str]) -> AuthResult<Vec<String>> {
@@ -545,13 +604,12 @@ impl AuthenticatorChain {
         Ok(matched)
     }
 
-    fn authenticate_bearer(
+    fn begin_bearer(
         &self,
         token: &str,
         required_audiences: &[&str],
-        lookup: &dyn BoundObjectLookup,
         clock: &dyn Clock,
-    ) -> AuthResult<AuthOutcome> {
+    ) -> AuthResult<BearerStep> {
         let dot_count = token.bytes().filter(|&b| b == b'.').count();
 
         // Dispatch bootstrap-shaped tokens (`<id>.<secret>`, 1 dot) directly to BootstrapTokenAuthenticator
@@ -561,34 +619,32 @@ impl AuthenticatorChain {
             if let Some(bootstrap) = &self.bootstrap {
                 let identity = bootstrap.authenticate(token, clock)?;
                 let audiences = self.match_bootstrap_audiences(required_audiences)?;
-                return Ok(AuthOutcome {
+                return Ok(BearerStep::Authenticated(AuthOutcome {
                     identity,
                     method: AuthMethod::BootstrapToken,
                     audiences,
-                });
+                }));
             }
         }
 
+        // Bound objects are resolved only after this lookup-free signature
+        // + claims verification succeeded (`finish_bound`). A verified token
+        // always has exactly three segments, so the bootstrap fallback below
+        // (non-JWT shapes only) can never apply to a bound-object failure.
         if let Some(sa) = &self.service_account {
-            match sa.verify_token(token, required_audiences, lookup, clock) {
-                Ok(verified) => {
-                    return Ok(AuthOutcome {
-                        identity: verified.identity,
-                        method: AuthMethod::ServiceAccountJwt,
-                        audiences: verified.matched_audiences,
-                    });
-                }
+            match sa.verify_signed_claims(token, required_audiences, clock) {
+                Ok(verified) => return Ok(BearerStep::NeedsBoundObjects(verified)),
                 Err(sa_err) => {
                     if dot_count != 2 {
                         if let Some(bootstrap) = &self.bootstrap {
                             if let Ok(identity) = bootstrap.authenticate(token, clock) {
                                 let audiences =
                                     self.match_bootstrap_audiences(required_audiences)?;
-                                return Ok(AuthOutcome {
+                                return Ok(BearerStep::Authenticated(AuthOutcome {
                                     identity,
                                     method: AuthMethod::BootstrapToken,
                                     audiences,
-                                });
+                                }));
                             }
                         }
                     }
@@ -600,17 +656,46 @@ impl AuthenticatorChain {
         if let Some(bootstrap) = &self.bootstrap {
             let identity = bootstrap.authenticate(token, clock)?;
             let audiences = self.match_bootstrap_audiences(required_audiences)?;
-            return Ok(AuthOutcome {
+            return Ok(BearerStep::Authenticated(AuthOutcome {
                 identity,
                 method: AuthMethod::BootstrapToken,
                 audiences,
-            });
+            }));
         }
 
         Err(AuthError::invalid_token(
             "no bearer token authenticator is configured",
         ))
     }
+}
+
+/// Renders a `TokenReview` response for `result`: failures carry only the
+/// generic [`AuthErrorKind::public_token_review_message`](crate::AuthErrorKind::public_token_review_message),
+/// never internal verifier or storage diagnostics.
+///
+/// F-079 (WON'T FIX, intentional divergence): upstream's TokenReview REST
+/// handler copies the authenticator chain's `err.Error()` into
+/// `status.error`, which can carry storage and verifier internals. RustKube
+/// keeps the generic per-kind text on purpose; `authenticated` and the HTTP
+/// status are upstream-identical, and clients do not parse the text.
+#[must_use]
+pub fn token_review_response(review: &TokenReview, result: AuthResult<AuthOutcome>) -> TokenReview {
+    let mut resp = review.clone();
+    resp.status = match result {
+        Ok(outcome) => TokenReviewStatus {
+            authenticated: true,
+            user: identity_to_user_info(&outcome.identity),
+            audiences: outcome.audiences,
+            error: String::new(),
+        },
+        Err(err) => TokenReviewStatus {
+            authenticated: false,
+            user: UserInfo::default(),
+            audiences: Vec::new(),
+            error: err.kind().public_token_review_message().to_owned(),
+        },
+    };
+    resp
 }
 
 /// Strictly parses an HTTP `Authorization: Bearer <token>` header value.

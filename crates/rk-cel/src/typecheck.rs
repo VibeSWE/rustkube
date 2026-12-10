@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use crate::ast::{
-    BinaryOp, CompKind, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY, UnaryOp,
+    BinaryOp, CompKind, CompKind2, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY,
+    TwoVarComp, UnaryOp,
 };
 use crate::error::{CelError, CelErrorKind, err_cold, err_depth_limit, err_msg1, err_msg2};
 use crate::regex_nfa::NfaRegex;
@@ -17,12 +18,15 @@ pub struct CompileEnv {
     pub self_type: CelType,
     /// Extra named variables available in the expression (e.g., `object`, `request`, `params`).
     pub vars: BTreeMap<String, CelType>,
-    /// Packed flags: bit 0 = `allow_old_self`, bit 1 = `optional_old_self`.
+    /// Packed flags: bit 0 = `allow_old_self`, bit 1 = `optional_old_self`,
+    /// bit 2 = `cel.bind` macro, bit 3 = no `self`.
     flags: u8,
 }
 
 const ENV_ALLOW_OLD_SELF: u8 = 1 << 0;
 const ENV_OPTIONAL_OLD_SELF: u8 = 1 << 1;
+const ENV_CEL_BIND: u8 = 1 << 2;
+const ENV_NO_SELF: u8 = 1 << 3;
 
 const _: () = assert!(core::mem::size_of::<CompileEnv>() <= 64);
 
@@ -44,6 +48,41 @@ impl CompileEnv {
         }
     }
 
+    /// Creates the shared Kubernetes DRA device selector compile environment
+    /// (`device` variable only, no `self`/`oldSelf`, `cel.bind` enabled, and
+    /// upstream `resource.k8s.io/v1` size bounds for static cost estimation).
+    ///
+    /// Used by both API admission validation (`rk-apiserver`) and scheduler
+    /// device filtering (`rk-scheduler`) so admission and scheduling agree on
+    /// every accepted CEL selector.
+    #[must_use]
+    pub fn dra_device_selector() -> Self {
+        /// `resource.DriverNameMaxLength`.
+        const DOMAIN_MAX_LEN: u64 = 63;
+        /// `resource.DeviceMaxIDLength`.
+        const ID_MAX_LEN: u64 = 32;
+        /// `resource.ResourceSliceMaxAttributesAndCapacitiesPerDevice`.
+        const MAX_ENTRIES: u64 = 32;
+        let domain = || CelType::string_bounded(DOMAIN_MAX_LEN);
+        let id = || CelType::string_bounded(ID_MAX_LEN);
+        let by_domain = |value: CelType| {
+            CelType::map_bounded(
+                domain(),
+                CelType::map_bounded(id(), value, MAX_ENTRIES),
+                MAX_ENTRIES,
+            )
+        };
+        let device = ObjectSchema::new()
+            .with_field("driver", domain())
+            .with_field("allowMultipleAllocations", CelType::Bool)
+            .with_field("attributes", by_domain(CelType::Dyn))
+            .with_field("capacity", by_domain(CelType::Quantity));
+        Self::new(CelType::Dyn)
+            .without_self()
+            .with_cel_bind()
+            .with_var("device", CelType::object(device))
+    }
+
     /// Disables `oldSelf` binding (e.g., for non-transition validation contexts).
     #[must_use]
     pub const fn without_old_self(mut self) -> Self {
@@ -60,6 +99,37 @@ impl CompileEnv {
             self.flags &= !ENV_OPTIONAL_OLD_SELF;
         }
         self
+    }
+
+    /// Enables the `cel.bind(<name>, <init>, <expr>)` macro of cel-go's
+    /// `ext.Bindings`. The Kubernetes base environment (CRD validation rules,
+    /// admission policies) does not have it; the DRA device selector
+    /// environment does.
+    #[must_use]
+    pub const fn with_cel_bind(mut self) -> Self {
+        self.flags |= ENV_CEL_BIND;
+        self
+    }
+
+    /// Removes `self` from scope, for environments that only declare named
+    /// variables (a DRA device selector sees `device` and nothing else).
+    #[must_use]
+    pub const fn without_self(mut self) -> Self {
+        self.flags |= ENV_NO_SELF;
+        self.flags &= !(ENV_ALLOW_OLD_SELF | ENV_OPTIONAL_OLD_SELF);
+        self
+    }
+
+    /// Returns `true` if the `cel.bind` macro is enabled.
+    #[must_use]
+    pub const fn allows_cel_bind(&self) -> bool {
+        (self.flags & ENV_CEL_BIND) != 0
+    }
+
+    /// Returns `true` if `self` is in scope.
+    #[must_use]
+    pub const fn has_self(&self) -> bool {
+        (self.flags & ENV_NO_SELF) == 0
     }
 
     /// Binds an additional variable in scope.
@@ -233,6 +303,16 @@ impl<'a> TypeChecker<'a> {
                 filter,
                 body,
             } => self.check_comprehension(iter_range, iter_var, kind, filter, body)?,
+            Expr::Comprehension2(idx) => {
+                let comp = self.arena.two_var_comp(idx).ok_or_else(|| {
+                    err_cold(
+                        CelErrorKind::SyntaxError,
+                        "invalid two-var comprehension id",
+                    )
+                })?;
+                self.check_comprehension2(comp)?
+            }
+            Expr::Bind { var, init, body } => self.check_bind(var, init, body)?,
         };
         if let Some(slot) = self.node_types.get_mut(id.as_usize()) {
             *slot = ty.clone();
@@ -248,7 +328,7 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let name = self.arena.str_at(idx);
-        if name == "self" {
+        if name == "self" && self.env.has_self() {
             return Ok(self.env.self_type.clone());
         }
         if name == "oldSelf" {
@@ -624,6 +704,85 @@ impl<'a> TypeChecker<'a> {
         res
     }
 
+    fn check_bind(&mut self, var: u32, init: ExprId, body: ExprId) -> Result<CelType, CelError> {
+        let init_ty = self.check(init)?;
+        self.scopes.push((var, init_ty));
+        let res = self.check(body);
+        self.scopes.pop();
+        res
+    }
+
+    fn check_comprehension2(&mut self, comp: TwoVarComp) -> Result<CelType, CelError> {
+        let range_ty = self.check(comp.iter_range)?;
+        let (var1_ty, var2_ty, max_items) = match &range_ty {
+            CelType::List(ls) => (CelType::Int, ls.elem.clone(), ls.max_items),
+            CelType::Map(ms) => (ms.key.clone(), ms.value.clone(), ms.max_properties),
+            CelType::Object(obj) => (
+                CelType::string(),
+                if obj.fields().is_empty() {
+                    obj.additional_properties().cloned().unwrap_or(CelType::Dyn)
+                } else {
+                    CelType::Dyn
+                },
+                obj.max_properties().unwrap_or(crate::schema::UNBOUNDED),
+            ),
+            CelType::Dyn => (CelType::Dyn, CelType::Dyn, crate::schema::UNBOUNDED),
+            _ => {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "comprehension target must be a list, map, or object",
+                ));
+            }
+        };
+
+        self.scopes.push((comp.iter_var1, var1_ty.clone()));
+        self.scopes.push((comp.iter_var2, var2_ty));
+        let res = (|| {
+            if comp.filter.is_present() {
+                let ft = self.check(comp.filter)?;
+                if !matches!(ft, CelType::Bool | CelType::Dyn) {
+                    return Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "comprehension filter predicate must return bool",
+                    ));
+                }
+            }
+            let bt = self.check(comp.body)?;
+            match comp.kind {
+                CompKind2::All | CompKind2::Exists | CompKind2::ExistsOne => {
+                    if !matches!(bt, CelType::Bool | CelType::Dyn) {
+                        return Err(err_cold(
+                            CelErrorKind::TypeError,
+                            "predicate comprehension must return bool",
+                        ));
+                    }
+                    Ok(CelType::Bool)
+                }
+                CompKind2::TransformList | CompKind2::TransformListFilter => {
+                    Ok(CelType::list_bounded(bt, max_items))
+                }
+                CompKind2::TransformMap | CompKind2::TransformMapFilter => {
+                    Ok(CelType::map_bounded(var1_ty, bt, max_items))
+                }
+                CompKind2::TransformMapEntry | CompKind2::TransformMapEntryFilter => match bt {
+                    CelType::Map(bm) => Ok(CelType::map_bounded(
+                        bm.key.clone(),
+                        bm.value.clone(),
+                        max_items,
+                    )),
+                    CelType::Dyn => Ok(CelType::map_bounded(CelType::Dyn, CelType::Dyn, max_items)),
+                    _ => Err(err_cold(
+                        CelErrorKind::TypeError,
+                        "transformMapEntry() transform must return map",
+                    )),
+                },
+            }
+        })();
+        self.scopes.pop();
+        self.scopes.pop();
+        res
+    }
+
     fn check_call(
         &mut self,
         call_id: ExprId,
@@ -860,6 +1019,28 @@ impl<'a> TypeChecker<'a> {
                 require_string(args.first(), "quantity")?;
                 Ok(CelType::Quantity)
             }
+            "semver" | "isSemver" => {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(err_msg1(
+                        CelErrorKind::TypeError,
+                        "wrong number of arguments for",
+                        func,
+                    ));
+                }
+                require_string(args.first(), func)?;
+                if args.len() == 2 && !matches!(args.get(1), Some(CelType::Bool | CelType::Dyn)) {
+                    return Err(err_msg1(
+                        CelErrorKind::TypeError,
+                        "expected bool normalize argument for",
+                        func,
+                    ));
+                }
+                Ok(if func == "semver" {
+                    CelType::Semver
+                } else {
+                    CelType::Bool
+                })
+            }
             "isQuantity" | "isURL" | "isIP" | "isCIDR" => {
                 require_arity(func, args.len(), 1)?;
                 require_string(args.first(), func)?;
@@ -1031,14 +1212,23 @@ fn try_check_quantity_url_method(
     let ty = match func {
         "isGreaterThan" | "isLessThan" => {
             require_arity(func, args.len(), 1)?;
-            require_quantity(Some(recv), func)?;
-            require_quantity(args.first(), func)?;
+            require_comparable_k8s(recv, args.first(), func)?;
             CelType::Bool
         }
         "compareTo" => {
             require_arity(func, args.len(), 1)?;
-            require_quantity(Some(recv), func)?;
-            require_quantity(args.first(), func)?;
+            require_comparable_k8s(recv, args.first(), func)?;
+            CelType::Int
+        }
+        "major" | "minor" | "patch" => {
+            require_arity(func, args.len(), 0)?;
+            if !matches!(recv, CelType::Semver | CelType::Dyn) {
+                return Err(err_msg1(
+                    CelErrorKind::TypeError,
+                    "method requires semver receiver",
+                    func,
+                ));
+            }
             CelType::Int
         }
         "add" | "sub" => {
@@ -1315,6 +1505,23 @@ fn try_check_list_optional_time_method(
         "distinct" | "reverse" => {
             require_arity(func, args.len(), 0)?;
             require_list_or_dyn(Some(recv), func)?;
+            recv.clone()
+        }
+        "sort" => {
+            require_arity(func, args.len(), 0)?;
+            require_list_or_dyn(Some(recv), "sort")?;
+            if let CelType::List(ls) = recv {
+                require_sortable_key(&ls.elem, "sort")?;
+            }
+            recv.clone()
+        }
+        "@sortByAssociatedKeys" => {
+            require_arity(func, args.len(), 1)?;
+            require_list_or_dyn(Some(recv), "@sortByAssociatedKeys")?;
+            require_list_or_dyn(args.first(), "@sortByAssociatedKeys")?;
+            if let Some(CelType::List(ks)) = args.first() {
+                require_sortable_key(&ks.elem, "sortBy")?;
+            }
             recv.clone()
         }
         "flatten" => {
@@ -1642,6 +1849,33 @@ fn require_list_or_dyn(ty: Option<&CelType>, func: &str) -> Result<(), CelError>
     }
 }
 
+/// `isGreaterThan` / `isLessThan` / `compareTo`: both operands `Quantity` or
+/// both `Semver` (`Dyn` matches either).
+fn require_comparable_k8s(
+    recv: &CelType,
+    arg: Option<&CelType>,
+    func: &str,
+) -> Result<(), CelError> {
+    let ok = matches!(
+        (recv, arg),
+        (CelType::Quantity, Some(CelType::Quantity | CelType::Dyn))
+            | (CelType::Semver, Some(CelType::Semver | CelType::Dyn))
+            | (
+                CelType::Dyn,
+                Some(CelType::Quantity | CelType::Semver | CelType::Dyn)
+            )
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(err_msg1(
+            CelErrorKind::TypeError,
+            "expected quantity or semver operands for",
+            func,
+        ))
+    }
+}
+
 fn require_quantity(ty: Option<&CelType>, func: &str) -> Result<(), CelError> {
     match ty {
         Some(CelType::Quantity | CelType::Dyn) => Ok(()),
@@ -1650,5 +1884,31 @@ fn require_quantity(ty: Option<&CelType>, func: &str) -> Result<(), CelError> {
             "expected quantity argument for",
             func,
         )),
+    }
+}
+
+/// Checks that `ty` is one of cel-go `ext.Lists` comparable element types (or `Dyn`).
+fn require_sortable_key(ty: &CelType, func: &str) -> Result<(), CelError> {
+    let ok = matches!(
+        ty,
+        CelType::Bool
+            | CelType::Int
+            | CelType::Uint
+            | CelType::Double
+            | CelType::String { .. }
+            | CelType::Bytes { .. }
+            | CelType::IntOrString
+            | CelType::Duration
+            | CelType::Timestamp
+            | CelType::Dyn
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(err_msg1(
+            CelErrorKind::TypeError,
+            "list elements must be comparable for",
+            func,
+        ))
     }
 }

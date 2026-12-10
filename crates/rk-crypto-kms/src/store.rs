@@ -12,8 +12,8 @@ use std::task::Wake;
 
 use bytes::Bytes;
 use rk_store_api::{
-    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
-    TxnOutcome, TxnRequest, WatchCursor, WatchEvent, WriteOp,
+    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, ListPageOpts, Revision,
+    StoreError, TxnOutcome, TxnRequest, WatchCursor, WatchEvent, WriteOp,
 };
 
 use crate::config::EncryptionConfig;
@@ -157,6 +157,18 @@ fn encrypt_op(
 fn decrypt_opt(cfg: &EncryptionConfig, entry: &mut Option<KvEntry>) -> Result<(), KmsError> {
     match entry {
         Some(e) => cfg.decrypt_in_place(e),
+        None => Ok(()),
+    }
+}
+
+/// [`decrypt_opt`] on a shared `prev`: copy-on-write, so a value the inner store
+/// still shares (its history / tree) is never decrypted in place.
+fn decrypt_shared_opt(
+    cfg: &EncryptionConfig,
+    entry: &mut Option<Arc<KvEntry>>,
+) -> Result<(), KmsError> {
+    match entry {
+        Some(e) => cfg.decrypt_in_place(Arc::make_mut(e)),
         None => Ok(()),
     }
 }
@@ -713,6 +725,20 @@ impl<S: KvStore> EncryptedKvStore<S> {
         Ok(page)
     }
 
+    /// Paginated range read with explicit cursor/lease options and typed crypto errors.
+    pub async fn list_page_opts_typed(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> Result<ListPage, EncStoreError> {
+        let cfg = self.config();
+        let mut page = self.inner.list_page_opts(prefix, opts).await?;
+        for e in &mut page.entries {
+            cfg.decrypt_in_place(e)?;
+        }
+        Ok(page)
+    }
+
     /// Single-key transaction with typed crypto errors.
     ///
     /// Every returned entry (`prev`, `current`, conflict `current`) goes through the
@@ -755,7 +781,7 @@ impl<S: KvStore> EncryptedKvStore<S> {
         let mut resp = Fenced::new(token, async move { inner.batch_txn(req).await }).await?;
         let rev = resp.rev;
         for (r, plain) in resp.results.iter_mut().zip(plains) {
-            decrypt_opt(&cfg, &mut r.prev).map_err(committed_err(rev))?;
+            decrypt_shared_opt(&cfg, &mut r.prev).map_err(committed_err(rev))?;
             restore_current(&cfg, &mut r.current, plain).map_err(committed_err(rev))?;
         }
         Ok(resp)
@@ -799,6 +825,10 @@ impl<S: KvStore> KvStore for EncryptedKvStore<S> {
         self.inner.compacted_revision()
     }
 
+    fn durable_compacted_revision(&self) -> Revision {
+        self.inner.durable_compacted_revision()
+    }
+
     fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
         self.inner.read_index()
     }
@@ -821,6 +851,16 @@ impl<S: KvStore> KvStore for EncryptedKvStore<S> {
         at: Option<Revision>,
     ) -> Result<ListPage, StoreError> {
         self.list_page_typed(prefix, start_after, limit, at)
+            .await
+            .map_err(EncStoreError::into_store_error)
+    }
+
+    async fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> Result<ListPage, StoreError> {
+        self.list_page_opts_typed(prefix, opts)
             .await
             .map_err(EncStoreError::into_store_error)
     }
@@ -940,6 +980,12 @@ impl<W: WatchCursor> EncryptedWatch<W> {
         self.pending.is_some()
     }
 
+    /// Borrows the raw (ciphertext) cursor.
+    #[must_use]
+    pub fn inner(&self) -> &W {
+        &self.inner
+    }
+
     /// The raw (ciphertext) cursor. A retained, not yet delivered event is dropped.
     pub fn into_inner(self) -> W {
         self.inner
@@ -951,7 +997,7 @@ fn decrypt_event(cfg: &EncryptionConfig, ev: &mut WatchEvent) -> Result<(), KmsE
         WatchEvent::Added { entry } => cfg.decrypt_in_place(entry),
         WatchEvent::Modified { entry, prev } => {
             cfg.decrypt_in_place(entry)?;
-            cfg.decrypt_in_place(prev)
+            cfg.decrypt_in_place(Arc::make_mut(prev))
         }
         WatchEvent::Deleted { prev, .. } => cfg.decrypt_in_place(prev),
         WatchEvent::Bookmark { .. } => Ok(()),

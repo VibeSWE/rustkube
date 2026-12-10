@@ -116,6 +116,31 @@ where
         }
     }
 
+    /// [`Self::schedule_after`] for a borrowed key: the key is cloned only
+    /// when it is newly inserted. Re-arming an already pending key (the
+    /// steady state of a per-sync wakeup: the earlier deadline is kept, or
+    /// moved earlier in place) never clones it.
+    pub fn schedule_after_ref(&self, key: &K, after: Duration) {
+        let at = self.shared.clock.now_monotonic().saturating_add(after);
+        let changed = {
+            let mut pending = self.lock();
+            match pending.get_mut(key) {
+                Some(cur) if *cur <= at => false,
+                Some(cur) => {
+                    *cur = at;
+                    true
+                }
+                None => {
+                    pending.insert(key.clone(), at);
+                    true
+                }
+            }
+        };
+        if changed {
+            self.shared.notify.notify_one();
+        }
+    }
+
     /// Drops `key`'s pending wakeup.
     pub fn forget(&self, key: &K) {
         self.lock().remove(key);
@@ -127,12 +152,12 @@ where
         self.lock().len()
     }
 
-    /// Removes and returns every key due at `now`, plus the earliest
-    /// remaining deadline.
-    fn take_due(&self) -> (Vec<K>, Option<RuntimeInstant>) {
+    /// Removes every key due at `now`, appending it to `due` (reused across
+    /// wakeups so the timer task allocates no `Vec` per fire), and returns the
+    /// earliest remaining deadline.
+    fn take_due(&self, due: &mut Vec<K>) -> Option<RuntimeInstant> {
         let now = self.shared.clock.now_monotonic();
         let mut pending = self.lock();
-        let mut due = Vec::new();
         let mut next: Option<RuntimeInstant> = None;
         pending.retain(|k, at| {
             if *at <= now {
@@ -143,7 +168,7 @@ where
                 true
             }
         });
-        (due, next)
+        next
     }
 
     /// Spawns the background task delivering due keys to `enqueue`.
@@ -159,6 +184,9 @@ where
     }
 }
 
+/// Capacity above which the reused due-key buffer is dropped after a fire.
+const MAX_RETAINED_DUE: usize = 1024;
+
 async fn run_timer<K, F>(
     weak: Weak<Shared<K>>,
     notify: Arc<Notify>,
@@ -168,13 +196,19 @@ async fn run_timer<K, F>(
     K: Eq + Hash + Clone + Send + Sync + 'static,
     F: Fn(K) + Send + Sync + 'static,
 {
+    let mut due = Vec::new();
     loop {
         let Some(shared) = weak.upgrade() else {
             return;
         };
-        let (due, next) = DeadlineTimer { shared }.take_due();
-        for key in due {
+        let next = DeadlineTimer { shared }.take_due(&mut due);
+        for key in due.drain(..) {
             enqueue(key);
+        }
+        // Template 4: a burst of due keys must not pin its capacity for the
+        // controller's life.
+        if due.capacity() > MAX_RETAINED_DUE {
+            due = Vec::new();
         }
         match next {
             Some(at) => {
@@ -222,6 +256,43 @@ mod tests {
         clock.advance(Duration::from_secs(2));
         tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err());
+    }
+
+    /// `schedule_after_ref` keeps exactly the deadlines `schedule_after`
+    /// keeps (insert, keep-earlier, move-earlier), step by step.
+    #[test]
+    fn schedule_after_ref_matches_schedule_after() {
+        fn deadlines(t: &DeadlineTimer<String>) -> Vec<(String, RuntimeInstant)> {
+            let mut v: Vec<(String, RuntimeInstant)> =
+                t.lock().iter().map(|(k, at)| (k.clone(), *at)).collect();
+            v.sort();
+            v
+        }
+        let clock = ManualRuntimeClock::paused();
+        let by_value: DeadlineTimer<String> =
+            DeadlineTimer::new(RuntimeClock::Manual(Arc::clone(&clock)));
+        let by_ref: DeadlineTimer<String> =
+            DeadlineTimer::new(RuntimeClock::Manual(Arc::clone(&clock)));
+        let steps: [(&str, u64); 7] = [
+            ("a", 10),
+            ("b", 5),
+            ("a", 50),
+            ("a", 3),
+            ("c", 0),
+            ("b", 5),
+            ("b", 4),
+        ];
+        for (key, secs) in steps {
+            by_value.schedule_after(key.to_owned(), Duration::from_secs(secs));
+            by_ref.schedule_after_ref(&key.to_owned(), Duration::from_secs(secs));
+            assert_eq!(
+                deadlines(&by_value),
+                deadlines(&by_ref),
+                "after {key}+{secs}s"
+            );
+            clock.advance(Duration::from_secs(1));
+        }
+        assert_eq!(by_ref.pending(), 3);
     }
 
     #[tokio::test]

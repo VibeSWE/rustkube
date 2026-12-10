@@ -5,7 +5,7 @@
 //! Lists and snapshots are split into frames that each fit [`crate::api::MAX_FRAME`].
 
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use crate::api::{
@@ -24,6 +24,16 @@ const LIST_CHUNK: usize = 64;
 /// How long `RemoveContainer` drains a still-draining exited container in-line before
 /// refusing with a retryable `FailedPrecondition`.
 const REMOVE_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Bound on awaiting the pod PID-namespace reaper's exit after its leaf's
+/// `cgroup.kill` ([`Rt::teardown_pidns_init`]; a `SIGKILL`ed single process
+/// exits in well under this).
+const REAPER_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `CreatePodSandbox` / container start refusal of `shareProcessNamespace`
+/// without a pod PID namespace (Astra R1 P1-6).
+pub(crate) const SHARE_PID_NEEDS_FULL_ISOLATION: &str =
+    "shareProcessNamespace requires --isolation full (never the host PID namespace)";
 
 /// P1-2: the first isolation field of `s` the active mode `iso` cannot
 /// enforce, or `None`. `--isolation none` launches plain host processes: it
@@ -48,6 +58,10 @@ pub fn isolation_violation(s: &ContainerSpec, iso: Isolation) -> Option<&'static
         (s.gid != 0, "gid"),
         (!s.groups.is_empty(), "supplementary groups"),
         (s.capabilities != 0, "capability set"),
+        (s.pid_target.is_some(), "pid_target"),
+        (!s.seccomp_profile.is_unconfined(), "seccompProfile"),
+        (s.privileged, "privileged"),
+        (s.unmasked_proc_mount, "procMount"),
     ]
     .into_iter()
     .find_map(|(set, field)| set.then_some(field))
@@ -131,6 +145,44 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             // the payload rely on; no volume may shadow any part of it.
             return bad("mount container_path must not be /proc or below it");
         }
+        if crate::launch::is_cgroup_view_path(Path::new(&m.container_path)) {
+            // The container's read-only `cgroup2` view (`/sys/fs/cgroup`) is
+            // never covered by a volume (the launcher re-checks after resolution).
+            return bad("mount container_path must not cover /sys/fs/cgroup");
+        }
+        // Any propagating mode (`HostToContainer` or `Bidirectional`, across
+        // every volume type: `hostPath`, passed-fd, CSI publish, `emptyDir`,
+        // etc.) requires an explicitly privileged container holding every
+        // capability (`PRIVILEGED_CAPS`) and a writable mount; the sandbox's
+        // user namespace is checked in `create_container` and the launcher
+        // re-checks everything.
+        if let Err(e) = crate::launch::check_mount_propagation(
+            m.propagation,
+            s.privileged,
+            Some(s.capabilities),
+            m.read_only,
+            false,
+        ) {
+            return Err(api_err(ErrorCode::InvalidArgument, e.to_string()));
+        }
+        // Device nodes (a bind without `nodev`) only for an explicitly
+        // privileged container holding every capability; the sandbox's
+        // user namespace is checked in `create_container`, and start and the
+        // launcher re-check everything. Trust boundary: rt itself enforces
+        // explicit `privileged`, full `PRIVILEGED_CAPS`, a non-userns sandbox
+        // and source confinement (`validate_mount_roots`), but trusts its
+        // privileged CRI client (`rustkube-kubelet-rt`) for the volume kind:
+        // a staged `hostPath` arrives as `host_path: false` beneath
+        // `--volume-root`, so only the client can (and does) restrict
+        // `devices` to `hostPath` volumes.
+        if let Err(e) =
+            crate::launch::check_mount_devices(m.devices, s.privileged, Some(s.capabilities), false)
+        {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                format!("mount {}: {e}", m.container_path),
+            ));
+        }
     }
     let mut dsts: Vec<&str> = s.mounts.iter().map(|m| m.container_path.as_str()).collect();
     dsts.sort_unstable();
@@ -139,13 +191,56 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         // shadowed (its final-destination mount-id check could never pass).
         return bad("duplicate mount container_path");
     }
-    if s.cpu_quota_us > 0 && s.cpu_period_us > 0 && s.cpu_period_us < 1000 {
-        return bad("cpu_period_us must be >= 1000");
+    if s.cpu_period_us > 0
+        && !(crate::cgroup::MIN_CPU_US..=crate::cgroup::MAX_CPU_PERIOD_US)
+            .contains(&s.cpu_period_us)
+    {
+        return bad("cpu_period_us must be in 1000..=1000000");
+    }
+    if s.cpu_quota_us > 0 && s.cpu_quota_us < crate::cgroup::MIN_CPU_US {
+        return bad("cpu_quota_us must be 0 or >= 1000");
+    }
+    if s.pid_target.is_some() && s.pid_target == s.id {
+        return bad("pid_target cannot reference the container itself");
+    }
+    if let crate::api::SeccompProfile::Localhost(ref path) = s.seccomp_profile {
+        return Err(api_err(
+            ErrorCode::Unsupported,
+            format!("seccompProfile Localhost({path:?}) is not supported by rustkube-rt"),
+        ));
     }
     if !crate::journal::container_fits(s) {
         return bad(
             "request too large to journal: event or compacted snapshot record exceeds MAX_RECORD",
         );
+    }
+    Ok(())
+}
+
+/// A user-namespaced (`hostUsers: false`) sandbox never gets a
+/// propagating (`HostToContainer` / `Bidirectional`) bind
+/// ([`crate::launch::check_mount_propagation`]) nor a bind with device
+/// nodes ([`crate::launch::check_mount_devices`]).
+///
+/// # Errors
+/// `InvalidArgument`.
+pub fn check_userns_propagation(s: &ContainerSpec) -> Result<(), ApiErr> {
+    for m in &s.mounts {
+        crate::launch::check_mount_propagation(
+            m.propagation,
+            s.privileged,
+            Some(s.capabilities),
+            m.read_only,
+            true,
+        )
+        .map_err(|e| api_err(ErrorCode::InvalidArgument, e.to_string()))?;
+        crate::launch::check_mount_devices(m.devices, s.privileged, Some(s.capabilities), true)
+            .map_err(|e| {
+                api_err(
+                    ErrorCode::InvalidArgument,
+                    format!("mount {}: {e}", m.container_path),
+                )
+            })?;
     }
     Ok(())
 }
@@ -167,24 +262,65 @@ pub fn is_strict_relative(p: &str) -> bool {
                 .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255))
 }
 
-/// Mounts are only accepted when rt has a `--volume-root` and every
-/// `source_root` lies strictly below it (re-checked by the launcher on the
-/// pinned `--volume-root` fd at every launch, including recovered ones).
+/// Strict `--volume-root` confinement with NO `host_path` exemption:
+/// * every path-based mount (`!m.source_fd`) requires rt's `--volume-root`,
+///   must NOT have `m.host_path` set (path-based `hostPath` requests are
+///   rejected, never exempted), and its `source_root` must lie strictly below
+///   `--volume-root` (re-opened from the pinned `--volume-root` fd at every
+///   launch);
+/// * every fd-passed mount (`m.source_fd == true`) is authorized by the
+///   kubelet-supplied `SCM_RIGHTS` file descriptor (never opened by pathname
+///   in rt or the launcher); `passed_fds` must match the exact count of
+///   `source_fd == true` mounts.
+///
+/// Checked at create and again at every start (against the current flags and
+/// live passed fds).
+///
+/// This confines **where** a bind comes from, never what kind of volume it
+/// is: [`crate::api::MountSpec::devices`] (no `nodev`) is authorized by rt
+/// on explicit `privileged`, full [`crate::launch::PRIVILEGED_CAPS`] and a
+/// non-user-namespaced sandbox ([`crate::launch::check_mount_devices`]),
+/// while rt trusts its privileged CRI client (`rustkube-kubelet-rt`) to set
+/// it only for `hostPath` volumes (a staged one is indistinguishable here
+/// from any other source below `--volume-root`).
 ///
 /// # Errors
 /// `InvalidArgument` with the reason.
-pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Result<(), ApiErr> {
-    if s.mounts.is_empty() {
-        return Ok(());
-    }
-    let Some(root) = volume_root else {
+pub fn validate_mount_roots(
+    s: &ContainerSpec,
+    volume_root: Option<&Path>,
+    passed_fds: usize,
+) -> Result<(), ApiErr> {
+    let expected_fds = s.mounts.iter().filter(|m| m.source_fd).count();
+    if passed_fds != expected_fds {
         return Err(api_err(
             ErrorCode::InvalidArgument,
-            "mounts require rt --volume-root (none configured: bind mounts disabled)",
+            format!(
+                "mount source_fd count mismatch: spec requires {expected_fds} passed fd(s), got {passed_fds}"
+            ),
         ));
-    };
+    }
     for m in &s.mounts {
-        if !ids::is_strictly_below(Path::new(&m.source_root), root) {
+        if m.source_fd {
+            continue;
+        }
+        if m.host_path {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "hostPath mount source_root {:?} requires a passed source fd (source_fd=true); path-based hostPath mounts are not exempted from --volume-root",
+                    m.source_root
+                ),
+            ));
+        }
+        let Some(root) = volume_root else {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                "mounts require rt --volume-root (none configured: bind mounts disabled)",
+            ));
+        };
+        let src = Path::new(&m.source_root);
+        if !ids::is_strictly_below(src, root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
                 format!(
@@ -197,19 +333,47 @@ pub fn validate_mount_roots(s: &ContainerSpec, volume_root: Option<&Path>) -> Re
     Ok(())
 }
 
-/// Validates a sandbox spec (hostname: `[A-Za-z0-9.-]{1,64}`).
+/// Validates a sandbox spec (hostname: `[A-Za-z0-9.-]{1,64}`, or empty when
+/// `host_network` is true to preserve the host's hostname).
+///
+/// Host-namespace policy (fail closed, mirrors upstream Pod validation /
+/// KEP-127): `hostNetwork`, `hostPID` and `hostIPC` are each refused with a
+/// pod user namespace (`hostUsers: false`), and `hostPID` is refused with
+/// `shareProcessNamespace`.
 ///
 /// # Errors
-/// `InvalidArgument` / `Unsupported`.
+/// `InvalidArgument`.
 pub fn validate_sandbox_spec(s: &SandboxSpec) -> Result<(), ApiErr> {
-    if s.share_pid {
+    if s.user_ns.is_some() {
+        // Upstream forbids every host namespace with `hostUsers: false`.
+        for (on, msg) in [
+            (
+                s.host_network,
+                "host network sandbox cannot use a pod user namespace",
+            ),
+            (
+                s.host_pid,
+                "host pid sandbox cannot use a pod user namespace",
+            ),
+            (
+                s.host_ipc,
+                "host ipc sandbox cannot use a pod user namespace",
+            ),
+        ] {
+            if on {
+                return Err(api_err(ErrorCode::InvalidArgument, msg));
+            }
+        }
+    }
+    if s.host_pid && s.share_pid {
         return Err(api_err(
-            ErrorCode::Unsupported,
-            "shared pid namespace is not supported",
+            ErrorCode::InvalidArgument,
+            "shareProcessNamespace and hostPID cannot both be enabled",
         ));
     }
     let h = s.hostname.as_bytes();
-    if h.is_empty()
+    // An empty hostname under `hostNetwork` keeps the host's hostname.
+    if (h.is_empty() && !s.host_network)
         || h.len() > 64
         || !h
             .iter()
@@ -219,6 +383,11 @@ pub fn validate_sandbox_spec(s: &SandboxSpec) -> Result<(), ApiErr> {
             ErrorCode::InvalidArgument,
             "hostname must match [A-Za-z0-9.-]{1,64}",
         ));
+    }
+    if let Some(u) = s.user_ns {
+        if let Err(why) = crate::userns::validate_mapping(u) {
+            return Err(api_err(ErrorCode::InvalidArgument, why));
+        }
     }
     Ok(())
 }
@@ -322,6 +491,54 @@ impl Rt {
         self.after_flow(i, flow);
     }
 
+    /// Queues an exec response (+ fds) on connection `i` with runtime-side kill
+    /// ownership: if sending fails or the connection drops before handoff
+    /// completes (and, for `owned`, before [`Request::ExecAck`] arrives), the
+    /// exec'd process is immediately `SIGKILL`ed via its pidfd.
+    fn reply_exec(
+        &mut self,
+        i: usize,
+        req_id: u32,
+        resp: Response,
+        fds: Vec<OwnedFd>,
+        owned: bool,
+    ) {
+        let guard = match fds.first().map(OwnedFd::try_clone) {
+            Some(Ok(pidfd)) => crate::server::ExecGuard::new(pidfd),
+            _ => {
+                if let Some(pidfd) = fds.first() {
+                    let _ =
+                        rustix::process::pidfd_send_signal(pidfd, rustix::process::Signal::KILL);
+                }
+                return self.reply_result(
+                    i,
+                    req_id,
+                    Err(api_err(ErrorCode::Internal, "dup exec pidfd failed")),
+                );
+            }
+        };
+        let handoff = if owned {
+            crate::server::ExecHandoff::UntilAck {
+                req_id,
+                guard,
+                timeout: crate::server::EXEC_ACK_TIMEOUT,
+            }
+        } else {
+            crate::server::ExecHandoff::UntilSent(guard)
+        };
+        let flow = match self.conns.get_mut(i) {
+            Some(c) => c.send_exec(
+                &Frame::Response { req_id, resp },
+                fds,
+                handoff,
+                &mut self.scratch,
+            ),
+            // Connection already closed: dropping `handoff` SIGKILLs the exec process.
+            None => return,
+        };
+        self.after_flow(i, flow);
+    }
+
     fn reply_raw(&mut self, i: usize, frames: Vec<Vec<u8>>) {
         for f in frames {
             let flow = match self.conns.get_mut(i) {
@@ -337,8 +554,20 @@ impl Rt {
         self.reply(i, req_id, resp, Vec::new());
     }
 
-    /// Dispatches one request.
-    pub(crate) fn handle(&mut self, i: usize, req_id: u32, req: Request) {
+    /// Dispatches one request (plus any `SCM_RIGHTS` fds attached to it).
+    pub(crate) fn handle(&mut self, i: usize, req_id: u32, req: Request, fds: Vec<OwnedFd>) {
+        if !matches!(req, Request::CreateContainer(_)) && !fds.is_empty() {
+            drop(fds);
+            self.reply_result(
+                i,
+                req_id,
+                Err(api_err(
+                    ErrorCode::InvalidArgument,
+                    "unexpected file descriptors attached to request",
+                )),
+            );
+            return;
+        }
         match req {
             Request::Version => {
                 let resp = Response::Version {
@@ -347,6 +576,7 @@ impl Rt {
                     generation: self.cfg.generation,
                     pid: rustix::process::getpid().as_raw_nonzero().get(),
                     exit_info: self.support.as_str().to_owned(),
+                    resource_update: self.cfg.isolation == Isolation::Full,
                 };
                 self.reply(i, req_id, resp, Vec::new());
             }
@@ -374,8 +604,22 @@ impl Rt {
                 );
                 self.reply_raw(i, frames);
             }
+            Request::ListSandboxesV2 => {
+                let list = self.sandbox_statuses();
+                let mut frames = Vec::new();
+                chunk_frames(
+                    req_id,
+                    &list,
+                    &|list, last| Response::SandboxesV2 { list, more: !last },
+                    &mut frames,
+                );
+                self.reply_raw(i, frames);
+            }
             Request::CreateContainer(spec) => {
-                let r = self.create_container(*spec).map(|()| Response::Ok);
+                let ver = self.conn_proto(i);
+                let r = self
+                    .create_container(*spec, fds, ver)
+                    .map(|()| Response::Ok);
                 self.reply_result(i, req_id, r);
             }
             Request::StartContainer(id) => {
@@ -408,23 +652,80 @@ impl Rt {
             }
             Request::ContainerStatus(id) => {
                 let r = self
-                    .container_statuses(None)
-                    .into_iter()
-                    .find(|s| s.id == id)
+                    .container_status_of(&id)
                     .map(|s| Response::Status(Box::new(s)))
                     .ok_or_else(|| api_err(ErrorCode::NotFound, "no such container"));
                 self.reply_result(i, req_id, r);
             }
-            Request::Exec { id, argv, tty } => match self.exec(id, argv, tty) {
-                Ok((pid, fds)) => self.reply(i, req_id, Response::Exec { pid, tty }, fds),
-                Err(e) => self.reply_result(i, req_id, Err(e)),
-            },
-            Request::Attach(id) => match self.attach(&id) {
+            Request::Exec { id, argv, tty } => {
+                let r = self.exec(id, argv, tty);
+                self.finish_exec(i, req_id, tty, false, r);
+            }
+            Request::ExecOwned { id, argv, tty } => {
+                let r = self.exec(id, argv, tty);
+                self.finish_exec(i, req_id, tty, true, r);
+            }
+            Request::ExecOwnedTty {
+                id,
+                argv,
+                rows,
+                cols,
+            } => {
+                let r = self.exec_sized(id, argv, true, Some((rows, cols)));
+                self.finish_exec(i, req_id, true, true, r);
+            }
+            Request::ExecAck { exec_req_id } => self.handle_exec_ack(i, req_id, exec_req_id),
+            Request::Attach(id) => match self.attach_legacy(&id) {
                 Ok(fd) => self.reply(i, req_id, Response::Ok, vec![fd]),
                 Err(e) => self.reply_result(i, req_id, Err(e)),
             },
+            Request::AttachStreams { id, stdin } => match self.attach_streams(&id, stdin) {
+                Ok((fds, has_stdin, tty)) => {
+                    self.reply(i, req_id, Response::Attach { has_stdin, tty }, fds);
+                }
+                Err(e) => self.reply_result(i, req_id, Err(e)),
+            },
+            Request::UpdateContainerResources {
+                id,
+                memory_max,
+                cpu_quota_us,
+                cpu_period_us,
+                cpu_shares,
+            } => {
+                let limits = crate::cgroup::LeafLimits {
+                    memory_max,
+                    pids_max: 0,
+                    cpu_quota_us,
+                    cpu_period_us,
+                    cpu_shares,
+                };
+                let r = self
+                    .update_container_resources(&id, &limits)
+                    .map(|()| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
+            Request::UpdatePodResources {
+                pod_uid,
+                memory_max,
+                cpu_quota_us,
+                cpu_period_us,
+                cpu_shares,
+            } => {
+                let limits = crate::cgroup::LeafLimits {
+                    memory_max,
+                    pids_max: 0,
+                    cpu_quota_us,
+                    cpu_period_us,
+                    cpu_shares,
+                };
+                let r = self
+                    .update_pod_resources(&pod_uid, &limits)
+                    .map(|()| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
             Request::SubscribeEvents { from_seq } => self.subscribe(i, req_id, from_seq),
-            Request::Snapshot => self.snapshot(i, req_id),
+            Request::Snapshot => self.snapshot(i, req_id, false),
+            Request::SnapshotV2 => self.snapshot(i, req_id, true),
             Request::Reexec => {
                 self.reply(i, req_id, Response::Ok, Vec::new());
                 if let Some(c) = self.conns.get_mut(i) {
@@ -438,6 +739,47 @@ impl Rt {
                 Err(api_err(ErrorCode::Unsupported, "unexpected request")),
             ),
         }
+    }
+
+    fn finish_exec(
+        &mut self,
+        i: usize,
+        req_id: u32,
+        tty: bool,
+        owned: bool,
+        res: Result<(i32, Vec<OwnedFd>), ApiErr>,
+    ) {
+        match res {
+            Ok((pid, fds)) => {
+                self.reply_exec(i, req_id, Response::Exec { pid, tty }, fds, owned);
+            }
+            Err(e) => self.reply_result(i, req_id, Err(e)),
+        }
+    }
+
+    fn handle_exec_ack(&mut self, i: usize, req_id: u32, exec_req_id: u32) {
+        // R3 P1-3: `Ok` only when this ack really transferred kill
+        // ownership of a live exec. An ack for a token rt no longer
+        // holds — unknown, or already expired (`EXEC_ACK_TIMEOUT`
+        // dropped the guard and SIGKILLed the process) — is an
+        // explicit `NotFound`, so the client never reports a
+        // successful handoff of a process rt already killed.
+        let acked = self
+            .conns
+            .get_mut(i)
+            .is_some_and(|c| c.ack_exec(exec_req_id));
+        let r = if acked {
+            Ok(Response::Ok)
+        } else {
+            Err(api_err(
+                ErrorCode::NotFound,
+                format!(
+                    "exec {exec_req_id} is not awaiting an ack on this connection \
+                     (unknown, or its ack deadline passed and the process was killed)"
+                ),
+            ))
+        };
+        self.reply_result(i, req_id, r);
     }
 
     fn subscribe(&mut self, i: usize, req_id: u32, from_seq: u64) {
@@ -468,32 +810,57 @@ impl Rt {
         self.after_flow(i, flow);
     }
 
-    fn snapshot(&mut self, i: usize, req_id: u32) {
+    fn snapshot(&mut self, i: usize, req_id: u32, v2: bool) {
         let sb = self.sandbox_statuses();
         let cs = self.container_statuses(None);
         let ver = self.conn_proto(i);
         let mut frames = Vec::new();
-        chunk_frames_version(
-            ver,
-            req_id,
-            &sb,
-            &|sandboxes, _| Response::SnapshotChunk {
-                sandboxes,
-                containers: Vec::new(),
-            },
-            &mut frames,
-        );
-        if !cs.is_empty() {
+        if v2 {
             chunk_frames_version(
                 ver,
                 req_id,
-                &cs,
-                &|containers, _| Response::SnapshotChunk {
-                    sandboxes: Vec::new(),
-                    containers,
+                &sb,
+                &|sandboxes, _| Response::SnapshotChunkV2 {
+                    sandboxes,
+                    containers: Vec::new(),
                 },
                 &mut frames,
             );
+            if !cs.is_empty() {
+                chunk_frames_version(
+                    ver,
+                    req_id,
+                    &cs,
+                    &|containers, _| Response::SnapshotChunkV2 {
+                        sandboxes: Vec::new(),
+                        containers,
+                    },
+                    &mut frames,
+                );
+            }
+        } else {
+            chunk_frames_version(
+                ver,
+                req_id,
+                &sb,
+                &|sandboxes, _| Response::SnapshotChunk {
+                    sandboxes,
+                    containers: Vec::new(),
+                },
+                &mut frames,
+            );
+            if !cs.is_empty() {
+                chunk_frames_version(
+                    ver,
+                    req_id,
+                    &cs,
+                    &|containers, _| Response::SnapshotChunk {
+                        sandboxes: Vec::new(),
+                        containers,
+                    },
+                    &mut frames,
+                );
+            }
         }
         let mut end = Vec::new();
         api::encode_frame_version(
@@ -510,19 +877,59 @@ impl Rt {
         self.reply_raw(i, frames);
     }
 
+    /// Astra R1 P1-2: a journaled-Ready `shareProcessNamespace` sandbox is
+    /// reported `Ready` only while its pod PID namespace is provably intact
+    /// ([`launch::verify_pod_pid_ns`]: pins, procfs, live reaper alone in its
+    /// leaf) — a dead or broken one is `NotReady`, so the kubelet recreates
+    /// it instead of adopting it. Astra R5 P1-3: checked through the
+    /// RETAINED sandbox directory ([`Rt::retained_sandbox_path`]).
+    fn shared_pid_alive(&self, pod: &PodUid) -> bool {
+        if self.cfg.isolation != Isolation::Full {
+            return false;
+        }
+        let Ok(leaf) = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod) else {
+            return false;
+        };
+        self.retained_sandbox_path(pod)
+            .is_some_and(|dir| launch::verify_pod_pid_ns(&dir, Some(&leaf)).is_ok())
+    }
+
     fn sandbox_statuses(&self) -> Vec<SandboxStatus> {
         self.journal
             .state()
             .sandboxes
             .values()
-            .map(|s| SandboxStatus {
-                spec: s.spec.clone(),
-                state: if s.stopped {
-                    SandboxState::NotReady
-                } else {
-                    SandboxState::Ready
-                },
-                created_ns: s.created_ns,
+            .map(|s| {
+                let mut spec = s.spec.clone();
+                if self.cfg.isolation == Isolation::Full {
+                    if let Some(m) = spec.user_ns {
+                        let verified = self
+                            .retained_sandbox_path(&spec.pod_uid)
+                            .is_some_and(|dir| crate::userns::verify_sandbox_userns_pin(&dir, m));
+                        if !verified {
+                            spec.user_ns = None;
+                        }
+                    }
+                }
+                // Astra R6 P1-1: under `full` every sandbox needs its
+                // RETAINED directory (its namespace pins); without it the
+                // sandbox is `NotReady`, shared-PID or not. (`retained_sandbox_path`
+                // is `Some` iff `sandbox_dirs` holds the pod: test the map without
+                // formatting the `/proc/<pid>/fd/<fd>/.` path per sandbox per list.)
+                let retained = self.cfg.isolation != Isolation::Full
+                    || self.sandbox_dirs.contains_key(&s.spec.pod_uid);
+                let ready = !s.stopped
+                    && retained
+                    && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
+                SandboxStatus {
+                    spec,
+                    state: if ready {
+                        SandboxState::Ready
+                    } else {
+                        SandboxState::NotReady
+                    },
+                    created_ns: s.created_ns,
+                }
             })
             .collect()
     }
@@ -533,19 +940,43 @@ impl Rt {
             .containers
             .iter()
             .filter(|(_, c)| pod.is_none() || c.spec.pod_uid.as_ref() == pod)
-            .filter_map(|(id, c)| {
-                let live = self.live(id);
-                let incomplete = c.log_incomplete
-                    || self.log_incomplete.contains(id)
-                    || live.is_some_and(crate::supervise::Live::log_incomplete);
-                let logs_drained = c.state == ContainerState::Exited
-                    && live.is_none_or(crate::supervise::Live::logs_drained);
-                container_status(c, *id, incomplete, logs_drained)
-            })
+            .filter_map(|(id, c)| self.status_of_rec(*id, c))
             .collect()
     }
 
-    fn create_container(&mut self, spec: ContainerSpec) -> Result<(), ApiErr> {
+    /// `ContainerStatus(id)`: the one entry of [`Self::container_statuses`] whose id
+    /// is `id`, by a single map lookup instead of building (and cloning the names
+    /// and log paths of) every container's status.
+    fn container_status_of(&self, id: &ContainerId) -> Option<ContainerStatus> {
+        let c = self.journal.state().containers.get(id)?;
+        self.status_of_rec(*id, c)
+    }
+
+    fn status_of_rec(&self, id: ContainerId, c: &ContainerRec) -> Option<ContainerStatus> {
+        let live = self.live(&id);
+        let incomplete = c.log_incomplete
+            || self.log_incomplete.contains(&id)
+            || live.is_some_and(crate::supervise::Live::log_incomplete);
+        let logs_drained = c.state == ContainerState::Exited
+            && live.is_none_or(crate::supervise::Live::logs_drained);
+        container_status(c, id, incomplete, logs_drained)
+    }
+
+    fn create_container(
+        &mut self,
+        spec: ContainerSpec,
+        fds: Vec<OwnedFd>,
+        proto: u8,
+    ) -> Result<(), ApiErr> {
+        use std::os::fd::AsFd as _;
+        if (!fds.is_empty() || spec.mounts.iter().any(|m| m.source_fd))
+            && proto < api::API_VERSION_V3
+        {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                "fd-passed mounts require RT API version 3",
+            ));
+        }
         validate_container_spec(&spec, self.cfg.isolation)?;
         let (Some(id), Some(pod)) = (spec.id, spec.pod_uid.clone()) else {
             return Err(api_err(
@@ -556,26 +987,68 @@ impl Rt {
         if self.journal.state().containers.contains_key(&id) || self.live(&id).is_some() {
             return Err(api_err(ErrorCode::AlreadyExists, "container exists"));
         }
-        if self
+        let Some(sb) = self
             .journal
             .state()
             .sandboxes
             .get(&pod)
-            .is_none_or(|s| s.stopped)
-        {
+            .filter(|s| !s.stopped)
+        else {
             return Err(api_err(
                 ErrorCode::FailedPrecondition,
                 "sandbox missing or stopped",
             ));
+        };
+        if let Some(m) = sb.spec.user_ns {
+            crate::userns::validate_container_ids(m, spec.uid, spec.gid, &spec.groups)
+                .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
+            check_userns_propagation(&spec)?;
         }
         let mut spec = spec;
+        // Astra R2 P2-1: POD (`share_pid`) / NODE (`host_pid`) PID
+        // namespace precedence is applied BEFORE the target lookup — the
+        // target is ignored (and not journaled), so an exited target never
+        // fails a debug container in a shared / host PID sandbox.
+        if sb.spec.share_pid || sb.spec.host_pid {
+            spec.pid_target = None;
+        } else if let Some(target_id) = spec.pid_target {
+            let live_ok = self.live(&target_id).is_some_and(|l| {
+                l.phase == crate::supervise::Phase::Running && l.pod.as_ref() == Some(&pod)
+            });
+            if !live_ok {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    format!("target container {target_id} is not running in pod {pod}"),
+                ));
+            }
+        }
         if spec.log_path.is_empty() {
             spec.log_path = self
                 .default_log_path(&pod, &id)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
-        validate_mount_roots(&spec, self.cfg.volume_root.as_deref())?;
+        validate_mount_roots(&spec, self.cfg.volume_root.as_deref(), fds.len())?;
+        let mut fd_iter = fds.into_iter();
+        let mut mount_fds: Vec<Option<OwnedFd>> = Vec::with_capacity(spec.mounts.len());
+        for m in &spec.mounts {
+            if m.source_fd {
+                let fd = fd_iter.next().ok_or_else(|| {
+                    api_err(ErrorCode::InvalidArgument, "missing passed mount source fd")
+                })?;
+                crate::launch::validate_passed_mount_fd(fd.as_fd(), m.root_identity)
+                    .map_err(|e| api_err(ErrorCode::InvalidArgument, e.to_string()))?;
+                mount_fds.push(Some(fd));
+            } else {
+                mount_fds.push(None);
+            }
+        }
+        if fd_iter.next().is_some() {
+            return Err(api_err(
+                ErrorCode::InvalidArgument,
+                "extra passed mount source fds",
+            ));
+        }
         if !ids::is_strictly_below(Path::new(&spec.log_path), &self.cfg.log_root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
@@ -605,6 +1078,9 @@ impl Rt {
             })?;
         self.append_at(EventKind::ContainerCreated(Box::new(spec)), created_ns)
             .map_err(|e| journal_err(&e))?;
+        if mount_fds.iter().any(Option::is_some) {
+            self.pending_mount_fds.insert(id, mount_fds);
+        }
         Ok(())
     }
 
@@ -616,7 +1092,16 @@ impl Rt {
                 Err(api_err(ErrorCode::NotFound, "no such container")),
             );
         }
-        if !self.begin_stop(&id, grace_ms) {
+        // Astra R2 P1-7: an exited container whose own leaf still holds
+        // (or failed to kill) workers is not stopped yet — wait for the
+        // tick-driven cleanup instead of answering `Ok` now.
+        let began = self.begin_stop(&id, grace_ms);
+        let unfinished = self
+            .live(&id)
+            .is_some_and(|l| l.phase != crate::supervise::Phase::Done || l.leaf_cleanup_pending)
+            || self.leaf_still_populated(&id);
+        if !began && !unfinished {
+            self.pending_mount_fds.remove(&id);
             return self.reply(i, req_id, Response::Ok, Vec::new());
         }
         self.waiters.push(Waiter {
@@ -627,6 +1112,118 @@ impl Rt {
         });
     }
 
+    /// `UpdateContainerResources`: rewrites the limits of container `id`'s own leaf.
+    ///
+    /// Only a container that is `Running` **and** supervised by this rt (a live slot
+    /// that has not exited) is touched, and only through the leaf rt itself recorded
+    /// for that slot — never a path derived from the request. The journalled
+    /// [`ContainerSpec`] keeps its creation-time limits: the cgroup files are the
+    /// source of truth for a running container, and a restart creates a new record.
+    fn update_container_resources(
+        &mut self,
+        id: &ContainerId,
+        limits: &crate::cgroup::LeafLimits,
+    ) -> Result<(), ApiErr> {
+        let Some(rec) = self.journal.state().containers.get(id) else {
+            return Err(api_err(ErrorCode::NotFound, "no such container"));
+        };
+        let live = self
+            .live(id)
+            .filter(|l| l.phase != crate::supervise::Phase::Done);
+        let (ContainerState::Running, Some(live)) = (rec.state, live) else {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "container is not running",
+            ));
+        };
+        let Some(leaf) = live.leaf.clone() else {
+            return Err(api_err(
+                ErrorCode::Unsupported,
+                "container has no cgroup leaf (isolation none)",
+            ));
+        };
+        // `cpu_shares == 0` (no CPU request) is the container leaf's best-effort
+        // `MinShares` floor; any explicit shares fail closed without `+cpu`.
+        let unset = crate::cgroup::UnsetShares::BestEffortFloor;
+        crate::cgroup::update_limits(&leaf, limits, unset).map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::InvalidInput => ErrorCode::FailedPrecondition,
+                std::io::ErrorKind::Unsupported => ErrorCode::Unsupported,
+                _ => ErrorCode::Internal,
+            };
+            api_err(code, format!("update container resources: {e}"))
+        })?;
+        emit!(
+            "RK rt resources_updated id={id} memory_max={} cpu_quota_us={} cpu_period_us={} cpu_shares={}",
+            limits.memory_max,
+            limits.cpu_quota_us,
+            limits.cpu_period_us,
+            limits.cpu_shares
+        );
+        Ok(())
+    }
+
+    /// `UpdatePodResources`: rewrites the limits of a ready pod sandbox's
+    /// parent cgroup (`pod-<uid>`).
+    fn update_pod_resources(
+        &mut self,
+        pod_uid: &PodUid,
+        limits: &crate::cgroup::LeafLimits,
+    ) -> Result<(), ApiErr> {
+        let Some(sb) = self.journal.state().sandboxes.get(pod_uid) else {
+            return Err(api_err(ErrorCode::NotFound, "no such sandbox"));
+        };
+        if sb.stopped {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "sandbox is not ready",
+            ));
+        }
+        if self.cfg.isolation != Isolation::Full {
+            return Err(api_err(
+                ErrorCode::Unsupported,
+                "sandbox has no pod cgroup (isolation none)",
+            ));
+        }
+        let pod_cg = ids::pod_cgroup(&self.cfg.cgroup_parent, pod_uid)
+            .map_err(|e| api_err(ErrorCode::InvalidArgument, e))?;
+        let unset = crate::cgroup::UnsetShares::Keep;
+        crate::cgroup::update_limits(&pod_cg, limits, unset).map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::InvalidInput => ErrorCode::FailedPrecondition,
+                std::io::ErrorKind::Unsupported => ErrorCode::Unsupported,
+                _ => ErrorCode::Internal,
+            };
+            api_err(code, format!("update pod resources: {e}"))
+        })?;
+        emit!(
+            "RK rt pod_resources_updated pod={pod_uid} memory_max={} cpu_quota_us={} cpu_period_us={} cpu_shares={}",
+            limits.memory_max,
+            limits.cpu_quota_us,
+            limits.cpu_period_us,
+            limits.cpu_shares
+        );
+        Ok(())
+    }
+
+    /// Drops any pinned `hostPath` source fds still queued in
+    /// [`Self::pending_mount_fds`] for containers belonging to `pod`. Called
+    /// before sandbox / pod teardown so no open `O_PATH` fd can pin a host
+    /// mount and trigger `EBUSY` on unmount or unstage.
+    fn drop_pod_pending_mount_fds(&mut self, pod: &PodUid) {
+        let ids: Vec<ContainerId> = self
+            .journal
+            .state()
+            .containers
+            .iter()
+            .filter(|(_, c)| c.spec.pod_uid.as_ref() == Some(pod))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.pending_mount_fds.remove(&id);
+        }
+    }
+
     /// Removes an exited (or never-started) container's record and leaf.
     ///
     /// Refused while the container's slot still drains its pipes: the id stays taken
@@ -634,6 +1231,7 @@ impl Rt {
     /// the id can never be torn down by the old one's finalization.
     fn remove_container(&mut self, id: &ContainerId) -> Result<(), ApiErr> {
         let Some(rec) = self.journal.state().containers.get(id) else {
+            self.pending_mount_fds.remove(id);
             return Ok(()); // idempotent, like CRI
         };
         let pod = rec.spec.pod_uid.clone();
@@ -647,6 +1245,9 @@ impl Rt {
                 "container is running",
             ));
         }
+        // Close any pinned `hostPath` source fds before leaf/container teardown
+        // (and even if cgroup cleanup returns a retryable `Unavailable`).
+        self.pending_mount_fds.remove(id);
         if let Some(i) = self.live_index(id) {
             // Exited, but a leftover process still holds stdout/stderr: kill what is
             // left in its leaf and drain in-line (bounded). Removing the record while
@@ -661,19 +1262,49 @@ impl Rt {
                 ));
             }
         }
-        let leaf = pod.as_ref().and_then(|p| self.existing_leaf_for(p, id));
+        // Astra R4 P1-3: the leaf goes BEFORE the record. A leaf still parked
+        // (a recovered / lost container's leftovers, or an `rmdir` that hit
+        // `EBUSY`) gets one synchronous kill + removal pass; still pending ⇒ a
+        // retryable refusal that keeps the id reserved, so a replacement with
+        // the same pod + container id can never join the old leaf (and be
+        // killed by its background retry).
+        if self.leaf_cleanup_parked(id) {
+            self.retry_busy_leaf(id);
+        } else if let Some(p) = pod.as_ref() {
+            let _ = self.reclaim_existing_leaf(p, id);
+        }
+        if self.leaf_cleanup_parked(id) {
+            emit!("RK rt remove_container_leaf_pending id={id}");
+            return Err(api_err(
+                ErrorCode::Unavailable,
+                "container cgroup cleanup still in progress; retry",
+            ));
+        }
         self.append(EventKind::ContainerRemoved(*id))
             .map_err(|e| journal_err(&e))?;
+        self.pending_mount_fds.remove(id);
         self.iso_ledger.forget(id);
-        if let Some(leaf) = leaf {
-            let _ = self.remove_leaf(*id, leaf);
-        }
         self.log_incomplete.remove(id);
         Ok(())
     }
 
     fn create_sandbox(&mut self, spec: &SandboxSpec) -> Result<(), ApiErr> {
         validate_sandbox_spec(spec)?;
+        if spec.user_ns.is_some() && self.cfg.isolation != Isolation::Full {
+            return Err(api_err(
+                ErrorCode::Unsupported,
+                "user namespaces require --isolation full",
+            ));
+        }
+        // Astra R1 P1-6: fail closed — without `--isolation full` there is no
+        // pod PID namespace, and the containers must never silently share the
+        // host's instead.
+        if spec.share_pid && self.cfg.isolation != Isolation::Full {
+            return Err(api_err(
+                ErrorCode::Unsupported,
+                SHARE_PID_NEEDS_FULL_ISOLATION,
+            ));
+        }
         let pod = &spec.pod_uid;
         if self.journal.state().sandboxes.contains_key(pod) {
             return Err(api_err(ErrorCode::AlreadyExists, "sandbox exists"));
@@ -695,10 +1326,6 @@ impl Rt {
         let dir = self
             .sandbox_path(pod)
             .ok_or_else(|| api_err(ErrorCode::InvalidArgument, "bad pod uid"))?;
-        let internal = |e: std::io::Error| api_err(ErrorCode::Internal, e.to_string());
-        let parent = self.run_dir().join("sandboxes");
-        crate::journal::prepare_private_dir(&parent).map_err(internal)?;
-        crate::journal::prepare_private_dir(&dir).map_err(internal)?;
         let pod_cg = if self.cfg.isolation == Isolation::Full {
             Some(
                 ids::pod_cgroup(&self.cfg.cgroup_parent, pod)
@@ -707,11 +1334,28 @@ impl Rt {
         } else {
             None
         };
+        let internal = |e: std::io::Error| api_err(ErrorCode::Internal, e.to_string());
+        // Astra R4 P1-5: `<run_dir>/sandboxes/<pod>` is created and opened
+        // beneath the PINNED run dir, never by walking `cfg.run_dir`; that
+        // descriptor is what the launcher pins into, what the rollback below
+        // and the stopped-sandbox teardown unpin through
+        // ([`Rt::unpin_sandbox_pinned`]).
+        let sb_fd = {
+            let run = self
+                .run_dir_fd
+                .as_ref()
+                .ok_or_else(|| api_err(ErrorCode::Internal, "run dir is not pinned"))?;
+            let sandboxes = crate::journal::prepare_private_dir_at(run, crate::rt::SANDBOXES_DIR)
+                .map_err(internal)?;
+            crate::journal::prepare_private_dir_at(&sandboxes, pod.as_str()).map_err(internal)?
+        };
+        self.sandbox_dirs
+            .insert(pod.clone(), sb_fd.try_clone().map_err(internal)?);
         // Every failure below undoes what was set up: pins, sandbox dir, pod cgroup.
         let res = (|| -> Result<(), ApiErr> {
             if let Some(cg) = &pod_cg {
                 crate::cgroup::prepare_delegating(cg).map_err(internal)?;
-                self.pin_namespaces(&dir, &spec.hostname).map_err(|e| {
+                self.pin_namespaces(&sb_fd, spec).map_err(|e| {
                     api_err(ErrorCode::Internal, format!("sandbox namespaces: {e}"))
                 })?;
             }
@@ -720,31 +1364,66 @@ impl Rt {
             Ok(())
         })();
         if let Err(e) = res {
-            launch::unpin_sandbox(&dir);
-            let _ = std::fs::remove_dir(&dir);
+            // A reaper the launcher left running (journal append failed after
+            // a successful pin) dies first: its PID namespace goes with it.
+            let reaper = self.teardown_pidns_init(pod);
+            let _ = self.unpin_sandbox_pinned(pod, true);
+            emit!("RK rt sandbox_create_rollback pod={pod} pidns_init={reaper:?}");
             if let Some(cg) = pod_cg {
                 let r = self.remove_pod_cgroup(pod.clone(), cg);
                 emit!("RK rt sandbox_create_rolled_back pod={pod} pod_cgroup={r}");
             }
             return Err(e);
         }
-        emit!("RK rt sandbox_created pod={pod} dir={}", dir.display());
+        emit!(
+            "RK rt sandbox_created pod={pod} dir={} host_network={} host_pid={} host_ipc={} share_pid={}",
+            dir.display(),
+            spec.host_network,
+            spec.host_pid,
+            spec.host_ipc,
+            spec.share_pid
+        );
         Ok(())
     }
 
-    /// Runs `rustkube-launch sandbox` (fresh net/ipc/uts pinned by nsfs bind mounts).
-    fn pin_namespaces(&self, dir: &Path, hostname: &str) -> std::io::Result<()> {
+    /// Runs `rustkube-launch sandbox` (fresh net/ipc/uts, plus user when
+    /// `user_ns` is `Some`, pinned by nsfs bind mounts; `hostNetwork`:
+    /// no net, `hostIPC`: no ipc — the pod keeps the host's; and, for
+    /// `shareProcessNamespace`, the pod PID namespace + its reaper in
+    /// [`ids::pidns_init_leaf`], [`launch::pin_pod_pid_ns`]). `hostPID` needs
+    /// nothing at sandbox level: each container launch skips `CLONE_NEWPID`.
+    ///
+    /// Astra R4 P1-5: the launcher gets the pinned sandbox directory `dir`
+    /// itself as its stdin and `--sandbox` [`launch::SANDBOX_STDIN_DIR`], so
+    /// every pin (and its own rollback) lands in exactly that directory.
+    fn pin_namespaces(&self, dir: &OwnedFd, sb: &SandboxSpec) -> std::io::Result<()> {
+        let reaper_leaf = if sb.share_pid {
+            Some(
+                ids::pidns_init_leaf(&self.cfg.cgroup_parent, &sb.pod_uid)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+            )
+        } else {
+            None
+        };
         let spec = LaunchSpec {
             isolation: Some(self.cfg.isolation),
-            sandbox: Some(dir.to_path_buf()),
-            hostname: Some(hostname.to_owned()),
+            sandbox: Some(PathBuf::from(launch::SANDBOX_STDIN_DIR)),
+            host_network: sb.host_network,
+            host_ipc: sb.host_ipc,
+            share_pid: sb.share_pid,
+            cgroup: reaper_leaf,
+            hostname: (!sb.hostname.is_empty()).then(|| sb.hostname.clone()),
+            userns: sb.user_ns,
             ..LaunchSpec::default()
         };
-        let out = std::process::Command::new(&self.cfg.launch_bin)
+        let mut cmd = std::process::Command::new(&self.cfg.launch_bin);
+        // argv[0] picks the launch role when `--launch` is the multicall `rustkube`.
+        std::os::unix::process::CommandExt::arg0(&mut cmd, crate::LAUNCH_ARGV0);
+        let out = cmd
             .arg("sandbox")
             .args(spec.to_args())
             .env_clear()
-            .stdin(Stdio::null())
+            .stdin(Stdio::from(dir.try_clone()?))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .output()?;
@@ -761,6 +1440,9 @@ impl Rt {
         if !self.journal.state().sandboxes.contains_key(pod) {
             return self.reply(i, req_id, Response::Ok, Vec::new()); // idempotent
         }
+        // Release pinned `hostPath` source fds for any never-started container
+        // in `pod` immediately on sandbox stop (before teardown / unmount).
+        self.drop_pod_pending_mount_fds(pod);
         let ids: Vec<ContainerId> = self
             .slots
             .iter()
@@ -780,28 +1462,140 @@ impl Rt {
         self.wake_waiters();
     }
 
-    /// All pod containers exited: journal `SandboxStopped`, then unpin the namespaces
-    /// (a failed append leaves the sandbox Ready *and* pinned: never half-stopped).
+    /// All pod containers exited: journal `SandboxStopped`, then tear the
+    /// pod PID-namespace reaper down and unpin the namespaces (a failed
+    /// append leaves the sandbox Ready *and* pinned: never half-stopped).
+    ///
+    /// Astra R1 P1-3: the teardown is **not** skipped once `SandboxStopped`
+    /// is journaled — a stop that crashed (or whose reaper kill failed) after
+    /// the append is completed by the retried `StopPodSandbox` (and by
+    /// `RemovePodSandbox`): the reaper is killed again, its exit awaited and
+    /// its leaf removed ([`Self::teardown_pidns_init`]) and the pins
+    /// detached (idempotent) before success is answered.
     ///
     /// # Errors
-    /// The journal append failed.
+    /// The journal append failed, or the reaper is not provably gone.
     pub(crate) fn finish_stop_sandbox(&mut self, pod: &PodUid) -> Result<(), ApiErr> {
-        let stopped = self
-            .journal
-            .state()
-            .sandboxes
-            .get(pod)
-            .is_none_or(|s| s.stopped);
-        if stopped {
+        let Some(already) = self.journal.state().sandboxes.get(pod).map(|s| s.stopped) else {
             return Ok(());
+        };
+        if !already {
+            self.append(EventKind::SandboxStopped(pod.clone()))
+                .map_err(|e| journal_err(&e))?;
         }
-        self.append(EventKind::SandboxStopped(pod.clone()))
-            .map_err(|e| journal_err(&e))?;
-        let unpinned = self
-            .sandbox_path(pod)
-            .map_or(0, |d| launch::unpin_sandbox(&d));
-        emit!("RK rt sandbox_stopped pod={pod} ns_unpinned={unpinned}");
-        Ok(())
+        // Astra R4 P2-1: `SandboxStopped` is durable from here on — an
+        // incomplete teardown is queued for the background retry
+        // (`retry_busy`), not only at startup recovery.
+        let res = self.finish_stopped_teardown(pod, already);
+        if res.is_err() {
+            self.stop_retry_pods.insert(pod.clone());
+        } else {
+            self.stop_retry_pods.remove(pod);
+        }
+        res
+    }
+
+    /// The teardown half of [`Self::finish_stop_sandbox`] once `SandboxStopped`
+    /// is journaled: release any pending mount source fds, then the reaper,
+    /// then every pin.
+    fn finish_stopped_teardown(&mut self, pod: &PodUid, already: bool) -> Result<(), ApiErr> {
+        self.drop_pod_pending_mount_fds(pod);
+        let reaper = self.teardown_pidns_init(pod);
+        // Astra R3 P1-5 / P2-1: through the pinned run dir, failures kept.
+        let pins = self.unpin_sandbox_pinned(pod, false);
+        let unpinned = pins.as_ref().copied().unwrap_or(0);
+        if !already || reaper != Ok("absent") || unpinned > 0 || pins.is_err() {
+            emit!(
+                "RK rt sandbox_stopped pod={pod} ns_unpinned={unpinned} pins={} pidns_init={} retry={}",
+                match &pins {
+                    Ok(_) => "released".to_owned(),
+                    Err(e) => format!("error({e})"),
+                },
+                match &reaper {
+                    Ok(r) => (*r).to_owned(),
+                    Err(e) => format!("error({e})"),
+                },
+                u8::from(already)
+            );
+        }
+        if let Err(why) = reaper {
+            return Err(api_err(
+                ErrorCode::Unavailable,
+                format!("pod PID-namespace reaper teardown incomplete: {why}"),
+            ));
+        }
+        pins.map(drop).map_err(|why| {
+            api_err(
+                ErrorCode::Unavailable,
+                format!("sandbox namespace pins not released: {why}"),
+            )
+        })
+    }
+
+    /// Astra R1 P1-3: idempotent, **verified** teardown of the pod's
+    /// PID-namespace reaper leaf ([`ids::pidns_init_leaf`]): pidfds of every
+    /// process still in it are taken first (a later pid reuse can never be
+    /// waited on), `cgroup.kill`, each exit awaited (bounded by
+    /// [`REAPER_TEARDOWN_TIMEOUT`]), then the leaf is removed. `Ok("absent")`
+    /// when there is no leaf (not a shared-PID pod, or already torn down);
+    /// `Err` unless the leaf is provably gone.
+    ///
+    /// Astra R2 P1-6: a runtime reopened under a weaker `--isolation` still
+    /// tears down (or proves absent) the reaper of a journaled `share_pid`
+    /// sandbox — created under `full` — under the configured cgroup parent,
+    /// instead of reporting it absent unchecked; only a non-`full` runtime
+    /// with no journaled shared-PID sandbox for `pod` (which can never have
+    /// spawned a reaper) short-circuits.
+    pub(crate) fn teardown_pidns_init(&self, pod: &PodUid) -> Result<&'static str, String> {
+        if self.cfg.isolation != Isolation::Full
+            && !self
+                .journal
+                .state()
+                .sandboxes
+                .get(pod)
+                .is_some_and(|s| s.spec.share_pid)
+        {
+            return Ok("absent");
+        }
+        // Astra R3 P2-4: a path that cannot be built is an error, never
+        // "absent" (`--cgroup-parent` is validated at startup).
+        let leaf = ids::pidns_init_leaf(&self.cfg.cgroup_parent, pod)
+            .map_err(|e| format!("reaper leaf path: {e}"))?;
+        let dir = match crate::cgroup::open_cgroup_dir(&leaf) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok("absent"),
+            Err(e) => return Err(format!("open {}: {e}", leaf.display())),
+        };
+        let pidfds: Vec<std::os::fd::OwnedFd> = crate::cgroup::procs_at(&dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|pid| {
+                let pid = rustix::process::Pid::from_raw(pid)?;
+                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
+            })
+            .collect();
+        let killed = crate::cgroup::kill_all_at(&dir);
+        let deadline = std::time::Instant::now() + REAPER_TEARDOWN_TIMEOUT;
+        for fd in &pidfds {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let mut p = [rustix::event::PollFd::new(fd, rustix::event::PollFlags::IN)];
+            let ts = crate::util::timespec(left);
+            let _ = rustix::event::poll(&mut p, Some(&ts));
+        }
+        // Fd-anchored removal: the leaf must still be the pinned directory
+        // beneath a `cgroup2` parent.
+        match crate::cgroup::try_remove_pinned(&leaf, &dir) {
+            Ok(crate::cgroup::Removal::Removed) => Ok("removed"),
+            Ok(crate::cgroup::Removal::Absent) => Ok("absent"),
+            Ok(crate::cgroup::Removal::Busy) => Err(format!(
+                "reaper leaf {} still populated (cgroup.kill: {killed:?})",
+                leaf.display()
+            )),
+            Err(e) => Err(format!(
+                "remove reaper leaf {}: {e} (cgroup.kill: {killed:?})",
+                leaf.display()
+            )),
+        }
     }
 
     fn remove_sandbox(&mut self, pod: &PodUid) -> Result<(), ApiErr> {
@@ -814,6 +1608,7 @@ impl Rt {
                 "sandbox has running containers; stop it first",
             ));
         }
+        self.drop_pod_pending_mount_fds(pod);
         self.finish_stop_sandbox(pod)?;
         let ids: Vec<ContainerId> = self
             .journal
@@ -828,10 +1623,9 @@ impl Rt {
         }
         self.append(EventKind::SandboxRemoved(pod.clone()))
             .map_err(|e| journal_err(&e))?;
-        if let Some(d) = self.sandbox_path(pod) {
-            launch::unpin_sandbox(&d);
-            let _ = std::fs::remove_dir(&d);
-        }
+        // Pins were released (and verified) by `finish_stop_sandbox` above;
+        // descriptor-relative removal of the directory (Astra R3 P1-5).
+        let _ = self.unpin_sandbox_pinned(pod, true);
         let mut pod_cgroup = "none";
         if self.cfg.isolation == Isolation::Full {
             if let Ok(p) = ids::pod_cgroup(&self.cfg.cgroup_parent, pod) {
@@ -865,14 +1659,22 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
         })
         .unwrap();
-        rt.create_container(ContainerSpec {
-            id: Some(id),
-            pod_uid: Some(pod),
-            argv: vec!["/bin/true".into()],
-            ..ContainerSpec::default()
-        })
+        rt.create_container(
+            ContainerSpec {
+                id: Some(id),
+                pod_uid: Some(pod),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            },
+            Vec::new(),
+            api::API_VERSION,
+        )
         .unwrap();
         let created_ns = rt.journal.state().containers[&id].created_ns;
         assert_eq!(
@@ -890,6 +1692,58 @@ mod tests {
             std::fs::read_to_string(&ledger).unwrap(),
             "rk-isolation-ledger v2\n"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// `ContainerStatus(id)` answers by one lookup exactly what the former
+    /// build-every-status-then-find path answered (present, absent, other pods).
+    #[test]
+    fn container_status_lookup_matches_list_scan() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("status-lookup");
+        let mut ids = Vec::new();
+        for (p, n) in [("p1", 3), ("p2", 2)] {
+            let pod = PodUid::new(p).unwrap();
+            rt.create_sandbox(&crate::api::SandboxSpec {
+                pod_uid: pod.clone(),
+                name: "n".into(),
+                namespace: "ns".into(),
+                hostname: "h".into(),
+                share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: None,
+            })
+            .unwrap();
+            for k in 0..n {
+                let id = ContainerId::new(&format!("{p}-c{k}")).unwrap();
+                rt.create_container(
+                    ContainerSpec {
+                        id: Some(id),
+                        pod_uid: Some(pod.clone()),
+                        name: format!("ctr-{k}"),
+                        argv: vec!["/bin/true".into()],
+                        ..ContainerSpec::default()
+                    },
+                    Vec::new(),
+                    api::API_VERSION,
+                )
+                .unwrap();
+                ids.push(id);
+            }
+        }
+        let missing = ContainerId::new("missing").unwrap();
+        ids.push(missing);
+        for id in &ids {
+            let scanned = rt
+                .container_statuses(None)
+                .into_iter()
+                .find(|s| s.id == *id);
+            assert_eq!(rt.container_status_of(id), scanned, "{id}");
+        }
+        assert_eq!(rt.container_status_of(&missing), None);
+        assert_eq!(rt.container_statuses(None).len(), 5);
+        drop(rt);
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -913,6 +1767,10 @@ mod tests {
             namespace: "ns".into(),
             hostname: "h".into(),
             share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
         };
         let (code, msg) = rt.create_sandbox(&spec).unwrap_err();
         assert_eq!(code, ErrorCode::Unavailable);
@@ -941,6 +1799,117 @@ mod tests {
             live_leaf.exists(),
             "retry must never clean up a live sandbox's cgroup"
         );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// R3 P1-3: `ExecAck` answers `Ok` only for an exec still awaiting its
+    /// ack on this connection. A late ack (the deadline already expired and
+    /// rt killed the process) and an unknown token (incl. the client's `0`
+    /// capability probe) get `Error{NotFound}` — never `Ok` for a process rt
+    /// already killed.
+    #[test]
+    fn exec_ack_is_refused_once_expired_or_unknown() {
+        use crate::server::{Conn, EXEC_ACK_TIMEOUT, ExecGuard, ExecHandoff};
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let (mut rt, _anchor, dir) = crate::rt::testkit::rt("execack");
+        let (ours, peer) = rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC | rustix::net::SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        let i = rt.conns.insert(Conn::new(ours, (0, 1))).unwrap();
+        let sleeper = || {
+            let child = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+            let pidfd =
+                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+            (child, pidfd)
+        };
+        let mut scratch = Vec::new();
+        let mut send_exec = |rt: &mut Rt, req_id: u32, timeout: std::time::Duration| {
+            let (child, pidfd) = sleeper();
+            let frame = Frame::Response {
+                req_id,
+                resp: Response::Exec {
+                    pid: i32::try_from(child.id()).unwrap(),
+                    tty: false,
+                },
+            };
+            let flow = rt.conns.get_mut(i).unwrap().send_exec(
+                &frame,
+                vec![pidfd.try_clone().unwrap()],
+                ExecHandoff::UntilAck {
+                    req_id,
+                    guard: ExecGuard::new(pidfd),
+                    timeout,
+                },
+                &mut scratch,
+            );
+            assert_eq!(flow, crate::server::Flow::Drained);
+            child
+        };
+        let mut buf = Vec::new();
+        let mut answer = |want_req: u32| loop {
+            let (n, _fds) = crate::transport::recv_frame(&peer, &mut buf)
+                .unwrap()
+                .unwrap();
+            match api::decode_frame(buf.get(..n).unwrap()).unwrap() {
+                Frame::Response { req_id, resp } if req_id == want_req => return resp,
+                _ => {}
+            }
+        };
+
+        // 1. The ack deadline passed: rt killed the exec; the late ack is refused.
+        let mut late = send_exec(&mut rt, 5, std::time::Duration::ZERO);
+        let expired = rt
+            .conns
+            .expire_exec_acks(std::time::Instant::now() + std::time::Duration::from_millis(1));
+        assert_eq!(expired, 1);
+        assert_eq!(late.wait().unwrap().signal(), Some(9));
+        rt.handle(i, 6, Request::ExecAck { exec_req_id: 5 }, Vec::new());
+        assert!(
+            matches!(
+                answer(6),
+                Response::Error {
+                    code: ErrorCode::NotFound,
+                    ..
+                }
+            ),
+            "late ExecAck must not be answered Ok"
+        );
+
+        // 2. Unknown token (the client's side-effect-free capability probe).
+        rt.handle(i, 7, Request::ExecAck { exec_req_id: 0 }, Vec::new());
+        assert!(matches!(
+            answer(7),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+
+        // 3. A timely ack transfers ownership: `Ok`, and the process survives.
+        let mut kept = send_exec(&mut rt, 8, EXEC_ACK_TIMEOUT);
+        rt.handle(i, 9, Request::ExecAck { exec_req_id: 8 }, Vec::new());
+        assert_eq!(answer(9), Response::Ok);
+        // A second ack for the same exec is no longer pending.
+        rt.handle(i, 10, Request::ExecAck { exec_req_id: 8 }, Vec::new());
+        assert!(matches!(
+            answer(10),
+            Response::Error {
+                code: ErrorCode::NotFound,
+                ..
+            }
+        ));
+        assert!(kept.try_wait().unwrap().is_none());
+        let _ = kept.kill();
+        let _ = kept.wait();
         drop(std::fs::remove_dir_all(&dir));
     }
 
@@ -1012,6 +1981,10 @@ mod tests {
             read_only: false,
             subpath_symlinks_beneath: false,
             root_identity: Some((1, 2)),
+            host_path: false,
+            propagation: Default::default(),
+            devices: false,
+            source_fd: false,
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -1024,6 +1997,11 @@ mod tests {
             }],
             vec![mount("/proc")],
             vec![mount("/proc/self/mountinfo")],
+            // The read-only `cgroup2` view and its ancestors (Astra R1 #3).
+            vec![mount("/sys")],
+            vec![mount("/sys/fs")],
+            vec![mount("/sys/fs/cgroup")],
+            vec![mount("/sys/fs/cgroup/cpu.max")],
             vec![mount("/a"), mount("/a")],
         ] {
             s.mounts = bad_mounts;
@@ -1036,12 +2014,161 @@ mod tests {
         }];
         let e = validate_container_spec(&s, Isolation::Full).unwrap_err();
         assert!(e.1.contains("fresh kubelet authorization"), "{}", e.1);
-        // `/procfoo` is not under `/proc`.
-        s.mounts = vec![mount("/procfoo")];
-        validate_container_spec(&s, Isolation::Full).unwrap();
+        // `/procfoo` is not under `/proc`; `/sysfs-x` and `/sys/kernel/x` do
+        // not cover `/sys/fs/cgroup`.
+        for ok in ["/procfoo", "/sysfs-x", "/sys/kernel/x", "/sys/fs/cgroupx"] {
+            s.mounts = vec![mount(ok)];
+            validate_container_spec(&s, Isolation::Full).unwrap();
+        }
+        let e = {
+            s.mounts = vec![mount("/sys/fs/cgroup")];
+            validate_container_spec(&s, Isolation::Full).unwrap_err()
+        };
+        assert!(e.1.contains("/sys/fs/cgroup"), "{}", e.1);
+    }
+
+    /// rt refuses an unauthorized propagating bind at create (before
+    /// anything is journaled): `Bidirectional` needs the explicit
+    /// `privileged` flag **and** every capability; any propagating mode
+    /// needs a writable mount and never rides a user-namespaced sandbox;
+    /// `None` is accepted for any container.
+    #[test]
+    fn mount_propagation_is_authorized_at_create() {
+        use crate::api::MountSpec;
+        use rk_mount::MountPropagation as P;
+        let mount = |p: P, ro: bool| MountSpec {
+            source_root: "/v/pods/u/volumes/x/y".into(),
+            sub_path: String::new(),
+            container_path: "/plugins".into(),
+            read_only: ro,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+            host_path: false,
+            propagation: p,
+            devices: false,
+            source_fd: false,
+        };
+        let mut s = spec();
+        s.rootfs = "/rootfs".into();
+        for privileged in [false, true] {
+            s.privileged = privileged;
+            for caps in [0, crate::launch::PRIVILEGED_CAPS] {
+                s.capabilities = caps;
+                for ro in [false, true] {
+                    s.mounts = vec![mount(P::None, ro)];
+                    validate_container_spec(&s, Isolation::Full).unwrap();
+                    check_userns_propagation(&s).unwrap();
+                }
+            }
+        }
+        // B1 (Astra R2 P0): BOTH `HostToContainer` and `Bidirectional` need
+        // the explicit `privileged` flag **and** every capability across EVERY
+        // volume type (CSI publish / in-root `!host_path && !source_fd`,
+        // `hostPath`, and passed-fd): neither flag alone authorizes it, and
+        // submounts propagated in later are neither read-only nor idmapped.
+        for p in [P::HostToContainer, P::Bidirectional] {
+            for (host_path, source_fd) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let mut m = mount(p, false);
+                m.host_path = host_path;
+                m.source_fd = source_fd;
+                s.mounts = vec![m];
+                for (privileged, caps) in [
+                    (false, 0),
+                    (false, crate::launch::PRIVILEGED_CAPS),
+                    (true, crate::launch::PRIVILEGED_CAPS & !(1 << 21)),
+                    (true, 0),
+                ] {
+                    s.privileged = privileged;
+                    s.capabilities = caps;
+                    let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+                    assert_eq!(code, ErrorCode::InvalidArgument);
+                    assert!(
+                        msg.contains("privileged"),
+                        "{p:?} hp={host_path} fd={source_fd} {privileged} {caps:x}: {msg}"
+                    );
+                }
+                s.privileged = true;
+                s.capabilities = crate::launch::PRIVILEGED_CAPS;
+                validate_container_spec(&s, Isolation::Full).unwrap();
+                let (code, msg) = check_userns_propagation(&s).unwrap_err();
+                assert_eq!(code, ErrorCode::InvalidArgument);
+                assert!(msg.contains("hostUsers: false"), "{msg}");
+
+                let mut m_ro = mount(p, true);
+                m_ro.host_path = host_path;
+                m_ro.source_fd = source_fd;
+                s.mounts = vec![m_ro];
+                let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+                assert_eq!(code, ErrorCode::InvalidArgument);
+                assert!(msg.contains("read-only"), "{msg}");
+            }
+        }
+    }
+
+    /// rt refuses a bind with device nodes (`devices`: no `nodev`) at create
+    /// unless the container is explicitly `privileged` **and** holds every
+    /// capability **and** its sandbox has no user namespace; `devices:
+    /// false` is accepted for any container.
+    #[test]
+    fn mount_devices_are_authorized_at_create() {
+        use crate::api::MountSpec;
+        let mount = |devices: bool, ro: bool| MountSpec {
+            source_root: "/v/pods/u/volumes/x/y".into(),
+            sub_path: String::new(),
+            container_path: "/dev".into(),
+            read_only: ro,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+            host_path: false,
+            propagation: rk_mount::MountPropagation::None,
+            devices,
+            source_fd: false,
+        };
+        let all = crate::launch::PRIVILEGED_CAPS;
+        let mut s = spec();
+        s.rootfs = "/rootfs".into();
+        for (privileged, caps) in [
+            (false, 0),
+            (false, all),
+            (true, 0),
+            (true, all & !(1 << 27)),
+        ] {
+            s.privileged = privileged;
+            s.capabilities = caps;
+            for ro in [false, true] {
+                s.mounts = vec![mount(false, ro)];
+                validate_container_spec(&s, Isolation::Full).unwrap();
+                check_userns_propagation(&s).unwrap();
+                s.mounts = vec![mount(true, ro)];
+                let (code, msg) = validate_container_spec(&s, Isolation::Full).unwrap_err();
+                assert_eq!(code, ErrorCode::InvalidArgument);
+                assert!(msg.contains("privileged") && msg.contains("/dev"), "{msg}");
+            }
+        }
+        s.privileged = true;
+        s.capabilities = all;
+        for ro in [false, true] {
+            s.mounts = vec![
+                mount(false, ro),
+                MountSpec {
+                    container_path: "/host-dev".into(),
+                    ..mount(true, ro)
+                },
+            ];
+            validate_container_spec(&s, Isolation::Full).unwrap();
+            let (code, msg) = check_userns_propagation(&s).unwrap_err();
+            assert_eq!(code, ErrorCode::InvalidArgument);
+            assert!(
+                msg.contains("hostUsers: false") && msg.contains("/host-dev"),
+                "{msg}"
+            );
+        }
     }
 
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn sandbox_spec_validation() {
         let mut s = SandboxSpec {
             pod_uid: PodUid::new("p1").unwrap(),
@@ -1049,16 +2176,607 @@ mod tests {
             namespace: "ns".into(),
             hostname: "web-0.example".into(),
             share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
         };
         assert!(validate_sandbox_spec(&s).is_ok());
         s.hostname = "bad host".into();
         assert!(validate_sandbox_spec(&s).is_err());
         s.hostname = "h".into();
-        s.share_pid = true;
+        s.host_network = true;
+        assert!(
+            validate_sandbox_spec(&s).is_ok(),
+            "B4: hostNetwork is served"
+        );
+        s.user_ns = Some(crate::api::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        });
         assert_eq!(
             validate_sandbox_spec(&s).unwrap_err().0,
-            ErrorCode::Unsupported
+            ErrorCode::InvalidArgument
         );
+        s.user_ns = None;
+        // `kubectl debug --copy-to` (`--share-processes` defaults to true):
+        // a pod-scoped shared PID namespace is served.
+        s.share_pid = true;
+        assert!(validate_sandbox_spec(&s).is_ok(), "shareProcessNamespace");
+        // `hostPID` + `shareProcessNamespace` is refused (upstream).
+        s.host_pid = true;
+        let e = validate_sandbox_spec(&s).unwrap_err();
+        assert_eq!(e.0, ErrorCode::InvalidArgument);
+        assert!(e.1.contains("hostPID"), "{}", e.1);
+        // `hostPID` / `hostIPC` (`kubectl debug node/…`) are served alone …
+        s.share_pid = false;
+        assert!(validate_sandbox_spec(&s).is_ok(), "hostPID");
+        s.host_ipc = true;
+        assert!(validate_sandbox_spec(&s).is_ok(), "hostPID + hostIPC");
+        // … but each is refused with a pod user namespace.
+        s.host_network = false;
+        s.hostname = "h".into();
+        for (host_pid, host_ipc) in [(true, false), (false, true), (true, true)] {
+            s.host_pid = host_pid;
+            s.host_ipc = host_ipc;
+            s.user_ns = Some(crate::api::UserNsMapping {
+                host_start: 65_536,
+                length: 65_536,
+            });
+            let e = validate_sandbox_spec(&s).unwrap_err();
+            assert_eq!(e.0, ErrorCode::InvalidArgument, "{host_pid} {host_ipc}");
+            assert!(e.1.contains("user namespace"), "{}", e.1);
+            s.user_ns = None;
+            assert!(validate_sandbox_spec(&s).is_ok());
+        }
+        // A shared PID namespace composes with a pod user namespace.
+        s.host_pid = false;
+        s.host_ipc = false;
+        s.share_pid = true;
+        s.user_ns = Some(crate::api::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        });
+        assert!(validate_sandbox_spec(&s).is_ok(), "share_pid + userns");
+        s.user_ns = None;
+        // hostNetwork allows an empty hostname (preserves host hostname).
+        s.share_pid = false;
+        s.host_network = true;
+        s.hostname.clear();
+        assert!(validate_sandbox_spec(&s).is_ok());
+
+        // Strict --volume-root confinement with NO host_path exemption:
+        // a hostPath mount outside --volume-root is accepted ONLY when
+        // `source_fd: true` AND the matching SCM_RIGHTS fd count is present;
+        // any path-based hostPath or out-of-root mount is rejected.
+        let mut cs = spec();
+        cs.rootfs = "/rootfs".into();
+        cs.mounts = vec![crate::api::MountSpec {
+            source_root: "/etc/hosts".into(),
+            sub_path: String::new(),
+            container_path: "/etc/hosts".into(),
+            read_only: false,
+            subpath_symlinks_beneath: false,
+            root_identity: Some((1, 2)),
+            host_path: true,
+            propagation: Default::default(),
+            devices: false,
+            source_fd: false,
+        }];
+        let vr = Some(Path::new("/var/lib/rk/kubelet/pods"));
+        // Path-based hostPath without a passed fd is ALWAYS rejected (no exemption).
+        for root in [vr, None] {
+            let e = validate_mount_roots(&cs, root, 0).unwrap_err();
+            assert_eq!(e.0, ErrorCode::InvalidArgument);
+            assert!(e.1.contains("passed source fd"), "{}", e.1);
+        }
+        // Even with `source_fd: true`, failing to pass the fd is rejected.
+        cs.mounts[0].source_fd = true;
+        let e = validate_mount_roots(&cs, vr, 0).unwrap_err();
+        assert_eq!(e.0, ErrorCode::InvalidArgument);
+        assert!(e.1.contains("source_fd count mismatch"), "{}", e.1);
+        // With `source_fd: true` and matching passed fd count: accepted (even without --volume-root).
+        validate_mount_roots(&cs, vr, 1).unwrap();
+        validate_mount_roots(&cs, None, 1).unwrap();
+        // Extra fds are rejected.
+        assert!(validate_mount_roots(&cs, vr, 2).is_err());
+
+        // Path-based non-hostPath mounts strictly require --volume-root.
+        cs.mounts[0].host_path = false;
+        cs.mounts[0].source_fd = false;
+        assert!(validate_mount_roots(&cs, vr, 0).is_err());
+        assert!(validate_mount_roots(&cs, None, 0).is_err());
+        cs.mounts[0].source_root = "/var/lib/rk/kubelet/pods/p/volumes/v".into();
+        validate_mount_roots(&cs, vr, 0).unwrap();
+        assert!(validate_mount_roots(&cs, None, 0).is_err());
+        assert!(validate_mount_roots(&cs, vr, 1).is_err());
+    }
+
+    /// B4: a `hostNetwork` sandbox is created (never `Unsupported`), reported
+    /// with `host_network` by `ListSandboxes`, runs the create → stop → remove
+    /// lifecycle with a container and leaves no sandbox state behind; its
+    /// `host_network` survives a journal reopen (what launches pending across
+    /// an rt restart read to keep the container in the host netns).
+    #[test]
+    fn host_network_sandbox_lifecycle_and_journal() {
+        use crate::journal::{Journal, JournalLimits};
+        let spec = |pod: &PodUid| SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: true,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        };
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("hostnet");
+        let pod = PodUid::new("hn").unwrap();
+        rt.create_sandbox(&spec(&pod)).unwrap();
+        assert!(rt.journal.state().sandboxes[&pod].spec.host_network);
+        assert!(
+            rt.sandbox_statuses()
+                .iter()
+                .any(|s| s.spec == spec(&pod) && s.state == SandboxState::Ready)
+        );
+        let id = ContainerId::new("c1").unwrap();
+        rt.create_container(
+            ContainerSpec {
+                id: Some(id),
+                pod_uid: Some(pod.clone()),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            },
+            Vec::new(),
+            api::API_VERSION,
+        )
+        .unwrap();
+        rt.finish_stop_sandbox(&pod).unwrap();
+        assert!(
+            rt.sandbox_statuses()
+                .iter()
+                .any(|s| s.spec == spec(&pod) && s.state == SandboxState::NotReady)
+        );
+        rt.remove_sandbox(&pod).unwrap();
+        assert!(!rt.journal.state().sandboxes.contains_key(&pod));
+        assert!(!rt.journal.state().containers.contains_key(&id));
+        assert!(!rt.sandbox_path(&pod).unwrap().exists());
+
+        let kept = PodUid::new("hn-kept").unwrap();
+        rt.create_sandbox(&spec(&kept)).unwrap();
+        drop(rt);
+        let journal = Journal::open(&dir.join("journal"), JournalLimits::default())
+            .unwrap()
+            .0;
+        assert_eq!(journal.state().sandboxes[&kept].spec, spec(&kept));
+        drop(journal);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R1 P1-6: `shareProcessNamespace` is refused (nothing
+    /// journaled) without `--isolation full`. P1-2: a journaled-Ready
+    /// shared-PID sandbox without provably live pins / reaper is
+    /// `NotReady` (a plain sandbox stays `Ready`). P1-3: once
+    /// `SandboxStopped` is journaled, every retried stop still verifies the
+    /// reaper leaf is gone — a leaf that cannot be proven removed fails the
+    /// stop (retryable `Unavailable`) instead of short-circuiting, and the
+    /// stop succeeds once it is gone.
+    #[test]
+    fn shared_pid_readiness_stop_retry_and_isolation() {
+        let spec = |pod: &PodUid, share_pid: bool| SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        };
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("sharepid");
+        let sp = PodUid::new("sp").unwrap();
+        let (code, msg) = rt.create_sandbox(&spec(&sp, true)).unwrap_err();
+        assert_eq!(code, ErrorCode::Unsupported);
+        assert!(msg.contains("--isolation full"), "{msg}");
+        assert!(!rt.journal.state().sandboxes.contains_key(&sp));
+
+        // Full isolation, journal-only records (no launcher in unit tests).
+        rt.cfg.isolation = Isolation::Full;
+        let plain = PodUid::new("plain").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(spec(&sp, true))))
+            .unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(spec(&plain, false))))
+            .unwrap();
+        // Astra R6 P1-1: a full-isolation sandbox (neither shared-PID nor
+        // user-namespaced) whose directory is not retained is `NotReady`,
+        // and its containers are refused at start — never launched without
+        // `--sandbox` into the host network / IPC namespaces.
+        let ready_of = |rt: &Rt, p: &PodUid| {
+            rt.sandbox_statuses()
+                .iter()
+                .find(|s| &s.spec.pod_uid == p)
+                .map(|s| s.state)
+                .unwrap()
+        };
+        assert_eq!(ready_of(&rt, &plain), SandboxState::NotReady);
+        let early = ContainerId::new("early").unwrap();
+        rt.create_container(
+            ContainerSpec {
+                id: Some(early),
+                pod_uid: Some(plain.clone()),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            },
+            Vec::new(),
+            api::API_VERSION_V3,
+        )
+        .unwrap();
+        let (code, msg) = rt.start_container(early).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(msg.contains("sandbox directory"), "{msg}");
+        let plain_dir = rt.sandbox_path(&plain).unwrap();
+        std::fs::create_dir_all(&plain_dir).unwrap();
+        let fd = rustix::fs::open(
+            &plain_dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        rt.sandbox_dirs.insert(plain.clone(), fd);
+        let st = rt.sandbox_statuses();
+        let state = |p: &PodUid| {
+            st.iter()
+                .find(|s| &s.spec.pod_uid == p)
+                .map(|s| s.state)
+                .unwrap()
+        };
+        assert_eq!(
+            state(&sp),
+            SandboxState::NotReady,
+            "dead shared-PID sandbox"
+        );
+        assert_eq!(state(&plain), SandboxState::Ready);
+
+        // Astra R2 P2-1: POD precedence before the target lookup — a debug
+        // container naming a missing / exited target is accepted in the
+        // shared-PID sandbox (target dropped), refused in a private one.
+        let debug = |id: &str, pod: &PodUid| ContainerSpec {
+            id: ContainerId::new(id),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/sh".into()],
+            pid_target: ContainerId::new("exited-target"),
+            ..ContainerSpec::default()
+        };
+        rt.create_container(debug("dbg-sp", &sp), Vec::new(), api::API_VERSION_V3)
+            .unwrap();
+        let journaled = &rt.journal.state().containers[&ContainerId::new("dbg-sp").unwrap()];
+        assert_eq!(journaled.spec.pid_target, None);
+        let (code, msg) = rt
+            .create_container(debug("dbg-pl", &plain), Vec::new(), api::API_VERSION_V3)
+            .unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(msg.contains("not running"), "{msg}");
+
+        let leaf = ids::pidns_init_leaf(&rt.cfg.cgroup_parent, &sp).unwrap();
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(leaf.join("cgroup.procs"), b"").unwrap();
+        rt.append(EventKind::SandboxStopped(sp.clone())).unwrap();
+        for _ in 0..2 {
+            let (code, msg) = rt.finish_stop_sandbox(&sp).unwrap_err();
+            assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+            assert!(msg.contains("reaper"), "{msg}");
+        }
+        // Astra R2 P1-6: reopened under `--isolation none`, the journaled
+        // shared-PID sandbox's reaper leaf is still verified, never
+        // reported absent unchecked.
+        rt.cfg.isolation = Isolation::None;
+        let (code, msg) = rt.finish_stop_sandbox(&sp).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        assert!(rt.teardown_pidns_init(&sp).is_err());
+        assert_eq!(rt.teardown_pidns_init(&plain), Ok("absent"));
+        rt.cfg.isolation = Isolation::Full;
+        // Astra R2 P2-2: a recovery-time failure stays queued for the
+        // background retry until the teardown completes; entries for a
+        // sandbox that is gone (or not stopped) are dropped untouched.
+        let gone = PodUid::new("gone").unwrap();
+        rt.stop_retry_pods
+            .extend([sp.clone(), gone.clone(), plain.clone()]);
+        rt.retry_stopped_sandboxes();
+        assert_eq!(rt.stop_retry_pods.iter().collect::<Vec<_>>(), [&sp]);
+        std::fs::remove_file(leaf.join("cgroup.procs")).unwrap();
+        std::fs::remove_dir(&leaf).unwrap();
+        rt.retry_stopped_sandboxes();
+        assert!(rt.stop_retry_pods.is_empty());
+        rt.finish_stop_sandbox(&sp).unwrap();
+        assert_eq!(rt.teardown_pidns_init(&sp), Ok("absent"));
+        rt.cfg.isolation = Isolation::None;
+        assert_eq!(
+            rt.teardown_pidns_init(&sp),
+            Ok("absent"),
+            "leaf proven gone"
+        );
+        drop(rt);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R3 P1-5 / P2-1: stopped-sandbox teardown releases pins only
+    /// through the pinned run dir and reports a pin it could not remove
+    /// (`Unavailable`, retried) instead of discarding the failure; without a
+    /// pinned run dir it fails closed.
+    #[test]
+    fn stopped_sandbox_pins_released_through_pinned_run_dir() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("pinsfd");
+        let pod = PodUid::new("pp").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        })))
+        .unwrap();
+        rt.append(EventKind::SandboxStopped(pod.clone())).unwrap();
+        let sb = rt.sandbox_path(&pod).unwrap();
+        // A "pin" that cannot be removed (a non-empty directory at `net`).
+        std::fs::create_dir_all(sb.join("net").join("stuck")).unwrap();
+        std::fs::write(sb.join("uts"), b"").unwrap();
+        let (code, msg) = rt.finish_stop_sandbox(&pod).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        assert!(
+            msg.contains("pins not released") && msg.contains("net"),
+            "{msg}"
+        );
+        assert!(!sb.join("uts").exists(), "the removable pin went");
+        // Astra R4 P2-1: a live failure after `SandboxStopped` is queued for
+        // the background retry, and dequeued once the teardown completes.
+        assert!(rt.stop_retry_pods.contains(&pod));
+        std::fs::remove_dir(sb.join("net").join("stuck")).unwrap();
+        std::fs::remove_dir(sb.join("net")).unwrap();
+        rt.finish_stop_sandbox(&pod).unwrap();
+        assert!(!rt.stop_retry_pods.contains(&pod));
+        rt.remove_sandbox(&pod).unwrap();
+        assert!(!sb.exists(), "removed through the pinned run dir");
+        // No pinned run dir: fail closed.
+        rt.run_dir_fd = None;
+        assert!(rt.unpin_sandbox_pinned(&pod, false).is_err());
+        drop(rt);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R4 P1-5: `CreateSandbox` creates its directory beneath the
+    /// pinned run dir and keeps that descriptor; teardown and removal go
+    /// through it — a directory swapped in at `<run_dir>/sandboxes/<pod>`
+    /// afterwards is never unpinned or removed.
+    #[test]
+    fn sandbox_dir_anchored_to_the_descriptor_created_beneath_the_pinned_run_dir() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("sbanchor");
+        let pod = PodUid::new("sa").unwrap();
+        let spec = SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        };
+        rt.create_sandbox(&spec).unwrap();
+        assert!(rt.sandbox_dirs.contains_key(&pod));
+        let sb = rt.sandbox_path(&pod).unwrap();
+        assert!(sb.is_dir());
+        let moved = sb.with_extension("moved");
+        std::fs::rename(&sb, &moved).unwrap();
+        std::fs::create_dir(&sb).unwrap();
+        std::fs::write(sb.join("uts"), b"").unwrap();
+        // Astra R5 P1-3: container launches (`--sandbox`) and readiness checks
+        // resolve through the retained descriptor — the created directory,
+        // not whatever is now at `<run_dir>/sandboxes/<pod>`.
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // `sandbox_statuses` tests `sandbox_dirs` for exactly this `Some`.
+            assert!(rt.sandbox_dirs.contains_key(&pod));
+            let retained = rt.retained_sandbox_path(&pod).unwrap();
+            assert_eq!(
+                std::fs::metadata(&retained).unwrap().ino(),
+                std::fs::metadata(&moved).unwrap().ino()
+            );
+            assert!(!retained.join("uts").exists());
+            for (file, src) in [
+                ("supervise.rs", include_str!("supervise.rs")),
+                ("handlers.rs", include_str!("handlers.rs")),
+            ] {
+                let src = src.split("#[cfg(test)]").next().unwrap_or_default();
+                let uses = src.matches(".sandbox_path(").count();
+                let allowed = usize::from(file == "handlers.rs"); // create's log line
+                assert_eq!(uses, allowed, "{file}: pathname sandbox lookups");
+            }
+        }
+        rt.remove_sandbox(&pod).unwrap();
+        assert!(!rt.sandbox_dirs.contains_key(&pod));
+        assert_eq!(rt.retained_sandbox_path(&pod), None);
+        assert!(
+            sb.join("uts").exists(),
+            "the swapped-in directory is untouched"
+        );
+        assert!(moved.is_dir(), "the created directory is only unpinned");
+        // No pinned run dir: creation fails closed.
+        rt.run_dir_fd = None;
+        let (code, msg) = rt
+            .create_sandbox(&SandboxSpec {
+                pod_uid: PodUid::new("sb2").unwrap(),
+                ..spec
+            })
+            .unwrap_err();
+        assert_eq!(code, ErrorCode::Internal, "{msg}");
+        drop(rt);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R4 P1-2 / P1-3: a slot-less container record's still-populated
+    /// leaf is parked again by restart recovery; `RemoveContainer` refuses
+    /// (`Unavailable`) while it is pending — the record, and so the id, stay
+    /// reserved — and succeeds once the leaf is gone.
+    #[test]
+    fn parked_leaf_rebuilt_on_recovery_and_blocks_remove_container() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("parkrm");
+        let pod = PodUid::new("pr").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        })))
+        .unwrap();
+        let id = ContainerId::new("pc").unwrap();
+        rt.create_container(
+            ContainerSpec {
+                id: Some(id),
+                pod_uid: Some(pod.clone()),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            },
+            Vec::new(),
+            api::API_VERSION_V3,
+        )
+        .unwrap();
+        let leaf = ids::container_leaf(&rt.cfg.cgroup_parent, &pod, &id).unwrap();
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(leaf.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        std::fs::write(leaf.join("cgroup.kill"), "").unwrap();
+        assert!(rt.busy_leaves.is_empty(), "lost with the previous process");
+        assert_eq!(
+            rt.reclaim_slotless_leaves(&std::collections::BTreeSet::new()),
+            1
+        );
+        assert!(rt.busy_leaves.contains_key(&id) && rt.leaf_still_populated(&id));
+        assert!(rt.pod_has_running(&pod));
+        let (code, msg) = rt.remove_container(&id).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        assert!(
+            rt.journal.state().containers.contains_key(&id),
+            "id reserved"
+        );
+        // Astra R5 P1-1: nor can it be started into the parked leaf.
+        let (code, msg) = rt.start_container(id).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        // Drained: the kernel drops the leaf's files with its last process.
+        std::fs::remove_file(leaf.join("cgroup.events")).unwrap();
+        std::fs::remove_file(leaf.join("cgroup.kill")).unwrap();
+        rt.remove_container(&id).unwrap();
+        assert!(!rt.journal.state().containers.contains_key(&id));
+        assert!(!rt.busy_leaves.contains_key(&id) && !leaf.exists());
+
+        // Astra R5 P1-2: BOTH candidate leaves are cleaned up — an empty
+        // `ctr-<id>` going away never clears a still-populated pre-R2 `<id>`.
+        let id2 = ContainerId::new("pd").unwrap();
+        rt.create_container(
+            ContainerSpec {
+                id: Some(id2),
+                pod_uid: Some(pod.clone()),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            },
+            Vec::new(),
+            api::API_VERSION_V3,
+        )
+        .unwrap();
+        let cur = ids::container_leaf(&rt.cfg.cgroup_parent, &pod, &id2).unwrap();
+        let legacy = ids::legacy_container_leaf(&rt.cfg.cgroup_parent, &pod, &id2).unwrap();
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        assert_eq!(
+            rt.reclaim_slotless_leaves(&std::collections::BTreeSet::new()),
+            1
+        );
+        assert!(!cur.exists(), "the empty current leaf went");
+        assert!(!rt.busy_leaves.contains_key(&id2));
+        assert_eq!(rt.busy_leaf_alts.get(&id2), Some(&legacy));
+        assert!(rt.leaf_still_populated(&id2) && rt.pod_has_running(&pod));
+        let (code, msg) = rt.start_container(id2).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        let (code, msg) = rt.remove_container(&id2).unwrap_err();
+        assert_eq!(code, ErrorCode::Unavailable, "{msg}");
+        std::fs::remove_file(legacy.join("cgroup.events")).unwrap();
+        rt.remove_container(&id2).unwrap();
+        assert!(!rt.leaf_cleanup_parked(&id2) && !legacy.exists());
+        drop(rt);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Astra R6 P1-2: an anchor-adopted container (excluded from the
+    /// slot-less sweep) with an EMPTY `ctr-<id>` and a POPULATED pre-R2
+    /// `<id>` leaf retains both; its exit cleanup stays pending — gating
+    /// `StopContainer` and the pod's running view — until the legacy leaf is
+    /// empty too.
+    #[test]
+    fn adopted_container_drains_both_candidate_leaves() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("altadopt");
+        let pod = PodUid::new("ap").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        })))
+        .unwrap();
+        let id = ContainerId::new("ac").unwrap();
+        rt.create_container(
+            ContainerSpec {
+                id: Some(id),
+                pod_uid: Some(pod.clone()),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            },
+            Vec::new(),
+            api::API_VERSION_V3,
+        )
+        .unwrap();
+        let cur = ids::container_leaf(&rt.cfg.cgroup_parent, &pod, &id).unwrap();
+        let legacy = ids::legacy_container_leaf(&rt.cfg.cgroup_parent, &pod, &id).unwrap();
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        std::fs::write(legacy.join("cgroup.kill"), "").unwrap();
+        let (p, _pw) = rustix::pipe::pipe().unwrap();
+        let (o, _ow) = rustix::pipe::pipe().unwrap();
+        let (e, _ew) = rustix::pipe::pipe().unwrap();
+        let i = rt
+            .adopt(id, 4242, [p, o, e], None, None, false, true)
+            .unwrap();
+        let live = rt.live(&id).unwrap();
+        assert_eq!(live.leaf.as_deref(), Some(cur.as_path()));
+        assert_eq!(live.alt_leaf.as_deref(), Some(legacy.as_path()));
+        rt.mark_exit_done(i);
+        assert!(
+            rt.live(&id).unwrap().leaf_cleanup_pending,
+            "the populated legacy leaf keeps the exit cleanup pending"
+        );
+        assert!(rt.pod_has_running(&pod));
+        std::fs::write(legacy.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        rt.retry_leaf_cleanup(i);
+        assert!(!rt.live(&id).unwrap().leaf_cleanup_pending);
+        assert!(!rt.pod_has_running(&pod));
+        drop(rt);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
@@ -1071,6 +2789,10 @@ mod tests {
                     namespace: "ns".into(),
                     hostname: "h".into(),
                     share_pid: false,
+                    host_network: false,
+                    host_pid: false,
+                    host_ipc: false,
+                    user_ns: None,
                 },
                 state: SandboxState::Ready,
                 created_ns: i,
@@ -1097,5 +2819,384 @@ mod tests {
         frames.clear();
         chunk_frames::<SandboxStatus>(1, &[], &mk, &mut frames);
         assert_eq!(frames.len(), 1);
+    }
+
+    #[test]
+    fn user_ns_and_pid_target_validation_enforced() {
+        let mut sb = SandboxSpec {
+            pod_uid: PodUid::new("p1").unwrap(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: Some(crate::api::UserNsMapping {
+                host_start: 65_536,
+                length: 65_536,
+            }),
+        };
+        assert!(validate_sandbox_spec(&sb).is_ok());
+        sb.user_ns = Some(crate::api::UserNsMapping {
+            host_start: 0,
+            length: 65_536,
+        });
+        assert_eq!(
+            validate_sandbox_spec(&sb).unwrap_err().0,
+            ErrorCode::InvalidArgument
+        );
+
+        // `pid_target` requires `--isolation full` and cannot target itself.
+        let mut s = spec();
+        s.pid_target = s.id;
+        assert_eq!(
+            validate_container_spec(&s, Isolation::Full).unwrap_err().0,
+            ErrorCode::InvalidArgument
+        );
+        s.pid_target = ContainerId::new("other");
+        assert!(validate_container_spec(&s, Isolation::Full).is_ok());
+        assert_eq!(
+            validate_container_spec(&s, Isolation::None).unwrap_err().0,
+            ErrorCode::InvalidArgument
+        );
+
+        // `--isolation none` refuses user-namespaced sandboxes cleanly.
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("userns-none");
+        let sb_valid = SandboxSpec {
+            pod_uid: PodUid::new("p-userns").unwrap(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: Some(crate::api::UserNsMapping {
+                host_start: 65_536,
+                length: 65_536,
+            }),
+        };
+        assert_eq!(
+            rt.create_sandbox(&sb_valid).unwrap_err().0,
+            ErrorCode::Unsupported
+        );
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Seam test (P0 #7, upstream runc model):
+    /// * a `hostPath` outside `--volume-root` works ONLY through a passed
+    ///   `SCM_RIGHTS` fd (`source_fd: true`, API v3);
+    /// * RT rejects path-based out-of-root mounts (`host_path: false`),
+    ///   path-based `hostPath` mounts (`host_path: true, source_fd: false` —
+    ///   no exemption), fd-less `source_fd: true` requests, and bad fds;
+    /// * a `hostPath` traversed through a symlink works with upstream
+    ///   semantics (`openat2(O_PATH, RESOLVE_NO_MAGICLINKS)`);
+    /// * after an `rt` restart (journal recovered, `pending_mount_fds` empty),
+    ///   `StartContainer` fails closed rather than opening by pathname;
+    /// * `RemoveContainer` drops `pending_mount_fds` cleanly.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn host_path_requires_passed_fd_over_uds_and_rejects_path_only_or_missing_fd() {
+        use crate::api::{API_VERSION_V2, API_VERSION_V3, MountSpec};
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (mut rt, _anchor, dir) = crate::rt::testkit::rt("hp-fd-seam");
+        let vroot = dir.join("pods");
+        let outside = dir.join("outside-host");
+        let real_target = dir.join("real-target");
+        let sym_link = dir.join("sym-host");
+        let rootfs = dir.join("rootfs");
+        for d in [&vroot, &outside, &real_target, &rootfs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::os::unix::fs::symlink(&real_target, &sym_link).unwrap();
+
+        rt.cfg.isolation = Isolation::Full;
+        rt.cfg.volume_root = Some(vroot.clone());
+        let pod = PodUid::new("p-hp-seam").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        })))
+        .unwrap();
+        let sb_dir = rt.sandbox_path(&pod).unwrap();
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        let sb_fd = rustix::fs::open(
+            &sb_dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        rt.sandbox_dirs.insert(pod.clone(), sb_fd);
+
+        let open_hp = |p: &Path| {
+            rustix::fs::openat2(
+                rustix::fs::CWD,
+                p,
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+                rustix::fs::ResolveFlags::NO_MAGICLINKS,
+            )
+            .unwrap()
+        };
+        let stat_id = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        let make_spec = |id: &str, m: MountSpec| ContainerSpec {
+            id: Some(ContainerId::new(id).unwrap()),
+            pod_uid: Some(pod.clone()),
+            name: id.into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: rootfs.to_string_lossy().into_owned(),
+            mounts: vec![m],
+            ..ContainerSpec::default()
+        };
+
+        // 1. Out-of-root path-based mount (host_path: false): rejected.
+        let path_out = MountSpec {
+            source_root: outside.to_string_lossy().into_owned(),
+            container_path: "/mnt".into(),
+            root_identity: Some(stat_id(&outside)),
+            host_path: false,
+            source_fd: false,
+            ..MountSpec::default()
+        };
+        assert_eq!(
+            rt.create_container(make_spec("c-out", path_out), Vec::new(), API_VERSION_V3)
+                .unwrap_err()
+                .0,
+            ErrorCode::InvalidArgument
+        );
+
+        // 2. Path-based hostPath without passed fd (host_path: true, source_fd: false):
+        //    REJECTED, not exempted — even when `RtConfig::parse` accepted the
+        //    deprecated `--allow-host-path <outside>` rolling-upgrade flag!
+        let parsed_legacy = crate::rt::RtConfig::parse(
+            [
+                "--anchor",
+                "a",
+                "--run-dir",
+                "/run/rk",
+                "--volume-root",
+                &vroot.to_string_lossy(),
+                "--allow-host-path",
+                &outside.to_string_lossy(),
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(parsed_legacy.volume_root.as_deref(), Some(vroot.as_path()));
+        let path_hp = MountSpec {
+            source_root: outside.to_string_lossy().into_owned(),
+            container_path: "/mnt".into(),
+            root_identity: Some(stat_id(&outside)),
+            host_path: true,
+            source_fd: false,
+            ..MountSpec::default()
+        };
+        let (code, msg) = rt
+            .create_container(make_spec("c-hp-nofd", path_hp), Vec::new(), API_VERSION_V3)
+            .unwrap_err();
+        assert_eq!(code, ErrorCode::InvalidArgument);
+        assert!(msg.contains("passed source fd"), "{msg}");
+
+        // 3. source_fd: true with 0 fds attached: REJECTED.
+        let fd_hp = MountSpec {
+            source_root: outside.to_string_lossy().into_owned(),
+            container_path: "/mnt".into(),
+            root_identity: Some(stat_id(&outside)),
+            host_path: true,
+            source_fd: true,
+            ..MountSpec::default()
+        };
+        assert_eq!(
+            rt.create_container(
+                make_spec("c-fd-missing", fd_hp.clone()),
+                Vec::new(),
+                API_VERSION_V3
+            )
+            .unwrap_err()
+            .0,
+            ErrorCode::InvalidArgument
+        );
+
+        // 4. source_fd: true on pre-v3 connection: REJECTED.
+        assert_eq!(
+            rt.create_container(
+                make_spec("c-fd-v2", fd_hp.clone()),
+                vec![open_hp(&outside)],
+                API_VERSION_V2
+            )
+            .unwrap_err()
+            .0,
+            ErrorCode::InvalidArgument
+        );
+
+        // 5. source_fd: true with wrong inode fd: REJECTED.
+        assert_eq!(
+            rt.create_container(
+                make_spec("c-fd-wrong", fd_hp.clone()),
+                vec![open_hp(&real_target)],
+                API_VERSION_V3
+            )
+            .unwrap_err()
+            .0,
+            ErrorCode::InvalidArgument
+        );
+
+        // 6. source_fd: true with valid pinned O_PATH fd (outside --volume-root): ACCEPTED.
+        let ok_id = ContainerId::new("c-fd-ok").unwrap();
+        rt.create_container(
+            make_spec("c-fd-ok", fd_hp),
+            vec![open_hp(&outside)],
+            API_VERSION_V3,
+        )
+        .unwrap();
+        assert!(rt.pending_mount_fds.contains_key(&ok_id));
+
+        // 7. hostPath through a symlink resolved by kubelet: ACCEPTED, identity = target inode.
+        let sym_id = ContainerId::new("c-fd-sym").unwrap();
+        let sym_fd = open_hp(&sym_link);
+        let sym_st = rustix::fs::fstat(sym_fd.as_fd()).unwrap();
+        assert_eq!((sym_st.st_dev, sym_st.st_ino), stat_id(&real_target));
+        let sym_m = MountSpec {
+            source_root: sym_link.to_string_lossy().into_owned(),
+            container_path: "/mnt-sym".into(),
+            root_identity: Some((sym_st.st_dev, sym_st.st_ino)),
+            host_path: true,
+            source_fd: true,
+            ..MountSpec::default()
+        };
+        rt.create_container(make_spec("c-fd-sym", sym_m), vec![sym_fd], API_VERSION_V3)
+            .unwrap();
+        assert!(rt.pending_mount_fds.contains_key(&sym_id));
+
+        // 8. Simulate rt restart losing pending_mount_fds: StartContainer fails closed.
+        rt.pending_mount_fds.remove(&ok_id);
+        let (code, msg) = rt.start_container(ok_id).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition);
+        assert!(msg.contains("recreate container"), "{msg}");
+
+        // 9. RemoveContainer drops pending_mount_fds cleanly.
+        rt.remove_container(&sym_id).unwrap();
+        assert!(!rt.pending_mount_fds.contains_key(&sym_id));
+
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// Pod-delete teardown regression: every pinned `hostPath` source fd
+    /// handed to `rt` over `SCM_RIGHTS` (`pending_mount_fds`) is closed before
+    /// sandbox / pod teardown (`finish_stop_sandbox` and `remove_sandbox`),
+    /// leaving zero `/proc/self/fd` references to the `hostPath` mount.
+    #[test]
+    fn pod_delete_closes_all_pinned_host_path_fds_before_teardown() {
+        use crate::api::{API_VERSION_V3, MountSpec};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("hp-pod-del-fd");
+        let vroot = dir.join("pods");
+        let host_vol = dir.join("host-vol");
+        let rootfs = dir.join("rootfs");
+        for d in [&vroot, &host_vol, &rootfs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let canon_vol = std::fs::canonicalize(&host_vol).unwrap();
+        let meta = std::fs::metadata(&canon_vol).unwrap();
+        let vol_id = (meta.dev(), meta.ino());
+        let open_hp = || {
+            rustix::fs::openat2(
+                rustix::fs::CWD,
+                &canon_vol,
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+                rustix::fs::ResolveFlags::NO_MAGICLINKS,
+            )
+            .unwrap()
+        };
+        let count_open_to_vol = || -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    std::fs::read_link(e.path()).ok().as_deref() == Some(canon_vol.as_path())
+                })
+                .count()
+        };
+        let mk_spec = |pod: &PodUid, cid: &str| ContainerSpec {
+            id: Some(ContainerId::new(cid).unwrap()),
+            pod_uid: Some(pod.clone()),
+            name: cid.into(),
+            argv: vec!["/bin/true".into()],
+            rootfs: rootfs.to_string_lossy().into_owned(),
+            mounts: vec![MountSpec {
+                source_root: canon_vol.to_string_lossy().into_owned(),
+                container_path: "/host".into(),
+                root_identity: Some(vol_id),
+                host_path: true,
+                source_fd: true,
+                ..MountSpec::default()
+            }],
+            ..ContainerSpec::default()
+        };
+
+        let add_sb = |rt: &mut crate::rt::Rt, pod: &PodUid| {
+            rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+                pod_uid: pod.clone(),
+                name: "n".into(),
+                namespace: "ns".into(),
+                hostname: "h".into(),
+                share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: None,
+            })))
+            .unwrap();
+        };
+
+        rt.cfg.isolation = Isolation::Full;
+        rt.cfg.volume_root = Some(vroot);
+        assert_eq!(count_open_to_vol(), 0, "baseline: no open fd to host_vol");
+
+        // 1. StopSandbox (`finish_stop_sandbox`) closes pending hostPath fds
+        //    before unpinning / teardown, even for never-started containers.
+        let pod1 = PodUid::new("p-del-stop").unwrap();
+        add_sb(&mut rt, &pod1);
+        rt.create_container(mk_spec(&pod1, "c-stop-1"), vec![open_hp()], API_VERSION_V3)
+            .unwrap();
+        assert_eq!(rt.pending_mount_fds.len(), 1);
+        assert_eq!(count_open_to_vol(), 1, "rt holds pinned hostPath fd");
+        rt.finish_stop_sandbox(&pod1).unwrap();
+        assert!(rt.pending_mount_fds.is_empty(), "closed on stop_sandbox");
+        assert_eq!(count_open_to_vol(), 0, "no pinned fd remains after stop");
+        rt.remove_sandbox(&pod1).unwrap();
+
+        // 2. Direct pod delete (`remove_sandbox`) closes pending hostPath fds
+        //    for every container in the pod and completes teardown cleanly.
+        let pod2 = PodUid::new("p-del-rm").unwrap();
+        add_sb(&mut rt, &pod2);
+        rt.create_container(mk_spec(&pod2, "c-rm-1"), vec![open_hp()], API_VERSION_V3)
+            .unwrap();
+        rt.create_container(mk_spec(&pod2, "c-rm-2"), vec![open_hp()], API_VERSION_V3)
+            .unwrap();
+        assert_eq!(count_open_to_vol(), 2, "two pinned hostPath fds open");
+        rt.remove_sandbox(&pod2).unwrap();
+        assert!(rt.pending_mount_fds.is_empty(), "all pending fds cleared");
+        assert_eq!(count_open_to_vol(), 0, "zero pinned fds after pod delete");
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

@@ -1,5 +1,7 @@
 //! Error type shared by every `rk-mount` operation.
 
+#![forbid(unsafe_code)]
+
 use core::fmt;
 
 pub use rustix::io::Errno;

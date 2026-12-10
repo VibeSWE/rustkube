@@ -75,15 +75,18 @@ OPENAPI_V3_PB_SERVED = "application/com.github.proto-openapi.spec.v3.v1.0+protob
 WIDE_HEADERS = ["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND", "VERBS", "CATEGORIES"]
 DEFAULT_STARTUP_TIMEOUT_S = 30.0
 
-# All 14 served group-versions (core `v1` + 13 named groups).
+# The 17 served group-versions that K3s v1.37.3 also serves (core `v1` + 16 named).
 SERVED_API_VERSIONS: tuple[str, ...] = (
+    "admissionregistration.k8s.io/v1",
     "apps/v1",
     "autoscaling/v1",
+    "autoscaling/v2",
     "batch/v1",
     "certificates.k8s.io/v1",
     "coordination.k8s.io/v1",
     "discovery.k8s.io/v1",
     "events.k8s.io/v1",
+    "flowcontrol.apiserver.k8s.io/v1",
     "networking.k8s.io/v1",
     "node.k8s.io/v1",
     "policy/v1",
@@ -93,6 +96,37 @@ SERVED_API_VERSIONS: tuple[str, ...] = (
     "v1",
 )
 SERVED_API_VERSIONS_SET: frozenset[str] = frozenset(SERVED_API_VERSIONS)
+
+# Group-versions RustKube serves by default that a default K3s v1.37.3 does NOT
+# (b843c6a9 serves storagemigration.k8s.io/v1 StorageVersionMigration). There is
+# no K3s golden for them: their discovery shape is pinned here from upstream
+# v1.37.3 (cluster-scoped, no shortNames or categories) and appended after the
+# projected K3s goldens.
+RUSTKUBE_ONLY_RESOURCE_LISTS: dict[str, dict] = {
+    "storagemigration.k8s.io/v1": {
+        "kind": "APIResourceList",
+        "apiVersion": "v1",
+        "groupVersion": "storagemigration.k8s.io/v1",
+        "resources": [
+            {
+                "name": "storageversionmigrations",
+                "singularName": "storageversionmigration",
+                "namespaced": False,
+                "kind": "StorageVersionMigration",
+                "verbs": ["create", "delete", "deletecollection", "get", "list", "patch", "update", "watch"],
+            },
+            {
+                "name": "storageversionmigrations/status",
+                "singularName": "",
+                "namespaced": False,
+                "kind": "StorageVersionMigration",
+                "verbs": ["get", "patch", "update"],
+            },
+        ],
+    },
+}
+RUSTKUBE_ONLY_API_VERSIONS: frozenset[str] = frozenset(RUSTKUBE_ONLY_RESOURCE_LISTS)
+ALL_SERVED_API_VERSIONS: frozenset[str] = SERVED_API_VERSIONS_SET | RUSTKUBE_ONLY_API_VERSIONS
 GOLDEN_EXTRA_GROUPS: frozenset[str] = SERVED_API_VERSIONS_SET - frozenset({"v1", "apps/v1"})
 SERVED_NAMED_GROUPS: frozenset[str] = frozenset(
     gv.split("/", 1)[0] for gv in SERVED_API_VERSIONS if "/" in gv
@@ -104,18 +138,13 @@ UNSERVED_CORE_RESOURCES: frozenset[str] = frozenset({"bindings", "componentstatu
 # Resources of a served named group-version that upstream v1.37.3 serves and
 # RustKube does not yet (owning build-graph node not `done`): projected out of
 # the frozen golden together with their subresources.
-# `batch/v1` `cronjobs` and `certificates.k8s.io/v1` `clustertrustbundles` /
-# `podcertificaterequests`: owned by `rk-controllers-rest` (todo).
-UNSERVED_GROUP_RESOURCES: dict[str, frozenset[str]] = {
-    "batch/v1": frozenset({"cronjobs"}),
-    "certificates.k8s.io/v1": frozenset({"clustertrustbundles", "podcertificaterequests"}),
-}
+# (None since `cronjobs` is served.)
+UNSERVED_GROUP_RESOURCES: dict[str, frozenset[str]] = {}
 
 # Explicit group-version projections where K3s v1.37.3 prefers a newer version
 # while also serving the Phase-1 version: group -> (k3s_preferred_gv, phase1_gv).
-VERSION_PROJECTIONS: dict[str, tuple[str, str]] = {
-    "autoscaling": ("autoscaling/v2", "autoscaling/v1"),
-}
+# (None since `autoscaling/v2` is served.)
+VERSION_PROJECTIONS: dict[str, tuple[str, str]] = {}
 
 WideRow = tuple[str, str, str, str, str, str, str]
 
@@ -306,7 +335,7 @@ def project_k3s_api_versions(golden: dict[str, dict]) -> list[str]:
     k3s_versions = [ln.strip() for ln in golden["api-versions"]["stdout"].splitlines() if ln.strip()]
     missing = sorted(SERVED_API_VERSIONS_SET - set(k3s_versions))
     expect(not missing, f"Phase-1 served group-versions missing from K3s api-versions golden: {missing}")
-    return [gv for gv in k3s_versions if gv in SERVED_API_VERSIONS_SET]
+    return sorted([gv for gv in k3s_versions if gv in SERVED_API_VERSIONS_SET] + list(RUSTKUBE_ONLY_API_VERSIONS))
 
 
 def project_k3s_raw_apis(golden: dict[str, dict]) -> dict:
@@ -345,6 +374,10 @@ def project_k3s_raw_apis(golden: dict[str, dict]) -> dict:
             )
             projected_groups.append(grp)
     expect(seen == SERVED_NAMED_GROUPS, f"missing served named groups in K3s raw-apis: {SERVED_NAMED_GROUPS - seen}")
+    for gv in sorted(RUSTKUBE_ONLY_API_VERSIONS):
+        group, version = gv.split("/", 1)
+        ver = {"groupVersion": gv, "version": version}
+        projected_groups.append({"name": group, "versions": [ver], "preferredVersion": ver})
     return {
         "kind": doc["kind"],
         "apiVersion": doc["apiVersion"],
@@ -499,6 +532,22 @@ def build_expected_api_resources(golden: dict[str, dict]) -> list[WideRow]:
     combined: list[WideRow] = list(core_rows) + list(apps_rows)
     for gv in sorted(frozen_gvs):
         combined.extend(_rows_from_api_resource_list(frozen_gvs[gv]))
+    for gv in sorted(RUSTKUBE_ONLY_RESOURCE_LISTS):
+        combined.extend(_rows_from_api_resource_list(RUSTKUBE_ONLY_RESOURCE_LISTS[gv]))
+    # `kubectl api-resources` lists each (group, resource) once, at the group's
+    # preferred version (client-go ServerPreferredResources): e.g. HPA appears
+    # only as autoscaling/v2 although autoscaling/v1 is served too.
+    preferred = {
+        grp["name"]: grp["preferredVersion"]["groupVersion"] for grp in project_k3s_raw_apis(golden)["groups"]
+    }
+    seen_res: set[tuple[str, str]] = set()
+    deduped: list[WideRow] = []
+    for row in sorted(combined, key=lambda r: r[2] != preferred.get(r[2].split("/", 1)[0] if "/" in r[2] else "", r[2])):
+        key = (row[2].split("/", 1)[0] if "/" in row[2] else "", row[0])
+        if key not in seen_res:
+            seen_res.add(key)
+            deduped.append(row)
+    combined = deduped
     combined.sort(key=lambda r: ("" if "/" not in r[2] else r[2].split("/", 1)[0], r[0]))
     return combined
 
@@ -622,9 +671,10 @@ class Runner:
             f"  order_equal={rows == expected_rows}",
         )
         got_gvs = {row[2] for row in rows}
+        want_gvs = {row[2] for row in expected_rows}
         expect(
-            got_gvs == SERVED_API_VERSIONS_SET,
-            f"served APIVERSION column mismatch: got {sorted(got_gvs)} want {sorted(SERVED_API_VERSIONS_SET)}",
+            got_gvs == want_gvs and want_gvs <= ALL_SERVED_API_VERSIONS,
+            f"served APIVERSION column mismatch: got {sorted(got_gvs)} want {sorted(want_gvs)}",
         )
 
         # Row-for-row exact comparison against K3s v1.37.3 golden for served core/v1 resources.
@@ -916,7 +966,7 @@ class Runner:
 
         # Verify all 12 remaining served `/apis/{group}/{version}` `APIResourceList`
         # endpoints (including subresources) against the frozen K3s v1.37.3 fixture.
-        for gv, exp_doc in sorted(load_frozen_k3s_resource_lists().items()):
+        for gv, exp_doc in sorted({**load_frozen_k3s_resource_lists(), **RUSTKUBE_ONLY_RESOURCE_LISTS}.items()):
             r_gv = self.run_kubectl("get", "--raw", f"/apis/{gv}")
             expect(r_gv.returncode == 0, f"raw /apis/{gv} failed: {r_gv.stderr}")
             got_doc = json.loads(r_gv.stdout)

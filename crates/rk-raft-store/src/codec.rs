@@ -55,6 +55,8 @@ pub enum CodecError {
     BadVersion(u16),
     /// Unknown entry / op tag.
     BadTag(u8),
+    /// Unknown (CRC-valid) checkpoint header flags.
+    BadFlags(u16),
     /// CRC32C mismatch.
     BadCrc,
     /// Bytes left over after the last field.
@@ -72,6 +74,7 @@ impl fmt::Display for CodecError {
             Self::BadMagic => f.write_str("bad magic"),
             Self::BadVersion(v) => write!(f, "unsupported version {v}"),
             Self::BadTag(t) => write!(f, "unknown tag {t}"),
+            Self::BadFlags(v) => write!(f, "unknown flags {v:#06x}"),
             Self::BadCrc => f.write_str("crc32c mismatch"),
             Self::TrailingBytes => f.write_str("trailing bytes"),
             Self::Invalid(why) => write!(f, "invalid: {why}"),
@@ -81,6 +84,20 @@ impl fmt::Display for CodecError {
 }
 
 impl std::error::Error for CodecError {}
+
+impl CodecError {
+    /// `true` for the errors only a **CRC-valid** record of another on-disk format revision
+    /// produces (an unknown version, entry tag or header flag): written by a newer binary,
+    /// never bit rot (which fails the CRC first). Recovery refuses these with
+    /// [`crate::ErrorKind::UnsupportedFormat`] instead of skipping or truncating them.
+    #[must_use]
+    pub const fn is_unsupported_format(self) -> bool {
+        matches!(
+            self,
+            Self::BadVersion(_) | Self::BadTag(_) | Self::BadFlags(_)
+        )
+    }
+}
 
 /// A put as recorded in the log: the **exact** post-image the leader computed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +260,14 @@ impl LogEntry {
         ENTRY_HEADER_LEN + body + CRC_LEN
     }
 
+    /// Encodes into a fresh buffer sized exactly to [`Self::encoded_len`]: one
+    /// allocation, no growth copies.
+    pub(crate) fn encode_to_vec(&self) -> Result<Vec<u8>, CodecError> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        self.encode_into(&mut out)?;
+        Ok(out)
+    }
+
     /// Decodes and fully validates one entry. Never panics; values are copied out of
     /// `buf` (detached from the WAL read window).
     pub fn decode(buf: &[u8]) -> Result<Self, CodecError> {
@@ -276,6 +301,43 @@ impl LogEntry {
         r.finish()?;
         Ok(LogEntry { term, index, kind })
     }
+
+    /// Verifies `buf` exactly like [`Self::decode`] but returns only its `(term, index)`
+    /// header, copying no key or value bytes: the HA log keeps entries encoded
+    /// ([`crate::ha::log::HaEntry`]) and only ever needs the header while framing them.
+    pub fn header(buf: &[u8]) -> Result<(u64, u64), CodecError> {
+        let mut r = Reader::checked(buf)?;
+        if r.take(2)? != ENTRY_MAGIC {
+            return Err(CodecError::BadMagic);
+        }
+        let version = r.u8()?;
+        if version != ENTRY_VERSION {
+            return Err(CodecError::BadVersion(u16::from(version)));
+        }
+        let tag = r.u8()?;
+        let term = r.u64()?;
+        let index = r.u64()?;
+        if term == 0 || index == 0 {
+            return Err(CodecError::Invalid("term and index start at 1"));
+        }
+        match tag {
+            TAG_NOOP => {}
+            TAG_PUT => {
+                skip_put(&mut r)?;
+            }
+            TAG_DELETE => {
+                r.skip_bytes()?;
+                r.u64()?;
+            }
+            TAG_COMPACT => {
+                r.u64()?;
+            }
+            TAG_BATCH => skip_batch(&mut r)?,
+            t => return Err(CodecError::BadTag(t)),
+        }
+        r.finish()?;
+        Ok((term, index))
+    }
 }
 
 fn read_batch(r: &mut Reader<'_>) -> Result<EntryKind, CodecError> {
@@ -301,6 +363,47 @@ fn read_batch(r: &mut Reader<'_>) -> Result<EntryKind, CodecError> {
         });
     }
     Ok(EntryKind::Batch { rev, ops })
+}
+
+/// [`read_put`]'s exact validation without materializing key / value; returns `mod_rev`.
+fn skip_put(r: &mut Reader<'_>) -> Result<Revision, CodecError> {
+    r.skip_bytes()?;
+    r.skip_bytes()?;
+    let create_rev = Revision(r.u64()?);
+    let mod_rev = Revision(r.u64()?);
+    let version = r.u64()?;
+    let flag = r.u8()?;
+    let ttl = r.u32()?;
+    if !(flag == 1 || (flag == 0 && ttl == 0)) {
+        return Err(CodecError::Invalid("lease flag"));
+    }
+    if create_rev.get() == 0 || create_rev > mod_rev || version == 0 {
+        return Err(CodecError::Invalid("put revisions"));
+    }
+    Ok(mod_rev)
+}
+
+/// [`read_batch`]'s exact validation without materializing the ops.
+fn skip_batch(r: &mut Reader<'_>) -> Result<(), CodecError> {
+    let rev = Revision(r.u64()?);
+    let n = usize::try_from(r.u32()?)
+        .ok()
+        .ok_or(CodecError::Truncated)?;
+    if n == 0 {
+        return Err(CodecError::Invalid("empty batch"));
+    }
+    for _ in 0..n {
+        match r.u8()? {
+            OP_PUT => {
+                if skip_put(r)? != rev {
+                    return Err(CodecError::Invalid("batch put outside batch revision"));
+                }
+            }
+            OP_DELETE => r.skip_bytes()?,
+            t => return Err(CodecError::BadTag(t)),
+        }
+    }
+    Ok(())
 }
 
 fn put_len(p: &PutEntry) -> usize {
@@ -361,6 +464,24 @@ pub(crate) struct Reader<'a> {
     buf: &'a [u8],
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Payload bytes copied by [`Reader::bytes`] on this thread: evidence that
+    /// [`LogEntry::header`] copies none where [`LogEntry::decode`] copies key + value.
+    static COPIED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn copied_add(n: usize) {
+    COPIED.with(|c| c.set(c.get() + n));
+}
+
+/// Bytes copied since the last call, resetting the counter.
+#[cfg(test)]
+fn copied_take() -> usize {
+    COPIED.with(core::cell::Cell::take)
+}
+
 impl<'a> Reader<'a> {
     /// Verifies the trailing CRC32C of `buf` and returns a reader over the covered bytes.
     pub(crate) fn checked(buf: &'a [u8]) -> Result<Self, CodecError> {
@@ -384,6 +505,13 @@ impl<'a> Reader<'a> {
         let (head, tail) = self.buf.split_at_checked(n).ok_or(CodecError::Truncated)?;
         self.buf = tail;
         Ok(head)
+    }
+
+    /// Skips a length-prefixed field without copying it.
+    pub(crate) fn skip_bytes(&mut self) -> Result<(), CodecError> {
+        let n = usize::try_from(self.u32()?).map_err(|_too_long| CodecError::TooLarge)?;
+        self.take(n)?;
+        Ok(())
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], CodecError> {
@@ -411,7 +539,10 @@ impl<'a> Reader<'a> {
         let n = usize::try_from(self.u32()?)
             .ok()
             .ok_or(CodecError::Truncated)?;
-        Ok(Bytes::copy_from_slice(self.take(n)?))
+        let out = Bytes::copy_from_slice(self.take(n)?);
+        #[cfg(test)]
+        copied_add(out.len());
+        Ok(out)
     }
 
     pub(crate) fn finish(&self) -> Result<(), CodecError> {
@@ -543,6 +674,82 @@ mod tests {
             prop_assert!(LogEntry::decode(&flipped).is_err());
             prop_assert!(LogEntry::decode(&buf[..i]).is_err());
         }
+
+        /// The non-allocating header verifier accepts exactly what the full decoder does.
+        #[test]
+        fn header_agrees_with_decode(raw in prop::collection::vec(any::<u8>(), 0..512)) {
+            let h = LogEntry::header(&raw).ok();
+            let d = LogEntry::decode(&raw).ok().map(|e| (e.term, e.index));
+            prop_assert_eq!(h, d);
+        }
+
+        /// Same agreement on malformed bodies that still carry a valid CRC (random
+        /// bytes almost never pass the CRC, so the test above mostly compares `BadCrc`):
+        /// overwrite one byte, truncate or extend the body, reseal, and require the
+        /// same verdict and the same error text.
+        #[test]
+        fn header_agrees_with_decode_on_resealed_mutations(
+            e in entry_strategy(),
+            at in any::<prop::sample::Index>(),
+            byte in any::<u8>(),
+            cut in any::<prop::sample::Index>(),
+            extra in prop::collection::vec(any::<u8>(), 0..4),
+        ) {
+            let mut buf = Vec::new();
+            e.encode_into(&mut buf).unwrap();
+            let mut body = buf[..buf.len() - CRC_LEN].to_vec();
+            let i = at.index(body.len());
+            body[i] = byte;
+            body.truncate(cut.index(body.len() + 1).max(i));
+            body.extend_from_slice(&extra);
+            let crc = crc32c(&body);
+            body.extend_from_slice(&crc.to_le_bytes());
+            let h = LogEntry::header(&body).map_err(|err| err.to_string());
+            let d = LogEntry::decode(&body)
+                .map(|e| (e.term, e.index))
+                .map_err(|err| err.to_string());
+            prop_assert_eq!(h, d);
+        }
+
+        #[test]
+        fn header_round_trips(e in entry_strategy()) {
+            let mut buf = Vec::new();
+            e.encode_into(&mut buf).unwrap();
+            prop_assert_eq!(LogEntry::header(&buf).unwrap(), (e.term, e.index));
+        }
+
+        #[test]
+        fn encode_to_vec_is_exactly_sized(e in entry_strategy()) {
+            let v = e.encode_to_vec().unwrap();
+            prop_assert_eq!(v.capacity(), v.len());
+            prop_assert_eq!(v.len(), e.encoded_len());
+        }
+    }
+
+    /// Deterministic metric: `header` copies no payload bytes, `decode` copies the key
+    /// and the value out of the buffer.
+    #[test]
+    fn header_copies_no_payload_but_decode_does() {
+        let value = Bytes::from(vec![0xA5u8; 4096]);
+        let e = LogEntry {
+            term: 2,
+            index: 7,
+            kind: EntryKind::Put(PutEntry {
+                key: Bytes::from_static(b"/some/key"),
+                value: value.clone(),
+                create_rev: Revision(1),
+                mod_rev: Revision(2),
+                version: 1,
+                lease_ttl_secs: Some(3),
+            }),
+        };
+        let mut buf = Vec::new();
+        e.encode_into(&mut buf).unwrap();
+        let _ = copied_take();
+        assert_eq!(LogEntry::header(&buf).unwrap(), (2, 7));
+        assert_eq!(copied_take(), 0);
+        assert!(LogEntry::decode(&buf).is_ok());
+        assert_eq!(copied_take(), b"/some/key".len() + value.len());
     }
 
     #[test]
@@ -561,6 +768,40 @@ mod tests {
         );
         assert_eq!(buf.len(), ENTRY_HEADER_LEN + CRC_LEN);
         assert_eq!(LogEntry::decode(&buf).unwrap(), e);
+    }
+
+    /// Format contract: a CRC-valid entry of another version or with an unknown tag was
+    /// written by another binary (`is_unsupported_format`, refused at replay); bit rot never
+    /// gets past the CRC.
+    #[test]
+    fn crc_valid_foreign_version_or_tag_is_unsupported_format_not_rot() {
+        let e = LogEntry {
+            term: 1,
+            index: 1,
+            kind: EntryKind::Noop,
+        };
+        let mut buf = Vec::new();
+        e.encode_into(&mut buf).unwrap();
+        let reseal = |b: &mut Vec<u8>| {
+            let body = b.len() - CRC_LEN;
+            let crc = crc32c(&b[..body]);
+            b[body..].copy_from_slice(&crc.to_le_bytes());
+        };
+        let mut v2 = buf.clone();
+        v2[2] = ENTRY_VERSION + 1;
+        reseal(&mut v2);
+        let err = LogEntry::decode(&v2).unwrap_err();
+        assert_eq!(err, CodecError::BadVersion(u16::from(ENTRY_VERSION + 1)));
+        assert!(err.is_unsupported_format());
+        let mut tag = buf.clone();
+        tag[3] = 0xEE;
+        reseal(&mut tag);
+        assert!(LogEntry::decode(&tag).unwrap_err().is_unsupported_format());
+        let mut rot = buf;
+        rot[2] ^= 0x10;
+        let err = LogEntry::decode(&rot).unwrap_err();
+        assert_eq!(err, CodecError::BadCrc);
+        assert!(!err.is_unsupported_format());
     }
 
     #[test]

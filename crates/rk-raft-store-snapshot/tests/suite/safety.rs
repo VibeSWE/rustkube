@@ -196,7 +196,7 @@ fn forced_restore_is_refused_while_the_target_store_runs() {
     );
     assert!(backup.join(WAL_SUBDIR).is_dir());
     assert!(live.join(MANIFEST_FILE).is_file());
-    // The restored dir ships an empty, private `rk-wal/` (Astra 6.2 R2 P1-3).
+    // The restored dir ships an empty, private `store/wal/` (Astra 6.2 R2 P1-3).
     assert_eq!(fs::read_dir(live.join(WAL_SUBDIR)).unwrap().count(), 0);
     let (old, _) = open(&backup);
     assert_eq!(dump(&old), expected_old, "previous contents intact");
@@ -224,9 +224,13 @@ fn concurrent_saves_without_force_never_clobber_each_other() {
                 let (dest, barrier, snap) = (dest.clone(), Arc::clone(&barrier), snap.clone());
                 thread::spawn(move || {
                     barrier.wait();
+                    let cap = rk_raft_store::StoreCapture {
+                        snapshot: snap,
+                        compacted_rev: Revision(0),
+                        ttls: None,
+                    };
                     save_mvcc_snapshot(
-                        &snap,
-                        Revision(0),
+                        &cap,
                         &dest,
                         &SaveOptions {
                             created_unix_secs: Some(1000 + i),
@@ -673,7 +677,8 @@ fn ttl_is_unsupported_only_once_integrity_verified() {
     let mut buf = Vec::new();
     let mut w =
         SnapshotWriter::begin(&mut buf, &header_for(&es, head, Inventory::default())).unwrap();
-    w.push(&es[0], Some(30)).unwrap();
+    // Zero TTL (flag=1, ttl=0) is unsupported; must still report Corrupt first if damaged.
+    w.push(&es[0], Some(0)).unwrap();
     w.push(&es[1], None).unwrap();
     w.push(&es[2], None).unwrap();
     w.finish().unwrap();
@@ -747,4 +752,180 @@ fn cold_save_records_one_log_entrys_term_and_index() {
     assert_eq!(report.last_replayed_index, rep.header.source_applied_index);
     assert_eq!(report.term, rep.header.source_term + 1);
     s.shutdown();
+}
+
+// ------------------------------------------------------------------ F-031
+
+/// A populated, checkpointed single-node `store/` data dir under `root/src` and its
+/// expected entries.
+fn f031_source(root: &Path) -> (PathBuf, Vec<KvEntry>) {
+    let src = root.join("src");
+    let (store, _) = open(&src);
+    populate(&store);
+    block_on(store.checkpoint()).unwrap();
+    let expected = dump(&store).2;
+    store.shutdown();
+    (src, expected)
+}
+
+fn assert_same_entries(out: &Path, expected: &[KvEntry], label: &str) {
+    let loaded = load_verified(out).unwrap();
+    let got: Vec<_> = loaded.entries.iter().map(|e| (&e.key, &e.value)).collect();
+    let want: Vec<_> = expected.iter().map(|e| (&e.key, &e.value)).collect();
+    assert_eq!(got, want, "{label}");
+}
+
+/// Both save modes on `dir` are refused (`needle` in the error) and write nothing.
+fn assert_both_refused(dir: &Path, out: &Path, needle: &str) {
+    let e = save_data_dir(dir, out, &dopts(), &SaveOptions::default()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    assert!(e.detail().contains(needle), "{e}");
+    assert!(!out.exists());
+    let e = save_checkpoint_only(dir, out, 1 << 30, &SaveOptions::default()).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+    assert!(e.detail().contains(needle), "{e}");
+    assert!(!out.exists());
+}
+
+/// The shipped `rk-etcd-shim` binary's `{rk-wal,rk-checkpoints}` layout is still saved,
+/// cold and `--from-checkpoint`, with the same contents, and never gains a `store/`.
+#[test]
+fn f031_shim_layout_is_saved_cold_and_from_checkpoint() {
+    use rk_raft_store_snapshot::{LEGACY_CHECKPOINT_SUBDIR, LEGACY_WAL_SUBDIR, STORE_SUBDIR};
+    let root = test_dir("f031-shim");
+    let shim = root.join("shim");
+    fs::create_dir_all(&shim).unwrap();
+    let (store, _) = rk_raft_store::RaftStore::open_linux(
+        rk_wal::LinuxStoreConfig {
+            dir: shim.join(LEGACY_WAL_SUBDIR),
+            ..crate::common::wal_cfg()
+        },
+        shim.join(LEGACY_CHECKPOINT_SUBDIR),
+        rk_raft_store::RaftConfig::default(),
+    )
+    .unwrap();
+    populate(&store);
+    block_on(store.checkpoint()).unwrap();
+    let expected = dump(&store).2;
+    store.shutdown();
+    drop(store);
+    let cold = root.join("shim-cold.rksnap");
+    save_data_dir(&shim, &cold, &dopts(), &SaveOptions::default()).unwrap();
+    assert_same_entries(&cold, &expected, "shim cold save");
+    let ck = root.join("shim-ck.rksnap");
+    save_checkpoint_only(&shim, &ck, 1 << 30, &SaveOptions::default()).unwrap();
+    assert_same_entries(&ck, &expected, "shim checkpoint save");
+    assert!(
+        !shim.join(STORE_SUBDIR).exists(),
+        "save never creates `store/`"
+    );
+}
+
+/// No layout, ambiguous layouts (`store/` + shim `rk-wal`, `store/` + `ha/`) and
+/// symlinked components (`O_NOFOLLOW`, component-wise) are refused by both save modes,
+/// writing nothing.
+#[test]
+fn f031_missing_ambiguous_and_symlinked_layouts_are_refused() {
+    use rk_raft_store_snapshot::{HA_SUBDIR, LEGACY_WAL_SUBDIR, STORE_SUBDIR};
+    use std::os::unix::fs::symlink;
+    let root = test_dir("f031-refused");
+    let (src, _) = f031_source(&root);
+    let out = root.join("refused.rksnap");
+
+    let empty = root.join("no-layout");
+    fs::create_dir_all(empty.join("unrelated")).unwrap();
+    assert_both_refused(&empty, &out, "not an rk-raft-store data dir");
+
+    let ambig_legacy = root.join("ambig-legacy");
+    fs::create_dir_all(ambig_legacy.join(WAL_SUBDIR)).unwrap();
+    fs::create_dir_all(ambig_legacy.join(CHECKPOINT_SUBDIR)).unwrap();
+    fs::create_dir_all(ambig_legacy.join(LEGACY_WAL_SUBDIR)).unwrap();
+    assert_both_refused(&ambig_legacy, &out, "ambiguous");
+
+    let ambig_ha = root.join("ambig-ha");
+    for d in [WAL_SUBDIR, CHECKPOINT_SUBDIR, "ha/wal", "ha/checkpoints"] {
+        fs::create_dir_all(ambig_ha.join(d)).unwrap();
+    }
+    assert!(ambig_ha.join(HA_SUBDIR).is_dir());
+    assert_both_refused(&ambig_ha, &out, "ambiguous");
+
+    let sym_store = root.join("sym-store");
+    fs::create_dir_all(&sym_store).unwrap();
+    symlink(src.join(STORE_SUBDIR), sym_store.join(STORE_SUBDIR)).unwrap();
+    assert_both_refused(&sym_store, &out, "not a directory");
+
+    let sym_leaf = root.join("sym-leaf");
+    fs::create_dir_all(sym_leaf.join(STORE_SUBDIR)).unwrap();
+    symlink(src.join(WAL_SUBDIR), sym_leaf.join(WAL_SUBDIR)).unwrap();
+    symlink(
+        src.join(CHECKPOINT_SUBDIR),
+        sym_leaf.join(CHECKPOINT_SUBDIR),
+    )
+    .unwrap();
+    assert_both_refused(&sym_leaf, &out, "not a directory");
+}
+
+/// HA voters — `<data-dir>/ha/{wal,checkpoints}` and an `rk-etcd-shim --backend=raft-ha`
+/// voter in the shim layout (recognised by its hard-state sidecar) — refuse a cold save
+/// (it would append a standalone WAL entry to an HA voter) and touch nothing, while
+/// `--from-checkpoint` reads the `RKHS` checkpoint read-only and skips the sidecar.
+#[test]
+fn f031_ha_voters_refuse_cold_save_and_save_from_checkpoint() {
+    use rk_raft_store::ha::conf::Membership;
+    use rk_raft_store::ha::persist::HARD_STATE_INDEX;
+    use rk_raft_store::ha::snapshot::{HaSnapMeta, encode_snapshot};
+    use rk_raft_store_snapshot::{LEGACY_CHECKPOINT_SUBDIR, LEGACY_WAL_SUBDIR};
+    let root = test_dir("f031-ha");
+    let (_, expected) = f031_source(&root);
+    let mvcc = MvccCacher::new();
+    for entry in &expected {
+        mvcc.txn_sync(TxnRequest::put(entry.key.clone(), entry.value.clone()))
+            .unwrap();
+    }
+    let view = mvcc.snapshot();
+    let meta = HaSnapMeta {
+        cluster_id: 7,
+        index: 12,
+        term: 3,
+        wal_floor: 12,
+        membership: Membership::bootstrap(&[1, 2, 3]).unwrap(),
+        requires_reset: false,
+        min_replay_lsn: 1,
+        authoritative_membership: true,
+        lineage_id: 42,
+    };
+    let blob = encode_snapshot(&meta, view.revision(), Revision(0), &view, 1).unwrap();
+    for (label, wal_rel, ck_rel) in [
+        ("ha", "ha/wal", "ha/checkpoints"),
+        ("shim-ha", LEGACY_WAL_SUBDIR, LEGACY_CHECKPOINT_SUBDIR),
+    ] {
+        let dir = root.join(label);
+        fs::create_dir_all(dir.join(wal_rel)).unwrap();
+        let ck = dir.join(ck_rel);
+        fs::create_dir_all(&ck).unwrap();
+        // A dummy hard-state sidecar (must be skipped) + a real RKHS snapshot.
+        fs::write(
+            ck.join(checkpoint_file_name(HARD_STATE_INDEX, false)),
+            b"HL",
+        )
+        .unwrap();
+        fs::write(ck.join(checkpoint_file_name(12, false)), &blob.bytes).unwrap();
+
+        let cold = root.join(format!("{label}-cold.rksnap"));
+        let e = save_data_dir(&dir, &cold, &dopts(), &SaveOptions::default()).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Refused, "{label}: {e}");
+        assert!(e.detail().contains("--from-checkpoint"), "{label}: {e}");
+        assert!(!cold.exists(), "{label}");
+        let wal_files = fs::read_dir(dir.join(wal_rel)).unwrap().count();
+        assert_eq!(
+            wal_files, 0,
+            "{label}: the refused cold save touched the WAL"
+        );
+
+        let out = root.join(format!("{label}-ck.rksnap"));
+        let rep = save_checkpoint_only(&dir, &out, 1 << 30, &SaveOptions::default()).unwrap();
+        assert_eq!(rep.header.source_term, 3, "{label}");
+        assert_eq!(rep.header.source_applied_index, 12, "{label}");
+        assert_same_entries(&out, &expected, label);
+    }
 }

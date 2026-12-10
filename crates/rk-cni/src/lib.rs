@@ -68,6 +68,17 @@ pub use mtu::{
 };
 pub use netlink::{KernelLinkInfo, KernelRoute};
 
+/// Node-level IPv4 routes in the caller's network namespace, tagged with a
+/// caller-owned routing protocol so only the caller's own routes are ever
+/// replaced or deleted (the host-gw default pod network of
+/// `rustkube-server-single::node_network`).
+pub mod host_routes {
+    pub use crate::netlink::{
+        delete_ipv4_owned_route, encode_ipv4_owned_route, list_host_routes,
+        replace_ipv4_owned_route,
+    };
+}
+
 /// Pure, socket-free `NETLINK_ROUTE` wire codecs behind the netns helpers.
 ///
 /// Hidden and unstable: exposed only so property tests and fuzzers can drive the
@@ -81,8 +92,9 @@ pub mod netlink_wire {
     };
 }
 pub use netns::{
-    DEFAULT_NETNS_DIR, NetnsHandle, NetnsManager, clamp_routes_mtu_in_netns, delete_netns_path,
-    get_link_info_in_netns, list_routes_in_netns, run_in_netns,
+    DEFAULT_NETNS_DIR, DelNetns, NSFS_MAGIC, NetnsHandle, NetnsManager, PROC_SUPER_MAGIC,
+    clamp_routes_mtu_in_netns, classify_del_netns, delete_netns_path, get_link_info_in_netns,
+    list_routes_in_netns, run_in_netns,
 };
 pub use runtime::{CniRuntime, CniRuntimeConfig, DEFAULT_CONF_DIR, FailPoint, RecoveryReport};
 pub use types::{

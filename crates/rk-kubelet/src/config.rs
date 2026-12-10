@@ -101,7 +101,7 @@ pub struct NodeInfoSpec {
     pub os_image: String,
     /// `rustkube-rt://<version>`.
     pub container_runtime_version: String,
-    /// Kubelet version (`v1.33.0-rustkube`).
+    /// Kubelet version (e.g. `v1.37.3-rustkube`).
     pub kubelet_version: String,
     /// `amd64` / `arm64`.
     pub architecture: String,
@@ -165,6 +165,16 @@ pub struct KubeletConfig {
     pub kubernetes_service_host: Option<String>,
     /// `default/kubernetes` Service port injected as `KUBERNETES_SERVICE_PORT` (typically `443`).
     pub kubernetes_service_port: Option<u16>,
+    /// Store of the kubelet checkpoints (resource allocations, user
+    /// namespace ranges). `None` = a private in-memory store: nothing
+    /// survives a restart (tests, `--fake-runtime`).
+    pub checkpoints: Option<std::sync::Arc<crate::checkpoint::CheckpointDir>>,
+    /// Node-pressure eviction thresholds and timing.
+    pub eviction: crate::eviction::EvictionConfig,
+    /// `--allowed-unsafe-sysctls`: patterns (exact names, or prefixes ending
+    /// in `*`) of **namespaced** sysctls pods may set beyond
+    /// [`crate::sysctl::SAFE_SYSCTLS`] (default: none).
+    pub allowed_unsafe_sysctls: Vec<String>,
 }
 
 impl KubeletConfig {
@@ -181,7 +191,9 @@ impl KubeletConfig {
             taints: Vec::new(),
             resources: NodeResources::default(),
             node_info: NodeInfoSpec {
-                kubelet_version: "v1.33.0-rustkube".to_owned(),
+                kernel_version: detect_kernel_version(),
+                os_image: detect_os_image(),
+                kubelet_version: default_kubelet_version(),
                 container_runtime_version: "rustkube-rt://0.0.1".to_owned(),
                 architecture: host_arch().to_owned(),
                 ..NodeInfoSpec::default()
@@ -206,6 +218,9 @@ impl KubeletConfig {
             resolv_conf_path: PathBuf::from("/etc/resolv.conf"),
             kubernetes_service_host: None,
             kubernetes_service_port: None,
+            checkpoints: None,
+            eviction: crate::eviction::EvictionConfig::default(),
+            allowed_unsafe_sysctls: Vec::new(),
         }
     }
 
@@ -214,6 +229,104 @@ impl KubeletConfig {
     pub fn host_ip(&self) -> &str {
         self.internal_ips.first().map_or("", String::as_str)
     }
+}
+
+/// Default kubelet version matching the served Kubernetes API version
+/// (`<KUBERNETES_VERSION>-rustkube`, e.g. `v1.37.3-rustkube`).
+#[must_use]
+pub fn default_kubelet_version() -> String {
+    format!("{}-rustkube", rk_api_meta::generated::KUBERNETES_VERSION)
+}
+
+/// Parses a kernel release string (from `/proc/sys/kernel/osrelease`).
+#[must_use]
+pub fn parse_kernel_release(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Detects the host kernel release (Linux `/proc/sys/kernel/osrelease`),
+/// returning an empty string only if unreadable.
+#[must_use]
+pub fn detect_kernel_version() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+        if let Some(ver) = parse_kernel_release(&raw) {
+            return ver;
+        }
+    }
+    String::new()
+}
+
+/// Unquotes a single `os-release(5)` value (double- or single-quoted, with
+/// standard `\"`, `\\`, `\$`, `` \` `` unescaping inside double quotes).
+fn unquote_os_release_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return inner.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Parses `PRETTY_NAME` (falling back to `NAME`) from `/etc/os-release`
+/// contents per `os-release(5)`.
+#[must_use]
+pub fn parse_os_release_pretty_name(contents: &str) -> Option<String> {
+    let mut name_fallback = None;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key == "PRETTY_NAME" {
+            let parsed = unquote_os_release_value(val);
+            if !parsed.is_empty() {
+                return Some(parsed);
+            }
+        } else if key == "NAME" && name_fallback.is_none() {
+            let parsed = unquote_os_release_value(val);
+            if !parsed.is_empty() {
+                name_fallback = Some(parsed);
+            }
+        }
+    }
+    name_fallback
+}
+
+/// Detects the host OS image name from `/etc/os-release` (falling back to
+/// `/usr/lib/os-release`), returning an empty string only if unreadable.
+#[must_use]
+pub fn detect_os_image() -> String {
+    #[cfg(target_os = "linux")]
+    for path in ["/etc/os-release", "/usr/lib/os-release"] {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            if let Some(pretty) = parse_os_release_pretty_name(&contents) {
+                return pretty;
+            }
+        }
+    }
+    String::new()
 }
 
 /// `kubernetes.io/arch` value of this build.
@@ -229,5 +342,73 @@ pub const fn host_arch() -> &'static str {
         "riscv64"
     } else {
         "unknown"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_kubelet_version_matches_served_kubernetes_version() {
+        assert_eq!(default_kubelet_version(), "v1.37.3-rustkube");
+        let cfg = KubeletConfig::new("node-test");
+        assert_eq!(cfg.node_info.kubelet_version, "v1.37.3-rustkube");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                !cfg.node_info.kernel_version.is_empty()
+                    && cfg.node_info.kernel_version != "<unknown>",
+                "expected real kernel_version on Linux, got {:?}",
+                cfg.node_info.kernel_version
+            );
+            assert!(
+                !cfg.node_info.os_image.is_empty() && cfg.node_info.os_image != "<unknown>",
+                "expected real os_image on Linux, got {:?}",
+                cfg.node_info.os_image
+            );
+        }
+    }
+
+    #[test]
+    fn parse_kernel_release_trims_and_rejects_empty() {
+        assert_eq!(
+            parse_kernel_release("7.0.0-44-generic\n"),
+            Some("7.0.0-44-generic".to_owned())
+        );
+        assert_eq!(parse_kernel_release("   \n"), None);
+    }
+
+    #[test]
+    fn parse_os_release_pretty_name_handles_quotes_escapes_and_fallback() {
+        let ubuntu = "\
+# comment
+NAME=\"Ubuntu\"
+PRETTY_NAME=\"Ubuntu 24.04.1 LTS\"
+";
+        assert_eq!(
+            parse_os_release_pretty_name(ubuntu),
+            Some("Ubuntu 24.04.1 LTS".to_owned())
+        );
+
+        let escaped = "PRETTY_NAME=\"Arch \\\"Linux\\\" \\\\ Test\"\n";
+        assert_eq!(
+            parse_os_release_pretty_name(escaped),
+            Some("Arch \"Linux\" \\ Test".to_owned())
+        );
+
+        let single_quoted = "PRETTY_NAME='Debian GNU/Linux 12'\n";
+        assert_eq!(
+            parse_os_release_pretty_name(single_quoted),
+            Some("Debian GNU/Linux 12".to_owned())
+        );
+
+        let name_only = "NAME=Alpine Linux\n";
+        assert_eq!(
+            parse_os_release_pretty_name(name_only),
+            Some("Alpine Linux".to_owned())
+        );
+
+        assert_eq!(parse_os_release_pretty_name("# empty\n\n"), None);
     }
 }

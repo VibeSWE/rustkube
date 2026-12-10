@@ -1,18 +1,21 @@
 //! Upstream v1.37 `meta.k8s.io/v1` `Table` printers for Phase-1 kinds whose
 //! API groups live outside `rk-wire`'s minimal dependency set (`events.k8s.io`,
-//! `networking.k8s.io`, `policy`, `autoscaling`, `scheduling.k8s.io`).
+//! `networking.k8s.io`, `policy`, `autoscaling`, `batch`, `scheduling.k8s.io`,
+//! `flowcontrol.apiserver.k8s.io`).
 //!
 //! Column names, types, formats, priorities and cell formatting mirror
 //! `k8s.io/kubernetes/pkg/printers/internalversion/printers.go` (`v1.37.3`).
 
 use rk_api_apiregistration::APIService;
-use rk_api_autoscaling::HorizontalPodAutoscaler;
-use rk_api_batch::Job;
+use rk_api_autoscaling::{HorizontalPodAutoscaler, autoscaling_v2};
+use rk_api_certificates::{ClusterTrustBundle, PodCertificateRequest};
 use rk_api_events::Event as EventV1;
+use rk_api_flowcontrol::{FlowSchema, PriorityLevelConfiguration};
 use rk_api_meta::{ListMeta, Table};
 use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
 use rk_api_node::RuntimeClass;
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_resource::{DeviceTaintRule, ResourceClaim};
 use rk_api_scheduling::PriorityClass;
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
 use rk_wire::table::{
@@ -666,6 +669,307 @@ pub(crate) fn horizontal_pod_autoscaler(
 }
 
 // ===========================================================================
+// autoscaling/v2 HorizontalPodAutoscaler
+// ===========================================================================
+
+fn quantity_text(q: Option<&rk_api_meta::Quantity>) -> &str {
+    // `(*resource.Quantity)(nil).String()`.
+    q.map_or("<nil>", rk_api_meta::Quantity::as_str)
+}
+
+/// `formatHPAMetrics` (`printers.go:2543`): each target is paired with the
+/// current metric at the same index of the ORIGINAL slices.
+fn format_hpa_v2_targets(
+    specs: &[autoscaling_v2::MetricSpec],
+    statuses: &[autoscaling_v2::MetricStatus],
+) -> String {
+    const UNKNOWN: &str = "<unknown>";
+    const MAX: usize = 2;
+    if specs.is_empty() {
+        return "<none>".to_owned();
+    }
+    let percent =
+        |v: Option<i32>, missing: &str| v.map_or_else(|| missing.to_owned(), |v| format!("{v}%"));
+    let mut list: Vec<String> = Vec::with_capacity(specs.len().min(MAX));
+    for (i, spec) in specs.iter().enumerate().take(MAX) {
+        let status = statuses.get(i);
+        let entry = match spec.type_.as_str() {
+            "External" => spec.external.as_deref().map(|src| {
+                let cur = status
+                    .and_then(|s| s.external.as_deref())
+                    .map(|s| &s.current);
+                match src.target.average_value.as_ref() {
+                    Some(avg) => {
+                        let current = cur
+                            .and_then(|c| c.average_value.as_ref())
+                            .map_or(UNKNOWN, rk_api_meta::Quantity::as_str);
+                        format!("{current}/{} (avg)", avg.as_str())
+                    }
+                    None => format!(
+                        "{}/{}",
+                        cur.map_or(UNKNOWN, |c| quantity_text(c.value.as_ref())),
+                        quantity_text(src.target.value.as_ref())
+                    ),
+                }
+            }),
+            "Pods" => spec.pods.as_deref().map(|src| {
+                let cur = status.and_then(|s| s.pods.as_deref()).map(|s| &s.current);
+                format!(
+                    "{}/{}",
+                    cur.map_or(UNKNOWN, |c| quantity_text(c.average_value.as_ref())),
+                    quantity_text(src.target.average_value.as_ref())
+                )
+            }),
+            "Object" => spec.object.as_deref().map(|src| {
+                let cur = status.and_then(|s| s.object.as_deref()).map(|s| &s.current);
+                match src.target.average_value.as_ref() {
+                    Some(avg) => {
+                        let current = cur
+                            .and_then(|c| c.average_value.as_ref())
+                            .map_or(UNKNOWN, rk_api_meta::Quantity::as_str);
+                        format!("{current}/{} (avg)", avg.as_str())
+                    }
+                    None => format!(
+                        "{}/{}",
+                        cur.map_or(UNKNOWN, |c| quantity_text(c.value.as_ref())),
+                        quantity_text(src.target.value.as_ref())
+                    ),
+                }
+            }),
+            "Resource" | "ContainerResource" => {
+                let (src, cur) = if spec.type_ == "Resource" {
+                    (
+                        spec.resource.as_deref().map(|r| (&r.name, &r.target)),
+                        status
+                            .and_then(|s| s.resource.as_deref())
+                            .map(|s| &s.current),
+                    )
+                } else {
+                    (
+                        spec.container_resource
+                            .as_deref()
+                            .map(|r| (&r.name, &r.target)),
+                        status
+                            .and_then(|s| s.container_resource.as_deref())
+                            .map(|s| &s.current),
+                    )
+                };
+                src.map(|(name, target)| match target.average_value.as_ref() {
+                    Some(avg) => format!(
+                        "{name}: {}/{}",
+                        cur.map_or(UNKNOWN, |c| quantity_text(c.average_value.as_ref())),
+                        avg.as_str()
+                    ),
+                    None => format!(
+                        "{name}: {}/{}",
+                        percent(cur.and_then(|c| c.average_utilization), UNKNOWN),
+                        percent(target.average_utilization, "<auto>")
+                    ),
+                })
+            }
+            _ => None,
+        };
+        list.push(entry.unwrap_or_else(|| "<unknown type>".to_owned()));
+    }
+    let ret = list.join(", ");
+    if specs.len() > MAX {
+        format!("{ret} + {} more...", specs.len() - MAX)
+    } else {
+        ret
+    }
+}
+
+/// Server-side `Table` for `autoscaling/v2` `HorizontalPodAutoscaler`
+/// (`printHorizontalPodAutoscaler`; the columns are the same for every
+/// served version).
+pub(crate) fn horizontal_pod_autoscaler_v2(
+    items: &[autoscaling_v2::HorizontalPodAutoscaler],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, HPA_COLUMNS, opts, |hpa, now, row| {
+        let reference = format!(
+            "{}/{}",
+            hpa.spec.scale_target_ref.kind, hpa.spec.scale_target_ref.name
+        );
+        let targets = format_hpa_v2_targets(
+            &hpa.spec.metrics,
+            hpa.status.current_metrics.as_deref().unwrap_or(&[]),
+        );
+        let min_pods = hpa
+            .spec
+            .min_replicas
+            .map_or_else(|| "<unset>".to_owned(), |n| n.to_string());
+        row.push_str(&hpa.metadata.name);
+        row.push_str(&reference);
+        row.push_str(&targets);
+        row.push_str(&min_pods);
+        row.push_int(i64::from(hpa.spec.max_replicas));
+        row.push_int(i64::from(hpa.status.current_replicas));
+        row.push_str(&since(&hpa.metadata.creation_timestamp, now));
+    })
+}
+
+// ===========================================================================
+// batch/v1 Job, CronJob
+// ===========================================================================
+
+const CONTAINERS: Column = wide(
+    "Containers",
+    "string",
+    "Names of each container in the template.",
+);
+const IMAGES: Column = wide(
+    "Images",
+    "string",
+    "Images referenced by each container in the template.",
+);
+const JOB_SELECTOR: Column = wide(
+    "Selector",
+    "string",
+    "A label query over pods that should match the pod count. Normally, the system sets this field for you. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
+);
+
+const JOB_COLUMNS: &[Column] = &[
+    NAME,
+    col("Status", "string", "Status of the job."),
+    col(
+        "Completions",
+        "string",
+        "The number of pods which reached phase Succeeded. The value increases monotonically for a given spec. However, it may decrease in reaction to scale down of elastic indexed jobs.",
+    ),
+    col("Duration", "string", "Time required to complete the job."),
+    AGE,
+    CONTAINERS,
+    IMAGES,
+    JOB_SELECTOR,
+];
+
+const CRON_JOB_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Schedule",
+        "string",
+        "The schedule in Cron format, see https://en.wikipedia.org/wiki/Cron.",
+    ),
+    col(
+        "Timezone",
+        "string",
+        "The time zone name for the given schedule, see https://en.wikipedia.org/wiki/List_of_tz_database_time_zones. If not specified, this will default to the time zone of the kube-controller-manager process. The set of valid time zone names and the time zone offset is loaded from the system-wide time zone database by the API server during CronJob validation and the controller manager during execution. If no system-wide time zone database can be found a bundled version of the database is used instead. If the time zone name becomes invalid during the lifetime of a CronJob or due to a change in host configuration, the controller will stop creating new new Jobs and will create a system event with the reason UnknownTimeZone. More information can be found in https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/#time-zones",
+    ),
+    col(
+        "Suspend",
+        "boolean",
+        "This flag tells the controller to suspend subsequent executions, it does not apply to already started executions.  Defaults to false.",
+    ),
+    col(
+        "Active",
+        "integer",
+        "A list of pointers to currently running jobs.",
+    ),
+    col(
+        "Last Schedule",
+        "string",
+        "Information when was the last time the job was successfully scheduled.",
+    ),
+    AGE,
+    CONTAINERS,
+    IMAGES,
+    JOB_SELECTOR,
+];
+
+/// `layoutContainerCells` + `metav1.FormatLabelSelector` of a job spec.
+fn push_job_template_cells(spec: &rk_api_batch::JobSpec, row: &mut Row) {
+    let containers = spec.template.spec.containers.as_deref().unwrap_or_default();
+    let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+    let images: Vec<&str> = containers.iter().map(|c| c.image.as_str()).collect();
+    row.push_str(&names.join(","));
+    row.push_str(&images.join(","));
+    row.push_str(&format_label_selector(spec.selector.as_deref()));
+}
+
+/// `hasJobCondition`: the first condition of that type decides.
+fn has_job_condition(job: &rk_api_batch::Job, type_: &str) -> bool {
+    job.status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == type_)
+        .is_some_and(|c| c.status == "True")
+}
+
+/// Server-side `Table` for `batch/v1` `Job` (`printJob`).
+pub(crate) fn job(
+    items: &[rk_api_batch::Job],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, JOB_COLUMNS, opts, |job, now, row| {
+        let succeeded = job.status.succeeded;
+        let completions = match job.spec.completions {
+            Some(c) => format!("{succeeded}/{c}"),
+            None => match job.spec.parallelism.unwrap_or(0) {
+                p if p > 1 => format!("{succeeded}/1 of {p}"),
+                _ => format!("{succeeded}/1"),
+            },
+        };
+        let duration = match (job.status.start_time, job.status.completion_time) {
+            (None, _) => String::new(),
+            (Some(start), None) => since(&start, now),
+            (Some(start), Some(done)) => human_duration(done.unix_seconds() - start.unix_seconds()),
+        };
+        let status = if has_job_condition(job, "Complete") {
+            "Complete"
+        } else if has_job_condition(job, "Failed") {
+            "Failed"
+        } else if job.metadata.deletion_timestamp.is_some() {
+            "Terminating"
+        } else if has_job_condition(job, "Suspended") {
+            "Suspended"
+        } else if has_job_condition(job, "FailureTarget") {
+            "FailureTarget"
+        } else if has_job_condition(job, "SuccessCriteriaMet") {
+            "SuccessCriteriaMet"
+        } else {
+            "Running"
+        };
+        row.push_str(&job.metadata.name);
+        row.push_str(status);
+        row.push_str(&completions);
+        row.push_str(&duration);
+        row.push_str(&since(&job.metadata.creation_timestamp, now));
+        push_job_template_cells(&job.spec, row);
+    })
+}
+
+/// Server-side `Table` for `batch/v1` `CronJob` (`printCronJob`).
+pub(crate) fn cron_job(
+    items: &[rk_api_batch::CronJob],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, CRON_JOB_COLUMNS, opts, |cj, now, row| {
+        let last_schedule = cj
+            .status
+            .last_schedule_time
+            .map_or_else(|| "<none>".to_owned(), |t| since(&t, now));
+        // `printBoolPtr`.
+        let suspend = match cj.spec.suspend {
+            Some(true) => "True",
+            Some(false) => "False",
+            None => "<unset>",
+        };
+        row.push_str(&cj.metadata.name);
+        row.push_str(&cj.spec.schedule);
+        row.push_str(cj.spec.time_zone.as_deref().unwrap_or("<none>"));
+        row.push_str(suspend);
+        row.push_int(i64::try_from(cj.status.active.len()).unwrap_or(i64::MAX));
+        row.push_str(&last_schedule);
+        row.push_str(&since(&cj.metadata.creation_timestamp, now));
+        push_job_template_cells(&cj.spec.job_template.spec, row);
+    })
+}
+
+// ===========================================================================
 // scheduling.k8s.io/v1 PriorityClass
 // ===========================================================================
 
@@ -705,6 +1009,193 @@ pub(crate) fn priority_class(
 }
 
 // ===========================================================================
+// flowcontrol.apiserver.k8s.io/v1 FlowSchema / PriorityLevelConfiguration
+// ===========================================================================
+
+const FLOW_SCHEMA_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "PriorityLevel",
+        "string",
+        "`name` is the name of the priority level configuration being referenced Required.",
+    ),
+    col(
+        "MatchingPrecedence",
+        "string",
+        "`matchingPrecedence` is used to choose among the FlowSchemas that match a given request. The chosen FlowSchema is among those with the numerically lowest (which we take to be logically highest) MatchingPrecedence.  Each MatchingPrecedence value must be ranged in [1,10000]. Note that if the precedence is not specified, it will be set to 1000 as default.",
+    ),
+    col(
+        "DistinguisherMethod",
+        "string",
+        "`distinguisherMethod` defines how to compute the flow distinguisher for requests that match this schema. `nil` specifies that the distinguisher is disabled and thus will always be the empty string.",
+    ),
+    AGE,
+    col(
+        "MissingPL",
+        "string",
+        "indicates if the priority level is missing",
+    ),
+];
+
+/// Server-side `Table` for `flowcontrol.apiserver.k8s.io/v1` `FlowSchema`
+/// (upstream `printFlowSchema`: `<none>` without a distinguisher, the
+/// `Dangling` condition status, `?` before the config controller set it).
+pub(crate) fn flow_schema(
+    items: &[FlowSchema],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, FLOW_SCHEMA_COLUMNS, opts, |fs, now, row| {
+        row.push_str(&fs.metadata.name);
+        row.push_str(&fs.spec.priority_level_configuration.name);
+        row.push_int(i64::from(fs.spec.matching_precedence));
+        row.push_str(
+            fs.spec
+                .distinguisher_method
+                .as_deref()
+                .map_or("<none>", |d| d.type_.as_str()),
+        );
+        row.push_str(&since(&fs.metadata.creation_timestamp, now));
+        row.push_str(
+            fs.status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == "Dangling")
+                .map_or("?", |c| c.status.as_str()),
+        );
+    })
+}
+
+const PRIORITY_LEVEL_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Type",
+        "string",
+        "`type` indicates whether this priority level is subject to limitation on request execution.  A value of `\"Exempt\"` means that requests of this priority level are not subject to a limit (and thus are never queued) and do not detract from the capacity made available to other priority levels.  A value of `\"Limited\"` means that (a) requests of this priority level _are_ subject to limits and (b) some of the server's limited capacity is made available exclusively to this priority level. Required.",
+    ),
+    col(
+        "NominalConcurrencyShares",
+        "string",
+        "`nominalConcurrencyShares` (NCS) contributes to the computation of the NominalConcurrencyLimit (NominalCL) of this level.",
+    ),
+    col(
+        "Queues",
+        "string",
+        "`queues` is the number of queues for this priority level. The queues exist independently at each apiserver. The value must be positive.  Setting it to 1 effectively precludes shufflesharding and thus makes the distinguisher method of associated flow schemas irrelevant.  This field has a default value of 64.",
+    ),
+    col(
+        "HandSize",
+        "string",
+        "`handSize` is a small positive number that configures the shuffle sharding of requests into queues.  When enqueuing a request at this priority level the request's flow identifier (a string pair) is hashed and the hash value is used to shuffle the list of queues and deal a hand of the size specified here.",
+    ),
+    col(
+        "QueueLengthLimit",
+        "string",
+        "`queueLengthLimit` is the maximum number of requests allowed to be waiting in a given queue of this priority level at a time; excess requests are rejected.  This value must be positive.  If not specified, it will be defaulted to 50.",
+    ),
+    AGE,
+];
+
+/// Server-side `Table` for `flowcontrol.apiserver.k8s.io/v1`
+/// `PriorityLevelConfiguration` (upstream `printPriorityLevelConfiguration`:
+/// `<none>` for every limited / queuing cell the spec does not carry).
+pub(crate) fn priority_level_configuration(
+    items: &[PriorityLevelConfiguration],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, PRIORITY_LEVEL_COLUMNS, opts, |pl, now, row| {
+        row.push_str(&pl.metadata.name);
+        row.push_str(&pl.spec.type_);
+        let limited = pl.spec.limited.as_deref();
+        match limited {
+            Some(l) => row.push_int(i64::from(l.nominal_concurrency_shares.unwrap_or(0))),
+            None => row.push_str("<none>"),
+        }
+        match limited.and_then(|l| l.limit_response.queuing.as_deref()) {
+            Some(q) => {
+                row.push_int(i64::from(q.queues));
+                row.push_int(i64::from(q.hand_size));
+                row.push_int(i64::from(q.queue_length_limit));
+            }
+            None => {
+                for _ in 0..3 {
+                    row.push_str("<none>");
+                }
+            }
+        }
+        row.push_str(&since(&pl.metadata.creation_timestamp, now));
+    })
+}
+
+// ===========================================================================
+// certificates.k8s.io/v1 ClusterTrustBundle & PodCertificateRequest
+// ===========================================================================
+
+const CLUSTER_TRUST_BUNDLE_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "SignerName",
+        "string",
+        "signerName indicates the associated signer, if any.",
+    ),
+    AGE,
+];
+
+/// Server-side `Table` for `certificates.k8s.io/v1` `ClusterTrustBundle`.
+pub(crate) fn cluster_trust_bundle(
+    items: &[ClusterTrustBundle],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(
+        items,
+        list,
+        CLUSTER_TRUST_BUNDLE_COLUMNS,
+        opts,
+        |ctb, now, row| {
+            row.push_str(&ctb.metadata.name);
+            let signer = if ctb.spec.signer_name.is_empty() {
+                "<none>"
+            } else {
+                ctb.spec.signer_name.as_str()
+            };
+            row.push_str(signer);
+            row.push_str(&since(&ctb.metadata.creation_timestamp, now));
+        },
+    )
+}
+
+const POD_CERTIFICATE_REQUEST_COLUMNS: &[Column] = &[
+    NAME,
+    col("SignerName", "string", "Requested signer name."),
+    col("PodName", "string", "Pod name requesting the certificate."),
+    col("NodeName", "string", "Node name running the pod."),
+    AGE,
+];
+
+/// Server-side `Table` for `certificates.k8s.io/v1` `PodCertificateRequest`.
+pub(crate) fn pod_certificate_request(
+    items: &[PodCertificateRequest],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(
+        items,
+        list,
+        POD_CERTIFICATE_REQUEST_COLUMNS,
+        opts,
+        |pcr, now, row| {
+            row.push_str(&pcr.metadata.name);
+            row.push_str(&pcr.spec.signer_name);
+            row.push_str(&pcr.spec.pod_name);
+            row.push_str(&pcr.spec.node_name);
+            row.push_str(&since(&pcr.metadata.creation_timestamp, now));
+        },
+    )
+}
+
+// ===========================================================================
 // apiregistration.k8s.io/v1 APIService (kube-aggregator `apiservice/etcd`)
 // ===========================================================================
 
@@ -741,103 +1232,6 @@ pub(crate) fn api_service(
             None => row.push_str("Unknown"),
         }
         row.push_str(&since(&a.metadata.creation_timestamp, now));
-    })
-}
-
-// ===========================================================================
-// batch/v1 Job
-// ===========================================================================
-
-const JOB_COLUMNS: &[Column] = &[
-    NAME,
-    col("Status", "string", "Status of the job."),
-    col(
-        "Completions",
-        "string",
-        "The number of pods which reached phase Succeeded. The value increases monotonically for a given spec. However, it may decrease in reaction to scale down of elastic indexed jobs.",
-    ),
-    col("Duration", "string", "Time required to complete the job."),
-    AGE,
-    wide(
-        "Containers",
-        "string",
-        "Names of each container in the template.",
-    ),
-    wide(
-        "Images",
-        "string",
-        "Images referenced by each container in the template.",
-    ),
-    wide(
-        "Selector",
-        "string",
-        "A label query over pods that should match the pod count. Normally, the system sets this field for you. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors",
-    ),
-];
-
-/// `hasJobCondition`: the first condition of `type_` is `True`.
-fn has_job_condition(job: &Job, type_: &str) -> bool {
-    job.status
-        .conditions
-        .iter()
-        .find(|c| c.type_ == type_)
-        .is_some_and(|c| c.status == "True")
-}
-
-/// Server-side `Table` for `batch/v1` `Job` (upstream `printJob`).
-pub(crate) fn job(
-    items: &[Job],
-    list: Option<&ListMeta>,
-    opts: &TableOptions,
-) -> Result<Table, WireError> {
-    dispatch(items, list, JOB_COLUMNS, opts, |j, now, row| {
-        let succeeded = j.status.succeeded;
-        let completions = match j.spec.completions {
-            Some(c) => format!("{succeeded}/{c}"),
-            None => match j.spec.parallelism {
-                Some(p) if p > 1 => format!("{succeeded}/1 of {p}"),
-                _ => format!("{succeeded}/1"),
-            },
-        };
-        let duration = match (&j.status.start_time, &j.status.completion_time) {
-            (None, _) => String::new(),
-            (Some(start), None) => human_duration(now.saturating_sub(start.unix_seconds())),
-            (Some(start), Some(done)) => {
-                human_duration(done.unix_seconds().saturating_sub(start.unix_seconds()))
-            }
-        };
-        let status = if has_job_condition(j, "Complete") {
-            "Complete"
-        } else if has_job_condition(j, "Failed") {
-            "Failed"
-        } else if j.metadata.deletion_timestamp.is_some() {
-            "Terminating"
-        } else if has_job_condition(j, "Suspended") {
-            "Suspended"
-        } else if has_job_condition(j, "FailureTarget") {
-            "FailureTarget"
-        } else if has_job_condition(j, "SuccessCriteriaMet") {
-            "SuccessCriteriaMet"
-        } else {
-            "Running"
-        };
-        let containers = j
-            .spec
-            .template
-            .spec
-            .containers
-            .as_deref()
-            .unwrap_or_default();
-        let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
-        let images: Vec<&str> = containers.iter().map(|c| c.image.as_str()).collect();
-        row.push_str(&j.metadata.name);
-        row.push_str(status);
-        row.push_str(&completions);
-        row.push_str(&duration);
-        row.push_str(&since(&j.metadata.creation_timestamp, now));
-        row.push_str(&names.join(","));
-        row.push_str(&images.join(","));
-        row.push_str(&format_label_selector(j.spec.selector.as_deref()));
     })
 }
 
@@ -1125,6 +1519,108 @@ pub(crate) fn runtime_class(
         row.push_str(&rc.handler);
         row.push_str(&since(&rc.metadata.creation_timestamp, now));
     })
+}
+
+// ===========================================================================
+// resource.k8s.io/v1 ResourceClaim (opt-in)
+// ===========================================================================
+
+const RESOURCE_CLAIM_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "State",
+        "string",
+        "A summary of the current state (allocated, pending, reserved, etc.).",
+    ),
+    AGE,
+];
+
+/// Upstream `resourceClaimState`: `deleted` / `pending` / `allocated`, plus
+/// `reserved` when consumers are listed.
+fn resource_claim_state(c: &ResourceClaim) -> String {
+    let deleted = c.metadata.deletion_timestamp.is_some();
+    let mut states: Vec<&str> = Vec::with_capacity(3);
+    if deleted {
+        states.push("deleted");
+    }
+    if c.status.allocation.is_some() {
+        states.push("allocated");
+    } else if !deleted {
+        states.push("pending");
+    }
+    if !c.status.reserved_for.is_empty() {
+        states.push("reserved");
+    }
+    states.join(",")
+}
+
+/// Server-side `Table` for `resource.k8s.io/v1` `ResourceClaim` (upstream
+/// `printResourceClaim`: `Name`, `State`, `Age`).
+pub(crate) fn resource_claim(
+    items: &[ResourceClaim],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(items, list, RESOURCE_CLAIM_COLUMNS, opts, |c, now, row| {
+        row.push_str(&c.metadata.name);
+        row.push_str(&resource_claim_state(c));
+        row.push_str(&since(&c.metadata.creation_timestamp, now));
+    })
+}
+
+/// Upstream `deviceTaintColumnDefinitions` (the selector is not printed,
+/// the taint is).
+const DEVICE_TAINT_RULE_COLUMNS: &[Column] = &[
+    NAME,
+    col(
+        "Key",
+        "string",
+        "The taint key to be applied to a device. Must be a label name.",
+    ),
+    col(
+        "Value",
+        "string",
+        "The taint value corresponding to the taint key. Must be a label value.",
+    ),
+    col(
+        "Effect",
+        "string",
+        "The effect of the taint on claims that do not tolerate the taint and through such claims on the pods using them.\n\nValid effects are None, NoSchedule and NoExecute. PreferNoSchedule as used for nodes is not valid here. More effects may get added in the future. Consumers must treat unknown effects like None.",
+    ),
+    col(
+        "TimeAdded",
+        "string",
+        "TimeAdded represents the time at which the taint was added or (only in a DeviceTaintRule) the effect was modified. Added automatically during create or update if not set.\n\nIn addition, in a DeviceTaintRule a value provided during an update gets replaced with the current time if the provided value is the same as the old one and the new effect is different. Changing the key and/or value while keeping the effect unchanged is possible and does not update the time stamp because the eviction which uses it is either already started (NoExecute) or not started yet (NoEffect, NoSchedule).",
+    ),
+    AGE,
+];
+
+/// Upstream `printDeviceTaint` / `printDeviceTaintRuleList`.
+pub(crate) fn device_taint_rule(
+    items: &[DeviceTaintRule],
+    list: Option<&ListMeta>,
+    opts: &TableOptions,
+) -> Result<Table, WireError> {
+    dispatch(
+        items,
+        list,
+        DEVICE_TAINT_RULE_COLUMNS,
+        opts,
+        |r, now, row| {
+            let taint = &r.spec.taint;
+            row.push_str(&r.metadata.name);
+            row.push_str(&taint.key);
+            row.push_str(&taint.value);
+            row.push_str(&taint.effect);
+            row.push_str(
+                &taint
+                    .time_added
+                    .as_ref()
+                    .map_or_else(String::new, |t| since(t, now)),
+            );
+            row.push_str(&since(&r.metadata.creation_timestamp, now));
+        },
+    )
 }
 
 #[cfg(test)]

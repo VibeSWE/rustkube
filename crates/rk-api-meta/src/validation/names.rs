@@ -5,7 +5,9 @@
 //! (empty = valid); the regular expressions are hand-written byte matchers
 //! (no `regex` dependency) equivalent to the anchored upstream patterns.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use super::{ErrorList, FieldError, FieldPath};
 
 /// `validation.DNS1123LabelMaxLength`.
 pub const DNS1123_LABEL_MAX_LENGTH: usize = 63;
@@ -29,6 +31,10 @@ const DNS1123_LABEL_ERR: &str = "a lowercase RFC 1123 label must consist of lowe
 const DNS1123_SUBDOMAIN_FMT: &str =
     "[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*";
 const DNS1123_SUBDOMAIN_ERR: &str = "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character";
+const WILDCARD_DNS1123_SUBDOMAIN_FMT: &str =
+    "\\*\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*";
+const WILDCARD_DNS1123_SUBDOMAIN_ERR: &str = "a wildcard DNS-1123 subdomain must start with '*.', followed by a valid DNS subdomain, which must consist of lower case alphanumeric characters, '-' or '.' and end with an alphanumeric character";
+const HTTP_PATH_FMT: &str = r"[A-Za-z0-9/\-._~%!$&'()*+,;=:]+";
 const DNS1035_LABEL_FMT: &str = "[a-z]([-a-z0-9]*[a-z0-9])?";
 const DNS1035_LABEL_ERR: &str = "a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character";
 const QUALIFIED_NAME_FMT: &str = "([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9]";
@@ -149,6 +155,88 @@ pub fn is_dns1123_subdomain(value: &str) -> Vec<String> {
             DNS1123_SUBDOMAIN_ERR,
             DNS1123_SUBDOMAIN_FMT,
             &["example.com"],
+        ));
+    }
+    errs
+}
+
+/// `validation.IsWildcardDNS1123Subdomain`
+/// (`staging/src/k8s.io/apimachinery/pkg/util/validation/validation.go:252`).
+#[must_use]
+pub fn is_wildcard_dns1123_subdomain(value: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    if value.len() > DNS1123_SUBDOMAIN_MAX_LENGTH {
+        errs.push(max_len_error(DNS1123_SUBDOMAIN_MAX_LENGTH));
+    }
+    let ok = value
+        .strip_prefix("*.")
+        .is_some_and(|rest| matches_dns1123_subdomain(rest.as_bytes()));
+    if !ok {
+        errs.push(regex_error(
+            WILDCARD_DNS1123_SUBDOMAIN_ERR,
+            WILDCARD_DNS1123_SUBDOMAIN_FMT,
+            &["*.example.com"],
+        ));
+    }
+    errs
+}
+
+/// `validation.IsDomainPrefixedPath`
+/// (`staging/src/k8s.io/apimachinery/pkg/util/validation/validation.go:96`).
+#[must_use]
+pub fn is_domain_prefixed_path(path: &FieldPath, dp_path: &str) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if dp_path.is_empty() {
+        errs.push(FieldError::required(path, ""));
+        return errs;
+    }
+    let Some((host, tail)) = dp_path.split_once('/') else {
+        errs.push(FieldError::invalid(
+            path,
+            dp_path,
+            "must be a domain-prefixed path (such as \"acme.io/foo\")",
+        ));
+        return errs;
+    };
+    if host.is_empty() || tail.is_empty() {
+        errs.push(FieldError::invalid(
+            path,
+            dp_path,
+            "must be a domain-prefixed path (such as \"acme.io/foo\")",
+        ));
+        return errs;
+    }
+    for msg in is_dns1123_subdomain(host) {
+        errs.push(FieldError::invalid(path, host, msg));
+    }
+    let tail_ok = tail.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'-'
+                    | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'%'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+            )
+    });
+    if !tail_ok {
+        errs.push(FieldError::invalid(
+            path,
+            tail,
+            regex_error("Invalid path", HTTP_PATH_FMT, &[]),
         ));
     }
     errs
@@ -358,6 +446,247 @@ pub fn validate_path_segment_name(name: &str, prefix: bool) -> Vec<String> {
     }
 }
 
+/// `netutils.ParseIPSloppy`: parses an IPv4 or IPv6 literal, tolerating
+/// leading decimal zeros in IPv4 octets (matching Go's `k8s.io/utils/net`).
+#[must_use]
+pub fn parse_ip_sloppy(value: &str) -> Option<IpAddr> {
+    if let Ok(ip) = value.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if !value.contains(':') {
+        return parse_ipv4_sloppy(value).map(IpAddr::V4);
+    }
+    // Sloppy IPv4 embedded at the end of an IPv6 literal (e.g. `::ffff:010.0.0.1`).
+    if let Some((head, tail)) = value.rsplit_once(':') {
+        if tail.contains('.') {
+            let v4 = parse_ipv4_sloppy(tail)?;
+            let normalized = format!("{head}:{v4}");
+            return normalized.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
+        }
+    }
+    None
+}
+
+fn parse_ipv4_sloppy(value: &str) -> Option<Ipv4Addr> {
+    let mut parts = value.split('.');
+    let mut octets = [0u8; 4];
+    for slot in &mut octets {
+        let p = parts.next()?;
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let trimmed = p.trim_start_matches('0');
+        let s = if trimmed.is_empty() { "0" } else { trimmed };
+        *slot = s.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Ipv4Addr::from(octets))
+}
+
+fn is_ipv4_mapped_v6(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+}
+
+/// Masks `ip` to its network address for `prefix` bits.
+#[must_use]
+pub fn mask_ip(ip: IpAddr, prefix: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => {
+            let bits = u32::from(v4);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0u32 << (32_u8.saturating_sub(prefix))
+            };
+            IpAddr::V4(Ipv4Addr::from(bits & mask))
+        }
+        IpAddr::V6(v6) => {
+            let bits = u128::from(v6);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                !0u128 << (128_u8.saturating_sub(prefix))
+            };
+            IpAddr::V6(Ipv6Addr::from(bits & mask))
+        }
+    }
+}
+
+/// Returns true iff `addr` belongs to the CIDR `(network, prefix)`.
+#[must_use]
+pub fn cidr_contains(network: IpAddr, prefix: u8, addr: IpAddr) -> bool {
+    matches!(
+        (network, addr),
+        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
+    ) && mask_ip(addr, prefix) == mask_ip(network, prefix)
+}
+
+/// `netutils.ParseCIDRSloppy`: returns `(ip, masked_network, prefix_len)`.
+#[must_use]
+pub fn parse_cidr_sloppy(value: &str) -> Option<(IpAddr, IpAddr, u8)> {
+    let (ip_str, bits_str) = value.split_once('/')?;
+    let ip = parse_ip_sloppy(ip_str)?;
+    let max: u8 = match ip {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if bits_str.is_empty() || !bits_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = bits_str.trim_start_matches('0');
+    let s = if trimmed.is_empty() { "0" } else { trimmed };
+    let prefix = s.parse::<u8>().ok()?;
+    if prefix > max {
+        return None;
+    }
+    Some((ip, mask_ip(ip, prefix), prefix))
+}
+
+fn parse_ip_strict_internal(path: &FieldPath, value: &str) -> (Option<IpAddr>, ErrorList) {
+    let mut errs = ErrorList::new();
+    let Some(sloppy) = parse_ip_sloppy(value) else {
+        errs.push(FieldError::invalid(
+            path,
+            value,
+            "must be a valid IP address, (e.g. 10.9.8.7 or 2001:db8::ffff)",
+        ));
+        return (None, errs);
+    };
+    match value.parse::<IpAddr>() {
+        Err(_) => {
+            errs.push(FieldError::invalid(path, value, "must not have leading 0s"));
+        }
+        Ok(addr) => {
+            if is_ipv4_mapped_v6(addr) {
+                errs.push(FieldError::invalid(
+                    path,
+                    value,
+                    "must not be an IPv4-mapped IPv6 address",
+                ));
+            }
+        }
+    }
+    (Some(sloppy), errs)
+}
+
+/// `validation.IsValidIPForLegacyField` with v1.37 default
+/// `StrictIPCIDRValidation: true`
+/// (`staging/src/k8s.io/apimachinery/pkg/util/validation/ip.go:81`).
+#[must_use]
+pub fn is_valid_ip_for_legacy_field(
+    path: &FieldPath,
+    value: &str,
+    valid_old_ips: &[&str],
+) -> ErrorList {
+    if valid_old_ips.contains(&value) {
+        return ErrorList::new();
+    }
+    parse_ip_strict_internal(path, value).1
+}
+
+/// `validation.IsValidIP` (strict + canonical form,
+/// `staging/src/k8s.io/apimachinery/pkg/util/validation/ip.go:91`).
+#[must_use]
+pub fn is_valid_ip_strict(path: &FieldPath, value: &str) -> ErrorList {
+    let (parsed, mut errs) = parse_ip_strict_internal(path, value);
+    let Some(ip) = parsed else {
+        return errs;
+    };
+    if !errs.is_empty() {
+        return errs;
+    }
+    let canonical = ip.to_string();
+    if value != canonical {
+        errs.push(FieldError::invalid(
+            path,
+            value,
+            format!("must be in canonical form ({canonical:?})"),
+        ));
+    }
+    errs
+}
+
+fn parse_cidr_strict_internal(path: &FieldPath, value: &str) -> (Option<(IpAddr, u8)>, ErrorList) {
+    let mut errs = ErrorList::new();
+    let Some((_, masked, prefix)) = parse_cidr_sloppy(value) else {
+        errs.push(FieldError::invalid(
+            path,
+            value,
+            "must be a valid CIDR value, (e.g. 10.9.8.0/24 or 2001:db8::/64)",
+        ));
+        return (None, errs);
+    };
+    if let Some((ip_str, bits_str)) = value.split_once('/') {
+        let strict_bits = !bits_str.is_empty()
+            && (bits_str.len() == 1 || !bits_str.starts_with('0'))
+            && bits_str.bytes().all(|b| b.is_ascii_digit());
+        match (ip_str.parse::<IpAddr>(), strict_bits) {
+            (Ok(strict_ip), true) => {
+                if is_ipv4_mapped_v6(strict_ip) {
+                    errs.push(FieldError::invalid(
+                        path,
+                        value,
+                        "must not have an IPv4-mapped IPv6 address",
+                    ));
+                } else if strict_ip != masked {
+                    errs.push(FieldError::invalid(
+                        path,
+                        value,
+                        "must not have bits set beyond the prefix length",
+                    ));
+                }
+            }
+            _ => {
+                errs.push(FieldError::invalid(
+                    path,
+                    value,
+                    "must not have leading 0s in IP or prefix length",
+                ));
+            }
+        }
+    }
+    (Some((masked, prefix)), errs)
+}
+
+/// `validation.IsValidCIDRForLegacyField` with v1.37 default
+/// `StrictIPCIDRValidation: true`
+/// (`staging/src/k8s.io/apimachinery/pkg/util/validation/ip.go:185`).
+#[must_use]
+pub fn is_valid_cidr_for_legacy_field(
+    path: &FieldPath,
+    value: &str,
+    valid_old_cidrs: &[&str],
+) -> ErrorList {
+    if valid_old_cidrs.contains(&value) {
+        return ErrorList::new();
+    }
+    parse_cidr_strict_internal(path, value).1
+}
+
+/// `validation.IsValidCIDR` (strict + canonical form,
+/// `staging/src/k8s.io/apimachinery/pkg/util/validation/ip.go:198`).
+#[must_use]
+pub fn is_valid_cidr_strict(path: &FieldPath, value: &str) -> ErrorList {
+    let (parsed, mut errs) = parse_cidr_strict_internal(path, value);
+    let Some((masked, prefix)) = parsed else {
+        return errs;
+    };
+    if !errs.is_empty() {
+        return errs;
+    }
+    let canonical = format!("{masked}/{prefix}");
+    if value != canonical {
+        errs.push(FieldError::invalid(
+            path,
+            value,
+            format!("must be in canonical form ({canonical:?})"),
+        ));
+    }
+    errs
+}
+
 /// `netutils.ParseIPSloppy`-free strict IP check (`IsValidIP`): the message
 /// list is empty for a valid IPv4 / IPv6 literal.
 #[must_use]
@@ -391,19 +720,65 @@ pub fn is_valid_cidr(value: &str) -> Vec<String> {
     }
 }
 
-/// `maskTrailingDash`: a `generateName` prefix may end in `-`.
-fn mask_trailing_dash(name: &str) -> std::borrow::Cow<'_, str> {
-    match name.strip_suffix('-') {
-        Some(head) if name.len() > 1 => std::borrow::Cow::Owned(format!("{head}a")),
-        _ => std::borrow::Cow::Borrowed(name),
+/// Longest masked `generateName` prefix [`with_masked_trailing_dash`] builds
+/// in a stack buffer; longer ones (which fail every length check anyway) take
+/// the heap path.
+const MASK_STACK_LEN: usize = 256;
+
+/// `check(maskTrailingDash(name))` without allocating: the masked copy
+/// (`name[..len - 2] + "a"`, see [`mask_trailing_dash`]) is built on the
+/// stack. A byte cut that splits a multi-byte character (not UTF-8) and
+/// over-long names fall back to [`mask_trailing_dash`], so the checked string
+/// is always byte-identical to it.
+fn with_masked_trailing_dash(name: &str, check: fn(&str) -> Vec<String>) -> Vec<String> {
+    let bytes = name.as_bytes();
+    if bytes.len() <= 1 || !name.ends_with('-') {
+        return check(name);
     }
+    let head = bytes.get(..bytes.len() - 2).unwrap_or_default();
+    let mut buf = [0_u8; MASK_STACK_LEN];
+    if let Some(dst) = buf.get_mut(..=head.len()) {
+        let (masked_head, tail) = dst.split_at_mut(head.len());
+        masked_head.copy_from_slice(head);
+        tail.fill(b'a');
+        if let Ok(masked) = std::str::from_utf8(dst) {
+            return check(masked);
+        }
+    }
+    check(&mask_trailing_dash(name))
+}
+
+/// `maskTrailingDash` (apimachinery v0.37.3 `api/validation/generic.go:80`):
+/// a `generateName` prefix may end in `-`. Upstream replaces the LAST TWO
+/// bytes (`name[:len(name)-2] + "a"`), not just the dash: `"ab_-"` masks to
+/// `"aa"` (accepted) and a 64-byte label prefix ending in `-` masks to 63
+/// bytes. When the byte cut splits a multi-byte character (Go keeps the
+/// dangling lead bytes, which then fail the regex), each dangling byte
+/// becomes `_` so the byte length and the verdict stay identical.
+fn mask_trailing_dash(name: &str) -> std::borrow::Cow<'_, str> {
+    let bytes = name.as_bytes();
+    if bytes.len() <= 1 || !name.ends_with('-') {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    let head = bytes.get(..bytes.len() - 2).unwrap_or_default();
+    let mut out = match std::str::from_utf8(head) {
+        Ok(h) => h.to_owned(),
+        Err(e) => {
+            let valid = head.get(..e.valid_up_to()).unwrap_or_default();
+            let mut h = String::from_utf8_lossy(valid).into_owned();
+            h.extend(std::iter::repeat_n('_', head.len() - valid.len()));
+            h
+        }
+    };
+    out.push('a');
+    std::borrow::Cow::Owned(out)
 }
 
 /// `apimachineryvalidation.NameIsDNSSubdomain`.
 #[must_use]
 pub fn name_is_dns_subdomain(name: &str, prefix: bool) -> Vec<String> {
     if prefix {
-        is_dns1123_subdomain(&mask_trailing_dash(name))
+        with_masked_trailing_dash(name, is_dns1123_subdomain)
     } else {
         is_dns1123_subdomain(name)
     }
@@ -413,7 +788,7 @@ pub fn name_is_dns_subdomain(name: &str, prefix: bool) -> Vec<String> {
 #[must_use]
 pub fn name_is_dns_label(name: &str, prefix: bool) -> Vec<String> {
     if prefix {
-        is_dns1123_label(&mask_trailing_dash(name))
+        with_masked_trailing_dash(name, is_dns1123_label)
     } else {
         is_dns1123_label(name)
     }
@@ -423,11 +798,116 @@ pub fn name_is_dns_label(name: &str, prefix: bool) -> Vec<String> {
 #[must_use]
 pub fn name_is_dns1035_label(name: &str, prefix: bool) -> Vec<String> {
     if prefix {
-        is_dns1035_label(&mask_trailing_dash(name))
+        with_masked_trailing_dash(name, is_dns1035_label)
     } else {
         is_dns1035_label(name)
     }
 }
+
+/// Most `clientConfig.service.path` failures [`webhook_service_path_errors`]
+/// reports: diagnostics stay O(1) however many segments a path has.
+pub const WEBHOOK_SERVICE_PATH_MAX_ERRORS: usize = 4;
+
+/// Longest prefix of a `clientConfig.service.path` echoed back as a field
+/// error's value ([`webhook_service_path_echo`]).
+pub const WEBHOOK_SERVICE_PATH_ECHO_MAX: usize = 256;
+
+/// The `path` rule of `k8s.io/apiserver/pkg/util/webhook`
+/// `ValidateWebhookService` (admission webhooks and CRD conversion webhooks
+/// share it): the error details for `clientConfig.service.path`, each one a
+/// separate `field.Invalid` (valued with [`webhook_service_path_echo`]),
+/// at most [`WEBHOOK_SERVICE_PATH_MAX_ERRORS`] of them.
+///
+/// * `""` and `"/"` are valid (the request goes to `/`); `"//"` is not;
+/// * otherwise the path must start with `/`; one trailing `/` is allowed;
+/// * every `/`-separated segment must be non-empty and a DNS-1123
+///   subdomain — so no `..` / `.` traversal, no `%`-escapes, no query
+///   (`?`), fragment (`#`), whitespace, `@` or upper case.
+///
+/// Empty exactly when [`first_webhook_service_path_error`] is `None`.
+#[must_use]
+pub fn webhook_service_path_errors(path: &str) -> Vec<String> {
+    let mut errs = Vec::new();
+    if path.is_empty() || path == "/" {
+        return errs;
+    }
+    if path == "//" {
+        errs.push("segment[0] may not be empty".to_owned());
+        return errs;
+    }
+    if !path.starts_with('/') {
+        errs.push("must start with a '/'".to_owned());
+    }
+    // Go `urlPath[1:]`: drop the first character, whatever it is.
+    let mut chars = path.chars();
+    let _first = chars.next();
+    let rest = chars.as_str();
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    for (i, step) in rest.split('/').enumerate() {
+        if errs.len() >= WEBHOOK_SERVICE_PATH_MAX_ERRORS {
+            break;
+        }
+        if step.is_empty() {
+            errs.push(format!("segment[{i}] may not be empty"));
+            continue;
+        }
+        for failure in is_dns1123_subdomain(step) {
+            errs.push(format!("segment[{i}]: {failure}"));
+        }
+    }
+    errs.truncate(WEBHOOK_SERVICE_PATH_MAX_ERRORS);
+    errs
+}
+
+/// The first `clientConfig.service.path` failure of
+/// [`webhook_service_path_errors`] as a fixed reason, without allocating
+/// and without echoing the path (the per-call guard of an already stored
+/// configuration). `None` when the path is valid.
+#[must_use]
+pub fn first_webhook_service_path_error(path: &str) -> Option<&'static str> {
+    if path.is_empty() || path == "/" {
+        return None;
+    }
+    if path == "//" {
+        return Some("segment may not be empty");
+    }
+    let Some(rest) = path.strip_prefix('/') else {
+        return Some("must start with a '/'");
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    for step in rest.split('/') {
+        if step.is_empty() {
+            return Some("segment may not be empty");
+        }
+        if step.len() > DNS1123_SUBDOMAIN_MAX_LENGTH || !matches_dns1123_subdomain(step.as_bytes())
+        {
+            return Some("segment must be a lowercase RFC 1123 subdomain");
+        }
+    }
+    None
+}
+
+/// `path` as echoed in a `service.path` field error: at most
+/// [`WEBHOOK_SERVICE_PATH_ECHO_MAX`] bytes IN TOTAL (a longer path is cut on
+/// a character boundary and marked with a trailing `...`), so every
+/// reported error is bounded.
+#[must_use]
+pub fn webhook_service_path_echo(path: &str) -> String {
+    if path.len() <= WEBHOOK_SERVICE_PATH_ECHO_MAX {
+        return path.to_owned();
+    }
+    // Room for the `...` marker: the echo is at most the cap in total.
+    let mut end = WEBHOOK_SERVICE_PATH_ECHO_MAX.saturating_sub(ELLIPSIS.len());
+    while !path.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    let mut out = path.get(..end).unwrap_or_default().to_owned();
+    out.push_str(ELLIPSIS);
+    out
+}
+
+/// The truncation marker of [`webhook_service_path_echo`].
+const ELLIPSIS: &str = "...";
 
 #[cfg(test)]
 mod tests {
@@ -457,7 +937,74 @@ mod tests {
         assert!(is_dns1035_label("abc-123").is_empty());
         assert!(!is_dns1035_label("1abc").is_empty());
         assert!(name_is_dns_subdomain("foo-", true).is_empty());
+        // Upstream drops the two last bytes (`name[:len(name)-2] + "a"`);
+        // verdicts observed with apimachinery v0.37.3 `NameIsDNSSubdomain` /
+        // `NameIsDNSLabel` / `NameIsDNS1035Label` (prefix = true).
+        let a = |n: usize| "a".repeat(n);
+        for ok in [
+            "web-".to_owned(),
+            "ab_-".to_owned(),
+            "a_-".to_owned(),
+            "_-".to_owned(),
+            "--".to_owned(),
+            "aB-".to_owned(),
+            format!("{}-", a(62)),
+            format!("{}-", a(63)),
+        ] {
+            assert!(name_is_dns_subdomain(&ok, true).is_empty(), "{ok}");
+            assert!(name_is_dns_label(&ok, true).is_empty(), "{ok}");
+            assert!(name_is_dns1035_label(&ok, true).is_empty(), "{ok}");
+        }
+        for bad in ["-", "Ab-", "\u{e9}-", "a\u{e9}-"] {
+            assert!(!name_is_dns_subdomain(bad, true).is_empty(), "{bad}");
+            assert!(!name_is_dns_label(bad, true).is_empty(), "{bad}");
+        }
+        // 253 + "-": subdomain accepted (252 + "a"), label too long.
+        let long = format!("{}-", a(253));
+        assert!(name_is_dns_subdomain(&long, true).is_empty());
+        assert_eq!(
+            name_is_dns_label(&long, true),
+            ["must be no more than 63 characters"]
+        );
+        assert_eq!(mask_trailing_dash("web-"), "wea");
+        assert_eq!(mask_trailing_dash("a\u{e9}-"), "a_a");
         assert!(!name_is_dns_subdomain("foo-", false).is_empty());
+    }
+
+    /// The stack-buffer mask checks exactly the string [`mask_trailing_dash`]
+    /// builds, including split multi-byte characters and over-long names.
+    #[test]
+    fn stack_mask_matches_mask_trailing_dash() {
+        fn echo(s: &str) -> Vec<String> {
+            vec![s.to_owned()]
+        }
+        let long = format!("{}-", "b".repeat(MASK_STACK_LEN + 3));
+        let edge = format!("{}-", "c".repeat(MASK_STACK_LEN));
+        let names = [
+            "",
+            "-",
+            "a",
+            "a-",
+            "-a",
+            "--",
+            "web-",
+            "web",
+            "ab_-",
+            "a\u{e9}-",
+            "\u{e9}-",
+            "\u{e9}\u{e9}-",
+            "a\u{1f600}-",
+            "x\u{1f600}y-",
+            long.as_str(),
+            edge.as_str(),
+        ];
+        for name in names {
+            assert_eq!(
+                with_masked_trailing_dash(name, echo),
+                echo(&mask_trailing_dash(name)),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]
@@ -501,5 +1048,91 @@ mod tests {
         assert!(!is_valid_cidr("10.0.0.0/33").is_empty());
         assert!(is_valid_ip("2001:db8::ffff").is_empty());
         assert!(!is_valid_ip("10.0.0").is_empty());
+    }
+
+    #[test]
+    fn webhook_service_path_matches_upstream() {
+        for ok in ["", "/", "/always-deny", "/a/b.c/d-e/", "/v1.k8s.io/x"] {
+            assert!(webhook_service_path_errors(ok).is_empty(), "{ok:?}");
+        }
+        assert_eq!(
+            webhook_service_path_errors("//"),
+            ["segment[0] may not be empty"]
+        );
+        assert_eq!(
+            webhook_service_path_errors("noslash"),
+            ["must start with a '/'"]
+        );
+        assert_eq!(
+            webhook_service_path_errors("/a//b"),
+            ["segment[1] may not be empty"]
+        );
+        for bad in [
+            "/../etc/passwd",
+            "/a/..",
+            "/a/./b",
+            "/x?timeout=1s",
+            "/x#frag",
+            "/%2e%2e/x",
+            "/UPPER",
+            "/a b",
+            "/user@host",
+            "/a\\b",
+            "/a\r\nHost: evil",
+        ] {
+            assert!(!webhook_service_path_errors(bad).is_empty(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn webhook_service_path_first_error_agrees_and_is_bounded() {
+        for path in [
+            "",
+            "/",
+            "//",
+            "/a",
+            "/a/",
+            "/a//b",
+            "noslash",
+            "n",
+            "/../x",
+            "/x?y",
+            "/x#y",
+            "/UP",
+            "/a\r\nb",
+            "/é",
+            "é/a",
+            "/ok.example.com/v1/",
+        ] {
+            assert_eq!(
+                first_webhook_service_path_error(path).is_none(),
+                webhook_service_path_errors(path).is_empty(),
+                "{path:?}"
+            );
+        }
+        // Thousands of bad segments: a bounded number of bounded errors.
+        let huge = "/A".repeat(10_000);
+        let errs = webhook_service_path_errors(&huge);
+        assert_eq!(errs.len(), WEBHOOK_SERVICE_PATH_MAX_ERRORS);
+        assert!(errs.iter().all(|e| e.len() < 512), "{errs:?}");
+        let echo = webhook_service_path_echo(&huge);
+        assert_eq!(echo.len(), WEBHOOK_SERVICE_PATH_ECHO_MAX);
+        assert!(echo.ends_with("..."));
+        let multibyte = format!("/{}", "é".repeat(400));
+        let echoed = webhook_service_path_echo(&multibyte);
+        assert!(
+            echoed.len() <= WEBHOOK_SERVICE_PATH_ECHO_MAX,
+            "{}",
+            echoed.len()
+        );
+        assert!(echoed.ends_with("..."));
+        // Exactly at the cap: echoed verbatim.
+        let at_cap = format!("/{}", "a".repeat(WEBHOOK_SERVICE_PATH_ECHO_MAX - 1));
+        assert_eq!(webhook_service_path_echo(&at_cap), at_cap);
+        assert_eq!(webhook_service_path_echo("/short"), "/short");
+        assert_eq!(
+            first_webhook_service_path_error("/x?token=secret"),
+            Some("segment must be a lowercase RFC 1123 subdomain")
+        );
     }
 }

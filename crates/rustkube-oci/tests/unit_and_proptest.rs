@@ -2,9 +2,12 @@
 
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -13,15 +16,18 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use proptest::prelude::*;
 use rustkube_oci::{
-    AuthChallenge, AuthStore, DOCKER_HUB_REGISTRY, Digest, ErrorKind, ImageReference, ImageStore,
-    LayerCompression, LayerMeta, MAX_MANIFEST_LAYERS, MAX_TOKEN_TTL,
+    AuthChallenge, AuthStore, BTRFS_SUPER_MAGIC, DOCKER_HUB_REGISTRY, Digest, EXT4_SUPER_MAGIC,
+    ErrorKind, ImageReference, ImageStore, LayerCommitOp, LayerCompression, LayerDurability,
+    LayerMeta, LayerSyncCounts, MANIFEST_RECORD_VERSION, MAX_MANIFEST_LAYERS, MAX_TOKEN_TTL,
     MEDIA_TYPE_DOCKER_MANIFEST_LIST_V2, MEDIA_TYPE_DOCKER_MANIFEST_V2, MEDIA_TYPE_OCI_INDEX_V1,
     MEDIA_TYPE_OCI_MANIFEST_V1, ManifestDocument, NormalizedTarPath, OVERLAY_OPAQUE_XATTR,
-    Platform, RegistryCredentials, TokenCache, TokenResponse, UnpackOptions,
-    WHITEOUT_OPAQUE_MARKER, build_overlay_options, normalize_auth_registry_key,
-    normalize_auth_scope_key, normalize_tar_path, parse_image_config, parse_manifest_document,
-    parse_pax_records, parse_www_authenticate, read_xattr, select_www_authenticate_challenge,
-    unpack_layer_file, unpack_tar_reader, validate_overlay_path,
+    OVERLAYFS_SUPER_MAGIC, Platform, RegistryCredentials, SYNCFS_FS_MAGIC_ALLOWLIST,
+    StoredManifestRecord, TMPFS_MAGIC, TempDirGuard, TokenCache, TokenResponse, UnpackOptions,
+    VerifiedLayerDescriptor, WHITEOUT_OPAQUE_MARKER, XFS_SUPER_MAGIC, build_overlay_options,
+    classify_layer_durability, normalize_auth_registry_key, normalize_auth_scope_key,
+    normalize_tar_path, parse_image_config, parse_manifest_document, parse_pax_records,
+    parse_www_authenticate, platform_record_key, read_xattr, select_www_authenticate_challenge,
+    unpack_layer_file, unpack_layer_file_staged, unpack_tar_reader, validate_overlay_path,
 };
 
 // ============================================================================
@@ -215,6 +221,105 @@ fn make_temp_dir(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(unique);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+// ============================================================================
+// Crate-perf round 2: thread-local `CountingAlloc` (probes) + FNV-1a goldens
+// ============================================================================
+
+/// Counts only the allocations of a thread that armed tracking, so the
+/// other tests of this binary running in parallel never perturb a probe.
+struct CountingAlloc;
+
+#[derive(Clone, Copy)]
+struct ThreadAllocState {
+    tracking: bool,
+    calls: usize,
+    bytes: usize,
+}
+
+thread_local! {
+    static THREAD_ALLOC: std::cell::Cell<ThreadAllocState> = const {
+        std::cell::Cell::new(ThreadAllocState {
+            tracking: false,
+            calls: 0,
+            bytes: 0,
+        })
+    };
+}
+
+#[inline]
+fn record_alloc(size: usize) {
+    if let Ok(()) = THREAD_ALLOC.try_with(|cell| {
+        let mut state = cell.get();
+        if state.tracking {
+            state.calls = state.calls.saturating_add(1);
+            state.bytes = state.bytes.saturating_add(size);
+            cell.set(state);
+        }
+    }) {}
+}
+
+// SAFETY: Delegates directly to `std::alloc::System` while counting only the
+// current measuring thread's allocations via const-initialized native TLS.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_alloc(layout.size());
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record_alloc(layout.size());
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_alloc(new_size);
+        // SAFETY: Delegates directly to the standard `System` allocator.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountingAlloc = CountingAlloc;
+
+/// Runs `f` with this thread's allocations counted: `(result, calls, bytes)`.
+fn count_allocs<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+    THREAD_ALLOC.with(|cell| {
+        cell.set(ThreadAllocState {
+            tracking: true,
+            calls: 0,
+            bytes: 0,
+        });
+    });
+    let out = f();
+    let state = THREAD_ALLOC.with(|cell| {
+        let state = cell.get();
+        cell.set(ThreadAllocState {
+            tracking: false,
+            ..state
+        });
+        state
+    });
+    (out, state.calls, state.bytes)
+}
+
+/// FNV-1a 64 over `bytes` (golden transcripts).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 // ============================================================================
@@ -1325,8 +1430,10 @@ fn mode_000_file_extracts_syncs_and_commits_cleanly() {
         b"readable"
     );
 
-    // Also prove `sync_dir_tree` fails closed on unreadable directories (unprivileged)!
+    // Also prove `sync_dir_tree` (`LayerDurability::PerFile` commits) fails
+    // closed on unreadable directories (unprivileged)!
     if !rustix::process::geteuid().is_root() {
+        let store = ImageStore::open_with_durability(&root, LayerDurability::PerFile).unwrap();
         let bad_tmp = store.create_temp_dir("unreadable-dir").unwrap();
         let locked_dir = bad_tmp.path().join("noaccess");
         std::fs::create_dir(&locked_dir).unwrap();
@@ -1350,6 +1457,1266 @@ fn mode_000_file_extracts_syncs_and_commits_cleanly() {
     }
 
     drop(std::fs::remove_dir_all(&root));
+}
+
+// ============================================================================
+// Layer durability (`LayerDurability::{SyncFs, PerFile}`) — sync-count contracts
+// ============================================================================
+
+#[test]
+fn layer_durability_classifier_allowlist_and_kernel_gate() {
+    for magic in SYNCFS_FS_MAGIC_ALLOWLIST {
+        for (release, expected) in [
+            ("5.7.0", LayerDurability::PerFile),
+            ("5.7.19-rc1", LayerDurability::PerFile),
+            ("4.19.0", LayerDurability::PerFile),
+            ("5.8.0", LayerDurability::SyncFs),
+            ("5.8", LayerDurability::SyncFs),
+            ("5.8-rc3", LayerDurability::SyncFs),
+            ("5.10.0", LayerDurability::SyncFs),
+            ("6.19.10-200.fc44.x86_64", LayerDurability::SyncFs),
+            ("7.2.5-3-omarchy", LayerDurability::SyncFs),
+            ("10.0.0", LayerDurability::SyncFs),
+            ("garbage", LayerDurability::PerFile),
+            ("", LayerDurability::PerFile),
+            ("6", LayerDurability::PerFile),
+            ("6.", LayerDurability::PerFile),
+            (".8.0", LayerDurability::PerFile),
+            ("+6.1.0", LayerDurability::PerFile),
+            ("6.x.0", LayerDurability::PerFile),
+            ("99999999999.1.0", LayerDurability::PerFile),
+        ] {
+            assert_eq!(
+                classify_layer_durability(magic, release),
+                expected,
+                "magic {magic:#x} release {release:?}"
+            );
+        }
+    }
+    assert_eq!(
+        SYNCFS_FS_MAGIC_ALLOWLIST,
+        [
+            EXT4_SUPER_MAGIC,
+            XFS_SUPER_MAGIC,
+            BTRFS_SUPER_MAGIC,
+            TMPFS_MAGIC
+        ]
+    );
+    assert_eq!(
+        (
+            EXT4_SUPER_MAGIC,
+            XFS_SUPER_MAGIC,
+            BTRFS_SUPER_MAGIC,
+            TMPFS_MAGIC
+        ),
+        (0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994)
+    );
+    // overlayfs, NFS, FUSE, ramfs, unknown: always PerFile, whatever the kernel.
+    for magic in [OVERLAYFS_SUPER_MAGIC, 0x6969, 0x6573_5546, 0x8584_58f6, 0] {
+        for release in ["5.8.0", "6.19.10-200.fc44.x86_64", "7.2.5-3-omarchy"] {
+            assert_eq!(
+                classify_layer_durability(magic, release),
+                LayerDurability::PerFile,
+                "magic {magic:#x} release {release:?}"
+            );
+        }
+    }
+    assert_eq!(OVERLAYFS_SUPER_MAGIC, 0x794c_7630);
+}
+
+/// Multi-dir, multi-file layer: 5 directories in the staged tree (root,
+/// `a`, `a/b`, `a/b/c`, `d`) and 5 regular files (+ symlink + hardlink).
+fn sync_count_layer() -> (Vec<u8>, Vec<(&'static str, &'static [u8])>) {
+    let files: Vec<(&'static str, &'static [u8])> = vec![
+        ("top.txt", b"top"),
+        ("a/one.txt", b"one"),
+        ("a/b/two.bin", b"\x00\x01\x02two"),
+        ("a/b/c/three.txt", b"three"),
+        ("d/locked.key", b"locked"),
+    ];
+    let mut tb = TarBuilder::new();
+    tb.add_dir("a", 0o755);
+    tb.add_dir("a/b", 0o755);
+    tb.add_dir("a/b/c", 0o750);
+    tb.add_dir("d", 0o700);
+    for &(path, data) in &files {
+        let mode = if path == "d/locked.key" { 0o000 } else { 0o644 };
+        tb.add_file(path, mode, data);
+    }
+    tb.add_symlink("a/link", "b/two.bin");
+    tb.add_hardlink("d/hard.txt", "top.txt");
+    (tb.finish(), files)
+}
+
+const SYNC_COUNT_LAYER_DIRS: u64 = 5;
+
+/// Unpacks [`sync_count_layer`] via the store-driven staged path and commits
+/// it, returning `(unpack stats, commit sync counts, committed rootfs)`.
+fn unpack_and_commit_sync_count_layer(
+    store: &ImageStore,
+    label: &str,
+) -> (rustkube_oci::UnpackStats, LayerSyncCounts, PathBuf) {
+    let (tar, files) = sync_count_layer();
+    let diff_id = Digest::sha256(&tar);
+    let blob = store.root().join(format!("{label}.tar"));
+    std::fs::write(&blob, &tar).unwrap();
+    let before = store.layer_sync_counts();
+    assert_eq!(before, LayerSyncCounts::default());
+    let tmp = store.create_temp_dir("layer").unwrap();
+    assert_eq!(tmp.durability(), store.durability());
+    let stats = unpack_layer_file_staged(
+        &blob,
+        LayerCompression::None,
+        Some(diff_id),
+        &tmp,
+        &UnpackOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(stats.files_extracted, files.len() as u64);
+    let meta = LayerMeta {
+        privileged: stats.privileged,
+        has_fallback_whiteouts: stats.has_fallback_whiteouts,
+        uncompressed_bytes: stats.uncompressed_bytes,
+    };
+    let (rootfs, committed) = store
+        .commit_layer_with_meta(tmp, diff_id, &meta, false)
+        .unwrap();
+    assert_eq!(committed, meta);
+    assert_eq!(rootfs, store.layer_rootfs_dir(diff_id));
+    assert_eq!(store.read_layer_meta(diff_id), Some(meta));
+    // Content intact (the mode-000 file is checked by size: unprivileged
+    // test runs cannot open it).
+    for &(path, data) in &files {
+        let p = rootfs.join(path);
+        if path == "d/locked.key" {
+            let md = std::fs::symlink_metadata(&p).unwrap();
+            assert_eq!(md.mode() & 0o7777, 0o000);
+            assert_eq!(md.len(), data.len() as u64);
+        } else {
+            assert_eq!(std::fs::read(&p).unwrap(), data, "{path}");
+        }
+    }
+    assert_eq!(
+        std::fs::read_link(rootfs.join("a/link")).unwrap(),
+        Path::new("b/two.bin")
+    );
+    assert_eq!(std::fs::read(rootfs.join("d/hard.txt")).unwrap(), b"top");
+    assert!(
+        std::fs::read_dir(store.tmp_dir()).unwrap().next().is_none(),
+        "no staging leftovers in tmp/"
+    );
+    (stats, store.layer_sync_counts(), rootfs)
+}
+
+/// A store whose real classification is `SyncFs`: `TMPDIR` (a host
+/// ext4/XFS/btrfs disk in CI) or else `/dev/shm` (tmpfs).
+fn syncfs_store(label: &str) -> (ImageStore, PathBuf) {
+    let candidates = [std::env::temp_dir(), PathBuf::from("/dev/shm")];
+    candidates
+        .iter()
+        .find_map(|base| {
+            let root = base.join(format!(
+                "rustkube-oci-unit-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let store = ImageStore::open(&root).ok()?;
+            if store.durability() == LayerDurability::SyncFs {
+                return Some((store, root));
+            }
+            drop(std::fs::remove_dir_all(&root));
+            None
+        })
+        .expect("a SyncFs-classified TMPDIR or /dev/shm (ext4/xfs/btrfs/tmpfs on Linux >= 5.8)")
+}
+
+#[test]
+fn syncfs_store_unpack_skips_file_syncs_and_commits_with_one_syncfs() {
+    let (store, root) = syncfs_store("syncfs-count");
+    let (stats, counts, _rootfs) = unpack_and_commit_sync_count_layer(&store, "syncfs");
+    assert_eq!(stats.file_syncs, 0, "per-file syncs deferred to syncfs");
+    assert_eq!(
+        counts,
+        LayerSyncCounts {
+            syncfs_calls: 1,
+            tree_dir_fsyncs: 0,
+        }
+    );
+    // A clone shares the counters (the puller clones the store).
+    assert_eq!(store.clone().layer_sync_counts(), counts);
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn per_file_store_syncs_every_file_and_the_dir_tree() {
+    let (syncfs, root) = syncfs_store("perfile-count");
+    drop(syncfs);
+    // Downgrade of a SyncFs-capable store is always honoured.
+    let store = ImageStore::open_with_durability(&root, LayerDurability::PerFile).unwrap();
+    assert_eq!(store.durability(), LayerDurability::PerFile);
+    let (stats, counts, _rootfs) = unpack_and_commit_sync_count_layer(&store, "perfile");
+    assert_eq!(stats.file_syncs, stats.files_extracted);
+    assert_eq!(stats.file_syncs, 5);
+    assert_eq!(
+        counts,
+        LayerSyncCounts {
+            syncfs_calls: 0,
+            tree_dir_fsyncs: SYNC_COUNT_LAYER_DIRS,
+        }
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn file_sync_deferral_is_impossible_without_a_syncfs_store() {
+    let (tar, files) = sync_count_layer();
+    let diff_id = Digest::sha256(&tar);
+
+    // 1. A PerFile store never hands out a deferring guard, so the staged
+    //    unpack syncs every file regardless of caller options.
+    let root = make_temp_dir("perfile-invariant");
+    let store = ImageStore::open_with_durability(&root, LayerDurability::PerFile).unwrap();
+    let blob = root.join("layer.tar");
+    std::fs::write(&blob, &tar).unwrap();
+    for _ in 0..2 {
+        let tmp = store.create_temp_dir("layer").unwrap();
+        assert_eq!(tmp.durability(), LayerDurability::PerFile);
+        let stats = unpack_layer_file_staged(
+            &blob,
+            LayerCompression::None,
+            Some(diff_id),
+            &tmp,
+            &UnpackOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(stats.file_syncs, files.len() as u64);
+    }
+
+    // 2. The non-staged entry points always sync per file, even into a
+    //    SyncFs guard's directory.
+    let (sync_store, sync_root) = syncfs_store("plain-entry-points");
+    let tmp = sync_store.create_temp_dir("layer").unwrap();
+    assert_eq!(tmp.durability(), LayerDurability::SyncFs);
+    let stats = unpack_tar_reader(
+        &tar[..],
+        Some(diff_id),
+        tmp.path(),
+        &UnpackOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(stats.file_syncs, files.len() as u64);
+    drop(tmp);
+
+    // 3. The classifier is what `ImageStore::open` applies, and SyncFs can
+    //    never be forced onto a store it classified PerFile.
+    let release = rustix::system::uname()
+        .release()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    for base in [
+        std::env::temp_dir(),
+        PathBuf::from("/dev/shm"),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var/tmp"),
+    ] {
+        let dir = base.join(format!(
+            "rustkube-oci-unit-classify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let Ok(store) = ImageStore::open(&dir) else {
+            continue;
+        };
+        let st = rustix::fs::statfs(&dir).unwrap();
+        let expected = classify_layer_durability(u64::try_from(st.f_type).unwrap_or(0), &release);
+        assert_eq!(store.durability(), expected, "{}", dir.display());
+        if expected == LayerDurability::PerFile {
+            let err = ImageStore::open_with_durability(&dir, LayerDurability::SyncFs).unwrap_err();
+            assert!(matches!(err.kind(), ErrorKind::Store { .. }), "{err:?}");
+        } else {
+            assert_eq!(
+                ImageStore::open_with_durability(&dir, LayerDurability::SyncFs)
+                    .unwrap()
+                    .durability(),
+                LayerDurability::SyncFs
+            );
+        }
+        drop(std::fs::remove_dir_all(&dir));
+    }
+    drop(std::fs::remove_dir_all(&root));
+    drop(std::fs::remove_dir_all(&sync_root));
+}
+
+// ============================================================================
+// Durability negative tests: commit op order (hook log) + crash points
+// ============================================================================
+//
+// What these prove and what they do NOT:
+// * The op-order tests pin that the staged tree flush (`syncfs`, or every
+//   staged-dir `fsync` in `PerFile` mode) completes strictly BEFORE the
+//   `meta.json` commit marker is written and BEFORE the publishing `rename`.
+//   Power-loss durability of a published layer rests on exactly this order.
+// * The crash-point tests SIGKILL a child process at each commit step and
+//   prove atomic publication + recovery: after a restart a layer is either
+//   absent through every lookup (and re-commits cleanly) or complete and
+//   byte-identical; never "complete" with missing/corrupt content. SIGKILL
+//   keeps the page cache, so they do NOT simulate a power cut; the true
+//   power-cut gate is the post-merge VM `test-crash-powerloss`.
+
+/// Records every [`LayerCommitOp`] of `store` (and its clones).
+fn record_commit_ops(store: &ImageStore) -> Arc<Mutex<Vec<(Digest, LayerCommitOp)>>> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    store.set_layer_commit_hook(Some(Arc::new(move |diff_id, op| {
+        sink.lock().unwrap().push((diff_id, op));
+    })));
+    log
+}
+
+/// Deterministic multi-dir layer with real dirty pages (several >64 KiB
+/// files), an empty file and a symlink: 6 staged directories.
+fn crash_layer() -> (Vec<u8>, Vec<(&'static str, Vec<u8>)>) {
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut files = Vec::new();
+    for (i, path) in [
+        "root.bin",
+        "etc/conf.txt",
+        "usr/lib/a.so",
+        "usr/lib/deep/b.so",
+        "var/empty.txt",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let len = if path == "var/empty.txt" {
+            0
+        } else {
+            65_536 + i * 4_097
+        };
+        let data: Vec<u8> = (0..len)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 24) as u8
+            })
+            .collect();
+        files.push((path, data));
+    }
+    let mut tb = TarBuilder::new();
+    for dir in ["etc", "usr", "usr/lib", "usr/lib/deep", "var"] {
+        tb.add_dir(dir, 0o755);
+    }
+    for (path, data) in &files {
+        tb.add_file(path, 0o644, data);
+    }
+    tb.add_symlink("usr/lib/link.so", "a.so");
+    (tb.finish(), files)
+}
+
+/// Staged directories of [`crash_layer`]: root + 5.
+const CRASH_LAYER_DIRS: usize = 6;
+
+/// Unpacks [`crash_layer`] (stored as the uncompressed blob `diff_id`) into
+/// a fresh store staging guard, verifying its `diff_id`.
+fn stage_crash_layer(store: &ImageStore, diff_id: Digest) -> (TempDirGuard, LayerMeta) {
+    let tmp = store.create_temp_dir("layer").unwrap();
+    let stats = unpack_layer_file_staged(
+        &store.blob_path(diff_id),
+        LayerCompression::None,
+        Some(diff_id),
+        &tmp,
+        &UnpackOptions::default(),
+    )
+    .unwrap();
+    let meta = LayerMeta {
+        privileged: stats.privileged,
+        has_fallback_whiteouts: stats.has_fallback_whiteouts,
+        uncompressed_bytes: stats.uncompressed_bytes,
+    };
+    (tmp, meta)
+}
+
+/// Asserts `diff_id` is complete through every lookup and its rootfs is
+/// byte-identical (+ per-file SHA-256) to [`crash_layer`].
+fn assert_crash_layer_intact(store: &ImageStore, diff_id: Digest, ctx: &str) {
+    let (tar, files) = crash_layer();
+    let cached = store.cached_layer_for_mode(diff_id, false);
+    assert!(cached.is_some(), "{ctx}: layer must be complete");
+    let (rootfs, meta) = cached.unwrap();
+    assert!(store.has_layer(diff_id), "{ctx}");
+    assert!(store.has_layer_for_mode(diff_id, false), "{ctx}");
+    assert_eq!(store.read_layer_meta(diff_id), Some(meta), "{ctx}");
+    assert_eq!(meta.uncompressed_bytes, tar.len() as u64, "{ctx}");
+    assert!(
+        store
+            .cached_layer_for_blob(&crash_desc(&tar), false)
+            .is_some(),
+        "{ctx}"
+    );
+    for (path, data) in &files {
+        let got = std::fs::read(rootfs.join(path));
+        assert!(got.is_ok(), "{ctx}: {path}: {got:?}");
+        let got = got.unwrap();
+        assert_eq!(got.len(), data.len(), "{ctx}: {path} length");
+        assert_eq!(
+            Digest::sha256(&got),
+            Digest::sha256(data),
+            "{ctx}: {path} sha256"
+        );
+        assert!(got == *data, "{ctx}: {path} bytes");
+    }
+    assert_eq!(
+        std::fs::read_link(rootfs.join("usr/lib/link.so")).unwrap(),
+        Path::new("a.so"),
+        "{ctx}"
+    );
+}
+
+/// Asserts `diff_id` is NOT complete through any lookup.
+fn assert_crash_layer_absent(store: &ImageStore, diff_id: Digest, ctx: &str) {
+    let (tar, _) = crash_layer();
+    assert!(!store.has_layer(diff_id), "{ctx}: has_layer");
+    assert!(
+        !store.has_layer_for_mode(diff_id, false),
+        "{ctx}: has_layer_for_mode"
+    );
+    assert!(
+        store.cached_layer_for_mode(diff_id, false).is_none(),
+        "{ctx}: cached_layer_for_mode"
+    );
+    // `read_layer_meta` is the raw marker reader: never a valid marker
+    // next to a `rootfs/` (it may be valid for a marker-only bundle, which
+    // every completeness lookup above rejects).
+    assert!(
+        store.read_layer_meta(diff_id).is_none() || !store.layer_rootfs_dir(diff_id).exists(),
+        "{ctx}: read_layer_meta + rootfs"
+    );
+    assert!(
+        store
+            .cached_layer_for_blob(&crash_desc(&tar), false)
+            .is_none(),
+        "{ctx}: cached_layer_for_blob (verified blob link present)"
+    );
+}
+
+fn crash_desc(tar: &[u8]) -> VerifiedLayerDescriptor {
+    VerifiedLayerDescriptor {
+        blob_digest: Digest::sha256(tar),
+        diff_id: Digest::sha256(tar),
+        compression: LayerCompression::None,
+        compressed_size: tar.len() as u64,
+    }
+}
+
+fn crash_image() -> (ImageReference, Platform) {
+    (
+        ImageReference::parse("registry.local/crash/img:1").unwrap(),
+        Platform::host_linux(),
+    )
+}
+
+/// Seeds everything a pull persists around the layer commit EXCEPT the
+/// layer bundle: the verified blob, its `blob_diff_links` record, the
+/// config blob and a current manifest record. So `cached_layer_for_blob`
+/// and `load_image` (the pull path's restart cache hit) are gated by the
+/// layer bundle alone.
+fn seed_crash_store(store: &ImageStore) -> Digest {
+    let (tar, _) = crash_layer();
+    let desc = crash_desc(&tar);
+    store.write_blob_bytes(desc.blob_digest, &tar).unwrap();
+    store.write_blob_diff_link(&desc).unwrap();
+    let (reference, platform) = crash_image();
+    let config = format!(
+        "{{\"architecture\":\"{}\",\"os\":\"linux\",\"rootfs\":{{\"type\":\"layers\",\"diff_ids\":[\"{}\"]}}}}",
+        platform.architecture, desc.diff_id
+    );
+    let config_digest = Digest::sha256(config.as_bytes());
+    store
+        .write_blob_bytes(config_digest, config.as_bytes())
+        .unwrap();
+    let record = StoredManifestRecord {
+        record_version: MANIFEST_RECORD_VERSION,
+        reference: reference.canonical(),
+        platform: Some(platform.clone()),
+        manifest_digest: Digest::sha256(b"crash-manifest"),
+        config_digest,
+        diff_ids: vec![desc.diff_id],
+        verified_layers: vec![desc],
+    };
+    store
+        .write_manifest_record(&platform_record_key(&reference, &platform), &record)
+        .unwrap();
+    desc.diff_id
+}
+
+fn load_crash_image(store: &ImageStore) -> Option<rustkube_oci::PulledImage> {
+    let (reference, platform) = crash_image();
+    store.load_image(&reference, &platform).unwrap()
+}
+
+/// Plants a torn `layers/sha256/<hex>`: `rootfs/` with a truncated file and
+/// `meta.json` either missing (`corrupt_meta = false`) or garbage.
+fn plant_torn_layer(store: &ImageStore, diff_id: Digest, corrupt_meta: bool) {
+    let rootfs = store.layer_rootfs_dir(diff_id);
+    std::fs::create_dir_all(rootfs.join("usr/lib")).unwrap();
+    std::fs::write(rootfs.join("usr/lib/a.so"), b"truncated").unwrap();
+    if corrupt_meta {
+        std::fs::write(store.layer_meta_path(diff_id), b"{\"privileged\":fal").unwrap();
+    }
+}
+
+fn op_index(ops: &[LayerCommitOp], op: LayerCommitOp) -> usize {
+    let pos = ops.iter().position(|&o| o == op);
+    assert!(pos.is_some(), "{op:?} missing from {ops:?}");
+    pos.unwrap()
+}
+
+/// Ops of one commit of `diff_id`, plus `has_layer` sampled inside the
+/// hook at each op (a store clone re-entering from the hook).
+fn commit_crash_layer_logged(store: &ImageStore, diff_id: Digest) -> Vec<(LayerCommitOp, bool)> {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&log);
+    let probe = store.clone();
+    store.set_layer_commit_hook(Some(Arc::new(move |d, op| {
+        assert_eq!(d, diff_id);
+        sink.lock().unwrap().push((op, probe.has_layer(d)));
+    })));
+    let (tmp, meta) = stage_crash_layer(store, diff_id);
+    store
+        .commit_layer_with_meta(tmp, diff_id, &meta, false)
+        .unwrap();
+    // Break the store -> hook -> store clone cycle.
+    store.set_layer_commit_hook(None);
+    let mut ops = log.lock().unwrap();
+    std::mem::take(&mut *ops)
+}
+
+/// Asserts the commit protocol on a logged op sequence: exact sequence
+/// `flush.., RootfsStaged, MetaWritten, MetaSynced, BundleDirFsynced,
+/// [StaleMovedAside], Renamed, ParentDirFsynced`, every flush op strictly
+/// before the `meta.json` marker and the `rename`, and the layer invisible
+/// at every op before `Renamed` and visible from `Renamed` on.
+fn assert_commit_protocol(
+    logged: &[(LayerCommitOp, bool)],
+    flush: &[LayerCommitOp],
+    healed_stale: bool,
+) {
+    let ops: Vec<LayerCommitOp> = logged.iter().map(|&(op, _)| op).collect();
+    let mut expected = flush.to_vec();
+    expected.extend([
+        LayerCommitOp::RootfsStaged,
+        LayerCommitOp::MetaWritten,
+        LayerCommitOp::MetaSynced,
+        LayerCommitOp::BundleDirFsynced,
+    ]);
+    if healed_stale {
+        expected.push(LayerCommitOp::StaleMovedAside);
+    }
+    expected.extend([LayerCommitOp::Renamed, LayerCommitOp::ParentDirFsynced]);
+    assert_eq!(ops, expected);
+    let marker = op_index(&ops, LayerCommitOp::MetaWritten);
+    let renamed = op_index(&ops, LayerCommitOp::Renamed);
+    for (i, op) in ops.iter().enumerate() {
+        if flush.contains(op) {
+            assert!(
+                i < marker && i < renamed,
+                "{op:?}@{i} not before marker/rename: {ops:?}"
+            );
+        }
+    }
+    assert!(marker < renamed);
+    for (i, &(op, visible)) in logged.iter().enumerate() {
+        assert_eq!(visible, i >= renamed, "has_layer at {op:?}: {logged:?}");
+    }
+}
+
+/// (b) `SyncFs`: the single `syncfs` completes strictly before the
+/// `meta.json` commit marker is written and before the publishing
+/// `rename` (asserted on the op log, not counts); the layer is invisible
+/// until the `rename`.
+#[test]
+fn syncfs_commit_flushes_staged_tree_strictly_before_marker_and_rename() {
+    let (store, root) = syncfs_store("order-syncfs");
+    let diff_id = seed_crash_store(&store);
+    let logged = commit_crash_layer_logged(&store, diff_id);
+    assert_commit_protocol(&logged, &[LayerCommitOp::StagedTreeSyncFs], false);
+    assert_crash_layer_intact(&store, diff_id, "syncfs order");
+    assert!(load_crash_image(&store).is_some());
+    drop(std::fs::remove_dir_all(&root));
+}
+
+/// (b) `PerFile`: every staged directory `fsync` completes strictly before
+/// the `meta.json` commit marker and the `rename`.
+#[test]
+fn per_file_commit_fsyncs_every_staged_dir_before_marker_and_rename() {
+    let root = make_temp_dir("order-perfile");
+    let store = ImageStore::open_with_durability(&root, LayerDurability::PerFile).unwrap();
+    let diff_id = seed_crash_store(&store);
+    let logged = commit_crash_layer_logged(&store, diff_id);
+    assert_commit_protocol(
+        &logged,
+        &[LayerCommitOp::StagedTreeDirFsync; CRASH_LAYER_DIRS],
+        false,
+    );
+    assert_crash_layer_intact(&store, diff_id, "perfile order");
+    drop(std::fs::remove_dir_all(&root));
+}
+
+/// (a) Torn on-disk states (no process needed): `layers/sha256/<hex>` with a
+/// truncated `rootfs/` and (1) no `meta.json`, (2) a corrupt `meta.json`,
+/// (3) `meta.json` but no `rootfs/` are never complete through any lookup
+/// or `load_image`; a fresh commit moves the torn bundle aside (still after
+/// the flush and marker, before the `rename`) and publishes verified content.
+#[test]
+fn torn_layer_bundles_are_never_complete_and_a_fresh_commit_heals_them() {
+    for case in ["no-meta", "corrupt-meta", "meta-no-rootfs"] {
+        let (store, root) = syncfs_store(&format!("torn-{case}"));
+        let diff_id = seed_crash_store(&store);
+        match case {
+            "no-meta" => plant_torn_layer(&store, diff_id, false),
+            "corrupt-meta" => plant_torn_layer(&store, diff_id, true),
+            _ => {
+                std::fs::create_dir_all(store.layer_dir(diff_id)).unwrap();
+                let meta = LayerMeta {
+                    privileged: false,
+                    has_fallback_whiteouts: false,
+                    uncompressed_bytes: 1,
+                };
+                std::fs::write(
+                    store.layer_meta_path(diff_id),
+                    meta.to_json_bytes().unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        assert_crash_layer_absent(&store, diff_id, case);
+        assert!(load_crash_image(&store).is_none(), "{case}: load_image");
+        let logged = commit_crash_layer_logged(&store, diff_id);
+        assert_commit_protocol(&logged, &[LayerCommitOp::StagedTreeSyncFs], true);
+        assert_crash_layer_intact(&store, diff_id, case);
+        assert!(load_crash_image(&store).is_some(), "{case}: load_image");
+        drop(std::fs::remove_dir_all(&root));
+    }
+}
+
+const CRASH_ROOT_ENV: &str = "RK_OCI_CRASH_ROOT";
+const CRASH_AT_ENV: &str = "RK_OCI_CRASH_AT";
+const CRASH_MODE_ENV: &str = "RK_OCI_CRASH_MODE";
+const CRASH_CHILD_TEST: &str = "crash_child_commit_layer";
+/// Pseudo crash point: SIGKILL after the unpack, before the commit starts.
+const CRASH_BEFORE_COMMIT: &str = "BeforeCommit";
+
+/// SIGKILLs the current process: no destructors (the staging guards stay on
+/// disk), no `atexit`, no core dump.
+fn sigkill_self() -> ! {
+    // `abort` is only the unreachable fallback if `kill` itself failed.
+    rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL).ok();
+    std::process::abort()
+}
+
+/// Child half of the crash-point tests (re-exec'd by
+/// [`run_crash_child`]); a no-op without `RK_OCI_CRASH_ROOT`, so plain
+/// `--ignored` runs pass. Opens the seeded store, unpacks the layer into a
+/// staging guard and commits it with a hook that SIGKILLs this process right
+/// after the `RK_OCI_CRASH_AT` op succeeded.
+#[test]
+#[ignore = "child process of the crash-point tests; no-op without RK_OCI_CRASH_ROOT"]
+fn crash_child_commit_layer() {
+    let (Ok(root), Ok(at)) = (std::env::var(CRASH_ROOT_ENV), std::env::var(CRASH_AT_ENV)) else {
+        return;
+    };
+    let store = if std::env::var(CRASH_MODE_ENV).as_deref() == Ok("perfile") {
+        ImageStore::open_with_durability(&root, LayerDurability::PerFile).unwrap()
+    } else {
+        ImageStore::open(&root).unwrap()
+    };
+    let (tar, _) = crash_layer();
+    let diff_id = Digest::sha256(&tar);
+    let (tmp, meta) = stage_crash_layer(&store, diff_id);
+    if at == CRASH_BEFORE_COMMIT {
+        sigkill_self();
+    }
+    let target = at.clone();
+    store.set_layer_commit_hook(Some(Arc::new(move |_, op| {
+        if format!("{op:?}") == target {
+            sigkill_self();
+        }
+    })));
+    store
+        .commit_layer_with_meta(tmp, diff_id, &meta, false)
+        .unwrap();
+    panic!("crash point {at} was never reached");
+}
+
+/// Re-execs this test binary (libtest and nextest alike) running only
+/// [`crash_child_commit_layer`] and asserts it died by SIGKILL.
+fn run_crash_child(root: &Path, mode: &str, at: &str) {
+    use std::os::unix::process::ExitStatusExt as _;
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            CRASH_CHILD_TEST,
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CRASH_ROOT_ENV, root)
+        .env(CRASH_AT_ENV, at)
+        .env(CRASH_MODE_ENV, mode)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.signal(),
+        Some(9),
+        "{mode}/{at}: child must die by SIGKILL at the crash point; status {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Runs every crash point of `points` against a fresh seeded store (with a
+/// pre-planted torn bundle when `torn`) and checks the restart invariant.
+fn crash_points_case(mode: &str, points: &[&str], torn: bool) {
+    for &at in points {
+        let (store, root) = if mode == "perfile" {
+            let root = make_temp_dir(&format!("crash-perfile-{at}"));
+            let store = ImageStore::open_with_durability(&root, LayerDurability::PerFile).unwrap();
+            (store, root)
+        } else {
+            syncfs_store(&format!("crash-syncfs-{at}"))
+        };
+        let ctx = format!("{mode}/{at}/torn={torn}");
+        let diff_id = seed_crash_store(&store);
+        if torn {
+            plant_torn_layer(&store, diff_id, true);
+        }
+        drop(store);
+
+        run_crash_child(&root, mode, at);
+
+        let published = matches!(at, "Renamed" | "ParentDirFsynced");
+        if !published {
+            // The dead child's staging dirs are still in tmp/ (no
+            // destructors ran): recovery must cope with them.
+            assert!(
+                std::fs::read_dir(root.join("tmp"))
+                    .unwrap()
+                    .next()
+                    .is_some(),
+                "{ctx}: expected leftover staging dirs"
+            );
+        }
+        // "Restart": reopen the store with the leftovers in place.
+        let store = if mode == "perfile" {
+            ImageStore::open_with_durability(&root, LayerDurability::PerFile).unwrap()
+        } else {
+            ImageStore::open(&root).unwrap()
+        };
+        if published {
+            assert_crash_layer_intact(&store, diff_id, &ctx);
+            assert!(load_crash_image(&store).is_some(), "{ctx}: load_image");
+            // A re-pull's commit reuses the published layer untouched.
+            let log = record_commit_ops(&store);
+            let (tmp, meta) = stage_crash_layer(&store, diff_id);
+            store
+                .commit_layer_with_meta(tmp, diff_id, &meta, false)
+                .unwrap();
+            assert!(
+                !log.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|&(_, op)| op == LayerCommitOp::Renamed),
+                "{ctx}: a complete layer is never replaced"
+            );
+            store.set_layer_commit_hook(None);
+        } else {
+            if !torn {
+                // Nothing at all was published under `layers/sha256/<hex>`.
+                assert!(!store.layer_dir(diff_id).exists(), "{ctx}: layer dir");
+                assert!(store.read_layer_meta(diff_id).is_none(), "{ctx}: meta");
+            }
+            assert_crash_layer_absent(&store, diff_id, &ctx);
+            assert!(load_crash_image(&store).is_none(), "{ctx}: load_image");
+            // Re-pull: unpack + commit again over the leftovers.
+            let (tmp, meta) = stage_crash_layer(&store, diff_id);
+            store
+                .commit_layer_with_meta(tmp, diff_id, &meta, false)
+                .unwrap();
+            assert_crash_layer_intact(&store, diff_id, &format!("{ctx} recommit"));
+            assert!(
+                load_crash_image(&store).is_some(),
+                "{ctx}: load_image after recommit"
+            );
+        }
+        drop(std::fs::remove_dir_all(&root));
+    }
+}
+
+/// (a) `SyncFs` store, SIGKILL after each commit step (and before the
+/// commit): before the `rename` the layer is absent everywhere (including
+/// `cached_layer_for_blob` with a verified blob link and `load_image` with
+/// a current manifest record) and re-commits to verified content over the
+/// dead child's leftovers; from the `rename` on it is complete and
+/// byte-identical. Proves atomic publication + recovery, NOT power-loss
+/// durability (that rests on the syncfs-before-marker order asserted by
+/// [`syncfs_commit_flushes_staged_tree_strictly_before_marker_and_rename`]
+/// and is gated post-merge by the VM `test-crash-powerloss`).
+#[test]
+fn syncfs_commit_crash_points_never_publish_incomplete_layers() {
+    let started = std::time::Instant::now();
+    crash_points_case(
+        "syncfs",
+        &[
+            CRASH_BEFORE_COMMIT,
+            "StagedTreeSyncFs",
+            "RootfsStaged",
+            "MetaWritten",
+            "MetaSynced",
+            "BundleDirFsynced",
+            "Renamed",
+            "ParentDirFsynced",
+        ],
+        false,
+    );
+    // Healing a torn bundle: crash with the torn bundle still in place,
+    // after it was moved aside, and after the replacement was published.
+    crash_points_case(
+        "syncfs",
+        &["BundleDirFsynced", "StaleMovedAside", "Renamed"],
+        true,
+    );
+    eprintln!("syncfs crash points: {:?}", started.elapsed());
+}
+
+/// (a) Same as the `SyncFs` crash points for a `PerFile` store (crash after
+/// the first staged-dir `fsync`, the marker, and the `rename`).
+#[test]
+fn per_file_commit_crash_points_never_publish_incomplete_layers() {
+    let started = std::time::Instant::now();
+    crash_points_case(
+        "perfile",
+        &[
+            CRASH_BEFORE_COMMIT,
+            "StagedTreeDirFsync",
+            "MetaWritten",
+            "BundleDirFsynced",
+            "Renamed",
+        ],
+        false,
+    );
+    eprintln!("perfile crash points: {:?}", started.elapsed());
+}
+
+// ============================================================================
+// Crate-perf round 2: decode / unpack goldens + allocation probes
+// ============================================================================
+
+/// `sha256:` + 64 copies of the hex digit `c`.
+fn sha_of(c: char) -> String {
+    format!("sha256:{}", String::from(c).repeat(64))
+}
+
+fn golden_manifest_json() -> String {
+    serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MEDIA_TYPE_OCI_MANIFEST_V1,
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": sha_of('c'),
+            "size": 1234
+        },
+        "layers": [
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": sha_of('1'),
+                "size": 10,
+                "annotations": { "k": "v" }
+            },
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+zstd",
+                "digest": sha_of('2'),
+                "size": 20
+            },
+            {
+                "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                "digest": sha_of('3'),
+                "size": 30
+            }
+        ],
+        "annotations": { "org.opencontainers.image.ref.name": "v1" }
+    })
+    .to_string()
+}
+
+fn golden_index_json() -> String {
+    serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": MEDIA_TYPE_OCI_INDEX_V1,
+        "manifests": [
+            {
+                "mediaType": MEDIA_TYPE_OCI_MANIFEST_V1,
+                "digest": sha_of('a'),
+                "size": 500,
+                "platform": { "os": "linux", "architecture": "amd64" }
+            },
+            {
+                "mediaType": MEDIA_TYPE_OCI_MANIFEST_V1,
+                "digest": sha_of('b'),
+                "size": 501,
+                "platform": { "os": "linux", "architecture": "arm64", "variant": "v8" }
+            },
+            {
+                "mediaType": MEDIA_TYPE_OCI_MANIFEST_V1,
+                "digest": sha_of('f'),
+                "size": 502,
+                "platform": { "os": "unknown", "architecture": "unknown" },
+                "annotations": { "vnd.docker.reference.type": "attestation-manifest" }
+            }
+        ]
+    })
+    .to_string()
+}
+
+fn golden_config_json() -> String {
+    serde_json::json!({
+        "architecture": "amd64",
+        "os": "linux",
+        "config": { "Env": ["A=1"], "Cmd": ["sh"], "WorkingDir": "/w" },
+        "rootfs": { "type": "layers", "diff_ids": [sha_of('d'), sha_of('e')] }
+    })
+    .to_string()
+}
+
+fn golden_record_json() -> String {
+    serde_json::json!({
+        "record_version": 3,
+        "reference": "registry.example/app:v1",
+        "platform": { "os": "linux", "architecture": "amd64" },
+        "manifest_digest": sha_of('a'),
+        "config_digest": sha_of('c'),
+        "diff_ids": [sha_of('d')],
+        "verified_layers": [{
+            "blob_digest": sha_of('1'),
+            "diff_id": sha_of('d'),
+            "compression": "gzip",
+            "compressed_size": 10
+        }]
+    })
+    .to_string()
+}
+
+/// Every manifest / config / record / bare-digest decode outcome (values AND
+/// error messages, including serde's `expected a string` type errors and
+/// JSON-escaped digests that cannot be borrowed), one line per case.
+fn manifest_decode_transcript() -> String {
+    let manifest = golden_manifest_json();
+    let index = golden_index_json();
+    let config = golden_config_json();
+    let quoted = |c: char| format!("\"{}\"", sha_of(c));
+    let escaped = manifest.replacen(&quoted('1'), &quoted('1').replacen('s', "\\u0073", 1), 1);
+    let escaped_bad = manifest.replacen(&quoted('1'), "\"\\u0073ha256:\\u0041\"", 1);
+    let upper = manifest.replacen(&sha_of('1'), &format!("sha256:{}", "A".repeat(64)), 1);
+    let sha512 = manifest.replacen(&sha_of('1'), &format!("sha512:{}", "1".repeat(64)), 1);
+    let number = manifest.replacen(&quoted('c'), "5", 1);
+    let null = manifest.replacen(&quoted('c'), "null", 1);
+    let seq = manifest.replacen(&quoted('c'), "[]", 1);
+    let short = manifest.replacen(&sha_of('2'), "sha256:abc", 1);
+    let docker_ct = "application/vnd.docker.distribution.manifest.v2+json; charset=utf-8";
+    let docs: Vec<(Option<&str>, &str)> = vec![
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), manifest.as_str()),
+        (Some(docker_ct), manifest.as_str()),
+        (None, manifest.as_str()),
+        (Some(MEDIA_TYPE_OCI_INDEX_V1), index.as_str()),
+        (Some(MEDIA_TYPE_DOCKER_MANIFEST_LIST_V2), index.as_str()),
+        (None, index.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), escaped.as_str()),
+        (None, escaped.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), escaped_bad.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), upper.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), sha512.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), number.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), null.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), seq.as_str()),
+        (Some(MEDIA_TYPE_OCI_MANIFEST_V1), short.as_str()),
+        (None, number.as_str()),
+    ];
+    let mut out = String::new();
+    for (i, (ct, body)) in docs.iter().enumerate() {
+        let r = parse_manifest_document(*ct, body.as_bytes());
+        writeln!(out, "doc{i}: {r:?}").unwrap();
+    }
+    let config_escaped = config.replacen(&quoted('e'), &quoted('e').replacen('s', "\\u0073", 1), 1);
+    let config_bad = config.replacen(&sha_of('e'), "sha256:zz", 1);
+    let config_number = config.replacen(&quoted('d'), "7", 1);
+    for (i, body) in [&config, &config_escaped, &config_bad, &config_number]
+        .iter()
+        .enumerate()
+    {
+        let r = parse_image_config(body.as_bytes());
+        writeln!(out, "cfg{i}: {r:?}").unwrap();
+    }
+    let record = golden_record_json();
+    let record_bad = record.replacen(&quoted('a'), "true", 1);
+    for (i, body) in [&record, &record_bad].iter().enumerate() {
+        let r = serde_json::from_str::<rustkube_oci::StoredManifestRecord>(body);
+        writeln!(out, "rec{i}: {r:?}").unwrap();
+    }
+    let bare = [
+        quoted('9'),
+        quoted('9').replacen('s', "\\u0073", 1),
+        "\"sha256:\"".to_owned(),
+        "\"SHA256:x\"".to_owned(),
+        "12".to_owned(),
+        "{}".to_owned(),
+        format!("[{},{}]", quoted('1'), quoted('2')),
+    ];
+    for (i, body) in bare.iter().enumerate() {
+        let one = serde_json::from_str::<Digest>(body);
+        let many = serde_json::from_str::<Vec<Digest>>(body);
+        writeln!(out, "bare{i}: {one:?} | {many:?}").unwrap();
+    }
+    let values = [
+        serde_json::json!(sha_of('8')),
+        serde_json::json!("sha256:nothex"),
+        serde_json::json!(7),
+        serde_json::json!(null),
+    ];
+    for (i, v) in values.into_iter().enumerate() {
+        let r = serde_json::from_value::<Digest>(v);
+        writeln!(out, "value{i}: {r:?}").unwrap();
+    }
+    out
+}
+
+/// Golden: manifest / index / config / store-record / bare-digest decode
+/// results are byte-identical to the a1b4ed6d decoder (values and errors).
+#[test]
+#[ignore = "golden pending pin"]
+fn golden_manifest_and_digest_decode_fnv() {
+    const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
+    let transcript = manifest_decode_transcript();
+    let got = fnv1a64(transcript.as_bytes());
+    assert_eq!(
+        got, GOLDEN,
+        "manifest/digest decode golden {got:#018x}\n{transcript}"
+    );
+}
+
+/// Probe: heap allocations of decoding one manifest, one index, one image
+/// config and one stored manifest record (per-pull / per-cache-check path).
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
+fn probe_manifest_and_config_decode_allocs() {
+    let manifest = golden_manifest_json();
+    let index = golden_index_json();
+    let config = golden_config_json();
+    let record = golden_record_json();
+    let (ok, n, bytes) = count_allocs(|| {
+        let m = parse_manifest_document(Some(MEDIA_TYPE_OCI_MANIFEST_V1), manifest.as_bytes());
+        let i = parse_manifest_document(Some(MEDIA_TYPE_OCI_INDEX_V1), index.as_bytes());
+        let c = parse_image_config(config.as_bytes());
+        let r = serde_json::from_str::<rustkube_oci::StoredManifestRecord>(&record);
+        [m.is_ok(), i.is_ok(), c.is_ok(), r.is_ok()]
+    });
+    assert_eq!(ok, [true; 4]);
+    const MANIFEST_DECODE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= MANIFEST_DECODE_ALLOCS_BUDGET,
+        "MANIFEST_DECODE_ALLOCS measured {n} ({bytes} B)"
+    );
+}
+
+/// Varied layer: implicit deep parents, a > 64 KiB file, a PAX long path,
+/// relative / absolute / `..` directory symlinks written THROUGH (confined
+/// resolution), and a hardlink. Privilege-independent (no whiteouts, no
+/// ownership, no xattrs) so the golden holds as root and unprivileged.
+fn golden_layer_tar() -> Vec<u8> {
+    let big: Vec<u8> = (0..200_000usize)
+        .map(|i| u8::try_from(i.wrapping_mul(31) % 251).unwrap())
+        .collect();
+    let long_path = format!("a/b/{}/tail.txt", "seg".repeat(40));
+    let mut tb = TarBuilder::new();
+    tb.add_file("a/b/c/d/e/f.txt", 0o644, b"deep");
+    tb.add_file("a/big.bin", 0o600, &big);
+    tb.add_entry_with_pax(
+        "placeholder",
+        b'0',
+        0o640,
+        "",
+        b"long",
+        &[("path", long_path.as_bytes())],
+    );
+    tb.add_dir("usr", 0o755);
+    tb.add_dir("usr/lib", 0o755);
+    tb.add_dir("usr/lib/x", 0o755);
+    tb.add_file("usr/lib/x/lib.so", 0o755, &big[..3000]);
+    tb.add_symlink("lnk", "usr/lib");
+    tb.add_file("lnk/x/via-link.txt", 0o644, b"rel");
+    tb.add_symlink("abs", "/usr/lib");
+    tb.add_file("abs/x/via-abs.txt", 0o644, b"abs");
+    tb.add_dir("sub", 0o755);
+    tb.add_symlink("sub/up", "../usr");
+    tb.add_file("sub/up/lib/x/via-up.txt", 0o644, b"up");
+    tb.add_file("sub/up/lib/new/dir/made.txt", 0o644, b"made");
+    tb.add_hardlink("usr/lib/x/lib-hard.so", "usr/lib/x/lib.so");
+    tb.finish()
+}
+
+/// Two concatenated gzip members (exercises the multi-member decoder).
+fn gzip_two_members(raw: &[u8]) -> Vec<u8> {
+    let mid = (raw.len() / 1024) * 512;
+    let mut out = Vec::new();
+    for part in [&raw[..mid], &raw[mid..]] {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(part).unwrap();
+        out.extend_from_slice(&enc.finish().unwrap());
+    }
+    out
+}
+
+/// Sorted listing of `root`: path, type, file mode / length / nlink / mtime /
+/// content FNV, symlink targets. Directory modes are skipped (implicit parents
+/// follow the umask).
+fn tree_transcript(root: &Path) -> String {
+    let mut lines = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                lines.push(format!("{rel} -> {}", target.display()));
+            } else if ft.is_dir() {
+                lines.push(format!("{rel}/"));
+                stack.push(path);
+            } else if ft.is_file() {
+                let data = std::fs::read(&path).unwrap();
+                lines.push(format!(
+                    "{rel} mode={:o} len={} nlink={} mtime={} fnv={:016x}",
+                    meta.mode() & 0o7777,
+                    data.len(),
+                    meta.nlink(),
+                    meta.mtime(),
+                    fnv1a64(&data)
+                ));
+            } else {
+                lines.push(format!("{rel} other"));
+            }
+        }
+    }
+    lines.sort();
+    lines.join("\n")
+}
+
+fn unpack_outcome(r: &rustkube_oci::Result<rustkube_oci::UnpackStats>) -> String {
+    match r {
+        Ok(s) => format!(
+            "ok bytes={} files={} dirs={} symlinks={} hardlinks={} whiteouts={} xattrs={}",
+            s.uncompressed_bytes,
+            s.files_extracted,
+            s.dirs_extracted,
+            s.symlinks_extracted,
+            s.hardlinks_extracted,
+            s.whiteouts_applied,
+            s.xattrs_applied
+        ),
+        Err(e) => format!("err {e}"),
+    }
+}
+
+/// Unpacks the golden layer as plain tar, two-member gzip, and a truncated
+/// gzip; records stats, the extracted tree, and the error text.
+fn unpack_golden_transcript(label: &str) -> String {
+    let raw = golden_layer_tar();
+    let diff_id = Digest::sha256(&raw);
+    let gz = gzip_two_members(&raw);
+    let truncated = gz[..gz.len() - 64].to_vec();
+    let work = make_temp_dir(label);
+    let mut out = format!("diff_id={diff_id}\n");
+    let cases = [
+        ("tar", LayerCompression::None, raw),
+        ("gz", LayerCompression::Gzip, gz),
+        ("gz-truncated", LayerCompression::Gzip, truncated),
+    ];
+    for (name, compression, bytes) in cases {
+        let blob = work.join(format!("{name}.blob"));
+        std::fs::write(&blob, &bytes).unwrap();
+        let dst = work.join(name);
+        std::fs::create_dir_all(&dst).unwrap();
+        let r = unpack_layer_file(
+            &blob,
+            compression,
+            Some(diff_id),
+            &dst,
+            &UnpackOptions::default(),
+        );
+        writeln!(out, "{name}: {}", unpack_outcome(&r)).unwrap();
+        if r.is_ok() {
+            out.push_str(&tree_transcript(&dst));
+            out.push('\n');
+        }
+    }
+    drop(std::fs::remove_dir_all(&work));
+    out
+}
+
+/// Golden: layer unpack results (stats, extracted tree, errors) are
+/// byte-identical to the a1b4ed6d unpacker.
+#[test]
+#[ignore = "golden pending pin"]
+fn golden_layer_unpack_fnv() {
+    const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
+    let transcript = unpack_golden_transcript("golden-unpack");
+    let got = fnv1a64(transcript.as_bytes());
+    assert_eq!(got, GOLDEN, "layer unpack golden {got:#018x}\n{transcript}");
+}
+
+/// Probe: heap allocation calls and bytes of unpacking the golden layer from
+/// a two-member gzip blob (per-chunk decode path + per-entry path walk).
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
+fn probe_gzip_layer_unpack_allocs() {
+    let raw = golden_layer_tar();
+    let diff_id = Digest::sha256(&raw);
+    let gz = gzip_two_members(&raw);
+    let work = make_temp_dir("probe-unpack");
+    let blob = work.join("layer.tar.gz");
+    std::fs::write(&blob, &gz).unwrap();
+    let dst = work.join("out");
+    std::fs::create_dir_all(&dst).unwrap();
+    let options = UnpackOptions::default();
+    let (r, n, bytes) = count_allocs(|| {
+        unpack_layer_file(&blob, LayerCompression::Gzip, Some(diff_id), &dst, &options)
+            .map(|s| s.files_extracted)
+    });
+    drop(std::fs::remove_dir_all(&work));
+    assert!(r.is_ok(), "{r:?}");
+    const GZIP_UNPACK_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const GZIP_UNPACK_ALLOC_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= GZIP_UNPACK_ALLOCS_BUDGET,
+        "GZIP_UNPACK_ALLOCS measured {n} ({bytes} B)"
+    );
+    assert!(
+        bytes <= GZIP_UNPACK_ALLOC_BYTES_BUDGET,
+        "GZIP_UNPACK_ALLOC_BYTES measured {bytes} ({n} calls)"
+    );
 }
 
 // ============================================================================

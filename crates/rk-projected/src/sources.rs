@@ -2,7 +2,7 @@
 //! `serviceAccountToken` and `projected` volumes, matching upstream kubelet
 //! `MakePayload` / `collectData` semantics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::error::{Error, Result};
@@ -398,6 +398,159 @@ pub fn token_payload(
     Ok(Payload::from([(p, f)]))
 }
 
+/// A `clusterTrustBundle` projection source.
+#[derive(Clone, Copy, Debug)]
+pub struct ClusterTrustBundleProjection<'a> {
+    /// Human-readable label for errors (bundle name or signer name).
+    pub label: &'a str,
+    /// Relative destination path inside the projected volume.
+    pub path: &'a str,
+    /// Matching trust-bundle PEM strings (empty = no matching bundle found).
+    pub bundles: &'a [&'a str],
+    /// When `true`, zero matching bundles produce an empty file at `path`
+    /// instead of [`Error::MissingObject`].
+    pub optional: bool,
+    /// Optional per-source file owner UID override (`clusterTrustBundle.user`).
+    pub fs_user: Option<u32>,
+}
+
+/// A `podCertificate` projection source (issued private key + cert chain).
+#[derive(Clone, Copy, Debug)]
+pub struct PodCertificateProjection<'a> {
+    /// Signer name (used in error diagnostics).
+    pub signer_name: &'a str,
+    /// PKCS#8 PEM private key (with trailing newline).
+    pub key_pem: &'a str,
+    /// PEM certificate chain issued via `PodCertificateRequest`.
+    pub certificate_chain_pem: &'a str,
+    /// Optional relative path for the combined credential bundle (`key + chain`).
+    pub credential_bundle_path: &'a str,
+    /// Optional relative path for the private key alone.
+    pub key_path: &'a str,
+    /// Optional relative path for the certificate chain alone.
+    pub certificate_chain_path: &'a str,
+    /// Optional per-source file owner UID override (`podCertificate.user`).
+    pub fs_user: Option<u32>,
+}
+
+/// Extracts, normalizes, and canonically deduplicates every PEM `CERTIFICATE`
+/// block across `bundles` (upstream `clustertrustbundle` deduplication).
+#[must_use]
+pub fn deduplicate_pem_certificates(bundles: &[&str]) -> Vec<u8> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut unique: BTreeSet<String> = BTreeSet::new();
+    for raw in bundles {
+        let mut rest = *raw;
+        while let Some(start) = rest.find(BEGIN) {
+            let after_begin = rest.get(start + BEGIN.len()..).unwrap_or_default();
+            let Some(end) = after_begin.find(END) else {
+                break;
+            };
+            let body_raw = after_begin.get(..end).unwrap_or_default();
+            let body: String = body_raw
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            if !body.is_empty() {
+                let mut block = String::with_capacity(BEGIN.len() + END.len() + body.len() + 32);
+                block.push_str(BEGIN);
+                block.push('\n');
+                let bytes = body.as_bytes();
+                for chunk in bytes.chunks(64) {
+                    if let Ok(line) = core::str::from_utf8(chunk) {
+                        block.push_str(line);
+                        block.push('\n');
+                    }
+                }
+                block.push_str(END);
+                block.push('\n');
+                unique.insert(block);
+            }
+            rest = after_begin.get(end + END.len()..).unwrap_or_default();
+        }
+    }
+    let total: usize = unique.iter().map(String::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for block in unique {
+        out.extend_from_slice(block.as_bytes());
+    }
+    out
+}
+
+/// Builds a `clusterTrustBundle` projected payload.
+///
+/// # Errors
+/// [`Error::MissingObject`] when `bundles` is empty and `!optional`, or
+/// path/mode validation errors.
+pub fn cluster_trust_bundle_payload(
+    src: &ClusterTrustBundleProjection<'_>,
+    default_mode: u32,
+    fs_user: Option<u32>,
+) -> Result<Payload> {
+    let eff_user = src.fs_user.or(fs_user);
+    if src.bundles.is_empty() {
+        if src.optional {
+            let (p, f) = checked_file(src.path, Vec::new(), default_mode, eff_user)?;
+            return Ok(Payload::from([(p, f)]));
+        }
+        return Err(Error::MissingObject {
+            kind: "ClusterTrustBundle",
+            name: src.label.to_owned(),
+        });
+    }
+    let merged = deduplicate_pem_certificates(src.bundles);
+    let (p, f) = checked_file(src.path, merged, default_mode, eff_user)?;
+    Ok(Payload::from([(p, f)]))
+}
+
+/// Builds a `podCertificate` projected payload (`credentialBundlePath`,
+/// `keyPath`, and/or `certificateChainPath`).
+///
+/// # Errors
+/// Path/mode validation errors.
+pub fn pod_certificate_payload(
+    src: &PodCertificateProjection<'_>,
+    default_mode: u32,
+    fs_user: Option<u32>,
+    fs_group: Option<u32>,
+) -> Result<Payload> {
+    let eff_user = src.fs_user.or(fs_user);
+    let secret_mode = token_file_mode(default_mode, eff_user, fs_group);
+    let mut payload = Payload::new();
+    if !src.credential_bundle_path.is_empty() {
+        let mut combined =
+            Vec::with_capacity(src.key_pem.len() + src.certificate_chain_pem.len() + 2);
+        combined.extend_from_slice(src.key_pem.as_bytes());
+        if !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(src.certificate_chain_pem.as_bytes());
+        if !combined.is_empty() && !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        let (p, f) = checked_file(src.credential_bundle_path, combined, secret_mode, eff_user)?;
+        payload.insert(p, f);
+    }
+    if !src.key_path.is_empty() {
+        let mut data = src.key_pem.as_bytes().to_vec();
+        if !data.is_empty() && !data.ends_with(b"\n") {
+            data.push(b'\n');
+        }
+        let (p, f) = checked_file(src.key_path, data, secret_mode, eff_user)?;
+        payload.insert(p, f);
+    }
+    if !src.certificate_chain_path.is_empty() {
+        let mut data = src.certificate_chain_pem.as_bytes().to_vec();
+        if !data.is_empty() && !data.ends_with(b"\n") {
+            data.push(b'\n');
+        }
+        let (p, f) = checked_file(src.certificate_chain_path, data, default_mode, eff_user)?;
+        payload.insert(p, f);
+    }
+    Ok(payload)
+}
+
 /// One `projected.sources[]` entry.
 #[derive(Clone, Copy, Debug)]
 pub enum ProjectionSource<'a> {
@@ -430,6 +583,10 @@ pub enum ProjectionSource<'a> {
         /// before it goes live.
         fs_group: Option<u32>,
     },
+    /// `clusterTrustBundle`.
+    ClusterTrustBundle(ClusterTrustBundleProjection<'a>),
+    /// `podCertificate`.
+    PodCertificate(PodCertificateProjection<'a>),
 }
 
 /// A merged projected payload.
@@ -478,6 +635,12 @@ pub fn projected_payload(
                 token_fs_user.or(fs_user),
                 token_fs_group.or(fs_group),
             )?,
+            ProjectionSource::ClusterTrustBundle(ctb) => {
+                cluster_trust_bundle_payload(ctb, default_mode, fs_user)?
+            }
+            ProjectionSource::PodCertificate(pc) => {
+                pod_certificate_payload(pc, default_mode, fs_user, fs_group)?
+            }
         };
         for (path, file) in part {
             if merged.payload.insert(path.clone(), file).is_some() {

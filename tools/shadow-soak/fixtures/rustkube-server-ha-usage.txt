@@ -1,0 +1,221 @@
+Usage: rustkube-server-single server [--single-node] [OPTIONS]
+       rustkube-server-single server --disable-agent [OPTIONS]
+       rustkube-server-single server --ha-cluster --disable-agent --node-id <ID> --initial-cluster <SPEC> --pki-dir <DIR> [OPTIONS]
+       rustkube-server-single server --ha-voter --node-id <ID> --initial-cluster <SPEC> [HA VOTER OPTIONS]
+       rustkube-server-single ha-pki --out <DIR> [--voters 1,2,3] [--dns-suffix <SUFFIX>] [--san <HOST|IP>]...
+       rustkube-server-single store delete-key --data-dir <PATH> [--dry-run] <KEY>
+       rustkube-server-single preflight [--data-dir <PATH>] [--adopt-k3s-local-path] [--no-local-csi]
+       rustkube-server-single csi-clear-stale-publication --data-dir <PATH> --volume <ID> --target <PATH> --confirm-consumers-stopped
+
+Offline Store Maintenance:
+  store delete-key --data-dir <PATH> [--dry-run] [--wal-segment-mib <N>] [--wal-slots <N>] [--wal-fdatasync] [--allow-volatile-wal] [--] <KEY>
+                               Inspect (--dry-run, read-only) or durably delete one raw KV key
+                               from a stopped single-node store (refuses while locked or if any
+                               expected WAL segment is missing/mismatched)
+
+Options:
+  --single-node                Run single-node control plane + kubelet (the default mode)
+  --disable-agent              Control-plane only: skip kubelet, runtime, CNI, proxy, and local node
+                               (mandatory with --ha-cluster)
+  --no-agent                   Same as --disable-agent
+  --disable <LIST>             Turn off built-in components, comma-separated / repeatable:
+                               agent, proxy, controllers, metrics, metrics-api, csi, aggregation,
+                               coredns, default-cni
+  --data-dir <PATH>            Data root (default: /var/lib/rustkube as root, else
+                               ~/.local/share/rustkube)
+  --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
+  --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
+                               a real runtime so pods reach the API, else 127.0.0.1:6443)
+  --advertise-host <HOST>      Host written into admin.kubeconfig server URL
+  --metrics-bind-addr <ADDR>   Dedicated HTTPS metrics address (default: 127.0.0.1:10260)
+  --no-metrics                 Disable dedicated metrics listener
+  --node-name <NAME>           Kubernetes Node name (default: the host name with a real runtime,
+                               else rustkube-node)
+  --node-ip <IP>               Node InternalIP (default: the default-route address with a real
+                               runtime, else 127.0.0.1)
+  --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
+                               logs, exec, attach, port-forward and nodes/proxy to
+                               the API server (default: 0 = ephemeral; upstream uses 10250)
+  --proxy-backend-ca <PATH>    PEM CA bundle that https node-port backends of nodes/proxy
+                               may chain to, besides the cluster CA (always verified; https
+                               pod/service backends are not verified, as upstream)
+  --service-cidr <CIDR[,CIDR]> Service ClusterIP range, single or dual-stack v4,v6 (default: 10.96.0.0/12)
+  --service-cluster-ip-range <CIDR[,CIDR]>
+                               Alias for --service-cidr (upstream kube-apiserver flag name)
+  --service-node-port-range <RANGE>
+                               Inclusive Service NodePort range, e.g. 30000-32767 (default: 30000-32767)
+  --pod-cidr <CIDR>            Pod network CIDR (default: 10.244.0.0/16); every Node gets its
+                               own block of it as spec.podCIDR
+  --node-cidr-mask-size <N>    Prefix of each Node's pod CIDR block (default: 24)
+  --cluster-dns <IP>           Cluster DNS IP for pod /etc/resolv.conf (default: 10.96.0.10)
+  --cluster-domain <DOMAIN>    Cluster DNS domain suffix (default: cluster.local)
+  --resolv-conf <PATH>         Host resolv.conf for dnsPolicy=Default (default: /etc/resolv.conf)
+  --no-controllers             Disable in-process rk-controller-manager core controllers
+  --no-proxy                   Disable in-process rk-proxy nftables service proxy
+  --no-coredns                 Do not create the built-in CoreDNS add-on (kube-system/coredns
+                               + Service kube-dns at --cluster-dns), e.g. to deploy your own DNS
+  --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
+                               socket-LB fast path over nftables; falls back to nftables
+                               when BPF is unavailable)
+  --proxy-bpf-pin-root <PATH>  Absolute bpffs root for hybrid socket-LB pins (default:
+                               /sys/fs/bpf/rustkube-proxy; node dir = <PATH>/<encoded node>)
+  --enable-metrics-api         Serve the built-in metrics.k8s.io/v1beta1 (kubectl top) from
+                               the local node (default: off; use metrics-server instead)
+  --no-metrics-api             Do not serve the built-in metrics.k8s.io/v1beta1 (default)
+  --no-aggregation             Do not serve apiregistration.k8s.io APIServices (no aggregated
+                               extension API servers; built-in groups stay served)
+  --kubeconfig <PATH>          Admin kubeconfig output path (default: <data-dir>/admin.kubeconfig)
+  --ephemeral                  Use volatile in-memory storage instead of durable RaftStore
+  --kms-key-file <PATH>        Encrypt Secrets at rest via rk-crypto-kms LocalKms (0600 32B/64-hex KEK)
+  --kms-provider-name <NAME>   KMS v2 envelope provider name (default: local-kms / kmsv2)
+  --kms-key-id <ID>            KMS KEK key_id for --kms-key-file (default: key-1)
+  --kms-socket <PATH>          Encrypt Secrets at rest via external KMS v2 gRPC Unix socket
+  --kms-config <PATH>          JSON KMS encryption-at-rest config file (local keyFile/keyId may
+                               list decrypt-only `previousKeys` for a KEK rotation)
+  --reseal-encryption-marker   KMS key rotation: open the store with the same flags, re-seal the
+                               cluster KMS canary under the CURRENT KMS write key, then exit
+                               without serving (HA: stop every voter, run each once with this)
+  --runtime-socket <PATH>      rustkube-rt API socket (default: /run/rustkube/rt.sock); with
+                               --spawn-runtime its directory must be a dedicated 0700 dir
+  --fake-runtime               Use in-memory fake kubelet runtime (tests/sandboxes)
+  --spawn-runtime              Start and own rustkube-anchor + rustkube-rt; the default unless
+                               --runtime-socket, --fake-runtime or --cri-endpoint is given
+                               (--spawn-runtime=false to use an external runtime). A stop
+                               detaches: pods keep running and the next start adopts them
+  --stop-runtime-on-exit       With --spawn-runtime: on shutdown tear every pod down and stop
+                               the runtime instead of detaching (uninstall / maintenance)
+  --runtime-bin-dir <PATH>     Dir of rustkube-anchor/-rt/-launch (default: this binary's dir)
+  --rt-cgroup-parent <PATH>    cgroup v2 parent (default: /sys/fs/cgroup/rustkube); with
+                               --spawn-runtime the server creates and owns
+                               <PATH>/rk-managed-<pid>-<nonce> for its pods; with an external
+                               --runtime-socket runtime, that runtime's --cgroup-parent (read
+                               by the built-in metrics.k8s.io for container usage)
+  --cni-conf-dir <PATH>        CNI network config dir (default: /etc/cni/net.d; when it has no
+                               config and ptp, host-local and portmap are installed, the server
+                               writes and uses <data-dir>/cni/net.d/10-rustkube.conflist over
+                               the Node's spec.podCIDR and, with joined workers, routes each
+                               peer Node's podCIDR via its InternalIP: all Nodes on one L2 segment)
+  --no-default-cni             Never write that default CNI config
+  --cni-bin-dir <PATH>         CNI plugin dir, repeatable (default: /opt/cni/bin, then the
+                               distro dirs /usr/libexec/cni and /usr/lib/cni for the default config)
+  --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
+                               memory.available<100Mi,nodefs.available<10%,
+                               nodefs.inodesFree<5%,imagefs.available<15%,imagefs.inodesFree<5%)
+  --eviction-soft <EXPR>       Soft eviction thresholds (need a grace period each)
+  --eviction-soft-grace-period <EXPR>
+                               Grace periods of the soft thresholds (memory.available=1m30s)
+  --eviction-minimum-reclaim <EXPR>
+                               Minimum reclaim per signal (memory.available=100Mi)
+  --eviction-pressure-transition-period <DURATION>
+                               How long a pressure condition outlives its threshold (default: 5m)
+  --eviction-max-pod-grace-period <SECS>
+                               Max pod grace period for soft-threshold evictions (default: 0)
+  --eviction-monitoring-period <DURATION>
+                               Eviction housekeeping interval (default: 10s)
+  --eviction-psi-accelerate <EXPR>
+                               PSI some avg10 % accelerating soft eviction (default: memory=20,io=20)
+  --eviction-psi-min <EXPR>    Optional minimum PSI some avg10 % required to evict (default: off)
+  --no-local-csi               Do not serve the built-in local.csi.rustkube.io CSI driver
+  --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
+                               built-in local.csi.rustkube.io driver (Retain policy; requires
+                               source PVs patched to Retain and per-PV ownership-handoff)
+  --audit-log <PATH>           Append audit log to PATH (RustKube native JSON-lines schema,
+                               not Kubernetes audit.k8s.io/v1 Event)
+  --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
+  --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
+  --wal-slots <N>              Number of WAL ring slots (default: 4 single-node, 8 HA)
+  --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
+  --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
+  --compaction-retention <DUR> MVCC history retention window before compaction (default: 5m)
+  --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
+  --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
+                               and list continues from it never get 410 (default: 75s,
+                               capped at --compaction-retention; also `--ha-voter`)
+  --history-soft-mib <N>       MVCC history soft byte cap (default: 64)
+  --history-soft-events <N>    MVCC history soft revision cap (default: 65536)
+  --history-hard-mib <N>       MVCC history hard byte cap, regardless of age (default: 512)
+  --history-hard-events <N>    MVCC history hard revision cap, regardless of age
+                               (default: 1048576)
+  --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
+                               keep renewing their certs, but no new node can enroll
+  --bootstrap-token <ID.SECRET>
+                               Admit remote `rustkube agent` workers that TLS-bootstrap
+                               with this token (repeatable; enables multi-node join;
+                               visible on argv: prefer --bootstrap-token-file)
+  --bootstrap-token-file <PATH>
+                               Read bootstrap tokens (one per line, `#` comments) from a
+                               regular file without group/other access (repeatable)
+  --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
+  --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
+  --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
+  --service-account-issuer <URL>
+                               ServiceAccount token issuer, repeatable: the first signs
+                               new tokens, all are accepted (default:
+                               https://kubernetes.default.svc.cluster.local)
+  --service-account-jwks-uri <URL>
+                               jwks_uri advertised at /.well-known/openid-configuration
+                               (default: https://<external host>:<port>/openid/v1/jwks;
+                               empty derives from the external address)
+  --allow-insecure-apiservice-tls[=BOOL]
+                               Dial APIServices with insecureSkipTLSVerify: true, sending the
+                               front-proxy client cert over unverified TLS (default: false)
+  --psa-exempt-usernames <A,B> Pod Security Admission: exempt authenticated usernames
+                               (comma-separated, repeatable)
+  --psa-exempt-namespaces <A,B>
+                               Pod Security Admission: exempt namespaces (comma-separated,
+                               repeatable)
+  --psa-exempt-runtime-classes <A,B>
+                               Pod Security Admission: exempt spec.runtimeClassName values
+                               (comma-separated, repeatable)
+  --node-cpu <QUANTITY>        Override advertised/enforced node CPU capacity (default: host/cgroup)
+  --node-memory <QUANTITY>     Override advertised/enforced node memory capacity (default: host/cgroup)
+  --max-pods <N>               Override max pods on this node (default: 110)
+  --system-reserved-cpu <QTY>  CPU reserved from node allocatable (default: 0)
+  --system-reserved-memory <Q> Memory reserved from node allocatable (default: 0)
+  --admission-webhook-client-cert <PATH>
+                               PEM client cert chain presented to mTLS webhooks
+  --admission-webhook-client-key <PATH>
+                               PEM private key for --admission-webhook-client-cert (0600)
+  -h, --help                   Show this help message
+
+HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):
+  --ha-cluster                 Enable 3-voter HA Kubernetes control plane over HaRaftStore.
+                               REQUIRES --disable-agent: HA voters are control-plane only and
+                               never run an in-process kubelet; worker nodes join via
+                               `rustkube agent` (--bootstrap-token / --enable-agent-join).
+                               REQUIRES the provisioned shared cluster PKI (`ha-pki --out <DIR>`:
+                               ca.crt/ca.key, apiserver.crt/.key, admin.crt/.key, sa.key) in
+                               --pki-dir on every voter; a voter never generates its own CA/sa.key.
+                               Leader-election timings must be whole seconds (multiples of 1000 ms)
+                               with lease > renew deadline > 1.2 x retry period.
+  --node-id <ID>               This voter's id (a member of --initial-cluster)
+  --initial-cluster <SPEC>     Every voter's peer address as seen by this voter:
+                               `1=HOST:PORT,2=HOST:PORT,3=HOST:PORT`
+  --cluster-id <TOKEN>         Cluster identity token (default: rustkube-ha)
+  --raft-bind-addr <ADDR:PORT> Peer mTLS listener (default: own --initial-cluster entry)
+  --raft-tls-dir <PATH>        `ha-pki` output (default: --pki-dir if ca.der exists, else <data-dir>/raft-tls)
+  --raft-dns-suffix <SUFFIX>   Peer certificate SAN suffix (default: raft.rustkube.local)
+  --raft-tick-ms <N>           Raft tick (default: 100)
+  --raft-election-ticks <N>    Base Raft election timeout in ticks, randomized up to 2x
+                               (default: 20; 3..=600)
+  --leader-elect-lease-duration-ms <N>
+                               HA controller/scheduler Lease duration ms (default: 15000)
+  --leader-elect-renew-deadline-ms <N>
+                               HA controller/scheduler Lease renew deadline ms (default: 10000)
+  --leader-elect-retry-period-ms <N>
+                               HA controller/scheduler Lease retry period ms (default: 2000)
+  --client-bind-addr <ADDR>    (`--ha-voter` only) Loopback-only HTTP KV API (default: 127.0.0.1:2379)
+  --write-timeout-ms <N>       (`--ha-voter` only) Client write deadline, then 504 (default: 5000)
+  --fault-wal-stall-file <PATH>
+                               Chaos hook: durable WAL writes block while PATH exists
+  --fault-rbac-publish-delay-ms <N>
+                               Chaos hook: HA RBAC syncer publishes snapshots N ms late
+  --config <FILE>              Read flags from a YAML file (keys are flag names without --;
+                               default: RUSTKUBE_CONFIG, else /etc/rustkube/config.yaml if
+                               present); command-line flags override it
+  --error-format <text|json>   Startup errors as text (default) or one JSON line on stderr
+                               with code/cause/fix (also RUSTKUBE_ERROR_FORMAT=json)
+  --no-preflight               Skip the host checks (privileges, ports, data dir, runtime,
+                               CNI) that run before startup
+  -V, --version                Show version

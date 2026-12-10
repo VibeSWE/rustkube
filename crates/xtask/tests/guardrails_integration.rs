@@ -734,7 +734,7 @@ fn ci_fast_passes_on_live_workspace_and_rejects_unknown_flag() {
         String::from_utf8_lossy(&ok.stderr),
     );
     let stdout = String::from_utf8_lossy(&ok.stdout);
-    assert!(stdout.contains("ci-fast OK: 5/5 gates passed"));
+    assert!(stdout.contains("ci-fast OK: 7/7 gates passed"));
 
     let bad = Command::new(env!("CARGO_BIN_EXE_xtask"))
         .args(["ci-fast", "--no-such-flag"])

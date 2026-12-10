@@ -1,0 +1,2503 @@
+//! `rustkube migrate import-snapshot` against fully synthetic sources built here:
+//! an etcd v3 bbolt snapshot (branch + leaf pages, inline `meta` bucket, tombstones,
+//! leases, SHA-256 trailer), a kine SQLite `state.db` (interior + leaf b-tree pages,
+//! overflow chains) plus a `-wal` holding committed and uncommitted frames, and a
+//! JSON bundle. The imported data dir is opened exactly like the server opens it.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rk_apiserver::ApiKind;
+use rk_apiserver::kind::types::{ConfigMap, Service};
+use rk_raft_store::{RaftConfig, RaftStore};
+use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
+use rk_wal::LinuxStoreConfig;
+use rustkube::migrate::plan::{self, BOOTSTRAP_MARKER_IN_PROGRESS, BOOTSTRAP_MARKER_KEY};
+use rustkube::migrate::source::{Format, Source, SourceKv};
+use serde_json::{Value, json};
+
+use super::{cli, s, test_dir, wal};
+
+// ---------------------------------------------------------------- event log
+
+enum Op {
+    Put(Vec<u8>),
+    Del,
+}
+
+struct Ev {
+    rev: u64,
+    key: String,
+    op: Op,
+    lease: i64,
+}
+
+fn put(rev: u64, key: &str, value: Vec<u8>) -> Ev {
+    Ev {
+        rev,
+        key: key.to_owned(),
+        op: Op::Put(value),
+        lease: 0,
+    }
+}
+
+const COMPACTED: u64 = 4;
+
+fn crd(
+    group: &str,
+    plural: &str,
+    kind: &str,
+    namespaced: bool,
+    versions: &[(&str, bool)],
+    uid: &str,
+) -> Vec<u8> {
+    let schema = json!({"type": "object", "properties": {
+        "spec": {"type": "object", "properties": {
+            "size": {"type": "integer", "minimum": 0},
+            "replicas": {"type": "integer"},
+            "color": {"type": "string"}}},
+        "status": {"type": "object", "properties": {
+            "phase": {"type": "string"},
+            "replicas": {"type": "integer"}}}}});
+    let vers: Vec<Value> = versions
+        .iter()
+        .map(|(v, storage)| {
+            json!({"name": v, "served": true, "storage": storage,
+                "schema": {"openAPIV3Schema": schema},
+                "subresources": {"status": {}, "scale": {
+                    "specReplicasPath": ".spec.replicas", "statusReplicasPath": ".status.replicas"}}})
+        })
+        .collect();
+    let name = format!("{plural}.{group}");
+    let obj = json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": name, "uid": uid, "generation": 1,
+            "creationTimestamp": "2026-01-02T03:04:05Z"},
+        "spec": {"group": group, "scope": if namespaced { "Namespaced" } else { "Cluster" },
+            "names": {"plural": plural, "singular": kind.to_lowercase(), "kind": kind,
+                "listKind": format!("{kind}List")},
+            "versions": vers, "conversion": {"strategy": "None"}},
+        "status": {"acceptedNames": {"plural": plural, "singular": kind.to_lowercase(), "kind": kind,
+                "listKind": format!("{kind}List")},
+            "storedVersions": [versions.iter().find(|v| v.1).unwrap().0],
+            "conditions": [
+                {"type": "NamesAccepted", "status": "True", "reason": "NoConflicts", "message": "",
+                 "lastTransitionTime": "2026-01-02T03:04:05Z"},
+                {"type": "Established", "status": "True", "reason": "InitialNamesAccepted", "message": "",
+                 "lastTransitionTime": "2026-01-02T03:04:05Z"}]}
+    });
+    serde_json::to_vec(&obj).unwrap()
+}
+
+fn cr(
+    av: &str,
+    kind: &str,
+    ns: Option<&str>,
+    name: &str,
+    uid: &str,
+    spec: Value,
+    status: Option<Value>,
+) -> Vec<u8> {
+    let mut meta = json!({"name": name, "uid": uid, "labels": {"app": "import"},
+        "creationTimestamp": "2026-01-02T03:04:05Z", "generation": 1});
+    if let Some(ns) = ns {
+        meta["namespace"] = json!(ns);
+    }
+    let mut obj = json!({"apiVersion": av, "kind": kind, "metadata": meta});
+    obj["spec"] = spec;
+    if let Some(st) = status {
+        obj["status"] = st;
+    }
+    serde_json::to_vec(&obj).unwrap()
+}
+
+/// The ConfigMap's storage protobuf, produced by the API server's own codec.
+fn configmap_pb(ns: &str, name: &str, uid: &str) -> Vec<u8> {
+    let j = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": name, "namespace": ns, "uid": uid, "labels": {"tier": "pb"},
+            "creationTimestamp": "2026-01-02T03:04:05Z"},
+        "data": {"k": "v", "big": "x".repeat(6000)}});
+    let mut w = Vec::new();
+    let mut cm: ConfigMap = rk_wire::decode_json(
+        &serde_json::to_vec(&j).unwrap(),
+        &rk_wire::DecodeOptions::default(),
+        &mut w,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    cm.encode_for_storage(&mut out).unwrap();
+    assert!(out.starts_with(b"k8s\0"));
+    out
+}
+
+const SVC_UID: &str = "5e7c0000-0000-4000-8000-000000000007";
+
+fn history(with_rejects: bool) -> Vec<Ev> {
+    let wv = [("v1beta1", false), ("v1", true)];
+    let mut h = vec![
+        put(2, "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com",
+            crd("example.com", "widgets", "Widget", true, &wv, "c0000000-0000-4000-8000-000000000002")),
+        put(3, "/registry/apiextensions.k8s.io/customresourcedefinitions/gadgets.example.com",
+            crd("example.com", "gadgets", "Gadget", false, &[("v1", true)], "c0000000-0000-4000-8000-000000000003")),
+        put(4, "/registry/namespaces/demo", serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "Namespace",
+            "metadata": {"name": "demo", "uid": "a0000000-0000-4000-8000-000000000004",
+                "creationTimestamp": "2026-01-02T03:04:05Z"},
+            "spec": {"finalizers": ["kubernetes"]}, "status": {"phase": "Active"}})).unwrap()),
+        put(5, "/registry/example.com/widgets/demo/w1",
+            cr("example.com/v1", "Widget", Some("demo"), "w1", "b0000000-0000-4000-8000-000000000005",
+                json!({"size": 1, "replicas": 1}), None)),
+        put(6, "/registry/configmaps/demo/cm1", configmap_pb("demo", "cm1", "a0000000-0000-4000-8000-000000000006")),
+        put(7, "/registry/services/specs/demo/web", serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "web", "namespace": "demo", "uid": SVC_UID,
+                "creationTimestamp": "2026-01-02T03:04:05Z"},
+            "spec": {"type": "NodePort", "clusterIP": "10.96.0.50", "clusterIPs": ["10.96.0.50"],
+                "selector": {"app": "web"},
+                "ports": [{"port": 80, "targetPort": 8080, "nodePort": 30080, "protocol": "TCP"}]}})).unwrap()),
+        put(8, "/registry/example.com/gadgets/g1",
+            cr("example.com/v1", "Gadget", None, "g1", "b0000000-0000-4000-8000-000000000008", json!({"color": "red"}), None)),
+        put(9, "/registry/example.com/widgets/demo/w1",
+            cr("example.com/v1", "Widget", Some("demo"), "w1", "b0000000-0000-4000-8000-000000000005",
+                json!({"size": 3, "replicas": 2}), Some(json!({"phase": "Ready", "replicas": 2})))),
+        put(10, "/registry/configmaps/demo/gone", configmap_pb("demo", "gone", "a0000000-0000-4000-8000-000000000010")),
+        Ev { rev: 11, key: "/registry/configmaps/demo/gone".to_owned(), op: Op::Del, lease: 0 },
+        Ev { rev: 12, key: "/registry/events/demo/ev1".to_owned(), op: Op::Put(b"{}".to_vec()), lease: 7 },
+        put(13, "/bootstrap/0123abcd", b"k3s-bootstrap".to_vec()),
+        put(14, "/registry/services/specs/default/kubernetes", b"{}".to_vec()),
+        put(15, "/registry/ranges/serviceips", b"{}".to_vec()),
+        put(16, "/registry/example.com/widgets/demo/w2",
+            cr("example.com/v1beta1", "Widget", Some("demo"), "w2", "b0000000-0000-4000-8000-000000000016",
+                json!({"size": 7}), None)),
+    ];
+    if with_rejects {
+        h.push(put(
+            17,
+            "/registry/example.com/widgets/demo/bad",
+            cr(
+                "example.com/v1",
+                "Widget",
+                Some("demo"),
+                "bad",
+                "b0000000-0000-4000-8000-000000000017",
+                json!({"size": "big"}),
+                None,
+            ),
+        ));
+        h.push(put(
+            18,
+            "/registry/unknown.io/things/demo/x",
+            b"{}".to_vec(),
+        ));
+    }
+    h
+}
+
+/// `(key, create_rev, version)` bookkeeping shared by both writers.
+fn replay(h: &[Ev], mut f: impl FnMut(&Ev, Option<(u64, u64, u64, &[u8])>)) {
+    let mut live: BTreeMap<String, (u64, u64, u64, Vec<u8>)> = BTreeMap::new();
+    for e in h {
+        let prev = live
+            .get(&e.key)
+            .map(|(c, m, v, val)| (*c, *m, *v, val.as_slice()));
+        f(e, prev);
+        match &e.op {
+            Op::Put(v) => {
+                let (c, ver) = prev.map_or((e.rev, 1), |(c, _, ver, _)| (c, ver + 1));
+                live.insert(e.key.clone(), (c, e.rev, ver, v.clone()));
+            }
+            Op::Del => {
+                live.remove(&e.key);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- bbolt writer
+
+const PS: usize = 4096;
+
+fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn keyvalue(key: &[u8], c: u64, m: u64, ver: u64, value: &[u8], lease: i64) -> Vec<u8> {
+    let mut o = Vec::new();
+    o.push(0x0a);
+    pb_varint(key.len() as u64, &mut o);
+    o.extend_from_slice(key);
+    for (tag, v) in [(0x10, c), (0x18, m), (0x20, ver)] {
+        if v != 0 {
+            o.push(tag);
+            pb_varint(v, &mut o);
+        }
+    }
+    if !value.is_empty() {
+        o.push(0x2a);
+        pb_varint(value.len() as u64, &mut o);
+        o.extend_from_slice(value);
+    }
+    if lease != 0 {
+        o.push(0x30);
+        pb_varint(lease as u64, &mut o);
+    }
+    o
+}
+
+fn rev_key(rev: u64, tomb: bool) -> Vec<u8> {
+    let mut k = rev.to_be_bytes().to_vec();
+    k.push(b'_');
+    k.extend_from_slice(&0u64.to_be_bytes());
+    if tomb {
+        k.push(b't');
+    }
+    k
+}
+
+type BoltElem = (u32, Vec<u8>, Vec<u8>);
+
+fn bolt_leaf(entries: &[BoltElem]) -> Vec<u8> {
+    let mut p = vec![0u8; 16 + 16 * entries.len()];
+    p[8..10].copy_from_slice(&2u16.to_le_bytes());
+    p[10..12].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (i, (flags, k, v)) in entries.iter().enumerate() {
+        let at = 16 + 16 * i;
+        let pos = (p.len() - at) as u32;
+        p[at..at + 4].copy_from_slice(&flags.to_le_bytes());
+        p[at + 4..at + 8].copy_from_slice(&pos.to_le_bytes());
+        p[at + 8..at + 12].copy_from_slice(&(k.len() as u32).to_le_bytes());
+        p[at + 12..at + 16].copy_from_slice(&(v.len() as u32).to_le_bytes());
+        p.extend_from_slice(k);
+        p.extend_from_slice(v);
+    }
+    p
+}
+
+fn bolt_branch(children: &[(Vec<u8>, u64)]) -> Vec<u8> {
+    let mut p = vec![0u8; 16 + 16 * children.len()];
+    p[8..10].copy_from_slice(&1u16.to_le_bytes());
+    p[10..12].copy_from_slice(&(children.len() as u16).to_le_bytes());
+    for (i, (k, pg)) in children.iter().enumerate() {
+        let at = 16 + 16 * i;
+        let pos = (p.len() - at) as u32;
+        p[at..at + 4].copy_from_slice(&pos.to_le_bytes());
+        p[at + 4..at + 8].copy_from_slice(&(k.len() as u32).to_le_bytes());
+        p[at + 8..at + 16].copy_from_slice(&pg.to_le_bytes());
+        p.extend_from_slice(k);
+    }
+    p
+}
+
+struct Bolt {
+    pages: Vec<u8>,
+    next: u64,
+}
+
+impl Bolt {
+    fn push(&mut self, mut page: Vec<u8>) -> u64 {
+        let id = self.next;
+        let n = page.len().div_ceil(PS).max(1);
+        page[0..8].copy_from_slice(&id.to_le_bytes());
+        page[12..16].copy_from_slice(&((n - 1) as u32).to_le_bytes());
+        page.resize(n * PS, 0);
+        self.pages.extend_from_slice(&page);
+        self.next += n as u64;
+        id
+    }
+
+    fn tree(&mut self, entries: &[BoltElem], per_leaf: usize) -> u64 {
+        let mut level: Vec<(Vec<u8>, u64)> = entries
+            .chunks(per_leaf)
+            .map(|c| (c[0].1.clone(), self.push(bolt_leaf(c))))
+            .collect();
+        while level.len() > 1 {
+            level = level
+                .chunks(per_leaf)
+                .map(|c| (c[0].0.clone(), self.push(bolt_branch(c))))
+                .collect();
+        }
+        level[0].1
+    }
+}
+
+fn meta_page(id: u64, root: u64, total: u64, txid: u64) -> Vec<u8> {
+    let mut p = vec![0u8; PS];
+    p[0..8].copy_from_slice(&id.to_le_bytes());
+    p[8..10].copy_from_slice(&4u16.to_le_bytes());
+    let m = &mut p[16..80];
+    m[0..4].copy_from_slice(&0xED0C_DAEDu32.to_le_bytes());
+    m[4..8].copy_from_slice(&2u32.to_le_bytes());
+    m[8..12].copy_from_slice(&(PS as u32).to_le_bytes());
+    m[16..24].copy_from_slice(&root.to_le_bytes());
+    m[32..40].copy_from_slice(&2u64.to_le_bytes());
+    m[40..48].copy_from_slice(&total.to_le_bytes());
+    m[48..56].copy_from_slice(&txid.to_le_bytes());
+    let sum = rustkube::migrate::bolt::fnv1a64(&m[..56]);
+    m[56..64].copy_from_slice(&sum.to_le_bytes());
+    p
+}
+
+fn etcd_snapshot(h: &[Ev]) -> Vec<u8> {
+    etcd_snapshot_compacted(h, COMPACTED, COMPACTED)
+}
+
+/// An etcd snapshot of `h` whose `meta` bucket records the given
+/// `finishedCompactRev` / `scheduledCompactRev`.
+fn etcd_snapshot_compacted(h: &[Ev], finished: u64, scheduled: u64) -> Vec<u8> {
+    let mut revs: Vec<BoltElem> = Vec::new();
+    replay(h, |e, prev| match &e.op {
+        Op::Put(v) => {
+            let (c, ver) = prev.map_or((e.rev, 1), |(c, _, ver, _)| (c, ver + 1));
+            revs.push((
+                0,
+                rev_key(e.rev, false),
+                keyvalue(e.key.as_bytes(), c, e.rev, ver, v, e.lease),
+            ));
+        }
+        Op::Del => revs.push((
+            0,
+            rev_key(e.rev, true),
+            keyvalue(e.key.as_bytes(), 0, e.rev, 0, &[], 0),
+        )),
+    });
+    let mut b = Bolt {
+        pages: Vec::new(),
+        next: 3,
+    };
+    let key_root = b.tree(&revs, 3);
+    let meta_entries = vec![
+        (0, b"consistentIndex".to_vec(), 99u64.to_be_bytes().to_vec()),
+        (0, b"finishedCompactRev".to_vec(), rev_key(finished, false)),
+        (
+            0,
+            b"scheduledCompactRev".to_vec(),
+            rev_key(scheduled, false),
+        ),
+    ];
+    let mut inline = vec![0u8; 16];
+    inline.extend_from_slice(&bolt_leaf(&meta_entries));
+    let mut key_hdr = key_root.to_le_bytes().to_vec();
+    key_hdr.extend_from_slice(&0u64.to_le_bytes());
+    let root = b.push(bolt_leaf(&[
+        (1, b"key".to_vec(), key_hdr),
+        (1, b"meta".to_vec(), inline),
+    ]));
+    let mut file = meta_page(0, root, b.next, 6);
+    file.extend_from_slice(&meta_page(1, root, b.next, 7));
+    let mut free = vec![0u8; PS];
+    free[0..8].copy_from_slice(&2u64.to_le_bytes());
+    free[8..10].copy_from_slice(&0x10u16.to_le_bytes());
+    file.extend_from_slice(&free);
+    file.extend_from_slice(&b.pages);
+    let sha = ring::digest::digest(&ring::digest::SHA256, &file);
+    file.extend_from_slice(sha.as_ref());
+    file
+}
+
+// ---------------------------------------------------------------- SQLite writer
+
+fn sq_varint(v: u64) -> Vec<u8> {
+    if v <= 0x7f {
+        return vec![v as u8];
+    }
+    let mut groups = Vec::new();
+    let mut x = v;
+    while x > 0 {
+        groups.push((x & 0x7f) as u8);
+        x >>= 7;
+    }
+    assert!(groups.len() <= 8, "test values stay below 2^56");
+    groups.reverse();
+    let n = groups.len();
+    groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| if i + 1 < n { g | 0x80 } else { *g })
+        .collect()
+}
+
+enum Sc {
+    Null,
+    Int(i64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+fn sq_record(cols: &[Sc]) -> Vec<u8> {
+    let (mut types, mut body) = (Vec::new(), Vec::new());
+    for c in cols {
+        match c {
+            Sc::Null => types.push(0),
+            Sc::Int(v) => {
+                types.push(6);
+                body.extend_from_slice(&v.to_be_bytes());
+            }
+            Sc::Text(t) => {
+                types.extend(sq_varint(13 + 2 * t.len() as u64));
+                body.extend_from_slice(t);
+            }
+            Sc::Blob(b) => {
+                types.extend(sq_varint(12 + 2 * b.len() as u64));
+                body.extend_from_slice(b);
+            }
+        }
+    }
+    assert!(types.len() + 1 < 0x80);
+    let mut out = vec![(types.len() + 1) as u8];
+    out.extend(types);
+    out.extend(body);
+    out
+}
+
+struct Pager {
+    pages: Vec<Vec<u8>>,
+}
+
+impl Pager {
+    fn alloc(&mut self) -> u32 {
+        self.pages.push(vec![0u8; PS]);
+        self.pages.len() as u32
+    }
+
+    /// The on-page bytes of a table-leaf cell (spilling to overflow pages).
+    fn cell(&mut self, rowid: i64, payload: &[u8]) -> Vec<u8> {
+        let (u, total) = (PS, payload.len());
+        let x = u - 35;
+        let local = if total <= x {
+            total
+        } else {
+            let m = ((u - 12) * 32 / 255) - 23;
+            let k = m + ((total - m) % (u - 4));
+            if k <= x { k } else { m }
+        };
+        let mut c = sq_varint(total as u64);
+        c.extend(sq_varint(rowid as u64));
+        c.extend_from_slice(&payload[..local]);
+        if local < total {
+            let chunks: Vec<&[u8]> = payload[local..].chunks(u - 4).collect();
+            let ids: Vec<u32> = chunks.iter().map(|_| self.alloc()).collect();
+            c.extend_from_slice(&ids[0].to_be_bytes());
+            for (i, ch) in chunks.iter().enumerate() {
+                let next = ids.get(i + 1).copied().unwrap_or(0);
+                let p = &mut self.pages[ids[i] as usize - 1];
+                p[0..4].copy_from_slice(&next.to_be_bytes());
+                p[4..4 + ch.len()].copy_from_slice(ch);
+            }
+        }
+        c
+    }
+}
+
+fn sq_page(kind: u8, h: usize, cells: &[Vec<u8>], right: Option<u32>) -> Vec<u8> {
+    let mut p = vec![0u8; PS];
+    let hdr = if right.is_some() { 12 } else { 8 };
+    let mut end = PS;
+    for (i, c) in cells.iter().enumerate() {
+        end -= c.len();
+        p[end..end + c.len()].copy_from_slice(c);
+        p[h + hdr + 2 * i..h + hdr + 2 * i + 2].copy_from_slice(&(end as u16).to_be_bytes());
+    }
+    p[h] = kind;
+    p[h + 3..h + 5].copy_from_slice(&(cells.len() as u16).to_be_bytes());
+    p[h + 5..h + 7].copy_from_slice(&(end as u16).to_be_bytes());
+    if let Some(r) = right {
+        p[h + 8..h + 12].copy_from_slice(&r.to_be_bytes());
+    }
+    p
+}
+
+const KINE_SQL: &str = "CREATE TABLE kine ( id INTEGER PRIMARY KEY AUTOINCREMENT, name INTEGER, created INTEGER, \
+deleted INTEGER, create_revision INTEGER, prev_revision INTEGER, lease INTEGER, value BLOB, old_value BLOB )";
+
+fn kine_rows(h: &[Ev]) -> Vec<(i64, Vec<u8>)> {
+    let row = |name: &str,
+               created: i64,
+               deleted: i64,
+               c: i64,
+               p: i64,
+               lease: i64,
+               v: &[u8],
+               ov: &[u8]| {
+        sq_record(&[
+            Sc::Null,
+            Sc::Text(name.as_bytes().to_vec()),
+            Sc::Int(created),
+            Sc::Int(deleted),
+            Sc::Int(c),
+            Sc::Int(p),
+            Sc::Int(lease),
+            Sc::Blob(v.to_vec()),
+            Sc::Blob(ov.to_vec()),
+        ])
+    };
+    let mut rows = vec![(
+        1,
+        row("compact_rev_key", 0, 0, 0, COMPACTED as i64, 0, &[], &[]),
+    )];
+    replay(h, |e, prev| {
+        let (c, p, old) = prev.map_or((0, 0, &[][..]), |(c, m, _, v)| (c as i64, m as i64, v));
+        let r = match &e.op {
+            Op::Put(v) => row(&e.key, i64::from(prev.is_none()), 0, c, p, e.lease, v, old),
+            Op::Del => row(&e.key, 0, 1, c, p, 0, old, old),
+        };
+        rows.push((e.rev as i64, r));
+    });
+    rows
+}
+
+fn sqlite_db(rows: &[(i64, Vec<u8>)]) -> Vec<u8> {
+    let mut pg = Pager {
+        pages: vec![vec![0u8; PS]],
+    };
+    let mut leaves = Vec::new();
+    for chunk in rows.chunks(4) {
+        let cells: Vec<Vec<u8>> = chunk.iter().map(|(id, r)| pg.cell(*id, r)).collect();
+        let id = pg.alloc();
+        pg.pages[id as usize - 1] = sq_page(0x0d, 0, &cells, None);
+        leaves.push((id, chunk.last().unwrap().0));
+    }
+    let root = pg.alloc();
+    let cells: Vec<Vec<u8>> = leaves[..leaves.len() - 1]
+        .iter()
+        .map(|(id, max)| {
+            let mut c = id.to_be_bytes().to_vec();
+            c.extend(sq_varint(*max as u64));
+            c
+        })
+        .collect();
+    pg.pages[root as usize - 1] = sq_page(0x05, 0, &cells, Some(leaves.last().unwrap().0));
+    let schema = sq_record(&[
+        Sc::Text(b"table".to_vec()),
+        Sc::Text(b"kine".to_vec()),
+        Sc::Text(b"kine".to_vec()),
+        Sc::Int(i64::from(root)),
+        Sc::Text(KINE_SQL.as_bytes().to_vec()),
+    ]);
+    let cell = pg.cell(1, &schema);
+    let mut p1 = sq_page(0x0d, 100, &[cell], None);
+    p1[..16].copy_from_slice(b"SQLite format 3\0");
+    p1[16..18].copy_from_slice(&(PS as u16).to_be_bytes());
+    p1[18] = 2;
+    p1[19] = 2;
+    p1[21..24].copy_from_slice(&[64, 32, 32]);
+    p1[24..28].copy_from_slice(&1u32.to_be_bytes());
+    p1[28..32].copy_from_slice(&(pg.pages.len() as u32).to_be_bytes());
+    p1[44..48].copy_from_slice(&4u32.to_be_bytes());
+    p1[56..60].copy_from_slice(&1u32.to_be_bytes());
+    p1[92..96].copy_from_slice(&1u32.to_be_bytes());
+    pg.pages[0] = p1;
+    pg.pages.concat()
+}
+
+fn wal_cksum(data: &[u8], mut s: (u32, u32)) -> (u32, u32) {
+    for c in data.chunks_exact(8) {
+        s.0 =
+            s.0.wrapping_add(u32::from_le_bytes(c[0..4].try_into().unwrap()))
+                .wrapping_add(s.1);
+        s.1 =
+            s.1.wrapping_add(u32::from_le_bytes(c[4..8].try_into().unwrap()))
+                .wrapping_add(s.0);
+    }
+    s
+}
+
+/// A WAL turning `base` into `new` (one committed transaction), followed by an
+/// uncommitted frame that must never be applied.
+fn sqlite_wal(base: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut w = Vec::new();
+    w.extend_from_slice(&0x377f_0682u32.to_be_bytes());
+    w.extend_from_slice(&3_007_000u32.to_be_bytes());
+    w.extend_from_slice(&(PS as u32).to_be_bytes());
+    w.extend_from_slice(&0u32.to_be_bytes());
+    w.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+    w.extend_from_slice(&0x9abc_def0u32.to_be_bytes());
+    let mut s = wal_cksum(&w[..24], (0, 0));
+    w.extend_from_slice(&s.0.to_be_bytes());
+    w.extend_from_slice(&s.1.to_be_bytes());
+    let pages = new.len() / PS;
+    let mut frames: Vec<(u32, Vec<u8>, u32)> = (0..pages)
+        .filter(|&i| base.get(i * PS..(i + 1) * PS) != Some(&new[i * PS..(i + 1) * PS]))
+        .map(|i| ((i + 1) as u32, new[i * PS..(i + 1) * PS].to_vec(), 0))
+        .collect();
+    assert!(!frames.is_empty());
+    frames.last_mut().unwrap().2 = pages as u32;
+    // Uncommitted garbage over page 1.
+    frames.push((1, vec![0xee; PS], 0));
+    for (pgno, data, commit) in frames {
+        let mut fh = Vec::new();
+        fh.extend_from_slice(&pgno.to_be_bytes());
+        fh.extend_from_slice(&commit.to_be_bytes());
+        fh.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        fh.extend_from_slice(&0x9abc_def0u32.to_be_bytes());
+        s = wal_cksum(&data, wal_cksum(&fh[..8], s));
+        fh.extend_from_slice(&s.0.to_be_bytes());
+        fh.extend_from_slice(&s.1.to_be_bytes());
+        w.extend_from_slice(&fh);
+        w.extend_from_slice(&data);
+    }
+    w
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn import(args: &[&str]) -> (u8, Value, String) {
+    let mut a = vec!["migrate", "import-snapshot"];
+    a.extend_from_slice(args);
+    a.extend_from_slice(&["--unsafe-allow-volatile", "-o", "json"]);
+    let o = cli(&a);
+    let v: Value =
+        serde_json::from_str(o.stdout.trim()).unwrap_or_else(|e| panic!("{e}: {}", o.stdout));
+    (o.code, v, o.stderr)
+}
+
+/// Opens `<data_dir>/store` exactly like `rustkube-server-single` (durable mode).
+fn open_imported(data_dir: &Path) -> RaftStore {
+    let store = data_dir.join("store");
+    let cfg = LinuxStoreConfig {
+        dir: store.join("wal"),
+        ..wal()
+    };
+    RaftStore::open_linux(cfg, store.join("checkpoints"), RaftConfig::default())
+        .unwrap()
+        .0
+}
+
+fn entries(store: &RaftStore) -> (Revision, BTreeMap<String, KvEntry>) {
+    let snap = store.mvcc().snapshot();
+    let m = snap
+        .iter_prefix(b"")
+        .map(|e| (String::from_utf8(e.key.to_vec()).unwrap(), (**e).clone()))
+        .collect();
+    (snap.revision(), m)
+}
+
+fn rv(r: u64) -> Revision {
+    Revision(INITIAL_REVISION + r)
+}
+
+fn write_fixture(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, bytes).unwrap();
+    p
+}
+
+// ---------------------------------------------------------------- tests
+
+#[test]
+fn etcd_snapshot_imports_crds_first_with_exact_revisions_and_server_layout() {
+    let root = test_dir("import-etcd");
+    let h = history(false);
+    let snap = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
+    let dd = root.join("data");
+
+    let (code, dry, _) = import(&[s(&snap), "--data-dir", s(&dd), "--dry-run"]);
+    assert_eq!(code, 0, "{dry}");
+    assert!(!dd.exists(), "a dry run writes nothing");
+    assert_eq!(dry["rejected"], 0, "{dry}");
+
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(v["format"], "etcd");
+    assert_eq!(
+        v["checkpoint_sha256"], dry["checkpoint_sha256"],
+        "dry run predicts the import"
+    );
+    assert_eq!(v["crds"], 2);
+    assert_eq!(v["custom_resources"], 3);
+    assert_eq!(v["builtin_objects"], 5);
+    assert_eq!(v["reservations"], 2);
+    assert_eq!(v["revision_offset"], INITIAL_REVISION);
+    assert_eq!(v["source_head_rev"], 16);
+    assert!(
+        v["notes"][0]
+            .as_str()
+            .unwrap()
+            .contains("SHA-256 trailer verified")
+    );
+    let skipped: Vec<&str> = v["skipped_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        skipped,
+        [
+            "/bootstrap/0123abcd",
+            "/registry/events/demo/ev1",
+            "/registry/ranges/serviceips",
+            "/registry/services/specs/default/kubernetes"
+        ]
+    );
+
+    let store = open_imported(&dd);
+    let (head, m) = entries(&store);
+    assert_eq!(head, rv(16));
+    assert_eq!(store.compacted_rev(), rv(COMPACTED));
+    assert_eq!(m.len(), 11, "{:?}", m.keys().collect::<Vec<_>>());
+
+    // CR re-keyed under the isolated root; JSON bytes, revisions and version kept.
+    let w1 = &m["/registry/crds/example.com/widgets/demo/w1"];
+    let Op::Put(want) = &h[7].op else {
+        panic!("put")
+    };
+    assert_eq!(&w1.value[..], &want[..]);
+    assert_eq!((w1.create_rev, w1.mod_rev, w1.version), (rv(5), rv(9), 2));
+    assert!(m.contains_key("/registry/crds/example.com/widgets/demo/w2"));
+    assert!(m.contains_key("/registry/crds/example.com/gadgets/g1"));
+    assert!(!m.keys().any(|k| k.starts_with("/registry/example.com/")));
+    // CRD (transcoded JSON → storage protobuf).
+    let crd = &m["/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.example.com"];
+    assert!(crd.value.starts_with(b"k8s\0"));
+    // Protobuf built-in: byte-for-byte.
+    let Op::Put(cm) = &h[4].op else { panic!("put") };
+    assert_eq!(&m["/registry/configmaps/demo/cm1"].value[..], &cm[..]);
+    assert!(
+        !m.contains_key("/registry/configmaps/demo/gone"),
+        "tombstoned keys stay deleted"
+    );
+    // Service: transcoded, decodable by the server, reservations owned by its uid.
+    let svc = <Service as ApiKind>::decode_from_storage(
+        &m["/registry/services/specs/demo/web"].value,
+        &rk_wire::DecodeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(svc.metadata.uid, SVC_UID);
+    assert_eq!(svc.spec.cluster_ip, "10.96.0.50");
+    let owner = format!("demo/{SVC_UID}");
+    assert_eq!(
+        &m["/registry/ranges/serviceips/10.96.0.50"].value[..],
+        owner.as_bytes()
+    );
+    assert_eq!(
+        &m["/registry/ranges/servicenodeports/30080"].value[..],
+        owner.as_bytes()
+    );
+    // The bootstrap marker makes the first boot a full (idempotent) bootstrap.
+    let marker = &m[core::str::from_utf8(BOOTSTRAP_MARKER_KEY).unwrap()];
+    assert_eq!(&marker.value[..], BOOTSTRAP_MARKER_IN_PROGRESS);
+    store.shutdown();
+}
+
+#[test]
+fn reimport_refuses_without_force_and_is_idempotent_with_it() {
+    let root = test_dir("import-force");
+    let snap = write_fixture(&root, "etcd.db", &etcd_snapshot(&history(false)));
+    let dd = root.join("data");
+    let (code, first, _) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 0, "{first}");
+
+    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 4, "{v}");
+    assert_eq!(v["error"]["kind"], "refused");
+
+    // A running store holds the WAL lock: even --force is refused.
+    let store = open_imported(&dd);
+    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd), "--force"]);
+    assert_eq!(code, 4, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("running server"),
+        "{v}"
+    );
+    store.shutdown();
+    drop(store);
+
+    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd), "--force"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["checkpoint_sha256"], first["checkpoint_sha256"]);
+    assert_eq!(v["previous_identical"], true, "{v}");
+    let kept = PathBuf::from(v["replaced_store"].as_str().unwrap());
+    assert!(kept.join("checkpoints").is_dir());
+    let (head, m) = entries(&open_imported(&dd));
+    assert_eq!((head, m.len()), (rv(16), 11));
+}
+
+#[test]
+fn kine_sqlite_with_wal_yields_the_identical_store() {
+    let root = test_dir("import-kine");
+    let h = history(false);
+    let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
+    let (code, e, _) = import(&[s(&etcd), "--data-dir", s(&root.join("e")), "--dry-run"]);
+    assert_eq!(code, 0, "{e}");
+
+    // Base file: all but the last two events; the WAL commits the rest.
+    let rows = kine_rows(&h);
+    let base = sqlite_db(&rows[..rows.len() - 2]);
+    let full = sqlite_db(&rows);
+    assert_eq!(base.len(), full.len(), "same page layout");
+    let db = write_fixture(&root, "state.db", &base);
+    let (code, partial, _) = import(&[s(&db), "--data-dir", s(&root.join("p")), "--dry-run"]);
+    assert_eq!(code, 0, "{partial}");
+    assert_ne!(partial["checkpoint_sha256"], e["checkpoint_sha256"]);
+
+    write_fixture(&root, "state.db-wal", &sqlite_wal(&base, &full));
+    let (code, k, _) = import(&[s(&db), "--data-dir", s(&root.join("k"))]);
+    assert_eq!(code, 0, "{k}");
+    assert_eq!(k["format"], "sqlite");
+    assert_eq!(
+        k["checkpoint_sha256"], e["checkpoint_sha256"],
+        "kine + WAL == etcd: {k}"
+    );
+    assert!(k["notes"][0].as_str().unwrap().contains("WAL"), "{k}");
+}
+
+#[test]
+fn rejects_fail_closed_and_are_listed() {
+    let root = test_dir("import-rejects");
+    let snap = write_fixture(&root, "etcd.db", &etcd_snapshot(&history(true)));
+    let dd = root.join("data");
+    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd)]);
+    assert_eq!(code, 6, "{v}");
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["kind"], "rejected");
+    let rejects: Vec<&str> = v["rejects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rejects,
+        [
+            "/registry/example.com/widgets/demo/bad",
+            "/registry/unknown.io/things/demo/x"
+        ]
+    );
+    assert!(
+        v["rejects"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("schema"),
+        "{v}"
+    );
+    assert!(!dd.exists());
+
+    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd), "--skip-rejects"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["custom_resources"], 3);
+}
+
+#[test]
+fn corrupt_and_unknown_sources_are_refused() {
+    let root = test_dir("import-corrupt");
+    let mut bytes = etcd_snapshot(&history(false));
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x40;
+    let snap = write_fixture(&root, "etcd.db", &bytes);
+    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&root.join("d"))]);
+    assert_eq!(code, 3, "{v}");
+    assert_eq!(v["error"]["kind"], "corrupt");
+
+    let junk = write_fixture(&root, "junk.bin", b"\x00\x01binary");
+    let (code, v, _) = import(&[s(&junk), "--data-dir", s(&root.join("d"))]);
+    assert_eq!(code, 5, "{v}");
+
+    let (code, v, _) = import(&[s(&junk), "--format", "bogus", "--data-dir", "d"]);
+    assert_eq!(code, 2, "{v}");
+    let (code, v, _) = import(&[s(&junk)]);
+    assert_eq!(code, 2, "{v}");
+}
+
+#[test]
+fn json_bundle_imports_with_resource_versions() {
+    let root = test_dir("import-bundle");
+    // The final state of every JSON object (last write wins), as `kubectl get` shows it.
+    let mut last: BTreeMap<String, Value> = BTreeMap::new();
+    for e in history(false) {
+        if let (Op::Put(v), true) = (
+            &e.op,
+            e.key.contains("example.com") || e.key.contains("/namespaces/"),
+        ) {
+            let mut o: Value = serde_json::from_slice(v).unwrap();
+            o["metadata"]["resourceVersion"] = json!(e.rev.to_string());
+            last.insert(e.key.clone(), o);
+        }
+    }
+    let mut items: Vec<Value> = last.into_values().collect();
+    items.push(json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "plain", "namespace": "demo", "uid": "d0000000-0000-4000-8000-000000000001"},
+        "data": {"a": "b"}}));
+    items.push(
+        json!({"apiVersion": "coordination.k8s.io/v1beta1", "kind": "LeaseCandidate",
+        "metadata": {"name": "nightly", "namespace": "demo", "uid": "d0000000-0000-4000-8000-000000000002"}}),
+    );
+    let bundle = json!({"apiVersion": "v1", "kind": "List", "items": items});
+    let file = write_fixture(&root, "bundle.json", &serde_json::to_vec(&bundle).unwrap());
+    let dd = root.join("data");
+    let (code, v, _) = import(&[s(&file), "--data-dir", s(&dd)]);
+    assert_eq!(code, 6, "an unserved kind is a reject: {v}");
+    assert!(
+        v["rejects"][0]["key"]
+            .as_str()
+            .unwrap()
+            .contains("LeaseCandidate"),
+        "{v}"
+    );
+
+    let (code, v, _) = import(&[s(&file), "--data-dir", s(&dd), "--skip-rejects"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["format"], "bundle");
+    assert_eq!(
+        (v["crds"].as_u64(), v["custom_resources"].as_u64()),
+        (Some(2), Some(3))
+    );
+    let (_, m) = entries(&open_imported(&dd));
+    let w1 = &m["/registry/crds/example.com/widgets/demo/w1"];
+    assert_eq!(w1.mod_rev, rv(9), "resourceVersion becomes the revision");
+    // The unversioned ConfigMap gets the next revision after the bundle's highest.
+    assert_eq!(m["/registry/configmaps/demo/plain"].mod_rev, rv(17));
+    let cm: Value = serde_json::from_slice(&w1.value).unwrap();
+    assert!(cm["metadata"].get("resourceVersion").is_none());
+}
+
+#[test]
+fn a_source_already_in_rustkube_revision_space_keeps_its_revisions() {
+    let base = INITIAL_REVISION + 500;
+    let src = Source {
+        format: Format::Etcd,
+        kvs: vec![SourceKv {
+            key: b"/registry/configmaps/demo/cm1".to_vec(),
+            value: configmap_pb("demo", "cm1", "a0000000-0000-4000-8000-000000000006"),
+            create_rev: base,
+            mod_rev: base + 3,
+            version: 4,
+            lease: 0,
+        }],
+        head_rev: base + 9,
+        compacted_rev: 0,
+        rejects: Vec::new(),
+        notes: Vec::new(),
+    };
+    let p = plan::plan(&src);
+    assert_eq!(p.report.revision_offset, 0);
+    assert_eq!(p.head_rev, base + 9);
+    let e = p
+        .entries
+        .iter()
+        .find(|e| &e.key[..] == b"/registry/configmaps/demo/cm1")
+        .unwrap();
+    assert_eq!(
+        (e.create_rev.get(), e.mod_rev.get(), e.version),
+        (base, base + 3, 4)
+    );
+}
+
+#[test]
+fn bootstrap_marker_matches_the_server() {
+    use rustkube_server_single::{authz, node_role};
+    assert_eq!(BOOTSTRAP_MARKER_KEY, authz::KEY_BOOTSTRAP_MARKER);
+    assert_eq!(BOOTSTRAP_MARKER_IN_PROGRESS, authz::MARKER_IN_PROGRESS);
+    assert_eq!(
+        plan::SERVER_MARKER_KEYS,
+        [
+            authz::KEY_BOOTSTRAP_MARKER,
+            authz::KEY_RBAC_MIGRATION_MARKER,
+            authz::KEY_KUBELET_CLIENT_RBAC_MIGRATION,
+            authz::KEY_BOOTSTRAP_RBAC_MIGRATION_MARKER,
+            node_role::KEY_NODE_ROLE_MIGRATION_MARKER,
+            authz::KEY_DRA_PDB_RBAC_MIGRATED,
+            authz::KEY_LOCAL_CSI_RBAC_MARKER,
+        ]
+    );
+}
+
+fn skv(key: &[u8], rev: u64, value: Vec<u8>) -> SourceKv {
+    SourceKv {
+        key: key.to_vec(),
+        value,
+        create_rev: rev,
+        mod_rev: rev,
+        version: 1,
+        lease: 0,
+    }
+}
+
+fn source(kvs: Vec<SourceKv>) -> Source {
+    let head_rev = kvs.iter().map(|kv| kv.mod_rev).max().unwrap_or(0);
+    Source {
+        format: Format::Etcd,
+        kvs,
+        head_rev,
+        compacted_rev: 0,
+        rejects: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+fn plan_value(p: &plan::Plan, key: &[u8]) -> Option<(Vec<u8>, u64)> {
+    p.entries
+        .iter()
+        .find(|e| &e.key[..] == key)
+        .map(|e| (e.value.to_vec(), e.mod_rev.get()))
+}
+
+#[test]
+fn a_completed_rustkube_source_keeps_its_bootstrap_and_migration_markers() {
+    use rustkube_server_single::authz::{self, BootstrapMarker, BootstrapPlan};
+    use rustkube_server_single::node_role;
+    let base = INITIAL_REVISION + 100;
+    let cm = || {
+        skv(
+            b"/registry/configmaps/demo/cm1",
+            base,
+            configmap_pb("demo", "cm1", "a0000000-0000-4000-8000-000000000006"),
+        )
+    };
+    let p = plan::plan(&source(vec![
+        cm(),
+        skv(
+            authz::KEY_BOOTSTRAP_MARKER,
+            base + 1,
+            authz::MARKER_V3_COMPLETE.to_vec(),
+        ),
+        skv(
+            authz::KEY_RBAC_MIGRATION_MARKER,
+            base + 2,
+            authz::MIGRATION_V7_STORAGE_PROTECTION.to_vec(),
+        ),
+        skv(
+            node_role::KEY_NODE_ROLE_MIGRATION_MARKER,
+            base + 3,
+            node_role::NODE_ROLE_V1_VOLUME_ATTACHMENTS.to_vec(),
+        ),
+        skv(
+            b"/registry/rustkube.internal/other",
+            base + 4,
+            b"x".to_vec(),
+        ),
+    ]));
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!(p.report.revision_offset, 0);
+    let marker = plan_value(&p, BOOTSTRAP_MARKER_KEY).unwrap();
+    assert_eq!(marker, (authz::MARKER_V3_COMPLETE.to_vec(), base + 1));
+    assert_eq!(p.report.bootstrap_marker, "v3-complete");
+    assert_eq!(
+        plan_value(&p, authz::KEY_RBAC_MIGRATION_MARKER),
+        Some((authz::MIGRATION_V7_STORAGE_PROTECTION.to_vec(), base + 2))
+    );
+    assert_eq!(
+        plan_value(&p, node_role::KEY_NODE_ROLE_MIGRATION_MARKER),
+        Some((
+            node_role::NODE_ROLE_V1_VOLUME_ATTACHMENTS.to_vec(),
+            base + 3
+        ))
+    );
+    assert!(plan_value(&p, b"/registry/rustkube.internal/other").is_none());
+    assert_eq!(p.report.preserved_markers.len(), 3);
+    // The server reads the preserved marker as completed: Steady, so the default
+    // bindings an administrator deleted on the source (`system:basic-user`) stay
+    // deleted.
+    let m = authz::parse_bootstrap_marker(&marker.0);
+    assert_eq!(m, BootstrapMarker::Complete);
+    assert_eq!(BootstrapPlan::decide(Some(m), 1), BootstrapPlan::Steady);
+
+    // A K3s source (no marker) and an interrupted RustKube first boot get
+    // `in-progress`: the full, idempotent bootstrap.
+    let k3s = vec![skv(
+        b"/registry/configmaps/demo/cm1",
+        6,
+        configmap_pb("demo", "cm1", "a0000000-0000-4000-8000-000000000006"),
+    )];
+    let interrupted = vec![
+        cm(),
+        skv(
+            authz::KEY_BOOTSTRAP_MARKER,
+            base + 1,
+            authz::MARKER_IN_PROGRESS.to_vec(),
+        ),
+    ];
+    for kvs in [k3s, interrupted] {
+        let p = plan::plan(&source(kvs));
+        let (v, _) = plan_value(&p, BOOTSTRAP_MARKER_KEY).unwrap();
+        assert_eq!(v, BOOTSTRAP_MARKER_IN_PROGRESS);
+        assert_eq!(p.report.bootstrap_marker, "in-progress");
+        assert_eq!(
+            BootstrapPlan::decide(Some(authz::parse_bootstrap_marker(&v)), 1),
+            BootstrapPlan::Full
+        );
+    }
+}
+
+#[test]
+fn only_the_exact_health_probe_key_is_skipped() {
+    let group = "healthcare.gcp.upbound.io";
+    let p = plan::plan(&source(vec![
+        skv(
+            b"/registry/apiextensions.k8s.io/customresourcedefinitions/consentstores.healthcare.gcp.upbound.io",
+            2,
+            crd(
+                group,
+                "consentstores",
+                "ConsentStore",
+                true,
+                &[("v1beta1", true)],
+                "c0000000-0000-4000-8000-0000000000c1",
+            ),
+        ),
+        skv(
+            b"/registry/healthcare.gcp.upbound.io/consentstores/default/c1",
+            3,
+            cr(
+                "healthcare.gcp.upbound.io/v1beta1",
+                "ConsentStore",
+                Some("default"),
+                "c1",
+                "b0000000-0000-4000-8000-0000000000c1",
+                json!({"size": 1}),
+                None,
+            ),
+        ),
+        skv(b"/registry/health", 4, br#"{"health":"true"}"#.to_vec()),
+    ]));
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!(p.report.custom_resources, 1);
+    assert!(
+        plan_value(
+            &p,
+            b"/registry/crds/healthcare.gcp.upbound.io/consentstores/default/c1"
+        )
+        .is_some()
+    );
+    let skipped: Vec<&str> = p.report.skipped.iter().map(|i| i.key.as_str()).collect();
+    assert_eq!(skipped, ["/registry/health"]);
+}
+
+#[test]
+fn compacted_snapshot_never_moves_the_head_backwards() {
+    let root = test_dir("import-compacted");
+    let h = history(false);
+    // Compaction removed the newest revisions (head 16 survives): finished 20, and a
+    // scheduled compaction at 22 that etcd resumes at open.
+    for (finished, scheduled, want) in [(20, 20, 20), (20, 22, 22)] {
+        let bytes = etcd_snapshot_compacted(&h, finished, scheduled);
+        let src = rustkube::migrate::bolt::read_etcd(&bytes).unwrap();
+        assert_eq!((src.head_rev, src.compacted_rev), (want, want));
+        let snap = write_fixture(&root, &format!("etcd-{scheduled}.db"), &bytes);
+        let dd = root.join(format!("data-{scheduled}"));
+        let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
+        assert_eq!(code, 0, "{v} {err}");
+        assert_eq!(v["source_head_rev"], want);
+        assert_eq!(v["head_rev"], INITIAL_REVISION + want);
+        assert_eq!(v["compacted_rev"], INITIAL_REVISION + want);
+        let store = open_imported(&dd);
+        let (head, m) = entries(&store);
+        assert_eq!(head, rv(want));
+        assert_eq!(store.compacted_rev(), rv(want));
+        assert_eq!(m.len(), 11);
+        store.shutdown();
+    }
+}
+
+#[test]
+fn partial_or_extended_sha_trailers_are_corrupt() {
+    let root = test_dir("import-trailer");
+    let full = etcd_snapshot(&history(false));
+    let mut extended = full.clone();
+    extended.push(0);
+    let cases = [
+        ("cut1", full[..full.len() - 1].to_vec()),
+        ("cut31", full[..full.len() - 31].to_vec()),
+        ("extra1", extended),
+    ];
+    for (name, bytes) in cases {
+        let snap = write_fixture(&root, name, &bytes);
+        let (code, v, _) = import(&[s(&snap), "--data-dir", s(&root.join(name)), "--dry-run"]);
+        assert_eq!(code, 3, "{name}: {v}");
+        assert_eq!(v["error"]["kind"], "corrupt", "{name}: {v}");
+    }
+    // Exactly the database without its trailer is a valid (unchecksummed) snapshot.
+    let snap = write_fixture(&root, "raw.db", &full[..full.len() - 32]);
+    let (code, v, _) = import(&[s(&snap), "--data-dir", s(&root.join("raw")), "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["notes"], json!([]));
+}
+
+const HPA_UID: &str = "a0000000-0000-4000-8000-0000000000a1";
+
+fn hpa_meta() -> Value {
+    json!({"name": "web", "namespace": "demo", "uid": HPA_UID,
+        "creationTimestamp": "2026-01-02T03:04:05Z", "labels": {"app": "web"}})
+}
+
+/// An HPA as upstream stores it (`autoscaling/v2`, its storage version).
+fn hpa_v2() -> Value {
+    json!({"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+        "metadata": hpa_meta(),
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+            "minReplicas": 2, "maxReplicas": 9,
+            "metrics": [
+                {"type": "Resource", "resource": {"name": "cpu",
+                    "target": {"type": "Utilization", "averageUtilization": 70}}},
+                {"type": "Pods", "pods": {"metric": {"name": "packets-per-second"},
+                    "target": {"type": "AverageValue", "averageValue": "1k"}}}],
+            "behavior": {
+                "scaleUp": {"stabilizationWindowSeconds": 0, "selectPolicy": "Max",
+                    "policies": [{"type": "Pods", "value": 4, "periodSeconds": 15}]},
+                "scaleDown": {"stabilizationWindowSeconds": 300, "selectPolicy": "Max",
+                    "policies": [{"type": "Percent", "value": 100, "periodSeconds": 15}]}}},
+        "status": {"currentReplicas": 2, "desiredReplicas": 3,
+            "currentMetrics": [{"type": "Resource", "resource": {"name": "cpu",
+                "current": {"averageUtilization": 55, "averageValue": "120m"}}}],
+            "conditions": [{"type": "AbleToScale", "status": "True",
+                "lastTransitionTime": "2026-01-02T03:04:05Z", "reason": "ReadyForNewScale",
+                "message": "recommended size matches current size"}]}})
+}
+
+#[test]
+/// RustKube stores HPAs as `autoscaling/v2`, like upstream: a v2 value imports
+/// unchanged and a v1 value (JSON, or a pre-v2 protobuf envelope) is converted.
+fn autoscaling_hpas_import_as_v2_storage_with_metrics_and_behavior_preserved() {
+    use rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler as HpaV2;
+    use rk_apiserver::kind::types::HorizontalPodAutoscaler as HpaV1;
+    let key = "/registry/horizontalpodautoscalers/demo/web";
+    let json_v2 = serde_json::to_vec(&hpa_v2()).unwrap();
+    let mut w = Vec::new();
+    let typed: HpaV2 =
+        rk_wire::decode_json(&json_v2, &rk_wire::DecodeOptions::default(), &mut w).unwrap();
+    let mut pb_v2 = Vec::new();
+    rk_wire::encode_protobuf(&typed, &mut pb_v2).unwrap();
+    assert!(pb_v2.starts_with(b"k8s\0"));
+    let json_v1 = serde_json::to_vec(&json!({"apiVersion": "autoscaling/v1",
+        "kind": "HorizontalPodAutoscaler", "metadata": hpa_meta(),
+        "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+            "minReplicas": 2, "maxReplicas": 9, "targetCPUUtilizationPercentage": 70},
+        "status": {"currentReplicas": 2, "desiredReplicas": 3}}))
+    .unwrap();
+    let typed_v1: HpaV1 =
+        rk_wire::decode_json(&json_v1, &rk_wire::DecodeOptions::default(), &mut w).unwrap();
+    let mut pb_v1 = Vec::new();
+    rk_wire::encode_protobuf(&typed_v1, &mut pb_v1).unwrap();
+    assert_eq!(
+        rk_wire::parse_unknown(&pb_v1).unwrap().api_version,
+        "autoscaling/v1"
+    );
+    let cases = [
+        ("protobuf autoscaling/v2", pb_v2, true),
+        ("JSON autoscaling/v2", json_v2, true),
+        ("JSON autoscaling/v1", json_v1, false),
+        ("protobuf autoscaling/v1", pb_v1, false),
+    ];
+    for (label, value, v2) in cases {
+        let p = plan::plan(&source(vec![skv(key.as_bytes(), 7, value)]));
+        assert!(
+            p.report.rejects.is_empty(),
+            "{label}: {:?}",
+            p.report.rejects
+        );
+        assert_eq!(
+            p.report
+                .resources
+                .get("horizontalpodautoscalers.autoscaling"),
+            Some(&1),
+            "{label}"
+        );
+        let (stored, _) = plan_value(&p, key.as_bytes()).unwrap();
+        assert!(stored.starts_with(b"k8s\0"), "{label}");
+        assert_eq!(
+            rk_wire::parse_unknown(&stored).unwrap().api_version,
+            "autoscaling/v2",
+            "{label}: the storage version"
+        );
+        let hpa =
+            <HpaV1 as ApiKind>::decode_from_storage(&stored, &rk_wire::DecodeOptions::default())
+                .unwrap();
+        assert_eq!(hpa.metadata.uid, HPA_UID, "{label}");
+        assert_eq!(hpa.spec.scale_target_ref.name, "web");
+        assert_eq!(
+            (
+                hpa.spec.min_replicas,
+                hpa.spec.max_replicas,
+                hpa.spec.target_cpu_utilization_percentage
+            ),
+            (Some(2), 9, Some(70)),
+            "{label}"
+        );
+        assert_eq!(hpa.status.desired_replicas, 3, "{label}");
+        if !v2 {
+            continue;
+        }
+        assert_eq!(hpa.status.current_cpu_utilization_percentage, Some(55));
+        let ann = hpa.metadata.annotations.as_ref().unwrap();
+        assert_eq!(
+            ann["autoscaling.alpha.kubernetes.io/metrics"],
+            r#"[{"type":"Pods","pods":{"metricName":"packets-per-second","targetAverageValue":"1k"}}]"#,
+            "{label}"
+        );
+        assert!(
+            ann["autoscaling.alpha.kubernetes.io/current-metrics"].contains(
+                r#""name":"cpu","currentAverageUtilization":55,"currentAverageValue":"120m""#
+            ),
+            "{label}: {ann:?}"
+        );
+        let behavior = &ann["autoscaling.alpha.kubernetes.io/behavior"];
+        assert!(
+            behavior.starts_with(r#"{"ScaleUp":{"StabilizationWindowSeconds":"#)
+                && behavior
+                    .contains(r#""Policies":[{"Type":"Pods","Value":4,"PeriodSeconds":15}]"#)
+                && behavior.contains(
+                    r#""ScaleDown":{"StabilizationWindowSeconds":300,"SelectPolicy":"Max","Policies":[{"Type":"Percent","Value":100,"PeriodSeconds":15}]"#
+                ),
+            "{label}: {behavior}"
+        );
+        assert!(
+            ann["autoscaling.alpha.kubernetes.io/conditions"]
+                .contains(r#""type":"AbleToScale","status":"True""#),
+            "{label}: {ann:?}"
+        );
+    }
+
+    // `kubectl get hpa -A -o json` prints `autoscaling/v2`: a bundle carries it too.
+    let mut item = hpa_v2();
+    item["metadata"]["resourceVersion"] = json!("7");
+    let bundle = json!({"apiVersion": "v1", "kind": "List", "items": [item]});
+    let src =
+        rustkube::migrate::bundle::read_bundle(&serde_json::to_vec(&bundle).unwrap()).unwrap();
+    assert!(src.rejects.is_empty(), "{:?}", src.rejects);
+    let p = plan::plan(&src);
+    assert!(p.report.rejects.is_empty(), "{:?}", p.report.rejects);
+    assert_eq!(
+        p.report
+            .resources
+            .get("horizontalpodautoscalers.autoscaling"),
+        Some(&1)
+    );
+}
+
+fn patch_etcd_bytes(mut snap: Vec<u8>, needle: &[u8], repl: &[u8]) -> Vec<u8> {
+    assert_eq!(needle.len(), repl.len());
+    let body_len = snap.len() - 32;
+    let pos = snap[..body_len]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("needle not found in etcd snapshot");
+    snap[pos..pos + repl.len()].copy_from_slice(repl);
+    let sha = ring::digest::digest(&ring::digest::SHA256, &snap[..body_len]);
+    snap[body_len..].copy_from_slice(sha.as_ref());
+    snap
+}
+
+fn patch_sqlite_bytes(mut db: Vec<u8>, needle: &[u8], repl: &[u8]) -> Vec<u8> {
+    assert_eq!(needle.len(), repl.len());
+    let pos = db
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("needle not found in sqlite db");
+    db[pos..pos + repl.len()].copy_from_slice(repl);
+    db
+}
+
+fn assert_mandatory_dra_reject_all_modes(
+    root: &Path,
+    label: &str,
+    snap_path: &Path,
+    want_key_substr: &str,
+) {
+    let msg = rustkube::migrate::dra::DRA_REJECT_MSG;
+    for (mode, mode_flags) in [
+        ("precheck", &["--precheck"][..]),
+        ("precheck-skip", &["--precheck", "--skip-rejects"][..]),
+        ("import", &[][..]),
+        ("import-skip", &["--skip-rejects"][..]),
+    ] {
+        let dd = root.join(format!("dd-{label}-{mode}"));
+        let mut args = vec![s(snap_path), "--data-dir", s(&dd)];
+        args.extend_from_slice(mode_flags);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 6, "{label}/{mode}: expected exit 6, got {v}");
+        assert_eq!(v["rejects"][0]["mandatory"], true, "{label}/{mode}: {v}");
+        let reason = v["rejects"][0]["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains(msg) && reason.contains(want_key_substr),
+            "{label}/{mode}: expected DRA message + `{want_key_substr}`, got: {reason}"
+        );
+        assert!(
+            !dd.exists(),
+            "{label}/{mode}: target dir must remain absent"
+        );
+    }
+}
+
+/// Every upstream DRA storage prefix — plus leased (`lease = 7`) and
+/// invalid-UTF-8-suffix (`b"/registry/deviceclasses/\xff"`) DRA keys — must
+/// fail closed as a mandatory exit-6 reject in BOTH etcd snapshots and Kine
+/// SQLite databases under `--precheck`, import, and `--skip-rejects`.
+#[test]
+fn dra_all_storage_prefixes_leased_and_bad_utf8_reject_in_etcd_and_kine() {
+    let root = test_dir("import-dra-reject-prefixes");
+    let cm = configmap_pb("default", "plain", "10000000-0000-4000-8000-000000000001");
+
+    for (label, key, lease) in [
+        ("deviceclasses", "/registry/deviceclasses/gpu", 0),
+        ("resourceclaims", "/registry/resourceclaims/demo/c1", 0),
+        (
+            "resourceclaimtemplates",
+            "/registry/resourceclaimtemplates/demo/t1",
+            0,
+        ),
+        ("resourceslices", "/registry/resourceslices/node-a", 0),
+        ("devicetaintrules", "/registry/devicetaintrules/drain-1", 0),
+        (
+            "resourcepoolstatusrequests",
+            "/registry/resourcepoolstatusrequests/r1",
+            0,
+        ),
+        (
+            "leased-rpsr",
+            "/registry/resourcepoolstatusrequests/r-ttl",
+            7,
+        ),
+    ] {
+        let h = vec![
+            put(5, "/registry/configmaps/default/plain", cm.clone()),
+            Ev {
+                rev: 6,
+                key: key.to_owned(),
+                op: Op::Put(b"{}".to_vec()),
+                lease,
+            },
+        ];
+        let etcd = write_fixture(&root, &format!("{label}-etcd.db"), &etcd_snapshot(&h));
+        let kine = write_fixture(
+            &root,
+            &format!("{label}-kine.db"),
+            &sqlite_db(&kine_rows(&h)),
+        );
+        assert_mandatory_dra_reject_all_modes(&root, &format!("{label}-etcd"), &etcd, key);
+        assert_mandatory_dra_reject_all_modes(&root, &format!("{label}-kine"), &kine, key);
+    }
+
+    // Invalid UTF-8 suffix under a DRA prefix (`b"/registry/deviceclasses/\xff"`).
+    let placeholder = "/registry/deviceclasses/BAD_UTF8_PLACEHOLDER";
+    let mut bad_bytes = b"/registry/deviceclasses/BAD_UTF8_PLACEHOLDE".to_vec();
+    bad_bytes.push(0xff);
+    let h_bad = vec![
+        put(5, "/registry/configmaps/default/plain", cm),
+        put(6, placeholder, b"{}".to_vec()),
+    ];
+    let etcd_bad = write_fixture(
+        &root,
+        "bad-utf8-etcd.db",
+        &patch_etcd_bytes(etcd_snapshot(&h_bad), placeholder.as_bytes(), &bad_bytes),
+    );
+    let kine_bad = write_fixture(
+        &root,
+        "bad-utf8-kine.db",
+        &patch_sqlite_bytes(
+            sqlite_db(&kine_rows(&h_bad)),
+            placeholder.as_bytes(),
+            &bad_bytes,
+        ),
+    );
+    assert_mandatory_dra_reject_all_modes(
+        &root,
+        "bad-utf8-etcd",
+        &etcd_bad,
+        "/registry/deviceclasses/",
+    );
+    assert_mandatory_dra_reject_all_modes(
+        &root,
+        "bad-utf8-kine",
+        &kine_bad,
+        "/registry/deviceclasses/",
+    );
+}
+
+/// `--precheck` reads and validates a snapshot, lists per-kind counts plus
+/// every skipped/rejected key with its reason, exits 0 (clean) or 6 (rejects),
+/// and writes nothing (target dir untouched; `--data-dir` optional).
+#[test]
+fn migrate_precheck_reports_rejects_skips_and_counts_without_writing() {
+    let root = test_dir("import-precheck");
+    let cm = configmap_pb("default", "ok-cm", "50000000-0000-4000-8000-000000000001");
+
+    // 1. Dirty snapshot: valid ConfigMap + skipped event + DRA keys.
+    let dirty_snap = write_fixture(
+        &root,
+        "dirty.db",
+        &etcd_snapshot(&[
+            put(5, "/registry/configmaps/default/ok-cm", cm.clone()),
+            put(6, "/registry/events/demo/ev1", b"{}".to_vec()),
+            put(7, "/registry/devicetaintrules/drain-b2", b"{}".to_vec()),
+            put(8, "/registry/resourcepoolstatusrequests/r1", b"{}".to_vec()),
+        ]),
+    );
+    let dd_dirty = root.join("untouched-dirty");
+    let o = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&dirty_snap),
+        "--data-dir",
+        s(&dd_dirty),
+        "--precheck",
+    ]);
+    assert_eq!(
+        o.code, 6,
+        "dirty precheck must exit 6:\n{}\n{}",
+        o.stdout, o.stderr
+    );
+    assert!(!dd_dirty.exists(), "precheck must not create target dir");
+    for needle in [
+        "precheck (nothing written)",
+        "per-kind counts:",
+        "configmaps: 1",
+        "skipped /registry/events/demo/ev1:",
+        "REJECTED [mandatory] /registry/devicetaintrules/drain-b2:",
+        "REJECTED [mandatory] /registry/resourcepoolstatusrequests/r1:",
+        rustkube::migrate::dra::DRA_REJECT_MSG,
+    ] {
+        assert!(
+            o.stdout.contains(needle),
+            "precheck output missing `{needle}`:\n{}",
+            o.stdout
+        );
+    }
+
+    // `--precheck` also works without `--data-dir`.
+    let o_nodir = cli(&["migrate", "import-snapshot", s(&dirty_snap), "--precheck"]);
+    assert_eq!(o_nodir.code, 6, "{}", o_nodir.stdout);
+
+    // 2. Clean non-DRA snapshot exits 0 and leaves target dir untouched.
+    let clean_snap = write_fixture(
+        &root,
+        "clean.db",
+        &etcd_snapshot(&[put(5, "/registry/configmaps/default/ok-cm", cm)]),
+    );
+    let dd_clean = root.join("untouched-clean");
+    let o_ok = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&clean_snap),
+        "--data-dir",
+        s(&dd_clean),
+        "--precheck",
+    ]);
+    assert_eq!(
+        o_ok.code, 0,
+        "clean precheck must exit 0:\n{}\n{}",
+        o_ok.stdout, o_ok.stderr
+    );
+    assert!(
+        !dd_clean.exists(),
+        "clean precheck must not create target dir"
+    );
+    assert!(o_ok.stdout.contains("configmaps: 1"), "{}", o_ok.stdout);
+}
+
+/// A legal approved CRD in `resource.k8s.io` (`widgets.resource.k8s.io` at
+/// `v1alpha9`) plus a cluster-scoped Widget `w` stored at
+/// `/registry/resource.k8s.io/widgets/w` must pass `--precheck` and import
+/// cleanly across etcd, Kine SQLite, and JSON bundle sources, preserving `w`
+/// with its UID at `/registry/crds/resource.k8s.io/widgets/w`.
+#[test]
+fn crd_in_resource_k8s_io_group_imports_from_etcd_kine_and_bundle() {
+    let root = test_dir("import-crd-in-resource-k8s-io");
+    let crd_uid = "60000000-0000-4000-8000-000000000001";
+    let cr_uid = "60000000-0000-4000-8000-000000000002";
+    let mut widget_crd: Value = serde_json::from_slice(&crd(
+        "resource.k8s.io",
+        "widgets",
+        "Widget",
+        false,
+        &[("v1alpha9", true)],
+        crd_uid,
+    ))
+    .unwrap();
+    widget_crd["metadata"]["annotations"] = json!({
+        "api-approved.kubernetes.io": "unapproved, experimental"
+    });
+    let crd_bytes = serde_json::to_vec(&widget_crd).unwrap();
+    let cr_bytes = cr(
+        "resource.k8s.io/v1alpha9",
+        "Widget",
+        None,
+        "w",
+        cr_uid,
+        json!({"size": 1}),
+        None,
+    );
+    let widget_cr: Value = serde_json::from_slice(&cr_bytes).unwrap();
+    let h = vec![
+        put(
+            5,
+            "/registry/apiextensions.k8s.io/customresourcedefinitions/widgets.resource.k8s.io",
+            crd_bytes,
+        ),
+        put(6, "/registry/resource.k8s.io/widgets/w", cr_bytes),
+    ];
+    let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
+    let kine = write_fixture(&root, "state.db", &sqlite_db(&kine_rows(&h)));
+    let bundle = write_fixture(
+        &root,
+        "bundle.json",
+        &serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": [widget_crd, widget_cr]
+        }))
+        .unwrap(),
+    );
+
+    for (label, path, fmt_flags) in [
+        ("etcd", &etcd, &[][..]),
+        ("kine", &kine, &[][..]),
+        ("bundle", &bundle, &["--format", "bundle"][..]),
+    ] {
+        let dd_pre = root.join(format!("pre-{label}"));
+        let mut pre_args = vec![s(path), "--data-dir", s(&dd_pre), "--precheck"];
+        pre_args.extend_from_slice(fmt_flags);
+        let (code, v, err) = import(&pre_args);
+        assert_eq!(code, 0, "{label} precheck: {v} {err}");
+        assert_eq!(v["custom_resources"], 1, "{label} precheck: {v}");
+        assert_eq!(
+            v["resources"]["widgets.resource.k8s.io"], 1,
+            "{label} precheck: {v}"
+        );
+        assert!(
+            !dd_pre.exists(),
+            "{label}: precheck must not create target dir"
+        );
+
+        let dd_imp = root.join(format!("imp-{label}"));
+        let mut imp_args = vec![s(path), "--data-dir", s(&dd_imp)];
+        imp_args.extend_from_slice(fmt_flags);
+        let (code, v, err) = import(&imp_args);
+        assert_eq!(code, 0, "{label} import: {v} {err}");
+        assert_eq!(v["custom_resources"], 1, "{label} import: {v}");
+        let (_, m) = entries(&open_imported(&dd_imp));
+        let stored = m
+            .get("/registry/crds/resource.k8s.io/widgets/w")
+            .unwrap_or_else(|| panic!("{label}: Widget missing from imported store"));
+        let got: Value = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(got["metadata"]["uid"], cr_uid, "{label}: {got}");
+    }
+}
+
+// ---------------------------------------------------------------- ClusterTrustBundle v1beta1
+
+const CTB_SERVING_PB: &[u8] =
+    include_bytes!("../fixtures/ctb_v1beta1/ctb_apiserver_serving_v1beta1.pb");
+const CTB_SERVING_JSON: &[u8] =
+    include_bytes!("../fixtures/ctb_v1beta1/ctb_apiserver_serving_v1beta1.json");
+const CTB_USER_PB: &[u8] = include_bytes!("../fixtures/ctb_v1beta1/ctb_user_nosigner_v1beta1.pb");
+const CTB_USER_JSON: &[u8] =
+    include_bytes!("../fixtures/ctb_v1beta1/ctb_user_nosigner_v1beta1.json");
+const PCR_V1BETA1_PB: &[u8] = include_bytes!("../fixtures/ctb_v1beta1/pcr_v1beta1.pb");
+const PCR_V1BETA1_JSON: &[u8] = include_bytes!("../fixtures/ctb_v1beta1/pcr_v1beta1.json");
+const SVM_V1BETA1_PB: &[u8] = include_bytes!("../fixtures/ctb_v1beta1/svm_v1beta1.pb");
+const SVM_V1BETA1_JSON: &[u8] = include_bytes!("../fixtures/ctb_v1beta1/svm_v1beta1.json");
+
+fn pb_len_field(tag: u32, payload: &[u8], out: &mut Vec<u8>) {
+    pb_varint(u64::from((tag << 3) | 2), out);
+    pb_varint(payload.len() as u64, out);
+    out.extend_from_slice(payload);
+}
+
+fn wrap_k8s_unknown(api_version: &str, kind: &str, raw: &[u8]) -> Vec<u8> {
+    let mut tm = Vec::new();
+    if !api_version.is_empty() {
+        pb_len_field(1, api_version.as_bytes(), &mut tm);
+    }
+    if !kind.is_empty() {
+        pb_len_field(2, kind.as_bytes(), &mut tm);
+    }
+    let mut out = b"k8s\0".to_vec();
+    pb_len_field(1, &tm, &mut out);
+    pb_len_field(2, raw, &mut out);
+    out
+}
+
+/// Stock K3s / upstream v1.37 `ClusterTrustBundle` stored as
+/// `certificates.k8s.io/v1beta1` (upstream-generated protobuf envelope in etcd
+/// and JSON in Kine, plus JSON bundle) alongside ordinary bootstrap keys must
+/// import via `rustkube migrate import-snapshot` and be served by the shipped
+/// `rustkube-server-single` at `/apis/certificates.k8s.io/v1/clustertrustbundles/<name>`
+/// with byte-identical `signerName` and `trustBundle` and preserved metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ctb_v1beta1_etcd_protobuf_and_kine_json_import_and_serve_v1() {
+    use rk_client_api::RequestContext;
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+
+    let root = test_dir("import-ctb-v1beta1-serve");
+    let serving_doc: Value = serde_json::from_slice(CTB_SERVING_JSON).unwrap();
+    let user_doc: Value = serde_json::from_slice(CTB_USER_JSON).unwrap();
+
+    let serving_name = serving_doc["metadata"]["name"].as_str().unwrap();
+    let serving_uid = serving_doc["metadata"]["uid"].as_str().unwrap();
+    let serving_signer = serving_doc["spec"]["signerName"].as_str().unwrap();
+    let serving_pem = serving_doc["spec"]["trustBundle"].as_str().unwrap();
+    let user_name = user_doc["metadata"]["name"].as_str().unwrap();
+    let user_uid = user_doc["metadata"]["uid"].as_str().unwrap();
+    let user_pem = user_doc["spec"]["trustBundle"].as_str().unwrap();
+
+    let serving_key = format!("/registry/clustertrustbundles/{serving_name}");
+    let user_key = format!("/registry/clustertrustbundles/{user_name}");
+
+    let base_history = |serving_val: Vec<u8>, user_val: Vec<u8>| -> Vec<Ev> {
+        vec![
+            put(
+                2,
+                "/registry/namespaces/demo",
+                serde_json::to_vec(&json!({
+                    "apiVersion": "v1",
+                    "kind": "Namespace",
+                    "metadata": {
+                        "name": "demo",
+                        "uid": "a0000000-0000-4000-8000-000000000004",
+                        "creationTimestamp": "2026-01-02T03:04:05Z"
+                    },
+                    "spec": {"finalizers": ["kubernetes"]},
+                    "status": {"phase": "Active"}
+                }))
+                .unwrap(),
+            ),
+            put(
+                3,
+                "/registry/configmaps/default/plain",
+                serde_json::to_vec(&json!({
+                    "apiVersion": "v1",
+                    "kind": "ConfigMap",
+                    "metadata": {
+                        "name": "plain",
+                        "namespace": "default",
+                        "uid": "a0000000-0000-4000-8000-000000000006",
+                        "creationTimestamp": "2026-01-02T03:04:05Z"
+                    },
+                    "data": {"k": "v"}
+                }))
+                .unwrap(),
+            ),
+            put(4, "/bootstrap/0123abcd", b"k3s-bootstrap".to_vec()),
+            put(5, &serving_key, serving_val),
+            put(6, &user_key, user_val),
+            put(
+                7,
+                "/registry/services/specs/default/kubernetes",
+                b"{}".to_vec(),
+            ),
+            put(8, "/registry/ranges/serviceips", b"{}".to_vec()),
+            Ev {
+                rev: 9,
+                key: "/registry/events/demo/ev1".to_owned(),
+                op: Op::Put(b"{}".to_vec()),
+                lease: 7,
+            },
+        ]
+    };
+
+    let etcd_snap = write_fixture(
+        &root,
+        "ctb-etcd.db",
+        &etcd_snapshot(&base_history(CTB_SERVING_PB.to_vec(), CTB_USER_PB.to_vec())),
+    );
+    let kine_snap = write_fixture(
+        &root,
+        "ctb-kine.db",
+        &sqlite_db(&kine_rows(&base_history(
+            CTB_SERVING_JSON.to_vec(),
+            CTB_USER_JSON.to_vec(),
+        ))),
+    );
+
+    for (label, snap) in [("etcd-protobuf", &etcd_snap), ("kine-json", &kine_snap)] {
+        let dd = root.join(format!("dd-{label}"));
+        let (code, v, err) = import(&[s(snap), "--data-dir", s(&dd)]);
+        assert_eq!(code, 0, "{label}: import failed: {v}\n{err}");
+        assert_eq!(v["rejected"], 0, "{label}: {v}");
+        assert_eq!(
+            v["resources"]["clustertrustbundles.certificates.k8s.io"], 2,
+            "{label}: {v}"
+        );
+
+        let server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(dd)))
+            .await
+            .unwrap_or_else(|e| panic!("{label}: SingleNodeServer::start failed: {e}"));
+        let cfg = RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+            .unwrap()
+            .with_wire_format(WirePreference::JsonOnly);
+        let admin = RemoteClient::from_config(cfg).unwrap();
+        let ctx = RequestContext::default();
+
+        // 1. Shipped-server discovery check for certificates.k8s.io/v1.
+        let (_fmt, disc_bytes) = admin
+            .get_path(&ctx, "/apis/certificates.k8s.io/v1")
+            .await
+            .unwrap_or_else(|e| panic!("{label}: discovery GET failed: {e}"));
+        let disc: Value = serde_json::from_slice(&disc_bytes).unwrap();
+        let has_ctb = disc["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "clustertrustbundles" && r["kind"] == "ClusterTrustBundle");
+        assert!(
+            has_ctb,
+            "{label}: discovery missing clustertrustbundles: {disc}"
+        );
+
+        // 2. Real authenticated client GET of the converted serving bundle.
+        let path = format!("/apis/certificates.k8s.io/v1/clustertrustbundles/{serving_name}");
+        let (_fmt, body) = admin
+            .get_path(&ctx, &path)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: GET {path} failed: {e}"));
+        let got: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            got["apiVersion"], "certificates.k8s.io/v1",
+            "{label}: {got}"
+        );
+        assert_eq!(got["kind"], "ClusterTrustBundle", "{label}: {got}");
+        assert_eq!(got["metadata"]["name"], serving_name, "{label}: {got}");
+        assert_eq!(got["metadata"]["uid"], serving_uid, "{label}: {got}");
+        assert_eq!(
+            got["metadata"]["creationTimestamp"], "2026-01-02T03:04:05Z",
+            "{label}: {got}"
+        );
+        assert_eq!(got["metadata"]["generation"], 1, "{label}: {got}");
+        assert_eq!(
+            got["metadata"]["resourceVersion"],
+            (INITIAL_REVISION + 5).to_string(),
+            "{label}: {got}"
+        );
+        assert_eq!(
+            got["metadata"]["labels"], serving_doc["metadata"]["labels"],
+            "{label}: {got}"
+        );
+        assert_eq!(
+            got["metadata"]["annotations"], serving_doc["metadata"]["annotations"],
+            "{label}: {got}"
+        );
+        assert_eq!(
+            got["metadata"]["ownerReferences"], serving_doc["metadata"]["ownerReferences"],
+            "{label}: {got}"
+        );
+        assert_eq!(
+            got["metadata"]["managedFields"], serving_doc["metadata"]["managedFields"],
+            "{label}: {got}"
+        );
+        assert_eq!(
+            got["spec"]["signerName"].as_str().unwrap().as_bytes(),
+            serving_signer.as_bytes(),
+            "{label}: signerName not byte-identical"
+        );
+        assert_eq!(
+            got["spec"]["trustBundle"].as_str().unwrap().as_bytes(),
+            serving_pem.as_bytes(),
+            "{label}: trustBundle not byte-identical"
+        );
+
+        // 3. Real authenticated client GET of the signer-less user bundle.
+        let user_path = format!("/apis/certificates.k8s.io/v1/clustertrustbundles/{user_name}");
+        let (_fmt, user_body) = admin
+            .get_path(&ctx, &user_path)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: GET {user_path} failed: {e}"));
+        let got_user: Value = serde_json::from_slice(&user_body).unwrap();
+        assert_eq!(
+            got_user["apiVersion"], "certificates.k8s.io/v1",
+            "{label}: {got_user}"
+        );
+        assert_eq!(got_user["metadata"]["uid"], user_uid, "{label}: {got_user}");
+        assert_eq!(
+            got_user["spec"]["signerName"].as_str().unwrap_or(""),
+            "",
+            "{label}: {got_user}"
+        );
+        assert_eq!(
+            got_user["spec"]["trustBundle"].as_str().unwrap().as_bytes(),
+            user_pem.as_bytes(),
+            "{label}: user trustBundle not byte-identical"
+        );
+
+        server.shutdown().await.unwrap();
+    }
+
+    // Also verify JSON bundle import accepts certificates.k8s.io/v1beta1 ClusterTrustBundle.
+    let bundle_path = write_fixture(
+        &root,
+        "ctb-bundle.json",
+        &serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "List",
+            "items": [serving_doc]
+        }))
+        .unwrap(),
+    );
+    let dd_bundle = root.join("dd-bundle");
+    let (code, v, err) = import(&[
+        s(&bundle_path),
+        "--format",
+        "bundle",
+        "--data-dir",
+        s(&dd_bundle),
+    ]);
+    assert_eq!(code, 0, "bundle import failed: {v}\n{err}");
+    assert_eq!(
+        v["resources"]["clustertrustbundles.certificates.k8s.io"], 1,
+        "{v}"
+    );
+}
+
+/// `--precheck` exits 0 when `certificates.k8s.io/v1beta1` ClusterTrustBundles
+/// are present, shows the per-kind ClusterTrustBundle count, and flags the
+/// conversion with count + name + signerName without writing anything.
+#[test]
+fn ctb_v1beta1_precheck_flags_converted_bundles_and_exits_zero() {
+    let root = test_dir("import-ctb-v1beta1-precheck");
+    let serving_doc: Value = serde_json::from_slice(CTB_SERVING_JSON).unwrap();
+    let user_doc: Value = serde_json::from_slice(CTB_USER_JSON).unwrap();
+    let serving_name = serving_doc["metadata"]["name"].as_str().unwrap();
+    let serving_signer = serving_doc["spec"]["signerName"].as_str().unwrap();
+    let user_name = user_doc["metadata"]["name"].as_str().unwrap();
+
+    let cm = configmap_pb("default", "ok-cm", "50000000-0000-4000-8000-000000000001");
+    let single_snap = write_fixture(
+        &root,
+        "single-ctb.db",
+        &etcd_snapshot(&[
+            put(5, "/registry/configmaps/default/ok-cm", cm.clone()),
+            put(
+                6,
+                &format!("/registry/clustertrustbundles/{serving_name}"),
+                CTB_SERVING_PB.to_vec(),
+            ),
+        ]),
+    );
+    let dd_unused = root.join("untouched-precheck");
+    let o = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&single_snap),
+        "--data-dir",
+        s(&dd_unused),
+        "--precheck",
+    ]);
+    assert_eq!(
+        o.code, 0,
+        "precheck with v1beta1 CTB must exit 0:\n{}\n{}",
+        o.stdout, o.stderr
+    );
+    assert!(!dd_unused.exists(), "precheck must not create target dir");
+    for needle in [
+        "precheck (nothing written)",
+        "0 rejected",
+        "per-kind counts:",
+        "clustertrustbundles.certificates.k8s.io: 1",
+        "1 converted from certificates.k8s.io/v1beta1",
+        serving_name,
+        serving_signer,
+    ] {
+        assert!(
+            o.stdout.contains(needle),
+            "precheck output missing `{needle}`:\n{}",
+            o.stdout
+        );
+    }
+    let conv_line = o
+        .stdout
+        .lines()
+        .find(|l| l.contains("converted from certificates.k8s.io/v1beta1"))
+        .unwrap_or_else(|| panic!("missing conversion line in:\n{}", o.stdout));
+    assert!(
+        conv_line.contains("1 converted from certificates.k8s.io/v1beta1")
+            && conv_line.contains(serving_name)
+            && conv_line.contains(serving_signer),
+        "conversion line missing count/name/signerName: {conv_line}"
+    );
+
+    // JSON precheck report also records converted bundles.
+    let (code, j, err) = import(&[s(&single_snap), "--precheck"]);
+    assert_eq!(code, 0, "{j}\n{err}");
+    assert_eq!(j["ok"], true, "{j}");
+    assert_eq!(j["rejected"], 0, "{j}");
+    assert_eq!(j["resources"]["clustertrustbundles.certificates.k8s.io"], 1);
+    let convs = j["converted_cluster_trust_bundles"].as_array().unwrap();
+    assert_eq!(convs.len(), 1, "{j}");
+    assert_eq!(convs[0]["name"], serving_name);
+    assert_eq!(convs[0]["signer_name"], serving_signer);
+    assert_eq!(convs[0]["from_version"], "certificates.k8s.io/v1beta1");
+
+    // Two bundles (one with signerName, one signer-less) without --data-dir.
+    let multi_snap = write_fixture(
+        &root,
+        "multi-ctb.db",
+        &etcd_snapshot(&[
+            put(5, "/registry/configmaps/default/ok-cm", cm),
+            put(
+                6,
+                &format!("/registry/clustertrustbundles/{serving_name}"),
+                CTB_SERVING_PB.to_vec(),
+            ),
+            put(
+                7,
+                &format!("/registry/clustertrustbundles/{user_name}"),
+                CTB_USER_PB.to_vec(),
+            ),
+        ]),
+    );
+    let o2 = cli(&["migrate", "import-snapshot", s(&multi_snap), "--precheck"]);
+    assert_eq!(o2.code, 0, "{}\n{}", o2.stdout, o2.stderr);
+    assert!(
+        o2.stdout
+            .contains("clustertrustbundles.certificates.k8s.io: 2"),
+        "{}",
+        o2.stdout
+    );
+    let conv_line2 = o2
+        .stdout
+        .lines()
+        .find(|l| l.contains("2 converted from certificates.k8s.io/v1beta1"))
+        .unwrap_or_else(|| panic!("missing multi conversion line in:\n{}", o2.stdout));
+    assert!(
+        conv_line2.contains(serving_name)
+            && conv_line2.contains(serving_signer)
+            && conv_line2.contains(user_name),
+        "multi conversion line incomplete: {conv_line2}"
+    );
+}
+
+/// Anything in a `certificates.k8s.io/v1beta1` ClusterTrustBundle envelope or
+/// payload that `v1` cannot represent must fail closed (exit 6, nothing
+/// written) instead of being silently dropped.
+#[test]
+fn ctb_v1beta1_unrepresentable_fields_fail_closed() {
+    let root = test_dir("import-ctb-v1beta1-fail-closed");
+    let serving_doc: Value = serde_json::from_slice(CTB_SERVING_JSON).unwrap();
+    let serving_name = serving_doc["metadata"]["name"].as_str().unwrap();
+    let key = format!("/registry/clustertrustbundles/{serving_name}");
+
+    let u = rk_wire::parse_unknown(CTB_SERVING_PB).unwrap();
+
+    // 1. Unknown tag 99 on runtime.Unknown protobuf envelope.
+    let mut bad_env_tag = CTB_SERVING_PB.to_vec();
+    pb_varint(99 << 3, &mut bad_env_tag);
+    pb_varint(1, &mut bad_env_tag);
+
+    // 2. Non-empty contentEncoding ("gzip") on runtime.Unknown envelope.
+    let mut bad_encoding = CTB_SERVING_PB.to_vec();
+    pb_len_field(3, b"gzip", &mut bad_encoding);
+
+    // 3. Unknown tag 99 on ClusterTrustBundle protobuf body.
+    let mut body_extra_tag = u.raw.to_vec();
+    pb_varint(99 << 3, &mut body_extra_tag);
+    pb_varint(1, &mut body_extra_tag);
+    let bad_body_tag = wrap_k8s_unknown(
+        "certificates.k8s.io/v1beta1",
+        "ClusterTrustBundle",
+        &body_extra_tag,
+    );
+
+    // 4. Unknown tag 99 inside ClusterTrustBundleSpec (appended as second spec field).
+    let mut extra_spec = Vec::new();
+    pb_len_field(99, b"beta-only-data", &mut extra_spec);
+    let mut body_extra_spec = u.raw.to_vec();
+    pb_len_field(2, &extra_spec, &mut body_extra_spec);
+    let bad_spec_tag = wrap_k8s_unknown(
+        "certificates.k8s.io/v1beta1",
+        "ClusterTrustBundle",
+        &body_extra_spec,
+    );
+
+    // 5. Unknown tag 99 inside ObjectMeta (appended as second metadata field).
+    let mut extra_meta = Vec::new();
+    pb_varint(99 << 3, &mut extra_meta);
+    pb_varint(7, &mut extra_meta);
+    let mut body_extra_meta = u.raw.to_vec();
+    pb_len_field(1, &extra_meta, &mut body_extra_meta);
+    let bad_meta_tag = wrap_k8s_unknown(
+        "certificates.k8s.io/v1beta1",
+        "ClusterTrustBundle",
+        &body_extra_meta,
+    );
+
+    // 6. Wrong kind inside v1beta1 protobuf envelope.
+    let bad_pb_kind = wrap_k8s_unknown("certificates.k8s.io/v1beta1", "OtherKind", u.raw);
+
+    // 7. Unknown top-level field in JSON v1beta1 ClusterTrustBundle.
+    let mut bad_json_top = serving_doc.clone();
+    bad_json_top["status"] = json!({"phase": "Active"});
+    let bad_json_top_bytes = serde_json::to_vec(&bad_json_top).unwrap();
+
+    // 8. Unknown spec field in JSON v1beta1 ClusterTrustBundle.
+    let mut bad_json_spec = serving_doc.clone();
+    bad_json_spec["spec"]["betaOnlyField"] = json!("must-not-drop");
+    let bad_json_spec_bytes = serde_json::to_vec(&bad_json_spec).unwrap();
+
+    // 9. Wrong kind in JSON v1beta1 ClusterTrustBundle.
+    let mut bad_json_kind = serving_doc;
+    bad_json_kind["kind"] = json!("WrongKind");
+    let bad_json_kind_bytes = serde_json::to_vec(&bad_json_kind).unwrap();
+
+    let cases: [(&str, Vec<u8>, &str); 9] = [
+        ("pb-unknown-env-tag", bad_env_tag, "99"),
+        ("pb-content-encoding", bad_encoding, "contentEncoding"),
+        ("pb-unknown-body-tag", bad_body_tag, "99"),
+        ("pb-unknown-spec-tag", bad_spec_tag, "99"),
+        ("pb-unknown-meta-tag", bad_meta_tag, "99"),
+        ("pb-wrong-kind", bad_pb_kind, "OtherKind"),
+        ("json-unknown-top-field", bad_json_top_bytes, "status"),
+        (
+            "json-unknown-spec-field",
+            bad_json_spec_bytes,
+            "betaOnlyField",
+        ),
+        ("json-wrong-kind", bad_json_kind_bytes, "WrongKind"),
+    ];
+
+    for (label, raw, want_substr) in cases {
+        let snap = write_fixture(
+            &root,
+            &format!("{label}.db"),
+            &etcd_snapshot(&[put(5, &key, raw)]),
+        );
+        let dd = root.join(format!("dd-{label}"));
+        let (code, v, _) = import(&[s(&snap), "--data-dir", s(&dd)]);
+        assert_eq!(code, 6, "{label}: expected exit 6, got {v}");
+        assert!(!dd.exists(), "{label}: target dir must remain absent");
+        let reason = v["rejects"][0]["reason"].as_str().unwrap_or("");
+        assert!(
+            reason.contains(want_substr),
+            "{label}: reject reason should mention `{want_substr}`, got: {reason}"
+        );
+    }
+}
+
+/// Out-of-scope beta/alpha stored forms (`PodCertificateRequest`
+/// `certificates.k8s.io/v1beta1`, `StorageVersionMigration`
+/// `storagemigration.k8s.io/v1beta1` and `v1alpha1`) must continue to fail
+/// closed with exit 6 and a clear actionable message.
+#[test]
+fn pcr_and_svm_beta_still_fail_closed_with_clear_message() {
+    let root = test_dir("import-pcr-svm-beta-reject");
+    let svm_v1alpha1_json = serde_json::to_vec(&json!({
+        "apiVersion": "storagemigration.k8s.io/v1alpha1",
+        "kind": "StorageVersionMigration",
+        "metadata": {
+            "name": "migrate-secrets-alpha",
+            "uid": "c7b00000-0000-4000-8000-000000000005",
+            "creationTimestamp": "2026-01-02T03:04:05Z"
+        },
+        "spec": {
+            "resource": {"group": "", "version": "v1", "resource": "secrets"}
+        }
+    }))
+    .unwrap();
+
+    let cases: [(&str, &str, &[u8], &str, &str); 5] = [
+        (
+            "pcr-v1beta1-pb",
+            "/registry/podcertificaterequests/default/pcr-beta",
+            PCR_V1BETA1_PB,
+            "certificates.k8s.io/v1beta1",
+            "certificates.k8s.io/v1",
+        ),
+        (
+            "pcr-v1beta1-json",
+            "/registry/podcertificaterequests/default/pcr-beta",
+            PCR_V1BETA1_JSON,
+            "certificates.k8s.io/v1beta1",
+            "certificates.k8s.io/v1",
+        ),
+        (
+            "svm-v1beta1-pb",
+            "/registry/storageversionmigrations/migrate-secrets-beta",
+            SVM_V1BETA1_PB,
+            "storagemigration.k8s.io/v1beta1",
+            "storagemigration.k8s.io/v1",
+        ),
+        (
+            "svm-v1beta1-json",
+            "/registry/storageversionmigrations/migrate-secrets-beta",
+            SVM_V1BETA1_JSON,
+            "storagemigration.k8s.io/v1beta1",
+            "storagemigration.k8s.io/v1",
+        ),
+        (
+            "svm-v1alpha1-json",
+            "/registry/storageversionmigrations/migrate-secrets-alpha",
+            &svm_v1alpha1_json,
+            "storagemigration.k8s.io/v1alpha1",
+            "storagemigration.k8s.io/v1",
+        ),
+    ];
+
+    for (label, key, bytes, want_stored, want_expected) in cases {
+        let snap = write_fixture(
+            &root,
+            &format!("{label}.db"),
+            &etcd_snapshot(&[put(5, key, bytes.to_vec())]),
+        );
+        for (mode, extra) in [("precheck", &["--precheck"][..]), ("import", &[][..])] {
+            let dd = root.join(format!("dd-{label}-{mode}"));
+            let mut args = vec![s(&snap), "--data-dir", s(&dd)];
+            args.extend_from_slice(extra);
+            let (code, v, _) = import(&args);
+            assert_eq!(code, 6, "{label}/{mode}: expected exit 6, got {v}");
+            assert!(!dd.exists(), "{label}/{mode}: target dir must stay absent");
+            let reason = v["rejects"][0]["reason"].as_str().unwrap_or("");
+            assert!(
+                reason.contains(want_stored) && reason.contains(want_expected),
+                "{label}/{mode}: expected `{want_stored}` + `{want_expected}` in reason, got: {reason}"
+            );
+        }
+    }
+}
+
+/// D-7b Item 5 (R1 B3): `rustkube migrate import-snapshot --precheck` must
+/// print one line per failing PersistentVolume (name, storageClassName or
+/// `<none>`, reclaimPolicy, source form, path, reason) and exit non-zero (6)
+/// while writing nothing. Covers:
+/// - `local-path` class + `Delete` (`hostPath`) -> FAIL (reclaim)
+/// - `rancher.io/local-path` annotation + no class + `Delete` (`local`) -> FAIL (reclaim)
+/// - `local-path` class + `Retain` (`hostPath` and `local`) -> PASS
+/// - classless `spec.local` PV with `Retain` (no class, no provisioner
+///   annotation) -> FAIL with its own reason (never silently dropped)
+/// - non-local CSI PV with `Delete` -> PASS
+#[test]
+#[allow(clippy::too_many_lines)]
+fn precheck_reports_local_path_reclaim_delete_and_classless_local_pvs() {
+    let root = test_dir("import-pv-precheck");
+    let make_pv = |name: &str,
+                   uid: &str,
+                   class: Option<&str>,
+                   provisioned_by: Option<&str>,
+                   reclaim: &str,
+                   source: Value| {
+        let mut meta = json!({ "name": name, "uid": uid });
+        if let Some(p) = provisioned_by {
+            meta["annotations"] = json!({ "pv.kubernetes.io/provisioned-by": p });
+        }
+        let mut spec = json!({
+            "capacity": { "storage": "1Gi" },
+            "accessModes": ["ReadWriteOnce"],
+            "persistentVolumeReclaimPolicy": reclaim,
+        });
+        if let Some(c) = class {
+            spec["storageClassName"] = json!(c);
+        }
+        if let Some(map) = spec.as_object_mut() {
+            if let Some(src_map) = source.as_object() {
+                for (k, v) in src_map {
+                    map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        serde_json::to_vec(&json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolume",
+            "metadata": meta,
+            "spec": spec,
+        }))
+        .unwrap()
+    };
+
+    let pv_del_hp = make_pv(
+        "pv-lp-del-hp",
+        "70000000-0000-4000-8000-000000000001",
+        Some("local-path"),
+        Some("rancher.io/local-path"),
+        "Delete",
+        json!({ "hostPath": { "path": "/var/lib/rancher/k3s/storage/pvc-1_default_db" } }),
+    );
+    let pv_del_local = make_pv(
+        "pv-lp-del-local",
+        "70000000-0000-4000-8000-000000000002",
+        None,
+        Some("rancher.io/local-path"),
+        "Delete",
+        json!({ "local": { "path": "/var/lib/rancher/k3s/storage/pvc-2_default_cache" } }),
+    );
+    let pv_ok_hp = make_pv(
+        "pv-lp-retain-hp",
+        "70000000-0000-4000-8000-000000000003",
+        Some("local-path"),
+        Some("rancher.io/local-path"),
+        "Retain",
+        json!({ "hostPath": { "path": "/var/lib/rancher/k3s/storage/pvc-3_default_ok" } }),
+    );
+    let pv_ok_local = make_pv(
+        "pv-lp-retain-local",
+        "70000000-0000-4000-8000-000000000004",
+        Some("local-path"),
+        None,
+        "Retain",
+        json!({ "local": { "path": "/var/lib/rancher/k3s/storage/pvc-4_default_ok2" } }),
+    );
+    let pv_classless_local = make_pv(
+        "pv-classless-local-retain",
+        "70000000-0000-4000-8000-000000000005",
+        None,
+        None,
+        "Retain",
+        json!({ "local": { "path": "/mnt/nvme/static-vol" } }),
+    );
+    let pv_other_csi = make_pv(
+        "pv-csi-other",
+        "70000000-0000-4000-8000-000000000006",
+        Some("seaweedfs"),
+        None,
+        "Delete",
+        json!({ "csi": { "driver": "seaweedfs-csi-driver", "volumeHandle": "vol-1" } }),
+    );
+
+    // 1. Mixed snapshot: 3 failing PVs + 3 passing PVs -> exit 6, nothing written.
+    let mixed_snap = write_fixture(
+        &root,
+        "mixed-pvs.db",
+        &etcd_snapshot(&[
+            put(5, "/registry/persistentvolumes/pv-lp-del-hp", pv_del_hp),
+            put(
+                6,
+                "/registry/persistentvolumes/pv-lp-del-local",
+                pv_del_local,
+            ),
+            put(
+                7,
+                "/registry/persistentvolumes/pv-lp-retain-hp",
+                pv_ok_hp.clone(),
+            ),
+            put(
+                8,
+                "/registry/persistentvolumes/pv-lp-retain-local",
+                pv_ok_local.clone(),
+            ),
+            put(
+                9,
+                "/registry/persistentvolumes/pv-classless-local-retain",
+                pv_classless_local,
+            ),
+            put(
+                10,
+                "/registry/persistentvolumes/pv-csi-other",
+                pv_other_csi.clone(),
+            ),
+        ]),
+    );
+    let dd_mixed = root.join("untouched-mixed");
+    let text_out = cli(&[
+        "migrate",
+        "import-snapshot",
+        s(&mixed_snap),
+        "--data-dir",
+        s(&dd_mixed),
+        "--precheck",
+    ]);
+    assert_eq!(
+        text_out.code, 6,
+        "precheck with failing PVs must exit 6:\n{}\n{}",
+        text_out.stdout, text_out.stderr
+    );
+    assert!(!dd_mixed.exists(), "precheck must not create data dir");
+
+    let pv_lines: Vec<&str> = text_out
+        .stdout
+        .lines()
+        .filter(|l| l.trim_start().starts_with("PV ") && l.contains(" reason="))
+        .collect();
+    assert_eq!(
+        pv_lines.len(),
+        3,
+        "expected exactly 3 failing PV lines, got:\n{}",
+        text_out.stdout
+    );
+
+    // Check one line per failing PV: name, storageClassName (or <none>),
+    // reclaimPolicy, source, path, reason.
+    let classless_line = pv_lines
+        .iter()
+        .find(|l| l.contains("pv-classless-local-retain"))
+        .expect("classless spec.local PV must be listed (never silently dropped)");
+    for needle in [
+        "storageClassName=<none>",
+        "reclaimPolicy=Retain",
+        "source=local",
+        "path=/mnt/nvme/static-vol",
+        "not adoptable",
+    ] {
+        assert!(
+            classless_line.contains(needle),
+            "classless PV line missing `{needle}`: {classless_line}"
+        );
+    }
+
+    let del_hp_line = pv_lines
+        .iter()
+        .find(|l| l.contains("pv-lp-del-hp"))
+        .expect("local-path Delete hostPath PV must be listed");
+    for needle in [
+        "storageClassName=local-path",
+        "reclaimPolicy=Delete",
+        "source=hostPath",
+        "path=/var/lib/rancher/k3s/storage/pvc-1_default_db",
+        "must be Retain",
+    ] {
+        assert!(
+            del_hp_line.contains(needle),
+            "Delete hostPath PV line missing `{needle}`: {del_hp_line}"
+        );
+    }
+
+    let del_local_line = pv_lines
+        .iter()
+        .find(|l| l.contains("pv-lp-del-local"))
+        .expect("rancher.io/local-path Delete local PV must be listed");
+    for needle in [
+        "storageClassName=<none>",
+        "reclaimPolicy=Delete",
+        "source=local",
+        "path=/var/lib/rancher/k3s/storage/pvc-2_default_cache",
+        "must be Retain",
+    ] {
+        assert!(
+            del_local_line.contains(needle),
+            "Delete local PV line missing `{needle}`: {del_local_line}"
+        );
+    }
+
+    // Passing PVs must NOT appear in failing PV lines.
+    for ok_name in ["pv-lp-retain-hp", "pv-lp-retain-local", "pv-csi-other"] {
+        assert!(
+            !pv_lines.iter().any(|l| l.contains(ok_name)),
+            "passing PV {ok_name} must not be reported as a failure: {pv_lines:?}"
+        );
+    }
+
+    // JSON output carries structured `pv_adoption_issues` with all 3 entries.
+    let (json_code, v, _) = import(&[s(&mixed_snap), "--precheck"]);
+    assert_eq!(json_code, 6, "{v}");
+    let issues = v["pv_adoption_issues"]
+        .as_array()
+        .expect("pv_adoption_issues array");
+    assert_eq!(issues.len(), 3, "{v}");
+
+    // 2. Clean snapshot (only Retain local-path PVs + non-local CSI PV): exit 0.
+    let clean_snap = write_fixture(
+        &root,
+        "clean-pvs.db",
+        &etcd_snapshot(&[
+            put(5, "/registry/persistentvolumes/pv-lp-retain-hp", pv_ok_hp),
+            put(
+                6,
+                "/registry/persistentvolumes/pv-lp-retain-local",
+                pv_ok_local,
+            ),
+            put(7, "/registry/persistentvolumes/pv-csi-other", pv_other_csi),
+        ]),
+    );
+    let clean_out = cli(&["migrate", "import-snapshot", s(&clean_snap), "--precheck"]);
+    assert_eq!(
+        clean_out.code, 0,
+        "clean Retain PVs snapshot must pass precheck (exit 0):\n{}\n{}",
+        clean_out.stdout, clean_out.stderr
+    );
+    assert!(
+        !clean_out.stdout.contains("PV adoption precheck failures"),
+        "{}",
+        clean_out.stdout
+    );
+}

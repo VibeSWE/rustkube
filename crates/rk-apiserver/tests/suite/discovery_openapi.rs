@@ -170,9 +170,26 @@ fn aggregated_discovery_negotiation_etag_and_304() {
         .iter()
         .map(|s| s["subresource"].as_str().unwrap())
         .collect();
-    assert_eq!(subs, ["binding", "eviction", "status"]);
     assert_eq!(
-        pods["subresources"][1]["responseKind"],
+        subs,
+        [
+            "binding",
+            "ephemeralcontainers",
+            "eviction",
+            "resize",
+            "status"
+        ]
+    );
+    assert_eq!(
+        pods["subresources"][1]["verbs"],
+        json!(["get", "patch", "update"])
+    );
+    assert_eq!(
+        pods["subresources"][3]["verbs"],
+        json!(["get", "patch", "update"])
+    );
+    assert_eq!(
+        pods["subresources"][2]["responseKind"],
         json!({"group": "policy", "version": "v1", "kind": "Eviction"})
     );
 }
@@ -234,6 +251,73 @@ fn discovery_quality_weights_fallback_and_406() {
     assert_eq!(body_json(&r)["versions"], json!(["v1"]));
 }
 
+/// Every legacy discovery document serializes its OpenAPI array fields as
+/// JSON arrays, never `null`: the generated Python (Pydantic) and Java
+/// (`client-java`) models reject `"serverAddressByClientCIDRs": null` on
+/// `/api` with a validation error before any request is made.
+#[test]
+fn legacy_discovery_array_fields_are_never_null() {
+    fn assert_no_null(v: &Value, path: &str) {
+        match v {
+            Value::Null => panic!("{path} is null"),
+            Value::Array(xs) => {
+                for (i, x) in xs.iter().enumerate() {
+                    assert_no_null(x, &format!("{path}[{i}]"));
+                }
+            }
+            Value::Object(m) => {
+                for (k, x) in m {
+                    assert_no_null(x, &format!("{path}.{k}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let api = api();
+    let root = body_json(&get(&api, "/api", "application/json", ""));
+    assert_eq!(root["kind"], "APIVersions");
+    assert!(
+        root["serverAddressByClientCIDRs"].is_array(),
+        "/api serverAddressByClientCIDRs must be an array: {root}"
+    );
+    assert!(root["versions"].is_array(), "{root}");
+    assert_no_null(&root, "/api");
+
+    let groups = body_json(&get(&api, "/apis", "application/json", ""));
+    assert_no_null(&groups, "/apis");
+    let mut docs = vec!["/api/v1".to_owned()];
+    for g in groups["groups"].as_array().unwrap() {
+        assert!(g["versions"].is_array(), "{g}");
+        // `omitempty` on APIGroup: absent or an array, never null.
+        let cidrs = g.get("serverAddressByClientCIDRs");
+        assert!(cidrs.is_none_or(Value::is_array), "{g}");
+        let name = g["name"].as_str().unwrap();
+        docs.push(format!("/apis/{name}"));
+        for v in g["versions"].as_array().unwrap() {
+            docs.push(format!("/apis/{}", v["groupVersion"].as_str().unwrap()));
+        }
+    }
+    for target in &docs {
+        let r = get(&api, target, "application/json", "");
+        assert_eq!(r.code, 200, "{target}");
+        let doc = body_json(&r);
+        assert_no_null(&doc, target);
+        if doc["kind"] == "APIGroup" {
+            assert!(doc["versions"].is_array(), "{target}");
+            let cidrs = doc.get("serverAddressByClientCIDRs");
+            assert!(cidrs.is_none_or(Value::is_array), "{target}");
+        } else {
+            assert_eq!(doc["kind"], "APIResourceList", "{target}");
+            for res in doc["resources"].as_array().unwrap() {
+                assert!(res["verbs"].is_array(), "{target}: {res}");
+                for k in ["shortNames", "categories"] {
+                    assert!(res.get(k).is_none_or(Value::is_array), "{target}: {res}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn legacy_discovery_documents_match_upstream() {
     let api = api();
@@ -257,10 +341,13 @@ fn legacy_discovery_documents_match_upstream() {
             "policy",
             "rbac.authorization.k8s.io",
             "storage.k8s.io",
+            "admissionregistration.k8s.io",
             "scheduling.k8s.io",
             "coordination.k8s.io",
             "node.k8s.io",
-            "discovery.k8s.io"
+            "discovery.k8s.io",
+            "flowcontrol.apiserver.k8s.io",
+            "storagemigration.k8s.io",
         ]
     );
     let core = body_json(&get(&api, "/api/v1", "application/json", ""));
@@ -322,7 +409,18 @@ fn legacy_discovery_documents_match_upstream() {
     assert_eq!(
         get(
             &api,
-            "/apis/flowcontrol.apiserver.k8s.io",
+            "/apis/internal.apiserver.k8s.io",
+            "application/json",
+            ""
+        )
+        .code,
+        404
+    );
+    // `storagemigration.k8s.io` serves `v1` only (`v1beta1` is off upstream).
+    assert_eq!(
+        get(
+            &api,
+            "/apis/storagemigration.k8s.io/v1beta1",
             "application/json",
             ""
         )
@@ -415,9 +513,13 @@ fn openapi_v2_json_protobuf_gzip_and_304() {
     let containers = &doc["definitions"]["io.k8s.api.core.v1.PodSpec"]["properties"]["containers"];
     assert_eq!(containers["x-kubernetes-patch-strategy"], "merge");
     assert_eq!(containers["x-kubernetes-patch-merge-key"], "name");
+    assert_eq!(
+        doc["definitions"]["io.k8s.api.storagemigration.v1.StorageVersionMigration"]["x-kubernetes-group-version-kind"],
+        json!([{"group": "storagemigration.k8s.io", "kind": "StorageVersionMigration", "version": "v1"}])
+    );
     assert!(
         doc["definitions"]
-            .get("io.k8s.api.flowcontrol.v1.FlowSchema")
+            .get("io.k8s.api.storagemigration.v1beta1.StorageVersionMigration")
             .is_none()
     );
     // Alias media type and 304 variants.
@@ -572,7 +674,8 @@ fn openapi_v3_index_hash_immutable_and_404() {
     ] {
         assert!(paths.contains_key(k), "{k}");
     }
-    assert!(!paths.contains_key("apis/flowcontrol.apiserver.k8s.io/v1"));
+    assert!(paths.contains_key("apis/storagemigration.k8s.io/v1"));
+    assert!(!paths.contains_key("apis/storagemigration.k8s.io/v1beta1"));
     let url = paths["apis/apps/v1"]["serverRelativeURL"]
         .as_str()
         .unwrap()
@@ -615,7 +718,7 @@ fn openapi_v3_index_hash_immutable_and_404() {
     assert_eq!(
         get(
             &api,
-            "/openapi/v3/apis/flowcontrol.apiserver.k8s.io/v1",
+            "/openapi/v3/apis/storagemigration.k8s.io/v1beta1",
             "application/json",
             ""
         )
@@ -648,21 +751,21 @@ fn gz(data: &[u8]) -> Vec<u8> {
 }
 
 /// A bundle shaped like a full upstream dump: the built-in v2 document plus
-/// unserved `flowcontrol.apiserver.k8s.io/v1` paths / definitions and an upstream-only description.
+/// unserved `storagemigration.k8s.io/v1beta1` paths / definitions and an upstream-only description.
 fn upstream_like_bundle() -> Vec<u8> {
     let api = api();
     let mut v2 = body_json(&get(&api, "/openapi/v2", "application/json", ""));
-    v2["paths"]["/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas"] = json!({
-        "get": { "operationId": "listFlowcontrolApiserverV1FlowSchema", "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.flowcontrol.v1.FlowSchemaList" } } } }
+    v2["paths"]["/apis/storagemigration.k8s.io/v1beta1/storageversionmigrations"] = json!({
+        "get": { "operationId": "listStoragemigrationV1beta1StorageVersionMigration", "responses": { "200": { "description": "OK", "schema": { "$ref": "#/definitions/io.k8s.api.storagemigration.v1beta1.StorageVersionMigrationList" } } } }
     });
-    v2["definitions"]["io.k8s.api.flowcontrol.v1.FlowSchemaList"] = json!({
+    v2["definitions"]["io.k8s.api.storagemigration.v1beta1.StorageVersionMigrationList"] = json!({
         "type": "object",
-        "properties": { "items": { "type": "array", "items": { "$ref": "#/definitions/io.k8s.api.flowcontrol.v1.FlowSchema" } } },
-        "x-kubernetes-group-version-kind": [{ "group": "flowcontrol.apiserver.k8s.io", "kind": "FlowSchemaList", "version": "v1" }]
+        "properties": { "items": { "type": "array", "items": { "$ref": "#/definitions/io.k8s.api.storagemigration.v1beta1.StorageVersionMigration" } } },
+        "x-kubernetes-group-version-kind": [{ "group": "storagemigration.k8s.io", "kind": "StorageVersionMigrationList", "version": "v1beta1" }]
     });
-    v2["definitions"]["io.k8s.api.flowcontrol.v1.FlowSchema"] = json!({
+    v2["definitions"]["io.k8s.api.storagemigration.v1beta1.StorageVersionMigration"] = json!({
         "type": "object",
-        "x-kubernetes-group-version-kind": [{ "group": "flowcontrol.apiserver.k8s.io", "kind": "FlowSchema", "version": "v1" }]
+        "x-kubernetes-group-version-kind": [{ "group": "storagemigration.k8s.io", "kind": "StorageVersionMigration", "version": "v1beta1" }]
     });
     v2["definitions"]["io.k8s.api.core.v1.Pod"]["description"] =
         json!("Pod is a collection of containers that can run on a host.");
@@ -676,7 +779,7 @@ fn upstream_like_bundle() -> Vec<u8> {
         "openapi_v2": v2,
         "openapi_v3": {
             "apis/apps/v1": apps_v3,
-            "apis/flowcontrol.apiserver.k8s.io/v1": { "openapi": "3.0.0", "info": { "title": "Kubernetes", "version": "v1.37.3" }, "paths": {} }
+            "apis/storagemigration.k8s.io/v1beta1": { "openapi": "3.0.0", "info": { "title": "Kubernetes", "version": "v1.37.3" }, "paths": {} }
         }
     });
     gz(&serde_json::to_vec(&bundle).unwrap())
@@ -687,24 +790,24 @@ fn external_openapi_bundle_is_pruned_and_served() {
     let bundle = OpenApiBundle::from_gzip(&upstream_like_bundle()).unwrap();
     let api = api().with_openapi_bundle(bundle);
     let doc = body_json(&get(&api, "/openapi/v2", "application/json", ""));
-    // Upstream text kept, unserved flowcontrol.apiserver.k8s.io/v1 pruned.
+    // Upstream text kept, unserved storagemigration.k8s.io/v1beta1 pruned.
     assert_eq!(
         doc["definitions"]["io.k8s.api.core.v1.Pod"]["description"],
         "Pod is a collection of containers that can run on a host."
     );
     assert!(
         doc["paths"]
-            .get("/apis/flowcontrol.apiserver.k8s.io/v1/flowschemas")
+            .get("/apis/storagemigration.k8s.io/v1beta1/storageversionmigrations")
             .is_none()
     );
     assert!(
         doc["definitions"]
-            .get("io.k8s.api.flowcontrol.v1.FlowSchema")
+            .get("io.k8s.api.storagemigration.v1beta1.StorageVersionMigration")
             .is_none()
     );
     assert!(
         doc["definitions"]
-            .get("io.k8s.api.flowcontrol.v1.FlowSchemaList")
+            .get("io.k8s.api.storagemigration.v1beta1.StorageVersionMigrationList")
             .is_none()
     );
     assert!(
@@ -725,19 +828,19 @@ fn external_openapi_bundle_is_pruned_and_served() {
         str_of(pod, 4),
         "Pod is a collection of containers that can run on a host."
     );
-    // v3: bundled apps/v1 served, unserved flowcontrol.apiserver.k8s.io/v1 not indexed, core
+    // v3: bundled apps/v1 served, unserved storagemigration.k8s.io/v1beta1 not indexed, core
     // generated (not in the bundle).
     let idx = body_json(&get(&api, "/openapi/v3", "application/json", ""));
     assert!(
         idx["paths"]
-            .get("apis/flowcontrol.apiserver.k8s.io/v1")
+            .get("apis/storagemigration.k8s.io/v1beta1")
             .is_none()
     );
     assert!(idx["paths"].get("api/v1").is_some());
     assert_eq!(
         get(
             &api,
-            "/openapi/v3/apis/flowcontrol.apiserver.k8s.io/v1",
+            "/openapi/v3/apis/storagemigration.k8s.io/v1beta1",
             "",
             ""
         )
@@ -998,6 +1101,296 @@ fn non_resource_rbac_guards_discovery_and_openapi() {
         ae: "",
     };
     assert_eq!(get_as(&api, &anon, &g).code, 200);
+}
+
+/// Audit round 2 DO1: `/.well-known/openid-configuration` and
+/// `/openid/v1/jwks` are served from the pipeline's ServiceAccount issuer
+/// (upstream `pkg/routes/openidmetadata.go`): bootstrap RBAC lets every
+/// ServiceAccount `get` them, the documents carry upstream's media types and
+/// `Cache-Control`, and the key set verifies a token the issuer minted.
+#[test]
+fn do1_service_account_issuer_discovery_served() {
+    use rk_authn::{
+        AllowAllBoundObjects, IssueTokenParams, JwksDocument, ServiceAccountTokenAuthenticator,
+        SigningKey, SigningKeyRing, SystemClock,
+    };
+    let key = SigningKey::generate().unwrap();
+    let kid = key.kid().to_owned();
+    let issuer = Arc::new(
+        ServiceAccountTokenAuthenticator::new(
+            "https://kubernetes.default.svc",
+            Arc::new(SigningKeyRing::new(key)),
+        )
+        .unwrap(),
+    );
+    let sa = Identity::new("system:serviceaccount:ns:lowpriv")
+        .with_group("system:serviceaccounts")
+        .with_group("system:serviceaccounts:ns")
+        .with_group("system:authenticated");
+    let anon = Identity::new("system:anonymous").with_group("system:unauthenticated");
+    let g = |target| Get {
+        target,
+        accept: "*/*",
+        inm: "",
+        ae: "",
+    };
+
+    // No issuer: the routes are not installed.
+    let bare = api().with_authorizer(BootstrapRbac::new());
+    assert_eq!(get_as(&bare, &sa, &g("/openid/v1/jwks")).code, 404);
+    // An issuer without an external address / JWKS URI cannot render the
+    // document: upstream skips installing the endpoints.
+    let api = api()
+        .with_authorizer(BootstrapRbac::new())
+        .with_token_issuer(Arc::clone(&issuer));
+    assert_eq!(
+        get_as(&api, &sa, &g("/.well-known/openid-configuration")).code,
+        404
+    );
+    issuer.set_external_address("10.1.2.3:6443").unwrap();
+
+    for p in [
+        "/.well-known/openid-configuration",
+        "/.well-known/openid-configuration/",
+    ] {
+        let r = get_as(&api, &sa, &g(p));
+        assert_eq!(r.code, 200, "{p}");
+        assert_eq!(r.content_type, "application/json");
+        assert_eq!(header(&r, "Cache-Control"), Some("public, max-age=3600"));
+        assert_eq!(
+            body_json(&r),
+            json!({
+                "issuer": "https://kubernetes.default.svc",
+                "jwks_uri": "https://10.1.2.3:6443/openid/v1/jwks",
+                "response_types_supported": ["id_token"],
+                "subject_types_supported": ["public"],
+                "id_token_signing_alg_values_supported": ["ES256"],
+            })
+        );
+        // Bootstrap RBAC binds the role to system:serviceaccounts only.
+        assert_eq!(get_as(&api, &anon, &g(p)).code, 403, "{p}");
+    }
+    let r = get_as(&api, &sa, &g("/openid/v1/jwks/"));
+    assert_eq!(r.code, 200);
+    assert_eq!(r.content_type, "application/jwk-set+json");
+    assert_eq!(header(&r, "Cache-Control"), Some("public, max-age=3600"));
+    let jwks = JwksDocument::from_json(core::str::from_utf8(&r.body).unwrap()).unwrap();
+    assert_eq!(jwks.keys.len(), 1);
+    assert_eq!(jwks.keys[0].kid, kid);
+    let verifier = ServiceAccountTokenAuthenticator::new(
+        "https://kubernetes.default.svc",
+        Arc::new(SigningKeyRing::new(SigningKey::generate().unwrap())),
+    )
+    .unwrap();
+    for k in jwks.to_verification_keys().unwrap() {
+        verifier.key_ring().add_verification_key(k).unwrap();
+    }
+    let tok = issuer
+        .issue_token(&IssueTokenParams::new("ns", "lowpriv", "uid"), &SystemClock)
+        .unwrap();
+    verifier
+        .verify_token(&tok.token, &[], &AllowAllBoundObjects, &SystemClock)
+        .unwrap();
+    assert_eq!(get_as(&api, &anon, &g("/openid/v1/jwks")).code, 403);
+    // Authorization precedes routing: a sub-path is outside the role (403),
+    // and unrouted for an admin (404), like upstream.
+    let admin = Identity::new("system:admin").with_group("system:masters");
+    assert_eq!(get_as(&api, &sa, &g("/openid/v1/jwks/extra")).code, 403);
+    assert_eq!(get_as(&api, &admin, &g("/openid/v1/jwks/extra")).code, 404);
+
+    // go-restful route semantics: GET only, exact `Accept` matching; errors
+    // are the apiserver's generic `Status` objects.
+    let mut req = RestRequest {
+        method: Method::Post,
+        target: "/openid/v1/jwks",
+        accept: "*/*",
+        content_type: "",
+        body: &[],
+        identity: &admin,
+        user_agent: "",
+        raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
+    };
+    let RestReply::Response(r) = block_on(api.handle(&req)) else {
+        panic!("stream")
+    };
+    assert_eq!(r.code, 405);
+    assert_eq!(
+        body_json(&r),
+        json!({
+            "kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+            "message": "the server does not allow this method on the requested resource",
+            "reason": "MethodNotAllowed", "details": {}, "code": 405,
+        })
+    );
+    // The ServiceAccount may only `get`: a POST is forbidden first.
+    req.identity = &sa;
+    let RestReply::Response(r) = block_on(api.handle(&req)) else {
+        panic!("stream")
+    };
+    assert_eq!(r.code, 403);
+    let wrong = Get {
+        target: "/openid/v1/jwks",
+        accept: "application/json",
+        inm: "",
+        ae: "",
+    };
+    let r = get_as(&api, &sa, &wrong);
+    assert_eq!(r.code, 406);
+    let st = body_json(&r);
+    assert_eq!(
+        (&st["reason"], &st["code"]),
+        (&json!("NotAcceptable"), &json!(406))
+    );
+    assert_eq!(
+        st["message"],
+        "406: Not Acceptable\n\nAvailable representations: application/jwk-set+json"
+    );
+
+    // P1-5: OpenAPI v2 and v3 advertise both OIDC endpoints when installed.
+    let v2 = body_json(&get_as(&api, &admin, &g("/openapi/v2")));
+    assert_eq!(
+        v2["paths"]["/.well-known/openid-configuration/"],
+        json!({
+            "get": {
+                "description": "get service account issuer OpenID configuration, also known as the 'OIDC discovery doc'",
+                "operationId": "getServiceAccountIssuerOpenIDConfiguration",
+                "produces": ["application/json"],
+                "responses": {
+                    "200": { "description": "OK", "schema": { "type": "string" } },
+                    "401": { "description": "Unauthorized" }
+                },
+                "schemes": ["https"],
+                "tags": ["WellKnown"]
+            }
+        })
+    );
+    assert_eq!(
+        v2["paths"]["/openid/v1/jwks/"],
+        json!({
+            "get": {
+                "description": "get service account issuer OpenID JSON Web Key Set (contains public token verification keys)",
+                "operationId": "getServiceAccountIssuerOpenIDKeyset",
+                "produces": ["application/jwk-set+json"],
+                "responses": {
+                    "200": { "description": "OK", "schema": { "type": "string" } },
+                    "401": { "description": "Unauthorized" }
+                },
+                "schemes": ["https"],
+                "tags": ["openid"]
+            }
+        })
+    );
+    assert_eq!(
+        get_as(
+            &api,
+            &admin,
+            &Get {
+                target: "/openapi/v2",
+                accept: MIME_V2_PB,
+                inm: "",
+                ae: "",
+            }
+        )
+        .code,
+        200
+    );
+
+    let v3_idx = body_json(&get_as(&api, &admin, &g("/openapi/v3")));
+    let wk_url = v3_idx["paths"][".well-known/openid-configuration"]["serverRelativeURL"]
+        .as_str()
+        .expect(".well-known/openid-configuration in /openapi/v3");
+    assert!(
+        wk_url.starts_with("/openapi/v3/.well-known/openid-configuration?hash="),
+        "{wk_url}"
+    );
+    let jwks_url = v3_idx["paths"]["openid/v1/jwks"]["serverRelativeURL"]
+        .as_str()
+        .expect("openid/v1/jwks in /openapi/v3");
+    assert!(
+        jwks_url.starts_with("/openapi/v3/openid/v1/jwks?hash="),
+        "{jwks_url}"
+    );
+
+    let wk_doc = body_json(&get_as(&api, &admin, &g(wk_url)));
+    assert_eq!(wk_doc["openapi"], "3.0.0");
+    assert!(wk_doc["components"].get("schemas").is_none());
+    assert_eq!(
+        wk_doc["paths"]["/.well-known/openid-configuration/"],
+        json!({
+            "get": {
+                "description": "get service account issuer OpenID configuration, also known as the 'OIDC discovery doc'",
+                "operationId": "getServiceAccountIssuerOpenIDConfiguration",
+                "responses": {
+                    "200": {
+                        "content": { "application/json": { "schema": { "type": "string" } } },
+                        "description": "OK"
+                    },
+                    "401": { "description": "Unauthorized" }
+                },
+                "tags": ["WellKnown"]
+            }
+        })
+    );
+    let jwks_doc = body_json(&get_as(&api, &admin, &g(jwks_url)));
+    assert_eq!(jwks_doc["openapi"], "3.0.0");
+    assert!(jwks_doc["components"].get("schemas").is_none());
+    assert_eq!(
+        jwks_doc["paths"]["/openid/v1/jwks/"],
+        json!({
+            "get": {
+                "description": "get service account issuer OpenID JSON Web Key Set (contains public token verification keys)",
+                "operationId": "getServiceAccountIssuerOpenIDKeyset",
+                "responses": {
+                    "200": {
+                        "content": { "application/jwk-set+json": { "schema": { "type": "string" } } },
+                        "description": "OK"
+                    },
+                    "401": { "description": "Unauthorized" }
+                },
+                "tags": ["openid"]
+            }
+        })
+    );
+    // Both v3 OIDC group documents encode cleanly as gnostic v3 protobuf too.
+    for v3_path in [
+        "/openapi/v3/.well-known/openid-configuration",
+        "/openapi/v3/openid/v1/jwks",
+    ] {
+        let pb = get_as(
+            &api,
+            &admin,
+            &Get {
+                target: v3_path,
+                accept: V3_PB,
+                inm: "",
+                ae: "",
+            },
+        );
+        assert_eq!(pb.code, 200, "v3 protobuf {v3_path}");
+    }
+
+    // Without OIDC discovery installed (bare pipeline or non-URL issuer),
+    // OpenAPI v2 and v3 omit both OIDC operations.
+    let bare_v2 = body_json(&get_as(&bare, &admin, &g("/openapi/v2")));
+    assert!(
+        bare_v2["paths"]
+            .get("/.well-known/openid-configuration/")
+            .is_none()
+    );
+    assert!(bare_v2["paths"].get("/openid/v1/jwks/").is_none());
+    let bare_v3 = body_json(&get_as(&bare, &admin, &g("/openapi/v3")));
+    assert!(
+        bare_v3["paths"]
+            .get(".well-known/openid-configuration")
+            .is_none()
+    );
+    assert!(bare_v3["paths"].get("openid/v1/jwks").is_none());
+    assert_eq!(
+        get_as(&bare, &admin, &g("/openapi/v3/openid/v1/jwks")).code,
+        404
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1443,10 +1836,17 @@ fn builtin_schemas_carry_upstream_required_descriptions_defaults() {
     ] {
         let p = &doc["io.k8s.api.core.v1.ContainerPort"]["properties"]["protocol"];
         assert_eq!(p["default"], "TCP", "{what}");
+        // A live 1.37 server (OpenAPIEnums on) appends the `+enum` values.
         assert_eq!(
-            p["description"], "Protocol for port. Must be UDP, TCP, or SCTP. Defaults to \"TCP\".",
+            p["description"],
+            "Protocol for port. Must be UDP, TCP, or SCTP. Defaults to \"TCP\".\n\n\
+             Possible enum values:\n \
+             - `\"SCTP\"` is the SCTP protocol.\n \
+             - `\"TCP\"` is the TCP protocol.\n \
+             - `\"UDP\"` is the UDP protocol.",
             "{what}"
         );
+        assert_eq!(p["enum"], json!(["SCTP", "TCP", "UDP"]), "{what}");
         assert!(
             doc["io.k8s.api.core.v1.Pod"]["description"]
                 .as_str()
@@ -2015,6 +2415,127 @@ fn version_rejects_writes_after_authorization() {
     assert_eq!(call(&api, &admin(), Method::Head, "/version", "").code, 200);
 }
 
+const TYPE_META_API_VERSION_DOC: &str = "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
+const TYPE_META_KIND_DOC: &str = "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+const OBJECT_META_DOC: &str = "Standard object's metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata";
+const LIST_META_DOC: &str = "Standard list metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+const EMBEDDED_API_VERSION_DOC: &str = "apiVersion defines the versioned schema of this representation of an object. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
+const EMBEDDED_KIND_DOC: &str = "kind is a string value representing the type of this object. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+
+/// Conformance (`kubectl explain` of a published CRD): upstream
+/// `builder.buildKubeNative` always sets the root `apiVersion` / `kind` to
+/// the `TypeMeta` definitions (with their descriptions) and `metadata` to
+/// the described `ObjectMeta` reference -- overwriting whatever the CRD's
+/// `openAPIV3Schema` declared for those three -- while every other field
+/// keeps its own description; `buildListSchema` describes the list kind.
+/// Both OpenAPI v2 and v3, so `kubectl explain <cr>` never prints
+/// `<no description>` for `apiVersion` / `kind`.
+#[test]
+fn crd_root_type_meta_and_object_meta_are_described_like_upstream() {
+    let api = api();
+    let mut things = example_resource("things", "Thing");
+    things.schema = Some(Arc::new(json!({
+        "type": "object",
+        "description": "Thing is a test custom resource.",
+        "properties": {
+            "apiVersion": { "type": "string", "description": "user apiVersion doc" },
+            "kind": { "type": "string" },
+            "metadata": { "type": "object" },
+            "spec": {
+                "type": "object",
+                "description": "Specification of the Thing.",
+                "properties": { "size": { "type": "integer", "description": "How big." } }
+            }
+        }
+    })));
+    let mut bare = example_resource("bares", "Bare");
+    bare.schema = Some(Arc::new(json!({ "type": "object" })));
+    api.catalog().install(
+        "example.com",
+        group_priority("example.com"),
+        &VersionInfo {
+            version: "v1".to_owned(),
+            resources: vec![things, bare],
+        },
+    );
+    let v2 = body_json(&get(&api, "/openapi/v2", "application/json", ""));
+    let v3 = body_json(&get(
+        &api,
+        "/openapi/v3/apis/example.com/v1",
+        "application/json",
+        "",
+    ));
+    let om = "io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta";
+    let lm = "io.k8s.apimachinery.pkg.apis.meta.v1.ListMeta";
+    for (defs, v3_flavor) in [
+        (&v2["definitions"], false),
+        (&v3["components"]["schemas"], true),
+    ] {
+        let prefix = if v3_flavor {
+            "#/components/schemas/"
+        } else {
+            "#/definitions/"
+        };
+        let described_ref = |name: &str, doc: &str| {
+            if v3_flavor {
+                json!({ "allOf": [{ "$ref": format!("{prefix}{name}") }], "description": doc })
+            } else {
+                json!({ "$ref": format!("{prefix}{name}"), "description": doc })
+            }
+        };
+        for kind in ["com.example.v1.Thing", "com.example.v1.Bare"] {
+            let props = &defs[kind]["properties"];
+            assert_eq!(
+                props["apiVersion"],
+                json!({ "type": "string", "description": TYPE_META_API_VERSION_DOC }),
+                "{kind} v3={v3_flavor}"
+            );
+            assert_eq!(
+                props["kind"],
+                json!({ "type": "string", "description": TYPE_META_KIND_DOC }),
+                "{kind} v3={v3_flavor}"
+            );
+            assert_eq!(
+                props["metadata"],
+                described_ref(om, OBJECT_META_DOC),
+                "{kind}"
+            );
+        }
+        // Everything else keeps the CRD's own descriptions.
+        let thing = &defs["com.example.v1.Thing"];
+        assert_eq!(thing["description"], "Thing is a test custom resource.");
+        let spec = &thing["properties"]["spec"];
+        assert_eq!(spec["description"], "Specification of the Thing.");
+        assert_eq!(spec["properties"]["size"]["description"], "How big.");
+        // `buildListSchema`.
+        let list = &defs["com.example.v1.ThingList"];
+        assert_eq!(list["description"], "ThingList is a list of Thing");
+        assert_eq!(
+            list["properties"]["apiVersion"]["description"],
+            TYPE_META_API_VERSION_DOC
+        );
+        assert_eq!(
+            list["properties"]["kind"]["description"],
+            TYPE_META_KIND_DOC
+        );
+        assert_eq!(
+            list["properties"]["metadata"],
+            described_ref(lm, LIST_META_DOC)
+        );
+        assert_eq!(
+            list["properties"]["items"],
+            json!({
+                "description": "List of things. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md",
+                "items": { "$ref": format!("{prefix}com.example.v1.Thing") },
+                "type": "array"
+            })
+        );
+        assert_eq!(list["required"], json!(["items"]));
+    }
+    // The described documents still encode as protobuf.
+    assert_eq!(get(&api, "/openapi/v2", MIME_V2_PB, "").code, 200);
+}
+
 /// R2 P2-8: nested `x-kubernetes-embedded-resource` objects get
 /// `apiVersion` / `kind` / `metadata` (v2 and v3), like upstream
 /// `addEmbeddedProperties`.
@@ -2072,11 +2593,15 @@ fn embedded_resources_get_type_and_object_meta() {
     let root_meta3 = &v3["components"]["schemas"]["com.example.v1.Thing"]["properties"]["metadata"];
     for (d, meta) in [(d2, om2), (d3, root_meta3)] {
         for node in [&d["template"], &d["bare"], &d["list"]["items"]] {
+            // Upstream `addEmbeddedProperties` (lower-case) descriptions.
             assert_eq!(
                 node["properties"]["apiVersion"],
-                json!({ "type": "string" })
+                json!({ "type": "string", "description": EMBEDDED_API_VERSION_DOC })
             );
-            assert_eq!(node["properties"]["kind"], json!({ "type": "string" }));
+            assert_eq!(
+                node["properties"]["kind"],
+                json!({ "type": "string", "description": EMBEDDED_KIND_DOC })
+            );
             assert_eq!(&node["properties"]["metadata"], meta);
             let req = node["required"].as_array().unwrap();
             assert!(req.contains(&json!("apiVersion")) && req.contains(&json!("kind")));

@@ -167,6 +167,28 @@ impl Verb {
     }
 }
 
+/// Non-resource authorization verb for an arbitrary HTTP method token:
+/// `strings.ToLower(req.Method)` (upstream
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/request/requestinfo.go:132`).
+///
+/// Borrows `'static` strings for all standard HTTP methods (zero allocations on
+/// the hot path) and lowercases any extension method token (e.g. `"PROPFIND"` ->
+/// `"propfind"`).
+#[must_use]
+pub fn non_resource_verb(raw_method: &str) -> Cow<'static, str> {
+    match raw_method {
+        "GET" | "get" => Cow::Borrowed("get"),
+        "HEAD" | "head" => Cow::Borrowed("head"),
+        "POST" | "post" => Cow::Borrowed("post"),
+        "PUT" | "put" => Cow::Borrowed("put"),
+        "PATCH" | "patch" => Cow::Borrowed("patch"),
+        "DELETE" | "delete" => Cow::Borrowed("delete"),
+        "OPTIONS" | "options" => Cow::Borrowed("options"),
+        "" => Cow::Borrowed(""),
+        other => Cow::Owned(other.to_lowercase()),
+    }
+}
+
 /// Request class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RequestKind {
@@ -198,6 +220,13 @@ pub enum NonResourcePath {
     OpenApiV2,
     /// `/openapi/v3[/...]`.
     OpenApiV3,
+    /// `/.well-known/openid-configuration[/]`: the ServiceAccount issuer's
+    /// OIDC discovery document (upstream `serviceaccount.OpenIDConfigPath`,
+    /// `pkg/serviceaccount/openidmetadata.go:42`).
+    OidcDiscovery,
+    /// `/openid/v1/jwks[/]`: the ServiceAccount issuer's JSON Web Key Set
+    /// (upstream `serviceaccount.JWKSPath`, `pkg/serviceaccount/openidmetadata.go:47`).
+    OidcJwks,
     /// Anything else.
     Other,
 }
@@ -276,6 +305,8 @@ const F_FORCE_SET: u16 = 1 << 6;
 const F_FORCE: u16 = 1 << 7;
 const F_ORPHAN_SET: u16 = 1 << 8;
 const F_ORPHAN: u16 = 1 << 9;
+const F_IGNORE_READ_ERR_SET: u16 = 1 << 10;
+const F_IGNORE_READ_ERR: u16 = 1 << 11;
 
 /// Structured query parameters (`metav1.ListOptions` + write/delete/table
 /// options). String values borrow from the query or its decode buffer; an
@@ -294,6 +325,9 @@ pub struct QueryOptions<'a> {
     pub field_manager: &'a str,
     /// `timeout` (Go duration string for non-watch requests).
     pub timeout: &'a str,
+    /// `uid` (`metav1.DeleteOptions` precondition query parameter, upstream
+    /// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/conversion.go:325-328`).
+    pub uid: &'a str,
     /// `limit` (`0` = unlimited).
     pub limit: i64,
     timeout_seconds: i64,
@@ -301,6 +335,10 @@ pub struct QueryOptions<'a> {
     flags: u16,
     /// `resourceVersionMatch`.
     pub resource_version_match: ResourceVersionMatch,
+    /// Unrecognized `resourceVersionMatch` value (`""` when valid or absent);
+    /// validated in `ValidateListOptions` so the `422 ListOptions` envelope
+    /// and causes match upstream (`validation.go:41`).
+    resource_version_match_raw: &'a str,
     /// `fieldValidation` (default [`FieldValidation::Warn`]).
     pub field_validation: FieldValidation,
     /// `propagationPolicy`.
@@ -313,7 +351,7 @@ pub struct QueryOptions<'a> {
     include_object_raw: &'a str,
 }
 
-const _: () = assert!(core::mem::size_of::<QueryOptions<'static>>() <= 144);
+const _: () = assert!(core::mem::size_of::<QueryOptions<'static>>() <= 176);
 
 impl Default for QueryOptions<'_> {
     fn default() -> Self {
@@ -324,11 +362,13 @@ impl Default for QueryOptions<'_> {
             field_selector: "",
             field_manager: "",
             timeout: "",
+            uid: "",
             limit: 0,
             timeout_seconds: UNSET_I64,
             grace_period_seconds: UNSET_I64,
             flags: 0,
             resource_version_match: ResourceVersionMatch::Unset,
+            resource_version_match_raw: "",
             field_validation: FieldValidation::Warn,
             propagation_policy: PropagationPolicy::Unset,
             include_object: IncludeObject::Metadata,
@@ -392,6 +432,14 @@ impl QueryOptions<'_> {
         self.tri(F_ORPHAN_SET, F_ORPHAN)
     }
 
+    /// `ignoreStoreReadErrorWithClusterBreakingPotential` (`None` = not
+    /// specified; upstream `metav1.DeleteOptions` query conversion at
+    /// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/zz_generated.conversion.go:342`).
+    #[must_use]
+    pub const fn ignore_store_read_error_with_cluster_breaking_potential(&self) -> Option<bool> {
+        self.tri(F_IGNORE_READ_ERR_SET, F_IGNORE_READ_ERR)
+    }
+
     /// `timeoutSeconds` (`None` = not specified).
     #[must_use]
     pub const fn timeout_seconds(&self) -> Option<i64> {
@@ -400,6 +448,12 @@ impl QueryOptions<'_> {
         } else {
             Some(self.timeout_seconds)
         }
+    }
+
+    /// Raw unrecognized `resourceVersionMatch` value (`""` when valid or absent).
+    #[must_use]
+    pub const fn resource_version_match_raw(&self) -> &str {
+        self.resource_version_match_raw
     }
 
     /// `gracePeriodSeconds` (`None` = not specified).
@@ -456,13 +510,27 @@ pub struct RequestInfo<'a> {
     pub query: QueryOptions<'a>,
 }
 
-const _: () = assert!(core::mem::size_of::<RequestInfo<'static>>() <= 320);
+const _: () = assert!(core::mem::size_of::<RequestInfo<'static>>() <= 336);
 
 impl RequestInfo<'_> {
     /// `IsResourceRequest`.
     #[must_use]
     pub const fn is_resource_request(&self) -> bool {
         matches!(self.kind, RequestKind::Resource)
+    }
+
+    /// Upstream `RequestInfo.Verb` (`requestinfo.go:132,175`):
+    /// * For resource requests: the routed Kubernetes verb (`""` for
+    ///   unsupported HTTP methods such as `OPTIONS` or `PROPFIND`).
+    /// * For non-resource and discovery requests: the lowercased original HTTP
+    ///   method token (`"propfind"`, `"head"`, `"options"`, …).
+    #[must_use]
+    pub fn authz_verb(&self, raw_method: &str) -> Cow<'static, str> {
+        if self.is_resource_request() {
+            Cow::Borrowed(self.verb.as_str())
+        } else {
+            non_resource_verb(raw_method)
+        }
     }
 }
 
@@ -505,17 +573,119 @@ pub fn parse_request<'a>(
     target: &'a str,
     scratch: &'a mut UrlScratch,
 ) -> Result<RequestInfo<'a>, WireError> {
+    parse_request_with_body(method, target, false, scratch)
+}
+
+/// Parses one request target (`/path?query`) into a [`RequestInfo`] following
+/// upstream `RequestInfoFactory.NewRequestInfo` (`requestinfo.go:127-274`),
+/// preserving `.` and `..` path segments (including `%2e` / `%2e%2e`) so they
+/// classify as resource requests for authorization before downstream storage
+/// key validation rejects them (`store.go:290`, `storage/interfaces.go:420`).
+pub fn parse_request_allow_dots<'a>(
+    method: Method,
+    target: &'a str,
+    scratch: &'a mut UrlScratch,
+) -> Result<RequestInfo<'a>, WireError> {
+    parse_request_with_body_allow_dots(method, target, false, scratch)
+}
+
+/// Parses one request target (`/path?query`) into a [`RequestInfo`].
+///
+/// When `has_body` is `true`, matches upstream
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:95-125,272-301`:
+/// a `DELETE` / `DELETECOLLECTION` request carrying a non-empty body decodes
+/// `DeleteOptions` solely from that body and ignores `DeleteOptions` query
+/// parameters (`DELETECOLLECTION` still decodes `ListOptions` from the query).
+pub fn parse_request_with_body<'a>(
+    method: Method,
+    target: &'a str,
+    has_body: bool,
+    scratch: &'a mut UrlScratch,
+) -> Result<RequestInfo<'a>, WireError> {
+    let (info, query_err) = parse_request_with_body_lenient(method, target, has_body, scratch)?;
+    if let Some(err) = query_err {
+        return Err(err);
+    }
+    Ok(info)
+}
+
+/// Like [`parse_request_with_body`], preserving `.` and `..` path segments
+/// (see [`parse_request_allow_dots`]).
+pub fn parse_request_with_body_allow_dots<'a>(
+    method: Method,
+    target: &'a str,
+    has_body: bool,
+    scratch: &'a mut UrlScratch,
+) -> Result<RequestInfo<'a>, WireError> {
+    let (info, query_err) =
+        parse_request_with_body_allow_dots_lenient(method, target, has_body, scratch)?;
+    if let Some(err) = query_err {
+        return Err(err);
+    }
+    Ok(info)
+}
+
+/// Parses one request target (`/path?query`) into `(RequestInfo, query_err)`,
+/// deferring query option conversion errors until after authorization and
+/// route/method checks (matching upstream
+/// `staging/src/k8s.io/apiserver/pkg/server/config.go:1040` and
+/// `staging/src/k8s.io/apiserver/pkg/endpoints/installer.go:529`).
+///
+/// Path-decoding and routing errors still fail immediately. When query option
+/// conversion fails, `info.query` holds the lenient routing view (`watch` and
+/// `fieldSelector`) and the conversion error is returned in the second slot.
+pub fn parse_request_with_body_lenient<'a>(
+    method: Method,
+    target: &'a str,
+    has_body: bool,
+    scratch: &'a mut UrlScratch,
+) -> Result<(RequestInfo<'a>, Option<WireError>), WireError> {
+    parse_request_inner(method, target, has_body, false, scratch)
+}
+
+/// Like [`parse_request_with_body_lenient`], preserving `.` and `..` path
+/// segments (see [`parse_request_allow_dots`]).
+pub fn parse_request_with_body_allow_dots_lenient<'a>(
+    method: Method,
+    target: &'a str,
+    has_body: bool,
+    scratch: &'a mut UrlScratch,
+) -> Result<(RequestInfo<'a>, Option<WireError>), WireError> {
+    parse_request_inner(method, target, has_body, true, scratch)
+}
+
+fn parse_request_inner<'a>(
+    method: Method,
+    target: &'a str,
+    has_body: bool,
+    allow_dots: bool,
+    scratch: &'a mut UrlScratch,
+) -> Result<(RequestInfo<'a>, Option<WireError>), WireError> {
     let target = target.split_once('#').map_or(target, |(t, _)| t);
     let (raw_path, raw_query) = target.split_once('?').unwrap_or((target, ""));
     let UrlScratch {
         path: pbuf,
         query: qbuf,
     } = scratch;
-    let path = decode_path(raw_path, pbuf)?;
+    let path = decode_path_inner(raw_path, pbuf, allow_dots)?;
     let raw = collect_query(raw_query, qbuf);
     let mut info = route(method, path, raw.routing())?;
-    info.query = raw.convert(scope_for(info.kind, info.verb))?;
-    Ok(info)
+    let scope = if has_body {
+        match (info.kind, info.verb) {
+            (RequestKind::Resource, Verb::Delete) => SCOPE_COMMON,
+            (RequestKind::Resource, Verb::DeleteCollection) => SCOPE_LIST,
+            _ => scope_for(info.kind, info.verb),
+        }
+    } else {
+        scope_for(info.kind, info.verb)
+    };
+    match raw.convert(scope) {
+        Ok(q) => {
+            info.query = q;
+            Ok((info, None))
+        }
+        Err(e) => Ok((info, Some(e))),
+    }
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -567,6 +737,24 @@ fn has_forbidden_escape(raw: &[u8]) -> bool {
 /// Percent-decodes and validates a request path (see the module docs).
 /// Borrows `raw` when it has no escapes; otherwise decodes into `buf`.
 pub fn decode_path<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> Result<&'a str, WireError> {
+    decode_path_inner(raw, buf, false)
+}
+
+/// Percent-decodes and validates a request path while preserving `.` and `..`
+/// segments (upstream `url.ParseRequestURI` + `requestinfo.go:295-301`) so
+/// downstream authorization and storage validation see the decoded segments.
+pub fn decode_path_allow_dots<'a>(
+    raw: &'a str,
+    buf: &'a mut Vec<u8>,
+) -> Result<&'a str, WireError> {
+    decode_path_inner(raw, buf, true)
+}
+
+fn decode_path_inner<'a>(
+    raw: &'a str,
+    buf: &'a mut Vec<u8>,
+    allow_dots: bool,
+) -> Result<&'a str, WireError> {
     let path = if raw.contains('%') {
         if has_forbidden_escape(raw.as_bytes()) {
             return Err(err_value(
@@ -589,11 +777,11 @@ pub fn decode_path<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> Result<&'a str, Wi
     } else {
         raw
     };
-    validate_path(path)?;
+    validate_path(path, allow_dots)?;
     Ok(path)
 }
 
-fn validate_path(path: &str) -> Result<(), WireError> {
+fn validate_path(path: &str, allow_dots: bool) -> Result<(), WireError> {
     let Some(body) = path.strip_prefix('/') else {
         return Err(err_value(
             WireErrorKind::BadPath,
@@ -612,17 +800,23 @@ fn validate_path(path: &str) -> Result<(), WireError> {
         return Ok(());
     }
     let body = body.strip_suffix('/').unwrap_or(body);
-    if body
-        .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-    {
+    if !allow_dots && body.split('/').any(|seg| seg == "." || seg == "..") {
         return Err(err_value(
             WireErrorKind::BadPath,
-            "path contains an empty, '.' or '..' segment",
+            "path contains a '.' or '..' segment",
             path,
         ));
     }
     Ok(())
+}
+
+/// Whether `path` contains an empty segment (`//`) before an optional single
+/// trailing slash (e.g. `/api/v1/namespaces//nodes` or `/api//v1`). Upstream
+/// `go-restful` never matches such paths (`404`, `endpoints/installer.go:503`).
+fn has_empty_segment(path: &str) -> bool {
+    let body = path.strip_prefix('/').unwrap_or(path);
+    let body = body.strip_suffix('/').unwrap_or(body);
+    !body.is_empty() && body.split('/').any(str::is_empty)
 }
 
 /// The first [`MAX_SEGS`] path segments with their byte offsets.
@@ -683,6 +877,10 @@ fn classify_non_resource(s: &Segs<'_>) -> NonResourcePath {
         ("metrics", _) => NonResourcePath::Metrics,
         ("openapi", "v2") if s.n == 2 => NonResourcePath::OpenApiV2,
         ("openapi", "v3") => NonResourcePath::OpenApiV3,
+        // go-restful serves the web-service root and its `/`-suffixed form
+        // only (`jsr311.go` `selectRoutes`); `Segs` already folds the slash.
+        (".well-known", "openid-configuration") if s.n == 2 => NonResourcePath::OidcDiscovery,
+        ("openid", "v1") if s.n == 3 && s.get(2) == "jwks" => NonResourcePath::OidcJwks,
         _ => NonResourcePath::Other,
     }
 }
@@ -731,6 +929,23 @@ fn route<'a>(
     path: &'a str,
     query: QueryOptions<'a>,
 ) -> Result<RequestInfo<'a>, WireError> {
+    if has_empty_segment(path) {
+        return Ok(RequestInfo {
+            path,
+            kind: RequestKind::NonResource,
+            non_resource: NonResourcePath::Other,
+            verb: Verb::for_non_resource(method),
+            api_prefix: "",
+            api_group: "",
+            api_version: "",
+            namespace: "",
+            resource: "",
+            name: Cow::Borrowed(""),
+            subresource: "",
+            rest: "",
+            query,
+        });
+    }
     let s = Segs::split(path);
     let prefix = s.get(0);
     let grouped = prefix == "apis";
@@ -834,7 +1049,7 @@ fn resource_parts<'a>(
 // Query parameters.
 // ---------------------------------------------------------------------------
 
-const PARAMS: [&str; 20] = [
+const PARAMS: [&str; 22] = [
     "watch",
     "resourceVersion",
     "resourceVersionMatch",
@@ -855,7 +1070,17 @@ const PARAMS: [&str; 20] = [
     "orphanDependents",
     "includeObject",
     "timeout",
+    "uid",
+    "ignoreStoreReadErrorWithClusterBreakingPotential",
 ];
+const MAX_PARAM_KEY_LEN: usize = 64;
+const _: () = {
+    let mut rest: &[&str] = &PARAMS;
+    while let Some((first, tail)) = rest.split_first() {
+        assert!(first.len() <= MAX_PARAM_KEY_LEN);
+        rest = tail;
+    }
+};
 const P_WATCH: usize = 0;
 const P_RESOURCE_VERSION: usize = 1;
 const P_FIELD_SELECTOR: usize = 9;
@@ -869,6 +1094,8 @@ const P_PROPAGATION: usize = 16;
 const P_ORPHAN: usize = 17;
 const P_INCLUDE_OBJECT: usize = 18;
 const P_TIMEOUT: usize = 19;
+const P_UID: usize = 20;
+const P_IGNORE_STORE_READ_ERROR: usize = 21;
 
 const fn bit(p: usize) -> u32 {
     1 << p
@@ -888,9 +1115,17 @@ const SCOPE_WRITE: u32 =
     SCOPE_COMMON | bit(P_DRY_RUN) | bit(P_FIELD_VALIDATION) | bit(P_FIELD_MANAGER);
 /// `metav1.PatchOptions`.
 const SCOPE_PATCH: u32 = SCOPE_WRITE | bit(P_FORCE);
-/// `metav1.DeleteOptions`.
-const SCOPE_DELETE: u32 =
-    SCOPE_COMMON | bit(P_DRY_RUN) | bit(P_GRACE_PERIOD) | bit(P_PROPAGATION) | bit(P_ORPHAN);
+/// `metav1.DeleteOptions` (`Convert_url_Values_To_v1_DeleteOptions` in
+/// `staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/conversion.go:320-346` and
+/// `zz_generated.conversion.go:342`).
+const SCOPE_DELETE: u32 = SCOPE_COMMON
+    | bit(P_RESOURCE_VERSION)
+    | bit(P_DRY_RUN)
+    | bit(P_GRACE_PERIOD)
+    | bit(P_PROPAGATION)
+    | bit(P_ORPHAN)
+    | bit(P_UID)
+    | bit(P_IGNORE_STORE_READ_ERROR);
 
 /// The parameters the handler routed for `(kind, verb)` decodes.
 const fn scope_for(kind: RequestKind, verb: Verb) -> u32 {
@@ -935,7 +1170,7 @@ struct RawQuery<'a> {
 
 /// Decodes a short query key into `tmp`; `None` if it is malformed or
 /// longer than any known parameter.
-fn decode_key<'k>(raw: &'k str, tmp: &'k mut [u8; 32]) -> Option<&'k [u8]> {
+fn decode_key<'k>(raw: &'k str, tmp: &'k mut [u8; MAX_PARAM_KEY_LEN]) -> Option<&'k [u8]> {
     if !raw.contains(['%', '+']) {
         return Some(raw.as_bytes());
     }
@@ -967,7 +1202,7 @@ fn collect_query<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> RawQuery<'a> {
     let mut dry_run = DryRun::Unset;
     for pair in raw.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let mut tmp = [0_u8; 32];
+        let mut tmp = [0_u8; MAX_PARAM_KEY_LEN];
         let Some(key) = decode_key(k, &mut tmp) else {
             continue;
         };
@@ -1087,7 +1322,7 @@ pub fn parse_query_for<'a>(
 
 /// `dryRun` must only ever be `All` (`ValidateDryRun`).
 fn is_dry_run_all(raw: &str) -> bool {
-    let mut tmp = [0_u8; 32];
+    let mut tmp = [0_u8; MAX_PARAM_KEY_LEN];
     matches!(decode_key(raw, &mut tmp), Some(b"All"))
 }
 
@@ -1194,7 +1429,16 @@ impl<'a> QueryOptions<'a> {
         match idx {
             0 => self.set(0, F_WATCH, parse_bool(v)),
             1 => self.resource_version = v,
-            2 => self.resource_version_match = parse_rv_match(v)?,
+            2 => match parse_rv_match(v) {
+                Some(m) => {
+                    self.resource_version_match = m;
+                    self.resource_version_match_raw = "";
+                }
+                None => {
+                    self.resource_version_match = ResourceVersionMatch::Unset;
+                    self.resource_version_match_raw = v;
+                }
+            },
             3 => self.set(0, F_BOOKMARKS, parse_bool(v)),
             4 => self.set(F_SIE_SET, F_SIE, parse_bool(v)),
             5 => self.timeout_seconds = parse_i64(v)?,
@@ -1220,22 +1464,20 @@ impl<'a> QueryOptions<'a> {
                 None => self.include_object_raw = v,
             },
             19 => self.timeout = v,
+            20 => self.uid = v,
+            21 => self.set(F_IGNORE_READ_ERR_SET, F_IGNORE_READ_ERR, parse_bool(v)),
             _ => {}
         }
         Ok(())
     }
 }
 
-fn parse_rv_match(v: &str) -> Result<ResourceVersionMatch, WireError> {
+fn parse_rv_match(v: &str) -> Option<ResourceVersionMatch> {
     match v {
-        "" => Ok(ResourceVersionMatch::Unset),
-        "Exact" => Ok(ResourceVersionMatch::Exact),
-        "NotOlderThan" => Ok(ResourceVersionMatch::NotOlderThan),
-        _ => Err(unsupported(
-            "resourceVersionMatch",
-            v,
-            &["Exact", "NotOlderThan"],
-        )),
+        "" => Some(ResourceVersionMatch::Unset),
+        "Exact" => Some(ResourceVersionMatch::Exact),
+        "NotOlderThan" => Some(ResourceVersionMatch::NotOlderThan),
+        _ => None,
     }
 }
 
@@ -1252,16 +1494,21 @@ fn parse_field_validation(v: &str) -> Result<FieldValidation, WireError> {
     }
 }
 
+/// Converts `propagationPolicy` query parameter matching upstream
+/// `apimachinery/pkg/apis/meta/v1/conversion.go:299` and
+/// `apimachinery/pkg/apis/meta/v1/validation/validation.go:165`:
+/// an explicitly supplied empty value (`?propagationPolicy=`) is preserved as
+/// a supplied policy (`""`), not treated as absent, and fails validation with
+/// `422 Invalid`.
 fn parse_propagation(v: &str) -> Result<PropagationPolicy, WireError> {
     match v {
-        "" => Ok(PropagationPolicy::Unset),
         "Orphan" => Ok(PropagationPolicy::Orphan),
         "Background" => Ok(PropagationPolicy::Background),
         "Foreground" => Ok(PropagationPolicy::Foreground),
         _ => Err(unsupported(
             "propagationPolicy",
             v,
-            &["Background", "Foreground", "Orphan"],
+            &["Foreground", "Background", "Orphan", "nil"],
         )),
     }
 }
@@ -1286,12 +1533,26 @@ fn bad_include_object(v: &str) -> WireError {
     )
 }
 
+/// Classification of a single malformed `fieldSelector` term, held without
+/// heap allocation while scanning for the lexicographically first bad term.
+#[derive(Clone, Copy)]
+enum BadFieldTerm {
+    Unparsed,
+    BadEscape(Option<char>),
+    Unescaped(char),
+}
+
 /// `fields.ParseSelector` (validation only, zero-alloc): splits on unescaped
 /// `,`, requires every non-empty term to be `<field>(=|==|!=)<value>` with a
 /// valid escaped value, and returns the raw (still escaped) value of the
 /// lexicographically first `metadata.name=` / `metadata.name==` term.
+///
+/// Matches upstream `fields/selector.go:432` (`sort.StringSlice(parts).Sort()`)
+/// on errors without allocating: when multiple terms are malformed, reports
+/// the lexicographically smallest failing term.
 fn parse_field_selector(sel: &str) -> Result<Option<&str>, WireError> {
     let mut best: Option<(&str, &str)> = None;
+    let mut first_err: Option<(&str, BadFieldTerm)> = None;
     let mut start = 0;
     let mut in_slash = false;
     let bytes = sel.as_bytes();
@@ -1316,12 +1577,27 @@ fn parse_field_selector(sel: &str) -> Result<Option<&str>, WireError> {
             continue;
         }
         let Some((lhs, op, rhs)) = split_term(part) else {
-            return Err(bad_selector(sel, part));
+            if first_err.is_none_or(|(p, _)| part < p) {
+                first_err = Some((part, BadFieldTerm::Unparsed));
+            }
+            continue;
         };
-        check_selector_value(rhs)?;
+        if let Err(e) = check_selector_value(rhs) {
+            if first_err.is_none_or(|(p, _)| part < p) {
+                first_err = Some((part, e));
+            }
+            continue;
+        }
         if lhs == "metadata.name" && op != "!=" && best.is_none_or(|(p, _)| part < p) {
             best = Some((part, rhs));
         }
+    }
+    if let Some((part, kind)) = first_err {
+        return Err(match kind {
+            BadFieldTerm::Unparsed => bad_selector(sel, part),
+            BadFieldTerm::BadEscape(c) => bad_escape(c),
+            BadFieldTerm::Unescaped(c) => unescaped_rune(c),
+        });
     }
     Ok(best.map(|(_, v)| v))
 }
@@ -1363,24 +1639,24 @@ fn unescape_selector_value(v: &str) -> Cow<'_, str> {
 
 /// `fields.UnescapeValue` validation: only `\\`, `\,` and `\=` escapes,
 /// no unescaped `,` / `=`.
-fn check_selector_value(v: &str) -> Result<(), WireError> {
+fn check_selector_value(v: &str) -> Result<(), BadFieldTerm> {
     let mut in_slash = false;
     for c in v.chars() {
         if in_slash {
             if !matches!(c, '\\' | ',' | '=') {
-                return Err(bad_escape(Some(c)));
+                return Err(BadFieldTerm::BadEscape(Some(c)));
             }
             in_slash = false;
             continue;
         }
         match c {
             '\\' => in_slash = true,
-            ',' | '=' => return Err(unescaped_rune(c)),
+            ',' | '=' => return Err(BadFieldTerm::Unescaped(c)),
             _ => {}
         }
     }
     if in_slash {
-        return Err(bad_escape(None));
+        return Err(BadFieldTerm::BadEscape(None));
     }
     Ok(())
 }
@@ -1458,6 +1734,17 @@ mod tests {
         );
         let r = parse(Method::Delete, "/api/v1/namespaces/ns/pods").unwrap();
         assert_eq!(r.verb, Verb::DeleteCollection);
+        // LS8: field-selector terms are sorted before reporting malformed terms (`fields/selector.go:432`).
+        let e = parse(Method::Get, "/api/v1/pods?fieldSelector=z,a").unwrap_err();
+        assert_eq!(e.detail(), "invalid selector: 'z,a'; can't understand 'a'");
+        // LS8: unrecognized resourceVersionMatch is deferred to ValidateListOptions (`validation.go:41`).
+        let r = parse(
+            Method::Get,
+            "/api/v1/configmaps?resourceVersion=1&resourceVersionMatch=Bogus",
+        )
+        .unwrap();
+        assert_eq!(r.query.resource_version_match, ResourceVersionMatch::Unset);
+        assert_eq!(r.query.resource_version_match_raw(), "Bogus");
         let r = parse(Method::Put, "/api/v1/namespaces/ns/finalize").unwrap();
         assert_eq!(
             (r.verb, r.resource, &*r.name, r.subresource),
@@ -1513,13 +1800,46 @@ mod tests {
         );
     }
 
+    /// Audit round 2 DO1: the ServiceAccount issuer discovery paths are
+    /// classified (exact path or trailing `/` only), so the apiserver can
+    /// route them instead of answering `404`.
+    #[test]
+    fn oidc_issuer_discovery_paths() {
+        for (p, want) in [
+            (
+                "/.well-known/openid-configuration",
+                NonResourcePath::OidcDiscovery,
+            ),
+            (
+                "/.well-known/openid-configuration/",
+                NonResourcePath::OidcDiscovery,
+            ),
+            ("/openid/v1/jwks", NonResourcePath::OidcJwks),
+            ("/openid/v1/jwks/", NonResourcePath::OidcJwks),
+            ("/openid/v1/jwks/x", NonResourcePath::Other),
+            ("/openid/v1", NonResourcePath::Other),
+            ("/openid/v2/jwks", NonResourcePath::Other),
+            (
+                "/.well-known/openid-configuration/x",
+                NonResourcePath::Other,
+            ),
+            ("/.well-known", NonResourcePath::Other),
+        ] {
+            let r = parse(Method::Get, p).unwrap();
+            assert_eq!(
+                (r.kind, r.non_resource, r.verb),
+                (RequestKind::NonResource, want, Verb::Get),
+                "{p}"
+            );
+        }
+    }
+
     #[test]
     fn rejects_unsafe_paths() {
         for p in [
             "/api/v1/../secrets",
             "/api/v1/%2e%2e/x",
             "/api/v1/a%2fb",
-            "/api//v1",
             "/api/v1/a%00",
             "/api/v1/a\\b",
             "api/v1",
@@ -1528,6 +1848,16 @@ mod tests {
         ] {
             let e = parse(Method::Get, p).unwrap_err();
             assert_eq!(e.kind(), WireErrorKind::BadPath, "{p}");
+        }
+        // Empty path segments (`//`) do not match any resource/discovery route
+        // and surface as 404 (upstream `endpoints/installer.go:503`).
+        for p in ["/api//v1", "/api/v1/namespaces//nodes"] {
+            let r = parse(Method::Get, p).unwrap();
+            assert_eq!(
+                (r.kind, r.non_resource),
+                (RequestKind::NonResource, NonResourcePath::Other),
+                "{p}"
+            );
         }
     }
 
@@ -1775,5 +2105,299 @@ mod tests {
         assert_eq!((r.verb, &*r.name, r.rest), (Verb::Proxy, "p", "/"));
         let r = parse(Method::Get, "/api/v1/namespaces/ns/pods/p/status/").unwrap();
         assert_eq!((r.subresource, r.rest), ("status", ""));
+    }
+
+    #[test]
+    fn ipaddress_ipv6_names_with_colons() {
+        for (method, verb) in [
+            (Method::Get, Verb::Get),
+            (Method::Put, Verb::Update),
+            (Method::Patch, Verb::Patch),
+            (Method::Delete, Verb::Delete),
+        ] {
+            for name in ["fe80::42:1dff:fe84:f9e2", "2001:db8::1", "::"] {
+                let target = format!("/apis/networking.k8s.io/v1/ipaddresses/{name}");
+                let r = parse(method, &target).unwrap();
+                assert_eq!(
+                    (r.verb, r.api_group, r.api_version, r.resource, &*r.name),
+                    (verb, "networking.k8s.io", "v1", "ipaddresses", name)
+                );
+                assert!(matches!(r.name, Cow::Borrowed(_)));
+            }
+        }
+        // Percent-encoded colons in path decode cleanly.
+        let r = parse(
+            Method::Get,
+            "/apis/networking.k8s.io/v1/ipaddresses/fe80%3A%3A42%3A1dff%3Afe84%3Af9e2",
+        )
+        .unwrap();
+        assert_eq!((r.verb, &*r.name), (Verb::Get, "fe80::42:1dff:fe84:f9e2"));
+
+        // Legacy `/watch/` path with IPv6 name.
+        let r = parse(
+            Method::Get,
+            "/apis/networking.k8s.io/v1/watch/ipaddresses/fe80::42:1dff:fe84:f9e2",
+        )
+        .unwrap();
+        assert_eq!((r.verb, &*r.name), (Verb::Watch, "fe80::42:1dff:fe84:f9e2"));
+
+        // `fieldSelector=metadata.name=<ipv6>` (both raw and percent-encoded colons).
+        for (target, expected_verb, expected_name) in [
+            (
+                "/apis/networking.k8s.io/v1/ipaddresses?fieldSelector=metadata.name%3Dfe80::42:1dff:fe84:f9e2",
+                Verb::List,
+                "fe80::42:1dff:fe84:f9e2",
+            ),
+            (
+                "/apis/networking.k8s.io/v1/ipaddresses?fieldSelector=metadata.name%3Dfe80%3A%3A42%3A1dff%3Afe84%3Af9e2&watch=true",
+                Verb::Watch,
+                "fe80::42:1dff:fe84:f9e2",
+            ),
+            (
+                "/apis/networking.k8s.io/v1/ipaddresses?fieldSelector=metadata.name%3D%3A%3A",
+                Verb::List,
+                "::",
+            ),
+        ] {
+            let r = parse(Method::Get, target).unwrap();
+            assert_eq!(
+                (r.verb, &*r.name),
+                (expected_verb, expected_name),
+                "{target}"
+            );
+            assert!(matches!(r.name, Cow::Borrowed(_)));
+        }
+
+        // DeleteCollection with labelSelector.
+        let r = parse(
+            Method::Delete,
+            "/apis/networking.k8s.io/v1/ipaddresses?labelSelector=type%3Dlink-local",
+        )
+        .unwrap();
+        assert_eq!(
+            (r.verb, r.resource, &*r.name, r.query.label_selector),
+            (Verb::DeleteCollection, "ipaddresses", "", "type=link-local")
+        );
+    }
+
+    /// DL1 / DL10: empty-body DELETE / DELETECOLLECTION decodes `uid` and
+    /// `resourceVersion` query preconditions; non-empty body ignores all
+    /// `DeleteOptions` query params (`DELETECOLLECTION` keeps `ListOptions`).
+    #[test]
+    fn delete_query_preconditions_and_body_precedence() {
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps/q1?resourceVersion=42&uid=u-1&dryRun=All",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.verb, Verb::Delete);
+        assert_eq!(r.query.resource_version, "42");
+        assert_eq!(r.query.uid, "u-1");
+        assert!(r.query.dry_run());
+
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps?labelSelector=a%3Db&resourceVersion=0&uid=u-2",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.verb, Verb::DeleteCollection);
+        assert_eq!(r.query.label_selector, "a=b");
+        assert_eq!(r.query.resource_version, "0");
+        assert_eq!(r.query.uid, "u-2");
+
+        // With a body present, single DELETE ignores even invalid DeleteOptions query params.
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps/q1?dryRun=Bogus&gracePeriodSeconds=abc&propagationPolicy=Bogus&uid=u-1&resourceVersion=1",
+            true,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.verb, Verb::Delete);
+        assert!(!r.query.dry_run());
+        assert_eq!(r.query.grace_period_seconds(), None);
+        assert_eq!(r.query.propagation_policy, PropagationPolicy::Unset);
+        assert_eq!(r.query.uid, "");
+        assert_eq!(r.query.resource_version, "");
+
+        // With a body present, DELETECOLLECTION still decodes ListOptions
+        // while ignoring DeleteOptions-only query params.
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps?labelSelector=k%3Dv&resourceVersion=0&dryRun=Bogus&gracePeriodSeconds=abc&propagationPolicy=Bogus&uid=u-3",
+            true,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.verb, Verb::DeleteCollection);
+        assert_eq!(r.query.label_selector, "k=v");
+        assert_eq!(r.query.resource_version, "0");
+        assert!(!r.query.dry_run());
+        assert_eq!(r.query.grace_period_seconds(), None);
+        assert_eq!(r.query.uid, "");
+    }
+
+    /// P0-3 / P2(b): empty-body DELETE / DELETECOLLECTION decodes
+    /// `ignoreStoreReadErrorWithClusterBreakingPotential` (including percent-encoded
+    /// keys > 32 bytes), non-empty body ignores it, and lenient parsing preserves
+    /// route info alongside a deferred query error.
+    #[test]
+    fn delete_ignore_store_read_error_and_lenient_parse() {
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(
+            r.query
+                .ignore_store_read_error_with_cluster_breaking_potential(),
+            Some(true)
+        );
+
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps?%69gnoreStoreReadErrorWithClusterBreakingPotential=false",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(
+            r.query
+                .ignore_store_read_error_with_cluster_breaking_potential(),
+            Some(false)
+        );
+
+        // Non-empty body ignores DeleteOptions query params.
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps?ignoreStoreReadErrorWithClusterBreakingPotential=true",
+            true,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(
+            r.query
+                .ignore_store_read_error_with_cluster_breaking_potential(),
+            None
+        );
+
+        // Lenient parsing preserves route + verb alongside deferred query error.
+        let mut s = UrlScratch::new();
+        let (info, qerr) = parse_request_with_body_lenient(
+            Method::Delete,
+            "/api/v1/namespaces?limit=bad",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(info.verb, Verb::DeleteCollection);
+        assert_eq!(info.resource, "namespaces");
+        assert!(qerr.is_some());
+    }
+
+    /// Explicit empty `?propagationPolicy=` is a supplied value and fails
+    /// validation with 422 (`conversion.go:299`, `validation.go:165`), while
+    /// omitting it leaves `Unset` and a non-empty DELETE body ignores it.
+    #[test]
+    fn empty_propagation_policy_is_rejected_422() {
+        for target in [
+            "/api/v1/namespaces/ns/configmaps/x?propagationPolicy=",
+            "/api/v1/namespaces/ns/configmaps/x?propagationPolicy",
+            "/api/v1/namespaces/ns/configmaps?propagationPolicy=",
+        ] {
+            let mut s = UrlScratch::new();
+            let e = parse_request_with_body(Method::Delete, target, false, &mut s).unwrap_err();
+            assert_eq!(e.kind(), WireErrorKind::InvalidOptions, "{target}: {e}");
+            assert_eq!(e.http_status(), 422, "{target}: {e}");
+            assert!(
+                e.detail().contains("propagationPolicy") && e.detail().contains("\"\""),
+                "{target}: {e}"
+            );
+        }
+        // Omitted -> Unset.
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps/x",
+            false,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.query.propagation_policy, PropagationPolicy::Unset);
+
+        // With non-empty body -> query propagationPolicy= is ignored.
+        let mut s = UrlScratch::new();
+        let r = parse_request_with_body(
+            Method::Delete,
+            "/api/v1/namespaces/ns/configmaps/x?propagationPolicy=",
+            true,
+            &mut s,
+        )
+        .unwrap();
+        assert_eq!(r.query.propagation_policy, PropagationPolicy::Unset);
+    }
+
+    #[test]
+    fn non_resource_verb_and_allow_dots_match_upstream_requestinfo() {
+        assert_eq!(non_resource_verb("PROPFIND"), "propfind");
+        assert_eq!(non_resource_verb("OPTIONS"), "options");
+        assert_eq!(non_resource_verb("HEAD"), "head");
+        assert_eq!(non_resource_verb("GET"), "get");
+
+        let mut s = UrlScratch::new();
+        let ri = parse_request_allow_dots(Method::Other, "/version", &mut s).unwrap();
+        assert!(!ri.is_resource_request());
+        assert_eq!(ri.authz_verb("PROPFIND"), "propfind");
+
+        s.reset();
+        let ri = parse_request_allow_dots(Method::Options, "/api/v1/pods", &mut s).unwrap();
+        assert!(ri.is_resource_request());
+        assert_eq!(ri.authz_verb("OPTIONS"), "");
+
+        s.reset();
+        let ri = parse_request_allow_dots(Method::Other, "/api/v1/pods", &mut s).unwrap();
+        assert!(ri.is_resource_request());
+        assert_eq!(ri.authz_verb("PROPFIND"), "");
+
+        s.reset();
+        let ri = parse_request_allow_dots(
+            Method::Get,
+            "/api/v1/namespaces/default/configmaps/%2e%2e?watch=true",
+            &mut s,
+        )
+        .unwrap();
+        assert!(ri.is_resource_request());
+        assert_eq!(ri.verb, Verb::Get);
+        assert_eq!(ri.namespace, "default");
+        assert_eq!(ri.resource, "configmaps");
+        assert_eq!(&*ri.name, "..");
+        assert_eq!(ri.path, "/api/v1/namespaces/default/configmaps/..");
+
+        s.reset();
+        let ri = parse_request_allow_dots(
+            Method::Get,
+            "/api/v1/namespaces/%2e%2e/configmaps/c",
+            &mut s,
+        )
+        .unwrap();
+        assert!(ri.is_resource_request());
+        assert_eq!(ri.verb, Verb::Get);
+        assert_eq!(ri.namespace, "..");
+        assert_eq!(ri.resource, "configmaps");
+        assert_eq!(&*ri.name, "c");
+        assert_eq!(ri.path, "/api/v1/namespaces/../configmaps/c");
     }
 }

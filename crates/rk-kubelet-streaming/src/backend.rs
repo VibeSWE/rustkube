@@ -27,6 +27,9 @@ use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
 
 use crate::error::BackendError;
 
+/// Client terminal size (`TIOCSWINSZ` rows = `height`, columns = `width`).
+pub use rk_stream::TerminalSize;
+
 /// Boxed `Send` future (object-safe trait methods).
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -42,6 +45,19 @@ pub struct PodRef {
     pub name: String,
     /// Optional pod UID from the path.
     pub uid: Option<String>,
+}
+
+/// A resolved `/portForward` target pinned before returning `101 Switching Protocols`
+/// (upstream `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:355` pins the selected
+/// `PodSandboxId` at session creation so a replacement sandbox under the same Pod UID
+/// cannot receive new streams).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PortForwardTarget {
+    /// Pinned pod identity (with resolved Pod UID).
+    pub pod: PodRef,
+    /// Pinned sandbox identity selected at session creation (`None` for backends that
+    /// do not track distinct sandbox generations).
+    pub sandbox_id: Option<String>,
 }
 
 /// A container addressed by the kubelet API.
@@ -277,6 +293,34 @@ impl ConfinedLogTarget {
             )));
         }
         Ok(())
+    }
+
+    /// Verify that this confined log target exists as a regular file under `self.root`
+    /// without following symlinks on `self.root`, any intermediate directory, or the
+    /// leaf file.
+    ///
+    /// # Errors
+    /// - [`crate::ErrorKind::NotFound`] if the root, an intermediate directory, or the
+    ///   leaf file does not exist.
+    /// - [`crate::ErrorKind::BadRequest`] if any component is invalid, is a symlink
+    ///   (`ELOOP`), is not a directory where expected, or the leaf is not a regular file.
+    /// - [`crate::ErrorKind::Internal`] for other I/O errors.
+    pub fn verify_regular_file(&self) -> Result<(), BackendError> {
+        self.validate()?;
+        let root_fd = open_root_dir_fd(&self.root).map_err(|e| map_verify_io_err(&e))?;
+        stat_confined_log_id(root_fd.as_fd(), &self.dirs, &self.file_name)
+            .map(|_| ())
+            .map_err(|e| map_verify_io_err(&e))
+    }
+}
+
+fn map_verify_io_err(e: &io::Error) -> BackendError {
+    match e.kind() {
+        io::ErrorKind::NotFound => BackendError::not_found(format!("log file not found: {e}")),
+        io::ErrorKind::InvalidInput => {
+            BackendError::bad_request(format!("invalid log target: {e}"))
+        }
+        _ => BackendError::internal(format!("stat log file: {e}")),
     }
 }
 
@@ -598,6 +642,23 @@ pub enum ProcessStdio {
         /// Read end of the process' stderr.
         stderr: Option<OwnedFd>,
     },
+    /// Attach to an already-running `tty: true` container (R3 P1-5).
+    ///
+    /// The runtime owns the terminal and keeps reading the master itself (it
+    /// writes the container log), so output arrives on a dedicated fan-out
+    /// pipe, never from the master. The master is only *written* (stdin) and
+    /// resized (`TIOCSWINSZ`). Closing the session's stdin never sends `VEOF`:
+    /// the terminal belongs to the container, not to this attach (upstream CRI
+    /// leaves a TTY container's stdin open on detach).
+    AttachTty {
+        /// Read end of this attach's copy of the terminal output.
+        output: OwnedFd,
+        /// The PTY master, used only for `TIOCSWINSZ`.
+        master: OwnedFd,
+        /// The PTY master again for input; `None` when the container was not
+        /// started with `stdin: true` (input is then discarded).
+        stdin: Option<OwnedFd>,
+    },
 }
 
 /// A running exec / attach target.
@@ -616,6 +677,35 @@ impl core::fmt::Debug for ProcessIo {
     }
 }
 
+/// What [`StreamingBackend::check_exec`] validated before the upgrade of a
+/// deferred TTY exec, handed back to [`StreamingBackend::exec_tty`] once the
+/// client's first resize arrived.
+///
+/// A backend binds the exact container instance it validated (upstream
+/// `GetExec` resolves the container ID before the upgrade), so the deferred
+/// start runs in THAT container only — never in a replacement a restart
+/// created under the same name in between; it fails instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct PreparedExec {
+    container_id: Option<String>,
+}
+
+impl PreparedExec {
+    /// Bound to the runtime container `id` that was validated.
+    pub fn bound(id: impl Into<String>) -> Self {
+        Self {
+            container_id: Some(id.into()),
+        }
+    }
+
+    /// The validated runtime container ID (`None`: the backend binds none).
+    #[must_use]
+    pub fn container_id(&self) -> Option<&str> {
+        self.container_id.as_deref()
+    }
+}
+
 /// The container-runtime operations behind the kubelet streaming API.
 ///
 /// Implementations must confine every operation to the named pod/container (the
@@ -629,12 +719,79 @@ pub trait StreamingBackend: Send + Sync + 'static {
         req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>>;
 
+    /// Whether a TTY exec (`req.tty`) is started only after the upgrade, once the
+    /// client's initial terminal size is known, via [`Self::exec_tty`].
+    ///
+    /// Backends whose PTY is created together with the process (so the process would
+    /// otherwise start on a 0x0 window that only a later `TIOCSWINSZ` fixes) return
+    /// `true`. The server then runs [`Self::check_exec`] before answering the upgrade,
+    /// waits a bounded time for the client's first resize after it, and calls
+    /// [`Self::exec_tty`] with that size.
+    fn defers_tty_exec(&self) -> bool {
+        false
+    }
+
+    /// Pre-upgrade validation of a deferred TTY exec ([`Self::defers_tty_exec`]): the
+    /// same not-found / not-running errors [`Self::exec`] would return, so they are
+    /// still answered as HTTP errors rather than after the upgrade. Returns the
+    /// validated container instance ([`PreparedExec`]) the deferred start is bound to.
+    fn check_exec<'a>(
+        &'a self,
+        _target: &'a ContainerRef,
+        _req: &'a StreamRequest,
+    ) -> BoxFuture<'a, Result<PreparedExec, BackendError>> {
+        Box::pin(core::future::ready(Ok(PreparedExec::default())))
+    }
+
+    /// Start a TTY exec whose PTY is sized to `size` (the client's initial terminal
+    /// size, `None` if it sent none in time) before the process runs — in exactly the
+    /// container instance `prepared` names (from [`Self::check_exec`]); one that died
+    /// or was replaced by a restart since is an error, never a fallback.
+    fn exec_tty<'a>(
+        &'a self,
+        target: &'a ContainerRef,
+        req: &'a StreamRequest,
+        _prepared: PreparedExec,
+        _size: Option<TerminalSize>,
+    ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+        self.exec(target, req)
+    }
+
     /// Attach to the container's main process.
     fn attach<'a>(
         &'a self,
         target: &'a ContainerRef,
         req: &'a StreamRequest,
     ) -> BoxFuture<'a, Result<ProcessIo, BackendError>>;
+
+    /// Validate that `pod` exists on this node with a ready sandbox before accepting a
+    /// `/portForward` upgrade (upstream `pkg/kubelet/server/server.go:1251-1265`,
+    /// `pkg/kubelet/kubelet_pods.go:2890-2905`,
+    /// `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:346-363`), returning a [`PodRef`]
+    /// pinned to the resolved Pod UID so the upgraded session can never silently alias a
+    /// recreated Pod of the same name.
+    fn resolve_port_forward_pod<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PodRef, BackendError>> {
+        let pod = pod.clone();
+        Box::pin(async move { Ok(pod) })
+    }
+
+    /// Resolve and pin both the Pod UID and the active sandbox identity (`PodSandboxId`,
+    /// upstream `kuberuntime_sandbox.go:355`) before upgrading a `/portForward` session.
+    fn resolve_port_forward_target<'a>(
+        &'a self,
+        pod: &'a PodRef,
+    ) -> BoxFuture<'a, Result<PortForwardTarget, BackendError>> {
+        Box::pin(async move {
+            let pod = self.resolve_port_forward_pod(pod).await?;
+            Ok(PortForwardTarget {
+                pod,
+                sandbox_id: None,
+            })
+        })
+    }
 
     /// A TCP socket connected to `port` on the pod's loopback, dialed inside the pod's
     /// network namespace.
@@ -643,6 +800,16 @@ pub trait StreamingBackend: Send + Sync + 'static {
         pod: &'a PodRef,
         port: u16,
     ) -> BoxFuture<'a, Result<OwnedFd, BackendError>>;
+
+    /// Dial `127.0.0.1:port` inside the exact sandbox pinned by `target` (never entering
+    /// a replacement sandbox even under the same Pod UID).
+    fn dial_target<'a>(
+        &'a self,
+        target: &'a PortForwardTarget,
+        port: u16,
+    ) -> BoxFuture<'a, Result<OwnedFd, BackendError>> {
+        self.dial(&target.pod, port)
+    }
 
     /// Confined root-relative target for opening the container's CRI log file with
     /// directory-fd `openat(O_NOFOLLOW | O_CLOEXEC | O_DIRECTORY)`.

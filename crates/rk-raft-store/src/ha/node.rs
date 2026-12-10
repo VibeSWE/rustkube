@@ -23,6 +23,10 @@
 //!   follower's forwarded request is named by `(boot_nonce, ctx)`: a delayed answer to a
 //!   previous incarnation of the follower (whose `ctx` counter restarted) never
 //!   satisfies a read of the current one.
+//! * **Write-forwarding frames never touch consensus state:** `Forward` /
+//!   `ForwardResp` are screened (voter sender, this incarnation's nonce) and handed to
+//!   the state-machine layer *before* any term comparison: they never step the term,
+//!   change the known leader, reset an election timer or answer on Raft's behalf.
 //! * **Bounded WAL jobs:** [`RaftNode::take_ready`] splits pending entries into jobs of
 //!   at most [`NodeConfig::max_persist_bytes`] so no group commit can outgrow the WAL ring;
 //!   a reply that must wait for durability waits for the *last* job of the split, but a
@@ -89,6 +93,7 @@ use crate::codec::EntryKind;
 use crate::ha::conf::{ConfChange, Membership, NodeId};
 use crate::ha::log::{HaEntry, HaPayload, RaftLog};
 use crate::ha::msg::{Message, MsgBody, SnapshotChunk};
+use crate::ha::observe::{MAX_PENDING_TRANSITIONS, RoleTransition, TransitionReason};
 use crate::ha::snapshot::SnapshotBlob;
 
 /// Default bound on one snapshot, shared by the receiver ([`NodeConfig::max_snapshot_bytes`])
@@ -206,6 +211,30 @@ pub enum Role {
     Leader,
 }
 
+impl Role {
+    /// Stable `snake_case` label (`role=<label>` in log lines).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Follower => "follower",
+            Self::PreCandidate => "pre_candidate",
+            Self::Candidate => "candidate",
+            Self::Leader => "leader",
+        }
+    }
+}
+
+/// `(role, term, leader)` plus the vote / activity tally, captured before a transition
+/// ([`RaftNode::note_transition`]).
+#[derive(Clone, Copy)]
+struct StateMark {
+    role: Role,
+    term: u64,
+    leader: NodeId,
+    votes: u32,
+    quorum: u32,
+}
+
 /// One ordered unit of durable work for the WAL writer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PersistJob {
@@ -266,6 +295,33 @@ pub enum NodeEvent {
         /// Term.
         term: u64,
     },
+    /// A voter forwarded a client write to this replica (an empty `data` is a
+    /// capability probe), addressed to the leader of `term`. Only the state-machine
+    /// layer decides whether it may stage it; the answer leaves through
+    /// `RaftNode::send_forward_resp`.
+    Forwarded {
+        /// Origin replica (a voter of the active membership).
+        from: NodeId,
+        /// The term whose leader the origin addressed (the frame's term).
+        term: u64,
+        /// Origin-local request id.
+        ctx: u64,
+        /// Origin per-boot nonce (echoed).
+        boot: u64,
+        /// Encoded proposal.
+        data: Bytes,
+    },
+    /// A forwarded write of THIS incarnation was answered.
+    ForwardAnswered {
+        /// Answering replica.
+        from: NodeId,
+        /// Request id given to `RaftNode::send_forward`.
+        ctx: u64,
+        /// Applied index the outcome covers.
+        index: u64,
+        /// Encoded outcome (empty: probe acknowledgement).
+        data: Bytes,
+    },
 }
 
 /// Leader view of one peer's replication ([`RaftNode::progress`]).
@@ -300,8 +356,13 @@ pub struct NodeStats {
     pub snapshots_received: u64,
     /// Messages dropped for a foreign cluster lineage ([`crate::ha::lineage`]).
     pub foreign_lineage: u64,
+    /// `(sender, lineage)` of the last message dropped for a foreign lineage.
+    pub last_foreign_lineage: (NodeId, u64),
     /// ReadIndex rounds confirmed.
     pub reads_confirmed: u64,
+    /// Write-forwarding frames dropped before reaching the state machine (sender not a
+    /// voter of the active membership, or an answer to another incarnation).
+    pub forwards_dropped: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,6 +524,9 @@ pub struct RaftNode {
     heartbeat_elapsed: u32,
     randomized: u32,
     rng: u64,
+    /// The current pre-vote round is the first after an election timeout: only then
+    /// does [`Self::yields_pre_vote`] apply its tie-break (F-076).
+    pre_vote_first_round: bool,
     votes: BTreeMap<NodeId, bool>,
     progress: BTreeMap<NodeId, Progress>,
     term_start: u64,
@@ -478,6 +542,13 @@ pub struct RaftNode {
     /// A peer needs a snapshot but no eligible send source exists.
     snapshot_wanted: bool,
     stats: NodeStats,
+    /// Ticks since the last recorded [`RoleTransition`].
+    state_ticks: u64,
+    /// Ticks since the last leader contact ([`RoleTransition::idle_ticks`]).
+    contact_ticks: u64,
+    /// Recorded transitions not yet drained ([`RaftNode::pop_transition`]); bounded by
+    /// [`MAX_PENDING_TRANSITIONS`] (oldest dropped).
+    transitions: VecDeque<RoleTransition>,
 }
 
 /// What recovery restored for a replica.
@@ -561,6 +632,7 @@ impl RaftNode {
             heartbeat_elapsed: 0,
             randomized: cfg.election_ticks.max(1),
             rng: cfg.seed ^ cfg.id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ cfg.cluster_id,
+            pre_vote_first_round: false,
             votes: BTreeMap::new(),
             progress: BTreeMap::new(),
             term_start: 0,
@@ -575,6 +647,9 @@ impl RaftNode {
             snap_src: None,
             snapshot_wanted: false,
             stats: NodeStats::default(),
+            state_ticks: 0,
+            contact_ticks: 0,
+            transitions: VecDeque::new(),
         };
         n.randomize();
         n
@@ -918,13 +993,20 @@ impl RaftNode {
     /// Logical clock tick.
     pub fn tick(&mut self) {
         self.age_reads();
+        self.state_ticks = self.state_ticks.saturating_add(1);
+        self.contact_ticks = self.contact_ticks.saturating_add(1);
         if self.is_leader() {
             self.tick_leader();
         } else {
             self.election_elapsed = self.election_elapsed.saturating_add(1);
             if self.promotable() && self.election_elapsed >= self.randomized {
                 self.election_elapsed = 0;
-                self.campaign(self.cfg.pre_vote, false);
+                let reason = if self.role == Role::PreCandidate {
+                    TransitionReason::PreVoteRetry
+                } else {
+                    TransitionReason::ElectionTimeout
+                };
+                self.campaign(self.cfg.pre_vote, false, reason);
             }
         }
     }
@@ -942,9 +1024,10 @@ impl RaftNode {
             }
             if self.cfg.check_quorum && !self.quorum_active() {
                 let term = self.term;
-                self.become_follower(term, 0);
+                self.become_follower(term, 0, TransitionReason::CheckQuorumLost);
                 return;
             }
+            self.contact_ticks = 0;
             for p in self.progress.values_mut() {
                 p.was_active = core::mem::take(&mut p.recent_active);
             }
@@ -973,6 +1056,11 @@ impl RaftNode {
     }
 
     fn randomize(&mut self) {
+        self.randomize_from(self.cfg.election_ticks);
+    }
+
+    /// Next timer in `[base, 2 * base)` ticks.
+    fn randomize_from(&mut self, base: u32) {
         // xorshift64*: deterministic jitter per (seed, id, cluster).
         let mut x = self.rng | 1;
         x ^= x >> 12;
@@ -980,9 +1068,27 @@ impl RaftNode {
         x ^= x >> 27;
         self.rng = x;
         let r = x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33;
-        let base = u64::from(self.cfg.election_ticks.max(1));
+        let base = u64::from(base.max(1));
         let jitter = r % base;
         self.randomized = u32::try_from(base + jitter).unwrap_or(u32::MAX);
+    }
+
+    /// Base of the F-053 pre-vote retry timer: `max(2 * heartbeat, election / 4)` ticks,
+    /// at most one election timeout (`[5, 10)` ticks = 0.5-1 s at the HA defaults).
+    ///
+    /// A pre-vote round only starts after a whole randomized election timeout without
+    /// leader contact, but its messages can still go unanswered: a voter whose own
+    /// clock lags by a tick is inside its leader lease and drops it, a frame is lost,
+    /// or a concurrent lower-ID pre-candidate denies it ([`Self::yields_pre_vote`]).
+    /// Waiting another full `[election, 2 * election)` for the retry pushed leader
+    /// failover past the 5 s release budget. A pre-vote changes no term and every voter
+    /// still in its lease ignores it, so retrying it sooner cannot disrupt a live leader
+    /// (the F-027 fsync-stall window, `election_ticks`, still governs the first attempt
+    /// and every real, term-bumping election).
+    #[must_use]
+    pub fn pre_vote_retry_ticks(&self) -> u32 {
+        let e = self.cfg.election_ticks.max(1);
+        (2 * self.cfg.heartbeat_ticks).max(e / 4).clamp(1, e)
     }
 
     // ------------------------------------------------------------------ outputs
@@ -1215,6 +1321,14 @@ impl RaftNode {
         // vote, or replaces our log / state machine.
         if crate::ha::lineage::conflicts(self.lineage, m.lineage_id) {
             self.stats.foreign_lineage += 1;
+            self.stats.last_foreign_lineage = (m.from, m.lineage_id);
+            return;
+        }
+        if matches!(
+            m.body,
+            MsgBody::Forward { .. } | MsgBody::ForwardResp { .. }
+        ) {
+            self.step_forwarding(m);
             return;
         }
         if m.term > self.term {
@@ -1236,7 +1350,7 @@ impl RaftNode {
                     return false;
                 }
                 if !pre {
-                    self.become_follower(m.term, 0);
+                    self.become_follower(m.term, 0, TransitionReason::HigherTermVote);
                 }
             }
             MsgBody::VoteResp {
@@ -1244,9 +1358,9 @@ impl RaftNode {
                 granted: true,
             } => {}
             MsgBody::Append { .. } | MsgBody::Heartbeat { .. } | MsgBody::Snapshot(_) => {
-                self.become_follower(m.term, m.from);
+                self.become_follower(m.term, m.from, TransitionReason::HigherTermLeader);
             }
-            _ => self.become_follower(m.term, 0),
+            _ => self.become_follower(m.term, 0, TransitionReason::HigherTermRpc),
         }
         true
     }
@@ -1336,9 +1450,53 @@ impl RaftNode {
             }
             MsgBody::TimeoutNow => {
                 if self.promotable() && !self.is_leader() {
-                    self.campaign(false, true);
+                    self.campaign(false, true, TransitionReason::TransferTimeoutNow);
                 }
             }
+            // Screened in `step_forwarding` before any term logic; never dispatched.
+            MsgBody::Forward { .. } | MsgBody::ForwardResp { .. } => {}
+        }
+    }
+
+    /// Write-forwarding frames, screened before any term comparison so they can never
+    /// step the term, change the known leader or reset an election timer: a `Forward`
+    /// only from a **voter** of the active membership (never a learner or a removed
+    /// member), a `ForwardResp` only from a voter and only for this incarnation's boot
+    /// nonce. The state-machine layer then checks the request it answers is outstanding.
+    fn step_forwarding(&mut self, m: Message) {
+        let from = m.from;
+        if !self.membership.is_voter(from) {
+            self.stats.forwards_dropped += 1;
+            return;
+        }
+        match m.body {
+            MsgBody::Forward { ctx, boot, data } => self.events.push(NodeEvent::Forwarded {
+                from,
+                term: m.term,
+                ctx,
+                boot,
+                data,
+            }),
+            MsgBody::ForwardResp {
+                ctx,
+                boot,
+                index,
+                data,
+            } => {
+                // `boot` names this incarnation: an answer to a previous one (same
+                // `ctx`, counter restarted) never resolves a fresh request.
+                if boot == self.cfg.boot_nonce {
+                    self.events.push(NodeEvent::ForwardAnswered {
+                        from,
+                        ctx,
+                        index,
+                        data,
+                    });
+                } else {
+                    self.stats.forwards_dropped += 1;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1371,9 +1529,10 @@ impl RaftNode {
     fn follow(&mut self, from: NodeId) {
         if self.role != Role::Follower || self.leader != from {
             let term = self.term;
-            self.become_follower(term, from);
+            self.become_follower(term, from, TransitionReason::LeaderDiscovered);
         }
         self.election_elapsed = 0;
+        self.contact_ticks = 0;
     }
 
     fn commit_to(&mut self, index: u64) {
@@ -1409,13 +1568,21 @@ impl RaftNode {
 
     // ------------------------------------------------------------------ elections
 
-    fn campaign(&mut self, pre: bool, force: bool) {
+    fn campaign(&mut self, pre: bool, force: bool, reason: TransitionReason) {
+        let before = self.state_mark();
         self.stats.elections += 1;
         self.votes.clear();
         self.votes.insert(self.cfg.id, true);
         self.leader = 0;
         self.election_elapsed = 0;
-        self.randomize();
+        self.pre_vote_first_round = pre && reason == TransitionReason::ElectionTimeout;
+        if pre {
+            // An unanswered pre-vote round retries soon (F-053); see
+            // `pre_vote_retry_ticks`.
+            self.randomize_from(self.pre_vote_retry_ticks());
+        } else {
+            self.randomize();
+        }
         let target = if pre {
             self.role = Role::PreCandidate;
             self.term + 1
@@ -1430,6 +1597,8 @@ impl RaftNode {
             leader: 0,
             term: self.term,
         });
+        // Every campaign is an election event, even a repeated pre-vote round.
+        self.note_transition(before, reason, true);
         if self.tally() {
             return;
         }
@@ -1467,7 +1636,7 @@ impl RaftNode {
         let q = self.membership.quorum();
         if q > 0 && granted >= q {
             if self.role == Role::PreCandidate {
-                self.campaign(false, false);
+                self.campaign(false, false, TransitionReason::PreVoteWon);
             } else {
                 self.become_leader();
             }
@@ -1475,10 +1644,44 @@ impl RaftNode {
         }
         if q > 0 && rejected >= q {
             let term = self.term;
-            self.become_follower(term, 0);
+            self.become_follower(term, 0, TransitionReason::VoteRejected);
             return true;
         }
         false
+    }
+
+    /// F-053 pre-vote tie-break: `false` when this replica is itself pre-campaigning for
+    /// the same target term (`term == self.term + 1`) and `from` must not be granted.
+    ///
+    /// A pre-vote records nothing, so two replicas whose election timers fire together
+    /// (equal randomized timeouts, e.g. both survivors of a leader crash) would grant
+    /// each other's pre-vote, both start the real election of the same term, vote for
+    /// themselves and split it: the next attempt waits a whole re-randomized election
+    /// timeout (2-4 s at the HA default), pushing failover past the release budget. A
+    /// pre-candidate therefore yields a *concurrent* pre-vote only to a strictly more
+    /// up-to-date log or, on an equal log, to the lower replica ID, so at most one of
+    /// the concurrent pre-candidates collects the others' grants.
+    ///
+    /// Safety is untouched (a pre-vote never changes a term or a vote). Liveness: the
+    /// rule applies only during this replica's FIRST pre-vote round for that exact term
+    /// (the one an election timeout started, where lockstep timers collide); a denied
+    /// pre-candidate stays in its round (one rejection is no quorum) and follows the
+    /// winner's real `Vote`. Should the winner's own pre-vote have gone unanswered (a
+    /// voter still inside its leader lease drops it), the winner retries within
+    /// [`Self::pre_vote_retry_ticks`], not a whole election timeout.
+    ///
+    /// F-076: retry rounds grant without the tie-break. Applied in every round, a lower
+    /// ID that can never reach a quorum itself (e.g. five voters, two dead, a broken
+    /// link between the other two survivors, or persistent one-way loss) denied the one
+    /// replica that could, forever. Retry timers are independently jittered, so two
+    /// retry rounds colliding into a split is rare and costs one election timeout, after
+    /// which the re-campaign is a first round again.
+    fn yields_pre_vote(&self, from: NodeId, term: u64, mark: LogMark) -> bool {
+        !self.pre_vote_first_round
+            || self.role != Role::PreCandidate
+            || term != self.term + 1
+            || mark > self.last_mark()
+            || from < self.cfg.id
     }
 
     fn handle_vote(&mut self, from: NodeId, term: u64, pre: bool, mark: LogMark) {
@@ -1493,7 +1696,8 @@ impl RaftNode {
         // campaigning and vote tallying remain strictly restricted to active voters.
         let joined = !self.membership.voters().is_empty();
         let can_vote = if pre {
-            term > self.term || (self.leader == 0 && (self.vote == 0 || self.vote == from))
+            (term > self.term || (self.leader == 0 && (self.vote == 0 || self.vote == from)))
+                && self.yields_pre_vote(from, term, mark)
         } else {
             self.vote == from || (self.vote == 0 && self.leader == 0)
         };
@@ -1529,7 +1733,8 @@ impl RaftNode {
         self.tally();
     }
 
-    fn become_follower(&mut self, term: u64, leader: NodeId) {
+    fn become_follower(&mut self, term: u64, leader: NodeId, reason: TransitionReason) {
+        let before = self.state_mark();
         let was_leader = self.is_leader();
         let term_changed = term > self.term;
         if term > self.term {
@@ -1557,9 +1762,11 @@ impl RaftNode {
                 term: self.term,
             });
         }
+        self.note_transition(before, reason, false);
     }
 
     fn become_leader(&mut self) {
+        let before = self.state_mark();
         self.role = Role::Leader;
         self.leader = self.cfg.id;
         self.heartbeat_elapsed = 0;
@@ -1586,6 +1793,8 @@ impl RaftNode {
             leader: self.cfg.id,
             term: self.term,
         });
+        self.note_transition(before, TransitionReason::QuorumWon, false);
+        self.contact_ticks = 0;
         if self.maybe_commit() {
             self.process_waiting_reads();
         }
@@ -2125,7 +2334,7 @@ impl RaftNode {
             && self.latest_conf_index() <= self.commit
         {
             let term = self.term;
-            self.become_follower(term, 0);
+            self.become_follower(term, 0, TransitionReason::RemovedFromConfig);
         }
     }
 
@@ -2153,6 +2362,49 @@ impl RaftNode {
     #[must_use]
     pub fn transferring(&self) -> Option<NodeId> {
         self.transfer.map(|(t, _)| t)
+    }
+
+    /// Leader: the best voter to hand leadership to for a graceful stop — a reachable
+    /// voter (heard from within the last two check-quorum windows) with the highest
+    /// match index, ties broken by the lowest id. `None` when not the leader or no
+    /// other voter is reachable.
+    #[must_use]
+    pub fn best_transfer_target(&self) -> Option<NodeId> {
+        if !self.is_leader() {
+            return None;
+        }
+        self.membership
+            .voters()
+            .iter()
+            .copied()
+            .filter(|&v| v != self.cfg.id && self.reachable(v))
+            .max_by_key(|&v| (self.match_index(v).unwrap_or(0), core::cmp::Reverse(v)))
+    }
+
+    /// Sends a forwarded client write (`data` empty: a capability probe) to `to`,
+    /// addressed to the leader of the current term (returned), named by
+    /// `(ctx, boot_nonce)`.
+    pub(crate) fn send_forward(&mut self, to: NodeId, ctx: u64, data: Bytes) -> u64 {
+        let boot = self.cfg.boot_nonce;
+        self.send(to, self.term, MsgBody::Forward { ctx, boot, data });
+        self.term
+    }
+
+    /// Answers a forwarded write of `to`'s incarnation `boot`.
+    pub(crate) fn send_forward_resp(
+        &mut self,
+        to: NodeId,
+        (ctx, boot): (u64, u64),
+        index: u64,
+        data: Bytes,
+    ) {
+        let body = MsgBody::ForwardResp {
+            ctx,
+            boot,
+            index,
+            data,
+        };
+        self.send(to, self.term, body);
     }
 
     // ------------------------------------------------------------------ snapshots
@@ -2418,7 +2670,70 @@ impl RaftNode {
             && self.membership.voters() == [self.cfg.id].as_slice()
             && self.promotable()
         {
-            self.campaign(false, false);
+            self.campaign(false, false, TransitionReason::SoleVoter);
         }
+    }
+
+    // ------------------------------------------------------------------ observability
+
+    /// Pops the oldest recorded [`RoleTransition`] (cold path: one per election event).
+    pub fn pop_transition(&mut self) -> Option<RoleTransition> {
+        self.transitions.pop_front()
+    }
+
+    /// The current `(role, term, leader)` with its vote tally (a (pre-)candidate) or its
+    /// recently active voters (a leader).
+    fn state_mark(&self) -> StateMark {
+        let voters = self.membership.voters();
+        let votes = match self.role {
+            Role::Follower => 0,
+            Role::PreCandidate | Role::Candidate => voters
+                .iter()
+                .filter(|v| self.votes.get(v) == Some(&true))
+                .count(),
+            Role::Leader => voters.iter().filter(|&&v| self.recently_active(v)).count(),
+        };
+        let quorum = if self.role == Role::Follower {
+            0
+        } else {
+            self.membership.quorum()
+        };
+        StateMark {
+            role: self.role,
+            term: self.term,
+            leader: self.leader,
+            votes: u32::try_from(votes).unwrap_or(u32::MAX),
+            quorum: u32::try_from(quorum).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// Records a transition from `before` when the role, term or leader changed (or
+    /// `always`: a campaign start).
+    fn note_transition(&mut self, before: StateMark, reason: TransitionReason, always: bool) {
+        let changed =
+            before.role != self.role || before.term != self.term || before.leader != self.leader;
+        if !(changed || always) {
+            return;
+        }
+        if self.transitions.len() >= MAX_PENDING_TRANSITIONS {
+            let _oldest = self.transitions.pop_front();
+        }
+        self.transitions.push_back(RoleTransition {
+            node_id: self.cfg.id,
+            old_role: before.role,
+            new_role: self.role,
+            old_term: before.term,
+            new_term: self.term,
+            old_leader: before.leader,
+            new_leader: self.leader,
+            reason,
+            elapsed_ticks: self.state_ticks,
+            idle_ticks: self.contact_ticks,
+            votes: before.votes,
+            quorum: before.quorum,
+            last_index: self.log.last_index(),
+            commit: self.commit,
+        });
+        self.state_ticks = 0;
     }
 }

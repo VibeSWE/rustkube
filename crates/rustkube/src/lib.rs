@@ -2,20 +2,52 @@
 //!
 //! ```text
 //! rustkube ctl snapshot save    <FILE> --data-dir DIR [--from-checkpoint] [--force] [-o json]
+//! rustkube ctl snapshot save    <FILE> --ha-data-dirs D1,D2,D3 --fence-rev R [--ha-voter-count N]
 //! rustkube ctl snapshot restore <FILE> --data-dir DIR --name NODE [--initial-cluster n1=URL,…]
 //!                                      [--cluster-id ID] [--initial-cluster-token T] [--force]
 //! rustkube ctl snapshot restore <FILE> --data-dir-root ROOT --initial-cluster n1=URL,n2=URL,n3=URL
+//! rustkube ctl snapshot voter-id <DATA_DIR> --voter-id N --cluster-token T  (F-120, offline)
 //! rustkube ctl snapshot verify  <FILE> [-o json]
 //! rustkube ctl snapshot status  <FILE> [-o json]
+//! rustkube ctl pods [--runtime-socket PATH] [-o json] [-q]
+//! rustkube ctl ps   [--runtime-socket PATH] [-a|--all] [--pod UID] [-o json] [-q]
+//! rustkube ctl logs [--runtime-socket PATH] [--tail N] [-t|--timestamps] <CONTAINER-ID>
+//! rustkube ctl exec [--runtime-socket PATH] [-i] [-t] <CONTAINER-ID> [--] <CMD> [ARG…]
+//! rustkube migrate import-snapshot <SOURCE> --data-dir DIR [--format F] [--dry-run] [--force] [-o json]
 //! rustkube server --single-node [OPTIONS]     (also: rustkube --single-node [OPTIONS])
 //! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
+//! rustkube scheduler --kubeconfig PATH [--scheduler-name rustkube] [--shadow-default-scheduler] [OPTIONS]
+//! rustkube controller-manager --shadow-read-only --kubeconfig FILE [OPTIONS]
 //! ```
+//!
+//! `ctl pods|ps|logs|exec` inspect the **native runtime** (see [`native`]): the
+//! native `rustkube-rt` runtime exposes no CRI facade by design, so `rustkube ctl pods`,
+//! `rustkube ctl ps`, `rustkube ctl logs` and `rustkube ctl exec` are the
+//! `crictl pods|ps|logs|exec` equivalent, speaking the rt API on its socket
+//! (`--runtime-socket`, default `/run/rustkube/rt.sock`); `exec` propagates the remote
+//! exit code verbatim and `logs` keeps stdout/stderr records on stdout/stderr.
+//!
+//! `scheduler` runs `rk-scheduler` against an existing cluster as a secondary
+//! scheduler (`schedulerName: rustkube`) plus a read-only shadow of the
+//! default scheduler (see [`scheduler`]).
+//!
+//! `controller-manager --shadow-read-only` runs the RustKube Deployment /
+//! ReplicaSet / EndpointSlice controllers against a live cluster without ever
+//! writing to it and reports per-controller semantic diffs (see [`shadow`]).
 //!
 //! `agent` joins this host as a remote worker node (see [`agent`]): kubelet TLS
 //! bootstrap through a `certificates.k8s.io/v1` CSR, an mTLS kubelet, and live
 //! client-certificate rotation.
 //!
-//! `server` `execve`s `rustkube-server-single` from the same directory (see [`server`]).
+//! `migrate import-snapshot` imports an etcd v3 snapshot, a K3s / kine SQLite
+//! `state.db` or a JSON bundle into a fresh `rustkube-server-single` data dir (see
+//! [`migrate`]).
+//!
+//! `server` runs the server in this process, and with `--spawn-runtime` the
+//! node runtime (anchor, rt, launch) is this same executable: one file is the
+//! whole node (see [`multicall`], [`server`]). The historical binary names
+//! (`rustkube-server-single`, `rustkube-anchor`, `rustkube-rt`,
+//! `rustkube-launch`) work as symlinks / hard links to `rustkube`.
 //!
 //! Invoked as `rustkube-ctl` (symlink / hard link), the leading `ctl` is implied.
 //!
@@ -46,7 +78,12 @@ use std::path::Path;
 
 pub mod agent;
 pub mod json;
+pub mod migrate;
+pub mod multicall;
+pub mod native;
+pub mod scheduler;
 pub mod server;
+pub mod shadow;
 pub mod snapshot;
 
 /// Exit code of a usage error.
@@ -58,10 +95,20 @@ usage: rustkube <command> …
 
 commands:
   ctl snapshot save|restore|verify|status   portable, checksummed store snapshots
-  server --single-node [OPTIONS]            run the single-node server (rustkube-server-single)
+  ctl pods|ps|logs|exec                     inspect the native rustkube-rt runtime (no CRI facade)
+                                            over --runtime-socket (default /run/rustkube/rt.sock)
+  migrate import-snapshot <SOURCE>          import an etcd / K3s state.db / JSON snapshot
+  migrate export-snapshot <RKSNAP>          export a verified RKSNAP to a K3s etcd v3 snapshot
+  migrate verify-export   <SNAPSHOT>        verify an exported K3s etcd snapshot + manifest
+  server [OPTIONS]                          run single-node or 3-voter HA control plane; with
+                                            --spawn-runtime this binary is the node runtime too
+  ha-pki --out DIR [--voters 1,2,3]         mint shared cluster PKI + Raft peer mTLS identities
   agent [OPTIONS]                           join a control plane as a worker node
+  scheduler [OPTIONS]                       secondary scheduler + read-only shadow mode
+  controller-manager --shadow-read-only …   read-only controller shadow diff against a live cluster
 
-run `rustkube ctl snapshot --help` for details.
+run `rustkube ctl snapshot --help`, `rustkube ctl <pods|ps|logs|exec> --help` or
+`rustkube migrate --help` for details.
 ";
 
 /// Runs the CLI on `args` (`args[0]` is the program name) and returns the exit code.
@@ -72,11 +119,8 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         .and_then(|p| Path::new(p).file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("rustkube");
-    // `server` forwards raw (possibly non-UTF-8) arguments untouched.
-    let rest = args.get(1..).unwrap_or_default();
-    if prog != "rustkube-ctl" && server::is_server_invocation(rest) {
-        return server::exec_server(rest, err);
-    }
+    // `server` and the runtime roles are dispatched by `main` ([`multicall`])
+    // before this CLI runs.
     // Scanned on the raw arguments, before UTF-8 decoding can fail.
     let as_json = wants_json_os(args.get(1..).unwrap_or_default());
     let mut argv: Vec<String> = Vec::with_capacity(args.len() + 1);
@@ -101,17 +145,21 @@ pub fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     match argv.split_first() {
         Some((cmd, rest)) if cmd == "ctl" => match rest.split_first() {
             Some((sub, rest)) if sub == "snapshot" => snapshot::run(rest, out, err),
+            Some((sub, rest)) if native::is_subcommand(sub) => native::run(sub, rest, out, err),
             Some((h, _)) if h == "-h" || h == "--help" => help(out, USAGE),
             _ => usage_or_json(
                 out,
                 err,
                 as_json,
                 "ctl",
-                "unknown `ctl` command (expected `snapshot`)",
+                "unknown `ctl` command (expected `snapshot`, `pods`, `ps`, `logs` or `exec`)",
                 USAGE,
             ),
         },
         Some((cmd, rest)) if cmd == "agent" => agent::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "migrate" => migrate::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "scheduler" => scheduler::run(rest, out, err),
+        Some((cmd, rest)) if cmd == "controller-manager" => shadow::run(rest, out, err),
         Some((h, _)) if h == "-h" || h == "--help" || h == "help" => help(out, USAGE),
         Some((v, _)) if v == "--version" || v == "version" => {
             help(out, concat!("rustkube ", env!("CARGO_PKG_VERSION"), "\n"))

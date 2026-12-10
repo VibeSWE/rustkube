@@ -12,18 +12,20 @@
 //!   the upstream `IsKubeletClientCSR` / `IsKubeletServingCSR` checks
 //!   (`pkg/apis/certificates/helpers.go`) the approver and signer share.
 //!
-//! Only ECDSA P-256 / `ecdsa-with-SHA256` requests are accepted: the single
-//! `ring` stack (ADR-020) and the cluster CA both use that curve, and it is
-//! the upstream kubelet's default key type.
+//! Accepted PKCS#10 key and signature algorithms: ECDSA P-256 / P-384
+//! (SHA-256 / SHA-384), RSA PKCS#1 v1.5 (2048–8192 bit, SHA-256 / 384 / 512),
+//! and Ed25519 (matching [`verify_pkcs10_pem`] and the cluster CA signer's
+//! [`crate::ClusterCa::sign_spki`]).
 
 use std::net::IpAddr;
 
 use ring::rand::SystemRandom;
 use ring::signature::{
     ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA384_ASN1,
-    ECDSA_P384_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ED25519, EcdsaKeyPair, KeyPair as _,
-    RSA_PKCS1_2048_8192_SHA256, RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512,
-    UnparsedPublicKey, VerificationAlgorithm,
+    ECDSA_P384_SHA256_ASN1, ECDSA_P384_SHA384_ASN1, ECDSA_P384_SHA384_ASN1_SIGNING, ED25519,
+    EcdsaKeyPair, Ed25519KeyPair, KeyPair as _, RSA_PKCS1_2048_8192_SHA256,
+    RSA_PKCS1_2048_8192_SHA384, RSA_PKCS1_2048_8192_SHA512, UnparsedPublicKey,
+    VerificationAlgorithm,
 };
 use zeroize::Zeroizing;
 
@@ -127,8 +129,14 @@ pub struct ParsedCsr {
     pub subject_cn: Option<String>,
     /// Subject `O` values in request order.
     pub subject_orgs: Vec<String>,
-    /// 65-byte uncompressed P-256 public key point (signature verified).
+    /// Raw public key bytes from the `SubjectPublicKeyInfo` BIT STRING
+    /// (signature verified: e.g. 65-byte uncompressed P-256 point, DER
+    /// `RSAPublicKey`, or 32-byte Ed25519 key).
     pub public_key: Vec<u8>,
+    /// Complete DER-encoded `SubjectPublicKeyInfo` (`SEQUENCE { algorithm,
+    /// subjectPublicKey }`), signature verified and ready for
+    /// [`crate::ClusterCa::sign_spki`].
+    pub spki_der: Vec<u8>,
     /// Requested SAN `dNSName`s.
     pub dns_names: Vec<String>,
     /// Requested SAN `iPAddress`es.
@@ -235,6 +243,154 @@ pub fn generate_csr_with_extensions(
     })
 }
 
+/// Newly generated keypair and DER stub PKCS#10 request for
+/// `certificates.k8s.io/v1` `PodCertificateRequest.spec.stubPKCS10Request`.
+pub struct StubPkcs10 {
+    /// DER-encoded PKCS#10 `CertificationRequest` with an empty Subject.
+    pub csr_der: Vec<u8>,
+    /// PKCS#8 PEM private key (zeroized on drop).
+    pub key_pem: Zeroizing<String>,
+}
+
+impl core::fmt::Debug for StubPkcs10 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StubPkcs10")
+            .field("csr_der_bytes", &self.csr_der.len())
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn encode_spki(alg_oids: &[&[u8]], public_key: &[u8]) -> Vec<u8> {
+    let mut alg_inner = Vec::new();
+    for oid in alg_oids {
+        alg_inner.extend_from_slice(&der::encode_oid(oid));
+    }
+    let mut spki = Vec::with_capacity(alg_inner.len() + public_key.len() + 16);
+    spki.extend_from_slice(&der::encode_sequence(&alg_inner));
+    spki.extend_from_slice(&der::encode_bit_string(public_key, 0));
+    der::encode_sequence(&spki)
+}
+
+/// `PodCertificateProjection.keyType` values this build both generates
+/// ([`generate_stub_pkcs10_request`]) and identifies
+/// ([`pkcs10_pod_certificate_key_type`]). `ring` cannot generate RSA or
+/// P-521 keys, so `RSA3072` / `RSA4096` / `ECDSAP521` are refused at
+/// validation (Pod `podCertificate` projections and `PodCertificateRequest`
+/// creation) rather than accepted and then failing at mount time; the
+/// `rk-api-core` Pod validation list must equal this one.
+pub const POD_CERTIFICATE_KEY_TYPES: [&str; 3] = ["ECDSAP256", "ECDSAP384", "ED25519"];
+
+/// The [`POD_CERTIFICATE_KEY_TYPES`] value naming the key of a stub PKCS#10
+/// request (`PodCertificateRequest.spec.stubPKCS10Request`), after the full
+/// [`verify_pkcs10_der`] proof-of-possession check.
+///
+/// # Errors
+/// [`AuthError`] for an invalid stub or a key of any other type.
+pub fn pkcs10_pod_certificate_key_type(der_bytes: &[u8]) -> AuthResult<&'static str> {
+    verify_pkcs10_der(der_bytes)?;
+    let mut env = parse_pkcs10_envelope(der_bytes)?;
+    if env.key_oid == OID_ED25519 {
+        return Ok("ED25519");
+    }
+    if env.key_oid == OID_ID_EC_PUBLIC_KEY {
+        let curve = env.key_alg_params.expect_tag(TAG_OID)?;
+        if curve == OID_PRIME256V1 {
+            return Ok("ECDSAP256");
+        }
+        if curve == OID_SECP384R1 {
+            return Ok("ECDSAP384");
+        }
+    }
+    Err(AuthError::invalid_argument(
+        "stub key is not a supported PodCertificate keyType (supported: ECDSAP256, ECDSAP384, ED25519)",
+    ))
+}
+
+/// Generates a fresh keypair of `key_type` (one of
+/// [`POD_CERTIFICATE_KEY_TYPES`]) and a DER-encoded stub PKCS#10 `CertificationRequest` with an
+/// empty Subject (`SEQUENCE {}`) for `PodCertificateRequest.spec.stubPKCS10Request`.
+///
+/// # Errors
+/// [`AuthError`] for unsupported key types or `ring` crypto failures.
+pub fn generate_stub_pkcs10_request(key_type: &str) -> AuthResult<StubPkcs10> {
+    let rng = SystemRandom::new();
+    let empty_subject = der::encode_sequence(&[]);
+    let empty_attrs = der::encode_tlv(TAG_CTX_CONSTRUCTED_0, &[]);
+
+    let build_cri = |spki: &[u8]| {
+        let mut cri_body = Vec::with_capacity(spki.len() + 16);
+        cri_body.extend_from_slice(&der::encode_integer_unsigned(&[0]));
+        cri_body.extend_from_slice(&empty_subject);
+        cri_body.extend_from_slice(spki);
+        cri_body.extend_from_slice(&empty_attrs);
+        der::encode_sequence(&cri_body)
+    };
+
+    let (key_pkcs8_der, cri, alg_id, sig_bytes) = match key_type {
+        "ECDSAP256" => {
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+                .map_err(|_e| AuthError::crypto("failed to generate P-256 keypair"))?;
+            let key_der = Zeroizing::new(pkcs8.as_ref().to_vec());
+            let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_der, &rng)
+                .map_err(|_e| AuthError::crypto("failed to parse P-256 keypair"))?;
+            let spki = der::encode_ec_p256_spki(kp.public_key().as_ref())?;
+            let cri = build_cri(&spki);
+            let sig = kp
+                .sign(&rng, &cri)
+                .map_err(|_e| AuthError::crypto("ECDSA P-256 stub CSR signing failed"))?;
+            (
+                key_der,
+                cri,
+                der::encode_ecdsa_sha256_alg_id(),
+                sig.as_ref().to_vec(),
+            )
+        }
+        "ECDSAP384" => {
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &rng)
+                .map_err(|_e| AuthError::crypto("failed to generate P-384 keypair"))?;
+            let key_der = Zeroizing::new(pkcs8.as_ref().to_vec());
+            let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_ASN1_SIGNING, &key_der, &rng)
+                .map_err(|_e| AuthError::crypto("failed to parse P-384 keypair"))?;
+            let spki = encode_spki(
+                &[OID_ID_EC_PUBLIC_KEY, OID_SECP384R1],
+                kp.public_key().as_ref(),
+            );
+            let cri = build_cri(&spki);
+            let sig = kp
+                .sign(&rng, &cri)
+                .map_err(|_e| AuthError::crypto("ECDSA P-384 stub CSR signing failed"))?;
+            let alg_id = der::encode_sequence(&der::encode_oid(OID_ECDSA_WITH_SHA384));
+            (key_der, cri, alg_id, sig.as_ref().to_vec())
+        }
+        "ED25519" => {
+            let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)
+                .map_err(|_e| AuthError::crypto("failed to generate Ed25519 keypair"))?;
+            let key_der = Zeroizing::new(pkcs8.as_ref().to_vec());
+            let kp = Ed25519KeyPair::from_pkcs8(&key_der)
+                .map_err(|_e| AuthError::crypto("failed to parse Ed25519 keypair"))?;
+            let spki = encode_spki(&[OID_ED25519], kp.public_key().as_ref());
+            let cri = build_cri(&spki);
+            let sig = kp.sign(&cri);
+            let alg_id = der::encode_sequence(&der::encode_oid(OID_ED25519));
+            (key_der, cri, alg_id, sig.as_ref().to_vec())
+        }
+        other => {
+            return Err(AuthError::invalid_argument(format!(
+                "unsupported PodCertificate keyType {other:?} (supported: ECDSAP256, ECDSAP384, ED25519)"
+            )));
+        }
+    };
+
+    let mut body = Vec::with_capacity(cri.len() + alg_id.len() + sig_bytes.len() + 16);
+    body.extend_from_slice(&cri);
+    body.extend_from_slice(&alg_id);
+    body.extend_from_slice(&der::encode_bit_string(&sig_bytes, 0));
+    let csr_der = der::encode_sequence(&body);
+    let key_pem = der::encode_secret_pem("PRIVATE KEY", &key_pkcs8_der);
+    Ok(StubPkcs10 { csr_der, key_pem })
+}
+
 /// [`generate_csr`] for the kubelet client identity of `node_name`
 /// (`CN=system:node:<node_name>`, `O=system:nodes`).
 ///
@@ -247,6 +403,62 @@ pub fn generate_node_client_csr(node_name: &str) -> AuthResult<GeneratedCsr> {
     generate_csr(
         &format!("{NODE_CN_PREFIX}{node_name}"),
         &[NODES_GROUP.to_owned()],
+    )
+}
+
+/// A DER `subjectAltName` extension (non-critical) carrying `dns_names` as
+/// `dNSName` and `ip_addresses` as `iPAddress` (4 or 16 octets), e.g. for
+/// [`generate_csr_with_extensions`].
+#[must_use]
+pub fn subject_alt_name_extension(dns_names: &[String], ip_addresses: &[IpAddr]) -> Vec<u8> {
+    let mut names = Vec::new();
+    for dns in dns_names {
+        names.extend_from_slice(&der::encode_tlv(der::TAG_CTX_IMPLICIT_2, dns.as_bytes()));
+    }
+    for ip in ip_addresses {
+        let octets = match ip {
+            IpAddr::V4(v4) => v4.octets().to_vec(),
+            IpAddr::V6(v6) => v6.octets().to_vec(),
+        };
+        names.extend_from_slice(&der::encode_tlv(der::TAG_CTX_IMPLICIT_7, &octets));
+    }
+    der::encode_extension(OID_SUBJECT_ALT_NAME, false, &der::encode_sequence(&names))
+}
+
+/// Generates an ECDSA P-256 key and a kubelet **serving** PKCS#10 request
+/// for `node_name` (`CN=system:node:<node_name>`, `O=system:nodes`) with the
+/// `dns_names` / `ip_addresses` SANs (upstream kubelet
+/// `serverTLSBootstrap`); it passes [`validate_kubelet_serving_csr`] for the
+/// `server auth` + `digital signature` usages.
+///
+/// # Errors
+/// An empty node name, no SAN at all, a DNS SAN that is empty or not
+/// printable ASCII, or a [`generate_csr`] failure.
+pub fn generate_node_serving_csr(
+    node_name: &str,
+    dns_names: &[String],
+    ip_addresses: &[IpAddr],
+) -> AuthResult<GeneratedCsr> {
+    if node_name.is_empty() {
+        return Err(AuthError::invalid_argument("node name must be non-empty"));
+    }
+    if dns_names.is_empty() && ip_addresses.is_empty() {
+        return Err(AuthError::invalid_argument(
+            "a kubelet serving request needs at least one DNS or IP SAN",
+        ));
+    }
+    if dns_names
+        .iter()
+        .any(|d| d.is_empty() || !d.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err(AuthError::invalid_argument(
+            "DNS SANs must be non-empty printable ASCII",
+        ));
+    }
+    generate_csr_with_extensions(
+        &format!("{NODE_CN_PREFIX}{node_name}"),
+        &[NODES_GROUP.to_owned()],
+        &[subject_alt_name_extension(dns_names, ip_addresses)],
     )
 }
 
@@ -270,7 +482,7 @@ pub fn parse_csr_pem(pem: &[u8]) -> AuthResult<ParsedCsr> {
 /// Decodes the first PEM block (`CERTIFICATE REQUEST`, ignoring any preamble,
 /// trailing PEM blocks, or non-UTF-8 bytes outside the block, matching
 /// upstream `pkg/apis/certificates/helpers.go:ParseCSR`), strictly parses its
-/// PKCS#10 DER, and verifies its `ecdsa-with-SHA256` P-256 self-signature.
+/// PKCS#10 DER, and verifies its self-signature (see [`parse_csr_der`]).
 ///
 /// # Errors
 /// [`AuthError`] when the PEM, DER, algorithm, key, or signature is invalid.
@@ -279,68 +491,27 @@ pub fn parse_csr_pem_first(pem: &[u8]) -> AuthResult<ParsedCsr> {
     parse_csr_der(&der_bytes)
 }
 
-/// Strictly parses a DER request and verifies its `ecdsa-with-SHA256`
-/// signature with the embedded P-256 key.
+/// Strictly parses a DER request and verifies its self-signature with the
+/// embedded public key (ECDSA P-256 / P-384 with SHA-256 / SHA-384, RSA
+/// PKCS#1 v1.5 2048–8192 bit with SHA-256 / 384 / 512, or Ed25519).
 ///
 /// # Errors
 /// [`AuthError`] when the DER, algorithm, key, or signature is invalid.
 pub fn parse_csr_der(der_bytes: &[u8]) -> AuthResult<ParsedCsr> {
-    if der_bytes.is_empty() || der_bytes.len() > MAX_CSR_DER_BYTES {
-        return Err(AuthError::invalid_certificate(
-            "CSR DER is empty or exceeds size limit",
-        ));
-    }
-    let mut outer = DerReader::new(der_bytes);
-    let csr_body = outer.expect_tag(TAG_SEQUENCE)?;
-    outer.ensure_empty()?;
-    let mut csr = DerReader::new(csr_body);
-    let (cri_body, cri_raw) = csr.expect_tag_with_raw(TAG_SEQUENCE)?;
-    let sig_alg = csr.expect_tag(TAG_SEQUENCE)?;
-    let sig_bits = csr.expect_tag(TAG_BIT_STRING)?;
-    csr.ensure_empty()?;
-
-    let mut alg = DerReader::new(sig_alg);
-    if alg.expect_tag(TAG_OID)? != OID_ECDSA_WITH_SHA256 {
-        return Err(AuthError::invalid_certificate(
-            "CSR signature algorithm must be ecdsa-with-SHA256",
-        ));
-    }
-    expect_alg_params(&mut alg, false)?;
-    let (&unused, sig) = sig_bits
-        .split_first()
-        .ok_or_else(|| AuthError::invalid_certificate("empty CSR signature"))?;
-    if unused != 0 {
-        return Err(AuthError::invalid_certificate(
-            "non-zero unused bits in CSR signature",
-        ));
-    }
-
-    let mut cri = DerReader::new(cri_body);
-    if cri.expect_tag(TAG_INTEGER)? != [0] {
-        return Err(AuthError::invalid_certificate("unsupported CSR version"));
-    }
-    let subject = cri.expect_tag(TAG_SEQUENCE)?;
-    let spki = cri.expect_tag(TAG_SEQUENCE)?;
-    let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
-    cri.ensure_empty()?;
-    validate_attributes(attributes)?;
-
-    let public_key = parse_p256_spki(spki)?;
-    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, &public_key)
-        .verify(cri_raw, sig)
-        .map_err(|_err| AuthError::invalid_certificate("CSR signature verification failed"))?;
-
-    let (subject_cn, subject_orgs) = parse_subject(subject)?;
+    let mut env = parse_pkcs10_envelope(der_bytes)?;
+    verify_envelope_signature(&mut env)?;
+    let (subject_cn, subject_orgs) = parse_subject(env.subject)?;
     let mut parsed = ParsedCsr {
         subject_cn,
         subject_orgs,
-        public_key,
+        public_key: env.public_key.to_vec(),
+        spki_der: env.spki_raw.to_vec(),
         dns_names: Vec::new(),
         ip_addresses: Vec::new(),
         has_other_sans: false,
         requests_ca: false,
     };
-    parse_attributes(attributes, &mut parsed)?;
+    parse_attributes(env.attributes, &mut parsed)?;
     Ok(parsed)
 }
 
@@ -361,6 +532,10 @@ fn decode_csr_pem_first(pem: &[u8]) -> AuthResult<Vec<u8>> {
 struct Pkcs10Envelope<'a> {
     cri_raw: &'a [u8],
     subject: &'a [u8],
+    /// Complete DER `SubjectPublicKeyInfo` TLV.
+    spki_raw: &'a [u8],
+    /// Body of the `[0]` attributes field (already [`validate_attributes`]-checked).
+    attributes: &'a [u8],
     key_oid: &'a [u8],
     key_alg_params: DerReader<'a>,
     public_key: &'a [u8],
@@ -403,7 +578,7 @@ fn parse_pkcs10_envelope(der_bytes: &[u8]) -> AuthResult<Pkcs10Envelope<'_>> {
         return Err(AuthError::invalid_certificate("unsupported CSR version"));
     }
     let subject = cri.expect_tag(TAG_SEQUENCE)?;
-    let spki = cri.expect_tag(TAG_SEQUENCE)?;
+    let (spki, spki_raw) = cri.expect_tag_with_raw(TAG_SEQUENCE)?;
     let attributes = cri.expect_tag(TAG_CTX_CONSTRUCTED_0)?;
     cri.ensure_empty()?;
     validate_attributes(attributes)?;
@@ -431,6 +606,8 @@ fn parse_pkcs10_envelope(der_bytes: &[u8]) -> AuthResult<Pkcs10Envelope<'_>> {
     Ok(Pkcs10Envelope {
         cri_raw,
         subject,
+        spki_raw,
+        attributes,
         key_oid,
         key_alg_params,
         public_key,
@@ -481,9 +658,27 @@ pub fn parse_csr_subject_der(der_bytes: &[u8]) -> AuthResult<CsrSubject> {
 /// [`AuthError`] naming the first structural or cryptographic defect.
 pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
     let der_bytes = decode_csr_pem_first(pem)?;
-    let mut env = parse_pkcs10_envelope(&der_bytes)?;
-    parse_subject(env.subject)?;
+    verify_pkcs10_der(&der_bytes).map(drop)
+}
 
+/// [`verify_pkcs10_pem`] over raw DER (`PodCertificateRequest.spec.stubPKCS10Request`):
+/// strict structure + self-signature (proof of possession) check, returning the
+/// verified `subjectPublicKey` bit-string contents (the same bytes as
+/// [`crate::ParsedCertificate::subject_public_key`] of a certificate issued for
+/// that key).
+///
+/// # Errors
+/// [`AuthError`] naming the first structural or cryptographic defect.
+pub fn verify_pkcs10_der(der_bytes: &[u8]) -> AuthResult<Vec<u8>> {
+    let mut env = parse_pkcs10_envelope(der_bytes)?;
+    parse_subject(env.subject)?;
+    verify_envelope_signature(&mut env)?;
+    Ok(env.public_key.to_vec())
+}
+
+/// Verifies the envelope's self-signature over `CertificationRequestInfo`
+/// with its embedded key (the algorithm matrix of [`verify_pkcs10_pem`]).
+fn verify_envelope_signature(env: &mut Pkcs10Envelope<'_>) -> AuthResult<()> {
     let curve = if env.key_oid == OID_ID_EC_PUBLIC_KEY {
         Some(env.key_alg_params.expect_tag(TAG_OID)?)
     } else {
@@ -535,7 +730,8 @@ pub fn verify_pkcs10_pem(pem: &[u8]) -> AuthResult<()> {
     };
     UnparsedPublicKey::new(algorithm, env.public_key)
         .verify(env.cri_raw, env.signature)
-        .map_err(|_err| AuthError::invalid_certificate("CSR signature verification failed"))
+        .map_err(|_err| AuthError::invalid_certificate("CSR signature verification failed"))?;
+    Ok(())
 }
 
 /// The remaining `AlgorithmIdentifier` parameters in `r`: absent, or (when
@@ -689,31 +885,6 @@ fn parse_csr_extension(ext: &[u8]) -> AuthResult<(&[u8], &[u8])> {
 #[inline(never)]
 fn unsupported_csr_algorithm() -> AuthError {
     AuthError::invalid_certificate("unsupported CSR public key / signature algorithm")
-}
-
-fn parse_p256_spki(spki: &[u8]) -> AuthResult<Vec<u8>> {
-    let mut r = DerReader::new(spki);
-    let alg = r.expect_tag(TAG_SEQUENCE)?;
-    let bits = r.expect_tag(TAG_BIT_STRING)?;
-    r.ensure_empty()?;
-    let mut ar = DerReader::new(alg);
-    let key_oid = ar.expect_tag(TAG_OID)?;
-    let curve = ar.expect_tag(TAG_OID)?;
-    ar.ensure_empty()?;
-    if key_oid != OID_ID_EC_PUBLIC_KEY || curve != OID_PRIME256V1 {
-        return Err(AuthError::invalid_certificate(
-            "CSR public key must be ECDSA P-256",
-        ));
-    }
-    let (&unused, point) = bits
-        .split_first()
-        .ok_or_else(|| AuthError::invalid_certificate("empty CSR public key"))?;
-    if unused != 0 || point.len() != 65 || point.first() != Some(&0x04) {
-        return Err(AuthError::invalid_certificate(
-            "CSR public key must be an uncompressed P-256 point",
-        ));
-    }
-    Ok(point.to_vec())
 }
 
 fn parse_subject(body: &[u8]) -> AuthResult<(Option<String>, Vec<String>)> {
@@ -907,18 +1078,102 @@ fn check_usages(requested: &[String], allowed: &[&str], required: &[&str]) -> Re
     Ok(())
 }
 
+/// `ip` with an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) unmapped to
+/// `a.b.c.d`, so one address has exactly one form in every comparison.
+#[must_use]
+pub fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// `true` when `name` is a valid DNS name of exact labels: 1–253 bytes,
+/// labels of 1–63 ASCII letters / digits / `-`, never starting or ending
+/// with `-` — so never a wildcard (`*`) or any other pattern.
+#[must_use]
+pub fn is_exact_dns_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::ca::{CaBootstrapConfig, ClusterCa, LeafCertSpec};
+
     use crate::clock::SystemClock;
+
+    #[test]
+    fn canonical_ips_and_exact_dns_names() {
+        let v4: IpAddr = "10.0.0.7".parse().unwrap();
+        assert_eq!(canonical_ip("::ffff:10.0.0.7".parse().unwrap()), v4);
+        assert_eq!(canonical_ip(v4), v4);
+        let v6: IpAddr = "fd00::7".parse().unwrap();
+        assert_eq!(canonical_ip(v6), v6);
+        assert!(canonical_ip("::ffff:0.0.0.0".parse().unwrap()).is_unspecified());
+        for good in ["node-a", "node-a.example.com", "a", "x1-2"] {
+            assert!(is_exact_dns_name(good), "{good}");
+        }
+        for bad in [
+            "",
+            "*",
+            "*.example.com",
+            "a..b",
+            "-a",
+            "a-",
+            "a_b",
+            "a b",
+            "é",
+        ] {
+            assert!(!is_exact_dns_name(bad), "{bad:?}");
+        }
+        assert!(!is_exact_dns_name(&"a".repeat(64)));
+    }
 
     fn client_usages() -> Vec<String> {
         vec![
             usages::DIGITAL_SIGNATURE.to_owned(),
             usages::CLIENT_AUTH.to_owned(),
         ]
+    }
+
+    #[test]
+    fn generated_serving_csr_carries_exact_sans_and_validates_as_kubelet_serving() {
+        let ips = [
+            IpAddr::from([10, 0, 0, 7]),
+            "fd00::7".parse::<IpAddr>().unwrap(),
+        ];
+        let g = generate_node_serving_csr("node-a", &["node-a".to_owned()], &ips).unwrap();
+        let p = parse_csr_pem(g.csr_pem.as_bytes()).unwrap();
+        assert_eq!(p.subject_cn.as_deref(), Some("system:node:node-a"));
+        assert_eq!(p.subject_orgs, vec!["system:nodes".to_owned()]);
+        assert_eq!(p.dns_names, vec!["node-a".to_owned()]);
+        assert_eq!(p.ip_addresses, ips.to_vec());
+        assert!(!p.has_other_sans && !p.requests_ca);
+        assert_eq!(p.public_key, g.public_key);
+        let serving = vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::SERVER_AUTH.to_owned(),
+        ];
+        assert_eq!(validate_kubelet_serving_csr(&p, &serving), Ok("node-a"));
+        // A serving request is never a client request (it carries SANs).
+        assert!(validate_kubelet_client_csr(&p, &client_usages()).is_err());
+        // No SAN / empty or non-ASCII DNS names / no node name are refused.
+        assert!(generate_node_serving_csr("node-a", &[], &[]).is_err());
+        assert!(generate_node_serving_csr("node-a", &[String::new()], &ips).is_err());
+        assert!(generate_node_serving_csr("node-a", &["nöde".to_owned()], &[]).is_err());
+        assert!(generate_node_serving_csr("", &[], &ips).is_err());
     }
 
     #[test]
@@ -2146,5 +2401,37 @@ mod tests {
         let parsed = parse_csr_pem(pem.as_bytes()).unwrap();
         assert!(!parsed.has_other_sans);
         assert_eq!(parsed.dns_names, ["node-a"]);
+    }
+
+    #[test]
+    fn generate_stub_pkcs10_supports_p256_p384_ed25519() {
+        for key_type in POD_CERTIFICATE_KEY_TYPES {
+            let stub = generate_stub_pkcs10_request(key_type).expect(key_type);
+            assert_eq!(
+                pkcs10_pod_certificate_key_type(&stub.csr_der).expect(key_type),
+                key_type
+            );
+            assert!(!stub.csr_der.is_empty(), "{key_type}");
+            assert!(stub.key_pem.contains("BEGIN PRIVATE KEY"), "{key_type}");
+            let pem = der::encode_pem(CSR_PEM_LABEL, &stub.csr_der);
+            verify_pkcs10_pem(pem.as_bytes()).expect(key_type);
+            let pk = verify_pkcs10_der(&stub.csr_der).expect(key_type);
+            assert!(!pk.is_empty(), "{key_type}");
+            // A flipped signature byte breaks proof of possession.
+            let mut bad = stub.csr_der.clone();
+            if let Some(last) = bad.last_mut() {
+                *last ^= 0x01;
+            }
+            assert!(verify_pkcs10_der(&bad).is_err(), "{key_type}");
+        }
+        assert!(generate_stub_pkcs10_request("UNKNOWN").is_err());
+        // Upstream key types `ring` cannot generate are refused, not faked.
+        for key_type in ["RSA3072", "RSA4096", "ECDSAP521"] {
+            assert!(
+                generate_stub_pkcs10_request(key_type).is_err(),
+                "{key_type}"
+            );
+        }
+        assert!(pkcs10_pod_certificate_key_type(&[1, 2, 3]).is_err());
     }
 }

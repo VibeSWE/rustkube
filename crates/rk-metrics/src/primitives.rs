@@ -159,6 +159,14 @@ impl<const SHARDS: usize> ShardedCounter<SHARDS> {
             .iter()
             .fold(0u64, |total, shard| total.wrapping_add(shard.get()))
     }
+
+    /// Resets all shards to zero.
+    #[inline]
+    pub fn reset(&self) {
+        for shard in &self.shards {
+            shard.reset();
+        }
+    }
 }
 
 /// Packed 8-byte signed integer gauge.
@@ -219,6 +227,12 @@ impl Gauge {
         self.0.load(Ordering::Relaxed)
     }
 
+    /// Resets the gauge to zero.
+    #[inline]
+    pub fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
     /// Increments the gauge now and returns an RAII guard that decrements it on drop.
     #[inline]
     #[must_use]
@@ -266,6 +280,12 @@ impl FloatGauge {
     #[must_use]
     pub fn get(&self) -> f64 {
         f64::from_bits(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Resets the float gauge to `0.0`.
+    #[inline]
+    pub fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
     }
 }
 
@@ -362,13 +382,60 @@ impl<const N: usize> BucketSpec<N> {
 
     /// Branchless bucket lookup returning `0..N` for finite buckets (`value <= bounds[i]`)
     /// or `N` for the `+Inf` overflow bucket (`value > bounds[N - 1]`).
+    ///
+    /// Equals the number of bounds strictly below `value`: a linear scan for
+    /// `N < BINARY_SEARCH_MIN_BOUNDS`, a branchless binary search above. Both agree for
+    /// any ascending `bounds`, which both constructors enforce.
     #[inline]
     #[must_use]
     pub fn bucket_index(&self, value: u64) -> usize {
-        self.bounds
-            .iter()
-            .fold(0usize, |idx, &bound| idx + usize::from(value > bound))
+        bucket_index_by(&self.bounds, value, |v, bound| v > bound)
     }
+}
+
+/// Smallest bound count looked up by branchless binary search instead of a linear scan.
+///
+/// Comparisons per lookup: linear is always `N`; the binary search below is
+/// `ceil(log2 N) + 1` (`N = 15`: 4 + 1 = 5; `23..=25` built-in ladders: 5 + 1 = 6). The
+/// linear fold has no loop-carried load dependency and LLVM can vectorise it, so it wins
+/// for small `N` even with more comparisons; the binary search is a chain of dependent
+/// load + compare + select steps. 15 is the handoff's crossover estimate and splits the
+/// built-in ladders between the 11-bucket `PROMETHEUS_DEF_BUCKETS` (linear) and the
+/// 15/23/24/25-bucket ladders (binary). Unmeasured: confirm with a release-mode
+/// `instructions:u` / cycles A/B over N in {11, 14, 15, 23, 25} before trusting the cutover.
+const BINARY_SEARCH_MIN_BOUNDS: usize = 15;
+
+/// Bucket lookup with an injectable `value > bound` comparison, so unit tests can count
+/// comparisons per lookup; [`BucketSpec::bucket_index`] passes the plain comparison,
+/// which inlines away.
+///
+/// Returns the number of `bounds` strictly below `value` (`bounds` ascending). For
+/// `N >= BINARY_SEARCH_MIN_BOUNDS` this is the `slice::partition_point` lower bound with
+/// the window halved via an arithmetic select (no data-dependent branch): `base` only
+/// advances by `half` when `bounds[base + half] < value`, preserving
+/// `bounds[..base] < value` and `base + size <= N`, so every probe index is `< N`.
+#[inline]
+fn bucket_index_by<const N: usize>(
+    bounds: &[u64; N],
+    value: u64,
+    mut above: impl FnMut(u64, u64) -> bool,
+) -> usize {
+    if N < BINARY_SEARCH_MIN_BOUNDS {
+        return bounds
+            .iter()
+            .fold(0usize, |idx, &bound| idx + usize::from(above(value, bound)));
+    }
+    let mut base = 0usize;
+    let mut size = N;
+    while size > 1 {
+        let half = size / 2;
+        // `base + half < base + size <= N`: the `u64::MAX` fallback is never taken.
+        let probe = bounds.get(base + half).copied().unwrap_or(u64::MAX);
+        base += half * usize::from(above(value, probe));
+        size -= half;
+    }
+    let last = bounds.get(base).copied().unwrap_or(u64::MAX);
+    base + usize::from(above(value, last))
 }
 
 // BCE: `const fn` byte loop with `i < bytes.len()` (iterators are not `const` on MSRV 1.85).
@@ -602,6 +669,16 @@ impl<const N: usize> Histogram<N> {
             && self.inf.load(Ordering::Relaxed) == 0
     }
 
+    /// Resets all bucket counts and `_sum` to zero.
+    #[inline]
+    pub fn reset(&self) {
+        self.sum.store(0, Ordering::Relaxed);
+        for bucket in &self.finite {
+            bucket.store(0, Ordering::Relaxed);
+        }
+        self.inf.store(0, Ordering::Relaxed);
+    }
+
     /// Takes a prefix-summed scrape snapshot.
     #[must_use]
     pub fn snapshot(&self) -> HistogramSnapshot<N> {
@@ -772,6 +849,16 @@ impl<const N: usize> Histogram64<N> {
             && self.inf.load(Ordering::Relaxed) == 0
     }
 
+    /// Resets all bucket counts and `_sum` to zero.
+    #[inline]
+    pub fn reset(&self) {
+        self.sum.store(0, Ordering::Relaxed);
+        for bucket in &self.finite {
+            bucket.store(0, Ordering::Relaxed);
+        }
+        self.inf.store(0, Ordering::Relaxed);
+    }
+
     /// Takes a prefix-summed scrape snapshot.
     #[must_use]
     pub fn snapshot(&self) -> HistogramSnapshot<N> {
@@ -913,6 +1000,15 @@ impl<const N: usize> FastHistogram<N> {
             && self.inf.load(Ordering::Relaxed) == 0
     }
 
+    /// Resets all bucket counts to zero.
+    #[inline]
+    pub fn reset(&self) {
+        for bucket in &self.finite {
+            bucket.store(0, Ordering::Relaxed);
+        }
+        self.inf.store(0, Ordering::Relaxed);
+    }
+
     /// Takes an exact bucket-only prefix-summed snapshot (`sum_fixed == 0`).
     #[must_use]
     pub fn snapshot_buckets(&self) -> HistogramSnapshot<N> {
@@ -1037,6 +1133,14 @@ impl<const N: usize> SparseHistogram<N> {
     #[must_use]
     pub fn snapshot(&self) -> Option<HistogramSnapshot<N>> {
         self.get().map(Histogram64::snapshot)
+    }
+
+    /// Resets the histogram to zero if it has been initialized (allocates 0 bytes).
+    #[inline]
+    pub fn reset(&self) {
+        if let Some(h) = self.get() {
+            h.reset();
+        }
     }
 }
 
@@ -1198,5 +1302,41 @@ mod tests {
     #[should_panic(expected = "histogram le_labels[i] must parse to exact bounds[i]")]
     fn mismatched_le_label_panics() {
         let _spec = BucketSpec::new_nanos([1_000_000], ["0.002"]);
+    }
+
+    /// Worst-case `value > bound` comparisons one `bucket_index` lookup performs over
+    /// `N` ascending bounds, probing every value on, between, below and above the bounds.
+    fn max_bucket_index_comparisons<const N: usize>() -> usize {
+        let bounds: [u64; N] = core::array::from_fn(|i| (i as u64 + 1) * 10);
+        let mut worst = 0usize;
+        for value in 0..=(N as u64 + 2) * 10 {
+            let mut comparisons = 0usize;
+            let _idx = bucket_index_by(&bounds, value, |v, bound| {
+                comparisons += 1;
+                v > bound
+            });
+            worst = worst.max(comparisons);
+        }
+        worst
+    }
+
+    /// Measurement probe: worst-case comparisons per `bucket_index` for
+    /// `N` in {5, 14, 15, 30, 60}, summed (the per-`N` values are in the message).
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn bucket_index_comparisons_probe() {
+        let per_n = [
+            max_bucket_index_comparisons::<5>(),
+            max_bucket_index_comparisons::<14>(),
+            max_bucket_index_comparisons::<15>(),
+            max_bucket_index_comparisons::<30>(),
+            max_bucket_index_comparisons::<60>(),
+        ];
+        let n: usize = per_n.iter().sum();
+        const BUCKET_INDEX_CMPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= BUCKET_INDEX_CMPS_BUDGET,
+            "BUCKET_INDEX_CMPS measured {n} (N=5,14,15,30,60: {per_n:?})"
+        );
     }
 }

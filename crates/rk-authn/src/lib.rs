@@ -9,7 +9,9 @@
 //!   `O=system:masters`) generation, YAML parsing, and cryptographic verification.
 //! * [`x509`] — Hot-reloaded [`X509Authenticator`] backed by `rustls-webpki` (`ring`)
 //!   mapping `Subject CN` -> username and `Subject O` -> groups with strict `clientAuth` EKU
-//!   enforcement and automatic `system:authenticated` membership.
+//!   enforcement and automatic `system:authenticated` membership; a per-TLS-connection
+//!   [`X509ConnCache`] memoizes a verified success while its CA bundle snapshot is active
+//!   and its chain is within validity.
 //! * [`jwt`] — Bound ServiceAccount ES256 JWT issuance & verification, multi-key `kid`
 //!   rotation ([`SigningKeyRing`]), instant revocation via [`BoundObjectLookup`], and
 //!   Kubernetes `authentication.k8s.io/v1` `TokenRequest` / `TokenReview` handlers.
@@ -47,22 +49,25 @@ pub mod x509;
 
 pub use ca::{
     CaBootstrapConfig, ClusterCa, DEFAULT_CA_VALIDITY_SECS, DEFAULT_LEAF_VALIDITY_SECS,
-    DEFAULT_NOT_BEFORE_SKEW_SECS, IssuedCertificate, LeafCertSpec, LeafKeyUsage, SignedCertificate,
-    time_ordered_serial, write_public_file_atomic, write_secret_file_atomic,
+    DEFAULT_NOT_BEFORE_SKEW_SECS, IssuedCertificate, KeyUsageBits, LeafCertSpec, LeafKeyUsage,
+    SignedCertificate, time_ordered_serial, write_public_file_atomic, write_secret_file_atomic,
 };
 pub use chain::{
     AuthMethod, AuthOutcome, AuthRequest, AuthenticatorChain, BOOTSTRAP_EXTRA_GROUP_PREFIX,
-    BOOTSTRAP_USER_PREFIX, BootstrapToken, BootstrapTokenAuthenticator, GROUP_SYSTEM_BOOTSTRAPPERS,
-    parse_bearer_header,
+    BOOTSTRAP_USER_PREFIX, BearerStep, BootstrapToken, BootstrapTokenAuthenticator,
+    GROUP_SYSTEM_BOOTSTRAPPERS, parse_bearer_header, token_review_response,
 };
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use csr::{
-    CsrSubject, EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256, GeneratedCsr, ParsedCsr,
-    SIGNER_KUBE_APISERVER_CLIENT, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SIGNER_KUBELET_SERVING,
-    basic_constraints_extension, generate_csr, generate_csr_with_extensions,
-    generate_node_client_csr, parse_csr_der, parse_csr_pem, parse_csr_pem_first,
-    parse_csr_subject_der, parse_csr_subject_pem, public_key_sha256_hex, sha256_hex,
-    validate_kubelet_client_csr, validate_kubelet_serving_csr, verify_pkcs10_pem,
+    CsrSubject, EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256, GeneratedCsr,
+    POD_CERTIFICATE_KEY_TYPES, ParsedCsr, SIGNER_KUBE_APISERVER_CLIENT,
+    SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SIGNER_KUBELET_SERVING, StubPkcs10,
+    basic_constraints_extension, canonical_ip, generate_csr, generate_csr_with_extensions,
+    generate_node_client_csr, generate_node_serving_csr, generate_stub_pkcs10_request,
+    is_exact_dns_name, parse_csr_der, parse_csr_pem, parse_csr_pem_first, parse_csr_subject_der,
+    parse_csr_subject_pem, pkcs10_pod_certificate_key_type, public_key_sha256_hex, sha256_hex,
+    subject_alt_name_extension, validate_kubelet_client_csr, validate_kubelet_serving_csr,
+    verify_pkcs10_der, verify_pkcs10_pem,
 };
 pub use der::{
     ParsedCertificate, decode_pem_all, decode_pem_single_secret, encode_pem, encode_secret_pem,
@@ -75,12 +80,15 @@ pub use jwt::{
     EXTRA_NODE_NAME, EXTRA_NODE_UID, EXTRA_POD_NAME, EXTRA_POD_UID, InMemoryBoundObjectStore,
     IssueTokenParams, IssuedToken, JwsAlgorithm, KubernetesClaims, MAX_TOKEN_EXPIRATION_SECS,
     MIN_TOKEN_EXPIRATION_SECS, NodeRef, ObjectRef, ServiceAccountClaims,
-    ServiceAccountTokenAuthenticator, SigningKey, SigningKeyRing, VerificationKey, VerifiedToken,
-    identity_to_user_info,
+    ServiceAccountTokenAuthenticator, SignatureVerifiedToken, SigningKey, SigningKeyRing,
+    VerificationKey, VerifiedToken, identity_to_user_info, key_id_from_spki_der,
 };
 pub use kubeconfig::{
     AdminKubeconfig, AdminKubeconfigOptions, DEFAULT_ADMIN_CN, DEFAULT_CLUSTER_NAME,
     DEFAULT_CONTEXT_NAME,
 };
-pub use oidc::{Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument};
-pub use x509::{CaBundle, X509Authenticator};
+pub use oidc::{
+    Jwk, JwksDocument, OIDC_DISCOVERY_PATH, OIDC_JWKS_PATH, OidcDiscoveryDocument,
+    validate_jwks_uri, validate_service_account_issuer,
+};
+pub use x509::{CaBundle, X509Authenticator, X509ConnCache};

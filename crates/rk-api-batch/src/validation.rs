@@ -1,7 +1,8 @@
-//! `batch/v1` Job validation: ports of
+//! `batch/v1` Job and CronJob validation: ports of
 //! `k8s.io/kubernetes/pkg/apis/batch/validation` and of the option /
 //! selector-generation logic of `pkg/registry/batch/job/strategy.go`
-//! (Kubernetes v1.37.3).
+//! (Kubernetes v1.37.3). CronJob create / update validation uses the
+//! `pkg/registry/batch/cronjob` strategy options.
 //!
 //! Like `rk_api_core::validation`, every function expects a **defaulted**
 //! object and returns upstream-exact paths, types and messages. Feature gates
@@ -32,14 +33,16 @@ use rk_api_meta::generated::meta_v1::{LabelSelector, ObjectMeta};
 use rk_api_meta::semantic::semantic_eq;
 
 use crate::batch_v1::{
-    Job, JobCondition, JobSpec, PodFailurePolicyOnExitCodesRequirement,
-    PodFailurePolicyOnPodConditionsPattern, PodFailurePolicyRule, SuccessPolicy, SuccessPolicyRule,
-    UncountedTerminatedPods,
+    CronJob, CronJobSpec, Job, JobCondition, JobSpec, JobTemplateSpec,
+    PodFailurePolicyOnExitCodesRequirement, PodFailurePolicyOnPodConditionsPattern,
+    PodFailurePolicyRule, SuccessPolicy, SuccessPolicyRule, UncountedTerminatedPods,
 };
+use crate::cron;
 use crate::defaults::{
-    COMPLETION_MODE_INDEXED, COMPLETION_MODE_NON_INDEXED, POD_REPLACEMENT_FAILED,
-    POD_REPLACEMENT_TERMINATING_OR_FAILED,
+    COMPLETION_MODE_INDEXED, COMPLETION_MODE_NON_INDEXED, CONCURRENCY_ALLOW, CONCURRENCY_FORBID,
+    CONCURRENCY_REPLACE, POD_REPLACEMENT_FAILED, POD_REPLACEMENT_TERMINATING_OR_FAILED,
 };
+use crate::tz::Location;
 
 pub use rk_api_meta::validation::*;
 
@@ -63,20 +66,30 @@ const MAX_POD_FAILURE_POLICY_ON_POD_CONDITIONS_PATTERNS: usize = 20;
 const MAX_MANAGED_BY_LENGTH: usize = 63;
 const MAX_JOB_SUCCESS_POLICY_SUCCEEDED_INDEXES_LIMIT: usize = 64 * 1024;
 const MAX_SUCCESS_POLICY_RULE: usize = 20;
+/// `validation.go`: a CronJob name leaves room for the 11-character
+/// `-<timestamp>` suffix of its Jobs (63-character Job names).
+const MAX_CRON_JOB_NAME_LENGTH: usize = 52;
 
 /// `supportedPodFailurePolicyActions`, sorted as `sets.List` returns them.
 const POD_FAILURE_POLICY_ACTIONS: [&str; 4] = ["Count", "FailIndex", "FailJob", "Ignore"];
 const POD_FAILURE_POLICY_OPERATORS: [&str; 2] = ["In", "NotIn"];
 const CONDITION_STATUSES: [&str; 3] = ["False", "True", "Unknown"];
 
-const JOB_COMPLETE: &str = "Complete";
-const JOB_FAILED: &str = "Failed";
+/// `batch.JobComplete` condition type.
+pub const JOB_COMPLETE: &str = "Complete";
+/// `batch.JobFailed` condition type.
+pub const JOB_FAILED: &str = "Failed";
 const JOB_SUSPENDED: &str = "Suspended";
 const JOB_FAILURE_TARGET: &str = "FailureTarget";
 const JOB_SUCCESS_CRITERIA_MET: &str = "SuccessCriteriaMet";
 
 fn metadata_path() -> FieldPath {
     FieldPath::new("metadata")
+}
+
+/// A named Go string type (or a pointer to one): `json.Marshal` quoting.
+fn named(s: &str) -> BadValue {
+    BadValue::GoSyntax(json_quote(s))
 }
 
 fn len_i64(n: usize) -> i64 {
@@ -441,36 +454,6 @@ fn validate_job_spec(spec: &JobSpec, path: &FieldPath, opts: JobValidationOption
             &path.child("template").child("metadata").child("labels"),
             BadValue::string_map(labels),
             "`selector` does not match template `labels`",
-        ));
-    }
-    errs
-}
-
-/// `IsDomainPrefixedPath`.
-fn is_domain_prefixed_path(path: &FieldPath, value: &str) -> ErrorList {
-    if value.is_empty() {
-        return FieldError::required(path, "").into();
-    }
-    let Some((host, rest)) = value
-        .split_once('/')
-        .filter(|(h, r)| !h.is_empty() && !r.is_empty())
-    else {
-        return FieldError::invalid(
-            path,
-            value,
-            "must be a domain-prefixed path (such as \"acme.io/foo\")",
-        )
-        .into();
-    };
-    let mut errs = invalid_each(path, host, is_dns1123_subdomain(host));
-    let ok = rest
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"/-._~%!$&'()*+,;=:".contains(&b));
-    if !ok {
-        errs.push(FieldError::invalid(
-            path,
-            rest,
-            "Invalid path (regex used for validation is '[A-Za-z0-9/\\-._~%!$&'()*+,;=:]+')",
         ));
     }
     errs
@@ -1316,7 +1299,9 @@ pub fn is_job_finished(job: &Job) -> bool {
     is_job_complete(job) || is_job_failed(job)
 }
 
-fn is_job_complete(job: &Job) -> bool {
+/// `IsJobComplete`: the `Complete` condition is `True`.
+#[must_use]
+pub fn is_job_complete(job: &Job) -> bool {
     is_condition_true(&job.status.conditions, JOB_COMPLETE)
 }
 
@@ -1762,10 +1747,212 @@ fn failed_overlaps_completed(completed: &str, failed: &str, completions: i32) ->
     None
 }
 
+// ---------------------------------------------------------------------------
+// CronJob.
+// ---------------------------------------------------------------------------
+
+/// `ValidateCronJobCreate`.
+#[must_use]
+pub fn validate_cron_job(cj: &CronJob) -> ErrorList {
+    let mut errs =
+        validate_object_meta(&cj.metadata, true, name_is_dns_subdomain, &metadata_path());
+    errs.append(validate_cron_job_spec(
+        &cj.spec,
+        None,
+        &FieldPath::new("spec"),
+        PodValidationOptions::TEMPLATE,
+    ));
+    if cj.metadata.name.len() > MAX_CRON_JOB_NAME_LENGTH {
+        // The controller appends an 11-character `-<timestamp>` suffix and
+        // Job names are capped at 63 characters.
+        errs.push(FieldError::invalid(
+            &metadata_path().child("name"),
+            cj.metadata.name.as_str(),
+            "must be no more than 52 characters",
+        ));
+    }
+    errs
+}
+
+/// `ValidateCronJobUpdate` (no 52-character name limit, so CronJobs
+/// created before it existed can still be updated).
+#[must_use]
+pub fn validate_cron_job_update(new: &CronJob, old: &CronJob) -> ErrorList {
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
+    errs.append(validate_cron_job_spec(
+        &new.spec,
+        Some(&old.spec),
+        &FieldPath::new("spec"),
+        PodValidationOptions::for_pod_template_update(&old.spec.job_template.spec.template),
+    ));
+    errs
+}
+
+/// `validateCronJobSpec`.
+fn validate_cron_job_spec(
+    spec: &CronJobSpec,
+    old: Option<&CronJobSpec>,
+    path: &FieldPath,
+    opts: PodValidationOptions,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if spec.schedule.is_empty() {
+        errs.push(FieldError::required(&path.child("schedule"), ""));
+    } else {
+        let allow_tz = old.is_some_and(|o| o.schedule.contains("TZ"));
+        errs.append(validate_schedule_format(
+            &spec.schedule,
+            allow_tz,
+            spec.time_zone.as_deref(),
+            &path.child("schedule"),
+        ));
+    }
+    if let Some(deadline) = spec.starting_deadline_seconds {
+        errs.append(validate_nonnegative_field(
+            deadline,
+            &path.child("startingDeadlineSeconds"),
+        ));
+    }
+    if old.is_none_or(|o| o.time_zone != spec.time_zone) {
+        errs.append(validate_time_zone(
+            spec.time_zone.as_deref(),
+            &path.child("timeZone"),
+        ));
+    }
+    let cp = path.child("concurrencyPolicy");
+    match spec.concurrency_policy.as_str() {
+        CONCURRENCY_ALLOW | CONCURRENCY_FORBID | CONCURRENCY_REPLACE => {}
+        "" => errs.push(FieldError::required(&cp, "")),
+        other => errs.push(FieldError::not_supported(
+            &cp,
+            named(other),
+            &[CONCURRENCY_ALLOW, CONCURRENCY_FORBID, CONCURRENCY_REPLACE],
+        )),
+    }
+    errs.append(validate_job_template_spec(
+        &spec.job_template,
+        &path.child("jobTemplate"),
+        opts,
+    ));
+    if let Some(limit) = spec.successful_jobs_history_limit {
+        errs.append(validate_nonnegative_field(
+            i64::from(limit),
+            &path.child("successfulJobsHistoryLimit"),
+        ));
+    }
+    if let Some(limit) = spec.failed_jobs_history_limit {
+        errs.append(validate_nonnegative_field(
+            i64::from(limit),
+            &path.child("failedJobsHistoryLimit"),
+        ));
+    }
+    errs
+}
+
+/// `validateScheduleFormat`.
+fn validate_schedule_format(
+    schedule: &str,
+    allow_tz_in_schedule: bool,
+    time_zone: Option<&str>,
+    path: &FieldPath,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if let Err(e) = cron::parse_standard(schedule) {
+        errs.push(FieldError::invalid(path, schedule, e));
+    }
+    let has_tz = schedule.contains("TZ");
+    if allow_tz_in_schedule && has_tz && time_zone.is_some() {
+        errs.push(FieldError::invalid(
+            path,
+            schedule,
+            "cannot use both timeZone field and TZ or CRON_TZ in schedule",
+        ));
+    } else if !allow_tz_in_schedule && has_tz {
+        errs.push(FieldError::invalid(
+            path,
+            schedule,
+            "cannot use TZ or CRON_TZ in schedule, use timeZone field instead",
+        ));
+    }
+    errs
+}
+
+/// `validateTimeZone`: per `/`-separated component `^[A-Za-z.\-_0-9+]{1,14}$`,
+/// not `.` / `..`, no leading `-`; not `Local`; loadable.
+fn validate_time_zone(time_zone: Option<&str>, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let Some(tz) = time_zone else {
+        return errs;
+    };
+    // The bad value is the `*string`: `json.Marshal` quoting.
+    if tz.is_empty() {
+        errs.push(FieldError::invalid(
+            path,
+            named(tz),
+            "timeZone must be nil or non-empty string",
+        ));
+        return errs;
+    }
+    let valid_part = |part: &str| {
+        part != "."
+            && part != ".."
+            && !part.starts_with('-')
+            && (1..=14).contains(&part.len())
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+    };
+    if !tz.split('/').all(valid_part) {
+        errs.push(FieldError::invalid(
+            path,
+            named(tz),
+            format!("unknown time zone {tz}"),
+        ));
+        return errs;
+    }
+    if tz.eq_ignore_ascii_case("Local") {
+        errs.push(FieldError::invalid(
+            path,
+            named(tz),
+            "timeZone must be an explicit time zone as defined in https://www.iana.org/time-zones",
+        ));
+    }
+    if let Err(e) = Location::load(tz) {
+        errs.push(FieldError::invalid(path, named(tz), e.to_string()));
+    }
+    errs
+}
+
+/// `ValidateJobTemplateSpec`: the job spec rules, and the selector is
+/// always auto-generated.
+fn validate_job_template_spec(
+    template: &JobTemplateSpec,
+    path: &FieldPath,
+    opts: PodValidationOptions,
+) -> ErrorList {
+    let sp = path.child("spec");
+    let mut errs = validate_job_spec_inner(&template.spec, &sp, opts);
+    if let Some(sel) = template.spec.selector.as_deref() {
+        errs.push(FieldError::invalid(
+            &sp.child("selector"),
+            selector_value(Some(sel)),
+            "`selector` will be auto-generated",
+        ));
+    }
+    if template.spec.manual_selector == Some(true) {
+        errs.push(FieldError::not_supported(
+            &sp.child("manualSelector"),
+            true,
+            &["nil", "false"],
+        ));
+    }
+    errs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::defaults::apply_defaults_job;
+    use crate::defaults::{apply_defaults_cron_job, apply_defaults_job};
     use rk_api_core::core_v1::Container;
 
     fn job(name: &str) -> Job {
@@ -2113,6 +2300,213 @@ mod tests {
                 enabled_opts,
             )),
             Vec::<String>::new()
+        );
+    }
+
+    // CronJob rows.
+
+    fn msgs(errs: &ErrorList) -> Vec<String> {
+        errs.iter()
+            .map(|e| format!("{}: {}", e.field, e.body()))
+            .collect()
+    }
+
+    fn template_spec(spec: &mut JobSpec) {
+        spec.template.spec.restart_policy = "OnFailure".to_owned();
+        spec.template.spec.dns_policy = "ClusterFirst".to_owned();
+        spec.template.spec.containers = Some(vec![Container {
+            name: "abc".to_owned(),
+            image: "image".to_owned(),
+            image_pull_policy: "IfNotPresent".to_owned(),
+            termination_message_policy: "File".to_owned(),
+            ..Default::default()
+        }]);
+    }
+
+    fn valid_cron_job() -> CronJob {
+        let mut cj = CronJob::default();
+        cj.metadata.name = "mycronjob".to_owned();
+        cj.metadata.namespace = "default".to_owned();
+        cj.metadata.resource_version = "1".to_owned();
+        cj.spec.schedule = "* * * * ?".to_owned();
+        template_spec(&mut cj.spec.job_template.spec);
+        apply_defaults_cron_job(&mut cj);
+        cj
+    }
+
+    /// `TestValidateCronJob` / `TestValidateCronJobScheduleTZ` /
+    /// `TestValidateCronJobSpec` rows.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn validate_cron_job_rules() {
+        assert_eq!(
+            msgs(&validate_cron_job(&valid_cron_job())),
+            Vec::<String>::new()
+        );
+        let case = |f: &dyn Fn(&mut CronJob), want: &[&str]| {
+            let mut cj = valid_cron_job();
+            f(&mut cj);
+            assert_eq!(msgs(&validate_cron_job(&cj)), want);
+        };
+        for ok in ["@every 1m", "@hourly", "0 0 31 2 *", "*/5 1-3 * jan mon"] {
+            case(&|c| c.spec.schedule = ok.to_owned(), &[]);
+        }
+        case(
+            &|c| c.spec.schedule = String::new(),
+            &["spec.schedule: Required value"],
+        );
+        case(
+            &|c| c.spec.schedule = "error".to_owned(),
+            &[
+                "spec.schedule: Invalid value: \"error\": expected exactly 5 fields, found 1: [error]",
+            ],
+        );
+        case(
+            &|c| c.spec.schedule = "TZ=UTC 0 * * * *".to_owned(),
+            &[
+                "spec.schedule: Invalid value: \"TZ=UTC 0 * * * *\": cannot use TZ or CRON_TZ in schedule, use timeZone field instead",
+            ],
+        );
+        case(
+            &|c| c.spec.schedule = "CRON_TZ=UTC 0 * * * *".to_owned(),
+            &[
+                "spec.schedule: Invalid value: \"CRON_TZ=UTC 0 * * * *\": cannot use TZ or CRON_TZ in schedule, use timeZone field instead",
+            ],
+        );
+        case(
+            &|c| c.spec.starting_deadline_seconds = Some(-1),
+            &[
+                "spec.startingDeadlineSeconds: Invalid value: -1: must be greater than or equal to 0",
+            ],
+        );
+        case(
+            &|c| c.spec.concurrency_policy = String::new(),
+            &["spec.concurrencyPolicy: Required value"],
+        );
+        case(
+            &|c| c.spec.concurrency_policy = "Bogus".to_owned(),
+            &[
+                "spec.concurrencyPolicy: Unsupported value: \"Bogus\": supported values: \"Allow\", \"Forbid\", \"Replace\"",
+            ],
+        );
+        case(
+            &|c| c.spec.successful_jobs_history_limit = Some(-1),
+            &[
+                "spec.successfulJobsHistoryLimit: Invalid value: -1: must be greater than or equal to 0",
+            ],
+        );
+        case(
+            &|c| c.spec.failed_jobs_history_limit = Some(-1),
+            &["spec.failedJobsHistoryLimit: Invalid value: -1: must be greater than or equal to 0"],
+        );
+        case(
+            &|c| c.spec.job_template.spec.manual_selector = Some(true),
+            &[
+                "spec.jobTemplate.spec.manualSelector: Unsupported value: true: supported values: \"nil\", \"false\"",
+            ],
+        );
+        case(
+            &|c| c.spec.job_template.spec.selector = Some(Box::default()),
+            &[
+                "spec.jobTemplate.spec.selector: Invalid value: {}: `selector` will be auto-generated",
+            ],
+        );
+        case(
+            &|c| c.spec.job_template.spec.template.spec.restart_policy = "Always".to_owned(),
+            &[
+                "spec.jobTemplate.spec.template.spec.restartPolicy: Required value: valid values: \"OnFailure\", \"Never\"",
+            ],
+        );
+        case(
+            &|c| c.spec.job_template.spec.ttl_seconds_after_finished = Some(-1),
+            &[
+                "spec.jobTemplate.spec.ttlSecondsAfterFinished: Invalid value: -1: must be greater than or equal to 0",
+            ],
+        );
+        case(
+            &|c| c.metadata.name = "a".repeat(53),
+            &[&format!(
+                "metadata.name: Invalid value: \"{}\": must be no more than 52 characters",
+                "a".repeat(53)
+            )],
+        );
+        // Time zones.
+        case(&|c| c.spec.time_zone = Some("UTC".to_owned()), &[]);
+        case(
+            &|c| c.spec.time_zone = Some(String::new()),
+            &["spec.timeZone: Invalid value: \"\": timeZone must be nil or non-empty string"],
+        );
+        case(
+            &|c| c.spec.time_zone = Some("Local".to_owned()),
+            &[
+                "spec.timeZone: Invalid value: \"Local\": timeZone must be an explicit time zone as defined in https://www.iana.org/time-zones",
+            ],
+        );
+        case(
+            &|c| c.spec.time_zone = Some("broken".to_owned()),
+            &["spec.timeZone: Invalid value: \"broken\": unknown time zone broken"],
+        );
+        case(
+            &|c| c.spec.time_zone = Some("../etc/passwd".to_owned()),
+            &["spec.timeZone: Invalid value: \"../etc/passwd\": unknown time zone ../etc/passwd"],
+        );
+        case(
+            &|c| c.spec.time_zone = Some(" Continent/Zone".to_owned()),
+            &[
+                "spec.timeZone: Invalid value: \" Continent/Zone\": unknown time zone  Continent/Zone",
+            ],
+        );
+        case(
+            &|c| c.spec.time_zone = Some("Continent/InvalidZone ".to_owned()),
+            &[
+                "spec.timeZone: Invalid value: \"Continent/InvalidZone \": unknown time zone Continent/InvalidZone ",
+            ],
+        );
+    }
+
+    /// `TestValidateCronJob` update rows: the 52-character limit and an
+    /// unchanged (now invalid) time zone are grandfathered; `TZ=` in the
+    /// schedule is tolerated only when the old schedule had it.
+    #[test]
+    fn validate_cron_job_update_rules() {
+        let mut old = valid_cron_job();
+        old.metadata.name = "a".repeat(60);
+        old.spec.time_zone = Some("broken".to_owned());
+        let mut new = old.clone();
+        new.spec.suspend = Some(true);
+        assert_eq!(
+            msgs(&validate_cron_job_update(&new, &old)),
+            Vec::<String>::new()
+        );
+        new.spec.time_zone = Some("alsobroken".to_owned());
+        assert_eq!(
+            msgs(&validate_cron_job_update(&new, &old)),
+            ["spec.timeZone: Invalid value: \"alsobroken\": unknown time zone alsobroken"]
+        );
+
+        let mut old = valid_cron_job();
+        old.spec.schedule = "TZ=UTC 0 * * * *".to_owned();
+        let mut new = old.clone();
+        new.spec.schedule = "TZ=UTC 5 * * * *".to_owned();
+        assert_eq!(
+            msgs(&validate_cron_job_update(&new, &old)),
+            Vec::<String>::new()
+        );
+        new.spec.time_zone = Some("UTC".to_owned());
+        assert_eq!(
+            msgs(&validate_cron_job_update(&new, &old)),
+            [
+                "spec.schedule: Invalid value: \"TZ=UTC 5 * * * *\": cannot use both timeZone field and TZ or CRON_TZ in schedule"
+            ]
+        );
+        let old = valid_cron_job();
+        let mut new = old.clone();
+        new.spec.schedule = "TZ=UTC 5 * * * *".to_owned();
+        assert_eq!(
+            msgs(&validate_cron_job_update(&new, &old)),
+            [
+                "spec.schedule: Invalid value: \"TZ=UTC 5 * * * *\": cannot use TZ or CRON_TZ in schedule, use timeZone field instead"
+            ]
         );
     }
 }

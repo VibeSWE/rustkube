@@ -83,6 +83,14 @@ impl<L: LabelEnum, const N: usize> EnumCounterTable<L, N> {
     pub fn iter(&self) -> impl Iterator<Item = (L, &Counter)> {
         L::ALL.iter().copied().zip(self.counters.iter())
     }
+
+    /// Resets every counter in this table to zero.
+    #[inline]
+    pub fn reset(&self) {
+        for counter in &self.counters {
+            counter.reset();
+        }
+    }
 }
 
 /// Dense array of packed 8-byte [`Gauge`]s keyed by a [`LabelEnum`].
@@ -130,6 +138,14 @@ impl<L: LabelEnum, const N: usize> EnumGaugeTable<L, N> {
     /// Iterates over `(variant, &Gauge)` pairs in canonical enum order.
     pub fn iter(&self) -> impl Iterator<Item = (L, &Gauge)> {
         L::ALL.iter().copied().zip(self.gauges.iter())
+    }
+
+    /// Resets every gauge in this table to zero.
+    #[inline]
+    pub fn reset(&self) {
+        for gauge in &self.gauges {
+            gauge.reset();
+        }
     }
 }
 
@@ -194,6 +210,14 @@ impl<L: LabelEnum, const N: usize, const B: usize> EnumHistogramTable<L, N, B> {
     pub fn iter(&self) -> impl Iterator<Item = (L, &SparseHistogram<B>)> {
         L::ALL.iter().copied().zip(self.histograms.iter())
     }
+
+    /// Resets every initialized histogram in this table to zero.
+    #[inline]
+    pub fn reset(&self) {
+        for hist in &self.histograms {
+            hist.reset();
+        }
+    }
 }
 
 /// Opaque handle identifying a registered series in a [`LabeledTable`].
@@ -212,6 +236,36 @@ struct LabeledEntry<T, const K: usize> {
 
 type SlotSlice<T, const K: usize> = Box<[OnceLock<Box<LabeledEntry<T, K>>>]>;
 
+/// Direct-mapped lookup-cache slots per [`LabeledTable`] (must be a power of two).
+///
+/// Registration is append-only, so a cached `SeriesId + 1` can never dangle: every
+/// probe re-validates the entry's immutable label values before returning it.
+const LOOKUP_CACHE_SLOTS: usize = 64;
+
+/// Minimum registered series before the cache is probed: below this a short linear
+/// scan is cheaper than hashing the label tuple.
+const LOOKUP_CACHE_MIN_SERIES: usize = 8;
+
+/// FNV-1a hash of a label tuple folded to a [`LOOKUP_CACHE_SLOTS`] index.
+///
+/// A `0xff` separator is mixed in between fields so `["ab", "c"]` and `["a", "bc"]`
+/// never collide.
+#[inline]
+fn labels_hash<const K: usize>(values: &[&str; K]) -> usize {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for value in values {
+        for &byte in value.as_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    (hash as usize) & (LOOKUP_CACHE_SLOTS - 1)
+}
+
 /// Fixed-capacity, append-only open-domain labeled metric table.
 ///
 /// * **Zero upfront heap allocation**: [`Self::new`] is `const fn` and allocates 0 heap
@@ -224,8 +278,9 @@ type SlotSlice<T, const K: usize> = Box<[OnceLock<Box<LabeledEntry<T, K>>>]>;
 ///   assign the next slot in `0..capacity`, scanning only newly added tail slots.
 /// * **Hot-path lookup by [`SeriesId`]** (`get_by_id`) is a direct bounds-checked load
 ///   from an immutable slice — **0 locks, 0 hashing, 0 heap allocations**.
-/// * **Hot-path lookup by label values** (`get_by_labels`) scans `0..len` lock-free
-///   with **0 locks and 0 heap allocations**.
+/// * **Hot-path lookup by label values** (`get_by_labels`) first probes a
+///   direct-mapped hint cache (O(1) once warm) and otherwise scans `0..len`
+///   lock-free, refreshing the hint: **0 locks and 0 heap allocations**.
 /// * **Single-pass full-table drop**: once `len == capacity`, unknown label tuples return
 ///   `None` and increment [`Self::dropped_count`] immediately after the single lock-free
 ///   scan (0 locks, 0 redundant scans).
@@ -238,6 +293,9 @@ pub struct LabeledTable<T, const K: usize> {
     len: AtomicUsize,
     reg_lock: Mutex<()>,
     dropped: Counter,
+    /// Direct-mapped hint cache: `slot + 1` for the last series seen at each hash
+    /// index (`0` = empty). Purely an accelerator: every hit is re-validated.
+    lookup_cache: [AtomicUsize; LOOKUP_CACHE_SLOTS],
 }
 
 impl<T, const K: usize> LabeledTable<T, K> {
@@ -252,6 +310,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
             len: AtomicUsize::new(0),
             reg_lock: Mutex::new(()),
             dropped: Counter::new(),
+            lookup_cache: [const { AtomicUsize::new(0) }; LOOKUP_CACHE_SLOTS],
         }
     }
 
@@ -303,18 +362,7 @@ impl<T, const K: usize> LabeledTable<T, K> {
     #[must_use]
     pub fn get_by_labels(&self, values: [&str; K]) -> Option<&T> {
         let n = self.len.load(Ordering::Acquire);
-        if n == 0 {
-            return None;
-        }
-        let slots = self.slots.get()?;
-        for slot in slots.iter().take(n) {
-            if let Some(entry) = slot.get() {
-                if labels_eq(&entry.values, &values) {
-                    return Some(&entry.metric);
-                }
-            }
-        }
-        None
+        self.lookup(&values, n).map(|(_, metric)| metric)
     }
 
     /// Registers a label tuple with owned/borrowed strings, deduplicating against
@@ -368,16 +416,8 @@ impl<T, const K: usize> LabeledTable<T, K> {
     #[inline]
     pub fn get_or_register(&self, values: [&str; K], init: impl FnOnce() -> T) -> Option<&T> {
         let n = self.len.load(Ordering::Acquire);
-        if n > 0 {
-            if let Some(slots) = self.slots.get() {
-                for slot in slots.iter().take(n) {
-                    if let Some(entry) = slot.get() {
-                        if labels_eq(&entry.values, &values) {
-                            return Some(&entry.metric);
-                        }
-                    }
-                }
-            }
+        if let Some((_, metric)) = self.lookup(&values, n) {
+            return Some(metric);
         }
         if n >= self.capacity {
             self.dropped.inc();
@@ -390,6 +430,9 @@ impl<T, const K: usize> LabeledTable<T, K> {
                 metric: init(),
             })
         })?;
+        if n + 1 >= LOOKUP_CACHE_MIN_SERIES {
+            self.remember(labels_hash(&values), id);
+        }
         self.get_by_id(id)
     }
 
@@ -411,22 +454,88 @@ impl<T, const K: usize> LabeledTable<T, K> {
             .map(|e| (&e.values, &e.metric))
     }
 
-    #[inline]
-    fn scan_lock_free(&self, values: &[&str; K]) -> (Option<SeriesId>, usize) {
-        let n = self.len.load(Ordering::Acquire);
-        if n == 0 {
-            return (None, 0);
+    /// Resets every currently registered metric in place using `reset_fn`
+    /// without allocating, locking, or invalidating existing [`SeriesId`] handles.
+    pub fn reset_with(&self, reset_fn: impl Fn(&T)) {
+        for (_, metric) in self.iter() {
+            reset_fn(metric);
         }
-        if let Some(slots) = self.slots.get() {
-            for (idx, slot) in slots.iter().take(n).enumerate() {
-                if let Some(entry) = slot.get() {
-                    if labels_eq(&entry.values, values) {
-                        return (Some(SeriesId(idx)), n);
+    }
+
+    /// Lock-free label lookup: O(1) cached probe for large tables, then one linear
+    /// scan that refreshes the cache on a hit. Zero locks and zero allocations.
+    #[inline]
+    fn lookup(&self, values: &[&str; K], n: usize) -> Option<(SeriesId, &T)> {
+        if n == 0 {
+            return None;
+        }
+        let slots = self.slots.get()?;
+        let cache_idx = if n >= LOOKUP_CACHE_MIN_SERIES {
+            Some(labels_hash(values))
+        } else {
+            None
+        };
+        if let Some(hit) = cache_idx.and_then(|idx| self.cached_entry(values, n, idx)) {
+            return Some(hit);
+        }
+        for (idx, slot) in slots.iter().take(n).enumerate() {
+            if let Some(entry) = slot.get() {
+                if labels_eq(&entry.values, values) {
+                    if let Some(cache_idx) = cache_idx {
+                        self.remember(cache_idx, SeriesId(idx));
                     }
+                    return Some((SeriesId(idx), &entry.metric));
                 }
             }
         }
-        (None, n)
+        None
+    }
+
+    /// Returns a cached entry only if the hinted slot still holds exactly `values`.
+    #[inline]
+    fn cached_entry(
+        &self,
+        values: &[&str; K],
+        n: usize,
+        cache_idx: usize,
+    ) -> Option<(SeriesId, &T)> {
+        let cached = self.lookup_cache.get(cache_idx)?.load(Ordering::Relaxed);
+        if cached == 0 {
+            return None;
+        }
+        let idx = cached - 1;
+        if idx >= n {
+            return None;
+        }
+        let entry = self.slots.get()?.get(idx)?.get()?;
+        if labels_eq(&entry.values, values) {
+            Some((SeriesId(idx), &entry.metric))
+        } else {
+            None
+        }
+    }
+
+    /// Stores a validated `id` as the hint for `cache_idx` (relaxed: hints are re-checked).
+    ///
+    /// Load-before-store: the hit path only reads, so a hot slot's cache line stays
+    /// shared across cores; it is written only when the hint actually changes.
+    #[inline]
+    fn remember(&self, cache_idx: usize, id: SeriesId) {
+        if let Some(slot) = self.lookup_cache.get(cache_idx) {
+            let hint = id.0 + 1;
+            if slot.load(Ordering::Relaxed) != hint {
+                slot.store(hint, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn scan_lock_free(&self, values: &[&str; K]) -> (Option<SeriesId>, usize) {
+        let n = self.len.load(Ordering::Acquire);
+        match self.lookup(values, n) {
+            Some((id, _)) => (Some(id), n),
+            None => (None, n),
+        }
     }
 
     #[cold]
@@ -472,4 +581,52 @@ impl<T, const K: usize> LabeledTable<T, K> {
 #[inline]
 fn labels_eq<const K: usize>(a: &[Cow<'static, str>; K], b: &[&str; K]) -> bool {
     a.iter().zip(b).all(|(x, y)| x.as_ref() == *y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_cache_returns_the_exact_series() {
+        let table: LabeledTable<Counter, 2> = LabeledTable::new(["resource", "verb"], 128);
+        // More than LOOKUP_CACHE_MIN_SERIES so every lookup goes through the cache path.
+        for i in 0..40usize {
+            let resource = format!("resource-{i}");
+            let verb = format!("verb-{i}");
+            let id = table
+                .register([resource.as_str(), verb.as_str()], Counter::new)
+                .expect("series fits capacity");
+            if let Some(counter) = table.get_by_id(id) {
+                counter.inc_by(i as u64 + 1);
+            }
+        }
+        for i in 0..40usize {
+            let resource = format!("resource-{i}");
+            let verb = format!("verb-{i}");
+            // Repeated lookups exercise the scan-fill and the cached-hit paths.
+            for _ in 0..3 {
+                let counter = table
+                    .get_by_labels([resource.as_str(), verb.as_str()])
+                    .expect("registered series");
+                assert_eq!(counter.get(), i as u64 + 1);
+            }
+        }
+        // A tuple that may share a cache slot with a registered series but never exists.
+        assert!(table.get_by_labels(["resource-0", "verb-1"]).is_none());
+    }
+
+    #[test]
+    fn cached_lookup_still_drops_when_full() {
+        let table: LabeledTable<Counter, 1> = LabeledTable::new(["k"], 8);
+        for i in 0..8usize {
+            let key = format!("k{i}");
+            assert!(table.register([key.as_str()], Counter::new).is_some());
+        }
+        assert_eq!(table.dropped_count(), 0);
+        assert!(table.get_or_register(["overflow"], Counter::new).is_none());
+        assert_eq!(table.dropped_count(), 1);
+        // Cached hits keep working after the drop.
+        assert!(table.get_by_labels(["k7"]).is_some());
+    }
 }

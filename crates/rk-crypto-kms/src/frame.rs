@@ -146,6 +146,77 @@ pub(crate) fn build_aad(storage_key: &[u8], header: &[u8]) -> Result<Vec<u8>, Km
     Ok(aad)
 }
 
+/// rk-aead AADs up to this many bytes are held inline (on the stack): every Secret
+/// storage key `/registry/secrets/<ns>/<name>` (<= 335 bytes) under a 64-byte key
+/// name (header <= 133 bytes) fits. Longer AADs fall back to [`build_aad`]'s heap
+/// buffer.
+pub(crate) const AAD_INLINE_LEN: usize = 512;
+
+/// Exactly [`build_aad`]'s bytes, held inline when they fit in [`AAD_INLINE_LEN`]
+/// bytes so a per-value seal / open allocates nothing for its AAD.
+pub(crate) struct AadBuf {
+    inline: [u8; AAD_INLINE_LEN],
+    /// Bytes of `inline` in use: `1..=AAD_INLINE_LEN` (checked by [`AadBuf::new`]),
+    /// or 0 when `heap` holds the AAD (never empty: it starts with the domain).
+    inline_len: usize,
+    heap: Vec<u8>,
+}
+
+impl AadBuf {
+    /// `DOMAIN || u32(len key) || key || u32(len header) || header`, with the same
+    /// errors as [`build_aad`].
+    pub(crate) fn new(storage_key: &[u8], header: &[u8]) -> Result<Self, KmsError> {
+        let klen = u32::try_from(storage_key.len())
+            .map_err(|_err| err(KmsErrorKind::InvalidConfig, "storage key too long"))?;
+        let hlen = u32::try_from(header.len()).map_err(|_err| corrupt("header too long"))?;
+        let (kb, hb) = (klen.to_be_bytes(), hlen.to_be_bytes());
+        let parts: [&[u8]; 5] = [AAD_DOMAIN, &kb, storage_key, &hb, header];
+        let len = AAD_DOMAIN.len() + 8 + storage_key.len() + header.len();
+        let mut inline = [0u8; AAD_INLINE_LEN];
+        if let Some(dst) = inline.get_mut(..len) {
+            if fill_parts(dst, &parts) {
+                return Ok(Self {
+                    inline,
+                    inline_len: len,
+                    heap: Vec::new(),
+                });
+            }
+        }
+        Ok(Self {
+            inline,
+            inline_len: 0,
+            heap: build_aad(storage_key, header)?,
+        })
+    }
+
+    /// The AAD bytes.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if self.inline_len == 0 {
+            &self.heap
+        } else {
+            // `new` only sets `inline_len` after `inline.get_mut(..inline_len)`
+            // succeeded, so the fallback is unreachable.
+            self.inline
+                .get(..self.inline_len)
+                .unwrap_or(self.inline.as_slice())
+        }
+    }
+}
+
+/// Copies `parts` back to back into `dst`; `false` unless they fill it exactly.
+fn fill_parts(dst: &mut [u8], parts: &[&[u8]]) -> bool {
+    let mut pos = 0usize;
+    for &p in parts {
+        let end = pos.saturating_add(p.len());
+        let Some(slot) = dst.get_mut(pos..end) else {
+            return false;
+        };
+        slot.copy_from_slice(p);
+        pos = end;
+    }
+    pos == dst.len()
+}
+
 #[cold]
 #[inline(never)]
 fn corrupt(detail: &'static str) -> KmsError {
@@ -217,5 +288,41 @@ mod tests {
         let aad_a = build_aad(b"/registry/secrets/a/x", f.header).unwrap();
         let aad_b = build_aad(b"/registry/secrets/a/y", f.header).unwrap();
         assert_ne!(aad_a, aad_b);
+    }
+
+    /// crate-perf: the inline [`AadBuf`] is byte-identical to the reference heap
+    /// [`build_aad`] on both sides of the inline boundary (a 64-byte key name and a
+    /// longest Secret storage key stay inline).
+    #[test]
+    fn inline_aad_matches_build_aad() {
+        let prefix = make_prefix(LOCAL_AEAD_V1_PREFIX, &"k".repeat(MAX_NAME_LEN));
+        let mut header = Vec::new();
+        write_header(&mut header, &prefix, AeadAlgorithm::ChaCha20Poly1305);
+        header.extend_from_slice(&[1; SALT_LEN]);
+        header.extend_from_slice(&[2; NONCE_LEN]);
+        assert_eq!(header.len(), 133);
+        let fixed = AAD_DOMAIN.len() + 8 + header.len();
+        let edge = AAD_INLINE_LEN - fixed;
+        let secret_key = format!("/registry/secrets/{}/{}", "n".repeat(63), "s".repeat(253));
+        assert!(secret_key.len() <= edge);
+        let mut keys: Vec<Vec<u8>> = [0, 1, 32, edge - 1, edge, edge + 1, edge + 2, 4096]
+            .into_iter()
+            .map(|n| vec![b'/'; n])
+            .collect();
+        keys.push(secret_key.into_bytes());
+        for key in &keys {
+            for hdr in [&header[..], &header[..5], &b""[..]] {
+                let a = AadBuf::new(key, hdr).unwrap();
+                assert_eq!(a.as_slice(), build_aad(key, hdr).unwrap().as_slice());
+                let inline = AAD_DOMAIN.len() + 8 + key.len() + hdr.len() <= AAD_INLINE_LEN;
+                assert_eq!(
+                    a.inline_len != 0,
+                    inline,
+                    "key {} hdr {}",
+                    key.len(),
+                    hdr.len()
+                );
+            }
+        }
     }
 }

@@ -12,9 +12,11 @@
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
 
+mod hash;
 pub mod selector;
 pub mod symbol;
 pub mod table;
+mod upstream_parse;
 
 pub use selector::{
     LabelSelector, Op, Requirement, SelectorParseError, bloom_key_bit, bloom_may_match,
@@ -25,3 +27,4 @@ pub use table::{
     FLAG_COLD_TIER, FLAG_DELETED, FLAG_HAS_FINALIZERS, FLAG_TERMINATING, HotMetaRow, HotMetaTable,
     ObjectKey, ObjectMeta, SelectStats, pack_ref, unpack_ref,
 };
+pub use upstream_parse::label_parse_error;

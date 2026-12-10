@@ -49,8 +49,9 @@ use rk_volume_binding::{
     NOT_SUPPORTED_PROVISIONER, RECLAIM_DELETE, RECLAIM_RECYCLE, VOLUME_AVAILABLE, VOLUME_BOUND,
     VOLUME_FAILED, VOLUME_RELEASED, access_modes_satisfied, annotation, attributes_class_matches,
     bind_claim_to_volume, bind_volume_to_claim, claim_class, claim_request_nanos,
-    find_best_match_for_claim, has_annotation, is_delay_binding_mode, is_volume_bound_to_claim,
-    pv_capacity_nanos, pv_class, remove_annotation, set_annotation, volume_mode_mismatch,
+    claim_wants_default_class, default_storage_class, find_best_match_for_claim, has_annotation,
+    is_delay_binding_mode, is_volume_bound_to_claim, pv_capacity_nanos, pv_class,
+    remove_annotation, set_annotation, volume_mode_mismatch,
 };
 
 use super::{ClassObj, PvObj, PvcObj};
@@ -87,14 +88,26 @@ impl<C, S> core::fmt::Debug for PersistentVolumeController<C, S> {
     }
 }
 
-/// `checkVolumeSatisfyClaim`: capacity, class, access modes, volume mode
-/// and `VolumeAttributesClass` (a user pre-binding skips the selector).
+/// Whether `pv`'s labels satisfy `pvc.spec.selector` (always `true` when the
+/// claim carries no selector; an invalid selector matches nothing).
+fn claim_selector_matches(pvc: &PersistentVolumeClaim, pv: &PersistentVolume) -> bool {
+    let Some(sel) = pvc.spec.selector.as_deref() else {
+        return true;
+    };
+    let empty = std::collections::BTreeMap::new();
+    let labels = pv.metadata.labels.as_ref().unwrap_or(&empty);
+    sel.matches(labels).unwrap_or(false)
+}
+
+/// `checkVolumeSatisfyClaim`: capacity, class, access modes, volume mode,
+/// `VolumeAttributesClass`, and label selector.
 fn volume_satisfies_claim(pv: &PersistentVolume, pvc: &PersistentVolumeClaim) -> bool {
     pv_capacity_nanos(pv) >= claim_request_nanos(pvc)
         && pv_class(pv) == claim_class(pvc)
         && access_modes_satisfied(pvc, pv)
         && !volume_mode_mismatch(pvc, pv)
         && attributes_class_matches(pvc, pv)
+        && claim_selector_matches(pvc, pv)
 }
 
 /// Binding mode of a claim's class as far as the caches know it.
@@ -190,8 +203,28 @@ where
         Ok(ctrl)
     }
 
-    /// The claim's class (if cached) and its binding mode.
+    /// The claim's class (if cached) and its binding mode. When
+    /// `spec.storageClassName` is `None` (omitted, and no beta annotation),
+    /// resolves to the effective default `StorageClass` (upstream
+    /// `pkg/volume/util/storageclass.go` `GetDefaultClass`: newest
+    /// `creationTimestamp`, ties broken by smallest name); an explicit
+    /// `Some("")` opts out and resolves to no class.
     fn class_of(&self, pvc: &PersistentVolumeClaim) -> (Option<Arc<ClassObj>>, ClassMode) {
+        if claim_wants_default_class(pvc) {
+            let classes = self.classes.list_all();
+            let best_name = default_storage_class(classes.iter().map(|c| &c.0))
+                .map(|sc| sc.metadata.name.as_str());
+            return match best_name
+                .and_then(|name| classes.iter().find(|c| c.metadata.name == name))
+                .cloned()
+            {
+                Some(c) => {
+                    let mode = mode_of(&c);
+                    (Some(c), mode)
+                }
+                None => (None, ClassMode::Immediate),
+            };
+        }
         let name = claim_class(pvc);
         if name.is_empty() {
             return (None, ClassMode::Immediate);
@@ -235,13 +268,45 @@ where
         first_err.map_or(Ok(ReconcileAction::Done), Err)
     }
 
-    /// `syncUnboundClaim`.
+    /// `syncUnboundClaim` (upstream
+    /// `pkg/controller/volume/persistentvolume/pv_controller.go`).
     async fn sync_unbound_claim(
         &self,
         pvc: &PersistentVolumeClaim,
     ) -> Result<ReconcileAction, ControllerError> {
+        if pvc.metadata.deletion_timestamp.is_some() {
+            // Never retroactively assign a default StorageClass, bind an
+            // Available PV, or hand off to a dynamic provisioner for an
+            // unbound claim that is already terminating: binding a deleting
+            // PVC to an Available PV with ReclaimPolicy=Delete would release
+            // and reclaim (delete) that PV once the PVC's finalizers clear.
+            return Ok(ReconcileAction::Done);
+        }
+        let (class, mode) = self.class_of(pvc);
+        // RetroactiveDefaultStorageClass: persist the resolved effective
+        // default StorageClass onto unbound claims created with omitted
+        // `spec.storageClassName` (both unnamed and named `spec.volumeName`
+        // claims) so matching, scheduling and provisioning all agree on the
+        // class name, while explicit `Some("")` stays opted out.
+        let assigned;
+        let pvc = if claim_wants_default_class(pvc) {
+            if let Some(sc) = class.as_deref() {
+                let mut c = pvc.clone();
+                c.spec.storage_class_name = Some(sc.metadata.name.clone());
+                assigned = self
+                    .ctx
+                    .sink
+                    .update_typed(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())
+                    .await?
+                    .0;
+                &assigned
+            } else {
+                pvc
+            }
+        } else {
+            pvc
+        };
         if pvc.spec.volume_name.is_empty() {
-            let (class, mode) = self.class_of(pvc);
             if mode == ClassMode::Unknown {
                 // The class (or its mode) is not known yet: binding now
                 // could bind a `WaitForFirstConsumer` claim immediately.
@@ -266,10 +331,11 @@ where
             self.set_claim_phase(pvc, CLAIM_PENDING).await?;
             return Ok(ReconcileAction::Done);
         };
-        let bindable = match pv.spec.claim_ref.as_deref() {
-            None => volume_satisfies_claim(&pv, pvc),
-            Some(_) => is_volume_bound_to_claim(&pv, pvc),
-        };
+        let bindable = claim_selector_matches(pvc, &pv)
+            && match pv.spec.claim_ref.as_deref() {
+                None => volume_satisfies_claim(&pv, pvc),
+                Some(_) => is_volume_bound_to_claim(&pv, pvc),
+            };
         if bindable {
             self.bind(&pv, pvc).await
         } else {
@@ -319,7 +385,8 @@ where
         Ok(ReconcileAction::Done)
     }
 
-    /// `syncBoundClaim`.
+    /// `syncBoundClaim` (upstream
+    /// `pkg/controller/volume/persistentvolume/pv_controller.go`).
     async fn sync_bound_claim(
         &self,
         pvc: &PersistentVolumeClaim,
@@ -334,9 +401,13 @@ where
             return Ok(ReconcileAction::Done);
         };
         match pv.spec.claim_ref.as_deref() {
-            // Volume unbound (e.g. restored from backup): fix it.
+            // Volume unbound (e.g. restored from backup): repair only for a
+            // live claim — never re-bind an unclaimed PV to a terminating PVC,
+            // because clearing the PVC's finalizers would then cause
+            // `syncVolume` to release and reclaim (Delete) the PV.
+            None if pvc.metadata.deletion_timestamp.is_some() => Ok(ReconcileAction::Done),
             None => self.bind(&pv, pvc).await,
-            Some(r) if r.uid == pvc.metadata.uid => self.bind(&pv, pvc).await,
+            Some(r) if !r.uid.is_empty() && r.uid == pvc.metadata.uid => self.bind(&pv, pvc).await,
             // Two claims are bound to the same volume; this one incorrectly.
             Some(_) => {
                 self.set_claim_phase(pvc, CLAIM_LOST).await?;
@@ -345,8 +416,44 @@ where
         }
     }
 
+    /// Live quorum `GET` of a claim (bypasses the informer cache).
+    async fn live_claim(
+        &self,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<PersistentVolumeClaim>, ControllerError> {
+        match self
+            .ctx
+            .client
+            .get_typed::<PvcObj>(
+                &self.ctx.request,
+                NamespaceScope::namespaced(ns),
+                name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(c) => Ok(Some(c.0)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(client_err(e)),
+        }
+    }
+
     /// `bind`: PV `claimRef`, PV phase, PVC `volumeName` + annotations, PVC
     /// status — each write only when dirty.
+    ///
+    /// Safety guarantee against stale-claim binding: whenever `pv.spec.claimRef`
+    /// must be written (`dirty == true`), we re-verify the claim via a live
+    /// quorum `GET` ([`Self::live_claim`]) immediately before the PV update and
+    /// require that the claim still exists, carries the exact same
+    /// `metadata.uid`, and has no `metadata.deletionTimestamp`. If the claim
+    /// was deleted, started terminating, or was recreated under a new UID after
+    /// matching, we abort before mutating the PV so an `Available`
+    /// `Delete`-policy PV can never acquire a stale `claimRef` and be reclaimed
+    /// by `syncVolume`. Because Kubernetes single-object `PUT` updates cannot
+    /// span both the PV and PVC keys atomically, this quorum re-check closes
+    /// the informer/sync lag window down to the single PV `PUT` round-trip
+    /// while keeping the PV write `resourceVersion`-preconditioned.
     async fn bind(
         &self,
         pv: &PersistentVolume,
@@ -355,6 +462,17 @@ where
         let opts = UpdateOptions::default();
         let (mut new_pv, dirty) = bind_volume_to_claim(pv, pvc);
         if dirty {
+            let Some(live_pvc) = self
+                .live_claim(&pvc.metadata.namespace, &pvc.metadata.name)
+                .await?
+            else {
+                return Ok(ReconcileAction::Done);
+            };
+            if live_pvc.metadata.uid != pvc.metadata.uid
+                || live_pvc.metadata.deletion_timestamp.is_some()
+            {
+                return Ok(ReconcileAction::Done);
+            }
             new_pv = self
                 .ctx
                 .sink
@@ -421,6 +539,10 @@ where
             .referenced_claim(&cref.namespace, &cref.name, &cref.uid)
             .await?;
         let Some(pvc) = claim else {
+            // Upstream `pv_controller.go:664-690`: once the referenced claim
+            // is confirmed gone from cache and apiserver, always transition
+            // the PV to `Released` keeping `claimRef` intact (never unbind a
+            // restored `Pending` Retain PV back to `Available`).
             let pv = if pv.status.phase == VOLUME_RELEASED || pv.status.phase == VOLUME_FAILED {
                 pv.0.clone()
             } else {

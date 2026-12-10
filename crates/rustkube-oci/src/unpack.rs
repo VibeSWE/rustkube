@@ -2,7 +2,7 @@
 //!
 //! ## Security & Fidelity Guarantees
 //! 1. **Streaming decompression & `diff_id` verification:** Decompresses
-//!    uncompressed `.tar`, gzip (`flate2::read::MultiGzDecoder`), and multi-frame
+//!    uncompressed `.tar`, gzip (`flate2::bufread::MultiGzDecoder`), and multi-frame
 //!    zstd (`MultiZstdDecoder`, looping over concatenated frames and skippable
 //!    frames until underlying EOF) layers on the fly while computing the exact
 //!    SHA-256 of the entire uncompressed tar stream (including trailing zero
@@ -32,7 +32,15 @@
 //!    and `user.overlay.*` in tar entries are rejected with [`ErrorKind::UnsafeTarEntry`].
 //!    Per-inode metadata order:
 //!    `write data -> user.* fsetxattr (while writable!) -> fchown -> fchmod (SUID/SGID/sticky or 0444/0555) -> futimens -> security.capability / security.selinux fsetxattr`.
+//! 5. **Crash durability ([`crate::LayerDurability`]):** [`unpack_layer_file`]
+//!    and [`unpack_tar_reader`] always `sync_data()` every regular file while
+//!    its writable fd is open. [`unpack_layer_file_staged`] skips that ONLY
+//!    when the [`TempDirGuard`] it unpacks into is a
+//!    [`crate::LayerDurability::SyncFs`] guard, whose commit
+//!    ([`crate::ImageStore::commit_layer_with_meta`]) `syncfs`es the fd the
+//!    guard pinned before this unpack wrote anything.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -40,7 +48,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
 
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use rustix::fs::{
     AtFlags, FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid, XattrFlags, chownat, fchmod,
     fchown, fremovexattr, fsetxattr, futimens, linkat, makedev, mkdirat, mkfifoat, mknodat, openat,
@@ -53,6 +61,7 @@ use ruzstd::{BlockDecodingStrategy, FrameDecoder};
 use crate::digest::{Digest, Sha256Hasher};
 use crate::error::{Error, Result};
 use crate::manifest::LayerCompression;
+use crate::store::TempDirGuard;
 
 /// Standard POSIX tar block size.
 const TAR_BLOCK_SIZE: usize = 512;
@@ -139,6 +148,20 @@ pub struct UnpackStats {
     pub privileged: bool,
     /// Whether any whiteout or privileged metadata degraded to an unprivileged fallback.
     pub has_fallback_whiteouts: bool,
+    /// Number of per-file `sync_data()` calls issued (equals
+    /// `files_extracted` unless the unpack was deferred to a
+    /// [`crate::LayerDurability::SyncFs`] commit, where it is `0`).
+    pub file_syncs: u64,
+}
+
+/// Whether regular files are `sync_data()`'d during unpack.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FileSyncPolicy {
+    /// `sync_data()` each regular file while its writable fd is open.
+    PerFile,
+    /// Skip it: the staging [`TempDirGuard`] is `SyncFs` and its commit
+    /// `syncfs`es the whole filesystem from an fd pinned before this unpack.
+    DeferredToSyncFs,
 }
 
 /// Probed kernel & filesystem unpack capabilities (packed bitmask).
@@ -524,7 +547,7 @@ fn parse_pax_timestamp(s: &str) -> Option<(i64, i64)> {
     }
 }
 
-/// Multi-frame Zstandard streaming decoder (equivalent to `flate2::read::MultiGzDecoder`).
+/// Multi-frame Zstandard streaming decoder (equivalent to `flate2::bufread::MultiGzDecoder`).
 ///
 /// Decodes all concatenated zstd frames and skips RFC 8878 skippable frames
 /// (such as `zstd:chunked` metadata frames) until underlying EOF.
@@ -631,6 +654,10 @@ fn skip_exact_bytes<R: Read>(reader: &mut R, len: u64) -> io::Result<()> {
 
 /// Unpacks a compressed or uncompressed OCI tar layer file into `dest_dir`,
 /// verifying the uncompressed `diff_id` SHA-256 on the fly.
+///
+/// Always `sync_data()`s every extracted regular file
+/// ([`crate::LayerDurability::PerFile`] behaviour); use
+/// [`unpack_layer_file_staged`] to let the store decide.
 pub fn unpack_layer_file(
     blob_path: &Path,
     compression: LayerCompression,
@@ -638,32 +665,95 @@ pub fn unpack_layer_file(
     dest_dir: &Path,
     options: &UnpackOptions,
 ) -> Result<UnpackStats> {
+    unpack_layer_file_with(
+        blob_path,
+        compression,
+        expected_diff_id,
+        dest_dir,
+        options,
+        FileSyncPolicy::PerFile,
+    )
+}
+
+/// Like [`unpack_layer_file`] into `staging` (from
+/// [`crate::ImageStore::create_temp_dir`]), with the per-file sync policy
+/// derived from the guard, never from the caller: a
+/// [`crate::LayerDurability::SyncFs`] guard skips per-file `sync_data`
+/// (`UnpackStats::file_syncs == 0`) because committing that same guard via
+/// [`crate::ImageStore::commit_layer_with_meta`] `syncfs`es its pinned fd;
+/// a [`crate::LayerDurability::PerFile`] guard syncs every file.
+pub fn unpack_layer_file_staged(
+    blob_path: &Path,
+    compression: LayerCompression,
+    expected_diff_id: Option<Digest>,
+    staging: &TempDirGuard,
+    options: &UnpackOptions,
+) -> Result<UnpackStats> {
+    let policy = if staging.defers_file_sync() {
+        FileSyncPolicy::DeferredToSyncFs
+    } else {
+        FileSyncPolicy::PerFile
+    };
+    unpack_layer_file_with(
+        blob_path,
+        compression,
+        expected_diff_id,
+        staging.path(),
+        options,
+        policy,
+    )
+}
+
+fn unpack_layer_file_with(
+    blob_path: &Path,
+    compression: LayerCompression,
+    expected_diff_id: Option<Digest>,
+    dest_dir: &Path,
+    options: &UnpackOptions,
+    sync: FileSyncPolicy,
+) -> Result<UnpackStats> {
     let file = File::open(blob_path)
         .map_err(|err| Error::io(format!("open layer blob {}", blob_path.display()), err))?;
     let buffered = BufReader::with_capacity(64 * 1024, file);
 
     match compression {
-        LayerCompression::None => unpack_tar_reader(buffered, expected_diff_id, dest_dir, options),
+        LayerCompression::None => {
+            let mut plain = buffered;
+            unpack_tar_reader_dyn(&mut plain, expected_diff_id, dest_dir, options, sync)
+        }
         LayerCompression::Gzip => {
-            let gz = MultiGzDecoder::new(buffered);
-            unpack_tar_reader(gz, expected_diff_id, dest_dir, options)
+            // `bufread` decoder straight over the 64 KiB `BufReader`:
+            // `flate2::read::MultiGzDecoder` would wrap it in a second,
+            // zero-filled 32 KiB `BufReader` and memcpy every compressed
+            // byte through it (identical decoded stream and errors).
+            let mut gz = MultiGzDecoder::new(buffered);
+            unpack_tar_reader_dyn(&mut gz, expected_diff_id, dest_dir, options, sync)
         }
         LayerCompression::Zstd => {
-            let zst = MultiZstdDecoder::new(buffered)?;
-            unpack_tar_reader(zst, expected_diff_id, dest_dir, options)
+            let mut zst = MultiZstdDecoder::new(buffered)?;
+            unpack_tar_reader_dyn(&mut zst, expected_diff_id, dest_dir, options, sync)
         }
     }
 }
 
 /// Unpacks an uncompressed tar stream from `reader` into `dest_dir`, verifying
 /// `expected_diff_id` (if provided) across the ENTIRE uncompressed stream.
+///
+/// Always `sync_data()`s every extracted regular file
+/// ([`crate::LayerDurability::PerFile`] behaviour).
 pub fn unpack_tar_reader<R: Read>(
     mut reader: R,
     expected_diff_id: Option<Digest>,
     dest_dir: &Path,
     options: &UnpackOptions,
 ) -> Result<UnpackStats> {
-    unpack_tar_reader_dyn(&mut reader, expected_diff_id, dest_dir, options)
+    unpack_tar_reader_dyn(
+        &mut reader,
+        expected_diff_id,
+        dest_dir,
+        options,
+        FileSyncPolicy::PerFile,
+    )
 }
 
 fn unpack_tar_reader_dyn(
@@ -671,9 +761,10 @@ fn unpack_tar_reader_dyn(
     expected_diff_id: Option<Digest>,
     dest_dir: &Path,
     options: &UnpackOptions,
+    sync: FileSyncPolicy,
 ) -> Result<UnpackStats> {
     let mut hashing = HashingReader::new(reader, options.max_unpacked_bytes);
-    let stats = match unpack_tar_core(&mut hashing, dest_dir, options) {
+    let stats = match unpack_tar_core(&mut hashing, dest_dir, options, sync) {
         Ok(stats) => stats,
         Err(err) => {
             if let Some(actual) = hashing.limit_exceeded {
@@ -798,6 +889,7 @@ struct TarEntryMeta {
 struct LayerUnpackState {
     caps: UnpackCapabilities,
     strict_priv: bool,
+    file_sync: FileSyncPolicy,
     max_deferred_dirs: usize,
     deferred_dirs: Vec<DeferredDirMeta>,
     /// Exact `'/'`-joined paths of entries extracted in this layer (no prefix copies).
@@ -813,6 +905,7 @@ fn unpack_tar_core(
     reader: &mut dyn Read,
     dest_dir: &Path,
     options: &UnpackOptions,
+    file_sync: FileSyncPolicy,
 ) -> Result<UnpackStats> {
     let root_fd = openat(
         rustix::fs::CWD,
@@ -827,6 +920,7 @@ fn unpack_tar_core(
     let mut state = LayerUnpackState {
         caps,
         strict_priv,
+        file_sync,
         max_deferred_dirs: options.max_deferred_dirs,
         deferred_dirs: Vec::new(),
         extracted_paths: HashSet::new(),
@@ -1012,6 +1106,7 @@ fn extract_tar_entry(
                 copy_buf,
                 state.caps,
                 state.strict_priv,
+                state.file_sync,
                 &mut state.stats,
             )?;
             state.extracted_paths.insert(path_key);
@@ -1351,6 +1446,7 @@ fn extract_regular_file(
     copy_buf: &mut [u8],
     caps: UnpackCapabilities,
     strict_priv: bool,
+    file_sync: FileSyncPolicy,
     stats: &mut UnpackStats,
 ) -> Result<()> {
     remove_existing_child(parent_fd, file_name);
@@ -1379,11 +1475,17 @@ fn extract_regular_file(
     }
     skip_tar_padding(reader, entry.size)?;
 
-    // Crash durability: flush file payload to disk WHILE this writable FD is
-    // still open (BEFORE `fchmod`, which may restrict permissions to `0o000`),
-    // so even mode-000 files are durably synced on unprivileged unpacks!
-    file.sync_data()
-        .map_err(|err| Error::io(format!("fsync file `{}`", entry.path), err))?;
+    // Crash durability (`LayerDurability::PerFile`): flush file payload to
+    // disk WHILE this writable FD is still open (BEFORE `fchmod`, which may
+    // restrict permissions to `0o000`), so even mode-000 files are durably
+    // synced on unprivileged unpacks! In `LayerDurability::SyncFs` mode the
+    // commit's `syncfs` on the staging fd (pinned before this write) flushes
+    // it instead, independent of the file's final mode.
+    if file_sync == FileSyncPolicy::PerFile {
+        file.sync_data()
+            .map_err(|err| Error::io(format!("fsync file `{}`", entry.path), err))?;
+        stats.file_syncs += 1;
+    }
 
     // CRITICAL ORDERING:
     // 1. `user.*` xattrs BEFORE `fchown`/`fchmod` while the file is writable (`0o600`),
@@ -1860,14 +1962,22 @@ fn resolve_dir_confined(
         Mode::empty(),
     )
     .map_err(|errno| Error::errno("dup layer root fd", errno))?;
-    let mut resolved_stack: Vec<String> = Vec::new();
-    let mut pending: Vec<String> = parts.iter().rev().cloned().collect();
+    // Components stay borrowed from `parts` unless a symlink rewrites the walk
+    // (only rewritten segments are owned): no per-entry `String` clone of
+    // every parent component on the common, symlink-free path.
+    let mut resolved_stack: Vec<Cow<'_, str>> = Vec::new();
+    let mut pending: Vec<Cow<'_, str>> = parts
+        .iter()
+        .rev()
+        .map(|p| Cow::Borrowed(p.as_str()))
+        .collect();
     let mut symlink_hops = 0usize;
 
     while let Some(comp) = pending.pop() {
+        let name: &str = &comp;
         match openat(
             &cur_fd,
-            comp.as_str(),
+            name,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         ) {
@@ -1876,12 +1986,12 @@ fn resolve_dir_confined(
                 resolved_stack.push(comp);
             }
             Err(rustix::io::Errno::NOENT) if create_missing => {
-                mkdirat(&cur_fd, comp.as_str(), Mode::from_raw_mode(0o755)).map_err(|errno| {
+                mkdirat(&cur_fd, name, Mode::from_raw_mode(0o755)).map_err(|errno| {
                     Error::errno(format!("mkdirat `{comp}` for `{entry_label}`"), errno)
                 })?;
                 let next_fd = openat(
                     &cur_fd,
-                    comp.as_str(),
+                    name,
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
                 )
@@ -1896,13 +2006,12 @@ fn resolve_dir_confined(
             }
             Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
                 // Check if `comp` is a symlink; resolve strictly confined inside `root_fd`!
-                let link_target =
-                    readlinkat(&cur_fd, comp.as_str(), Vec::new()).map_err(|errno| {
-                        Error::unsafe_tar_entry(
-                            entry_label,
-                            format!("path component `{comp}` is not a directory ({errno})"),
-                        )
-                    })?;
+                let link_target = readlinkat(&cur_fd, name, Vec::new()).map_err(|errno| {
+                    Error::unsafe_tar_entry(
+                        entry_label,
+                        format!("path component `{comp}` is not a directory ({errno})"),
+                    )
+                })?;
                 let target_str = link_target.to_str().map_err(|err| {
                     Error::unsafe_tar_entry(
                         entry_label,
@@ -1939,7 +2048,7 @@ fn resolve_dir_confined(
                             ));
                         }
                     } else {
-                        new_stack.push(seg.to_owned());
+                        new_stack.push(Cow::Owned(seg.to_owned()));
                     }
                 }
 

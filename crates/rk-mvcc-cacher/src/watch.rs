@@ -11,10 +11,13 @@
 //!   [`WatchCursor::rev_has_more`] until the last of them is delivered.
 //! * **Bounded queues, never stalled writers.** The writer pushes one 8-byte
 //!   `Arc<Delta>` per matching watcher. When a queue is full the watcher is marked
-//!   overflowed, its queue is freed and it is deregistered; its next poll returns a
-//!   deterministic `410 Gone` ([`StoreError::Compacted`]) naming the first revision it
-//!   could not receive. Events are never silently dropped and the writer never
-//!   waits on a slow consumer.
+//!   overflowed, its queue is freed and it is deregistered; its next poll closes
+//!   the watcher ([`StoreError::Transient`] with
+//!   [`rk_store_api::WATCH_OVERFLOWED`], upstream `cache_watcher.go:186`) when its
+//!   resume revision is still retained in history, or returns `410 Gone`
+//!   ([`StoreError::Compacted`]) if history has actually compacted past it.
+//!   Events are never silently dropped and the writer never waits on a slow
+//!   consumer.
 //! * **Catch-up from history.** `subscribe(from_rev)` registers for live events
 //!   `> head` atomically with commits, and replays `(from_rev, head]` by pulling
 //!   directly from the shared [`crate::DeltaRing`] (not counted against the queue).
@@ -25,13 +28,16 @@
 //!   included — so nothing is emitted after the watcher overflowed.
 //! * **WatchList.** `watch_list` pins the current snapshot and streams it lazily in
 //!   key order as `ADDED`, then the `initial-events-end` bookmark, then live events.
-//!   At most [`crate::MvccConfig::max_watchlist_cursors`] cursors may hold an
-//!   initial-events snapshot at once, bounding retained historical CoW trees.
+//!   At most [`crate::MvccConfig::max_watchlist_snapshots`] distinct snapshot
+//!   *revisions* may be pinned by cursors streaming initial events at once,
+//!   bounding retained historical CoW trees; cursors opened at an already-pinned
+//!   revision share its `Arc<Snapshot>` and are admitted without a new slot, up
+//!   to [`crate::MvccConfig::max_watchlist_cursors`] cursors in all (F-106).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Bound;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
@@ -44,6 +50,108 @@ use crate::{Core, Snapshot, lock, read};
 const BATCH: usize = 64;
 /// Ring deltas scanned per catch-up step (bounds read-lock hold time).
 const SCAN_BUDGET: usize = 1024;
+
+/// Retryable error of a WatchList cursor whose initial snapshot was released to
+/// keep retained history within [`crate::MvccConfig::retained_history_max_bytes`].
+pub(crate) const WATCHLIST_SNAPSHOT_EVICTED: &str =
+    "WatchList initial snapshot evicted: retained history over budget; retry";
+
+/// One pinned WatchList revision: its cursors and the snapshot they share.
+#[derive(Debug)]
+struct WlPin {
+    /// Cursors streaming this revision's initial events (never `0`).
+    cursors: usize,
+    /// The only strong reference cursors stream from (they hold a `Weak`);
+    /// `None` once revoked (F-106): the tree is freed at once and each cursor
+    /// fails with a retryable `503` on its next poll.
+    snap: Option<Arc<Snapshot>>,
+}
+
+/// WatchList initial-snapshot accounting: cursors per pinned snapshot revision.
+///
+/// Guarded by its own leaf mutex (never held while taking another lock).
+/// Admission happens under the writer lock; release happens from any thread.
+#[derive(Debug, Default)]
+pub(crate) struct WatchlistPins {
+    /// Pinned revision -> its cursors and shared snapshot.
+    revs: BTreeMap<u64, WlPin>,
+    /// Sum of all cursor counts in `revs`.
+    cursors: usize,
+}
+
+impl WatchlistPins {
+    /// Admit one cursor at `snap`'s revision: refused once `max_cursors`
+    /// cursors stream initial events (`0` = unbounded); joining a pinned
+    /// revision then succeeds (sharing its snapshot); pinning a new one fails
+    /// once `max` distinct revisions are pinned. Returns the cursor's handle on
+    /// the shared snapshot.
+    fn try_acquire(
+        &mut self,
+        snap: &Arc<Snapshot>,
+        max: usize,
+        max_cursors: usize,
+    ) -> Result<Weak<Snapshot>, StoreError> {
+        if max_cursors != 0 && self.cursors >= max_cursors {
+            return Err(StoreError::Transient(
+                "too many concurrent WatchList cursors",
+            ));
+        }
+        let weak = if let Some(p) = self.revs.get_mut(&snap.rev) {
+            p.cursors += 1;
+            Arc::downgrade(p.snap.get_or_insert_with(|| Arc::clone(snap)))
+        } else if self.revs.len() >= max {
+            return Err(StoreError::Transient(
+                "too many concurrent WatchList snapshots",
+            ));
+        } else {
+            self.revs.insert(
+                snap.rev,
+                WlPin {
+                    cursors: 1,
+                    snap: Some(Arc::clone(snap)),
+                },
+            );
+            Arc::downgrade(snap)
+        };
+        self.cursors += 1;
+        Ok(weak)
+    }
+
+    /// Give back one cursor's hold on `rev` (unpinning it on the last one).
+    fn release(&mut self, rev: u64) {
+        if let Some(p) = self.revs.get_mut(&rev) {
+            p.cursors -= 1;
+            if p.cursors == 0 {
+                self.revs.remove(&rev);
+            }
+            self.cursors -= 1;
+        }
+    }
+
+    /// Oldest revision whose snapshot is still held.
+    pub(crate) fn oldest_held(&self) -> Option<u64> {
+        self.revs
+            .iter()
+            .find(|(_, p)| p.snap.is_some())
+            .map(|(&rev, _)| rev)
+    }
+
+    /// Release the snapshot pinned at `rev` (F-106). Returns it so the caller
+    /// drops it after releasing this lock.
+    pub(crate) fn revoke(&mut self, rev: u64) -> Option<Arc<Snapshot>> {
+        self.revs.get_mut(&rev).and_then(|p| p.snap.take())
+    }
+
+    /// Cursors currently streaming initial events.
+    pub(crate) fn cursors(&self) -> usize {
+        self.cursors
+    }
+
+    /// Distinct snapshot revisions currently pinned.
+    pub(crate) fn revisions(&self) -> usize {
+        self.revs.len()
+    }
+}
 
 /// Per-watcher options.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -76,6 +184,14 @@ pub(crate) enum Item {
 }
 
 impl Item {
+    /// Charge against the watch-buffer budget while queued (F-106).
+    fn queued_charge(&self) -> usize {
+        match self {
+            Item::Delta(d) => d.queued_charge(),
+            Item::Initial(_) | Item::Bookmark { .. } => 0,
+        }
+    }
+
     fn into_event(self) -> (WatchEvent, Option<u64>) {
         match self {
             Item::Delta(d) => (d.to_event(), Some(d.rev)),
@@ -99,18 +215,80 @@ impl Item {
 #[derive(Debug)]
 struct SlotState {
     queue: VecDeque<Item>,
+    /// Sum of `queue`'s [`Item::queued_charge`]s (also counted in the shared
+    /// watch-buffer meter).
+    bytes: usize,
     cap: usize,
     /// Revision of the first event that did not fit (`410 Gone`).
     overflow: Option<u64>,
+    /// Revision whose leading delta(s) were already popped by the live
+    /// consumer while additional deltas of the same atomic revision remain
+    /// at the front of `queue`. On overflow, only this exposed remainder is
+    /// retained so a client that already observed `open_rev` never skips the
+    /// rest of that revision when resuming at `open_rev` (upstream
+    /// `watch_cache_history.go:177,240`).
+    open_rev: Option<u64>,
     waker: Option<Waker>,
     bookmarks: bool,
     last_bookmark: u64,
+}
+
+impl SlotState {
+    fn push_back(&mut self, item: Item, meter: &AtomicUsize) {
+        let c = item.queued_charge();
+        self.bytes = self.bytes.saturating_add(c);
+        meter.fetch_add(c, Ordering::Relaxed);
+        self.queue.push_back(item);
+    }
+
+    fn pop_front(&mut self, meter: &AtomicUsize) -> Option<Item> {
+        let item = self.queue.pop_front()?;
+        let c = item.queued_charge();
+        self.bytes -= c;
+        meter.fetch_sub(c, Ordering::Relaxed);
+        Some(item)
+    }
+
+    /// Re-derive `bytes` after items left the queue in bulk, giving the
+    /// difference back to the shared meter.
+    fn recount(&mut self, meter: &AtomicUsize) {
+        let kept: usize = self.queue.iter().map(Item::queued_charge).sum();
+        meter.fetch_sub(self.bytes - kept, Ordering::Relaxed);
+        self.bytes = kept;
+    }
+
+    /// Discards all unexposed queued items on overflow while preserving the
+    /// leading remainder of an already-exposed atomic revision (`open_rev`),
+    /// if any, so a slow consumer never observes a half-delivered revision
+    /// before closing.
+    fn discard_unexposed_on_overflow(&mut self, meter: &AtomicUsize) {
+        let Some(open_rev) = self.open_rev else {
+            self.queue = VecDeque::new();
+            self.recount(meter);
+            return;
+        };
+        let keep = self
+            .queue
+            .iter()
+            .take_while(|item| matches!(item, Item::Delta(d) if d.rev == open_rev))
+            .count();
+        if keep == 0 {
+            self.queue = VecDeque::new();
+            self.open_rev = None;
+        } else {
+            self.queue.truncate(keep);
+            self.queue.shrink_to_fit();
+        }
+        self.recount(meter);
+    }
 }
 
 /// Shared per-watcher state (queue + waker), touched by the writer and the cursor.
 #[derive(Debug)]
 pub(crate) struct Slot {
     state: Mutex<SlotState>,
+    /// Store-wide queued watch-event bytes (F-106), shared with [`Registry`].
+    meter: Arc<AtomicUsize>,
     /// Normalized registered prefixes (sorted, none a prefix of another).
     prefixes: Box<[Bytes]>,
     /// Live events with `rev <= skip_through` are not queued (covered by catch-up /
@@ -130,15 +308,23 @@ pub(crate) struct Slot {
 }
 
 impl Slot {
-    fn new(opts: WatchOptions, skip_through: u64, prefixes: Box<[Bytes]>) -> Arc<Self> {
+    fn new(
+        opts: WatchOptions,
+        skip_through: u64,
+        prefixes: Box<[Bytes]>,
+        meter: &Arc<AtomicUsize>,
+    ) -> Arc<Self> {
         Arc::new(Slot {
             prefixes,
             skip_through,
+            meter: Arc::clone(meter),
             state: Mutex::new(SlotState {
                 queue: VecDeque::new(),
+                bytes: 0,
                 // Never clamped: `0` means "no live events may be buffered".
                 cap: opts.queue_capacity,
                 overflow: None,
+                open_rev: None,
                 waker: None,
                 bookmarks: opts.bookmarks,
                 last_bookmark: skip_through,
@@ -180,6 +366,10 @@ impl WatchProbe {
 /// Watcher registry bucketed by exact prefix.
 #[derive(Debug, Default)]
 pub(crate) struct Registry {
+    /// Store-wide queued watch-event bytes (F-106).
+    pub(crate) meter: Arc<AtomicUsize>,
+    /// [`crate::MvccConfig::watch_buffer_max_bytes`] (`0` = unbounded).
+    budget: usize,
     buckets: BTreeMap<Bytes, Vec<(u64, Arc<Slot>)>>,
     /// Distinct registered prefix lengths -> number of buckets with that length.
     lens: BTreeMap<usize, usize>,
@@ -212,8 +402,24 @@ fn key_matches(prefixes: &[Bytes], key: &[u8]) -> bool {
 }
 
 impl Registry {
+    /// An empty registry whose queued live events may together charge at most
+    /// `budget` bytes (`0` = unbounded), metered in `meter`.
+    pub(crate) fn with_budget(budget: usize, meter: Arc<AtomicUsize>) -> Self {
+        Registry {
+            meter,
+            budget,
+            ..Registry::default()
+        }
+    }
+
     pub(crate) fn watchers(&self) -> usize {
         self.watchers
+    }
+
+    /// `true` when queuing `charge` more bytes would exceed the budget: the
+    /// watcher overflows instead (retryable, like a full queue).
+    fn over_budget(&self, charge: usize) -> bool {
+        self.budget != 0 && self.meter.load(Ordering::Relaxed).saturating_add(charge) > self.budget
     }
 
     /// Register `slot` under each of its (normalized) prefixes with one id.
@@ -304,15 +510,19 @@ impl Registry {
                     continue;
                 }
                 slot.last_matched.store(delta.rev, Ordering::Release);
-                if st.queue.len() >= st.cap {
-                    // Deterministic 410: free the queue now, report on next poll.
+                if st.queue.len() >= st.cap || self.over_budget(delta.queued_charge()) {
+                    // Deterministic overflow close: free unexposed queued items
+                    // now (preserving any remainder of an already-exposed atomic
+                    // revision), report on next poll after that revision ends.
+                    // F-106: the store-wide byte budget overflows the watcher the
+                    // same way (retryable), never the writer.
                     st.overflow = Some(delta.rev);
-                    st.queue = VecDeque::new();
+                    st.discard_unexposed_on_overflow(&self.meter);
                     slot.overflowed.store(true, Ordering::Release);
                     overflowed += 1;
                     self.evict.push((*id, slot.clone()));
                 } else {
-                    st.queue.push_back(Item::Delta(delta.clone()));
+                    st.push_back(Item::Delta(delta.clone()), &self.meter);
                 }
                 if let Some(w) = st.waker.take() {
                     wakers.push(w);
@@ -379,16 +589,20 @@ impl Registry {
                 continue;
             }
             slot.last_matched.store(rev, Ordering::Release);
-            if st.queue.len().saturating_add(group.len()) > st.cap {
+            let charge = group
+                .iter()
+                .filter_map(|&(_, i)| deltas.get(i))
+                .fold(0usize, |acc, d| acc.saturating_add(d.queued_charge()));
+            if st.queue.len().saturating_add(group.len()) > st.cap || self.over_budget(charge) {
                 st.overflow = Some(rev);
-                st.queue = VecDeque::new();
+                st.discard_unexposed_on_overflow(&self.meter);
                 slot.overflowed.store(true, Ordering::Release);
                 overflowed += 1;
                 self.evict.push((id, slot.clone()));
             } else {
                 for &(_, delta_idx) in group {
                     if let Some(delta) = deltas.get(delta_idx) {
-                        st.queue.push_back(Item::Delta(delta.clone()));
+                        st.push_back(Item::Delta(delta.clone()), &self.meter);
                     }
                 }
             }
@@ -441,7 +655,7 @@ impl Registry {
                     continue;
                 }
                 st.last_bookmark = rev;
-                st.queue.push_back(Item::Bookmark { rev, end: false });
+                st.push_back(Item::Bookmark { rev, end: false }, &self.meter);
                 sent += 1;
                 if let Some(w) = st.waker.take() {
                     wakers.push(w);
@@ -456,7 +670,8 @@ impl Registry {
 enum Phase {
     /// WatchList: stream the pinned snapshot in key order.
     Initial {
-        snap: Arc<Snapshot>,
+        /// The pinned snapshot, owned by [`WatchlistPins`] (F-106: revocable).
+        snap: Weak<Snapshot>,
         /// Index of the prefix being streamed.
         idx: usize,
         after: Option<Bytes>,
@@ -484,11 +699,13 @@ pub struct MvccWatch {
     buf: VecDeque<Item>,
     /// [`REGISTERED`] | [`WATCHLIST`] | [`MORE_IN_REV`].
     flags: u8,
+    /// Snapshot revision pinned while [`WATCHLIST`] is set.
+    wl_rev: u64,
 }
 
 /// The cursor is registered with the hub.
 const REGISTERED: u8 = 1;
-/// The cursor holds one of the `max_watchlist_cursors` initial-snapshot slots.
+/// The cursor holds a WatchList pin on revision `wl_rev` (see [`WatchlistPins`]).
 const WATCHLIST: u8 = 1 << 1;
 /// The last delivered event is followed by more events of its revision.
 const MORE_IN_REV: u8 = 1 << 2;
@@ -507,7 +724,12 @@ impl MvccWatch {
             let ring = read(&core.ring);
             ring.check(from)?;
         }
-        let slot = Slot::new(opts, from.max(head), normalize_prefixes(prefixes));
+        let slot = Slot::new(
+            opts,
+            from.max(head),
+            normalize_prefixes(prefixes),
+            &core.watch_bytes,
+        );
         let id = lock(&core.hub).register(&slot);
         let phase = if from < head {
             Phase::CatchUp {
@@ -525,6 +747,7 @@ impl MvccWatch {
             phase,
             buf: VecDeque::new(),
             flags: REGISTERED,
+            wl_rev: 0,
         })
     }
 
@@ -532,19 +755,17 @@ impl MvccWatch {
     /// WatchList slot accounting relies on it).
     pub(crate) fn watch_list_locked(
         core: &Arc<Core>,
-        snap: Arc<Snapshot>,
+        snap: &Arc<Snapshot>,
         prefixes: &[&[u8]],
         opts: WatchOptions,
     ) -> Result<Self, StoreError> {
-        let active = core.watchlists.load(Ordering::Acquire);
-        if active >= core.cfg.max_watchlist_cursors {
-            return Err(StoreError::Transient(
-                "too many concurrent WatchList snapshots",
-            ));
-        }
-        core.watchlists.fetch_add(1, Ordering::AcqRel);
         let rev = snap.rev;
-        let slot = Slot::new(opts, rev, normalize_prefixes(prefixes));
+        let snap = lock(&core.watchlists).try_acquire(
+            snap,
+            core.cfg.max_watchlist_snapshots,
+            core.cfg.max_watchlist_cursors,
+        )?;
+        let slot = Slot::new(opts, rev, normalize_prefixes(prefixes), &core.watch_bytes);
         let id = lock(&core.hub).register(&slot);
         Ok(MvccWatch {
             core: core.clone(),
@@ -558,6 +779,7 @@ impl MvccWatch {
             },
             buf: VecDeque::new(),
             flags: REGISTERED | WATCHLIST,
+            wl_rev: rev,
         })
     }
 
@@ -605,7 +827,7 @@ impl MvccWatch {
     fn release_watchlist(&mut self) {
         if self.flags & WATCHLIST != 0 {
             self.flags &= !WATCHLIST;
-            self.core.watchlists.fetch_sub(1, Ordering::AcqRel);
+            lock(&self.core.watchlists).release(self.wl_rev);
         }
     }
 
@@ -626,26 +848,43 @@ impl MvccWatch {
         true
     }
 
-    /// Enter the sticky `410 Gone` state if the writer overflowed this watcher.
-    /// Returns `true` when the cursor is (now) failed because of overflow.
+    /// Enter the sticky terminal state if the writer overflowed this watcher.
+    ///
+    /// Upstream (`cache_watcher.go:186-216`) closes a slow watcher rather than
+    /// emitting a stale-history `410` when its resume revision is still
+    /// retained in history: closing lets the client resume without relisting.
+    /// Only when the history ring has actually evicted `self.pos` does this
+    /// report [`StoreError::Compacted`].
     fn check_overflow(&mut self) -> bool {
         if matches!(self.phase, Phase::Failed(_)) || !self.slot.overflowed.load(Ordering::Acquire) {
             return false;
         }
-        let first_lost = lock(&self.slot.state)
-            .overflow
-            .unwrap_or(self.pos.saturating_add(1));
-        self.fail(StoreError::Compacted {
-            requested: Revision(self.pos),
-            compacted: Revision(first_lost),
-        });
+        let floor = read(&self.core.ring).floor();
+        if self.pos < floor {
+            self.fail(StoreError::Compacted {
+                requested: Revision(self.pos),
+                compacted: Revision(floor),
+            });
+        } else {
+            self.fail(StoreError::Transient(rk_store_api::WATCH_OVERFLOWED));
+        }
         true
     }
 
     /// Stream up to [`BATCH`] snapshot entries, prefix by prefix (normalized
     /// prefixes cover disjoint ascending key ranges, so this is key order).
     fn fill_initial(&mut self) {
-        let Phase::Initial { snap, idx, after } = &mut self.phase else {
+        let held = match &self.phase {
+            Phase::Initial { snap, .. } => snap.upgrade(),
+            _ => return,
+        };
+        let Some(snap) = held else {
+            // F-106: the store released this snapshot (retained history over
+            // budget); the client re-lists.
+            self.fail(StoreError::Transient(WATCHLIST_SNAPSHOT_EVICTED));
+            return;
+        };
+        let Phase::Initial { idx, after, .. } = &mut self.phase else {
             return;
         };
         while let Some(prefix) = self.slot.prefixes.get(*idx) {
@@ -675,8 +914,9 @@ impl MvccWatch {
             *after = None;
         }
         let rev = snap.rev;
+        drop(snap);
         self.buf.push_back(Item::Bookmark { rev, end: true });
-        // Drops the pinned snapshot: give the WatchList slot back.
+        // Give the WatchList pin (and its snapshot) back.
         self.phase = Phase::Live;
         self.release_watchlist();
     }
@@ -730,19 +970,38 @@ impl MvccWatch {
         // empty afterwards, every event `<= head` for this prefix was delivered.
         let head = self.core.rev.load(Ordering::Acquire);
         let mut st = lock(&self.slot.state);
-        // An overflow frees the queue, so an empty queue does *not* prove delivery:
-        // events that were queued (then dropped) are undelivered. Never advance
-        // `pos` past them — resuming from `position()` must replay them. A close
-        // (set under this lock by `Registry::close_all`) is terminal the same way: the
-        // caller fails with `503` at the last *delivered* revision.
-        if st.overflow.is_some() || self.slot.closed.load(Ordering::Acquire) {
+        if self.slot.closed.load(Ordering::Acquire) {
             return None;
         }
-        if let Some(item) = st.queue.pop_front() {
+        // An overflow frees unexposed queued items, so an empty queue does *not*
+        // prove delivery: never advance `pos` from `head`. If an atomic revision
+        // was already partially delivered (`MORE_IN_REV`), drain its preserved
+        // remainder first so the consumer never skips part of that revision on
+        // reconnect (upstream `watch_cache_history.go:177,240`).
+        if st.overflow.is_some() {
+            if self.flags & MORE_IN_REV != 0 {
+                if let Some(item) = st.pop_front(&self.slot.meter) {
+                    let more_same_rev = matches!(
+                        (&item, st.queue.front()),
+                        (Item::Delta(a), Some(Item::Delta(b))) if a.rev == b.rev
+                    );
+                    if !more_same_rev {
+                        st.open_rev = None;
+                    }
+                    return Some((item, !more_same_rev));
+                }
+            }
+            return None;
+        }
+        if let Some(item) = st.pop_front(&self.slot.meter) {
             let more_same_rev = matches!(
                 (&item, st.queue.front()),
                 (Item::Delta(a), Some(Item::Delta(b))) if a.rev == b.rev
             );
+            st.open_rev = match &item {
+                Item::Delta(a) if more_same_rev => Some(a.rev),
+                _ => None,
+            };
             return Some((item, !more_same_rev));
         }
         let replaced = match &st.waker {
@@ -805,10 +1064,14 @@ impl WatchCursor for MvccWatch {
 
     fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
         loop {
-            // Close and overflow are terminal and checked before *any* delivery
-            // (buffered catch-up deltas and WatchList initial events included).
+            // Close is terminal; overflow is deferred only while the remainder
+            // of an already-exposed atomic revision (`MORE_IN_REV`) is still
+            // being delivered so a client never resumes past undelivered events
+            // of that revision (upstream `watch_cache_history.go:177,240`).
             self.check_closed();
-            self.check_overflow();
+            if self.flags & MORE_IN_REV == 0 {
+                self.check_overflow();
+            }
             if let Some(item) = self.buf.pop_front() {
                 let more_same_rev = matches!(
                     (&item, self.buf.front()),
@@ -842,5 +1105,14 @@ impl Drop for MvccWatch {
     fn drop(&mut self) {
         self.deregister();
         self.release_watchlist();
+        // Free undelivered live events (and their watch-buffer charge) now, not
+        // when the last `WatchProbe` lets go of the slot.
+        let queued = {
+            let mut st = lock(&self.slot.state);
+            let q = core::mem::take(&mut st.queue);
+            st.recount(&self.slot.meter);
+            q
+        };
+        drop(queued);
     }
 }

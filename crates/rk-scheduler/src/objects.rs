@@ -13,6 +13,11 @@ use rk_api_core::core_v1::{ReplicationController, Service};
 use rk_api_core::{Binding, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
 use rk_api_meta::schema::Message;
+use rk_api_policy::PodDisruptionBudget;
+use rk_api_resource::{
+    DeviceClass, DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, ResourceSlice,
+};
+use rk_api_scheduling::PriorityClass;
 use rk_api_storage::{CSIDriver, CSINode, CSIStorageCapacity, StorageClass, VolumeAttachment};
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
@@ -244,4 +249,74 @@ typed_object!(
     "volumeattachments",
     "VolumeAttachment",
     false
+);
+typed_object!(
+    /// `policy/v1` `PodDisruptionBudget` (`poddisruptionbudgets`): PDB-aware
+    /// preemption victim selection (`DefaultPreemption`).
+    PdbObject(PodDisruptionBudget),
+    "policy",
+    "v1",
+    "poddisruptionbudgets",
+    "PodDisruptionBudget",
+    true
+);
+typed_object!(
+    /// `scheduling.k8s.io/v1` `PriorityClass` (`priorityclasses`): priority
+    /// value and `preemptionPolicy` resolution.
+    PriorityClassObject(PriorityClass),
+    "scheduling.k8s.io",
+    "v1",
+    "priorityclasses",
+    "PriorityClass",
+    false
+);
+typed_object!(
+    /// `resource.k8s.io/v1` `DeviceClass` (`deviceclasses`): DRA device class
+    /// CEL selectors.
+    DeviceClassObject(DeviceClass),
+    "resource.k8s.io",
+    "v1",
+    "deviceclasses",
+    "DeviceClass",
+    false
+);
+typed_object!(
+    /// `resource.k8s.io/v1` `DeviceTaintRule` (`devicetaintrules`, KEP-5055):
+    /// taints applied to the selected published devices.
+    DeviceTaintRuleObject(DeviceTaintRule),
+    "resource.k8s.io",
+    "v1",
+    "devicetaintrules",
+    "DeviceTaintRule",
+    false
+);
+typed_object!(
+    /// `resource.k8s.io/v1` `ResourceSlice` (`resourceslices`): DRA device
+    /// pools and node visibility.
+    ResourceSliceObject(ResourceSlice),
+    "resource.k8s.io",
+    "v1",
+    "resourceslices",
+    "ResourceSlice",
+    false
+);
+typed_object!(
+    /// `resource.k8s.io/v1` `ResourceClaim` (`resourceclaims`): DRA claim
+    /// specs, `status.allocation` and `status.reservedFor`.
+    ResourceClaimObject(ResourceClaim),
+    "resource.k8s.io",
+    "v1",
+    "resourceclaims",
+    "ResourceClaim",
+    true
+);
+typed_object!(
+    /// `resource.k8s.io/v1` `ResourceClaimTemplate` (`resourceclaimtemplates`):
+    /// DRA pod-owned claim template definitions.
+    ResourceClaimTemplateObject(ResourceClaimTemplate),
+    "resource.k8s.io",
+    "v1",
+    "resourceclaimtemplates",
+    "ResourceClaimTemplate",
+    true
 );

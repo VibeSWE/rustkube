@@ -8,19 +8,21 @@
 //! idempotent cluster bootstrap, `rk-scheduler`, and `rk-kubelet` inside one
 //! process over the authenticated `RkClient` `AuditingLoopback` transport.
 //!
-//! Container logs (`kubectl logs [-f]`, `pods/log`) are served the upstream
-//! way: the HTTPS API authorizes the request and relays it to the node's
-//! kubelet HTTPS endpoint (`rk-kubelet-streaming`, started with the kubelet),
-//! which follows the runtime's CRI log files. `pods/log` is the only connect
-//! subresource served and listed in discovery (`kubelet_api` module docs).
+//! The upgrade-aware connect subresources — `kubectl logs`, `exec`,
+//! `attach`, `port-forward` and `pods|services|nodes/proxy` — are served the
+//! upstream way: the HTTPS API authorizes the exact subresource verb and
+//! relays to the node's kubelet HTTPS endpoint (`rk-kubelet-streaming`,
+//! started with the kubelet, serving certificate verified against the
+//! cluster CA) or the proxied backend (`node_proxy` module docs).
 //!
 //! Every `Loopback` write — from bootstrap (`system:rk-bootstrap`), RBAC syncer
-//! (`system:rk-rbac-syncer`), controllers (`system:controller:node-controller`,
-//! `system:controller:serviceaccount-controller`), scheduler
+//! (`system:rk-rbac-syncer`), controllers (upstream's `kube-system`
+//! ServiceAccounts `node-controller`, `service-account-controller`, ...), scheduler
 //! (`system:kube-scheduler`), and kubelet (`system:node:<node-name>`) — passes
 //! through the full apiserver authz, admission, validation, and audit pipeline
 //! with zero `system:masters` bypass.
 
+#![recursion_limit = "256"]
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
@@ -34,40 +36,85 @@
 )]
 
 mod addons;
+pub mod admission_sync;
 pub mod audit;
 pub mod authz;
 pub mod bootstrap;
 pub mod cli;
 pub mod config;
+pub mod config_file;
 pub mod controllers;
+mod coredns;
+#[cfg(feature = "cri")]
+pub mod cri;
 pub mod csi;
+pub mod csi_node_sync;
+pub mod csi_provisioner;
+pub mod default_cni;
+pub mod diagnose;
+pub mod entry;
 pub mod error;
+pub mod ha_server;
+pub mod ha_voter;
+pub mod history;
 mod https;
-mod kubelet_api;
+mod lease_fence;
+pub mod log;
 #[cfg(unix)]
 pub mod managed_rt;
+pub mod mvcc_stats;
+pub mod node_config;
 pub mod node_graph;
+pub mod node_ipam;
+pub mod node_metrics;
+pub mod node_network;
+mod node_proxy;
 pub mod node_role;
+mod node_stream;
 pub mod pki;
-#[cfg(target_os = "linux")]
-mod proxy_owner;
+pub mod pod_masq;
+#[cfg(unix)]
+pub mod proxy_owner;
 pub mod rbac_migration;
+pub mod redact;
+pub mod reseal;
+mod restore_gate;
+pub mod rlimit;
 pub mod server;
 pub mod storage_protection;
+pub mod store;
+pub mod store_repair;
+pub mod volume_controllers;
 
+#[cfg(target_os = "linux")]
+pub use addons::{describe_socket_lb_wiring, proxy_controller_config};
 pub use audit::{
-    AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer, AuditingLoopback,
+    AuditAccessReview, AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer,
+    AuditingLoopback,
 };
+#[cfg(feature = "cri")]
+pub use config::DEFAULT_CRI_STAGING_ROOT;
 pub use config::{
     APISERVER_SERVICE_RANGE, AgentJoin, CniSettings, DEFAULT_BIND_ADDR, DEFAULT_CNI_BIN_DIR,
-    DEFAULT_CNI_CONF_DIR, DEFAULT_DATA_DIR, DEFAULT_KUBELET_CERT_TTL, DEFAULT_METRICS_BIND_ADDR,
+    DEFAULT_CNI_CONF_DIR, DEFAULT_COMPACTION_INTERVAL, DEFAULT_COMPACTION_RETENTION,
+    DEFAULT_DATA_DIR, DEFAULT_EVENT_TTL, DEFAULT_HA_LEASE_DURATION, DEFAULT_HA_RENEW_DEADLINE,
+    DEFAULT_HA_RETRY_PERIOD, DEFAULT_KUBELET_CERT_TTL, DEFAULT_METRICS_BIND_ADDR,
     DEFAULT_NODE_NAME, DEFAULT_POD_CIDR, DEFAULT_RT_CGROUP_PARENT, DEFAULT_RUNTIME_SOCKET,
-    DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, Ipv4Cidr, ManagedRuntime, RuntimeMode,
-    ServerConfig, StorageMode, WalSync, WalTuning,
+    DEFAULT_SERVICE_CIDR, DEFAULT_STARTUP_TIMEOUT, HaClusterConfig, Ipv4Cidr, MAX_EVENT_TTL,
+    ManagedRuntime, RuntimeMode, ServerConfig, StorageMode, WalSync, WalTuning,
 };
-pub use error::{ErrorKind, ServerError};
+pub use error::{ErrorCode, ErrorKind, ServerError};
+pub use ha_server::{CONTROLLER_MANAGER_LEASE_NAME, SCHEDULER_LEASE_NAME};
+pub use ha_voter::{HaVoter, HaVoterConfig};
+pub use node_proxy::{NodeKubeletSources, node_kubelet_server};
+pub use node_stream::NodeRuntime;
 pub use pki::ClusterPki;
+pub use rk_apiserver::{CompactionConfig, CompactionStats};
+#[cfg(feature = "cri")]
+pub use server::CriKubeletEnv;
 pub use server::{
-    FakeKubeletEnv, FakeKubeletHandles, RtKubeletEnv, ServerHandle, SingleNodeLoopback,
-    SingleNodeServer, build_rt_volume_manager,
+    ControlPlaneLoopback, ControlPlaneServer, FakeKubeletEnv, FakeKubeletHandles, RtKubeletEnv,
+    ServerHandle, SingleNodeLoopback, SingleNodeServer, build_rt_volume_manager,
 };
+pub use store::{ControlPlaneStore, HaStoreHandle, KmsConfig, ServerStore};
+pub use store_repair::{DeleteKeyOutcome, StoreDeleteKeyConfig};

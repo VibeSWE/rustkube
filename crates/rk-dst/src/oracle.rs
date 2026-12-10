@@ -1302,7 +1302,7 @@ impl SelectorWatchFilter {
     pub fn apply(&self, ev: &WatchEvent) -> Option<FilteredEvent> {
         let (prev, cur) = match ev {
             WatchEvent::Added { entry } => (None, Some(entry)),
-            WatchEvent::Modified { entry, prev } => (Some(prev), Some(entry)),
+            WatchEvent::Modified { entry, prev } => (Some(&**prev), Some(entry)),
             WatchEvent::Deleted { prev, .. } => (Some(prev), None),
             WatchEvent::Bookmark { rev, .. } => {
                 return Some(FilteredEvent {

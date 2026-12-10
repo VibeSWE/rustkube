@@ -4,8 +4,8 @@
 //! There is no unauthenticated `:10255` read-only listener: every connection runs over
 //! TLS and every HTTP request passes [`KubeletAuthenticator`] (`401` on failure or
 //! anonymous identity) and [`KubeletAuthorizer`] (`403` on denial) before dispatching
-//! to `/containerLogs`, `/exec`, `/attach`, `/portForward`, `/metrics/resource`, or
-//! `/healthz`.
+//! to `/containerLogs`, `/exec`, `/attach`, `/portForward`, `/metrics/resource`,
+//! `/stats/summary`, or `/healthz`.
 
 use core::convert::Infallible;
 use std::collections::BTreeMap;
@@ -30,10 +30,12 @@ use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 
 use crate::auth::{
-    Credentials, KubeletAuthenticator, KubeletAuthorizer, authorize_route,
+    Credentials, KubeletAuthenticator, KubeletAuthorizer, authorize_route_async,
     is_unauthenticated_identity,
 };
-use crate::backend::{ContainerRef, PodRef, StreamingBackend};
+use crate::backend::{
+    BoxFuture, ContainerRef, PodRef, PreparedExec, ProcessIo, StreamRequest, StreamingBackend,
+};
 use crate::body::{self, ResBody};
 use crate::error::BackendError;
 use crate::exec;
@@ -41,6 +43,13 @@ use crate::logs::{self, DEFAULT_FOLLOW_POLL, DEFAULT_MAX_TAIL_BYTES, LogOptions}
 use crate::portforward::{self, BackendDialer, NetnsDialer};
 use crate::route::{self, Query, Route};
 use crate::stats::{self, ResourceStatsSource, StaticStatsSource};
+use crate::summary::{self, CollectCtx, Summary, SummaryError, SummaryOptions, SummarySource};
+
+/// Most `/stats/summary` collections running at once (each runs on a blocking
+/// thread; a request beyond this waits up to [`STATS_SUMMARY_TIMEOUT`]).
+pub const MAX_CONCURRENT_STATS_SUMMARY: usize = 4;
+/// Longest a `/stats/summary` request waits for its collection (`503` after).
+pub const STATS_SUMMARY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// TLS certificate, private key, and optional client CA bundle for the `:10250` server.
 #[derive(Debug)]
@@ -91,6 +100,96 @@ impl TlsMaterial {
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(cfg)
     }
+}
+
+/// A serving certificate + key that can be replaced while the server runs
+/// (kubelet serving-certificate rotation, see
+/// [`KubeletServer::with_serving_cert`]): every NEW TLS handshake presents
+/// the current pair; established connections and upgraded streams keep
+/// theirs. A pair whose key does not match its leaf is refused, so a bad
+/// rotation never replaces a working certificate.
+pub struct ReloadableServingCert {
+    current: std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>,
+}
+
+impl core::fmt::Debug for ReloadableServingCert {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ReloadableServingCert")
+            .field("key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReloadableServingCert {
+    /// Starts with `cert_chain` (leaf first) and its private `key`.
+    ///
+    /// # Errors
+    /// An empty chain, an unsupported key, or a key that does not match the leaf.
+    pub fn new(
+        cert_chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<Self, BackendError> {
+        Ok(Self {
+            current: std::sync::RwLock::new(certified_key(cert_chain, key)?),
+        })
+    }
+
+    /// Atomically replaces the pair presented by new handshakes.
+    ///
+    /// # Errors
+    /// See [`Self::new`]; the current pair is then kept.
+    pub fn replace(
+        &self,
+        cert_chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<(), BackendError> {
+        let next = certified_key(cert_chain, key)?;
+        *self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        Ok(())
+    }
+
+    /// The leaf certificate new handshakes present.
+    #[must_use]
+    pub fn current_leaf(&self) -> Option<CertificateDer<'static>> {
+        self.current().cert.first().cloned()
+    }
+
+    fn current(&self) -> Arc<rustls::sign::CertifiedKey> {
+        Arc::clone(
+            &self
+                .current
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+impl rustls::server::ResolvesServerCert for ReloadableServingCert {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.current())
+    }
+}
+
+fn certified_key(
+    cert_chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<Arc<rustls::sign::CertifiedKey>, BackendError> {
+    if cert_chain.is_empty() {
+        return Err(BackendError::bad_request(
+            "tls: empty serving certificate chain",
+        ));
+    }
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    rustls::sign::CertifiedKey::from_der(cert_chain, key, &provider)
+        .map(Arc::new)
+        .map_err(|e| BackendError::bad_request(format!("tls: serving certificate: {e}")))
 }
 
 /// Resource and concurrency caps enforced by [`KubeletServer`].
@@ -254,6 +353,8 @@ struct SharedState {
     backend: Arc<dyn StreamingBackend>,
     dialer: Arc<dyn NetnsDialer>,
     stats: Arc<dyn ResourceStatsSource>,
+    summary: Option<Arc<dyn SummarySource>>,
+    summary_permits: Arc<Semaphore>,
     limits: ServerLimits,
     websockets_enabled: bool,
     upgrade_observer: Option<UpgradeObserver>,
@@ -271,6 +372,7 @@ pub struct KubeletServer {
     backend: Arc<dyn StreamingBackend>,
     dialer: Option<Arc<dyn NetnsDialer>>,
     stats: Arc<dyn ResourceStatsSource>,
+    summary: Option<Arc<dyn SummarySource>>,
     limits: ServerLimits,
     websockets_enabled: bool,
     upgrade_observer: Option<UpgradeObserver>,
@@ -306,6 +408,7 @@ impl KubeletServer {
             backend,
             dialer: None,
             stats: Arc::new(StaticStatsSource::default()),
+            summary: None,
             limits: ServerLimits::default(),
             websockets_enabled: true,
             upgrade_observer: None,
@@ -324,6 +427,26 @@ impl KubeletServer {
     #[must_use]
     pub fn with_stats(mut self, stats: Arc<dyn ResourceStatsSource>) -> Self {
         self.stats = stats;
+        self
+    }
+
+    /// Supply the [`SummarySource`] backing `/stats/summary`. Without one,
+    /// `/stats/summary` is derived from the [`ResourceStatsSource`] snapshot
+    /// ([`Summary::from_snapshot`]: counters and working sets only).
+    #[must_use]
+    pub fn with_summary(mut self, summary: Arc<dyn SummarySource>) -> Self {
+        self.summary = Some(summary);
+        self
+    }
+
+    /// Serve the (rotatable) `cert` instead of the [`TlsMaterial`] pair given
+    /// to [`Self::new`] (whose client CA verification is kept): every new
+    /// handshake presents [`ReloadableServingCert`]'s current pair.
+    #[must_use]
+    pub fn with_serving_cert(mut self, cert: Arc<ReloadableServingCert>) -> Self {
+        let mut cfg = (*self.tls).clone();
+        cfg.cert_resolver = cert;
+        self.tls = Arc::new(cfg);
         self
     }
 
@@ -377,6 +500,8 @@ impl KubeletServer {
             backend: self.backend,
             dialer,
             stats: self.stats,
+            summary: self.summary,
+            summary_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_STATS_SUMMARY)),
             limits: self.limits,
             websockets_enabled: self.websockets_enabled,
             upgrade_observer: self.upgrade_observer,
@@ -549,13 +674,15 @@ async fn handle_request(
     }
 
     // 4. Kubelet `nodes/<subresource>` authorization (`403 Forbidden`).
-    if !authorize_route(
+    if !authorize_route_async(
         &*state.authz,
         &identity,
         &route,
         req.method(),
         &state.node_name,
-    ) {
+    )
+    .await
+    {
         return body::forbidden("not authorized for kubelet endpoint");
     }
 
@@ -584,6 +711,26 @@ async fn handle_request(
     match route {
         Route::Healthz => body::text(StatusCode::OK, "ok"),
         Route::MetricsResource => handle_metrics_resource(state).await,
+        Route::StatsSummary => {
+            // ONE request deadline, fixed before anything else: the form body
+            // read, the permit wait and the collection all share it.
+            let deadline = tokio::time::Instant::now() + STATS_SUMMARY_TIMEOUT;
+            // Upstream `Request.ParseForm()`: a form-encoded `POST` body is
+            // merged with the query string.
+            let form = if req.method() == http::Method::POST && is_form_urlencoded(req.headers()) {
+                match Box::pin(read_form_body(req.into_body(), deadline)).await {
+                    Ok(form) => Some(form),
+                    Err(FormError::TimedOut) => return stats_summary_timed_out(),
+                    Err(FormError::Invalid(reason)) => {
+                        return body::text(StatusCode::BAD_REQUEST, reason);
+                    }
+                }
+            } else {
+                None
+            };
+            let opts = SummaryOptions::from_query_and_form(&query, form.as_ref());
+            handle_stats_summary(state, opts, deadline).await
+        }
         Route::ContainerLogs(mut target) => {
             if let Some(val) = req.headers().get("x-rustkube-pod-uid") {
                 let Ok(uid) = val.to_str() else {
@@ -642,8 +789,118 @@ async fn handle_metrics_resource(state: Arc<SharedState>) -> Response<ResBody> {
     }
 }
 
+/// Largest form-encoded `POST /stats/summary` body read.
+pub const MAX_STATS_SUMMARY_FORM_BYTES: usize = route::MAX_QUERY_LEN;
+
+/// `Content-Type: application/x-www-form-urlencoded` (parameters ignored).
+fn is_form_urlencoded(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| {
+            m.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        })
+}
+
+/// Why a form-encoded `POST /stats/summary` body was not read.
+enum FormError {
+    /// The request deadline passed (`503`, like the collection).
+    TimedOut,
+    /// Unreadable, oversized or malformed (`400`).
+    Invalid(&'static str),
+}
+
+/// A form-encoded request body, at most [`MAX_STATS_SUMMARY_FORM_BYTES`] and
+/// read before the request's `deadline`, parsed like a query string.
+async fn read_form_body(
+    req_body: Incoming,
+    deadline: tokio::time::Instant,
+) -> Result<Query, FormError> {
+    use http_body::Body as _;
+    let read = async {
+        let mut req_body = core::pin::pin!(req_body);
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(frame) = core::future::poll_fn(|cx| req_body.as_mut().poll_frame(cx)).await {
+            let frame = frame.map_err(|_e| "unreadable request body\n")?;
+            if let Ok(data) = frame.into_data() {
+                if buf.len().saturating_add(data.len()) > MAX_STATS_SUMMARY_FORM_BYTES {
+                    return Err("request body too large\n");
+                }
+                buf.extend_from_slice(&data);
+            }
+        }
+        Ok::<Vec<u8>, &'static str>(buf)
+    };
+    let buf = tokio::time::timeout_at(deadline, read)
+        .await
+        .map_err(|_elapsed| FormError::TimedOut)?
+        .map_err(FormError::Invalid)?;
+    let text = core::str::from_utf8(&buf)
+        .map_err(|_e| FormError::Invalid("request body is not UTF-8\n"))?;
+    Query::parse(text).map_err(|_e| FormError::Invalid("malformed form body\n"))
+}
+
+fn stats_summary_timed_out() -> Response<ResBody> {
+    body::text(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "stats summary collection timed out\n",
+    )
+}
+
+/// `/stats/summary`: one collection on a blocking thread, at most
+/// [`MAX_CONCURRENT_STATS_SUMMARY`] at once. The ONE request `deadline`
+/// ([`STATS_SUMMARY_TIMEOUT`] after the request was routed, already spent on
+/// any form body) bounds the permit wait, travels into the collection
+/// ([`CollectCtx`]: checked between pods, containers and inside walks, so a
+/// timed-out collection stops and releases its permit instead of running on)
+/// and bounds the answer: `503` past it, `500` when the body would exceed
+/// [`summary::MAX_SUMMARY_BYTES`].
+async fn handle_stats_summary(
+    state: Arc<SharedState>,
+    opts: SummaryOptions,
+    deadline: tokio::time::Instant,
+) -> Response<ResBody> {
+    let unavailable = stats_summary_timed_out;
+    let Ok(Ok(permit)) =
+        tokio::time::timeout_at(deadline, Arc::clone(&state.summary_permits).acquire_owned()).await
+    else {
+        return unavailable();
+    };
+    let ctx_deadline = deadline.into_std();
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let ctx = CollectCtx::new(opts, ctx_deadline);
+        let s = match &state.summary {
+            Some(src) => src.summary(&state.node_name, &ctx)?,
+            None => Summary::from_snapshot(
+                &state.node_name,
+                &state.stats.snapshot(),
+                summary::unix_now(),
+            ),
+        };
+        ctx.check()?;
+        let mut out = String::new();
+        summary::encode_summary(&s, opts, &mut out)?;
+        Ok::<String, SummaryError>(out)
+    });
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(Ok(json))) => body::bytes_with_type(StatusCode::OK, "application/json", json),
+        Ok(Ok(Err(SummaryError::DeadlineExceeded))) | Err(_) => unavailable(),
+        Ok(Ok(Err(e @ SummaryError::TooLarge))) => body::text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("{e} ({} bytes)\n", summary::MAX_SUMMARY_BYTES),
+        ),
+        Ok(Err(e)) => body::text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("stats summary task failed: {e}\n"),
+        ),
+    }
+}
+
 async fn handle_container_logs(
-    target: ContainerRef,
+    mut target: ContainerRef,
     query: &Query,
     state: Arc<SharedState>,
     permit: Option<OwnedSemaphorePermit>,
@@ -652,6 +909,22 @@ async fn handle_container_logs(
         Ok(o) => o,
         Err(err) => return body::from_route_error(&err),
     };
+    match crate::route::log_pod_uid(query) {
+        Ok(Some(uid)) => {
+            if let Some(ref existing) = target.pod.uid {
+                if existing != &uid {
+                    return body::text(
+                        StatusCode::BAD_REQUEST,
+                        "conflicting pod UID in podUID query parameter\n",
+                    );
+                }
+            } else {
+                target.pod.uid = Some(uid);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => return body::from_route_error(&err),
+    }
     let tasks = Arc::clone(&state.tasks);
     match logs::prepare_log_stream(
         Arc::clone(&state.backend),
@@ -691,6 +964,34 @@ fn observe_upgrade(
             protocol: protocol.to_owned(),
             status: status.as_u16(),
         });
+    }
+}
+
+async fn open_proc_source(
+    backend: &Arc<dyn StreamingBackend>,
+    target: ContainerRef,
+    stream_req: &StreamRequest,
+    is_exec: bool,
+) -> Result<exec::ProcSource, crate::error::BackendError> {
+    if is_exec && stream_req.tty && backend.defers_tty_exec() {
+        let prepared = backend.check_exec(&target, stream_req).await?;
+        return Ok(deferred_tty_exec(
+            Arc::clone(backend),
+            target,
+            stream_req.clone(),
+            prepared,
+        ));
+    }
+    if is_exec {
+        backend
+            .exec(&target, stream_req)
+            .await
+            .map(exec::ProcSource::Ready)
+    } else {
+        backend
+            .attach(&target, stream_req)
+            .await
+            .map(exec::ProcSource::Ready)
     }
 }
 
@@ -759,13 +1060,11 @@ async fn handle_exec_or_attach(
         );
         return resp;
     }
-    let proc_io = if is_exec {
-        state.backend.exec(&target, &stream_req).await
-    } else {
-        state.backend.attach(&target, &stream_req).await
-    };
-    let proc_io = match proc_io {
-        Ok(io) => io,
+    // A deferred TTY exec is validated now (HTTP errors stay HTTP errors) but started
+    // only after the upgrade, sized to the client's first resize: see
+    // `StreamingBackend::defers_tty_exec`.
+    let proc_src = match open_proc_source(&state.backend, target, &stream_req, is_exec).await {
+        Ok(src) => src,
         Err(err) => {
             let resp = body::from_backend_error(&err);
             observe_upgrade(
@@ -813,11 +1112,26 @@ async fn handle_exec_or_attach(
             },
         };
         let io = TokioIo::new(upgraded);
-        drop(
-            exec::serve_upgraded_with_shutdown(io, upgrade, opts, proc_io, max_ws, shutdown).await,
-        );
+        drop(exec::serve_upgraded_src(io, upgrade, opts, proc_src, max_ws, shutdown).await);
     });
     resp
+}
+
+/// A [`exec::ProcSource::AwaitTtySize`] that starts `req` in `target` through
+/// [`StreamingBackend::exec_tty`] with the client's initial terminal size, bound to
+/// the container instance `prepared` validated before the upgrade.
+fn deferred_tty_exec(
+    backend: Arc<dyn StreamingBackend>,
+    target: ContainerRef,
+    req: StreamRequest,
+    prepared: PreparedExec,
+) -> exec::ProcSource {
+    let start: exec::DeferredExec = Box::new(
+        move |size| -> BoxFuture<'static, Result<ProcessIo, BackendError>> {
+            Box::pin(async move { backend.exec_tty(&target, &req, prepared, size).await })
+        },
+    );
+    exec::ProcSource::AwaitTtySize(start)
 }
 
 async fn handle_port_forward(
@@ -875,17 +1189,45 @@ async fn handle_port_forward(
         );
         return resp;
     }
+    // Resolve and pin the Pod identity AND active sandbox (`PodSandboxId`) BEFORE
+    // returning `101 Switching Protocols`, matching upstream
+    // `pkg/kubelet/server/server.go:1251-1266` (`getPortForward` -> `GetPortForward`)
+    // and `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:355`.
+    let target = match state.dialer.resolve_target(&pod).await {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            let resp = body::from_backend_error(&err);
+            observe_upgrade(
+                &state,
+                &req_method,
+                &req_path,
+                &req_upgrade,
+                "",
+                "",
+                resp.status(),
+            );
+            return resp;
+        }
+    };
     let (resp_upgrade, proto) = match &upgrade {
-        portforward::PortForwardUpgrade::WsChannel { v5: true, .. } => {
-            ("websocket", "v5.channel.k8s.io")
-        }
-        portforward::PortForwardUpgrade::WsChannel { v5: false, .. } => {
-            ("websocket", "v4.channel.k8s.io")
-        }
+        portforward::PortForwardUpgrade::WsChannel {
+            echo_protocol: false,
+            ..
+        } => ("websocket", ""),
+        portforward::PortForwardUpgrade::WsChannel {
+            base64: true,
+            echo_protocol: true,
+            ..
+        } => ("websocket", "v4.base64.channel.k8s.io"),
+        portforward::PortForwardUpgrade::WsChannel {
+            base64: false,
+            echo_protocol: true,
+            ..
+        } => ("websocket", "v4.channel.k8s.io"),
         portforward::PortForwardUpgrade::WsSpdyTunnel { .. } => {
             ("websocket", "SPDY/3.1+portforward.k8s.io")
         }
-        portforward::PortForwardUpgrade::Spdy { .. } => ("SPDY/3.1", "portforward.k8s.io"),
+        portforward::PortForwardUpgrade::Spdy => ("SPDY/3.1", "portforward.k8s.io"),
     };
     let resp = portforward::upgrade_response(&upgrade);
     observe_upgrade(
@@ -914,8 +1256,10 @@ async fn handle_port_forward(
         };
         let io = TokioIo::new(upgraded);
         drop(
-            portforward::serve_upgraded_with_shutdown(io, upgrade, pod, dialer, max_ws, shutdown)
-                .await,
+            portforward::serve_upgraded_target_with_shutdown(
+                io, upgrade, target, dialer, max_ws, shutdown,
+            )
+            .await,
         );
     });
     resp
@@ -924,6 +1268,143 @@ async fn handle_port_forward(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A backend whose container `app` restarts (a new ID under the same name)
+    /// whenever `current` is changed; it records where TTY execs started.
+    struct Restarting {
+        current: std::sync::Mutex<String>,
+        started_in: std::sync::Mutex<Vec<String>>,
+    }
+
+    fn refused<T: Send + 'static>() -> BoxFuture<'static, Result<T, BackendError>> {
+        Box::pin(core::future::ready(Err(BackendError::internal("not used"))))
+    }
+
+    impl StreamingBackend for Restarting {
+        fn exec<'a>(
+            &'a self,
+            _: &'a ContainerRef,
+            _: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            refused()
+        }
+
+        fn defers_tty_exec(&self) -> bool {
+            true
+        }
+
+        fn check_exec<'a>(
+            &'a self,
+            _: &'a ContainerRef,
+            _: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<PreparedExec, BackendError>> {
+            let id = self.current.lock().expect("current").clone();
+            Box::pin(core::future::ready(Ok(PreparedExec::bound(id))))
+        }
+
+        fn exec_tty<'a>(
+            &'a self,
+            _: &'a ContainerRef,
+            _: &'a StreamRequest,
+            prepared: PreparedExec,
+            _: Option<crate::backend::TerminalSize>,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            let current = self.current.lock().expect("current").clone();
+            if prepared.container_id() != Some(current.as_str()) {
+                return Box::pin(core::future::ready(Err(BackendError::bad_request(
+                    "container restarted after the exec was validated",
+                ))));
+            }
+            self.started_in.lock().expect("started").push(current);
+            Box::pin(core::future::ready(Ok(ProcessIo {
+                stdio: crate::backend::ProcessStdio::Pipes {
+                    stdin: None,
+                    stdout: None,
+                    stderr: None,
+                },
+                exit: Box::pin(async { Ok(0) }),
+            })))
+        }
+
+        fn attach<'a>(
+            &'a self,
+            _: &'a ContainerRef,
+            _: &'a StreamRequest,
+        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
+            refused()
+        }
+
+        fn dial<'a>(
+            &'a self,
+            _: &'a PodRef,
+            _: u16,
+        ) -> BoxFuture<'a, Result<std::os::fd::OwnedFd, BackendError>> {
+            refused()
+        }
+
+        fn log_target(
+            &self,
+            _: &ContainerRef,
+            _: bool,
+        ) -> Result<crate::backend::ConfinedLogTarget, BackendError> {
+            Err(BackendError::internal("not used"))
+        }
+    }
+
+    /// Rule 3: the deferred TTY start carries the container instance
+    /// `check_exec` validated before the upgrade (upstream `GetExec` binds the
+    /// container ID): a restart between the upgrade and the first resize fails
+    /// the start (a `Failure` status, see `exec::tests`) instead of running the
+    /// command in the replacement.
+    #[tokio::test(flavor = "current_thread")]
+    async fn deferred_tty_exec_is_bound_to_the_container_validated_before_the_upgrade() {
+        let be = Arc::new(Restarting {
+            current: std::sync::Mutex::new("c-0".to_owned()),
+            started_in: std::sync::Mutex::new(Vec::new()),
+        });
+        let cloned = Arc::clone(&be);
+        let backend: Arc<dyn StreamingBackend> = cloned;
+        let target = ContainerRef {
+            pod: PodRef {
+                namespace: "default".to_owned(),
+                name: "web".to_owned(),
+                uid: None,
+            },
+            container: "app".to_owned(),
+        };
+        let req = StreamRequest {
+            tty: true,
+            stdin: true,
+            stdout: true,
+            ..StreamRequest::default()
+        };
+        let size = Some(crate::backend::TerminalSize {
+            width: 80,
+            height: 24,
+        });
+        let open = |target: ContainerRef| {
+            let (backend, req) = (Arc::clone(&backend), req.clone());
+            async move {
+                match open_proc_source(&backend, target, &req, true).await {
+                    Ok(exec::ProcSource::AwaitTtySize(start)) => start,
+                    Ok(exec::ProcSource::Ready(_)) => panic!("a TTY exec must be deferred"),
+                    Err(e) => panic!("pre-upgrade validation: {e}"),
+                }
+            }
+        };
+
+        let start = open(target.clone()).await;
+        *be.current.lock().expect("current") = "c-1".to_owned(); // restarted
+        let e = start(size)
+            .await
+            .expect_err("never runs in the replacement");
+        assert!(e.to_string().contains("restarted"), "{e}");
+        assert!(be.started_in.lock().expect("started").is_empty());
+
+        let start = open(target).await;
+        drop(start(size).await.expect("bound to the current instance"));
+        assert_eq!(*be.started_in.lock().expect("started"), ["c-1"]);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn task_tracker_abort_before_first_poll_completes_wait() {

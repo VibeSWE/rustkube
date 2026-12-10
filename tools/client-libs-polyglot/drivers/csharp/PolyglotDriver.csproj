@@ -1,0 +1,19 @@
+<!-- test-client-libs-polyglot driver for the official C# client (KubernetesClient on NuGet).
+     The KubernetesClient version mirrors ../../versions.json (languages.csharp.version); bump together. -->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <UseAppHost>false</UseAppHost>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>PolyglotDriver</AssemblyName>
+    <RootNamespace>RustKube.Polyglot</RootNamespace>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="KubernetesClient" Version="21.0.41" />
+  </ItemGroup>
+</Project>

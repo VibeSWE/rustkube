@@ -20,6 +20,7 @@ use core::marker::PhantomData;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ use rk_store_api::{KvEntry, KvStore, Revision, StoreError, WatchCursor, WatchEve
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
-use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, qr, rel_key, rv_string};
+use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, qr, rv_string};
 use crate::selector::Selectors;
 
 /// `k8s.io/initial-events-end` bookmark annotation.
@@ -47,6 +48,22 @@ pub(crate) const WATCH_FRESH_WAIT: Duration = Duration::from_secs(3);
 /// Poll interval while waiting for an unrelated store write to advance the
 /// global revision to a future WatchList `resourceVersion`.
 const WATCH_FRESH_POLL: Duration = Duration::from_millis(50);
+
+/// Whether a watch must obtain a linearizable [`KvStore::read_index`]
+/// revision before it opens its initial snapshot or live cursor.
+///
+/// Upstream semantics distinguish an unset `resourceVersion` (omitted or `""`:
+/// "start at most recent", served by a quorum read — `cacher.go:1313` and the
+/// etcd3 watch delegation for unset RV) from `"0"` ("any", which may be served
+/// from a possibly stale local cache). Every unset-RV watch — with
+/// `sendInitialEvents` unset, `true`, or `false` — therefore needs the
+/// barrier: an HA replica restarted after `kill -9` replays only up to its
+/// lagging durable commit hint and would otherwise stream `ADDED` events and
+/// bookmarks at a revision below what the cluster (and this replica) already
+/// served. `"0"` and explicit revisions never call `read_index()`.
+pub(crate) fn watch_needs_read_index(p: &WatchParams) -> bool {
+    p.resource_version.is_empty()
+}
 
 /// Watch request parameters.
 #[derive(Clone, Debug, Default)]
@@ -102,6 +119,9 @@ pub struct KindWatch<K, W> {
     /// Some, not all, transitions of a live dual revision were delivered:
     /// a progress bookmark now would trail an already-delivered event.
     rev_open: bool,
+    /// Cluster-configured Service IP families for `defaultOnRead` decoration
+    /// (upstream `pkg/registry/core/service/storage/storage.go:124,227-326`).
+    service_ip_families: crate::alloc::ClusterIpFamilies,
     _kind: PhantomData<fn() -> K>,
 }
 
@@ -597,9 +617,34 @@ struct InitialMerge {
 fn same_version(a: Option<&KvEntry>, b: Option<&KvEntry>) -> bool {
     match (a, b) {
         (None, None) => true,
-        (Some(a), Some(b)) => a.key == b.key && a.mod_rev == b.mod_rev,
+        // Cheap revision mismatch first: a changed revision never shares a
+        // version, so the key bytes are only compared when they may match.
+        (Some(a), Some(b)) => a.mod_rev == b.mod_rev && a.key == b.key,
         _ => false,
     }
+}
+
+/// Records one write of a logical object's `primary` (or legacy) half in the
+/// open revision: the first write keeps its pre-batch state, a repeated write
+/// in the same revision only moves the final state.
+fn record_half(pair: &mut PairChange, primary: bool, pre: Option<KvEntry>, post: Option<KvEntry>) {
+    let half = if primary {
+        &mut pair.primary
+    } else {
+        &mut pair.legacy
+    };
+    match half {
+        // Repeated write in one revision: keep the pre-batch state.
+        Some(change) => change.post = post,
+        None => *half = Some(KeyChange { pre, post }),
+    }
+}
+
+/// [`crate::pipeline::rel_key`] without the copy: the same text, borrowed
+/// from `key` unless it is not valid UTF-8 (then lossily converted, exactly
+/// like `rel_key`).
+fn rel_key_str<'k>(key: &'k [u8], prefix: &str) -> Cow<'k, str> {
+    String::from_utf8_lossy(key.strip_prefix(prefix.as_bytes()).unwrap_or(key))
 }
 
 /// One watch over a primary prefix and its pre-upgrade legacy prefix with
@@ -671,6 +716,18 @@ impl<W: WatchCursor> DualWatch<W> {
         }
     }
 
+    /// Relative key (borrowed from `key`) and primary/legacy side of a stored
+    /// key. The caller copies it only when the revision's buffer has no entry
+    /// for it yet.
+    fn side_of<'k>(&self, key: &'k [u8]) -> Option<(&'k [u8], bool)> {
+        match key.strip_prefix(self.primary_prefix.as_bytes()) {
+            Some(rel) => Some((rel, true)),
+            None => key
+                .strip_prefix(self.legacy_prefix.as_bytes())
+                .map(|rel| (rel, false)),
+        }
+    }
+
     /// The other half's key for `key` (primary <-> legacy).
     fn companion(&self, key: &[u8]) -> Bytes {
         let (from, to) = if key.starts_with(self.primary_prefix.as_bytes()) {
@@ -683,6 +740,18 @@ impl<W: WatchCursor> DualWatch<W> {
         out.extend_from_slice(to.as_bytes());
         out.extend_from_slice(rel);
         Bytes::from(out)
+    }
+
+    /// Whether any lower-RV state is still buffered or in flight (pending
+    /// companion-key point read, open multi-key revision, closing transitions,
+    /// carried event, ready steps, or initial snapshot merge).
+    fn has_pending_work(&self) -> bool {
+        self.inflight.is_some()
+            || self.open.is_some()
+            || self.closing.is_some()
+            || self.carry.is_some()
+            || !self.ready.is_empty()
+            || self.initial.is_some()
     }
 
     fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<Result<DualStep, StoreError>> {
@@ -756,47 +825,32 @@ impl<W: WatchCursor> DualWatch<W> {
     fn close_key(&mut self, rev: Revision, rel: &[u8], change: PairChange) {
         let read = match (&change.primary, &change.legacy) {
             (Some(p), None) if p.pre.is_none() || p.post.is_none() => {
-                Some(self.legacy_prefix.clone().into_bytes())
+                Some(self.legacy_prefix.as_bytes().to_vec())
             }
-            (None, Some(_)) => Some(self.primary_prefix.clone().into_bytes()),
+            (None, Some(_)) => Some(self.primary_prefix.as_bytes().to_vec()),
             _ => None,
-        };
-        let lookup = Lookup::Live {
-            rev,
-            change: Box::new(change),
         };
         match read {
             Some(mut key) => {
                 key.extend_from_slice(rel);
+                // Only a pending companion read keeps the change alive, so
+                // only then is it boxed (the common both-halves case resolves
+                // inline, allocating nothing).
                 self.inflight = Some(InFlight {
                     fut: self.reader.read_at(Bytes::from(key), rev),
-                    lookup,
+                    lookup: Lookup::Live {
+                        rev,
+                        change: Box::new(change),
+                    },
                 });
             }
-            None => self.resolve(lookup, None),
+            None => self.resolve_live(rev, change, None),
         }
     }
 
     fn resolve(&mut self, lookup: Lookup, found: Option<KvEntry>) {
         match lookup {
-            Lookup::Live { rev, change } => {
-                let PairChange { primary, legacy } = *change;
-                let (prev, cur) = match (primary, legacy) {
-                    (Some(p), Some(l)) => (p.pre.or(l.pre), p.post.or(l.post)),
-                    // `found`: the unwritten legacy copy (unchanged at `rev`),
-                    // visible wherever the primary is absent.
-                    (Some(p), None) => (p.pre.or_else(|| found.clone()), p.post.or(found)),
-                    // A primary copy live at `rev` shadows the legacy copy on
-                    // both sides of the revision.
-                    (None, Some(_)) if found.is_some() => return,
-                    (None, Some(l)) => (l.pre, l.post),
-                    (None, None) => return,
-                };
-                if !same_version(prev.as_ref(), cur.as_ref()) {
-                    self.ready
-                        .push_back(DualStep::Transition { prev, cur, rev });
-                }
-            }
+            Lookup::Live { rev, change } => self.resolve_live(rev, *change, found),
             Lookup::VerifyInitial { entry } => {
                 if found.is_none() {
                     let rev = entry.mod_rev;
@@ -807,6 +861,32 @@ impl<W: WatchCursor> DualWatch<W> {
                     });
                 }
             }
+        }
+    }
+
+    /// Emits one logical object's transition from its buffered halves and the
+    /// companion key's state at `rev` (`found`).
+    fn resolve_live(&mut self, rev: Revision, change: PairChange, found: Option<KvEntry>) {
+        let PairChange { primary, legacy } = change;
+        let (prev, cur) = match (primary, legacy) {
+            (Some(p), Some(l)) => (p.pre.or(l.pre), p.post.or(l.post)),
+            // `found`: the unwritten legacy copy (unchanged at `rev`),
+            // visible wherever the primary is absent. Both halves unset
+            // means the logical object did not change at all.
+            (Some(p), None) => match (p.pre, p.post) {
+                (None, None) => return,
+                (Some(pre), post) => (Some(pre), post.or(found)),
+                (None, Some(post)) => (found, Some(post)),
+            },
+            // A primary copy live at `rev` shadows the legacy copy on
+            // both sides of the revision.
+            (None, Some(_)) if found.is_some() => return,
+            (None, Some(l)) => (l.pre, l.post),
+            (None, None) => return,
+        };
+        if !same_version(prev.as_ref(), cur.as_ref()) {
+            self.ready
+                .push_back(DualStep::Transition { prev, cur, rev });
         }
     }
 
@@ -862,34 +942,33 @@ impl<W: WatchCursor> DualWatch<W> {
             self.carry = Some((ev, more));
             return;
         }
-        let (key, pre, post) = match ev {
+        let (pre, post) = match ev {
             WatchEvent::Bookmark { .. } => return,
-            WatchEvent::Added { entry } => (entry.key.clone(), None, Some(entry)),
-            WatchEvent::Modified { entry, prev } => (entry.key.clone(), Some(prev), Some(entry)),
-            WatchEvent::Deleted { prev, .. } => (prev.key.clone(), Some(prev), None),
+            WatchEvent::Added { entry } => (None, Some(entry)),
+            WatchEvent::Modified { entry, prev } => (Some(Arc::unwrap_or_clone(prev)), Some(entry)),
+            WatchEvent::Deleted { prev, .. } => (Some(prev), None),
         };
-        let side = match key.strip_prefix(self.primary_prefix.as_bytes()) {
-            Some(rel) => Some((rel, true)),
-            None => key
-                .strip_prefix(self.legacy_prefix.as_bytes())
-                .map(|rel| (rel, false)),
-        };
+        // The written key: the new state's, or the deleted state's.
+        let side = post
+            .as_ref()
+            .or(pre.as_ref())
+            .and_then(|e| self.side_of(&e.key));
         let open = self.open.get_or_insert_with(|| OpenRev {
             rev,
             keys: BTreeMap::new(),
         });
         // A key under neither prefix only belongs to the revision.
         if let Some((rel, primary)) = side {
-            let pair = open.keys.entry(rel.to_vec()).or_default();
-            let half = if primary {
-                &mut pair.primary
-            } else {
-                &mut pair.legacy
-            };
-            match half {
-                // Repeated write in one revision: keep the pre-batch state.
-                Some(change) => change.post = post,
-                None => *half = Some(KeyChange { pre, post }),
+            // Look the borrowed relative key up first: only a logical object
+            // not yet touched in this revision copies its key into the buffer.
+            match open.keys.get_mut(rel) {
+                Some(pair) => record_half(pair, primary, pre, post),
+                None => record_half(
+                    open.keys.entry(rel.to_vec()).or_default(),
+                    primary,
+                    pre,
+                    post,
+                ),
             }
         }
         if !more {
@@ -905,7 +984,8 @@ impl<W: WatchCursor> DualWatch<W> {
             WatchEvent::Added { entry } | WatchEvent::Modified { entry, .. } => entry,
             WatchEvent::Deleted { prev, .. } => {
                 if prev.key.starts_with(self.legacy_prefix.as_bytes()) {
-                    init.legacy.remove(&rel_key(&prev.key, &self.legacy_prefix));
+                    init.legacy
+                        .remove(&*rel_key_str(&prev.key, &self.legacy_prefix));
                 }
                 return;
             }
@@ -928,46 +1008,60 @@ impl<W: WatchCursor> DualWatch<W> {
             WatchEvent::Bookmark { .. } => return,
         };
         if entry.key.starts_with(self.primary_prefix.as_bytes()) {
-            let rel = rel_key(&entry.key, &self.primary_prefix);
-            // Flush legacy entries sorting before this primary key, and drop
-            // the one it shadows.
-            let rest = init.legacy.split_off(&rel);
-            for (_, leg) in core::mem::replace(&mut init.legacy, rest) {
-                let rev = leg.mod_rev;
-                self.ready.push_back(DualStep::Transition {
-                    prev: None,
-                    cur: Some(leg),
-                    rev,
-                });
+            {
+                // Borrowed from the entry's key: never copied per entry.
+                let rel = rel_key_str(&entry.key, &self.primary_prefix);
+                // Flush legacy entries sorting before this primary key, and
+                // drop the one it shadows.
+                let rest = init.legacy.split_off(&*rel);
+                for (_, leg) in core::mem::replace(&mut init.legacy, rest) {
+                    let rev = leg.mod_rev;
+                    self.ready.push_back(DualStep::Transition {
+                        prev: None,
+                        cur: Some(leg),
+                        rev,
+                    });
+                }
+                init.legacy.remove(&*rel);
+                // Raise the floor in place (its buffer is reused).
+                if init.primary_floor.as_deref().is_none_or(|f| f < &*rel) {
+                    match init.primary_floor.as_mut() {
+                        Some(floor) => {
+                            floor.clear();
+                            floor.push_str(&rel);
+                        }
+                        None => init.primary_floor = Some(rel.into_owned()),
+                    }
+                }
             }
-            init.legacy.remove(&rel);
             let rev = entry.mod_rev;
             self.ready.push_back(DualStep::Transition {
                 prev: None,
                 cur: Some(entry),
                 rev,
             });
-            if init.primary_floor.as_ref().is_none_or(|f| *f < rel) {
-                init.primary_floor = Some(rel);
-            }
         } else if entry.key.starts_with(self.legacy_prefix.as_bytes()) {
-            let rel = rel_key(&entry.key, &self.legacy_prefix);
-            if init.primary_floor.as_ref().is_some_and(|f| rel <= *f) {
+            let rel = rel_key_str(&entry.key, &self.legacy_prefix);
+            if init.primary_floor.as_deref().is_some_and(|f| *rel <= *f) {
+                drop(rel);
                 init.late.push_back(entry);
             } else {
+                // Only a buffered legacy entry owns its relative key.
+                let rel = rel.into_owned();
                 init.legacy.insert(rel, entry);
             }
         }
     }
 }
 
+/// In-stream `ERROR` status of a failed watch cursor. A compacted start or
+/// cursor is the cacher's `410 Expired` `too old resource version: X (Y)`
+/// (upstream `watch_cache_history.go:236-237`, returned in-stream by
+/// `cacher.go:635-640`), via [`ApiError::store`].
 #[cold]
 #[inline(never)]
 pub(crate) fn error_status(e: &StoreError) -> Box<Status> {
-    let err = match e {
-        StoreError::Compacted { .. } => ApiError::expired(WATCH_TOO_OLD),
-        other => ApiError::store(rk_api_meta::GroupResource::new("", ""), "", other),
-    };
+    let err = ApiError::store(rk_api_meta::GroupResource::new("", ""), "", e);
     Box::new(err.into_status())
 }
 
@@ -993,6 +1087,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         hide_initial_end: bool,
         start: Option<Revision>,
         min_rev: Revision,
+        service_ip_families: crate::alloc::ClusterIpFamilies,
     ) -> Self {
         Self {
             cursor,
@@ -1006,6 +1101,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: start.unwrap_or(Revision(0)),
             min_rev,
             rev_open: false,
+            service_ip_families,
             _kind: PhantomData,
         }
     }
@@ -1017,6 +1113,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         hide_initial_end: bool,
         start: Option<Revision>,
         min_rev: Revision,
+        service_ip_families: crate::alloc::ClusterIpFamilies,
     ) -> Self {
         Self {
             cursor: None,
@@ -1030,23 +1127,31 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: start.unwrap_or(Revision(0)),
             min_rev,
             rev_open: false,
+            service_ip_families,
             _kind: PhantomData,
         }
     }
 
-    fn waiting_fresh(wait: WaitFresh<W>, sel: Selectors, p: &WatchParams) -> Self {
+    fn waiting_fresh(
+        wait: WaitFresh<W>,
+        sel: Selectors,
+        p: &WatchParams,
+        hide_initial_end: bool,
+        service_ip_families: crate::alloc::ClusterIpFamilies,
+    ) -> Self {
         Self {
             cursor: None,
             dual: None,
             wait_fresh: Some(Box::new(wait)),
             sel,
             allow_bookmarks: p.allow_bookmarks,
-            hide_initial_end: !p.allow_bookmarks,
+            hide_initial_end,
             initial_done: false,
             pending_error: None,
             last_rev: Revision(0),
             min_rev: Revision(0),
             rev_open: false,
+            service_ip_families,
             _kind: PhantomData,
         }
     }
@@ -1064,6 +1169,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             last_rev: start,
             min_rev: Revision(0),
             rev_open: false,
+            service_ip_families: crate::alloc::ClusterIpFamilies::SingleV4,
             _kind: PhantomData,
         }
     }
@@ -1131,6 +1237,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             && self.last_rev >= self.min_rev
             && self.pending_error.is_none()
             && self.wait_fresh.is_none()
+            && self.dual.as_ref().is_none_or(|d| !d.has_pending_work())
     }
 
     /// The initial snapshot (if any) has been delivered.
@@ -1174,6 +1281,12 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             if let Some(dual) = self.dual.as_mut() {
                 match dual.poll_step(cx) {
                     Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(StoreError::Transient(why)))
+                        if why == rk_store_api::WATCH_OVERFLOWED =>
+                    {
+                        self.dual = None;
+                        return Poll::Ready(None);
+                    }
                     Poll::Ready(Err(e)) => {
                         self.pending_error = Some(error_status(&e));
                         self.dual = None;
@@ -1191,9 +1304,19 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             };
             match cursor.poll_event(cx) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(StoreError::Transient(why)))
+                    if why == rk_store_api::WATCH_OVERFLOWED =>
+                {
+                    // Slow-consumer overflow while history is still retained:
+                    // close the watch cleanly without an in-stream 410 ERROR
+                    // (upstream `cache_watcher.go:186`).
+                    self.cursor = None;
+                    return Poll::Ready(None);
+                }
                 Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
                 Poll::Ready(Ok(ev)) => {
-                    if let Some(item) = self.map_event(ev) {
+                    let more = cursor.rev_has_more();
+                    if let Some(item) = self.map_event(ev, more) {
                         return Poll::Ready(Some(item));
                     }
                 }
@@ -1255,7 +1378,14 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
     fn decode_at(&mut self, e: &KvEntry, rev: Revision) -> Result<K, WatchItem<K>> {
         match decode_stored::<K>(e) {
             Ok(mut o) => {
-                o.meta_mut().resource_version = rv_string(rev);
+                if let Some(svc) = o.service_mut() {
+                    crate::alloc::default_on_read_service(svc, self.service_ip_families);
+                }
+                // `decode_stored` already rendered `e.mod_rev`: only an event
+                // at another revision (a deleted state) re-renders it.
+                if rev != e.mod_rev {
+                    o.meta_mut().resource_version = rv_string(rev);
+                }
                 o.stamp_type_meta();
                 Ok(o)
             }
@@ -1267,7 +1397,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         }
     }
 
-    fn map_event(&mut self, ev: WatchEvent) -> Option<WatchItem<K>> {
+    fn map_event(&mut self, ev: WatchEvent, more: bool) -> Option<WatchItem<K>> {
         let rev = ev.rev();
         if let WatchEvent::Bookmark {
             rev,
@@ -1279,6 +1409,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             }
             let show = if initial_events_end {
                 self.initial_done = true;
+                self.rev_open = false;
                 !self.hide_initial_end
             } else {
                 self.allow_bookmarks && self.initial_done
@@ -1292,7 +1423,10 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             });
         }
         if self.initial_done && rev <= self.min_rev {
-            self.last_rev = self.last_rev.max(rev);
+            self.rev_open = more;
+            if !more {
+                self.last_rev = self.last_rev.max(rev);
+            }
             return None;
         }
         let item = match ev {
@@ -1301,11 +1435,16 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             WatchEvent::Modified { entry, prev } => self.transition(Some(&prev), Some(&entry), rev),
             WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev),
         };
-        // Every consumed (delivered or filtered) event advances progress,
-        // but only after the snapshot: snapshot events are not ordered by
+        // Every consumed (delivered or filtered) event advances progress only
+        // once its whole atomic revision has been consumed (`!more`, honouring
+        // `WatchCursor::rev_has_more`, upstream `watch_cache_history.go:240`),
+        // and only after the snapshot: snapshot events are not ordered by
         // revision.
         if self.initial_done {
-            self.last_rev = self.last_rev.max(rev);
+            self.rev_open = more;
+            if !more {
+                self.last_rev = self.last_rev.max(rev);
+            }
         }
         item
     }
@@ -1351,17 +1490,22 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
 impl<S: KvStore> ApiPipeline<S> {
     /// WATCH (or KEP-3157 WatchList with `sendInitialEvents=true`).
     ///
-    /// When `sendInitialEvents` is specified and `resourceVersion` is omitted
-    /// (empty string; explicit `"0"` still uses the local snapshot), obtains a
-    /// linearizable [`KvStore::read_index`] revision first (upstream
-    /// `cacher.go:1313`) so a lagging replica waits via [`WaitFresh`] rather
-    /// than opening a stale local snapshot.
+    /// Whenever `resourceVersion` is unset (omitted or `""`; explicit `"0"`
+    /// still uses the local snapshot), obtains a linearizable
+    /// [`KvStore::read_index`] revision first (see `watch_needs_read_index`)
+    /// so a lagging or freshly restarted replica waits via [`WaitFresh`]
+    /// rather than opening a stale local snapshot. A `read_index()` failure is
+    /// returned as an error (`503` / `504`), never downgraded to a stale read.
     pub async fn watch<K: ApiKind>(
         &self,
         ns: &str,
         p: &WatchParams,
     ) -> ApiResult<KindWatch<K, S::Watch>> {
-        let linear_rev = if p.send_initial_events.is_some() && p.resource_version.is_empty() {
+        crate::pipeline::check_cluster_scope::<K>(ns)?;
+        if ApiError::has_dot_segment(ns) {
+            ApiError::validate_storage_key(&K::DEF.collection_prefix(ns))?;
+        }
+        let linear_rev = if watch_needs_read_index(p) {
             Some(
                 self.store
                     .read_index()
@@ -1375,19 +1519,20 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 
     /// WATCH with an optional linearizable `read_index()` revision obtained
-    /// when `sendInitialEvents` is set and `resourceVersion` is omitted
-    /// (upstream `cacher.go:1313`).
+    /// when `resourceVersion` is unset (see [`watch_needs_read_index`]).
     pub(crate) fn watch_with_min_rev<K: ApiKind>(
         &self,
         ns: &str,
         p: &WatchParams,
         linear_rev: Option<Revision>,
     ) -> ApiResult<KindWatch<K, S::Watch>> {
+        crate::pipeline::check_cluster_scope::<K>(ns)?;
         let sel = Selectors::parse::<K>(&p.label_selector, &p.field_selector)?;
         let prefix = K::DEF.collection_prefix(ns);
         let parsed_rv = parse_rv(p.resource_version.as_str())?;
         let legacy_prefix = K::DEF.legacy_collection_prefix(ns);
 
+        let service_ip_families = self.service_alloc.ip_families();
         let (use_watchlist, hide_end, requested) = match (p.send_initial_events, parsed_rv) {
             (Some(true), Some(r)) if r > self.store.current_revision() => {
                 let opener = Box::new(StoreWatchOpener {
@@ -1396,17 +1541,27 @@ impl<S: KvStore> ApiPipeline<S> {
                     legacy_prefix,
                 });
                 let wait = WaitFresh::new(r, opener, WATCH_FRESH_WAIT);
-                return Ok(KindWatch::waiting_fresh(wait, sel, p));
+                let hide_end = !p.allow_bookmarks;
+                let watch = KindWatch::waiting_fresh(wait, sel, p, hide_end, service_ip_families);
+                return Ok(watch);
             }
-            (Some(true), None) if linear_rev.is_some_and(|r| r > self.store.current_revision()) => {
+            (Some(true) | None, None)
+                if linear_rev.is_some_and(|r| r > self.store.current_revision()) =>
+            {
+                // `RV=""` with or without `sendInitialEvents`: the initial
+                // snapshot must not predate the linearizable revision. The
+                // legacy (`sendInitialEvents` unset) form never emits the
+                // initial-events-end bookmark.
                 let target = linear_rev.unwrap_or(Revision(0));
+                let hide_end = p.send_initial_events.is_none() || !p.allow_bookmarks;
                 let opener = Box::new(StoreWatchOpener {
                     store: Arc::clone(&self.store),
                     prefix,
                     legacy_prefix,
                 });
                 let wait = WaitFresh::new(target, opener, WATCH_FRESH_WAIT);
-                return Ok(KindWatch::waiting_fresh(wait, sel, p));
+                let watch = KindWatch::waiting_fresh(wait, sel, p, hide_end, service_ip_families);
+                return Ok(watch);
             }
             (Some(true), _) => (true, !p.allow_bookmarks, None),
             (None, None) => (true, true, None),
@@ -1446,7 +1601,15 @@ impl<S: KvStore> ApiPipeline<S> {
                     let reader = Box::new(StoreReader(Arc::clone(&self.store)));
                     let dual =
                         DualWatch::new(c, prefix, legacy_prefix, reader, use_watchlist, min_rev);
-                    Ok(KindWatch::new_dual(dual, sel, p, hide_end, start, min_rev))
+                    Ok(KindWatch::new_dual(
+                        dual,
+                        sel,
+                        p,
+                        hide_end,
+                        start,
+                        min_rev,
+                        service_ip_families,
+                    ))
                 }
                 Err(e @ StoreError::Compacted { .. }) => {
                     Ok(KindWatch::failed(error_status(&e), fail_rev))
@@ -1472,9 +1635,15 @@ impl<S: KvStore> ApiPipeline<S> {
             .map(|(c, sub_from)| (c, Some(sub_from), req))
         };
         match opened {
-            Ok((c, start, min_rev)) => {
-                Ok(KindWatch::new(Some(c), sel, p, hide_end, start, min_rev))
-            }
+            Ok((c, start, min_rev)) => Ok(KindWatch::new(
+                Some(c),
+                sel,
+                p,
+                hide_end,
+                start,
+                min_rev,
+                service_ip_families,
+            )),
             Err(e @ StoreError::Compacted { .. }) => {
                 Ok(KindWatch::failed(error_status(&e), fail_rev))
             }

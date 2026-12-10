@@ -23,8 +23,11 @@ use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+use std::sync::Arc;
 
 pub use bytes::Bytes;
+
+pub mod compaction;
 
 /// First revision of every RustKube store: `10^12` (13 ASCII digits, ADR-013).
 ///
@@ -225,6 +228,13 @@ pub enum WriteOp {
 /// [`StoreError::Transient`] message of a [`WriteOp::Check`] sent as a
 /// single-key [`TxnRequest`].
 pub const CHECK_IN_TXN: &str = "WriteOp::Check is only valid inside batch_txn";
+
+/// [`StoreError::Transient`] message of a watch cursor terminated because its
+/// bounded live queue overflowed while its resume revision is still retained
+/// in history (upstream `cache_watcher.go:186`: close the watcher instead of
+/// synthesizing a stale-history `410` so the client reconnects from its last
+/// delivered RV without relisting).
+pub const WATCH_OVERFLOWED: &str = "watch closed: slow consumer overflow";
 
 impl WriteOp {
     /// Whether this op is a compare-only [`WriteOp::Check`].
@@ -521,15 +531,13 @@ impl BatchTxnRequest {
     /// allocating, when there are none).
     #[must_use]
     pub fn check_positions(&self) -> Vec<usize> {
-        if !self.ops.iter().any(|o| o.op.is_check()) {
-            return Vec::new();
+        let mut positions = Vec::new();
+        for (i, o) in self.ops.iter().enumerate() {
+            if o.op.is_check() {
+                positions.push(i);
+            }
         }
-        self.ops
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| o.op.is_check())
-            .map(|(i, _)| i)
-            .collect()
+        positions
     }
 }
 
@@ -582,7 +590,11 @@ pub struct BatchOpResult {
     /// `true` when this operation mutated the keyspace (`Put`, or `Delete` of a live key).
     pub mutated: bool,
     /// Value before this operation (populated when `return_prev` is `true`).
-    pub prev: Option<KvEntry>,
+    ///
+    /// Shared (`Arc`), not inline: stores hand out the `Arc<KvEntry>` they
+    /// already hold for the superseded version (a refcount bump, no copy), and
+    /// the result shrinks from 184 B to 104 B.
+    pub prev: Option<Arc<KvEntry>>,
     /// Value after this operation (populated when `return_current` is `true`; `None` for deletes).
     pub current: Option<KvEntry>,
 }
@@ -598,6 +610,41 @@ pub struct BatchTxnResponse {
     pub results: Vec<BatchOpResult>,
 }
 
+/// Starting cursor bound for [`KvStore::list_page_opts`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum ListBound<'a> {
+    /// Start at the beginning of `prefix` (`key >= prefix`).
+    Prefix,
+    /// Inclusive seek (`key >= start`), matching upstream `btreeStore.OrderedListPrefix`
+    /// (`staging/src/k8s.io/apiserver/pkg/storage/cacher/store/store_btree.go:264`).
+    /// For a NUL-terminated continue cursor (`<last_key>\0`), `key >= <last_key>\0`
+    /// excludes `<last_key>` and includes every key strictly after it; for a clean
+    /// cursor (`<key>`), it includes `<key>` itself.
+    From(&'a [u8]),
+    /// Exclusive seek (`key > start`), matching [`KvStore::list_page`]'s `start_after`.
+    After(&'a [u8]),
+}
+
+/// Options for [`KvStore::list_page_opts`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ListPageOpts<'a> {
+    /// Lower key bound inside `prefix`.
+    pub bound: ListBound<'a>,
+    /// Maximum number of entries to return (`0` = unbounded).
+    pub limit: usize,
+    /// Snapshot revision to read at (`None` = current head).
+    pub at: Option<Revision>,
+    /// Require an active continuation lease for `at` (returning
+    /// [`StoreError::Compacted`] when the lease was evicted, expired, unpinned,
+    /// or compacted).
+    ///
+    /// Upstream requires an exact pinned snapshot/lease only for positive-RV
+    /// continuations (`continueRV > 0`); negative-RV (`rv < 0`) inconsistent
+    /// continuations and fresh lists never require a lease
+    /// (`staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:428-438`).
+    pub require_lease: bool,
+}
+
 /// One page of an atomic, revision-pinned range read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListPage {
@@ -608,10 +655,20 @@ pub struct ListPage {
     /// `Some(last_key)` when more entries remain; pass back as `start_after`
     /// together with `at = Some(rev)` to continue at the same snapshot.
     pub continue_after: Option<Bytes>,
+    /// Exact number of remaining live keys in the prefix strictly after the
+    /// last entry of this page at `rev`, computed from the same snapshot with
+    /// no second read (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go:843`).
+    pub remaining_item_count: Option<u64>,
 }
 
 /// A change notification. `Modified`/`Deleted` always carry `prev` so the API layer
 /// can synthesize selector-transition `ADDED`/`DELETED` events (Track 01 §3.5).
+///
+/// `Modified::prev` is a shared `Arc<KvEntry>`: the store's history already keeps
+/// the superseded version behind an `Arc`, so materializing an event per watcher
+/// is one refcount bump instead of an inline 88 B copy, and the event shrinks from
+/// 184 B to 104 B. `Deleted::prev` stays inline (that variant already fits in the
+/// `Modified` footprint, so sharing it would not shrink the event).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WatchEvent {
     /// Key created.
@@ -623,8 +680,8 @@ pub enum WatchEvent {
     Modified {
         /// New value.
         entry: KvEntry,
-        /// Previous value.
-        prev: KvEntry,
+        /// Previous value (shared; see the type docs).
+        prev: Arc<KvEntry>,
     },
     /// Key deleted at `rev`.
     Deleted {
@@ -694,6 +751,51 @@ pub enum StoreError {
     /// The write may or may not have committed (`504 Timeout`). Callers must
     /// resolve the ambiguity by re-reading; it is never an acknowledgement.
     UncertainWrite,
+    /// The request is over the storage size limit (`413 RequestEntityTooLarge`, etcd
+    /// `request is too large`): an object above [`MAX_OBJECT_BYTES`], or a log entry over
+    /// the replicated log / WAL record limit. Deterministic and definitely **not**
+    /// applied; never retryable (unlike [`Self::Transient`]).
+    EntityTooLarge,
+}
+
+const _: () = assert!(core::mem::size_of::<StoreError>() <= 24);
+
+/// Largest stored object (`key + value` of one put): etcd's default `--max-request-bytes`
+/// (1.5 MiB), the effective Kubernetes object size limit. Above it a write fails with
+/// [`StoreError::EntityTooLarge`] (`413`). Every store layer below keeps explicit
+/// headroom for its own envelope (Raft entry <= 2 MiB, WAL record <= 4 MiB), so no write
+/// within this limit can hit a lower layer's cap.
+pub const MAX_OBJECT_BYTES: usize = 1_572_864;
+
+/// Bytes `op` on `key` stores (`key + value` for a put, `0` otherwise).
+#[inline]
+#[must_use]
+pub fn stored_object_bytes(key: &[u8], op: &WriteOp) -> usize {
+    match op {
+        WriteOp::Put { value, .. } => key.len().saturating_add(value.len()),
+        WriteOp::Delete | WriteOp::Check => 0,
+    }
+}
+
+/// [`StoreError::EntityTooLarge`] when one put of `req` stores more than
+/// [`MAX_OBJECT_BYTES`].
+#[inline]
+pub fn check_txn_object_size(req: &TxnRequest) -> Result<(), StoreError> {
+    if stored_object_bytes(&req.key, &req.op) > MAX_OBJECT_BYTES {
+        return Err(StoreError::EntityTooLarge);
+    }
+    Ok(())
+}
+
+/// [`StoreError::EntityTooLarge`] when any put of `req` stores more than
+/// [`MAX_OBJECT_BYTES`] (the limit is per object, as for one etcd request per object).
+#[inline]
+pub fn check_batch_object_size(req: &BatchTxnRequest) -> Result<(), StoreError> {
+    let over = |o: &BatchOp| stored_object_bytes(&o.key, &o.op) > MAX_OBJECT_BYTES;
+    if req.ops.iter().any(over) {
+        return Err(StoreError::EntityTooLarge);
+    }
+    Ok(())
 }
 
 impl StoreError {
@@ -705,6 +807,7 @@ impl StoreError {
             StoreError::NotFound => 404,
             StoreError::Transient(_) => 503,
             StoreError::UncertainWrite => 504,
+            StoreError::EntityTooLarge => 413,
         }
     }
 
@@ -716,6 +819,7 @@ impl StoreError {
             StoreError::NotFound => "NotFound",
             StoreError::Transient(_) => "ServiceUnavailable",
             StoreError::UncertainWrite => "Timeout",
+            StoreError::EntityTooLarge => "RequestEntityTooLarge",
         }
     }
 
@@ -741,11 +845,28 @@ impl fmt::Display for StoreError {
             StoreError::NotFound => f.write_str("not found"),
             StoreError::Transient(why) => write!(f, "transient: {why}"),
             StoreError::UncertainWrite => f.write_str("write outcome uncertain"),
+            StoreError::EntityTooLarge => f.write_str("request is too large"),
         }
     }
 }
 
 impl std::error::Error for StoreError {}
+
+// Hot-path layout guards: these values cross every store call and every watch
+// event, so a future field addition that bloats them fails the build instead of
+// silently costing memory and copies.
+const _: () = assert!(core::mem::size_of::<Revision>() == 8);
+const _: () = assert!(core::mem::size_of::<TxnReturnFlags>() <= 2);
+const _: () = assert!(core::mem::size_of::<ExpectRev>() <= 16);
+const _: () = assert!(core::mem::size_of::<StoreError>() <= 24);
+// Two `Bytes` (4 words each) + three `u64`s.
+const _: () = assert!(core::mem::size_of::<KvEntry>() <= 88); // was 88 B (unchanged)
+// Largest variant `Modified` = 88 B entry + 8 B `Arc` = 96 B, + 8 B tag (no
+// 3-value niche in it). Was 184 B: two inline `KvEntry` (176 B) + tag.
+const _: () = assert!(core::mem::size_of::<WatchEvent>() <= 104); // was 184 B
+// `Option<Arc<_>>` 8 B (null niche) + `Option<KvEntry>` 88 B + `bool`, padded.
+// Was 184 B: two inline `Option<KvEntry>` (176 B) + `bool`, padded.
+const _: () = assert!(core::mem::size_of::<BatchOpResult>() <= 104); // was 184 B
 
 /// Time source. Monotonic time drives every safety decision (Lease validity, write
 /// gates, timeouts); wall time is for display (`renewTime`) and may jump (NTP).
@@ -890,6 +1011,21 @@ pub trait KvStore: Send + Sync + 'static {
     /// Compaction floor: reads/watches at revisions below this fail with `410`.
     fn compacted_revision(&self) -> Revision;
 
+    /// Durable (replicated) compaction floor: the highest compaction this store
+    /// is guaranteed to reproduce after any crash recovery path.
+    ///
+    /// It can lag [`Self::compacted_revision`]: a Raft store restored from a newer
+    /// checkpoint raises its live floor to the checkpoint head without logging a
+    /// `Compact` entry, so a fallback to an older checkpoint + WAL replay would make
+    /// those revisions readable again. Periodic compactors
+    /// ([`compaction::run_compaction_loop`]) plan against this floor and keep
+    /// proposing `compact(rev)` until it covers every aged revision. Raft stores
+    /// return their replicated floor (`0` = never compacted); wrappers forward it.
+    /// The default (the live floor) is correct for stores without such a split.
+    fn durable_compacted_revision(&self) -> Revision {
+        self.compacted_revision()
+    }
+
     /// Linearizable read barrier (Raft `ReadIndex`): returns a revision at least as
     /// new as every write acknowledged before the call.
     fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send;
@@ -909,6 +1045,26 @@ pub trait KvStore: Send + Sync + 'static {
         limit: usize,
         at: Option<Revision>,
     ) -> impl Future<Output = Result<ListPage, StoreError>> + Send;
+
+    /// Atomic, revision-pinned, paginated range read of `prefix` with explicit
+    /// cursor bound (`From` inclusive vs `After` exclusive) and lease-enforcement
+    /// control (`require_lease`).
+    ///
+    /// Production stores override this to honor [`ListBound::From`] and
+    /// `require_lease = false` natively; the default delegates to
+    /// [`Self::list_page`] for lightweight test wrappers.
+    fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
+        let start_after = match opts.bound {
+            ListBound::Prefix => None,
+            ListBound::After(s) => Some(s),
+            ListBound::From(s) => s.strip_suffix(b"\0").or_else(|| (s != prefix).then_some(s)),
+        };
+        self.list_page(prefix, start_after, opts.limit, opts.at)
+    }
 
     /// Single-key conditional transaction.
     fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send;
@@ -972,20 +1128,77 @@ pub fn longest_common_prefix<'a>(prefixes: &[&'a [u8]]) -> &'a [u8] {
     let Some((first, rest)) = prefixes.split_first() else {
         return &[];
     };
-    let n = rest.iter().fold(first.len(), |n, p| {
-        first
-            .iter()
-            .zip(p.iter())
-            .take(n)
-            .take_while(|(a, b)| a == b)
-            .count()
-    });
+    let mut n = first.len();
+    for p in rest {
+        n = common_prefix_len(first, p, n.min(p.len()));
+        if n == 0 {
+            break;
+        }
+    }
     first.get(..n).unwrap_or_default()
+}
+
+/// Length of the common prefix of `a` and `b`, at most `limit` bytes.
+///
+/// Compares one 8-byte word at a time and locates the first differing byte from
+/// the XOR's trailing zeros, so a long shared prefix costs `limit / 8` word
+/// compares instead of `limit` byte compares.
+#[inline]
+fn common_prefix_len(a: &[u8], b: &[u8], limit: usize) -> usize {
+    let mut i = 0;
+    while i + 8 <= limit {
+        let (Some(wa), Some(wb)) = (a.get(i..i + 8), b.get(i..i + 8)) else {
+            break;
+        };
+        let (Ok(wa), Ok(wb)) = (<[u8; 8]>::try_from(wa), <[u8; 8]>::try_from(wb)) else {
+            break;
+        };
+        let diff = u64::from_le_bytes(wa) ^ u64::from_le_bytes(wb);
+        if diff != 0 {
+            // Little-endian load on every target: slice byte `k` occupies bits
+            // `8k..8k + 8`, so `trailing_zeros / 8` is the first differing index.
+            return i + (diff.trailing_zeros() as usize >> 3);
+        }
+        i += 8;
+    }
+    while i < limit {
+        let (Some(x), Some(y)) = (a.get(i), b.get(i)) else {
+            break;
+        };
+        if x != y {
+            break;
+        }
+        i += 1;
+    }
+    i
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Crate-perf round 2, item 14 (measurement probe): in-memory size of the
+    /// values every watch delivery and every batch reply moves by value.
+    /// `KvEntry` is two `Bytes` (32 B each) plus three `u64`s.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn store_value_layout_probe() {
+        const KV_ENTRY_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const WATCH_EVENT_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const BATCH_OP_RESULT_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        let kv = core::mem::size_of::<KvEntry>();
+        let ev = core::mem::size_of::<WatchEvent>();
+        let br = core::mem::size_of::<BatchOpResult>();
+        assert!(kv <= KV_ENTRY_SIZE_BUDGET, "KV_ENTRY_SIZE measured {kv}");
+        assert!(
+            ev <= WATCH_EVENT_SIZE_BUDGET,
+            "WATCH_EVENT_SIZE measured {ev}"
+        );
+        assert!(
+            br <= BATCH_OP_RESULT_SIZE_BUDGET,
+            "BATCH_OP_RESULT_SIZE measured {br}"
+        );
+    }
 
     #[test]
     fn revision_fixed_width_roundtrip() {
@@ -1017,6 +1230,107 @@ mod tests {
         assert_eq!(longest_common_prefix(&[]), b"");
     }
 
+    /// The word-wise scan must agree with the byte-wise definition for every
+    /// length (including the 8-byte window edges) and any number of prefixes.
+    #[test]
+    fn longest_common_prefix_matches_bytewise_definition() {
+        fn reference<'a>(prefixes: &[&'a [u8]]) -> &'a [u8] {
+            let Some((first, rest)) = prefixes.split_first() else {
+                return &[];
+            };
+            let n = rest.iter().fold(first.len(), |n, p| {
+                first
+                    .iter()
+                    .zip(p.iter())
+                    .take(n)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            });
+            first.get(..n).unwrap_or_default()
+        }
+
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let n_prefixes = (next() % 5) as usize + 1;
+            let mut owned: Vec<Vec<u8>> = Vec::with_capacity(n_prefixes);
+            for _ in 0..n_prefixes {
+                let len = (next() % 33) as usize;
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    v.push(b'a' + (next() % 3) as u8);
+                }
+                owned.push(v);
+            }
+            let prefixes: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+            assert_eq!(longest_common_prefix(&prefixes), reference(&prefixes));
+        }
+    }
+
+    /// Release-only benchmark: word-wise scan vs the old byte-wise scan.
+    /// `cargo test --release -p rk-store-api -- --ignored --nocapture lcp_bench`
+    #[test]
+    #[ignore = "benchmark, run explicitly in release"]
+    fn lcp_bench() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn bytewise(prefixes: &[&[u8]]) -> usize {
+            let Some((first, rest)) = prefixes.split_first() else {
+                return 0;
+            };
+            rest.iter().fold(first.len(), |n, p| {
+                first
+                    .iter()
+                    .zip(p.iter())
+                    .take(n)
+                    .take_while(|(a, b)| a == b)
+                    .count()
+            })
+        }
+        fn median(xs: &mut [f64]) -> f64 {
+            xs.sort_by(f64::total_cmp);
+            xs.get(xs.len() / 2).copied().unwrap_or(f64::NAN)
+        }
+
+        for (len, shared, iters) in [(64usize, 60usize, 200_000u32), (4096, 4095, 5_000)] {
+            let a = vec![b'k'; len];
+            let mut b = a.clone();
+            if let Some(c) = b.get_mut(shared) {
+                *c = b'x';
+            }
+            let prefixes: [&[u8]; 2] = [&a, &b];
+            let mut old = Vec::new();
+            let mut new = Vec::new();
+            for _ in 0..7 {
+                let t = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    acc = acc.wrapping_add(bytewise(black_box(&prefixes)));
+                }
+                black_box(acc);
+                old.push(t.elapsed().as_secs_f64() * 1e9 / f64::from(iters));
+                let t = Instant::now();
+                let mut acc = 0usize;
+                for _ in 0..iters {
+                    acc = acc.wrapping_add(longest_common_prefix(black_box(&prefixes)).len());
+                }
+                black_box(acc);
+                new.push(t.elapsed().as_secs_f64() * 1e9 / f64::from(iters));
+            }
+            println!(
+                "lcp len={len} shared={shared}: bytewise {:.1} ns/call, wordwise {:.1} ns/call",
+                median(&mut old),
+                median(&mut new)
+            );
+        }
+    }
+
     #[test]
     fn error_http_mapping() {
         assert_eq!(StoreError::NotFound.http_status(), 404);
@@ -1028,6 +1342,35 @@ mod tests {
         assert_eq!((gone.http_status(), gone.reason()), (410, "Expired"));
         assert!(StoreError::Transient("x").is_retryable());
         assert!(!StoreError::UncertainWrite.is_retryable());
+        let big = StoreError::EntityTooLarge;
+        assert_eq!(big.http_status(), 413);
+        assert_eq!(big.reason(), "RequestEntityTooLarge");
+        assert!(!big.is_retryable());
+    }
+
+    #[test]
+    fn object_size_limit_is_the_etcd_request_limit_per_put() {
+        assert_eq!(MAX_OBJECT_BYTES, 1536 * 1024);
+        let key = &b"/registry/secrets/default/helm"[..];
+        let fits = vec![0u8; MAX_OBJECT_BYTES - key.len()];
+        let over = vec![0u8; MAX_OBJECT_BYTES - key.len() + 1];
+        let ok = TxnRequest::create(key, fits.clone());
+        assert_eq!(check_txn_object_size(&ok), Ok(()));
+        let too_big = TxnRequest::create(key, over.clone());
+        let e = check_txn_object_size(&too_big);
+        assert_eq!(e, Err(StoreError::EntityTooLarge));
+        let del = TxnRequest::delete(key, None);
+        assert_eq!(check_txn_object_size(&del), Ok(()));
+        // Per object: two objects just under the limit in one batch are each fine.
+        let two = BatchTxnRequest::new(vec![
+            BatchOp::put(key, fits.clone()),
+            BatchOp::put(&b"/registry/secrets/default/b"[..], fits),
+            BatchOp::delete(key),
+        ]);
+        assert_eq!(check_batch_object_size(&two), Ok(()));
+        let one_over = BatchTxnRequest::new(vec![BatchOp::delete(key), BatchOp::put(key, over)]);
+        let e = check_batch_object_size(&one_over);
+        assert_eq!(e, Err(StoreError::EntityTooLarge));
     }
 
     #[test]

@@ -11,8 +11,9 @@
 //!   (sector-granular power loss: torn, reordered and garbled unflushed sectors).
 //!
 //! ## `BlockStore` contract
-//! * A store is a ring of `slots` files of exactly `segment_len` bytes each, zero-filled when
-//!   new. Missing / never-written regions read as zeros.
+//! * A store is a ring of `slots` files of exactly `segment_len` bytes each, reading as zeros
+//!   when new (preallocated without writing data). Missing / never-written regions read as
+//!   zeros.
 //! * Every `offset` and every buffer length passed by the engine is a multiple of [`BLOCK`],
 //!   and every buffer comes from an [`AlignedBuf`] (`O_DIRECT`-safe).
 //! * [`BlockStore::write_durable`] returns `Ok` **only** once the bytes survive power loss; an
@@ -181,9 +182,9 @@ impl MemStore {
     pub fn new(geo: Geometry) -> Result<Self> {
         let geo = geo.validate()?;
         let len = usize::try_from(geo.segment_len)
-            .map_err(|_| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
+            .map_err(|_e| err(WalErrorKind::InvalidConfig, "segment_len over usize"))?;
         let slots = usize::try_from(geo.slots)
-            .map_err(|_| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
+            .map_err(|_e| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
         Ok(Self {
             geo,
             images: vec![vec![0u8; len]; slots],
@@ -213,7 +214,7 @@ impl MemStore {
             .ok()
             .and_then(|s| self.images.get_mut(s))
             .ok_or_else(|| err(WalErrorKind::Io, "slot out of range"))?;
-        let start = usize::try_from(offset).map_err(|_| err(WalErrorKind::Io, "offset"))?;
+        let start = usize::try_from(offset).map_err(|_e| err(WalErrorKind::Io, "offset"))?;
         let end = start
             .checked_add(len)
             .ok_or_else(|| err(WalErrorKind::Io, "range overflow"))?;

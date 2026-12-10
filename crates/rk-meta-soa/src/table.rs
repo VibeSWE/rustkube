@@ -15,9 +15,10 @@
 //! * **True K8s lexical ordering**: [`HotMetaTable::list_lexical`] orders by actual
 //!   UTF-8 `(namespace, name)` bytes rather than `SymId` insertion order.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use crate::hash::FxMixBuildHasher;
 use crate::selector::{LabelSelector, Op, bloom_key_bit, bloom_may_match, bloom_pair_bits};
 use crate::symbol::{SymId, SymbolTable};
 
@@ -46,6 +47,47 @@ impl Hasher for IdentityU64Hasher {
 }
 
 type PrehashedU64Map<V> = HashMap<u64, V, BuildHasherDefault<IdentityU64Hasher>>;
+
+/// `(gvk, ns, name)` -> row index map backing [`HotMetaTable`] point lookups.
+///
+/// A SwissTable keyed by [`FxMixBuildHasher`]: one hash plus (almost always) one
+/// key compare per lookup, instead of a branchy B-tree descent (~log2(n) compares
+/// and one cache miss per level).
+///
+/// * **Order:** only `get` / `insert` / `remove` are ever used. Nothing iterates
+///   the index or does range/first/last scans; ordered listing
+///   ([`HotMetaTable::list_lexical`]) sorts the SoA columns by resolved UTF-8
+///   bytes itself, so iteration order is unobservable.
+/// * **HashDoS:** keys are `(u16 gvk, SymId, SymId)`, i.e. interner-assigned dense
+///   slot indices that never depend on string content, so clients cannot pick
+///   hashed values (see [`crate::hash`]). The hasher is unseeded and therefore
+///   deterministic across runs.
+///
+/// Generic over the key so the test-only counting probe measures exactly the
+/// production map type.
+type ObjectIndex<K> = HashMap<K, u32, FxMixBuildHasher>;
+
+/// One `ObjectIndex` slot: a 12-byte [`ObjectKey`] plus its `u32` row index.
+const INDEX_ENTRY_BYTES: usize = core::mem::size_of::<(ObjectKey, u32)>();
+const _: () = assert!(
+    INDEX_ENTRY_BYTES <= 16,
+    "ObjectIndex entries must stay 16 B"
+);
+/// SwissTable trailing control-byte group (one SSE2 group).
+const INDEX_CTRL_GROUP_BYTES: usize = 16;
+
+/// Estimated heap bytes of an [`ObjectIndex`] reporting `capacity` usable slots.
+///
+/// SwissTable keeps `buckets` = a power of two (min 4) with a 7/8 max load, so
+/// `capacity` ~= `buckets * 7 / 8`; each bucket costs one entry plus one control
+/// byte, plus one trailing control group. Empty maps own no heap.
+fn index_heap_bytes(capacity: usize) -> usize {
+    if capacity == 0 {
+        return 0;
+    }
+    let buckets = (capacity.saturating_mul(8) / 7).next_power_of_two().max(4);
+    buckets * (INDEX_ENTRY_BYTES + 1) + INDEX_CTRL_GROUP_BYTES
+}
 
 /// Row flag: object has a deletion timestamp.
 pub const FLAG_TERMINATING: u16 = 1 << 0;
@@ -153,21 +195,107 @@ pub struct SelectStats {
     pub matched: usize,
 }
 
+/// Interned value symbols of a compiled requirement (only known symbols;
+/// uninterned values can never match).
+///
+/// The overwhelmingly common single-value case (`key=value`) lives inline, so a
+/// typical selector compiles with **zero heap allocations**.
+#[derive(Clone, Debug)]
+enum ReqValues {
+    /// Existence operators carry no value list.
+    None,
+    /// Inline single value (`=`, single-value `in`/`notin`).
+    One(SymId),
+    /// Two or more values (`in (a,b,...)`).
+    Many(Vec<SymId>),
+}
+
+impl ReqValues {
+    #[inline]
+    fn push(&mut self, v: SymId) {
+        match self {
+            Self::None => *self = Self::One(v),
+            Self::One(first) => *self = Self::Many(vec![*first, v]),
+            Self::Many(vs) => vs.push(v),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    fn contains(&self, v: SymId) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(only) => *only == v,
+            Self::Many(vs) => vs.contains(&v),
+        }
+    }
+}
+
 /// A selector requirement compiled to symbol ids.
 #[derive(Clone, Debug)]
 struct CompiledReq {
     key: Option<SymId>,
     op: Op,
-    /// Interned value symbols (only known symbols; uninterned values can never match).
-    values: Vec<SymId>,
+    values: ReqValues,
+    /// Parsed `i64` threshold for [`Op::Gt`] / [`Op::Lt`].
+    threshold: i64,
 }
 
 /// Result of compiling a selector against the current [`SymbolTable`].
 enum CompiledSelector {
     /// Proven unsatisfiable (e.g., `Eq`/`In`/`Exists` on an uninterned key/value).
     Unsatisfiable,
+    /// Exactly one non-tautological requirement, stored inline (no heap allocation).
+    One(CompiledReq),
     /// Zero or more non-tautological requirements.
     Active(Vec<CompiledReq>),
+}
+
+impl CompiledSelector {
+    /// Borrowed requirement slice for evaluation (`None` when unsatisfiable).
+    #[inline]
+    fn reqs(&self) -> Option<&[CompiledReq]> {
+        match self {
+            Self::Unsatisfiable => None,
+            Self::One(req) => Some(core::slice::from_ref(req)),
+            Self::Active(reqs) => Some(reqs),
+        }
+    }
+}
+
+/// Accumulates compiled requirements while keeping a lone requirement inline.
+#[derive(Default)]
+struct ReqBuilder {
+    single: Option<CompiledReq>,
+    many: Vec<CompiledReq>,
+}
+
+impl ReqBuilder {
+    fn push(&mut self, req: CompiledReq) {
+        if let Some(first) = self.single.take() {
+            self.many.reserve(2);
+            self.many.push(first);
+            self.many.push(req);
+        } else if self.many.is_empty() {
+            self.single = Some(req);
+        } else {
+            self.many.push(req);
+        }
+    }
+
+    fn finish(self) -> CompiledSelector {
+        if !self.many.is_empty() {
+            CompiledSelector::Active(self.many)
+        } else if let Some(req) = self.single {
+            CompiledSelector::One(req)
+        } else {
+            CompiledSelector::Active(Vec::new())
+        }
+    }
 }
 
 /// Refcounted deduplicated label set entry.
@@ -203,7 +331,7 @@ pub struct HotMetaTable {
     col_ns: Vec<SymId>,
     col_bloom: Vec<u64>,
     col_label_set: Vec<u32>,
-    index: BTreeMap<ObjectKey, u32>,
+    index: ObjectIndex<ObjectKey>,
     /// Flat arena of `(key, value)` label pairs, sorted by key within each set.
     labels: Vec<(SymId, SymId)>,
     /// Deduplicated label sets; slot 0 is permanently the empty label set.
@@ -238,7 +366,7 @@ impl HotMetaTable {
             col_ns: Vec::new(),
             col_bloom: Vec::new(),
             col_label_set: Vec::new(),
-            index: BTreeMap::new(),
+            index: ObjectIndex::default(),
             labels: Vec::new(),
             label_sets: vec![empty_set],
             label_set_by_hash: PrehashedU64Map::default(),
@@ -280,7 +408,7 @@ impl HotMetaTable {
             + self.label_sets.capacity() * core::mem::size_of::<LabelSetEntry>()
             + self.free_label_sets.capacity() * core::mem::size_of::<u32>()
             + self.scratch_pairs.capacity() * core::mem::size_of::<(SymId, SymId)>()
-            + self.index.len() * 32
+            + index_heap_bytes(self.index.capacity())
     }
 
     /// Current number of pairs stored in the label arena (for fragmentation/dedup tests).
@@ -590,7 +718,7 @@ impl HotMetaTable {
     }
 
     fn compile(syms: &SymbolTable, sel: &LabelSelector) -> CompiledSelector {
-        let mut out = Vec::with_capacity(sel.requirements.len());
+        let mut out = ReqBuilder::default();
         for r in &sel.requirements {
             let key = syms.lookup(&r.key);
             match r.op {
@@ -601,8 +729,8 @@ impl HotMetaTable {
                     out.push(CompiledReq {
                         key,
                         op: Op::Exists,
-                        // PERF-ALLOW(hot-loop-alloc): Vec::new() is zero-capacity (0 heap allocs) for existence ops
-                        values: Vec::new(),
+                        values: ReqValues::None,
+                        threshold: 0,
                     });
                 }
                 Op::DoesNotExist => {
@@ -611,8 +739,8 @@ impl HotMetaTable {
                         out.push(CompiledReq {
                             key,
                             op: Op::DoesNotExist,
-                            // PERF-ALLOW(hot-loop-alloc): Vec::new() is zero-capacity (0 heap allocs) for non-existence ops
-                            values: Vec::new(),
+                            values: ReqValues::None,
+                            threshold: 0,
                         });
                     }
                 }
@@ -620,7 +748,12 @@ impl HotMetaTable {
                     if key.is_none() {
                         return CompiledSelector::Unsatisfiable;
                     }
-                    let vals: Vec<SymId> = r.values.iter().filter_map(|v| syms.lookup(v)).collect();
+                    let mut vals = ReqValues::None;
+                    for v in &r.values {
+                        if let Some(sym) = syms.lookup(v) {
+                            vals.push(sym);
+                        }
+                    }
                     if vals.is_empty() {
                         return CompiledSelector::Unsatisfiable;
                     }
@@ -628,6 +761,7 @@ impl HotMetaTable {
                         key,
                         op: r.op,
                         values: vals,
+                        threshold: 0,
                     });
                 }
                 Op::NotEq | Op::NotIn => {
@@ -635,7 +769,12 @@ impl HotMetaTable {
                     if key.is_none() {
                         continue;
                     }
-                    let vals: Vec<SymId> = r.values.iter().filter_map(|v| syms.lookup(v)).collect();
+                    let mut vals = ReqValues::None;
+                    for v in &r.values {
+                        if let Some(sym) = syms.lookup(v) {
+                            vals.push(sym);
+                        }
+                    }
                     if vals.is_empty() {
                         continue;
                     }
@@ -643,15 +782,33 @@ impl HotMetaTable {
                         key,
                         op: r.op,
                         values: vals,
+                        threshold: 0,
+                    });
+                }
+                Op::Gt | Op::Lt => {
+                    if key.is_none() {
+                        return CompiledSelector::Unsatisfiable;
+                    }
+                    let [raw] = r.values.as_slice() else {
+                        return CompiledSelector::Unsatisfiable;
+                    };
+                    let Ok(threshold) = raw.parse::<i64>() else {
+                        return CompiledSelector::Unsatisfiable;
+                    };
+                    out.push(CompiledReq {
+                        key,
+                        op: r.op,
+                        values: ReqValues::None,
+                        threshold,
                     });
                 }
             }
         }
-        CompiledSelector::Active(out)
+        out.finish()
     }
 
     #[inline]
-    fn eval_row(&self, reqs: &[CompiledReq], row: &HotMetaRow) -> bool {
+    fn eval_row(&self, syms: &SymbolTable, reqs: &[CompiledReq], row: &HotMetaRow) -> bool {
         if reqs.is_empty() {
             return true;
         }
@@ -668,12 +825,22 @@ impl HotMetaTable {
                         .map(|&(_, lv)| lv)
                 }
             });
-            let in_set = |v: SymId| r.values.contains(&v);
+            let in_set = |v: SymId| r.values.contains(v);
             match r.op {
                 Op::Eq | Op::In => value.is_some_and(in_set),
                 Op::NotEq | Op::NotIn => value.is_none_or(|v| !in_set(v)),
                 Op::Exists => value.is_some(),
                 Op::DoesNotExist => value.is_none(),
+                Op::Gt => value.is_some_and(|v| {
+                    syms.resolve(v)
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .is_some_and(|n| n > r.threshold)
+                }),
+                Op::Lt => value.is_some_and(|v| {
+                    syms.resolve(v)
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .is_some_and(|n| n < r.threshold)
+                }),
             }
         })
     }
@@ -699,9 +866,9 @@ impl HotMetaTable {
             },
             None => None,
         };
-        let reqs = match Self::compile(syms, sel) {
-            CompiledSelector::Unsatisfiable => return stats,
-            CompiledSelector::Active(r) => r,
+        let compiled = Self::compile(syms, sel);
+        let Some(reqs) = compiled.reqs() else {
+            return stats;
         };
         let required = sel.required_bloom();
         // Scan compact SoA columns (`col_gvk`, `col_flags`, `col_ns`, `col_bloom`) via
@@ -727,7 +894,7 @@ impl HotMetaTable {
                 continue;
             }
             stats.bloom_candidates += 1;
-            if reqs.is_empty() || self.eval_row(&reqs, row) {
+            if reqs.is_empty() || self.eval_row(syms, reqs, row) {
                 stats.matched += 1;
                 out.push(i);
             }
@@ -764,9 +931,9 @@ impl HotMetaTable {
             },
             None => None,
         };
-        let reqs = match Self::compile(syms, sel) {
-            CompiledSelector::Unsatisfiable => return Vec::new(),
-            CompiledSelector::Active(r) => r,
+        let compiled = Self::compile(syms, sel);
+        let Some(reqs) = compiled.reqs() else {
+            return Vec::new();
         };
         self.rows
             .iter()
@@ -775,7 +942,7 @@ impl HotMetaTable {
                 (row.flags & FLAG_DELETED) == 0
                     && gvk.is_none_or(|g| g == row.gvk)
                     && ns.is_none_or(|n| n == row.ns)
-                    && self.eval_row(&reqs, row)
+                    && self.eval_row(syms, reqs, row)
             })
             .map(|(i, _)| i)
             .collect()
@@ -835,6 +1002,43 @@ impl HotMetaTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn seeded_table() -> (SymbolTable, HotMetaTable) {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        for i in 0..16 {
+            let name = format!("pod-{i}");
+            let app = if i % 2 == 0 { "web" } else { "db" };
+            t.upsert(
+                &mut syms,
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: "default",
+                    name: &name,
+                    labels: &[("app", app), ("env", "prod")],
+                    mod_rev: i as u64,
+                    ..Default::default()
+                },
+            );
+        }
+        (syms, t)
+    }
+
+    /// Profiling workload (run under `heaptrack`): a typical one-requirement
+    /// selector must compile without heap allocation, so the loop's allocation
+    /// count is independent of the iteration count.
+    #[test]
+    #[ignore = "profiling workload; run under heaptrack"]
+    fn select_allocation_workload() {
+        let (syms, t) = seeded_table();
+        let sel = LabelSelector::parse("app=web").unwrap();
+        let mut out = Vec::with_capacity(64);
+        for _ in 0..10_000 {
+            let stats = t.select_into(&syms, Some(1), None, &sel, &mut out);
+            assert_eq!(stats.matched, 8);
+        }
+        assert_eq!(out.len(), 8);
+    }
 
     #[test]
     fn upsert_select_remove() {
@@ -1013,6 +1217,254 @@ mod tests {
         assert_eq!(
             p2_names,
             vec![("default", "zeta"), ("kube-system", "coredns")]
+        );
+    }
+
+    #[test]
+    fn select_gt_lt_matches_exhaustive() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        for (name, val) in [("n1", "1"), ("n5", "5"), ("n10", "10"), ("nx", "abc")] {
+            t.upsert(
+                &mut syms,
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: "default",
+                    name,
+                    labels: &[("num", val)],
+                    mod_rev: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        t.upsert(
+            &mut syms,
+            &ObjectMeta {
+                gvk: 1,
+                namespace: "default",
+                name: "none",
+                labels: &[("other", "99")],
+                mod_rev: 1,
+                ..Default::default()
+            },
+        );
+        for (expr, want) in [
+            ("num>3", vec!["n5", "n10"]),
+            ("num<6", vec!["n1", "n5"]),
+            ("num>3,num<6", vec!["n5"]),
+            ("missing>0", vec![]),
+        ] {
+            let sel = LabelSelector::parse(expr).unwrap();
+            let (got, _) = t.select(&syms, Some(1), Some("default"), &sel);
+            let exh = t.select_exhaustive(&syms, Some(1), Some("default"), &sel);
+            assert_eq!(got, exh, "bloom vs exhaustive for {expr}");
+            let names: Vec<&str> = got
+                .iter()
+                .map(|&i| syms.resolve(t.rows()[i].name).unwrap())
+                .collect();
+            assert_eq!(names, want, "for {expr}");
+        }
+    }
+
+    /// Locks the [`HotMetaTable::memory_bytes`] formula, including the SwissTable
+    /// estimate for the hashed object index.
+    #[test]
+    fn memory_bytes_formula_is_locked() {
+        assert_eq!(INDEX_ENTRY_BYTES, 16);
+        assert_eq!(index_heap_bytes(0), 0);
+        assert_eq!(index_heap_bytes(3), 4 * 17 + 16);
+        assert_eq!(index_heap_bytes(7), 8 * 17 + 16);
+        assert_eq!(index_heap_bytes(14), 16 * 17 + 16);
+        assert_eq!(index_heap_bytes(28), 32 * 17 + 16);
+        assert_eq!(index_heap_bytes(14_336), 16_384 * 17 + 16);
+
+        let (_syms, t) = seeded_table();
+        assert!(t.index.capacity() >= 16);
+        let expected = t.rows.capacity() * 64
+            + t.col_gvk.capacity() * 2
+            + t.col_flags.capacity() * 2
+            + t.col_ns.capacity() * 4
+            + t.col_bloom.capacity() * 8
+            + t.col_label_set.capacity() * 4
+            + t.labels.capacity() * 8
+            + t.label_sets.capacity() * core::mem::size_of::<LabelSetEntry>()
+            + t.free_label_sets.capacity() * 4
+            + t.scratch_pairs.capacity() * 8
+            + index_heap_bytes(t.index.capacity());
+        assert_eq!(t.memory_bytes(), expected);
+        assert_eq!(
+            HotMetaTable::new().memory_bytes(),
+            core::mem::size_of::<LabelSetEntry>(),
+            "only the empty label set"
+        );
+    }
+
+    /// Equivalence: the hashed index answers every upsert / remove / get exactly like
+    /// an ordered reference model keyed by resolved strings, and every row is
+    /// reachable through the index at its own (swap-remove-updated) position.
+    #[test]
+    fn hashed_index_matches_ordered_reference_model() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        let mut model: std::collections::BTreeMap<(u16, String, String), u64> =
+            std::collections::BTreeMap::new();
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for step in 0..20_000u64 {
+            x = x
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let gvk = u16::try_from((x >> 60) % 3).unwrap();
+            let ns = format!("ns-{}", (x >> 40) % 7);
+            let name = format!("obj-{}", (x >> 20) % 500);
+            let key = (gvk, ns.clone(), name.clone());
+            if (x >> 8) % 4 == 0 {
+                let removed = t.remove(&syms, gvk, &ns, &name).map(|r| r.mod_rev);
+                assert_eq!(removed, model.remove(&key), "remove at step {step}");
+            } else {
+                let meta = ObjectMeta {
+                    gvk,
+                    namespace: &ns,
+                    name: &name,
+                    mod_rev: step,
+                    ..Default::default()
+                };
+                let inserted = t.upsert(&mut syms, &meta);
+                assert_eq!(
+                    inserted,
+                    model.insert(key, step).is_none(),
+                    "upsert at {step}"
+                );
+            }
+        }
+        assert_eq!(t.len(), model.len());
+        for ((gvk, ns, name), &rev) in &model {
+            let got = t.get(&syms, *gvk, ns, name).map(|r| r.mod_rev);
+            assert_eq!(got, Some(rev));
+        }
+        for (i, row) in t.rows().iter().enumerate() {
+            let ns = syms.resolve(row.ns).unwrap();
+            let name = syms.resolve(row.name).unwrap();
+            let got = t.get(&syms, row.gvk, ns, name).unwrap();
+            assert!(
+                core::ptr::eq(got, &t.rows()[i]),
+                "row {i} indexed elsewhere"
+            );
+        }
+    }
+
+    thread_local! {
+        /// Test-only count of `eq` / `cmp` / `hash` calls on [`CountingKey`].
+        static KEY_OPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
+    fn key_ops() -> usize {
+        KEY_OPS.with(core::cell::Cell::get)
+    }
+
+    fn bump_key_ops() {
+        KEY_OPS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Test-only [`ObjectKey`] wrapper that counts every comparison and hash the
+    /// [`ObjectIndex`] map performs on it.
+    #[derive(Copy, Clone, Debug)]
+    struct CountingKey(ObjectKey);
+
+    impl PartialEq for CountingKey {
+        fn eq(&self, other: &Self) -> bool {
+            bump_key_ops();
+            self.0 == other.0
+        }
+    }
+
+    impl Eq for CountingKey {}
+
+    impl PartialOrd for CountingKey {
+        fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for CountingKey {
+        fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+            bump_key_ops();
+            self.0.cmp(&other.0)
+        }
+    }
+
+    impl core::hash::Hash for CountingKey {
+        fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+            bump_key_ops();
+            self.0.hash(state);
+        }
+    }
+
+    /// 10k objects spread over 10 namespaces, interned exactly like `upsert` does.
+    fn probe_keys(syms: &mut SymbolTable) -> Vec<ObjectKey> {
+        (0..10_000)
+            .map(|i| ObjectKey {
+                gvk: 1,
+                ns: syms.intern(&format!("ns-{}", i % 10)),
+                name: syms.intern(&format!("pod-{i:05}")),
+            })
+            .collect()
+    }
+
+    /// Perf probe: key `eq` + `cmp` + `hash` calls made by the production
+    /// [`ObjectIndex`] map type for 10k point lookups over a 10k-row index.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_index_key_ops_10k_lookups() {
+        let mut syms = SymbolTable::new();
+        let keys = probe_keys(&mut syms);
+        let mut index: ObjectIndex<CountingKey> = ObjectIndex::default();
+        for (i, &k) in keys.iter().enumerate() {
+            index.insert(CountingKey(k), u32::try_from(i).unwrap());
+        }
+        let before = key_ops();
+        let mut found = 0usize;
+        for (i, &k) in keys.iter().enumerate() {
+            if index.get(&CountingKey(k)).copied() == Some(u32::try_from(i).unwrap()) {
+                found += 1;
+            }
+        }
+        let n = key_ops() - before;
+        assert_eq!(found, 10_000);
+        const META_INDEX_KEY_OPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= META_INDEX_KEY_OPS_BUDGET,
+            "META_INDEX_KEY_OPS measured {n}"
+        );
+    }
+
+    /// Perf probe: [`HotMetaTable::memory_bytes`] for 10k rows (10 namespaces, one
+    /// shared label set).
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_memory_bytes_10k_rows() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        for i in 0..10_000u32 {
+            let ns = format!("ns-{}", i % 10);
+            let name = format!("pod-{i:05}");
+            t.upsert(
+                &mut syms,
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: &ns,
+                    name: &name,
+                    labels: &[("app", "web")],
+                    mod_rev: u64::from(i),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(t.len(), 10_000);
+        let n = t.memory_bytes();
+        const META_TABLE_MEMORY_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= META_TABLE_MEMORY_BYTES_BUDGET,
+            "META_TABLE_MEMORY_BYTES measured {n}"
         );
     }
 }

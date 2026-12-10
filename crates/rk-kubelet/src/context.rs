@@ -4,6 +4,7 @@
 //! behind a still-terminating predecessor with the same `namespace/name`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_client_api::{RequestContext, RkClient};
@@ -205,15 +206,55 @@ impl PodRegistry {
             notified.await;
         }
     }
+
+    /// `true` once `uid` has finished cleanup (`Terminated` or no longer registered).
+    #[must_use]
+    pub fn is_cleaned_up(&self, uid: &str) -> bool {
+        matches!(self.stage(uid), None | Some(WorkerStage::Terminated))
+    }
+
+    /// Waits until [`Self::is_cleaned_up`] is `true` (upstream `waitForPodsCleanup`).
+    pub async fn wait_cleaned_up(&self, uid: &str) {
+        loop {
+            let notified = self.changed.notified();
+            if self.is_cleaned_up(uid) {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// Latest desired state delivered to a pod worker.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct PodUpdate {
     /// Latest pod object from the API.
     pub(crate) pod: Arc<crate::api::PodObj>,
     /// The object was deleted from the API (informer `Deleted`).
     pub(crate) removed: bool,
+    /// Trusted ingestion source assigned by the kubelet's config channel.
+    pub(crate) source: crate::eviction::PodSource,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: [`PodUpdate`] clones made on this thread.
+    pub(crate) static POD_UPDATE_CLONES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Field-by-field clone (exactly what `#[derive(Clone)]` generated),
+/// counted in test builds.
+impl Clone for PodUpdate {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        POD_UPDATE_CLONES.with(|c| c.set(c.get().saturating_add(1)));
+        Self {
+            pod: Arc::clone(&self.pod),
+            removed: self.removed,
+            source: self.source,
+        }
+    }
 }
 
 /// State shared by every worker of one kubelet.
@@ -230,15 +271,35 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) probes: ProbeManager,
     pub(crate) backoff: Backoff,
     pub(crate) registry: PodRegistry,
+    /// Admission against node allocatable + in-place resize allocations.
+    pub(crate) alloc: crate::allocation::AllocationManager,
+    /// Node-pressure eviction.
+    pub(crate) eviction: crate::eviction::EvictionManager,
+    /// `hostUsers: false` ID ranges.
+    pub(crate) userns: crate::userns::UserNsManager,
     pub(crate) shutdown: watch::Receiver<bool>,
     /// UIDs whose orphaned runtime / volume state is being torn down right
     /// now: a worker for such a UID waits until the reap finished.
     pub(crate) reaping: Mutex<HashSet<String>>,
     /// Signalled whenever [`Self::reaping`] shrinks.
     pub(crate) reaped: Notify,
+    /// Signalled whenever active CSI volumes change (wakes `node_status_loop`
+    /// so `Node.status.volumesInUse` is published promptly).
+    pub(crate) volumes_changed: Notify,
     /// Held for the whole of every orphan sweep: sweeps never overlap, so a
     /// pass can never clear the `pending` flag a failed sibling just set.
     pub(crate) sweep_lock: tokio::sync::Mutex<()>,
+    /// Image GC vs. `image`-volume publication: pod workers hold it SHARED
+    /// from resolving (pulling) their image volumes until the volume setup
+    /// has persisted the ownership records (the GC roots); image GC holds
+    /// it EXCLUSIVELY across collecting its roots and sweeping the store.
+    pub(crate) image_gc_gate: tokio::sync::RwLock<()>,
+    /// Persisted eviction decisions (survive kubelet restarts).
+    pub(crate) eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint,
+    /// Count of API-less teardowns where CNI `DEL` was skipped because neither
+    /// the allocation checkpoint nor the runtime's on-host marker recorded a
+    /// pod network ([`crate::runtime::SandboxNetworkMode::Unknown`]).
+    pub(crate) unknown_network_mode_skips: AtomicU64,
 }
 
 impl<E: KubeletEnv> Shared<E> {

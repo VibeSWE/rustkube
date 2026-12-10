@@ -37,7 +37,8 @@ use rk_informer::InformerEvent;
 use rk_scheduler_core::{ExtVerdict, FailReason, NodeExtension, NodeId};
 use rk_volume_binding::{
     BindPlan, BindingCheck, ConflictReasons, NodeView, PodClaims, PodVolumes, ProvisionLatch,
-    VolumeBinder, check_bound_claim, check_provisioned_claim, check_static_binding,
+    VolumeBinder, check_bound_claim, check_provisioned_claim, check_static_binding, claim_class,
+    claim_wants_default_class, pv_class,
 };
 
 use crate::objects::{
@@ -387,6 +388,35 @@ impl NodeExtension for VolumeFilter<'_> {
         verdict_of(self.evaluate(node, name).0)
     }
 
+    /// Preemption simulation: `NodeVolumeLimits` stops charging the volumes
+    /// of the hypothetically removed victims (their live `VolumeAttachment`s
+    /// still count until detached); `VolumeBinding` itself does not depend on
+    /// other pods.
+    fn filter_without_pods(
+        &mut self,
+        node: NodeId,
+        name: &str,
+        removed_pod_uids: &[&str],
+    ) -> ExtVerdict {
+        if removed_pod_uids.is_empty() {
+            return self.filter(node, name);
+        }
+        let state = self.state;
+        let labels = state.node_labels(name);
+        let view = NodeView {
+            name,
+            labels: &labels,
+        };
+        let (reasons, vols) = state.binder.find_pod_volumes(self.claims, view);
+        if !state
+            .binder
+            .volume_limits_ok_without(self.pod, view, &vols, removed_pod_uids)
+        {
+            return verdict_of(ConflictReasons::MAX_VOLUME_COUNT);
+        }
+        verdict_of(reasons)
+    }
+
     fn score(&mut self, node: NodeId, name: &str) -> i64 {
         let weight = self.state.options.score_weight;
         if weight == 0 {
@@ -409,6 +439,19 @@ fn prebind_err(what: &str, err: &rk_client_api::ClientError) -> String {
 /// `resourceVersion` is the floor for completion) or, for an entry another
 /// reservation already wrote / owns, the planned object (PreBind only
 /// waits for it).
+///
+/// Safety guarantee against stale-claim binding: before every owned PV
+/// `claimRef` write (`static_bindings`) or owned dynamic-provision PVC write
+/// (`provisions`), we perform a live quorum `GET` of the target PVC and verify
+/// that it still exists, carries the exact planned `metadata.uid`, and has no
+/// `metadata.deletionTimestamp`. If the PVC was deleted, started terminating,
+/// or was recreated under a new UID after matching/Reserve, PreBind aborts
+/// without modifying the PV so an `Available` `Delete`-policy PV can never
+/// acquire a stale `claimRef` and be reclaimed. Because Kubernetes
+/// single-object `PUT` updates cannot span both the PV and PVC keys
+/// atomically, this quorum re-check closes the Reserve-to-PreBind window down
+/// to the single PV `PUT` round-trip while keeping the PV write
+/// `resourceVersion`-preconditioned.
 async fn write_plan<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -421,6 +464,38 @@ async fn write_plan<C: RkClient>(
             pvs.push(PvObject(b.pv.clone()));
             continue;
         }
+        let m = &b.pvc.metadata;
+        let Some(live_pvc) = get_pvc(client, ctx, &m.namespace, &m.name).await? else {
+            return Err(format!(
+                "binding volumes: claim {}/{} was deleted before binding pv {:?}",
+                m.namespace, m.name, b.pv.metadata.name
+            ));
+        };
+        if live_pvc.0.metadata.uid != m.uid {
+            return Err(format!(
+                "binding volumes: claim {}/{} UID changed before binding pv {:?}",
+                m.namespace, m.name, b.pv.metadata.name
+            ));
+        }
+        if live_pvc.0.metadata.deletion_timestamp.is_some() {
+            return Err(format!(
+                "binding volumes: claim {}/{} is being deleted before binding pv {:?}",
+                m.namespace, m.name, b.pv.metadata.name
+            ));
+        }
+        // Never write `claimRef` for a claim whose live persisted class is
+        // omitted (`None`) or differs from the PV's class (upstream
+        // `pv_helpers.go:96` & `volumebinding/binder.go:808-827` never bind
+        // omitted-class WFFC claims before the immutable `spec.storageClassName`
+        // is persisted).
+        let live_class = claim_class(&live_pvc.0);
+        let pv_sc = pv_class(&b.pv);
+        if claim_wants_default_class(&live_pvc.0) || live_class != pv_sc {
+            return Err(format!(
+                "binding volumes: claim {}/{} storageClassName {:?} does not match pv {:?} class {:?}",
+                m.namespace, m.name, live_pvc.0.spec.storage_class_name, b.pv.metadata.name, pv_sc
+            ));
+        }
         let out = client
             .update_typed(ctx, &PvObject(b.pv.clone()), &opts)
             .await
@@ -432,6 +507,27 @@ async fn write_plan<C: RkClient>(
         if !p.owned {
             pvcs.push(PvcObject(p.pvc.clone()));
             continue;
+        }
+        let m = &p.pvc.metadata;
+        let Some(live_pvc) = get_pvc(client, ctx, &m.namespace, &m.name).await? else {
+            return Err(format!(
+                "binding volumes: claim {}/{} was deleted before provisioning",
+                m.namespace, m.name
+            ));
+        };
+        if live_pvc.0.metadata.uid != m.uid || live_pvc.0.metadata.deletion_timestamp.is_some() {
+            return Err(format!(
+                "binding volumes: claim {}/{} is terminating or recreated before provisioning",
+                m.namespace, m.name
+            ));
+        }
+        if claim_wants_default_class(&live_pvc.0)
+            || live_pvc.0.spec.storage_class_name != p.pvc.spec.storage_class_name
+        {
+            return Err(format!(
+                "binding volumes: claim {}/{} has omitted or changed storageClassName before provisioning",
+                m.namespace, m.name
+            ));
         }
         let out = client
             .update_typed(ctx, &PvcObject(p.pvc.clone()), &opts)
@@ -669,5 +765,392 @@ mod tests {
             prebind_deadline(now, MAX_BIND_TIMEOUT + Duration::from_secs(1)),
             now + MAX_BIND_TIMEOUT
         );
+    }
+
+    /// R2 Blocker 2 (data loss, scheduler PreBind path): after matching +
+    /// Reserve produces a static `BindPlan`, if the PVC starts terminating, is
+    /// deleted, or is recreated under a new UID before PreBind writes the PV,
+    /// PreBind must abort BEFORE writing `pv.spec.claimRef` so the Available
+    /// `Delete`-policy PV stays unclaimed.
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+    #[tokio::test(start_paused = true)]
+    async fn prebind_aborts_pv_write_when_pvc_deleted_after_matching() {
+        use rk_api_core::{
+            Node, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimVolumeSource, Pod,
+            Volume,
+        };
+        use rk_api_meta::{ObjectMeta, Quantity, Time};
+        use rk_api_storage::StorageClass;
+        use rk_client_api::mock::MockClient;
+        use rk_client_api::{ContentFormat, Identity, ObjectRef, RawObject, ResourceObject};
+        use rk_volume_binding::{
+            AssumeOwner, BINDING_WAIT_FOR_FIRST_CONSUMER, NOT_SUPPORTED_PROVISIONER,
+            PVC_PROTECTION_FINALIZER,
+        };
+
+        fn raw<T: ResourceObject>(obj: &T) -> RawObject {
+            RawObject::from_body(obj.encode(ContentFormat::Protobuf).unwrap())
+                .with_resource_version(obj.metadata().resource_version.clone())
+        }
+
+        for case in ["terminating", "deleted", "recreated"] {
+            let mut binder = VolumeBinder::new();
+            let mut sc = StorageClass::default();
+            sc.metadata.name = "wffc".to_owned();
+            sc.provisioner = NOT_SUPPORTED_PROVISIONER.to_owned();
+            sc.volume_binding_mode = Some(BINDING_WAIT_FOR_FIRST_CONSUMER.to_owned());
+            binder.set_class("wffc", Some(Arc::new(sc)));
+
+            let mut pv = PersistentVolume {
+                metadata: ObjectMeta {
+                    name: "pv-a".to_owned(),
+                    uid: "uid-pv-a".to_owned(),
+                    resource_version: "1".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..PersistentVolume::default()
+            };
+            pv.spec.capacity = Some(BTreeMap::from([(
+                "storage".to_owned(),
+                "1Gi".parse::<Quantity>().unwrap(),
+            )]));
+            pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+            pv.spec.storage_class_name = "wffc".to_owned();
+            "Delete".clone_into(&mut pv.spec.persistent_volume_reclaim_policy);
+            "Available".clone_into(&mut pv.status.phase);
+            binder.upsert_pv(Arc::new(pv.clone()));
+
+            let mut claim = PersistentVolumeClaim {
+                metadata: ObjectMeta {
+                    namespace: "ns".to_owned(),
+                    name: "c".to_owned(),
+                    uid: "uid-pvc-c".to_owned(),
+                    resource_version: "2".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..PersistentVolumeClaim::default()
+            };
+            claim.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+            claim.spec.resources.requests = Some(BTreeMap::from([(
+                "storage".to_owned(),
+                "1Gi".parse::<Quantity>().unwrap(),
+            )]));
+            claim.spec.storage_class_name = Some("wffc".to_owned());
+            binder.upsert_pvc(Arc::new(claim.clone()));
+
+            let mut pod = Pod {
+                metadata: ObjectMeta {
+                    namespace: "ns".to_owned(),
+                    name: "p".to_owned(),
+                    uid: "uid-p".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Pod::default()
+            };
+            let mut vol = Volume {
+                name: "data".to_owned(),
+                ..Volume::default()
+            };
+            vol.volume_source.persistent_volume_claim =
+                Some(Box::new(PersistentVolumeClaimVolumeSource {
+                    claim_name: "c".to_owned(),
+                    read_only: false,
+                }));
+            pod.spec.volumes = vec![vol];
+
+            let claims = binder.pod_claims(&pod).unwrap().unwrap();
+            let labels = BTreeMap::new();
+            let view = NodeView {
+                name: "n1",
+                labels: &labels,
+            };
+            let (reasons, vols) = binder.find_pod_volumes(&claims, view);
+            assert!(reasons.is_empty(), "{case}: {reasons:?}");
+            let plan = binder
+                .assume_pod_volumes(&pod, view, &vols, &AssumeOwner::new("uid-p", 1))
+                .unwrap()
+                .expect("static match assumes PV");
+            assert_eq!(plan.static_bindings.len(), 1, "{case}");
+            assert!(plan.static_bindings[0].owned, "{case}");
+
+            // Barrier between matching/Reserve and PreBind PV write: mutate
+            // the live PVC before releasing PreBind.
+            let client = MockClient::new();
+            client
+                .seed_object(
+                    &ObjectRef::cluster(PvObject::gvr(), "pv-a"),
+                    raw(&PvObject(pv.clone())),
+                )
+                .unwrap();
+            let node = Node {
+                metadata: ObjectMeta {
+                    name: "n1".to_owned(),
+                    resource_version: "3".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Node::default()
+            };
+            client
+                .seed_object(
+                    &ObjectRef::cluster(NodeObject::gvr(), "n1"),
+                    raw(&NodeObject(node)),
+                )
+                .unwrap();
+            match case {
+                "terminating" => {
+                    let mut term = claim.clone();
+                    term.metadata.deletion_timestamp = Some(Time::from_unix_seconds(1_700_000_000));
+                    term.metadata.finalizers = vec![PVC_PROTECTION_FINALIZER.to_owned()];
+                    client
+                        .seed_object(
+                            &ObjectRef::namespaced(PvcObject::gvr(), "ns", "c"),
+                            raw(&PvcObject(term)),
+                        )
+                        .unwrap();
+                }
+                "recreated" => {
+                    let mut rec = claim.clone();
+                    rec.metadata.uid = "uid-pvc-c-recreated".to_owned();
+                    client
+                        .seed_object(
+                            &ObjectRef::namespaced(PvcObject::gvr(), "ns", "c"),
+                            raw(&PvcObject(rec)),
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    // "deleted": leave PVC absent (404 NotFound).
+                }
+            }
+
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let gate_task = Arc::clone(&gate);
+            let c_task = client.clone();
+            let opts = VolumeBindingOptions {
+                bind_timeout: Duration::from_secs(5),
+                poll_interval: Duration::from_millis(100),
+                score_weight: 0,
+            };
+            let task = tokio::spawn(async move {
+                gate_task.notified().await;
+                let ctx = RequestContext::new(Identity::anonymous());
+                bind_pod_volumes(&c_task, &ctx, &plan, opts).await
+            });
+            tokio::task::yield_now().await;
+            gate.notify_one();
+            let res = task.await.unwrap();
+            assert!(
+                res.is_err(),
+                "{case}: PreBind must abort when PVC is {case}, got Ok"
+            );
+
+            let ctx = RequestContext::new(Identity::anonymous());
+            let live_pv: PvObject = client
+                .get_typed(
+                    &ctx,
+                    NamespaceScope::cluster(),
+                    "pv-a",
+                    &GetOptions::default(),
+                )
+                .await
+                .expect("pv-a must still exist");
+            assert!(
+                live_pv.0.spec.claim_ref.is_none() && live_pv.0.status.phase == "Available",
+                "{case}: PV must stay Available with empty claimRef, got phase={:?} claimRef={:?}",
+                live_pv.0.status.phase,
+                live_pv.0.spec.claim_ref
+            );
+        }
+    }
+
+    /// Fixfwd2 Item 2 (P1, default-class race): scheduler speculatively
+    /// matched an omitted-class (`None`) WFFC PVC to default class A, while
+    /// the PV controller retroactively assigned newer default class B before
+    /// PreBind wrote the PV. PreBind MUST re-check the live PVC's class and
+    /// abort before writing `claimRef` on the class-A PV.
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
+    #[tokio::test(start_paused = true)]
+    async fn prebind_aborts_pv_write_when_default_class_changes_after_matching() {
+        use rk_api_core::{
+            Node, PersistentVolume, PersistentVolumeClaim, PersistentVolumeClaimVolumeSource, Pod,
+            Volume,
+        };
+        use rk_api_meta::{ObjectMeta, Quantity, Time};
+        use rk_api_storage::StorageClass;
+        use rk_client_api::mock::MockClient;
+        use rk_client_api::{ContentFormat, Identity, ObjectRef, RawObject, ResourceObject};
+        use rk_volume_binding::{
+            ANN_DEFAULT_STORAGE_CLASS, AssumeOwner, BINDING_WAIT_FOR_FIRST_CONSUMER,
+            NOT_SUPPORTED_PROVISIONER, PlannedBinding, PreFilterError, bind_volume_to_claim,
+        };
+
+        fn raw<T: ResourceObject>(obj: &T) -> RawObject {
+            RawObject::from_body(obj.encode(ContentFormat::Protobuf).unwrap())
+                .with_resource_version(obj.metadata().resource_version.clone())
+        }
+
+        let mut binder = VolumeBinder::new();
+        let mut sc_a = StorageClass {
+            metadata: ObjectMeta {
+                name: "class-a".to_owned(),
+                creation_timestamp: Time::from_unix_seconds(1_700_000_100),
+                annotations: Some(BTreeMap::from([(
+                    ANN_DEFAULT_STORAGE_CLASS.to_owned(),
+                    "true".to_owned(),
+                )])),
+                ..ObjectMeta::default()
+            },
+            provisioner: NOT_SUPPORTED_PROVISIONER.to_owned(),
+            volume_binding_mode: Some(BINDING_WAIT_FOR_FIRST_CONSUMER.to_owned()),
+            ..StorageClass::default()
+        };
+        sc_a.reclaim_policy = Some("Delete".to_owned());
+        binder.set_class("class-a", Some(Arc::new(sc_a)));
+
+        let mut pv_a = PersistentVolume {
+            metadata: ObjectMeta {
+                name: "pv-class-a".to_owned(),
+                uid: "uid-pv-a".to_owned(),
+                resource_version: "1".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..PersistentVolume::default()
+        };
+        pv_a.spec.capacity = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            "1Gi".parse::<Quantity>().unwrap(),
+        )]));
+        pv_a.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pv_a.spec.storage_class_name = "class-a".to_owned();
+        "Delete".clone_into(&mut pv_a.spec.persistent_volume_reclaim_policy);
+        "Available".clone_into(&mut pv_a.status.phase);
+        binder.upsert_pv(Arc::new(pv_a.clone()));
+
+        let mut claim = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                name: "c-omitted".to_owned(),
+                uid: "uid-pvc-omitted".to_owned(),
+                resource_version: "2".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..PersistentVolumeClaim::default()
+        };
+        claim.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        claim.spec.resources.requests = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            "1Gi".parse::<Quantity>().unwrap(),
+        )]));
+        claim.spec.storage_class_name = None;
+        binder.upsert_pvc(Arc::new(claim.clone()));
+
+        let mut pod = Pod {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                name: "p".to_owned(),
+                uid: "uid-p".to_owned(),
+                ..ObjectMeta::default()
+            },
+            ..Pod::default()
+        };
+        let mut vol = Volume {
+            name: "data".to_owned(),
+            ..Volume::default()
+        };
+        vol.volume_source.persistent_volume_claim =
+            Some(Box::new(PersistentVolumeClaimVolumeSource {
+                claim_name: "c-omitted".to_owned(),
+                read_only: false,
+            }));
+        pod.spec.volumes = vec![vol];
+
+        // Upstream parity (`pv_helpers.go:96`, `volumebinding/binder.go:808-827`):
+        // an omitted-class (`None`) unbound PVC is rejected in PreFilter and
+        // never speculatively matched against default WFFC class-a.
+        assert!(
+            matches!(
+                binder.pod_claims(&pod),
+                Err(PreFilterError::UnboundImmediate)
+            ),
+            "omitted-class unbound PVC must wait until default class is persisted"
+        );
+
+        // Defense-in-depth in PreBind `write_plan`: even if a plan targets
+        // `pv-class-a`, PreBind MUST abort before writing `pv-class-a` when
+        // the live PVC still has omitted class (`None`) OR was assigned
+        // `class-b`.
+        let (assumed_pv, _) = bind_volume_to_claim(&pv_a, &claim);
+        let plan = BindPlan {
+            node: "n1".to_owned(),
+            owner: AssumeOwner::new("uid-p", 1),
+            static_bindings: vec![PlannedBinding {
+                pv: assumed_pv,
+                pvc: Arc::new(claim.clone()),
+                owned: true,
+            }],
+            provisions: Vec::new(),
+            bound_claims: Vec::new(),
+        };
+
+        for (label, live_class) in [("omitted", None), ("class-b", Some("class-b".to_owned()))] {
+            let mut live_claim = claim.clone();
+            live_claim.spec.storage_class_name = live_class;
+            live_claim.metadata.resource_version = "3".to_owned();
+
+            let client = MockClient::new();
+            client
+                .seed_object(
+                    &ObjectRef::cluster(PvObject::gvr(), "pv-class-a"),
+                    raw(&PvObject(pv_a.clone())),
+                )
+                .unwrap();
+            client
+                .seed_object(
+                    &ObjectRef::namespaced(PvcObject::gvr(), "ns", "c-omitted"),
+                    raw(&PvcObject(live_claim)),
+                )
+                .unwrap();
+            let node = Node {
+                metadata: ObjectMeta {
+                    name: "n1".to_owned(),
+                    resource_version: "4".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Node::default()
+            };
+            client
+                .seed_object(
+                    &ObjectRef::cluster(NodeObject::gvr(), "n1"),
+                    raw(&NodeObject(node)),
+                )
+                .unwrap();
+
+            let ctx = RequestContext::new(Identity::anonymous());
+            let opts = VolumeBindingOptions {
+                bind_timeout: Duration::from_secs(5),
+                poll_interval: Duration::from_millis(100),
+                score_weight: 0,
+            };
+            let res = bind_pod_volumes(&client, &ctx, &plan, opts).await;
+            assert!(
+                res.is_err(),
+                "{label}: PreBind must abort when live PVC class is {label}, got Ok"
+            );
+            let live_pv: PvObject = client
+                .get_typed(
+                    &ctx,
+                    NamespaceScope::cluster(),
+                    "pv-class-a",
+                    &GetOptions::default(),
+                )
+                .await
+                .expect("pv-class-a must still exist");
+            assert!(
+                live_pv.0.spec.claim_ref.is_none() && live_pv.0.status.phase == "Available",
+                "{label}: class-a PV must stay Available with empty claimRef, got phase={:?} claimRef={:?}",
+                live_pv.0.status.phase,
+                live_pv.0.spec.claim_ref
+            );
+        }
     }
 }

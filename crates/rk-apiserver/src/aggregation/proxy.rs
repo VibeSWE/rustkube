@@ -18,8 +18,8 @@
 //! 3. **Rewrite headers**: hop-by-hop fields, the caller's credentials
 //!    (`Authorization`), impersonation headers and every inbound identity
 //!    header — the configured `requestheader-*` names and prefixes
-//!    ([`IdentityHeaders`]) plus the default `X-Remote-*` ones, all
-//!    case-insensitively — are dropped, then the authenticated [`Identity`]
+//!    ([`IdentityHeaders`]) plus every `X-Remote-*` header (the whole
+//!    prefix), all case-insensitively — are dropped, then the authenticated [`Identity`]
 //!    is stamped (`SetAuthProxyHeaders`: one group line per group, one
 //!    `<extra prefix><percent-escaped key>` line per extra value, the uid
 //!    when set). The connection presents the front-proxy client certificate
@@ -52,7 +52,7 @@ use hyper_util::rt::TokioIo;
 use rk_api_meta::Status;
 use rk_client_api::Identity;
 use rk_store_api::KvStore;
-use rk_wire::{RequestKind, UrlScratch, Verb};
+use rk_wire::{RequestKind, UrlScratch};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -73,6 +73,9 @@ pub const REMOTE_GROUP: &str = "X-Remote-Group";
 pub const REMOTE_UID: &str = "X-Remote-Uid";
 /// `X-Remote-Extra-` (prefix of one header per extra attribute value).
 pub const REMOTE_EXTRA_PREFIX: &str = "X-Remote-Extra-";
+/// Lower-cased prefix of every header stripped from inbound proxied
+/// requests whatever the configured names are (`X-Remote-*`).
+const RESERVED_PREFIX: &str = "x-remote-";
 
 /// `503 ServiceUnavailable` (upstream `proxyError`).
 #[cold]
@@ -148,8 +151,8 @@ pub fn header_key_escape(key: &str) -> String {
 /// The front-proxy identity header names (`requestheader-username-headers`,
 /// `-group-headers`, `-uid-headers`, `-extra-headers-prefix`), lower-cased.
 ///
-/// [`Self::strip`] removes every configured name / prefix **and** the
-/// default `X-Remote-*` ones; [`Self::stamp`] emits the identity under the
+/// [`Self::strip`] removes every configured name / prefix **and** every
+/// `X-Remote-*` header (the whole prefix, not only the default names); [`Self::stamp`] emits the identity under the
 /// first configured name of each list (what extension servers read from
 /// the published `extension-apiserver-authentication` ConfigMap).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,27 +208,27 @@ impl IdentityHeaders {
         }
     }
 
+    /// `name` (lower-cased, as [`HeaderName`] stores it) is an identity
+    /// header: a configured name or prefix, or ANY `x-remote-*` header — the
+    /// whole default namespace is reserved for the front proxy, so a
+    /// caller-supplied `X-Remote-Review-Marker` (or a header an extension
+    /// configured later) can never cross the trust boundary.
     fn is_identity(&self, name: &str) -> bool {
-        let d = Self::default_names();
-        self.user
-            .iter()
-            .chain(&self.group)
-            .chain(&self.uid)
-            .any(|h| h.as_str() == name)
-            || d.contains(&name)
+        name.starts_with(RESERVED_PREFIX)
+            || self
+                .user
+                .iter()
+                .chain(&self.group)
+                .chain(&self.uid)
+                .any(|h| h.as_str() == name)
             || self
                 .extra_prefix
                 .iter()
                 .any(|p| name.starts_with(p.as_str()))
-            || name.starts_with("x-remote-extra-")
     }
 
-    const fn default_names() -> [&'static str; 3] {
-        ["x-remote-user", "x-remote-group", "x-remote-uid"]
-    }
-
-    /// Removes every identity header (configured and default names and
-    /// prefixes), case-insensitively.
+    /// Removes every identity header (configured names and prefixes, and
+    /// every `X-Remote-*` header), case-insensitively.
     pub fn strip(&self, h: &mut HeaderMap) {
         let names: Vec<HeaderName> = h
             .keys()
@@ -290,6 +293,8 @@ pub struct RequestAttrs {
     pub resource_request: bool,
     /// API group.
     pub api_group: String,
+    /// API version (`""` for non-resource requests).
+    pub api_version: String,
     /// Namespace.
     pub namespace: String,
     /// Resource.
@@ -300,6 +305,12 @@ pub struct RequestAttrs {
     pub name: String,
     /// The decoded, validated request path.
     pub path: String,
+    /// Raw `fieldSelector` for selector-bearing verbs (`list`, `watch`,
+    /// `deletecollection` without verb-via-path prefix).
+    pub field_selector: String,
+    /// Raw `labelSelector` for selector-bearing verbs (`list`, `watch`,
+    /// `deletecollection` without verb-via-path prefix).
+    pub label_selector: String,
     /// A discovery document request (`/apis/<group>/<version>`).
     pub discovery: bool,
     /// Long-running (upstream `BasicLongRunningRequestCheck`: `watch` /
@@ -314,68 +325,53 @@ pub struct RequestAttrs {
 pub fn request_attrs(method: &str, path: &str, query: Option<&str>) -> RequestAttrs {
     let target = query.map_or_else(|| path.to_owned(), |q| format!("{path}?{q}"));
     request_attrs_of(method, &target).unwrap_or_else(|_| RequestAttrs {
-        verb: method.to_ascii_lowercase(),
+        verb: rk_wire::non_resource_verb(method).into_owned(),
         path: path.to_owned(),
         ..RequestAttrs::default()
     })
 }
 
 /// [`request_attrs`] of a raw request target (`/path?query`), via the
-/// exact [`rk_wire::parse_request`] router of local requests. Query
-/// options the router cannot convert are the extension's to reject: the
-/// attributes then come from the path alone plus the lenient upstream
-/// `watch` routing (like [`crate::rest::apf_request_info`]). A path that
-/// does not route is a `400`.
+/// exact [`rk_wire::parse_request_allow_dots`] router +
+/// [`crate::auth::request_target_from_http_method`] derivation of local
+/// requests (upstream `requestinfo.go:127-274` + `filters/authorization.go:113-149`).
+/// Query options the router cannot convert are the extension's to reject; a
+/// path that does not route is a `400`.
 pub fn request_attrs_of(method: &str, target: &str) -> ApiResult<RequestAttrs> {
     let m = rk_wire::Method::parse(method);
     let no_frag = target.split_once('#').map_or(target, |(t, _)| t);
     let mut scratch = UrlScratch::new();
-    let mut path_only = false;
-    let info = match rk_wire::parse_request(m, no_frag, &mut scratch) {
+    let info = match rk_wire::parse_request_allow_dots(m, no_frag, &mut scratch) {
         Ok(i) => i,
         Err(_) => {
             let raw_path = no_frag.split_once('?').map_or(no_frag, |(p, _)| p);
             scratch.reset();
-            path_only = true;
-            rk_wire::parse_request(m, raw_path, &mut scratch).map_err(|e| ApiError::wire(&e))?
+            rk_wire::parse_request_allow_dots(m, raw_path, &mut scratch)
+                .map_err(|e| ApiError::wire(&e))?
         }
     };
-    let mut verb = match info.verb {
-        Verb::Unknown => method.to_ascii_lowercase(),
-        v => v.as_str().to_owned(),
-    };
-    if path_only
-        && info.is_resource_request()
-        && info.subresource.is_empty()
-        && info.verb == Verb::List
-        && no_frag
-            .split_once('?')
-            .is_some_and(|(_, q)| crate::rest::query_routes_watch(q))
-    {
-        Verb::Watch.as_str().clone_into(&mut verb);
-    }
-    let resource_request = info.is_resource_request();
-    let long_running = matches!(verb.as_str(), "watch" | "proxy")
-        || (resource_request
+    let discovery = info.kind == RequestKind::Discovery && !info.api_version.is_empty();
+    let t = crate::auth::request_target_from_http_method(method, target);
+    let long_running = matches!(t.verb.as_str(), "watch" | "proxy")
+        || (t.resource_request
             && matches!(
-                info.subresource,
+                t.subresource.as_str(),
                 "attach" | "exec" | "proxy" | "log" | "portforward"
             ));
     Ok(RequestAttrs {
-        resource_request,
-        api_group: if resource_request {
-            info.api_group.to_owned()
-        } else {
-            String::new()
-        },
-        namespace: info.namespace.to_owned(),
-        resource: info.resource.to_owned(),
-        subresource: info.subresource.to_owned(),
-        name: info.name.as_ref().to_owned(),
-        path: info.path.to_owned(),
-        discovery: info.kind == RequestKind::Discovery && !info.api_version.is_empty(),
+        resource_request: t.resource_request,
+        api_group: t.api_group,
+        api_version: t.api_version,
+        namespace: t.namespace,
+        resource: t.resource,
+        subresource: t.subresource,
+        name: t.name,
+        path: t.path,
+        field_selector: t.field_selector,
+        label_selector: t.label_selector,
+        discovery,
         long_running,
-        verb,
+        verb: t.verb,
     })
 }
 
@@ -398,11 +394,14 @@ where
             verb: &attrs.verb,
             resource_request: attrs.resource_request,
             api_group: &attrs.api_group,
+            api_version: &attrs.api_version,
             resource: &attrs.resource,
             subresource: &attrs.subresource,
             namespace: &attrs.namespace,
             name: &attrs.name,
             path: &attrs.path,
+            field_selector: &attrs.field_selector,
+            label_selector: &attrs.label_selector,
         },
     )
 }
@@ -717,11 +716,14 @@ mod tests {
                 verb: &attrs.verb,
                 resource_request: attrs.resource_request,
                 api_group: &attrs.api_group,
+                api_version: &attrs.api_version,
                 resource: &attrs.resource,
                 subresource: &attrs.subresource,
                 namespace: &attrs.namespace,
                 name: &attrs.name,
                 path: &attrs.path,
+                field_selector: &attrs.field_selector,
+                label_selector: &attrs.label_selector,
             },
         );
         assert!(stale.is_ok(), "the snapshot must be stale for this test");
@@ -763,6 +765,48 @@ mod tests {
             .iter()
             .collect();
         assert_eq!(extra, ["a b", "c"]);
+    }
+
+    /// Astra R1 P1-4: every caller-supplied `X-Remote-*` header is
+    /// stripped (any case, any suffix), not only the default names and the
+    /// extra prefix; unrelated headers pass.
+    #[test]
+    fn every_x_remote_header_is_stripped() {
+        for ih in [
+            IdentityHeaders::default(),
+            IdentityHeaders::new(
+                &["X-Custom-User".into()],
+                &["X-Custom-Group".into()],
+                &[],
+                &["X-Custom-Extra-".into()],
+            ),
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert("X-Remote-Review-Marker", HeaderValue::from_static("1"));
+            h.insert("x-REMOTE-anything", HeaderValue::from_static("1"));
+            h.insert("x-remote-", HeaderValue::from_static("1"));
+            h.insert("x-remote-user-alt", HeaderValue::from_static("root"));
+            h.insert("x-remotely", HeaderValue::from_static("kept"));
+            h.insert("x-review-marker", HeaderValue::from_static("kept"));
+            ih.stamp(&mut h, &Identity::new("alice"));
+            let left: Vec<&str> = h
+                .keys()
+                .map(HeaderName::as_str)
+                .filter(|k| k.starts_with("x-remote"))
+                .collect();
+            // Only what was stamped (default naming: `x-remote-user`).
+            assert!(
+                left.iter()
+                    .all(|k| *k == "x-remote-user" || *k == "x-remotely"),
+                "{left:?}"
+            );
+            assert!(h.get("x-remote-review-marker").is_none());
+            assert!(h.get("x-remote-anything").is_none());
+            assert!(h.get("x-remote-").is_none());
+            assert!(h.get("x-remote-user-alt").is_none());
+            assert_eq!(h.get("x-remotely").unwrap(), "kept");
+            assert_eq!(h.get("x-review-marker").unwrap(), "kept");
+        }
     }
 
     #[test]
@@ -891,5 +935,51 @@ mod tests {
         );
         let a = request_attrs("GET", "/apis/g.io/v1/watch/namespaces/ns/x", None);
         assert_eq!(a.verb, "watch");
+    }
+
+    #[tokio::test]
+    async fn proxy_authorizer_receives_api_version_and_selectors() {
+        use std::sync::{Arc, Mutex};
+        type CapturedAttrs = (String, String, String, String);
+        struct Capture(Arc<Mutex<Vec<CapturedAttrs>>>);
+        impl crate::auth::Authorizer for Capture {
+            fn authorize(&self, a: &AuthzAttributes<'_>) -> crate::auth::Decision {
+                self.0.lock().unwrap().push((
+                    a.verb.to_owned(),
+                    a.api_version.to_owned(),
+                    a.label_selector.to_owned(),
+                    a.field_selector.to_owned(),
+                ));
+                if a.api_version == "v1alpha1" && a.label_selector == "app=web" {
+                    crate::auth::Decision::Allow
+                } else {
+                    crate::auth::Decision::Deny("missing version or selector".to_owned())
+                }
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let pipe = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new())
+            .with_authorizer(Capture(Arc::clone(&seen)));
+        let attrs = request_attrs_of(
+            "GET",
+            "/apis/wardle.example.com/v1alpha1/flunders?labelSelector=app%3Dweb&fieldSelector=metadata.name%3Df1",
+        )
+        .unwrap();
+        assert_eq!(attrs.api_version, "v1alpha1");
+        assert_eq!(attrs.label_selector, "app=web");
+        assert_eq!(attrs.field_selector, "metadata.name=f1");
+        authorize(&pipe, &Identity::new("alice"), &attrs)
+            .await
+            .expect("proxy authorizer must receive apiVersion and selectors");
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.as_slice(),
+            &[(
+                "list".to_owned(),
+                "v1alpha1".to_owned(),
+                "app=web".to_owned(),
+                "metadata.name=f1".to_owned(),
+            )]
+        );
     }
 }

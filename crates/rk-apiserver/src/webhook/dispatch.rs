@@ -28,13 +28,15 @@
 
 use core::cell::RefCell;
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rk_admission::policy::jsonpatch::{
     BuiltinMergeSchema, MergeSchema, OpenApiMergeSchema, patched,
 };
 use rk_admission::policy::matching::MatchInputs;
-use rk_admission::policy::mutating::{MutateInputs, MutatingPolicyHook, ReinvocationTracker};
+use rk_admission::policy::mutating::{
+    MutateInputs, Mutated, MutatingPolicyHook, MutationDefaulter, ReinvocationTracker,
+};
 use rk_admission::policy::params::{ParamSnapshot, ParamSource};
 use rk_admission::policy::validating::{EvalInputs, VersionView};
 use rk_admission::policy::webhook::{
@@ -55,12 +57,40 @@ use super::{AuditRecord, HookSet};
 use crate::admission::{Admit, Gvr};
 use crate::auth::{Authorizer, AuthzAttributes};
 use crate::crd::convert_ctx::with_conversions;
+use crate::crd::object::CrRetype;
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::{ApiPipeline, WriteOpts};
 
 tokio::task_local! {
     static WARNINGS: RefCell<Vec<String>>;
+    static AUDIT_ANNOTATIONS: RefCell<Vec<(String, String)>>;
+}
+
+/// Runs `fut` with a per-request admission audit-annotation sink; returns its
+/// output together with every `(key, value)` audit annotation recorded during
+/// admission (both allowed and denied requests).
+pub async fn scope_audit_annotations<F: core::future::Future>(
+    fut: F,
+) -> (F::Output, Vec<(String, String)>) {
+    AUDIT_ANNOTATIONS
+        .scope(RefCell::new(Vec::new()), async move {
+            let out = fut.await;
+            let annotations = AUDIT_ANNOTATIONS.with(RefCell::take);
+            (out, annotations)
+        })
+        .await
+}
+
+/// Records `annotations` into the active per-request admission audit sink, if
+/// any.
+pub(crate) fn push_audit_annotations(annotations: &[(String, String)]) {
+    if annotations.is_empty() {
+        return;
+    }
+    let _absent = AUDIT_ANNOTATIONS.try_with(|c| {
+        c.borrow_mut().extend(annotations.iter().cloned());
+    });
 }
 
 /// Runs `fut` with an admission warning sink; returns its output and the
@@ -75,11 +105,21 @@ pub(crate) async fn collect_warnings<F: core::future::Future>(fut: F) -> (F::Out
         .await
 }
 
-fn push_warnings(w: Vec<String>) {
+/// Adds `w` to the request's warning sink (identical warnings are
+/// recorded once, like upstream's per-request warning recorder; a request
+/// without a sink drops them).
+pub(crate) fn push_warnings(w: Vec<String>) {
     if w.is_empty() {
         return;
     }
-    let _absent = WARNINGS.try_with(|c| c.borrow_mut().extend(w));
+    let _absent = WARNINGS.try_with(|c| {
+        let mut c = c.borrow_mut();
+        for x in w {
+            if !c.contains(&x) {
+                c.push(x);
+            }
+        }
+    });
 }
 
 /// `m` as a JSON value.
@@ -102,6 +142,29 @@ pub(crate) fn from_value<M: Message>(v: &Value) -> Result<M, String> {
 
 fn rejected(e: &AdmissionError) -> ApiError {
     ApiError::from_status(e.to_status())
+}
+
+/// Upstream `fmt.Errorf("failed to call webhook: %w", err)` for a failed
+/// `r.Do(ctx)`; a trust failure (never sent) is left as is.
+#[cold]
+#[inline(never)]
+fn failed_to_call(e: CallError) -> CallError {
+    match e {
+        CallError::Call(m) => CallError::Call(format!("failed to call webhook: {m}")),
+        trust @ CallError::Trust(_) => trust,
+    }
+}
+
+/// `path` plus the `?timeout=` query upstream's `rest.Request.Timeout`
+/// adds: the time `left`, rounded UP to whole seconds (`callHook`:
+/// "if it's not an even number of seconds, round up"), in Go
+/// `time.Duration.String` form (`1s`, `10s`, `30s`). The path never
+/// carries a query of its own (`service.path` / `url` validation).
+fn timeout_path(path: &str, left: Duration) -> String {
+    let secs = left
+        .as_secs()
+        .saturating_add(u64::from(left.subsec_nanos() > 0));
+    format!("{path}?timeout={secs}s")
 }
 
 /// The `authorizer` CEL library of one request: the pipeline's authorizer
@@ -129,11 +192,14 @@ impl CelAuthorizer for CelAuthz<'_> {
             verb: &c.verb,
             resource_request: c.path.is_none(),
             api_group: &c.group,
+            api_version: "",
             resource: &c.resource,
             subresource: &c.subresource,
             namespace: &c.namespace,
             name: &c.name,
             path: c.path.as_deref().unwrap_or(""),
+            field_selector: "",
+            label_selector: "",
         };
         let r = self.authz.explain_authz(&attrs);
         AuthzDecision {
@@ -189,6 +255,10 @@ enum Outcome {
     Unchanged,
     /// Produced a different object.
     Changed(Value),
+    /// A `MutatingAdmissionPolicy` that changed the object (already decided
+    /// per mutation, [`Mutated::changed`]): re-defaulted at the request
+    /// version and recorded as a change even when the bytes match.
+    Retyped(Value),
 }
 
 struct Ns<'a> {
@@ -280,8 +350,40 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&Value>,
         versions: Option<CrVersions<'_>>,
     ) -> ApiResult<bool> {
+        Box::pin(self.hooks_mutate_retyped(req, object, old, versions, None)).await
+    }
+
+    /// [`Self::hooks_mutate`] re-typing the object with `retype` after
+    /// EVERY mutating webhook / policy mutation that changed it (upstream
+    /// `mutating/dispatcher.go` and `policy/mutating/dispatcher.go`: decode
+    /// into the versioned object, `DeepEqual` against the previous one, then
+    /// `o.GetObjectDefaulter().Default(...)`), so later hooks, validating
+    /// admission and validation all see a defaulted object.
+    ///
+    /// A hook counts as having changed the object (the `IfNeeded`
+    /// reinvocation signal) only when its DECODED result, before
+    /// defaulting, differs from the previous object — a patch that only adds
+    /// a field the decode drops changes nothing.
+    pub(crate) async fn hooks_mutate_retyped(
+        &self,
+        req: &RequestAttrs,
+        object: &mut Value,
+        old: Option<&Value>,
+        versions: Option<CrVersions<'_>>,
+        retype: Option<&dyn Retype>,
+    ) -> ApiResult<bool> {
         let set = self.hooks.load();
-        if !set.has_mutating() {
+        let pols: &[MutatingPolicyHook] = if exempt_policy(req) {
+            &[]
+        } else {
+            set.mutating_policies.hooks()
+        };
+        let webhooks = if exempt_webhook(req) {
+            &[]
+        } else {
+            set.mutating_webhooks.as_slice()
+        };
+        if pols.is_empty() && webhooks.is_empty() {
             return Ok(false);
         }
         let ns = self.hook_namespace(&req.namespace).await?;
@@ -289,9 +391,8 @@ impl<S: KvStore> ApiPipeline<S> {
             labels: ns.as_ref().map(|(l, _)| l),
             object: ns.as_ref().map(|(_, v)| v),
         };
-        let pols = set.mutating_policies.hooks();
         let mut reinvocation: Vec<_> = pols.iter().map(MutatingPolicyHook::reinvocation).collect();
-        reinvocation.extend(set.mutating_webhooks.iter().map(|w| w.reinvocation));
+        reinvocation.extend(webhooks.iter().map(|w| w.reinvocation));
         let total = reinvocation.len();
         let mut tracker = ReinvocationTracker::new(reinvocation);
         let mut params = ParamSnapshot::default();
@@ -306,12 +407,18 @@ impl<S: KvStore> ApiPipeline<S> {
                     continue;
                 }
                 let outcome = if let Some(h) = pols.get(i) {
-                    Box::pin(self.invoke_policy(h, req, &ns, object, old, &mut params, versions))
-                        .await?
-                } else if let Some(w) = i
-                    .checked_sub(pols.len())
-                    .and_then(|j| set.mutating_webhooks.get(j))
-                {
+                    Box::pin(self.invoke_policy(
+                        h,
+                        req,
+                        &ns,
+                        object,
+                        old,
+                        &mut params,
+                        versions,
+                        retype,
+                    ))
+                    .await?
+                } else if let Some(w) = i.checked_sub(pols.len()).and_then(|j| webhooks.get(j)) {
                     Box::pin(self.invoke_mutating_webhook(
                         w,
                         req,
@@ -328,11 +435,26 @@ impl<S: KvStore> ApiPipeline<S> {
                 match outcome {
                     Outcome::Skipped => {}
                     Outcome::Unchanged => tracker.record(i, false),
-                    Outcome::Changed(next) => {
+                    // Untyped objects keep the plain byte comparison.
+                    Outcome::Retyped(next) if retype.is_none() && next == *object => {
+                        tracker.record(i, false);
+                    }
+                    Outcome::Retyped(mut next) => {
+                        if let Some(r) = retype {
+                            r.defaulted(&mut next).map_err(|e| mutated_invalid(&e))?;
+                        }
                         *object = next;
                         changed = true;
                         tracker.record(i, true);
                     }
+                    Outcome::Changed(next) => match retyped(retype, next, object)? {
+                        Some(next) => {
+                            *object = next;
+                            changed = true;
+                            tracker.record(i, true);
+                        }
+                        None => tracker.record(i, false),
+                    },
                 }
             }
         }
@@ -357,6 +479,7 @@ impl<S: KvStore> ApiPipeline<S> {
         old: Option<&Value>,
         params: &mut ParamSnapshot,
         versions: Option<CrVersions<'_>>,
+        retype: Option<&dyn Retype>,
     ) -> ApiResult<Outcome> {
         let inp = MatchInputs {
             req,
@@ -399,17 +522,48 @@ impl<S: KvStore> ApiPipeline<S> {
                 None => &BuiltinMergeSchema,
             };
             let authz = self.cel_authz(req);
+            // Upstream `dispatchOne`: every single mutation of the policy is
+            // followed by decode + `Default` AT THE VERSION THE POLICY SEES,
+            // so its NEXT mutation sees defaulted fields: a custom resource
+            // viewed at another served version uses that version's schema;
+            // a built-in view only relabels the request (same payload).
+            let view_cr = versions
+                .filter(|_| retype.is_some() && view.is_some())
+                .and_then(|cv| cv.crd.served_version(&vreq.version))
+                .map(|v| CrRetype { ver: v });
+            let per_mutation: Option<&dyn Retype> = match (&view_cr, view.is_some()) {
+                (Some(cr), _) => Some(cr as &dyn Retype),
+                (None, false) => retype,
+                (None, true) if versions.is_none() => retype,
+                (None, true) => None,
+            };
+            let retype_one = |before: &Value, after: &mut Value| -> Result<bool, String> {
+                let Some(r) = per_mutation else {
+                    return Ok(*after != *before);
+                };
+                let (canonical, defaulted) = r.canonical_and_defaulted(after)?;
+                *after = defaulted;
+                Ok(canonical != *before)
+            };
+            let retype_ref: &MutationDefaulter<'_> = &retype_one;
+            let defaulter = per_mutation.is_some().then_some(retype_ref);
             let m = MutateInputs {
                 inp,
                 request: &request,
                 namespace_object: ns.object,
                 merge_schema: schema,
                 authorizer: Some(&authz),
+                defaulter,
             };
             let src: &dyn ParamSource = params;
-            h.invoke_matched(vobj, &m, src).map_err(|e| rejected(&e))?
+            h.invoke_matched_tracked(vobj, &m, src)
+                .map_err(|e| rejected(&e))?
         };
-        let Some(next) = next else {
+        let Some(Mutated {
+            object: next,
+            changed: mutated,
+        }) = next
+        else {
             return Ok(Outcome::Skipped);
         };
         check_immutable_metadata(vobj, &next).map_err(|e| {
@@ -418,18 +572,17 @@ impl<S: KvStore> ApiPipeline<S> {
                 h.policy.name, h.binding.name
             ))
         })?;
-        if next == *vobj {
+        // The policy's own per-mutation verdict (decoded, pre-default): a
+        // mutation removing a defaulted field is a change even though
+        // defaulting restored the bytes.
+        if !mutated {
             return Ok(Outcome::Unchanged);
         }
         let next = match (view.is_some(), versions) {
             (true, Some(cv)) => cv.to(&next, &req.version).await?,
             _ => next,
         };
-        Ok(if next == *object {
-            Outcome::Unchanged
-        } else {
-            Outcome::Changed(next)
-        })
+        Ok(Outcome::Retyped(next))
     }
 
     /// The version a webhook matches the request at (`None`: no match);
@@ -547,13 +700,17 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &CompiledWebhook,
         mut request: Value,
     ) -> ApiResult<Option<ReviewResponse>> {
+        // ONE absolute deadline (upstream `context.WithTimeout`), taken
+        // BEFORE the TLS setup: TLS setup, lookup, dial, handshake and the
+        // exchange all share the same budget.
+        let deadline = tokio::time::Instant::now().checked_add(w.timeout);
         let uid = self.hooks.next_uid();
         if let Some(o) = request.as_object_mut() {
             o.insert("uid".to_owned(), Value::from(uid.as_str()));
         }
         let r = match self.hooks.client.tls_config(&w.ca_bundle) {
             Err(e) => Err(e),
-            Ok(_cached) => self.post_review(w, w.review_body(&request)).await,
+            Ok(_cached) => self.post_review(w, w.review_body(&request), deadline).await,
         };
         let parsed = r.and_then(|body| w.parse_response(&body, &uid).map_err(CallError::Call));
         match parsed {
@@ -565,29 +722,82 @@ impl<S: KvStore> ApiPipeline<S> {
         }
     }
 
-    async fn post_review(&self, w: &CompiledWebhook, body: Vec<u8>) -> Result<Vec<u8>, CallError> {
-        let start = Instant::now();
-        let deadline = |t: Duration| {
-            CallError::Call(format!(
-                "context deadline exceeded (timeout {}s)",
-                t.as_secs()
-            ))
-        };
-        let (addrs, server_name) = tokio::time::timeout(w.timeout, self.webhook_address(&w.target))
-            .await
-            .map_err(|_elapsed| deadline(w.timeout))??;
-        let left = w.timeout.saturating_sub(start.elapsed());
-        if left.is_zero() {
-            return Err(deadline(w.timeout));
-        }
-        let ep = Endpoint {
-            addrs: &addrs,
-            port: super::target_port(&w.target),
-            server_name: &server_name,
-            path: w.target.path(),
-            ca_bundle: &w.ca_bundle,
-        };
-        self.hooks.client.post(&ep, body, left).await
+    /// One `AdmissionReview` POST under the webhook's `timeoutSeconds`
+    /// (upstream `validating/dispatcher.go` / `mutating/dispatcher.go`
+    /// `callHook`): ONE deadline covers address resolution, dial, TLS and
+    /// the exchange. Like upstream `r.Timeout(...)`, the request carries
+    /// `?timeout=<time left, rounded UP to whole seconds>s` to inform the
+    /// backend. Every call failure reads `failed to call webhook: <reason>`;
+    /// a transport failure (deadline included) is Go's `*url.Error` form
+    /// `Post "<url>": <reason>`, the URL carrying that `?timeout=` query.
+    fn post_review<'a>(
+        &'a self,
+        w: &'a CompiledWebhook,
+        body: Vec<u8>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, CallError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            // A stored path the upstream rule refuses is never sent (and never
+            // echoed): a call failure under this webhook's `failurePolicy`.
+            w.target.checked_service_path().map_err(CallError::Trust)?;
+            let port = super::target_port(&w.target);
+            let fallback_name = w.target.server_name();
+            let post_failed = |server_name: &str, left: Duration, reason: &str| {
+                let path = timeout_path(w.target.path(), left);
+                failed_to_call(CallError::Call(format!(
+                    "Post {:?}: {reason}",
+                    super::client::request_url(server_name, port, &path)
+                )))
+            };
+            // The caller's ONE absolute deadline (taken before the TLS setup)
+            // for lookup, destination checks, dial, handshake and the exchange;
+            // an already passed one never dials.
+            let Some(deadline) = deadline.filter(|dl| *dl > tokio::time::Instant::now()) else {
+                return Err(post_failed(
+                    &fallback_name,
+                    w.timeout,
+                    "context deadline exceeded",
+                ));
+            };
+            let resolved = tokio::time::timeout_at(deadline, self.webhook_address(&w.target)).await;
+            let (addrs, server_name) = match resolved {
+                Err(_elapsed) => {
+                    return Err(post_failed(
+                        &fallback_name,
+                        w.timeout,
+                        "context deadline exceeded",
+                    ));
+                }
+                Ok(Err(CallError::Call(m))) => {
+                    return Err(post_failed(&fallback_name, w.timeout, &m));
+                }
+                Ok(Err(trust @ CallError::Trust(_))) => return Err(trust),
+                Ok(Ok(r)) => r,
+            };
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err(post_failed(
+                    &server_name,
+                    w.timeout,
+                    "context deadline exceeded",
+                ));
+            }
+            // Informs the backend of the time left (upstream `r.Timeout`).
+            let path = timeout_path(w.target.path(), left);
+            let ep = Endpoint {
+                addrs: &addrs,
+                port,
+                server_name: &server_name,
+                path: &path,
+                ca_bundle: &w.ca_bundle,
+            };
+            self.hooks
+                .client
+                .post_until(&ep, body, deadline)
+                .await
+                .map_err(failed_to_call)
+        })
     }
 
     /// Validating policies, then validating webhooks.
@@ -599,7 +809,9 @@ impl<S: KvStore> ApiPipeline<S> {
         versions: Option<CrVersions<'_>>,
     ) -> ApiResult<()> {
         let set = self.hooks.load();
-        if !set.has_validating() {
+        let run_policies = !exempt_policy(req) && !set.validating_policies.is_empty();
+        let run_webhooks = !exempt_webhook(req) && !set.validating_webhooks.is_empty();
+        if !run_policies && !run_webhooks {
             return Ok(());
         }
         let ns = self.hook_namespace(&req.namespace).await?;
@@ -615,22 +827,38 @@ impl<S: KvStore> ApiPipeline<S> {
         };
         let mut audit = Audit::default();
         let r = self
-            .validate_all(&set, &inp, &ns, versions, &mut audit)
+            .validate_all(
+                &set,
+                &inp,
+                &ns,
+                versions,
+                run_policies,
+                run_webhooks,
+                &mut audit,
+            )
             .await;
         self.record(req, audit);
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn validate_all(
         &self,
         set: &HookSet,
         inp: &MatchInputs<'_>,
         ns: &Ns<'_>,
         versions: Option<CrVersions<'_>>,
+        run_policies: bool,
+        run_webhooks: bool,
         audit: &mut Audit,
     ) -> ApiResult<()> {
         let req = inp.req;
-        Box::pin(self.validate_policies(set, inp, ns.object, versions, audit)).await?;
+        if run_policies {
+            Box::pin(self.validate_policies(set, inp, ns.object, versions, audit)).await?;
+        }
+        if !run_webhooks {
+            return Ok(());
+        }
         for w in &set.validating_webhooks {
             let Some(version) = Self::webhook_version(w, inp)? else {
                 continue;
@@ -738,7 +966,7 @@ impl<S: KvStore> ApiPipeline<S> {
         versions: Option<CrVersions<'_>>,
     ) -> ApiResult<()> {
         let set = self.hooks.load();
-        if !set.mutating_webhooks.is_empty() {
+        if !exempt_webhook(req) && !set.mutating_webhooks.is_empty() {
             let nsv = self.hook_namespace(&req.namespace).await?;
             let ns = Ns {
                 labels: nsv.as_ref().map(|(l, _)| l),
@@ -779,24 +1007,23 @@ impl<S: KvStore> ApiPipeline<S> {
         let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
         let mut cur = typed_value(obj)?;
         let old_v = old.map(typed_value).transpose()?;
-        if self
-            .hooks_mutate(&req, &mut cur, old_v.as_ref(), None)
+        let retype: &dyn Retype = &TypedRetype::<K> {
+            default: <K as ApiKind>::apply_defaults,
+            encode: typed_value::<K>,
+        };
+        if Box::pin(self.hooks_mutate_retyped(&req, &mut cur, old_v.as_ref(), None, Some(retype)))
             .await?
         {
-            let mut next: K = from_value(&cur).map_err(|e| {
-                ApiError::internal(format!(
-                    "mutating admission produced an invalid object: {e}"
-                ))
-            })?;
+            // Already defaulted after the last change (`TypedRetype`).
+            let mut next: K = from_value(&cur).map_err(|e| mutated_invalid(&e))?;
             next.stamp_type_meta();
-            if a.sub.is_empty() && next.rbac().is_some() {
-                let (url_name, old) = match a.op {
-                    AdmissionOperation::Update => (a.name, old),
-                    _ => ("", None),
-                };
-                Box::pin(self.check_rbac_write::<K>(a.ns, url_name, old, &next, w.identity))
-                    .await?;
-            }
+            // RBAC escalation/bind and GC-only `APIService` confinement checks
+            // run immediately after mutating admission returns in
+            // `ApiPipeline::create_admitted`, `ApiPipeline::build_update_candidate`
+            // (PUT), and `ApiPipeline::prepare_update` (PATCH / SSA) (upstream
+            // `create.go:202-209`, `update.go:180-211`), preserving the URL
+            // object name on create-via-PUT and SSA creates and avoiding
+            // duplicate checks.
             *obj = next;
         }
         Ok(())
@@ -844,8 +1071,159 @@ impl<S: KvStore> ApiPipeline<S> {
     }
 }
 
+/// Upstream webhook `IsExemptAdmissionConfigurationResource`: requests on all
+/// six `admissionregistration.k8s.io` configuration resources never reach
+/// admission webhooks.
+fn exempt_webhook(req: &RequestAttrs) -> bool {
+    crate::registry::is_admission_configuration(&req.group, &req.resource)
+}
+
+/// Upstream `policy/generic/plugin.go` `IsExemptAdmissionConfigurationResource`:
+/// requests on the four policy / binding resources never reach CEL admission
+/// policies, while `ValidatingWebhookConfiguration` and
+/// `MutatingWebhookConfiguration` remain subject to VAP/MAP.
+fn exempt_policy(req: &RequestAttrs) -> bool {
+    crate::registry::is_admission_policy_configuration(&req.group, &req.resource)
+}
+
+/// How a mutated object is re-typed between mutating hooks (upstream: the
+/// patched object is decoded into the versioned object, compared with the
+/// previous one, then defaulted by the scheme's / CRD's defaulter).
+pub(crate) trait Retype: Send + Sync {
+    /// `v` decoded and re-encoded WITHOUT defaulting (fields the decode
+    /// drops are gone: what upstream compares), and the same object
+    /// defaulted.
+    ///
+    /// # Errors
+    /// `v` does not decode (the mutation fails closed).
+    fn canonical_and_defaulted(&self, v: &Value) -> Result<(Value, Value), String>;
+
+    /// `v` decoded, defaulted and re-encoded in place.
+    ///
+    /// # Errors
+    /// `v` does not decode.
+    fn defaulted(&self, v: &mut Value) -> Result<(), String>;
+}
+
+/// [`Retype`] of a typed kind `M`: decode as `M` (unknown fields dropped),
+/// `default`, `encode`.
+pub(crate) struct TypedRetype<M> {
+    /// Scheme defaulting (`SetObjectDefaults_*`).
+    pub(crate) default: fn(&mut M),
+    /// The admission JSON form (type meta stamped).
+    pub(crate) encode: fn(&M) -> ApiResult<Value>,
+}
+
+impl<M: Message> Retype for TypedRetype<M> {
+    fn canonical_and_defaulted(&self, v: &Value) -> Result<(Value, Value), String> {
+        let mut m: M = from_value(v)?;
+        let canonical = (self.encode)(&m).map_err(|e| e.message().to_owned())?;
+        (self.default)(&mut m);
+        let defaulted = (self.encode)(&m).map_err(|e| e.message().to_owned())?;
+        Ok((canonical, defaulted))
+    }
+
+    fn defaulted(&self, v: &mut Value) -> Result<(), String> {
+        let mut m: M = from_value(v)?;
+        (self.default)(&mut m);
+        *v = (self.encode)(&m).map_err(|e| e.message().to_owned())?;
+        Ok(())
+    }
+}
+
+/// The object a hook's `Changed(next)` leaves behind: `next` as is without
+/// a `retype`; otherwise its defaulted form, or `None` when its decoded,
+/// not-yet-defaulted form equals `cur` (no change, no reinvocation). An
+/// undecodable result fails closed (`500`).
+fn retyped(retype: Option<&dyn Retype>, next: Value, cur: &Value) -> ApiResult<Option<Value>> {
+    let Some(r) = retype else {
+        return Ok(Some(next));
+    };
+    let (canonical, defaulted) = r
+        .canonical_and_defaulted(&next)
+        .map_err(|e| mutated_invalid(&e))?;
+    Ok((canonical != *cur).then_some(defaulted))
+}
+
+#[cold]
+#[inline(never)]
+fn mutated_invalid(e: &str) -> ApiError {
+    ApiError::internal(format!(
+        "mutating admission produced an invalid object: {e}"
+    ))
+}
+
 fn typed_value<K: ApiKind>(obj: &K) -> ApiResult<Value> {
     let mut o = obj.clone();
     o.stamp_type_meta();
     to_value(&o).map_err(ApiError::internal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Upstream `callHook`: the time left, rounded UP to whole seconds.
+    #[test]
+    fn timeout_query_rounds_up_like_upstream() {
+        let cases = [
+            (Duration::from_secs(1), "/p?timeout=1s"),
+            (Duration::from_millis(999), "/p?timeout=1s"),
+            (Duration::from_millis(1), "/p?timeout=1s"),
+            (Duration::from_millis(9_998), "/p?timeout=10s"),
+            (Duration::from_secs(30), "/p?timeout=30s"),
+        ];
+        for (left, want) in cases {
+            assert_eq!(timeout_path("/p", left), want, "{left:?}");
+        }
+    }
+
+    fn token_request_retype() -> TypedRetype<rk_api_authentication::TokenRequest> {
+        TypedRetype {
+            default: rk_api_authentication::defaults::apply_defaults_token_request,
+            encode: |tr| to_value(tr).map_err(ApiError::internal),
+        }
+    }
+
+    /// A mutator clearing `expirationSeconds` gets it back (3600); the
+    /// pre-default form is what reinvocation compares.
+    #[test]
+    fn typed_retype_defaults_token_request() {
+        let r = token_request_retype();
+        let v = serde_json::json!({"spec": {"audiences": ["a"]}});
+        let (canonical, defaulted) = r.canonical_and_defaulted(&v).unwrap();
+        assert!(
+            canonical["spec"]["expirationSeconds"].is_null(),
+            "{canonical}"
+        );
+        assert_eq!(defaulted["spec"]["expirationSeconds"], 3600, "{defaulted}");
+        let mut w = v;
+        r.defaulted(&mut w).unwrap();
+        assert_eq!(w, defaulted);
+    }
+
+    /// Fields the decode drops vanish from the canonical form; a mutation
+    /// that no longer decodes is an error (fails closed upstream).
+    #[test]
+    fn typed_retype_drops_unknown_fields_and_refuses_garbage() {
+        let r = token_request_retype();
+        let v = serde_json::json!({"spec": {"audiences": ["a"], "expirationSeconds": 600},
+                                   "bogusTopLevel": "x"});
+        let (canonical, _) = r.canonical_and_defaulted(&v).unwrap();
+        assert!(canonical.get("bogusTopLevel").is_none(), "{canonical}");
+        assert_eq!(canonical["spec"]["expirationSeconds"], 600);
+        let garbage = serde_json::json!({"spec": "not-an-object"});
+        assert!(r.canonical_and_defaulted(&garbage).is_err());
+        assert!(r.defaulted(&mut garbage.clone()).is_err());
+        let dyn_r: &dyn Retype = &r;
+        assert!(retyped(Some(dyn_r), garbage, &Value::Null).is_err());
+    }
+
+    #[test]
+    fn call_failures_read_like_upstream() {
+        let e = failed_to_call(CallError::Call("Post \"u\": x".to_owned()));
+        assert_eq!(e.to_string(), "failed to call webhook: Post \"u\": x");
+        let t = failed_to_call(CallError::Trust("bad bundle".to_owned()));
+        assert!(matches!(t, CallError::Trust(m) if m == "bad bundle"));
+    }
 }

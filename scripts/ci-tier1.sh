@@ -4,12 +4,13 @@
 # Runs:
 #   1. Optional rustfmt check (`CI_CHECK_FMT=1`)
 #   2. Single-process xtask Tier-1 guardrails (`cargo --locked xtask ci-fast`:
-#      doc-lint, dep-lint, perf-lint, apigen --check, ledger-check)
+#      doc-lint, dep-lint, perf-lint, apigen --check, ledger-check,
+#      regen-surface --check, migration-ledger)
 #   3. Optional conformance report ratchet gate (`CI_CONFORMANCE_REPORT=<path>`)
 #   4. Strict workspace clippy (`cargo clippy --locked --workspace --exclude <quarantined/spikes> --all-targets -- -D warnings`)
 #   5. Workspace unit, property, guardrail, and scoped doc tests (auto-detects `cargo-nextest` + scoped `cargo test --doc`, falls back to `cargo test`)
 #   6. Python & shell harness checks (baseline-harness unittest, record-golden/verify-crate syntax)
-#   7. Binary size budget check (ADR-016 / ADR-020: <= 16 MiB full, <= 8 MiB agent)
+#   7. Binary size budget check (<= 48 MiB full server, <= 25 MiB agent; user decision 2026-12-08)
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -91,7 +92,7 @@ ci_fast_args=(--locked xtask ci-fast --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
     ci_fast_args+=(--base-ref "$CI_BASE_REF")
 fi
-run_step "xtask ci-fast (doc-lint + dep-lint + perf-lint + apigen --check + ledger-check)" cargo "${ci_fast_args[@]}"
+run_step "xtask ci-fast (doc-lint + dep-lint + perf-lint + apigen --check + ledger-check + regen-surface --check + migration-ledger)" cargo "${ci_fast_args[@]}"
 
 if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
     ratchet_args=(--locked xtask conformance-ratchet verify --ledger conformance/ledger.toml --report "$CI_CONFORMANCE_REPORT")
@@ -174,6 +175,7 @@ fi
 py_cache_dir=$(mktemp -d)
 trap 'rm -rf "$py_cache_dir"' EXIT
 run_step "baseline-harness unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/baseline-harness/test_measure.py
+run_step "quickstart-gate unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/quickstart-gate/test_unit.py
 run_step "record-golden.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile scripts/record-golden.py
 run_step "record-golden.sh syntax check" bash -n scripts/record-golden.sh
 run_step "kubectl-discovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-discovery/test_discovery.py
@@ -212,10 +214,36 @@ run_step "kubectl-core-green run.sh syntax check" bash -n tools/kubectl-core-gre
 run_step "kubectl-crd syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-crd/test_crd.py
 run_step "kubectl-crd run.sh syntax check" bash -n tools/kubectl-crd/run.sh
 run_step "kubectl-top syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-top/test_top.py
+
+run_step "kubectl-drain-cordon syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-drain-cordon/test_kubectl_drain_cordon.py tools/kubectl-drain-cordon/test_unit.py
+run_step "kubectl-drain-cordon unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-drain-cordon/test_unit.py
+run_step "kubectl-drain-cordon unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-drain-cordon/test_unit.py
 run_step "kubectl-top run.sh syntax check" bash -n tools/kubectl-top/run.sh
+run_step "kubectl-top release stage syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-top/test_release_server.py tools/kubectl-top/test_release_unit.py
+run_step "kubectl-top release unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-top/test_release_unit.py
+run_step "kubectl-top release unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-top/test_release_unit.py
+run_step "kubectl-top release unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-top/test_release_unit.py
+run_step "kubectl-debug syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubectl-debug/test_kubectl_debug.py tools/kubectl-debug/test_unit.py
+run_step "kubectl-debug run.sh syntax check" bash -n tools/kubectl-debug/run.sh
+run_step "kubectl-debug unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-debug/test_unit.py
+run_step "kubectl-debug unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubectl-debug/test_unit.py
 run_step "served-surface unit tests (fixture + comparison)" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/served-surface/test_unit.py
 run_step "served-surface syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/served-surface/test_served_surface.py tools/served-surface/record_upstream.py
 run_step "served-surface run.sh syntax check" bash -n tools/served-surface/run.sh
+run_step "controllers-workloads self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/controllers-workloads/test_controllers_workloads.py --self-test
+run_step "controllers-workloads self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/controllers-workloads/test_controllers_workloads.py --self-test
+run_step "controllers-workloads run.sh syntax check" bash -n tools/controllers-workloads/run.sh
+run_step "metrics-server-apiservice run.sh syntax check" bash -n tools/metrics-server-apiservice/run.sh
+run_step "metrics-server-apiservice syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/metrics-server-apiservice/test_metrics_server_apiservice.py tools/metrics-server-apiservice/test_unit.py tools/metrics-server-apiservice/mutation_check.py
+run_step "metrics-server-apiservice unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/metrics-server-apiservice -p test_unit.py
+run_step "metrics-server-apiservice unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/metrics-server-apiservice -p test_unit.py
+run_step "metrics-server-apiservice mutation check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/metrics-server-apiservice/mutation_check.py
+run_step "admission-psa-quota self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" tools/admission-psa-quota/run.sh --self-test
+run_step "admission-psa-quota self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" tools/admission-psa-quota/run.sh --self-test
+run_step "admission-psa-quota run.sh syntax check" bash -n tools/admission-psa-quota/run.sh
+run_step "dra-device-taints self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" tools/dra-device-taints/run.sh --self-test
+run_step "dra-device-taints self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" tools/dra-device-taints/run.sh --self-test
+run_step "dra-device-taints run.sh syntax check" bash -n tools/dra-device-taints/run.sh
 run_step "first-pod-single-node run.sh syntax check" bash -n tools/first-pod-single-node/run.sh
 run_step "first-pod-single-node oci_registry.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/first-pod-single-node/oci_registry.py
 run_step "single-node-crash-recovery run.sh syntax check" bash -n tools/single-node-crash-recovery/run.sh
@@ -229,37 +257,89 @@ run_step "helm-chart-installs run.sh syntax check" bash -n tools/helm-chart-inst
 run_step "helm-chart-installs syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/helm-chart-installs/test_helm_chart_installs.py tools/helm-chart-installs/test_unit.py
 run_step "helm-chart-installs unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/helm-chart-installs/test_unit.py
 run_step "helm-chart-installs unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/helm-chart-installs/test_unit.py
+run_step "kube-state-metrics run.sh syntax check" bash -n tools/kube-state-metrics/run.sh
+run_step "kube-state-metrics syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kube-state-metrics/test_kube_state_metrics.py tools/kube-state-metrics/test_unit.py
+run_step "kube-state-metrics unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/kube-state-metrics -p 'test_unit.py' -v
+run_step "kube-state-metrics unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/kube-state-metrics -p 'test_unit.py' -v
+run_step "apiserver-aggregation run.sh syntax check" bash -n tools/apiserver-aggregation/run.sh
+run_step "apiserver-aggregation syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/apiserver-aggregation/test_apiserver_aggregation.py
+run_step "apiserver-aggregation self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
+run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
+run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
+run_step "sonobuoy-quick run.sh syntax check" bash -n tools/sonobuoy-quick/run.sh
+run_step "sonobuoy-quick syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/sonobuoy-quick/test_sonobuoy_quick.py tools/sonobuoy-quick/test_unit.py
+run_step "sonobuoy-quick unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/sonobuoy-quick -p test_unit.py
+run_step "sonobuoy-quick unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/sonobuoy-quick -p test_unit.py
+run_step "ha-chaos run.sh syntax check" bash -n tools/ha-chaos/run.sh
+run_step "ha-chaos syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/ha-chaos/test_ha_chaos.py tools/ha-chaos/test_unit.py
+run_step "ha-chaos unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/ha-chaos/test_unit.py
+run_step "ha-chaos unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/ha-chaos/test_unit.py
+run_step "server-ha run.sh syntax check" bash -n tools/server-ha/run.sh
+run_step "server-ha syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/server-ha/test_server_ha.py
+run_step "server-ha self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/server-ha/test_server_ha.py --self-test
+run_step "server-ha self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/server-ha/test_server_ha.py --self-test
+run_step "csi-local run.sh syntax check" bash -n tools/csi-local/run.sh
+run_step "csi-local syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/csi-local/test_csi_local.py tools/csi-local/test_unit.py
+run_step "csi-local unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/csi-local/test_unit.py
+run_step "csi-local unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/csi-local/test_unit.py
+run_step "csi-local unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/csi-local/test_unit.py
+run_step "kubelet-advanced run.sh syntax check" bash -n tools/kubelet-advanced/run.sh
+run_step "kubelet-advanced syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubelet-advanced/test_kubelet_advanced.py tools/kubelet-advanced/test_unit.py
+run_step "kubelet-advanced unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubelet-advanced/test_unit.py
+run_step "kubelet-advanced unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubelet-advanced/test_unit.py
+run_step "upgrade-rollback-format run.sh syntax check" bash -n tools/upgrade-rollback-format/run.sh
+run_step "upgrade-rollback-format syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/upgrade-rollback-format/test_upgrade_rollback.py tools/upgrade-rollback-format/format_inspect.py tools/upgrade-rollback-format/test_unit.py
+run_step "upgrade-rollback-format unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
+run_step "upgrade-rollback-format unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
+run_step "upgrade-rollback-format unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
+
+# rk-apf release gate (`tools/apf`): syntax + offline self-test (normal and PYTHONOPTIMIZE=1).
+run_step "apf gate syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/apf/test_apf.py
+run_step "apf gate run.sh syntax check" bash -n tools/apf/run.sh
+run_step "apf gate self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apf/test_apf.py --self-test
+run_step "apf gate self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apf/test_apf.py --self-test
 run_step "k3s-corpus-roundtrip run.sh syntax check" bash -n tools/k3s-corpus-roundtrip/run.sh
 run_step "k3s-crd-corpus-offline run.sh syntax check" bash -n tools/k3s-crd-corpus-offline/run.sh
 run_step "etcd-robustness-k8s run.sh syntax check" bash -n tools/etcd-robustness-k8s/run.sh
 run_step "controller-runtime-operator run.sh syntax check" bash -n tools/controller-runtime-operator/run.sh
 run_step "etcd-robustness-k8s JSON manifest check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -c 'import json; json.load(open("tools/etcd-robustness-k8s/versions.json")); json.load(open("tools/etcd-robustness-k8s/failpoints_manifest.json"))'
+run_step "apiserver-node-proxy run.sh syntax check" bash -n tools/apiserver-node-proxy/run.sh
+run_step "apiserver-node-proxy self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
+run_step "apiserver-node-proxy self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
+run_step "apiserver-node-proxy self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
+run_step "seaweedfs-csi run.sh syntax check" bash -n tools/seaweedfs-csi/run.sh
+run_step "seaweedfs-csi syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/seaweedfs-csi/test_seaweedfs_csi.py tools/seaweedfs-csi/test_unit.py
+run_step "seaweedfs-csi unit + mutation tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/seaweedfs-csi -p test_unit.py
+run_step "seaweedfs-csi unit + mutation tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/seaweedfs-csi -p test_unit.py
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
+run_step "release-artifact-qualify run.sh syntax check" bash -n tools/release-artifact-qualify/run.sh
+run_step "release-artifact-qualify syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/release-artifact-qualify/qualify_artifact.py tools/release-artifact-qualify/test_unit.py tools/release-artifact-qualify/fake_server_single.py tools/release-artifact-qualify/mutation_check.py
+run_step "release-artifact-qualify unit tests" env RK_QUALIFY_SKIP_MUTATION=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/release-artifact-qualify -p test_unit.py -v
 
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release
 # binaries are built or CI_CHECK_BINARY_SIZE=1 is passed.
-if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube ]]; then
+if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube-server-single || -f target/release/rustkube ]]; then
     checked_any=0
-    full_bin="${RUSTKUBE_FULL_BIN:-target/release/rustkube}"
-    full_limit=$((16 * 1024 * 1024))
+    full_bin="${RUSTKUBE_FULL_BIN:-target/release/rustkube-server-single}"
+    full_limit=$((48 * 1024 * 1024))
     if [[ -f "$full_bin" ]]; then
         checked_any=1
         actual_size=$(wc -c < "$full_bin")
         echo "==> [tier1] binary size budget: $full_bin = ${actual_size} bytes (limit ${full_limit})"
         if (( actual_size > full_limit )); then
-            echo "ERROR: $full_bin exceeds 16 MiB Tier-1 size budget (${actual_size} > ${full_limit})" >&2
+            echo "ERROR: $full_bin exceeds 48 MiB Tier-1 size budget (${actual_size} > ${full_limit})" >&2
             exit 1
         fi
     fi
 
-    agent_bin="${RUSTKUBE_AGENT_BIN:-target/release/rustkube-agent}"
-    agent_limit=$((8 * 1024 * 1024))
+    agent_bin="${RUSTKUBE_AGENT_BIN:-target/release/rustkube}"
+    agent_limit=$((25 * 1024 * 1024))
     if [[ -f "$agent_bin" ]]; then
         checked_any=1
         actual_size=$(wc -c < "$agent_bin")
         echo "==> [tier1] binary size budget: $agent_bin = ${actual_size} bytes (limit ${agent_limit})"
         if (( actual_size > agent_limit )); then
-            echo "ERROR: $agent_bin exceeds 8 MiB Tier-1 agent size budget (${actual_size} > ${agent_limit})" >&2
+            echo "ERROR: $agent_bin exceeds 25 MiB Tier-1 agent size budget (${actual_size} > ${agent_limit})" >&2
             exit 1
         fi
     fi

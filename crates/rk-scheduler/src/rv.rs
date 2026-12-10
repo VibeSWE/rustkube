@@ -158,6 +158,51 @@ impl RvTracker {
         }
     }
 
+    /// `true` when `(key, uid)` was already observed deleted by the informer
+    /// (tombstoned with the same UID, or replaced by a live entry with a
+    /// different UID).
+    pub(crate) fn is_uid_deleted(&self, key: &str, uid: &str) -> bool {
+        if uid.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.known.get(key) else {
+            return false;
+        };
+        if entry.deleted {
+            entry.uid == uid
+        } else {
+            !entry.uid.is_empty() && entry.uid != uid
+        }
+    }
+
+    /// `true` when `(key, uid)` at `rv` is superseded by a deletion tombstone,
+    /// the seed/eviction floor, or a newer incarnation/version already
+    /// admitted by the informer.
+    pub(crate) fn is_deleted_or_stale(&self, key: &str, uid: &str, rv: u64) -> bool {
+        if rv > 0 && rv <= self.floor {
+            return true;
+        }
+        let Some(entry) = self.known.get(key) else {
+            return false;
+        };
+        if entry.deleted {
+            if !uid.is_empty() && entry.uid == uid {
+                return true;
+            }
+            if rv > 0 && entry.rv.is_some_and(|w| rv <= w) {
+                return true;
+            }
+        } else {
+            if !uid.is_empty() && !entry.uid.is_empty() && entry.uid != uid {
+                return true;
+            }
+            if rv > 0 && entry.rv.is_some_and(|w| rv <= w) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Retained tombstones (diagnostics / tests).
     #[cfg(test)]
     fn tombstones(&self) -> usize {

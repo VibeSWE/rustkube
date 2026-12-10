@@ -46,8 +46,18 @@ Commands:
       Validate conformance/ledger.toml and enforce the monotonic pass-only ratchet.
 
   ci-fast [--base-ref <git-ref>] [--ledger <path>] [--root <dir>]
-      Run all 5 Tier-1 xtask guardrails (doc-lint, dep-lint, perf-lint,
-      apigen --check, ledger-check) in a single process with per-step timings.
+      Run all 7 Tier-1 xtask guardrails (doc-lint, dep-lint, perf-lint,
+      apigen --check, ledger-check, regen-surface --check, migration-ledger)
+      in a single process with per-step timings.
+
+  regen-surface [--check] [--served <snapshot.json> | --boot] [--root <dir>]
+  regen-surface --merge <base> <ours> <theirs> | --resolve | --install-merge-driver
+      Regenerate the `missing` list of tools/served-surface/surface.json
+      (prune-only; git merge driver; see `regen-surface --help`).
+
+  migration-ledger [--root <dir>]
+      Check that every RBAC migration marker is reserved in
+      migrations/ledger.toml and lands in ledger order.
 
   conformance-ratchet <sync|run|verify|apply-report> [options]
   conformance-ratchet --from-e2e-dry-run <path> [options]
@@ -132,6 +142,8 @@ fn main() -> ExitCode {
         "perf-lint" => run_perf_lint_cmd(&rest),
         "ledger-check" | "conformance-check" => run_ledger_check(&rest),
         "ci-fast" => run_ci_fast(&rest),
+        "regen-surface" => run_regen_surface(&rest),
+        "migration-ledger" => run_migration_ledger(&rest),
         "conformance-ratchet" => run_conformance_ratchet(&rest),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
@@ -199,14 +211,32 @@ fn run_ci_fast(args: &[String]) -> Result<(), String> {
         || run_ledger_check(&ledger_args),
         &mut failures,
     );
+    let root = opts.root.clone().unwrap_or_else(|| PathBuf::from("."));
+    run_ci_fast_gate(
+        "regen-surface --check",
+        || {
+            let o = xtask::served_surface::Options {
+                root: Some(root.clone()),
+                check: true,
+                ..xtask::served_surface::Options::default()
+            };
+            xtask::served_surface::run(&o).map(|r| println!("{r}"))
+        },
+        &mut failures,
+    );
+    run_ci_fast_gate(
+        "migration-ledger",
+        || xtask::migration_ledger::check(&root).map(|r| println!("{r}")),
+        &mut failures,
+    );
 
     let total_ms = total_start.elapsed().as_millis();
     if failures.is_empty() {
-        println!("ci-fast OK: 5/5 gates passed ({total_ms} ms)");
+        println!("ci-fast OK: 7/7 gates passed ({total_ms} ms)");
         Ok(())
     } else {
         let failed = failures.len();
-        eprintln!("ci-fast FAILED: {failed}/5 gate(s) failed ({total_ms} ms)");
+        eprintln!("ci-fast FAILED: {failed}/7 gate(s) failed ({total_ms} ms)");
         Err(format!(
             "{failed} ci-fast gate(s) failed: {}",
             failures.join("; ")
@@ -285,6 +315,31 @@ fn run_ci_fast_gate(
             failures.push(format!("{name}: {err}"));
         }
     }
+}
+
+fn run_regen_surface(args: &[String]) -> Result<(), String> {
+    let Some(opts) = xtask::served_surface::parse_args(args)? else {
+        print!("{}", xtask::served_surface::USAGE);
+        return Ok(());
+    };
+    xtask::served_surface::run(&opts).map(|report| println!("{report}"))
+}
+
+fn run_migration_ledger(args: &[String]) -> Result<(), String> {
+    let mut root = PathBuf::from(".");
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline_val) = split_flag(&args[i]);
+        match flag {
+            "--root" => root = PathBuf::from(take_opt_val(args, &mut i, inline_val, "--root")?),
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return Ok(());
+            }
+            other => return Err(format!("unknown option `{other}` for `migration-ledger`")),
+        }
+    }
+    xtask::migration_ledger::check(&root).map(|report| println!("{report}"))
 }
 
 fn run_doc_lint_cmd(args: &[String]) -> Result<(), String> {

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rk_metrics::ProxyMetrics;
+use rk_proxy_ebpf::{FastPathOutcome, FastPathStatus};
 use rk_proxy_nft::{ApplyKind, ApplyReport};
 
 /// Point-in-time snapshot of [`crate::ProxyController`] health and sync metrics.
@@ -28,6 +29,15 @@ pub struct ProxyStatsSnapshot {
     pub sync_errors: u64,
     /// Current number of active `(Service, Port, IpFamily)` rules programmed.
     pub tracked_services: u64,
+    /// `true` while the `hybrid` socket-LB fast path is attached with forward
+    /// rewrites enabled (`false` while suspended or fallen back).
+    pub fast_path_active: bool,
+    /// Successful socket-LB map syncs.
+    pub fast_path_syncs: u64,
+    /// Fallbacks to nftables-only (load failure or retired fast path).
+    pub fast_path_fallbacks: u64,
+    /// Socket-LB frontends programmed by the last fast-path sync.
+    pub fast_path_frontends: u64,
 }
 
 /// Shared lock-free counter block updated by the proxy controller loop.
@@ -42,6 +52,10 @@ pub(crate) struct ProxyStatsInner {
     desync_recoveries: AtomicU64,
     sync_errors: AtomicU64,
     tracked_services: AtomicU64,
+    fast_path_active: AtomicBool,
+    fast_path_syncs: AtomicU64,
+    fast_path_fallbacks: AtomicU64,
+    fast_path_frontends: AtomicU64,
     metrics: Option<Arc<ProxyMetrics>>,
 }
 
@@ -57,7 +71,48 @@ impl ProxyStatsInner {
             desync_recoveries: AtomicU64::new(0),
             sync_errors: AtomicU64::new(0),
             tracked_services: AtomicU64::new(0),
+            fast_path_active: AtomicBool::new(false),
+            fast_path_syncs: AtomicU64::new(0),
+            fast_path_fallbacks: AtomicU64::new(0),
+            fast_path_frontends: AtomicU64::new(0),
             metrics,
+        }
+    }
+
+    /// Records the status of a freshly attached fast path (a load failure
+    /// already counts as a fallback).
+    pub(crate) fn record_fast_path_status(&self, status: &FastPathStatus) {
+        self.fast_path_active
+            .store(status.is_active(), Ordering::Release);
+        if !status.is_active() {
+            self.fast_path_fallbacks.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records one fast-path sync outcome.
+    pub(crate) fn record_fast_path(&self, outcome: &FastPathOutcome) {
+        match outcome {
+            FastPathOutcome::Synced(report) => {
+                self.fast_path_active.store(true, Ordering::Release);
+                self.fast_path_syncs.fetch_add(1, Ordering::Relaxed);
+                self.fast_path_frontends.store(
+                    u64::try_from(report.frontends).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+            }
+            FastPathOutcome::FellBack(_) => {
+                self.fast_path_active.store(false, Ordering::Release);
+                self.fast_path_fallbacks.fetch_add(1, Ordering::Relaxed);
+                self.fast_path_frontends.store(0, Ordering::Relaxed);
+            }
+            // R2 P1-1: forward rewrites disabled until nftables cleanly commits.
+            FastPathOutcome::Suspended => {
+                self.fast_path_active.store(false, Ordering::Release);
+                self.fast_path_frontends.store(0, Ordering::Relaxed);
+            }
+            // R3 P1-1: only the frontends the pending apply retires were
+            // withdrawn; the rest keep serving.
+            FastPathOutcome::Quiesced(_) | FastPathOutcome::Inactive => {}
         }
     }
 
@@ -125,6 +180,10 @@ impl ProxyStatsInner {
             desync_recoveries: self.desync_recoveries.load(Ordering::Relaxed),
             sync_errors: self.sync_errors.load(Ordering::Relaxed),
             tracked_services: self.tracked_services.load(Ordering::Relaxed),
+            fast_path_active: self.fast_path_active.load(Ordering::Acquire),
+            fast_path_syncs: self.fast_path_syncs.load(Ordering::Relaxed),
+            fast_path_fallbacks: self.fast_path_fallbacks.load(Ordering::Relaxed),
+            fast_path_frontends: self.fast_path_frontends.load(Ordering::Relaxed),
         }
     }
 }

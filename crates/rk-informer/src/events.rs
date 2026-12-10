@@ -455,12 +455,23 @@ impl<T> EventHub<T> {
             cb(&event);
         }
 
+        // The final channel consumes the event by move: with a single
+        // subscriber this removes every `Arc` clone from the dispatch path.
+        let mut event = Some(event);
         for ch_idx in 0..pending.channels.len() {
             pending.channel_idx = ch_idx;
             let Some(ch) = pending.channels.get(ch_idx) else {
                 break;
             };
-            match deliver_to_channel(ch, event.clone(), shutdown).await {
+            let next = if ch_idx.saturating_add(1) == pending.channels.len() {
+                event.take()
+            } else {
+                event.clone()
+            };
+            let Some(next) = next else {
+                break;
+            };
+            match deliver_to_channel(ch, next, shutdown).await {
                 DeliveryOutcome::Delivered => {
                     pending.channel_idx = ch_idx.saturating_add(1);
                 }
@@ -518,6 +529,9 @@ impl<T> EventHub<T> {
             for cb in &sync_cbs {
                 cb(&event);
             }
+            // The final open channel consumes the event by move instead of
+            // cloning it; a relist/resync batch is delivered once per event.
+            let mut event = Some(event);
             for ch_idx in 0..pending.channels.len() {
                 pending.channel_idx = ch_idx;
                 let Some(ch) = pending.channels.get(ch_idx) else {
@@ -527,7 +541,15 @@ impl<T> EventHub<T> {
                     pending.channel_idx = ch_idx.saturating_add(1);
                     continue;
                 }
-                match deliver_to_channel(ch, event.clone(), shutdown).await {
+                let next = if ch_idx.saturating_add(1) == pending.channels.len() {
+                    event.take()
+                } else {
+                    event.clone()
+                };
+                let Some(next) = next else {
+                    break;
+                };
+                match deliver_to_channel(ch, next, shutdown).await {
                     DeliveryOutcome::Delivered => {
                         pending.channel_idx = ch_idx.saturating_add(1);
                     }

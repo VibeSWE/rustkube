@@ -6,12 +6,16 @@
     clippy::unwrap_used,
     clippy::panic,
     clippy::too_many_lines,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::large_futures
 )]
 
+mod conformance_controllers;
 mod csr_pin;
 mod fake;
+mod podgc;
 mod regress;
+mod regress_f113;
 mod regress_r10;
 mod regress_r11;
 mod regress_r12;
@@ -23,7 +27,11 @@ mod regress_r6;
 mod regress_r7;
 mod regress_r8;
 mod regress_r9;
+mod regress_rest_r6;
+mod resourceclaim;
+mod shadow;
 mod storage;
+mod storageversionmigrator;
 mod workloads;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,8 +66,21 @@ const PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBfake\n-----END CERTIFICATE--
 // helpers
 // ---------------------------------------------------------------------------
 
-async fn eventually(server: &FakeServer, ns: &str, what: &str, mut f: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+async fn eventually(server: &FakeServer, ns: &str, what: &str, f: impl FnMut() -> bool) {
+    eventually_within(server, ns, what, Duration::from_secs(20), f).await;
+}
+
+/// [`eventually`] with an explicit budget, for bulk tests whose healthy
+/// runtime on a loaded debug-build runner approaches the default 20 s
+/// (F-136: the 1000-pod suspended-Job drain passes in 20-42 s total).
+async fn eventually_within(
+    server: &FakeServer,
+    ns: &str,
+    what: &str,
+    budget: Duration,
+    mut f: impl FnMut() -> bool,
+) {
+    let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
         if f() {
             return;
@@ -966,7 +987,7 @@ async fn namespace_deletion_removes_content_then_finalizes() {
         let cond = |t: &str| ns.status.conditions.iter().find(|c| c.type_ == t).cloned();
         server.list::<Pod>(Some("doomed")).is_empty()
             && server.get::<ConfigMap>("doomed", "cfg").is_none()
-            && cond("NamespaceContentRemaining").is_some_and(|c| c.status == "True" && c.message.contains("configmaps has 1 resource instances"))
+            && cond("NamespaceContentRemaining").is_some_and(|c| c.status == "True" && c.message == "Some resources are remaining: configmaps. has 1 resource instances")
             && cond("NamespaceFinalizersRemaining").is_some_and(|c| {
                 c.status == "True" && c.message == "Some content in the namespace has finalizers remaining: example.com/hold in 1 resource instances"
             })

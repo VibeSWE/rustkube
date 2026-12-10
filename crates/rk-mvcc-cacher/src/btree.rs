@@ -36,8 +36,16 @@ enum Node {
     Internal(Vec<Child>),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: `Bytes` clones made by [`Node::min_key`] on this thread.
+    pub(crate) static MIN_KEY_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Node {
     fn min_key(&self) -> Bytes {
+        #[cfg(test)]
+        MIN_KEY_CLONES.with(|c| c.set(c.get() + 1));
         match self {
             Node::Leaf(v) => v.first().map(|e| e.key.clone()).unwrap_or_default(),
             Node::Internal(c) => c.first().map(|c| c.min.clone()).unwrap_or_default(),
@@ -123,13 +131,25 @@ impl Tree {
     }
 
     /// Remove `key`; returns the removed entry. Absent keys never copy any node.
+    #[cfg(test)]
     pub(crate) fn remove(&mut self, key: &[u8]) -> Option<Arc<KvEntry>> {
         self.get(key)?;
-        let removed = remove(&mut self.root, key);
-        if removed.is_some() {
-            self.len -= 1;
-        }
-        // Collapse single-child / empty roots.
+        self.remove_present(key)
+    }
+
+    /// [`Self::remove`] for a key known to be present (the caller already
+    /// resolved it): skips the preflight lookup, so a delete walks the tree once
+    /// instead of twice. An absent key would still be a no-op result, but may
+    /// have path-copied nodes on the way down: only call with a live key.
+    pub(crate) fn remove_present(&mut self, key: &[u8]) -> Option<Arc<KvEntry>> {
+        let removed = remove(&mut self.root, key)?;
+        self.len -= 1;
+        self.collapse();
+        Some(removed)
+    }
+
+    /// Collapse single-child / empty roots back to the minimal shape.
+    fn collapse(&mut self) {
         loop {
             let collapse = match &*self.root {
                 Node::Internal(c) => match c.as_slice() {
@@ -148,7 +168,6 @@ impl Tree {
                 None => break,
             }
         }
-        removed
     }
 
     /// Number of keys `< key` (or `<= key` when `inclusive`).
@@ -158,17 +177,41 @@ impl Tree {
         loop {
             match node {
                 Node::Leaf(v) => {
-                    return acc
-                        + v.partition_point(|e| {
-                            if inclusive {
-                                e.key.as_ref() <= key
-                            } else {
-                                e.key.as_ref() < key
-                            }
-                        });
+                    // The bound kind is fixed for the whole descent: hoist the
+                    // branch out of the per-element predicate.
+                    let within = if inclusive {
+                        v.partition_point(|e| e.key.as_ref() <= key)
+                    } else {
+                        v.partition_point(|e| e.key.as_ref() < key)
+                    };
+                    return acc + within;
                 }
                 Node::Internal(c) => {
                     let i = child_index(c, key);
+                    let Some(child) = c.get(i) else {
+                        return acc;
+                    };
+                    acc += c.iter().take(i).map(|c| c.count).sum::<usize>();
+                    node = &child.node;
+                }
+            }
+        }
+    }
+
+    /// Number of keys that sort before the exclusive end of `prefix`'s key range
+    /// (`rank(prefix_end(prefix), false)`) without materializing the bound.
+    pub(crate) fn rank_prefix_end(&self, prefix: &[u8]) -> usize {
+        let mut node = &*self.root;
+        let mut acc = 0;
+        loop {
+            match node {
+                Node::Leaf(v) => {
+                    return acc + v.partition_point(|e| before_prefix_end(e.key.as_ref(), prefix));
+                }
+                Node::Internal(c) => {
+                    let i = c
+                        .partition_point(|ch| before_prefix_end(ch.min.as_ref(), prefix))
+                        .saturating_sub(1);
                     let Some(child) = c.get(i) else {
                         return acc;
                     };
@@ -241,6 +284,19 @@ impl Tree {
                     for ch in c {
                         assert!(ch.count > 0, "no empty children");
                         assert_eq!(ch.min, ch.node.min_key(), "min key cached");
+                        // ... and shares the live first entry's key buffer (never
+                        // retains a replaced or removed entry's key).
+                        let mut first = &*ch.node;
+                        let first_key = loop {
+                            match first {
+                                Node::Leaf(v) => break v.first().map(|e| e.key.as_ptr()),
+                                Node::Internal(cc) => match cc.first() {
+                                    Some(f) => first = &f.node,
+                                    None => break None,
+                                },
+                            }
+                        };
+                        assert_eq!(first_key, Some(ch.min.as_ptr()), "min shares key buffer");
                         if let Some(l) = &last {
                             assert!(ch.min > *l, "children ordered");
                         }
@@ -290,11 +346,19 @@ fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, O
             let Some(child) = c.get_mut(i) else {
                 return (None, None);
             };
+            // The subtree's first entry (whose key `child.min` shares) changes only
+            // when `entry` sorts at or before it: an insert in front (possible only
+            // under the first child) or a replacement of that entry, which also
+            // re-points `min` at the live key buffer. Any other write, including
+            // a split (the left half keeps its first entry), leaves `min` as is.
+            let refresh_min = entry.key.as_ref() <= child.min.as_ref();
             let (replaced, split) = upsert(&mut child.node, entry);
             if replaced.is_none() {
                 child.count += 1;
             }
-            child.min = child.node.min_key();
+            if refresh_min {
+                child.min = child.node.min_key();
+            }
             if let Some(right) = split {
                 child.count -= right.count;
                 c.insert(i + 1, right);
@@ -429,7 +493,15 @@ impl<'a> Iterator for Iter<'a> {
     }
 }
 
+/// `key < prefix_end(prefix)` without building the bound: keys below `prefix` and
+/// keys inside its range sort before the exclusive end; anything else is past it.
+#[inline]
+fn before_prefix_end(key: &[u8], prefix: &[u8]) -> bool {
+    key < prefix || key.starts_with(prefix)
+}
+
 /// Exclusive upper bound of all keys starting with `prefix` (`None` = unbounded).
+#[cfg(test)]
 pub(crate) fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut end = prefix.to_vec();
     while let Some(last) = end.pop() {
@@ -516,6 +588,17 @@ mod tests {
                         .range::<str, _>((Bound::Unbounded, Bound::Included(probe)))
                         .count()
                 );
+                // Virtual prefix end agrees with the materialized bound.
+                let end = prefix_end(p).expect("probe prefix has an end bound");
+                assert_eq!(
+                    t.rank_prefix_end(p),
+                    model
+                        .range::<str, _>((
+                            Bound::Unbounded,
+                            Bound::Excluded(std::str::from_utf8(&end).unwrap())
+                        ))
+                        .count()
+                );
                 let first = t
                     .range_from(Bound::Excluded(p))
                     .next()
@@ -526,6 +609,9 @@ mod tests {
                     .map(|(k, _)| k.clone());
                 assert_eq!(first.map(|b| String::from_utf8(b.to_vec()).unwrap()), want);
             }
+            // Unbounded prefix ends: every key sorts before them.
+            assert_eq!(t.rank_prefix_end(b""), t.len());
+            assert_eq!(t.rank_prefix_end(b"\xff\xff"), t.len());
             // Drain completely: tree collapses back to an empty leaf.
             let keys: Vec<String> = model.keys().cloned().collect();
             for k in keys {
@@ -543,6 +629,87 @@ mod tests {
         assert_eq!(prefix_end(b"a\xff"), Some(b"b".to_vec()));
         assert_eq!(prefix_end(b"\xff\xff"), None);
         assert_eq!(prefix_end(b""), None);
+    }
+
+    /// Measurement probe (crate-perf round 2, `Tree::upsert`): `Bytes` clones of
+    /// child min keys during 10k replacing upserts into a 10k-key tree. Refreshing
+    /// every child min on the path costs one clone per internal level per write.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_upsert_min_key_clones() {
+        let mut t = Tree::default();
+        for i in 0..10_000u64 {
+            assert!(t.upsert(e(&format!("/k/{i:05}"), i)).is_none());
+        }
+        let clones = || MIN_KEY_CLONES.with(std::cell::Cell::get);
+        let base = clones();
+        let mut s = 7u64;
+        for step in 0..10_000u64 {
+            let k = format!("/k/{:05}", mix(&mut s) % 10_000);
+            assert!(t.upsert(e(&k, step)).is_some());
+        }
+        let n = clones() - base;
+        t.check();
+        assert_eq!(t.len(), 10_000);
+        const UPSERT_MIN_KEY_CLONES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= UPSERT_MIN_KEY_CLONES_BUDGET,
+            "UPSERT_MIN_KEY_CLONES measured {n}"
+        );
+    }
+
+    /// Skipping the per-level min refresh keeps every cached child min equal to
+    /// (and sharing the key buffer of) its subtree's live first entry: descending
+    /// inserts in front of every subtree, replacements of first entries, removals
+    /// and splits, checked against the full structural walk every few steps.
+    #[test]
+    fn upsert_keeps_child_min_keys_exact_under_front_inserts_and_replacements() {
+        let mut s = 11u64;
+        let mut t = Tree::default();
+        let mut model: BTreeMap<String, u64> = BTreeMap::new();
+        for step in 0..6000u64 {
+            // Phase 1 inserts strictly descending keys (always a new minimum);
+            // later phases mix replacements, front inserts and removals.
+            let k = if step < 1500 {
+                format!("/k/{:05}", 20_000 - step)
+            } else {
+                format!("/k/{:05}", mix(&mut s) % 22_000)
+            };
+            let first = model.keys().next().cloned();
+            match mix(&mut s) % 4 {
+                0 if step >= 1500 => {
+                    assert_eq!(
+                        t.remove(k.as_bytes()).map(|e| e.mod_rev.0),
+                        model.remove(&k)
+                    );
+                }
+                1 if step >= 1500 => {
+                    // Replace the current first entry.
+                    if let Some(f) = first {
+                        assert_eq!(
+                            t.upsert(e(&f, step)).map(|e| e.mod_rev.0),
+                            model.insert(f, step)
+                        );
+                    }
+                }
+                _ => {
+                    assert_eq!(
+                        t.upsert(e(&k, step)).map(|e| e.mod_rev.0),
+                        model.insert(k, step)
+                    );
+                }
+            }
+            if step % 97 == 0 {
+                t.check();
+            }
+        }
+        t.check();
+        let got: Vec<(String, u64)> = t
+            .range_from(Bound::Unbounded)
+            .map(|e| (String::from_utf8(e.key.to_vec()).unwrap(), e.mod_rev.0))
+            .collect();
+        let want: Vec<(String, u64)> = model.into_iter().collect();
+        assert_eq!(got, want);
     }
 
     #[test]

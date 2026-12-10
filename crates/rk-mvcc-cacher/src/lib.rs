@@ -40,14 +40,14 @@ use bytes::Bytes;
 use rk_meta_soa::LabelSelector;
 use rk_store_api::{
     BatchOpResult, BatchTxnRequest, BatchTxnResponse, Clock, ExpectRev, INITIAL_REVISION, KvEntry,
-    KvStore, ListPage, MAX_REVISION, REVISION_DIGITS, Revision, RevisionError, StoreError,
-    TxnOutcome, TxnRequest, WriteOp,
+    KvStore, ListBound, ListPage, ListPageOpts, MAX_REVISION, REVISION_DIGITS, Revision,
+    RevisionError, StoreError, TxnOutcome, TxnRequest, WriteOp,
 };
 
-use crate::btree::{Tree, prefix_end};
+use crate::btree::Tree;
 use crate::index::SecondaryIndex;
 pub use crate::index::{IndexSpec, LabelExtractor};
-pub use crate::ring::{DELTA_OVERHEAD_BYTES, Delta, DeltaRing, HistoryRing};
+pub use crate::ring::{DELTA_OVERHEAD_BYTES, Delta, DeltaRing, HistoryRing, RingLimits};
 pub use crate::watch::{MvccWatch, WatchOptions, WatchProbe};
 
 /// Largest `version` a key may ever hold (`1..=MAX_KEY_VERSION`).
@@ -85,10 +85,40 @@ pub struct MvccConfig {
     pub pin_capacity: usize,
     /// Lifetime of a pinned `continue` snapshot.
     pub pin_ttl_ns: u64,
-    /// Maximum WatchList cursors concurrently streaming (and therefore retaining)
-    /// an initial-events snapshot. Further `watch_list` calls fail with a
-    /// retryable [`StoreError::Transient`] (`503`) until one finishes.
+    /// Maximum *distinct snapshot revisions* concurrently pinned by WatchList
+    /// cursors streaming their initial events.
+    ///
+    /// The bound exists to cap retained historical CoW trees, and every cursor
+    /// opened at the same head revision shares one `Arc<Snapshot>`, so admission
+    /// counts distinct pinned revisions here; cursors are bounded separately by
+    /// [`Self::max_watchlist_cursors`]. A `watch_list` that would pin a new
+    /// revision beyond this bound fails with a retryable
+    /// [`StoreError::Transient`] (`503`) until one revision is released.
+    pub max_watchlist_snapshots: usize,
+    /// Maximum WatchList cursors concurrently streaming initial events, across
+    /// all revisions (`0` = unbounded). F-106: each holds per-cursor state (its
+    /// slot and at most one batch of buffered initial entries) until its initial
+    /// stream ends, it fails or it is dropped; past the bound `watch_list` fails
+    /// with a retryable [`StoreError::Transient`] (`503`).
     pub max_watchlist_cursors: usize,
+    /// Minimum age (clock nanoseconds) of a delta before the soft ring budget
+    /// (`ring_max_events` / `ring_max_bytes`) may evict it (F-075, `0` = none).
+    pub ring_min_age_ns: u64,
+    /// Hard ring event budget, enforced regardless of age (`0` = the soft one).
+    pub ring_hard_max_events: usize,
+    /// Hard ring byte budget, enforced regardless of age (`0` = the soft one).
+    pub ring_hard_max_bytes: usize,
+    /// Budget for history that left the ring but is still kept alive by a
+    /// pinned snapshot (`continue` leases and WatchList initial snapshots),
+    /// charged like the ring (`0` = unbounded). F-106: past it the oldest
+    /// pinned revision is released (its continuation gets `410`, its WatchList
+    /// cursors a retryable `503`), checked on every write that evicts history,
+    /// so it never stays over budget past that write.
+    pub retained_history_max_bytes: usize,
+    /// Budget for live watch events queued across all watchers (`0` =
+    /// unbounded). F-106: a watcher whose next event would exceed it overflows
+    /// (retryable, like a full queue); the writer never waits.
+    pub watch_buffer_max_bytes: usize,
 }
 
 impl Default for MvccConfig {
@@ -99,8 +129,101 @@ impl Default for MvccConfig {
             watch_queue_capacity: 1024,
             pin_capacity: 64,
             pin_ttl_ns: 300 * 1_000_000_000,
-            max_watchlist_cursors: 64,
+            max_watchlist_snapshots: 64,
+            max_watchlist_cursors: 0,
+            ring_min_age_ns: 0,
+            ring_hard_max_events: 0,
+            ring_hard_max_bytes: 0,
+            retained_history_max_bytes: 0,
+            watch_buffer_max_bytes: 0,
         }
+    }
+}
+
+impl MvccConfig {
+    /// The shipped servers' history budget (F-075): a delta younger than 75 s is
+    /// only evicted past the hard budget (512 MiB / 1 Mi events, metered), so a
+    /// watch, historical read or `continue` from a revision committed within the
+    /// last 75 s never gets `410` while memory stays bounded; 256 `continue` leases.
+    /// F-106: history kept alive past the ring by pinned snapshots and queued
+    /// watch events are each bounded at 256 MiB, WatchList initial streams at
+    /// 4096 concurrent cursors.
+    #[must_use]
+    pub const fn production() -> Self {
+        MvccConfig {
+            ring_max_events: 65_536,
+            ring_max_bytes: 64 << 20,
+            watch_queue_capacity: 1024,
+            pin_capacity: 256,
+            pin_ttl_ns: 300 * 1_000_000_000,
+            max_watchlist_snapshots: 64,
+            max_watchlist_cursors: 4096,
+            ring_min_age_ns: 75 * 1_000_000_000,
+            ring_hard_max_events: 1 << 20,
+            ring_hard_max_bytes: 512 << 20,
+            retained_history_max_bytes: 256 << 20,
+            watch_buffer_max_bytes: 256 << 20,
+        }
+    }
+
+    fn ring_limits(&self) -> RingLimits {
+        let hard = |h: usize, soft: usize| if h == 0 { soft } else { h };
+        RingLimits {
+            max_events: self.ring_max_events,
+            max_bytes: self.ring_max_bytes,
+            hard_max_events: hard(self.ring_hard_max_events, self.ring_max_events),
+            hard_max_bytes: hard(self.ring_hard_max_bytes, self.ring_max_bytes),
+            min_age_ns: self.ring_min_age_ns,
+        }
+    }
+}
+
+/// A history overflow (F-075), reported to the process-wide hook installed with
+/// [`set_overflow_hook`] (cold path; the hook must be cheap and must not call back
+/// into the store: it runs under the store's writer / lease locks).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Overflow {
+    /// The hard ring budget evicted `revisions` revisions younger than the minimum
+    /// age; the compaction floor is now `floor`.
+    RingForced {
+        /// Revisions evicted early by this commit.
+        revisions: u64,
+        /// The compaction floor after the eviction.
+        floor: Revision,
+    },
+    /// A `continue` lease on `rev` was evicted because `capacity` leases were active.
+    LeaseCapacity {
+        /// The evicted lease's revision.
+        rev: Revision,
+        /// The lease capacity ([`MvccConfig::pin_capacity`]).
+        capacity: usize,
+    },
+    /// The snapshot pinned at `rev` (`continue` leases, WatchList cursors) was
+    /// released because history it kept alive past the ring (`retained` bytes)
+    /// exceeded `budget` ([`MvccConfig::retained_history_max_bytes`], F-106).
+    RetainedHistory {
+        /// The released revision.
+        rev: Revision,
+        /// Retained bytes when it was released.
+        retained: usize,
+        /// The budget.
+        budget: usize,
+    },
+}
+
+static OVERFLOW_HOOK: std::sync::OnceLock<fn(Overflow)> = std::sync::OnceLock::new();
+
+/// Installs the process-wide [`Overflow`] hook (metrics / warnings). Only the first
+/// call wins; returns whether this one did.
+pub fn set_overflow_hook(hook: fn(Overflow)) -> bool {
+    OVERFLOW_HOOK.set(hook).is_ok()
+}
+
+#[cold]
+#[inline(never)]
+fn report_overflow(o: Overflow) {
+    if let Some(hook) = OVERFLOW_HOOK.get() {
+        hook(o);
     }
 }
 
@@ -134,8 +257,7 @@ impl Snapshot {
 
     /// Number of live keys starting with `prefix` (`O(log N)`).
     pub fn count_prefix(&self, prefix: &[u8]) -> usize {
-        let hi = prefix_end(prefix).map_or(self.tree.len(), |e| self.tree.rank(&e, false));
-        hi - self.tree.rank(prefix, false)
+        self.tree.rank_prefix_end(prefix) - self.tree.rank(prefix, false)
     }
 
     /// Entries starting with `prefix`, in key order.
@@ -189,6 +311,9 @@ pub struct MvccStats {
     pub pins: usize,
     /// WatchList cursors currently retaining an initial-events snapshot.
     pub watchlist_snapshots: usize,
+    /// Distinct snapshot revisions those cursors pin (bounded by
+    /// [`MvccConfig::max_watchlist_snapshots`]).
+    pub watchlist_snapshot_revisions: usize,
     /// Historical reads served from a pinned snapshot.
     pub pin_hits: u64,
     /// Historical reads served by reverse-delta overlay.
@@ -196,6 +321,18 @@ pub struct MvccStats {
     /// Deltas examined by historical point reads (key-indexed: a key untouched
     /// since the read revision examines none).
     pub history_deltas_examined: u64,
+    /// Revisions the hard ring budget evicted while younger than the minimum age.
+    pub ring_forced_evictions: u64,
+    /// `continue` leases evicted at the lease capacity.
+    pub lease_capacity_evictions: u64,
+    /// History bytes kept alive past the ring by pinned snapshots (bounded by
+    /// [`MvccConfig::retained_history_max_bytes`]).
+    pub retained_history_bytes: usize,
+    /// Pinned revisions released over that budget (cumulative).
+    pub retained_history_releases: u64,
+    /// Live watch-event bytes queued across all watchers (bounded by
+    /// [`MvccConfig::watch_buffer_max_bytes`]).
+    pub watch_buffer_bytes: usize,
     /// Rows in the secondary index.
     pub index_rows: usize,
     /// Live interned symbols in the secondary index.
@@ -230,13 +367,35 @@ struct Pin {
     generation: u64,
     snap: Option<Arc<Snapshot>>,
     expires_ns: u64,
+    /// Reverse-delta overlay of the last historical page served under this lease
+    /// (never set alongside `snap`): at most one per lease, dropped with it.
+    overlay: Option<Box<CachedOverlay>>,
 }
 
-/// An active lease observed by a reader: `(generation, snapshot-if-pinned)`.
+const _: () = assert!(std::mem::size_of::<Pin>() <= 48);
+
+/// An active lease observed by a reader: `(generation, snapshot-if-pinned,
+/// cached-overlay-if-taken)`.
 #[derive(Debug)]
 struct Lease {
     generation: u64,
     snap: Option<Arc<Snapshot>>,
+    overlay: Option<Box<CachedOverlay>>,
+}
+
+/// A historical `LIST`'s reverse-delta overlay, cached on the lease
+/// ([`Pin::overlay`]) that serves its continuations so the next page folds in only
+/// the deltas committed since this one instead of rescanning `(rev, head]`.
+///
+/// Valid only for exactly `rev` and `prefix`, as of `head`: `map` holds, for every
+/// key of `prefix` changed in `(rev, head]`, its value as of `rev` (the `prev` of
+/// its earliest delta after `rev`). Never served for another revision or prefix.
+#[derive(Debug)]
+struct CachedOverlay {
+    rev: u64,
+    head: u64,
+    prefix: Box<[u8]>,
+    map: Overlay,
 }
 
 /// Bounded TTL table of revisions leased by in-flight paginated `LIST`s.
@@ -245,20 +404,56 @@ struct PinTable {
     pins: VecDeque<Pin>,
     /// Last issued lease generation.
     next_generation: u64,
+    /// Lower bound on every lease's `expires_ns` (`0` = unknown, `u64::MAX` = no
+    /// lease). Every expiry write lowers it to at most the written value; removals
+    /// leave it a (conservative) lower bound; a full [`Self::expire`] scan makes it
+    /// exact again.
+    min_expires_ns: u64,
+    /// Leases evicted at the capacity (cumulative).
+    capacity_evictions: u64,
+    /// Test-only: leases whose expiry `expire` compared.
+    #[cfg(test)]
+    expire_examined: usize,
 }
 
 impl PinTable {
+    /// Drop every lease with `expires_ns <= now`. `O(1)` while `now` is below the
+    /// earliest expiry (nothing can be due), otherwise one scan that also
+    /// recomputes that bound.
     fn expire(&mut self, now: u64) {
-        self.pins.retain(|p| p.expires_ns > now);
+        if now < self.min_expires_ns {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.expire_examined += self.pins.len();
+        }
+        let mut min = u64::MAX;
+        self.pins.retain(|p| {
+            let live = p.expires_ns > now;
+            if live {
+                min = min.min(p.expires_ns);
+            }
+            live
+        });
+        self.min_expires_ns = min;
+    }
+
+    /// Record that some lease now expires at `expires_ns`.
+    fn note_expiry(&mut self, expires_ns: u64) {
+        self.min_expires_ns = self.min_expires_ns.min(expires_ns);
     }
 
     /// The active lease for `rev`: `None` when there is none (expired, evicted,
-    /// compacted, revoked or never leased).
-    fn lease(&mut self, rev: u64, now: u64) -> Option<Lease> {
+    /// compacted, revoked or never leased). `take_overlay` moves the lease's cached
+    /// overlay out to the caller (one reader extends it at a time; a concurrent
+    /// reader of the same lease rebuilds its own).
+    fn lease(&mut self, rev: u64, now: u64, take_overlay: bool) -> Option<Lease> {
         self.expire(now);
-        self.pins.iter().find(|p| p.rev == rev).map(|p| Lease {
+        self.pins.iter_mut().find(|p| p.rev == rev).map(|p| Lease {
             generation: p.generation,
             snap: p.snap.clone(),
+            overlay: if take_overlay { p.overlay.take() } else { None },
         })
     }
 
@@ -267,6 +462,7 @@ impl PinTable {
     fn insert(&mut self, rev: u64, snap: Option<Arc<Snapshot>>, now: u64, ttl: u64, cap: usize) {
         self.expire(now);
         let expires_ns = now.saturating_add(ttl);
+        self.note_expiry(expires_ns);
         if let Some(p) = self.pins.iter_mut().find(|p| p.rev == rev) {
             p.expires_ns = expires_ns;
             if p.snap.is_none() {
@@ -280,9 +476,16 @@ impl PinTable {
             generation: self.next_generation,
             snap,
             expires_ns,
+            overlay: None,
         });
         while self.pins.len() > cap {
-            self.pins.pop_front();
+            if let Some(evicted) = self.pins.pop_front() {
+                self.capacity_evictions = self.capacity_evictions.saturating_add(1);
+                report_overflow(Overflow::LeaseCapacity {
+                    rev: Revision(evicted.rev),
+                    capacity: cap,
+                });
+            }
         }
     }
 
@@ -292,22 +495,128 @@ impl PinTable {
     /// returned (the next continuation fails with `410`).
     fn renew(&mut self, rev: u64, generation: u64, now: u64, ttl: u64) -> bool {
         self.expire(now);
+        let expires_ns = now.saturating_add(ttl);
+        // A lower bound may be conservative: note it even if nothing is renewed.
+        self.note_expiry(expires_ns);
         match self
             .pins
             .iter_mut()
             .find(|p| p.rev == rev && p.generation == generation)
         {
             Some(p) => {
-                p.expires_ns = now.saturating_add(ttl);
+                p.expires_ns = expires_ns;
                 true
             }
             None => false,
         }
     }
 
+    /// Cache `ov` on the active lease of `ov.rev` for its next continuation
+    /// (replacing any overlay cached there). Skipped when that lease pins a
+    /// snapshot (its pages never read an overlay) or when all cached overlays would
+    /// together index more than `budget` keys (`ring_max_events`: never more keys
+    /// than the ring itself retains). The cache is thus bounded by both the lease
+    /// capacity and that key budget, and every overlay is dropped with its lease.
+    fn stash_overlay(&mut self, ov: Option<Box<CachedOverlay>>, budget: usize) {
+        let Some(ov) = ov else {
+            return;
+        };
+        let others: usize = self
+            .pins
+            .iter()
+            .filter(|p| p.rev != ov.rev)
+            .filter_map(|p| p.overlay.as_ref())
+            .map(|o| o.map.len())
+            .sum();
+        if others.saturating_add(ov.map.len()) > budget {
+            return;
+        }
+        if let Some(p) = self
+            .pins
+            .iter_mut()
+            .find(|p| p.rev == ov.rev && p.snap.is_none())
+        {
+            p.overlay = Some(ov);
+        }
+    }
+
     /// Drop every lease below the compaction floor.
     fn prune_below(&mut self, floor: u64) {
         self.pins.retain(|p| p.rev >= floor);
+    }
+
+    /// Budget (implicit) compaction (F-075): drop the leases below `floor` that need
+    /// the evicted history (overlay-backed); a lease holding its own snapshot keeps
+    /// serving its pages until its TTL, the capacity or an explicit compaction.
+    fn prune_overlay_below(&mut self, floor: u64) {
+        self.pins.retain(|p| p.rev >= floor || p.snap.is_some());
+    }
+
+    /// Oldest revision an active lease holds a snapshot of.
+    fn oldest_snapshot(&mut self, now: u64) -> Option<u64> {
+        self.expire(now);
+        self.pins
+            .iter()
+            .filter(|p| p.snap.is_some())
+            .map(|p| p.rev)
+            .min()
+    }
+
+    /// Revoke every snapshot-holding lease on `rev` (F-106); returned so the
+    /// caller drops them (and their trees) after releasing this lock.
+    fn revoke_snapshots(&mut self, rev: u64) -> Vec<Pin> {
+        let mut gone = Vec::new();
+        let mut kept = VecDeque::with_capacity(self.pins.len());
+        for p in self.pins.drain(..) {
+            if p.rev == rev && p.snap.is_some() {
+                gone.push(p);
+            } else {
+                kept.push_back(p);
+            }
+        }
+        self.pins = kept;
+        gone
+    }
+
+    /// `true` when an active lease on `rev` holds its own snapshot.
+    fn has_snapshot(&mut self, rev: u64, now: u64) -> bool {
+        self.expire(now);
+        self.pins.iter().any(|p| p.rev == rev && p.snap.is_some())
+    }
+}
+
+/// History that left the ring while an older snapshot was pinned (F-106).
+///
+/// One entry per eviction: `(floor, bytes)` = the charged bytes of every delta
+/// at or below the new `floor` that left the ring then. A pinned snapshot older
+/// than `floor` may still hold their superseded values, so the entry counts
+/// until the oldest pinned revision reaches `floor` (conservative: the whole
+/// eviction is charged as soon as any older pin exists).
+#[derive(Debug, Default)]
+struct RetainedLedger {
+    entries: VecDeque<(u64, usize)>,
+    /// Sum of `entries`' bytes.
+    bytes: usize,
+    /// The ring's cumulative [`DeltaRing::evicted_bytes`] already accounted.
+    seen_evicted: u64,
+    /// Pinned revisions released over budget (cumulative).
+    releases: u64,
+}
+
+impl RetainedLedger {
+    /// Drop the entries no pin can hold any more (`oldest`: the oldest pinned
+    /// revision, `None` = no pin).
+    fn release(&mut self, oldest: Option<u64>) {
+        while let Some(&(floor, bytes)) = self.entries.front() {
+            if oldest.is_some_and(|o| o < floor) {
+                break;
+            }
+            self.entries.pop_front();
+            self.bytes -= bytes;
+        }
+        if self.entries.is_empty() && self.entries.capacity() > 64 {
+            self.entries = VecDeque::new();
+        }
     }
 }
 
@@ -327,8 +636,14 @@ pub(crate) struct Core {
     pub(crate) hub: Mutex<watch::Registry>,
     pins: Mutex<PinTable>,
     index: Option<RwLock<SecondaryIndex>>,
-    /// WatchList cursors currently holding an initial-events snapshot.
-    pub(crate) watchlists: AtomicUsize,
+    /// WatchList cursors currently holding an initial-events snapshot, by the
+    /// revision they pin.
+    pub(crate) watchlists: Mutex<watch::WatchlistPins>,
+    /// History kept alive past the ring by pinned snapshots (F-106; leaf lock,
+    /// taken after `pins` / `watchlists` are released).
+    retained: Mutex<RetainedLedger>,
+    /// Live watch-event bytes queued across all watchers (F-106).
+    pub(crate) watch_bytes: Arc<AtomicUsize>,
     /// Set once by [`MvccCacher::close_watches`]: new watches are refused.
     watches_closed: AtomicBool,
     /// Head revision whose watch fan-out has completed.
@@ -339,6 +654,9 @@ pub(crate) struct Core {
     pin_hits: AtomicU64,
     overlay_reads: AtomicU64,
     history_examined: AtomicU64,
+    /// Test-only: ring deltas visited building historical `LIST` overlays.
+    #[cfg(test)]
+    pub(crate) overlay_deltas_visited: AtomicU64,
     /// Test-only hook run by a continuation `list_page_counted` after the page was
     /// read and *before* its lease is renewed (no locks held).
     #[cfg(test)]
@@ -347,6 +665,68 @@ pub(crate) struct Core {
     /// *before* its watch fan-out (writer lock held; must not take `hub`/`writer`).
     #[cfg(test)]
     pub(crate) before_fanout: Mutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl Core {
+    /// Oldest revision any snapshot is pinned at (`continue` lease or WatchList).
+    fn oldest_pin(&self) -> Option<u64> {
+        let now = self.clock.now_monotonic_ns();
+        let lease = lock(&self.pins).oldest_snapshot(now);
+        let wl = lock(&self.watchlists).oldest_held();
+        match (lease, wl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// History bytes currently kept alive past the ring by pinned snapshots.
+    fn retained_bytes(&self) -> usize {
+        let oldest = self.oldest_pin();
+        let mut l = lock(&self.retained);
+        l.release(oldest);
+        l.bytes
+    }
+
+    /// Account history that left the ring (cumulative `evicted` bytes; the new
+    /// `floor`) and keep pinned snapshots within budget, releasing the oldest
+    /// pinned revision until they are (F-106). Writer lock held.
+    fn note_history_evicted(&self, floor: u64, evicted: u64) {
+        let oldest = self.oldest_pin();
+        {
+            let mut l = lock(&self.retained);
+            let fresh = evicted.saturating_sub(l.seen_evicted);
+            l.seen_evicted = evicted;
+            if fresh > 0 && oldest.is_some_and(|o| o < floor) {
+                let bytes = usize::try_from(fresh).unwrap_or(usize::MAX);
+                l.entries.push_back((floor, bytes));
+                l.bytes = l.bytes.saturating_add(bytes);
+            }
+        }
+        let budget = self.cfg.retained_history_max_bytes;
+        if budget == 0 {
+            return;
+        }
+        loop {
+            let oldest = self.oldest_pin();
+            let retained = {
+                let mut l = lock(&self.retained);
+                l.release(oldest);
+                l.bytes
+            };
+            let Some(rev) = oldest.filter(|_| retained > budget) else {
+                return;
+            };
+            let leases = lock(&self.pins).revoke_snapshots(rev);
+            let snap = lock(&self.watchlists).revoke(rev);
+            lock(&self.retained).releases += 1;
+            drop((leases, snap));
+            report_overflow(Overflow::RetainedHistory {
+                rev: Revision(rev),
+                retained,
+                budget,
+            });
+        }
+    }
 }
 
 impl std::fmt::Debug for Core {
@@ -467,16 +847,22 @@ impl MvccCacherBuilder {
         let head = Arc::new(Snapshot { rev, tree });
         let index =
             built_index.or_else(|| self.index.map(|(specs, ex)| SecondaryIndex::new(specs, ex)));
+        let watch_bytes = Arc::new(AtomicUsize::new(0));
         MvccCacher {
             core: Arc::new(Core {
                 cfg,
                 writer: Mutex::new(WriterState::default()),
                 current: RwLock::new(head),
-                ring: RwLock::new(DeltaRing::new(rev, cfg.ring_max_events, cfg.ring_max_bytes)),
-                hub: Mutex::new(watch::Registry::default()),
+                ring: RwLock::new(DeltaRing::with_limits(rev, cfg.ring_limits())),
+                hub: Mutex::new(watch::Registry::with_budget(
+                    cfg.watch_buffer_max_bytes,
+                    Arc::clone(&watch_bytes),
+                )),
                 pins: Mutex::new(PinTable::default()),
                 index: index.map(RwLock::new),
-                watchlists: AtomicUsize::new(0),
+                watchlists: Mutex::new(watch::WatchlistPins::default()),
+                retained: Mutex::new(RetainedLedger::default()),
+                watch_bytes,
                 watches_closed: AtomicBool::new(false),
                 rev: AtomicU64::new(rev),
                 floor: AtomicU64::new(rev),
@@ -487,6 +873,8 @@ impl MvccCacherBuilder {
                 pin_hits: AtomicU64::new(0),
                 overlay_reads: AtomicU64::new(0),
                 history_examined: AtomicU64::new(0),
+                #[cfg(test)]
+                overlay_deltas_visited: AtomicU64::new(0),
                 #[cfg(test)]
                 before_lease_renew: Mutex::new(None),
                 #[cfg(test)]
@@ -542,13 +930,53 @@ impl MvccCacher {
         self.core.clock.now_monotonic_ns()
     }
 
+    /// Appends one revision's history with `push` (writer lock held by the caller),
+    /// publishes the resulting floor and handles an implicit (budget) compaction:
+    /// dead overlay leases go (they must not displace live ones) and an early
+    /// eviction of young history is reported ([`Overflow::RingForced`]).
+    fn push_history(&self, push: impl FnOnce(&mut DeltaRing, u64) -> u64) {
+        let core = &*self.core;
+        let now = self.now();
+        let (floor, forced, evicted) = {
+            let mut ring = write(&core.ring);
+            let before = ring.forced_evictions();
+            let floor = push(&mut ring, now);
+            (
+                floor,
+                ring.forced_evictions().saturating_sub(before),
+                ring.evicted_bytes(),
+            )
+        };
+        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
+        if floor > prev_floor {
+            lock(&core.pins).prune_overlay_below(floor);
+            core.note_history_evicted(floor, evicted);
+        }
+        if forced > 0 {
+            report_overflow(Overflow::RingForced {
+                revisions: forced,
+                floor: Revision(floor),
+            });
+        }
+    }
+
     /// Counters.
     pub fn stats(&self) -> MvccStats {
         let snap = self.snapshot();
-        let (ring_events, ring_bytes) = {
+        let (ring_events, ring_bytes, ring_forced_evictions) = {
             let r = read(&self.core.ring);
-            (r.len(), r.charged_bytes())
+            (r.len(), r.charged_bytes(), r.forced_evictions())
         };
+        // One guard, released before building the stats (a second `lock` in
+        // the same expression would self-deadlock on the live temporary).
+        let (watchlist_snapshots, watchlist_snapshot_revisions) = {
+            let wl = lock(&self.core.watchlists);
+            (wl.cursors(), wl.revisions())
+        };
+        // Before the literal below: its `lock(&self.core.pins)` temporary lives
+        // to the end of the function, and this takes `pins` too.
+        let retained_history_bytes = self.core.retained_bytes();
+        let retained_history_releases = lock(&self.core.retained).releases;
         MvccStats {
             rev: Revision(snap.rev),
             compacted: Revision(self.core.floor.load(Ordering::Acquire)),
@@ -563,10 +991,16 @@ impl MvccCacher {
                 pins.expire(now);
                 pins.pins.len()
             },
-            watchlist_snapshots: self.core.watchlists.load(Ordering::Acquire),
+            watchlist_snapshots,
+            watchlist_snapshot_revisions,
             pin_hits: self.core.pin_hits.load(Ordering::Relaxed),
             overlay_reads: self.core.overlay_reads.load(Ordering::Relaxed),
             history_deltas_examined: self.core.history_examined.load(Ordering::Relaxed),
+            ring_forced_evictions,
+            lease_capacity_evictions: lock(&self.core.pins).capacity_evictions,
+            retained_history_bytes,
+            retained_history_releases,
+            watch_buffer_bytes: self.core.watch_bytes.load(Ordering::Relaxed),
             index_rows: self.core.index.as_ref().map_or(0, |ix| read(ix).rows()),
             index_symbols: self.core.index.as_ref().map_or(0, |ix| read(ix).symbols()),
         }
@@ -630,7 +1064,7 @@ impl MvccCacher {
                 tree.upsert(e.clone());
             }
             None => {
-                tree.remove(&req.key);
+                tree.remove_present(&req.key);
             }
         }
         let delta = Arc::new(Delta {
@@ -640,12 +1074,7 @@ impl MvccCacher {
             cur,
         });
         // 1. History first: any reader that sees snapshot `rev` finds its delta.
-        let floor = write(&core.ring).push(delta.clone());
-        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
-        if floor > prev_floor {
-            // Implicit (budget) compaction: dead leases must not displace live ones.
-            lock(&core.pins).prune_below(floor);
-        }
+        self.push_history(|r, now| r.push_at(delta.clone(), now));
         // 2. Publish (atomically with the secondary index when configured).
         let next = Arc::new(Snapshot {
             rev: rev.get(),
@@ -709,7 +1138,11 @@ impl MvccCacher {
 
         // Per-op preconditions against the pre-batch snapshot, before any staging
         // and before the no-op fast path: one failure aborts the whole batch.
+        // `Any` is unconditional, so it needs no tree lookup at all.
         for op in &req.ops {
+            if let ExpectRev::Any = op.expect {
+                continue;
+            }
             op.expect.check(snap.tree.get(&op.key).map(|e| e.mod_rev))?;
         }
 
@@ -762,11 +1195,7 @@ impl MvccCacher {
         drop(snap);
 
         // 1. History first: single revision entry in DeltaRing.
-        let floor = write(&core.ring).push_batch(deltas.clone());
-        let prev_floor = core.floor.swap(floor, Ordering::AcqRel);
-        if floor > prev_floor {
-            lock(&core.pins).prune_below(floor);
-        }
+        self.push_history(|r, now| r.push_batch_at(deltas.clone(), now));
 
         // 2. Publish snapshot atomically with secondary index.
         let next = Arc::new(Snapshot {
@@ -824,9 +1253,14 @@ impl MvccCacher {
     pub fn compact_sync(&self, rev: Revision) -> Revision {
         let core = &*self.core;
         let _w = lock(&core.writer);
-        let floor = write(&core.ring).compact(rev.get());
+        let (floor, evicted) = {
+            let mut ring = write(&core.ring);
+            let floor = ring.compact(rev.get());
+            (floor, ring.evicted_bytes())
+        };
         core.floor.store(floor, Ordering::Release);
         lock(&core.pins).prune_below(floor);
+        core.note_history_evicted(floor, evicted);
         Revision(floor)
     }
 
@@ -906,11 +1340,62 @@ impl MvccCacher {
     /// Pinned snapshot for `rev`, if an active lease holds one.
     fn pinned(&self, rev: u64) -> Option<Arc<Snapshot>> {
         let now = self.now();
-        let hit = lock(&self.core.pins).lease(rev, now).and_then(|l| l.snap);
+        let hit = lock(&self.core.pins)
+            .lease(rev, now, false)
+            .and_then(|l| l.snap);
         if hit.is_some() {
             self.core.pin_hits.fetch_add(1, Ordering::Relaxed);
         }
         hit
+    }
+
+    /// Reverse-delta overlay of `prefix` at `rev` as of the snapshot `head`: for every
+    /// key of `prefix` changed in `(rev, head]`, its value as of `rev` (the `prev` of
+    /// its earliest delta after `rev`).
+    ///
+    /// `cached` (taken from the lease serving this page) is extended by only the
+    /// deltas in `(cached.head, head]` when it was built for exactly this `rev` and
+    /// `prefix` at or below `head`; anything else is discarded and `(rev, head]`
+    /// scanned afresh. Either way the result equals a fresh scan: deltas are
+    /// immutable once committed, and folding newer ones in insert-if-absent keeps
+    /// each key's earliest `prev`. Fails exactly like a fresh scan (`ring.check`).
+    fn historical_overlay(
+        &self,
+        prefix: &[u8],
+        rev: u64,
+        head: u64,
+        cached: Option<Box<CachedOverlay>>,
+    ) -> Result<Box<CachedOverlay>, StoreError> {
+        let ring = read(&self.core.ring);
+        ring.check(rev)?;
+        let mut ov = match cached {
+            Some(c) if c.rev == rev && c.head <= head && c.prefix.as_ref() == prefix => c,
+            _ => Box::new(CachedOverlay {
+                rev,
+                head: rev,
+                prefix: prefix.into(),
+                map: Overlay::new(),
+            }),
+        };
+        #[cfg(test)]
+        let mut visited = 0u64;
+        for d in ring.range(ov.head, head) {
+            #[cfg(test)]
+            {
+                visited += 1;
+            }
+            if d.key.starts_with(prefix) {
+                ov.map
+                    .entry(d.key.clone())
+                    .or_insert_with(|| d.prev.clone());
+            }
+        }
+        #[cfg(test)]
+        self.core
+            .overlay_deltas_visited
+            .fetch_add(visited, Ordering::Relaxed);
+        ov.head = head;
+        Ok(ov)
     }
 
     /// Synchronous point read at `at` (or the head).
@@ -976,21 +1461,59 @@ impl MvccCacher {
         limit: usize,
         at: Option<Revision>,
     ) -> Result<CountedPage, StoreError> {
+        self.list_page_counted_opts(
+            prefix,
+            ListPageOpts {
+                bound: start_after.map_or(ListBound::Prefix, ListBound::After),
+                limit,
+                at,
+                require_lease: start_after.is_some() && at.is_some(),
+            },
+        )
+    }
+
+    /// Atomic, revision-pinned page of `prefix` plus exact `remainingItemCount`
+    /// with explicit cursor bound ([`ListBound::From`] inclusive vs
+    /// [`ListBound::After`] exclusive) and lease enforcement (`require_lease`).
+    ///
+    /// Upstream serves negative-RV continuations from a consistent latest snapshot
+    /// without requiring a lease (`staging/src/k8s.io/apiserver/pkg/storage/cacher/watch_cache.go:428`)
+    /// and seeks inclusively (`key >= continueKey`, `cacher/store/store_btree.go:264`).
+    pub fn list_page_counted_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> Result<CountedPage, StoreError> {
         let head = self.snapshot();
-        let fresh_head = at.is_none();
-        let continuation = start_after.is_some() && at.is_some();
-        let at = self.resolve_at(&head, at)?;
-        let lo = match start_after {
-            Some(s) if s >= prefix => Bound::Excluded(s),
-            _ => Bound::Included(prefix),
+        let fresh_head = opts.at.is_none();
+        let continuation = opts.require_lease && opts.at.is_some();
+        let at = match (self.resolve_at(&head, opts.at), opts.at) {
+            // F-075: budget eviction passed a lease that holds its own snapshot; its
+            // pages are served from that snapshot, never from the evicted history.
+            (Err(StoreError::Compacted { .. }), Some(at))
+                if continuation && lock(&self.core.pins).has_snapshot(at.get(), self.now()) =>
+            {
+                at.get()
+            }
+            (res, _) => res?,
         };
-        let limit = if limit == 0 { usize::MAX } else { limit };
+        let lo = match opts.bound {
+            ListBound::From(s) if s >= prefix => Bound::Included(s),
+            ListBound::After(s) if s >= prefix => Bound::Excluded(s),
+            ListBound::Prefix | ListBound::From(_) | ListBound::After(_) => Bound::Included(prefix),
+        };
+        let limit = if opts.limit == 0 {
+            usize::MAX
+        } else {
+            opts.limit
+        };
         // Fresh head reads use the captured head directly: no pin-table lock.
+        // Historical (overlay) pages take the lease's cached overlay to extend.
         let leased = if fresh_head {
             None
         } else {
             let now = self.now();
-            lock(&self.core.pins).lease(at, now)
+            lock(&self.core.pins).lease(at, now, at != head.rev)
         };
         if continuation && leased.is_none() {
             // `max(floor, head)` is always servable by a fresh read: it is at or
@@ -1003,8 +1526,11 @@ impl MvccCacher {
                 compacted: Revision(floor.max(head.rev)),
             });
         }
-        let generation = leased.as_ref().map(|l| l.generation);
-        let base = match leased.and_then(|l| l.snap) {
+        let (generation, pinned, cached) = match leased {
+            Some(l) => (Some(l.generation), l.snap, l.overlay),
+            None => (None, None, None),
+        };
+        let base = match pinned {
             Some(pinned) => {
                 self.core.pin_hits.fetch_add(1, Ordering::Relaxed);
                 Some(pinned)
@@ -1012,48 +1538,21 @@ impl MvccCacher {
             None if at == head.rev => Some(head.clone()),
             None => None,
         };
-        let (entries, more, remaining) = match &base {
+        let (entries, more, remaining, overlay) = match &base {
             Some(snap) => {
-                let (entries, more) = scan_page(&snap.tree, None, prefix, lo, limit);
-                let remaining = if more {
-                    count_after(
-                        &snap.tree,
-                        None,
-                        prefix,
-                        entries.last().map(|e| e.key.as_ref()),
-                    )
-                } else {
-                    0
-                };
-                (entries, more, remaining)
+                let (entries, more, remaining) = counted_page(&snap.tree, None, prefix, lo, limit);
+                (entries, more, remaining, None)
             }
             None => {
                 self.core.overlay_reads.fetch_add(1, Ordering::Relaxed);
-                let overlay = {
-                    let ring = read(&self.core.ring);
-                    ring.check(at)?;
-                    let mut ov = Overlay::new();
-                    for d in ring.range(at, head.rev) {
-                        if d.key.starts_with(prefix) && above(lo, &d.key) {
-                            ov.entry(d.key.clone()).or_insert_with(|| d.prev.clone());
-                        }
-                    }
-                    ov
-                };
-                let (entries, more) = scan_page(&head.tree, Some(&overlay), prefix, lo, limit);
-                let remaining = if more {
-                    count_after(
-                        &head.tree,
-                        Some(&overlay),
-                        prefix,
-                        entries.last().map(|e| e.key.as_ref()),
-                    )
-                } else {
-                    0
-                };
-                (entries, more, remaining)
+                let ov = self.historical_overlay(prefix, at, head.rev, cached)?;
+                let (entries, more, remaining) =
+                    counted_page(&head.tree, Some(&ov.map), prefix, lo, limit);
+                (entries, more, remaining, Some(ov))
             }
         };
+        // The overlay is cached only on a lease that serves a further page; the
+        // last page drops it.
         if more {
             let cfg = self.core.cfg;
             match (continuation, generation) {
@@ -1064,9 +1563,12 @@ impl MvccCacher {
                         hook();
                     }
                     let now = self.now();
-                    lock(&self.core.pins).renew(at, generation, now, cfg.pin_ttl_ns);
+                    let mut pins = lock(&self.core.pins);
+                    if pins.renew(at, generation, now, cfg.pin_ttl_ns) {
+                        pins.stash_overlay(overlay, cfg.ring_max_events);
+                    }
                 }
-                // Fresh page: issue (or refresh) a lease.
+                // Fresh page (or rv<0 inconsistent continuation): issue (or refresh) a lease.
                 _ => {
                     let now = self.now();
                     let mut pins = lock(&self.core.pins);
@@ -1074,6 +1576,7 @@ impl MvccCacher {
                     // lease below it.
                     if at >= self.core.floor.load(Ordering::Acquire) {
                         pins.insert(at, base, now, cfg.pin_ttl_ns, cfg.pin_capacity);
+                        pins.stash_overlay(overlay, cfg.ring_max_events);
                     }
                 }
             }
@@ -1083,18 +1586,21 @@ impl MvccCacher {
         } else {
             None
         };
+        let remaining = remaining as u64;
         Ok(CountedPage {
             page: ListPage {
                 entries,
                 rev: Revision(at),
                 continue_after,
+                remaining_item_count: Some(remaining),
             },
-            remaining_item_count: remaining as u64,
+            remaining_item_count: remaining,
         })
     }
 
-    /// Release the lease (and any snapshot pinned) for `rev` (a client finished or
-    /// abandoned paging). Later continuations at `rev` fail with `410`.
+    /// Release the lease (and any snapshot pinned or overlay cached) for `rev` (a
+    /// client finished or abandoned paging). Later continuations at `rev` fail with
+    /// `410`.
     pub fn unpin(&self, rev: Revision) {
         lock(&self.core.pins).pins.retain(|p| p.rev != rev.get());
     }
@@ -1190,9 +1696,10 @@ impl MvccCacher {
 
     /// `sendInitialEvents=true` WatchList with explicit [`WatchOptions`].
     ///
-    /// Fails with the retryable [`StoreError::Transient`] when
-    /// [`MvccConfig::max_watchlist_cursors`] cursors are already streaming their
-    /// initial snapshot (bounding retained historical trees).
+    /// Fails with the retryable [`StoreError::Transient`] when this would pin a
+    /// new snapshot revision while [`MvccConfig::max_watchlist_snapshots`]
+    /// distinct revisions are already pinned by streaming cursors (bounding
+    /// retained historical trees). Joining an already-pinned revision is free.
     pub fn watch_list_with(
         &self,
         prefix: &[u8],
@@ -1217,7 +1724,7 @@ impl MvccCacher {
             return Err(StoreError::Transient("watch closed: store shut down"));
         }
         let snap = read(&self.core.current).clone();
-        MvccWatch::watch_list_locked(&self.core, snap, prefixes, opts)
+        MvccWatch::watch_list_locked(&self.core, &snap, prefixes, opts)
     }
 
     fn default_watch_options(&self) -> WatchOptions {
@@ -1293,10 +1800,7 @@ fn stage_batch_ops(
                     version,
                 });
                 tree.upsert(cur.clone());
-                let prev_ret = flags
-                    .return_prev
-                    .then(|| prev.as_deref().cloned())
-                    .flatten();
+                let prev_ret = flags.return_prev.then(|| prev.clone()).flatten();
                 let cur_ret = flags.return_current.then(|| KvEntry::clone(&cur));
                 deltas.push(Arc::new(Delta {
                     rev: rev.get(),
@@ -1312,11 +1816,8 @@ fn stage_batch_ops(
             }
             WriteOp::Delete => {
                 if prev.is_some() {
-                    tree.remove(&op.key);
-                    let prev_ret = flags
-                        .return_prev
-                        .then(|| prev.as_deref().cloned())
-                        .flatten();
+                    tree.remove_present(&op.key);
+                    let prev_ret = flags.return_prev.then(|| prev.clone()).flatten();
                     deltas.push(Arc::new(Delta {
                         rev: rev.get(),
                         key: op.key,
@@ -1398,13 +1899,27 @@ fn scan_page(
     }
 }
 
-/// `true` when `key` satisfies the lower bound `lo`.
-fn above(lo: Bound<&[u8]>, key: &[u8]) -> bool {
-    match lo {
-        Bound::Included(b) => key >= b,
-        Bound::Excluded(b) => key > b,
-        Bound::Unbounded => true,
-    }
+/// [`scan_page`] plus the exact number of live keys of `prefix` after the page
+/// (`0` when it is the last). Returns `(entries, more, remaining)`.
+fn counted_page(
+    tree: &Tree,
+    overlay: Option<&Overlay>,
+    prefix: &[u8],
+    lo: Bound<&[u8]>,
+    limit: usize,
+) -> (Vec<KvEntry>, bool, usize) {
+    let (entries, more) = scan_page(tree, overlay, prefix, lo, limit);
+    let remaining = if more {
+        count_after(
+            tree,
+            overlay,
+            prefix,
+            entries.last().map(|e| e.key.as_ref()),
+        )
+    } else {
+        0
+    };
+    (entries, more, remaining)
 }
 
 /// Live keys of `prefix` strictly after `last` (`O(log N)` + overlay size).
@@ -1415,8 +1930,7 @@ fn count_after(
     last: Option<&[u8]>,
 ) -> usize {
     let lo = last.unwrap_or(prefix);
-    let end = prefix_end(prefix);
-    let hi = end.as_deref().map_or(tree.len(), |e| tree.rank(e, false));
+    let hi = tree.rank_prefix_end(prefix);
     let lo_rank = tree.rank(lo, last.is_some());
     let mut n = hi.saturating_sub(lo_rank) as isize;
     if let Some(ov) = overlay {
@@ -1492,6 +2006,14 @@ impl KvStore for MvccCacher {
     ) -> Result<ListPage, StoreError> {
         self.list_page_counted(prefix, start_after, limit, at)
             .map(|c| c.page)
+    }
+
+    async fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> Result<ListPage, StoreError> {
+        self.list_page_counted_opts(prefix, opts).map(|c| c.page)
     }
 
     async fn txn(&self, req: TxnRequest) -> Result<TxnOutcome, StoreError> {

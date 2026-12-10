@@ -27,7 +27,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Instant, SystemTime};
@@ -73,6 +73,19 @@ pub enum Phase {
     Done,
 }
 
+/// One attach output reader: either separate `[stdout, stderr]` pipes
+/// (`Request::AttachStreams`) or a single merged pipe carrying both streams
+/// (legacy `Request::Attach`, preserving upgrade compatibility for older
+/// single-FD clients).
+#[derive(Debug)]
+pub(crate) enum AttachTarget {
+    /// Separate `[stdout, stderr]` write ends (`None` once that stream's reader
+    /// closed its end).
+    Split([Option<OwnedFd>; 2]),
+    /// Single merged write end receiving both stdout and stderr.
+    Merged(OwnedFd),
+}
+
 /// Runtime handles of a started container.
 #[derive(Debug)]
 pub struct Live {
@@ -82,11 +95,28 @@ pub struct Live {
     pub(crate) pidfd: OwnedFd,
     pub(crate) streams: [Option<OwnedFd>; 2],
     pub(crate) splitters: [LineSplitter; 2],
+    /// Write end of the container's stdin pipe (`Some` for `stdin: true`
+    /// containers while still open; taken by the first stdin attach when
+    /// `stdin_once` is set, else cloned per attach and held open until exit).
+    pub(crate) stdin: Option<OwnedFd>,
+    pub(crate) stdin_once: bool,
+    /// The container's spec says `stdin: true` (for a `tty` container the
+    /// input path is the pty master, so this gates attach input there).
+    pub(crate) stdin_allowed: bool,
+    /// R3 P1-4: the anchor parks a dup of [`Self::stdin`] (4-fd `Store`), so
+    /// an rt restart re-adopts the open stdin instead of delivering EOF; it
+    /// must be told (`CloseStdin`) when `stdinOnce` hands the last rt-side
+    /// writer to an attach session.
+    pub(crate) anchor_stdin: bool,
+    /// R3 P1-5: the payload runs on a pty; `streams[0]` is its master
+    /// (`stdout` + `stderr`, logged as `stdout`), `streams[1]` is at EOF.
+    pub(crate) tty: bool,
     pub(crate) log: Option<CriLog>,
     pub(crate) log_errors: u32,
     pub(crate) prior_log_error: bool,
     pub(crate) log_error_reported: bool,
-    pub(crate) attach: Vec<OwnedFd>,
+    /// Attach readers (split or legacy merged pipe write ends).
+    pub(crate) attach: Vec<AttachTarget>,
     pub(crate) phase: Phase,
     pub(crate) anchor_status: Option<i32>,
     pub(crate) oom_kills: u64,
@@ -106,6 +136,19 @@ pub struct Live {
     /// A failed `ContainerExited` append was already reported (no log spam on retry).
     pub(crate) exit_append_failed: bool,
     pub(crate) leaf: Option<PathBuf>,
+    /// Astra R6 P1-2: the OTHER candidate leaf of the container (`ctr-<id>`
+    /// vs pre-R2 `<id>`, [`Rt::other_leaf_candidate`]) when it exists or
+    /// cannot be inspected: drained together with [`Self::leaf`] on exit (it
+    /// keeps [`Self::leaf_cleanup_pending`] set while populated) and removed
+    /// (or parked in [`Rt::busy_leaf_alts`]) at finalization.
+    pub(crate) alt_leaf: Option<PathBuf>,
+    /// Astra R2 P1-7: the exit is journaled (`Phase::Done`) but this
+    /// container's own leaf is not provably empty yet (`cgroup.kill`
+    /// failed, or killed workers are still exiting). Retried every tick
+    /// ([`Rt::retry_leaf_cleanup`]) independently of pipe EOF; while set,
+    /// `StopContainer` (`WaitFor::Exit`) is not satisfied, the pod counts
+    /// as running and the slot is not finalized.
+    pub(crate) leaf_cleanup_pending: bool,
     pub(crate) stop_deadline: Option<Instant>,
     pub(crate) recovered: bool,
 }
@@ -139,6 +182,70 @@ impl Live {
     #[must_use]
     pub fn logs_drained(&self) -> bool {
         self.phase == Phase::Done && self.streams.iter().all(Option::is_none)
+    }
+
+    /// Reclaims any attach pipe write end whose reader has already closed
+    /// (`POLLERR`/`POLLHUP`/`POLLNVAL`) via a single zero-timeout `poll(2)`,
+    /// independently of whether the container is producing output. Sessions
+    /// with no remaining open output pipe are removed.
+    pub(crate) fn prune_dead_attach(&mut self) {
+        if self.attach.is_empty() {
+            return;
+        }
+        use rustix::event::{PollFd, PollFlags};
+        let closed = PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL;
+        let zero = rustix::event::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut dead: Vec<bool> = Vec::with_capacity(self.attach.len() * 2);
+        {
+            let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(self.attach.len() * 2);
+            for target in &self.attach {
+                match target {
+                    AttachTarget::Split(pair) => {
+                        for fd in pair.iter().flatten() {
+                            pfds.push(PollFd::new(fd, PollFlags::empty()));
+                        }
+                    }
+                    AttachTarget::Merged(fd) => {
+                        pfds.push(PollFd::new(fd, PollFlags::empty()));
+                    }
+                }
+            }
+            if pfds.is_empty() {
+                self.attach.clear();
+                return;
+            }
+            loop {
+                match rustix::event::poll(&mut pfds, Some(&zero)) {
+                    Ok(_) => break,
+                    Err(rustix::io::Errno::INTR) => {}
+                    Err(_) => return,
+                }
+            }
+            dead.extend(pfds.iter().map(|p| p.revents().intersects(closed)));
+        }
+        let mut idx = 0usize;
+        self.attach.retain_mut(|target| match target {
+            AttachTarget::Split(pair) => {
+                for slot in pair.iter_mut() {
+                    if slot.is_some() {
+                        let is_dead = dead.get(idx).copied().unwrap_or(false);
+                        idx += 1;
+                        if is_dead {
+                            *slot = None;
+                        }
+                    }
+                }
+                pair.iter().any(Option::is_some)
+            }
+            AttachTarget::Merged(_) => {
+                let is_dead = dead.get(idx).copied().unwrap_or(false);
+                idx += 1;
+                !is_dead
+            }
+        });
     }
 }
 
@@ -237,6 +344,7 @@ pub fn launch_spec(
             pids_max: spec.pids_max,
             cpu_quota_us: spec.cpu_quota_us,
             cpu_period_us: spec.cpu_period_us,
+            cpu_shares: spec.cpu_shares,
         },
         rootfs: opt_path(&spec.rootfs).filter(|_| full),
         readonly_rootfs: spec.readonly_rootfs && full,
@@ -250,6 +358,8 @@ pub fn launch_spec(
         },
         no_new_privs: spec.no_new_privs,
         caps: full.then_some(spec.capabilities),
+        privileged: spec.privileged && full,
+        unmasked_proc_mount: spec.unmasked_proc_mount && full,
         env: spec.env.iter().map(OsString::from).collect(),
         volume_root: None,
         volume_root_ident: None,
@@ -263,14 +373,31 @@ pub fn launch_spec(
                     read_only: m.read_only,
                     subpath_symlinks_beneath: m.subpath_symlinks_beneath,
                     root_identity: m.root_identity,
+                    host_path: m.host_path,
+                    propagation: m.propagation,
+                    devices: m.devices,
+                    source_fd: m.source_fd,
                 })
                 .collect()
         } else {
             Vec::new()
         },
-        tty: false,
+        stdin: spec.stdin,
+        tty: spec.tty,
+        tty_size: None,
+        host_network: false,
+        host_ipc: false,
+        host_pid: false,
+        share_pid: false,
         hostname: None,
         argv: spec.argv.iter().map(OsString::from).collect(),
+        userns: None,
+        pid_target: spec.pid_target.is_some() && full,
+        seccomp_runtime_default: full
+            && matches!(
+                spec.seccomp_profile,
+                crate::api::SeccompProfile::RuntimeDefault
+            ),
     }
 }
 
@@ -302,11 +429,13 @@ impl Rt {
     ///
     /// # Errors
     /// `fcntl`/`epoll_ctl` failure.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn adopt(
         &mut self,
         id: ContainerId,
         pid: i32,
         fds: [OwnedFd; 3],
+        stdin: Option<OwnedFd>,
         anchor_status: Option<i32>,
         prior_log_error: bool,
         recovered: bool,
@@ -316,6 +445,9 @@ impl Rt {
         set_nonblocking(&err)?;
         let rec = self.journal.state().containers.get(&id);
         let pod = rec.and_then(|r| r.spec.pod_uid.clone());
+        let stdin_once = rec.is_some_and(|r| r.spec.stdin_once);
+        let stdin_allowed = rec.is_some_and(|r| r.spec.stdin);
+        let tty = rec.is_some_and(|r| r.spec.tty);
         let log_path = rec.and_then(|r| {
             if r.spec.log_path.is_empty() {
                 pod.as_ref().and_then(|p| self.default_log_path(p, &id))
@@ -337,6 +469,12 @@ impl Rt {
             None => (None, 0),
         };
         let leaf = pod.as_ref().and_then(|p| self.existing_leaf_for(p, &id));
+        let alt_leaf = pod
+            .as_ref()
+            .and_then(|p| self.other_leaf_candidate(p, &id, leaf.as_deref()));
+        if let Some(a) = &alt_leaf {
+            emit!("RK rt adopt_alt_leaf id={id} path={}", a.display());
+        }
         let i = match self.slots.iter().position(Option::is_none) {
             Some(i) => i,
             None => {
@@ -369,6 +507,11 @@ impl Rt {
                 pidfd,
                 streams: [Some(out), Some(err)],
                 splitters: [LineSplitter::default(), LineSplitter::default()],
+                stdin,
+                stdin_once,
+                stdin_allowed,
+                anchor_stdin: false,
+                tty,
                 log,
                 log_errors,
                 prior_log_error,
@@ -382,6 +525,8 @@ impl Rt {
                 log_persist_retry_at: None,
                 exit_append_failed: false,
                 leaf,
+                alt_leaf,
+                leaf_cleanup_pending: false,
                 stop_deadline: None,
                 recovered,
             });
@@ -448,6 +593,18 @@ impl Rt {
         if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
             let _ = epoll::delete(ep, &l.pidfd);
             l.phase = Phase::Done;
+            l.stdin = None;
+            let (leftovers, pending) = kill_leaf_leftovers(l.leaf.as_deref());
+            let (_, alt_pending) = kill_leaf_leftovers(l.alt_leaf.as_deref());
+            let pending = pending || alt_pending;
+            l.leaf_cleanup_pending = pending;
+            if leftovers != "none" {
+                emit!(
+                    "RK rt exit_leftovers id={} pid={} leaf={leftovers}",
+                    l.id,
+                    l.pid
+                );
+            }
         }
     }
 
@@ -530,12 +687,19 @@ impl Rt {
                 return false;
             }
         }
+        let mut leftovers = "none";
         if let Some(l) = self.slot_mut(i) {
             l.phase = Phase::Done;
             l.stop_deadline = None;
+            l.stdin = None;
+            let (r, pending) = kill_leaf_leftovers(l.leaf.as_deref());
+            let (_, alt_pending) = kill_leaf_leftovers(l.alt_leaf.as_deref());
+            let pending = pending || alt_pending;
+            l.leaf_cleanup_pending = pending;
+            leftovers = r;
         }
         emit!(
-            "RK rt exited id={id} pid={pid} {status} code={} reason={} via={} oom_kills={} ioctl={outcome:?} anchor_status={anchor_status:?} waited_us={}",
+            "RK rt exited id={id} pid={pid} {status} code={} reason={} via={} oom_kills={} ioctl={outcome:?} anchor_status={anchor_status:?} leaf_leftovers={leftovers} waited_us={}",
             exit.code,
             exit.reason.as_str(),
             via.as_str(),
@@ -581,9 +745,31 @@ impl Rt {
         } else {
             let data = self.buf.get(..n).unwrap_or_default();
             sp.feed(&mut self.logbuf, now, stream_kind(k), data);
-            // Attach readers get raw bytes; a full or closed pipe detaches the reader.
-            l.attach
-                .retain(|w| matches!(rustix::io::write(w, data), Ok(m) if m == data.len()));
+            // Reclaim any disconnected readers (including on the opposite,
+            // silent stream) before forwarding raw bytes.
+            l.prune_dead_attach();
+            // Attach readers get the raw bytes on the pipe of the same stream
+            // (split) or on their single merged pipe (legacy). A reader that
+            // fell behind (full pipe) is detached; a split reader that closed
+            // only this stream's end keeps receiving the other stream.
+            l.attach.retain_mut(|target| match target {
+                AttachTarget::Split(pair) => {
+                    let Some(slot) = pair.get_mut(k) else {
+                        return false;
+                    };
+                    if let Some(w) = slot.as_ref() {
+                        match rustix::io::write(w, data) {
+                            Ok(m) if m == data.len() => {}
+                            Err(rustix::io::Errno::PIPE) => *slot = None,
+                            _ => return false,
+                        }
+                    }
+                    pair.iter().any(Option::is_some)
+                }
+                AttachTarget::Merged(w) => {
+                    matches!(rustix::io::write(w, data), Ok(m) if m == data.len())
+                }
+            });
         }
         self.write_log(i, now);
     }
@@ -662,6 +848,14 @@ impl Rt {
 
     /// Starts a graceful stop (`SIGTERM`, then `cgroup.kill` after `grace_ms`).
     /// `false` if the container is not running.
+    ///
+    /// `grace_ms == 0` is a **forced** stop: no `SIGTERM` (no handler of the
+    /// workload runs) — `cgroup.kill` + pidfd `SIGKILL` are sent right away,
+    /// before this returns, never deferred to the next loop tick. The kubelet
+    /// relies on this when it tears down a sandbox that cannot honour the
+    /// Pod's isolation (e.g. a host-user-namespace sandbox of a
+    /// `hostUsers: false` Pod): nothing may keep running there for the Pod's
+    /// `terminationGracePeriodSeconds`.
     pub(crate) fn begin_stop(&mut self, id: &ContainerId, grace_ms: u32) -> bool {
         let Some(l) = self.live_mut(id) else {
             return false;
@@ -677,20 +871,51 @@ impl Rt {
                 .map_or(l.oom_kills, |m| m.oom_kill.max(l.oom_kills));
             l.stop_oom_base = Some(now);
         }
-        let _ = rustix::process::pidfd_send_signal(&l.pidfd, Signal::TERM);
+        if grace_ms > 0 {
+            let _ = rustix::process::pidfd_send_signal(&l.pidfd, Signal::TERM);
+        }
         let d = Instant::now() + std::time::Duration::from_millis(u64::from(grace_ms));
         l.stop_deadline = Some(l.stop_deadline.map_or(d, |old| old.min(d)));
+        if grace_ms == 0 {
+            // Forced: escalate now (the deadline is already due).
+            if let Some(i) = self.live_index(id) {
+                self.stop_deadline(i);
+            }
+        }
         true
     }
 
-    /// Exited + both pipes at EOF ⇒ release the anchor slot, drop every fd, remove the
-    /// leaf (or park it until `populated 0`).
+    /// Astra R2 P1-7: retries an incomplete container-leaf cleanup (see
+    /// [`Live::leaf_cleanup_pending`]) — every tick, whatever the pipes do —
+    /// until the leaf is provably empty (or gone).
+    pub(crate) fn retry_leaf_cleanup(&mut self, i: usize) {
+        let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) else {
+            return;
+        };
+        if !l.leaf_cleanup_pending {
+            return;
+        }
+        let (r, pending) = kill_leaf_leftovers(l.leaf.as_deref());
+        let (_, alt_pending) = kill_leaf_leftovers(l.alt_leaf.as_deref());
+        let pending = pending || alt_pending;
+        l.leaf_cleanup_pending = pending;
+        if !pending {
+            emit!(
+                "RK rt exit_leftovers_cleared id={} pid={} leaf={r}",
+                l.id,
+                l.pid
+            );
+        }
+    }
+
+    /// Exited + leaf provably empty + both pipes at EOF ⇒ release the anchor slot,
+    /// drop every fd, remove the leaf (or park it until `populated 0`).
     pub(crate) fn maybe_finalize(&mut self, i: usize) {
-        let done = self
-            .slots
-            .get(i)
-            .and_then(Option::as_ref)
-            .is_some_and(|l| l.phase == Phase::Done && l.streams.iter().all(Option::is_none));
+        let done = self.slots.get(i).and_then(Option::as_ref).is_some_and(|l| {
+            l.phase == Phase::Done
+                && !l.leaf_cleanup_pending
+                && l.streams.iter().all(Option::is_none)
+        });
         if !done {
             return;
         }
@@ -723,6 +948,12 @@ impl Rt {
             Some(p) => self.remove_leaf(l.id, p.clone()),
             None => "none",
         };
+        // Astra R6 P1-2: the drained other candidate goes too (or stays
+        // parked, gating the id, until it is provably gone).
+        if let Some(alt) = &l.alt_leaf {
+            let r = self.park_alt_leaf(l.id, alt.clone());
+            emit!("RK rt finished_alt_leaf id={} result={r}", l.id);
+        }
         let rotations = l.log.as_ref().map_or(0, |g| g.rotations);
         emit!(
             "RK rt finished id={} pid={} logs={} rotations={rotations} recovered={} anchor_slot=released fds=closed cgroup_leaf={leaf}",
@@ -813,11 +1044,48 @@ impl Rt {
         }
     }
 
+    /// One retry of a parked leaf: `cgroup.kill` whatever is still in it (a
+    /// parked leaf only ever belongs to a finished / lost container, and its id
+    /// stays reserved while it is parked — `RemoveContainer` refuses — so no
+    /// replacement can have joined it), then `rmdir`.
     pub(crate) fn retry_busy_leaf(&mut self, id: &ContainerId) {
         if let Some(leaf) = self.busy_leaves.get(id).cloned() {
+            let _ = cgroup::kill_all(&leaf);
             let r = self.remove_leaf(*id, leaf);
             emit!("RK rt leaf_retry id={id} result={r}");
         }
+        if let Some(alt) = self.busy_leaf_alts.get(id).cloned() {
+            let r = self.park_alt_leaf(*id, alt);
+            emit!("RK rt leaf_alt_retry id={id} result={r}");
+        }
+    }
+
+    /// Astra R5 P1-2: one kill + removal attempt of an unresolved OTHER
+    /// candidate leaf ([`Rt::busy_leaf_alts`]); it stays parked until it is
+    /// provably gone (`rmdir` succeeded, or `ENOENT`).
+    pub(crate) fn park_alt_leaf(&mut self, id: ContainerId, alt: PathBuf) -> &'static str {
+        let _ = cgroup::kill_all(&alt);
+        match cgroup::try_remove(&alt) {
+            Ok(Removal::Removed) => {
+                self.busy_leaf_alts.remove(&id);
+                "removed"
+            }
+            Ok(Removal::Absent) => {
+                self.busy_leaf_alts.remove(&id);
+                "absent"
+            }
+            Ok(Removal::Busy) | Err(_) => {
+                self.busy_leaf_alts.insert(id, alt);
+                "busy(retry)"
+            }
+        }
+    }
+
+    /// Astra R4 P1-3 / R5 P1-1 / P1-2: a leaf cleanup of `id` is still
+    /// parked (its leaf, or an unresolved other candidate): the id stays
+    /// reserved — `StartContainer` and `RemoveContainer` refuse.
+    pub(crate) fn leaf_cleanup_parked(&self, id: &ContainerId) -> bool {
+        self.busy_leaves.contains_key(id) || self.busy_leaf_alts.contains_key(id)
     }
 
     pub(crate) fn refresh_oom(&mut self, id: &ContainerId) {
@@ -854,6 +1122,8 @@ impl Rt {
             None,
         )?;
         let mut cmd = Command::new(&self.cfg.launch_bin);
+        // argv[0] picks the launch role when `--launch` is the multicall `rustkube`.
+        std::os::unix::process::CommandExt::arg0(&mut cmd, crate::LAUNCH_ARGV0);
         cmd.arg(mode)
             .args(spec.to_args())
             .env_clear()
@@ -952,25 +1222,53 @@ impl Rt {
     /// Answers are matched on the `(id, pid)` incarnation: a late `StoreAck` /
     /// `StoreRejected` for an earlier incarnation of a reused id (whose `Store` timed
     /// out) can never be taken for this one.
-    fn store(&mut self, id: ContainerId, pid: i32, fds3: &[OwnedFd; 3]) -> io::Result<Option<i32>> {
+    ///
+    /// R3 P1-4: with `stdin` (the container's open stdin writer) the anchor
+    /// is asked to park it as a 4th fd so an rt restart can re-adopt it;
+    /// an older anchor refuses 4 fds (`BAD_FDS`, fds closed, nothing
+    /// parked) and the `Store` is retried with the 3 classic fds. Returns
+    /// `(early_status, anchor_parked_stdin)`.
+    fn store(
+        &mut self,
+        id: ContainerId,
+        pid: i32,
+        fds3: &[OwnedFd; 3],
+        stdin: Option<&OwnedFd>,
+    ) -> io::Result<(Option<i32>, bool)> {
         let b = [fds3[0].as_fd(), fds3[1].as_fd(), fds3[2].as_fd()];
-        self.anchor_send_sync(&Msg::for_id(Op::Store, id, pid), &b, rt::ANCHOR_TIMEOUT)?;
+        if let Some(w) = stdin {
+            let b4 = [b[0], b[1], b[2], w.as_fd()];
+            match self.store_fds(id, pid, &b4)? {
+                Ok(status) => return Ok((status, true)),
+                Err((wire::reject::BAD_FDS, _)) => {
+                    emit!(
+                        "RK rt anchor_stdin_unparked id={id} pid={pid} reason=anchor_predates_4fd_store"
+                    );
+                }
+                Err((why, cap)) => return Err(store_rejected(why, cap)),
+            }
+        }
+        match self.store_fds(id, pid, &b)? {
+            Ok(status) => Ok((status, false)),
+            Err((why, cap)) => Err(store_rejected(why, cap)),
+        }
+    }
+
+    /// One `Store` round trip: `Ok(Ok(early_status))` on `StoreAck`,
+    /// `Ok(Err((reason, capacity)))` on `StoreRejected`.
+    fn store_fds(
+        &mut self,
+        id: ContainerId,
+        pid: i32,
+        fds: &[BorrowedFd<'_>],
+    ) -> io::Result<Result<Option<i32>, (u32, u32)>> {
+        self.anchor_send_sync(&Msg::for_id(Op::Store, id, pid), fds, rt::ANCHOR_TIMEOUT)?;
         loop {
             let (m, _) = self.anchor_recv(rt::ANCHOR_TIMEOUT)?;
             let ours = store_answer_matches(&m, id, pid);
             match m.op {
-                Op::StoreAck if ours => return Ok(m.status),
-                Op::StoreRejected if ours => {
-                    let why = match m.aux {
-                        wire::reject::TABLE_FULL => "table_full",
-                        wire::reject::BAD_FDS => "bad_fds",
-                        _ => "unknown",
-                    };
-                    return Err(io::Error::other(format!(
-                        "anchor rejected store: {why} (capacity {})",
-                        m.aux2
-                    )));
-                }
+                Op::StoreAck if ours => return Ok(Ok(m.status)),
+                Op::StoreRejected if ours => return Ok(Err((m.aux, m.aux2))),
                 Op::Reaped => self.note_reaped(&m),
                 _ => {}
             }
@@ -999,6 +1297,7 @@ impl Rt {
         emit!(
             "RK rt launch_rolled_back id={id} reason={why} payload_exited={exited:?} cgroup_leaf={leaf}"
         );
+        self.pending_mount_fds.remove(&id);
         let exit = pleg::classify_exit(
             WaitStatus::Exited(START_FAILED_EXIT),
             ExitVia::Synthesized,
@@ -1083,31 +1382,129 @@ impl Rt {
             ));
         }
         let spec = rec.spec.clone();
+        // Astra R5 P1-1: never start into a leaf whose cleanup is still
+        // parked (a background retry is about to `cgroup.kill` it): one
+        // synchronous retry, then a retryable refusal.
+        if self.leaf_cleanup_parked(&id) {
+            self.retry_busy_leaf(&id);
+            if self.leaf_cleanup_parked(&id) {
+                return Err(api_err(
+                    ErrorCode::Unavailable,
+                    "container cgroup cleanup still in progress; retry",
+                ));
+            }
+        }
         refuse_weaker_isolation(&spec, self.cfg.isolation, "launch")?;
         self.refuse_isolation_downgrade(&id, "launch")?;
         let pod = spec
             .pod_uid
             .clone()
             .ok_or_else(|| api_err(ErrorCode::InvalidArgument, "no pod"))?;
-        if self
+        let (sb_user_ns, sb_spec) = match self
             .journal
             .state()
             .sandboxes
             .get(&pod)
-            .is_none_or(|s| s.stopped)
+            .filter(|s| !s.stopped)
         {
+            Some(s) => (s.spec.user_ns, s.spec.clone()),
+            None => {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    "sandbox missing or stopped",
+                ));
+            }
+        };
+        // Astra R6 P1-1: a `full` launch always joins the sandbox through its
+        // RETAINED directory; without one it fails closed — never a launch
+        // without `--sandbox` (the host network / IPC namespaces).
+        if self.cfg.isolation == Isolation::Full && self.retained_sandbox_path(&pod).is_none() {
             return Err(api_err(
                 ErrorCode::FailedPrecondition,
-                "sandbox missing or stopped",
+                "sandbox directory is not retained (could not be reopened beneath the pinned \
+                 run dir); recreate the sandbox",
             ));
         }
+        if let Some(m) = sb_user_ns {
+            if self.cfg.isolation != Isolation::Full {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    "refusing to launch container in user-namespaced sandbox without --isolation full",
+                ));
+            }
+            crate::userns::validate_container_ids(m, spec.uid, spec.gid, &spec.groups)
+                .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
+        }
+        // Re-authorized at every start (also for a spec recovered from the
+        // journal): any propagating mode (`HostToContainer` or `Bidirectional`,
+        // across every volume type) requires an explicitly privileged container
+        // holding all caps (`PRIVILEGED_CAPS`) and a writable bind outside a
+        // user-namespaced sandbox. The launcher checks it again.
+        for m in &spec.mounts {
+            crate::launch::check_mount_propagation(
+                m.propagation,
+                spec.privileged,
+                Some(spec.capabilities),
+                m.read_only,
+                sb_user_ns.is_some(),
+            )
+            .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
+            // Device nodes (no `nodev`): explicitly privileged, every
+            // capability, no user namespace — re-authorized at every start
+            // (also for a journal-recovered spec); the launcher checks again.
+            crate::launch::check_mount_devices(
+                m.devices,
+                spec.privileged,
+                Some(spec.capabilities),
+                sb_user_ns.is_some(),
+            )
+            .map_err(|e| {
+                api_err(
+                    ErrorCode::FailedPrecondition,
+                    format!("mount {}: {e}", m.container_path),
+                )
+            })?;
+        }
+        // Astra R1 P1-6 / P2-8: one effective PID mode, decided up front from
+        // the journaled sandbox record (`POD` / `NODE` win over `--target`).
+        let pid_mode = effective_pid_mode(
+            self.cfg.isolation == Isolation::Full,
+            self.retained_sandbox_path(&pod).is_some(),
+            &sb_spec,
+            spec.pid_target.is_some(),
+        )
+        .map_err(|why| api_err(ErrorCode::FailedPrecondition, why))?;
+        let target_pid_handoff = match spec.pid_target.filter(|_| pid_mode == PidMode::Target) {
+            Some(target_id) => {
+                let target = self
+                    .live(&target_id)
+                    .filter(|l| l.phase == Phase::Running && l.pod.as_ref() == Some(&pod))
+                    .ok_or_else(|| {
+                        api_err(
+                            ErrorCode::FailedPrecondition,
+                            format!("target container {target_id} is not running"),
+                        )
+                    })?;
+                let pidfd = target.pidfd.try_clone().map_err(|e| {
+                    api_err(
+                        ErrorCode::Internal,
+                        format!("dup target container {target_id} pidfd: {e}"),
+                    )
+                })?;
+                Some((target.pid, pidfd))
+            }
+            None => None,
+        };
         // R5 P1-4: the ledger records the (stronger) mode this container is
         // about to RUN under before any launcher exists.
         self.persist_active_isolation(&id)?;
-        // P1-1/P1-4: legacy path-only grants never launch, and every launch
-        // with mounts gets a dup of the retained `--volume-root` pin.
-        let vroot = if spec.mounts.is_empty() || self.cfg.isolation != Isolation::Full {
-            None
+        // P1-1/P1-4: legacy path-only grants never launch; path-based mounts
+        // get a dup of the retained `--volume-root` pin, and `source_fd`
+        // mounts get their kubelet-passed `SCM_RIGHTS` fds (fail closed after
+        // an rt restart when those fds are gone).
+        let (vroot, mount_fds) = if spec.mounts.is_empty() || self.cfg.isolation != Isolation::Full
+        {
+            (None, Vec::new())
         } else {
             if spec
                 .mounts
@@ -1119,30 +1516,113 @@ impl Rt {
                     crate::handlers::LEGACY_MOUNT_NEEDS_AUTHORIZATION,
                 ));
             }
-            let pin = self.pinned_volume_root()?;
-            let fd = pin
-                .fd()
-                .try_clone_to_owned()
-                .map_err(|e| api_err(ErrorCode::Internal, format!("dup --volume-root pin: {e}")))?;
-            Some((fd, pin.ident()))
+            let expected_fds = spec.mounts.iter().filter(|m| m.source_fd).count();
+            let live_fds = self
+                .pending_mount_fds
+                .get(&id)
+                .map_or(0, |v| v.iter().filter(|f| f.is_some()).count());
+            if expected_fds > 0 && live_fds != expected_fds {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    "passed mount source fd unavailable (container created before runtime restart): recreate container",
+                ));
+            }
+            // Strict `--volume-root` confinement at every start (also for a
+            // spec recovered from the journal), with NO `host_path` exemption.
+            crate::handlers::validate_mount_roots(&spec, self.cfg.volume_root.as_deref(), live_fds)
+                .map_err(|(_, why)| api_err(ErrorCode::FailedPrecondition, why))?;
+            let mut dups: Vec<(usize, OwnedFd)> = Vec::with_capacity(expected_fds);
+            if expected_fds > 0 {
+                let stored = self.pending_mount_fds.get(&id).ok_or_else(|| {
+                    api_err(
+                        ErrorCode::FailedPrecondition,
+                        "passed mount source fd unavailable: recreate container",
+                    )
+                })?;
+                for (idx, m) in spec.mounts.iter().enumerate() {
+                    if !m.source_fd {
+                        continue;
+                    }
+                    let fd = stored.get(idx).and_then(Option::as_ref).ok_or_else(|| {
+                        api_err(
+                            ErrorCode::FailedPrecondition,
+                            "passed mount source fd missing: recreate container",
+                        )
+                    })?;
+                    crate::launch::validate_passed_mount_fd(fd.as_fd(), m.root_identity)
+                        .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
+                    let dup = fd.try_clone().map_err(|e| {
+                        api_err(
+                            ErrorCode::Internal,
+                            format!("dup passed mount source fd: {e}"),
+                        )
+                    })?;
+                    dups.push((idx, dup));
+                }
+            }
+            let vr = if spec.mounts.iter().any(|m| !m.source_fd) {
+                let pin = self.pinned_volume_root()?;
+                let fd = pin.fd().try_clone_to_owned().map_err(|e| {
+                    api_err(ErrorCode::Internal, format!("dup --volume-root pin: {e}"))
+                })?;
+                Some((fd, pin.ident()))
+            } else {
+                None
+            };
+            (vr, dups)
         };
         let leaf = self.leaf_for(&pod, &id);
         if let Some(l) = &leaf {
             let pod_dir = l.parent().map(PathBuf::from).unwrap_or_default();
             let ctl = cgroup::prepare_delegating(&pod_dir)
                 .map_err(|e| api_err(ErrorCode::Internal, format!("pod cgroup: {e}")))?;
-            if spec.cpu_quota_us > 0 && !cgroup::has_controller(&ctl, "cpu") {
+            // Any explicit CPU request (`cpu_shares > 0`, including `2` from
+            // `1m`/`2m`) or quota needs `+cpu`; only "no CPU request"
+            // (`cpu_shares == 0`) gets the best-effort floor
+            // (`cgroup::UnsetShares::BestEffortFloor`).
+            if (spec.cpu_quota_us > 0 || spec.cpu_shares > 0)
+                && !cgroup::has_controller(&ctl, "cpu")
+            {
                 return Err(api_err(
                     ErrorCode::Unsupported,
                     cgroup::no_cpu_controller().to_string(),
                 ));
             }
         }
-        let sandbox = self.sandbox_path(&pod);
+        // Astra R5 P1-3: `--sandbox` resolves through rt's RETAINED sandbox
+        // directory descriptor (`/proc/<rt>/fd/<n>/.`), never `cfg.run_dir`.
+        let sandbox = self.retained_sandbox_path(&pod);
+        if let Some(m) = sb_user_ns {
+            if !sandbox
+                .as_deref()
+                .is_some_and(|d| crate::userns::verify_sandbox_userns_pin(d, m))
+            {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    "sandbox user namespace pin is missing or does not match the allocated mapping",
+                ));
+            }
+        }
         let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf.clone(), sandbox);
-        // The launcher re-opens every mount source beneath this root (pinned fd,
-        // `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at every launch, including
-        // launches still pending after an rt restart.
+        ls.userns = sb_user_ns.filter(|_| self.cfg.isolation == Isolation::Full);
+        // `hostNetwork` / `hostIPC` / `hostPID` / `shareProcessNamespace`
+        // come from the journaled sandbox record (also for launches pending
+        // across an rt restart): a host-network / host-IPC sandbox has no
+        // `net` / `ipc` pin, so the container stays in the host's namespace.
+        // The PID mode is `pid_mode` exactly (upstream precedence: the
+        // sandbox's `POD` / `NODE` over an ephemeral `--target`), so the
+        // launcher gets exactly one mode.
+        let in_sandbox = ls.sandbox.is_some();
+        ls.host_network = in_sandbox && sb_spec.host_network;
+        ls.host_ipc = in_sandbox && sb_spec.host_ipc;
+        ls.pid_target = pid_mode == PidMode::Target;
+        ls.share_pid = pid_mode == PidMode::Pod;
+        ls.host_pid = pid_mode == PidMode::Node;
+        ls.check_pid_mode()
+            .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
+        // The launcher re-opens every non-`source_fd` mount source beneath
+        // this root (pinned fd, `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`) at
+        // every launch, including launches still pending after an rt restart.
         ls.volume_root.clone_from(&self.cfg.volume_root);
         ls.volume_root_ident = vroot.as_ref().map(|(_, ident)| *ident);
         let t0 = Instant::now();
@@ -1162,6 +1642,32 @@ impl Rt {
             }
         }
         drop(vroot);
+        for (idx, fd) in &mount_fds {
+            let Ok(aux) = u32::try_from(*idx) else {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "mount_source_index");
+                return Err(api_err(ErrorCode::Internal, "mount index overflow"));
+            };
+            let handoff = Msg {
+                aux,
+                ..Msg::for_id(launch::MOUNT_SOURCE_HANDOFF, id, 0)
+            };
+            if let Err(e) = wire::send(&ours, &handoff, &[fd.as_fd()]) {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "mount_source_handoff");
+                return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
+            }
+        }
+        drop(mount_fds);
+        if let Some((tpid, tpidfd)) = &target_pid_handoff {
+            let handoff = Msg::for_id(launch::PID_TARGET_HANDOFF, id, *tpid);
+            if let Err(e) = wire::send(&ours, &handoff, &[tpidfd.as_fd()]) {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "pid_target_handoff");
+                return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
+            }
+        }
+        drop(target_pid_handoff);
         let (msg, mut fds) = match Self::await_launched(&ours, &mut child, id) {
             Ok(x) => x,
             Err(e) => {
@@ -1170,12 +1676,24 @@ impl Rt {
                 return Err(api_err(ErrorCode::Internal, format!("launch failed: {e}")));
             }
         };
-        let Some(fds3) = fds.take3() else {
-            Self::abort_launcher(ours, child);
-            self.rollback(id, leaf.as_ref(), None, "launched_without_fds");
-            return Err(api_err(ErrorCode::Internal, "launcher sent no fds"));
+        // A `tty` payload's stdin is its pty slave: the launcher hands back
+        // `[pidfd, master, stderr_r(EOF)]` and attach input goes to the master.
+        let (fds3, stdin_w) = if spec.stdin && !spec.tty {
+            let Some([p, o, e, i]) = fds.take4() else {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "launched_without_stdin_fds");
+                return Err(api_err(ErrorCode::Internal, "launcher sent incomplete fds"));
+            };
+            ([p, o, e], Some(i))
+        } else {
+            let Some(fds3) = fds.take3() else {
+                Self::abort_launcher(ours, child);
+                self.rollback(id, leaf.as_ref(), None, "launched_without_fds");
+                return Err(api_err(ErrorCode::Internal, "launcher sent no fds"));
+            };
+            (fds3, None)
         };
-        let early = match self.store(id, msg.pid, &fds3) {
+        let (early, anchor_stdin) = match self.store(id, msg.pid, &fds3, stdin_w.as_ref()) {
             Ok(st) => st,
             Err(e) => {
                 Self::abort_launcher(ours, child);
@@ -1189,7 +1707,7 @@ impl Rt {
                 ));
             }
         };
-        let i = match self.adopt(id, msg.pid, fds3, early, false, false) {
+        let i = match self.adopt(id, msg.pid, fds3, stdin_w, early, false, false) {
             Ok(i) => i,
             Err(e) => {
                 Self::abort_launcher(ours, child);
@@ -1198,6 +1716,10 @@ impl Rt {
                 return Err(api_err(ErrorCode::Internal, format!("adopt: {e}")));
             }
         };
+        if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
+            l.anchor_stdin = anchor_stdin;
+        }
+        self.pending_mount_fds.remove(&id);
         if let Err(e) = self.append(EventKind::ContainerStarted { id, pid: msg.pid }) {
             // Never committed: the launcher kills the payload; the adopted slot observes
             // that exit (journaled once the journal accepts writes) and drains.
@@ -1247,6 +1769,22 @@ impl Rt {
         argv: Vec<String>,
         tty: bool,
     ) -> Result<(i32, Vec<OwnedFd>), ApiErr> {
+        self.exec_sized(id, argv, tty, None)
+    }
+
+    /// [`Self::exec`] whose pty (`tty` only) starts at `tty_size` `(rows,
+    /// cols)` — set on the master before the session is forked
+    /// ([`LaunchSpec::tty_size`]).
+    ///
+    /// # Errors
+    /// API error.
+    pub(crate) fn exec_sized(
+        &mut self,
+        id: ContainerId,
+        argv: Vec<String>,
+        tty: bool,
+        tty_size: Option<(u16, u16)>,
+    ) -> Result<(i32, Vec<OwnedFd>), ApiErr> {
         if argv.is_empty() {
             return Err(api_err(ErrorCode::InvalidArgument, "empty argv"));
         }
@@ -1271,6 +1809,7 @@ impl Rt {
         let mut ls = launch_spec(&spec, id, self.cfg.isolation, leaf, None);
         ls.argv = argv.into_iter().map(OsString::from).collect();
         ls.tty = tty;
+        ls.tty_size = tty_size.filter(|&(r, c)| tty && r > 0 && c > 0);
         ls.rootfs = None;
         ls.readonly_rootfs = false;
         ls.mounts.clear();
@@ -1306,15 +1845,17 @@ impl Rt {
         Ok((msg.pid, fds))
     }
 
-    /// `Attach`: a pipe read end that receives the container's raw output from now on.
+    /// Legacy `Attach`: one merged pipe read end receiving both stdout and
+    /// stderr bytes from now on (for older single-FD clients).
     ///
     /// # Errors
     /// API error.
-    pub(crate) fn attach(&mut self, id: &ContainerId) -> Result<OwnedFd, ApiErr> {
+    pub(crate) fn attach_legacy(&mut self, id: &ContainerId) -> Result<OwnedFd, ApiErr> {
         let l = self
             .live_mut(id)
             .filter(|l| l.phase == Phase::Running)
             .ok_or_else(|| api_err(ErrorCode::FailedPrecondition, "container not running"))?;
+        l.prune_dead_attach();
         if l.attach.len() >= MAX_ATTACH {
             return Err(api_err(
                 ErrorCode::ResourceExhausted,
@@ -1324,8 +1865,101 @@ impl Rt {
         let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
             .map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
         set_nonblocking(&w).map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
-        l.attach.push(w);
+        l.attach.push(AttachTarget::Merged(w));
         Ok(r)
+    }
+
+    /// `AttachStreams`: `[stdout_r, stderr_r]` (plus `stdin_w` as FD 2 when
+    /// `want_stdin` is set and the container has an open stdin pipe), and
+    /// `(fds, has_stdin, tty)`.
+    ///
+    /// R3 P1-5: for a `tty` container FD 2 is always a dup of the pty master
+    /// (`TIOCSWINSZ` resize; input only when `has_stdin` = the spec's
+    /// `stdin`), `stdout_r` carries the terminal output and `stderr_r` is at
+    /// EOF. A terminal is never "consumed": like containerd, `stdinOnce` does
+    /// not close a tty's input.
+    ///
+    /// R3 P1-4: when `stdinOnce` hands the last rt-side stdin writer to this
+    /// session, the anchor's parked dup is closed too (`CloseStdin`), so the
+    /// payload still sees EOF once the session ends.
+    ///
+    /// # Errors
+    /// API error.
+    pub(crate) fn attach_streams(
+        &mut self,
+        id: &ContainerId,
+        want_stdin: bool,
+    ) -> Result<(Vec<OwnedFd>, bool, bool), ApiErr> {
+        let internal = |e: io::Error| api_err(ErrorCode::Internal, e.to_string());
+        let pipe = || -> Result<(OwnedFd, OwnedFd), ApiErr> {
+            let (r, w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+                .map_err(|e| api_err(ErrorCode::Internal, e.to_string()))?;
+            set_nonblocking(&w).map_err(internal)?;
+            Ok((r, w))
+        };
+        let l = self
+            .live_mut(id)
+            .filter(|l| l.phase == Phase::Running)
+            .ok_or_else(|| api_err(ErrorCode::FailedPrecondition, "container not running"))?;
+        l.prune_dead_attach();
+        if l.attach.len() >= MAX_ATTACH {
+            return Err(api_err(
+                ErrorCode::ResourceExhausted,
+                "too many attach sessions",
+            ));
+        }
+        if l.tty {
+            let master = l
+                .streams
+                .first()
+                .and_then(Option::as_ref)
+                .ok_or_else(|| {
+                    api_err(
+                        ErrorCode::FailedPrecondition,
+                        "container terminal already closed",
+                    )
+                })?
+                .try_clone()
+                .map_err(internal)?;
+            let (out_r, out_w) = pipe()?;
+            let (err_r, err_w) = pipe()?;
+            drop(err_w); // the payload's stderr is the terminal: EOF at once
+            l.attach.push(AttachTarget::Split([Some(out_w), None]));
+            return Ok((vec![out_r, err_r, master], l.stdin_allowed, true));
+        }
+        let (out_r, out_w) = pipe()?;
+        let (err_r, err_w) = pipe()?;
+        let mut close_parked = None;
+        let stdin_fd = if want_stdin {
+            if l.stdin_once {
+                let taken = l.stdin.take();
+                if taken.is_some() && l.anchor_stdin {
+                    l.anchor_stdin = false;
+                    close_parked = Some((l.id, l.pid));
+                }
+                taken
+            } else {
+                l.stdin
+                    .as_ref()
+                    .map(OwnedFd::try_clone)
+                    .transpose()
+                    .map_err(internal)?
+            }
+        } else {
+            None
+        };
+        l.attach
+            .push(AttachTarget::Split([Some(out_w), Some(err_w)]));
+        if let Some((cid, pid)) = close_parked {
+            // Queued, never dropped on EAGAIN: the parked writer must go.
+            self.anchor_send(Msg::for_id(Op::CloseStdin, cid, pid), None);
+        }
+        let has_stdin = stdin_fd.is_some();
+        let fds = match stdin_fd {
+            Some(fd) => vec![out_r, err_r, fd],
+            None => vec![out_r, err_r],
+        };
+        Ok((fds, has_stdin, false))
     }
 
     /// Satisfied waiters get their (deferred) responses.
@@ -1336,7 +1970,15 @@ impl Rt {
         let waiters = std::mem::take(&mut self.waiters);
         for w in waiters {
             let ready = match &w.what {
-                WaitFor::Exit(id) => self.live(id).is_none_or(|l| l.phase == Phase::Done),
+                // Astra R2 P1-7: not before the container's own leaf is
+                // provably empty.
+                // R3 P1-4: nor while a recovered (slot-less) container's
+                // parked leaf is still populated.
+                WaitFor::Exit(id) => {
+                    self.live(id)
+                        .is_none_or(|l| l.phase == Phase::Done && !l.leaf_cleanup_pending)
+                        && !self.leaf_still_populated(id)
+                }
                 WaitFor::PodStopped(pod) => !self.pod_has_running(pod),
             };
             if !ready {
@@ -1357,11 +1999,140 @@ impl Rt {
     }
 
     pub(crate) fn pod_has_running(&self, pod: &PodUid) -> bool {
-        self.slots
-            .iter()
-            .flatten()
-            .any(|l| l.pod.as_ref() == Some(pod) && l.phase != Phase::Done)
+        let pod_cg = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, pod).ok();
+        self.slots.iter().flatten().any(|l| {
+            l.pod.as_ref() == Some(pod) && (l.phase != Phase::Done || l.leaf_cleanup_pending)
+        }) || self
+            .busy_leaves
+            .values()
+            .chain(self.busy_leaf_alts.values())
+            .any(|leaf| {
+                // Astra R3 P1-4: a parked leaf of this pod (e.g. a container
+                // recovered without a live slot) that still holds workers.
+                pod_cg
+                    .as_deref()
+                    .is_some_and(|pc| leaf.parent() == Some(pc))
+                    && leaf_populated(leaf)
+            })
     }
+
+    /// Astra R3 P1-4: container `id`'s leaf is parked in `busy_leaves` (a
+    /// recovered container without a live slot, or a finalized one whose
+    /// `rmdir` hit `EBUSY`) and still populated — it is not stopped yet.
+    pub(crate) fn leaf_still_populated(&self, id: &ContainerId) -> bool {
+        self.busy_leaves
+            .get(id)
+            .is_some_and(|leaf| leaf_populated(leaf))
+            || self
+                .busy_leaf_alts
+                .get(id)
+                .is_some_and(|leaf| leaf_populated(leaf))
+    }
+}
+
+/// Astra R1 P1-1: once a container's entrypoint exit is resolved (natural
+/// exit, or `StopContainer`'s `SIGTERM` honoured by the entrypoint alone),
+/// every process still in **that container's own leaf** is `cgroup.kill`ed.
+/// With a private PID namespace the kernel already did so (the entrypoint
+/// was its PID 1); in a shared-PID (`shareProcessNamespace`), host-PID or
+/// `--target` container the entrypoint is NOT PID 1 of its namespace, so
+/// workers it forked would otherwise outlive it — keeping the old leaf
+/// populated (and running beside a replacement container). Upstream runc
+/// does the same for containers without their own PID namespace. Sibling
+/// containers and the pod reaper live in other leaves and are untouched;
+/// the leaf itself is removed (or parked until `populated 0`) when the
+/// slot is finalized. Returns a log token and — Astra R2 P1-7 — whether the
+/// cleanup is still incomplete (`cgroup.kill` failed, or the leaf is still
+/// populated by killed workers that have not exited yet): the caller keeps
+/// retrying until it is not.
+fn kill_leaf_leftovers(leaf: Option<&std::path::Path>) -> (&'static str, bool) {
+    let Some(leaf) = leaf else {
+        return ("none", false);
+    };
+    // The proof is an EMPTY leaf (`populated 0`) or a gone one — never
+    // merely a successful `cgroup.kill` write.
+    let killed = cgroup::kill_all(leaf).is_ok();
+    match cgroup::read_cgroup_events(leaf) {
+        Ok(ev) if !ev.populated => (if killed { "killed" } else { "empty" }, false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => ("gone", false),
+        _ => (if killed { "killing" } else { "error" }, true),
+    }
+}
+
+/// `true` unless `leaf` provably holds no process: `populated 0`, or gone.
+/// An unreadable `cgroup.events` of an existing leaf counts as populated
+/// (fail closed).
+fn leaf_populated(leaf: &std::path::Path) -> bool {
+    match cgroup::read_cgroup_events(leaf) {
+        Ok(ev) => ev.populated,
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// Effective PID-namespace mode of one container launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PidMode {
+    /// A private PID namespace (`CLONE_NEWPID`), the entrypoint is its PID 1.
+    Container,
+    /// `--target` (ephemeral `targetContainerName`): the target container's.
+    Target,
+    /// `shareProcessNamespace`: the sandbox's pod PID namespace.
+    Pod,
+    /// `hostPID`: the host's.
+    Node,
+}
+
+/// Astra R1 P1-6 / P2-8: the container's effective PID mode, as upstream
+/// kubelet computes it — the sandbox's `POD` (`share_pid`) or `NODE`
+/// (`host_pid`) mode always wins; only a `CONTAINER`-mode sandbox lets an
+/// ephemeral container's `target` select `TARGET` (which then needs a live
+/// target; `POD` / `NODE` never do). `share_pid` without `--isolation full`
+/// (or without a sandbox dir) is refused — never a silent fallback to the
+/// host PID namespace, also for a record recovered from the journal by an rt
+/// now running with weaker isolation.
+///
+/// # Errors
+/// The refusal reason.
+pub(crate) fn effective_pid_mode(
+    full: bool,
+    in_sandbox: bool,
+    sb: &crate::api::SandboxSpec,
+    has_target: bool,
+) -> Result<PidMode, &'static str> {
+    if sb.share_pid && sb.host_pid {
+        return Err("shareProcessNamespace and hostPID cannot both be enabled");
+    }
+    if sb.share_pid {
+        if !full {
+            return Err(crate::handlers::SHARE_PID_NEEDS_FULL_ISOLATION);
+        }
+        if !in_sandbox {
+            return Err("shareProcessNamespace requires the sandbox's pinned pod PID namespace");
+        }
+        return Ok(PidMode::Pod);
+    }
+    if sb.host_pid {
+        return Ok(PidMode::Node);
+    }
+    Ok(if has_target && full {
+        PidMode::Target
+    } else {
+        PidMode::Container
+    })
+}
+
+/// The error for a `StoreRejected{aux: why, aux2: capacity}` answer.
+#[cold]
+#[inline(never)]
+fn store_rejected(why: u32, capacity: u32) -> io::Error {
+    let why = match why {
+        wire::reject::TABLE_FULL => "table_full",
+        wire::reject::BAD_FDS => "bad_fds",
+        _ => "unknown",
+    };
+    io::Error::other(format!(
+        "anchor rejected store: {why} (capacity {capacity})"
+    ))
 }
 
 /// `true` iff an anchor `StoreAck`/`StoreRejected` answers *this* `(id, pid)`
@@ -1530,6 +2301,10 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: None,
             })),
             EventKind::ContainerCreated(Box::new(spec)),
             EventKind::ContainerStarted { id, pid },
@@ -1558,7 +2333,7 @@ mod tests {
                 .unwrap(),
         );
         let i = rt
-            .adopt(id, pid, [pidfd, out, err], None, false, true)
+            .adopt(id, pid, [pidfd, out, err], None, None, false, true)
             .unwrap();
         let l = rt.live(&id).unwrap();
         assert!(l.log_incomplete() && l.needs_log_persist());
@@ -1695,6 +2470,10 @@ mod tests {
                 read_only: true,
                 subpath_symlinks_beneath: true,
                 root_identity: Some((2049, 77)),
+                host_path: false,
+                propagation: Default::default(),
+                devices: false,
+                source_fd: false,
             },
             crate::api::MountSpec {
                 source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -1703,6 +2482,10 @@ mod tests {
                 read_only: false,
                 subpath_symlinks_beneath: false,
                 root_identity: None,
+                host_path: false,
+                propagation: Default::default(),
+                devices: false,
+                source_fd: false,
             },
         ];
         let mut ls = launch_spec(&with_mounts, id, Isolation::Full, None, None);
@@ -1743,6 +2526,10 @@ mod tests {
                 read_only: false,
                 subpath_symlinks_beneath: false,
                 root_identity: Some((1, 2)),
+                host_path: false,
+                propagation: Default::default(),
+                devices: false,
+                source_fd: false,
             }],
             ..ContainerSpec::default()
         };
@@ -1754,6 +2541,10 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: None,
             })),
             EventKind::ContainerCreated(Box::new(full.clone())),
         ] {
@@ -1825,6 +2616,10 @@ mod tests {
                 namespace: "ns".into(),
                 hostname: "h".into(),
                 share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: None,
             },
         )))
         .unwrap();
@@ -1942,9 +2737,21 @@ mod tests {
         let (mut rt, dirs) = reopen_under_none("isoledger-raise", &spec, Some(Isolation::None));
         assert_eq!(rt.ledger_mode(&id), Some(Isolation::None));
         rt.refuse_isolation_downgrade(&id, "exec into").unwrap();
-        // Start under `full`. Make every launch step after the ledger write
-        // fail (the `--cgroup-parent` is a regular file), so nothing runs.
+        // Start under `full`. Retain the pod's sandbox directory so the
+        // full-isolation sandbox-handle gate passes and make every launch
+        // step after the ledger write fail (`--cgroup-parent` is a regular
+        // file), so nothing runs.
         rt.cfg.isolation = Isolation::Full;
+        let pod = spec.pod_uid.as_ref().unwrap();
+        let sb_dir = rt.sandbox_path(pod).unwrap();
+        std::fs::create_dir_all(&sb_dir).unwrap();
+        let sb_fd = rustix::fs::open(
+            &sb_dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        rt.sandbox_dirs.insert(pod.clone(), sb_fd);
         std::fs::write(&rt.cfg.cgroup_parent, b"not a directory").unwrap();
         let res = rt.start_container(id);
         assert!(res.is_err(), "launch must fail in this fixture: {res:?}");
@@ -2018,9 +2825,16 @@ mod tests {
             pidfd: pid_r,
             streams: [Some(r0), Some(r1)],
             splitters: [LineSplitter::default(), LineSplitter::default()],
+            stdin: None,
+            stdin_once: false,
+            stdin_allowed: false,
+            anchor_stdin: false,
+            tty: false,
             log: None,
             attach: Vec::new(),
             leaf: None,
+            alt_leaf: None,
+            leaf_cleanup_pending: false,
             phase: Phase::Running,
             anchor_status: None,
             stop_deadline: None,
@@ -2050,5 +2864,175 @@ mod tests {
             live.logs_drained(),
             "exited container with both pipes at EOF IS drained"
         );
+    }
+
+    /// Astra R1 P1-6 / P2-8: upstream PID-mode precedence — the sandbox's
+    /// `POD` (`share_pid`) / `NODE` (`host_pid`) always win over an ephemeral
+    /// `--target`, `TARGET` only from a `CONTAINER`-mode sandbox under full
+    /// isolation, and `share_pid` never degrades to the host PID namespace.
+    #[test]
+    fn effective_pid_mode_precedence_and_fail_closed() {
+        let sb = |share_pid: bool, host_pid: bool| crate::api::SandboxSpec {
+            pod_uid: PodUid::new("p").unwrap(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid,
+            host_network: false,
+            host_pid,
+            host_ipc: false,
+            user_ns: None,
+        };
+        for target in [false, true] {
+            assert_eq!(
+                effective_pid_mode(true, true, &sb(true, false), target),
+                Ok(PidMode::Pod),
+                "POD wins over --target={target}"
+            );
+            assert_eq!(
+                effective_pid_mode(true, true, &sb(false, true), target),
+                Ok(PidMode::Node),
+                "NODE wins over --target={target}"
+            );
+            assert_eq!(
+                effective_pid_mode(false, false, &sb(false, true), target),
+                Ok(PidMode::Node)
+            );
+            // `--isolation none` (or no sandbox dir): refused, never host.
+            let e = effective_pid_mode(false, true, &sb(true, false), target).unwrap_err();
+            assert!(e.contains("--isolation full"), "{e}");
+            assert!(effective_pid_mode(true, false, &sb(true, false), target).is_err());
+            assert!(effective_pid_mode(true, true, &sb(true, true), target).is_err());
+        }
+        assert_eq!(
+            effective_pid_mode(true, true, &sb(false, false), true),
+            Ok(PidMode::Target)
+        );
+        assert_eq!(
+            effective_pid_mode(true, true, &sb(false, false), false),
+            Ok(PidMode::Container)
+        );
+        assert_eq!(
+            effective_pid_mode(false, true, &sb(false, false), true),
+            Ok(PidMode::Container),
+            "no --target handoff without full isolation (unchanged)"
+        );
+        // The start path launches with exactly that mode (searched in the
+        // non-test source only).
+        let src = include_str!("supervise.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap();
+        for needle in [
+            "ls.pid_target = pid_mode == PidMode::Target;",
+            "ls.share_pid = pid_mode == PidMode::Pod;",
+            "ls.host_pid = pid_mode == PidMode::Node;",
+            "spec.pid_target.filter(|_| pid_mode == PidMode::Target)",
+        ] {
+            assert!(src.contains(needle), "{needle}");
+        }
+    }
+
+    /// Astra R3 P1-3 / P1-4: under `--isolation none` an existing leaf of
+    /// a container launched under `full` is still resolved; a parked
+    /// populated leaf (recovered container, no live slot) keeps that
+    /// container stopping and its pod running until it is empty.
+    #[test]
+    fn recovered_leaf_resolved_under_none_and_gates_stop() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("recleaf");
+        let pod = PodUid::new("rp").unwrap();
+        let id = ContainerId::new("rc").unwrap();
+        assert_eq!(rt.cfg.isolation, Isolation::None);
+        assert_eq!(rt.existing_leaf_for(&pod, &id), None, "no leaf on disk");
+        let leaf = crate::ids::container_leaf(&rt.cfg.cgroup_parent, &pod, &id).unwrap();
+        std::fs::create_dir_all(&leaf).unwrap();
+        assert_eq!(
+            rt.existing_leaf_for(&pod, &id).as_deref(),
+            Some(leaf.as_path())
+        );
+
+        std::fs::write(leaf.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        rt.busy_leaves.insert(id, leaf.clone());
+        assert!(rt.leaf_still_populated(&id));
+        assert!(rt.pod_has_running(&pod));
+        assert!(!rt.pod_has_running(&PodUid::new("other").unwrap()));
+        std::fs::write(leaf.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        assert!(!rt.leaf_still_populated(&id));
+        assert!(!rt.pod_has_running(&pod));
+        // Astra R4 P1-4: a leaf that cannot be inspected (`EACCES`) is still
+        // tracked under `none` — only `ENOENT` means absent. (Root bypasses
+        // the permission bits: that case is skipped there.)
+        if !rustix::process::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let pod_dir = leaf.parent().unwrap().to_path_buf();
+            std::fs::set_permissions(&pod_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                rt.existing_leaf_for(&pod, &id).as_deref(),
+                Some(leaf.as_path()),
+                "unverifiable leaf stays tracked"
+            );
+            std::fs::set_permissions(&pod_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::remove_dir_all(&leaf).unwrap();
+        assert_eq!(rt.existing_leaf_for(&pod, &id), None, "ENOENT: absent");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Astra R1 P1-1: every path that marks an entrypoint exit `Done`
+    /// (`try_resolve`, and `mark_exit_done` for exits journaled before an rt
+    /// restart) `cgroup.kill`s that container's own leaf; a leaf that is
+    /// gone / absent is a no-op.
+    #[test]
+    fn entrypoint_exit_kills_its_leaf_leftovers() {
+        assert_eq!(kill_leaf_leftovers(None), ("none", false));
+        let dir = tmpdir("leftovers");
+        let gone = dir.join("ctr-x");
+        assert_eq!(kill_leaf_leftovers(Some(&gone)), ("gone", false));
+        // Astra R2 P1-7: a leaf that is still populated after `cgroup.kill`
+        // (a plain directory with regular files stands in for one) stays
+        // pending — retried, never treated as done — until it is empty.
+        let stuck = dir.join("ctr-stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        assert_eq!(
+            kill_leaf_leftovers(Some(&stuck)),
+            ("error", true),
+            "no cgroup.kill"
+        );
+        std::fs::write(stuck.join("cgroup.kill"), "").unwrap();
+        assert_eq!(kill_leaf_leftovers(Some(&stuck)), ("killing", true));
+        std::fs::write(stuck.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+        assert_eq!(kill_leaf_leftovers(Some(&stuck)), ("killed", false));
+        let src = include_str!("supervise.rs");
+        for f in [
+            "pub(crate) fn try_resolve(",
+            "pub(crate) fn mark_exit_done(",
+        ] {
+            let start = src.find(f).unwrap();
+            let body = src.get(start..).unwrap();
+            let body = body.get(..body.find("\n    }\n").unwrap()).unwrap();
+            let done = body.find("l.phase = Phase::Done;").expect(f);
+            let kill = body
+                .find("kill_leaf_leftovers(l.leaf.as_deref())")
+                .expect("kills leftovers");
+            assert!(done < kill, "{f}: leftovers killed once Done");
+            assert!(body.contains("l.leaf_cleanup_pending = pending;"), "{f}");
+            // Astra R6 P1-2: the other candidate leaf is drained too.
+            assert!(
+                body.contains("let pending = pending || alt_pending;"),
+                "{f}"
+            );
+        }
+        // Astra R2 P1-7: the pending cleanup gates StopContainer, the pod's
+        // "running" view and finalization, and is retried every tick.
+        let src = src.split("#[cfg(test)]").next().unwrap();
+        for needle in [
+            ".is_none_or(|l| l.phase == Phase::Done && !l.leaf_cleanup_pending)",
+            "(l.phase != Phase::Done || l.leaf_cleanup_pending)",
+            "&& !l.leaf_cleanup_pending\n                && l.streams.iter().all(Option::is_none)",
+        ] {
+            assert!(src.contains(needle), "{needle}");
+        }
+        let rt_src = include_str!("rt.rs");
+        assert!(rt_src.contains("self.retry_leaf_cleanup(i);"));
     }
 }

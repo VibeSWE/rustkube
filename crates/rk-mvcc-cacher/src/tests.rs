@@ -524,50 +524,113 @@ fn capacity_evicted_continuation_is_410_at_head_and_older_revisions() {
 }
 
 #[test]
-fn implicit_ring_eviction_prunes_dead_leases() {
+fn budget_eviction_keeps_snapshot_leases_and_prunes_overlay_ones() {
     let (s, _clock) = manual_store(MvccConfig {
         ring_max_events: 4,
-        pin_capacity: 2,
+        pin_capacity: 3,
         ..MvccConfig::default()
     });
     for i in 0..4 {
         put(&s, &format!("/i/{i}"), "v");
     }
-    let p1 = s.list_page_counted(b"/i/", None, 1, None).unwrap();
-    assert_eq!(s.stats().pins, 1);
-    // Budget eviction pushes the floor past the leased revision.
+    // A fresh (head) page leases its own snapshot; a historical page an overlay.
+    let snap = s.list_page_counted(b"/i/", None, 1, None).unwrap();
+    let mid = put(&s, "/other", "x");
+    put(&s, "/other", "x");
+    let overlay = s.list_page_counted(b"/i/", None, 1, Some(mid)).unwrap();
+    assert_eq!(s.stats().pins, 2);
+    // Budget eviction pushes the floor past both leased revisions (F-075).
     for _ in 0..8 {
         put(&s, "/other", "x");
     }
-    assert!(s.compacted_revision() > p1.page.rev);
+    assert!(s.compacted_revision() > snap.page.rev);
+    assert_eq!(s.stats().pins, 1, "only the dead overlay lease is pruned");
+    let next = |p: &CountedPage| {
+        s.list_page_counted(
+            b"/i/",
+            p.page.continue_after.as_deref(),
+            1,
+            Some(p.page.rev),
+        )
+    };
+    let page2 = next(&snap).unwrap();
+    assert_eq!(page2.page.rev, snap.page.rev);
     assert_eq!(
-        s.stats().pins,
-        0,
-        "dead lease pruned on implicit compaction"
+        page2.page.entries.first().map(|e| e.key.as_ref()),
+        Some(&b"/i/1"[..])
     );
-    // Two fresh clients both fit (the dead lease no longer displaces one).
-    let a = s.list_page_counted(b"/i/", None, 1, None).unwrap();
-    put(&s, "/other", "y");
-    let b = s.list_page_counted(b"/i/", None, 1, None).unwrap();
-    assert_eq!(s.stats().pins, 2);
+    assert!(is_410(next(&overlay)));
+    // An explicit compaction still ends every lease below it.
+    s.compact_sync(s.current_revision());
+    assert!(is_410(next(&page2)));
+    assert_eq!(s.stats().lease_capacity_evictions, 0);
+}
+
+#[test]
+fn lease_capacity_evictions_are_counted() {
+    let (s, _clock) = manual_store(MvccConfig {
+        pin_capacity: 1,
+        ..MvccConfig::default()
+    });
+    for i in 0..4 {
+        put(&s, &format!("/c/{i}"), "v");
+    }
+    let first = s.list_page_counted(b"/c/", None, 1, None).unwrap();
+    put(&s, "/other", "x");
+    s.list_page_counted(b"/c/", None, 1, None).unwrap();
+    assert_eq!(s.stats().lease_capacity_evictions, 1);
+    assert!(is_410(s.list_page_counted(
+        b"/c/",
+        first.page.continue_after.as_deref(),
+        1,
+        Some(first.page.rev)
+    )));
+}
+
+/// F-075: the shipped budget with a 2 MiB soft cap. ~3 MiB of overwrites within the
+/// minimum age keep a fresh revision watchable; once it is older, the soft cap
+/// evicts it (no forced eviction); past the hard cap young history goes, counted.
+#[test]
+fn f075_min_age_keeps_a_fresh_rv_watchable_until_it_ages() {
+    static HOOKED: AtomicU64 = AtomicU64::new(0);
+    fn hook(o: Overflow) {
+        if let Overflow::RingForced { revisions, .. } = o {
+            HOOKED.fetch_add(revisions, Ordering::SeqCst);
+        }
+    }
+    let _ = crate::set_overflow_hook(hook);
+    let cfg = MvccConfig {
+        ring_max_bytes: 2 << 20,
+        ring_hard_max_bytes: 8 << 20,
+        ..MvccConfig::production()
+    };
+    let (s, clock) = manual_store(cfg);
+    let big = "x".repeat(256 << 10);
+    let rv = put(&s, "/registry/configmaps/default/watched", "v0");
+    for i in 0..12 {
+        put(&s, "/registry/crds/big", &format!("{i}{big}"));
+    }
+    assert!(s.compacted_revision() <= rv);
+    assert!(s.subscribe(b"/", rv).is_ok());
     assert!(
-        s.list_page_counted(
-            b"/i/",
-            a.page.continue_after.as_deref(),
-            1,
-            Some(a.page.rev)
-        )
-        .is_ok()
+        s.get_sync(b"/registry/configmaps/default/watched", Some(rv))
+            .is_ok()
     );
-    assert!(
-        s.list_page_counted(
-            b"/i/",
-            b.page.continue_after.as_deref(),
-            1,
-            Some(b.page.rev)
-        )
-        .is_ok()
-    );
+    // 76 s later the next write may evict it under the soft cap.
+    clock.0.fetch_add(76_000_000_000, Ordering::SeqCst);
+    let young = put(&s, "/registry/crds/big", &big);
+    assert!(s.compacted_revision() > rv);
+    assert!(s.subscribe(b"/", rv).is_err());
+    assert_eq!(s.stats().ring_forced_evictions, 0);
+    // Past the 8 MiB hard cap even young history is evicted, and reported.
+    for i in 0..40 {
+        put(&s, "/registry/crds/big", &format!("{i}{big}"));
+    }
+    assert!(s.compacted_revision() > young);
+    let forced = s.stats().ring_forced_evictions;
+    assert!(forced > 0);
+    assert!(s.stats().ring_bytes <= 8 << 20);
+    assert!(HOOKED.load(Ordering::SeqCst) >= forced);
 }
 
 #[test]
@@ -776,18 +839,11 @@ fn overflow_yields_deterministic_410_without_stalling_writers() {
         "overflowed queue memory is released immediately"
     );
     let err = w.try_next().unwrap_err();
-    assert_eq!(
-        err,
-        StoreError::Compacted {
-            requested: Revision::INITIAL,
-            compacted: revs[3]
-        }
-    );
-    assert_eq!(err.http_status(), 410);
-    assert_eq!(w.try_next().unwrap_err(), err, "410 is sticky");
+    assert_eq!(err, StoreError::Transient(rk_store_api::WATCH_OVERFLOWED));
+    assert_eq!(w.try_next().unwrap_err(), err, "overflow close is sticky");
     assert!(w.is_failed());
     // No silent loss: the client resumes from its last delivered RV and receives
-    // every event exactly once from history.
+    // every event exactly once from history (no false 410 relist).
     let mut resumed = s.subscribe(b"/q/", w.position()).unwrap();
     let mut got = Vec::new();
     while let Some(ev) = resumed.try_next().unwrap() {
@@ -802,7 +858,7 @@ fn overflow_yields_deterministic_410_without_stalling_writers() {
     }
     assert_eq!(fast_got, revs[4..]);
 
-    // Partially consumed queue: delivered prefix, then 410 at the first lost event.
+    // Partially consumed queue: delivered prefix, then closed (not 410 while retained).
     let mut w2 = s
         .subscribe_with(
             b"/q/",
@@ -817,12 +873,32 @@ fn overflow_yields_deterministic_410_without_stalling_writers() {
     assert_eq!(w2.try_next().unwrap().unwrap().rev(), a);
     put(&s, "/q/b", "v");
     put(&s, "/q/c", "v");
-    let d = put(&s, "/q/d", "v");
+    let _d = put(&s, "/q/d", "v");
     assert_eq!(
         w2.try_next().unwrap_err(),
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
+    );
+    // Overflow after history has actually compacted past `pos` STILL reports 410.
+    let mut w3 = s
+        .subscribe_with(
+            b"/q/",
+            s.current_revision(),
+            WatchOptions {
+                queue_capacity: 1,
+                bookmarks: false,
+            },
+        )
+        .unwrap();
+    let e = put(&s, "/q/e", "v");
+    assert_eq!(w3.try_next().unwrap().unwrap().rev(), e);
+    put(&s, "/q/f", "v");
+    let g = put(&s, "/q/g", "v");
+    let floor = s.compact_sync(g);
+    assert_eq!(
+        w3.try_next().unwrap_err(),
         StoreError::Compacted {
-            requested: a,
-            compacted: d
+            requested: e,
+            compacted: floor,
         }
     );
 }
@@ -849,16 +925,13 @@ fn live_cursor_obeys_capacity_and_emits_nothing_after_overflow() {
     assert_eq!(w.queued(), 2);
     assert_eq!(s.stats().watch_overflows, 0);
     // Third undelivered event overflows (a capacity-2 cursor never holds 3).
-    let d = put(&s, "/q/d", "v");
+    let _d = put(&s, "/q/d", "v");
     assert_eq!(s.stats().watch_overflows, 1);
     assert_eq!(w.queued(), 0);
-    // Sticky 410 *before* anything else: no ADDED for b/c after the overflow.
+    // Sticky close *before* anything else: no ADDED for b/c after the overflow.
     assert_eq!(
         w.try_next().unwrap_err(),
-        StoreError::Compacted {
-            requested: a,
-            compacted: d
-        }
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
     );
     put(&s, "/q/e", "v");
     assert!(w.try_next().is_err());
@@ -879,7 +952,7 @@ fn watch_list_emits_no_added_after_overflow() {
             },
         )
         .unwrap();
-    let snap_rev = s.current_revision();
+    let _snap_rev = s.current_revision();
     // Consume a few initial events (prefetches one BATCH of the snapshot).
     for _ in 0..3 {
         assert!(matches!(
@@ -891,15 +964,12 @@ fn watch_list_emits_no_added_after_overflow() {
     // Three live writes while still streaming the initial snapshot: overflow.
     put(&s, "/w/x1", "v");
     put(&s, "/w/x2", "v");
-    let lost = put(&s, "/w/x3", "v");
+    let _lost = put(&s, "/w/x3", "v");
     assert_eq!(s.stats().watch_overflows, 1);
-    // Overflow is checked before the buffered initial ADDEDs: immediate 410.
+    // Overflow is checked before the buffered initial ADDEDs: immediate close.
     assert_eq!(
         w.try_next().unwrap_err(),
-        StoreError::Compacted {
-            requested: snap_rev,
-            compacted: lost
-        }
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
     );
     assert!(w.is_failed());
     assert_eq!(
@@ -912,20 +982,27 @@ fn watch_list_emits_no_added_after_overflow() {
 #[test]
 fn concurrent_watch_list_snapshots_are_bounded() {
     let s = MvccCacher::with_config(MvccConfig {
-        max_watchlist_cursors: 2,
+        max_watchlist_snapshots: 2,
         ..MvccConfig::default()
     });
     for i in 0..10 {
         put(&s, &format!("/b/{i}"), "v");
     }
+    // Two cursors on revision R1 pin one snapshot.
     let mut a = s.watch_list(b"/b/").unwrap();
+    let a2 = s.watch_list(b"/b/").unwrap();
+    put(&s, "/other/1", "v");
+    // A cursor on revision R2 pins a second one.
     let b = s.watch_list(b"/b/").unwrap();
-    assert_eq!(s.stats().watchlist_snapshots, 2);
+    assert_eq!(s.stats().watchlist_snapshots, 3);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 2);
+    put(&s, "/other/2", "v");
+    // A third distinct revision exceeds the budget.
     assert_eq!(
         s.watch_list(b"/b/").unwrap_err(),
         StoreError::Transient("too many concurrent WatchList snapshots")
     );
-    // Finishing the initial stream releases the slot (snapshot dropped).
+    // Finishing one of R1's two streams keeps R1 pinned.
     loop {
         if let WatchEvent::Bookmark {
             initial_events_end: true,
@@ -935,13 +1012,83 @@ fn concurrent_watch_list_snapshots_are_bounded() {
             break;
         }
     }
-    assert_eq!(s.stats().watchlist_snapshots, 1);
+    assert_eq!(s.stats().watchlist_snapshots, 2);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 2);
+    assert!(s.watch_list(b"/b/").is_err(), "R1 is still pinned by a2");
+    // Dropping R1's last cursor mid-stream unpins it.
+    drop(a2);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 1);
     let c = s.watch_list(b"/b/").unwrap();
-    // Dropping a cursor mid-stream releases its slot too.
     drop(b);
     drop(c);
     assert_eq!(s.stats().watchlist_snapshots, 0);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
     assert!(s.watch_list(b"/b/").is_ok());
+}
+
+/// Many WatchList cursors opened at one revision share its `Arc<Snapshot>` and
+/// are all admitted, even with the default (64) snapshot budget; the measured
+/// regression was 100 concurrent informers failing 36 times with `503`.
+#[test]
+fn watch_list_cursors_sharing_one_snapshot_are_all_admitted() {
+    let s = MvccCacher::with_config(MvccConfig::default());
+    for i in 0..10 {
+        put(&s, &format!("/s/{i}"), "v");
+    }
+    let mut ws: Vec<_> = (0..256).map(|_| s.watch_list(b"/s/").unwrap()).collect();
+    assert_eq!(s.stats().watchlist_snapshots, 256);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 1);
+    // Every cursor still streams the full initial snapshot.
+    for w in &mut ws {
+        let mut added = 0;
+        loop {
+            match w.try_next().unwrap().unwrap() {
+                WatchEvent::Added { .. } => added += 1,
+                WatchEvent::Bookmark {
+                    initial_events_end: true,
+                    ..
+                } => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(added, 10);
+    }
+    assert_eq!(s.stats().watchlist_snapshots, 0);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
+}
+
+/// Cursors pinning *distinct* revisions stay bounded: with a write between
+/// each `watch_list`, only `max_watchlist_snapshots` are admitted, and the
+/// failed ones hold nothing.
+#[test]
+fn watch_list_cursors_pinning_distinct_revisions_stay_bounded() {
+    const MAX: usize = 8;
+    let s = MvccCacher::with_config(MvccConfig {
+        max_watchlist_snapshots: MAX,
+        ..MvccConfig::default()
+    });
+    let mut held = Vec::new();
+    let mut refused = 0;
+    for i in 0..100 {
+        put(&s, &format!("/d/{i}"), "v");
+        match s.watch_list(b"/d/") {
+            Ok(w) => held.push(w),
+            Err(e) => {
+                assert_eq!(
+                    e,
+                    StoreError::Transient("too many concurrent WatchList snapshots")
+                );
+                refused += 1;
+            }
+        }
+        let st = s.stats();
+        assert!(st.watchlist_snapshot_revisions <= MAX, "{st:?}");
+        assert_eq!(st.watchlist_snapshots, held.len());
+    }
+    assert_eq!(held.len(), MAX);
+    assert_eq!(refused, 100 - MAX);
+    drop(held);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
 }
 
 #[test]
@@ -1329,10 +1476,7 @@ fn overflow_racing_live_poll_keeps_position_before_undelivered_event() {
     );
     assert_eq!(
         w.try_next().unwrap_err(),
-        StoreError::Compacted {
-            requested: start,
-            compacted: b
-        }
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
     );
     assert!(w.position() < a);
     // Resuming from `position()` delivers both A and B.
@@ -1363,10 +1507,7 @@ fn zero_capacity_watch_overflows_on_first_live_event() {
     assert_eq!(s.stats().watch_overflows, 1);
     assert_eq!(
         w.try_next().unwrap_err(),
-        StoreError::Compacted {
-            requested: start,
-            compacted: r
-        }
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
     );
     assert!(w.is_failed());
     assert_eq!(w.position(), start);
@@ -1374,14 +1515,11 @@ fn zero_capacity_watch_overflows_on_first_live_event() {
     // overflows it.
     let mut c = s.subscribe_with(b"/z/", start, opts).unwrap();
     assert_eq!(drain_revs(&mut c), [r]);
-    let r2 = put(&s, "/z/b", "v");
+    let _r2 = put(&s, "/z/b", "v");
     assert_eq!(c.queued(), 0);
     assert_eq!(
         c.try_next().unwrap_err(),
-        StoreError::Compacted {
-            requested: r,
-            compacted: r2
-        }
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
     );
 }
 
@@ -2637,4 +2775,790 @@ fn mvcc_watch_confirmed_progress_watchlist_future_overflow_and_close() {
 
     assert!(s.close_watches() >= 1);
     assert_eq!(w.confirmed_progress(r3), None);
+}
+
+/// R4 P0: when a watcher's queue overflows AFTER part of an atomic multi-key
+/// revision has already been delivered (`rev_has_more() == true`), the cursor
+/// must preserve and deliver the remaining deltas of that exposed revision
+/// before closing on overflow, so a client resuming from that revision never
+/// permanently skips the remainder (upstream `watch_cache_history.go:177,240`).
+#[test]
+fn r4_p0_batch_overflow_preserves_exposed_revision_remainder() {
+    use rk_store_api::{BatchOp, BatchTxnRequest};
+    let s = MvccCacher::with_config(MvccConfig {
+        watch_queue_capacity: 2,
+        ..MvccConfig::default()
+    });
+    let r0 = put(&s, "/p/a", "0");
+    let _ = put(&s, "/p/b", "0");
+    let head = s.current_revision();
+    let mut w = s.subscribe(b"/p/", head).unwrap();
+
+    // Commit a 2-key atomic batch at `r_batch` (fills cap=2).
+    let r_batch = s
+        .batch_txn_sync(BatchTxnRequest::new(vec![
+            BatchOp::put("/p/a", "1"),
+            BatchOp::put("/p/b", "1"),
+        ]))
+        .unwrap()
+        .rev;
+    assert!(r_batch > r0);
+
+    // Deliver the first delta of `r_batch`; `b@r_batch` remains queued (`rev_has_more`).
+    let first = w.try_next().unwrap().expect("first delta of r_batch");
+    assert_eq!(first.rev(), r_batch);
+    assert!(w.rev_has_more(), "second delta of r_batch still pending");
+
+    // Pause consumer and commit two more matching writes -> overflows cap=2!
+    let r_next1 = put(&s, "/p/c", "1");
+    let r_next2 = put(&s, "/p/d", "1");
+    assert_eq!(s.stats().watch_overflows, 1);
+
+    // Must still deliver the remainder of exposed revision `r_batch` BEFORE overflow close!
+    let second = w
+        .try_next()
+        .expect("R4 P0: remainder of exposed revision must be delivered before overflow close")
+        .expect("second delta of r_batch");
+    assert_eq!(second.rev(), r_batch);
+    assert!(!w.rev_has_more());
+    assert_eq!(w.position(), r_batch);
+
+    // Next poll reports overflow close (not lost writes r_next1/r_next2).
+    assert_eq!(
+        w.try_next().unwrap_err(),
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
+    );
+
+    // Resuming from `r_batch` delivers `r_next1` and `r_next2` with zero data loss.
+    let mut resumed = s.subscribe(b"/p/", r_batch).unwrap();
+    assert_eq!(drain_revs(&mut resumed), [r_next1, r_next2]);
+
+    // Also verify CatchUp phase: when a 2-key batch is replayed from history
+    // and live writes overflow the queue between its 1st and 2nd deltas, the
+    // 2nd delta is still delivered before overflow closes the cursor.
+    let mut catchup = s.subscribe(b"/p/", r0).unwrap();
+    // Skip /p/b creation at r0+1 to reach r_batch.
+    let _ = catchup.try_next().unwrap().unwrap();
+    let c1 = catchup.try_next().unwrap().expect("catch-up first delta");
+    assert_eq!(c1.rev(), r_batch);
+    assert!(catchup.rev_has_more());
+    // Burst 3 live writes to overflow cap=2 while catch-up is mid-revision.
+    let _ = put(&s, "/p/e", "1");
+    let _ = put(&s, "/p/f", "1");
+    let _ = put(&s, "/p/g", "1");
+    let c2 = catchup
+        .try_next()
+        .expect("R4 P0 catch-up: remainder of exposed revision must be delivered")
+        .expect("catch-up second delta");
+    assert_eq!(c2.rev(), r_batch);
+    assert!(!catchup.rev_has_more());
+    assert_eq!(catchup.position(), r_batch);
+    assert_eq!(
+        catchup.try_next().unwrap_err(),
+        StoreError::Transient(rk_store_api::WATCH_OVERFLOWED)
+    );
+}
+
+#[test]
+fn list_page_counted_opts_inclusive_and_unleased() {
+    use rk_store_api::{ListBound, ListPageOpts};
+
+    let s = MvccCacher::new();
+    for k in ["/ns/a", "/ns/b", "/ns/c", "/ns/d"] {
+        put(&s, k, "v");
+    }
+    let rev = s.current_revision();
+
+    // Clean inclusive cursor (`From("/ns/b")`) includes `/ns/b` itself and sets
+    // `ListPage::remaining_item_count` from the same snapshot without needing a lease.
+    let inc = s
+        .list_page_counted_opts(
+            b"/ns/",
+            ListPageOpts {
+                bound: ListBound::From(b"/ns/b"),
+                limit: 2,
+                at: Some(rev),
+                require_lease: false,
+            },
+        )
+        .unwrap();
+    let keys: Vec<&[u8]> = inc.page.entries.iter().map(|e| e.key.as_ref()).collect();
+    assert_eq!(keys, [b"/ns/b".as_slice(), b"/ns/c".as_slice()]);
+    assert_eq!(inc.page.remaining_item_count, Some(1));
+    assert_eq!(inc.remaining_item_count, 1);
+
+    // NUL-terminated inclusive cursor (`From("/ns/b\0")`) skips `/ns/b`.
+    let nul = s
+        .list_page_counted_opts(
+            b"/ns/",
+            ListPageOpts {
+                bound: ListBound::From(b"/ns/b\0"),
+                limit: 2,
+                at: Some(rev),
+                require_lease: false,
+            },
+        )
+        .unwrap();
+    let keys: Vec<&[u8]> = nul.page.entries.iter().map(|e| e.key.as_ref()).collect();
+    assert_eq!(keys, [b"/ns/c".as_slice(), b"/ns/d".as_slice()]);
+    assert_eq!(nul.page.remaining_item_count, Some(0));
+
+    // After unpinning `rev`, `require_lease: true` returns Compacted, while
+    // `require_lease: false` still serves from the snapshot/overlay.
+    s.unpin(rev);
+    assert!(matches!(
+        s.list_page_counted_opts(
+            b"/ns/",
+            ListPageOpts {
+                bound: ListBound::From(b"/ns/b\0"),
+                limit: 1,
+                at: Some(rev),
+                require_lease: true,
+            },
+        ),
+        Err(StoreError::Compacted { .. })
+    ));
+    let unleased = s
+        .list_page_counted_opts(
+            b"/ns/",
+            ListPageOpts {
+                bound: ListBound::From(b"/ns/b\0"),
+                limit: 1,
+                at: Some(rev),
+                require_lease: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(unleased.page.entries[0].key.as_ref(), b"/ns/c");
+    assert_eq!(unleased.page.remaining_item_count, Some(1));
+}
+
+/// Measurement probe (crate-perf round 2, overlay cache): ring deltas visited
+/// building reverse-delta overlays across a 10-page historical paginated `LIST`
+/// (1000 keys, 500 newer history deltas). Rebuilding the overlay on every page
+/// costs about `pages x history`; a lease-cached overlay about `history`.
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_historical_pagination_overlay_deltas_visited() {
+    let s = MvccCacher::new();
+    for i in 0..1000 {
+        put(&s, &format!("/p/{i:04}"), "v0");
+    }
+    let at = s.current_revision();
+    for i in 0..500 {
+        put(&s, &format!("/p/{:04}", (i * 7) % 1000), "v1");
+    }
+    let visited = || s.core.overlay_deltas_visited.load(Ordering::Relaxed);
+    let base = visited();
+    let mut got = Vec::new();
+    let mut after: Option<Bytes> = None;
+    let mut pages = 0u64;
+    loop {
+        let p = s
+            .list_page_counted(b"/p/", after.as_deref(), 100, Some(at))
+            .unwrap();
+        pages += 1;
+        assert_eq!(p.page.rev, at);
+        assert_eq!(p.remaining_item_count, 1000 - 100 * pages);
+        got.extend(
+            p.page
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone())),
+        );
+        after = p.page.continue_after;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 10);
+    let want: Vec<Bytes> = (0..1000)
+        .map(|i| Bytes::from(format!("/p/{i:04}")))
+        .collect();
+    assert_eq!(got.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), want);
+    assert!(
+        got.iter().all(|(_, v)| v.as_ref() == b"v0"),
+        "values as of `at`"
+    );
+    let n = usize::try_from(visited() - base).unwrap();
+    const OVERLAY_DELTAS_VISITED_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= OVERLAY_DELTAS_VISITED_BUDGET,
+        "OVERLAY_DELTAS_VISITED measured {n}"
+    );
+}
+
+/// One random single-delta write under `/a/` or `/b/`: a put, or a delete of a
+/// live key.
+fn churn(s: &MvccCacher, seed: &mut u64) {
+    let n = mix(seed);
+    let k = format!(
+        "/{}/{:03}",
+        if n % 3 == 0 { 'b' } else { 'a' },
+        (n >> 8) % 61
+    );
+    if n % 5 == 0 && s.get_sync(k.as_bytes(), None).unwrap().0.is_some() {
+        del(s, &k);
+    } else {
+        put(s, &k, &format!("v{n}"));
+    }
+}
+
+/// Brute-force historical page source: every entry of `prefix` after `after` in
+/// the snapshot captured while its revision was the head.
+fn brute_after(snap: &Snapshot, prefix: &[u8], after: Option<&[u8]>) -> Vec<KvEntry> {
+    snap.iter_prefix(prefix)
+        .filter(|e| after.is_none_or(|a| e.key.as_ref() > a))
+        .map(|e| KvEntry::clone(e))
+        .collect()
+}
+
+/// Lease-cached reverse-delta overlay equivalence: historical pages equal a
+/// brute-force listing of the snapshot captured while their revision was the head,
+/// with writes (puts, deletes, re-creates) between pages (cache extension), several
+/// prefixes sharing one lease (rebuild on prefix mismatch) and two revisions
+/// leased at once (a cache is never served for another revision). A lone cursor's
+/// continuation visits only the deltas committed since its previous page, and the
+/// cache dies with the lease (last page, `unpin`, compaction).
+#[test]
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)] // one scripted scenario, read top to bottom
+fn cached_overlay_pagination_matches_brute_force_under_interleaved_writes() {
+    struct Cursor {
+        prefix: &'static [u8],
+        snap: Arc<Snapshot>,
+        after: Option<Bytes>,
+        done: bool,
+    }
+    let s = MvccCacher::new();
+    let mut seed = 0x0c0f_fee0_u64;
+    for _ in 0..400 {
+        churn(&s, &mut seed);
+    }
+    let snap_a = s.snapshot();
+    for _ in 0..50 {
+        churn(&s, &mut seed);
+    }
+    let snap_b = s.snapshot();
+    for _ in 0..50 {
+        churn(&s, &mut seed);
+    }
+    fn cursor(prefix: &'static [u8], snap: &Arc<Snapshot>) -> Cursor {
+        Cursor {
+            prefix,
+            snap: snap.clone(),
+            after: None,
+            done: false,
+        }
+    }
+    let mut cursors = [
+        cursor(b"/a/", &snap_a),
+        cursor(b"/b/", &snap_a),
+        cursor(b"/a/", &snap_b),
+        cursor(b"/", &snap_b),
+    ];
+    let mut pages = 0usize;
+    while cursors.iter().any(|c| !c.done) {
+        for c in cursors.iter_mut().filter(|c| !c.done) {
+            let limit = usize::try_from(mix(&mut seed) % 7 + 1).unwrap();
+            let rev = c.snap.revision();
+            let p = s
+                .list_page_counted(c.prefix, c.after.as_deref(), limit, Some(rev))
+                .unwrap();
+            let want = brute_after(&c.snap, c.prefix, c.after.as_deref());
+            let take = want.len().min(limit);
+            let more = want.len() > limit;
+            assert_eq!(p.page.rev, rev);
+            assert_eq!(p.page.entries.as_slice(), &want[..take]);
+            assert_eq!(
+                p.page.continue_after,
+                more.then(|| want[take - 1].key.clone())
+            );
+            assert_eq!(
+                p.remaining_item_count,
+                u64::try_from(want.len() - take).unwrap()
+            );
+            assert_eq!(p.page.remaining_item_count, Some(p.remaining_item_count));
+            c.after = p.page.continue_after;
+            c.done = c.after.is_none();
+            pages += 1;
+            // Every cached overlay belongs to its own lease's revision.
+            let head = s.current_revision().get();
+            for pin in &lock(&s.core.pins).pins {
+                if let Some(ov) = &pin.overlay {
+                    assert_eq!(ov.rev, pin.rev);
+                    assert!(ov.rev < ov.head && ov.head <= head);
+                }
+            }
+            // Writes between pages: the next continuation extends its overlay.
+            for _ in 0..mix(&mut seed) % 4 {
+                churn(&s, &mut seed);
+            }
+        }
+    }
+    assert!(pages > 20, "pagination is not vacuous: {pages} pages");
+
+    // A lone cursor visits only the deltas committed since its previous page.
+    let snap = s.snapshot();
+    let at = snap.revision();
+    for _ in 0..40 {
+        churn(&s, &mut seed);
+    }
+    let visited = || s.core.overlay_deltas_visited.load(Ordering::Relaxed);
+    let cached = || {
+        lock(&s.core.pins)
+            .pins
+            .iter()
+            .any(|p| p.rev == at.get() && p.overlay.is_some())
+    };
+    let base = visited();
+    let first = s.list_page_counted(b"/", None, 4, Some(at)).unwrap();
+    assert_eq!(visited() - base, 40, "first page scans `(at, head]` once");
+    assert!(cached());
+    let all = brute_after(&snap, b"/", None);
+    assert_eq!(first.page.entries.as_slice(), &all[..4]);
+    let mut want_rest = all.len() - 4;
+    assert_eq!(
+        first.remaining_item_count,
+        u64::try_from(want_rest).unwrap()
+    );
+    let mut after = first.page.continue_after;
+    let mut drop_checked = false;
+    while let Some(a) = after {
+        let writes = mix(&mut seed) % 4;
+        for _ in 0..writes {
+            churn(&s, &mut seed);
+        }
+        let base = visited();
+        let p = s
+            .list_page_counted(b"/", Some(&a[..]), 4, Some(at))
+            .unwrap();
+        assert_eq!(visited() - base, writes, "extension visits only new deltas");
+        let want = brute_after(&snap, b"/", Some(&a[..]));
+        assert_eq!(p.page.entries.as_slice(), &want[..want.len().min(4)]);
+        want_rest -= p.page.entries.len();
+        assert_eq!(p.remaining_item_count, u64::try_from(want_rest).unwrap());
+        after = p.page.continue_after;
+        if after.is_none() {
+            // The last page drops the overlay; the lease itself lives on.
+            assert!(!cached());
+            assert!(lock(&s.core.pins).pins.iter().any(|p| p.rev == at.get()));
+        } else if !drop_checked && want_rest > 8 {
+            // `unpin` drops the cache with the lease: the continuation is a 410
+            // and a fresh page rebuilds from `(at, head]`.
+            drop_checked = true;
+            s.unpin(at);
+            assert!(!cached());
+            assert!(is_410(s.list_page_counted(
+                b"/",
+                after.as_deref(),
+                4,
+                Some(at)
+            )));
+            let a = after.clone().unwrap();
+            let base = visited();
+            let head = s.current_revision().get();
+            let p = s
+                .list_page_counted_opts(
+                    b"/",
+                    ListPageOpts {
+                        bound: ListBound::After(&a[..]),
+                        limit: 4,
+                        at: Some(at),
+                        require_lease: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(visited() - base, head - at.get(), "rebuilt from scratch");
+            let want = brute_after(&snap, b"/", Some(&a[..]));
+            assert_eq!(p.page.entries.as_slice(), &want[..want.len().min(4)]);
+            want_rest -= p.page.entries.len();
+            assert_eq!(p.remaining_item_count, u64::try_from(want_rest).unwrap());
+            assert!(cached(), "the fresh page re-leased and cached");
+            after = p.page.continue_after;
+        }
+    }
+    assert!(drop_checked);
+    // Compaction drops every lease and its cache.
+    let p = s.list_page_counted(b"/", None, 1, Some(at)).unwrap();
+    assert!(p.page.continue_after.is_some() && cached());
+    s.compact_sync(s.current_revision());
+    assert!(!cached());
+    assert_eq!(s.stats().pins, 0);
+}
+
+/// Measurement probe (crate-perf round 2, `PinTable::expire`): lease expiries
+/// compared by `expire` while 1024 continuations (16 rounds over 64 live leases,
+/// none due) are served. A full scan per lease/renew costs `2 x 64` per page.
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_pin_table_expire_examined() {
+    let (s, clock) = manual_store(MvccConfig {
+        pin_capacity: 64,
+        pin_ttl_ns: 1_000_000,
+        ..MvccConfig::default()
+    });
+    for i in 0..4 {
+        put(&s, &format!("/k/{i}"), "v");
+    }
+    let mut revs = Vec::new();
+    for _ in 0..64 {
+        revs.push(s.list_page_counted(b"/k/", None, 1, None).unwrap().page.rev);
+        put(&s, "/other", "bump");
+    }
+    assert_eq!(s.stats().pins, 64);
+    let examined = || lock(&s.core.pins).expire_examined;
+    let base = examined();
+    for round in 0..16u64 {
+        clock.0.store(round, Ordering::SeqCst);
+        for &rev in &revs {
+            let p = s
+                .list_page_counted(b"/k/", Some(b"/k/0"), 1, Some(rev))
+                .unwrap();
+            assert_eq!(keys(&p.page.entries), ["/k/1"]);
+            assert_eq!(p.remaining_item_count, 2);
+        }
+    }
+    let n = examined() - base;
+    assert_eq!(s.stats().pins, 64, "no lease expired or was evicted");
+    const PIN_EXPIRE_EXAMINED_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= PIN_EXPIRE_EXAMINED_BUDGET,
+        "PIN_EXPIRE_EXAMINED measured {n}"
+    );
+}
+
+/// `PinTable` with its cached minimum expiry behaves exactly like the
+/// scan-on-every-call reference under random lease / insert / renew / prune /
+/// revoke sequences, tiny capacities, zero TTLs and a non-monotonic clock.
+#[test]
+fn pin_table_min_expiry_matches_full_scan_reference() {
+    #[derive(Debug, PartialEq)]
+    struct Ref {
+        rev: u64,
+        generation: u64,
+        expires_ns: u64,
+    }
+    fn ref_expire(r: &mut Vec<Ref>, now: u64) {
+        r.retain(|p| p.expires_ns > now);
+    }
+    let mut seed = 0x0e4b_1e5e_u64;
+    for _case in 0..64 {
+        let mut t = PinTable::default();
+        let mut r: Vec<Ref> = Vec::new();
+        let mut next_gen = 0u64;
+        let cap = usize::try_from(mix(&mut seed) % 6 + 1).unwrap();
+        for _ in 0..400 {
+            let now = mix(&mut seed) % 200;
+            let ttl = mix(&mut seed) % 60;
+            let rev = mix(&mut seed) % 8;
+            match mix(&mut seed) % 5 {
+                0 => {
+                    let got = t.lease(rev, now, false).map(|l| l.generation);
+                    ref_expire(&mut r, now);
+                    let want = r.iter().find(|p| p.rev == rev).map(|p| p.generation);
+                    assert_eq!(got, want);
+                }
+                1 => {
+                    t.insert(rev, None, now, ttl, cap);
+                    ref_expire(&mut r, now);
+                    let expires_ns = now.saturating_add(ttl);
+                    if let Some(p) = r.iter_mut().find(|p| p.rev == rev) {
+                        p.expires_ns = expires_ns;
+                    } else {
+                        next_gen += 1;
+                        r.push(Ref {
+                            rev,
+                            generation: next_gen,
+                            expires_ns,
+                        });
+                        while r.len() > cap {
+                            r.remove(0);
+                        }
+                    }
+                }
+                2 => {
+                    let generation = mix(&mut seed) % (next_gen + 1);
+                    let got = t.renew(rev, generation, now, ttl);
+                    ref_expire(&mut r, now);
+                    let want = match r
+                        .iter_mut()
+                        .find(|p| p.rev == rev && p.generation == generation)
+                    {
+                        Some(p) => {
+                            p.expires_ns = now.saturating_add(ttl);
+                            true
+                        }
+                        None => false,
+                    };
+                    assert_eq!(got, want);
+                }
+                3 => {
+                    t.prune_below(rev);
+                    r.retain(|p| p.rev >= rev);
+                }
+                _ => {
+                    t.pins.retain(|p| p.rev != rev);
+                    r.retain(|p| p.rev != rev);
+                }
+            }
+            let got: Vec<Ref> = t
+                .pins
+                .iter()
+                .map(|p| Ref {
+                    rev: p.rev,
+                    generation: p.generation,
+                    expires_ns: p.expires_ns,
+                })
+                .collect();
+            assert_eq!(got, r);
+            assert!(
+                t.pins.iter().all(|p| p.expires_ns >= t.min_expires_ns),
+                "min_expires_ns is a lower bound"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------- F-106
+// History kept alive past the ring by pinned snapshots, and queued watch
+// events, stay within small injected budgets; pinned history is released on
+// unpin, lease expiry and the end of a WatchList initial stream.
+
+/// One ring eviction's charge for `put(s, "/other", "x")` (key, value, prev).
+const F106_EVICTION: usize = DELTA_OVERHEAD_BYTES + 6 + 1 + 1;
+
+fn f106_store(retained: usize) -> (MvccCacher, Arc<Manual>) {
+    manual_store(MvccConfig {
+        ring_max_events: 4,
+        pin_capacity: 4,
+        pin_ttl_ns: 1_000,
+        retained_history_max_bytes: retained,
+        ..MvccConfig::default()
+    })
+}
+
+#[test]
+fn f106_retained_history_over_budget_revokes_the_oldest_lease() {
+    let budget = 10 * F106_EVICTION;
+    let (s, _clock) = f106_store(budget);
+    for i in 0..4 {
+        put(&s, &format!("/i/{i}"), "v");
+    }
+    let snap = s.list_page_counted(b"/i/", None, 1, None).unwrap();
+    put(&s, "/other", "x");
+    // Within budget the lease survives eviction past its revision (F-075).
+    for _ in 0..5 {
+        put(&s, "/other", "x");
+    }
+    assert!(s.compacted_revision() > snap.page.rev);
+    let st = s.stats();
+    assert!(st.retained_history_bytes > 0, "{st:?}");
+    assert!(st.retained_history_bytes <= budget, "{st:?}");
+    assert_eq!(st.retained_history_releases, 0);
+    let page2 = s
+        .list_page_counted(
+            b"/i/",
+            snap.page.continue_after.as_deref(),
+            1,
+            Some(snap.page.rev),
+        )
+        .unwrap();
+    assert_eq!(page2.page.rev, snap.page.rev);
+    // Every later write keeps the retained history within budget; once it
+    // would exceed it the lease is revoked and its tree freed.
+    for _ in 0..32 {
+        put(&s, "/other", "x");
+        let st = s.stats();
+        assert!(st.retained_history_bytes <= budget, "{st:?}");
+    }
+    let st = s.stats();
+    assert_eq!(st.retained_history_releases, 1, "{st:?}");
+    assert_eq!(st.retained_history_bytes, 0, "{st:?}");
+    assert_eq!(st.pins, 0);
+    assert!(is_410(s.list_page_counted(
+        b"/i/",
+        page2.page.continue_after.as_deref(),
+        1,
+        Some(page2.page.rev),
+    )));
+}
+
+#[test]
+fn f106_retained_history_is_released_on_unpin_and_lease_expiry() {
+    let (s, clock) = f106_store(1 << 20);
+    for i in 0..4 {
+        put(&s, &format!("/i/{i}"), "v");
+    }
+    let a = s.list_page_counted(b"/i/", None, 1, None).unwrap();
+    for _ in 0..8 {
+        put(&s, "/other", "x");
+    }
+    assert!(s.stats().retained_history_bytes > 0);
+    s.unpin(a.page.rev);
+    assert_eq!(s.stats().retained_history_bytes, 0, "released on unpin");
+
+    let b = s.list_page_counted(b"/i/", None, 1, None).unwrap();
+    for _ in 0..8 {
+        put(&s, "/other", "x");
+    }
+    assert!(s.compacted_revision() > b.page.rev);
+    assert!(s.stats().retained_history_bytes > 0);
+    clock.0.store(10_000, Ordering::SeqCst);
+    let st = s.stats();
+    assert_eq!(st.retained_history_bytes, 0, "released on expiry: {st:?}");
+    assert_eq!(st.retained_history_releases, 0, "nothing revoked");
+    assert_eq!(st.pins, 0);
+}
+
+/// Drain a WatchList cursor's initial events: `Ok(n)` added before the
+/// end-of-initial-events bookmark, or the error it failed with.
+fn f106_drain_initial(w: &mut MvccWatch) -> Result<usize, StoreError> {
+    let mut added = 0;
+    loop {
+        match w.try_next()? {
+            Some(WatchEvent::Added { .. }) => added += 1,
+            Some(WatchEvent::Bookmark {
+                initial_events_end: true,
+                ..
+            }) => return Ok(added),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn f106_watch_list_snapshot_is_released_at_the_end_of_its_initial_stream() {
+    let (s, _clock) = f106_store(1 << 20);
+    for i in 0..200 {
+        put(&s, &format!("/w/{i:03}"), "v");
+    }
+    let mut w = s.watch_list(b"/w/").unwrap();
+    for _ in 0..8 {
+        put(&s, "/other", "x");
+    }
+    assert!(s.stats().retained_history_bytes > 0);
+    assert_eq!(f106_drain_initial(&mut w), Ok(200));
+    let st = s.stats();
+    assert_eq!(st.retained_history_bytes, 0, "{st:?}");
+    assert_eq!(st.watchlist_snapshot_revisions, 0);
+    assert_eq!(w.try_next().unwrap(), None, "the cursor stays live");
+}
+
+#[test]
+fn f106_watch_list_snapshot_over_budget_fails_the_cursor_with_a_retryable_503() {
+    let budget = 10 * F106_EVICTION;
+    let (s, _clock) = f106_store(budget);
+    for i in 0..200 {
+        put(&s, &format!("/w/{i:03}"), "v");
+    }
+    let mut w = s.watch_list(b"/w/").unwrap();
+    // Start streaming (one batch is buffered), then outgrow the budget.
+    assert!(matches!(
+        w.try_next().unwrap(),
+        Some(WatchEvent::Added { .. })
+    ));
+    for _ in 0..32 {
+        put(&s, "/other", "x");
+        assert!(s.stats().retained_history_bytes <= budget);
+    }
+    let st = s.stats();
+    assert_eq!(st.retained_history_releases, 1, "{st:?}");
+    assert_eq!(st.retained_history_bytes, 0, "{st:?}");
+    assert_eq!(
+        f106_drain_initial(&mut w),
+        Err(StoreError::Transient(watch::WATCHLIST_SNAPSHOT_EVICTED))
+    );
+    assert!(w.is_failed());
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
+    // A fresh WatchList at the head streams again.
+    let mut again = s.watch_list(b"/w/").unwrap();
+    assert_eq!(f106_drain_initial(&mut again), Ok(200));
+}
+
+#[test]
+fn f106_watch_buffer_budget_overflows_slow_watchers_without_blocking_writers() {
+    // One queued `put(s, "/q/k", "v")` event: key, value, prev.
+    let event = DELTA_OVERHEAD_BYTES + 4 + 1 + 1;
+    let budget = 6 * event;
+    // The default ring keeps every revision: overflow is the buffer budget's
+    // retryable 503, never a compacted 410.
+    let (s, _clock) = manual_store(MvccConfig {
+        watch_buffer_max_bytes: budget,
+        ..MvccConfig::default()
+    });
+    let slow = || {
+        s.subscribe_with(
+            b"/q/",
+            s.current_revision(),
+            WatchOptions {
+                queue_capacity: 1000,
+                bookmarks: false,
+            },
+        )
+        .unwrap()
+    };
+    let (mut a, mut b) = (slow(), slow());
+    put(&s, "/q/k", "v");
+    assert!(s.stats().watch_buffer_bytes > 0);
+    for _ in 0..16 {
+        put(&s, "/q/k", "v");
+        let st = s.stats();
+        assert!(st.watch_buffer_bytes <= budget, "{st:?}");
+    }
+    for w in [&mut a, &mut b] {
+        let mut delivered = 0;
+        let err = loop {
+            match w.try_next() {
+                Ok(Some(_)) => delivered += 1,
+                Ok(None) => panic!("a watcher over the shared budget must overflow"),
+                Err(e) => break e,
+            }
+        };
+        assert!(delivered <= 6, "{delivered}");
+        assert_eq!(err, StoreError::Transient(rk_store_api::WATCH_OVERFLOWED));
+    }
+    drop((a, b));
+    assert_eq!(s.stats().watch_buffer_bytes, 0);
+    // The budget is free again: a new watcher receives every event.
+    let mut c = slow();
+    let last = put(&s, "/q/k", "v");
+    assert!(
+        matches!(c.try_next().unwrap(), Some(WatchEvent::Modified { entry, .. }) if entry.mod_rev == last)
+    );
+}
+
+/// F-106 (Astra rc3): cursors joining one pinned revision are bounded too, not
+/// only distinct revisions; a slot is released when the initial stream ends,
+/// when the cursor fails and when it is dropped.
+#[test]
+fn f106_watch_list_cursors_on_one_revision_are_bounded_and_released() {
+    let s = MvccCacher::with_config(MvccConfig {
+        max_watchlist_cursors: 3,
+        ..MvccConfig::default()
+    });
+    for i in 0..10 {
+        put(&s, &format!("/c/{i}"), "v");
+    }
+    let mut ws: Vec<_> = (0..3).map(|_| s.watch_list(b"/c/").unwrap()).collect();
+    assert_eq!(
+        s.stats().watchlist_snapshot_revisions,
+        1,
+        "one shared revision"
+    );
+    assert_eq!(
+        s.watch_list(b"/c/").unwrap_err(),
+        StoreError::Transient("too many concurrent WatchList cursors")
+    );
+    // Completion releases a slot.
+    assert_eq!(f106_drain_initial(&mut ws[0]), Ok(10));
+    let mut fourth = s.watch_list(b"/c/").unwrap();
+    assert!(s.watch_list(b"/c/").is_err());
+    // So does dropping a cursor mid-stream.
+    drop(ws.pop());
+    let fifth = s.watch_list(b"/c/").unwrap();
+    assert_eq!(s.stats().watchlist_snapshots, 3);
+    assert_eq!(f106_drain_initial(&mut fourth), Ok(10));
+    drop((ws, fifth));
+    assert_eq!(s.stats().watchlist_snapshots, 0);
+    assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
 }

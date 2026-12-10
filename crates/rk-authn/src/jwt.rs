@@ -2,8 +2,9 @@
 //! multi-key `kid` rotation, and `TokenRequest` / `TokenReview` handlers (`ring` ES256).
 
 use core::fmt;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, OnceLock, RwLock, RwLockWriteGuard};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
@@ -48,6 +49,27 @@ pub const EXTRA_CREDENTIAL_ID: &str = "authentication.kubernetes.io/credential-i
 /// Maximum accepted JWT byte length (16 KiB) to bound header/payload decoding work.
 const MAX_JWT_BYTES: usize = 16 * 1024;
 
+/// Stack scratch size for decoding the JWS header and signature segments:
+/// holds every header RustKube issues (`alg` + 43-char `kid` + `typ`) and any
+/// ES256 signature (64 bytes), so the common path decodes without a heap
+/// allocation. Longer segments fall back to a heap `Vec`.
+const JWS_STACK_DECODE_BYTES: usize = 256;
+
+/// Decodes base64url `segment` with EXACTLY the accept / reject decision and
+/// output bytes of `B64URL.decode(segment)`: into `stack` when the engine's
+/// conservative decoded-length estimate fits (the same estimate `decode`
+/// sizes its `Vec` with, so `decode_slice` can never report a short buffer),
+/// otherwise into a heap `Vec`. `None` on any decode error.
+fn decode_b64url_segment<'a>(segment: &str, stack: &'a mut [u8]) -> Option<Cow<'a, [u8]>> {
+    if base64::decoded_len_estimate(segment.len()) <= stack.len() {
+        let written = B64URL.decode_slice(segment.as_bytes(), &mut *stack).ok()?;
+        let filled: &'a [u8] = stack;
+        filled.get(..written).map(Cow::Borrowed)
+    } else {
+        B64URL.decode(segment.as_bytes()).ok().map(Cow::Owned)
+    }
+}
+
 /// Supported JWS signing/verification algorithm.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
@@ -91,6 +113,9 @@ pub struct VerificationKey {
     x: [u8; 32],
     y: [u8; 32],
     uncompressed_point: [u8; 65],
+    /// Upstream `PublicKey.ExcludeFromOIDCDiscovery` (`pkg/serviceaccount/jwt.go:271`):
+    /// still verifies tokens but is never published in `/openid/v1/jwks`.
+    exclude_from_oidc_discovery: bool,
 }
 
 impl VerificationKey {
@@ -120,7 +145,34 @@ impl VerificationKey {
             x,
             y,
             uncompressed_point: point,
+            exclude_from_oidc_discovery: false,
         })
+    }
+
+    /// Marks this key as verification-only for the OIDC documents: tokens
+    /// signed under its `kid` still verify, but it is omitted from
+    /// `/openid/v1/jwks` and the discovery algorithms (upstream
+    /// `PublicKey.ExcludeFromOIDCDiscovery`, `pkg/serviceaccount/openidmetadata.go:85`).
+    #[must_use]
+    pub const fn excluded_from_oidc_discovery(mut self) -> Self {
+        self.exclude_from_oidc_discovery = true;
+        self
+    }
+
+    /// Whether this key is hidden from the OIDC discovery / JWKS documents.
+    #[inline]
+    #[must_use]
+    pub const fn is_excluded_from_oidc_discovery(&self) -> bool {
+        self.exclude_from_oidc_discovery
+    }
+
+    /// The RFC 7638 SHA-256 JWK thumbprint of this key: the `kid` RustKube
+    /// derived for its ServiceAccount signing key before it adopted
+    /// upstream's [`key_id_from_spki_der`] (kept so tokens minted under the
+    /// old `kid` keep verifying across an upgrade).
+    #[must_use]
+    pub fn jwk_thumbprint(&self) -> String {
+        compute_jwk_thumbprint(&self.x, &self.y)
     }
 
     /// Key identifier (`kid`).
@@ -192,7 +244,8 @@ impl fmt::Debug for SigningKey {
 }
 
 impl SigningKey {
-    /// Generates a new P-256 signing key whose `kid` is its RFC 7638 JWK thumbprint.
+    /// Generates a new P-256 signing key whose `kid` is upstream's
+    /// [`key_id_from_spki_der`] of its public key.
     pub fn generate() -> AuthResult<Self> {
         Self::generate_inner(None)
     }
@@ -217,7 +270,9 @@ impl SigningKey {
         let (x, y) = split_uncompressed_p256(key_pair.public_key().as_ref())?;
         let resolved_kid = match kid {
             Some(k) => k,
-            None => compute_jwk_thumbprint(&x, &y),
+            None => {
+                key_id_from_spki_der(&der::encode_ec_p256_spki(key_pair.public_key().as_ref())?)
+            }
         };
         let verifier = VerificationKey::from_p256_coordinates(&resolved_kid, x, y)?;
         Ok(Self {
@@ -290,6 +345,17 @@ fn split_uncompressed_p256(point: &[u8]) -> AuthResult<([u8; 32], [u8; 32])> {
         .try_into()
         .map_err(|_err| AuthError::crypto("invalid P-256 Y coordinate length"))?;
     Ok((x, y))
+}
+
+/// Upstream `keyIDFromPublicKey` (`pkg/serviceaccount/jwt.go:102`): the
+/// unpadded base64url SHA-256 of the key's DER `SubjectPublicKeyInfo`
+/// (`x509.MarshalPKIXPublicKey`). Kubernetes uses it as the `kid` of every
+/// ServiceAccount token it mints and of every key in `/openid/v1/jwks`,
+/// whatever the key type (RSA or ECDSA), so relying parties that pin or
+/// cache key ids see the same value.
+#[must_use]
+pub fn key_id_from_spki_der(spki_der: &[u8]) -> String {
+    B64URL.encode(digest(&SHA256, spki_der).as_ref())
 }
 
 /// Computes the RFC 7638 SHA-256 JWK thumbprint for an EC P-256 public key.
@@ -430,13 +496,16 @@ impl SigningKeyRing {
         Ok(removed)
     }
 
-    /// Exports all trusted verification keys as an RFC 7517 [`JwksDocument`].
+    /// Exports every trusted verification key not excluded from OIDC
+    /// discovery as an RFC 7517 [`JwksDocument`] (upstream
+    /// `openidConfigProvider.Update`, `pkg/serviceaccount/openidmetadata.go:78`).
     #[must_use]
     pub fn jwks_document(&self) -> JwksDocument {
         JwksDocument {
             keys: self
                 .verification_keys()
                 .iter()
+                .filter(|k| !k.is_excluded_from_oidc_discovery())
                 .map(VerificationKey::to_jwk)
                 .collect(),
         }
@@ -549,8 +618,10 @@ pub struct ServiceAccountClaims {
     pub iss: String,
     /// Token subject (`system:serviceaccount:<namespace>:<name>`).
     pub sub: String,
-    /// Non-empty token audience list (`aud`).
-    #[serde(deserialize_with = "deserialize_audiences")]
+    /// Token audience list (`aud`). Empty or omitted audiences fall back to
+    /// the authenticator's implicit API audiences during verification
+    /// (upstream `pkg/serviceaccount/jwt.go:388-394`).
+    #[serde(default, deserialize_with = "deserialize_audiences")]
     pub aud: Vec<String>,
     /// Expiration timestamp (Unix seconds).
     pub exp: i64,
@@ -1008,6 +1079,30 @@ pub struct VerifiedToken {
     pub kid: String,
 }
 
+/// A bound ServiceAccount JWT whose signature, issuer, validity window,
+/// audience and ServiceAccount identity claims are verified, but whose bound
+/// objects have NOT yet been checked
+/// ([`ServiceAccountTokenAuthenticator::verify_signed_claims`]). Only
+/// obtainable from a successful signature verification, so its claims are
+/// safe to drive bound-object reads; finish with
+/// [`ServiceAccountTokenAuthenticator::verify_bound_objects`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignatureVerifiedToken {
+    identity: Identity,
+    claims: Box<ServiceAccountClaims>,
+    matched_audiences: Vec<String>,
+    kid: String,
+    now: i64,
+}
+
+impl SignatureVerifiedToken {
+    /// The signature-verified `kubernetes.io` claims naming the bound objects.
+    #[must_use]
+    pub fn kubernetes_claims(&self) -> &KubernetesClaims {
+        &self.claims.kubernetes
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct JwsHeader {
     alg: String,
@@ -1037,8 +1132,14 @@ where
 #[derive(Debug)]
 pub struct ServiceAccountTokenAuthenticator {
     issuer: String,
-    issuer_origin: String,
+    /// Further `--service-account-issuer` values accepted on verification
+    /// (upstream: every issuer flag value is accepted, the first signs).
+    extra_issuers: Vec<String>,
     jwks_uri: Option<String>,
+    /// Upstream `c.Generic.ExternalAddress` (`host:port`), the default
+    /// `jwks_uri` authority when no explicit one is configured; set once
+    /// after the HTTPS listener knows its port.
+    external_address: OnceLock<String>,
     default_audiences: Vec<String>,
     key_ring: Arc<SigningKeyRing>,
     clock_skew_secs: u64,
@@ -1048,16 +1149,21 @@ pub struct ServiceAccountTokenAuthenticator {
 impl ServiceAccountTokenAuthenticator {
     /// Creates a new [`ServiceAccountTokenAuthenticator`] for `issuer` backed by `key_ring`.
     ///
-    /// Enforces that `issuer` is a valid `https://` URI with no query or fragment.
-    /// Default API audiences default to `[issuer]`.
+    /// Validates `issuer` per upstream `BuiltInAuthenticationOptions.Validate`
+    /// (`pkg/kubeapiserver/options/authentication.go:257-276`): non-empty, and
+    /// if it contains `':'` it must be a valid URL. Non-URL issuers (such as
+    /// `"legacy-cluster"`) are accepted for token issuance and verification;
+    /// [`Self::oidc_discovery`] then returns `None` so OIDC discovery routes
+    /// are not installed. Default API audiences default to `[issuer]`.
     pub fn new(issuer: impl Into<String>, key_ring: Arc<SigningKeyRing>) -> AuthResult<Self> {
         let issuer = issuer.into();
-        let issuer_origin = crate::oidc::validate_oidc_issuer_url(&issuer)?;
+        crate::oidc::validate_service_account_issuer(&issuer)?;
         let default_audiences = vec![issuer.clone()];
         Ok(Self {
             issuer,
-            issuer_origin,
+            extra_issuers: Vec::new(),
             jwks_uri: None,
+            external_address: OnceLock::new(),
             default_audiences,
             key_ring,
             clock_skew_secs: 0,
@@ -1065,12 +1171,76 @@ impl ServiceAccountTokenAuthenticator {
         })
     }
 
-    /// Sets an explicit HTTPS `jwks_uri` advertised in OIDC discovery.
+    /// Sets an explicit HTTPS `jwks_uri` advertised in OIDC discovery. An empty
+    /// string clears the override so `jwks_uri` is derived from the external
+    /// address (upstream `pkg/kubeapiserver/options/authentication.go:288`,
+    /// `pkg/serviceaccount/openidmetadata.go:143`).
     pub fn with_jwks_uri(mut self, jwks_uri: impl Into<String>) -> AuthResult<Self> {
         let uri = jwks_uri.into();
+        if uri.is_empty() {
+            self.jwks_uri = None;
+            return Ok(self);
+        }
         crate::oidc::validate_jwks_uri(&uri)?;
         self.jwks_uri = Some(uri);
         Ok(self)
+    }
+
+    /// Returns `true` if an explicit `--service-account-jwks-uri` is configured.
+    #[inline]
+    #[must_use]
+    pub const fn has_explicit_jwks_uri(&self) -> bool {
+        self.jwks_uri.is_some()
+    }
+
+    /// Also accepts tokens whose `iss` is one of `issuers` (the second and
+    /// later upstream `--service-account-issuer` values,
+    /// `pkg/kubeapiserver/options/authentication.go:257-276, :440`: "the first
+    /// is used to generate tokens and all are used to determine which issuers
+    /// are accepted"). New tokens keep being minted for [`Self::issuer`].
+    pub fn with_additional_issuers(mut self, issuers: Vec<String>) -> AuthResult<Self> {
+        let mut seen = Vec::with_capacity(issuers.len().saturating_add(1));
+        seen.push(self.issuer.as_str());
+        for iss in &issuers {
+            crate::oidc::validate_service_account_issuer(iss)?;
+            if seen.contains(&iss.as_str()) {
+                return Err(AuthError::invalid_argument(format!(
+                    "service-account-issuer {iss:?} is already specified"
+                )));
+            }
+            seen.push(iss.as_str());
+        }
+        self.extra_issuers = issuers;
+        Ok(self)
+    }
+
+    /// Records the apiserver's external address (`host:port`, IPv6 hosts
+    /// bracketed): without an explicit [`Self::with_jwks_uri`], the
+    /// discovery document advertises `https://<address>/openid/v1/jwks`
+    /// (upstream `NewOpenIDMetadataProvider`,
+    /// `pkg/serviceaccount/openidmetadata.go:143-174`). Settable once.
+    ///
+    /// # Errors
+    /// The address does not form a valid `https` URL authority, or another
+    /// address was already recorded.
+    pub fn set_external_address(&self, host_port: &str) -> AuthResult<()> {
+        crate::oidc::validate_jwks_uri(&format!(
+            "https://{host_port}{}",
+            crate::oidc::OIDC_JWKS_PATH
+        ))?;
+        if host_port.contains(['/', '?', '#']) {
+            return Err(AuthError::invalid_argument(format!(
+                "external address {host_port:?} must be a bare host:port"
+            )));
+        }
+        if self.external_address.get().is_some_and(|a| a == host_port) {
+            return Ok(());
+        }
+        self.external_address
+            .set(host_port.to_owned())
+            .map_err(|_already| {
+                AuthError::invalid_argument("external address is already set to a different value")
+            })
     }
 
     /// Overrides the default API audiences used when a request or review omits audiences.
@@ -1120,20 +1290,42 @@ impl ServiceAccountTokenAuthenticator {
         &self.key_ring
     }
 
-    /// Builds the OIDC discovery document served at `/.well-known/openid-configuration`.
+    /// Builds the OIDC discovery document served at
+    /// `/.well-known/openid-configuration` (upstream `NewOpenIDMetadataProvider`
+    /// and `openIDConfigJSON`, `pkg/serviceaccount/openidmetadata.go:113-235`):
+    /// `jwks_uri` is the explicit `--service-account-jwks-uri`, else
+    /// `https://<external address>/openid/v1/jwks`, and the signing
+    /// algorithms are the sorted set of the published keys' `alg`s.
+    ///
+    /// `None` when the primary issuer is not a valid `https://` OIDC issuer
+    /// URL (no query or fragment), when neither a JWKS URI nor an external
+    /// address is known, or when no key is published: upstream then logs the
+    /// error and skips installing the endpoints
+    /// (`pkg/controlplane/apiserver/server.go:103-129`).
     #[must_use]
-    pub fn oidc_discovery(&self) -> OidcDiscoveryDocument {
-        let jwks_uri = self
-            .jwks_uri
-            .clone()
-            .unwrap_or_else(|| format!("{}{}", self.issuer_origin, crate::oidc::OIDC_JWKS_PATH));
-        OidcDiscoveryDocument {
+    pub fn oidc_discovery(&self) -> Option<OidcDiscoveryDocument> {
+        if crate::oidc::validate_oidc_issuer_url(&self.issuer).is_err() {
+            return None;
+        }
+        let jwks_uri = match (&self.jwks_uri, self.external_address.get()) {
+            (Some(uri), _) => uri.clone(),
+            (None, Some(addr)) => format!("https://{addr}{}", crate::oidc::OIDC_JWKS_PATH),
+            (None, None) => return None,
+        };
+        let jwks = self.jwks();
+        let mut algs: Vec<String> = jwks.keys.iter().map(|k| k.alg.clone()).collect();
+        algs.sort_unstable();
+        algs.dedup();
+        if algs.is_empty() {
+            return None;
+        }
+        Some(OidcDiscoveryDocument {
             issuer: self.issuer.clone(),
             jwks_uri,
             response_types_supported: vec!["id_token".to_owned()],
             subject_types_supported: vec!["public".to_owned()],
-            id_token_signing_alg_values_supported: vec!["ES256".to_owned()],
-        }
+            id_token_signing_alg_values_supported: algs,
+        })
     }
 
     /// Builds the JWKS document served at `/openid/v1/jwks`.
@@ -1271,6 +1463,9 @@ impl ServiceAccountTokenAuthenticator {
     /// 4. Validates `iss`, `exp` (`now >= exp`), `nbf` (`now < nbf`), `aud`, and `sub` consistency.
     /// 5. Queries `lookup` for the bound `ServiceAccount` plus any bound `Pod`/`Secret`/`Node`.
     /// 6. Populates canonical [`Identity`] with groups and Kubernetes `extra` attributes.
+    ///
+    /// Equivalent to [`Self::verify_signed_claims`] (steps 1-4, no lookup)
+    /// followed by [`Self::verify_bound_objects`] (steps 5-6).
     pub fn verify_token(
         &self,
         token: &str,
@@ -1278,6 +1473,26 @@ impl ServiceAccountTokenAuthenticator {
         lookup: &dyn BoundObjectLookup,
         clock: &dyn Clock,
     ) -> AuthResult<VerifiedToken> {
+        let verified = self.verify_signed_claims(token, required_audiences, clock)?;
+        self.verify_bound_objects(verified, lookup)
+    }
+
+    /// Lookup-free first phase of [`Self::verify_token`] (steps 1-4): the
+    /// signature is verified BEFORE the payload is decoded, then `iss`, the
+    /// validity window, `aud`, the ServiceAccount namespace/name/UID shape
+    /// and `sub` consistency are checked.
+    ///
+    /// Callers that resolve bound objects asynchronously (the apiserver reads
+    /// them from storage) MUST only derive those reads from the returned
+    /// [`SignatureVerifiedToken::kubernetes_claims`], never from an
+    /// unverified payload: a forged token then costs one signature check and
+    /// zero storage reads.
+    pub fn verify_signed_claims(
+        &self,
+        token: &str,
+        required_audiences: &[&str],
+        clock: &dyn Clock,
+    ) -> AuthResult<SignatureVerifiedToken> {
         if token.is_empty() || token.len() > MAX_JWT_BYTES || !token.is_ascii() {
             return Err(AuthError::invalid_token(
                 "JWT is empty, non-ASCII, or exceeds maximum length",
@@ -1296,9 +1511,9 @@ impl ServiceAccountTokenAuthenticator {
             return Err(AuthError::invalid_token("JWT contains an empty segment"));
         }
 
-        let header_bytes = B64URL
-            .decode(header_b64.as_bytes())
-            .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT header"))?;
+        let mut header_scratch = [0u8; JWS_STACK_DECODE_BYTES];
+        let header_bytes = decode_b64url_segment(header_b64, &mut header_scratch)
+            .ok_or_else(|| AuthError::invalid_token("invalid base64url in JWT header"))?;
         let header: JwsHeader = serde_json::from_slice(&header_bytes)
             .map_err(|_err| AuthError::invalid_token("malformed JWT header JSON"))?;
 
@@ -1315,29 +1530,18 @@ impl ServiceAccountTokenAuthenticator {
                 )));
             }
         }
-        if header.kid.is_empty() {
-            return Err(AuthError::unknown_key_id("JWT header is missing kid"));
-        }
-
-        let verifier = self.key_ring.get_verifier(&header.kid).ok_or_else(|| {
-            AuthError::unknown_key_id(format!("unknown JWT kid {:?}", header.kid))
-        })?;
-        if verifier.algorithm() != alg {
-            return Err(AuthError::invalid_algorithm(
-                "JWT header alg does not match verification key algorithm",
-            ));
-        }
-
         // Verify signature strictly over raw `<header_b64>.<payload_b64>` BEFORE trusting payload.
-        let sig_bytes = B64URL
-            .decode(sig_b64.as_bytes())
-            .map_err(|_err| AuthError::invalid_token("invalid base64url in JWT signature"))?;
+        let mut sig_scratch = [0u8; JWS_STACK_DECODE_BYTES];
+        let sig_bytes = decode_b64url_segment(sig_b64, &mut sig_scratch)
+            .ok_or_else(|| AuthError::invalid_token("invalid base64url in JWT signature"))?;
         let signing_input_len = header_b64.len() + 1 + payload_b64.len();
         let signing_input = token
             .as_bytes()
             .get(..signing_input_len)
             .ok_or_else(|| AuthError::invalid_token("truncated JWT signing input"))?;
-        verifier.verify_signature(signing_input, &sig_bytes)?;
+
+        let verified_kid =
+            self.verify_signature_for_header(header.kid, alg, signing_input, &sig_bytes)?;
 
         // Decode and validate claims (denying unknown `kubernetes.io` fields such as webhook bindings).
         let payload_bytes = B64URL
@@ -1347,7 +1551,7 @@ impl ServiceAccountTokenAuthenticator {
             AuthError::invalid_token(format!("malformed or unsupported JWT claims JSON: {e}"))
         })?;
 
-        if claims.iss != self.issuer {
+        if claims.iss != self.issuer && !self.extra_issuers.contains(&claims.iss) {
             return Err(AuthError::invalid_token("JWT issuer mismatch"));
         }
         if claims.exp <= claims.nbf || claims.exp <= claims.iat {
@@ -1370,28 +1574,123 @@ impl ServiceAccountTokenAuthenticator {
             ));
         }
 
-        if claims.aud.is_empty() || claims.aud.iter().any(String::is_empty) {
+        if claims.aud.iter().any(String::is_empty) {
             return Err(AuthError::invalid_audience(
-                "JWT aud claim must be a non-empty list",
+                "JWT aud claim must not contain empty strings",
             ));
         }
+        // Match upstream `jwtTokenAuthenticator.AuthenticateToken`
+        // (`pkg/serviceaccount/jwt.go:388-394`): a token with an empty `aud`
+        // claim receives the apiserver's implicit default audiences.
+        let token_auds: &[String] = if claims.aud.is_empty() {
+            &self.default_audiences
+        } else {
+            &claims.aud
+        };
         let matched_audiences =
-            match_audiences(&claims.aud, required_audiences, &self.default_audiences);
+            match_audiences(token_auds, required_audiences, &self.default_audiences);
         if matched_audiences.is_empty() {
             return Err(AuthError::invalid_audience(
                 "JWT audience does not match any required audience",
             ));
         }
 
-        let identity =
-            build_and_verify_sa_identity(&claims, lookup, now, self.deletion_grace_period_secs)?;
+        let identity = sa_identity_from_claims(&claims)?;
 
-        Ok(VerifiedToken {
+        Ok(SignatureVerifiedToken {
+            identity,
+            claims: Box::new(claims),
+            matched_audiences,
+            kid: verified_kid,
+            now,
+        })
+    }
+
+    /// Second phase of [`Self::verify_token`] (steps 5-6): checks every
+    /// object `verified` is bound to against `lookup` (UID match, Pod
+    /// ownership, deletion grace) at the first phase's clock reading, and
+    /// completes the [`Identity`] `extra` attributes.
+    pub fn verify_bound_objects(
+        &self,
+        verified: SignatureVerifiedToken,
+        lookup: &dyn BoundObjectLookup,
+    ) -> AuthResult<VerifiedToken> {
+        let SignatureVerifiedToken {
             identity,
             claims,
             matched_audiences,
-            kid: header.kid,
+            kid,
+            now,
+        } = verified;
+        let identity = verify_bound_sa_identity(
+            identity,
+            &claims,
+            lookup,
+            now,
+            self.deletion_grace_period_secs,
+        )?;
+        Ok(VerifiedToken {
+            identity,
+            claims: *claims,
+            matched_audiences,
+            kid,
         })
+    }
+
+    /// Resolves `kid` against the key ring and verifies `sig_bytes` over
+    /// `signing_input`, matching upstream `staticPublicKeysGetter.GetPublicKeys`
+    /// (`pkg/serviceaccount/jwt.go:315-320, :366-381`): a non-empty `kid`
+    /// selects only the matching key (unknown `kid` fails closed); an empty
+    /// or omitted `kid` tries every trusted verification key in the ring.
+    ///
+    /// Keys are BORROWED from one ring snapshot (an `Arc` clone), never cloned
+    /// per request (`get_verifier` / `verification_keys` copy the `kid` String
+    /// and the 130-byte key of every candidate).
+    fn verify_signature_for_header(
+        &self,
+        kid: String,
+        alg: JwsAlgorithm,
+        signing_input: &[u8],
+        sig_bytes: &[u8],
+    ) -> AuthResult<String> {
+        let snap = self.key_ring.snapshot();
+        if !kid.is_empty() {
+            let verifier = snap
+                .verifiers
+                .get(kid.as_str())
+                .ok_or_else(|| AuthError::unknown_key_id(format!("unknown JWT kid {kid:?}")))?;
+            if verifier.algorithm() != alg {
+                return Err(AuthError::invalid_algorithm(
+                    "JWT header alg does not match verification key algorithm",
+                ));
+            }
+            verifier.verify_signature(signing_input, sig_bytes)?;
+            return Ok(kid);
+        }
+        let keys = &snap.verifiers;
+        if keys.is_empty() {
+            return Err(AuthError::unknown_key_id(
+                "invalid signature, no keys found",
+            ));
+        }
+        let mut last_err = None;
+        for verifier in keys.values() {
+            if verifier.algorithm() != alg {
+                last_err.get_or_insert_with(|| {
+                    AuthError::invalid_algorithm(
+                        "JWT header alg does not match verification key algorithm",
+                    )
+                });
+                continue;
+            }
+            match verifier.verify_signature(signing_input, sig_bytes) {
+                Ok(()) => return Ok(verifier.kid().to_owned()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            AuthError::invalid_token("JWT signature did not match any trusted key")
+        }))
     }
 
     /// Handles a Kubernetes `authentication.k8s.io/v1` [`TokenRequest`] for the given
@@ -1592,6 +1891,11 @@ fn validate_optional_node_ref(obj: Option<&NodeRef>, require_uid: bool) -> AuthR
     Ok(())
 }
 
+/// Intersects `token_auds` with `required_audiences` (or `default_audiences`
+/// when empty) preserving requested-audience order, matching upstream
+/// `authenticator.Audiences(tokenAudiences).Intersect(requestedAudiences)`
+/// (`pkg/serviceaccount/jwt.go:402`,
+/// `staging/src/k8s.io/apiserver/pkg/authentication/authenticator/audiences.go:55`).
 fn match_audiences(
     token_auds: &[String],
     required_audiences: &[&str],
@@ -1599,17 +1903,15 @@ fn match_audiences(
 ) -> Vec<String> {
     let mut matched = Vec::new();
     if required_audiences.is_empty() {
-        for cand in token_auds {
-            if default_audiences.iter().any(|d| d == cand) && !matched.iter().any(|m| m == cand) {
-                matched.push(cand.clone());
+        for req in default_audiences {
+            if token_auds.iter().any(|t| t == req) && !matched.iter().any(|m| m == req) {
+                matched.push(req.clone());
             }
         }
     } else {
-        for cand in token_auds {
-            if required_audiences.iter().any(|&req| req == cand)
-                && !matched.iter().any(|m| m == cand)
-            {
-                matched.push(cand.clone());
+        for &req in required_audiences {
+            if token_auds.iter().any(|t| t == req) && !matched.iter().any(|m| m == req) {
+                matched.push(req.to_owned());
             }
         }
     }
@@ -1733,12 +2035,9 @@ fn lookup_live_record(
     Ok(rec)
 }
 
-fn build_and_verify_sa_identity(
-    claims: &ServiceAccountClaims,
-    lookup: &dyn BoundObjectLookup,
-    now_unix: i64,
-    deletion_grace_secs: i64,
-) -> AuthResult<Identity> {
+/// Lookup-free ServiceAccount identity checks (UID shape, binding
+/// combination, namespace/name validity, `sub` consistency).
+fn sa_identity_from_claims(claims: &ServiceAccountClaims) -> AuthResult<Identity> {
     let k8s = &claims.kubernetes;
     let sa = &k8s.serviceaccount;
     if sa.uid.is_empty() || sa.uid.chars().any(char::is_control) {
@@ -1753,7 +2052,7 @@ fn build_and_verify_sa_identity(
         ));
     }
 
-    let mut identity = Identity::service_account(&k8s.namespace, &sa.name)
+    let identity = Identity::service_account(&k8s.namespace, &sa.name)
         .map_err(|_err| {
             AuthError::invalid_token("malformed serviceaccount namespace or name in JWT")
         })?
@@ -1764,6 +2063,20 @@ fn build_and_verify_sa_identity(
             "JWT sub claim does not match system:serviceaccount:<namespace>:<name>",
         ));
     }
+    Ok(identity)
+}
+
+/// Bound-object half of ServiceAccount JWT verification: every object the
+/// (already signature-verified) `claims` name must be live in `lookup`.
+fn verify_bound_sa_identity(
+    mut identity: Identity,
+    claims: &ServiceAccountClaims,
+    lookup: &dyn BoundObjectLookup,
+    now_unix: i64,
+    deletion_grace_secs: i64,
+) -> AuthResult<Identity> {
+    let k8s = &claims.kubernetes;
+    let sa = &k8s.serviceaccount;
 
     // Verify bound ServiceAccount still exists with matching UID and is within deletion grace.
     if !lookup.verify_bound_object(
@@ -1905,4 +2218,189 @@ fn generate_uuid_v4() -> AuthResult<String> {
         return Err(AuthError::crypto("failed to format UUIDv4 jti"));
     };
     Ok(format!("{p1}-{p2}-{p3}-{p4}-{p5}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pre-change reference for
+    /// [`ServiceAccountTokenAuthenticator::verify_signature_for_header`]:
+    /// resolves keys through the cloning `get_verifier` / `verification_keys`.
+    fn verify_signature_reference(
+        ring: &SigningKeyRing,
+        kid: String,
+        alg: JwsAlgorithm,
+        signing_input: &[u8],
+        sig_bytes: &[u8],
+    ) -> AuthResult<String> {
+        if !kid.is_empty() {
+            let verifier = ring
+                .get_verifier(&kid)
+                .ok_or_else(|| AuthError::unknown_key_id(format!("unknown JWT kid {kid:?}")))?;
+            if verifier.algorithm() != alg {
+                return Err(AuthError::invalid_algorithm(
+                    "JWT header alg does not match verification key algorithm",
+                ));
+            }
+            verifier.verify_signature(signing_input, sig_bytes)?;
+            return Ok(kid);
+        }
+        let keys = ring.verification_keys();
+        if keys.is_empty() {
+            return Err(AuthError::unknown_key_id(
+                "invalid signature, no keys found",
+            ));
+        }
+        let mut last_err = None;
+        for verifier in &keys {
+            if verifier.algorithm() != alg {
+                last_err.get_or_insert_with(|| {
+                    AuthError::invalid_algorithm(
+                        "JWT header alg does not match verification key algorithm",
+                    )
+                });
+                continue;
+            }
+            match verifier.verify_signature(signing_input, sig_bytes) {
+                Ok(()) => return Ok(verifier.kid().to_owned()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            AuthError::invalid_token("JWT signature did not match any trusted key")
+        }))
+    }
+
+    /// Borrowing the verifier from the ring snapshot yields exactly the
+    /// reference outcome (verified `kid`, or identical error kind AND
+    /// message) for every `kid` shape x signature x signing input over a
+    /// rotated ring holding an extra verification-only key.
+    #[test]
+    fn borrowed_verifier_matches_reference() {
+        let old = SigningKey::generate_with_kid("old").unwrap();
+        let active = SigningKey::generate().unwrap();
+        let extra = SigningKey::generate_with_kid("extra-verify-only").unwrap();
+        let outsider = SigningKey::generate_with_kid("outsider").unwrap();
+        let ring = Arc::new(SigningKeyRing::new(old));
+        ring.rotate_signing_key(active).unwrap();
+        ring.add_verification_key(extra.verification_key().clone())
+            .unwrap();
+        let authn = ServiceAccountTokenAuthenticator::new(
+            "https://kubernetes.default.svc.cluster.local",
+            Arc::clone(&ring),
+        )
+        .unwrap();
+
+        let snap = ring.snapshot();
+        let active_kid = snap.active.kid().to_owned();
+        let inputs: [&[u8]; 2] = [b"header.payload", b"header.other-payload"];
+        let mut sigs: Vec<Vec<u8>> = Vec::new();
+        for input in inputs {
+            sigs.push(snap.active.sign(input).unwrap());
+            sigs.push(extra.sign(input).unwrap());
+            sigs.push(outsider.sign(input).unwrap());
+        }
+        sigs.extend([Vec::new(), vec![0u8; 63], vec![0u8; 64], vec![0xff; 64]]);
+        let kids = [
+            active_kid.as_str(),
+            "old",
+            "extra-verify-only",
+            "outsider",
+            "",
+            "unknown",
+        ];
+
+        let mut outcomes = std::collections::BTreeSet::new();
+        for kid in kids {
+            for input in inputs {
+                for sig in &sigs {
+                    let got = authn.verify_signature_for_header(
+                        kid.to_owned(),
+                        JwsAlgorithm::Es256,
+                        input,
+                        sig,
+                    );
+                    let want = verify_signature_reference(
+                        &ring,
+                        kid.to_owned(),
+                        JwsAlgorithm::Es256,
+                        input,
+                        sig,
+                    );
+                    assert_eq!(got, want, "kid {kid:?}");
+                    outcomes.insert(match &got {
+                        Ok(_) => "ok",
+                        Err(e) if e.kind() == crate::error::AuthErrorKind::UnknownKeyId => {
+                            "unknown-kid"
+                        }
+                        Err(_) => "rejected",
+                    });
+                }
+            }
+        }
+        assert_eq!(
+            outcomes.into_iter().collect::<Vec<_>>(),
+            ["ok", "rejected", "unknown-kid"]
+        );
+    }
+
+    /// Deterministic xorshift byte stream for the decode fixtures.
+    fn fixture_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let [low, ..] = x.to_le_bytes();
+                low
+            })
+            .collect()
+    }
+
+    /// `decode_b64url_segment` accepts / rejects exactly what
+    /// `B64URL.decode` does and yields identical bytes, on both the stack
+    /// path and the heap fallback (encoded lengths 0..=420 straddle the
+    /// 256-byte scratch), for canonical, padded, non-canonical-trailing-bit,
+    /// bad-length, foreign-alphabet and control-character segments.
+    #[test]
+    fn stack_segment_decode_matches_reference() {
+        let mut segments: Vec<String> = Vec::new();
+        for len in 0..=315 {
+            let raw = fixture_bytes(len, u64::try_from(len).unwrap() + 7);
+            let enc = B64URL.encode(&raw);
+            segments.push(format!("{enc}A"));
+            segments.push(format!("{enc}AB"));
+            segments.push(format!("{enc}=="));
+            segments.push(format!("{enc}+/"));
+            segments.push(enc.replace('A', "\n"));
+            if let Some(last) = enc.chars().next_back() {
+                let mut tweaked = enc.clone();
+                tweaked.pop();
+                tweaked.push(if last == 'B' { 'C' } else { 'B' });
+                segments.push(tweaked);
+            }
+            segments.push(enc);
+        }
+        let (mut stack_ok, mut heap_ok, mut rejected) = (0usize, 0usize, 0usize);
+        for seg in &segments {
+            let mut scratch = [0u8; JWS_STACK_DECODE_BYTES];
+            let got = decode_b64url_segment(seg, &mut scratch);
+            let want = B64URL.decode(seg.as_bytes()).ok();
+            match (&got, &want) {
+                (Some(Cow::Borrowed(g)), Some(w)) => {
+                    assert_eq!(g, &w.as_slice(), "{seg:?}");
+                    stack_ok += 1;
+                }
+                (Some(Cow::Owned(g)), Some(w)) => {
+                    assert_eq!(g, w, "{seg:?}");
+                    heap_ok += 1;
+                }
+                (None, None) => rejected += 1,
+                _ => panic!("decode divergence for {seg:?}: {got:?} vs {want:?}"),
+            }
+        }
+        assert!(stack_ok > 0 && heap_ok > 0 && rejected > 0);
+    }
 }

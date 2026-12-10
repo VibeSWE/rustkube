@@ -229,9 +229,9 @@ impl<T: 'static> RegisteredIndex<T> {
     /// Rebuilds this index atomically during a relist without invoking the
     /// extractor closure: keys whose previous `Arc<T>` was retained reuse their
     /// existing forward entries, while new/modified keys use `precomputed`.
-    pub(crate) fn rebuild_from_relist(
+    pub(crate) fn rebuild_from_relist<'a>(
         &mut self,
-        next_keys: impl Iterator<Item = (ObjectKey, bool)>,
+        next_keys: impl Iterator<Item = (&'a ObjectKey, bool)>,
         precomputed: &BTreeMap<ObjectKey, Vec<String>>,
     ) {
         let mut next_forward: BTreeMap<ObjectKey, Vec<Arc<str>>> = BTreeMap::new();
@@ -239,7 +239,7 @@ impl<T: 'static> RegisteredIndex<T> {
 
         for (key, retained_old) in next_keys {
             if retained_old {
-                let Some(existing_vals) = self.forward.get(&key) else {
+                let Some(existing_vals) = self.forward.get(key) else {
                     continue;
                 };
                 if existing_vals.is_empty() {
@@ -254,9 +254,9 @@ impl<T: 'static> RegisteredIndex<T> {
                     Arc::make_mut(bucket).insert(key.clone());
                     vals.push(val_arc);
                 }
-                next_forward.insert(key, vals);
+                next_forward.insert(key.clone(), vals);
             } else {
-                let Some(values) = precomputed.get(&key) else {
+                let Some(values) = precomputed.get(key) else {
                     continue;
                 };
                 if values.is_empty() {
@@ -271,7 +271,7 @@ impl<T: 'static> RegisteredIndex<T> {
                     Arc::make_mut(bucket).insert(key.clone());
                     vals.push(val_arc);
                 }
-                next_forward.insert(key, vals);
+                next_forward.insert(key.clone(), vals);
             }
         }
 
@@ -326,12 +326,39 @@ impl SoaMetaIndex {
         }
     }
 
+    /// Labels up to this count are handed to `rk-meta-soa` from a stack
+    /// buffer, so the per-event metadata upsert allocates nothing for the
+    /// common case; larger label sets fall back to one heap `Vec`.
+    const STACK_LABELS: usize = 8;
+
     pub(crate) fn upsert_meta(&mut self, ns: &str, name: &str, meta: &rk_api_meta::ObjectMeta) {
-        let labels_owned: Vec<(&str, &str)> = meta
-            .labels
-            .as_ref()
-            .map(|m| m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect())
-            .unwrap_or_default();
+        let mut buf: [(&str, &str); Self::STACK_LABELS] = [("", ""); Self::STACK_LABELS];
+        match meta.labels.as_ref() {
+            Some(labels) if labels.len() <= Self::STACK_LABELS => {
+                for (slot, (k, v)) in buf.iter_mut().zip(labels.iter()) {
+                    *slot = (k.as_str(), v.as_str());
+                }
+                let filled = buf.get(..labels.len()).unwrap_or(&[]);
+                self.upsert_meta_with_labels(ns, name, meta, filled);
+            }
+            Some(labels) => {
+                let owned: Vec<(&str, &str)> = labels
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                self.upsert_meta_with_labels(ns, name, meta, &owned);
+            }
+            None => self.upsert_meta_with_labels(ns, name, meta, &[]),
+        }
+    }
+
+    fn upsert_meta_with_labels(
+        &mut self,
+        ns: &str,
+        name: &str,
+        meta: &rk_api_meta::ObjectMeta,
+        labels: &[(&str, &str)],
+    ) {
         let mod_rev = meta.resource_version.parse::<u64>().unwrap_or(0);
         let uid_lo = fnv1a_64(meta.uid.as_bytes());
         let mut flags = 0u16;
@@ -345,7 +372,7 @@ impl SoaMetaIndex {
             gvk: 0,
             namespace: ns,
             name,
-            labels: &labels_owned,
+            labels,
             mod_rev,
             uid_lo,
             node_or_owner: 0,
@@ -365,35 +392,35 @@ impl SoaMetaIndex {
 
     pub(crate) fn rebuild_from<'a, T: ResourceObject + 'a>(
         &mut self,
-        items: impl Iterator<Item = (&'a ObjectKey, &'a Arc<T>)>,
+        items: impl Iterator<Item = (&'a str, &'a str, &'a Arc<T>)>,
     ) {
         self.syms = SymbolTable::new();
         self.table = HotMetaTable::new();
         self.removals_since_sweep = 0;
-        for (key, obj) in items {
-            self.upsert_meta(key.namespace(), key.name(), obj.metadata());
+        for (namespace, name, obj) in items {
+            self.upsert_meta(namespace, name, obj.metadata());
         }
         self.sweep_at = self.syms.len().saturating_add(SWEEP_EVERY);
     }
 
-    /// Evaluates `selector` over the SoA Bloom + label columns and returns
-    /// matching `(namespace, name)` pairs.
-    pub(crate) fn select_keys(
+    /// Evaluates `selector` over the SoA Bloom + label columns and calls
+    /// `on_match(namespace, name)` for every matching row, borrowing the
+    /// interned strings (no per-match `String` copies).
+    pub(crate) fn for_each_match(
         &self,
         namespace: Option<&str>,
         selector: &LabelSelector,
-    ) -> Vec<(String, String)> {
+        mut on_match: impl FnMut(&str, &str),
+    ) {
         let (indices, _stats) = self.table.select(&self.syms, Some(0), namespace, selector);
         let rows = self.table.rows();
-        let mut keys = Vec::new();
         for idx in indices {
             if let Some(row) = rows.get(idx) {
                 let ns = self.syms.resolve(row.ns).unwrap_or("");
                 let name = self.syms.resolve(row.name).unwrap_or("");
-                keys.push((ns.to_owned(), name.to_owned()));
+                on_match(ns, name);
             }
         }
-        keys
     }
 
     /// Approximate heap bytes owned by the SoA metadata table.

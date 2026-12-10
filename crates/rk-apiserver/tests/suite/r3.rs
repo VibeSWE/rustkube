@@ -428,26 +428,37 @@ impl Authorizer for WatchOnly {
 fn named_watch_with_invalid_options_is_bad_request() {
     let a = api().with_authorizer(WatchOnly);
     assert_eq!(req(&a, Method::Post, CMS, cm("a")).0, 201);
-    for q in [
-        "watch=true&timeoutSeconds=notanumber",
-        "watch=1&timeoutSeconds=notanumber",
-        "timeoutSeconds=notanumber&watch=true",
-        "watch=true&limit=x",
+    // Upstream single-object watches (`fieldSelector=metadata.name=a` on
+    // collection or legacy `/api/v1/watch/.../a`) reject invalid watch options.
+    for path in [
+        format!("{CMS}?watch=true&fieldSelector=metadata.name%3Da&timeoutSeconds=notanumber"),
+        format!("{CMS}?watch=1&fieldSelector=metadata.name%3Da&timeoutSeconds=notanumber"),
+        format!("{CMS}?timeoutSeconds=notanumber&watch=true&fieldSelector=metadata.name%3Da"),
+        format!("{CMS}?watch=true&fieldSelector=metadata.name%3Da&limit=x"),
+        "/api/v1/watch/namespaces/ns/configmaps/a?timeoutSeconds=notanumber".to_owned(),
     ] {
-        let reply = call(&a, Method::Get, &format!("{CMS}/a?{q}"), &Value::Null);
-        assert!(!matches!(reply, RestReply::Watch(_)), "{q}");
+        let reply = call(&a, Method::Get, &path, &Value::Null);
+        assert!(!matches!(reply, RestReply::Watch(_)), "{path}");
         let (c, o) = json_of(reply);
-        assert!(c == 400 || c == 422, "{q}: {c} {o}");
-        assert_eq!(o["kind"], "Status", "{q}");
+        assert!(c == 400 || c == 422, "{path}: {c} {o}");
+        assert_eq!(o["kind"], "Status", "{path}");
     }
-    // A valid named watch is still a watch (authorized as `watch`).
+    // A valid single-object watch is authorized as `watch`.
     let reply = call(
         &a,
         Method::Get,
-        &format!("{CMS}/a?watch=true&timeoutSeconds=5"),
+        &format!("{CMS}?watch=true&fieldSelector=metadata.name%3Da&timeoutSeconds=5"),
         &Value::Null,
     );
     assert!(matches!(reply, RestReply::Watch(_)));
+    // P0-1: a named GET carrying `?watch=true` keeps verb `get` (denied by WatchOnly).
+    let (c, _) = json_of(call(
+        &a,
+        Method::Get,
+        &format!("{CMS}/a?watch=true"),
+        &Value::Null,
+    ));
+    assert_eq!(c, 403);
 }
 
 // ---------------------------------------------------------------------------
@@ -527,19 +538,22 @@ fn client_cert_wins_over_extraneous_bearer_with_failing_bound_lookup() {
     let id = block_on(authn.authenticate(&Credentials {
         client_cert_chain: &certs,
         authorization: Some(&bearer),
+        x509_cache: None,
     }))
     .unwrap();
     assert_eq!(id.username, "alice");
     assert!(id.groups.iter().any(|g| g == "devs"));
 
-    // Without the certificate the SA authenticator runs and fails closed.
+    // Without the certificate the SA authenticator runs and fails closed
+    // with the generic `401` (storage details never reach the caller).
     let e = block_on(authn.authenticate(&Credentials {
         client_cert_chain: &[],
         authorization: Some(&bearer),
+        x509_cache: None,
     }))
     .unwrap_err();
-    assert_eq!(e.code(), 500);
-    assert!(e.message().contains("etcd unavailable"));
+    assert_eq!(e.code(), 401);
+    assert_eq!(e.message(), "Unauthorized");
 }
 
 // ---------------------------------------------------------------------------
@@ -556,6 +570,51 @@ fn reserved<S: KvStore>(a: &ApiPipeline<S>, key: &str) -> bool {
         .unwrap()
         .0
         .is_some()
+}
+
+/// `ApiPipeline::with_service_cidr`: ClusterIPs are allocated from, and
+/// explicit ones validated against, the configured range instead of the
+/// default one (upstream `--service-cluster-ip-range`).
+#[test]
+fn configured_service_cidr_drives_allocation_and_validation() {
+    use core::net::{IpAddr, Ipv4Addr};
+
+    use rk_apiserver::alloc::{IpCidr, ServiceCidr};
+
+    let cidr = ServiceCidr::new(Ipv4Addr::new(10, 43, 0, 0), 16).unwrap();
+    let a = ApiPipeline::new(MvccCacher::new()).with_service_cidr(cidr);
+    let (c, o) = req(&a, Method::Post, SVCS, svc("auto", "ClusterIP"));
+    assert_eq!(c, 201, "{o}");
+    let auto_ip: IpAddr = o["spec"]["clusterIP"].as_str().unwrap().parse().unwrap();
+    assert!(cidr.to_ip_cidr().contains_usable(auto_ip), "{o}");
+    let mut s = svc("dns", "ClusterIP");
+    s["spec"]["clusterIP"] = json!("10.43.0.10");
+    let (c, o) = req(&a, Method::Post, SVCS, s);
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(o["spec"]["clusterIP"], "10.43.0.10", "{o}");
+    // An address of the DEFAULT range is outside the configured one.
+    let mut s = svc("default-range", "ClusterIP");
+    s["spec"]["clusterIP"] = json!("10.96.0.10");
+    let (c, o) = req(&a, Method::Post, SVCS, s);
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("The range of valid IPs is 10.43.0.0/16"),
+        "{o}"
+    );
+    // A pipeline without the setting keeps the default range.
+    let d = ApiPipeline::new(MvccCacher::new());
+    let mut s = svc("k3s", "ClusterIP");
+    s["spec"]["clusterIP"] = json!("10.43.0.10");
+    let (c, o) = req(&d, Method::Post, SVCS, s);
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("The range of valid IPs is 10.96.0.0/12"),
+        "{o}"
+    );
+    let (c, o) = req(&d, Method::Post, SVCS, svc("auto", "ClusterIP"));
+    assert_eq!(c, 201, "{o}");
+    let default_ip: IpAddr = o["spec"]["clusterIP"].as_str().unwrap().parse().unwrap();
+    assert!(IpCidr::default_v4().contains_usable(default_ip), "{o}");
 }
 
 #[test]

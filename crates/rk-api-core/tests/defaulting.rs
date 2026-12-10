@@ -6,6 +6,9 @@
 mod fixtures;
 #[path = "support/wire.rs"]
 mod wire;
+// Pod defaulting / update allocation probes and byte-identity goldens (this
+// binary's global allocator lives there).
+mod probes;
 
 use proptest::prelude::*;
 use rk_api_core::core_v1::{
@@ -13,8 +16,9 @@ use rk_api_core::core_v1::{
     Secret, Service, ServicePort, Volume, VolumeSource,
 };
 use rk_api_core::defaults::{
-    apply_defaults_config_map, apply_defaults_limit_range, apply_defaults_persistent_volume_claim,
-    apply_defaults_pod, apply_defaults_pod_status, apply_defaults_secret, apply_defaults_service,
+    apply_defaults_config_map, apply_defaults_limit_range, apply_defaults_persistent_volume,
+    apply_defaults_persistent_volume_claim, apply_defaults_pod, apply_defaults_pod_status,
+    apply_defaults_pod_template, apply_defaults_secret, apply_defaults_service,
     apply_service_ip_family_policy_default,
 };
 use rk_api_meta::IntOrString;
@@ -419,4 +423,120 @@ fn limit_range_defaults() {
     let once = lr.clone();
     apply_defaults_limit_range(&mut lr);
     assert_eq!(lr, once);
+}
+
+#[test]
+fn persistent_volume_defaults() {
+    let mut pv = core_v1::PersistentVolume::default();
+    pv.spec.persistent_volume_source.host_path = Some(Box::new(core_v1::HostPathVolumeSource {
+        path: "/tmp/pv".to_owned(),
+        type_: None,
+    }));
+    apply_defaults_persistent_volume(&mut pv);
+    assert_eq!(pv.spec.volume_mode.as_deref(), Some("Filesystem"));
+    assert_eq!(pv.spec.persistent_volume_reclaim_policy, "Retain");
+    assert_eq!(pv.status.phase, "Pending");
+    assert_eq!(
+        pv.spec
+            .persistent_volume_source
+            .host_path
+            .as_deref()
+            .and_then(|h| h.type_.as_deref()),
+        Some("")
+    );
+    let once = pv.clone();
+    apply_defaults_persistent_volume(&mut pv);
+    assert_eq!(pv, once);
+    let audit = wire::audit_defaults(&pv, tables());
+    assert!(audit.mismatches.is_empty(), "{:#?}", audit.mismatches);
+}
+
+#[test]
+fn pod_template_defaults() {
+    let mut pt = core_v1::PodTemplate::default();
+    pt.template.spec.containers = Some(vec![core_v1::Container {
+        name: "app".to_owned(),
+        image: "nginx".to_owned(),
+        ..core_v1::Container::default()
+    }]);
+    apply_defaults_pod_template(&mut pt);
+    assert_eq!(pt.template.spec.dns_policy, "ClusterFirst");
+    assert_eq!(pt.template.spec.restart_policy, "Always");
+    assert_eq!(pt.template.spec.termination_grace_period_seconds, Some(30));
+    assert_eq!(
+        pt.template
+            .spec
+            .containers
+            .as_ref()
+            .and_then(|cs| cs.first())
+            .map(|c| c.image_pull_policy.as_str()),
+        Some("Always")
+    );
+    let once = pt.clone();
+    apply_defaults_pod_template(&mut pt);
+    assert_eq!(pt, once);
+}
+
+#[test]
+fn pod_template_ephemeral_pvc_quantities_normalised() {
+    use std::collections::BTreeMap;
+
+    let mut reqs = BTreeMap::new();
+    reqs.insert(
+        "storage".to_owned(),
+        rk_api_meta::Quantity::parse("1.0001").expect("qty"),
+    );
+    let mut lims = BTreeMap::new();
+    lims.insert(
+        "storage".to_owned(),
+        rk_api_meta::Quantity::parse("2.0001").expect("qty"),
+    );
+    let mut pt = core_v1::PodTemplate::default();
+    pt.template.spec.volumes = vec![core_v1::Volume {
+        name: "scratch".to_owned(),
+        volume_source: core_v1::VolumeSource {
+            ephemeral: Some(Box::new(core_v1::EphemeralVolumeSource {
+                volume_claim_template: Some(Box::new(core_v1::PersistentVolumeClaimTemplate {
+                    metadata: rk_api_meta::ObjectMeta::default(),
+                    spec: core_v1::PersistentVolumeClaimSpec {
+                        resources: core_v1::VolumeResourceRequirements {
+                            limits: Some(lims),
+                            requests: Some(reqs),
+                        },
+                        ..Default::default()
+                    },
+                })),
+            })),
+            ..Default::default()
+        },
+    }];
+    apply_defaults_pod_template(&mut pt);
+    let pvc_spec = &pt
+        .template
+        .spec
+        .volumes
+        .first()
+        .and_then(|v| v.volume_source.ephemeral.as_deref())
+        .and_then(|e| e.volume_claim_template.as_deref())
+        .expect("ephemeral pvc template")
+        .spec;
+    assert_eq!(pvc_spec.volume_mode.as_deref(), Some("Filesystem"));
+    assert_eq!(
+        pvc_spec
+            .resources
+            .requests
+            .as_ref()
+            .and_then(|m| m.get("storage"))
+            .map(rk_api_meta::Quantity::as_str),
+        Some("1001m")
+    );
+    assert_eq!(
+        pvc_spec
+            .resources
+            .limits
+            .as_ref()
+            .and_then(|m| m.get("storage"))
+            .map(rk_api_meta::Quantity::as_str),
+        Some("2001m")
+    );
 }

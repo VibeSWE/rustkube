@@ -6,6 +6,9 @@
 //! 2. Listing IPv4/IPv6 routes in the current netns (including `RTA_METRICS`/`RTAX_MTU`).
 //! 3. Replacing routed/default kernel routes in place with `RTAX_MTU = max_mtu`
 //!    (ADR-023: per-route `RTAX_MTU=1280` keeping pod `veth` 1500 + GSO/GRO).
+//! 4. Installing / deleting IPv4 main-table gateway routes tagged with a
+//!    caller-owned routing protocol (`rtm_protocol`), so a node agent can
+//!    reconcile exactly the routes it owns (host-gw pod network).
 
 #![deny(clippy::indexing_slicing)]
 
@@ -41,6 +44,7 @@ const MAX_DUMP_RETRIES: usize = 3;
 const RTM_NEWLINK: u16 = 16;
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWROUTE: u16 = 24;
+const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 
 // Address families.
@@ -55,6 +59,8 @@ const IFLA_MTU: u16 = 4;
 
 // Routing constants.
 const RTN_UNICAST: u8 = 1;
+const RT_SCOPE_UNIVERSE: u8 = 0;
+const RT_SCOPE_NOWHERE: u8 = 255;
 const RT_TABLE_MAIN: u8 = 254;
 const RT_TABLE_UNSPEC: u8 = 0;
 
@@ -802,9 +808,149 @@ pub fn encode_route_replace(
     Ok(msg)
 }
 
+/// List all IPv4 and IPv6 kernel routes (every table) in the caller's
+/// current network namespace.
+///
+/// # Errors
+/// [`CniError`] on a netlink failure.
+pub fn list_host_routes() -> Result<Vec<KernelRoute>, CniError> {
+    list_routes()
+}
+
+/// Encode the `RTM_NEWROUTE` (`NLM_F_CREATE | NLM_F_REPLACE`) request for the
+/// main-table IPv4 route `dst/dst_len via gateway` tagged `protocol`, or
+/// (`gateway == None`) the `RTM_DELROUTE` request removing the main-table
+/// IPv4 route to `dst/dst_len` only if it carries `protocol`.
+///
+/// # Errors
+/// [`CniError`] for a prefix length over 32.
+pub fn encode_ipv4_owned_route(
+    dst: Ipv4Addr,
+    dst_len: u8,
+    gateway: Option<Ipv4Addr>,
+    protocol: u8,
+    seq: u32,
+) -> Result<Vec<u8>, CniError> {
+    if dst_len > 32 {
+        return Err(CniError::netlink(
+            "encode IPv4 route",
+            format!("prefix length {dst_len} > 32"),
+        ));
+    }
+    let mut msg = Vec::with_capacity(48);
+    let (msg_type, flags, scope, route_type) = match gateway {
+        Some(_) => (
+            RTM_NEWROUTE,
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+        ),
+        // Like `ip route del`: any scope, any type, but only `protocol`.
+        None => (RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, RT_SCOPE_NOWHERE, 0),
+    };
+    push_nlmsghdr(&mut msg, msg_type, flags, seq);
+    // struct rtmsg (12 bytes)
+    msg.push(AF_INET);
+    msg.push(dst_len);
+    msg.push(0); // src_len
+    msg.push(0); // tos
+    msg.push(RT_TABLE_MAIN);
+    msg.push(protocol);
+    msg.push(scope);
+    msg.push(route_type);
+    msg.extend_from_slice(&0u32.to_ne_bytes());
+    push_nla(&mut msg, RTA_DST, &dst.octets())?;
+    if let Some(gw) = gateway {
+        push_nla(&mut msg, RTA_GATEWAY, &gw.octets())?;
+    }
+    finalize_nlmsg(&mut msg)?;
+    Ok(msg)
+}
+
+/// Install or replace the main-table IPv4 route `dst/dst_len via gateway`
+/// tagged `protocol` in the caller's current network namespace. The kernel
+/// rejects a `gateway` that is not on a directly connected subnet
+/// (`ENETUNREACH`).
+///
+/// # Errors
+/// [`CniError`] on a netlink failure or kernel rejection.
+pub fn replace_ipv4_owned_route(
+    dst: Ipv4Addr,
+    dst_len: u8,
+    gateway: Ipv4Addr,
+    protocol: u8,
+) -> Result<(), CniError> {
+    let sock = open_route_socket()?;
+    let seq = next_seq();
+    let msg = encode_ipv4_owned_route(dst, dst_len, Some(gateway), protocol, seq)?;
+    send_and_expect_ack(&sock, &msg, seq, "replace owned IPv4 route")
+}
+
+/// Delete the main-table IPv4 route to `dst/dst_len` only if it carries
+/// `protocol` (a route someone else installed is never touched: the kernel
+/// answers `ESRCH`).
+///
+/// # Errors
+/// [`CniError`] on a netlink failure or kernel rejection.
+pub fn delete_ipv4_owned_route(dst: Ipv4Addr, dst_len: u8, protocol: u8) -> Result<(), CniError> {
+    let sock = open_route_socket()?;
+    let seq = next_seq();
+    let msg = encode_ipv4_owned_route(dst, dst_len, None, protocol, seq)?;
+    send_and_expect_ack(&sock, &msg, seq, "delete owned IPv4 route")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_route_requests_carry_dst_gateway_protocol_and_main_table() {
+        let dst = Ipv4Addr::new(10, 244, 1, 0);
+        let gw = Ipv4Addr::new(192, 168, 1, 12);
+        let add = encode_ipv4_owned_route(dst, 24, Some(gw), 82, 7).expect("encode add");
+        // nlmsghdr (16) + rtmsg (12) + RTA_DST (8) + RTA_GATEWAY (8).
+        assert_eq!(add.len(), 44);
+        let msg = nl_messages(&add)
+            .next()
+            .expect("one message")
+            .expect("well-formed");
+        assert_eq!(msg.msg_type, RTM_NEWROUTE);
+        assert_eq!(msg.seq, 7);
+        assert_ne!(msg.flags & NLM_F_REPLACE, 0);
+        let route = parse_rtmsg(msg.payload).expect("rtmsg");
+        assert_eq!(
+            (
+                route.family,
+                route.dst_len,
+                route.table,
+                route.protocol,
+                route.scope,
+                route.route_type
+            ),
+            (
+                AF_INET,
+                24,
+                u32::from(RT_TABLE_MAIN),
+                82,
+                RT_SCOPE_UNIVERSE,
+                RTN_UNICAST
+            )
+        );
+        assert_eq!(route.dst, Some(IpAddr::V4(dst)));
+        assert_eq!(route.gateway, Some(IpAddr::V4(gw)));
+
+        let del = encode_ipv4_owned_route(dst, 24, None, 82, 8).expect("encode del");
+        assert_eq!(del.len(), 36);
+        let msg = nl_messages(&del)
+            .next()
+            .expect("one message")
+            .expect("well-formed");
+        assert_eq!(msg.msg_type, RTM_DELROUTE);
+        let route = parse_rtmsg(msg.payload).expect("rtmsg");
+        assert_eq!((route.protocol, route.scope), (82, RT_SCOPE_NOWHERE));
+        assert_eq!(route.gateway, None);
+        assert!(encode_ipv4_owned_route(dst, 33, None, 82, 9).is_err());
+    }
 
     #[test]
     fn metrics_encode_and_decode_rtax_mtu() {

@@ -19,18 +19,23 @@ rk-api-apps.workspace = true
 rk-api-authentication.workspace = true
 rk-api-authorization.workspace = true
 rk-api-autoscaling.workspace = true
+rk-api-batch.workspace = true
 rk-api-certificates.workspace = true
 rk-api-coordination.workspace = true
 rk-api-discovery.workspace = true
 rk-api-events.workspace = true
+rk-api-flowcontrol.workspace = true
 rk-api-networking.workspace = true
 rk-api-policy.workspace = true
 rk-api-rbac.workspace = true
 rk-api-scheduling.workspace = true
-# Served-surface groups: `batch/v1` Jobs, `storage.k8s.io/v1`, `node.k8s.io/v1`.
-rk-api-batch.workspace = true
+# Served-surface groups: `batch/v1` Jobs, `storage.k8s.io/v1`, `node.k8s.io/v1`,
+# and `resource.k8s.io/v1` `ResourceClaim` (opt-in `with_dynamic_resources`).
 rk-api-storage.workspace = true
 rk-api-node.workspace = true
+rk-api-resource.workspace = true
+# `storagemigration.k8s.io/v1` `StorageVersionMigration` (KEP-4192, GA in v1.37).
+rk-api-storagemigration.workspace = true
 # Dynamic admission configuration types (webhooks, admission policies).
 rk-api-admissionregistration.workspace = true
 # Opt-in `apiextensions.k8s.io/v1` CRDs + the dynamic custom-resource engine.
@@ -80,10 +85,8 @@ rk-dst.workspace = true
 # (`tests/suite/crd_r3.rs`).
 rk-api-authentication.workspace = true
 rk-api-authorization.workspace = true
-rk-api-flowcontrol.workspace = true
 rk-api-internal.workspace = true
 rk-api-lifecycle.workspace = true
-rk-api-resource.workspace = true
 rk-api-storagemigration.workspace = true
 # Real kubelet `:10250` mTLS server for the `node_proxy` end-to-end suite (Tier 2
 # dev-only edge; never linked into the shipped apiserver).

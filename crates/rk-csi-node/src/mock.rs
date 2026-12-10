@@ -261,6 +261,11 @@ struct DriverState {
     stage_requests: Vec<NodeStageVolumeRequest>,
     /// Every decoded `NodePublishVolume` request, in arrival order.
     publish_requests: Vec<NodePublishVolumeRequest>,
+    /// Every decoded `NodeExpandVolume` request, in arrival order.
+    expand_requests: Vec<NodeExpandVolumeRequest>,
+    /// Required `publish_context` key/value pairs enforced on
+    /// `NodeStageVolume` and `NodePublishVolume`.
+    required_publish_context: BTreeMap<String, String>,
 }
 
 struct DriverInner {
@@ -358,6 +363,32 @@ impl MockCsiDriver {
         }
     }
 
+    /// Requires `(key, value)` in `publish_context` on every
+    /// `NodeStageVolume` and `NodePublishVolume` call; missing or mismatching
+    /// requests fail with `InvalidArgument`.
+    pub fn require_publish_context(&self, key: impl Into<String>, value: impl Into<String>) {
+        self.lock()
+            .required_publish_context
+            .insert(key.into(), value.into());
+    }
+
+    fn check_publish_context(&self, actual: &BTreeMap<String, String>) -> Result<(), Status> {
+        let missing = {
+            let st = self.lock();
+            st.required_publish_context
+                .iter()
+                .find(|(k, v)| actual.get(*k) != Some(*v))
+                .map(|(k, v)| (k.clone(), v.clone(), actual.get(k).cloned()))
+        };
+        if let Some((k, want, got)) = missing {
+            return Err(Status::new(
+                Code::InvalidArgument,
+                format!("publish_context[{k:?}] mismatch: want {want:?}, got {got:?}"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Drops every queued fault.
     pub fn clear_faults(&self) {
         let mut st = self.lock();
@@ -412,6 +443,12 @@ impl MockCsiDriver {
     #[must_use]
     pub fn publish_requests(&self) -> Vec<NodePublishVolumeRequest> {
         self.lock().publish_requests.clone()
+    }
+
+    /// Every `NodeExpandVolume` request received (decoded), in arrival order.
+    #[must_use]
+    pub fn expand_requests(&self) -> Vec<NodeExpandVolumeRequest> {
+        self.lock().expand_requests.clone()
     }
 
     /// Highest number of concurrent volume RPCs observed on one volume id.
@@ -487,6 +524,7 @@ impl MockCsiDriver {
                 "NodeStageVolume unsupported",
             ));
         }
+        self.check_publish_context(&req.publish_context)?;
         // Decide under the lock, format any error after releasing it.
         let conflict = {
             let mut st = self.lock();
@@ -552,6 +590,7 @@ impl MockCsiDriver {
                 "volume_capability is required",
             ));
         }
+        self.check_publish_context(&req.publish_context)?;
         enum Verdict {
             Done,
             NotStaged,
@@ -800,6 +839,7 @@ impl MockCsiDriver {
             }
             NODE_EXPAND_VOLUME => {
                 let req: NodeExpandVolumeRequest = decode(request)?;
+                self.lock().expand_requests.push(req.clone());
                 self.volume_op(method, &req.volume_id, &req.volume_path, || Ok(None))
                     .await?;
                 let bytes = req

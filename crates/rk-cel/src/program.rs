@@ -13,7 +13,7 @@ use crate::cost::{
     DEFAULT_RUNTIME_COST_BUDGET, estimate_static_cost,
 };
 use crate::error::{CelError, CelErrorKind, err_cold, err_cost_budget};
-use crate::eval::{EvalContext, EvalOutcome, EvalScratch, evaluate_with_cost};
+use crate::eval::{EvalContext, EvalOutcome, EvalScratch, check_eval_inputs, evaluate_with_cost};
 use crate::parser::parse_expr;
 use crate::regex_nfa::NfaRegex;
 use crate::schema::{CelType, FnvHasher};
@@ -125,6 +125,7 @@ impl CompiledProgram {
             config.max_expr_bytes,
             config.max_ast_depth,
             config.max_ast_nodes,
+            env.allows_cel_bind(),
         )?;
         let tc = typecheck(&arena, env, config.max_ast_depth)?;
         let static_cost = estimate_static_cost(
@@ -156,6 +157,24 @@ impl CompiledProgram {
             key: ProgramKey::compute(source, env),
             flags,
         })
+    }
+
+    /// Worst-case cost of this expression in cel-go's cost units: what
+    /// upstream's `cel.Env.EstimateCost` returns as `Max` with the Kubernetes
+    /// library cost estimator and a size estimator that reads the bounds of
+    /// the variables declared in `env` (the DRA `CompilationResult.MaxCost`).
+    ///
+    /// This is NOT [`Self::estimated_cost`], the engine's own model.
+    /// `env` must be the environment the program was compiled in;
+    /// `any_max_size` bounds the size of a value declared as
+    /// [`CelType::Dyn`] (upstream's `any` attribute value).
+    ///
+    /// # Errors
+    ///
+    /// A comprehension whose range is such a declared value: cel-go's type
+    /// checker rejects it, the engine's (which has no `any` type) does not.
+    pub fn celgo_max_cost(&self, env: &CompileEnv, any_max_size: u64) -> Result<u64, CelError> {
+        crate::celgo_cost::max_cost(&self.arena, &self.node_types, env, any_max_size)
     }
 
     /// Original CEL source string.
@@ -260,17 +279,25 @@ impl CompiledProgram {
         scratch: &mut EvalScratch,
     ) -> Result<bool, CelError> {
         let mut cost = CostTracker::new(self.config.runtime_cost_budget);
-        self.eval_bool_with_tracker(self_val, old_self, &mut cost, scratch)
+        self.eval_bool_with_tracker(
+            self_val,
+            old_self,
+            &mut cost,
+            scratch,
+            self.uses_input_byte_conservation(),
+        )
     }
 
     /// Zero-allocation boolean evaluation threading `&mut CostTracker` so consumed cost is
-    /// preserved on BOTH `Ok` and `Err`.
+    /// preserved on BOTH `Ok` and `Err`. `enforce_input_byte_limit` is `false` only when the
+    /// caller has already checked these exact inputs (or the program does not rely on them).
     fn eval_bool_with_tracker(
         &self,
         self_val: ValueRef<'_>,
         old_self: Option<ValueRef<'_>>,
         cost: &mut CostTracker,
         scratch: &mut EvalScratch,
+        enforce_input_byte_limit: bool,
     ) -> Result<bool, CelError> {
         let ctx = EvalContext::new(self_val, old_self);
         let val = evaluate_with_cost(
@@ -278,7 +305,7 @@ impl CompiledProgram {
             &self.node_types,
             &self.compiled_regexes,
             self.is_optional_old_self(),
-            self.uses_input_byte_conservation(),
+            enforce_input_byte_limit,
             &ctx,
             cost,
             scratch,
@@ -601,8 +628,27 @@ impl CompiledRuleSet {
         budget: u64,
         scratch: &mut EvalScratch,
     ) -> (Vec<RuleFailure>, u64) {
+        self.validate_impl(self_val, old_self, budget, scratch, true)
+    }
+
+    /// Body of [`Self::validate_with_budget`].
+    ///
+    /// Every rule here sees the same (`self_val`, `old_self`), and the 3 MiB input bound is a
+    /// pure function of them: with `share_input_check`, once it has passed for one rule it is
+    /// not re-walked for later rules. A failed check is never remembered, so every later rule
+    /// re-checks and fails exactly as before. `share_input_check = false` is the per-rule
+    /// re-walk, kept as the differential-test reference.
+    fn validate_impl(
+        &self,
+        self_val: ValueRef<'_>,
+        old_self: Option<ValueRef<'_>>,
+        budget: u64,
+        scratch: &mut EvalScratch,
+        share_input_check: bool,
+    ) -> (Vec<RuleFailure>, u64) {
         let mut failures = Vec::new();
         let mut remaining = budget;
+        let mut inputs_checked = false;
 
         for (idx, rule) in self.rules.iter().enumerate() {
             if old_self.is_none() && rule.program.should_skip_without_old_self() {
@@ -615,9 +661,14 @@ impl CompiledRuleSet {
             }
             let eff_budget = rule.program.runtime_cost_budget().min(remaining);
             let mut tracker = CostTracker::new(eff_budget);
-            let res =
-                rule.program
-                    .eval_bool_with_tracker(self_val, old_self, &mut tracker, scratch);
+            let res = eval_rule_bool(
+                &rule.program,
+                self_val,
+                old_self,
+                &mut tracker,
+                scratch,
+                share_input_check.then_some(&mut inputs_checked),
+            );
             remaining = remaining.saturating_sub(tracker.used());
             match res {
                 Ok(true) => {}
@@ -652,6 +703,28 @@ impl CompiledRuleSet {
         }
         (failures, remaining)
     }
+}
+
+/// Evaluates one rule of a [`CompiledRuleSet`] pass. With `inputs_checked` (the pass shares
+/// the input-size check), the 3 MiB input walk runs only while no earlier rule of the pass
+/// has passed it; `None` re-walks per rule exactly as `eval_bool_with_scratch` does.
+fn eval_rule_bool(
+    program: &CompiledProgram,
+    self_val: ValueRef<'_>,
+    old_self: Option<ValueRef<'_>>,
+    tracker: &mut CostTracker,
+    scratch: &mut EvalScratch,
+    inputs_checked: Option<&mut bool>,
+) -> Result<bool, CelError> {
+    let relies = program.uses_input_byte_conservation();
+    let Some(checked) = inputs_checked else {
+        return program.eval_bool_with_tracker(self_val, old_self, tracker, scratch, relies);
+    };
+    if relies && !*checked {
+        check_eval_inputs(&EvalContext::new(self_val, old_self))?;
+        *checked = true;
+    }
+    program.eval_bool_with_tracker(self_val, old_self, tracker, scratch, false)
 }
 
 #[cold]
@@ -702,4 +775,79 @@ fn resolve_failure_message(
         return Ok((static_msg.clone(), msg_used));
     }
     Ok((format!("failed rule: {}", rule.program.source()), msg_used))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::ObjectSchema;
+    use rk_dyndoc::DynDoc;
+
+    /// Sharing the input-size check across rules yields exactly the per-rule re-walk's
+    /// failures (index, message, reason, field path) and remaining budget.
+    #[test]
+    fn shared_input_check_matches_per_rule_check() {
+        let self_ty = CelType::object(
+            ObjectSchema::new()
+                .with_field("name", CelType::string())
+                .with_field("n", CelType::Int)
+                .with_field("items", CelType::list(CelType::string())),
+        );
+        let spec = |rule: &str, message_expression: Option<&str>, message: Option<&str>| {
+            ValidationRuleSpec {
+                rule: rule.to_owned(),
+                message_expression: message_expression.map(str::to_owned),
+                message: message.map(str::to_owned),
+                reason: Some("FieldValueInvalid".to_owned()),
+                field_path: Some(".spec".to_owned()),
+                ..ValidationRuleSpec::default()
+            }
+        };
+        let specs = [
+            spec("1 == 1", None, None),
+            spec(
+                "self.name.startsWith('a')",
+                Some("'bad name: ' + self.name"),
+                None,
+            ),
+            spec("self.n < 10", None, Some("n too large")),
+            spec("self.n == oldSelf.n", None, Some("n is immutable")),
+            spec("size(self.items) < 3", None, None),
+            spec("2 == 3", None, None),
+        ];
+        let set = CompiledRuleSet::compile_default(&specs, &self_ty).expect("compile rule set");
+        let ok = DynDoc::parse_str(r#"{"name":"a","n":1,"items":[]}"#).expect("parse ok");
+        let bad =
+            DynDoc::parse_str(r#"{"name":"b","n":20,"items":["x","y","z"]}"#).expect("parse bad");
+        let big = DynDoc::parse_str(&format!(
+            r#"{{"name":"a","n":1,"items":["{}"]}}"#,
+            "x".repeat(3 * 1024 * 1024)
+        ))
+        .expect("parse big");
+        let (o, b, g) = (ok.root_ref(), bad.root_ref(), big.root_ref());
+        let inputs = [
+            (o, None),
+            (b, None),
+            (b, Some(o)),
+            (o, Some(b)),
+            (g, None),
+            (o, Some(g)),
+            (g, Some(g)),
+            (b, Some(b)),
+        ];
+        let mut scratch = EvalScratch::new();
+        let mut saw_size_failure = false;
+        for budget in [set.runtime_cost_budget(), 1, 5, 20, 60] {
+            for (self_val, old_self) in inputs {
+                let shared = set.validate_impl(self_val, old_self, budget, &mut scratch, true);
+                let per_rule = set.validate_impl(self_val, old_self, budget, &mut scratch, false);
+                saw_size_failure |= shared
+                    .0
+                    .iter()
+                    .any(|f| f.message.ends_with("exceeds budget 3145728"));
+                assert_eq!(shared, per_rule, "budget {budget}");
+            }
+        }
+        assert!(saw_size_failure, "the oversized input must be rejected");
+    }
 }

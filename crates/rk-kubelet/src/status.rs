@@ -10,9 +10,11 @@
 //! * [`StatusManager`]: suppresses no-op writes, retries `409 Conflict` with a
 //!   fresh `resourceVersion`, and refuses to write when the API object's UID
 //!   differs from the worker's (a recreated same-name pod is never touched by
-//!   its terminating predecessor).
+//!   its terminating predecessor). Fields a node may not change under
+//!   `NodeRestriction` (`resourceClaimStatuses`, `extendedResourceClaimStatus`,
+//!   `nodeAllocatableResourceClaimStatuses`) always come from the live object.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -27,6 +29,20 @@ use crate::api::{PodObj, ns_to_time, to_time};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::runtime::{ContainerInfo, ContainerRunState};
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: entries of the previous `pod.status.conditions`
+    /// visited by [`pod_conditions`] (one per scan step / set probe).
+    static COND_SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one visit of a previous-status condition (a no-op outside tests).
+#[inline]
+fn cond_scan_step() {
+    #[cfg(test)]
+    COND_SCAN_STEPS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
 /// Container-status prefix (`<runtime>://<id>`).
 pub const CONTAINER_ID_PREFIX: &str = "rustkube://";
 
@@ -37,6 +53,10 @@ pub const KUBELET_CONDITIONS: [&str; 4] = [
     "ContainersReady",
     "Ready",
 ];
+
+/// Conditions owned by the kubelet's resize logic: never copied from the
+/// previous status (absent from the input = cleared).
+pub const RESIZE_CONDITIONS: [&str; 2] = ["PodResizePending", "PodResizeInProgress"];
 
 /// Everything the status generator knows about one container.
 #[derive(Clone, Debug, Default)]
@@ -70,6 +90,18 @@ pub struct ContainerView {
     /// final exit, whatever `restartPolicy` says (no premature
     /// `Succeeded` / `Failed`).
     pub restart_pending: bool,
+    /// Resources the running container was last actuated with
+    /// (`containerStatuses[].resources`); `None` when the runtime cannot
+    /// update resources in place (upstream: no `resources` = node without
+    /// resize support).
+    pub resources: Option<v1::ResourceRequirements>,
+    /// Allocated requests (`containerStatuses[].allocatedResources`).
+    pub allocated: Option<std::collections::BTreeMap<String, rk_api_meta::Quantity>>,
+    /// `state.terminated.message` of an exited [`Self::current`]
+    /// ([`crate::termination::select_message`]).
+    pub current_message: String,
+    /// `lastState.terminated.message` of an exited [`Self::previous`].
+    pub previous_message: String,
 }
 
 impl ContainerView {
@@ -100,6 +132,12 @@ pub struct PodStatusInput {
     pub failed: Option<(String, String)>,
     /// Message for `status.message` / `reason` when not failed.
     pub message: Option<(String, String)>,
+    /// Ephemeral containers (`ephemeralContainerStatuses`).
+    pub ephemeral: Vec<ContainerView>,
+    /// Kubelet-owned extra conditions (`PodResizePending`,
+    /// `PodResizeInProgress`, `DisruptionTarget`): they replace any
+    /// same-typed condition of the previous status.
+    pub owned_conditions: Vec<v1::PodCondition>,
 }
 
 /// Effective pod `restartPolicy` (`""` → `Always`).
@@ -123,9 +161,12 @@ pub fn is_sidecar(c: &v1::Container) -> bool {
 pub fn any_regular_container_started(input: &PodStatusInput) -> bool {
     input.app.iter().any(|v| {
         v.previous.is_some()
-            || v.current
-                .as_ref()
-                .is_some_and(|c| c.state != ContainerRunState::Created)
+            || v.current.as_ref().is_some_and(|c| {
+                matches!(
+                    c.state,
+                    ContainerRunState::Running | ContainerRunState::Exited
+                )
+            })
     })
 }
 
@@ -170,7 +211,7 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
         .map(|v| {
             (
                 v.sidecar,
-                restarting(v, container_status(v, "PodInitializing")),
+                restarting(v, init_container_status(v, "PodInitializing")),
             )
         })
         .collect();
@@ -314,7 +355,7 @@ pub fn is_terminal_phase(phase: &str) -> bool {
     phase == "Succeeded" || phase == "Failed"
 }
 
-fn terminated(c: &ContainerInfo) -> v1::ContainerStateTerminated {
+fn terminated(c: &ContainerInfo, message: &str) -> v1::ContainerStateTerminated {
     let exit = c.exit.clone().unwrap_or(crate::runtime::ContainerExit {
         code: 137,
         signal: 0,
@@ -325,7 +366,7 @@ fn terminated(c: &ContainerInfo) -> v1::ContainerStateTerminated {
         exit_code: exit.code,
         signal: exit.signal,
         reason: exit.reason,
-        message: String::new(),
+        message: message.to_owned(),
         started_at: ns_to_time(c.started_ns),
         finished_at: ns_to_time(exit.finished_ns),
         container_id: format!("{CONTAINER_ID_PREFIX}{}", c.id),
@@ -342,8 +383,22 @@ fn waiting_state(reason: &str, message: &str) -> v1::ContainerState {
     }
 }
 
+fn init_container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerStatus {
+    container_status_inner(v, default_waiting, true)
+}
+
 fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerStatus {
+    container_status_inner(v, default_waiting, false)
+}
+
+fn container_status_inner(
+    v: &ContainerView,
+    default_waiting: &str,
+    is_init: bool,
+) -> v1::ContainerStatus {
+    let regular_init = is_init && !v.sidecar;
     let mut st = v1::ContainerStatus {
+        allocated_resources: v.allocated.clone(),
         name: v.spec.name.clone(),
         image: v
             .started_image
@@ -355,7 +410,7 @@ fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerSt
     if let Some(prev) = &v.previous {
         if prev.state == ContainerRunState::Exited {
             st.last_state = v1::ContainerState {
-                terminated: Some(Box::new(terminated(prev))),
+                terminated: Some(Box::new(terminated(prev, &v.previous_message))),
                 ..v1::ContainerState::default()
             };
         }
@@ -380,22 +435,36 @@ fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerSt
                         })),
                         ..v1::ContainerState::default()
                     };
-                    st.started = Some(v.started);
-                    st.ready = v.ready;
+                    if regular_init {
+                        // Upstream `prober_manager.UpdatePodStatus`: a
+                        // regular (non-restartable) init container always
+                        // reports `started: false` and is never ready
+                        // while running.
+                        st.started = Some(false);
+                        st.ready = false;
+                    } else {
+                        st.started = Some(v.started);
+                        st.ready = v.ready;
+                    }
+                    st.resources = v.resources.clone().map(Box::new);
                 }
                 ContainerRunState::Exited => {
                     if let Some((r, m)) = &v.waiting {
                         // Restart pending (back-off): Waiting + lastState = this exit.
                         st.state = waiting_state(r, m);
                         st.last_state = v1::ContainerState {
-                            terminated: Some(Box::new(terminated(c))),
+                            terminated: Some(Box::new(terminated(c, &v.current_message))),
                             ..v1::ContainerState::default()
                         };
+                        st.ready = false;
                     } else {
                         st.state = v1::ContainerState {
-                            terminated: Some(Box::new(terminated(c))),
+                            terminated: Some(Box::new(terminated(c, &v.current_message))),
                             ..v1::ContainerState::default()
                         };
+                        // Upstream `kubelet_pods.go`: a regular init container is
+                        // reported `ready: true` once it terminates with exitCode 0.
+                        st.ready = regular_init && c.succeeded();
                     }
                     st.started = Some(false);
                 }
@@ -404,6 +473,14 @@ fn container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerSt
                         .waiting
                         .clone()
                         .unwrap_or_else(|| ("ContainerCreating".to_owned(), String::new()));
+                    st.state = waiting_state(&r, &m);
+                    st.started = Some(false);
+                }
+                // Upstream `convertContainerStatus` collapses an unknown
+                // runtime state to `waiting` (never `terminated`, so it is
+                // never a completed init container).
+                ContainerRunState::Unknown => {
+                    let (r, m) = v.waiting.clone().unwrap_or_default();
                     st.state = waiting_state(&r, &m);
                     st.started = Some(false);
                 }
@@ -432,48 +509,55 @@ fn condition(ty: &str, ok: bool, reason: &str, message: &str) -> v1::PodConditio
     }
 }
 
-/// Upstream QoS class.
+/// Upstream QoS class (delegates to the API's shared `compute_pod_qos`).
 #[must_use]
 pub fn qos_class(pod: &v1::Pod) -> &'static str {
-    let mut any = false;
-    let mut guaranteed = true;
-    let all = pod
-        .spec
-        .containers
+    rk_api_core::validation::compute_pod_qos(&pod.spec)
+}
+
+/// Gate lists up to this length are checked by scanning the previous
+/// conditions per gate (`<= 4 x conditions`, no allocation).
+const LINEAR_READINESS_GATES: usize = 4;
+
+/// Upstream readiness gates: every `spec.readinessGates[].conditionType` has
+/// a `True` condition of that type in `pod.status` (an empty list passes).
+/// O(gates + conditions): longer gate lists probe a set of the `True`
+/// condition types built in one pass instead of rescanning per gate.
+fn readiness_gates_ok(pod: &v1::Pod) -> bool {
+    let gates = &pod.spec.readiness_gates;
+    let prev = &pod.status.conditions;
+    if gates.len() <= LINEAR_READINESS_GATES {
+        return gates.iter().all(|g| {
+            prev.iter().any(|c| {
+                cond_scan_step();
+                c.type_ == g.condition_type && c.status == "True"
+            })
+        });
+    }
+    let true_types: HashSet<&str> = prev
         .iter()
-        .flatten()
-        .chain(pod.spec.init_containers.iter());
-    for c in all {
-        let lim = c.resources.limits.as_ref();
-        let req = c.resources.requests.as_ref();
-        if lim.is_some_and(|m| !m.is_empty()) || req.is_some_and(|m| !m.is_empty()) {
-            any = true;
-        }
-        for res in ["cpu", "memory"] {
-            let l = lim.and_then(|m| m.get(res));
-            let r = req.and_then(|m| m.get(res)).or(l);
-            match (l, r) {
-                (Some(l), Some(r)) if l.as_milli_i64() == r.as_milli_i64() => {}
-                _ => guaranteed = false,
-            }
-        }
-    }
-    if !any {
-        "BestEffort"
-    } else if guaranteed {
-        "Guaranteed"
-    } else {
-        "Burstable"
-    }
+        .filter(|c| {
+            cond_scan_step();
+            c.status == "True"
+        })
+        .map(|c| c.type_.as_str())
+        .collect();
+    gates.iter().all(|g| {
+        cond_scan_step();
+        true_types.contains(g.condition_type.as_str())
+    })
 }
 
 /// Kubelet-owned conditions (stable `lastTransitionTime`) plus foreign ones.
+/// Sets `clock_read` when `now` was used for any `lastTransitionTime`.
+#[allow(clippy::too_many_lines)]
 fn pod_conditions(
     pod: &v1::Pod,
     input: &PodStatusInput,
     terminal: bool,
     init_done: bool,
     now: SystemTime,
+    clock_read: &mut bool,
 ) -> Vec<v1::PodCondition> {
     // Upstream `GeneratePodInitializedCondition`: once any regular container
     // started, a restarting sidecar never flips `Initialized` back.
@@ -504,12 +588,35 @@ fn pod_conditions(
         "",
         "",
     )];
+    let init_msg = format!("containers with incomplete status: {}", names(&incomplete));
     if terminal {
-        conds.push(condition("Initialized", init_done, "PodCompleted", ""));
-        conds.push(condition("ContainersReady", false, "PodCompleted", ""));
-        conds.push(condition("Ready", false, "PodCompleted", ""));
+        // Upstream `GeneratePodInitializedCondition`: a Failed pod whose init
+        // containers never finished reports `ContainersNotInitialized`, never
+        // `PodCompleted`.
+        conds.push(condition(
+            "Initialized",
+            incomplete.is_empty(),
+            "ContainersNotInitialized",
+            &init_msg,
+        ));
+        let pod_succeeded = init_done
+            && input.failed.is_none()
+            && !input.app.is_empty()
+            && input.app.iter().all(ContainerView::succeeded);
+        if pod_succeeded {
+            conds.push(condition("ContainersReady", false, "PodCompleted", ""));
+            conds.push(condition("Ready", false, "PodCompleted", ""));
+        } else {
+            let msg = format!("containers with unready status: {}", names(&unready));
+            let reason = if unready.is_empty() {
+                "PodFailed"
+            } else {
+                "ContainersNotReady"
+            };
+            conds.push(condition("ContainersReady", false, reason, &msg));
+            conds.push(condition("Ready", false, reason, &msg));
+        }
     } else {
-        let init_msg = format!("containers with incomplete status: {}", names(&incomplete));
         conds.push(condition(
             "Initialized",
             incomplete.is_empty(),
@@ -524,13 +631,9 @@ fn pod_conditions(
             "ContainersNotReady",
             &msg,
         ));
-        let gates_ok = pod.spec.readiness_gates.iter().all(|g| {
-            pod.status
-                .conditions
-                .iter()
-                .any(|c| c.type_ == g.condition_type && c.status == "True")
-        });
-        if containers_ready && !gates_ok {
+        // `readiness_gates_ok` is pure: evaluating it only when it decides
+        // the outcome yields the same condition.
+        if containers_ready && !readiness_gates_ok(pod) {
             conds.push(condition(
                 "Ready",
                 false,
@@ -547,38 +650,130 @@ fn pod_conditions(
         }
     }
     let t = to_time(now);
+    let generation = pod.metadata.generation;
+    // `now` reaches the result only through the three `t` fallbacks below,
+    // each of which records `clock_read` (see [`PodStatusMemo`]).
+    let mut now_used = || {
+        *clock_read = true;
+        t
+    };
+    // Exactly the 4 kubelet conditions so far: 4 scans of the previous
+    // conditions (constant factor, so O(conditions)).
     for c in &mut conds {
+        c.observed_generation = generation;
         c.last_transition_time = pod
             .status
             .conditions
             .iter()
-            .find(|o| o.type_ == c.type_ && o.status == c.status)
-            .map_or(t, |o| o.last_transition_time);
+            .find(|o| {
+                cond_scan_step();
+                o.type_ == c.type_ && o.status == c.status
+            })
+            .map_or_else(&mut now_used, |o| o.last_transition_time);
     }
     // Keep conditions owned by others (scheduler, readiness gates, disruption).
+    // `owned_conditions` holds at most the kubelet's own resize /
+    // `DisruptionTarget` conditions (<= 3 in `write_status`), so the scans
+    // over it below and its lookups are O(conditions) as well.
     for c in &pod.status.conditions {
-        if !KUBELET_CONDITIONS.contains(&c.type_.as_str()) {
+        cond_scan_step();
+        let ty = c.type_.as_str();
+        if !KUBELET_CONDITIONS.contains(&ty)
+            && !RESIZE_CONDITIONS.contains(&ty)
+            && !input.owned_conditions.iter().any(|o| o.type_ == ty)
+        {
             conds.push(c.clone());
         }
     }
-    if !conds.iter().any(|c| c.type_ == "PodScheduled") {
-        let mut c = condition("PodScheduled", true, "", "");
-        c.last_transition_time = input.start_time.unwrap_or(t);
+    for o in &input.owned_conditions {
+        let mut c = o.clone();
+        if c.last_transition_time.is_zero() {
+            c.last_transition_time = pod
+                .status
+                .conditions
+                .iter()
+                .find(|p| {
+                    cond_scan_step();
+                    p.type_ == c.type_ && p.status == c.status
+                })
+                .map_or_else(&mut now_used, |p| p.last_transition_time);
+        }
         conds.push(c);
     }
+    if !conds.iter().any(|c| c.type_ == "PodScheduled") {
+        let mut c = condition("PodScheduled", true, "", "");
+        c.observed_generation = generation;
+        c.last_transition_time = input.start_time.unwrap_or_else(&mut now_used);
+        conds.push(c);
+    }
+    // Upstream `PodObservedGenerationTracking`: every condition the kubelet
+    // itself computes reflects the generation it was computed from. Foreign
+    // `DisruptionTarget` conditions copied from `pod.status.conditions` keep
+    // their own `observedGeneration`.
+    let owns_disruption = input
+        .owned_conditions
+        .iter()
+        .any(|o| o.type_ == "DisruptionTarget");
+    for c in &mut conds {
+        let ty = c.type_.as_str();
+        if KUBELET_CONDITIONS.contains(&ty) || (owns_disruption && ty == "DisruptionTarget") {
+            c.observed_generation = pod.metadata.generation;
+        }
+    }
     conds
+}
+
+/// Builds the `PodStatus` written when kubelet admission rejects a pod.
+///
+/// Mirrors upstream `pkg/kubelet/kubelet.go:2640-2648` (`Kubelet.rejectPod`)
+/// and `pkg/kubelet/status/status_manager.go:979-985` (`updateStatusInternal`
+/// `StartTime` defaulting): sets `phase: "Failed"`, `reason`,
+/// `message: "Pod was rejected: <message>"`, `qosClass`, and preserves or
+/// initializes `startTime`, leaving container statuses and host/pod IPs empty.
+/// Non-kubelet conditions (such as `PodScheduled`) are preserved by
+/// [`StatusManager::sync`].
+#[must_use]
+pub fn rejected_pod_status(
+    pod: &v1::Pod,
+    reason: &str,
+    message: &str,
+    now: SystemTime,
+) -> v1::PodStatus {
+    let start_time = pod
+        .status
+        .start_time
+        .filter(|t| !t.is_zero())
+        .unwrap_or_else(|| to_time(now));
+    v1::PodStatus {
+        qos_class: qos_class(pod).to_owned(),
+        phase: "Failed".to_owned(),
+        reason: reason.to_owned(),
+        message: format!("Pod was rejected: {message}"),
+        start_time: Some(start_time),
+        ..v1::PodStatus::default()
+    }
 }
 
 /// Computes the full `PodStatus` (pure). `pod.status` supplies previous
 /// condition transition times and scheduler-owned conditions.
 #[must_use]
 pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime) -> v1::PodStatus {
+    compute_pod_status_tracked(pod, input, now).0
+}
+
+/// [`compute_pod_status`], plus whether `now` was read (`false` = the
+/// result is the same for every `now`).
+fn compute_pod_status_tracked(
+    pod: &v1::Pod,
+    input: &PodStatusInput,
+    now: SystemTime,
+) -> (v1::PodStatus, bool) {
     let phase = compute_phase(pod, input);
     let terminal = is_terminal_phase(phase);
     let init_statuses: Vec<v1::ContainerStatus> = input
         .init
         .iter()
-        .map(|v| container_status(v, "PodInitializing"))
+        .map(|v| init_container_status(v, "PodInitializing"))
         .collect();
     let init_done = any_regular_container_started(input)
         || input.init.iter().all(|v| {
@@ -599,14 +794,22 @@ pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime
         .map(|v| container_status(v, app_default))
         .collect();
 
-    let conds = pod_conditions(pod, input, terminal, init_done, now);
+    let ephemeral_statuses: Vec<v1::ContainerStatus> = input
+        .ephemeral
+        .iter()
+        .map(|v| container_status(v, "PodInitializing"))
+        .collect();
+
+    let mut clock_read = false;
+    let conds = pod_conditions(pod, input, terminal, init_done, now, &mut clock_read);
 
     let (reason, message) = input
         .failed
         .clone()
         .or_else(|| input.message.clone())
         .unwrap_or_default();
-    v1::PodStatus {
+    let mut status = v1::PodStatus {
+        observed_generation: pod.metadata.generation,
         phase: phase.to_owned(),
         conditions: conds,
         message,
@@ -628,23 +831,258 @@ pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime
         start_time: input.start_time,
         init_container_statuses: init_statuses,
         container_statuses: app_statuses,
+        ephemeral_container_statuses: ephemeral_statuses,
         qos_class: qos_class(pod).to_owned(),
         nominated_node_name: pod.status.nominated_node_name.clone(),
+        resource_claim_statuses: pod.status.resource_claim_statuses.clone(),
+        extended_resource_claim_status: pod.status.extended_resource_claim_status.clone(),
+        node_allocatable_resource_claim_statuses: pod
+            .status
+            .node_allocatable_resource_claim_statuses
+            .clone(),
         ..v1::PodStatus::default()
+    };
+    crate::termination::truncate_messages(pod, &mut status);
+    (status, clock_read)
+}
+
+/// Per-worker memo of [`compute_pod_status`]: an unchanged pod with an
+/// unchanged [`PodStatusInput`] gets the previous result back without
+/// recomputing it (only a clone of the cached status is made).
+///
+/// The result is reused only when **everything** `compute_pod_status` reads
+/// is unchanged:
+/// * the pod: the same `Arc<PodObj>` allocation. The memo holds a strong
+///   reference, so the object can be neither freed (address reuse) nor
+///   mutated in place (`Arc::get_mut` / `make_mut` see a shared `Arc`), and
+///   `PodObj` has no interior mutability: pointer identity implies every pod
+///   field read (`metadata.generation`, `spec.restartPolicy`,
+///   `spec.readinessGates`, container counts, `status.conditions`, ...) is
+///   identical;
+/// * the input: every field of [`PodStatusInput`] and of each
+///   [`ContainerView`] compared exactly (exhaustive destructuring, so a new
+///   field fails to build until it is compared). Quantities (`allocated`,
+///   `resources`), which are copied into the status, are compared
+///   byte-for-byte (text, format, cached-input flag, exactness and value),
+///   not merely by numeric value;
+/// * the clock: `now` only enters the result as the `lastTransitionTime` of
+///   a condition without a recorded transition (or `PodScheduled` without a
+///   `start_time`). A result that read it is reused only for a `now` within
+///   the same whole second ([`to_time`] truncates to seconds); one that did
+///   not read it is valid for every `now`.
+///
+/// No other state is read: `compute_pod_status` is a pure function of
+/// `(pod, input, now)`.
+#[derive(Debug, Default)]
+pub struct PodStatusMemo {
+    last: Option<MemoEntry>,
+    hits: u64,
+}
+
+#[derive(Debug)]
+struct MemoEntry {
+    pod: Arc<PodObj>,
+    input: PodStatusInput,
+    /// `Some(to_time(now))` when the computation read the clock.
+    clock: Option<Time>,
+    status: v1::PodStatus,
+}
+
+impl PodStatusMemo {
+    /// Empty memo.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Exactly `compute_pod_status(pod, &input, now)`, reusing the previous
+    /// result when no input it reads changed (see the type docs).
+    #[must_use]
+    pub fn compute(
+        &mut self,
+        pod: &Arc<PodObj>,
+        input: PodStatusInput,
+        now: SystemTime,
+    ) -> v1::PodStatus {
+        let hit = self.last.as_ref().filter(|e| {
+            Arc::ptr_eq(&e.pod, pod)
+                && e.clock.is_none_or(|t| t == to_time(now))
+                && same_input(&e.input, &input)
+        });
+        if let Some(e) = hit {
+            self.hits = self.hits.saturating_add(1);
+            return e.status.clone();
+        }
+        let (status, clock_read) = compute_pod_status_tracked(pod, &input, now);
+        self.last = Some(MemoEntry {
+            pod: Arc::clone(pod),
+            input,
+            clock: clock_read.then(|| to_time(now)),
+            status: status.clone(),
+        });
+        status
+    }
+
+    /// Results served from the memo so far.
+    #[must_use]
+    pub fn hits(&self) -> u64 {
+        self.hits
     }
 }
 
-/// `true` if `a` and `b` differ beyond `lastProbeTime`.
+/// Exact equality of every [`PodStatusInput`] field.
+fn same_input(a: &PodStatusInput, b: &PodStatusInput) -> bool {
+    let PodStatusInput {
+        init,
+        app,
+        sandbox_ready,
+        host_ip,
+        pod_ips,
+        start_time,
+        terminating,
+        failed,
+        message,
+        ephemeral,
+        owned_conditions,
+    } = a;
+    *sandbox_ready == b.sandbox_ready
+        && *terminating == b.terminating
+        && *start_time == b.start_time
+        && *host_ip == b.host_ip
+        && *pod_ips == b.pod_ips
+        && *failed == b.failed
+        && *message == b.message
+        // `PodCondition` holds only strings, integers and `Time`s: exact.
+        && *owned_conditions == b.owned_conditions
+        && same_views(init, &b.init)
+        && same_views(app, &b.app)
+        && same_views(ephemeral, &b.ephemeral)
+}
+
+fn same_views(a: &[ContainerView], b: &[ContainerView]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_view(x, y))
+}
+
+/// Exact equality of every [`ContainerView`] field.
+fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
+    let ContainerView {
+        spec,
+        sidecar,
+        current,
+        previous,
+        waiting,
+        started,
+        ready,
+        image_id,
+        started_image,
+        restart_pending,
+        resources,
+        allocated,
+        current_message,
+        previous_message,
+    } = a;
+    *sidecar == b.sidecar
+        && *started == b.started
+        && *ready == b.ready
+        && *restart_pending == b.restart_pending
+        && *current == b.current
+        && *previous == b.previous
+        && *waiting == b.waiting
+        && *image_id == b.image_id
+        && *started_image == b.started_image
+        && *current_message == b.current_message
+        && *previous_message == b.previous_message
+        // Only `name` / `image` (strings, compared exactly) are read from the
+        // spec; the rest is compared too (numerically for its quantities),
+        // which can only cause a recomputation.
+        && *spec == b.spec
+        && match (resources, &b.resources) {
+            (None, None) => true,
+            (Some(x), Some(y)) => same_resources(x, y),
+            _ => false,
+        }
+        && same_quantities(allocated.as_ref(), b.allocated.as_ref())
+}
+
+fn same_resources(a: &v1::ResourceRequirements, b: &v1::ResourceRequirements) -> bool {
+    let v1::ResourceRequirements {
+        limits,
+        requests,
+        claims,
+    } = a;
+    same_quantities(limits.as_ref(), b.limits.as_ref())
+        && same_quantities(requests.as_ref(), b.requests.as_ref())
+        && *claims == b.claims
+}
+
+fn same_quantities(
+    a: Option<&BTreeMap<String, rk_api_meta::Quantity>>,
+    b: Option<&BTreeMap<String, rk_api_meta::Quantity>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|((ka, qa), (kb, qb))| ka == kb && same_quantity(qa, qb))
+        }
+        _ => false,
+    }
+}
+
+/// Byte-level identity of two quantities (`Quantity`'s `==` is numeric:
+/// `"1"` equals `"1000m"`): same text, format, cached-input flag, exactness
+/// and numeric value.
+fn same_quantity(a: &rk_api_meta::Quantity, b: &rk_api_meta::Quantity) -> bool {
+    a.as_str() == b.as_str()
+        && a.format() == b.format()
+        && a.is_cached_input() == b.is_cached_input()
+        && a.display_is_exact() == b.display_is_exact()
+        && a == b
+}
+
+/// `true` if `a` and `b` differ beyond `lastProbeTime` (allocation-free: the
+/// status is never cloned just to zero the probe times).
 #[must_use]
 pub fn status_differs(a: &v1::PodStatus, b: &v1::PodStatus) -> bool {
-    let strip = |s: &v1::PodStatus| {
-        let mut s = s.clone();
-        for c in &mut s.conditions {
-            c.last_probe_time = Time::ZERO;
-        }
-        s
-    };
-    strip(a) != strip(b)
+    // A new `PodStatus` field must be added to the comparison below: the
+    // generated field count changing fails this build on purpose, and
+    // `tests::status_differs_covers_every_generated_field` perturbs every
+    // generated field through the apigen visitor (ignore lists by JSON name).
+    const _: () = assert!(<v1::PodStatus as rk_api_meta::schema::Message>::FIELD_COUNT == 22);
+    // Same lock for `PodCondition`: 7 fields, all compared below except `last_probe_time`.
+    const _: () = assert!(<v1::PodCondition as rk_api_meta::schema::Message>::FIELD_COUNT == 7);
+    a.observed_generation != b.observed_generation
+        || a.phase != b.phase
+        || a.message != b.message
+        || a.reason != b.reason
+        || a.nominated_node_name != b.nominated_node_name
+        || a.host_ip != b.host_ip
+        || a.host_ips != b.host_ips
+        || a.pod_ip != b.pod_ip
+        || a.pod_ips != b.pod_ips
+        || a.start_time != b.start_time
+        || a.init_container_statuses != b.init_container_statuses
+        || a.container_statuses != b.container_statuses
+        || a.qos_class != b.qos_class
+        || a.ephemeral_container_statuses != b.ephemeral_container_statuses
+        || a.resize != b.resize
+        || a.resource_claim_statuses != b.resource_claim_statuses
+        || a.extended_resource_claim_status != b.extended_resource_claim_status
+        || a.allocated_resources != b.allocated_resources
+        || a.resources != b.resources
+        || a.node_allocatable_resource_claim_statuses != b.node_allocatable_resource_claim_statuses
+        || a.volume_health != b.volume_health
+        || a.conditions.len() != b.conditions.len()
+        || a.conditions.iter().zip(&b.conditions).any(|(x, y)| {
+            x.type_ != y.type_
+                || x.observed_generation != y.observed_generation
+                || x.status != y.status
+                || x.last_transition_time != y.last_transition_time
+                || x.reason != y.reason
+                || x.message != y.message
+        })
 }
 
 /// What [`StatusManager::sync`] did.
@@ -769,6 +1207,33 @@ impl KubeletPodLookup {
             .unwrap_or_else(|| pod.0.status.clone());
         Some((pod, status))
     }
+
+    /// Every Pod the kubelet currently sees, each carrying its latest cached
+    /// `PodStatus` (falling back to `pod.status`, like [`Self::pod_and_status`];
+    /// pinned stale revisions are a log-resolution seam and are ignored here).
+    /// Backs the kubelet endpoint's `/metrics/resource` pod inventory.
+    #[must_use]
+    pub fn pods(&self) -> Vec<v1::Pod> {
+        let objs: Vec<Arc<PodObj>> = match &self.source {
+            PodLookupSource::Informer(lister) => lister.list_all(),
+            PodLookupSource::Static(map) => map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect(),
+        };
+        let observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        objs.into_iter()
+            .map(|obj| {
+                let mut pod = obj.0.clone();
+                if let Some(status) = observed.get(&pod.metadata.uid) {
+                    pod.status = status.clone();
+                }
+                pod
+            })
+            .collect()
+    }
 }
 
 /// `pods/status` writer.
@@ -816,6 +1281,17 @@ impl<C: RkClient> StatusManager<C> {
             .cloned()
     }
 
+    /// `observedGeneration` of the status last written for `uid`, without
+    /// cloning that status.
+    #[must_use]
+    pub fn last_observed_generation(&self, uid: &str) -> Option<i64> {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .map(|s| s.observed_generation)
+    }
+
     /// Forgets `uid` (worker removed).
     pub fn forget(&self, uid: &str) {
         self.last
@@ -847,17 +1323,51 @@ impl<C: RkClient> StatusManager<C> {
 
     /// Writes `status` for `pod` unless unchanged (see module docs).
     ///
+    /// Does not claim ownership of `DisruptionTarget`: any live condition
+    /// written by another controller (e.g. scheduler preemption) is preserved
+    /// verbatim across retries. Call [`Self::sync_with_disruption_target`]
+    /// with `owns_disruption_target = true` when the kubelet itself is
+    /// evicting the pod.
+    ///
     /// # Errors
     /// API failures after [`MAX_STATUS_RETRIES`] attempts.
     pub async fn sync(&self, pod: &v1::Pod, status: &v1::PodStatus) -> Result<StatusWrite> {
+        self.sync_with_disruption_target(pod, status, false).await
+    }
+
+    /// Writes `status` for `pod`, taking ownership of `DisruptionTarget` only
+    /// when `owns_disruption_target` is `true` (a local kubelet eviction
+    /// decision). Otherwise the live object's `DisruptionTarget` (including
+    /// updates or removals by another writer) is preserved.
+    ///
+    /// # Errors
+    /// API failures after [`MAX_STATUS_RETRIES`] attempts.
+    pub async fn sync_with_disruption_target(
+        &self,
+        pod: &v1::Pod,
+        status: &v1::PodStatus,
+        owns_disruption_target: bool,
+    ) -> Result<StatusWrite> {
         let uid = pod.metadata.uid.as_str();
-        self.observed
+        // Publish the exact status (probe times included) without re-allocating
+        // its key or deep-copying it when the cache already holds it.
+        {
+            let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+            match observed.get_mut(uid) {
+                Some(prev) if *prev == *status => {}
+                Some(prev) => *prev = status.clone(),
+                None => {
+                    observed.insert(uid.to_owned(), status.clone());
+                }
+            }
+        }
+        // Compare in place: never clone the last written status just to read it.
+        if self
+            .last
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(uid.to_owned(), status.clone());
-        if self
-            .last(uid)
-            .is_some_and(|prev| !status_differs(&prev, status))
+            .get(uid)
+            .is_some_and(|prev| !status_differs(prev, status))
         {
             return Ok(StatusWrite::Unchanged);
         }
@@ -872,11 +1382,19 @@ impl<C: RkClient> StatusManager<C> {
                 return Ok(StatusWrite::Gone);
             }
             let mut next = status.clone();
-            // Scheduler-owned / foreign conditions come from the live object.
-            next.conditions
-                .retain(|c| KUBELET_CONDITIONS.contains(&c.type_.as_str()));
+            // Upstream `mergePodStatus`: conditions the kubelet owns come
+            // from the computed status (absent = cleared); `DisruptionTarget`
+            // is only claimed when the kubelet made an explicit local
+            // eviction decision; everything else (scheduler-owned / foreign)
+            // comes from the live object.
+            let owned = |ty: &str| {
+                KUBELET_CONDITIONS.contains(&ty)
+                    || RESIZE_CONDITIONS.contains(&ty)
+                    || (owns_disruption_target && ty == "DisruptionTarget")
+            };
+            next.conditions.retain(|c| owned(c.type_.as_str()));
             for c in &fresh.status.conditions {
-                if !KUBELET_CONDITIONS.contains(&c.type_.as_str()) {
+                if !owned(c.type_.as_str()) {
                     next.conditions.push(c.clone());
                 }
             }
@@ -885,6 +1403,18 @@ impl<C: RkClient> StatusManager<C> {
                     next.conditions.push(c.clone());
                 }
             }
+            // Written by the scheduler / DRA controllers, never by the
+            // kubelet: (upstream and RustKube) `NodeRestriction` answers a
+            // node that changes (here: drops) any of them with `403 "node …
+            // cannot update resource claim statuses"`.
+            next.nominated_node_name
+                .clone_from(&fresh.status.nominated_node_name);
+            next.resource_claim_statuses
+                .clone_from(&fresh.status.resource_claim_statuses);
+            next.extended_resource_claim_status
+                .clone_from(&fresh.status.extended_resource_claim_status);
+            next.node_allocatable_resource_claim_statuses
+                .clone_from(&fresh.status.node_allocatable_resource_claim_statuses);
             if !status_differs(&fresh.status, &next) {
                 self.store(uid, next);
                 return Ok(StatusWrite::Unchanged);
@@ -914,10 +1444,13 @@ impl<C: RkClient> StatusManager<C> {
     }
 
     fn store(&self, uid: &str, s: v1::PodStatus) {
-        self.last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(uid.to_owned(), s);
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        match last.get_mut(uid) {
+            Some(slot) => *slot = s,
+            None => {
+                last.insert(uid.to_owned(), s);
+            }
+        }
     }
 
     /// Final deletion of a terminated pod (`gracePeriodSeconds=0`, UID
@@ -981,6 +1514,616 @@ mod tests {
             }),
             logs_drained: Some(state == ContainerRunState::Exited),
         }
+    }
+
+    /// Previous (clone-based) implementation, kept as the oracle.
+    fn reference_status_differs(a: &v1::PodStatus, b: &v1::PodStatus) -> bool {
+        let strip = |s: &v1::PodStatus| {
+            let mut s = s.clone();
+            for c in &mut s.conditions {
+                c.last_probe_time = Time::ZERO;
+            }
+            s
+        };
+        strip(a) != strip(b)
+    }
+
+    fn status_variants() -> Vec<v1::PodStatus> {
+        let base = v1::PodStatus {
+            observed_generation: 3,
+            phase: "Running".to_owned(),
+            conditions: vec![v1::PodCondition {
+                type_: "Ready".to_owned(),
+                status: "True".to_owned(),
+                last_probe_time: Time::from_unix(10, 0),
+                last_transition_time: Time::from_unix(5, 0),
+                reason: "ContainersReady".to_owned(),
+                message: "ok".to_owned(),
+                observed_generation: 2,
+            }],
+            message: "m".to_owned(),
+            reason: "r".to_owned(),
+            nominated_node_name: "n1".to_owned(),
+            host_ip: "10.0.0.1".to_owned(),
+            host_ips: vec![v1::HostIP {
+                ip: "10.0.0.1".to_owned(),
+            }],
+            pod_ip: "10.1.0.2".to_owned(),
+            pod_ips: vec![v1::PodIP {
+                ip: "10.1.0.2".to_owned(),
+            }],
+            start_time: Some(Time::from_unix(1, 0)),
+            container_statuses: vec![v1::ContainerStatus {
+                name: "c".to_owned(),
+                image: "busybox".to_owned(),
+                ..v1::ContainerStatus::default()
+            }],
+            qos_class: "Burstable".to_owned(),
+            resize: "InProgress".to_owned(),
+            ..v1::PodStatus::default()
+        };
+        let mut out = vec![base.clone()];
+        let mut push = |f: fn(&mut v1::PodStatus)| {
+            let mut s = base.clone();
+            f(&mut s);
+            out.push(s);
+        };
+        push(|s| s.observed_generation += 1);
+        push(|s| s.phase = "Pending".to_owned());
+        push(|s| s.conditions[0].status = "False".to_owned());
+        push(|s| s.conditions[0].type_ = "Initialized".to_owned());
+        push(|s| s.conditions[0].reason = "other".to_owned());
+        push(|s| s.conditions[0].message = "other".to_owned());
+        push(|s| s.conditions[0].last_transition_time = Time::from_unix(6, 0));
+        push(|s| s.conditions[0].observed_generation += 1);
+        push(|s| s.conditions.push(v1::PodCondition::default()));
+        push(|s| s.message = "m2".to_owned());
+        push(|s| s.reason = "r2".to_owned());
+        push(|s| s.nominated_node_name = "n2".to_owned());
+        push(|s| s.host_ip = "10.0.0.2".to_owned());
+        push(|s| s.host_ips.clear());
+        push(|s| s.pod_ip = "10.1.0.3".to_owned());
+        push(|s| s.pod_ips.clear());
+        push(|s| s.start_time = None);
+        push(|s| s.container_statuses[0].image = "other".to_owned());
+        push(|s| s.qos_class = "BestEffort".to_owned());
+        push(|s| s.resize = "Infeasible".to_owned());
+        out
+    }
+
+    #[test]
+    fn status_differs_matches_clone_reference_and_ignores_probe_time() {
+        let variants = status_variants();
+        for (i, a) in variants.iter().enumerate() {
+            for (j, b) in variants.iter().enumerate() {
+                assert_eq!(
+                    status_differs(a, b),
+                    reference_status_differs(a, b),
+                    "variant {i} vs {j}"
+                );
+            }
+        }
+        let mut probed = variants[0].clone();
+        probed.conditions[0].last_probe_time = Time::from_unix(99, 0);
+        assert!(!status_differs(&variants[0], &probed));
+    }
+
+    /// Pod with 32 previous conditions: the 4 kubelet ones, `PodScheduled`
+    /// and 27 readiness-gate conditions (all `True`), plus two kubelet-owned
+    /// resize conditions, every container started and ready.
+    fn pod_with_32_conditions() -> (v1::Pod, PodStatusInput) {
+        let mut pod = v1::Pod::default();
+        let cond = |ty: &str| v1::PodCondition {
+            type_: ty.to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: Time::from_unix(7, 0),
+            ..v1::PodCondition::default()
+        };
+        for ty in KUBELET_CONDITIONS {
+            pod.status.conditions.push(cond(ty));
+        }
+        pod.status.conditions.push(cond("PodScheduled"));
+        for i in 0..27 {
+            let ty = format!("example.com/gate-{i:02}");
+            pod.spec.readiness_gates.push(v1::PodReadinessGate {
+                condition_type: ty.clone(),
+            });
+            pod.status.conditions.push(cond(&ty));
+        }
+        assert_eq!(pod.status.conditions.len(), 32);
+        let input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            owned_conditions: vec![
+                v1::PodCondition {
+                    type_: "PodResizePending".to_owned(),
+                    status: "True".to_owned(),
+                    ..v1::PodCondition::default()
+                },
+                v1::PodCondition {
+                    type_: "PodResizeInProgress".to_owned(),
+                    status: "True".to_owned(),
+                    ..v1::PodCondition::default()
+                },
+            ],
+            ..PodStatusInput::default()
+        };
+        (pod, input)
+    }
+
+    /// Probe: previous-condition scan steps of one `pod_conditions` call
+    /// over 32 previous conditions (27 readiness gates).
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn pod_conditions_scan_steps_for_32_conditions() {
+        let (pod, input) = pod_with_32_conditions();
+        COND_SCAN_STEPS.with(|c| c.set(0));
+        let mut clock_read = false;
+        let conds = pod_conditions(
+            &pod,
+            &input,
+            false,
+            true,
+            SystemTime::UNIX_EPOCH,
+            &mut clock_read,
+        );
+        let n = COND_SCAN_STEPS.with(std::cell::Cell::get);
+        assert_eq!(
+            conds
+                .iter()
+                .find(|c| c.type_ == "Ready")
+                .map(|c| c.status.as_str()),
+            Some("True"),
+            "all readiness gates are True"
+        );
+        assert_eq!(conds.len(), 32 + 2);
+        const POD_CONDITIONS_SCAN_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= POD_CONDITIONS_SCAN_BUDGET,
+            "POD_CONDITIONS_SCAN measured {n}"
+        );
+    }
+
+    /// Deterministic xorshift64* stream for the randomized tests.
+    struct Rng(u64);
+
+    impl Rng {
+        fn step(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> usize {
+            usize::try_from(self.step() % n).unwrap()
+        }
+
+        fn flip(&mut self) -> bool {
+            self.step() & 1 == 1
+        }
+    }
+
+    fn quantity(s: &str) -> rk_api_meta::Quantity {
+        s.parse().unwrap()
+    }
+
+    /// The pre-optimization readiness-gate check (scan per gate), kept as
+    /// the oracle.
+    fn reference_readiness_gates_ok(pod: &v1::Pod) -> bool {
+        pod.spec.readiness_gates.iter().all(|g| {
+            pod.status
+                .conditions
+                .iter()
+                .any(|c| c.type_ == g.condition_type && c.status == "True")
+        })
+    }
+
+    #[test]
+    fn readiness_gates_ok_matches_per_gate_scan() {
+        let mut rng = Rng(0x5EED_0001);
+        for _ in 0..2000 {
+            let mut pod = v1::Pod::default();
+            for _ in 0..rng.below(10) {
+                pod.spec.readiness_gates.push(v1::PodReadinessGate {
+                    condition_type: format!("g{}", rng.below(8)),
+                });
+            }
+            for _ in 0..rng.below(12) {
+                pod.status.conditions.push(v1::PodCondition {
+                    type_: format!("g{}", rng.below(8)),
+                    status: if rng.flip() { "True" } else { "False" }.to_owned(),
+                    ..v1::PodCondition::default()
+                });
+            }
+            assert_eq!(
+                readiness_gates_ok(&pod),
+                reference_readiness_gates_ok(&pod),
+                "{pod:?}"
+            );
+        }
+    }
+
+    /// Generated `PodStatus` fields (JSON names) that [`status_differs`]
+    /// deliberately ignores. Empty: every field is compared.
+    const POD_STATUS_IGNORED: &[&str] = &[];
+    /// Generated `PodCondition` fields that [`status_differs`] deliberately
+    /// ignores.
+    const POD_CONDITION_IGNORED: &[&str] = &["lastProbeTime"];
+
+    /// Changes one generated field through the apigen `Message` visitor so it
+    /// no longer compares equal (`PartialEq`) to its previous value.
+    #[derive(Default)]
+    struct Perturb {
+        done: bool,
+    }
+
+    impl rk_api_meta::schema::FieldVisitorMut for Perturb {
+        fn field<T: rk_api_meta::schema::Value + Default>(&mut self, _idx: u8, value: &mut T) {
+            value.accept_mut(self);
+        }
+    }
+
+    impl rk_api_meta::schema::ValueVisitorMut for Perturb {
+        fn bool(&mut self, v: &mut bool) {
+            *v = !*v;
+            self.done = true;
+        }
+        fn i32(&mut self, v: &mut i32) {
+            *v = v.wrapping_add(1);
+            self.done = true;
+        }
+        fn i64(&mut self, v: &mut i64) {
+            *v = v.wrapping_add(1);
+            self.done = true;
+        }
+        fn u32(&mut self, v: &mut u32) {
+            *v = v.wrapping_add(1);
+            self.done = true;
+        }
+        fn u64(&mut self, v: &mut u64) {
+            *v = v.wrapping_add(1);
+            self.done = true;
+        }
+        fn f64(&mut self, v: &mut f64) {
+            *v += 1.0;
+            self.done = true;
+        }
+        fn string(&mut self, v: &mut String) {
+            v.push('x');
+            self.done = true;
+        }
+        fn bytes(&mut self, v: &mut Vec<u8>) {
+            v.push(1);
+            self.done = true;
+        }
+        fn well_known<W: rk_api_meta::schema::WellKnown>(&mut self, v: &mut W) {
+            match rk_api_meta::WellKnownMut::of(v) {
+                Some(rk_api_meta::WellKnownMut::Time(t)) => {
+                    *t = Time::from_unix(t.unix_seconds().wrapping_add(1), 0);
+                    self.done = true;
+                }
+                Some(rk_api_meta::WellKnownMut::Quantity(q)) => {
+                    let one = rk_api_meta::Quantity::parse("1").unwrap();
+                    let two = rk_api_meta::Quantity::parse("2").unwrap();
+                    *q = if *q == one { two } else { one };
+                    self.done = true;
+                }
+                Some(rk_api_meta::WellKnownMut::IntOrString(x)) => {
+                    *x = rk_api_meta::IntOrString::from_int(x.int_val().wrapping_add(1));
+                    self.done = true;
+                }
+                // Not reachable from the fields below today; `done` stays
+                // false so the test names the field to teach `Perturb`.
+                _ => {}
+            }
+        }
+        fn message<M: Message>(&mut self, v: &mut M) {
+            // Changing any one field changes the message.
+            v.visit_field_mut(0, self);
+        }
+        fn option<T: rk_api_meta::schema::Value + Default>(&mut self, v: &mut Option<T>) {
+            match v {
+                None => {
+                    *v = Some(T::default());
+                    self.done = true;
+                }
+                Some(inner) => inner.accept_mut(self),
+            }
+        }
+        fn list<T: rk_api_meta::schema::Value + Default>(&mut self, v: &mut Vec<T>) {
+            v.push(T::default());
+            self.done = true;
+        }
+        fn map<T: rk_api_meta::schema::Value + Default>(
+            &mut self,
+            v: &mut std::collections::BTreeMap<String, T>,
+        ) {
+            v.insert("perturbed".to_owned(), T::default());
+            self.done = true;
+        }
+    }
+
+    use rk_api_meta::schema::Message;
+
+    /// JSON names of `M`'s generated fields in `FIELDS` (visitor index) order.
+    fn generated_field_names<M: Message>() -> Vec<&'static str> {
+        let schema = M::schema().expect("generated schema");
+        (0..usize::from(M::FIELD_COUNT))
+            .map(|i| schema.json_name(i).expect("field name"))
+            .collect()
+    }
+
+    /// G1: drift guard driven by the apigen field visitor. Every generated
+    /// `PodStatus` field and every generated `PodCondition` field (of
+    /// `conditions[0]`) is changed in turn; [`status_differs`] must report a
+    /// difference exactly for the fields not on the explicit ignore lists, and
+    /// agree with the clone-based reference. Strictly stronger than the
+    /// `FIELD_COUNT` const asserts: a field that is added, renamed or dropped
+    /// from the comparison fails here by name.
+    #[test]
+    fn status_differs_covers_every_generated_field() {
+        let base = status_variants().remove(0);
+        assert_eq!(base.conditions.len(), 1);
+
+        let status_fields = generated_field_names::<v1::PodStatus>();
+        for skip in POD_STATUS_IGNORED {
+            assert!(status_fields.contains(skip), "stale PodStatus skip {skip}");
+        }
+        for (idx, name) in status_fields.iter().enumerate() {
+            let mut s = base.clone();
+            let mut p = Perturb::default();
+            assert!(s.visit_field_mut(u8::try_from(idx).unwrap(), &mut p));
+            assert!(p.done, "PodStatus.{name}: teach Perturb this field type");
+            assert_ne!(s, base, "PodStatus.{name}: perturbation was a no-op");
+            let want = !POD_STATUS_IGNORED.contains(name);
+            assert_eq!(status_differs(&base, &s), want, "PodStatus.{name}");
+            assert_eq!(
+                status_differs(&s, &base),
+                want,
+                "PodStatus.{name} (swapped)"
+            );
+            assert_eq!(
+                reference_status_differs(&base, &s),
+                want,
+                "PodStatus.{name} (ref)"
+            );
+        }
+
+        let condition_fields = generated_field_names::<v1::PodCondition>();
+        for skip in POD_CONDITION_IGNORED {
+            assert!(
+                condition_fields.contains(skip),
+                "stale PodCondition skip {skip}"
+            );
+        }
+        for (idx, name) in condition_fields.iter().enumerate() {
+            let mut s = base.clone();
+            let mut p = Perturb::default();
+            assert!(s.conditions[0].visit_field_mut(u8::try_from(idx).unwrap(), &mut p));
+            assert!(p.done, "PodCondition.{name}: teach Perturb this field type");
+            assert_ne!(s, base, "PodCondition.{name}: perturbation was a no-op");
+            let want = !POD_CONDITION_IGNORED.contains(name);
+            assert_eq!(status_differs(&base, &s), want, "PodCondition.{name}");
+            assert_eq!(
+                status_differs(&s, &base),
+                want,
+                "PodCondition.{name} (swapped)"
+            );
+            assert_eq!(
+                reference_status_differs(&base, &s),
+                want,
+                "PodCondition.{name} (ref)"
+            );
+        }
+    }
+
+    fn random_current(rng: &mut Rng) -> Option<ContainerInfo> {
+        match rng.below(6) {
+            0 => None,
+            1 => Some(info(ContainerRunState::Running, None)),
+            2 => Some(info(ContainerRunState::Exited, Some(0))),
+            3 => Some(info(ContainerRunState::Exited, Some(1))),
+            4 => Some(info(ContainerRunState::Created, None)),
+            _ => Some(info(ContainerRunState::Unknown, None)),
+        }
+    }
+
+    /// One random change to a container view (numerically equal but
+    /// textually different quantities included).
+    fn mutate_view(rng: &mut Rng, v: &mut ContainerView) {
+        match rng.below(8) {
+            0 => v.ready = !v.ready,
+            1 => v.started = !v.started,
+            2 => v.current = random_current(rng),
+            3 => v.previous = random_current(rng),
+            4 => {
+                v.waiting = match v.waiting {
+                    Some(_) => None,
+                    None => Some(("CrashLoopBackOff".to_owned(), "back-off".to_owned())),
+                };
+            }
+            5 => {
+                let q = ["1", "1000m", "2"][rng.below(3)];
+                v.allocated = Some(BTreeMap::from([("cpu".to_owned(), quantity(q))]));
+            }
+            6 => {
+                let q = ["1Gi", "1024Mi", "2Gi"][rng.below(3)];
+                v.resources = Some(v1::ResourceRequirements {
+                    limits: Some(BTreeMap::from([("memory".to_owned(), quantity(q))])),
+                    ..v1::ResourceRequirements::default()
+                });
+            }
+            _ => v.restart_pending = !v.restart_pending,
+        }
+    }
+
+    /// One random change to the status input (or none).
+    fn mutate_input(rng: &mut Rng, input: &mut PodStatusInput) {
+        match rng.below(10) {
+            0..=2 => {
+                let i = rng.below(2);
+                mutate_view(rng, &mut input.app[i]);
+            }
+            3 => mutate_view(rng, &mut input.init[0]),
+            4 => {
+                input.start_time = match input.start_time {
+                    Some(_) => None,
+                    None => Some(Time::from_unix(1, 0)),
+                };
+            }
+            5 => input.terminating = !input.terminating,
+            6 => {
+                input.failed = match input.failed {
+                    Some(_) => None,
+                    None => Some(("DeadlineExceeded".to_owned(), "too long".to_owned())),
+                };
+            }
+            7 => {
+                if input.owned_conditions.is_empty() {
+                    input.owned_conditions.push(v1::PodCondition {
+                        type_: "PodResizePending".to_owned(),
+                        status: "True".to_owned(),
+                        ..v1::PodCondition::default()
+                    });
+                } else {
+                    input.owned_conditions.clear();
+                }
+            }
+            8 => input.sandbox_ready = !input.sandbox_ready,
+            _ => {}
+        }
+    }
+
+    /// One random change to the pod: a new `Arc` (identical or modified)
+    /// or, most often, the same object.
+    fn mutate_pod(rng: &mut Rng, pod: &mut Arc<PodObj>, last: &v1::PodStatus) {
+        let mut next = pod.0.clone();
+        match rng.below(10) {
+            0 => {}
+            1 | 2 => next.status = last.clone(),
+            3 => next.metadata.generation += 1,
+            4 => {
+                let gate = format!("example.com/g{}", rng.below(6));
+                next.spec.readiness_gates.push(v1::PodReadinessGate {
+                    condition_type: gate.clone(),
+                });
+                next.status.conditions.push(v1::PodCondition {
+                    type_: gate,
+                    status: if rng.flip() { "True" } else { "False" }.to_owned(),
+                    last_transition_time: Time::from_unix(3, 0),
+                    ..v1::PodCondition::default()
+                });
+            }
+            5 => {
+                next.spec.restart_policy =
+                    ["", "Always", "OnFailure", "Never"][rng.below(4)].to_owned();
+            }
+            _ => return,
+        }
+        *pod = Arc::new(crate::api::Typed(next));
+    }
+
+    /// The memo (skip path) and the full computation agree byte-for-byte
+    /// (`Debug` shows quantity text) over a randomized sequence of pod,
+    /// input and clock changes.
+    #[test]
+    fn status_memo_matches_full_compute_over_random_changes() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut pod = Arc::new(crate::api::Typed(v1::Pod::default()));
+        let mut input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("init"),
+                current: Some(info(ContainerRunState::Exited, Some(0))),
+                ..ContainerView::default()
+            }],
+            app: vec![
+                ContainerView {
+                    spec: ctr("a"),
+                    ..ContainerView::default()
+                },
+                ContainerView {
+                    spec: ctr("b"),
+                    ..ContainerView::default()
+                },
+            ],
+            sandbox_ready: true,
+            host_ip: "10.0.0.1".to_owned(),
+            pod_ips: vec!["10.1.0.2".to_owned()],
+            ..PodStatusInput::default()
+        };
+        let mut memo = PodStatusMemo::new();
+        let mut now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let mut last = v1::PodStatus::default();
+        const STEPS: u64 = 4000;
+        for step in 0..STEPS {
+            mutate_pod(&mut rng, &mut pod, &last);
+            mutate_input(&mut rng, &mut input);
+            now += std::time::Duration::from_millis([0, 300, 1000, 5000][rng.below(4)]);
+            let memoized = memo.compute(&pod, input.clone(), now);
+            let full = compute_pod_status(&pod, &input, now);
+            assert_eq!(format!("{memoized:?}"), format!("{full:?}"), "step {step}");
+            assert!(!status_differs(&memoized, &full), "step {step}");
+            last = full;
+        }
+        assert!(memo.hits() > 0, "the skip path was exercised");
+        assert!(memo.hits() < STEPS, "the full path was exercised");
+    }
+
+    /// A result that read the clock is reused only within the same whole
+    /// second; a numerically equal but textually different quantity is a
+    /// change.
+    #[test]
+    fn status_memo_respects_clock_and_quantity_text() {
+        let pod = Arc::new(crate::api::Typed(v1::Pod::default()));
+        let mut input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                allocated: Some(BTreeMap::from([("memory".to_owned(), quantity("1024"))])),
+                ..ContainerView::default()
+            }],
+            ..PodStatusInput::default()
+        };
+        let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(100_200);
+        let mut memo = PodStatusMemo::new();
+        let s0 = memo.compute(&pod, input.clone(), t0);
+        let same_second = t0 + std::time::Duration::from_millis(700);
+        assert_eq!(memo.compute(&pod, input.clone(), same_second), s0);
+        assert_eq!(memo.hits(), 1);
+        let next_second = t0 + std::time::Duration::from_millis(800);
+        let s1 = memo.compute(&pod, input.clone(), next_second);
+        assert_eq!(memo.hits(), 1, "a clock-dependent result is not reused");
+        assert_eq!(s1, compute_pod_status(&pod, &input, next_second));
+        assert_ne!(
+            s0.conditions[0].last_transition_time,
+            s1.conditions[0].last_transition_time
+        );
+
+        // Numerically equal, different text: `"1024"` (DecimalSI) vs `"1Ki"`
+        // (BinarySI). (`"1000m"` would not do: it parses to the canonical `"1"`.)
+        input.app[0].allocated = Some(BTreeMap::from([("memory".to_owned(), quantity("1Ki"))]));
+        assert_eq!(quantity("1024"), quantity("1Ki"));
+        let s2 = memo.compute(&pod, input.clone(), next_second);
+        assert_eq!(memo.hits(), 1, "\"1024\" -> \"1Ki\" recomputes");
+        assert_eq!(s2, compute_pod_status(&pod, &input, next_second));
+        let text = |s: &v1::PodStatus| {
+            s.container_statuses[0]
+                .allocated_resources
+                .as_ref()
+                .and_then(|m| m.get("memory"))
+                .map(|q| q.as_str().to_owned())
+        };
+        assert_eq!(text(&s1).as_deref(), Some("1024"));
+        assert_eq!(text(&s2).as_deref(), Some("1Ki"));
     }
 
     #[test]
@@ -1133,5 +2276,537 @@ mod tests {
         assert!(!status_differs(&s0, &s1), "same inputs ⇒ identical status");
         assert_eq!(s0.container_statuses[0].container_id, "rustkube://k1-0");
         assert_eq!(qos_class(&pod), "BestEffort");
+    }
+
+    /// A status write never drops the DRA claim statuses of the live pod
+    /// (upstream `NodeRestriction` forbids a node to modify them).
+    #[tokio::test]
+    async fn status_writes_keep_fields_node_restriction_forbids_a_node_to_change() {
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::ManualClock::new(
+            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+        ));
+        let api = crate::fake::FakeApiServer::new(clock);
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "claims".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.spec.node_name = "n1".to_owned();
+        pod.spec.containers = Some(vec![ctr("app")]);
+        pod.status.resource_claim_statuses = vec![v1::PodResourceClaimStatus {
+            name: "gpu".to_owned(),
+            resource_claim_name: Some("claims-gpu-x7".to_owned()),
+        }];
+        let created = api.create(&pod).expect("create");
+        assert_eq!(created.status.resource_claim_statuses.len(), 1);
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").expect("identity"));
+        let sm = StatusManager::new(Arc::new(api.clone()), ctx);
+        let computed = v1::PodStatus {
+            phase: "Pending".to_owned(),
+            ..v1::PodStatus::default()
+        };
+        assert_eq!(
+            Box::pin(sm.sync(&created, &computed)).await.expect("sync"),
+            StatusWrite::Updated
+        );
+        let stored = api.get::<v1::Pod>("default", "claims").expect("pod");
+        assert_eq!(stored.status.phase, "Pending");
+        assert_eq!(
+            stored.status.resource_claim_statuses,
+            created.status.resource_claim_statuses
+        );
+    }
+
+    #[test]
+    fn pod_status_tracks_metadata_generation_and_triggers_diff() {
+        let mut pod = v1::Pod::default();
+        pod.metadata.generation = 1;
+        let input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let s1 = compute_pod_status(&pod, &input, t0);
+        assert_eq!(s1.observed_generation, 1);
+        for c in &s1.conditions {
+            assert_eq!(
+                c.observed_generation, 1,
+                "condition {} should carry observedGeneration=1",
+                c.type_
+            );
+        }
+
+        // Spec update bumps generation -> observedGeneration tracks it and status_differs triggers.
+        let mut pod2 = pod.clone();
+        pod2.metadata.generation = 2;
+        pod2.status = s1.clone();
+        let s2 = compute_pod_status(&pod2, &input, t0 + std::time::Duration::from_secs(10));
+        assert_eq!(s2.observed_generation, 2);
+        assert!(
+            status_differs(&s1, &s2),
+            "generation bump must trigger pods/status write"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_preserves_control_plane_dra_claim_statuses() {
+        let api = Arc::new(crate::fake::FakeApiServer::new(Arc::new(
+            crate::clock::SystemClock,
+        )));
+        let ctx = RequestContext::default();
+        let mut created_pod = v1::Pod::default();
+        created_pod.metadata.name = "dra-pod".to_owned();
+        created_pod.metadata.namespace = "default".to_owned();
+        created_pod.spec.node_name = "node-1".to_owned();
+        created_pod.spec.containers = Some(vec![ctr("c")]);
+
+        let created = api
+            .create_typed(
+                &ctx,
+                &crate::api::Typed(created_pod),
+                &rk_client_api::CreateOptions::default(),
+            )
+            .await
+            .expect("create pod")
+            .0;
+
+        let claim_statuses = vec![v1::PodResourceClaimStatus {
+            name: "gpu".to_owned(),
+            resource_claim_name: Some("dra-pod-gpu-abcde".to_owned()),
+        }];
+        let ext_status = Some(Box::new(v1::PodExtendedResourceClaimStatus {
+            request_mappings: Some(vec![v1::ContainerExtendedResourceRequest {
+                container_name: "c".to_owned(),
+                resource_name: "example.com/gpu".to_owned(),
+                request_name: "container-0-request-0".to_owned(),
+            }]),
+            resource_claim_name: "dra-pod-extended-resources-xyz".to_owned(),
+        }));
+        let node_alloc_statuses = vec![v1::NodeAllocatableResourceClaimStatus {
+            resource_claim_name: "dra-pod-alloc-1".to_owned(),
+            containers: vec!["c".to_owned()],
+            ..v1::NodeAllocatableResourceClaimStatus::default()
+        }];
+
+        // Simulate control plane (ResourceClaimController / scheduler) writing
+        // DRA claim statuses and nomination to pods/status.
+        let mut live_pod = created.clone();
+        live_pod.status.resource_claim_statuses = claim_statuses.clone();
+        live_pod.status.extended_resource_claim_status = ext_status.clone();
+        live_pod.status.node_allocatable_resource_claim_statuses = node_alloc_statuses.clone();
+        live_pod.status.nominated_node_name = "node-1".to_owned();
+        api.update_status(
+            &ctx,
+            &crate::api::Typed(live_pod),
+            &UpdateOptions::default(),
+        )
+        .await
+        .expect("control-plane pods/status update");
+
+        // Stale pod copy lacking control-plane-written DRA claim statuses.
+        let input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let computed = compute_pod_status(&created, &input, t0);
+        assert!(computed.resource_claim_statuses.is_empty());
+        assert!(computed.extended_resource_claim_status.is_none());
+
+        let mgr = StatusManager::new(Arc::clone(&api), ctx.clone());
+        let write = Box::pin(mgr.sync(&created, &computed))
+            .await
+            .expect("status sync must succeed");
+        assert_eq!(write, StatusWrite::Updated);
+        assert_eq!(mgr.writes(), 1);
+
+        let stored = api
+            .get_typed::<PodObj>(
+                &ctx,
+                NamespaceScope::namespaced("default"),
+                "dra-pod",
+                &GetOptions::default(),
+            )
+            .await
+            .expect("get stored pod")
+            .0;
+        assert_eq!(stored.status.phase, "Running");
+        assert_eq!(stored.status.resource_claim_statuses, claim_statuses);
+        assert_eq!(stored.status.extended_resource_claim_status, ext_status);
+        assert_eq!(
+            stored.status.node_allocatable_resource_claim_statuses,
+            node_alloc_statuses
+        );
+        assert_eq!(stored.status.nominated_node_name, "node-1");
+
+        // Once the pod informer catches up, compute_pod_status carries the
+        // control-plane fields forward and StatusManager suppresses no-op writes.
+        let computed2 = compute_pod_status(&stored, &input, t0 + std::time::Duration::from_secs(5));
+        assert_eq!(computed2.resource_claim_statuses, claim_statuses);
+        assert_eq!(computed2.extended_resource_claim_status, ext_status);
+        let write2 = Box::pin(mgr.sync(&stored, &computed2))
+            .await
+            .expect("no-op status sync must succeed");
+        assert_eq!(write2, StatusWrite::Unchanged);
+        assert_eq!(mgr.writes(), 1);
+    }
+
+    #[test]
+    fn finding_15_qos_class_matches_api_for_pod_level_and_storage_only() {
+        let mut pod_level_g = v1::Pod::default();
+        pod_level_g.spec.containers = Some(vec![ctr("c")]);
+        pod_level_g.spec.resources = Some(Box::new(v1::ResourceRequirements {
+            requests: Some(std::collections::BTreeMap::from([
+                (
+                    "cpu".to_owned(),
+                    rk_api_meta::Quantity::parse("100m").unwrap(),
+                ),
+                (
+                    "memory".to_owned(),
+                    rk_api_meta::Quantity::parse("128Mi").unwrap(),
+                ),
+            ])),
+            limits: Some(std::collections::BTreeMap::from([
+                (
+                    "cpu".to_owned(),
+                    rk_api_meta::Quantity::parse("100m").unwrap(),
+                ),
+                (
+                    "memory".to_owned(),
+                    rk_api_meta::Quantity::parse("128Mi").unwrap(),
+                ),
+            ])),
+            ..v1::ResourceRequirements::default()
+        }));
+        assert_eq!(qos_class(&pod_level_g), "Guaranteed");
+
+        let mut storage_only = v1::Pod::default();
+        let mut c = ctr("c");
+        c.resources.requests = Some(std::collections::BTreeMap::from([(
+            "ephemeral-storage".to_owned(),
+            rk_api_meta::Quantity::parse("1Gi").unwrap(),
+        )]));
+        storage_only.spec.containers = Some(vec![c]);
+        assert_eq!(qos_class(&storage_only), "BestEffort");
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercises update, conflict retry, removal and kubelet ownership in one flow"
+    )]
+    async fn finding_19_foreign_disruption_target_preserved_on_status_sync() {
+        let api = Arc::new(crate::fake::FakeApiServer::new(Arc::new(
+            crate::clock::SystemClock,
+        )));
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").unwrap());
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "p".to_owned();
+        pod.metadata.namespace = "ns".to_owned();
+        pod.metadata.generation = 2;
+        pod.spec.node_name = "n1".to_owned();
+        pod.spec.containers = Some(vec![ctr("c")]);
+        let mut created = crate::fake::FakeApiServer::create(&api, &pod).unwrap();
+        created.status.conditions.push(v1::PodCondition {
+            type_: "DisruptionTarget".to_owned(),
+            status: "True".to_owned(),
+            reason: "PreemptionByScheduler".to_owned(),
+            message: "preempted-v1".to_owned(),
+            observed_generation: 1,
+            ..v1::PodCondition::default()
+        });
+        let mut stale_snapshot = api
+            .update_status(&ctx, &crate::api::Typed(created), &UpdateOptions::default())
+            .await
+            .unwrap()
+            .0;
+        stale_snapshot.metadata.generation = 2;
+
+        // Kubelet computes status from stale_snapshot WITHOUT owning DisruptionTarget.
+        let input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let computed = compute_pod_status(&stale_snapshot, &input, SystemTime::UNIX_EPOCH);
+        let dt_computed = computed
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "DisruptionTarget")
+            .unwrap();
+        assert_eq!(dt_computed.observed_generation, 1);
+
+        // Scheduler updates DisruptionTarget on live object; 409 Conflict retry preserves it.
+        let mut live = crate::fake::FakeApiServer::get::<v1::Pod>(&api, "ns", "p").unwrap();
+        live.status.conditions[0].message = "preempted-v2".to_owned();
+        live.status.conditions[0].observed_generation = 2;
+        api.update_status(&ctx, &crate::api::Typed(live), &UpdateOptions::default())
+            .await
+            .unwrap();
+        let sm = StatusManager::new(Arc::clone(&api), ctx.clone());
+        api.inject_fault(
+            crate::fake::FakeVerb::UpdateStatus,
+            "pods",
+            rk_client_api::ClientError::from_status(rk_api_meta::Status::conflict(
+                rk_api_meta::GroupResource {
+                    group: "",
+                    resource: "pods",
+                },
+                "p",
+                "conflict",
+            )),
+        );
+        Box::pin(sm.sync(&stale_snapshot, &computed)).await.unwrap();
+        let after = crate::fake::FakeApiServer::get::<v1::Pod>(&api, "ns", "p").unwrap();
+        let dt_live = after
+            .status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "DisruptionTarget")
+            .unwrap();
+        assert_eq!(
+            (dt_live.message.as_str(), dt_live.observed_generation),
+            ("preempted-v2", 2)
+        );
+
+        // Scheduler removes DisruptionTarget; stale snapshot must NOT resurrect it.
+        let mut cleared = after;
+        cleared
+            .status
+            .conditions
+            .retain(|c| c.type_ != "DisruptionTarget");
+        api.update_status(&ctx, &crate::api::Typed(cleared), &UpdateOptions::default())
+            .await
+            .unwrap();
+        let mut computed2 = computed;
+        computed2.host_ip = "10.0.0.2".to_owned();
+        Box::pin(sm.sync(&stale_snapshot, &computed2))
+            .await
+            .unwrap();
+        let after_clear = crate::fake::FakeApiServer::get::<v1::Pod>(&api, "ns", "p").unwrap();
+        assert!(
+            after_clear
+                .status
+                .conditions
+                .iter()
+                .all(|c| c.type_ != "DisruptionTarget")
+        );
+
+        // Explicit kubelet eviction ownership DOES write DisruptionTarget.
+        let ev_input = PodStatusInput {
+            terminating: true,
+            failed: Some(("Evicted".to_owned(), "low memory".to_owned())),
+            owned_conditions: vec![v1::PodCondition {
+                type_: "DisruptionTarget".to_owned(),
+                status: "True".to_owned(),
+                reason: "TerminationByKubelet".to_owned(),
+                message: "low memory".to_owned(),
+                ..v1::PodCondition::default()
+            }],
+            ..input
+        };
+        let ev_status = compute_pod_status(&stale_snapshot, &ev_input, SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            ev_status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == "DisruptionTarget")
+                .unwrap()
+                .observed_generation,
+            2
+        );
+        Box::pin(sm.sync_with_disruption_target(&stale_snapshot, &ev_status, true))
+            .await
+            .unwrap();
+        let final_pod = crate::fake::FakeApiServer::get::<v1::Pod>(&api, "ns", "p").unwrap();
+        let dt_final = final_pod
+            .status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "DisruptionTarget")
+            .unwrap();
+        assert_eq!(
+            (dt_final.reason.as_str(), dt_final.message.as_str()),
+            ("TerminationByKubelet", "low memory")
+        );
+    }
+
+    #[test]
+    fn init_container_status_transitions_and_conditions() {
+        let mut pod = v1::Pod::default();
+        pod.spec.restart_policy = "Always".to_owned();
+
+        // 1. Waiting regular init container: ready=false, started=false, Initialized=False (ContainersNotInitialized).
+        let waiting_input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("init1"),
+                image_id: "img://init".to_owned(),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&pod, &waiting_input, SystemTime::UNIX_EPOCH);
+        assert_eq!(st.phase, "Pending");
+        assert_eq!(st.init_container_statuses.len(), 1);
+        let init0 = st.init_container_statuses.first().expect("init0");
+        assert!(!init0.ready);
+        assert_eq!(init0.started, Some(false));
+        assert_eq!(
+            init0.state.waiting.as_ref().map(|w| w.reason.as_str()),
+            Some("PodInitializing")
+        );
+        let init_cond = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Initialized")
+            .unwrap();
+        assert_eq!(init_cond.status, "False");
+        assert_eq!(init_cond.reason, "ContainersNotInitialized");
+
+        // 2. Running regular init container: ready=false, started=false, state=Running.
+        let running_input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("init1"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                image_id: "img://init".to_owned(),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&pod, &running_input, SystemTime::UNIX_EPOCH);
+        let init0 = st.init_container_statuses.first().expect("init0");
+        assert!(!init0.ready);
+        assert_eq!(init0.started, Some(false));
+        assert!(init0.state.running.is_some());
+
+        // 3. Completed regular init container (exitCode 0): ready=true, started=false, state=Terminated.
+        let mut init_done_info = info(ContainerRunState::Exited, Some(0));
+        init_done_info.attempt = 2;
+        let done_input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("init1"),
+                current: Some(init_done_info),
+                image_id: "img://init".to_owned(),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&pod, &done_input, SystemTime::UNIX_EPOCH);
+        assert_eq!(st.phase, "Running");
+        let is = st.init_container_statuses.first().expect("init0");
+        assert!(is.ready, "completed init container must be Ready");
+        assert_eq!(is.started, Some(false));
+        assert_eq!(is.restart_count, 2);
+        assert_eq!(is.image_id, "img://init");
+        assert_eq!(is.container_id, "rustkube://k1-0");
+        let term = is.state.terminated.as_ref().expect("terminated");
+        assert_eq!(term.exit_code, 0);
+        assert_eq!(term.reason, "Completed");
+        let init_cond = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Initialized")
+            .unwrap();
+        assert_eq!(init_cond.status, "True");
+    }
+
+    #[test]
+    fn failed_init_and_native_sidecar_status() {
+        let mut pod = v1::Pod::default();
+        pod.spec.restart_policy = "Always".to_owned();
+
+        // 4. Failed regular init container on RestartNever pod: phase=Failed,
+        //    init.ready=false, Initialized=False with reason ContainersNotInitialized (NOT PodCompleted!).
+        let mut never_pod = v1::Pod::default();
+        never_pod.spec.restart_policy = "Never".to_owned();
+        let failed_input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("init1"),
+                current: Some(info(ContainerRunState::Exited, Some(1))),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&never_pod, &failed_input, SystemTime::UNIX_EPOCH);
+        assert_eq!(st.phase, "Failed");
+        assert!(!st.init_container_statuses.first().expect("init0").ready);
+        let init_cond = st
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Initialized")
+            .unwrap();
+        assert_eq!(init_cond.status, "False");
+        assert_eq!(init_cond.reason, "ContainersNotInitialized");
+        assert!(init_cond.message.contains("init1"));
+
+        // 5. Native sidecar init container (restartPolicy: Always): reports started=Some(true) and ready=true while running.
+        let sidecar_input = PodStatusInput {
+            init: vec![ContainerView {
+                spec: ctr("sidecar"),
+                sidecar: true,
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                image_id: "img://sidecar".to_owned(),
+                ..ContainerView::default()
+            }],
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            ..PodStatusInput::default()
+        };
+        let st = compute_pod_status(&pod, &sidecar_input, SystemTime::UNIX_EPOCH);
+        assert_eq!(st.phase, "Running");
+        let sidecar0 = st.init_container_statuses.first().expect("sidecar0");
+        assert!(sidecar0.ready);
+        assert_eq!(sidecar0.started, Some(true));
     }
 }

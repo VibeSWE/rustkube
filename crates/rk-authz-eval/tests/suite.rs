@@ -640,6 +640,67 @@ fn bind_check_defaults_empty_role_ref_group_to_rbac() {
     );
 }
 
+/// RB5: upstream `ConfirmNoEscalation` (pkg/registry/rbac/validation/
+/// rule.go:69-86) lists EVERY missing permission: all atomic sub-rules
+/// (`Covers`), compacted per group/resource with the verbs in breakdown order
+/// (`CompactRules`), rendered by `CompactString`, de-duplicated and sorted;
+/// never truncated for a role of realistic size (an aggregated `edit`-like
+/// role: 20 resources x 8 verbs = 160 sub-rules).
+#[test]
+fn escalation_message_lists_every_missing_rule_like_upstream() {
+    let snap = escalation_snapshot();
+    let none: Vec<String> = Vec::new();
+    let verbs = [
+        "create",
+        "delete",
+        "deletecollection",
+        "patch",
+        "update",
+        "get",
+        "list",
+        "watch",
+    ];
+    let resources: Vec<String> = (0..20).map(|i| format!("res{i:02}")).collect();
+    let rules: &'static [Rule] = Box::leak(Box::new([
+        Rule::new(verbs).groups([""]).resources(resources.clone()),
+        Rule::new(["get"])
+            .groups(["apps"])
+            .resources(["deployments"]),
+        Rule::new(["get", "list"]).urls(["/metrics"]),
+    ]));
+    let write = RoleWrite {
+        kind: RoleKind::ClusterRole,
+        request_namespace: "",
+        request_name: "",
+        rules,
+        has_aggregation_rule: false,
+    };
+    let err = check_role_write(&snap, &snap, UserInfo::new("lead", &none), &write).unwrap_err();
+    assert_eq!(err.kind(), EscalationErrorKind::PermissionsNotHeld);
+    assert!(!err.missing_truncated());
+    assert_eq!(err.missing_rules().len(), 160 + 1 + 2);
+    let mut want: Vec<String> = resources
+        .iter()
+        .map(|r| {
+            format!(
+                "{{APIGroups:[\"\"], Resources:[\"{r}\"], Verbs:[\"create\" \"delete\" \"deletecollection\" \"patch\" \"update\" \"get\" \"list\" \"watch\"]}}"
+            )
+        })
+        .collect();
+    want.push("{APIGroups:[\"apps\"], Resources:[\"deployments\"], Verbs:[\"get\"]}".to_owned());
+    // Non-resource sub-rules are never "simple": one line per verb.
+    want.push("{NonResourceURLs:[\"/metrics\"], Verbs:[\"get\"]}".to_owned());
+    want.push("{NonResourceURLs:[\"/metrics\"], Verbs:[\"list\"]}".to_owned());
+    want.sort_unstable();
+    assert_eq!(
+        err.message(),
+        format!(
+            "user \"lead\" (groups=[]) is attempting to grant RBAC permissions not currently held:\n{}",
+            want.join("\n")
+        )
+    );
+}
+
 #[test]
 fn binding_writes_reject_invalid_role_ref_path_segments() {
     let snap = escalation_snapshot();
@@ -720,10 +781,9 @@ fn huge_compact_rules_compile_and_deny_with_bounded_memory() {
     assert_eq!(err.kind(), EscalationErrorKind::PermissionsNotHeld);
     assert_eq!(err.missing_rules().len(), MAX_REPORTED_MISSING);
     assert!(err.missing_truncated());
-    assert!(
-        err.message()
-            .contains("truncated: more than 64 missing permissions")
-    );
+    assert!(err.message().contains(&format!(
+        "truncated: more than {MAX_REPORTED_MISSING} missing permissions"
+    )));
     let write = RoleWrite {
         kind: RoleKind::ClusterRole,
         request_namespace: "",
@@ -952,6 +1012,74 @@ mod oracle {
     pub(super) fn any_rule_allows(rules: &[Rule], req: &AuthzRequest<'_>) -> bool {
         rules.iter().any(|r| rule_allows(r, req))
     }
+
+    /// Role table lookup: last insert wins per `(kind, namespace, name)`, a
+    /// `ClusterRole` ignores the namespace it was added with, and a `Role`
+    /// without a namespace is dropped.
+    pub(super) fn role_rules<'r>(
+        roles: &'r Roles,
+        kind: RoleKind,
+        ns: &str,
+        name: &str,
+    ) -> Option<&'r [Rule]> {
+        roles
+            .iter()
+            .rev()
+            .find(|(k, n, role, _)| {
+                *k == kind
+                    && role == name
+                    && match kind {
+                        RoleKind::ClusterRole => true,
+                        RoleKind::Role => !n.is_empty() && n == ns,
+                    }
+            })
+            .map(|(_, _, _, rules)| rules.as_slice())
+    }
+
+    /// Upstream `GetRoleReferenceRules` with exact error text.
+    pub(super) fn role_ref_rules<'r>(
+        roles: &'r Roles,
+        role_ref: &RoleRefSpec,
+        ns: &str,
+    ) -> Result<&'r [Rule], String> {
+        let name = &role_ref.name;
+        match role_ref.kind.as_str() {
+            "Role" => role_rules(roles, RoleKind::Role, ns, name)
+                .ok_or_else(|| format!("role.rbac.authorization.k8s.io \"{name}\" not found")),
+            "ClusterRole" => role_rules(roles, RoleKind::ClusterRole, "", name).ok_or_else(|| {
+                format!("clusterrole.rbac.authorization.k8s.io \"{name}\" not found")
+            }),
+            other => Err(format!("unsupported role reference kind: \"{other}\"")),
+        }
+    }
+
+    /// Resolution errors of every binding applying to `user` in `ns`, in
+    /// upstream visit order (cluster bindings, then the namespace's).
+    pub(super) fn rules_for_errors(
+        roles: &Roles,
+        bindings: &[BindingSpec],
+        user: UserInfo<'_>,
+        ns: &str,
+    ) -> Vec<String> {
+        let cluster = bindings
+            .iter()
+            .filter(|b| b.kind == BindingKind::ClusterRoleBinding);
+        let namespaced = bindings
+            .iter()
+            .filter(|b| b.kind == BindingKind::RoleBinding && !ns.is_empty() && b.namespace == ns);
+        cluster
+            .chain(namespaced)
+            .filter(|b| b.subjects.iter().any(|s| applies(user, s, scope(b))))
+            .filter_map(|b| match b.validate() {
+                Err(e) => Some(format!(
+                    "{}.rbac.authorization.k8s.io \"{}\" is invalid: {e}",
+                    b.kind.resource(),
+                    b.name
+                )),
+                Ok(_) => role_ref_rules(roles, &b.role_ref, scope(b)).err(),
+            })
+            .collect()
+    }
 }
 
 const VERBS: &[&str] = &[
@@ -984,6 +1112,8 @@ const URLS: &[&str] = &[
 ];
 const USERS: &[&str] = &[
     "alice",
+    // Never a binding subject: the miss-heavy (no grant at all) path.
+    "stranger",
     "bob",
     "system:serviceaccount:ns1:sa",
     "system:serviceaccount:ns2:sa",
@@ -1050,14 +1180,13 @@ fn arb_subject() -> impl Strategy<Value = SubjectSpec> {
 fn arb_role() -> impl Strategy<Value = (RoleKind, String, String, Vec<Rule>)> {
     (
         prop_oneof![Just(RoleKind::Role), Just(RoleKind::ClusterRole)],
-        select(&["ns1", "ns2"][..]),
+        // `""` exercises the dropped namespace-less `Role`; a `ClusterRole`
+        // keeps its (ignored) namespace so `add_role` must normalise it.
+        select(&["", "ns1", "ns2"][..]),
         select(ROLE_NAMES),
         prop::collection::vec(arb_rule(), 0..4),
     )
-        .prop_map(|(k, ns, name, rules)| {
-            let ns = if k == RoleKind::ClusterRole { "" } else { ns };
-            (k, ns.to_owned(), name.to_owned(), rules)
-        })
+        .prop_map(|(k, ns, name, rules)| (k, ns.to_owned(), name.to_owned(), rules))
 }
 
 fn arb_binding() -> impl Strategy<Value = BindingSpec> {
@@ -1187,6 +1316,37 @@ proptest! {
                 .cloned()
                 .collect();
             prop_assert!(confirm_no_escalation(&snap, req.user, req.namespace, &self_coverable).is_ok());
+            // Resolution errors: exact text and visit order.
+            let want_errors = oracle::rules_for_errors(&roles, &bindings, req.user, req.namespace);
+            prop_assert_eq!(&listed.errors, &want_errors);
+            if !want {
+                prop_assert_eq!(&snap.explain(&req).errors, &want_errors);
+            }
+        }
+        // Role table: last-insert-wins lookups and exact `roleRef` error text.
+        let names = ROLE_NAMES.iter().copied().chain(["missing", ""]);
+        for name in names {
+            for ns in ["", "ns1", "ns2", "ns3"] {
+                for kind in [RoleKind::Role, RoleKind::ClusterRole] {
+                    prop_assert_eq!(
+                        snap.role_rules(kind, ns, name),
+                        oracle::role_rules(&roles, kind, ns, name),
+                        "role_rules({:?}, {:?}, {:?})", kind, ns, name
+                    );
+                }
+                for ref_kind in ["Role", "ClusterRole", "Bogus", ""] {
+                    let role_ref = RoleRefSpec {
+                        api_group: "rbac.authorization.k8s.io".into(),
+                        kind: ref_kind.into(),
+                        name: name.into(),
+                    };
+                    prop_assert_eq!(
+                        snap.role_ref_rules(&role_ref, ns),
+                        oracle::role_ref_rules(&roles, &role_ref, ns),
+                        "role_ref_rules({:?}, {:?})", role_ref, ns
+                    );
+                }
+            }
         }
     }
 
@@ -1211,4 +1371,74 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn raw_non_utf8_subresource_never_matches_fffd_grant_but_matches_wildcard() {
+    let mut b = SnapshotBuilder::new();
+    b.add_cluster_role(
+        "fffd-extra",
+        vec![
+            Rule::new(["impersonate"])
+                .groups(["authentication.k8s.io"])
+                .resources(["userextras/foo\u{FFFD}", "*/foo\u{FFFD}", "userextras/*"]),
+        ],
+    );
+    b.add_cluster_role(
+        "wild-extra",
+        vec![
+            Rule::new(["impersonate"])
+                .groups(["authentication.k8s.io"])
+                .resources(["*"]),
+        ],
+    );
+    b.add_binding(BindingSpec::cluster(
+        "alice-fffd",
+        RoleRefSpec::cluster_role("fffd-extra"),
+        vec![SubjectSpec::user("alice")],
+    ));
+    b.add_binding(BindingSpec::cluster(
+        "bob-wild",
+        RoleRefSpec::cluster_role("wild-extra"),
+        vec![SubjectSpec::user("bob")],
+    ));
+    let snap = b.build();
+
+    let empty_groups: Vec<String> = Vec::new();
+    let alice = UserInfo::new("alice", &empty_groups);
+    let bob = UserInfo::new("bob", &empty_groups);
+    let attrs = ResourceAttrs::new("authentication.k8s.io", "userextras")
+        .subresource("foo\u{FFFD}")
+        .name("bar");
+    let alice_req = AuthzRequest::resource(alice, "impersonate", "", attrs);
+    let bob_req = AuthzRequest::resource(bob, "impersonate", "", attrs);
+
+    // Non-UTF-8 raw bytes `foo\xff` and `foo\xfe` must NOT match `userextras/foo\u{FFFD}`.
+    assert_eq!(
+        snap.authorize_raw_subresource(&alice_req, b"foo\xff"),
+        Decision::NoOpinion
+    );
+    assert_eq!(
+        snap.explain_raw_subresource(&alice_req, b"foo\xff")
+            .decision,
+        Decision::NoOpinion
+    );
+    assert_eq!(
+        snap.authorize_raw_subresource(&alice_req, b"foo\xfe"),
+        Decision::NoOpinion
+    );
+    // Actual UTF-8 U+FFFD bytes (`foo\xef\xbf\xbd`) DO match `userextras/foo\u{FFFD}`.
+    assert_eq!(
+        snap.authorize_raw_subresource(&alice_req, "foo\u{FFFD}".as_bytes()),
+        Decision::Allow
+    );
+    // Wildcard `resources: ["*"]` matches raw non-UTF-8 bytes just like upstream.
+    assert_eq!(
+        snap.authorize_raw_subresource(&bob_req, b"foo\xff"),
+        Decision::Allow
+    );
+    assert_eq!(
+        snap.explain_raw_subresource(&bob_req, b"foo\xff").decision,
+        Decision::Allow
+    );
 }

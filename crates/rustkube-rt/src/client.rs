@@ -7,8 +7,8 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::api::{
@@ -33,6 +33,29 @@ pub struct VersionInfo {
     pub pid: i32,
     /// Exit-info support token.
     pub exit_info: String,
+    /// Whether this runtime supports in-place resource updates (`--isolation full`).
+    pub resource_update: bool,
+}
+
+/// An `Attach` answer: the container's streams from now on.
+#[derive(Debug)]
+pub struct AttachStreams {
+    /// Write end of the container's stdin (`Some` iff the client may write
+    /// it: a non-tty container created with `stdin: true` whose stdin is
+    /// still open and was requested, or a `tty` container with `stdin: true`
+    /// — then a dup of [`Self::tty_master`]).
+    pub stdin: Option<OwnedFd>,
+    /// Read end of the stdout pipe (both streams, merged, from an rt predating
+    /// the split: then [`Self::stderr`] is `None`; the terminal output of a
+    /// `tty` container).
+    pub stdout: OwnedFd,
+    /// Read end of the stderr pipe (`None` when talking to an older rt that
+    /// answers only the legacy 1-FD merged `Attach`; at EOF for a `tty`
+    /// container, whose stderr is the terminal).
+    pub stderr: Option<OwnedFd>,
+    /// R3 P1-5: the pty master of a `tty: true` container (`TIOCSWINSZ`
+    /// resize; `None` for a container without a terminal).
+    pub tty_master: Option<OwnedFd>,
 }
 
 /// A running exec session.
@@ -77,8 +100,28 @@ fn api_error(code: ErrorCode, message: &str) -> io::Error {
             io::ErrorKind::Other
         }
     };
-    io::Error::new(kind, format!("{code}: {message}"))
+    io::Error::new(kind, ApiError(format!("{code}: {message}")))
 }
+
+/// `true` for an rt `Error` *answer* ([`api_error`]): a definitive outcome,
+/// unlike a transport failure.
+fn is_api_error(e: &io::Error) -> bool {
+    e.get_ref()
+        .and_then(|inner| inner.downcast_ref::<ApiError>())
+        .is_some()
+}
+
+/// Marker payload of every [`api_error`].
+#[derive(Debug)]
+struct ApiError(String);
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ApiError {}
 
 #[cold]
 #[inline(never)]
@@ -89,20 +132,67 @@ fn unexpected(r: &Response) -> io::Error {
     )
 }
 
+fn is_peer_drop(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+    )
+}
+
+/// R3 P1-1: the transport failed after an exec request was sent, so the
+/// command may already be running: an explicit indeterminate error, never a
+/// retry (a resend could run a mutating command twice). rt itself kills an
+/// `ExecOwned` process whose reply was never acknowledged.
+#[cold]
+#[inline(never)]
+fn exec_outcome_unknown(e: &io::Error) -> io::Error {
+    io::Error::new(
+        e.kind(),
+        format!(
+            "exec outcome unknown: the transport failed after the request was sent \
+             (the command may have started; not retried): {e}"
+        ),
+    )
+}
+
 /// API client.
 #[derive(Debug)]
 pub struct Client {
     fd: OwnedFd,
+    path: Option<PathBuf>,
+    connect_timeout: Duration,
+    recv_timeout: Option<Duration>,
+    sandbox_v2: Option<bool>,
     next_id: u32,
     buf: Vec<u8>,
     scratch: Vec<u8>,
     events: VecDeque<Event>,
-    /// Negotiated wire protocol version ([`api::API_VERSION_V1`] or [`api::API_VERSION_V2`]).
+    /// Negotiated wire protocol version ([`api::API_VERSION_V1`]..=[`api::API_VERSION_V3`]).
     proto: u8,
     /// Whether [`Self::version`] has been exchanged with the peer on this connection.
     negotiated: bool,
+    subscribed: bool,
+    legacy_attach: bool,
+    legacy_exec: bool,
+    /// This connection's rt predates [`Request::ExecOwnedTty`]
+    /// ([`Self::probe_exec_owned_tty`]).
+    legacy_sized_exec: bool,
+    /// This connection's rt supports [`Request::ExecOwnedTty`].
+    sized_exec_confirmed: bool,
+    exec_owned_confirmed: bool,
     /// `ResyncRequired{oldest, head}` pushed on the event stream.
     pub resync: Option<(u64, u64)>,
+}
+
+fn is_v2_fallback_err(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::Unsupported
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    )
 }
 
 impl Client {
@@ -128,14 +218,24 @@ impl Client {
             rustix::net::sockopt::Timeout::Send,
             Some(Duration::from_secs(10)),
         )?;
-        let c = Self {
+        let mut c = Self {
             fd,
+            path: Some(path.to_path_buf()),
+            connect_timeout: timeout,
+            recv_timeout: None,
+            sandbox_v2: None,
             next_id: 1,
             buf: Vec::new(),
             scratch: Vec::new(),
             events: VecDeque::new(),
             proto: api::API_VERSION_V1,
             negotiated: false,
+            subscribed: false,
+            legacy_attach: false,
+            legacy_exec: false,
+            legacy_sized_exec: false,
+            sized_exec_confirmed: false,
+            exec_owned_confirmed: false,
             resync: None,
         };
         c.set_timeout(Some(Duration::from_secs(10)))?;
@@ -148,17 +248,53 @@ impl Client {
         self.proto
     }
 
+    fn reconnect(&mut self) -> io::Result<()> {
+        let Some(path) = self.path.as_deref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cannot reconnect without socket path",
+            ));
+        };
+        let fd = transport::connect_timeout(path, self.connect_timeout)?;
+        rustix::net::sockopt::set_socket_timeout(
+            &fd,
+            rustix::net::sockopt::Timeout::Send,
+            Some(Duration::from_secs(10)),
+        )?;
+        rustix::net::sockopt::set_socket_timeout(
+            &fd,
+            rustix::net::sockopt::Timeout::Recv,
+            self.recv_timeout,
+        )?;
+        self.fd = fd;
+        self.buf.clear();
+        self.events.clear();
+        // A new connection (possibly to another rt generation) must be probed
+        // again before an `ExecOwned` or protocol-v2 frame goes out on it.
+        self.proto = api::API_VERSION_V1;
+        self.negotiated = false;
+        self.exec_owned_confirmed = false;
+        self.legacy_sized_exec = false;
+        self.sized_exec_confirmed = false;
+        Ok(())
+    }
+
     /// Receive timeout (`None` = block forever).
     ///
     /// # Errors
     /// `setsockopt` failure.
-    pub fn set_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+    pub fn set_timeout(&mut self, t: Option<Duration>) -> io::Result<()> {
         rustix::net::sockopt::set_socket_timeout(&self.fd, rustix::net::sockopt::Timeout::Recv, t)?;
+        self.recv_timeout = t;
         Ok(())
     }
 
     fn send(&mut self, req: Request) -> io::Result<u32> {
-        // Always send `Request::Version` at protocol v1 so both v1 and v2 servers accept
+        self.send_with_fds(req, &[])
+    }
+
+    fn send_with_fds(&mut self, req: Request, fds: &[BorrowedFd<'_>]) -> io::Result<u32> {
+        // Always send `Request::Version` at protocol v1 so v1..=v3 servers accept
         // the capability probe without dropping the connection.
         let version = if matches!(req, Request::Version) {
             api::API_VERSION_V1
@@ -174,7 +310,7 @@ impl Client {
                 "request exceeds MAX_FRAME",
             ));
         }
-        transport::send_frame(&self.fd, &self.scratch, &[])?;
+        transport::send_frame(&self.fd, &self.scratch, fds)?;
         Ok(req_id)
     }
 
@@ -251,6 +387,7 @@ impl Client {
                 generation,
                 pid,
                 exit_info,
+                resource_update,
             } => {
                 self.proto = api.clamp(api::API_VERSION_V1, api::API_VERSION);
                 self.negotiated = true;
@@ -260,6 +397,7 @@ impl Client {
                     generation,
                     pid,
                     exit_info,
+                    resource_update,
                 })
             }
             other => Err(unexpected(&other)),
@@ -293,12 +431,43 @@ impl Client {
         self.call_ok(Request::RemoveSandbox(pod_uid.clone()))
     }
 
-    /// `CreateContainer`.
+    /// `CreateContainer` with no attached mount source fds.
     ///
     /// # Errors
     /// See [`Self::call`].
     pub fn create_container(&mut self, spec: ContainerSpec) -> io::Result<()> {
         self.call_ok(Request::CreateContainer(Box::new(spec)))
+    }
+
+    /// `CreateContainer` carrying pinned mount source fds over `SCM_RIGHTS`
+    /// (in order of `spec.mounts` entries with `source_fd == true`).
+    ///
+    /// Negotiates protocol version [`api::API_VERSION_V3`] when any fd is
+    /// passed or any mount requests `source_fd`: an older v1/v2 `rustkube-rt`
+    /// is rejected with [`io::ErrorKind::Unsupported`] before sending.
+    ///
+    /// # Errors
+    /// [`io::ErrorKind::Unsupported`] against a pre-v3 runtime, or as [`Self::call`].
+    pub fn create_container_with_fds(
+        &mut self,
+        spec: ContainerSpec,
+        fds: &[BorrowedFd<'_>],
+    ) -> io::Result<()> {
+        let needs_v3 = !fds.is_empty() || spec.mounts.iter().any(|m| m.source_fd);
+        if needs_v3 {
+            self.ensure_negotiated()?;
+            if self.proto < api::API_VERSION_V3 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "rustkube-rt does not support fd-passed mounts (requires API v3)",
+                ));
+            }
+        }
+        let id = self.send_with_fds(Request::CreateContainer(Box::new(spec)), fds)?;
+        match self.response(id)?.0 {
+            Response::Ok => Ok(()),
+            other => Err(unexpected(&other)),
+        }
     }
 
     /// `StartContainer`.
@@ -323,6 +492,50 @@ impl Client {
     /// See [`Self::call`].
     pub fn remove_container(&mut self, id: ContainerId) -> io::Result<()> {
         self.call_ok(Request::RemoveContainer(id))
+    }
+
+    /// `UpdateContainerResources` (in-place resize of a running container;
+    /// `0` = unlimited / unset).
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn update_container_resources(
+        &mut self,
+        id: ContainerId,
+        memory_max: u64,
+        cpu_quota_us: u32,
+        cpu_period_us: u32,
+        cpu_shares: u64,
+    ) -> io::Result<()> {
+        self.call_ok(Request::UpdateContainerResources {
+            id,
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us,
+            cpu_shares,
+        })
+    }
+
+    /// `UpdatePodResources` (in-place resize of a pod sandbox's parent cgroup;
+    /// `0` = unlimited / unset).
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn update_pod_resources(
+        &mut self,
+        pod_uid: &PodUid,
+        memory_max: u64,
+        cpu_quota_us: u32,
+        cpu_period_us: u32,
+        cpu_shares: u64,
+    ) -> io::Result<()> {
+        self.call_ok(Request::UpdatePodResources {
+            pod_uid: pod_uid.clone(),
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us,
+            cpu_shares,
+        })
     }
 
     /// `ContainerStatus`.
@@ -358,11 +571,48 @@ impl Client {
         }
     }
 
-    /// `ListSandboxes` (all chunks).
+    /// `ListSandboxes` (all chunks): negotiates [`Request::ListSandboxesV2`]
+    /// (carrying `user_ns` metadata) with automatic v1 [`Request::ListSandboxes`]
+    /// fallback against older runtimes.
     ///
     /// # Errors
     /// See [`Self::call`].
     pub fn list_sandboxes(&mut self) -> io::Result<Vec<SandboxStatus>> {
+        if self.sandbox_v2 != Some(false) {
+            match self.list_sandboxes_v2_inner() {
+                Ok(all) => {
+                    self.sandbox_v2 = Some(true);
+                    return Ok(all);
+                }
+                Err(e) if self.sandbox_v2.is_none() && is_v2_fallback_err(&e) => {
+                    if e.kind() != io::ErrorKind::Unsupported {
+                        self.reconnect()?;
+                    }
+                    self.sandbox_v2 = Some(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.list_sandboxes_v1()
+    }
+
+    fn list_sandboxes_v2_inner(&mut self) -> io::Result<Vec<SandboxStatus>> {
+        let id = self.send(Request::ListSandboxesV2)?;
+        let mut all = Vec::new();
+        loop {
+            match self.response(id)?.0 {
+                Response::SandboxesV2 { list, more } | Response::Sandboxes { list, more } => {
+                    all.extend(list);
+                    if !more {
+                        return Ok(all);
+                    }
+                }
+                other => return Err(unexpected(&other)),
+            }
+        }
+    }
+
+    fn list_sandboxes_v1(&mut self) -> io::Result<Vec<SandboxStatus>> {
         let id = self.send(Request::ListSandboxes)?;
         let mut all = Vec::new();
         loop {
@@ -378,12 +628,56 @@ impl Client {
         }
     }
 
-    /// `Snapshot`: `(sandboxes, containers, head_seq)`.
+    /// `Snapshot`: `(sandboxes, containers, head_seq)`. Negotiates
+    /// [`Request::SnapshotV2`] (carrying `user_ns` metadata) with automatic v1
+    /// [`Request::Snapshot`] fallback against older runtimes.
     ///
     /// # Errors
     /// See [`Self::call`].
     pub fn snapshot(&mut self) -> io::Result<(Vec<SandboxStatus>, Vec<ContainerStatus>, u64)> {
         self.ensure_negotiated()?;
+        if self.sandbox_v2 != Some(false) {
+            match self.snapshot_v2_inner() {
+                Ok(out) => {
+                    self.sandbox_v2 = Some(true);
+                    return Ok(out);
+                }
+                Err(e) if self.sandbox_v2.is_none() && is_v2_fallback_err(&e) => {
+                    if e.kind() != io::ErrorKind::Unsupported {
+                        self.reconnect()?;
+                        self.ensure_negotiated()?;
+                    }
+                    self.sandbox_v2 = Some(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.snapshot_v1()
+    }
+
+    fn snapshot_v2_inner(&mut self) -> io::Result<(Vec<SandboxStatus>, Vec<ContainerStatus>, u64)> {
+        let id = self.send(Request::SnapshotV2)?;
+        let (mut sb, mut cs) = (Vec::new(), Vec::new());
+        loop {
+            match self.response(id)?.0 {
+                Response::SnapshotChunkV2 {
+                    sandboxes,
+                    containers,
+                }
+                | Response::SnapshotChunk {
+                    sandboxes,
+                    containers,
+                } => {
+                    sb.extend(sandboxes);
+                    cs.extend(containers);
+                }
+                Response::SnapshotEnd { head_seq } => return Ok((sb, cs, head_seq)),
+                other => return Err(unexpected(&other)),
+            }
+        }
+    }
+
+    fn snapshot_v1(&mut self) -> io::Result<(Vec<SandboxStatus>, Vec<ContainerStatus>, u64)> {
         let id = self.send(Request::Snapshot)?;
         let (mut sb, mut cs) = (Vec::new(), Vec::new());
         loop {
@@ -408,7 +702,10 @@ impl Client {
     /// See [`Self::call`].
     pub fn subscribe(&mut self, from_seq: u64) -> io::Result<u64> {
         match self.call(Request::SubscribeEvents { from_seq })? {
-            Response::Subscribed { head_seq, .. } => Ok(head_seq),
+            Response::Subscribed { head_seq, .. } => {
+                self.subscribed = true;
+                Ok(head_seq)
+            }
             Response::ResyncRequired {
                 oldest_seq,
                 head_seq,
@@ -493,7 +790,19 @@ impl Client {
         }
     }
 
-    /// `Exec`.
+    /// `Exec` (negotiates [`Request::ExecOwned`] + [`Request::ExecAck`] so rt
+    /// kills any process whose reply was lost; falls back to legacy
+    /// [`Request::Exec`] only against an rt that is known not to support it).
+    ///
+    /// R3 P1-1: support is established **before** any command is sent, by a
+    /// side-effect-free probe ([`Self::probe_exec_owned`]); once an exec
+    /// request is on the wire it is never resent — EOF, reset or a timeout
+    /// after sending is an explicit "outcome unknown" error. Only an explicit
+    /// `Unsupported` *answer* (the command did not run) still falls back.
+    ///
+    /// R3 P1-3: an `ExecAck` that rt refuses (`NotFound`: the ack deadline
+    /// passed and rt already killed the process) is returned as an error
+    /// (after killing our pidfd copy too), never reported as a handoff.
     ///
     /// # Errors
     /// See [`Self::call`].
@@ -503,9 +812,95 @@ impl Client {
         argv: Vec<String>,
         tty: bool,
     ) -> io::Result<ExecSession> {
+        self.exec_sized(id, argv, tty, None)
+    }
+
+    /// [`Self::exec`] whose pty (`tty` only) starts at `tty_size` `(rows,
+    /// cols)`, set by rt BEFORE the session is forked
+    /// ([`Request::ExecOwnedTty`]). Support is established before the
+    /// command is sent ([`Self::probe_exec_owned_tty`]); against an rt that
+    /// predates it the size is dropped and the plain [`Request::ExecOwned`]
+    /// is sent instead (the pty is then sized by the first resize only).
+    ///
+    /// # Errors
+    /// See [`Self::exec`].
+    pub fn exec_sized(
+        &mut self,
+        id: ContainerId,
+        argv: Vec<String>,
+        tty: bool,
+        tty_size: Option<(u16, u16)>,
+    ) -> io::Result<ExecSession> {
+        if !self.legacy_exec && !self.exec_owned_confirmed {
+            self.probe_exec_owned()?;
+        }
+        let mut sized = tty_size.filter(|&(r, c)| tty && r > 0 && c > 0);
+        if sized.is_some() && !self.legacy_exec && !self.sized_exec_confirmed {
+            self.probe_exec_owned_tty(id)?;
+        }
+        if self.legacy_sized_exec {
+            sized = None;
+        }
+        while !self.legacy_exec {
+            let req = match sized {
+                Some((rows, cols)) => Request::ExecOwnedTty {
+                    id,
+                    argv: argv.clone(),
+                    rows,
+                    cols,
+                },
+                None => Request::ExecOwned {
+                    id,
+                    argv: argv.clone(),
+                    tty,
+                },
+            };
+            let req_id = self.send(req)?;
+            match self.response(req_id) {
+                Ok((Response::Exec { pid, .. }, fds)) => {
+                    let mut it = fds.into_iter();
+                    let pidfd = it
+                        .next()
+                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no pidfd"))?;
+                    if let Err(e) = self.call_ok(Request::ExecAck {
+                        exec_req_id: req_id,
+                    }) {
+                        let _ = rustix::process::pidfd_send_signal(
+                            &pidfd,
+                            rustix::process::Signal::KILL,
+                        );
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!("exec handoff not acknowledged (process killed): {e}"),
+                        ));
+                    }
+                    return Ok(ExecSession {
+                        pid,
+                        pidfd,
+                        stdio: it.collect(),
+                    });
+                }
+                Ok((other, _)) => return Err(unexpected(&other)),
+                // An explicit answer: rt did not run the command. A sized
+                // request first falls back to the plain `ExecOwned`.
+                Err(e)
+                    if is_api_error(&e)
+                        && e.kind() == io::ErrorKind::Unsupported
+                        && sized.is_some() =>
+                {
+                    self.legacy_sized_exec = true;
+                    sized = None;
+                }
+                Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => {
+                    self.legacy_exec = true;
+                }
+                Err(e) if is_api_error(&e) => return Err(e),
+                Err(e) => return Err(exec_outcome_unknown(&e)),
+            }
+        }
         let req_id = self.send(Request::Exec { id, argv, tty })?;
-        match self.response(req_id)? {
-            (Response::Exec { pid, .. }, fds) => {
+        match self.response(req_id) {
+            Ok((Response::Exec { pid, .. }, fds)) => {
                 let mut it = fds.into_iter();
                 let pidfd = it
                     .next()
@@ -516,21 +911,186 @@ impl Client {
                     stdio: it.collect(),
                 })
             }
-            (other, _) => Err(unexpected(&other)),
+            Ok((other, _)) => Err(unexpected(&other)),
+            Err(e) if is_api_error(&e) => Err(e),
+            Err(e) => Err(exec_outcome_unknown(&e)),
         }
     }
 
-    /// `Attach`: read end of a pipe carrying the container's raw output.
+    /// R3 P1-1: decides `ExecOwned` support **before** any command is sent,
+    /// with `ExecAck{exec_req_id: 0}` — a no-op on every rt (`0` is never a
+    /// request id): an rt that has `ExecOwned` answers `NotFound` (or `Ok`,
+    /// the R2 rt), one that predates it answers `Unsupported` or drops the
+    /// connection on the unknown op. A drop is retried once on a fresh
+    /// connection (an rt restarting mid-probe must not downgrade us) before
+    /// concluding the peer predates `ExecOwned`. Nothing here can run a
+    /// command, so a reconnect is always safe.
+    ///
+    /// # Errors
+    /// Transport errors other than a peer drop, or a reconnect failure.
+    pub fn probe_exec_owned(&mut self) -> io::Result<()> {
+        for attempt in 0..2 {
+            let req_id = self.send(Request::ExecAck { exec_req_id: 0 })?;
+            match self.response(req_id) {
+                Ok((Response::Ok, _)) => {
+                    self.exec_owned_confirmed = true;
+                    return Ok(());
+                }
+                Ok((other, _)) => return Err(unexpected(&other)),
+                Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::NotFound => {
+                    self.exec_owned_confirmed = true;
+                    return Ok(());
+                }
+                Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => {
+                    self.legacy_exec = true;
+                    return Ok(());
+                }
+                Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                    self.reconnect()?;
+                    if attempt == 1 {
+                        self.legacy_exec = true;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Side-effect-free probe for [`Request::ExecOwnedTty`]: an empty `argv`
+    /// is refused with `InvalidArgument` (nothing runs) by an rt that knows
+    /// the request, while an rt that predates it drops the connection on the
+    /// unknown request tag (or answers `Unsupported`) — then this client
+    /// reconnects and sends only the plain [`Request::ExecOwned`] there.
+    ///
+    /// # Errors
+    /// Transport errors (also a peer drop on a subscribed connection, which
+    /// cannot be reconnected).
+    fn probe_exec_owned_tty(&mut self, id: ContainerId) -> io::Result<()> {
+        let req_id = self.send(Request::ExecOwnedTty {
+            id,
+            argv: Vec::new(),
+            rows: 1,
+            cols: 1,
+        })?;
+        match self.response(req_id) {
+            Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::InvalidInput => {
+                self.sized_exec_confirmed = true;
+                Ok(())
+            }
+            Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => {
+                self.legacy_sized_exec = true;
+                Ok(())
+            }
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                self.reconnect()?;
+                self.probe_exec_owned()?;
+                self.legacy_sized_exec = true;
+                Ok(())
+            }
+            Ok((other, _)) => Err(unexpected(&other)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `Attach` (output-only convenience wrapper around [`Self::attach_streams`]).
     ///
     /// # Errors
     /// See [`Self::call`].
-    pub fn attach(&mut self, id: ContainerId) -> io::Result<OwnedFd> {
+    pub fn attach(&mut self, id: ContainerId) -> io::Result<AttachStreams> {
+        self.attach_streams(id, false)
+    }
+
+    /// Split-stream `Attach` (with optional container stdin when `stdin` is
+    /// `true`), falling back cleanly to legacy single-FD merged [`Request::Attach`]
+    /// when talking to an older rt.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn attach_streams(&mut self, id: ContainerId, stdin: bool) -> io::Result<AttachStreams> {
+        if !self.legacy_attach {
+            let req_id = self.send(Request::AttachStreams { id, stdin })?;
+            match self.response(req_id) {
+                Ok((Response::Attach { has_stdin, tty }, fds)) => {
+                    let mut it = fds.into_iter();
+                    let stdout = it.next().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "no stdout fd")
+                    })?;
+                    let stderr = it.next().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "no stderr fd")
+                    })?;
+                    let fd2 = if has_stdin || tty {
+                        Some(it.next().ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "no stdin/tty fd")
+                        })?)
+                    } else {
+                        None
+                    };
+                    let (stdin_fd, tty_master) = match (fd2, tty) {
+                        (Some(master), true) => {
+                            let stdin = if has_stdin {
+                                Some(master.try_clone()?)
+                            } else {
+                                None
+                            };
+                            (stdin, Some(master))
+                        }
+                        (fd, _) => (fd, None),
+                    };
+                    return Ok(AttachStreams {
+                        stdin: stdin_fd,
+                        stdout,
+                        stderr: Some(stderr),
+                        tty_master,
+                    });
+                }
+                Ok((other, _)) => return Err(unexpected(&other)),
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    self.legacy_attach = true;
+                }
+                Err(e) if !self.subscribed && is_peer_drop(&e) && self.reconnect().is_ok() => {
+                    self.legacy_attach = true;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.attach_legacy_streams(id)
+    }
+
+    /// Legacy single-FD merged `Attach` (`Request::Attach(id)`): receives one
+    /// pipe read end carrying both stdout and stderr (an rt that answers
+    /// legacy `Attach` with split `[stdout_r, stderr_r]` is served by
+    /// [`Self::attach_legacy_streams`] instead; this returns its stdout).
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn attach_legacy(&mut self, id: ContainerId) -> io::Result<OwnedFd> {
+        self.attach_legacy_streams(id).map(|s| s.stdout)
+    }
+
+    /// Legacy `Request::Attach(id)` keeping **every** fd the peer returns:
+    /// one merged pipe (the wave-5 base rt; this rt for old clients) becomes
+    /// `stdout` with `stderr: None`, while `[stdout_r, stderr_r]` (the R1 rt,
+    /// which already split legacy `Attach`) keeps stderr — falling back from
+    /// `AttachStreams` never silently drops it.
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn attach_legacy_streams(&mut self, id: ContainerId) -> io::Result<AttachStreams> {
         let req_id = self.send(Request::Attach(id))?;
         match self.response(req_id)? {
-            (Response::Ok, fds) => fds
-                .into_iter()
-                .next()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no fd")),
+            (Response::Ok, fds) => {
+                let mut it = fds.into_iter();
+                let stdout = it
+                    .next()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no fd"))?;
+                Ok(AttachStreams {
+                    stdin: None,
+                    stdout,
+                    stderr: it.next(),
+                    tty_master: None,
+                })
+            }
             (other, _) => Err(unexpected(&other)),
         }
     }
@@ -551,7 +1111,10 @@ mod tests {
         API_VERSION_V1, API_VERSION_V2, ContainerState, ExitInfo, ExitReason, ExitVia, SandboxState,
     };
     use crate::server::Conn;
-    use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+    use rustix::net::{
+        AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, socketpair,
+    };
+    use std::os::fd::AsFd;
 
     fn sample_exited_draining() -> ContainerStatus {
         ContainerStatus {
@@ -579,12 +1142,22 @@ mod tests {
     fn client_from_fd(fd: OwnedFd) -> Client {
         Client {
             fd,
+            path: None,
+            connect_timeout: transport::CONNECT_TIMEOUT,
+            recv_timeout: None,
+            sandbox_v2: None,
             next_id: 1,
             buf: Vec::new(),
             scratch: Vec::new(),
             events: VecDeque::new(),
             proto: API_VERSION_V1,
             negotiated: false,
+            subscribed: false,
+            legacy_attach: false,
+            legacy_exec: false,
+            legacy_sized_exec: false,
+            sized_exec_confirmed: false,
+            exec_owned_confirmed: false,
             resync: None,
         }
     }
@@ -604,6 +1177,10 @@ mod tests {
                     namespace: "default".into(),
                     hostname: "web".into(),
                     share_pid: false,
+                    host_network: false,
+                    host_pid: false,
+                    host_ipc: false,
+                    user_ns: None,
                 },
                 state: SandboxState::Ready,
                 created_ns: 5,
@@ -626,6 +1203,7 @@ mod tests {
                             generation: 1,
                             pid: 1,
                             exit_info: "test".into(),
+                            resource_update: false,
                         };
                         assert!(api::encode_frame_version(
                             &mut out,
@@ -652,6 +1230,37 @@ mod tests {
                             &mut out,
                             ver,
                             &Frame::Response { req_id, resp }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                    }
+                    Request::SnapshotV2 if advertised_version < API_VERSION_V2 => {
+                        let resp = Response::Error {
+                            code: ErrorCode::Unsupported,
+                            message: "v1 server".into(),
+                        };
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                    }
+                    Request::SnapshotV2 => {
+                        let c1 = Response::SnapshotChunkV2 {
+                            sandboxes: vec![sb.clone()],
+                            containers: vec![st.clone()],
+                        };
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp: c1 }
+                        ));
+                        transport::send_frame(&peer_fd, &out, &[]).unwrap();
+                        let end = Response::SnapshotEnd { head_seq: 42 };
+                        assert!(api::encode_frame_version(
+                            &mut out,
+                            ver,
+                            &Frame::Response { req_id, resp: end }
                         ));
                         transport::send_frame(&peer_fd, &out, &[]).unwrap();
                     }
@@ -766,5 +1375,488 @@ mod tests {
         };
         assert_eq!(dec.id, st.id);
         assert_eq!(dec.logs_drained, None);
+    }
+
+    #[test]
+    fn v1_client_send_exec_emits_v1_wire_header_with_fds() {
+        use crate::api::API_VERSION_V1;
+        use crate::server::Conn;
+        use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair};
+
+        let (a, b) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let mut conn = Conn::new(b, (0, 0));
+        conn.proto = API_VERSION_V1;
+        let mut scratch = Vec::new();
+        let mut rbuf = Vec::new();
+
+        // Both Exec (UntilSent) and ExecOwned (UntilAck) must emit v1 wire
+        // headers while delivering file descriptors to a v1 client.
+        for (req_id, owned) in [(10_u32, false), (11_u32, true)] {
+            let (fd1, fd2) = socketpair(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            let (g_fd, _g_peer) = socketpair(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            let guard = crate::server::ExecGuard::new(g_fd);
+            let handoff = if owned {
+                crate::server::ExecHandoff::UntilAck {
+                    req_id,
+                    guard,
+                    timeout: Duration::from_secs(5),
+                }
+            } else {
+                crate::server::ExecHandoff::UntilSent(guard)
+            };
+            let flow = conn.send_exec(
+                &Frame::Response {
+                    req_id,
+                    resp: Response::Exec {
+                        pid: 4242,
+                        tty: true,
+                    },
+                },
+                vec![fd1, fd2],
+                handoff,
+                &mut scratch,
+            );
+            assert_eq!(flow, crate::server::Flow::Drained);
+            let (n, rx_fds) = transport::recv_frame(&a, &mut rbuf).unwrap().unwrap();
+            assert_eq!(
+                rbuf[3], API_VERSION_V1,
+                "send_exec must use connection proto v1 (owned={owned})"
+            );
+            assert_eq!(rx_fds.len(), 2);
+            let (ver, frame) = api::decode_frame_version(&rbuf[..n]).unwrap();
+            assert_eq!(ver, API_VERSION_V1);
+            assert_eq!(
+                frame,
+                Frame::Response {
+                    req_id,
+                    resp: Response::Exec {
+                        pid: 4242,
+                        tty: true,
+                    },
+                }
+            );
+            if owned {
+                assert!(conn.ack_exec(req_id));
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mixed_version_client_falls_back_to_v1_list_sandboxes_and_snapshot() {
+        let dir =
+            std::env::temp_dir().join(format!("rk-rt-client-v1-compat-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("rt.sock");
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).unwrap()).unwrap();
+        rustix::net::listen(&listener, 8).unwrap();
+
+        let expected_sb = SandboxStatus {
+            spec: SandboxSpec {
+                pod_uid: PodUid::new("pod-legacy").unwrap(),
+                name: "app".into(),
+                namespace: "default".into(),
+                hostname: "app-host".into(),
+                share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: None,
+            },
+            state: SandboxState::Ready,
+            created_ns: 777,
+        };
+        let sb_for_srv = expected_sb.clone();
+
+        // Simulate an OLD pre-userns runtime: closes the connection on any
+        // unknown request op (ListSandboxesV2 / SnapshotV2), and replies with
+        // pure v1 frames for Request::Version / Request::ListSandboxes / Request::Snapshot.
+        let server = std::thread::spawn(move || {
+            let mut served_list = false;
+            let mut served_snap = false;
+            while !(served_list && served_snap) {
+                let conn = rustix::net::accept(&listener).unwrap();
+                let mut buf = [0u8; 4096];
+                while let Ok((n, _)) = rustix::net::recv(&conn, &mut buf, RecvFlags::empty()) {
+                    if n == 0 {
+                        break;
+                    }
+                    match api::decode_frame(buf.get(..n).unwrap_or(&[])) {
+                        Ok(Frame::Request {
+                            req_id,
+                            req: Request::Version,
+                        }) => {
+                            let mut out = Vec::new();
+                            assert!(api::encode_frame(
+                                &mut out,
+                                &Frame::Response {
+                                    req_id,
+                                    resp: Response::Version {
+                                        api: API_VERSION_V1,
+                                        anchor_proto: 1,
+                                        generation: 1,
+                                        pid: 1,
+                                        exit_info: "v1".into(),
+                                        resource_update: false,
+                                    },
+                                }
+                            ));
+                            rustix::net::send(&conn, &out, SendFlags::empty()).unwrap();
+                        }
+                        Ok(Frame::Request {
+                            req_id,
+                            req: Request::ListSandboxes,
+                        }) => {
+                            let mut out = Vec::new();
+                            assert!(api::encode_frame(
+                                &mut out,
+                                &Frame::Response {
+                                    req_id,
+                                    resp: Response::Sandboxes {
+                                        list: vec![sb_for_srv.clone()],
+                                        more: false,
+                                    },
+                                }
+                            ));
+                            rustix::net::send(&conn, &out, SendFlags::empty()).unwrap();
+                            served_list = true;
+                        }
+                        Ok(Frame::Request {
+                            req_id,
+                            req: Request::Snapshot,
+                        }) => {
+                            let mut chunk = Vec::new();
+                            assert!(api::encode_frame(
+                                &mut chunk,
+                                &Frame::Response {
+                                    req_id,
+                                    resp: Response::SnapshotChunk {
+                                        sandboxes: vec![sb_for_srv.clone()],
+                                        containers: Vec::new(),
+                                    },
+                                }
+                            ));
+                            rustix::net::send(&conn, &chunk, SendFlags::empty()).unwrap();
+                            let mut end = Vec::new();
+                            assert!(api::encode_frame(
+                                &mut end,
+                                &Frame::Response {
+                                    req_id,
+                                    resp: Response::SnapshotEnd { head_seq: 9 },
+                                }
+                            ));
+                            rustix::net::send(&conn, &end, SendFlags::empty()).unwrap();
+                            served_snap = true;
+                        }
+                        // Old server drops connection on unknown v2 ops.
+                        _ => break,
+                    }
+                }
+            }
+        });
+
+        let mut client = Client::connect(&sock).unwrap();
+        let listed = client.list_sandboxes().unwrap();
+        assert_eq!(listed, vec![expected_sb.clone()]);
+        assert_eq!(client.sandbox_v2, Some(false));
+        let (snap_sb, snap_cs, head) = client.snapshot().unwrap();
+        assert_eq!(snap_sb, vec![expected_sb]);
+        assert!(snap_cs.is_empty());
+        assert_eq!(head, 9);
+
+        drop(client);
+        server.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Answers each request with the next scripted `(response, fd count)` and
+    /// returns every request it received (`Version` probes are answered as a
+    /// v1 peer and not recorded).
+    fn spawn_scripted_peer(
+        peer_fd: OwnedFd,
+        script: Vec<(Response, usize)>,
+    ) -> std::thread::JoinHandle<Vec<Request>> {
+        std::thread::spawn(move || {
+            let (mut buf, mut out, mut seen) = (Vec::new(), Vec::new(), Vec::new());
+            let mut script = script.into_iter();
+            while let Ok(Some((n, _))) = transport::recv_frame(&peer_fd, &mut buf) {
+                let (ver, frame) = api::decode_frame_version(&buf[..n]).unwrap();
+                let Frame::Request { req_id, req } = frame else {
+                    panic!("expected request");
+                };
+                let (resp, nfds) = if matches!(req, Request::Version) {
+                    let resp = Response::Version {
+                        api: API_VERSION_V1,
+                        anchor_proto: 1,
+                        generation: 1,
+                        pid: 1,
+                        exit_info: "test".into(),
+                        resource_update: false,
+                    };
+                    (resp, 0)
+                } else {
+                    seen.push(req);
+                    script.next().expect("unscripted request")
+                };
+                let fds: Vec<OwnedFd> = (0..nfds)
+                    .map(|_| OwnedFd::from(std::fs::File::open("/dev/null").unwrap()))
+                    .collect();
+                let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+                assert!(api::encode_frame_version(
+                    &mut out,
+                    ver,
+                    &Frame::Response { req_id, resp }
+                ));
+                transport::send_frame(&peer_fd, &out, &borrowed).unwrap();
+            }
+            seen
+        })
+    }
+
+    fn api_err_resp(code: ErrorCode) -> (Response, usize) {
+        let message = "scripted".to_owned();
+        (Response::Error { code, message }, 0)
+    }
+
+    fn pair() -> (OwnedFd, OwnedFd) {
+        socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// Bug 2 regression (`kubectl exec -it -- stty size` saw `0 0`): a sized
+    /// TTY exec probes `ExecOwnedTty` support once (empty argv: nothing
+    /// runs), then carries the client's size so rt sizes the pty before fork.
+    #[test]
+    fn sized_tty_exec_probes_once_then_sends_exec_owned_tty() {
+        let (a, b) = pair();
+        let exec = (
+            Response::Exec {
+                pid: 4242,
+                tty: true,
+            },
+            2,
+        );
+        let srv = spawn_scripted_peer(
+            b,
+            vec![
+                api_err_resp(ErrorCode::NotFound), // ExecAck{0} probe: ExecOwned ok
+                api_err_resp(ErrorCode::InvalidArgument), // ExecOwnedTty probe
+                exec.clone(),
+                (Response::Ok, 0),
+                exec,
+                (Response::Ok, 0),
+            ],
+        );
+        let mut client = client_from_fd(a);
+        let id = ContainerId::new("c-1").unwrap();
+        let argv = vec!["stty".to_owned(), "size".to_owned()];
+        for _ in 0..2 {
+            let session = client
+                .exec_sized(id, argv.clone(), true, Some((43, 132)))
+                .unwrap();
+            assert_eq!((session.pid, session.stdio.len()), (4242, 1));
+        }
+        drop(client);
+        let seen = srv.join().unwrap();
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        assert_eq!(
+            seen[1],
+            Request::ExecOwnedTty {
+                id,
+                argv: Vec::new(),
+                rows: 1,
+                cols: 1
+            }
+        );
+        let sized = Request::ExecOwnedTty {
+            id,
+            argv,
+            rows: 43,
+            cols: 132,
+        };
+        assert_eq!((&seen[2], &seen[4]), (&sized, &sized));
+        assert!(matches!(seen[3], Request::ExecAck { .. }));
+    }
+
+    /// An rt that refuses the sized request keeps working through the plain
+    /// `ExecOwned` (no size), and an unsized / non-TTY exec never probes.
+    #[test]
+    fn sized_tty_exec_falls_back_to_exec_owned_and_unsized_never_probes() {
+        let (a, b) = pair();
+        let srv = spawn_scripted_peer(
+            b,
+            vec![
+                api_err_resp(ErrorCode::NotFound),
+                api_err_resp(ErrorCode::Unsupported),
+                (Response::Exec { pid: 7, tty: true }, 2),
+                (Response::Ok, 0),
+            ],
+        );
+        let mut client = client_from_fd(a);
+        let id = ContainerId::new("c-1").unwrap();
+        let argv = vec!["sh".to_owned()];
+        client
+            .exec_sized(id, argv.clone(), true, Some((24, 80)))
+            .unwrap();
+        drop(client);
+        let seen = srv.join().unwrap();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(matches!(seen[1], Request::ExecOwnedTty { .. }));
+        assert_eq!(
+            seen[2],
+            Request::ExecOwned {
+                id,
+                argv: argv.clone(),
+                tty: true
+            }
+        );
+
+        let (a, b) = pair();
+        let srv = spawn_scripted_peer(
+            b,
+            vec![
+                api_err_resp(ErrorCode::NotFound),
+                (Response::Exec { pid: 8, tty: true }, 2),
+                (Response::Ok, 0),
+            ],
+        );
+        let mut client = client_from_fd(a);
+        client
+            .exec_sized(id, argv.clone(), true, Some((0, 80)))
+            .unwrap();
+        drop(client);
+        let seen = srv.join().unwrap();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(
+            seen[1],
+            Request::ExecOwned {
+                id,
+                argv,
+                tty: true
+            }
+        );
+    }
+
+    #[test]
+    fn create_container_with_fds_requires_v3_and_passes_scm_rights() {
+        use crate::api::{API_VERSION_V3, MountSpec};
+        use std::os::fd::AsFd as _;
+
+        let pair = || {
+            socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap()
+        };
+        let (r_fd, _w_fd) = rustix::pipe::pipe().unwrap();
+        let make_spec = || ContainerSpec {
+            id: Some(ContainerId::new("c-fd").unwrap()),
+            pod_uid: Some(PodUid::new("p-fd").unwrap()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/r".into(),
+            mounts: vec![MountSpec {
+                source_root: "/tmp/host".into(),
+                container_path: "/mnt".into(),
+                root_identity: Some((1, 2)),
+                host_path: true,
+                source_fd: true,
+                ..MountSpec::default()
+            }],
+            ..ContainerSpec::default()
+        };
+
+        // Against a v2 server, client negotiates v2 and refuses fd-passed mounts before sending.
+        let (a, b) = pair();
+        let srv_v2 = spawn_mock_peer(b, API_VERSION_V2, sample_exited_draining());
+        let mut client = client_from_fd(a);
+        let err = client
+            .create_container_with_fds(make_spec(), &[r_fd.as_fd()])
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        assert_eq!(client.proto_version(), API_VERSION_V2);
+        drop(client);
+        srv_v2.join().unwrap();
+
+        // Against a v3 server, client negotiates v3 and attaches the fds via SCM_RIGHTS.
+        let (a, b) = pair();
+        let srv_v3 = std::thread::spawn(move || {
+            let mut rbuf = Vec::new();
+            let mut wbuf = Vec::new();
+            let mut got_fds = 0usize;
+            while let Ok(Some((n, rx_fds))) = transport::recv_frame(&b, &mut rbuf) {
+                let (ver, Frame::Request { req_id, req }) =
+                    api::decode_frame_version(&rbuf[..n]).unwrap()
+                else {
+                    panic!("expected request");
+                };
+                let (reply_ver, resp) = match req {
+                    Request::Version => (
+                        API_VERSION_V1,
+                        Response::Version {
+                            api: API_VERSION_V3,
+                            anchor_proto: 1,
+                            generation: 1,
+                            pid: 1,
+                            exit_info: String::new(),
+                            resource_update: false,
+                        },
+                    ),
+                    Request::CreateContainer(_) => {
+                        assert_eq!(ver, API_VERSION_V3);
+                        got_fds = rx_fds.len();
+                        (API_VERSION_V3, Response::Ok)
+                    }
+                    other => panic!("unexpected req: {other:?}"),
+                };
+                assert!(api::encode_frame_version(
+                    &mut wbuf,
+                    reply_ver,
+                    &Frame::Response { req_id, resp }
+                ));
+                transport::send_frame(&b, &wbuf, &[]).unwrap();
+            }
+            got_fds
+        });
+        let mut client = client_from_fd(a);
+        client
+            .create_container_with_fds(make_spec(), &[r_fd.as_fd()])
+            .unwrap();
+        assert_eq!(client.proto_version(), API_VERSION_V3);
+        drop(client);
+        assert_eq!(srv_v3.join().unwrap(), 1);
     }
 }

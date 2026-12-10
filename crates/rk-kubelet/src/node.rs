@@ -18,6 +18,11 @@ use crate::api::{NodeObj, Typed, to_time};
 use crate::config::KubeletConfig;
 use crate::error::{Error, Result};
 
+/// Operating system reported by this kubelet (`kubernetes.io/os` and
+/// `status.nodeInfo.operatingSystem`), matching upstream `runtime.GOOS` on Linux
+/// nodes (`pkg/kubelet/lifecycle/predicate.go:280-305`).
+pub const NODE_OS: &str = "linux";
+
 /// Label keys set by the kubelet.
 pub mod labels {
     /// `kubernetes.io/hostname`.
@@ -192,9 +197,9 @@ pub fn node_labels(cfg: &KubeletConfig) -> BTreeMap<String, String> {
     let mut l = cfg.labels.clone();
     let arch = cfg.node_info.architecture.clone();
     l.insert(labels::HOSTNAME.to_owned(), cfg.hostname.clone());
-    l.insert(labels::OS.to_owned(), "linux".to_owned());
+    l.insert(labels::OS.to_owned(), NODE_OS.to_owned());
     l.insert(labels::ARCH.to_owned(), arch.clone());
-    l.insert(labels::BETA_OS.to_owned(), "linux".to_owned());
+    l.insert(labels::BETA_OS.to_owned(), NODE_OS.to_owned());
     l.insert(labels::BETA_ARCH.to_owned(), arch);
     l
 }
@@ -225,7 +230,7 @@ fn node_info(cfg: &KubeletConfig) -> v1::NodeSystemInfo {
         os_image: i.os_image.clone(),
         container_runtime_version: i.container_runtime_version.clone(),
         kubelet_version: i.kubelet_version.clone(),
-        operating_system: "linux".to_owned(),
+        operating_system: NODE_OS.to_owned(),
         architecture: i.architecture.clone(),
         ..v1::NodeSystemInfo::default()
     }
@@ -527,6 +532,29 @@ impl NodeStatusReporter {
         health: HealthSnapshot,
         now: SystemTime,
     ) -> Result<NodeStatusOutcome> {
+        self.sync_with_volumes(client, ctx, cfg, health, now, &[])
+            .await
+    }
+
+    /// Like [`Self::sync`], populating `Node.status.volumesInUse` from the
+    /// kubelet's actual active mounted/staged/unmounting CSI volumes (sorted
+    /// and deduplicated) rather than copying stale `volumesInUse` from the
+    /// stored `Node`.
+    ///
+    /// # Errors
+    /// API failures.
+    pub async fn sync_with_volumes<C: RkClient>(
+        &mut self,
+        client: &C,
+        ctx: &RequestContext,
+        cfg: &KubeletConfig,
+        health: HealthSnapshot,
+        now: SystemTime,
+        volumes_in_use: &[String],
+    ) -> Result<NodeStatusOutcome> {
+        let mut in_use = volumes_in_use.to_vec();
+        in_use.sort();
+        in_use.dedup();
         let mut last_err = None;
         for _ in 0..5 {
             let mut node: NodeObj = client
@@ -546,6 +574,7 @@ impl NodeStatusReporter {
             status.addresses = addresses(cfg);
             status.node_info = node_info(cfg);
             status.daemon_endpoints.kubelet_endpoint.port = cfg.kubelet_port;
+            status.volumes_in_use.clone_from(&in_use);
             let effective_now = monotonic_heartbeat_time(&node.0.status.conditions, now);
             status.conditions = merge_conditions(&node.0.status.conditions, health, effective_now);
             let due = self.last.as_ref().is_none_or(|(at, prev)| {
@@ -569,7 +598,17 @@ impl NodeStatusReporter {
                     }
                     return Ok(NodeStatusOutcome::Skipped);
                 }
-                Err(e) if e.is_conflict() => last_err = Some(e),
+                // Upstream `NodeRestriction` runs its mutating admission
+                // BEFORE the store's resourceVersion check and compares the
+                // PUT body's `spec.taints` / labels with the live Node: a
+                // taint or label written by the node-lifecycle controller or
+                // an admin between our GET and this PUT therefore surfaces
+                // as `403 "node … is not allowed to modify taints"` instead
+                // of `409`. Like a conflict it is resolved by refetching
+                // (upstream kubelets PATCH `nodes/status` and never send a
+                // stale spec); a persistent 403 still fails after the retry
+                // budget.
+                Err(e) if e.is_conflict() || e.is_forbidden() => last_err = Some(e),
                 Err(e) => return Err(Error::api("update node status", e)),
             }
         }

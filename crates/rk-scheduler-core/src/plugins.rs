@@ -118,18 +118,22 @@ impl<'a> Cycle<'a> {
 
     /// `matchNodeInclusionPolicies`.
     fn included(&self, c: &SpreadConstraint, node: &NodeInfo) -> bool {
+        #[cfg(test)]
+        crate::work::bump(crate::work::INCLUDED_EVALS);
         if c.honor_node_affinity && !self.pod.matches_required_node_affinity(node, self.interner) {
             return false;
         }
         !(c.honor_node_taints && self.pod.untolerated_filter_taint(node).is_some())
     }
 
-    /// Incoming-pod term vs existing pod (namespaces merged from the lister).
+    /// Incoming-pod term vs existing pod (namespaces merged from the lister;
+    /// the existing pod's namespace labels are looked up only when needed).
     fn incoming_term_matches(&self, t: &AffinityTerm, p: &PodInfo) -> bool {
-        t.matches(
+        let snap: &'a ClusterSnapshot = self.snap;
+        t.matches_with(
             p.namespace,
             &p.labels,
-            self.snap.namespace_labels(p.namespace),
+            || snap.namespace_labels(p.namespace),
             self.interner,
         )
     }
@@ -169,6 +173,10 @@ pub(crate) struct HardSpread {
     min_domain: Sym,
     /// Second-smallest domain count (`criticalPaths[1]`), for nominee updates.
     min2: i64,
+    /// `selfMatchNum`: the constraint's selector matches the incoming pod's
+    /// own labels (`0`/`1`; pod-invariant, so computed once per cycle instead
+    /// of per node in Filter).
+    self_match: i64,
 }
 
 /// PreFilter state (lives in [`crate::ScheduleScratch`]).
@@ -222,6 +230,7 @@ impl PreFilterState {
             if c.hard {
                 self.hard.push(HardSpread {
                     idx: u32::try_from(i).unwrap_or(u32::MAX),
+                    self_match: i64::from(c.selector.matches(&pod.labels, cy.interner)),
                     ..HardSpread::default()
                 });
             }
@@ -366,6 +375,87 @@ pub(crate) fn filter_node<E: NodeExtension>(
     filter_rest(cy, pre, (slot_idx, slot), node, None, diag, ext)
 }
 
+/// Upstream Filter status code of one node for the cycle's pod, as far as
+/// `DefaultPreemption` tells them apart (`fwk.Code`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FilterCode {
+    /// Every Filter plugin passed.
+    Success,
+    /// Rejected, but evicting pods from the node might help.
+    Unschedulable,
+    /// Rejected and no eviction on the node can change that.
+    UnschedulableAndUnresolvable,
+}
+
+/// Runs the same Filter pipeline as the scheduling cycle ([`filter_node`],
+/// including the nominated-pods pass) on one node and classifies the status
+/// of the first rejecting plugin exactly like upstream:
+///
+/// * `NodeName`, `NodeUnschedulable`, `TaintToleration`, `NodeAffinity`,
+///   `VolumeBinding`, `DynamicResources`, a missing topology-spread label
+///   and unmatched pod-affinity rules are `UnschedulableAndUnresolvable`;
+/// * `NodePorts`, `Too many pods`, `NodeVolumeLimits`, spread skew and
+///   (existing-pod) anti-affinity are `Unschedulable`;
+/// * `NodeResourcesFit` is `UnschedulableAndUnresolvable` only when an
+///   insufficient resource is requested beyond the node's **allocatable**
+///   (`InsufficientResource.Unresolvable`), else `Unschedulable`.
+pub(crate) fn filter_node_code<E: NodeExtension>(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    (slot_idx, slot): (u32, &NodeSlot),
+    node: &NodeInfo,
+    ext: &mut E,
+) -> FilterCode {
+    let mut diag = Diagnosis::default();
+    if filter_node(cy, pre, (slot_idx, slot), node, &mut diag, ext) {
+        return FilterCode::Success;
+    }
+    let req = &cy.pod.requests;
+    let alloc = &node.allocatable;
+    let unresolvable = FailReason::ALL
+        .into_iter()
+        .filter(|r| diag.count(*r) > 0)
+        .any(|r| match r {
+            FailReason::NodeNameMismatch
+            | FailReason::NodeUnschedulable
+            | FailReason::UntoleratedTaint
+            | FailReason::NodeAffinityMismatch
+            | FailReason::SpreadMissingLabel
+            | FailReason::AffinityRulesNotMatch
+            | FailReason::VolumeNodeConflict
+            | FailReason::VolumeBindConflict
+            | FailReason::VolumeNotEnoughSpace
+            | FailReason::VolumePvNotExist
+            | FailReason::DraClaimNotFound
+            | FailReason::DraClaimNotCreated
+            | FailReason::DraNodeMismatch
+            | FailReason::DraCannotAllocate
+            | FailReason::DraReservedForFull
+            | FailReason::DraClaimNotAvailable
+            | FailReason::DraClaimWriteUnsettled => true,
+            FailReason::InsufficientCpu => req.milli_cpu > alloc.milli_cpu,
+            FailReason::InsufficientMemory => req.memory > alloc.memory,
+            FailReason::InsufficientEphemeralStorage => {
+                req.ephemeral_storage > alloc.ephemeral_storage
+            }
+            FailReason::NodePortsConflict
+            | FailReason::TooManyPods
+            | FailReason::SpreadConstraintsNotMatch
+            | FailReason::AntiAffinityRulesNotMatch
+            | FailReason::ExistingAntiAffinityRulesNotMatch
+            | FailReason::MaxVolumeCountExceeded => false,
+        })
+        || req
+            .scalars
+            .iter()
+            .any(|&(name, q)| diag.scalar_count(name) > 0 && q > alloc.scalar(name));
+    if unresolvable {
+        FilterCode::UnschedulableAndUnresolvable
+    } else {
+        FilterCode::Unschedulable
+    }
+}
+
 /// `NodePorts` (nominees) + `NodeResourcesFit` + `PodTopologySpread` +
 /// `InterPodAffinity` for one pass.
 #[inline]
@@ -389,7 +479,7 @@ fn filter_rest<E: NodeExtension>(
             return false;
         }
     }
-    if !filter_fit(cy.pod, slot, node, nom, diag) {
+    if !filter_fit(cy, slot, node, nom, diag, ext) {
         return false;
     }
     if ext.active() {
@@ -407,12 +497,23 @@ fn filter_rest<E: NodeExtension>(
         diag.record(r);
         return false;
     }
+    if ext.active() {
+        // `DynamicResources` (upstream default-profile position: after
+        // `PodTopologySpread` and `InterPodAffinity`, before `DefaultPreemption`).
+        let id = NodeId(slot_idx);
+        let verdict = ext.filter_late(id, cy.snap.node_name(id).unwrap_or(""));
+        if !verdict.is_pass() {
+            diag.record_verdict(verdict);
+            return false;
+        }
+    }
     true
 }
 
-/// `NodeName`, `NodeUnschedulable`, `TaintToleration`, `NodeAffinity`, `NodePorts`.
+/// `NodeName`, `NodeUnschedulable`, `TaintToleration`, `NodeAffinity` — the
+/// node-only filters that removing pods on the node can never change.
 #[inline]
-fn filter_simple(cy: &Cycle<'_>, slot: &NodeSlot, node: &NodeInfo) -> Option<FailReason> {
+pub(crate) fn filter_static_node(cy: &Cycle<'_>, node: &NodeInfo) -> Option<FailReason> {
     let pod = cy.pod;
     if !pod.node_name.is_empty() && pod.node_name != node.name {
         return Some(FailReason::NodeNameMismatch);
@@ -426,7 +527,17 @@ fn filter_simple(cy: &Cycle<'_>, slot: &NodeSlot, node: &NodeInfo) -> Option<Fai
     if !pod.matches_required_node_affinity(node, cy.interner) {
         return Some(FailReason::NodeAffinityMismatch);
     }
-    if pod
+    None
+}
+
+/// `NodeName`, `NodeUnschedulable`, `TaintToleration`, `NodeAffinity`, `NodePorts`.
+#[inline]
+fn filter_simple(cy: &Cycle<'_>, slot: &NodeSlot, node: &NodeInfo) -> Option<FailReason> {
+    if let Some(r) = filter_static_node(cy, node) {
+        return Some(r);
+    }
+    if cy
+        .pod
         .host_ports
         .iter()
         .any(|hp| ports_conflict(&slot.ports, hp.ip, hp.protocol, hp.port))
@@ -434,6 +545,412 @@ fn filter_simple(cy: &Cycle<'_>, slot: &NodeSlot, node: &NodeInfo) -> Option<Fai
         return Some(FailReason::NodePortsConflict);
     }
     None
+}
+
+/// Runs the full pod-dependent Filter pipeline on `(slot_idx, slot, node)`
+/// with `removed` pods (and their UIDs in `removed_uids`) hypothetically
+/// removed from that node, including two-pass higher-or-equal-priority
+/// nominated pods (`RunFilterPluginsWithNominatedPods`).
+///
+/// Caller must have already checked [`filter_static_node`] for this node.
+pub(crate) fn filter_simulated_node<E: NodeExtension>(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    (slot_idx, slot): (u32, &NodeSlot),
+    node: &NodeInfo,
+    removed: &[&PodInfo],
+    removed_uids: &[&str],
+    ext: &mut E,
+) -> bool {
+    if !sim_ports_ok(cy.pod, slot, removed, None) {
+        return false;
+    }
+    if let Some(nom) = cy.nominees_on(node) {
+        if !filter_simulated_pass(
+            cy,
+            pre,
+            (slot_idx, slot),
+            node,
+            removed,
+            removed_uids,
+            Some(nom),
+            ext,
+        ) {
+            return false;
+        }
+    }
+    filter_simulated_pass(
+        cy,
+        pre,
+        (slot_idx, slot),
+        node,
+        removed,
+        removed_uids,
+        None,
+        ext,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn filter_simulated_pass<E: NodeExtension>(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    (slot_idx, slot): (u32, &NodeSlot),
+    node: &NodeInfo,
+    removed: &[&PodInfo],
+    removed_uids: &[&str],
+    nom: Option<Nominees<'_>>,
+    ext: &mut E,
+) -> bool {
+    if nom.is_some() && !sim_ports_ok(cy.pod, slot, removed, nom) {
+        return false;
+    }
+    if !sim_fit_ok(cy, slot, node, removed, nom, ext) {
+        return false;
+    }
+    if ext.active() {
+        let id = NodeId(slot_idx);
+        let verdict =
+            ext.filter_without_pods(id, cy.snap.node_name(id).unwrap_or(""), removed_uids);
+        if !verdict.is_pass() {
+            return false;
+        }
+    }
+    if !sim_spread_ok(cy, pre, node, removed, nom) {
+        return false;
+    }
+    if !sim_interpod_ok(cy, pre, node, removed, nom) {
+        return false;
+    }
+    if ext.active() {
+        let id = NodeId(slot_idx);
+        let verdict =
+            ext.filter_late_without_pods(id, cy.snap.node_name(id).unwrap_or(""), removed_uids);
+        if !verdict.is_pass() {
+            return false;
+        }
+    }
+    true
+}
+
+fn sim_ports_ok(
+    pod: &PodInfo,
+    slot: &NodeSlot,
+    removed: &[&PodInfo],
+    nom: Option<Nominees<'_>>,
+) -> bool {
+    if pod.host_ports.is_empty() {
+        return true;
+    }
+    if let Some(nom) = nom {
+        let conflict = nom.iter().any(|n| {
+            n.host_ports
+                .iter()
+                .any(|&u| pod.host_ports.iter().any(|hp| port_conflicts(u, *hp)))
+        });
+        if conflict {
+            return false;
+        }
+    } else {
+        for &want in &pod.host_ports {
+            for &(used, count) in &slot.ports {
+                if count == 0 || !port_conflicts(used, want) {
+                    continue;
+                }
+                let rem = removed
+                    .iter()
+                    .flat_map(|p| p.host_ports.iter())
+                    .filter(|&&hp| hp == used)
+                    .count();
+                let rem_u32 = u32::try_from(rem).unwrap_or(u32::MAX);
+                if count > rem_u32 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn sim_fit_ok<E: NodeExtension>(
+    cy: &Cycle<'_>,
+    slot: &NodeSlot,
+    node: &NodeInfo,
+    removed: &[&PodInfo],
+    nom: Option<Nominees<'_>>,
+    ext: &E,
+) -> bool {
+    let pod = cy.pod;
+    let extra_pods = nom.map_or(0, |n| n.iter().count());
+    let live_pods = slot
+        .pods
+        .len()
+        .saturating_sub(removed.len())
+        .saturating_add(extra_pods);
+    let pods_after = i128::try_from(live_pods)
+        .unwrap_or(i128::MAX)
+        .saturating_add(1);
+    if pods_after > node.allowed_pods {
+        return false;
+    }
+    let req = &pod.requests;
+    if req.is_zero() {
+        return true;
+    }
+    let alloc = &node.allocatable;
+    let used = &slot.requested;
+    let rem_sum = |f: fn(&PodInfo) -> i128| removed.iter().map(|p| f(p)).sum::<i128>();
+    let nom_sum = |f: fn(&PodInfo) -> i128| nom.map_or(0, |n| n.iter().map(f).sum::<i128>());
+    let free = |a: i128, u: i128, r: i128, e: i128| {
+        a.saturating_sub(u.saturating_sub(r)).saturating_sub(e)
+    };
+    if req.milli_cpu > 0
+        && req.milli_cpu
+            > free(
+                alloc.milli_cpu,
+                used.milli_cpu,
+                rem_sum(|p| p.requests.milli_cpu),
+                nom_sum(|p| p.requests.milli_cpu),
+            )
+    {
+        return false;
+    }
+    if req.memory > 0
+        && req.memory
+            > free(
+                alloc.memory,
+                used.memory,
+                rem_sum(|p| p.requests.memory),
+                nom_sum(|p| p.requests.memory),
+            )
+    {
+        return false;
+    }
+    if req.ephemeral_storage > 0
+        && req.ephemeral_storage
+            > free(
+                alloc.ephemeral_storage,
+                used.ephemeral_storage,
+                rem_sum(|p| p.requests.ephemeral_storage),
+                nom_sum(|p| p.requests.ephemeral_storage),
+            )
+    {
+        return false;
+    }
+    for &(name, q) in &req.scalars {
+        if q == 0 {
+            continue;
+        }
+        let alloc_scalar = alloc.scalar(name);
+        if alloc_scalar == 0
+            && ext.active()
+            && ext.is_dra_extended_resource(cy.interner.resolve(name))
+        {
+            continue;
+        }
+        let r: i128 = removed.iter().map(|p| p.requests.scalar(name)).sum();
+        let e: i128 = nom.map_or(0, |n| n.iter().map(|p| p.requests.scalar(name)).sum());
+        if q > free(alloc_scalar, used.scalar(name), r, e) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sim_spread_ok(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    node: &NodeInfo,
+    removed: &[&PodInfo],
+    nom: Option<Nominees<'_>>,
+) -> bool {
+    let pod = cy.pod;
+    let all_keys = || has_all_keys(node, pod.spread.iter().filter(|c| c.hard));
+    for h in &pre.hard {
+        let Some(c) = pod.spread.get(h.idx as usize) else {
+            continue;
+        };
+        let Some(value) = node.labels.get(c.topology_key) else {
+            return false;
+        };
+        let node_included = all_keys() && cy.included(c, node);
+        let removed_match = if node_included {
+            let k = removed
+                .iter()
+                .filter(|p| {
+                    !p.terminating
+                        && p.namespace == pod.namespace
+                        && c.selector.matches(&p.labels, cy.interner)
+                })
+                .count();
+            i64::try_from(k).unwrap_or(i64::MAX)
+        } else {
+            0
+        };
+        let added = match nom {
+            Some(n) if node_included => {
+                let k = n
+                    .iter()
+                    .filter(|p| {
+                        p.namespace == pod.namespace && c.selector.matches(&p.labels, cy.interner)
+                    })
+                    .count();
+                i64::try_from(k).unwrap_or(i64::MAX)
+            }
+            _ => 0,
+        };
+        let match_num = lookup(&pre.hard_domains, (h.idx, value))
+            .unwrap_or(0)
+            .saturating_sub(removed_match)
+            .saturating_add(added);
+        let critical_min = if value == h.min_domain {
+            match_num.min(h.min2)
+        } else {
+            h.min_match.min(match_num)
+        };
+        let min_match = if h.num_domains < i64::from(c.min_domains) {
+            0
+        } else {
+            critical_min
+        };
+        if match_num + h.self_match - min_match > i64::from(c.max_skew) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sim_interpod_ok(
+    cy: &Cycle<'_>,
+    pre: &PreFilterState,
+    node: &NodeInfo,
+    removed: &[&PodInfo],
+    nom: Option<Nominees<'_>>,
+) -> bool {
+    if !pre.ipa_active {
+        return true;
+    }
+    let pod = cy.pod;
+    if !pod.required_affinity.is_empty() {
+        let removed_all_match = i64::try_from(
+            removed
+                .iter()
+                .filter(|p| {
+                    pod.required_affinity
+                        .iter()
+                        .all(|t| cy.incoming_term_matches(t, p))
+                })
+                .count(),
+        )
+        .unwrap_or(i64::MAX);
+        // Upstream increments `(term.topologyKey, value)` once per term for a
+        // pod matching all terms, so removing one such pod decrements a pair
+        // once per term sharing that topology key.
+        let terms_with_key = |tk| {
+            i64::try_from(
+                pod.required_affinity
+                    .iter()
+                    .filter(|t| t.topology_key == tk)
+                    .count(),
+            )
+            .unwrap_or(i64::MAX)
+        };
+        let mut pods_exist = true;
+        for t in &pod.required_affinity {
+            let Some(v) = node.labels.get(t.topology_key) else {
+                return false;
+            };
+            let rem = lookup(&pre.aff_counts, (t.topology_key, v))
+                .unwrap_or(0)
+                .saturating_sub(removed_all_match.saturating_mul(terms_with_key(t.topology_key)));
+            if rem <= 0 {
+                pods_exist = false;
+            }
+        }
+        if !pods_exist {
+            let total_remaining: i64 = pre
+                .aff_counts
+                .iter()
+                .map(|&((tk, v), c)| {
+                    if node.labels.get(tk) == Some(v) {
+                        c.saturating_sub(removed_all_match.saturating_mul(terms_with_key(tk)))
+                    } else {
+                        c
+                    }
+                })
+                .sum();
+            if !(total_remaining <= 0 && pre.self_affinity) {
+                return false;
+            }
+        }
+    }
+    if !pre.anti_counts.is_empty() {
+        for t in &pod.required_anti_affinity {
+            if let Some(v) = node.labels.get(t.topology_key) {
+                let base = lookup(&pre.anti_counts, (t.topology_key, v)).unwrap_or(0);
+                if base > 0 {
+                    // The pair aggregates every anti-affinity term with this
+                    // topology key: subtract each removed pod once per
+                    // matching term sharing the key (upstream `RemovePod`).
+                    let rem = i64::try_from(
+                        removed
+                            .iter()
+                            .map(|p| {
+                                pod.required_anti_affinity
+                                    .iter()
+                                    .filter(|t2| {
+                                        t2.topology_key == t.topology_key
+                                            && cy.incoming_term_matches(t2, p)
+                                    })
+                                    .count()
+                            })
+                            .sum::<usize>(),
+                    )
+                    .unwrap_or(i64::MAX);
+                    if base.saturating_sub(rem) > 0 {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(n) = nom {
+        let blocked = pod.required_anti_affinity.iter().any(|t| {
+            node.labels.has(t.topology_key) && n.iter().any(|p| cy.incoming_term_matches(t, p))
+        });
+        if blocked {
+            return false;
+        }
+    }
+    if !pre.existing_anti.is_empty() {
+        for &(k, v) in node.labels.pairs() {
+            let base = lookup(&pre.existing_anti, (k, v)).unwrap_or(0);
+            if base > 0 {
+                let rem = i64::try_from(
+                    removed
+                        .iter()
+                        .flat_map(|p| p.required_anti_affinity.iter())
+                        .filter(|t| t.topology_key == k && cy.existing_term_matches(t))
+                        .count(),
+                )
+                .unwrap_or(i64::MAX);
+                if base.saturating_sub(rem) > 0 {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(n) = nom {
+        let blocked = n.iter().any(|p| {
+            p.required_anti_affinity
+                .iter()
+                .any(|t| node.labels.has(t.topology_key) && cy.existing_term_matches(t))
+        });
+        if blocked {
+            return false;
+        }
+    }
+    true
 }
 
 /// `HostPortInfo.CheckConflict` for one used port: `0.0.0.0` conflicts with
@@ -456,13 +973,15 @@ fn ports_conflict(used: &[(HostPort, u32)], ip: Sym, protocol: Sym, port: i32) -
 /// `NodeResourcesFit` Filter (`fitsRequest`) with optional nominees added to
 /// the node's requested resources and pod count; may record several reasons.
 #[inline]
-fn filter_fit(
-    pod: &PodInfo,
+fn filter_fit<E: NodeExtension>(
+    cy: &Cycle<'_>,
     slot: &NodeSlot,
     node: &NodeInfo,
     nom: Option<Nominees<'_>>,
     diag: &mut Diagnosis,
+    ext: &E,
 ) -> bool {
+    let pod = cy.pod;
     let mut fits = true;
     let extra_pods = nom.map_or(0, |n| n.iter().count());
     // Exact `i128` against the exact allocatable pod count (no `i64` clamp).
@@ -512,10 +1031,17 @@ fn filter_fit(
         if q == 0 {
             continue;
         }
+        let alloc_scalar = alloc.scalar(name);
+        if alloc_scalar == 0
+            && ext.active()
+            && ext.is_dra_extended_resource(cy.interner.resolve(name))
+        {
+            continue;
+        }
         let e = nom.map_or(0, |n| {
             n.iter().map(|p| p.requests.scalar(name)).sum::<i128>()
         });
-        if q > free(alloc.scalar(name), used.scalar(name), e) {
+        if q > free(alloc_scalar, used.scalar(name), e) {
             diag.record_scalar(name);
             fits = false;
         }
@@ -567,8 +1093,7 @@ fn filter_spread(
         } else {
             critical_min
         };
-        let self_match = i64::from(c.selector.matches(&pod.labels, cy.interner));
-        if match_num + self_match - min_match > i64::from(c.max_skew) {
+        if match_num + h.self_match - min_match > i64::from(c.max_skew) {
             return Some(FailReason::SpreadConstraintsNotMatch);
         }
     }
@@ -601,7 +1126,7 @@ fn filter_interpod(
                 pods_exist = false;
             }
         }
-        if !pods_exist && !(pre.aff_counts.is_empty() && pre.self_affinity) {
+        if !(pods_exist || (pre.aff_counts.is_empty() && pre.self_affinity)) {
             return Some(FailReason::AffinityRulesNotMatch);
         }
     }
@@ -786,13 +1311,17 @@ impl PreScoreState {
                 let Some(c) = pod.spread.get(s.idx as usize) else {
                     continue;
                 };
-                if !cy.included(c, info) {
-                    continue;
-                }
+                // Domain probe before `matchNodeInclusionPolicies`: both are
+                // pure skip conditions, and the binary search alone rejects
+                // every hostname-keyed constraint (scored per node, never in
+                // `soft_domains`) and every domain without a feasible node.
                 let v = info.labels.get(c.topology_key).unwrap_or(Sym::EMPTY);
                 let Ok(i) = self.soft_domains.binary_search_by_key(&(s.idx, v), |e| e.0) else {
                     continue;
                 };
+                if !cy.included(c, info) {
+                    continue;
+                }
                 let count = cy.count_matching(slot, &c.selector);
                 if let Some(e) = self.soft_domains.get_mut(i) {
                     e.1 = e.1.saturating_add(count);
@@ -911,12 +1440,7 @@ impl PreScoreState {
             };
         }
         if self.ipa_active {
-            out[4] = self
-                .ipa
-                .iter()
-                .filter(|&&((k, v), _)| node.labels.get(k) == Some(v))
-                .map(|e| e.1)
-                .fold(0i64, i64::saturating_add);
+            out[4] = ipa_score(&self.ipa, &node.labels);
         }
         if self.balanced_active {
             out[5] = balanced_score(pod, slot, node);
@@ -941,6 +1465,40 @@ impl PreScoreState {
             score += to_f64(cnt) * s.weight + to_f64(i64::from(c.max_skew) - 1);
         }
         round_f64(score)
+    }
+}
+
+/// `InterPodAffinity` Score of one node: saturating sum of the coalesced
+/// `(topologyKey, value)` weights whose pair is one of the node's labels.
+///
+/// Probes from the smaller side: each node label binary-searched in `ipa`
+/// when `ipa` is longer (hostname-keyed terms make it `O(#nodes)`, which
+/// made Score `O(feasible x nodes)`), else each `ipa` pair binary-searched
+/// in the labels. Label keys are unique and `ipa` is sorted by
+/// `(key, value)` with unique pairs, so both sides visit exactly the same
+/// matching entries in ascending key order and the saturating sum is
+/// bit-identical.
+#[inline]
+pub(crate) fn ipa_score(ipa: &[((Sym, Sym), i64)], labels: &Labels) -> i64 {
+    let pairs = labels.pairs();
+    if ipa.len() > pairs.len() {
+        pairs
+            .iter()
+            .filter_map(|&kv| {
+                #[cfg(test)]
+                crate::work::bump(crate::work::IPA_SCORE_PROBES);
+                lookup(ipa, kv)
+            })
+            .fold(0i64, i64::saturating_add)
+    } else {
+        ipa.iter()
+            .filter(|&&((k, v), _)| {
+                #[cfg(test)]
+                crate::work::bump(crate::work::IPA_SCORE_PROBES);
+                labels.get(k) == Some(v)
+            })
+            .map(|e| e.1)
+            .fold(0i64, i64::saturating_add)
     }
 }
 

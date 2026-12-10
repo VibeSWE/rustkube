@@ -1,6 +1,6 @@
 [package]
 name = "rustkube"
-description = "Tier 3 multicall RustKube binary: `rustkube ctl snapshot save|restore|verify|status` (portable, checksummed rk-raft-store snapshots, 1- and N-voter restore), `rustkube server --single-node` (execs the sibling `rustkube-server-single`), and `rustkube agent` (remote worker join: CSR TLS bootstrap, mTLS kubelet, live client-cert rotation, rk-proxy Service dataplane)."
+description = "Tier 3 multicall RustKube binary: `rustkube ctl snapshot save|restore|verify|status` (portable, checksummed rk-raft-store snapshots, 1- and N-voter restore), `rustkube ctl pods|ps|logs|exec` (native rustkube-rt inspection over rt.sock; no CRI facade), `rustkube migrate import-snapshot` (etcd v3 / K3s kine SQLite / JSON bundle import into a server data dir), `rustkube server --single-node` (runs the server in-process; with --spawn-runtime this one executable is also the anchor/rt/launch node runtime, and the historical binary names work as links), `rustkube agent` (remote worker join: CSR TLS bootstrap, mTLS kubelet, live client-cert rotation, rk-proxy Service dataplane), and `rustkube scheduler` (rk-scheduler as a secondary `schedulerName: rustkube` scheduler plus a read-only shadow of `default-scheduler`)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,36 +11,74 @@ publish.workspace = true
 name = "rustkube"
 path = "src/main.rs"
 
-# Lean by design: hand-rolled argv parsing and JSON output (no clap, no serde_json).
-# All storage logic lives in rk-raft-store-snapshot; the async runtime is only
-# entered by `rustkube agent` (kubelet + client-cert rotator over rk-client-remote).
+# Lean by design: hand-rolled argv parsing and JSON output (no clap).
+# All snapshot storage logic lives in rk-raft-store-snapshot; the async runtime is
+# only entered by `rustkube agent` (kubelet + client-cert rotator over
+# rk-client-remote). `migrate import-snapshot` reuses the API server's storage
+# codecs (rk-apiserver kinds, rk-crd / rk-schema) offline, without a runtime.
 [dependencies]
+aes.workspace = true
+bytes.workspace = true
+cbc.workspace = true
+crypto_secretbox.workspace = true
+ring = "0.17"
+rk-api-authorization.workspace = true
+rk-api-autoscaling.workspace = true
 rk-api-certificates.workspace = true
+# `ConfigMap kube-system/rustkube-node-config` (agent cluster settings, F-124).
+rk-api-core.workspace = true
+rk-api-meta.workspace = true
+rk-apiserver.workspace = true
 rk-authn.workspace = true
 rk-client-api.workspace = true
 rk-client-remote.workspace = true
 rk-cni.workspace = true
 rk-controller-manager.workspace = true
+rk-crd.workspace = true
+rk-csi-local.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
+# `rustkube agent`'s kubelet endpoint (`--kubelet-port`): the streaming server,
+# hot-swappable serving certificate and async (SubjectAccessReview) authorizer.
+rk-kubelet-streaming.workspace = true
 rk-proxy.workspace = true
+rk-raft-store.workspace = true
 rk-raft-store-snapshot.workspace = true
+rk-scheduler.workspace = true
+rk-schema.workspace = true
+rk-store-api.workspace = true
+rk-wire.workspace = true
+# `termios`: `ctl exec -t` reads the pty mode to forward stdin EOF as VEOF.
+rustix = { workspace = true, features = ["termios"] }
+rustkube-anchor.workspace = true
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
-rustix.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "signal", "sync", "time"] }
+# `ctl pods|ps|logs|exec`: the rt API client + CRI log parser (no protocol copy).
+rustkube-rt.workspace = true
+# `rustkube agent`'s kubelet endpoint handlers are the embedded node's own
+# (`node_kubelet_server`: runtime streaming seam, `/metrics/resource`,
+# `/stats/summary`), not a copy.
+rustkube-server-single.workspace = true
+# The kubelet endpoint verifies its own serving chain (WebPKI, `serverAuth`,
+# node IP) against the cluster CA before installing / serving it.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 zeroize = "1"
 
 [dev-dependencies]
 rk-api-coordination.workspace = true
-rk-api-core.workspace = true
 rk-api-discovery.workspace = true
-rk-api-meta.workspace = true
-rk-raft-store.workspace = true
-rk-store-api.workspace = true
+# `MockClient`: the serving-CSR wait's transient-error / 404 handling.
+rk-client-api = { workspace = true, features = ["testutil"] }
 rk-wal.workspace = true
-rustkube-server-single.workspace = true
+# `pty`: the fake rt runs `ctl exec -t` commands on a real pseudo-terminal.
+rustix = { workspace = true, features = ["pty"] }
 tokio = { workspace = true, features = ["io-util", "net"] }
+# The kubelet endpoint e2e (`agent_join::endpoint`) speaks raw verified TLS
+# (handshake / peer-certificate checks, client certificates of other CAs).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]
 workspace = true

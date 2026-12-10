@@ -13,9 +13,14 @@
 //! its own Pod netns behind a veth, joined by an inter-worker veth link
 //! with static routes) and sends HTTP Pod -> Pod IP and Pod -> ClusterIP
 //! across the workers through the kernel `nf_tables` DNAT rules each
-//! worker's `rk-proxy` programs in its own netns.
+//! worker's `rk-proxy` programs in its own netns. The agent's kubelet
+//! endpoint (`--kubelet-port`): [`endpoint`]. The proxy's `inet` table
+//! across clean stops, crashes and foreign tables: [`proxy_restart`].
 
 #![allow(clippy::print_stderr)] // netns test progress / skip diagnostics
+
+mod endpoint;
+mod proxy_restart;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -32,7 +37,8 @@ use rk_api_core::{
     LocalObjectReference, Node, ObjectReference, PersistentVolume, PersistentVolumeClaim,
     PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, PersistentVolumeSource,
     PersistentVolumeSpec, Pod, PodSpec, Secret, SecretReference, SecretVolumeSource, Service,
-    ServiceAccount, ServicePort, ServiceSpec, Volume, VolumeResourceRequirements, VolumeSource,
+    ServiceAccount, ServicePort, ServiceSpec, Toleration, Volume, VolumeResourceRequirements,
+    VolumeSource,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::wellknown::{Format, Quantity};
@@ -61,6 +67,7 @@ use rk_controller_manager::csr::{
     pin_installed_certificate, reconcile_csr_at, request_sha256,
 };
 use rk_controller_manager::resource::Kube;
+use rk_kubelet::config::TaintSpec;
 use rk_proxy::rk_proxy_model::Protocol;
 use rk_proxy::rk_proxy_nft::{
     FakeNftBackend, FakeNftState, FakeTableState, NFPROTO_INET, NftExpr, RUSTKUBE_TABLE,
@@ -1214,6 +1221,61 @@ async fn bootstrap_tokens_cannot_claim_existing_nodes_and_renewal_needs_no_token
 /// An operator (cluster-admin, no bootstrap token) requests a 600 s
 /// kubelet client certificate for `node` as CSR `name` and approves it; the
 /// background controller issues (and claims) it. Returns cert + key PEM.
+/// F-124: an agent-join server publishes the worker cluster settings at
+/// startup; a joined node may `get` exactly that object (nothing else in
+/// `kube-system`, no `list`), a bootstrap token may not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_config_is_published_and_readable_only_by_nodes() {
+    use rustkube::agent::cluster_settings;
+    use rustkube_server_single::node_config::{NAME, NAMESPACE, NodeClusterConfig};
+
+    let dir = test_dir("nodecfg");
+    let mut config = join_config(&dir, vec![TOKEN.to_owned()]);
+    config.cluster_dns = Some("10.96.0.53".parse().unwrap());
+    "rk.test".clone_into(&mut config.cluster_domain);
+    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let scope = || NamespaceScope::Namespaced(NAMESPACE.to_owned());
+    let opts = GetOptions::default();
+
+    let cm = admin
+        .get_typed::<Kube<ConfigMap>>(&as_node("node-a"), scope(), NAME, &opts)
+        .await
+        .unwrap();
+    let published = NodeClusterConfig::from_data(&cm.0.data.unwrap_or_default()).unwrap();
+    assert_eq!(published.cluster_dns.to_string(), "10.96.0.53");
+    assert_eq!(published.cluster_domain, "rk.test");
+    assert_eq!(published.cluster_cidr.to_string(), "10.244.0.0/16");
+
+    assert_forbidden(
+        "node reading another kube-system ConfigMap",
+        admin
+            .get_typed::<Kube<ConfigMap>>(&as_node("node-a"), scope(), "coredns", &opts)
+            .await,
+    );
+    assert_forbidden(
+        "node listing kube-system ConfigMaps",
+        admin
+            .list_typed::<Kube<ConfigMap>>(&as_node("node-a"), scope(), &ListOptions::default())
+            .await,
+    );
+    let boot = bootstrap_client(server.server_url(), &ca, TOKEN);
+    assert_forbidden(
+        "bootstrap token reading the node config",
+        boot.get_typed::<Kube<ConfigMap>>(&ctx(), scope(), NAME, &opts)
+            .await,
+    );
+    // The agent's reader refuses a server that does not share the settings.
+    let err = Box::pin(cluster_settings::fetch(&boot, Duration::from_secs(5)))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("--cluster-dns"), "{err}");
+    server.shutdown().await.unwrap();
+}
+
 async fn operator_issued(
     admin: &RemoteClient,
     name: &str,
@@ -1389,7 +1451,13 @@ async fn csrs_by(admin: &RemoteClient, user: &str) -> usize {
         .unwrap()
         .items
         .iter()
-        .filter(|c| c.0.spec.username == user && c.0.status.certificate.is_some())
+        .filter(|c| {
+            // Client certificates only (the kubelet endpoint's serving
+            // CSRs are requested as the node too).
+            c.0.spec.username == user
+                && c.0.spec.signer_name == SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                && c.0.status.certificate.is_some()
+        })
         .count()
 }
 
@@ -1525,7 +1593,8 @@ async fn start_claims_server(name: &str) -> (PathBuf, ServerHandle, RemoteClient
         "metadata":{"name":"test-node-bootstrapper"},
         "roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"ClusterRole","name":"system:node-bootstrapper"},
         "subjects":[{"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:bootstrappers"},
-                    {"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:nodes"}]}"#;
+                    {"apiGroup":"rbac.authorization.k8s.io","kind":"Group","name":"system:nodes"},
+                    {"apiGroup":"rbac.authorization.k8s.io","kind":"User","name":"manual-requester"}]}"#;
     admin
         .create(
             &ctx(),
@@ -1610,7 +1679,15 @@ async fn bootstrap_identity_claims_are_durable_and_reserved_names_denied() {
     let first = Box::pin(create_bootstrap_csr(&admin, "first", "node-x")).await;
     let uid = first.0.metadata.uid.clone();
     assert_eq!(
-        acquire_claim(&admin, &ctx(), "node-x", &uid, now + 600, now).await,
+        Box::pin(acquire_claim(
+            &admin,
+            &ctx(),
+            "node-x",
+            &uid,
+            now + 600,
+            now
+        ))
+        .await,
         Some(ClaimOutcome::Ours)
     );
     let mut approved = first.clone();
@@ -1744,34 +1821,49 @@ async fn create_csr_as(
     (created, g)
 }
 
-/// An operator (cluster-admin) approves CSR `name`.
+/// An operator (cluster-admin) approves CSR `name` (retrying RV conflicts).
 async fn approve(admin: &RemoteClient, name: &str) {
-    let mut c = get::<Kube<CertificateSigningRequest>>(admin, None, name)
-        .await
-        .unwrap();
-    c.0.status
-        .conditions
-        .push(rk_api_certificates::CertificateSigningRequestCondition {
-            type_: "Approved".to_owned(),
-            status: "True".to_owned(),
-            reason: "OperatorApproved".to_owned(),
-            message: "approved by an operator".to_owned(),
-            ..rk_api_certificates::CertificateSigningRequestCondition::default()
-        });
-    admin
-        .update_subresource_typed(
-            &ctx(),
-            &ObjectRef::new(
-                Kube::<CertificateSigningRequest>::gvr(),
-                NamespaceScope::Cluster,
-                name,
-            ),
-            &Subresource::Custom("approval".to_owned()),
-            &c,
-            &UpdateOptions::default(),
-        )
-        .await
-        .unwrap();
+    for _ in 0..5 {
+        let mut c = get::<Kube<CertificateSigningRequest>>(admin, None, name)
+            .await
+            .unwrap();
+        if c.0
+            .status
+            .conditions
+            .iter()
+            .any(|cond| cond.type_ == "Approved" && cond.status == "True")
+        {
+            return;
+        }
+        c.0.status
+            .conditions
+            .push(rk_api_certificates::CertificateSigningRequestCondition {
+                type_: "Approved".to_owned(),
+                status: "True".to_owned(),
+                reason: "OperatorApproved".to_owned(),
+                message: "approved by an operator".to_owned(),
+                ..rk_api_certificates::CertificateSigningRequestCondition::default()
+            });
+        match admin
+            .update_subresource_typed(
+                &ctx(),
+                &ObjectRef::new(
+                    Kube::<CertificateSigningRequest>::gvr(),
+                    NamespaceScope::Cluster,
+                    name,
+                ),
+                &Subresource::Custom("approval".to_owned()),
+                &c,
+                &UpdateOptions::default(),
+            )
+            .await
+        {
+            Ok(_) => return,
+            Err(e) if e.is_conflict() => continue,
+            Err(e) => panic!("approve CSR {name}: {e:?}"),
+        }
+    }
+    panic!("approve CSR {name}: exceeded conflict retries");
 }
 
 /// An R2-era issued CSR: approved and issued (valid `validity_secs`)
@@ -1910,8 +2002,12 @@ async fn every_issued_kubelet_client_cert_is_claimed_and_backfilled_before_gc() 
     };
     let now = unix_now();
 
-    // (a) Manual, operator-approved request.
-    let (m, _) = Box::pin(create_csr_as(&admin, &ctx(), "manual-m", "node-m")).await;
+    // (a) Manual, operator-approved request (requester has create-CSR RBAC
+    //     only — no `nodeclient`/`selfnodeclient` SAR auto-approval).
+    let mut manual_id = Identity::new("manual-requester");
+    manual_id.groups = vec!["system:authenticated".to_owned()];
+    let manual_ctx = ctx().with_impersonate(manual_id);
+    let (m, _) = Box::pin(create_csr_as(&admin, &manual_ctx, "manual-m", "node-m")).await;
     assert!(
         !m.0.spec
             .groups
@@ -2141,7 +2237,7 @@ async fn old_owner_certificate_cannot_self_renew_in_a_new_ownership_generation()
         ))
         .await
         .unwrap_err();
-        assert_eq!(err.status_code(), Some(400), "{key}: {err}");
+        assert_eq!(err.status_code(), Some(403), "{key}: {err}");
     }
     Box::pin(create_csr_as(
         &admin,
@@ -2416,7 +2512,7 @@ async fn concurrent_enrollments_sharing_a_data_dir_serialize_on_the_enroll_lock(
     server.shutdown().await.unwrap();
 }
 
-/// Every CSR whose PKCS#10 subject is `system:node:<node>`.
+/// Every client-certificate CSR whose PKCS#10 subject is `system:node:<node>`.
 async fn csrs_for_node(admin: &RemoteClient, node: &str) -> Vec<CertificateSigningRequest> {
     let cn = format!("system:node:{node}");
     admin
@@ -2431,12 +2527,13 @@ async fn csrs_for_node(admin: &RemoteClient, node: &str) -> Vec<CertificateSigni
         .into_iter()
         .map(|c| c.0)
         .filter(|c| {
-            c.spec
-                .request
-                .as_deref()
-                .and_then(|r| rk_authn::parse_csr_pem(r).ok())
-                .and_then(|p| p.subject_cn)
-                .is_some_and(|got| got == cn)
+            c.spec.signer_name == SIGNER_KUBE_APISERVER_CLIENT_KUBELET
+                && c.spec
+                    .request
+                    .as_deref()
+                    .and_then(|r| rk_authn::parse_csr_pem(r).ok())
+                    .and_then(|p| p.subject_cn)
+                    .is_some_and(|got| got == cn)
         })
         .collect()
 }
@@ -4540,4 +4637,351 @@ async fn real_netns_pod_to_pod_ip_and_cluster_ip_via_kernel_nftables() {
     assert!(b.shutdown().await.is_none());
     server.shutdown().await.unwrap();
     drop((node_a, node_b));
+}
+
+// --- Upstream-style join with a pre-minted node kubeconfig ---------------
+
+/// Registration taint of the K3s-interop worker (`--register-with-taints`).
+const INTEROP_TAINT: &str = "rustkube.io/interop";
+
+/// Writes `<dir>/<node>.kubeconfig` (+ its certificate / key files) the way
+/// an operator hands a K3s / kubeadm node its credential: server, cluster
+/// CA and the node's client certificate + key as FILE references.
+fn write_node_kubeconfig(
+    dir: &Path,
+    server: &str,
+    ca: &Path,
+    node: &str,
+    cert_pem: &str,
+    key_pem: &str,
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (cert, key) = (
+        dir.join(format!("{node}.crt")),
+        dir.join(format!("{node}.key")),
+    );
+    std::fs::write(&cert, cert_pem).unwrap();
+    std::fs::write(&key, key_pem).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let kubeconfig = dir.join(format!("{node}.kubeconfig"));
+    let yaml = format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: upstream\n  cluster:\n    \
+         server: {server}\n    certificate-authority: {ca}\nusers:\n- name: {node}\n  user:\n    \
+         client-certificate: {cert}\n    client-key: {key}\ncontexts:\n- name: {node}\n  \
+         context:\n    cluster: upstream\n    user: {node}\ncurrent-context: {node}\n",
+        ca = ca.display(),
+        cert = cert.display(),
+        key = key.display(),
+    );
+    std::fs::write(&kubeconfig, yaml).unwrap();
+    std::fs::set_permissions(&kubeconfig, std::fs::Permissions::from_mode(0o600)).unwrap();
+    kubeconfig
+}
+
+/// A hostNetwork Pod pinned (via `nodeSelector`, so through the scheduler)
+/// to `node`, tolerating [`INTEROP_TAINT`] only when `tolerate`.
+fn interop_pod(name: &str, node: &str, tolerate: bool) -> Kube<Pod> {
+    Kube::new(Pod {
+        metadata: meta(name, NS),
+        spec: PodSpec {
+            host_network: true,
+            automount_service_account_token: Some(false),
+            node_selector: Some(BTreeMap::from([(
+                "kubernetes.io/hostname".to_owned(),
+                node.to_owned(),
+            )])),
+            tolerations: if tolerate {
+                vec![Toleration {
+                    key: INTEROP_TAINT.to_owned(),
+                    operator: "Equal".to_owned(),
+                    value: "k3s".to_owned(),
+                    effect: "NoSchedule".to_owned(),
+                    toleration_seconds: None,
+                }]
+            } else {
+                Vec::new()
+            },
+            containers: Some(vec![Container {
+                name: "app".to_owned(),
+                image: "registry.k8s.io/pause:3.10".to_owned(),
+                ..Container::default()
+            }]),
+            ..PodSpec::default()
+        },
+        ..Pod::default()
+    })
+}
+
+/// `first-pod-on-k3s-node`, hermetic half: the control plane runs in
+/// agent-join mode with ZERO bootstrap tokens (like K3s, nothing
+/// auto-approves a bootstrap CSR); an operator mints the node's client
+/// certificate (an approved `kube-apiserver-client-kubelet` CSR signed by
+/// the cluster CA) and hands the agent a plain node kubeconfig
+/// (`--kubeconfig`). The agent registers a TAINTED and labelled Node,
+/// heartbeats its Lease, runs a tolerating hostNetwork Pod the scheduler
+/// placed on it to Ready (a non-tolerating one stays unscheduled), never
+/// enrolls or rotates (no CSR as `system:node:<name>`, no `pki/` state),
+/// refuses a kubeconfig for another node before any request, and a node
+/// deleted by the operator (deregistration) stays deleted once the agent
+/// stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_kubeconfig_joins_a_tainted_labelled_worker_without_enrollment() {
+    let dir = test_dir("node-kubeconfig");
+    let server = Box::pin(SingleNodeServer::start(join_config(&dir, Vec::new())))
+        .await
+        .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let node = "k3s-w1";
+    let user = format!("system:node:{node}");
+    let (cert_pem, key_pem) = Box::pin(operator_issued(&admin, "op-k3s-w1", node)).await;
+    let kubeconfig =
+        write_node_kubeconfig(&dir, server.server_url(), &ca, node, &cert_pem, &key_pem);
+    let csrs_before = csrs_by(&admin, &user).await;
+
+    let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(kubeconfig.clone()), node);
+    cfg.data_dir = dir.join(node);
+    cfg.runtime = AgentRuntime::Fake;
+    cfg.lease_renew_interval = Some(Duration::from_millis(300));
+    cfg.taints = vec![TaintSpec {
+        key: INTEROP_TAINT.to_owned(),
+        value: "k3s".to_owned(),
+        effect: "NoSchedule".to_owned(),
+    }];
+    cfg.labels = BTreeMap::from([("rustkube.io/pool".to_owned(), "interop".to_owned())]);
+    let agent = Box::pin(start_agent(cfg)).await.unwrap();
+    assert_eq!(agent.cert_path(), kubeconfig.as_path());
+    // (`pki/` may hold the kubelet endpoint's serving pair.)
+    let pki = dir.join(node).join("pki");
+    for enrollment in [
+        rustkube::agent::CLIENT_CERT_FILE,
+        PENDING_ENROLLMENT_FILE,
+        ENROLL_LOCK_FILE,
+    ] {
+        assert!(
+            !pki.join(enrollment).exists(),
+            "a static credential writes no enrollment state ({enrollment})"
+        );
+    }
+
+    // Node Ready (and no longer not-ready-tainted), with the registration
+    // taint and labels.
+    let n = eventually("k3s-w1 Ready", WAIT, || node_ready(&admin, node)).await;
+    assert!(
+        n.spec
+            .taints
+            .iter()
+            .any(|t| t.key == INTEROP_TAINT && t.value == "k3s" && t.effect == "NoSchedule"),
+        "{:?}",
+        n.spec.taints
+    );
+    let labels = n.metadata.labels.clone().unwrap_or_default();
+    assert_eq!(
+        labels.get("rustkube.io/pool").map(String::as_str),
+        Some("interop")
+    );
+    assert_eq!(
+        labels.get("kubernetes.io/hostname").map(String::as_str),
+        Some(node)
+    );
+
+    // Lease heartbeat.
+    let first = eventually("k3s-w1 Lease", WAIT, || lease_renew(&admin, node)).await;
+    eventually("k3s-w1 Lease renewal", WAIT, || async {
+        let now = lease_renew(&admin, node).await;
+        (now.is_some() && now.as_ref() != Some(&first)).then_some(())
+    })
+    .await;
+
+    // A tolerating hostNetwork Pod is scheduled onto the tainted node and
+    // reaches Ready with a container ID; a non-tolerating one does not land.
+    for (name, tolerate) in [("interop", true), ("intolerant", false)] {
+        admin
+            .create_typed(
+                &ctx(),
+                &interop_pod(name, node, tolerate),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let p = eventually("interop Pod Ready", WAIT, || async {
+        let p = running_on(&admin, "interop").await?;
+        let ready = p
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Ready" && c.status == "True");
+        ready.then_some(p)
+    })
+    .await;
+    assert_eq!(p.spec.node_name, node);
+    assert_eq!(p.status.host_ip, "127.0.0.1");
+    assert_eq!(p.status.pod_ip, p.status.host_ip, "hostNetwork pod IP");
+    let c = p.status.container_statuses.first().unwrap();
+    assert!(c.ready && c.started == Some(true), "{c:?}");
+    assert!(c.container_id.starts_with("rustkube://"), "{c:?}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let intolerant: Kube<Pod> = get(&admin, Some(NS), "intolerant").await.unwrap();
+    assert!(
+        intolerant.0.spec.node_name.is_empty(),
+        "a Pod without the toleration must not land on the tainted node"
+    );
+
+    // Static credential: never rotated, no CSR ever submitted as the node.
+    agent.rotate_now();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(agent.rotation().rotations(), 0);
+    assert_eq!(agent.rotation().failures(), 0);
+    assert_eq!(csrs_by(&admin, &user).await, csrs_before);
+    assert!(agent.kubelet_ready());
+
+    // A kubeconfig for another node is refused before any request.
+    let mut other = AgentConfig::new(BootstrapSource::NodeKubeconfig(kubeconfig), "k3s-w2");
+    other.data_dir = dir.join("k3s-w2");
+    let err = Box::pin(start_agent(other)).await.unwrap_err().to_string();
+    assert!(err.contains("system:node:k3s-w2"), "{err}");
+    assert!(
+        get::<Kube<Node>>(&admin, None, "k3s-w2")
+            .await
+            .is_err_and(|e| e.is_not_found())
+    );
+
+    // Clean stop + operator deregistration.
+    assert!(agent.shutdown().await.is_none());
+    admin
+        .delete_typed::<Kube<Node>>(
+            &ctx(),
+            NamespaceScope::Cluster,
+            node,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        get::<Kube<Node>>(&admin, None, node)
+            .await
+            .is_err_and(|e| e.is_not_found()),
+        "a stopped agent never re-registers its Node"
+    );
+    server.shutdown().await.unwrap();
+}
+
+/// Non-empty `spec.podCIDR` of Node `name`.
+async fn pod_cidr_of(admin: &RemoteClient, name: &str) -> Option<String> {
+    let n: Kube<Node> = get(admin, None, name).await.ok()?;
+    Some(n.0.spec.pod_cidr).filter(|c| !c.is_empty())
+}
+
+/// F-104 Node IPAM + the worker default pod network: the server's own Node
+/// and a standalone agent registering WITHOUT `--pod-cidr` get distinct
+/// `/24` blocks of `--pod-cidr` (the server's the first, where its old
+/// host-local range started); the worker's network task, over the agent's
+/// own `system:node` mTLS identity, writes the default conflist over the
+/// worker's block (routes off: no netlink here); a block is reused only
+/// after its Node is deleted, and a podCIDR set at registration is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_ipam_assigns_distinct_pod_cidrs_and_the_worker_writes_its_conflist() {
+    use rk_informer::ShutdownController;
+    use rustkube_server_single::node_network::{
+        Masquerade, NodeNetworkConfig, run as run_node_network,
+    };
+
+    let dir = test_dir("ipam");
+    let server = Box::pin(SingleNodeServer::start(join_config(
+        &dir,
+        vec![TOKEN.to_owned()],
+    )))
+    .await
+    .unwrap();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+
+    let mut cfg = agent_config(&url, &ca, "node-a", &dir, "10.244.99.0/24", 0.7);
+    cfg.pod_cidr = None;
+    let a = Box::pin(start_agent(cfg)).await.unwrap();
+    let cp = eventually("cp podCIDR", WAIT, || pod_cidr_of(&admin, "cp")).await;
+    let wa = eventually("node-a podCIDR", WAIT, || pod_cidr_of(&admin, "node-a")).await;
+    assert_eq!(cp, "10.244.0.0/24");
+    assert_eq!(wa, "10.244.1.0/24");
+    eventually("node-a Ready", WAIT, || node_ready(&admin, "node-a")).await;
+
+    // The worker's default network, as `rustkube agent` runs it.
+    let data = dir.join("node-a-net");
+    let net = ShutdownController::new();
+    let task = tokio::spawn(Box::pin(run_node_network(
+        a.client().clone(),
+        NodeNetworkConfig {
+            node_name: "node-a".to_owned(),
+            data_dir: data.clone(),
+            write_conflist: true,
+            routes: false,
+            masquerade: Masquerade::Off,
+            pod_network: None,
+            component: "rustkube-agent",
+        },
+        net.signal(),
+    )));
+    let conflist = data.join("cni/net.d/10-rustkube.conflist");
+    let raw = eventually("node-a conflist", WAIT, || {
+        let p = conflist.clone();
+        async move { std::fs::read_to_string(p).ok() }
+    })
+    .await;
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["plugins"][0]["type"], "ptp");
+    assert_eq!(v["plugins"][0]["ipam"]["type"], "host-local");
+    // Pod sources survive cross-node traffic (`pod_masq` owns egress SNAT).
+    assert_eq!(v["plugins"][0]["ipMasq"], false);
+    assert_eq!(
+        v["plugins"][0]["ipam"]["ranges"][0][0]["subnet"],
+        "10.244.1.0/24"
+    );
+    assert_eq!(
+        v["plugins"][0]["ipam"]["dataDir"],
+        data.join("cni/ipam").display().to_string()
+    );
+    assert_eq!(v["plugins"][1]["type"], "portmap");
+    net.shutdown();
+    task.await.unwrap();
+
+    // A podCIDR set at registration is kept (and never handed out).
+    let cfg_b = agent_config(&url, &ca, "node-b", &dir, "10.244.2.0/24", 0.7);
+    let b = Box::pin(start_agent(cfg_b)).await.unwrap();
+    eventually("node-b Ready", WAIT, || node_ready(&admin, "node-b")).await;
+    assert_eq!(
+        pod_cidr_of(&admin, "node-b").await.as_deref(),
+        Some("10.244.2.0/24")
+    );
+
+    // No reuse while node-a exists; its block is free once it is deleted.
+    assert!(a.shutdown().await.is_none());
+    admin
+        .delete_typed::<Kube<Node>>(
+            &ctx(),
+            NamespaceScope::Cluster,
+            "node-a",
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    eventually("node-a gone", WAIT, || async {
+        get::<Kube<Node>>(&admin, None, "node-a")
+            .await
+            .is_err_and(|e| e.is_not_found())
+            .then_some(())
+    })
+    .await;
+    let mut cfg_c = agent_config(&url, &ca, "node-c", &dir, "unused", 0.7);
+    cfg_c.pod_cidr = None;
+    let c = Box::pin(start_agent(cfg_c)).await.unwrap();
+    let wc = eventually("node-c podCIDR", WAIT, || pod_cidr_of(&admin, "node-c")).await;
+    assert_eq!(wc, "10.244.1.0/24", "node-a's released block");
+    assert!(b.shutdown().await.is_none());
+    assert!(c.shutdown().await.is_none());
+    server.shutdown().await.unwrap();
 }

@@ -6,6 +6,12 @@
 //! `--anonymous-auth`), impersonation checks,
 //! [`Authorizer`] (RBAC + node-scoped graph), `/readyz` `503` readiness gating,
 //! RBAC-authoritative gating, and complete single-event request-outcome auditing.
+//!
+//! Requests for the group-version of a remote `APIService` are proxied to its
+//! extension API server ([`ApiPipeline::proxy_aggregated`]: authorization,
+//! verified mTLS with the front-proxy client certificate, `X-Remote-*`
+//! identity headers) on the main listener, after authentication and before
+//! any body is read.
 
 use core::convert::Infallible;
 use core::pin::Pin;
@@ -23,19 +29,22 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder as AutoBuilder;
-use rk_apiserver::node_proxy::{ProxyKind, ProxyRoute};
+use rk_apf::{ApfController, ApfError, Permit, WorkEstimate};
+use rk_apiserver::node_proxy::ProxyRoute;
 use rk_apiserver::rest::{WatchResponse, error_response};
 use rk_apiserver::server::{
-    BOOKMARK_INTERVAL, BodyError, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT, MAX_BODY_BYTES,
-    ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, extract_authorization_header,
+    BOOKMARK_INTERVAL, BodyError, DEFAULT_BODY_READ_TIMEOUT, DEFAULT_WATCH_TIMEOUT, DRAIN_TIMEOUT,
+    MAX_BODY_BYTES, ResBody as ProxiedBody, TLS_HANDSHAKE_TIMEOUT, extract_authorization_header,
+    next_bookmark_time, watch_deadline,
 };
 use rk_apiserver::{
-    ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, Credentials, Decision,
-    ImpersonationRequest, NodeProxy, PreBodyDecision, RestReply, RestRequest, RestResponse,
-    TlsConfig, WatchOut,
+    ApiError, ApiPipeline, Authenticator, Authorizer, AuthzAttributes, ConnPeer, Credentials,
+    Decision, ImpersonationRequest, NodeProxy, PreBodyDecision, RestReply, RestRequest,
+    RestResponse, TlsConfig, WatchOut,
 };
 use rk_client_api::Identity;
 use rk_metrics::{Format, MetricsEncoder, PROMETHEUS_CONTENT_TYPE};
+use rk_raft_store::ha::{HaRaftStore, Role};
 use rk_store_api::{KvStore, Revision};
 use rk_wire::{EventType, Method, WireFormat};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -46,13 +55,14 @@ use tokio::time::Instant;
 
 use crate::audit::{AuditCompletion, AuditDecision, AuditSink, scope_audit_capture};
 use crate::error::{ServerError, err_server};
+use crate::ha_server::RbacFreshness;
 
 const WATCH_BUFFER: usize = 64;
-const IMPERSONATE_PREFIX: &str = "impersonate-";
 
 /// Response body: complete buffer, streamed watch frames, or a response relayed
-/// from the node (`pods/log`; its error is the upstream connection failing
-/// mid-stream, which aborts the response).
+/// from a node/proxied backend (`pods/log`, `*/proxy`, upgrade handshakes) or
+/// an aggregated extension API server (its error is the upstream connection
+/// failing mid-stream, which aborts the response).
 #[derive(Debug)]
 enum ResBody {
     Full(Option<Bytes>),
@@ -77,8 +87,9 @@ impl Body for ResBody {
 
     fn is_end_stream(&self) -> bool {
         match self {
+            Self::Full(b) => b.is_none(),
+            Self::Stream(_) => false,
             Self::Proxied(b) => b.is_end_stream(),
-            _ => matches!(self, Self::Full(None)),
         }
     }
 
@@ -99,10 +110,20 @@ struct Shared<S: KvStore> {
     audit: Arc<AuditSink>,
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
+    ha_store: Option<Arc<HaRaftStore>>,
+    /// `Some` on an HA voter's API listener: the follower RBAC freshness barrier of
+    /// mutating requests ([`RbacFreshness`]).
+    rbac_fresh: Option<Arc<RbacFreshness>>,
+    admission_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
-    /// `Some` on the API listener: where `pods/log` requests are relayed to
-    /// the pod's node (see [`crate::kubelet_api`]).
+    /// `Some` on the API listener: where the connect subresources
+    /// (`pods/{log,exec,attach,portforward,proxy}`, `services/proxy`,
+    /// `nodes/proxy`) are relayed (see [`crate::node_proxy`]).
     node_proxy: Option<Arc<NodeProxy>>,
+    /// Live API Priority and Fairness (`None` on the metrics-only listener).
+    apf: Option<Arc<ApfController>>,
+    /// Per-request body read deadline (`408 Request Timeout`).
+    body_read_timeout: Duration,
     stop: watch::Receiver<Option<Instant>>,
 }
 
@@ -329,8 +350,12 @@ pub(crate) fn serve_https<S>(
     audit: Arc<AuditSink>,
     rbac_authoritative: Arc<AtomicBool>,
     rbac_syncer_healthy: Arc<AtomicBool>,
+    ha_store: Option<Arc<HaRaftStore>>,
+    rbac_fresh: Option<Arc<RbacFreshness>>,
+    admission_syncer_healthy: Arc<AtomicBool>,
     metrics_only: bool,
     node_proxy: Option<Arc<NodeProxy>>,
+    apf: Option<Arc<ApfController>>,
 ) -> Result<HttpsHandle, ServerError>
 where
     S: KvStore + 'static,
@@ -346,8 +371,13 @@ where
         audit,
         rbac_authoritative,
         rbac_syncer_healthy,
+        ha_store,
+        rbac_fresh,
+        admission_syncer_healthy,
         metrics_only,
         node_proxy,
+        apf,
+        body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
         stop: stop_rx,
     });
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(rustls_cfg));
@@ -381,7 +411,7 @@ async fn accept_loop<S>(
             biased;
             _ = &mut shutdown => break,
             res = listener.accept() => {
-                let Ok((stream, _)) = res else {
+                let Ok((stream, peer_addr)) = res else {
                     // PERF-ALLOW(fast-polling-timer): transient accept error backoff
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
@@ -403,7 +433,7 @@ async fn accept_loop<S>(
                         .peer_certificates()
                         .map(|c| c.iter().map(|d| d.as_ref().to_vec()).collect())
                         .unwrap_or_default();
-                    Box::pin(serve_conn(TokioIo::new(tls), certs, shared)).await;
+                    Box::pin(serve_conn(TokioIo::new(tls), peer_addr, certs, shared)).await;
                 }));
             }
         }
@@ -421,14 +451,18 @@ async fn accept_loop<S>(
     }
 }
 
-async fn serve_conn<S, I>(io: TokioIo<I>, certs: Vec<Vec<u8>>, shared: Arc<Shared<S>>)
-where
+async fn serve_conn<S, I>(
+    io: TokioIo<I>,
+    peer_addr: SocketAddr,
+    certs: Vec<Vec<u8>>,
+    shared: Arc<Shared<S>>,
+) where
     S: KvStore + 'static,
     S::Watch: 'static,
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut stop = shared.stop.clone();
-    let certs: Arc<[Vec<u8>]> = certs.into();
+    let peer = Arc::new(ConnPeer::new(certs));
     let mut builder = AutoBuilder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new());
     builder
@@ -437,11 +471,14 @@ where
         .max_concurrent_streams(1024)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
-    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+    let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
         let shared = Arc::clone(&shared);
-        let certs = Arc::clone(&certs);
-        async move { Ok::<_, Infallible>(Box::pin(handle(shared, certs, req)).await) }
+        let peer = Arc::clone(&peer);
+        req.extensions_mut().insert(peer_addr);
+        async move { Ok::<_, Infallible>(Box::pin(handle(shared, peer, req)).await) }
     });
+    // Upgrade-capable: `pods/log` WebSockets and aggregated extension API
+    // servers may switch protocols (their `101` is spliced through).
     let conn = builder.serve_connection_with_upgrades(io, svc);
     tokio::pin!(conn);
     tokio::select! {
@@ -506,7 +543,7 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
 /// `rk-apiserver`'s own HTTPS server: the pipeline's extra headers (`ETag`,
 /// `Vary`, `Cache-Control`, **`Content-Encoding`**, `Location`, `Expires`)
 /// are forwarded, and `304 Not Modified` carries no body and no
-/// `Content-Type` (`HEAD` bodies are dropped once, in [`handle`]).
+/// `Content-Type` (`head`-classified bodies are dropped once, in [`handle`]).
 fn full(r: RestResponse) -> Response<ResBody> {
     let not_modified = r.code == 304;
     let body = if not_modified {
@@ -536,26 +573,52 @@ fn full(r: RestResponse) -> Response<ResBody> {
     resp
 }
 
-/// `HEAD`: drops a complete body, keeping the `GET` representation's
-/// `Content-Length` (no HTTP/2 DATA frame is ever sent).
-fn strip_head_body(mut resp: Response<ResBody>) -> Response<ResBody> {
+/// Drops any response body when the request's classified authorization verb
+/// is `head`.
+///
+/// For canonical `HEAD` (`preserve_content_length == true`), keeps the `GET`
+/// representation's `Content-Length` on buffered bodies (RFC 9110 §9.3.2; no
+/// HTTP/2 DATA frame is ever sent). For non-canonical spellings classified as
+/// `head` (e.g. `head`, `Head`, `hEaD`), HTTP framing layers only treat exact
+/// `HEAD` as bodiless, so framing headers are normalized to `Content-Length: 0`
+/// (omitted on `1xx`/`204`/`304`) alongside the empty body so zero body bytes
+/// are emitted cleanly on the wire.
+fn strip_head_body(
+    mut resp: Response<ResBody>,
+    preserve_content_length: bool,
+) -> Response<ResBody> {
     let status = resp.status();
-    // A bodiless response (`304`, or a `HEAD` watch whose `GET` would be an
-    // unbounded stream) gets no `Content-Length`.
-    let len = match resp.body_mut() {
-        ResBody::Full(body) => body.take().map(|b| b.len()),
-        ResBody::Stream(_) | ResBody::Proxied(_) => None,
+    let has_body_length = !status.is_informational()
+        && status != StatusCode::NO_CONTENT
+        && status != StatusCode::NOT_MODIFIED;
+    // Always drop buffered, streamed, and proxied bodies so no handler can
+    // ever emit body bytes on the wire for a `head`-classified request.
+    let (len, dropped_stream) = match core::mem::replace(resp.body_mut(), ResBody::Full(None)) {
+        ResBody::Full(body) => (body.map(|b| b.len()), false),
+        ResBody::Stream(_) | ResBody::Proxied(_) => (None, true),
     };
-    if let Some(len) = len {
-        if status != StatusCode::NO_CONTENT && status != StatusCode::NOT_MODIFIED {
+    if dropped_stream {
+        resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
+    }
+    if preserve_content_length {
+        if let Some(len) = len {
+            if has_body_length {
+                resp.headers_mut()
+                    .insert(CONTENT_LENGTH, HeaderValue::from(len));
+            }
+        }
+    } else {
+        resp.headers_mut().remove(CONTENT_LENGTH);
+        resp.headers_mut().remove(http::header::TRANSFER_ENCODING);
+        if has_body_length {
             resp.headers_mut()
-                .insert(CONTENT_LENGTH, HeaderValue::from(len));
+                .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
         }
     }
     resp
 }
 
-async fn read_body(req: Request<Incoming>) -> Result<Bytes, ApiError> {
+async fn read_body(req: Request<Incoming>, timeout: Duration) -> Result<Bytes, ApiError> {
     let declared = req
         .headers()
         .get(CONTENT_LENGTH)
@@ -564,20 +627,23 @@ async fn read_body(req: Request<Incoming>) -> Result<Bytes, ApiError> {
     if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err(too_large());
     }
-    match Limited::new(req.into_body(), MAX_BODY_BYTES)
-        .collect()
-        .await
+    match tokio::time::timeout(
+        timeout,
+        Limited::new(req.into_body(), MAX_BODY_BYTES).collect(),
+    )
+    .await
     {
-        Ok(c) => Ok(c.to_bytes()),
-        Err(e)
+        Ok(Ok(c)) => Ok(c.to_bytes()),
+        Ok(Err(e))
             if e.downcast_ref::<http_body_util::LengthLimitError>()
                 .is_some() =>
         {
             Err(too_large())
         }
-        Err(e) => Err(ApiError::bad_request(format!(
+        Ok(Err(e)) => Err(ApiError::bad_request(format!(
             "error reading request body: {e}"
         ))),
+        Err(_elapsed) => Err(body_timeout()),
     }
 }
 
@@ -588,6 +654,16 @@ fn too_large() -> ApiError {
         413,
         "RequestEntityTooLarge",
         "the server has received a request that is too large",
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn body_timeout() -> ApiError {
+    ApiError::from_status(rk_api_meta::Status::failure(
+        408,
+        "Timeout",
+        "request body read timed out",
     ))
 }
 
@@ -604,17 +680,6 @@ fn is_readyz_path(path: &str) -> bool {
     path == "/readyz" || path.starts_with("/readyz/")
 }
 
-fn method_verb(method: Method) -> &'static str {
-    match method {
-        Method::Get | Method::Head | Method::Options => "get",
-        Method::Post => "create",
-        Method::Put => "update",
-        Method::Patch => "patch",
-        Method::Delete => "delete",
-        Method::Other => "other",
-    }
-}
-
 struct HandleOutcome {
     response: Response<ResBody>,
     identity: Option<Identity>,
@@ -622,93 +687,27 @@ struct HandleOutcome {
     reason: String,
 }
 
-fn handle_metrics(
+fn authorize_non_resource(
     authz: &dyn Authorizer,
     identity: &Identity,
-    method: Method,
-    accept: &str,
-) -> (Response<ResBody>, u16, String) {
-    if method != Method::Get {
-        let msg = "only GET is allowed on /metrics".to_owned();
-        let resp = full(error_response(
-            accept,
-            &ApiError::from_status(rk_api_meta::Status::failure(
-                405,
-                "MethodNotAllowed",
-                msg.clone(),
-            )),
-        ));
-        return (resp, 405, msg);
-    }
-    let attrs = AuthzAttributes {
-        identity,
-        verb: "get",
-        resource_request: false,
-        api_group: "",
-        resource: "",
-        subresource: "",
-        namespace: "",
-        name: "",
-        path: "/metrics",
-    };
-    if let Decision::Deny(reason) = authz.authorize(&attrs) {
-        let msg = if reason.is_empty() {
-            format!(
-                "forbidden: User {:?} cannot get path \"/metrics\"",
-                identity.username
-            )
-        } else {
-            format!(
-                "forbidden: User {:?} cannot get path \"/metrics\": {reason}",
-                identity.username
-            )
-        };
-        let resp = full(error_response(
-            accept,
-            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
-        ));
-        return (resp, 403, msg);
-    }
-    let format = if accept.contains("application/openmetrics-text") {
-        Format::OpenMetrics100
-    } else {
-        Format::PrometheusText004
-    };
-    let mut encoder = MetricsEncoder::new().with_format(format);
-    let mut out = String::new();
-    let body = encoder.encode_to_string(rk_metrics::global(), &mut out);
-    let ct = if format == Format::OpenMetrics100 {
-        rk_metrics::OPENMETRICS_CONTENT_TYPE
-    } else {
-        PROMETHEUS_CONTENT_TYPE
-    };
-    let resp = full(RestResponse {
-        code: 200,
-        content_type: ct,
-        body: body.as_bytes().to_vec(),
-        ..RestResponse::default()
-    });
-    (resp, 200, String::new())
-}
-
-fn handle_readyz_not_ready(
-    authz: &dyn Authorizer,
-    identity: &Identity,
-    method: Method,
+    raw_method: &str,
     path: &str,
     accept: &str,
-    reason_detail: &str,
-) -> (Response<ResBody>, u16, String) {
+) -> Option<Box<(Response<ResBody>, u16, String)>> {
+    let verb = rk_wire::non_resource_verb(raw_method);
     let attrs = AuthzAttributes {
         identity,
-        verb: method_verb(method),
+        verb: &verb,
         resource_request: false,
         api_group: "",
+        api_version: "",
         resource: "",
         subresource: "",
         namespace: "",
         name: "",
         path,
+        field_selector: "",
+        label_selector: "",
     };
     if let Decision::Deny(reason) = authz.authorize(&attrs) {
         let msg = if reason.is_empty() {
@@ -726,7 +725,212 @@ fn handle_readyz_not_ready(
             accept,
             &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
         ));
+        return Some(Box::new((resp, 403, msg)));
+    }
+    None
+}
+
+fn handle_metrics(
+    authz: &dyn Authorizer,
+    identity: &Identity,
+    raw_method: &str,
+    accept: &str,
+) -> (Response<ResBody>, u16, String) {
+    // Upstream `filters/authorization.go:70` + `apiserver/pkg/server/config.go:1138`
+    // + `component-base/metrics/http.go:79-85`: authorize the lowercased raw
+    // HTTP method token first (`delete`, `propfind`, `post`, `get`, `head`, …),
+    // returning 403 when denied. Dispatch on the EXACT same normalized verb
+    // (`rk_wire::non_resource_verb`) that authorization evaluated, so a
+    // `delete`-only identity can never receive the scrape via a case variant
+    // (`delete`, `Delete`, …). On `delete` (profiling is enabled by default
+    // upstream and `rustkube-server-single` has no `--profiling` flag to
+    // disable it), reset the metrics registry and return `"metrics reset\n"`.
+    // Any other authorized method serves the Prometheus/OpenMetrics scrape
+    // (any `head`-classified method's body is stripped by `strip_head_body` in
+    // `handle`; non-canonical `head` spellings skip encoding altogether).
+    let verb = rk_wire::non_resource_verb(raw_method);
+    if let Some(denied) = authorize_non_resource(authz, identity, raw_method, "/metrics", accept) {
+        return *denied;
+    }
+    if verb == "delete" {
+        rk_metrics::global().reset();
+        let resp = full(RestResponse {
+            code: 200,
+            content_type: "text/plain; charset=utf-8",
+            body: b"metrics reset\n".to_vec(),
+            ..RestResponse::default()
+        });
+        return (resp, 200, String::new());
+    }
+    let format = if accept.contains("application/openmetrics-text") {
+        Format::OpenMetrics100
+    } else {
+        Format::PrometheusText004
+    };
+    let ct = if format == Format::OpenMetrics100 {
+        rk_metrics::OPENMETRICS_CONTENT_TYPE
+    } else {
+        PROMETHEUS_CONTENT_TYPE
+    };
+    if verb == "head" && raw_method != "HEAD" {
+        let resp = full(RestResponse {
+            code: 200,
+            content_type: ct,
+            body: Vec::new(),
+            ..RestResponse::default()
+        });
+        return (resp, 200, String::new());
+    }
+    let mut encoder = MetricsEncoder::new().with_format(format);
+    let mut out = String::new();
+    let body = encoder.encode_to_string(rk_metrics::global(), &mut out);
+    let resp = full(RestResponse {
+        code: 200,
+        content_type: ct,
+        body: body.as_bytes().to_vec(),
+        ..RestResponse::default()
+    });
+    (resp, 200, String::new())
+}
+
+async fn handle_raft_status(
+    ha: &Arc<HaRaftStore>,
+    authz: &dyn Authorizer,
+    identity: &Identity,
+    method: Method,
+    accept: &str,
+) -> (Response<ResBody>, u16, String) {
+    if method != Method::Get {
+        let msg = "only GET is allowed on /raft/status".to_owned();
+        let resp = full(error_response(
+            accept,
+            &ApiError::from_status(rk_api_meta::Status::failure(
+                405,
+                "MethodNotAllowed",
+                msg.clone(),
+            )),
+        ));
+        return (resp, 405, msg);
+    }
+    let attrs = AuthzAttributes {
+        identity,
+        verb: "get",
+        resource_request: false,
+        api_group: "",
+        api_version: "",
+        resource: "",
+        subresource: "",
+        namespace: "",
+        name: "",
+        path: "/raft/status",
+        field_selector: "",
+        label_selector: "",
+    };
+    if let Decision::Deny(reason) = authz.authorize(&attrs) {
+        let msg = if reason.is_empty() {
+            format!(
+                "forbidden: User {:?} cannot get path \"/raft/status\"",
+                identity.username
+            )
+        } else {
+            format!(
+                "forbidden: User {:?} cannot get path \"/raft/status\": {reason}",
+                identity.username
+            )
+        };
+        let resp = full(error_response(
+            accept,
+            &ApiError::from_status(rk_api_meta::Status::failure(403, "Forbidden", msg.clone())),
+        ));
         return (resp, 403, msg);
+    }
+    let store = Arc::clone(ha);
+    let sampled = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || store.status()),
+    )
+    .await;
+    let st = match sampled {
+        Ok(Ok(Ok(st))) => Some(st),
+        _ => None,
+    };
+    let (commit, applied) = ha.raft_indices();
+    let role = st.as_ref().map_or("unknown", |s| match s.role {
+        Role::Follower => "follower",
+        Role::PreCandidate => "pre-candidate",
+        Role::Candidate => "candidate",
+        Role::Leader => "leader",
+    });
+    let payload = serde_json::json!({
+        "id": ha.id(),
+        "role": role,
+        "term": st.as_ref().map_or_else(|| ha.term_hint(), |s| s.term),
+        "leader": st.as_ref().map_or_else(|| ha.leader_hint(), |s| s.leader),
+        "commit": st.as_ref().map_or(commit, |s| s.commit),
+        "applied": st.as_ref().map_or(applied, |s| s.applied),
+        "revision": ha.current_revision().get(),
+        "poisoned": st.as_ref().is_some_and(|s| s.poisoned) || ha.is_closed(),
+        "poison_reason": ha.poison_reason(),
+        "wal_v3_missing": st.as_ref().map_or_else(Vec::new, |s| s.wal_v3_missing.clone()),
+    });
+    let resp = full(RestResponse {
+        code: 200,
+        content_type: "application/json",
+        body: payload.to_string().into_bytes(),
+        ..RestResponse::default()
+    });
+    (resp, 200, String::new())
+}
+
+fn readyz_degraded_reason<S: KvStore>(
+    shared: &Shared<S>,
+) -> Option<std::borrow::Cow<'static, str>> {
+    if !shared.pipeline.is_ready() {
+        Some("startup failed: server not ready".into())
+    } else if !shared.rbac_syncer_healthy.load(Ordering::Acquire) {
+        Some("rbac-syncer failed: RBAC snapshot refresh degraded".into())
+    } else if let Some(h) = shared.ha_store.as_ref().filter(|h| h.is_closed()) {
+        // A stopped replica says why (F-022), e.g. a log entry its WAL cannot persist.
+        Some(h.poison_reason().map_or_else(
+            || "raft-ha failed: replica closed or poisoned".into(),
+            |why| format!("raft-ha failed: replica stopped: {why}").into(),
+        ))
+    } else {
+        shared
+            .ha_store
+            .as_deref()
+            .and_then(raft_unready_reason)
+            .map(Into::into)
+    }
+}
+
+/// Committed-but-unapplied Raft entries beyond which an HA voter reports
+/// `/readyz` `503` while it catches up (e.g. right after a rolling restart).
+pub(crate) const READYZ_MAX_APPLY_LAG: u64 = 1024;
+
+/// `/readyz` gate of a live HA voter: `503` while it knows no Raft leader
+/// (quorum lost, election in progress, or not yet rejoined after a restart) or
+/// while its state machine trails its commit index by more than
+/// [`READYZ_MAX_APPLY_LAG`] entries; a load balancer then routes around it.
+pub(crate) fn raft_unready_reason(ha: &HaRaftStore) -> Option<&'static str> {
+    if ha.leader_hint() == 0 {
+        return Some("raft-ha failed: no raft leader (quorum lost or election in progress)");
+    }
+    let (commit, applied) = ha.raft_indices();
+    (commit.saturating_sub(applied) > READYZ_MAX_APPLY_LAG)
+        .then_some("raft-ha failed: replica catching up with the raft log")
+}
+
+fn handle_readyz_not_ready(
+    authz: &dyn Authorizer,
+    identity: &Identity,
+    raw_method: &str,
+    path: &str,
+    accept: &str,
+    reason_detail: &str,
+) -> (Response<ResBody>, u16, String) {
+    if let Some(denied) = authorize_non_resource(authz, identity, raw_method, path, accept) {
+        return *denied;
     }
     let body = format!("[-]{reason_detail}\nreadyz check failed\n");
     let resp = full(RestResponse {
@@ -738,11 +942,21 @@ fn handle_readyz_not_ready(
     (resp, 503, reason_detail.to_owned())
 }
 
+/// Negotiation headers of one request.
+struct ReqHeaders {
+    accept: String,
+    content_type: String,
+    user_agent: String,
+    if_none_match: String,
+    accept_encoding: String,
+}
+
 #[allow(clippy::too_many_lines)]
 async fn handle_inner<S>(
     shared: &Arc<Shared<S>>,
-    certs: &Arc<[Vec<u8>]>,
+    peer: &ConnPeer,
     req: Request<Incoming>,
+    raw_method: &str,
     method: Method,
     target: &str,
     path: &str,
@@ -751,17 +965,20 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let accept = header_list(&req, &http::header::ACCEPT);
-    let content_type = header(&req, CONTENT_TYPE).to_owned();
-    let user_agent = header(&req, http::header::USER_AGENT).to_owned();
-    let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
-    let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
+    let hdrs = ReqHeaders {
+        accept: header_list(&req, &http::header::ACCEPT),
+        content_type: header(&req, CONTENT_TYPE).to_owned(),
+        user_agent: header(&req, http::header::USER_AGENT).to_owned(),
+        if_none_match: header_list(&req, &http::header::IF_NONE_MATCH),
+        accept_encoding: header_list(&req, &http::header::ACCEPT_ENCODING),
+    };
+    let accept = hdrs.accept.as_str();
 
     // Defense-in-depth: never serve external HTTPS traffic until persisted RBAC is authoritative.
     if !shared.rbac_authoritative.load(Ordering::Acquire) {
         let msg = "server RBAC policy not yet loaded".to_owned();
         let resp = full(error_response(
-            &accept,
+            accept,
             &ApiError::from_status(rk_api_meta::Status::failure(
                 503,
                 "ServiceUnavailable",
@@ -777,54 +994,92 @@ where
     }
 
     let authorization = extract_authorization_header(req.headers());
-    let chain: Vec<&[u8]> = certs.iter().map(Vec::as_slice).collect();
-    let mut imp = ImpersonationRequest::default();
-    let mut imp_err: Option<ApiError> = None;
-    for (name, value) in req.headers() {
-        let name = name.as_str();
-        if !name.starts_with(IMPERSONATE_PREFIX) {
-            continue;
-        }
-        let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-            if imp_err.is_none() {
-                imp_err = Some(ApiError::bad_request(format!(
-                    "invalid {name} header value"
-                )));
-            }
-            continue;
-        };
-        if let Err(e) = imp.add_header(name, v) {
-            if imp_err.is_none() {
-                imp_err = Some(e);
-            }
-        }
-    }
+    let chain: Vec<&[u8]> = peer.certs().iter().map(Vec::as_slice).collect();
+    let (imp, imp_err) = match ImpersonationRequest::from_http_headers(req.headers()) {
+        Ok(i) => (i, None),
+        Err(e) => (ImpersonationRequest::default(), Some(e)),
+    };
     let creds = Credentials {
         client_cert_chain: &chain,
         authorization: authorization.as_deref(),
+        x509_cache: Some(peer.x509_cache()),
     };
-    let identity = match shared.authn.authenticate(&creds).await {
+    let mut repair_only = false;
+    let identity: Identity = match shared.authn.authenticate(&creds).await {
         Ok(caller) => {
             if let Some(e) = imp_err {
                 let code = e.code();
                 let reason = e.status().message.clone();
                 return HandleOutcome {
-                    response: full(error_response(&accept, &e)),
+                    response: full(error_response(accept, &e)),
                     identity: Some(caller),
                     status_code: code,
                     reason,
                 };
             }
+            // HA voter: every RBAC-authorized request — protected reads and new
+            // watches included (F-042) — is authorized (impersonation included) only
+            // against an RBAC snapshot at least as new as a linearizable read; a
+            // mutation or a connect / upgrade subresource also waits until this voter
+            // installed its persisted admission configuration (`RbacFreshness`).
+            if let Some(fresh) = &shared.rbac_fresh {
+                let gated = match policy_gate(method, path, req.headers(), &caller, !imp.is_empty())
+                {
+                    PolicyGate::Open => Ok(()),
+                    PolicyGate::ReadFresh => Box::pin(fresh.ensure_rbac_fresh()).await,
+                    PolicyGate::AdmissionOnly => fresh.admission_ready(),
+                    // Before admission is installed only a break-glass delete of an
+                    // entry that really fails to decode is served (checked once the
+                    // body is read: `break_glass_repair_body`).
+                    PolicyGate::Repair => {
+                        repair_only = fresh.admission_ready().is_err();
+                        Ok(())
+                    }
+                    PolicyGate::Full => Box::pin(fresh.ensure_fresh()).await,
+                };
+                if let Err(why) = gated {
+                    return rbac_not_fresh(accept, caller, why);
+                }
+            } else if shared.pipeline.rbac_is_dirty()
+                && !unimpersonated_master(&caller, !imp.is_empty())
+                && !is_health_probe_path(path)
+                && Box::pin(shared.pipeline.ensure_rbac_fresh()).await.is_err()
+            {
+                // F-105 (Astra rc2 #8): a single-node listener has no HA barrier, and
+                // what it authorizes itself before the pipeline's own dirty-RBAC
+                // check (`/metrics` on the API and the metrics listener, impersonation)
+                // must never use the published snapshot while a committed RBAC write
+                // is still unpublished. Same exemptions as the HA `policy_gate`: a
+                // `system:masters` caller that impersonates is gated too, so this
+                // is the unconditional refresh, not `ensure_rbac_fresh_for`.
+                return rbac_not_fresh(accept, caller, RBAC_REFRESHING);
+            }
+            if !shared.metrics_only && !repair_only {
+                match admission_mutation_gate(
+                    shared.admission_syncer_healthy.load(Ordering::Acquire),
+                    method,
+                    path,
+                    req.headers(),
+                ) {
+                    AdmissionGate::Open => {}
+                    AdmissionGate::Repair => repair_only = true,
+                    AdmissionGate::Refuse => return rbac_not_fresh(accept, caller, NOT_A_REPAIR),
+                }
+            }
             if imp.is_empty() {
                 caller
             } else {
-                match shared.pipeline.impersonate_fresh(&caller, &imp).await {
-                    Ok(i) => i,
+                match shared
+                    .pipeline
+                    .impersonate_for_request_with_method(&caller, &imp, raw_method, target)
+                    .await
+                {
+                    Ok(o) => o.identity,
                     Err(e) => {
                         let code = e.code();
                         let reason = e.status().message.clone();
                         return HandleOutcome {
-                            response: full(error_response(&accept, &e)),
+                            response: full(error_response(accept, &e)),
                             identity: Some(caller),
                             status_code: code,
                             reason,
@@ -837,7 +1092,7 @@ where
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(&accept, &e)),
+                response: full(error_response(accept, &e)),
                 identity: None,
                 status_code: code,
                 reason,
@@ -845,12 +1100,437 @@ where
         }
     };
 
+    // API Priority and Fairness (upstream `WithPriorityAndFairness`: after
+    // authentication + impersonation, before authorization). Long-running
+    // non-watch requests are served untracked; every tracked response —
+    // including `403`s and errors — carries both `X-Kubernetes-PF-*` UIDs.
+    let mut permit: Option<Permit> = None;
+    if let Some(apf) = shared.apf.as_ref() {
+        if let Some(info) = rk_apiserver::flowcontrol::apf_request(
+            req.method().as_str(),
+            method,
+            target,
+            req.uri(),
+            &identity,
+        ) {
+            // Defense-in-depth: never admit tracked traffic under bootstrap
+            // placeholder UIDs/policy before persisted APF policy is loaded — except a
+            // non-impersonating `system:masters` caller (upstream's mandatory `exempt`
+            // flow schema), served untracked so the corrupt-RBAC repair path stays
+            // open while an HA voter is still bringing up.
+            let not_loaded = shared.pipeline.flowcontrol_apf().is_some()
+                && !shared.pipeline.flowcontrol_loaded();
+            let exempt = not_loaded && unimpersonated_master(&identity, !imp.is_empty());
+            if not_loaded && !exempt {
+                let msg = "server APF policy not yet loaded".to_owned();
+                let resp = full(error_response(
+                    accept,
+                    &ApiError::from_status(rk_api_meta::Status::failure(
+                        503,
+                        "ServiceUnavailable",
+                        msg.clone(),
+                    )),
+                ));
+                return HandleOutcome {
+                    response: resp,
+                    identity: Some(identity),
+                    status_code: 503,
+                    reason: msg,
+                };
+            }
+            // An exempt master is served untracked (no placeholder PF UIDs stamped).
+            if !exempt {
+                match apf.acquire(&info, WorkEstimate::single()).await {
+                    Ok(p) => permit = Some(p),
+                    Err(err) => return apf_rejected(&err, identity),
+                }
+            }
+        }
+    }
+    let mut outcome = Box::pin(handle_admitted(
+        shared,
+        req,
+        raw_method,
+        method,
+        target,
+        path,
+        &hdrs,
+        identity,
+        &mut permit,
+        repair_only,
+    ))
+    .await;
+    if let Some(p) = permit {
+        p.write_http_headers(outcome.response.headers_mut());
+    }
+    outcome
+}
+
+/// `429 Too Many Requests` (`Retry-After` + both PF UID headers).
+#[cold]
+#[inline(never)]
+fn apf_rejected(err: &ApfError, identity: Identity) -> HandleOutcome {
+    let (parts, body) = err.to_status_json_response().into_parts();
+    let mut response = Response::new(ResBody::Full(Some(Bytes::from(body))));
+    *response.status_mut() = parts.status;
+    *response.headers_mut() = parts.headers;
+    HandleOutcome {
+        response,
+        identity: Some(identity),
+        status_code: parts.status.as_u16(),
+        reason: err.to_string(),
+    }
+}
+
+/// Requests an HA voter serves only behind [`RbacFreshness`]: every mutating verb,
+/// every connect subresource (`pods/{exec,attach,portforward,log,proxy}`,
+/// `services/proxy`, `nodes/proxy` — `GET` included: an exec / attach / portforward
+/// upgrade is a `GET`), any HTTP upgrade and any other method (`CONNECT`).
+fn needs_fresh_policy(method: Method, path: &str, headers: &http::HeaderMap) -> bool {
+    matches!(
+        method,
+        Method::Post | Method::Put | Method::Patch | Method::Delete | Method::Other
+    ) || headers.contains_key(http::header::UPGRADE)
+        || ProxyRoute::parse(path).is_some()
+}
+
+/// Which part of an HA voter's [`RbacFreshness`] gate a request must pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolicyGate {
+    /// Not gated: a non-impersonating `system:masters` read (authorized without
+    /// RBAC) or a `/healthz` / `/livez` / `/readyz` probe ([`is_health_probe_path`]).
+    Open,
+    /// Every other read — `GET` / `LIST`, a new `WATCH`, `HEAD`, `OPTIONS`,
+    /// impersonated or not: the linearizable RBAC freshness barrier only (F-042: a
+    /// voter whose local RBAC publisher lags must never authorize a read with a
+    /// grant whose revocation a quorum already acknowledged). No admission gate
+    /// (reads are never admitted).
+    ReadFresh,
+    /// A non-impersonating `system:masters` `DELETE` of a NAMED RBAC or admission configuration object ([`RepairTarget`]): served
+    /// like [`Self::AdmissionOnly`] once admission is installed; before that ONLY as
+    /// an explicit break-glass repair of an entry that fails to decode
+    /// ([`break_glass_repair_body`]), everything else `503`.
+    Repair,
+    /// Only the initial admission configuration gate: a non-impersonating
+    /// `system:masters` caller is authorized without RBAC (freshness moot), but its
+    /// ordinary writes never bypass persisted validating policies / webhooks.
+    AdmissionOnly,
+    /// Admission gate + linearizable RBAC freshness barrier.
+    Full,
+}
+
+/// The gate for this request: every [`needs_fresh_policy`] request passes the whole
+/// gate, except from an authenticated `system:masters` caller that impersonates
+/// nobody — whose `DELETE` of a named RBAC or admission configuration object may be
+/// the documented corrupt-entry repair (which must stay possible while bringup
+/// waits, [`PolicyGate::Repair`]),
+/// and whose other mutations / connect requests (collection deletes included) wait
+/// only for the admission configuration. Every other request is a read: open for
+/// that unimpersonated master and for health probes, else [`PolicyGate::ReadFresh`].
+fn policy_gate(
+    method: Method,
+    path: &str,
+    headers: &http::HeaderMap,
+    caller: &Identity,
+    impersonating: bool,
+) -> PolicyGate {
+    if !needs_fresh_policy(method, path, headers) {
+        if unimpersonated_master(caller, impersonating) || is_health_probe_path(path) {
+            PolicyGate::Open
+        } else {
+            PolicyGate::ReadFresh
+        }
+    } else if !unimpersonated_master(caller, impersonating) {
+        PolicyGate::Full
+    } else if method == Method::Delete && RepairTarget::parse(path).is_some() {
+        PolicyGate::Repair
+    } else {
+        PolicyGate::AdmissionOnly
+    }
+}
+
+/// `/healthz`, `/livez`, `/readyz` or a check below one (`/readyz/etcd`): served
+/// without the HA read barrier so a partitioned voter still answers its probes
+/// (they disclose health only). Dot segments and percent escapes never qualify.
+fn is_health_probe_path(path: &str) -> bool {
+    !path.contains("/.")
+        && !path.contains('%')
+        && ["/healthz", "/livez", "/readyz"].iter().any(|p| {
+            path.strip_prefix(p)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+}
+
+/// What [`admission_mutation_gate`] does with one request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionGate {
+    /// Admission snapshot healthy, or a request that is never admitted (a read).
+    Open,
+    /// A named admission configuration `DELETE`: served only as a break-glass repair
+    /// of an undecodable entry ([`break_glass_repair_body`], after the body is read;
+    /// RBAC still authorizes `delete` + `unsafe-delete-ignore-read-errors`).
+    Repair,
+    /// `503` + `Retry-After: 1` ([`NOT_A_REPAIR`]).
+    Refuse,
+}
+
+/// F-045: a degraded dynamic admission snapshot (`admission_healthy == false`: a
+/// stored admission configuration entry failed to decode at startup, so NO policy
+/// or webhook is installed, or later, so the snapshot is stale) must never let a
+/// write reach the pipeline with the dynamic hooks inactive. Every
+/// [`needs_fresh_policy`] request (any mutating verb, connect subresource or
+/// upgrade, from any caller, single-node and HA alike) is refused, except the
+/// repair: a `DELETE` of a NAMED admission configuration object, which
+/// [`break_glass_repair_body`] then restricts to an undecodable entry. Reads stay
+/// open.
+fn admission_mutation_gate(
+    admission_healthy: bool,
+    method: Method,
+    path: &str,
+    headers: &http::HeaderMap,
+) -> AdmissionGate {
+    if admission_healthy || !needs_fresh_policy(method, path, headers) {
+        AdmissionGate::Open
+    } else if method == Method::Delete
+        && !headers.contains_key(http::header::UPGRADE)
+        && RepairTarget::parse(path).is_some_and(|t| t.is_admission())
+    {
+        AdmissionGate::Repair
+    } else {
+        AdmissionGate::Refuse
+    }
+}
+
+/// F-105: a single-node listener's dirty RBAC snapshot could not be refreshed.
+const RBAC_REFRESHING: &str =
+    "RBAC authorization state is being refreshed after an RBAC write; retry";
+
+/// Why a mutation is refused while the dynamic admission configuration is not
+/// installed (HA bringup) or degraded (F-045) when it is not a break-glass repair
+/// of a corrupt RBAC / admission configuration object.
+const NOT_A_REPAIR: &str = "admission configuration not installed or degraded (only a \
+     break-glass DELETE of an undecodable named RBAC or admission configuration \
+     object is served)";
+
+/// The kinds of the corrupt-entry repair path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RepairKind {
+    ClusterRoles,
+    ClusterRoleBindings,
+    Roles,
+    RoleBindings,
+    /// One of the cluster-scoped [`rk_apiserver::registry::ADMISSION_CONFIGURATION`]
+    /// resources, by storage prefix (any served version: the storage key is version
+    /// independent).
+    Admission(&'static str),
+}
+
+/// A NAMED RBAC or admission configuration object addressed by a request path
+/// (never a collection).
+#[derive(Debug, PartialEq, Eq)]
+struct RepairTarget {
+    kind: RepairKind,
+    namespace: String,
+    name: String,
+}
+
+impl RepairTarget {
+    /// `/apis/rbac.authorization.k8s.io/v1/{clusterroles,clusterrolebindings}/<name>`,
+    /// `/apis/rbac.authorization.k8s.io/v1/namespaces/<ns>/{roles,rolebindings}/<name>`
+    /// or `/apis/admissionregistration.k8s.io/<version>/<admission resource>/<name>`
+    /// (percent-decoded; no empty / dot segments, no subresource, no collection).
+    fn parse(path: &str) -> Option<Self> {
+        let mut buf = Vec::new();
+        let decoded = rk_wire::url::decode_path(path, &mut buf).ok()?;
+        let segs: Vec<&str> = decoded.split('/').skip(1).collect();
+        if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+            return None;
+        }
+        if let [
+            "apis",
+            "admissionregistration.k8s.io",
+            _version,
+            resource,
+            name,
+        ] = segs.as_slice()
+        {
+            let def = rk_apiserver::registry::ADMISSION_CONFIGURATION
+                .iter()
+                .find(|d| d.resource == *resource && !d.namespaced)?;
+            return Some(Self {
+                kind: RepairKind::Admission(def.prefix),
+                namespace: String::new(),
+                name: (*name).to_owned(),
+            });
+        }
+        let ["apis", "rbac.authorization.k8s.io", "v1", rest @ ..] = segs.as_slice() else {
+            return None;
+        };
+        let (namespace, resource, name) = match rest {
+            [resource, name] => ("", *resource, *name),
+            ["namespaces", ns, resource, name] => (*ns, *resource, *name),
+            _ => return None,
+        };
+        let kind = match (namespace.is_empty(), resource) {
+            (true, "clusterroles") => RepairKind::ClusterRoles,
+            (true, "clusterrolebindings") => RepairKind::ClusterRoleBindings,
+            (false, "roles") => RepairKind::Roles,
+            (false, "rolebindings") => RepairKind::RoleBindings,
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            namespace: namespace.to_owned(),
+            name: name.to_owned(),
+        })
+    }
+
+    /// Whether this names an admission configuration object (the only repair a
+    /// degraded single-node admission snapshot serves, F-045).
+    fn is_admission(&self) -> bool {
+        matches!(self.kind, RepairKind::Admission(_))
+    }
+
+    /// The object's storage key (the one the pipeline's `DELETE` reads first).
+    fn key(&self) -> String {
+        use rk_apiserver::ApiKind;
+        let def = match self.kind {
+            RepairKind::ClusterRoles => rk_api_rbac::ClusterRole::DEF,
+            RepairKind::ClusterRoleBindings => rk_api_rbac::ClusterRoleBinding::DEF,
+            RepairKind::Roles => rk_api_rbac::Role::DEF,
+            RepairKind::RoleBindings => rk_api_rbac::RoleBinding::DEF,
+            RepairKind::Admission(prefix) => return format!("{prefix}{}", self.name),
+        };
+        def.key(&self.namespace, &self.name)
+    }
+
+    /// Whether `raw` decodes exactly as the pipeline's stored-object read decodes it
+    /// (`decode_from_storage`, unknown fields ignored, no length cap); an admission
+    /// configuration entry decodes iff the admission syncer decodes it.
+    fn decodes(&self, key: &str, raw: &[u8]) -> bool {
+        use rk_apiserver::ApiKind;
+        let opts = rk_wire::DecodeOptions {
+            validation: rk_wire::FieldValidation::Ignore,
+            max_len: usize::MAX,
+            ..rk_wire::DecodeOptions::default()
+        };
+        match self.kind {
+            RepairKind::ClusterRoles => {
+                rk_api_rbac::ClusterRole::decode_from_storage(raw, &opts).is_ok()
+            }
+            RepairKind::ClusterRoleBindings => {
+                rk_api_rbac::ClusterRoleBinding::decode_from_storage(raw, &opts).is_ok()
+            }
+            RepairKind::Roles => rk_api_rbac::Role::decode_from_storage(raw, &opts).is_ok(),
+            RepairKind::RoleBindings => {
+                rk_api_rbac::RoleBinding::decode_from_storage(raw, &opts).is_ok()
+            }
+            RepairKind::Admission(_) => {
+                !crate::admission_sync::is_undecodable_entry(key.as_bytes(), raw)
+            }
+        }
+    }
+}
+
+/// Before admission is installed (HA bringup: a non-impersonating master's named
+/// RBAC / admission configuration `DELETE`) or while it is degraded
+/// ([`admission_mutation_gate`]: a named admission configuration `DELETE`), the
+/// request passes the gate only as an explicit break-glass request targeting an
+/// entry that really fails to decode: a JSON `DeleteOptions` body with
+/// `ignoreStoreReadErrorWithClusterBreakingPotential: true` and a stored entry at
+/// the object's key that does NOT decode. The body is NOT rewritten to add
+/// `preconditions` (upstream `ValidateIgnoreStoreReadError` forbids combining
+/// `ignoreStoreReadErrorWithClusterBreakingPotential: true` with `preconditions`,
+/// and the pipeline itself refuses both decodable objects with `409` and RBAC
+/// kinds lacking `CorruptObjectDeleterProvider` with `500` before storage).
+/// Anything else: `Err` (`503` + `Retry-After: 1`).
+async fn break_glass_repair_body<S: KvStore>(
+    store: &S,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), &'static str> {
+    use serde_json::Value;
+    let target = RepairTarget::parse(path).ok_or(NOT_A_REPAIR)?;
+    let mime = content_type.split(';').next().unwrap_or_default().trim();
+    if !mime.eq_ignore_ascii_case("application/json") {
+        return Err(NOT_A_REPAIR);
+    }
+    let Ok(Value::Object(opts)) = serde_json::from_slice::<Value>(body) else {
+        return Err(NOT_A_REPAIR);
+    };
+    if opts.get("ignoreStoreReadErrorWithClusterBreakingPotential") != Some(&Value::Bool(true)) {
+        return Err(NOT_A_REPAIR);
+    }
+    let key = target.key();
+    let (entry, _) = store
+        .get(key.as_bytes(), None)
+        .await
+        .map_err(|_err| NOT_A_REPAIR)?;
+    let entry = entry.ok_or(NOT_A_REPAIR)?;
+    if target.decodes(&key, &entry.value) {
+        return Err(NOT_A_REPAIR);
+    }
+    Ok(())
+}
+
+/// An authenticated `system:masters` caller acting as itself (no impersonation).
+fn unimpersonated_master(caller: &Identity, impersonating: bool) -> bool {
+    !impersonating
+        && caller
+            .groups
+            .iter()
+            .any(|g| g == rk_client_api::GROUP_SYSTEM_MASTERS)
+}
+
+/// `503 Service Unavailable` + `Retry-After: 1`: the follower RBAC freshness barrier
+/// (or the initial admission configuration gate) could not be passed
+/// ([`RbacFreshness`]).
+#[cold]
+#[inline(never)]
+fn rbac_not_fresh(accept: &str, identity: Identity, why: &'static str) -> HandleOutcome {
+    let err = ApiError::unavailable(why);
+    let code = err.code();
+    let reason = err.status().message.clone();
+    let mut response = full(error_response(accept, &err));
+    response
+        .headers_mut()
+        .insert(http::header::RETRY_AFTER, HeaderValue::from_static("1"));
+    HandleOutcome {
+        response,
+        identity: Some(identity),
+        status_code: code,
+        reason,
+    }
+}
+
+/// Everything after APF admission. A watch takes `permit` (its seats are
+/// held until the initial events are sent); otherwise the caller stamps
+/// the PF headers and releases it.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn handle_admitted<S>(
+    shared: &Arc<Shared<S>>,
+    req: Request<Incoming>,
+    raw_method: &str,
+    method: Method,
+    target: &str,
+    path: &str,
+    hdrs: &ReqHeaders,
+    identity: Identity,
+    permit: &mut Option<Permit>,
+    repair_only: bool,
+) -> HandleOutcome
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let accept = hdrs.accept.as_str();
     let mut decoded_path_buf = Vec::new();
-    let decoded_path = rk_wire::url::decode_path(path, &mut decoded_path_buf).unwrap_or(path);
+    let decoded_path = rk_wire::decode_path_allow_dots(path, &mut decoded_path_buf).unwrap_or(path);
 
     if decoded_path == "/metrics" {
         let (response, status_code, reason) =
-            handle_metrics(&*shared.authz, &identity, method, &accept);
+            handle_metrics(&*shared.authz, &identity, raw_method, accept);
         return HandleOutcome {
             response,
             identity: Some(identity),
@@ -858,26 +1538,44 @@ where
             reason,
         };
     }
+    if decoded_path == "/raft/status" && !shared.metrics_only {
+        if let Some(ha) = &shared.ha_store {
+            let (response, status_code, reason) = Box::pin(handle_raft_status(
+                ha,
+                &*shared.authz,
+                &identity,
+                method,
+                accept,
+            ))
+            .await;
+            return HandleOutcome {
+                response,
+                identity: Some(identity),
+                status_code,
+                reason,
+            };
+        }
+    }
     if shared.metrics_only && !is_health_path(decoded_path) {
         let err = ApiError::route_not_found();
         let code = err.code();
         let reason = err.status().message.clone();
         return HandleOutcome {
-            response: full(error_response(&accept, &err)),
+            response: full(error_response(accept, &err)),
             identity: Some(identity),
             status_code: code,
             reason,
         };
     }
     if is_readyz_path(decoded_path) {
-        if !shared.pipeline.is_ready() {
+        if let Some(detail) = readyz_degraded_reason(shared) {
             let (response, status_code, reason) = handle_readyz_not_ready(
                 &*shared.authz,
                 &identity,
-                method,
+                raw_method,
                 decoded_path,
-                &accept,
-                "startup failed: server not ready",
+                accept,
+                &detail,
             );
             return HandleOutcome {
                 response,
@@ -886,14 +1584,14 @@ where
                 reason,
             };
         }
-        if !shared.rbac_syncer_healthy.load(Ordering::Acquire) {
+        if !shared.admission_syncer_healthy.load(Ordering::Acquire) {
             let (response, status_code, reason) = handle_readyz_not_ready(
                 &*shared.authz,
                 &identity,
-                method,
+                raw_method,
                 decoded_path,
-                &accept,
-                "rbac-syncer failed: RBAC snapshot refresh degraded",
+                accept,
+                "admission-syncer failed: admission configuration snapshot degraded",
             );
             return HandleOutcome {
                 response,
@@ -904,40 +1602,23 @@ where
         }
     }
 
-    // `pods/log` is relayed to the pod's node (`NodeProxy::serve` runs
-    // `ensure_rbac_fresh` + RBAC/Node `authorize` BEFORE touching the request
-    // body — and `PodLog` drops any incoming body — so unauthorized/anonymous
-    // callers fail closed with `403`, audit captures the single `pods/log`
-    // decision, and authorized GET / WebSocket requests stream without
-    // buffering). It is the only connect subresource routed, and the only one
-    // in discovery; other connect subresources (and percent-encoded variants
-    // that `ProxyRoute::parse` does not match) fall through to pre-body
-    // `authorize_request` and then the pipeline's `404`.
-    if let Some(node_proxy) = &shared.node_proxy {
-        let route = ProxyRoute::parse(path).filter(|r| r.kind == ProxyKind::PodLog);
-        if let Some(route) = route {
-            let stop = shared.stop.clone();
-            let served =
-                Box::pin(node_proxy.serve(&shared.pipeline, &identity, route, req, stop)).await;
-            let (response, status_code, reason) = match served {
-                Ok(r) => {
-                    let code = r.status().as_u16();
-                    (r.map(ResBody::Proxied), code, String::new())
-                }
-                Err(e) => (
-                    full(error_response(&accept, &e)),
-                    e.code(),
-                    e.status().message.clone(),
-                ),
-            };
-            return HandleOutcome {
-                response,
-                identity: Some(identity),
-                status_code,
-                reason,
-            };
-        }
-    }
+    // Relay connect subresources (`pods/log`, `pods/exec`, `pods/attach`,
+    // `pods/portforward`, `*/proxy`) to the node/backend or proxy a remote
+    // `APIService`'s group-version to its extension API server, both before any
+    // request body is read and before pre-body `authorize_request`.
+    let (identity, req) = match Box::pin(try_proxy_request(
+        shared,
+        path,
+        accept,
+        identity,
+        req,
+        repair_only,
+    ))
+    .await
+    {
+        ProxyDispatch::Handled(outcome) => return outcome,
+        ProxyDispatch::PassThrough(identity, req) => (identity, req),
+    };
 
     // Authorize the route and verb BEFORE reading/buffering the request body
     // using the URL router's percent-decoded classification so unauthorized
@@ -946,20 +1627,20 @@ where
     // body collection completely.
     let body = match shared
         .pipeline
-        .authorize_request(method, target, &identity)
+        .authorize_request_with_method(raw_method, target, &identity)
         .await
     {
         Ok(PreBodyDecision::SkipBody) => {
             drop(req);
             Bytes::new()
         }
-        Ok(PreBodyDecision::Allow) => match read_body(req).await {
+        Ok(PreBodyDecision::Allow) => match read_body(req, shared.body_read_timeout).await {
             Ok(b) => b,
             Err(e) => {
                 let code = e.code();
                 let reason = e.status().message.clone();
                 return HandleOutcome {
-                    response: full(error_response(&accept, &e)),
+                    response: full(error_response(accept, &e)),
                     identity: Some(identity),
                     status_code: code,
                     reason,
@@ -970,26 +1651,42 @@ where
             let code = e.code();
             let reason = e.status().message.clone();
             return HandleOutcome {
-                response: full(error_response(&accept, &e)),
+                response: full(error_response(accept, &e)),
                 identity: Some(identity),
                 status_code: code,
                 reason,
             };
         }
     };
+    if repair_only {
+        if let Err(why) = Box::pin(break_glass_repair_body(
+            shared.pipeline.store(),
+            path,
+            &hdrs.content_type,
+            &body,
+        ))
+        .await
+        {
+            return rbac_not_fresh(accept, identity, why);
+        }
+    }
     let rest = RestRequest {
         method,
         target,
-        accept: &accept,
-        content_type: &content_type,
+        accept,
+        content_type: &hdrs.content_type,
         body: &body,
         identity: &identity,
-        user_agent: &user_agent,
+        user_agent: &hdrs.user_agent,
         raw_items: false,
-        if_none_match: &if_none_match,
-        accept_encoding: &accept_encoding,
+        if_none_match: &hdrs.if_none_match,
+        accept_encoding: &hdrs.accept_encoding,
     };
-    match shared.pipeline.handle(&rest).await {
+    match shared
+        .pipeline
+        .handle_preauthorized_with_method(raw_method, &rest)
+        .await
+    {
         RestReply::Response(r) => {
             let code = r.code;
             let reason = if code >= 400 && r.is_status {
@@ -1009,7 +1706,7 @@ where
             let code = err.code();
             let reason = err.status().message.clone();
             HandleOutcome {
-                response: full(error_response(&accept, &err)),
+                response: full(error_response(accept, &err)),
                 identity: Some(identity),
                 status_code: code,
                 reason,
@@ -1018,9 +1715,12 @@ where
         // `HEAD` never streams (matches `rk-apiserver`): the watch is dropped
         // (cancelling it) and only its headers are sent — no `pump` task, no
         // HTTP/2 DATA frame.
-        RestReply::Watch(w) if method == Method::Head => {
+        RestReply::Watch(w) if rk_wire::non_resource_verb(raw_method) == "head" => {
             let ct = w.content_type;
             drop(w);
+            if let Some(p) = permit.as_ref() {
+                p.finish_watch_init();
+            }
             HandleOutcome {
                 response: watch_headers(ct, ResBody::Full(None)),
                 identity: Some(identity),
@@ -1029,11 +1729,98 @@ where
             }
         }
         RestReply::Watch(w) => HandleOutcome {
-            response: stream_watch(w, shared),
+            response: stream_watch(w, shared, permit.take()),
             identity: Some(identity),
             status_code: 200,
             reason: String::new(),
         },
+    }
+}
+
+enum ProxyDispatch {
+    Handled(HandleOutcome),
+    PassThrough(Identity, Request<Incoming>),
+}
+
+async fn try_proxy_request<S>(
+    shared: &Arc<Shared<S>>,
+    path: &str,
+    accept: &str,
+    identity: Identity,
+    req: Request<Incoming>,
+    repair_only: bool,
+) -> ProxyDispatch
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    // Connect subresources are relayed to the node (or proxied backend) by
+    // `NodeProxy`, which authorizes the exact subresource verb (`create` too
+    // for exec / attach / portforward upgrades) before it upgrades, admits or
+    // dials anything; the request body, if any, is the proxy's to stream.
+    if let Some(node_proxy) = &shared.node_proxy {
+        if let Some(route) = ProxyRoute::parse(path) {
+            if repair_only {
+                return ProxyDispatch::Handled(rbac_not_fresh(accept, identity, NOT_A_REPAIR));
+            }
+            let stop = shared.stop.clone();
+            let served =
+                Box::pin(node_proxy.serve(&shared.pipeline, &identity, route, req, stop)).await;
+            return ProxyDispatch::Handled(match served {
+                Ok(r) => HandleOutcome {
+                    status_code: r.status().as_u16(),
+                    response: r.map(ResBody::Proxied),
+                    identity: Some(identity),
+                    reason: String::new(),
+                },
+                Err(e) => error_outcome(accept, &e, identity),
+            });
+        }
+    }
+
+    // A remote `APIService`'s group-version: proxied to its extension API
+    // server (which authorizes, then stamps the front-proxy identity) before
+    // any body is read. The metrics-only listener never aggregates.
+    if !shared.metrics_only {
+        match shared.pipeline.aggregated_route(path).await {
+            Ok(None) => {}
+            // Before admission is installed a repair candidate is served only as a
+            // LOCAL corrupt-entry delete verified by `break_glass_repair_body`;
+            // never forwarded to an extension API server.
+            Ok(Some(_)) if repair_only => {
+                return ProxyDispatch::Handled(rbac_not_fresh(accept, identity, NOT_A_REPAIR));
+            }
+            Ok(Some(route)) => {
+                let stop = shared.stop.clone();
+                let proxied = shared
+                    .pipeline
+                    .proxy_aggregated(route, &identity, req, stop)
+                    .await;
+                return ProxyDispatch::Handled(match proxied {
+                    Ok(resp) => HandleOutcome {
+                        status_code: resp.status().as_u16(),
+                        response: resp.map(ResBody::Proxied),
+                        identity: Some(identity),
+                        reason: String::new(),
+                    },
+                    Err(e) => error_outcome(accept, &e, identity),
+                });
+            }
+            Err(e) => return ProxyDispatch::Handled(error_outcome(accept, &e, identity)),
+        }
+    }
+
+    ProxyDispatch::PassThrough(identity, req)
+}
+
+#[cold]
+#[inline(never)]
+fn error_outcome(accept: &str, e: &ApiError, identity: Identity) -> HandleOutcome {
+    HandleOutcome {
+        response: full(error_response(accept, e)),
+        identity: Some(identity),
+        status_code: e.code(),
+        reason: e.status().message.clone(),
     }
 }
 
@@ -1054,9 +1841,139 @@ fn extract_status_message(r: &RestResponse) -> String {
     .unwrap_or_default()
 }
 
+fn build_audit_completion(
+    captured: crate::audit::AuditCapture,
+    outcome: &mut HandleOutcome,
+    raw_method: &str,
+    target: &str,
+    path: String,
+    duration: std::time::Duration,
+) -> AuditCompletion {
+    let outcome_identity = outcome.identity.take();
+    let outcome_status_code = outcome.status_code;
+    let outcome_reason = core::mem::take(&mut outcome.reason);
+    let (imp_caller, impersonated_user, impersonation_constraint) = match captured.impersonation {
+        Some(imp) => (
+            Some((
+                imp.caller.username,
+                imp.caller.uid,
+                imp.caller.groups,
+                imp.caller.extra,
+            )),
+            Some(imp.impersonated),
+            imp.constraint.to_owned(),
+        ),
+        None => (None, None, String::new()),
+    };
+    let annotations = captured.annotations;
+    match captured.authz {
+        Some(c) if !crate::audit::is_impersonation_verb(&c.verb) => {
+            // Preserve the authentic caller's UID and extras (including bound
+            // ServiceAccount extras) on both impersonated and non-impersonated
+            // requests (upstream `pkg/audit/request.go:61-69`).
+            let (username, uid, groups, extra) =
+                imp_caller.unwrap_or_else(|| match outcome_identity {
+                    Some(id) if id.username == c.username => {
+                        (id.username, id.uid, id.groups, id.extra)
+                    }
+                    _ => (c.username, c.uid, c.groups, c.extra),
+                });
+            let reason = if !c.reason.is_empty() {
+                c.reason
+            } else {
+                outcome_reason
+            };
+            AuditCompletion {
+                username,
+                uid,
+                groups,
+                extra,
+                verb: c.verb,
+                resource_request: c.resource_request,
+                api_group: c.api_group,
+                api_version: c.api_version,
+                resource: c.resource,
+                subresource: c.subresource,
+                namespace: c.namespace,
+                name: c.name,
+                path: c.path,
+                field_selector: c.field_selector,
+                label_selector: c.label_selector,
+                decision: c.decision,
+                status_code: outcome_status_code,
+                duration,
+                reason,
+                access_review: c.access_review,
+                annotations,
+                impersonated_user,
+                impersonation_constraint,
+            }
+        }
+        maybe_imp_authz => {
+            // Either no authorization ran (e.g. 401/400) or the request was
+            // rejected during impersonation (`impersonate*` check denied).
+            // Upstream `staging/src/k8s.io/apiserver/pkg/audit/request.go:49`
+            // and `test/integration/auth/impersonation_test.go` (auth_test.go:1324)
+            // ALWAYS record the REQUESTED target attributes (verb, group,
+            // resource, namespace, selectors) on the audit event and place the
+            // impersonation denial in `responseStatus.message`.
+            let (username, uid, groups, extra) =
+                imp_caller.unwrap_or_else(|| match outcome_identity {
+                    Some(id) => (id.username, id.uid, id.groups, id.extra),
+                    None => (
+                        String::new(),
+                        String::new(),
+                        Vec::new(),
+                        std::collections::BTreeMap::new(),
+                    ),
+                });
+            let fallback_target =
+                rk_apiserver::auth::request_target_from_http_method(raw_method, target);
+            let decision = maybe_imp_authz
+                .as_ref()
+                .map_or(AuditDecision::NotEvaluated, |c| c.decision);
+            let reason = if !outcome_reason.is_empty() {
+                outcome_reason
+            } else {
+                maybe_imp_authz.map_or_else(String::new, |c| c.reason)
+            };
+            let recorded_path = if fallback_target.path.is_empty() {
+                path
+            } else {
+                fallback_target.path
+            };
+            AuditCompletion {
+                username,
+                uid,
+                groups,
+                extra,
+                verb: fallback_target.verb,
+                resource_request: fallback_target.resource_request,
+                api_group: fallback_target.api_group,
+                api_version: fallback_target.api_version,
+                resource: fallback_target.resource,
+                subresource: fallback_target.subresource,
+                namespace: fallback_target.namespace,
+                name: fallback_target.name,
+                path: recorded_path,
+                field_selector: fallback_target.field_selector,
+                label_selector: fallback_target.label_selector,
+                decision,
+                status_code: outcome_status_code,
+                duration,
+                reason,
+                access_review: None,
+                annotations,
+                impersonated_user,
+                impersonation_constraint,
+            }
+        }
+    }
+}
+
 async fn handle<S>(
     shared: Arc<Shared<S>>,
-    certs: Arc<[Vec<u8>]>,
+    peer: Arc<ConnPeer>,
     req: Request<Incoming>,
 ) -> Response<ResBody>
 where
@@ -1064,85 +1981,65 @@ where
     S::Watch: 'static,
 {
     let started = StdInstant::now();
-    let is_head = req.method() == http::Method::HEAD;
-    let method = Method::parse(req.method().as_str());
+    let raw_method = req.method().as_str().to_owned();
+    let is_canonical_head = req.method() == http::Method::HEAD;
+    let is_head_verb = rk_wire::non_resource_verb(&raw_method) == "head";
+    let method = Method::parse(&raw_method);
     let target = req
         .uri()
         .path_and_query()
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let path = req.uri().path().to_owned();
 
-    let (outcome, captured) =
-        scope_audit_capture(handle_inner(&shared, &certs, req, method, &target, &path)).await;
+    let (mut outcome, captured) = scope_audit_capture(
+        shared.audit.enabled(),
+        handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
+    )
+    .await;
     let duration = started.elapsed();
 
-    let completion = match captured {
-        Some(c) => {
-            let reason = if !c.reason.is_empty() {
-                c.reason
-            } else {
-                outcome.reason
-            };
-            AuditCompletion {
-                username: c.username,
-                groups: c.groups,
-                verb: c.verb,
-                resource_request: c.resource_request,
-                api_group: c.api_group,
-                resource: c.resource,
-                subresource: c.subresource,
-                namespace: c.namespace,
-                name: c.name,
-                path: c.path,
-                decision: c.decision,
-                status_code: outcome.status_code,
-                duration,
-                reason,
-            }
-        }
-        None => {
-            let (username, groups) = match outcome.identity {
-                Some(id) => (id.username, id.groups),
-                None => (String::new(), Vec::new()),
-            };
-            AuditCompletion {
-                username,
-                groups,
-                verb: method_verb(method).to_owned(),
-                resource_request: false,
-                api_group: String::new(),
-                resource: String::new(),
-                subresource: String::new(),
-                namespace: String::new(),
-                name: String::new(),
-                path,
-                decision: AuditDecision::NotEvaluated,
-                status_code: outcome.status_code,
-                duration,
-                reason: outcome.reason,
-            }
-        }
-    };
+    let completion =
+        build_audit_completion(captured, &mut outcome, &raw_method, &target, path, duration);
     shared.audit.record_completion(completion);
-    if is_head {
-        strip_head_body(outcome.response)
+    if is_head_verb {
+        strip_head_body(outcome.response, is_canonical_head)
     } else {
         outcome.response
     }
 }
 
-fn stream_watch<S: KvStore>(w: WatchResponse, shared: &Shared<S>) -> Response<ResBody> {
+/// Streams a watch. An APF `permit` stamps the PF headers and keeps its
+/// watch-init seats until the initial events are sent (released at once
+/// when there are none).
+fn stream_watch<S: KvStore>(
+    w: WatchResponse,
+    shared: &Shared<S>,
+    permit: Option<Permit>,
+) -> Response<ResBody> {
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
     let ct = w.content_type;
     let pipeline = Arc::clone(&shared.pipeline);
+    let mut resp_headers = http::HeaderMap::new();
+    let init_permit = permit.and_then(|p| {
+        p.write_http_headers(&mut resp_headers);
+        if w.stream.initial_events_done() {
+            p.finish_watch_init();
+            None
+        } else {
+            Some(p)
+        }
+    });
     tokio::spawn(pump(
         w,
         tx,
         move || pipeline.store().watch_progress_revision(),
         BOOKMARK_INTERVAL,
         shared.stop.clone(),
+        init_permit,
     ));
-    watch_headers(ct, ResBody::Stream(rx))
+    let mut resp = watch_headers(ct, ResBody::Stream(rx));
+    resp.headers_mut().extend(resp_headers);
+    resp
 }
 
 /// A `200` watch response carrying `body` (the event stream, or nothing
@@ -1174,29 +2071,52 @@ enum Step {
     Stop,
 }
 
+/// Pumps watch frames. `init_permit` (APF watch-init seats) is released as
+/// soon as the initial events are done (handling both hidden and visible
+/// `k8s.io/initial-events-end` bookmarks even when live events are already
+/// buffered), or when the stream ends.
+#[allow(clippy::cognitive_complexity)]
 async fn pump(
     mut w: WatchResponse,
     tx: mpsc::Sender<Bytes>,
     progress: impl Fn() -> Revision + Send + 'static,
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
+    mut init_permit: Option<Permit>,
 ) {
+    // Capture the watch deadline once at start (upstream `get.go:281`), keeping
+    // the original timeout budget across any WatchList `WaitFresh` wait, and
+    // schedule periodic + pre-deadline (`deadline - 2s`) bookmarks
+    // (`cache_watcher.go:233-269`, `reflector.go:588,1058`).
     let timeout = w.timeout.unwrap_or(DEFAULT_WATCH_TIMEOUT);
+    let start = Instant::now();
+    let deadline_at = watch_deadline(start, timeout);
+    let has_deadline = deadline_at.is_some();
     let mut timer_armed = !w.stream.is_waiting_fresh();
-    let deadline = tokio::time::sleep(timeout);
+    let deadline = tokio::time::sleep_until(deadline_at.unwrap_or(start));
     tokio::pin!(deadline);
-    let mut tick = tokio::time::interval_at(Instant::now() + every, every);
+    let mut next_bm = next_bookmark_time(start, deadline_at, every);
+    let bm_sleep = tokio::time::sleep_until(next_bm.unwrap_or(start));
+    tokio::pin!(bm_sleep);
     loop {
         let step = tokio::select! {
             ev = core::future::poll_fn(|cx| match w.stream.poll_out(cx) {
                 Poll::Ready(ev) => Poll::Ready(Step::Event(ev)),
-                Poll::Pending if !timer_armed && !w.stream.is_waiting_fresh() => {
-                    Poll::Ready(Step::FreshReady)
+                Poll::Pending => {
+                    if init_permit.is_some() && w.stream.initial_events_done() {
+                        if let Some(permit) = init_permit.take() {
+                            permit.finish_watch_init();
+                        }
+                    }
+                    if !timer_armed && !w.stream.is_waiting_fresh() {
+                        Poll::Ready(Step::FreshReady)
+                    } else {
+                        Poll::Pending
+                    }
                 }
-                Poll::Pending => Poll::Pending,
             }) => ev,
-            _ = tick.tick(), if timer_armed => Step::Tick,
-            () = &mut deadline, if timer_armed => Step::Stop,
+            () = &mut bm_sleep, if timer_armed && next_bm.is_some() => Step::Tick,
+            () = &mut deadline, if timer_armed && has_deadline => Step::Stop,
             () = tx.closed() => Step::Stop,
             _ = stopped(&mut stop) => Step::Stop,
         };
@@ -1205,36 +2125,66 @@ async fn pump(
             Step::Event(Some(ev)) => {
                 if rearm && ev.event != EventType::Error {
                     timer_armed = true;
-                    deadline.set(tokio::time::sleep(timeout));
+                    next_bm = next_bookmark_time(Instant::now(), deadline_at, every);
+                    if let Some(at) = next_bm {
+                        bm_sleep.as_mut().reset(at);
+                    }
                 }
                 ev
             }
             Step::FreshReady => {
                 if rearm {
                     timer_armed = true;
-                    deadline.set(tokio::time::sleep(timeout));
+                    next_bm = next_bookmark_time(Instant::now(), deadline_at, every);
+                    if let Some(at) = next_bm {
+                        bm_sleep.as_mut().reset(at);
+                    }
                 }
                 continue;
             }
             // Sampled before the drain check inside `progress_bookmark_at`.
-            Step::Tick => match w.stream.progress_bookmark_at(progress()) {
-                Some(ev) => ev,
-                None => continue,
-            },
+            Step::Tick => {
+                let fired_at = next_bm.unwrap_or_else(Instant::now);
+                next_bm = next_bookmark_time(Instant::now().max(fired_at), deadline_at, every);
+                if let Some(at) = next_bm {
+                    bm_sleep.as_mut().reset(at);
+                }
+                match w.stream.progress_bookmark_at(progress()) {
+                    Some(ev) => ev,
+                    None => continue,
+                }
+            }
             Step::Event(None) | Step::Stop => break,
         };
         let terminal = ev.event == EventType::Error;
+        let initial_end = ev.initial_events_end;
+        // A single poll may consume a *hidden* initial-events-end bookmark
+        // and return the first live event; the snapshot is then already
+        // complete, so release the watch-init seat BEFORE that live frame's
+        // (possibly stalled) send. A visible `k8s.io/initial-events-end`
+        // bookmark is delivered first and releases the seat right after its
+        // send below.
+        if !initial_end && init_permit.is_some() && w.stream.initial_events_done() {
+            if let Some(permit) = init_permit.take() {
+                permit.finish_watch_init();
+            }
+        }
         let mut buf = Vec::with_capacity(ev.body.len() + 32);
         if !frame(w.format, &ev, &mut buf) {
             break;
         }
         let sent = tokio::select! {
             r = tx.send(Bytes::from(buf)) => r.is_ok(),
-            () = &mut deadline, if timer_armed => false,
+            () = &mut deadline, if timer_armed && has_deadline => false,
             _ = stopped(&mut stop) => false,
         };
         if !sent || terminal {
             break;
+        }
+        if initial_end {
+            if let Some(permit) = init_permit.take() {
+                permit.finish_watch_init();
+            }
         }
     }
 }
@@ -1242,6 +2192,267 @@ async fn pump(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The HA policy barrier covers every mutation and every connect / upgrade
+    /// subresource — `GET` exec / attach / portforward included — but no plain read.
+    #[test]
+    fn fresh_policy_covers_mutations_and_connect_subresources() {
+        let none = http::HeaderMap::new();
+        let cm = "/api/v1/namespaces/default/configmaps";
+        for m in [
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+            Method::Other,
+        ] {
+            assert!(needs_fresh_policy(m, cm, &none), "{m:?}");
+        }
+        for sub in ["exec", "attach", "portforward", "log", "proxy/healthz"] {
+            let path = format!("/api/v1/namespaces/default/pods/p/{sub}");
+            assert!(needs_fresh_policy(Method::Get, &path, &none), "{path}");
+        }
+        assert!(needs_fresh_policy(
+            Method::Get,
+            "/api/v1/nodes/n1/proxy/stats",
+            &none
+        ));
+        let mut upgrade = http::HeaderMap::new();
+        upgrade.insert(http::header::UPGRADE, HeaderValue::from_static("SPDY/3.1"));
+        assert!(needs_fresh_policy(Method::Get, cm, &upgrade));
+        for m in [Method::Get, Method::Head, Method::Options] {
+            assert!(!needs_fresh_policy(m, cm, &none), "{m:?}");
+            assert!(!needs_fresh_policy(m, "/readyz", &none), "{m:?}");
+        }
+    }
+
+    /// F-042: every read but an unimpersonated master's and a health probe's — a new
+    /// watch is a `GET` of the collection — passes the HA RBAC freshness barrier.
+    #[test]
+    fn reads_pass_the_rbac_freshness_barrier() {
+        let none = http::HeaderMap::new();
+        let crb = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/broken";
+        let cms = "/api/v1/namespaces/d/configmaps";
+        let master = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+        let user = Identity::new("alice").with_group("system:authenticated");
+        let gate = |m, p, who: &Identity, imp| policy_gate(m, p, &none, who, imp);
+        // A master impersonating someone is gated too.
+        for m in [Method::Get, Method::Head, Method::Options] {
+            for p in [crb, cms, "/api", "/apis", "/version", "/openapi/v2"] {
+                assert_eq!(gate(m, p, &user, false), PolicyGate::ReadFresh, "{m:?} {p}");
+                assert_eq!(
+                    gate(m, p, &master, true),
+                    PolicyGate::ReadFresh,
+                    "{m:?} {p}"
+                );
+            }
+        }
+        // Health probes stay open for everyone; look-alikes do not.
+        for p in [
+            "/healthz",
+            "/livez",
+            "/readyz",
+            "/readyz/etcd",
+            "/livez/ping",
+        ] {
+            assert_eq!(gate(Method::Get, p, &user, false), PolicyGate::Open, "{p}");
+            assert_eq!(gate(Method::Get, p, &user, true), PolicyGate::Open, "{p}");
+        }
+        for p in [
+            "/readyzz",
+            "/healthzapi",
+            "/readyz/../api/v1/namespaces/d/configmaps",
+            "/livez/./x",
+            "/healthz%2F..%2Fapi",
+            "/api/v1/namespaces/d/configmaps/readyz",
+        ] {
+            assert_eq!(
+                gate(Method::Get, p, &user, false),
+                PolicyGate::ReadFresh,
+                "{p}"
+            );
+        }
+    }
+
+    /// F-045: while the admission snapshot is degraded every mutating / connect
+    /// request is refused except a named admission configuration `DELETE` (then
+    /// limited to an undecodable entry by `break_glass_repair_body`); reads and a
+    /// healthy snapshot stay open.
+    #[test]
+    fn degraded_admission_gates_every_mutation_but_the_admission_repair() {
+        let none = http::HeaderMap::new();
+        let mut upgrade = http::HeaderMap::new();
+        upgrade.insert(http::header::UPGRADE, HeaderValue::from_static("SPDY/3.1"));
+        let vap = "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/bad";
+        let vwc = "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/w";
+        let cm = "/api/v1/namespaces/d/configmaps/x";
+        let crb = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/b";
+        let gate = |healthy, m, p, h| admission_mutation_gate(healthy, m, p, h);
+        for m in [
+            Method::Post,
+            Method::Put,
+            Method::Patch,
+            Method::Delete,
+            Method::Other,
+        ] {
+            for p in [cm, crb, "/api/v1/namespaces/d/configmaps"] {
+                assert_eq!(gate(false, m, p, &none), AdmissionGate::Refuse, "{m:?} {p}");
+                assert_eq!(gate(true, m, p, &none), AdmissionGate::Open, "{m:?} {p}");
+            }
+        }
+        for p in [vap, vwc] {
+            assert_eq!(gate(false, Method::Delete, p, &none), AdmissionGate::Repair);
+            assert_eq!(
+                gate(false, Method::Delete, p, &upgrade),
+                AdmissionGate::Refuse
+            );
+            for m in [Method::Post, Method::Put, Method::Patch] {
+                assert_eq!(gate(false, m, p, &none), AdmissionGate::Refuse, "{m:?} {p}");
+            }
+        }
+        // Collection deletes of admission configuration are never repairs.
+        assert_eq!(
+            gate(
+                false,
+                Method::Delete,
+                "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies",
+                &none
+            ),
+            AdmissionGate::Refuse
+        );
+        // Connect subresources and upgrades are gated; reads are not.
+        let exec = "/api/v1/namespaces/d/pods/p/exec";
+        assert_eq!(gate(false, Method::Get, exec, &none), AdmissionGate::Refuse);
+        assert_eq!(
+            gate(false, Method::Get, cm, &upgrade),
+            AdmissionGate::Refuse
+        );
+        for p in [cm, vap, "/api/v1/namespaces/d/configmaps", "/readyz"] {
+            assert_eq!(
+                gate(false, Method::Get, p, &none),
+                AdmissionGate::Open,
+                "{p}"
+            );
+        }
+    }
+
+    /// The HA policy gate: a non-impersonating `system:masters` caller's RBAC repair
+    /// `DELETE` is open during bringup, its other writes / connect requests wait for
+    /// the admission configuration, and every other caller (or a master
+    /// impersonating one) passes the whole gate — `503` + `Retry-After: 1` until then.
+    #[test]
+    fn masters_pass_the_policy_gate_everyone_else_gets_503() {
+        let none = http::HeaderMap::new();
+        let crb = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/broken";
+        let cms = "/api/v1/namespaces/d/configmaps";
+        let exec = "/api/v1/namespaces/d/pods/p/exec";
+        let master = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+        let user = Identity::new("alice").with_group("system:authenticated");
+        let gate = |m, p, who: &Identity, imp| policy_gate(m, p, &none, who, imp);
+        assert_eq!(
+            gate(Method::Delete, crb, &master, false),
+            PolicyGate::Repair
+        );
+        // Collection deletes are never repairs (RBAC or not).
+        for coll in [
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/d/rolebindings",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/",
+        ] {
+            assert_eq!(
+                gate(Method::Delete, coll, &master, false),
+                PolicyGate::AdmissionOnly,
+                "{coll}"
+            );
+        }
+        for m in [Method::Post, Method::Put, Method::Patch, Method::Delete] {
+            assert_eq!(
+                gate(m, cms, &master, false),
+                PolicyGate::AdmissionOnly,
+                "{m:?}"
+            );
+        }
+        for m in [Method::Post, Method::Put, Method::Patch] {
+            assert_eq!(
+                gate(m, crb, &master, false),
+                PolicyGate::AdmissionOnly,
+                "{m:?}"
+            );
+        }
+        assert_eq!(
+            gate(Method::Get, exec, &master, false),
+            PolicyGate::AdmissionOnly
+        );
+        assert_eq!(gate(Method::Delete, crb, &master, true), PolicyGate::Full);
+        assert_eq!(gate(Method::Delete, crb, &user, false), PolicyGate::Full);
+        assert_eq!(gate(Method::Post, cms, &user, false), PolicyGate::Full);
+        assert_eq!(gate(Method::Get, cms, &master, false), PolicyGate::Open);
+
+        // Only NAMED RBAC objects are repair targets.
+        let named = |p| RepairTarget::parse(p).map(|t| (t.kind, t.namespace, t.name));
+        assert_eq!(
+            named(crb),
+            Some((
+                RepairKind::ClusterRoleBindings,
+                String::new(),
+                "broken".to_owned()
+            ))
+        );
+        assert_eq!(
+            named("/apis/rbac.authorization.k8s.io/v1/namespaces/d/roles/system%3Ar"),
+            Some((RepairKind::Roles, "d".to_owned(), "system:r".to_owned()))
+        );
+        for p in [
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/x/status",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/d/roles",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/d/clusterroles/x",
+            "/apis/rbac.authorization.k8s.io/v1/roles/x",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/..",
+            "/apis/rbac.authorization.k8s.io/v1beta1/clusterroles/x",
+            "/api/v1/namespaces/d/configmaps/x",
+            "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies",
+            "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/",
+            "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/x/status",
+            "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/..",
+            "/apis/admissionregistration.k8s.io/v1/namespaces/d/validatingadmissionpolicies/x",
+            "/apis/admissionregistration.k8s.io/v1/configmaps/x",
+            "/apis/admissionregistration.k8s.io/validatingadmissionpolicies/x",
+        ] {
+            assert_eq!(named(p), None, "{p}");
+        }
+        // Every admission configuration resource is a named repair target, keyed
+        // exactly like the admission syncer's storage key.
+        for def in rk_apiserver::registry::ADMISSION_CONFIGURATION {
+            let p = format!(
+                "/apis/{}/{}/{}/bad%2Dpol",
+                def.group, def.version, def.resource
+            );
+            let t = RepairTarget::parse(&p).expect(&p);
+            assert!(t.is_admission(), "{p}");
+            assert_eq!(t.key(), def.key("", "bad-pol"), "{p}");
+            assert_eq!(
+                policy_gate(Method::Delete, &p, &none, &master, false),
+                PolicyGate::Repair
+            );
+        }
+
+        let out = rbac_not_fresh(
+            "application/json",
+            user,
+            "initial admission configuration not installed yet",
+        );
+        assert_eq!(out.status_code, 503);
+        assert_eq!(out.response.status().as_u16(), 503);
+        assert_eq!(
+            out.response
+                .headers()
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+    }
     use rustls::server::danger::ClientCertVerifier as _;
     use rustls_pki_types::{CertificateDer, UnixTime};
 
@@ -1676,6 +2887,7 @@ mod tests {
             move || p_clone.store().watch_progress_revision(),
             Duration::from_millis(20),
             stop_rx,
+            None,
         ));
 
         let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
@@ -1729,6 +2941,7 @@ mod tests {
             },
             Duration::from_millis(15),
             stop_rx,
+            None,
         ));
         // Wait until at least two ticks have invoked the progress callback: by
         // the time tick #2 runs, tick #1's `progress_bookmark_at` (and any send
@@ -1767,5 +2980,1402 @@ mod tests {
         );
         stop_tx.send(Some(Instant::now())).expect("signal stop");
         pump_task.await.expect("pump task finished");
+    }
+
+    struct FixedTokenAuthn;
+
+    impl Authenticator for FixedTokenAuthn {
+        fn authenticate<'a>(
+            &'a self,
+            creds: &'a Credentials<'a>,
+        ) -> rk_apiserver::auth::AuthFuture<'a> {
+            let authz = creds.authorization.map(str::to_owned);
+            Box::pin(async move {
+                match authz.as_deref() {
+                    Some("Bearer bob-token") => {
+                        Ok(Identity::new("bob")
+                            .with_group(rk_client_api::GROUP_SYSTEM_AUTHENTICATED))
+                    }
+                    _ => Ok(Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS)),
+                }
+            })
+        }
+    }
+
+    fn open_ephemeral_store() -> rk_raft_store::RaftStore {
+        let geo = rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 4,
+        };
+        let mem_wal = rk_wal::MemStore::new(geo).expect("mem wal");
+        let (store, _report) = rk_raft_store::RaftStore::open(
+            mem_wal,
+            rk_raft_store::MemCheckpointStore::default(),
+            rk_raft_store::RaftConfig::default(),
+        )
+        .expect("open ephemeral store");
+        store
+    }
+
+    fn bob_one_seat_apf(queue: bool, wait_limit: Duration) -> Arc<ApfController> {
+        use rk_apf::rk_api_flowcontrol::{
+            FlowSchema, FlowSchemaSpec, LimitResponse, LimitedPriorityLevelConfiguration,
+            PolicyRulesWithSubjects, PriorityLevelConfiguration,
+            PriorityLevelConfigurationReference, PriorityLevelConfigurationSpec,
+            QueuingConfiguration, ResourcePolicyRule, Subject, UserSubject,
+        };
+        use rk_api_meta::ObjectMeta;
+
+        let limit_response = if queue {
+            LimitResponse {
+                type_: rk_apf::LIMIT_RESPONSE_QUEUE.to_owned(),
+                queuing: Some(Box::new(QueuingConfiguration {
+                    queues: 4,
+                    hand_size: 1,
+                    queue_length_limit: 4,
+                })),
+            }
+        } else {
+            LimitResponse {
+                type_: rk_apf::LIMIT_RESPONSE_REJECT.to_owned(),
+                queuing: None,
+            }
+        };
+        let bob_pl = PriorityLevelConfiguration {
+            type_meta: PriorityLevelConfiguration::type_meta(),
+            metadata: ObjectMeta {
+                name: "bob-pl".to_owned(),
+                uid: rk_apf::priority_level_uid("bob-pl"),
+                ..ObjectMeta::default()
+            },
+            spec: PriorityLevelConfigurationSpec {
+                type_: rk_apf::PRIORITY_LEVEL_TYPE_LIMITED.to_owned(),
+                limited: Some(Box::new(LimitedPriorityLevelConfiguration {
+                    nominal_concurrency_shares: Some(1),
+                    limit_response,
+                    lendable_percent: Some(0),
+                    borrowing_limit_percent: Some(0),
+                })),
+                exempt: None,
+            },
+            ..PriorityLevelConfiguration::default()
+        };
+        let zero_catch_all = PriorityLevelConfiguration {
+            type_meta: PriorityLevelConfiguration::type_meta(),
+            metadata: ObjectMeta {
+                name: rk_apf::PL_CATCH_ALL.to_owned(),
+                uid: rk_apf::priority_level_uid(rk_apf::PL_CATCH_ALL),
+                ..ObjectMeta::default()
+            },
+            spec: PriorityLevelConfigurationSpec {
+                type_: rk_apf::PRIORITY_LEVEL_TYPE_LIMITED.to_owned(),
+                limited: Some(Box::new(LimitedPriorityLevelConfiguration {
+                    nominal_concurrency_shares: Some(0),
+                    limit_response: LimitResponse {
+                        type_: rk_apf::LIMIT_RESPONSE_REJECT.to_owned(),
+                        queuing: None,
+                    },
+                    lendable_percent: Some(0),
+                    borrowing_limit_percent: Some(0),
+                })),
+                exempt: None,
+            },
+            ..PriorityLevelConfiguration::default()
+        };
+        let bob_fs = FlowSchema {
+            type_meta: FlowSchema::type_meta(),
+            metadata: ObjectMeta {
+                name: "bob-fs".to_owned(),
+                uid: rk_apf::flow_schema_uid("bob-fs"),
+                ..ObjectMeta::default()
+            },
+            spec: FlowSchemaSpec {
+                priority_level_configuration: PriorityLevelConfigurationReference {
+                    name: "bob-pl".to_owned(),
+                },
+                matching_precedence: 50,
+                distinguisher_method: None,
+                rules: vec![PolicyRulesWithSubjects {
+                    subjects: Some(vec![Subject {
+                        kind: "User".to_owned(),
+                        user: Some(Box::new(UserSubject {
+                            name: "bob".to_owned(),
+                        })),
+                        group: None,
+                        service_account: None,
+                    }]),
+                    resource_rules: vec![ResourcePolicyRule {
+                        verbs: Some(vec!["*".to_owned()]),
+                        api_groups: Some(vec!["*".to_owned()]),
+                        resources: Some(vec!["*".to_owned()]),
+                        cluster_scope: true,
+                        namespaces: Some(vec!["*".to_owned()]),
+                    }],
+                    non_resource_rules: Vec::new(),
+                }],
+            },
+            ..FlowSchema::default()
+        };
+        Arc::new(ApfController::new(
+            rk_apf::ApfConfig {
+                max_requests_inflight: 1,
+                max_mutating_requests_inflight: 0,
+                request_wait_limit: wait_limit,
+                default_retry_after_secs: 1,
+                apiserver_metrics: None,
+            },
+            &[rk_apf::mandatory_exempt_flow_schema(), bob_fs],
+            &[
+                rk_apf::mandatory_exempt_priority_level(),
+                bob_pl,
+                zero_catch_all,
+            ],
+        ))
+    }
+
+    async fn spawn_test_conn_server(
+        pipeline: Arc<ApiPipeline<rk_raft_store::RaftStore>>,
+        apf: Arc<ApfController>,
+        body_read_timeout: Duration,
+    ) -> (
+        SocketAddr,
+        oneshot::Sender<()>,
+        watch::Sender<Option<Instant>>,
+        JoinHandle<()>,
+    ) {
+        let healthy = Arc::new(AtomicBool::new(true));
+        spawn_test_conn_server_with(pipeline, apf, body_read_timeout, None, healthy).await
+    }
+
+    async fn spawn_test_conn_server_with(
+        pipeline: Arc<ApiPipeline<rk_raft_store::RaftStore>>,
+        apf: Arc<ApfController>,
+        body_read_timeout: Duration,
+        rbac_fresh: Option<Arc<RbacFreshness>>,
+        admission_syncer_healthy: Arc<AtomicBool>,
+    ) -> (
+        SocketAddr,
+        oneshot::Sender<()>,
+        watch::Sender<Option<Instant>>,
+        JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind test listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let shared = Arc::new(Shared {
+            pipeline,
+            authn: Arc::new(FixedTokenAuthn),
+            authz: Arc::new(rk_apiserver::AlwaysAllow),
+            audit: Arc::new(AuditSink::new(64, None).expect("audit sink")),
+            rbac_authoritative: Arc::new(AtomicBool::new(true)),
+            rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
+            ha_store: None,
+            rbac_fresh,
+            admission_syncer_healthy,
+            metrics_only: false,
+            node_proxy: None,
+            apf: Some(apf),
+            body_read_timeout,
+            stop: stop_rx,
+        });
+        let task = tokio::spawn(async move {
+            let mut conns = Vec::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_rx => break,
+                    res = listener.accept() => {
+                        let Ok((stream, peer_addr)) = res else { continue; };
+                        drop(stream.set_nodelay(true));
+                        let shared = Arc::clone(&shared);
+                        // PERF-ALLOW(spawn-in-loop): test accept loop
+                        conns.push(tokio::spawn(async move {
+                            Box::pin(serve_conn(TokioIo::new(stream), peer_addr, Vec::new(), shared)).await;
+                        }));
+                    }
+                }
+            }
+            for h in conns {
+                h.abort();
+            }
+        });
+        (addr, shutdown_tx, stop_tx, task)
+    }
+
+    async fn open_h2_small_window(
+        addr: SocketAddr,
+        path: &str,
+        auth: &str,
+    ) -> http::Response<Incoming> {
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .adaptive_window(false)
+            .initial_stream_window_size(4096)
+            .handshake(TokioIo::new(tcp))
+            .await
+            .expect("h2 handshake");
+        tokio::spawn(conn);
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("http://{addr}{path}"))
+            .header("host", addr.to_string())
+            .header("authorization", auth)
+            .header("accept", "application/json")
+            .body(http_body_util::Full::new(Bytes::new()))
+            .expect("build request");
+        tokio::time::timeout(Duration::from_secs(5), sender.send_request(req))
+            .await
+            .expect("send request timeout")
+            .expect("send request")
+    }
+
+    async fn read_watch_events(
+        body: &mut Incoming,
+        buf: &mut Vec<u8>,
+        n: usize,
+    ) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(n);
+        loop {
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                out.push(serde_json::from_slice(&line).expect("json watch event"));
+                if out.len() == n {
+                    return out;
+                }
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
+                .await
+                .expect("watch frame timeout")
+                .expect("watch frame present")
+                .expect("watch frame ok");
+            if let Ok(d) = frame.into_data() {
+                buf.extend_from_slice(&d);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_request_body_times_out_and_releases_apf_seat() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let store = open_ephemeral_store();
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()));
+        let apf = bob_one_seat_apf(false, Duration::from_millis(100));
+        let (addr, shutdown_tx, stop_tx, task) =
+            spawn_test_conn_server(pipeline, Arc::clone(&apf), Duration::from_millis(150)).await;
+
+        let cms = "/api/v1/namespaces/ns/configmaps";
+        let mut raw = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let req_bytes = format!(
+            "POST {cms} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer bob-token\r\n\
+             Accept: application/json\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 100\r\n\
+             \r\n\
+             {{\"partial\":"
+        );
+        raw.write_all(req_bytes.as_bytes())
+            .await
+            .expect("write partial request");
+        raw.flush().await.expect("flush");
+
+        let mut resp_buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), raw.read_to_end(&mut resp_buf))
+            .await
+            .expect("stalled request body must time out promptly")
+            .expect("read 408 response");
+        let resp_text = String::from_utf8(resp_buf).expect("UTF-8 HTTP response");
+        let (head, body) = resp_text
+            .split_once("\r\n\r\n")
+            .expect("valid HTTP response framing");
+        assert!(
+            head.starts_with("HTTP/1.1 408 "),
+            "expected 408 Request Timeout, got: {head}"
+        );
+        let head_lower = head.to_ascii_lowercase();
+        assert!(
+            head_lower.contains(&format!(
+                "x-kubernetes-pf-flowschema-uid: {}",
+                rk_apf::flow_schema_uid("bob-fs")
+            )),
+            "missing FlowSchema UID header on 408 response: {head}"
+        );
+        assert!(
+            head_lower.contains(&format!(
+                "x-kubernetes-pf-prioritylevel-uid: {}",
+                rk_apf::priority_level_uid("bob-pl")
+            )),
+            "missing PriorityLevel UID header on 408 response: {head}"
+        );
+        let status: serde_json::Value = serde_json::from_str(body).expect("Status JSON");
+        assert_eq!(status["kind"], "Status");
+        assert_eq!(status["code"], 408);
+        assert_eq!(status["reason"], "Timeout");
+
+        // The APF seat MUST be freed cleanly so a subsequent request gets 200.
+        assert_eq!(apf.metrics().current_seats_in_use, 0);
+        let resp = open_h2_small_window(addr, cms, "Bearer bob-token").await;
+        assert_eq!(resp.status().as_u16(), 200);
+        drop(resp.into_body().collect().await);
+        assert_eq!(apf.metrics().current_seats_in_use, 0);
+
+        stop_tx.send_replace(Some(Instant::now()));
+        let _ignored = shutdown_tx.send(());
+        let _joined = task.await;
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .expect("shutdown store");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_releases_init_seat_when_live_events_buffered_after_snapshot() {
+        let store = open_ephemeral_store();
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()));
+        let apf = bob_one_seat_apf(true, Duration::from_secs(2));
+        let payload = "x".repeat(2048);
+        let admin_id = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+        let write_opts = rk_apiserver::WriteOpts::new(&admin_id, false);
+        let make_cm = |name: String| {
+            let mut cm = rk_api_core::ConfigMap::default();
+            cm.metadata.name = name;
+            cm.data = Some(std::collections::BTreeMap::from([(
+                "blob".to_owned(),
+                payload.clone(),
+            )]));
+            cm
+        };
+
+        let snapshot_count = 100usize;
+        for i in 0..snapshot_count {
+            pipeline
+                .create::<rk_api_core::ConfigMap>(
+                    "ns",
+                    make_cm(format!("snap-{i:03}")),
+                    &write_opts,
+                )
+                .await
+                .expect("create snapshot cm");
+        }
+
+        let (addr, shutdown_tx, stop_tx, task) = spawn_test_conn_server(
+            Arc::clone(&pipeline),
+            Arc::clone(&apf),
+            DEFAULT_BODY_READ_TIMEOUT,
+        )
+        .await;
+        let cms = "/api/v1/namespaces/ns/configmaps";
+
+        // Cover BOTH hidden-snapshot watch and visible `k8s.io/initial-events-end`
+        // bookmark watch with live events already buffered behind the snapshot.
+        let mut live_seq = 0usize;
+        for (query, extra_bookmark) in [
+            ("?watch=true&timeoutSeconds=30", 0usize),
+            (
+                "?watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&allowWatchBookmarks=true&timeoutSeconds=30",
+                1usize,
+            ),
+        ] {
+            let expected_initial = snapshot_count + live_seq + extra_bookmark;
+            let watch =
+                open_h2_small_window(addr, &format!("{cms}{query}"), "Bearer bob-token").await;
+            assert_eq!(watch.status().as_u16(), 200);
+            assert_eq!(apf.level_stats("bob-pl").expect("stats").seats_in_use, 1);
+
+            for _ in 0..120 {
+                pipeline
+                    .create::<rk_api_core::ConfigMap>(
+                        "ns",
+                        make_cm(format!("live-{live_seq:04}")),
+                        &write_opts,
+                    )
+                    .await
+                    .expect("create live cm");
+                live_seq += 1;
+            }
+            assert_eq!(
+                apf.level_stats("bob-pl").expect("stats").seats_in_use,
+                1,
+                "seat must remain held while initial snapshot is still draining ({query})"
+            );
+
+            let mut body = watch.into_body();
+            let mut buf = Vec::new();
+            let init_evs = read_watch_events(&mut body, &mut buf, expected_initial).await;
+            if extra_bookmark == 1 {
+                assert_eq!(
+                    init_evs.last().expect("bookmark")["type"],
+                    "BOOKMARK",
+                    "visible watch-list must deliver initial-events-end bookmark"
+                );
+            }
+
+            // Stop reading so the buffered live frames stall on the slow reader.
+            // The watch-init seat MUST already be released so a second request
+            // on the 1-seat level succeeds promptly.
+            let resp = tokio::time::timeout(
+                Duration::from_secs(3),
+                open_h2_small_window(addr, &format!("{cms}/snap-000"), "Bearer bob-token"),
+            )
+            .await
+            .expect("init seat must be released even when live events are immediately ready");
+            assert_eq!(
+                resp.status().as_u16(),
+                200,
+                "second request must not be blocked/rejected after snapshot end ({query})"
+            );
+            drop(resp.into_body().collect().await);
+            assert_eq!(apf.metrics().current_seats_in_use, 0);
+
+            // The watch is still live and delivers buffered live events.
+            let live = read_watch_events(&mut body, &mut buf, 1).await;
+            assert_eq!(live[0]["type"], "ADDED");
+            drop(body);
+        }
+
+        stop_tx.send_replace(Some(Instant::now()));
+        let _ignored = shutdown_tx.send(());
+        let _joined = task.await;
+        assert_eq!(apf.metrics().current_seats_in_use, 0);
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .expect("shutdown store");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn https_refuses_tracked_traffic_before_apf_policy_loaded() {
+        let store = open_ephemeral_store();
+        let apf = Arc::new(ApfController::with_bootstrap(rk_apf::ApfConfig::default()));
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()).with_flowcontrol(Arc::clone(&apf)));
+        assert!(!pipeline.flowcontrol_loaded());
+
+        let (addr, shutdown_tx, stop_tx, task) = spawn_test_conn_server(
+            Arc::clone(&pipeline),
+            Arc::clone(&apf),
+            DEFAULT_BODY_READ_TIMEOUT,
+        )
+        .await;
+
+        // Before persisted APF policy is loaded, tracked requests MUST be
+        // refused with 503 instead of admitting under bootstrap placeholder UIDs.
+        let before = open_h2_small_window(addr, "/api/v1/namespaces", "Bearer bob-token").await;
+        assert_eq!(before.status().as_u16(), 503);
+        drop(before.into_body().collect().await);
+        // A non-impersonating `system:masters` caller is exempt (served untracked,
+        // never under placeholder UIDs).
+        let master = open_h2_small_window(addr, "/api/v1/namespaces", "Bearer admin").await;
+        assert_eq!(master.status().as_u16(), 200);
+        assert!(
+            master
+                .headers()
+                .get(rk_apf::HEADER_FLOW_SCHEMA_UID)
+                .is_none()
+        );
+        drop(master.into_body().collect().await);
+
+        // Once initial persisted policy load completes, requests succeed with stored UIDs.
+        pipeline
+            .flowcontrol_pass(true)
+            .await
+            .expect("initial flowcontrol pass");
+        assert!(pipeline.flowcontrol_loaded());
+
+        let stored_exempt_fs = pipeline
+            .lookup::<rk_apf::rk_api_flowcontrol::FlowSchema>("", rk_apf::FS_EXEMPT)
+            .await
+            .expect("lookup exempt fs")
+            .expect("exempt fs exists");
+        let after = open_h2_small_window(addr, "/api/v1/namespaces", "Bearer admin").await;
+        assert_eq!(after.status().as_u16(), 200);
+        assert_eq!(
+            after
+                .headers()
+                .get(rk_apf::HEADER_FLOW_SCHEMA_UID)
+                .and_then(|v| v.to_str().ok()),
+            Some(stored_exempt_fs.metadata.uid.as_str())
+        );
+        drop(after.into_body().collect().await);
+
+        stop_tx.send_replace(Some(Instant::now()));
+        let _ignored = shutdown_tx.send(());
+        let _joined = task.await;
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .expect("shutdown store");
+    }
+
+    /// No peers: a 3-voter replica that never elects a leader (bringup waiting).
+    struct NoNet;
+
+    impl rk_raft_store::ha::RaftTransport for NoNet {
+        fn send(&self, _msg: rk_raft_store::ha::Message) {}
+    }
+
+    async fn send_h2(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (u16, http::HeaderMap, String) {
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+            .handshake(TokioIo::new(tcp))
+            .await
+            .expect("h2 handshake");
+        tokio::spawn(conn);
+        let mut b = Request::builder()
+            .method(method)
+            .uri(format!("http://{addr}{path}"))
+            .header("host", addr.to_string())
+            .header("accept", "application/json")
+            .header("content-type", "application/json");
+        for (k, v) in headers {
+            b = b.header(*k, *v);
+        }
+        let req = b
+            .body(http_body_util::Full::new(Bytes::copy_from_slice(body)))
+            .expect("build request");
+        let resp = tokio::time::timeout(Duration::from_secs(10), sender.send_request(req))
+            .await
+            .expect("send request timeout")
+            .expect("send request");
+        let status = resp.status().as_u16();
+        let hdrs = resp.headers().clone();
+        let raw = resp.into_body().collect().await.expect("body").to_bytes();
+        (status, hdrs, String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    /// F-045: a single-node listener whose admission snapshot is degraded refuses
+    /// every write (`503` + `Retry-After: 1`, nothing stored) and every non-repair
+    /// admission configuration `DELETE`, serves reads, and passes ONLY a
+    /// break-glass `DELETE` of the undecodable admission entry to the pipeline;
+    /// once the snapshot is healthy again ordinary writes are served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn degraded_admission_refuses_writes_until_the_corrupt_entry_is_repaired() {
+        use rk_apiserver::registry::VALIDATINGADMISSIONPOLICIES;
+        use rk_store_api::{KvStore as _, TxnRequest};
+
+        let store = open_ephemeral_store();
+        let apf = Arc::new(ApfController::with_bootstrap(rk_apf::ApfConfig::default()));
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()));
+        let mut good = rk_api_admissionregistration::ValidatingAdmissionPolicy::default();
+        good.metadata.name = "good".to_owned();
+        let mut good_raw = Vec::new();
+        {
+            use rk_apiserver::ApiKind as _;
+            good.stamp_type_meta();
+            good.encode_for_storage(&mut good_raw)
+                .expect("encode decodable policy");
+        }
+        let good_key = VALIDATINGADMISSIONPOLICIES.key("", "good");
+        store
+            .txn(TxnRequest::put(good_key.clone().into_bytes(), good_raw))
+            .await
+            .expect("seed decodable policy");
+        let corrupt_key = VALIDATINGADMISSIONPOLICIES.key("", "corrupt");
+        store
+            .txn(TxnRequest::put(
+                corrupt_key.clone().into_bytes(),
+                b"\xff\xff not protobuf".as_slice(),
+            ))
+            .await
+            .expect("seed corrupt policy");
+        let healthy = Arc::new(AtomicBool::new(false));
+        let (addr, shutdown_tx, stop_tx, task) = spawn_test_conn_server_with(
+            Arc::clone(&pipeline),
+            apf,
+            DEFAULT_BODY_READ_TIMEOUT,
+            None,
+            Arc::clone(&healthy),
+        )
+        .await;
+
+        let admin = [("authorization", "Bearer admin")];
+        let cms = "/api/v1/namespaces/default/configmaps";
+        let cm = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm"}}"#;
+        let vaps = "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies";
+        let break_glass = br#"{"kind":"DeleteOptions","apiVersion":"v1","ignoreStoreReadErrorWithClusterBreakingPotential":true}"#;
+        let refused = [
+            ("POST configmap", "POST", cms.to_owned(), cm.as_slice()),
+            (
+                "DELETE configmap",
+                "DELETE",
+                format!("{cms}/cm"),
+                b"".as_slice(),
+            ),
+            (
+                "POST policy",
+                "POST",
+                vaps.to_owned(),
+                br#"{"metadata":{"name":"n"}}"#.as_slice(),
+            ),
+            (
+                "DELETE decodable policy (break-glass)",
+                "DELETE",
+                format!("{vaps}/good"),
+                break_glass.as_slice(),
+            ),
+            (
+                "DELETE corrupt policy without break-glass",
+                "DELETE",
+                format!("{vaps}/corrupt"),
+                b"".as_slice(),
+            ),
+            (
+                "DELETE policy collection (break-glass)",
+                "DELETE",
+                vaps.to_owned(),
+                break_glass.as_slice(),
+            ),
+        ];
+        for (what, method, path, body) in refused {
+            let (code, hdrs, text) = send_h2(addr, method, &path, &admin, body).await;
+            assert_eq!(code, 503, "{what}: {text}");
+            assert_eq!(
+                hdrs.get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{what}"
+            );
+        }
+        let (code, _, text) = send_h2(addr, "GET", &format!("{cms}/cm"), &admin, b"").await;
+        assert_eq!(code, 404, "reads stay open, nothing was written: {text}");
+        assert!(
+            store
+                .get(good_key.as_bytes(), None)
+                .await
+                .expect("get")
+                .0
+                .is_some()
+        );
+
+        // The break-glass repair of the undecodable entry reaches the pipeline.
+        let (code, _, text) = send_h2(
+            addr,
+            "DELETE",
+            &format!("{vaps}/corrupt"),
+            &admin,
+            break_glass,
+        )
+        .await;
+        assert_eq!(code, 200, "admission repair DELETE: {text}");
+        assert!(
+            store
+                .get(corrupt_key.as_bytes(), None)
+                .await
+                .expect("get")
+                .0
+                .is_none()
+        );
+
+        // The syncer reports a clean snapshot: ordinary writes are served again.
+        healthy.store(true, Ordering::Release);
+        let (code, _, text) = send_h2(addr, "POST", cms, &admin, cm).await;
+        assert_eq!(code, 201, "write after repair: {text}");
+
+        stop_tx.send_replace(Some(Instant::now()));
+        let _ignored = shutdown_tx.send(());
+        let _joined = task.await;
+        tokio::task::spawn_blocking(move || store.shutdown())
+            .await
+            .expect("shutdown store");
+    }
+
+    /// Astra R4/R6: the documented corrupt-RBAC repair works through the HA HTTPS
+    /// handler while bringup is still waiting — no Raft leader, no installed
+    /// admission configuration, persisted APF policy not loaded — for a
+    /// non-impersonating `system:masters` caller (break-glass `DELETE` of an
+    /// undecodable named object), while everyone else (and a master impersonating
+    /// someone), an ordinary master write, a master delete of a healthy RBAC object
+    /// (break-glass flag or not) and an RBAC collection delete get `503` +
+    /// `Retry-After: 1`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn corrupt_rbac_repair_delete_passes_the_ha_gates_during_bringup() {
+        use rk_store_api::{KvStore as _, TxnRequest};
+
+        let store = open_ephemeral_store();
+        let corrupt_key = b"/registry/clusterroles/corrupt-rbac-entry";
+        let apf = Arc::new(ApfController::with_bootstrap(rk_apf::ApfConfig::default()));
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()).with_flowcontrol(Arc::clone(&apf)));
+        assert!(!pipeline.flowcontrol_loaded());
+        let healthy_key = b"/registry/clusterroles/healthy-role";
+        {
+            let admin_id = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+            let mut role = rk_api_rbac::ClusterRole::default();
+            role.metadata.name = "healthy-role".to_owned();
+            pipeline
+                .create::<rk_api_rbac::ClusterRole>(
+                    "",
+                    role,
+                    &rk_apiserver::WriteOpts::new(&admin_id, false),
+                )
+                .await
+                .expect("seed healthy RBAC object");
+        }
+        // Seeded AFTER the healthy fixture: a create would otherwise trip over the
+        // undecodable ClusterRole entry.
+        store
+            .txn(TxnRequest::put(
+                corrupt_key.as_slice(),
+                b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
+            ))
+            .await
+            .expect("seed corrupt RBAC object");
+        assert!(
+            store
+                .get(healthy_key.as_slice(), None)
+                .await
+                .expect("get")
+                .0
+                .is_some()
+        );
+
+        let mut ha = rk_raft_store::ha::HaConfig::new(0x7e57, 1, &[1, 2, 3]);
+        ha.max_entry_bytes = 64 << 10;
+        let ha_cfg = rk_raft_store::ha::HaStoreConfig::new(ha);
+        let wal = rk_wal::MemStore::new(rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 8,
+        })
+        .expect("wal");
+        let ha = Arc::new(
+            HaRaftStore::open(
+                ha_cfg,
+                wal,
+                rk_raft_store::MemCheckpointStore::default(),
+                |_inbound| Ok(NoNet),
+            )
+            .expect("open HA replica"),
+        );
+        let publisher = Arc::new(crate::controllers::RbacSnapshotPublisher::new(Arc::new(
+            rk_authz::SnapshotStore::new(rk_authz::RbacObjectCache::new().compile()),
+        )));
+        let admission_installed = Arc::new(AtomicBool::new(false));
+        let fresh = Arc::new(RbacFreshness::new(
+            Arc::clone(&ha),
+            publisher,
+            Arc::clone(&admission_installed),
+        ));
+        let (addr, shutdown_tx, stop_tx, task) = spawn_test_conn_server_with(
+            Arc::clone(&pipeline),
+            Arc::clone(&apf),
+            DEFAULT_BODY_READ_TIMEOUT,
+            Some(fresh),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        let path = "/apis/rbac.authorization.k8s.io/v1/clusterroles/corrupt-rbac-entry";
+        let break_glass = br#"{"kind":"DeleteOptions","apiVersion":"v1","ignoreStoreReadErrorWithClusterBreakingPotential":true}"#;
+        // Not a master: gated.
+        let (code, hdrs, body) = send_h2(
+            addr,
+            "DELETE",
+            path,
+            &[("authorization", "Bearer bob-token")],
+            break_glass,
+        )
+        .await;
+        assert_eq!(code, 503, "{body}");
+        assert_eq!(
+            hdrs.get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        // A master impersonating someone: gated too.
+        let (code, _, body) = send_h2(
+            addr,
+            "DELETE",
+            path,
+            &[
+                ("authorization", "Bearer admin"),
+                ("impersonate-user", "bob"),
+            ],
+            break_glass,
+        )
+        .await;
+        assert_eq!(code, 503, "{body}");
+        // An ordinary master write waits for the admission configuration.
+        let (code, hdrs, body) = send_h2(
+            addr,
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            &[("authorization", "Bearer admin")],
+            br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"early"}}"#,
+        )
+        .await;
+        assert_eq!(code, 503, "ordinary master POST during bringup: {body}");
+        assert_eq!(
+            hdrs.get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        // Before admission is installed a master may NOT delete a healthy (decodable)
+        // named RBAC object — not even with the break-glass flag — nor run an RBAC
+        // collection delete: `503` + `Retry-After: 1`, objects preserved.
+        for (what, target, payload) in [
+            (
+                "healthy named DELETE (break-glass)",
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles/healthy-role",
+                break_glass.as_slice(),
+            ),
+            (
+                "healthy named DELETE",
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles/healthy-role",
+                b"".as_slice(),
+            ),
+            (
+                "corrupt named DELETE without break-glass",
+                path,
+                br#"{"kind":"DeleteOptions","apiVersion":"v1"}"#.as_slice(),
+            ),
+            (
+                "collection DELETE",
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+                b"".as_slice(),
+            ),
+            (
+                "collection DELETE (break-glass)",
+                "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+                break_glass.as_slice(),
+            ),
+        ] {
+            let (code, hdrs, body) = send_h2(
+                addr,
+                "DELETE",
+                target,
+                &[("authorization", "Bearer admin")],
+                payload,
+            )
+            .await;
+            assert_eq!(code, 503, "{what}: {body}");
+            assert_eq!(
+                hdrs.get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{what}"
+            );
+        }
+        for key in [healthy_key.as_slice(), corrupt_key.as_slice()] {
+            assert!(
+                store.get(key, None).await.expect("get").0.is_some(),
+                "{} must be preserved",
+                String::from_utf8_lossy(key)
+            );
+        }
+        // The master's own break-glass request for the corrupt RBAC object passes
+        // the HA bringup `503` gates and reaches the API pipeline, where upstream
+        // `endpoints/handlers/delete.go:147` (`ClusterRole` lacks
+        // `CorruptObjectDeleterProvider`) returns `500 InternalError` without
+        // mutating storage.
+        let (code, _, body) = send_h2(
+            addr,
+            "DELETE",
+            path,
+            &[("authorization", "Bearer admin")],
+            break_glass,
+        )
+        .await;
+        assert_eq!(code, 500, "repair DELETE must reach pipeline 500: {body}");
+        assert!(
+            body.contains("no unsafe deleter provided, can not honor ignoreStoreReadErrorWithClusterBreakingPotential"),
+            "unexpected pipeline 500 body: {body}"
+        );
+        assert!(
+            store
+                .get(corrupt_key.as_slice(), None)
+                .await
+                .expect("get")
+                .0
+                .is_some(),
+            "corrupt RBAC entry must remain untouched by HTTP unsafe-delete"
+        );
+        assert!(
+            store
+                .get(healthy_key.as_slice(), None)
+                .await
+                .expect("get")
+                .0
+                .is_some(),
+            "healthy RBAC object must be preserved"
+        );
+        assert!(!admission_installed.load(Ordering::Acquire));
+
+        // F-042: with no quorum the RBAC snapshot cannot be proven current, so every
+        // RBAC-authorized read — GET, LIST, a new WATCH, a master impersonating bob —
+        // fails closed with a retryable `503` (never the local snapshot's answer),
+        // even once admission is installed; a master's own read and a health probe
+        // never wait for the barrier.
+        admission_installed.store(true, Ordering::Release);
+        let cms = "/api/v1/namespaces/default/configmaps";
+        for (what, target, hdrs) in [
+            (
+                "GET",
+                "/api/v1/namespaces/default/configmaps/x",
+                &[("authorization", "Bearer bob-token")][..],
+            ),
+            ("LIST", cms, &[("authorization", "Bearer bob-token")][..]),
+            (
+                "WATCH",
+                "/api/v1/namespaces/default/configmaps?watch=true",
+                &[("authorization", "Bearer bob-token")][..],
+            ),
+            (
+                "impersonated GET",
+                "/api/v1/namespaces/default/configmaps/x",
+                &[
+                    ("authorization", "Bearer admin"),
+                    ("impersonate-user", "bob"),
+                ][..],
+            ),
+        ] {
+            let (code, rh, body) = send_h2(addr, "GET", target, hdrs, b"").await;
+            assert_eq!(code, 503, "{what}: {body}");
+            assert!(body.contains("RBAC freshness barrier"), "{what}: {body}");
+            assert_eq!(
+                rh.get(http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{what}"
+            );
+        }
+        let (code, _, body) = send_h2(
+            addr,
+            "GET",
+            "/api/v1/namespaces/default/configmaps/x",
+            &[("authorization", "Bearer admin")],
+            b"",
+        )
+        .await;
+        assert!(
+            code != 503 && !body.contains("RBAC freshness barrier"),
+            "unimpersonated master read is not gated: {code} {body}"
+        );
+        let (code, _, body) = send_h2(
+            addr,
+            "GET",
+            "/livez",
+            &[("authorization", "Bearer bob-token")],
+            b"",
+        )
+        .await;
+        assert!(
+            !body.contains("RBAC freshness barrier"),
+            "health probe is not gated: {code} {body}"
+        );
+
+        stop_tx.send_replace(Some(Instant::now()));
+        let _ignored = shutdown_tx.send(());
+        let _joined = task.await;
+        tokio::task::spawn_blocking(move || {
+            ha.shutdown();
+            store.shutdown();
+        })
+        .await
+        .expect("shutdown stores");
+    }
+
+    /// F-072: an HA voter's metrics-only listener carries the same RBAC freshness
+    /// barrier as its API listener (`server.rs` HA wiring). With no quorum a
+    /// non-master `/metrics` scrape fails closed — `503` + `Retry-After: 1`, never
+    /// the local (possibly revoked) grant's `200` — while an unimpersonated master's
+    /// scrape and a health probe are not gated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ha_metrics_listener_scrape_passes_the_rbac_freshness_barrier() {
+        let store = open_ephemeral_store();
+        let pipeline = Arc::new(ApiPipeline::new(store.clone()));
+        let mut cfg = rk_raft_store::ha::HaConfig::new(0x7e58, 1, &[1, 2, 3]);
+        cfg.max_entry_bytes = 64 << 10;
+        let wal = rk_wal::MemStore::new(rk_wal::Geometry {
+            segment_len: 4 << 20,
+            slots: 8,
+        })
+        .expect("wal");
+        let ha = Arc::new(
+            HaRaftStore::open(
+                rk_raft_store::ha::HaStoreConfig::new(cfg),
+                wal,
+                rk_raft_store::MemCheckpointStore::default(),
+                |_inbound| Ok(NoNet),
+            )
+            .expect("open HA replica"),
+        );
+        let publisher = Arc::new(crate::controllers::RbacSnapshotPublisher::new(Arc::new(
+            rk_authz::SnapshotStore::new(rk_authz::RbacObjectCache::new().compile()),
+        )));
+        let fresh = Arc::new(RbacFreshness::new(
+            Arc::clone(&ha),
+            publisher,
+            Arc::new(AtomicBool::new(true)),
+        ));
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind metrics listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let (stop_tx, stop_rx) = watch::channel(None);
+        // Mirrors the HA metrics listener: metrics-only, no APF, no node proxy, and
+        // (F-072) the voter's `RbacFreshness`.
+        let shared = Arc::new(Shared {
+            pipeline,
+            authn: Arc::new(FixedTokenAuthn),
+            authz: Arc::new(rk_apiserver::AlwaysAllow),
+            audit: Arc::new(AuditSink::new(64, None).expect("audit sink")),
+            rbac_authoritative: Arc::new(AtomicBool::new(true)),
+            rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
+            ha_store: Some(Arc::clone(&ha)),
+            rbac_fresh: Some(fresh),
+            admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
+            metrics_only: true,
+            node_proxy: None,
+            apf: None,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+            stop: stop_rx,
+        });
+        let task = tokio::spawn(async move {
+            while let Ok((stream, peer_addr)) = listener.accept().await {
+                let shared = Arc::clone(&shared);
+                // PERF-ALLOW(spawn-in-loop): test accept loop
+                tokio::spawn(async move {
+                    Box::pin(serve_conn(
+                        TokioIo::new(stream),
+                        peer_addr,
+                        Vec::new(),
+                        shared,
+                    ))
+                    .await;
+                });
+            }
+        });
+
+        let bob = [("authorization", "Bearer bob-token")];
+        let (code, rh, body) = send_h2(addr, "GET", "/metrics", &bob, b"").await;
+        assert_eq!(code, 503, "non-master scrape on a lagging voter: {body}");
+        assert!(body.contains("RBAC freshness barrier"), "{body}");
+        assert_eq!(
+            rh.get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let (code, _, body) = send_h2(
+            addr,
+            "GET",
+            "/metrics",
+            &[("authorization", "Bearer admin")],
+            b"",
+        )
+        .await;
+        assert_eq!(
+            code, 200,
+            "unimpersonated master scrape is not gated: {body}"
+        );
+        let (code, _, body) = send_h2(addr, "GET", "/livez", &bob, b"").await;
+        assert!(
+            code != 503 && !body.contains("RBAC freshness barrier"),
+            "health probe is not gated: {code} {body}"
+        );
+
+        stop_tx.send_replace(Some(Instant::now()));
+        task.abort();
+        let _joined = task.await;
+        tokio::task::spawn_blocking(move || {
+            ha.shutdown();
+            store.shutdown();
+        })
+        .await
+        .expect("shutdown stores");
+    }
+
+    /// Single-node store whose `list_page` fails on demand: an RBAC write commits, then
+    /// the pipeline's post-commit refresh (and every later one) fails, leaving the
+    /// published RBAC snapshot behind a committed revocation (F-105).
+    #[derive(Clone)]
+    struct FailListStore {
+        inner: rk_raft_store::RaftStore,
+        fail_lists: Arc<AtomicBool>,
+    }
+
+    impl KvStore for FailListStore {
+        type Watch = <rk_raft_store::RaftStore as KvStore>::Watch;
+
+        fn current_revision(&self) -> rk_store_api::Revision {
+            self.inner.current_revision()
+        }
+
+        fn compacted_revision(&self) -> rk_store_api::Revision {
+            self.inner.compacted_revision()
+        }
+
+        async fn read_index(&self) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+            self.inner.read_index().await
+        }
+
+        async fn get(
+            &self,
+            key: &[u8],
+            at: Option<rk_store_api::Revision>,
+        ) -> Result<(Option<rk_store_api::KvEntry>, rk_store_api::Revision), rk_store_api::StoreError>
+        {
+            self.inner.get(key, at).await
+        }
+
+        async fn list_page(
+            &self,
+            prefix: &[u8],
+            start_after: Option<&[u8]>,
+            limit: usize,
+            at: Option<rk_store_api::Revision>,
+        ) -> Result<rk_store_api::ListPage, rk_store_api::StoreError> {
+            if self.fail_lists.load(Ordering::Acquire) {
+                return Err(rk_store_api::StoreError::Transient(
+                    "injected transient list failure (F-105 test)",
+                ));
+            }
+            self.inner.list_page(prefix, start_after, limit, at).await
+        }
+
+        async fn txn(
+            &self,
+            req: rk_store_api::TxnRequest,
+        ) -> Result<rk_store_api::TxnOutcome, rk_store_api::StoreError> {
+            self.inner.txn(req).await
+        }
+
+        async fn batch_txn(
+            &self,
+            req: rk_store_api::BatchTxnRequest,
+        ) -> Result<rk_store_api::BatchTxnResponse, rk_store_api::StoreError> {
+            self.inner.batch_txn(req).await
+        }
+
+        async fn compact(
+            &self,
+            rev: rk_store_api::Revision,
+        ) -> Result<rk_store_api::Revision, rk_store_api::StoreError> {
+            self.inner.compact(rev).await
+        }
+
+        fn subscribe(
+            &self,
+            prefix: &[u8],
+            from_rev: rk_store_api::Revision,
+        ) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner.subscribe(prefix, from_rev)
+        }
+
+        fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner.watch_list(prefix)
+        }
+
+        fn subscribe_prefixes_from_or_future(
+            &self,
+            prefixes: &[&[u8]],
+            from_rev: rk_store_api::Revision,
+        ) -> Result<Self::Watch, rk_store_api::StoreError> {
+            self.inner
+                .subscribe_prefixes_from_or_future(prefixes, from_rev)
+        }
+    }
+
+    /// Serves `shared` on a loopback port (test accept loop).
+    async fn serve_test_listener<S>(shared: Arc<Shared<S>>) -> (SocketAddr, JoinHandle<()>)
+    where
+        S: KvStore + 'static,
+        S::Watch: 'static,
+    {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let task = tokio::spawn(async move {
+            while let Ok((stream, peer_addr)) = listener.accept().await {
+                let shared = Arc::clone(&shared);
+                // PERF-ALLOW(spawn-in-loop): test accept loop
+                tokio::spawn(async move {
+                    Box::pin(serve_conn(
+                        TokioIo::new(stream),
+                        peer_addr,
+                        Vec::new(),
+                        shared,
+                    ))
+                    .await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    /// F-105 (Astra rc2 #8): a committed RBAC revocation whose publication failed
+    /// (test-controlled gap between commit and publication) must never let a direct
+    /// `/metrics` scrape on either single-node listener (API and `--metrics-bind-addr`)
+    /// pass on the previously published grant: `503` + `Retry-After: 1` while the
+    /// refresh fails (impersonated scrapes too), `403` once it succeeds. An
+    /// unimpersonated master and health probes stay ungated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::too_many_lines)]
+    async fn single_node_metrics_scrape_waits_for_a_committed_rbac_revocation() {
+        use rk_api_meta::{DeleteOptions, ObjectMeta};
+        use rk_api_rbac::{ClusterRole, ClusterRoleBinding, PolicyRule, RoleRef, Subject};
+
+        let raft = open_ephemeral_store();
+        let fail_lists = Arc::new(AtomicBool::new(false));
+        let store = FailListStore {
+            inner: raft.clone(),
+            fail_lists: Arc::clone(&fail_lists),
+        };
+        let snapshots = Arc::new(rk_authz::SnapshotStore::new(
+            rk_authz::RbacObjectCache::new().compile(),
+        ));
+        let pipeline = Arc::new(
+            ApiPipeline::new(store)
+                .with_authorizer(crate::authz::ChainAuthorizerAdapter::rbac_only_for_tests(
+                    Arc::clone(&snapshots),
+                ))
+                .with_rbac_snapshot_store(Arc::clone(&snapshots)),
+        );
+        let authz: Arc<dyn Authorizer> = Arc::new(
+            crate::authz::ChainAuthorizerAdapter::rbac_only_for_tests(Arc::clone(&snapshots)),
+        );
+        let (stop_tx, stop_rx) = watch::channel(None);
+        let mut addrs = Vec::new();
+        let mut tasks = Vec::new();
+        // The single-node API listener and its dedicated metrics listener: no HA
+        // barrier (`rbac_fresh: None`), one shared pipeline and authorizer.
+        for metrics_only in [false, true] {
+            let shared = Arc::new(Shared {
+                pipeline: Arc::clone(&pipeline),
+                authn: Arc::new(FixedTokenAuthn),
+                authz: Arc::clone(&authz),
+                audit: Arc::new(AuditSink::new(64, None).expect("audit sink")),
+                rbac_authoritative: Arc::new(AtomicBool::new(true)),
+                rbac_syncer_healthy: Arc::new(AtomicBool::new(true)),
+                ha_store: None,
+                rbac_fresh: None,
+                admission_syncer_healthy: Arc::new(AtomicBool::new(true)),
+                metrics_only,
+                node_proxy: None,
+                apf: None,
+                body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
+                stop: stop_rx.clone(),
+            });
+            let (addr, task) = serve_test_listener(shared).await;
+            addrs.push(addr);
+            tasks.push(task);
+        }
+
+        let admin = Identity::new("admin").with_group(rk_client_api::GROUP_SYSTEM_MASTERS);
+        let opts = rk_apiserver::WriteOpts::new(&admin, false);
+        Box::pin(pipeline.create::<ClusterRole>(
+            "",
+            ClusterRole {
+                metadata: ObjectMeta {
+                    name: "f105-metrics".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                rules: Some(vec![PolicyRule {
+                    verbs: Some(vec!["get".to_owned()]),
+                    non_resource_urls: vec!["/metrics".to_owned()],
+                    ..PolicyRule::default()
+                }]),
+                ..ClusterRole::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("clusterrole");
+        Box::pin(pipeline.create::<ClusterRoleBinding>(
+            "",
+            ClusterRoleBinding {
+                metadata: ObjectMeta {
+                    name: "f105-bob-metrics".to_owned(),
+                    ..ObjectMeta::default()
+                },
+                subjects: vec![Subject {
+                    kind: "User".to_owned(),
+                    name: "bob".to_owned(),
+                    namespace: String::new(),
+                    api_group: "rbac.authorization.k8s.io".to_owned(),
+                }],
+                role_ref: RoleRef {
+                    api_group: "rbac.authorization.k8s.io".to_owned(),
+                    kind: "ClusterRole".to_owned(),
+                    name: "f105-metrics".to_owned(),
+                },
+                ..ClusterRoleBinding::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("clusterrolebinding");
+
+        let bob = [("authorization", "Bearer bob-token")];
+        let as_bob = [
+            ("authorization", "Bearer admin"),
+            ("impersonate-user", "bob"),
+        ];
+        let master = [("authorization", "Bearer admin")];
+        for &addr in &addrs {
+            let (code, _, body) = send_h2(addr, "GET", "/metrics", &bob, b"").await;
+            assert_eq!(code, 200, "granted scrape on {addr}: {body}");
+        }
+
+        // The gap: the revocation commits, its publication (and every refresh) fails.
+        fail_lists.store(true, Ordering::Release);
+        let revoked = Box::pin(pipeline.delete::<ClusterRoleBinding>(
+            "",
+            "f105-bob-metrics",
+            &DeleteOptions::default(),
+            &opts,
+        ))
+        .await;
+        assert!(revoked.is_err(), "the post-commit refresh failure surfaces");
+        assert!(
+            pipeline.rbac_is_dirty(),
+            "a committed RBAC write is unpublished"
+        );
+        for &addr in &addrs {
+            for (who, hdrs) in [("bob", &bob[..]), ("admin as bob", &as_bob[..])] {
+                let (code, rh, body) = send_h2(addr, "GET", "/metrics", hdrs, b"").await;
+                assert_eq!(code, 503, "{who} on {addr} used the stale grant: {body}");
+                assert!(body.contains("being refreshed"), "{body}");
+                assert_eq!(
+                    rh.get(http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("1")
+                );
+            }
+            let (code, _, body) = send_h2(addr, "GET", "/metrics", &master, b"").await;
+            assert_eq!(code, 200, "unimpersonated master is not gated: {body}");
+            // The probe skips this gate (the pipeline's own dirty-RBAC
+            // authorizer may still fail closed for a non-master caller).
+            let (code, _, body) = send_h2(addr, "GET", "/livez", &bob, b"").await;
+            assert!(
+                !body.contains("being refreshed"),
+                "health probe is not gated: {code} {body}"
+            );
+        }
+
+        // The store recovers: the next scrape refreshes and enforces the revocation.
+        fail_lists.store(false, Ordering::Release);
+        for &addr in &addrs {
+            let (code, _, body) = send_h2(addr, "GET", "/metrics", &bob, b"").await;
+            assert_eq!(code, 403, "revocation enforced on {addr}: {body}");
+        }
+        assert!(!pipeline.rbac_is_dirty());
+
+        stop_tx.send_replace(Some(Instant::now()));
+        for task in tasks {
+            task.abort();
+            let _joined = task.await;
+        }
+        drop(pipeline);
+        tokio::task::spawn_blocking(move || raft.shutdown())
+            .await
+            .expect("shutdown store");
     }
 }

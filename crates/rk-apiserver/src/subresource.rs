@@ -17,7 +17,10 @@
 //!   `unhealthyPodEvictionPolicy` (`AlwaysAllow`, or the default
 //!   `IfHealthyBudget` when `currentHealthy >= desiredHealthy > 0`), a
 //!   conflict then surfacing as `429 TooManyRequests` unless the client
-//!   supplied its own `resourceVersion` precondition.
+//!   supplied its own `resourceVersion` precondition. Every non-dry-run
+//!   delete is preceded by the upstream `addConditionAndDeletePod` write of
+//!   `DisruptionTarget=True` (`EvictionByEvictionAPI`), so a Job's
+//!   `podFailurePolicy` can recognise (and `Ignore`) the evicted pod.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -43,28 +46,36 @@ use crate::registry;
 /// Pod annotation validation matching upstream `setPodNodeAndMetadata`).
 fn apply_binding_to_pod(
     target_name: &str,
+    key: &str,
     b: &Binding,
     old: &Pod,
     now: rk_api_meta::Time,
 ) -> ApiResult<Pod> {
     let m = &old.metadata;
     if !b.metadata.uid.is_empty() && b.metadata.uid != m.uid {
-        return Err(ApiError::precondition_uid(
-            "",
-            "Pod",
+        // Upstream `pkg/registry/core/pod/storage/storage.go:234,312-313`
+        // -> `storage.Preconditions.Check` -> `storage.NewInvalidObjError`
+        // -> `storeerr.InterpretUpdateError(..., api.Resource("pods"), podID)`.
+        return Err(ApiError::storage_invalid_obj_conflict(
+            qr::<Pod>(),
             target_name,
-            &b.metadata.uid,
-            &m.uid,
+            key,
+            &format!(
+                "Precondition failed: UID in precondition: {}, UID in object meta: {}",
+                b.metadata.uid, m.uid
+            ),
         ));
     }
     if !b.metadata.resource_version.is_empty() && b.metadata.resource_version != m.resource_version
     {
-        return Err(ApiError::precondition_rv(
-            "",
-            "Pod",
+        return Err(ApiError::storage_invalid_obj_conflict(
+            qr::<Pod>(),
             target_name,
-            &b.metadata.resource_version,
-            &m.resource_version,
+            key,
+            &format!(
+                "Precondition failed: ResourceVersion in precondition: {}, ResourceVersion in object meta: {}",
+                b.metadata.resource_version, m.resource_version
+            ),
         ));
     }
     if m.deletion_timestamp.is_some() {
@@ -86,6 +97,18 @@ fn apply_binding_to_pod(
         return Err(bind_conflict(
             target_name,
             &format!("pod {target_name} has non-empty .spec.schedulingGates"),
+        ));
+    }
+    // Checked on the very Pod version this CAS loop writes against:
+    // a binding (with or without a resourceVersion precondition)
+    // can never commit while a DRA claim cleanup holds its lease.
+    if dra_cleanup_lease_active(old, now) {
+        return Err(bind_conflict(
+            target_name,
+            &format!(
+                "pod {target_name} has a dynamic resource claim cleanup in progress \
+                 ({DRA_CLAIM_CLEANUP_CONDITION})"
+            ),
         ));
     }
     let mut new = old.clone();
@@ -164,15 +187,21 @@ pub fn scale_of<K: ApiKind>(obj: &K) -> ApiResult<Scale> {
     })
 }
 
-/// A `/scale` write's name must match the URL and its replicas must be
-/// non-negative.
-fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
+/// A `/scale` write's `metadata.name` must match the URL
+/// (`endpoints/handlers/update.go:151`).
+pub(crate) fn check_scale_name(name: &str, scale: &Scale) -> ApiResult<()> {
     if scale.metadata.name != name {
         return Err(ApiError::bad_request(format!(
             "the name of the object ({}) does not match the name on the URL ({name})",
             scale.metadata.name
         )));
     }
+    Ok(())
+}
+
+/// `autoscalingvalidation.ValidateScaleUpdate`: `spec.replicas` must be
+/// non-negative (`apps/deployment/storage/storage.go:458`).
+pub(crate) fn check_scale_replicas(name: &str, scale: &Scale) -> ApiResult<()> {
     if scale.spec.replicas < 0 {
         let mut errs = ErrorList::new();
         errs.append(rk_api_meta::validation::validate_nonnegative_field(
@@ -184,10 +213,38 @@ fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
     Ok(())
 }
 
-/// `rest.EnsureObjectNamespaceMatchesRequestNamespace` on an applied
-/// `Scale` (upstream `patcher.applyPatch`): a non-empty namespace other
-/// than the URL's is a `400`.
-fn check_scale_namespace<K: ApiKind>(ns: &str, scale: &Scale) -> ApiResult<()> {
+/// A `/scale` write's name must match the URL and its replicas must be
+/// non-negative.
+fn check_scale(name: &str, scale: &Scale) -> ApiResult<()> {
+    check_scale_name(name, scale)?;
+    check_scale_replicas(name, scale)
+}
+
+/// `rest.EnsureObjectNamespaceMatchesRequestNamespace` on a `/scale` write
+/// (`endpoints/handlers/update.go:145`, `registry/rest/meta.go:47`): clears
+/// `metadata.namespace` for cluster-scoped kinds, fills an omitted namespace
+/// from the URL for namespaced kinds, and rejects an explicit mismatch with
+/// `400 Bad Request` before admission runs.
+fn ensure_scale_namespace<K: ApiKind>(ns: &str, scale: &mut Scale) -> ApiResult<()> {
+    if !K::DEF.namespaced {
+        scale.metadata.namespace.clear();
+        return Ok(());
+    }
+    if scale.metadata.namespace.is_empty() {
+        ns.clone_into(&mut scale.metadata.namespace);
+        return Ok(());
+    }
+    if scale.metadata.namespace != ns {
+        return Err(ApiError::bad_request(
+            "the namespace of the provided object does not match the namespace sent on the request",
+        ));
+    }
+    Ok(())
+}
+
+/// Read-only namespace match check on a `/scale` object (post-mutation / SSA):
+/// a non-empty namespace other than the URL's is a `400`.
+pub(crate) fn check_scale_namespace<K: ApiKind>(ns: &str, scale: &Scale) -> ApiResult<()> {
     let got = &scale.metadata.namespace;
     let want = if K::DEF.namespaced { ns } else { "" };
     if got.is_empty() || got == want || want.is_empty() {
@@ -198,8 +255,9 @@ fn check_scale_namespace<K: ApiKind>(ns: &str, scale: &Scale) -> ApiResult<()> {
     ))
 }
 
-/// The `Scale`'s `metadata.uid` precondition against the parent.
-fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) -> ApiResult<()> {
+/// The `Scale`'s `metadata.uid` precondition against the parent
+/// (`apps/deployment/storage/storage.go:463`).
+pub(crate) fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) -> ApiResult<()> {
     let uid = &scale.metadata.uid;
     if uid.is_empty() || *uid == obj.meta().uid {
         return Ok(());
@@ -215,8 +273,56 @@ fn check_scale_uid<K: ApiKind>(obj: &K, scale: &Scale, name: &str) -> ApiResult<
     ))
 }
 
+/// Post-mutation `Scale` validation and UID check
+/// (`apps/deployment/storage/storage.go:458-469`).
+pub(crate) fn validate_scale_update<K: ApiKind>(
+    ns: &str,
+    name: &str,
+    obj: &K,
+    scale: &Scale,
+) -> ApiResult<()> {
+    check_scale_namespace::<K>(ns, scale)?;
+    check_scale(name, scale)?;
+    check_scale_uid(obj, scale, name)
+}
+
 fn bind_conflict(name: &str, why: &str) -> ApiError {
     ApiError::conflict(gr("", "pods/binding"), name, why)
+}
+
+/// Pod condition type of a **dynamic resource claim cleanup lease**.
+///
+/// A component that is about to strip a pending Pod's `ResourceClaim`
+/// reservation / allocation (the scheduler's rollback of a failed bind
+/// attempt, or its PostFilter deallocation) first sets this condition to
+/// `True` with a `(uid, resourceVersion)`-conditional `pods/status` write,
+/// stamping `lastTransitionTime`. While the lease is active
+/// (`lastTransitionTime + DRA_CLAIM_CLEANUP_LEASE_SECS` is in the future),
+/// `pods/binding` refuses the Pod with `409 Conflict` — whether or not the
+/// `Binding` carries a `resourceVersion` precondition — so no binding can
+/// commit between the cleanup's Pod fence and its destructive claim writes.
+/// The holder sets the condition back to `False` once those writes are
+/// settled; a crashed holder's lease simply expires.
+pub const DRA_CLAIM_CLEANUP_CONDITION: &str = "resource.rk.io/ClaimCleanup";
+
+/// Lifetime (seconds after `lastTransitionTime`) of a
+/// [`DRA_CLAIM_CLEANUP_CONDITION`] lease.
+pub const DRA_CLAIM_CLEANUP_LEASE_SECS: i64 = 120;
+
+/// `true` while `pod` holds an active [`DRA_CLAIM_CLEANUP_CONDITION`] lease
+/// at `now`. A lease without a timestamp is treated as expired, so a
+/// malformed condition can never block binding forever.
+#[must_use]
+pub fn dra_cleanup_lease_active(pod: &Pod, now: rk_api_meta::Time) -> bool {
+    pod.status.conditions.iter().any(|c| {
+        c.type_ == DRA_CLAIM_CLEANUP_CONDITION
+            && c.status == "True"
+            && !c.last_transition_time.is_zero()
+            && now.unix_seconds()
+                < c.last_transition_time
+                    .unix_seconds()
+                    .saturating_add(DRA_CLAIM_CLEANUP_LEASE_SECS)
+    })
 }
 
 /// `podutil.UpdatePodCondition` for `PodScheduled=True`.
@@ -279,6 +385,46 @@ fn pin_resource_version(opts: &mut DeleteOptions, rv: &str) {
         .resource_version = Some(rv.to_owned());
 }
 
+/// `DisruptionTarget` reason written by the eviction subresource.
+pub const EVICTION_BY_EVICTION_API: &str = "EvictionByEvictionAPI";
+
+/// Upstream `addConditionAndDeletePod`'s `conditionAppender`
+/// (`podutil.UpdatePodCondition`): sets `DisruptionTarget=True` with reason
+/// [`EVICTION_BY_EVICTION_API`] and message `Eviction API: evicting`.
+/// `lastTransitionTime` is `now` for a new condition or a status change, else
+/// kept. The appender sets no `observedGeneration`, so the pods/status
+/// strategy (`preserveOldObservedGeneration`, v1.37.3
+/// `pkg/registry/core/pod/strategy.go`) keeps the replaced condition's value
+/// (`0` for a new one): a graceful delete bumping `metadata.generation` never
+/// makes a re-eviction rewrite the condition. `false` when the pod already
+/// carries the identical condition (nothing to write).
+///
+/// A Job's `podFailurePolicy` matches this condition (`onPodConditions`), so
+/// an evicted pod's failure can be `Ignore`d instead of counted against
+/// `backoffLimit`.
+pub fn add_eviction_disruption_target(pod: &mut Pod, now: rk_api_meta::Time) -> bool {
+    let mut cond = PodCondition {
+        type_: "DisruptionTarget".to_owned(),
+        status: "True".to_owned(),
+        last_transition_time: now,
+        reason: EVICTION_BY_EVICTION_API.to_owned(),
+        message: "Eviction API: evicting".to_owned(),
+        ..PodCondition::default()
+    };
+    let conds = &mut pod.status.conditions;
+    let Some(old) = conds.iter_mut().find(|c| c.type_ == cond.type_) else {
+        conds.push(cond);
+        return true;
+    };
+    if old.status == cond.status {
+        cond.last_transition_time = old.last_transition_time;
+    }
+    cond.observed_generation = old.observed_generation;
+    let changed = *old != cond;
+    *old = cond;
+    changed
+}
+
 /// `canIgnorePDB`.
 fn can_ignore_pdb(pod: &Pod) -> bool {
     pod.metadata.deletion_timestamp.is_some()
@@ -291,11 +437,16 @@ fn can_ignore_pdb(pod: &Pod) -> bool {
 impl<S: KvStore> ApiPipeline<S> {
     /// GET `/scale`.
     pub async fn get_scale<K: ApiKind>(&self, ns: &str, name: &str) -> ApiResult<Scale> {
+        crate::pipeline::check_item_scope::<K>(ns)?;
         let obj = self.get::<K>(ns, name, "").await?;
         scale_of(&obj)
     }
 
-    /// PUT `/scale`: sets `spec.replicas` through the main update strategy.
+    /// Non-PUT `/scale` update (merge / JSON / strategic PATCH): sets
+    /// `spec.replicas` through the shared `GuaranteedUpdate` loop without a
+    /// storage UID precondition (`ValidateScaleUpdate` runs before the
+    /// `<kind>/scale` UID check, matching upstream
+    /// `scaleUpdatedObjectInfo.UpdatedObject`).
     pub async fn update_scale<K: ApiKind>(
         &self,
         ns: &str,
@@ -303,27 +454,54 @@ impl<S: KvStore> ApiPipeline<S> {
         scale: &Scale,
         w: &WriteOpts<'_>,
     ) -> ApiResult<Scale> {
-        check_scale_namespace::<K>(ns, scale)?;
-        check_scale(name, scale)?;
-        let rv = &scale.metadata.resource_version;
-        for _ in 0..MAX_RETRIES {
-            let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
-            check_scale_uid(&obj, scale, name)?;
-            let pinned =
-                crate::rest::check_apply_rv(qr::<K>(), name, Some(rv.as_str()), entry.mod_rev)
-                    .map_err(ApiError::storage_race)?;
-            let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
-            if !obj.set_replicas(admitted.spec.replicas) {
-                return Err(ApiError::route_not_found());
-            }
-            obj.meta_mut().resource_version = rv_string(entry.mod_rev);
-            match Box::pin(self.update::<K>(ns, name, obj, UpdateMode::Scale, w)).await {
-                Ok((out, _)) => return scale_of(&out),
-                Err(e) if e.code() == 409 && !pinned => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Err(ApiError::conflict_modified(qr::<K>(), name))
+        self.update_scale_with::<K>(ns, name, scale, w, false).await
+    }
+
+    /// PUT `/scale`: forwards a non-empty `scale.metadata.uid` as the parent
+    /// store's storage UID precondition (`deployment/storage/storage.go:403`,
+    /// `replicaset/storage/storage.go:298`, `statefulset/storage/storage.go:292`,
+    /// `replicationcontroller/storage/storage.go:264`), checked in storage
+    /// (`etcd3/store.go:510`) **before** `ValidateScaleUpdate` (`replicas`)
+    /// and `resourceVersion`.
+    pub async fn update_scale_put<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        scale: &Scale,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Scale> {
+        self.update_scale_with::<K>(ns, name, scale, w, true).await
+    }
+
+    async fn update_scale_with<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        scale: &Scale,
+        w: &WriteOpts<'_>,
+        is_put: bool,
+    ) -> ApiResult<Scale> {
+        crate::pipeline::check_item_scope::<K>(ns)?;
+        let mut scale = scale.clone();
+        ensure_scale_namespace::<K>(ns, &mut scale)?;
+        check_scale_name(name, &scale)?;
+        let out = self
+            .update_scale_locked::<K>(ns, name, &scale, w, is_put)
+            .await?;
+        scale_of(&out)
+    }
+
+    /// PATCH `/scale` (non-PUT): pinned to the revision the patch was computed
+    /// from so a lost CAS race surfaces as `409` `storage_race` for the outer
+    /// patch retry loop.
+    pub(crate) async fn update_scale_patch<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        scale: &Scale,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<Scale> {
+        self.update_scale_with::<K>(ns, name, scale, w, false).await
     }
 
     /// Server-side apply PATCH of `/scale` (`application/apply-patch+yaml`
@@ -341,6 +519,7 @@ impl<S: KvStore> ApiPipeline<S> {
         req: &crate::ssa::ApplyRequest<'_>,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(Scale, Vec<String>)> {
+        crate::pipeline::check_item_scope::<K>(ns)?;
         for _ in 0..MAX_RETRIES {
             let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
             obj.stamp_type_meta();
@@ -356,7 +535,7 @@ impl<S: KvStore> ApiPipeline<S> {
             if out.pinned.is_some() && !pinned && !K::DEF.unconditional_update {
                 return Err(crate::pipeline::unconditional_update_invalid::<K>(name));
             }
-            let admitted = self.admit_scale(&obj, scale, ns, name, w).await?;
+            let admitted = self.admit_scale_mutate(&obj, scale, ns, name, w).await?;
             if !obj.set_replicas(admitted.spec.replicas) {
                 return Err(ApiError::route_not_found());
             }
@@ -371,16 +550,11 @@ impl<S: KvStore> ApiPipeline<S> {
         Err(ApiError::conflict_modified(qr::<K>(), name))
     }
 
-    /// Admission of a `/scale` write on the `Scale` objects (sub-resource
-    /// `scale`) instead of the parent kind (`autoscaling/v1 Scale` of e.g.
-    /// `apps/v1 deployments/scale`), in upstream order: the built-in
-    /// mutating chain and plugins, then the dynamic mutating hooks, and only
-    /// then static validation and the dynamic validating hooks. Every phase
-    /// sees a typed [`AdmissionObject::Scale`]: static validation inspects
-    /// the exact post-mutation `Scale` (replicas and metadata) that will be
-    /// written. Returns the admitted `Scale` (its `spec.replicas` is what
-    /// gets written).
-    async fn admit_scale<K: ApiKind>(
+    /// Mutating admission phase of a `/scale` write (`autoscaling/v1 Scale`,
+    /// sub-resource `scale`), matching upstream `scaleUpdatedObjectInfo.UpdatedObject`
+    /// (`apps/deployment/storage/storage.go:445`): built-in mutating chain, then
+    /// dynamic mutating hooks. Runs BEFORE the RV comparison on client PUT.
+    pub(crate) async fn admit_scale_mutate<K: ApiKind>(
         &self,
         obj: &K,
         scale: &Scale,
@@ -394,6 +568,7 @@ impl<S: KvStore> ApiPipeline<S> {
             ns,
             name,
             sub: "scale",
+            ns_pin: None,
         };
         let old_ao = AdmissionObject::scale(old_scale.clone());
         let mut out = scale.clone();
@@ -403,36 +578,55 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await?;
             out = scale_of_admission(&ao)?;
         }
-        let hooks = self.hooks.active().then(|| {
+        if self.hooks.active() {
             let d = K::DEF;
             let mut req = self.hook_request((d.group, d.version, d.resource), "Scale", &a, w);
             req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
-            req
-        });
-        let old = match &hooks {
-            Some(_) => Some(scale_value(&old_scale)?),
-            None => None,
-        };
-        if let Some(req) = &hooks {
+            let old = scale_value(&old_scale)?;
             let mut v = scale_value(&out)?;
-            Box::pin(self.hooks_mutate(req, &mut v, old.as_ref(), None)).await?;
+            Box::pin(self.hooks_mutate(&req, &mut v, Some(&old), None)).await?;
             out = crate::webhook::dispatch::from_value(&v).map_err(|e| {
                 ApiError::internal(format!("mutating admission produced an invalid Scale: {e}"))
             })?;
         }
+        Ok(out)
+    }
+
+    /// Validating admission phase of a `/scale` write (`autoscaling/v1 Scale`,
+    /// sub-resource `scale`), matching upstream `toScaleUpdateValidation`
+    /// (`apps/deployment/storage/storage.go:356`): static validation plugins,
+    /// then dynamic validating hooks. Runs AFTER the RV check.
+    pub(crate) async fn admit_scale_validate<K: ApiKind>(
+        &self,
+        obj: &K,
+        scale: &Scale,
+        ns: &str,
+        name: &str,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<()> {
+        let old_scale = scale_of(obj)?;
+        let a = Admit {
+            op: AdmissionOperation::Update,
+            ns,
+            name,
+            sub: "scale",
+            ns_pin: None,
+        };
+        let old_ao = AdmissionObject::scale(old_scale.clone());
         if self.static_admits() {
-            // The post-mutation `Scale` (built-in chain, then every dynamic
-            // mutating hook): what static validation approves is written.
-            let ao = AdmissionObject::scale(out);
+            let ao = AdmissionObject::scale(scale.clone());
             self.admit_validate_raw(K::DEF, &a, &ao, Some(&old_ao), w)
                 .await?;
-            out = scale_of_admission(&ao)?;
         }
-        if let Some(req) = &hooks {
-            let v = scale_value(&out)?;
-            Box::pin(self.hooks_validate(req, Some(&v), old.as_ref(), None)).await?;
+        if self.hooks.active() {
+            let d = K::DEF;
+            let mut req = self.hook_request((d.group, d.version, d.resource), "Scale", &a, w);
+            req.kind_gv = Some(("autoscaling".to_owned(), "v1".to_owned()));
+            let old = scale_value(&old_scale)?;
+            let v = scale_value(scale)?;
+            Box::pin(self.hooks_validate(&req, Some(&v), Some(&old), None)).await?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// POST `pods/{name}/binding`.
@@ -513,7 +707,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let key = registry::PODS.key(ns, &target_name);
         for _ in 0..MAX_RETRIES {
             let (entry, old) = self.fetch_obj::<Pod>(ns, &target_name).await?;
-            let mut new = apply_binding_to_pod(&target_name, &b, &old, self.now())?;
+            let mut new = apply_binding_to_pod(&target_name, &key, &b, &old, self.now())?;
             if w.dry_run {
                 return Ok(());
             }
@@ -594,13 +788,13 @@ impl<S: KvStore> ApiPipeline<S> {
                 pin_resource_version(&mut opts, &pod.metadata.resource_version);
             }
             if can_ignore_pdb(&pod) {
-                match Box::pin(self.delete_with::<Pod>(ns, name, &opts, &wo, false)).await {
+                match Box::pin(self.add_condition_and_delete_pod(ns, name, &opts, &wo)).await {
                     Err(e) if e.code() == 409 && !user_rv => continue,
                     r => return r.map(drop),
                 }
             }
             let Some((entry, pdb)) = self.pod_pdb(ns, &pod).await? else {
-                match Box::pin(self.delete_with::<Pod>(ns, name, &opts, &wo, false)).await {
+                match Box::pin(self.add_condition_and_delete_pod(ns, name, &opts, &wo)).await {
                     Err(e) if e.code() == 409 && !user_rv => continue,
                     r => return r.map(drop),
                 }
@@ -634,7 +828,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     charged.insert(pdb_id);
                 }
             }
-            match Box::pin(self.delete_with::<Pod>(ns, name, &opts, &wo, false)).await {
+            match Box::pin(self.add_condition_and_delete_pod(ns, name, &opts, &wo)).await {
                 Err(e) if e.code() == 409 && unhealthy_ok && !user_rv => {
                     return Err(ApiError::disruption_budget(&format!(
                         "The disruption budget {pdb_name} is still being processed by the server."
@@ -647,6 +841,56 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         Err(ApiError::conflict_modified(qr::<Pod>(), name))
+    }
+
+    /// Upstream `addConditionAndDeletePod`: unless dry-run, first writes
+    /// `DisruptionTarget=True` / [`EVICTION_BY_EVICTION_API`]
+    /// ([`add_eviction_disruption_target`]) onto the latest pod — after
+    /// re-checking `opts` preconditions (`uid` / `resourceVersion`) against
+    /// that very version, CAS-pinned to it — then deletes the pod. A
+    /// `resourceVersion` precondition is advanced to the condition write's
+    /// revision (upstream "bump the resource version, since we are the one
+    /// who modified it"). A lost CAS race or a failed precondition is a
+    /// `409` the caller re-evaluates exactly like a conflicting delete.
+    async fn add_condition_and_delete_pod(
+        &self,
+        ns: &str,
+        name: &str,
+        opts: &DeleteOptions,
+        wo: &WriteOpts<'_>,
+    ) -> ApiResult<crate::pipeline::DeleteOutcome<Pod>> {
+        let mut bumped = None;
+        if !wo.dry_run {
+            let (entry, mut pod) = self.fetch_obj::<Pod>(ns, name).await?;
+            check_preconditions(&pod, opts)?;
+            if add_eviction_disruption_target(&mut pod, self.now()) {
+                let key = registry::PODS.key(ns, name);
+                let value = encode_stored(&mut pod)?;
+                let Some(rev) = self
+                    .write::<Pod>(
+                        name,
+                        &key,
+                        ExpectRev::Exact(entry.mod_rev),
+                        crate::pipeline::put_value::<Pod>(value),
+                    )
+                    .await?
+                else {
+                    return Err(ApiError::conflict_modified(qr::<Pod>(), name));
+                };
+                let pinned = opts
+                    .preconditions
+                    .as_ref()
+                    .and_then(|p| p.resource_version.as_deref())
+                    .is_some_and(|rv| !rv.is_empty());
+                if pinned {
+                    let mut o = opts.clone();
+                    pin_resource_version(&mut o, &rv_string(rev));
+                    bumped = Some(o);
+                }
+            }
+        }
+        let opts = bumped.as_ref().unwrap_or(opts);
+        Box::pin(self.delete_with::<Pod>(ns, name, opts, wo, false)).await
     }
 
     /// The single PodDisruptionBudget selecting `pod` (`500` for several).
@@ -737,5 +981,79 @@ impl<S: KvStore> ApiPipeline<S> {
             )
             .await?
             .is_some())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rk_api_meta::Time;
+
+    fn leased(status: &str, at: i64) -> Pod {
+        let mut p = Pod::default();
+        p.status.conditions.push(PodCondition {
+            type_: DRA_CLAIM_CLEANUP_CONDITION.to_owned(),
+            status: status.to_owned(),
+            last_transition_time: Time::from_unix_seconds(at),
+            ..PodCondition::default()
+        });
+        p
+    }
+
+    /// `podutil.UpdatePodCondition` semantics of the eviction's
+    /// `DisruptionTarget`: added once, idempotent (no write, transition time
+    /// kept, even after a generation bump), and a `False` condition flipped
+    /// with a fresh transition time and its `observedGeneration` kept.
+    #[test]
+    fn eviction_disruption_target_follows_update_pod_condition() {
+        let (t0, t1) = (Time::from_unix_seconds(100), Time::from_unix_seconds(200));
+        let mut p = Pod::default();
+        p.metadata.generation = 3;
+        assert!(add_eviction_disruption_target(&mut p, t0));
+        let c = p.status.conditions.first().cloned().unwrap_or_default();
+        assert_eq!(
+            (c.type_.as_str(), c.status.as_str(), c.reason.as_str()),
+            ("DisruptionTarget", "True", EVICTION_BY_EVICTION_API)
+        );
+        assert_eq!(c.message, "Eviction API: evicting");
+        // No `observedGeneration` is stamped (upstream's appender sets none).
+        assert_eq!((c.last_transition_time, c.observed_generation), (t0, 0));
+        assert!(!add_eviction_disruption_target(&mut p, t1));
+        assert_eq!(p.status.conditions, vec![c.clone()]);
+        // A graceful delete bumping the generation changes nothing either.
+        p.metadata.generation = 4;
+        assert!(!add_eviction_disruption_target(&mut p, t1));
+        assert_eq!(p.status.conditions, vec![c]);
+
+        let mut p = Pod::default();
+        p.status.conditions.push(PodCondition {
+            type_: "DisruptionTarget".to_owned(),
+            status: "False".to_owned(),
+            last_transition_time: t0,
+            observed_generation: 2,
+            ..PodCondition::default()
+        });
+        p.metadata.generation = 5;
+        assert!(add_eviction_disruption_target(&mut p, t1));
+        assert_eq!(p.status.conditions.len(), 1);
+        let c = p.status.conditions.first().cloned().unwrap_or_default();
+        assert_eq!((c.status.as_str(), c.last_transition_time), ("True", t1));
+        // `preserveOldObservedGeneration`: the replaced condition's value.
+        assert_eq!(c.observed_generation, 2);
+    }
+
+    /// The DRA claim cleanup lease blocks `pods/binding` only while it is
+    /// `True` and unexpired; a released, expired or timestamp-less lease
+    /// never blocks.
+    #[test]
+    fn dra_cleanup_lease_is_active_only_while_true_and_unexpired() {
+        let t0 = 1_000_000;
+        let now = Time::from_unix_seconds(t0 + 5);
+        assert!(dra_cleanup_lease_active(&leased("True", t0), now));
+        assert!(!dra_cleanup_lease_active(&leased("False", t0), now));
+        let expired = Time::from_unix_seconds(t0 + DRA_CLAIM_CLEANUP_LEASE_SECS);
+        assert!(!dra_cleanup_lease_active(&leased("True", t0), expired));
+        assert!(!dra_cleanup_lease_active(&leased("True", 0), now));
+        assert!(!dra_cleanup_lease_active(&Pod::default(), now));
     }
 }

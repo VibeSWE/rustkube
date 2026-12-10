@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use rk_api_core::{Container, LimitRange, LimitRangeItem, PersistentVolumeClaim, Pod};
 use rk_api_meta::{GroupResource, Quantity};
 
+use crate::chain::{AdmissionPhase, StateNeeds};
 use crate::error::AdmissionError;
 use crate::lookup::ClusterStateLookup;
 use crate::object::{AdmissionAttributes, AdmissionObject, AdmissionOperation};
@@ -69,6 +70,22 @@ fn supports_pvc_op(attrs: &AdmissionAttributes) -> bool {
         )
 }
 
+/// The [`StateNeeds`] of `LimitRanger` in `phase`: the namespace's
+/// `LimitRange`s for exactly the requests [`mutate`] (Pod `Create`,
+/// `pods/resize` `Update`) and [`validate`] (those plus PVC `Create` /
+/// `Update`) act on.
+#[must_use]
+pub fn state_needs(phase: AdmissionPhase, attrs: &AdmissionAttributes) -> StateNeeds {
+    let limit_ranges = match phase {
+        AdmissionPhase::Mutate => supports_pod_op(attrs),
+        AdmissionPhase::Validate => supports_pod_op(attrs) || supports_pvc_op(attrs),
+    };
+    StateNeeds {
+        limit_ranges,
+        ..StateNeeds::NONE
+    }
+}
+
 /// Mutating phase of `LimitRanger`: applies `Container` defaults from all
 /// `LimitRange` objects in the pod's namespace and emits the
 /// `kubernetes.io/limit-ranger` annotation when defaults are applied.
@@ -82,12 +99,12 @@ pub fn mutate(
         return;
     }
 
-    let namespace = attrs.effective_namespace(obj).to_owned();
     let Some(pod) = obj.as_pod_mut() else {
         return;
     };
 
-    let limit_ranges = state.get_limit_ranges(&namespace);
+    // The namespace borrow of `pod.metadata` ends with the (owned) lookup.
+    let limit_ranges = state.get_limit_ranges(attrs.effective_namespace_in(&pod.metadata));
     if limit_ranges.is_empty() {
         return;
     }
@@ -106,6 +123,104 @@ pub fn mutate(
     }
 }
 
+/// Upstream `SetDefaults_LimitRangeItem` (`pkg/apis/core/v1/defaults.go`):
+/// for a `Container` item, `default` falls back to `max`, then
+/// `defaultRequest` to `default`, then to `min` (per resource, never
+/// overriding a stated value). Idempotent.
+pub fn set_defaults_limit_range_item(item: &mut LimitRangeItem) {
+    if item.type_ != LIMIT_TYPE_CONTAINER {
+        return;
+    }
+    let mut default = item.default.take().unwrap_or_default();
+    let mut default_request = item.default_request.take().unwrap_or_default();
+    for (k, v) in item.max.iter().flatten() {
+        default.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    for (k, v) in &default {
+        default_request
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+    for (k, v) in item.min.iter().flatten() {
+        default_request
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+    // Go's empty (`omitempty`) maps serialize like absent ones.
+    item.default = (!default.is_empty()).then_some(default);
+    item.default_request = (!default_request.is_empty()).then_some(default_request);
+}
+
+/// Upstream `SetObjectDefaults_LimitRange`: [`set_defaults_limit_range_item`]
+/// plus the milli round-up of every resource list of every item.
+pub fn apply_defaults_limit_range(lr: &mut LimitRange) {
+    for item in lr.spec.limits.iter_mut().flatten() {
+        set_defaults_limit_range_item(item);
+        for list in [
+            item.max.as_mut(),
+            item.min.as_mut(),
+            item.default.as_mut(),
+            item.default_request.as_mut(),
+            item.max_limit_request_ratio.as_mut(),
+        ] {
+            rk_api_core::defaults::apply_defaults_resource_list(list);
+        }
+    }
+}
+
+fn has_key(list: Option<&BTreeMap<String, Quantity>>, key: &str) -> bool {
+    list.is_some_and(|m| m.contains_key(key))
+}
+
+/// Merges the `Container` defaults of `lr` into `default_limits` /
+/// `default_requests` (later items override earlier ones per resource).
+///
+/// A `LimitRange` stored before scheme defaulting (or evaluated directly)
+/// still derives `default` / `defaultRequest` from `max` / `min` exactly
+/// like the API server would have: per item, the pairs
+/// [`set_defaults_limit_range_item`] yields on a defaulted copy, read in
+/// place instead of cloning the item's five resource lists:
+/// * `default` = stated `default`, then `max` for the other resources;
+/// * `defaultRequest` = stated `defaultRequest`, then that effective
+///   `default`, then `min` for the resources none of them name.
+fn collect_container_defaults(
+    lr: &LimitRange,
+    default_limits: &mut BTreeMap<String, Quantity>,
+    default_requests: &mut BTreeMap<String, Quantity>,
+) {
+    for item in lr.spec.limits.iter().flatten() {
+        if item.type_ != LIMIT_TYPE_CONTAINER {
+            continue;
+        }
+        let default = item.default.as_ref();
+        let max = item.max.as_ref();
+        let request = item.default_request.as_ref();
+        let effective_default = move || {
+            default.into_iter().flatten().chain(
+                max.into_iter()
+                    .flatten()
+                    .filter(move |&(k, _)| !has_key(default, k)),
+            )
+        };
+        let from_min = item
+            .min
+            .iter()
+            .flatten()
+            .filter(|&(k, _)| !has_key(request, k) && !has_key(default, k) && !has_key(max, k));
+        for (k, v) in request
+            .into_iter()
+            .flatten()
+            .chain(effective_default().filter(|&(k, _)| !has_key(request, k)))
+            .chain(from_min)
+        {
+            default_requests.insert(k.clone(), v.clone());
+        }
+        for (k, v) in effective_default() {
+            default_limits.insert(k.clone(), v.clone());
+        }
+    }
+}
+
 fn apply_limit_range_defaults_to_pod(
     pod: &mut Pod,
     lr: &LimitRange,
@@ -113,21 +228,7 @@ fn apply_limit_range_defaults_to_pod(
 ) {
     let mut default_limits: BTreeMap<String, Quantity> = BTreeMap::new();
     let mut default_requests: BTreeMap<String, Quantity> = BTreeMap::new();
-
-    for item in lr.spec.limits.iter().flatten() {
-        if item.type_ == LIMIT_TYPE_CONTAINER {
-            if let Some(reqs) = item.default_request.as_ref() {
-                for (k, v) in reqs {
-                    default_requests.insert(k.clone(), v.clone());
-                }
-            }
-            if let Some(lims) = item.default.as_ref() {
-                for (k, v) in lims {
-                    default_limits.insert(k.clone(), v.clone());
-                }
-            }
-        }
-    }
+    collect_container_defaults(lr, &mut default_limits, &mut default_requests);
 
     if default_limits.is_empty() && default_requests.is_empty() {
         return;
@@ -270,7 +371,7 @@ pub fn validate(
         }
 
         if !violations.is_empty() {
-            let msg = violations.join("; ");
+            let msg = aggregate(&violations);
             return Err(AdmissionError::forbidden(
                 PLUGIN_NAME,
                 GroupResource::new("", "pods"),
@@ -302,7 +403,7 @@ pub fn validate(
         }
 
         if !violations.is_empty() {
-            let msg = violations.join("; ");
+            let msg = aggregate(&violations);
             return Err(AdmissionError::forbidden(
                 PLUGIN_NAME,
                 GroupResource::new("", "persistentvolumeclaims"),
@@ -325,7 +426,7 @@ fn validate_pvc_against_item(
         for (res, min_qty) in mins {
             match requests.and_then(|m| m.get(res)) {
                 None => violations.push(format!(
-                    "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}, but no request is specified"
+                    "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}.  No request is specified"
                 )),
                 Some(req) if req < min_qty => violations.push(format!(
                     "minimum {res} usage per {LIMIT_TYPE_PVC} is {min_qty}, but request is {req}"
@@ -339,7 +440,7 @@ fn validate_pvc_against_item(
         for (res, max_qty) in maxes {
             match requests.and_then(|m| m.get(res)) {
                 None => violations.push(format!(
-                    "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}, but no request is specified"
+                    "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}.  No request is specified"
                 )),
                 Some(req) if req > max_qty => violations.push(format!(
                     "maximum {res} usage per {LIMIT_TYPE_PVC} is {max_qty}, but request is {req}"
@@ -385,6 +486,21 @@ fn validate_pod_against_item(
     Ok(())
 }
 
+/// `utilerrors.NewAggregate(errs).Error()`: one distinct message as is,
+/// several deduplicated as `[a, b]`.
+fn aggregate(violations: &[String]) -> String {
+    let mut seen: Vec<&str> = Vec::with_capacity(violations.len());
+    for v in violations {
+        if !seen.contains(&v.as_str()) {
+            seen.push(v);
+        }
+    }
+    match seen.as_slice() {
+        [one] => (*one).to_owned(),
+        many => format!("[{}]", many.join(", ")),
+    }
+}
+
 fn verify_constraints(
     scope: &str,
     requests: Option<&BTreeMap<String, Quantity>>,
@@ -392,45 +508,45 @@ fn verify_constraints(
     item: &LimitRangeItem,
     violations: &mut Vec<String>,
 ) {
+    // Upstream `minConstraint` / `maxConstraint` report at most one error
+    // per resource: the first failing check, in this order.
     if let Some(mins) = item.min.as_ref() {
         for (res, min_qty) in mins {
-            match requests.and_then(|m| m.get(res)) {
-                None => violations.push(format!(
-                    "minimum {res} usage per {scope} is {min_qty}, but no request is specified"
+            let req = requests.and_then(|m| m.get(res));
+            let lim = limits.and_then(|m| m.get(res));
+            let msg = match (req, lim) {
+                (None, _) => Some(format!(
+                    "minimum {res} usage per {scope} is {min_qty}.  No request is specified"
                 )),
-                Some(req) if req < min_qty => violations.push(format!(
+                (Some(req), _) if req < min_qty => Some(format!(
                     "minimum {res} usage per {scope} is {min_qty}, but request is {req}"
                 )),
-                Some(_) => {}
-            }
-            if let Some(lim) = limits.and_then(|m| m.get(res)) {
-                if lim < min_qty {
-                    violations.push(format!(
-                        "minimum {res} usage per {scope} is {min_qty}, but limit is {lim}"
-                    ));
-                }
-            }
+                (_, Some(lim)) if lim < min_qty => Some(format!(
+                    "minimum {res} usage per {scope} is {min_qty}, but limit is {lim}"
+                )),
+                _ => None,
+            };
+            violations.extend(msg);
         }
     }
 
     if let Some(maxes) = item.max.as_ref() {
         for (res, max_qty) in maxes {
-            match limits.and_then(|m| m.get(res)) {
-                None => violations.push(format!(
-                    "maximum {res} usage per {scope} is {max_qty}, but no limit is specified"
+            let req = requests.and_then(|m| m.get(res));
+            let lim = limits.and_then(|m| m.get(res));
+            let msg = match (lim, req) {
+                (None, _) => Some(format!(
+                    "maximum {res} usage per {scope} is {max_qty}.  No limit is specified"
                 )),
-                Some(lim) if lim > max_qty => violations.push(format!(
+                (Some(lim), _) if lim > max_qty => Some(format!(
                     "maximum {res} usage per {scope} is {max_qty}, but limit is {lim}"
                 )),
-                Some(_) => {}
-            }
-            if let Some(req) = requests.and_then(|m| m.get(res)) {
-                if req > max_qty {
-                    violations.push(format!(
-                        "maximum {res} usage per {scope} is {max_qty}, but request is {req}"
-                    ));
-                }
-            }
+                (_, Some(req)) if req > max_qty => Some(format!(
+                    "maximum {res} usage per {scope} is {max_qty}, but request is {req}"
+                )),
+                _ => None,
+            };
+            violations.extend(msg);
         }
     }
 
@@ -450,40 +566,38 @@ fn verify_ratio(
     violations: &mut Vec<String>,
 ) {
     let zero = Quantity::default();
-    let Some(req) = requests.and_then(|m| m.get(res)) else {
+    let Some(req) = requests.and_then(|m| m.get(res)).filter(|q| *q > &zero) else {
         violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but no request is specified"
+            "{res} max limit to request ratio per {scope} is {max_ratio}, but no request is specified or request is 0"
         ));
         return;
     };
-    if req <= &zero {
+    let Some(lim) = limits.and_then(|m| m.get(res)).filter(|q| *q > &zero) else {
         violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but request is {req}"
-        ));
-        return;
-    }
-
-    let Some(lim) = limits.and_then(|m| m.get(res)) else {
-        violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but no limit is specified"
+            "{res} max limit to request ratio per {scope} is {max_ratio}, but no limit is specified or limit is 0"
         ));
         return;
     };
-    if lim <= &zero {
-        violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but limit is {lim}"
-        ));
-        return;
-    }
 
     match ratio_exceeds(req, lim, max_ratio) {
         Ok(true) => violations.push(format!(
-            "{res} max limit to request ratio per {scope} is {max_ratio}, but provided limit {lim} / request {req} exceeds maximum"
+            "{res} max limit to request ratio per {scope} is {max_ratio}, but provided ratio is {:.6}",
+            display_ratio(lim, req)
         )),
         Ok(false) => {}
         Err(reason) => violations.push(format!(
             "{res} max limit to request ratio per {scope} is {max_ratio}, but ratio could not be verified: {reason}"
         )),
+    }
+}
+
+/// `limit / request` as upstream prints it (`%f`); display only, the
+/// verdict is [`ratio_exceeds`]'s exact comparison.
+#[allow(clippy::cast_precision_loss)]
+fn display_ratio(lim: &Quantity, req: &Quantity) -> f64 {
+    match (lim.as_nanos_i128(), req.as_nanos_i128()) {
+        (Some(l), Some(r)) if r != 0 => l as f64 / r as f64,
+        _ => f64::INFINITY,
     }
 }
 
@@ -676,10 +790,16 @@ fn accumulate_max(
 mod tests {
     use std::collections::BTreeMap;
 
-    use rk_api_core::{Container, Pod, PodSpec, ResourceRequirements};
+    use rk_api_core::{
+        Container, LimitRange, LimitRangeItem, LimitRangeSpec, Pod, PodSpec, ResourceRequirements,
+    };
     use rk_api_meta::Quantity;
 
-    use super::{compute_pod_resource_totals, is_supported_pod_level_resource, mul_u128_wide};
+    use super::{
+        LIMIT_TYPE_CONTAINER, LIMIT_TYPE_POD, collect_container_defaults,
+        compute_pod_resource_totals, is_supported_pod_level_resource, mul_u128_wide,
+        set_defaults_limit_range_item,
+    };
 
     fn qty(s: &str) -> Quantity {
         s.parse::<Quantity>().expect("valid quantity")
@@ -690,6 +810,101 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), qty(v)))
             .collect()
+    }
+
+    type Defaults = (BTreeMap<String, Quantity>, BTreeMap<String, Quantity>);
+
+    /// The pre-round-2 derivation (clone each `Container` item, run
+    /// `set_defaults_limit_range_item`, copy its `default` /
+    /// `defaultRequest`), kept as the reference.
+    fn reference_container_defaults(lr: &LimitRange) -> Defaults {
+        let mut default_limits = BTreeMap::new();
+        let mut default_requests = BTreeMap::new();
+        for stored in lr.spec.limits.iter().flatten() {
+            if stored.type_ == LIMIT_TYPE_CONTAINER {
+                let mut item = stored.clone();
+                set_defaults_limit_range_item(&mut item);
+                if let Some(reqs) = item.default_request.as_ref() {
+                    for (k, v) in reqs {
+                        default_requests.insert(k.clone(), v.clone());
+                    }
+                }
+                if let Some(lims) = item.default.as_ref() {
+                    for (k, v) in lims {
+                        default_limits.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        (default_limits, default_requests)
+    }
+
+    #[test]
+    fn container_defaults_match_cloning_reference() {
+        const EMPTY: &[&str] = &[];
+        const CPU: &[&str] = &["cpu"];
+        const MEMORY: &[&str] = &["memory"];
+        const BOTH: &[&str] = &["cpu", "memory"];
+        let shapes: [Option<&[&str]>; 5] = [None, Some(EMPTY), Some(CPU), Some(MEMORY), Some(BOTH)];
+        // Values unique per list, so any wrong fallback source shows.
+        let list = |shape: Option<&[&str]>, cpu: &str, memory: &str| {
+            shape.map(|keys| {
+                keys.iter()
+                    .map(|&k| (k.to_owned(), qty(if k == "cpu" { cpu } else { memory })))
+                    .collect::<BTreeMap<String, Quantity>>()
+            })
+        };
+        let mut items = Vec::new();
+        for max in shapes {
+            for min in shapes {
+                for default in shapes {
+                    for request in shapes {
+                        items.push(LimitRangeItem {
+                            type_: LIMIT_TYPE_CONTAINER.to_owned(),
+                            max: list(max, "4", "4Gi"),
+                            min: list(min, "1", "1Gi"),
+                            default: list(default, "3", "3Gi"),
+                            default_request: list(request, "2", "2Gi"),
+                            max_limit_request_ratio: None,
+                        });
+                    }
+                }
+            }
+        }
+        assert_eq!(items.len(), 625);
+        let lr_of = |limits: Vec<LimitRangeItem>| LimitRange {
+            spec: LimitRangeSpec {
+                limits: Some(limits),
+            },
+            ..LimitRange::default()
+        };
+        let check = |lr: &LimitRange| {
+            let mut limits = BTreeMap::new();
+            let mut requests = BTreeMap::new();
+            collect_container_defaults(lr, &mut limits, &mut requests);
+            assert_eq!(
+                (limits, requests),
+                reference_container_defaults(lr),
+                "{lr:?}"
+            );
+        };
+        for item in &items {
+            check(&lr_of(vec![item.clone()]));
+        }
+        // Later items override earlier ones; non-`Container` items never count.
+        for chunk in items.chunks(3) {
+            let mut limits = chunk.to_vec();
+            limits.push(LimitRangeItem {
+                type_: LIMIT_TYPE_POD.to_owned(),
+                max: list(Some(CPU), "9", "9Gi"),
+                default: list(Some(MEMORY), "8", "8Gi"),
+                ..LimitRangeItem::default()
+            });
+            check(&lr_of(limits));
+        }
+        check(&lr_of(items.iter().rev().cloned().collect()));
+        check(&lr_of(Vec::new()));
+        check(&LimitRange::default());
     }
 
     #[test]

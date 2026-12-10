@@ -425,6 +425,14 @@ proptest! {
     #[test]
     fn model_matches_upstream_dirty_processing_invariants(ops in op_strategy()) {
         let q = WorkQueue::<u8>::with_config(QueueConfig::new()).expect("queue");
+        // Same ops on heap-allocated `String` keys with metrics enabled, so the
+        // owned-key moves (dirty -> processing -> ready deque) and the
+        // `queued_at`/`started_at` paths are checked against the same model.
+        let registry = Arc::new(WorkqueueMetrics::new());
+        let sink = QueueMetricsSink::with_registry(Arc::clone(&registry), "model");
+        let qs = WorkQueue::<String>::with_config(QueueConfig::new().with_metrics(sink))
+            .expect("string queue");
+        let mut held_strings: HashMap<u8, rk_workqueue::QueueGuard<String>> = HashMap::new();
         let mut model_queue: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
         let mut model_dirty: HashSet<u8> = HashSet::new();
         let mut model_processing: HashSet<u8> = HashSet::new();
@@ -434,6 +442,7 @@ proptest! {
             match op {
                 Op::Add(k) => {
                     q.add(k);
+                    qs.add(k.to_string());
                     if !model_dirty.contains(&k) {
                         model_dirty.insert(k);
                         if !model_processing.contains(&k) {
@@ -443,7 +452,15 @@ proptest! {
                 }
                 Op::TryGet => {
                     let got = q.try_get();
+                    let got_string = qs.try_get();
                     let expected = model_queue.pop_front();
+                    prop_assert_eq!(
+                        got_string.as_ref().map(|g| g.key().clone()),
+                        expected.as_ref().map(ToString::to_string)
+                    );
+                    if let (Some(g), Some(exp)) = (got_string, expected) {
+                        held_strings.insert(exp, g);
+                    }
                     match (got, expected) {
                         (Some(guard), Some(exp)) => {
                             prop_assert_eq!(*guard, exp);
@@ -456,6 +473,9 @@ proptest! {
                     }
                 }
                 Op::Done(k) => {
+                    if let Some(guard) = held_strings.remove(&k) {
+                        guard.done();
+                    }
                     if let Some(guard) = held_guards.remove(&k) {
                         guard.done();
                         prop_assert!(model_processing.remove(&k));
@@ -468,11 +488,17 @@ proptest! {
 
             prop_assert_eq!(q.len(), model_queue.len());
             prop_assert_eq!(q.processing_len(), model_processing.len());
+            prop_assert_eq!(qs.len(), model_queue.len());
+            prop_assert_eq!(qs.processing_len(), model_processing.len());
+            prop_assert_eq!(qs.stats(), q.stats());
         }
 
         // Dropping remaining guards releases all processing keys cleanly.
         held_guards.clear();
+        held_strings.clear();
         prop_assert_eq!(q.processing_len(), 0);
+        prop_assert_eq!(qs.processing_len(), 0);
+        prop_assert_eq!(qs.stats(), q.stats());
     }
 }
 
@@ -1119,4 +1145,288 @@ fn capacity_waiter_on_runtime_b_restarts_driver_immediately_when_runtime_a_drops
 
     thread_b.join().expect("Runtime B thread completed cleanly");
     q.shut_down_and_discard();
+}
+
+/// Reference copy of `compute_exponential_delay` + `duration_from_nanos_sat`
+/// as they were when the per-item limiters still cloned the key on every
+/// `when` (`entry(item.clone()).or_insert(0)`).
+fn ref_exponential_delay(base_delay: Duration, max_delay: Duration, exp: u32) -> Duration {
+    if base_delay.is_zero() || max_delay.is_zero() {
+        return Duration::ZERO;
+    }
+    let base_nanos = base_delay.as_nanos();
+    let max_nanos = max_delay.as_nanos();
+    if exp >= 64 {
+        return max_delay;
+    }
+    let factor = 1u128 << exp;
+    let scaled = base_nanos.saturating_mul(factor).min(max_nanos);
+    let secs = scaled / 1_000_000_000;
+    let sub_nanos = u32::try_from(scaled % 1_000_000_000).unwrap_or(0);
+    match u64::try_from(secs) {
+        Ok(s) => Duration::new(s, sub_nanos),
+        Err(_) => Duration::MAX,
+    }
+}
+
+/// Old `ItemExponentialFailureRateLimiter` failure bookkeeping, verbatim.
+struct RefExponential {
+    base_delay: Duration,
+    max_delay: Duration,
+    failures: HashMap<String, u32>,
+}
+
+impl RefExponential {
+    fn when(&mut self, item: &str) -> Duration {
+        let exp = {
+            let entry = self.failures.entry(item.to_owned()).or_insert(0);
+            let current = *entry;
+            *entry = current.saturating_add(1);
+            current
+        };
+        ref_exponential_delay(self.base_delay, self.max_delay, exp)
+    }
+
+    fn num_requeues(&self, item: &str) -> usize {
+        usize::try_from(self.failures.get(item).copied().unwrap_or(0)).unwrap_or(usize::MAX)
+    }
+}
+
+/// Old `ItemFastSlowRateLimiter` failure bookkeeping, verbatim.
+struct RefFastSlow {
+    fast_delay: Duration,
+    slow_delay: Duration,
+    max_fast_attempts: u32,
+    failures: HashMap<String, u32>,
+}
+
+impl RefFastSlow {
+    fn when(&mut self, item: &str) -> Duration {
+        let count = {
+            let entry = self.failures.entry(item.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+            *entry
+        };
+        if count <= self.max_fast_attempts {
+            self.fast_delay
+        } else {
+            self.slow_delay
+        }
+    }
+
+    fn num_requeues(&self, item: &str) -> usize {
+        usize::try_from(self.failures.get(item).copied().unwrap_or(0)).unwrap_or(usize::MAX)
+    }
+}
+
+#[derive(Clone, Debug)]
+enum LimiterOp {
+    When(u8),
+    Forget(u8),
+    NumRequeues(u8),
+}
+
+fn limiter_op_strategy() -> impl Strategy<Value = Vec<LimiterOp>> {
+    prop::collection::vec(
+        prop_oneof![
+            6 => (0u8..4).prop_map(LimiterOp::When),
+            1 => (0u8..4).prop_map(LimiterOp::Forget),
+            2 => (0u8..4).prop_map(LimiterOp::NumRequeues),
+        ],
+        1..300,
+    )
+}
+
+proptest! {
+    /// `when` / `forget` / `num_requeues` on `Exponential`, `FastSlow` and
+    /// `MaxOf(Exponential, WithMaxWait(FastSlow))` return exactly the
+    /// durations and counts of the pre-change reference implementation.
+    #[test]
+    fn per_item_limiters_match_reference_implementation(
+        ops in limiter_op_strategy(),
+        base_ns in 0u64..20_000_000,
+        extra_ns in 0u64..2_000_000_000_000,
+        fast_ns in 0u64..10_000_000,
+        slow_ns in 0u64..10_000_000_000,
+        max_fast_attempts in 0u32..6,
+        cap_ns in 0u64..5_000_000_000,
+    ) {
+        let base_delay = Duration::from_nanos(base_ns);
+        let max_delay = Duration::from_nanos(base_ns.saturating_add(extra_ns));
+        let fast_delay = Duration::from_nanos(fast_ns);
+        let slow_delay = Duration::from_nanos(slow_ns);
+        let cap = Duration::from_nanos(cap_ns);
+
+        let exp = RateLimiter::<String>::exponential(base_delay, max_delay).expect("exp");
+        let fast_slow = RateLimiter::<String>::fast_slow(fast_delay, slow_delay, max_fast_attempts);
+        let combo = RateLimiter::<String>::max_of(vec![
+            RateLimiter::exponential(base_delay, max_delay).expect("combo exp"),
+            RateLimiter::fast_slow(fast_delay, slow_delay, max_fast_attempts).with_max_wait(cap),
+        ]);
+
+        let new_exp = || RefExponential { base_delay, max_delay, failures: HashMap::new() };
+        let new_fast_slow = || RefFastSlow {
+            fast_delay,
+            slow_delay,
+            max_fast_attempts,
+            failures: HashMap::new(),
+        };
+        let mut ref_exp = new_exp();
+        let mut ref_fast_slow = new_fast_slow();
+        let mut ref_combo_exp = new_exp();
+        let mut ref_combo_fast_slow = new_fast_slow();
+
+        for op in ops {
+            match op {
+                LimiterOp::When(k) => {
+                    let key = format!("default/obj-{k}");
+                    prop_assert_eq!(exp.when(&key), ref_exp.when(&key));
+                    prop_assert_eq!(fast_slow.when(&key), ref_fast_slow.when(&key));
+                    let want = ref_combo_exp
+                        .when(&key)
+                        .max(ref_combo_fast_slow.when(&key).min(cap));
+                    prop_assert_eq!(combo.when(&key), want);
+                }
+                LimiterOp::Forget(k) => {
+                    let key = format!("default/obj-{k}");
+                    exp.forget(&key);
+                    fast_slow.forget(&key);
+                    combo.forget(&key);
+                    ref_exp.failures.remove(&key);
+                    ref_fast_slow.failures.remove(&key);
+                    ref_combo_exp.failures.remove(&key);
+                    ref_combo_fast_slow.failures.remove(&key);
+                }
+                LimiterOp::NumRequeues(k) => {
+                    let key = format!("default/obj-{k}");
+                    prop_assert_eq!(exp.num_requeues(&key), ref_exp.num_requeues(&key));
+                    prop_assert_eq!(
+                        fast_slow.num_requeues(&key),
+                        ref_fast_slow.num_requeues(&key)
+                    );
+                    let want = ref_combo_exp
+                        .num_requeues(&key)
+                        .max(ref_combo_fast_slow.num_requeues(&key));
+                    prop_assert_eq!(combo.num_requeues(&key), want);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum FullHeapOp {
+    AddRateLimited(u8),
+    Forget(u8),
+    NumRequeues(u8),
+    Pop,
+}
+
+fn full_heap_op_strategy() -> impl Strategy<Value = Vec<FullHeapOp>> {
+    prop::collection::vec(
+        prop_oneof![
+            6 => (0u8..4).prop_map(FullHeapOp::AddRateLimited),
+            1 => (0u8..4).prop_map(FullHeapOp::Forget),
+            2 => (0u8..4).prop_map(FullHeapOp::NumRequeues),
+            3 => Just(FullHeapOp::Pop),
+        ],
+        1..200,
+    )
+}
+
+proptest! {
+    /// Zero-delay bypass of a full delay heap (`try_when_zero` /
+    /// `commit_any_with_undo` -> `record_one_with_prev` and
+    /// `ItemFastSlowRateLimiter::try_when_zero`) matches the pre-change
+    /// semantics: admit iff every child's next delay is zero, then bump every
+    /// per-item child's count by one; otherwise reject with
+    /// `CapacityExceeded` and leave every count untouched.
+    #[test]
+    fn full_heap_zero_delay_bypass_matches_reference_counts(
+        ops in full_heap_op_strategy(),
+        exp_zero in any::<bool>(),
+        fast_zero in any::<bool>(),
+        slow_zero in any::<bool>(),
+        max_fast_attempts in 0u32..4,
+    ) {
+        let (exp_base, exp_max) = if exp_zero {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            (Duration::from_millis(1), Duration::from_secs(1))
+        };
+        let fast = if fast_zero { Duration::ZERO } else { Duration::from_millis(3) };
+        let slow = if slow_zero { Duration::ZERO } else { Duration::from_secs(7) };
+        let limiter = RateLimiter::<String>::max_of(vec![
+            RateLimiter::exponential(exp_base, exp_max).expect("exp"),
+            RateLimiter::fast_slow(fast, slow, max_fast_attempts),
+            RateLimiter::fast_slow(Duration::from_secs(1), Duration::from_secs(2), 1)
+                .with_max_wait(Duration::ZERO),
+        ]);
+        let clock = ManualClock::paused();
+        let cfg = DelayingQueueConfig::new()
+            .with_clock(QueueClock::Manual(Arc::clone(&clock)))
+            .with_max_delayed(1);
+        let rlq = RateLimitingQueue::with_config(limiter, cfg).expect("rlq");
+        rlq.try_add_after("filler".to_owned(), Duration::from_secs(3_600))
+            .expect("filler");
+
+        // Pre-change reference: one failure count per key (all three per-item
+        // children move in lockstep), plus the ready deque and counters.
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut ready: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut retries = 1u64;
+        let mut dropped = 0u64;
+
+        for op in ops {
+            match op {
+                FullHeapOp::AddRateLimited(k) => {
+                    let key = format!("default/obj-{k}");
+                    let c = counts.get(&key).copied().unwrap_or(0);
+                    let next = c.saturating_add(1);
+                    let fast_slow_zero =
+                        if next <= max_fast_attempts { fast_zero } else { slow_zero };
+                    let admit = exp_zero && fast_slow_zero;
+                    let res = rlq.try_add_rate_limited(key.clone());
+                    if admit {
+                        prop_assert!(res.is_ok(), "{res:?}");
+                        counts.insert(key.clone(), next);
+                        retries += 1;
+                        if !ready.contains(&key) {
+                            ready.push_back(key);
+                        }
+                    } else {
+                        let err = res.expect_err("rejected");
+                        prop_assert_eq!(err.kind(), WorkqueueErrorKind::CapacityExceeded);
+                        dropped += 1;
+                    }
+                }
+                FullHeapOp::Forget(k) => {
+                    let key = format!("default/obj-{k}");
+                    rlq.forget(&key);
+                    counts.remove(&key);
+                }
+                FullHeapOp::NumRequeues(k) => {
+                    let key = format!("default/obj-{k}");
+                    let want = usize::try_from(counts.get(&key).copied().unwrap_or(0))
+                        .unwrap_or(usize::MAX);
+                    prop_assert_eq!(rlq.num_requeues(&key), want);
+                }
+                FullHeapOp::Pop => {
+                    let got = rlq.try_get().map(|g| g.key().clone());
+                    prop_assert_eq!(got, ready.pop_front());
+                }
+            }
+            let stats = rlq.stats();
+            prop_assert_eq!(stats.retries, retries);
+            prop_assert_eq!(stats.dropped_delayed, dropped);
+            prop_assert_eq!(stats.delayed, 1);
+            prop_assert_eq!(rlq.len(), ready.len());
+        }
+        for (key, &c) in &counts {
+            prop_assert_eq!(
+                rlq.num_requeues(key),
+                usize::try_from(c).unwrap_or(usize::MAX)
+            );
+        }
+    }
 }

@@ -22,10 +22,13 @@
 //!   `tokio::sync::watch` channels, cleanly waking all waiters, re-electing a new leader
 //!   on cancellation, and verifying single-manifest target platform compliance.
 //! * **Content-Addressed Store ([`ImageStore`]):** `0o700` store directories, atomic
-//!   `tmp/` (`getrandom` nonces) + tree `fsync` + `rename` commits under `blobs/sha256/`,
+//!   `tmp/` (`getrandom` nonces) + `fsync` + `rename` commits under `blobs/sha256/`,
 //!   generation-coupled `layers/sha256/<hex>/{rootfs,meta.json}` bundles, and platform-keyed
-//!   `manifests/` records with RAII cleanup guards.
-//! * **Security-Hardened Layer Unpacker ([`unpack_layer_file`]):** Pure-Rust `#![forbid(unsafe_code)]`
+//!   `manifests/` records with RAII cleanup guards. Layer trees are made durable per the
+//!   store-classified [`LayerDurability`]: one `syncfs(2)` per layer on an fd pinned before
+//!   unpack (`SyncFs`: ext4/XFS/btrfs/tmpfs on Linux `>= 5.8`), else per-file `sync_data` +
+//!   per-directory `fsync` (`PerFile`: overlayfs, NFS, FUSE, unknown, older kernels).
+//! * **Security-Hardened Layer Unpacker ([`unpack_layer_file`], [`unpack_layer_file_staged`]):** Pure-Rust `#![forbid(unsafe_code)]`
 //!   streaming `.tar` / `.tar+gzip` / multi-frame `.tar+zstd` unpacker verifying uncompressed
 //!   `diff_id` SHA-256, rejecting `..`, leading `/`, NUL, symlink escapes, hardlink escapes,
 //!   and forbidden `trusted.overlay.*`/`user.overlay.*` tar xattrs; FD-pinning FIFOs with
@@ -92,12 +95,15 @@ pub use registry::{
     DEFAULT_REQUEST_TIMEOUT, FetchedManifest, RegistryClient, RegistryConfig,
 };
 pub use store::{
-    BLOB_DIFF_LINK_VERSION, ImageStore, LayerMeta, MANIFEST_RECORD_VERSION, PulledImage,
-    StoredManifestRecord, TempDirGuard, TempFileGuard, VerifiedLayerDescriptor,
+    BLOB_DIFF_LINK_VERSION, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC, GcLockGuard, ImageStore,
+    LayerCommitHook, LayerCommitOp, LayerDurability, LayerMeta, LayerSyncCounts,
+    MANIFEST_RECORD_VERSION, OVERLAYFS_SUPER_MAGIC, PullPin, PulledImage,
+    SYNCFS_FS_MAGIC_ALLOWLIST, SYNCFS_MIN_KERNEL, StoredManifestRecord, TMPFS_MAGIC, TempDirGuard,
+    TempFileGuard, VerifiedLayerDescriptor, XFS_SUPER_MAGIC, classify_layer_durability,
 };
 pub use unpack::{
     DEFAULT_MAX_DEFERRED_DIRS, DEFAULT_MAX_IMAGE_UNPACKED_BYTES, DEFAULT_MAX_UNPACKED_BYTES,
     NormalizedTarPath, OVERLAY_OPAQUE_XATTR, PAX_XATTR_PREFIX, PaxOverrides, UnpackOptions,
     UnpackPrivilegeMode, UnpackStats, WHITEOUT_OPAQUE_MARKER, WHITEOUT_PREFIX, normalize_tar_path,
-    parse_pax_records, read_xattr, unpack_layer_file, unpack_tar_reader,
+    parse_pax_records, read_xattr, unpack_layer_file, unpack_layer_file_staged, unpack_tar_reader,
 };

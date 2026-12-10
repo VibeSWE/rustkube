@@ -127,6 +127,127 @@ pub fn compile(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
     })
 }
 
+/// Human-readable CEL type name for validation diagnostics.
+fn type_name(ty: &CelType) -> &'static str {
+    match ty {
+        CelType::Dyn => "dyn",
+        CelType::Null => "null",
+        CelType::Bool => "bool",
+        CelType::Int => "int",
+        CelType::Uint => "uint",
+        CelType::Double => "double",
+        CelType::String { .. } => "string",
+        CelType::Bytes { .. } => "bytes",
+        CelType::Duration => "google.protobuf.Duration",
+        CelType::Timestamp => "google.protobuf.Timestamp",
+        CelType::Quantity => "kubernetes.Quantity",
+        CelType::Semver => "kubernetes.Semver",
+        CelType::Url => "kubernetes.URL",
+        CelType::Ip => "kubernetes.IP",
+        CelType::Cidr => "kubernetes.CIDR",
+        CelType::Format => "kubernetes.Format",
+        CelType::Type => "type",
+        CelType::IntOrString => "int_or_string",
+        CelType::Optional(_) => "optional_type",
+        CelType::List(_) => "list",
+        CelType::Map(_) => "map",
+        CelType::Object(_) => "object",
+    }
+}
+
+/// Compiles `src` and verifies its static result type is `bool` (or `dyn`).
+///
+/// # Errors
+/// A syntax/type error or a statically non-boolean result type.
+pub fn compile_bool(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
+    let expr = compile(src, visible)?;
+    let ty = expr.program.result_type();
+    if !matches!(ty, CelType::Bool | CelType::Dyn) {
+        return Err(format!(
+            "compilation failed: must evaluate to bool, got {}",
+            type_name(ty)
+        ));
+    }
+    Ok(expr)
+}
+
+/// Compiles `src` and verifies its static result type is `string` (or `dyn`).
+///
+/// # Errors
+/// A syntax/type error or a statically non-string result type.
+pub fn compile_string(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
+    let expr = compile(src, visible)?;
+    let ty = expr.program.result_type();
+    if !matches!(ty, CelType::String { .. } | CelType::Dyn) {
+        return Err(format!(
+            "compilation failed: must evaluate to string, got {}",
+            type_name(ty)
+        ));
+    }
+    Ok(expr)
+}
+
+/// Compiles `src` and verifies its static result type is `string` or `null`
+/// (or `dyn`), as required for `auditAnnotations[*].valueExpression`.
+///
+/// # Errors
+/// A syntax/type error or a statically incompatible result type.
+pub fn compile_string_or_null(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
+    let expr = compile(src, visible)?;
+    let ty = expr.program.result_type();
+    if !matches!(ty, CelType::String { .. } | CelType::Null | CelType::Dyn) {
+        return Err(format!(
+            "compilation failed: must evaluate to string or null, got {}",
+            type_name(ty)
+        ));
+    }
+    Ok(expr)
+}
+
+/// Compiles an `ApplyConfiguration` mutation expression, verifying its static
+/// result type can yield an object (`Object{…}` / map / object / dyn).
+///
+/// # Errors
+/// A syntax/type error or a statically non-object result type.
+pub fn compile_apply_configuration(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
+    let expr = compile(src, visible)?;
+    let ty = expr.program.result_type();
+    let ok = match ty {
+        CelType::Map(_) | CelType::Object(_) | CelType::Dyn => true,
+        CelType::Optional(inner) => {
+            matches!(
+                inner.as_ref(),
+                CelType::Map(_) | CelType::Object(_) | CelType::Dyn
+            )
+        }
+        _ => false,
+    };
+    if !ok {
+        return Err(format!(
+            "compilation failed: must evaluate to Object, got {}",
+            type_name(ty)
+        ));
+    }
+    Ok(expr)
+}
+
+/// Compiles a `JSONPatch` mutation expression, verifying its static result
+/// type can yield a list of patch operations (`list` / `dyn`).
+///
+/// # Errors
+/// A syntax/type error or a statically non-list result type.
+pub fn compile_json_patch(src: &str, visible: &[String]) -> Result<CompiledExpr, String> {
+    let expr = compile(src, visible)?;
+    let ty = expr.program.result_type();
+    if !matches!(ty, CelType::List(_) | CelType::Dyn) {
+        return Err(format!(
+            "compilation failed: must evaluate to list, got {}",
+            type_name(ty)
+        ));
+    }
+    Ok(expr)
+}
+
 /// Compiles `spec.variables` in order (each sees only its predecessors).
 ///
 /// # Errors
@@ -155,11 +276,24 @@ pub fn compile_variables(
 }
 
 fn doc_of(v: Option<&Value>) -> Result<DynDoc, String> {
-    let bytes = match v {
-        Some(v) => serde_json::to_vec(v).map_err(|e| format!("encode CEL input: {e}"))?,
-        None => b"null".to_vec(),
+    doc_of_buf(v, &mut Vec::new())
+}
+
+/// [`doc_of`] encoding through the caller's reusable `buf`: the inputs of
+/// one [`Activation`] (object, old object, request, …) share one buffer
+/// instead of each growing a fresh `Vec` from 128 bytes, and an absent
+/// input parses the static `null` without any buffer. Same bytes as
+/// `serde_json::to_vec` (which is `to_writer` into a new `Vec`).
+fn doc_of_buf(v: Option<&Value>, buf: &mut Vec<u8>) -> Result<DynDoc, String> {
+    let bytes: &[u8] = match v {
+        Some(v) => {
+            buf.clear();
+            serde_json::to_writer(&mut *buf, v).map_err(|e| format!("encode CEL input: {e}"))?;
+            buf.as_slice()
+        }
+        None => b"null",
     };
-    DynDoc::parse(&bytes).map_err(|e| format!("decode CEL input: {e}"))
+    DynDoc::parse(bytes).map_err(|e| format!("decode CEL input: {e}"))
 }
 
 /// Immutable CEL inputs of one evaluation (`object`, `oldObject`,
@@ -185,12 +319,13 @@ impl Activation {
         params: Option<&Value>,
         namespace_object: Option<&Value>,
     ) -> Result<Self, String> {
+        let mut buf = Vec::new();
         Ok(Self {
-            object: doc_of(object)?,
-            old_object: doc_of(old_object)?,
-            request: doc_of(Some(request))?,
-            params: doc_of(params)?,
-            namespace_object: doc_of(namespace_object)?,
+            object: doc_of_buf(object, &mut buf)?,
+            old_object: doc_of_buf(old_object, &mut buf)?,
+            request: doc_of_buf(Some(request), &mut buf)?,
+            params: doc_of_buf(params, &mut buf)?,
+            namespace_object: doc_of_buf(namespace_object, &mut buf)?,
         })
     }
 
@@ -210,7 +345,7 @@ impl Activation {
 }
 
 /// Converts a CEL result to JSON (`Bytes` as base64, quantities /
-/// durations / timestamps / URLs / CIDRs / IPs as their canonical strings,
+/// durations / timestamps / URLs / CIDRs / IPs / semvers as their canonical strings,
 /// `optional.none()` as `null`).
 ///
 /// # Errors
@@ -255,6 +390,7 @@ pub fn eval_to_json(v: EvalValue) -> Result<Value, String> {
         EvalValue::Url(u) => Value::String(u.raw),
         EvalValue::Ip(ip) => Value::String(ip.to_string()),
         EvalValue::Cidr(c) => Value::String(c.to_string()),
+        EvalValue::Semver(v) => Value::String(v.to_string()),
         EvalValue::Optional(Some(inner)) => eval_to_json(*inner)?,
         EvalValue::Type(_) | EvalValue::Format(_) => {
             return Err("CEL type values have no JSON form".to_owned());
@@ -270,6 +406,9 @@ pub struct Evaluator<'a> {
     vars: &'a [CompiledVariable],
     values: Vec<Option<Result<Value, String>>>,
     vars_doc: DynDoc,
+    /// JSON encode buffer reused by every `variables` rebuild (lives only
+    /// as long as this one policy evaluation).
+    vars_json: Vec<u8>,
     scratch: EvalScratch,
     cost_used: u64,
     authorizer: Option<&'a dyn CelAuthorizer>,
@@ -292,6 +431,7 @@ impl<'a> Evaluator<'a> {
             vars,
             values: vec![None; vars.len()],
             vars_doc: DynDoc::empty_object(),
+            vars_json: Vec::new(),
             scratch: EvalScratch::new(),
             cost_used: 0,
             authorizer: None,
@@ -326,7 +466,7 @@ impl<'a> Evaluator<'a> {
                 m.insert(v.name.clone(), val.clone());
             }
         }
-        self.vars_doc = doc_of(Some(&Value::Object(m)))?;
+        self.vars_doc = doc_of_buf(Some(&Value::Object(m)), &mut self.vars_json)?;
         Ok(())
     }
 
@@ -334,18 +474,19 @@ impl<'a> Evaluator<'a> {
     /// failing variable is recorded and left out of `variables`; it only
     /// fails an expression that actually reads it ([`Self::eval`]).
     fn ensure_vars(&mut self, refs: &[usize]) -> Result<(), String> {
+        // `vars` outlives `self` (`'a`): its dependency lists are borrowed,
+        // never cloned, across the recursive `&mut self` calls.
+        let vars: &'a [CompiledVariable] = self.vars;
         for &i in refs {
-            let Some(var) = self.vars.get(i) else {
+            let Some(var) = vars.get(i) else {
                 continue;
             };
             if self.values.get(i).is_some_and(Option::is_some) {
                 continue;
             }
-            let deps = var.expr.var_refs.clone();
-            self.ensure_vars(&deps)?;
-            let res = self
-                .run_referencing(&var.expr, &deps)
-                .and_then(eval_to_json);
+            let deps = var.expr.var_refs.as_slice();
+            self.ensure_vars(deps)?;
+            let res = self.run_referencing(&var.expr, deps).and_then(eval_to_json);
             if let Some(slot) = self.values.get_mut(i) {
                 *slot = Some(res);
             }
@@ -381,26 +522,32 @@ impl<'a> Evaluator<'a> {
             ExtraVar {
                 name: "object",
                 value: self.act.object.root_ref(),
+                schema: None,
             },
             ExtraVar {
                 name: "oldObject",
                 value: self.act.old_object.root_ref(),
+                schema: None,
             },
             ExtraVar {
                 name: "request",
                 value: self.act.request.root_ref(),
+                schema: None,
             },
             ExtraVar {
                 name: "params",
                 value: self.act.params.root_ref(),
+                schema: None,
             },
             ExtraVar {
                 name: "namespaceObject",
                 value: self.act.namespace_object.root_ref(),
+                schema: None,
             },
             ExtraVar {
                 name: "variables",
                 value: self.vars_doc.root_ref(),
+                schema: None,
             },
         ];
         // Never zero here (checked above): a zero budget would mean "use
@@ -431,9 +578,8 @@ impl<'a> Evaluator<'a> {
     /// # Errors
     /// A variable or evaluation error, or an exhausted budget.
     pub fn eval(&mut self, e: &CompiledExpr) -> Result<EvalValue, String> {
-        let refs = e.var_refs.clone();
-        self.ensure_vars(&refs)?;
-        self.run_referencing(e, &refs)
+        self.ensure_vars(&e.var_refs)?;
+        self.run_referencing(e, &e.var_refs)
     }
 
     /// Evaluates `e`, requiring a `bool`.
@@ -525,6 +671,32 @@ mod tests {
         let mut spent = Evaluator::new(&act, &[]).with_cost_used(RUNTIME_COST_BUDGET);
         let t = compile("true", &[]).unwrap();
         assert_eq!(spent.eval_bool(&t).unwrap_err(), COST_BUDGET_EXCEEDED);
+    }
+
+    /// The shared encode buffer leaves no stale bytes behind (a shorter
+    /// input after a longer one) and every input decodes exactly like a
+    /// fresh `serde_json::to_vec` (absent inputs as `null`).
+    #[test]
+    fn activation_inputs_match_fresh_encodings() {
+        let fresh = |v: Option<&Value>| {
+            let bytes = v.map_or_else(|| b"null".to_vec(), |v| serde_json::to_vec(v).unwrap());
+            DynDoc::parse(&bytes).unwrap()
+        };
+        let obj =
+            json!({"metadata": {"name": "a"}, "spec": {"replicas": 3, "pad": "x".repeat(300)}});
+        let old = json!({"spec": {"replicas": 1}});
+        let request = json!({"operation": "UPDATE", "uid": "u-1"});
+        let ns = json!({"metadata": {"name": "default"}});
+        let act = Activation::new(Some(&obj), Some(&old), &request, None, Some(&ns)).unwrap();
+        assert_eq!(act.object, fresh(Some(&obj)));
+        assert_eq!(act.old_object, fresh(Some(&old)));
+        assert_eq!(act.request, fresh(Some(&request)));
+        assert_eq!(act.params, fresh(None));
+        assert_eq!(act.namespace_object, fresh(Some(&ns)));
+        let act = Activation::new(None, None, &request, Some(&old), None).unwrap();
+        assert_eq!(act.object, fresh(None));
+        assert_eq!(act.old_object, fresh(None));
+        assert_eq!(act.params, fresh(Some(&old)));
     }
 
     #[test]

@@ -533,8 +533,14 @@ pub(crate) fn write_int(v: i64, out: &mut Vec<u8>) {
 }
 
 /// Appends `s` as a JSON string exactly like Go's HTML-safe `encoding/json`.
+///
+/// `s` is valid UTF-8, so the only non-ASCII code points that need escaping
+/// are U+2028 / U+2029; no per-sequence revalidation is needed.
 pub(crate) fn write_str(s: &str, out: &mut Vec<u8>) {
-    write_bytes_str(s.as_bytes(), out);
+    out.reserve(s.len() + 2);
+    out.push(b'"');
+    escape_utf8_body(s.as_bytes(), out);
+    out.push(b'"');
 }
 
 /// Appends the Go `string` holding raw bytes `b` as a JSON string, exactly like
@@ -545,63 +551,126 @@ pub(crate) fn write_str(s: &str, out: &mut Vec<u8>) {
 pub(crate) fn write_bytes_str(b: &[u8], out: &mut Vec<u8>) {
     out.reserve(b.len() + 2);
     out.push(b'"');
+    let mut rest = b;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(s) => {
+                escape_utf8_body(s.as_bytes(), out);
+                break;
+            }
+            Err(e) => {
+                // `rest[..valid_up_to]` is valid UTF-8; the byte after it does not
+                // start a valid sequence, and Go (`utf8.DecodeRuneInString`
+                // returning `RuneError, 1`) replaces it alone and resumes at the
+                // next byte.
+                let valid = e.valid_up_to();
+                escape_utf8_body(rest.get(..valid).unwrap_or_default(), out);
+                out.extend_from_slice(b"\\ufffd");
+                rest = rest.get(valid + 1..).unwrap_or_default();
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+/// Bytes that end a verbatim run in valid UTF-8: C0 controls, `"`, `\\`, the
+/// HTML-unsafe `<` `>` `&`, and `0xE2` (lead byte of U+2028 / U+2029).
+#[inline]
+const fn ends_verbatim_run(c: u8) -> bool {
+    matches!(c, 0x00..=0x1f | b'"' | b'\\' | b'<' | b'>' | b'&' | 0xe2)
+}
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+/// High bit set in some lane iff some byte of `w` equals `v` (exact "any" test).
+#[inline]
+fn swar_has_byte(w: u64, v: u8) -> u64 {
+    let x = w ^ (SWAR_LO * u64::from(v));
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+/// `false` only when no byte of the 8-byte little-endian word `w` can end a
+/// verbatim run: every byte is in `0x20..=0x7f` and none is `"` `\\` `<` `>`
+/// `&`. Bytes `>= 0x80` conservatively report `true` (the per-byte scan then
+/// decides).
+#[inline]
+fn swar_may_end_run(w: u64) -> bool {
+    // A lane `< 0x20` borrows into its own high bit (the lowest such lane sees
+    // no incoming borrow when all lower lanes are `0x20..=0x7f`); `| w` catches
+    // lanes `>= 0x80`.
+    let ctl_or_high = (w.wrapping_sub(SWAR_LO * 0x20) | w) & SWAR_HI;
+    (ctl_or_high
+        | swar_has_byte(w, b'"')
+        | swar_has_byte(w, b'\\')
+        | swar_has_byte(w, b'<')
+        | swar_has_byte(w, b'>')
+        | swar_has_byte(w, b'&'))
+        != 0
+}
+
+/// Index of the first byte at or after `from` for which [`ends_verbatim_run`]
+/// holds, or `b.len()`. Skips clean 8-byte chunks with one SWAR test.
+#[inline]
+fn next_run_end(b: &[u8], from: usize) -> usize {
+    let rest = b.get(from..).unwrap_or_default();
+    let mut chunks = rest.chunks_exact(8);
+    let mut at = from;
+    for chunk in &mut chunks {
+        let clean =
+            <[u8; 8]>::try_from(chunk).is_ok_and(|w| !swar_may_end_run(u64::from_le_bytes(w)));
+        if !clean {
+            if let Some(p) = chunk.iter().position(|&c| ends_verbatim_run(c)) {
+                return at + p;
+            }
+        }
+        at += 8;
+    }
+    let tail = chunks.remainder();
+    at + tail
+        .iter()
+        .position(|&c| ends_verbatim_run(c))
+        .unwrap_or(tail.len())
+}
+
+/// Escapes the valid UTF-8 `b` (no surrounding quotes) per Go's HTML-safe
+/// `encoding/json`, bulk-copying verbatim runs.
+fn escape_utf8_body(b: &[u8], out: &mut Vec<u8>) {
     let mut start = 0;
     let mut i = 0;
-    while let Some(&c) = b.get(i) {
-        if c >= 0x80 {
-            // Validate one UTF-8 sequence; Go replaces each bad byte separately.
-            let chunk = b.get(i..(i + 4).min(b.len())).unwrap_or_default();
-            let n = match std::str::from_utf8(chunk) {
-                Ok(s) => s.chars().next().map_or(1, char::len_utf8),
-                Err(e) if e.valid_up_to() > 0 => {
-                    let ok = chunk.get(..e.valid_up_to()).unwrap_or_default();
-                    std::str::from_utf8(ok)
-                        .ok()
-                        .and_then(|s| s.chars().next())
-                        .map_or(0, char::len_utf8)
+    loop {
+        i = next_run_end(b, i);
+        let Some(&c) = b.get(i) else { break };
+        let (rep, adv): (&[u8], usize) = match c {
+            b'"' => (b"\\\"", 1),
+            b'\\' => (b"\\\\", 1),
+            0x08 => (b"\\b", 1),
+            0x0c => (b"\\f", 1),
+            b'\n' => (b"\\n", 1),
+            b'\r' => (b"\\r", 1),
+            b'\t' => (b"\\t", 1),
+            0xe2 => match b.get(i + 1..i + 3) {
+                Some([0x80, 0xa8]) => (b"\\u2028", 3),
+                Some([0x80, 0xa9]) => (b"\\u2029", 3),
+                // Any other U+2000..U+2FFF code point is copied verbatim.
+                _ => {
+                    i += 1;
+                    continue;
                 }
-                Err(_) => 0,
-            };
-            let esc: Option<&[u8]> = match (n, b.get(i + 1), b.get(i + 2)) {
-                (0, _, _) => Some(b"\\ufffd"),
-                (3, Some(&0x80), Some(&0xa8)) if c == 0xe2 => Some(b"\\u2028"),
-                (3, Some(&0x80), Some(&0xa9)) if c == 0xe2 => Some(b"\\u2029"),
-                _ => None,
-            };
-            if let Some(e) = esc {
-                out.extend_from_slice(b.get(start..i).unwrap_or_default());
-                out.extend_from_slice(e);
-                i += n.max(1);
-                start = i;
-            } else {
-                i += n;
-            }
-            continue;
-        }
-        let esc: Option<&[u8]> = match c {
-            b'"' => Some(b"\\\""),
-            b'\\' => Some(b"\\\\"),
-            0x08 => Some(b"\\b"),
-            0x0c => Some(b"\\f"),
-            b'\n' => Some(b"\\n"),
-            b'\r' => Some(b"\\r"),
-            b'\t' => Some(b"\\t"),
-            0x00..=0x1f | b'<' | b'>' | b'&' => Some(b""),
-            _ => None,
+            },
+            // Remaining run-ending bytes: other C0 controls, `<`, `>`, `&`.
+            _ => (b"", 1),
         };
-        if let Some(e) = esc {
-            out.extend_from_slice(b.get(start..i).unwrap_or_default());
-            if e.is_empty() {
-                push_u00(out, c);
-            } else {
-                out.extend_from_slice(e);
-            }
-            start = i + 1;
+        out.extend_from_slice(b.get(start..i).unwrap_or_default());
+        if rep.is_empty() {
+            push_u00(out, c);
+        } else {
+            out.extend_from_slice(rep);
         }
-        i += 1;
+        i += adv;
+        start = i;
     }
     out.extend_from_slice(b.get(start..).unwrap_or_default());
-    out.push(b'"');
 }
 
 fn hex4(b: &[u8], i: usize) -> Option<u32> {
@@ -841,6 +910,290 @@ impl DepthBitStack {
     #[inline]
     fn pop(&mut self) {
         self.len = self.len.saturating_sub(1);
+    }
+}
+
+/// Top-level JSON value category returned by [`validate_any`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JsonTopKind {
+    /// JSON `null`.
+    Null,
+    /// JSON object (`{...}`).
+    Object,
+    /// JSON array, string, number or boolean.
+    Other,
+}
+
+/// Go `encoding/json` `quoteChar` (`encoding/json/scanner.go`).
+#[cold]
+#[inline(never)]
+fn quote_char(b: u8) -> String {
+    match b {
+        b'\'' => "'\\''".to_owned(),
+        b'"' => "'\"'".to_owned(),
+        0x20..=0x7e => format!("'{}'", char::from(b)),
+        0x07 => "'\\a'".to_owned(),
+        0x08 => "'\\b'".to_owned(),
+        0x0c => "'\\f'".to_owned(),
+        b'\n' => "'\\n'".to_owned(),
+        b'\r' => "'\\r'".to_owned(),
+        b'\t' => "'\\t'".to_owned(),
+        0x0b => "'\\v'".to_owned(),
+        other => format!("'\\x{other:02x}'"),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn syntax_at(raw: &[u8], pos: usize, ctx: &str) -> String {
+    match raw.get(pos) {
+        None => "unexpected end of JSON input".to_owned(),
+        Some(&b) => format!("invalid character {} {ctx}", quote_char(b)),
+    }
+}
+
+/// Scans a JSON string starting at `b[start] == b'"'`, returning either the
+/// index past the closing `"` or a Go `encoding/json` syntax error message.
+fn scan_string_err(b: &[u8], start: usize) -> Result<usize, String> {
+    let mut i = start + 1;
+    loop {
+        match b.get(i).copied() {
+            None => return Err("unexpected end of JSON input".to_owned()),
+            Some(b'"') => return Ok(i + 1),
+            Some(b'\\') => match b.get(i + 1).copied() {
+                None => return Err("unexpected end of JSON input".to_owned()),
+                Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => i += 2,
+                Some(b'u') => {
+                    for off in 0..4 {
+                        let Some(&d) = b.get(i + 2 + off) else {
+                            return Err("unexpected end of JSON input".to_owned());
+                        };
+                        if !d.is_ascii_hexdigit() {
+                            return Err(format!(
+                                "invalid character {} in \\u hexadecimal character escape",
+                                quote_char(d)
+                            ));
+                        }
+                    }
+                    i += 6;
+                }
+                Some(c) => {
+                    return Err(format!(
+                        "invalid character {} in string escape code",
+                        quote_char(c)
+                    ));
+                }
+            },
+            Some(c @ 0x00..=0x1f) => {
+                return Err(format!(
+                    "invalid character {} in string literal",
+                    quote_char(c)
+                ));
+            }
+            Some(_) => i += 1,
+        }
+    }
+}
+
+/// Scans a JSON literal (`true`, `false`, `null`) starting at `b[i]`.
+fn scan_literal_err(b: &[u8], i: usize) -> Result<usize, String> {
+    let (lit, name): (&[u8], &str) = match b.get(i).copied() {
+        Some(b't') => (b"true", "true"),
+        Some(b'f') => (b"false", "false"),
+        Some(b'n') => (b"null", "null"),
+        _ => return Err(syntax_at(b, i, "looking for beginning of value")),
+    };
+    for (off, &want) in lit.iter().enumerate() {
+        match b.get(i + off).copied() {
+            None => return Err("unexpected end of JSON input".to_owned()),
+            Some(got) if got == want => {}
+            Some(got) => {
+                return Err(format!(
+                    "invalid character {} in literal {name} (expecting {})",
+                    quote_char(got),
+                    quote_char(want)
+                ));
+            }
+        }
+    }
+    Ok(i + lit.len())
+}
+
+/// Scans a JSON number starting at `b[start]` with Go `encoding/json` error
+/// text on malformed numbers.
+fn scan_number_err(b: &[u8], start: usize) -> Result<usize, String> {
+    let mut i = start;
+    if b.get(i) == Some(&b'-') {
+        i += 1;
+        if b.get(i).is_none() {
+            return Err("unexpected end of JSON input".to_owned());
+        }
+    }
+    match b.get(i).copied() {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            while b.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+        }
+        Some(c) if i == start => {
+            return Err(format!(
+                "invalid character {} looking for beginning of value",
+                quote_char(c)
+            ));
+        }
+        Some(c) => {
+            return Err(format!(
+                "invalid character {} in numeric literal",
+                quote_char(c)
+            ));
+        }
+        None => return Err("unexpected end of JSON input".to_owned()),
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        match b.get(i).copied() {
+            Some(b'0'..=b'9') => {
+                while b.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            Some(c) => {
+                return Err(format!(
+                    "invalid character {} after decimal point in numeric literal",
+                    quote_char(c)
+                ));
+            }
+            None => return Err("unexpected end of JSON input".to_owned()),
+        }
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        match b.get(i).copied() {
+            Some(b'0'..=b'9') => {
+                while b.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            Some(c) => {
+                return Err(format!(
+                    "invalid character {} in exponent of numeric literal",
+                    quote_char(c)
+                ));
+            }
+            None => return Err("unexpected end of JSON input".to_owned()),
+        }
+    }
+    Ok(i)
+}
+
+/// Scans `string ':'` at `b[i]` (whitespace already skipped), returning the
+/// index of the member value (whitespace skipped).
+fn scan_key_err(b: &[u8], i: usize) -> Result<usize, String> {
+    if b.get(i) != Some(&b'"') {
+        return Err(syntax_at(
+            b,
+            i,
+            "looking for beginning of object key string",
+        ));
+    }
+    let after_key = skip_ws(b, scan_string_err(b, i)?);
+    if b.get(after_key) != Some(&b':') {
+        return Err(syntax_at(b, after_key, "after object key"));
+    }
+    Ok(skip_ws(b, after_key + 1))
+}
+
+/// Validates `raw` like Go's `var v any; json.Unmarshal(raw, &v)`
+/// (`encoding/json/decode.go:838-847` + `checkValid`): checks full RFC 8259
+/// syntax, `MAX_DEPTH` nesting, and that every JSON number fits in finite
+/// `float64` (e.g., `1e400` fails with `json: cannot unmarshal number 1e400
+/// into Go value of type float64`). Syntax errors take precedence over
+/// number-range errors, matching Go's two-phase `checkValid` + `decodeState`.
+/// Zero heap allocations on valid input.
+pub(crate) fn validate_any(raw: &[u8]) -> Result<JsonTopKind, String> {
+    let mut stack = DepthBitStack::new();
+    let mut i = skip_ws(raw, 0);
+    let top = match raw.get(i) {
+        None => return Err("unexpected end of JSON input".to_owned()),
+        Some(b'{') => JsonTopKind::Object,
+        Some(b'n') => JsonTopKind::Null,
+        Some(_) => JsonTopKind::Other,
+    };
+    // Go runs `checkValid` before `convertNumber`; keep the first overflowing
+    // number slice and report it only if the full syntax check passes.
+    let mut first_overflow: Option<&str> = None;
+    'value: loop {
+        let Some(&c) = raw.get(i) else {
+            return Err("unexpected end of JSON input".to_owned());
+        };
+        match c {
+            b'{' | b'[' => {
+                if stack.len >= MAX_DEPTH {
+                    return Err("exceeded max depth".to_owned());
+                }
+                let is_obj = c == b'{';
+                let close = if is_obj { b'}' } else { b']' };
+                i = skip_ws(raw, i + 1);
+                if raw.get(i) == Some(&close) {
+                    i += 1;
+                } else {
+                    if !stack.push(is_obj) {
+                        return Err("exceeded max depth".to_owned());
+                    }
+                    if is_obj {
+                        i = scan_key_err(raw, i)?;
+                    }
+                    continue 'value;
+                }
+            }
+            b'"' => i = scan_string_err(raw, i)?,
+            b't' | b'f' | b'n' => i = scan_literal_err(raw, i)?,
+            _ => {
+                let end = scan_number_err(raw, i)?;
+                if first_overflow.is_none() {
+                    if let Some(num) = raw.get(i..end).and_then(|s| core::str::from_utf8(s).ok()) {
+                        if !num.parse::<f64>().is_ok_and(f64::is_finite) {
+                            first_overflow = Some(num);
+                        }
+                    }
+                }
+                i = end;
+            }
+        }
+        loop {
+            i = skip_ws(raw, i);
+            let Some(is_obj) = stack.last_is_obj() else {
+                if i != raw.len() {
+                    return Err(syntax_at(raw, i, "after top-level value"));
+                }
+                if let Some(num) = first_overflow {
+                    return Err(format!(
+                        "json: cannot unmarshal number {num} into Go value of type float64"
+                    ));
+                }
+                return Ok(top);
+            };
+            match (raw.get(i), is_obj) {
+                (Some(b','), false) => {
+                    i = skip_ws(raw, i + 1);
+                    continue 'value;
+                }
+                (Some(b','), true) => {
+                    i = scan_key_err(raw, skip_ws(raw, i + 1))?;
+                    continue 'value;
+                }
+                (Some(b']'), false) | (Some(b'}'), true) => {
+                    stack.pop();
+                    i += 1;
+                }
+                (_, true) => return Err(syntax_at(raw, i, "after object key:value pair")),
+                (_, false) => return Err(syntax_at(raw, i, "after array element")),
+            }
+        }
     }
 }
 
@@ -7348,5 +7701,249 @@ mod tests {
             stats_8f.peak_evictable_frames_len,
             stats_8f.evict_compactions,
         );
+    }
+}
+
+/// Equivalence of the SWAR string escaper against the previous per-byte
+/// implementation (kept verbatim below as the reference oracle).
+#[cfg(test)]
+mod escape_equiv_tests {
+    use super::{push_u00, write_bytes_str, write_str};
+
+    /// The pre-SWAR `write_bytes_str`, byte for byte.
+    fn reference(b: &[u8], out: &mut Vec<u8>) {
+        out.reserve(b.len() + 2);
+        out.push(b'"');
+        let mut start = 0;
+        let mut i = 0;
+        while let Some(&c) = b.get(i) {
+            if c >= 0x80 {
+                let chunk = b.get(i..(i + 4).min(b.len())).unwrap_or_default();
+                let n = match std::str::from_utf8(chunk) {
+                    Ok(s) => s.chars().next().map_or(1, char::len_utf8),
+                    Err(e) if e.valid_up_to() > 0 => {
+                        let ok = chunk.get(..e.valid_up_to()).unwrap_or_default();
+                        std::str::from_utf8(ok)
+                            .ok()
+                            .and_then(|s| s.chars().next())
+                            .map_or(0, char::len_utf8)
+                    }
+                    Err(_) => 0,
+                };
+                let esc: Option<&[u8]> = match (n, b.get(i + 1), b.get(i + 2)) {
+                    (0, _, _) => Some(b"\\ufffd"),
+                    (3, Some(&0x80), Some(&0xa8)) if c == 0xe2 => Some(b"\\u2028"),
+                    (3, Some(&0x80), Some(&0xa9)) if c == 0xe2 => Some(b"\\u2029"),
+                    _ => None,
+                };
+                if let Some(e) = esc {
+                    out.extend_from_slice(b.get(start..i).unwrap_or_default());
+                    out.extend_from_slice(e);
+                    i += n.max(1);
+                    start = i;
+                } else {
+                    i += n;
+                }
+                continue;
+            }
+            let esc: Option<&[u8]> = match c {
+                b'"' => Some(b"\\\""),
+                b'\\' => Some(b"\\\\"),
+                0x08 => Some(b"\\b"),
+                0x0c => Some(b"\\f"),
+                b'\n' => Some(b"\\n"),
+                b'\r' => Some(b"\\r"),
+                b'\t' => Some(b"\\t"),
+                0x00..=0x1f | b'<' | b'>' | b'&' => Some(b""),
+                _ => None,
+            };
+            if let Some(e) = esc {
+                out.extend_from_slice(b.get(start..i).unwrap_or_default());
+                if e.is_empty() {
+                    push_u00(out, c);
+                } else {
+                    out.extend_from_slice(e);
+                }
+                start = i + 1;
+            }
+            i += 1;
+        }
+        out.extend_from_slice(b.get(start..).unwrap_or_default());
+        out.push(b'"');
+    }
+
+    fn check_bytes(b: &[u8]) {
+        let (mut want, mut got) = (Vec::new(), Vec::new());
+        reference(b, &mut want);
+        write_bytes_str(b, &mut got);
+        assert_eq!(got, want, "write_bytes_str({b:02x?})");
+    }
+
+    fn check(s: &str) {
+        let (mut want, mut got) = (Vec::new(), Vec::new());
+        reference(s.as_bytes(), &mut want);
+        write_str(s, &mut got);
+        assert_eq!(got, want, "write_str({s:?})");
+        check_bytes(s.as_bytes());
+    }
+
+    /// Deterministic xorshift64* (no new dev-deps).
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next_u64() % n as u64).unwrap()
+        }
+    }
+
+    /// Characters on every escaping / UTF-8-length / `0xE2`-lead boundary.
+    const INTERESTING: &[char] = &[
+        '\0',
+        '\u{1}',
+        '\u{7}',
+        '\u{8}',
+        '\t',
+        '\n',
+        '\u{b}',
+        '\u{c}',
+        '\r',
+        '\u{1f}',
+        ' ',
+        '!',
+        '"',
+        '&',
+        '\'',
+        '<',
+        '=',
+        '>',
+        '\\',
+        'a',
+        '~',
+        '\u{7f}',
+        '\u{80}',
+        '\u{7ff}',
+        '\u{800}',
+        '\u{1fff}',
+        '\u{2000}',
+        '\u{2027}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{202a}',
+        '\u{203f}',
+        '\u{2040}',
+        '\u{2fff}',
+        '\u{3000}',
+        '\u{d7ff}',
+        '\u{e000}',
+        '\u{fffd}',
+        '\u{ffff}',
+        '\u{10000}',
+        '\u{10ffff}',
+    ];
+
+    #[test]
+    fn every_code_point_alone_and_in_context() {
+        let mut buf = String::new();
+        for c in (0..=0x10_ffff_u32).filter_map(char::from_u32) {
+            buf.clear();
+            buf.push(c);
+            check(&buf);
+            buf.clear();
+            buf.push_str("abcdefg");
+            buf.push(c);
+            buf.push_str("xyz\u{2028}");
+            check(&buf);
+        }
+    }
+
+    #[test]
+    fn all_ascii_pairs() {
+        for a in 0..0x80_u8 {
+            for b in 0..0x80_u8 {
+                check(std::str::from_utf8(&[a, b]).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn escapes_at_every_chunk_offset_in_long_ascii_runs() {
+        let base = "k8s.io/some-long_label.value:0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        check(&base.repeat(64));
+        for &c in INTERESTING {
+            for at in 0..=base.len() {
+                let mut s = String::from(base.get(..at).unwrap());
+                s.push(c);
+                s.push_str(base.get(at..).unwrap());
+                check(&s);
+            }
+        }
+    }
+
+    #[test]
+    fn random_strings_match_reference() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut s = String::new();
+        for _ in 0..20_000 {
+            s.clear();
+            for _ in 0..rng.below(48) {
+                let c = if rng.below(3) == 0 {
+                    INTERESTING[rng.below(INTERESTING.len())]
+                } else {
+                    char::from(b'a' + u8::try_from(rng.below(26)).unwrap())
+                };
+                s.push(c);
+            }
+            check(&s);
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_bytes_match_reference() {
+        // Truncated / overlong / surrogate / stray-continuation sequences at
+        // chunk boundaries, plus fully random bytes.
+        let pieces: &[&[u8]] = &[
+            b"a",
+            b"\"",
+            b"<",
+            b"\x1f",
+            b"\x80",
+            b"\xbf",
+            b"\xc0\x80",
+            b"\xc2",
+            b"\xe2",
+            b"\xe2\x80",
+            b"\xe2\x80\xa8",
+            b"\xe2\x80\xa9",
+            b"\xe2\x80\xaa",
+            b"\xed\xa0\x80",
+            b"\xf0\x9f",
+            b"\xf0\x9f\x98\x80",
+            b"\xf4\x90\x80\x80",
+            b"\xff",
+            b"abcdefgh",
+        ];
+        let mut rng = Rng(0x0123_4567_89ab_cdef);
+        let mut b = Vec::new();
+        for _ in 0..20_000 {
+            b.clear();
+            for _ in 0..rng.below(12) {
+                b.extend_from_slice(pieces[rng.below(pieces.len())]);
+            }
+            check_bytes(&b);
+            b.clear();
+            for _ in 0..rng.below(24) {
+                b.push(u8::try_from(rng.next_u64() & 0xff).unwrap());
+            }
+            check_bytes(&b);
+        }
+        for x in 0..=0xff_u8 {
+            check_bytes(&[x]);
+            check_bytes(&[b'a', x, b'b', b'c', b'd', b'e', b'f', b'g', b'h', x]);
+        }
     }
 }

@@ -1,0 +1,82 @@
+{
+  "schema": 1,
+  "node": "test-kube-state-metrics",
+  "kube-state-metrics": {
+    "version": "v2.20.0",
+    "image": "registry.k8s.io/kube-state-metrics/kube-state-metrics",
+    "registry": "https://registry.k8s.io",
+    "repository": "kube-state-metrics/kube-state-metrics",
+    "index_media_type": "application/vnd.docker.distribution.manifest.list.v2+json",
+    "index_digest": "sha256:42cfe3723a5f058171c627537fb57a3ea0f26e4380fa18555a95cb1a1b4cfc5b",
+    "binary_member": "kube-state-metrics",
+    "platforms": {
+      "linux/amd64": {
+        "manifest_digest": "sha256:01171220c7c059afc85034ffe687bfe7249e41c0cc46fbe9a5128503ceee3016",
+        "layer_digest": "sha256:053239cf84f41f61af98030be3e1a79c8e957c259869c02a9da194904460f964",
+        "layer_size": 18441786,
+        "binary_sha256": "17f9136203a8b2ea83a9defdb97f0a4527cbdeed0a062b0874c727a3b81000fa",
+        "binary_size": 61264034
+      },
+      "linux/arm64": {
+        "manifest_digest": "sha256:92b46557c71ecac53825772e4827dbcd9fca876b1950060f8fb2f2ef0d7a27af",
+        "layer_digest": "sha256:884aed1a4ff4935c8a1985b2af71aae9910a465d70443ba0e4b143960543565c",
+        "layer_size": 16451421,
+        "binary_sha256": "0339c060c27b15ee08045429a9945dd2a18dd3124fac3e9c6b262c4bb84bb921",
+        "binary_size": 57409698
+      },
+      "linux/arm/v7": {
+        "manifest_digest": "sha256:23ad91fc36a792f825ed520fc8b566e841e816e0f51a0e0c56b1c043f9a77460"
+      },
+      "linux/ppc64le": {
+        "manifest_digest": "sha256:c499f06475d4b9ec7510d61bbb95c67b55ed0136cce77863751d3820c06f8728"
+      },
+      "linux/s390x": {
+        "manifest_digest": "sha256:8efb8a71e907e0e9db49a86d4f377f9313647930d9d397f9214b394e342695d6"
+      }
+    },
+    "go_module": {
+      "path": "k8s.io/kube-state-metrics/v2",
+      "version": "v2.20.0",
+      "h1": "h1:edO7hyGs1MqZhbUbzWW1YRTV3afZOIbvHNvOCaJjuU4=",
+      "go_mod_h1": "h1:1xxFEecNuwhg7QrtI+jPmwVXOTG3pMB8Wtn5cw/aqe4="
+    },
+    "default_resources": {
+      "certificatesigningrequests": "*v1.CertificateSigningRequest",
+      "configmaps": "*v1.ConfigMap",
+      "cronjobs": "*v1.CronJob",
+      "daemonsets": "*v1.DaemonSet",
+      "deployments": "*v1.Deployment",
+      "endpointslices": "*v1.EndpointSlice",
+      "horizontalpodautoscalers": "*v2.HorizontalPodAutoscaler",
+      "ingresses": "*v1.Ingress",
+      "jobs": "*v1.Job",
+      "leases": "*v1.Lease",
+      "limitranges": "*v1.LimitRange",
+      "mutatingadmissionpolicies": "*v1.MutatingAdmissionPolicy",
+      "mutatingadmissionpolicybindings": "*v1.MutatingAdmissionPolicyBinding",
+      "mutatingwebhookconfigurations": "*v1.MutatingWebhookConfiguration",
+      "namespaces": "*v1.Namespace",
+      "networkpolicies": "*v1.NetworkPolicy",
+      "nodes": "*v1.Node",
+      "persistentvolumeclaims": "*v1.PersistentVolumeClaim",
+      "persistentvolumes": "*v1.PersistentVolume",
+      "poddisruptionbudgets": "*v1.PodDisruptionBudget",
+      "pods": "*v1.Pod",
+      "replicasets": "*v1.ReplicaSet",
+      "replicationcontrollers": "*v1.ReplicationController",
+      "resourcequotas": "*v1.ResourceQuota",
+      "secrets": "*v1.Secret",
+      "services": "*v1.Service",
+      "statefulsets": "*v1.StatefulSet",
+      "storageclasses": "*v1.StorageClass",
+      "validatingadmissionpolicies": "*v1.ValidatingAdmissionPolicy",
+      "validatingadmissionpolicybindings": "*v1.ValidatingAdmissionPolicyBinding",
+      "validatingwebhookconfigurations": "*v1.ValidatingWebhookConfiguration",
+      "volumeattachments": "*v1.VolumeAttachment"
+    }
+  },
+  "rustkube_identity": {
+    "compiler": "rustc",
+    "gitCommit": "rustkube"
+  }
+}

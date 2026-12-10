@@ -498,6 +498,30 @@ impl ErrorList {
         if self.0.is_empty() { Ok(()) } else { Err(self) }
     }
 
+    /// `ErrorList.Filter` with no matcher (`field/errors.go:528`): drops every
+    /// error whose rendered `field: body` text repeats an earlier one, keeping
+    /// first occurrences in order (`ToAggregate`'s de-duplication).
+    ///
+    /// Upstream applies it to the handwritten errors of every strategy that
+    /// opts into declarative validation
+    /// (`rest.ValidateDeclarativelyWithMigrationChecks` ->
+    /// `validate.FilterCoveredHandwrittenErrors`), so e.g. a ConfigMap update
+    /// whose `ValidateObjectMetaUpdate` and `ValidateConfigMap` both reject
+    /// the same finalizer reports one cause, not two.
+    #[must_use]
+    pub fn dedup_by_message(self) -> Self {
+        if self.0.len() < 2 {
+            return self;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.0.len());
+        Self(
+            self.0
+                .into_iter()
+                .filter(|e| seen.insert(e.to_string()))
+                .collect(),
+        )
+    }
+
     /// True if some error has `type_` at exactly `field`.
     #[must_use]
     pub fn contains(&self, type_: FieldErrorType, field: &str) -> bool {

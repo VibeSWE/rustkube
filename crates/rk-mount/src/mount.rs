@@ -26,6 +26,8 @@
 //! OR-ed with the requested ones, so attributes can only ever be *tightened*
 //! (the atime policy and `nosymfollow` of the source are preserved too).
 
+#![forbid(unsafe_code)]
+
 use std::os::fd::AsRawFd;
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -59,6 +61,143 @@ impl Propagation {
             Self::RShared => MountPropagationFlags::SHARED,
         };
         base | MountPropagationFlags::REC
+    }
+}
+
+/// Kubernetes `volumeMounts[].mountPropagation` (`core/v1.MountPropagationMode`),
+/// the single mapping shared by the kubelet, its runtime adapters and
+/// `rustkube-rt`. [`Self::propagation`] is the recursive kernel propagation
+/// type each mode is published with:
+///
+/// | Kubernetes | [`Propagation`] | host → container | container → host |
+/// | :--- | :--- | :---: | :---: |
+/// | `None` (default) | [`Propagation::RPrivate`] | no | no |
+/// | `HostToContainer` | [`Propagation::RSlave`] | yes | no |
+/// | `Bidirectional` | [`Propagation::RShared`] | yes | yes |
+///
+/// Both `HostToContainer` (`rslave`) and `Bidirectional` (`rshared`) are
+/// privileged-only in RustKube (deliberate security divergence from upstream
+/// Kubernetes `pkg/kubelet/kubelet_pods.go:468`); every layer that publishes
+/// them re-checks that itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MountPropagation {
+    /// `None`: private binds, nothing propagates either way.
+    #[default]
+    None,
+    /// `HostToContainer`: host mounts beneath the source propagate into the
+    /// container; mounts made in the container never reach the host.
+    HostToContainer,
+    /// `Bidirectional`: as `HostToContainer`, and mounts made in the
+    /// container beneath the volume propagate back to the host (CSI node
+    /// plugins, FUSE mounters).
+    Bidirectional,
+}
+
+impl MountPropagation {
+    /// Parses the API value; an unset or empty field is `None` (the
+    /// upstream default). Values are case-sensitive, like the API enum.
+    #[must_use]
+    pub fn parse(v: Option<&str>) -> Option<Self> {
+        match v {
+            None | Some("" | "None") => Some(Self::None),
+            Some("HostToContainer") => Some(Self::HostToContainer),
+            Some("Bidirectional") => Some(Self::Bidirectional),
+            Some(_) => None,
+        }
+    }
+
+    /// The API spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::HostToContainer => "HostToContainer",
+            Self::Bidirectional => "Bidirectional",
+        }
+    }
+
+    /// The recursive kernel propagation type of the published bind.
+    #[must_use]
+    pub const fn propagation(self) -> Propagation {
+        match self {
+            Self::None => Propagation::RPrivate,
+            Self::HostToContainer => Propagation::RSlave,
+            Self::Bidirectional => Propagation::RShared,
+        }
+    }
+
+    /// Wire code (`0` / `1` / `2`), the CRI `MountPropagation` numbering.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::HostToContainer => 1,
+            Self::Bidirectional => 2,
+        }
+    }
+
+    /// Inverse of [`Self::code`]; unknown codes are `None` (fail closed).
+    #[must_use]
+    pub const fn from_code(c: u8) -> Option<Self> {
+        match c {
+            0 => Some(Self::None),
+            1 => Some(Self::HostToContainer),
+            2 => Some(Self::Bidirectional),
+            _ => None,
+        }
+    }
+
+    /// The one authorization policy every layer applies (the kubelet's
+    /// validation, `rustkube-kubelet-rt`, the CRI backend and `rustkube-rt`
+    /// at create, start and in the launcher — defense in depth, fail
+    /// closed). `Err` carries the reason, phrased to follow
+    /// `"mountPropagation <mode> "`:
+    /// * `None` (`rprivate`) is always allowed and isolates the bind from
+    ///   incoming or outgoing mounts;
+    /// * **any** propagating mode (`HostToContainer` or `Bidirectional`, for
+    ///   any volume type: `hostPath`, passed-fd, CSI publish, `emptyDir` on a
+    ///   shared source, `local`, etc.) requires a `privileged` container (and
+    ///   in `rustkube-rt`, explicit `privileged: true` + `PRIVILEGED_CAPS`):
+    ///   Linux `MS_SLAVE` / `MS_SHARED` delivers mounts created after startup
+    ///   verbatim with raw host flags, so there is no kernel mechanism to
+    ///   enforce `nodev,nosuid` or kernel-filesystem `ro,noexec` on late
+    ///   arrivals;
+    /// * any propagating mode is refused on a `read_only` mount and in a
+    ///   user-namespaced pod (`hostUsers: false`): a submount that arrives
+    ///   **later** through the peer group / master is created by the kernel
+    ///   without the bind's `MOUNT_ATTR_RDONLY` or `MOUNT_ATTR_IDMAP`, so
+    ///   neither guarantee could be kept for it.
+    ///
+    /// **Deliberate security divergence from upstream Kubernetes
+    /// (`pkg/kubelet/kubelet_pods.go:468`):** upstream permits non-privileged
+    /// `HostToContainer` pods (accepting unhardened late submounts). In
+    /// RustKube, non-privileged `HostToContainer` pods — such as
+    /// `node-exporter` mounting host paths with `HostToContainer` — fail
+    /// before payload startup with `CreateContainerConfigError` /
+    /// `CreateContainerError` and must either use `mountPropagation: None` or
+    /// run with `securityContext.privileged: true`.
+    ///
+    /// # Errors
+    /// The violated rule.
+    pub const fn authorize(
+        self,
+        privileged: bool,
+        read_only: bool,
+        user_namespaced: bool,
+    ) -> Result<(), &'static str> {
+        match self {
+            Self::None => Ok(()),
+            Self::HostToContainer | Self::Bidirectional if !privileged => Err(
+                "is available only to privileged containers (late host submounts cannot be hardened with nodev,nosuid/ro,noexec)",
+            ),
+            _ if read_only => Err(
+                "is not allowed on a read-only mount (submounts propagated in later would not be read-only)",
+            ),
+            _ if user_namespaced => Err(
+                "is not allowed in a pod with hostUsers: false (submounts propagated in later would not be idmapped)",
+            ),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -192,6 +331,58 @@ pub fn mount_id(fd: impl AsFd) -> Result<u64> {
         });
     }
     Ok(stx.stx_mnt_id)
+}
+
+/// `STATX_MNT_ID_UNIQUE` (Linux >= 6.8; not yet named by `rustix` 1.1).
+const STATX_MNT_ID_UNIQUE: StatxFlags = StatxFlags::from_bits_retain(0x4000);
+
+/// Identity of the mount (`struct vfsmount`) an fd lives on, tagged with the
+/// ID namespace it came from so IDs from different sources never compare
+/// equal by accident.
+///
+/// This — not `st_dev` — is the walkers' mount-boundary key: `st_dev` is a
+/// per-inode *filesystem* attribute that both under- and over-reports mount
+/// boundaries. A same-filesystem bind mount keeps the parent's `st_dev`,
+/// while on `overlayfs` (non-`samefs`, `xino=off`) every non-directory
+/// reports the `st_dev` of its upper/lower layer instead of the overlay's,
+/// although it lives on the very same mount as its directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MountKey {
+    /// `statx(STATX_MNT_ID_UNIQUE)`: never reused (Linux >= 6.8).
+    Unique(u64),
+    /// `statx(STATX_MNT_ID)` / `/proc/self/fdinfo` `mnt_id:` (one numbering,
+    /// the `/proc/self/mountinfo` ID). Reusable after unmount, which cannot
+    /// happen to a mount the walker holds a pinned fd on.
+    Reusable(u64),
+}
+
+/// [`MountKey`] of the mount the pinned `fd` lives on: `statx(AT_EMPTY_PATH,
+/// STATX_MNT_ID_UNIQUE | STATX_MNT_ID)`, else the `mnt_id:` of
+/// `/proc/self/fdinfo/<fd>` (Linux >= 3.15). Neither ever re-looks-up a
+/// path. Fails closed with `ENOSYS` when no mount identity is available —
+/// callers never fall back to `st_dev`.
+pub(crate) fn mount_key(fd: BorrowedFd<'_>) -> core::result::Result<MountKey, Errno> {
+    match fs::statx(
+        fd,
+        "",
+        AtFlags::EMPTY_PATH,
+        StatxFlags::MNT_ID | STATX_MNT_ID_UNIQUE,
+    ) {
+        Ok(stx) => {
+            let mask = StatxFlags::from_bits_retain(stx.stx_mask);
+            if mask.contains(STATX_MNT_ID_UNIQUE) {
+                return Ok(MountKey::Unique(stx.stx_mnt_id));
+            }
+            if mask.contains(StatxFlags::MNT_ID) {
+                return Ok(MountKey::Reusable(stx.stx_mnt_id));
+            }
+        }
+        Err(Errno::NOSYS) => {}
+        Err(errno) => return Err(errno),
+    }
+    fdinfo_mount_id(fd)
+        .map(MountKey::Reusable)
+        .ok_or(Errno::NOSYS)
 }
 
 /// `true` if the inode pinned by `child` (opened relative to `parent`, so
@@ -741,6 +932,90 @@ mod tests {
     }
 
     #[test]
+    fn mount_propagation_maps_api_values_onto_kernel_types() {
+        use MountPropagation as M;
+        for (v, want, prop) in [
+            (None, M::None, Propagation::RPrivate),
+            (Some(""), M::None, Propagation::RPrivate),
+            (Some("None"), M::None, Propagation::RPrivate),
+            (
+                Some("HostToContainer"),
+                M::HostToContainer,
+                Propagation::RSlave,
+            ),
+            (
+                Some("Bidirectional"),
+                M::Bidirectional,
+                Propagation::RShared,
+            ),
+        ] {
+            let got = M::parse(v).expect("known value");
+            assert_eq!(got, want);
+            assert_eq!(got.propagation(), prop);
+            assert_eq!(M::from_code(got.code()), Some(got));
+            assert_eq!(M::parse(Some(got.as_str())), Some(got));
+        }
+        for bad in [
+            "none",
+            "bidirectional",
+            "rshared",
+            "rslave",
+            "Private",
+            " None",
+        ] {
+            assert_eq!(M::parse(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(M::from_code(3), None);
+        assert_eq!(M::default(), M::None);
+        // `authorize(privileged, read_only, user_namespaced)`.
+        for (p, privileged, ro, userns, want) in [
+            (M::None, false, true, true, None),
+            (M::HostToContainer, false, false, false, Some("privileged")),
+            (M::HostToContainer, false, true, false, Some("privileged")),
+            (M::HostToContainer, false, false, true, Some("privileged")),
+            (M::HostToContainer, true, false, false, None),
+            (M::HostToContainer, true, true, false, Some("read-only")),
+            (
+                M::HostToContainer,
+                true,
+                false,
+                true,
+                Some("hostUsers: false"),
+            ),
+            (M::Bidirectional, true, false, false, None),
+            (M::Bidirectional, false, false, false, Some("privileged")),
+            (M::Bidirectional, false, true, true, Some("privileged")),
+            (M::Bidirectional, true, true, false, Some("read-only")),
+            (
+                M::Bidirectional,
+                true,
+                false,
+                true,
+                Some("hostUsers: false"),
+            ),
+        ] {
+            match (p.authorize(privileged, ro, userns), want) {
+                (Ok(()), None) => {}
+                (Err(e), Some(w)) => assert!(e.contains(w), "{p:?}: {e}"),
+                (got, want) => panic!("{p:?} {privileged} {ro} {userns}: {got:?} vs {want:?}"),
+            }
+        }
+        // `MS_SHARED` / `MS_SLAVE` / `MS_PRIVATE`, always recursive.
+        assert_eq!(
+            Propagation::RShared.flags(),
+            MountPropagationFlags::SHARED | MountPropagationFlags::REC
+        );
+        assert_eq!(
+            Propagation::RSlave.flags(),
+            MountPropagationFlags::DOWNSTREAM | MountPropagationFlags::REC
+        );
+        assert_eq!(
+            Propagation::RPrivate.flags(),
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC
+        );
+    }
+
+    #[test]
     fn fdinfo_mnt_id_is_parsed() {
         let info = b"pos:\t0\nflags:\t02100000\nmnt_id:\t123\nino:\t256\n";
         assert_eq!(parse_fdinfo_mnt_id(info), Some(123));
@@ -791,6 +1066,23 @@ mod tests {
             ))
             .unwrap()
         );
+    }
+
+    /// `mount_key` agrees with `mount_id` / fdinfo and is identical for a
+    /// directory and a non-directory pinned on the same mount.
+    #[test]
+    fn mount_key_matches_mount_id_and_is_per_mount() {
+        let open = |p: &str| fs::open(p, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        let root = open("/proc/self");
+        let file = open("/proc/self/status");
+        let key = mount_key(root.as_fd()).unwrap();
+        assert_eq!(mount_key(file.as_fd()).unwrap(), key);
+        match key {
+            MountKey::Reusable(id) => assert_eq!(fdinfo_mount_id(root.as_fd()), Some(id)),
+            MountKey::Unique(_) => assert!(mount_id(&root).is_ok()),
+        }
+        // A different mount (procfs vs `/`) never shares a key.
+        assert_ne!(mount_key(open("/").as_fd()).unwrap(), key);
     }
 
     #[test]

@@ -42,6 +42,15 @@ pub trait RaftTransport: Send + Sync {
     fn remove_peer(&self, id: NodeId) {
         let _unused = id;
     }
+
+    /// `true` when peer `id` advertised that it persists WAL format-v3 segments (log
+    /// entries over [`rk_wal::LEGACY_MAX_FRAME_BYTES`]) on its current connection
+    /// ([`crate::ha::tls::ALPN_RAFT_FWD_WAL3`]). Default: `true` (simulated peers run this
+    /// release).
+    fn peer_wal_v3(&self, id: NodeId) -> bool {
+        let _unused = id;
+        true
+    }
 }
 
 impl<T: RaftTransport + ?Sized> RaftTransport for std::sync::Arc<T> {
@@ -55,6 +64,10 @@ impl<T: RaftTransport + ?Sized> RaftTransport for std::sync::Arc<T> {
 
     fn remove_peer(&self, id: NodeId) {
         (**self).remove_peer(id);
+    }
+
+    fn peer_wal_v3(&self, id: NodeId) -> bool {
+        (**self).peer_wal_v3(id)
     }
 }
 
@@ -115,9 +128,11 @@ pub struct HaDriver<T: RaftTransport, K: RaftClock> {
 
 impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
     /// Wraps an opened replica; ticks every `tick_ms` of `clock`.
-    pub fn new(replica: Replica, transport: T, clock: K, tick_ms: u64) -> Self {
+    pub fn new(mut replica: Replica, transport: T, clock: K, tick_ms: u64) -> Self {
+        let now = clock.now_ms();
+        replica.set_now_ms(now);
         let tick_ms = tick_ms.max(1);
-        let next_tick = clock.now_ms() + tick_ms;
+        let next_tick = now + tick_ms;
         HaDriver {
             replica,
             transport,
@@ -152,7 +167,14 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
 
     /// A client request.
     pub fn submit(&mut self, id: ReqId, req: Request) {
+        self.refresh_wal_v3();
         self.replica.submit(id, req);
+    }
+
+    /// Hands the transport's per-peer WAL v3 advertisements to the replica (F-022).
+    fn refresh_wal_v3(&mut self) {
+        let t = &self.transport;
+        self.replica.set_wal_v3_capable(|id| t.peer_wal_v3(id));
     }
 
     /// One inbound peer message.
@@ -166,8 +188,7 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
             Ok(done) => self.replica.on_persisted(done),
             Err(PersistFailure::RingFull) => self.replica.on_ring_full(),
             Err(PersistFailure::Fatal(e)) => {
-                self.replica.poison();
-                drop(e);
+                self.replica.poison_with(format!("WAL write failed: {e}"));
             }
         }
     }
@@ -180,6 +201,8 @@ impl<T: RaftTransport, K: RaftClock> HaDriver<T, K> {
     /// Runs due ticks, advances the replica, sends its messages; returns the rest.
     pub fn poll(&mut self, ckpts: &mut dyn CheckpointStore) -> DriverOutput {
         let now = self.clock.now_ms();
+        self.replica.set_now_ms(now);
+        self.refresh_wal_v3();
         if now >= self.next_tick {
             let behind = (now - self.next_tick) / self.tick_ms + 1;
             // After a long stall, fire a bounded burst instead of hundreds of ticks.

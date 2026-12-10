@@ -22,19 +22,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_apps::{ControllerRevision, DaemonSet, Deployment, ReplicaSet, StatefulSet};
-use rk_api_batch::Job;
+use rk_api_batch::{CronJob, Job};
 use rk_api_certificates::CertificateSigningRequest;
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    ConfigMap, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod, PodCondition,
-    PodIP, ReplicationController, Secret, Service, ServiceAccount,
+    ConfigMap, Endpoints, Event, Namespace, Node, PersistentVolume, PersistentVolumeClaim, Pod,
+    PodCondition, PodIP, ReplicationController, ResourceQuota, Secret, Service, ServiceAccount,
 };
 use rk_api_discovery::EndpointSlice;
 use rk_api_meta::{
     ListMeta, ObjectMeta, PartialObjectMetadata, Status, StatusCause, StatusDetails, Time, TypeMeta,
 };
 use rk_api_policy::PodDisruptionBudget;
+use rk_api_resource::{ResourceClaim, ResourceClaimTemplate};
 use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
+use rk_api_storagemigration::StorageVersionMigration;
 use rk_client_api::mock::{MockWatchHandle, MockWatchStream};
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
@@ -139,6 +141,7 @@ obj_impl!(Pod, status);
 obj_impl!(ReplicaSet, status);
 obj_impl!(Deployment, deployment);
 obj_impl!(Service, status);
+obj_impl!(Endpoints,);
 obj_impl!(Node, status);
 obj_impl!(Namespace, status);
 obj_impl!(Lease, spec);
@@ -158,9 +161,18 @@ obj_impl!(StatefulSet, status);
 obj_impl!(DaemonSet, status);
 obj_impl!(ControllerRevision,);
 obj_impl!(Job, status);
+obj_impl!(CronJob, status);
+obj_impl!(
+    rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler,
+    status
+);
 obj_impl!(ReplicationController, status);
+obj_impl!(ResourceQuota, status);
 obj_impl!(PodDisruptionBudget, status);
 obj_impl!(CertificateSigningRequest, status);
+obj_impl!(ResourceClaim, status);
+obj_impl!(ResourceClaimTemplate, spec);
+obj_impl!(StorageVersionMigration, status);
 
 /// Metadata-only object of a kind without a typed model (e.g. `batch/v1`
 /// `Job`), served so the garbage collector's metadata monitors have
@@ -284,6 +296,11 @@ struct KindStore {
     /// being delivered (a lagging informer: the server state moves on, the
     /// caches do not); released in order by `release_watch_events`.
     held: Option<Vec<HeldEvent>>,
+    /// While `Some((version, queue))`, watch events of the kind reach every
+    /// OTHER version's watchers at once but are queued for `version`'s
+    /// (one version's monitor lags another's); released in order by
+    /// `release_version_watch_events`.
+    held_version: Option<(String, Vec<HeldEvent>)>,
 }
 
 /// A held watch event: `(rv, kind, namespace, body, malformed)`.
@@ -313,6 +330,7 @@ impl KindStore {
             not_found_continue: false,
             scripted_lists: VecDeque::new(),
             held: None,
+            held_version: None,
         }
     }
 }
@@ -479,12 +497,16 @@ pub(crate) struct FakeServer {
     create_faults: Arc<Mutex<Vec<String>>>,
     /// Kind keys whose updates (incl. patches) fail with `500`.
     update_faults: Arc<Mutex<Vec<String>>>,
+    /// `(kind key, object name, status_only)` pairs whose updates fail with `403`.
+    named_update_faults: Arc<Mutex<Vec<(String, String, bool)>>>,
     /// One-shot `(kind key, name)` hooks run when a DELETE or PATCH of that
     /// object arrives, before it is applied (models a concurrent writer
     /// racing the controller between its read and its write).
     write_hooks: Arc<Mutex<Vec<(String, String, WriteHook)>>>,
     /// `(kind key, delay)`: client LISTs of the kind are delayed.
     list_delays: Arc<Mutex<Vec<(String, Duration)>>>,
+    /// Client LISTs carrying a label selector, per kind (F-133).
+    selector_lists: Arc<Mutex<HashMap<String, usize>>>,
     /// `(kind key, name)`: GETs of that object never return.
     hang_gets: Arc<Mutex<Vec<(String, String)>>>,
     /// `(kind key, name, hits)`: GETs of that object answer `500`.
@@ -591,6 +613,7 @@ impl FakeServer {
         };
         reg("", "pods", decode_box::<Pod>, true);
         reg("", "services", decode_box::<Service>, true);
+        reg("", "endpoints", decode_box::<Endpoints>, true);
         reg("", "nodes", decode_box::<Node>, false);
         reg("", "namespaces", decode_box::<Namespace>, false);
         reg("", "configmaps", decode_box::<ConfigMap>, true);
@@ -614,12 +637,20 @@ impl FakeServer {
             true,
         );
         reg("batch", "jobs", decode_box::<Job>, true);
+        reg("batch", "cronjobs", decode_box::<CronJob>, true);
+        reg(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            decode_box::<rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler>,
+            true,
+        );
         reg(
             "",
             "replicationcontrollers",
             decode_box::<ReplicationController>,
             true,
         );
+        reg("", "resourcequotas", decode_box::<ResourceQuota>, true);
         reg(
             "policy",
             "poddisruptionbudgets",
@@ -676,6 +707,24 @@ impl FakeServer {
             decode_generic,
             true,
         );
+        reg(
+            "resource.k8s.io",
+            "resourceclaims",
+            decode_box::<ResourceClaim>,
+            true,
+        );
+        reg(
+            "resource.k8s.io",
+            "resourceclaimtemplates",
+            decode_box::<ResourceClaimTemplate>,
+            true,
+        );
+        reg(
+            "storagemigration.k8s.io",
+            "storageversionmigrations",
+            decode_box::<StorageVersionMigration>,
+            false,
+        );
         reg("", "events", decode_box::<Event>, true);
         let server = Self {
             state: Arc::new(Mutex::new(State {
@@ -695,8 +744,10 @@ impl FakeServer {
             list_faults: Arc::default(),
             create_faults: Arc::default(),
             update_faults: Arc::default(),
+            named_update_faults: Arc::default(),
             write_hooks: Arc::default(),
             list_delays: Arc::default(),
+            selector_lists: Arc::default(),
             hang_gets: Arc::default(),
             get_faults: Arc::default(),
             hung_gets: Arc::default(),
@@ -762,12 +813,47 @@ impl FakeServer {
         });
     }
 
+    /// Client LISTs of `group/resource` that carried a label selector (the
+    /// informers list without one).
+    pub(crate) fn selector_lists(&self, group: &str, resource: &str) -> usize {
+        self.selector_lists
+            .lock()
+            .unwrap()
+            .get(&gvr_key(group, resource))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Holds every watch event of `group/resource` (open watchers see
     /// nothing; reads and LISTs stay current) until
     /// [`Self::release_watch_events`].
     pub(crate) fn hold_watch_events(&self, group: &str, resource: &str) {
         self.with_kind(group, resource, |ks| {
             ks.held.get_or_insert_with(Vec::new);
+        });
+    }
+
+    /// Holds the watch events of `group/resource` for watchers of
+    /// `version` only (every other version's watchers stay current) until
+    /// [`Self::release_version_watch_events`].
+    pub(crate) fn hold_version_watch_events(&self, group: &str, version: &str, resource: &str) {
+        self.with_kind(group, resource, |ks| {
+            ks.held_version = Some((version.to_owned(), Vec::new()));
+        });
+    }
+
+    /// Delivers the version-held watch events in order and stops holding.
+    pub(crate) fn release_version_watch_events(&self, group: &str, resource: &str) {
+        self.with_kind(group, resource, |ks| {
+            if let Some((version, q)) = ks.held_version.take() {
+                for (rv, ev, ns, body, malformed) in q {
+                    Self::deliver_to(
+                        &mut ks.watchers,
+                        |v| v == version,
+                        (rv, ev, &ns, &body, malformed),
+                    );
+                }
+            }
         });
     }
 
@@ -805,6 +891,11 @@ impl FakeServer {
     /// (a malformed LIST response).
     pub(crate) fn codec_list(&self, group: &str, resource: &str, on: bool) {
         self.with_kind(group, resource, |ks| ks.codec_list = on);
+    }
+
+    /// Number of currently open watches on `group/resource`.
+    pub(crate) fn watcher_count(&self, group: &str, resource: &str) -> usize {
+        self.with_kind(group, resource, |ks| ks.watchers.len())
     }
 
     /// Ends every open watch of the kind (cleanly: the stream returns `None`).
@@ -1480,6 +1571,29 @@ impl FakeServer {
         }
     }
 
+    /// Makes updates/status updates of one specific `group/resource` object
+    /// `name` fail with `403 Forbidden`, or clears it.
+    pub(crate) fn fail_update_of(&self, group: &str, resource: &str, name: &str, on: bool) {
+        let entry = (gvr_key(group, resource), name.to_owned(), false);
+        let mut f = self.named_update_faults.lock().unwrap();
+        f.retain(|p| *p != entry);
+        if on {
+            f.push(entry);
+        }
+    }
+
+    /// Makes ONLY `/status` updates of one specific `group/resource` object
+    /// `name` fail with `403 Forbidden` (leaving main spec/taint updates
+    /// allowed), or clears it.
+    pub(crate) fn fail_status_update_of(&self, group: &str, resource: &str, name: &str, on: bool) {
+        let entry = (gvr_key(group, resource), name.to_owned(), true);
+        let mut f = self.named_update_faults.lock().unwrap();
+        f.retain(|p| *p != entry);
+        if on {
+            f.push(entry);
+        }
+    }
+
     /// Installs a one-shot hook fired when a DELETE or PATCH of
     /// `group/resource` `name` arrives (see [`Self::write_hooks`]).
     pub(crate) fn on_write(
@@ -1669,6 +1783,26 @@ impl FakeServer {
         plain(self.do_delete(&target, &DeleteOptions::default(), None)).unwrap();
     }
 
+    /// Overrides an existing object's `metadata.creationTimestamp` (bumping RV).
+    pub(crate) fn set_creation_timestamp<T: ApiKind>(&self, ns: &str, name: &str, ts: Time)
+    where
+        Kube<T>: Obj,
+    {
+        let gvr = Kube::<T>::gvr();
+        let key = gvr_key(&gvr.group, &gvr.resource);
+        let mut st = self.lock();
+        let Some(mut obj) = st
+            .kinds
+            .get(&key)
+            .and_then(|ks| ks.objects.get(&(ns.to_owned(), name.to_owned())))
+            .map(|o| o.clone_box())
+        else {
+            return;
+        };
+        obj.meta_mut().creation_timestamp = ts;
+        Self::commit(&mut st, &key, obj, EV_MODIFIED);
+    }
+
     /// Mutates the stored `Lease` in place (bumping `resourceVersion`).
     pub(crate) fn mutate_lease(&self, ns: &str, name: &str, f: impl FnOnce(&mut Lease)) {
         let key = gvr_key("coordination.k8s.io", "leases");
@@ -1852,9 +1986,18 @@ impl FakeServer {
         };
         let ns = obj.meta().namespace.clone();
         let malformed = ks.codec_watch.contains(&name);
-        match ks.held.as_mut() {
-            Some(q) => q.push((rv, ev, ns.clone(), body.clone(), malformed)),
-            None => Self::deliver(&mut ks.watchers, rv, ev, &ns, &body, malformed),
+        match (ks.held.as_mut(), ks.held_version.as_mut()) {
+            (Some(q), _) => q.push((rv, ev, ns.clone(), body.clone(), malformed)),
+            (None, Some((held, q))) => {
+                let held = held.as_str();
+                Self::deliver_to(
+                    &mut ks.watchers,
+                    |v| v != held,
+                    (rv, ev, &ns, &body, malformed),
+                );
+                q.push((rv, ev, ns.clone(), body.clone(), malformed));
+            }
+            (None, None) => Self::deliver(&mut ks.watchers, rv, ev, &ns, &body, malformed),
         }
         ks.events.push((rv, ev, ns, name, body));
     }
@@ -1867,8 +2010,17 @@ impl FakeServer {
         body: &EncodedBody,
         malformed: bool,
     ) {
-        watchers.retain(|(filter, _, h)| {
-            if filter.as_ref().is_some_and(|f| *f != ns) {
+        Self::deliver_to(watchers, |_| true, (rv, ev, ns, body, malformed));
+    }
+
+    /// [`Self::deliver`] to the watchers whose version passes `version_ok`.
+    fn deliver_to(
+        watchers: &mut Vec<Watcher>,
+        version_ok: impl Fn(&str) -> bool,
+        (rv, ev, ns, body, malformed): (u64, u8, &str, &EncodedBody, bool),
+    ) {
+        watchers.retain(|(filter, version, h)| {
+            if !version_ok(version) || filter.as_ref().is_some_and(|f| *f != ns) {
                 return true;
             }
             if malformed {
@@ -2084,11 +2236,36 @@ impl FakeServer {
         token: Option<&FencingToken>,
     ) -> Result<RawObject, WriteErr> {
         let key = Self::kind_key(&target.gvr);
+        if matches!(sub, Some(Subresource::Status)) {
+            let status_key = gvr_key(
+                &target.gvr.group,
+                &format!("{}/status", target.gvr.resource),
+            );
+            self.fire_write_hook(&status_key, &target.name);
+        }
         if self.update_faults.lock().unwrap().contains(&key) {
             return Err(status_err(
                 500,
                 "InternalError",
                 format!("injected update failure for {key}"),
+            )
+            .into());
+        }
+        if self
+            .named_update_faults
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(k, n, status_only)| {
+                *k == key
+                    && n == &target.name
+                    && (!*status_only || matches!(sub, Some(Subresource::Status)))
+            })
+        {
+            return Err(status_err(
+                403,
+                "Forbidden",
+                format!("injected forbidden update for {key}/{}", target.name),
             )
             .into());
         }
@@ -2700,6 +2877,14 @@ impl RkClient for FakeServer {
             .unwrap()
             .insert(ctx.caller_identity().username.clone());
         let key = Self::kind_key(&collection.gvr);
+        if !opts.label_selector.is_empty() {
+            *self
+                .selector_lists
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default() += 1;
+        }
         let paused = {
             let mut p = self.paused_lists.lock().unwrap();
             p.iter()
@@ -2733,6 +2918,44 @@ impl RkClient for FakeServer {
         body: EncodedBody,
         _opts: &CreateOptions,
     ) -> Result<RawObject, ClientError> {
+        if collection.gvr.group == "authorization.k8s.io"
+            && collection.gvr.resource == "subjectaccessreviews"
+        {
+            let mut sar = Kube::<rk_api_authorization::SubjectAccessReview>::decode(&body)?;
+            if let Some(ra) = sar.0.spec.resource_attributes.as_deref() {
+                let allowed = match (
+                    ra.group.as_str(),
+                    ra.resource.as_str(),
+                    ra.subresource.as_str(),
+                    ra.verb.as_str(),
+                ) {
+                    (
+                        "certificates.k8s.io",
+                        "certificatesigningrequests",
+                        "selfnodeclient",
+                        "create",
+                    ) => sar.0.spec.groups.iter().any(|g| g == "system:nodes"),
+                    (
+                        "certificates.k8s.io",
+                        "certificatesigningrequests",
+                        "nodeclient",
+                        "create",
+                    ) => sar
+                        .0
+                        .spec
+                        .groups
+                        .iter()
+                        .any(|g| g == "system:bootstrappers"),
+                    _ => false,
+                };
+                sar.0.status.allowed = allowed;
+            }
+            let encoded = sar.encode(ContentFormat::Json)?;
+            return Ok(RawObject {
+                body: encoded,
+                resource_version: String::new(),
+            });
+        }
         Box::pin(self.park_create(collection)).await;
         plain(self.create_faulted(collection, &body, None))
     }

@@ -268,11 +268,20 @@ pub fn deletion_conditions(report: &DeletionReport, now: Time) -> Vec<NamespaceC
             now,
         )
     } else {
-        let parts: Vec<String> = report
+        // pkg/controller/namespace/deletion/status_condition_utils.go:109:
+        // `"%s.%s has %d resource instances", gvr.Resource, gvr.Group`
+        // (so a core resource reads `configmaps. has ...`), zero counts
+        // skipped, the formatted entries sorted.
+        let mut parts: Vec<String> = report
             .remaining_resources
             .iter()
-            .map(|(r, n)| format!("{r} has {n} resource instances"))
+            .filter(|&(_, &n)| n > 0)
+            .map(|(gr, n)| {
+                let (resource, group) = gr.split_once('.').unwrap_or((gr.as_str(), ""));
+                format!("{resource}.{group} has {n} resource instances")
+            })
             .collect();
+        parts.sort_unstable();
         cond_value(
             cond::CONTENT_REMAINING,
             "True",
@@ -871,10 +880,39 @@ mod tests {
         let c = deletion_conditions(&report, now);
         let remaining = c.iter().find(|c| c.type_ == cond::CONTENT_REMAINING);
         assert!(remaining.is_some_and(|c| c.status == "True"
-            && c.message == "Some resources are remaining: pods has 2 resource instances"));
+            && c.message == "Some resources are remaining: pods. has 2 resource instances"));
         let fins = c.iter().find(|c| c.type_ == cond::FINALIZERS_REMAINING);
         assert!(fins.is_some_and(|c| c.message.ends_with("example.com/x in 1 resource instances")));
         assert!(!report.content_gone());
+    }
+
+    /// CD7: upstream's `"%s.%s has %d resource instances"` (Resource,
+    /// Group): core resources keep the trailing `.`, entries are sorted
+    /// and zero counts dropped.
+    #[test]
+    fn content_remaining_message_matches_upstream() {
+        let now = Time::from_unix_seconds(10);
+        let mut report = DeletionReport::default();
+        report.remaining_resources.insert("pods".to_owned(), 2);
+        report
+            .remaining_resources
+            .insert("configmaps".to_owned(), 1);
+        report
+            .remaining_resources
+            .insert("deployments.apps".to_owned(), 3);
+        report
+            .remaining_resources
+            .insert("sinks.example.com".to_owned(), 0);
+        let c = deletion_conditions(&report, now);
+        let remaining = c
+            .iter()
+            .find(|c| c.type_ == cond::CONTENT_REMAINING)
+            .unwrap();
+        assert_eq!(
+            remaining.message,
+            "Some resources are remaining: configmaps. has 1 resource instances, \
+             deployments.apps has 3 resource instances, pods. has 2 resource instances"
+        );
     }
 
     #[test]

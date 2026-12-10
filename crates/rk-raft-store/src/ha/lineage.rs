@@ -15,6 +15,10 @@
 //!   `(cluster_id, sorted initial_voters)` — every founding member computes the same id;
 //! * **single-node legacy upgrade** (`initial_voters == [self.id]` over a pre-HA WAL or
 //!   raw checkpoint): [`upgrade`] of `(cluster_id, self.id, upgrade commit index)`;
+//! * **offline seed** (`rustkube ctl snapshot restore --ha-seed`, F-060): [`seeded`] of
+//!   `(cluster_id, sorted voters, archive SHA-256)`, so voters seeded independently
+//!   (one host each) from the same archive and token agree, and two seeds of different
+//!   archives fence each other;
 //! * **joining learner** (`self.id ∉ initial_voters`): `0` (unassigned) until the first
 //!   `Append` / `InstallSnapshot` of a leader carrying a nonzero lineage is adopted.
 //!   Adoption is strictly limited to that case
@@ -83,6 +87,25 @@ pub fn upgrade(cluster_id: u64, id: NodeId, commit: u64) -> u64 {
     mix(h) | UPGRADE_BIT | 1
 }
 
+/// Lineage of a cluster seeded offline from the archive with SHA-256 `archive` (F-060):
+/// the same for every voter seeded from that archive with the same `cluster_id` and
+/// voter set (order and duplicates do not matter). Never `0`, never has [`UPGRADE_BIT`];
+/// a domain tag distinct from [`fresh`].
+#[must_use]
+pub fn seeded(cluster_id: u64, voters: &[NodeId], archive: &[u8; 32]) -> u64 {
+    let mut v = voters.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    let mut h = fnv(FNV_OFFSET, b"rk-ha-lineage/seeded");
+    h = fnv(h, &cluster_id.to_le_bytes());
+    h = fnv(h, archive);
+    h = fnv(h, &u64::try_from(v.len()).unwrap_or(u64::MAX).to_le_bytes());
+    for id in v {
+        h = fnv(h, &id.to_le_bytes());
+    }
+    (mix(h) & !UPGRADE_BIT) | 1
+}
+
 /// `true` when two lineages fence each other: both assigned and different.
 #[must_use]
 pub const fn conflicts(a: u64, b: u64) -> bool {
@@ -92,6 +115,16 @@ pub const fn conflicts(a: u64, b: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seeded_is_order_free_and_distinct_per_archive_and_from_fresh() {
+        let a = seeded(7, &[1, 2, 3], &[1; 32]);
+        assert_eq!(a, seeded(7, &[3, 2, 1, 1], &[1; 32]));
+        assert_ne!(a, seeded(7, &[1, 2, 3], &[2; 32]));
+        assert_ne!(a, seeded(8, &[1, 2, 3], &[1; 32]));
+        assert_ne!(a, fresh(7, &[1, 2, 3]));
+        assert!(a != UNASSIGNED && a & UPGRADE_BIT == 0);
+    }
 
     #[test]
     fn fresh_is_order_free_nonzero_and_disjoint_from_upgrade() {

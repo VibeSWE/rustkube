@@ -56,6 +56,9 @@ const FALLBACK_DELAY: Duration = Duration::from_millis(300);
 /// Minimum per-attempt timeout when serially dialing multiple addresses of the
 /// same family (matching Go `net/dial.go` `partialDeadline`).
 const SERIAL_MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// First per-try TCP connect timeout for one address; doubles after every
+/// unanswered try ([`dial_redial`], F-134).
+const CONNECT_TRY_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Sender = SendRequest<Full<Bytes>>;
 
@@ -119,6 +122,33 @@ impl Clone for ClientIdentity {
             chain: self.chain.clone(),
             key: self.key.clone_key(),
         }
+    }
+}
+
+impl ClientIdentity {
+    /// Parses and cryptographically validates a PEM-encoded client certificate
+    /// chain and private key (PKCS#8, SEC1 EC, or PKCS#1 RSA) for webhook mTLS.
+    ///
+    /// # Errors
+    /// Missing/malformed PEM blocks or a certificate/private-key mismatch.
+    pub fn from_pem_bytes(cert_pem: &[u8], key_pem: &[u8]) -> Result<Self, String> {
+        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("parse webhook client certificate PEM: {e}"))?;
+        if chain.is_empty() {
+            return Err("webhook client certificate PEM contains no certificates".to_owned());
+        }
+        let key = PrivateKeyDer::from_pem_slice(key_pem)
+            .map_err(|e| format!("parse webhook client private key PEM: {e}"))?;
+        // Fail fast if the private key does not match the leaf certificate or
+        // uses an unsupported algorithm.
+        let _verified = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| format!("webhook client TLS config: {e}"))?
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_client_auth_cert(chain.clone(), key.clone_key())
+            .map_err(|e| format!("validate webhook client certificate/key pair: {e}"))?;
+        Ok(Self { chain, key })
     }
 }
 
@@ -254,6 +284,30 @@ pub fn check_destination(ip: IpAddr, allow_loopback: bool) -> Result<(), CallErr
     }
 }
 
+/// The request URL Go's `rest.Client` reports in a transport error
+/// (`https://` + `net.JoinHostPort(serverName, port)` + path, the path
+/// carrying any `?timeout=` query): the port is always explicit.
+#[must_use]
+pub fn request_url(server_name: &str, port: u16, path: &str) -> String {
+    let bare = server_name.trim_matches(['[', ']']);
+    if bare.contains(':') {
+        format!("https://[{bare}]:{port}{path}")
+    } else {
+        format!("https://{bare}:{port}{path}")
+    }
+}
+
+/// A transport failure in Go's `*url.Error` form, `Post "<url>": <reason>`
+/// (what upstream wraps as `failed to call webhook: %w`).
+#[cold]
+#[inline(never)]
+fn post_failed(ep: &Endpoint<'_>, reason: impl core::fmt::Display) -> CallError {
+    call(format!(
+        "Post {:?}: {reason}",
+        request_url(ep.server_name, ep.port, ep.path)
+    ))
+}
+
 fn host_header(server_name: &str, port: u16) -> String {
     let bare = server_name.trim_matches(['[', ']']);
     let is_v6 = bare.contains(':');
@@ -309,8 +363,50 @@ fn partial_deadline(
     now.checked_add(attempt).unwrap_or(deadline).min(deadline)
 }
 
+/// Dials `addr` until `attempt_dl`, abandoning a connect that has had no
+/// answer within the current per-try timeout ([`CONNECT_TRY_TIMEOUT`],
+/// doubling per try) and redialing on a FRESH socket (F-134).
+///
+/// A webhook Service is dialed at its ClusterIP. Right after the Service is
+/// created, the node proxy may not have programmed its DNAT yet, so the first
+/// SYN leaves untranslated and is black-holed. Its conntrack entry then pins
+/// every retransmission of that socket to the untranslated path, so a single
+/// connect would hang until the whole webhook deadline (30 s for conversion).
+/// A fresh socket has a new source port, a new conntrack entry and therefore a
+/// fresh DNAT decision. Only the connect stage is retried (no request byte has
+/// been sent), so this is safe for non-idempotent admission calls too. An
+/// immediate error (refused, unreachable) is returned at once, as Go's dialer
+/// does; only an unanswered connect is redialed.
+///
+/// Returns `None` once `attempt_dl` passes without a connection.
+async fn dial_redial<T, F, Fut>(
+    addr: SocketAddr,
+    attempt_dl: tokio::time::Instant,
+    dial: &F,
+) -> Option<std::io::Result<T>>
+where
+    F: Fn(SocketAddr) -> Fut,
+    Fut: core::future::Future<Output = std::io::Result<T>>,
+{
+    let mut per_try = CONNECT_TRY_TIMEOUT;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= attempt_dl {
+            return None;
+        }
+        let try_dl = now
+            .checked_add(per_try)
+            .map_or(attempt_dl, |t| t.min(attempt_dl));
+        if let Ok(res) = tokio::time::timeout_at(try_dl, dial(addr)).await {
+            return Some(res);
+        }
+        per_try = per_try.saturating_mul(2);
+    }
+}
+
 /// Dials `addrs` sequentially within `deadline`, retaining the first dial
-/// error unless the shared `deadline` expires.
+/// error unless the shared `deadline` expires. Each address is redialed on a
+/// fresh socket while its connects go unanswered ([`dial_redial`]).
 async fn dial_serial_with<T, F, Fut>(
     addrs: &[SocketAddr],
     deadline: Option<tokio::time::Instant>,
@@ -329,10 +425,10 @@ where
                     return Err(DialErr::DeadlineExceeded);
                 }
                 let attempt_dl = partial_deadline(now, dl, addrs.len().saturating_sub(idx));
-                match tokio::time::timeout_at(attempt_dl, dial(addr)).await {
-                    Ok(Ok(conn)) => return Ok((addr, conn)),
-                    Ok(Err(e)) => call(format!("dial tcp {addr}: {e}")),
-                    Err(_elapsed) => {
+                match dial_redial(addr, attempt_dl, dial).await {
+                    Some(Ok(conn)) => return Ok((addr, conn)),
+                    Some(Err(e)) => call(format!("dial tcp {addr}: {e}")),
+                    None => {
                         if attempt_dl >= dl || tokio::time::Instant::now() >= dl {
                             return Err(DialErr::DeadlineExceeded);
                         }
@@ -624,20 +720,49 @@ impl WebhookClient {
         Ok(fresh)
     }
 
-    /// POSTs `body` to `ep` within `timeout`; returns the `2xx` response
-    /// body.
+    /// POSTs `body` to `ep` within `timeout` (from now); returns the `2xx`
+    /// response body. See [`Self::post_until`].
     ///
     /// # Errors
-    /// [`CallError::Trust`] for an unusable trust configuration (checked
-    /// before dialing), [`CallError::Call`] for an empty address list, a
-    /// refused destination ([`check_destination`], checked on every candidate
-    /// before dialing) and everything else.
+    /// As [`Self::post_until`].
     pub async fn post(
         &self,
         ep: &Endpoint<'_>,
         body: Vec<u8>,
         timeout: Duration,
     ) -> Result<Vec<u8>, CallError> {
+        let deadline = tokio::time::Instant::now().checked_add(timeout);
+        self.post_before(ep, body, deadline).await
+    }
+
+    /// POSTs `body` to `ep` before the caller's absolute `deadline` — the
+    /// SAME instant that already bounded the caller's address lookup, so
+    /// destination checks, TLS setup, dial, handshake and the HTTP exchange
+    /// never get a fresh budget; returns the `2xx` response body.
+    ///
+    /// # Errors
+    /// [`CallError::Trust`] for an unusable trust configuration (checked
+    /// before dialing), [`CallError::Call`] for a passed deadline, an empty
+    /// address list, a refused destination ([`check_destination`], checked
+    /// on every candidate before dialing) and everything else.
+    pub async fn post_until(
+        &self,
+        ep: &Endpoint<'_>,
+        body: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> Result<Vec<u8>, CallError> {
+        self.post_before(ep, body, Some(deadline)).await
+    }
+
+    async fn post_before(
+        &self,
+        ep: &Endpoint<'_>,
+        body: Vec<u8>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Vec<u8>, CallError> {
+        if deadline.is_some_and(|dl| dl <= tokio::time::Instant::now()) {
+            return Err(post_failed(ep, "context deadline exceeded"));
+        }
         if ep.addrs.is_empty() {
             return Err(call("webhook endpoint has no destination addresses"));
         }
@@ -651,15 +776,11 @@ impl WebhookClient {
                 ep.server_name
             ))
         })?;
-        let deadline = tokio::time::Instant::now().checked_add(timeout);
         let fut = self.exchange(cfg, ep, name, bundle, Bytes::from(body), deadline);
         match deadline {
             Some(dl) => match tokio::time::timeout_at(dl, fut).await {
                 Ok(r) => r,
-                Err(_elapsed) => Err(call(format!(
-                    "context deadline exceeded (timeout {}s)",
-                    timeout.as_secs()
-                ))),
+                Err(_elapsed) => Err(post_failed(ep, "context deadline exceeded")),
             },
             None => fut.await,
         }
@@ -684,7 +805,11 @@ impl WebhookClient {
         };
         let mut sender = self
             .acquire_sender(cfg, ep.addrs, name, &mut key, deadline)
-            .await?;
+            .await
+            .map_err(|e| match e {
+                CallError::Call(m) => post_failed(ep, m),
+                t @ CallError::Trust(_) => t,
+            })?;
         let host = host_header(ep.server_name, ep.port);
         let req = http::Request::post(ep.path)
             .header(http::header::HOST, host)
@@ -695,7 +820,7 @@ impl WebhookClient {
         let resp = sender
             .send_request(req)
             .await
-            .map_err(|e| call(format!("webhook request failed: {e}")))?;
+            .map_err(|e| post_failed(ep, e))?;
         let status = resp.status();
         if status.is_redirection() {
             return Err(call(format!(
@@ -735,6 +860,16 @@ impl WebhookClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_url_is_go_join_host_port() {
+        assert_eq!(
+            request_url("hooks.webhooks.svc", 443, "/v?timeout=1s"),
+            "https://hooks.webhooks.svc:443/v?timeout=1s"
+        );
+        assert_eq!(request_url("::1", 8443, "/"), "https://[::1]:8443/");
+        assert_eq!(request_url("[::1]", 8443, "/"), "https://[::1]:8443/");
+    }
 
     #[test]
     fn bundles_are_all_or_nothing() {
@@ -1002,6 +1137,96 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("slow-primary-boom"), "{err}");
+    }
+
+    /// F-134: a webhook Service ClusterIP dialed before the node proxy has
+    /// programmed its DNAT black-holes the first SYN, and conntrack pins that
+    /// socket. The connect must be abandoned after the first per-try timeout
+    /// and redialed on a fresh socket, not left hanging until the 30 s
+    /// conversion deadline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn blackholed_first_syn_redials_on_a_fresh_socket() {
+        use std::io;
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Instant;
+
+        let svc = SocketAddr::from((Ipv4Addr::new(10, 248, 0, 7), 9443));
+
+        // 1. First SYN black-holed (pending forever), the fresh socket
+        //    connects: success after ~one per-try timeout, two dials.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&tries);
+        let started = Instant::now();
+        let dl = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+        let (addr, tag) = connect_tcp_with(&[svc], dl, FALLBACK_DELAY, move |_a| {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    core::future::pending::<io::Result<&'static str>>().await
+                } else {
+                    Ok("fresh-socket")
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!((addr, tag), (svc, "fresh-socket"));
+        assert_eq!(tries.load(Ordering::SeqCst), 2);
+        assert!(
+            elapsed >= Duration::from_millis(900),
+            "redialed before the first try timed out: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "black-holed first SYN pinned the connect: {elapsed:?}"
+        );
+
+        // 2. An immediate error (refused) is NOT redialed: one dial, prompt
+        //    failure, the error is kept.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&tries);
+        let started = Instant::now();
+        let dl = Some(tokio::time::Instant::now() + Duration::from_secs(30));
+        let err = connect_tcp_with(&[svc], dl, FALLBACK_DELAY, move |_a| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Err::<(), _>(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "refused-once",
+                ))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("refused-once"), "{err}");
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        // 3. Every SYN black-holed: redials (doubling per-try timeouts) until
+        //    the caller's deadline, then fails as a deadline, never past it.
+        let tries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&tries);
+        let started = Instant::now();
+        let dl = Some(tokio::time::Instant::now() + Duration::from_millis(1500));
+        let err = connect_tcp_with(&[svc], dl, FALLBACK_DELAY, move |_a| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            core::future::pending::<io::Result<()>>()
+        })
+        .await
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("context deadline exceeded"),
+            "{err}"
+        );
+        assert_eq!(
+            tries.load(Ordering::SeqCst),
+            2,
+            "1 s try, then the 0.5 s rest"
+        );
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

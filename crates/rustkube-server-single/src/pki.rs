@@ -8,6 +8,12 @@
 //! * `admin.crt` (`0644`) / `admin.key` (`0600`) — admin client cert
 //!   (`CN=kubernetes-admin`, `O=system:masters`)
 //! * `sa.key` (`0600`) — ServiceAccount JWT ES256 signing key
+//! * `front-proxy/ca.crt` (`0644`) / `front-proxy/ca.key` (`0600`) — the
+//!   separate front-proxy CA (`CN=front-proxy-ca`) extension API servers trust
+//!   through `requestheader-client-ca-file`
+//! * `front-proxy-client.crt` (`0644`) / `front-proxy-client.key` (`0600`) —
+//!   the aggregator's client certificate (`CN=front-proxy-client`, signed by
+//!   the front-proxy CA) presented to extension API servers
 //!
 //! All files are reused across restarts once validated (file type, `0600`
 //! permissions on secrets, CA signature, key-pair match, validity window, EKU,
@@ -25,7 +31,8 @@ use std::time::Duration;
 
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _};
-use rk_apiserver::TlsConfig;
+use rk_apiserver::aggregation::FRONT_PROXY_CLIENT_CN;
+use rk_apiserver::{AggregationConfig, TlsConfig};
 use rk_authn::{
     AdminKubeconfig, AuthenticatorChain, BootstrapToken, BootstrapTokenAuthenticator,
     CaBootstrapConfig, CaBundle, Clock as _, ClusterCa, LeafCertSpec,
@@ -39,10 +46,12 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTi
 use zeroize::Zeroizing;
 
 use crate::config::ServerConfig;
-use crate::error::{ServerError, err_cancelled, err_io, err_pki};
+use crate::error::{ServerError, err_cancelled, err_io, err_pki, err_storage};
 
 /// Admin client certificate Common Name (`CN=kubernetes-admin`).
 pub const ADMIN_COMMON_NAME: &str = "kubernetes-admin";
+/// Dedicated webhook mTLS client certificate Common Name.
+pub const WEBHOOK_CLIENT_COMMON_NAME: &str = "system:kube-apiserver-webhook-client";
 /// Kubeconfig cluster name.
 pub const CLUSTER_NAME: &str = "rustkube";
 /// Kubeconfig context name.
@@ -121,6 +130,166 @@ pub(crate) fn acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, Server
     {
         let _ = lock_path;
         Ok(InitLockGuard { _file: file })
+    }
+}
+
+/// Acquires `<data-dir>/.init.lock` with a single non-blocking exclusive
+/// `flock(LOCK_EX | LOCK_NB)` on an **already existing** data directory.
+///
+/// Used by offline maintenance commands (such as `store delete-key`) so they
+/// immediately refuse to run while a server is initializing or holding the
+/// data-dir lock, without creating a non-existent data directory.
+pub(crate) fn try_acquire_init_lock(data_dir: &Path) -> Result<InitLockGuard, ServerError> {
+    let meta = fs::symlink_metadata(data_dir)
+        .map_err(|e| err_io(format!("stat data-dir {}: {e}", data_dir.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(err_io(format!(
+            "data-dir {} must be an existing directory (not a symlink or file)",
+            data_dir.display()
+        )));
+    }
+    let lock_path = data_dir.join(".init.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(err_pki(format!(
+                "init lock path {} must be a regular file (not a symlink or directory)",
+                lock_path.display()
+            )));
+        }
+        Ok(_) | Err(_) => {}
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+
+        let fd = rustix::fs::open(
+            &lock_path,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+        File::from(fd)
+    };
+
+    #[cfg(not(unix))]
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::FlockOperation;
+
+        loop {
+            match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(InitLockGuard { _file: file }),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    return Err(err_storage(format!(
+                        "data-dir lock {} is held by another process; stop the server before running offline store repair",
+                        lock_path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(err_io(format!(
+                        "acquire non-blocking exclusive flock on {}: {e}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = lock_path;
+        Ok(InitLockGuard { _file: file })
+    }
+}
+
+/// Read-only variant of [`try_acquire_init_lock`] for `--dry-run`: never
+/// creates `<data-dir>/.init.lock` and opens an existing lock file read-only
+/// (`O_RDONLY | O_NOFOLLOW`), taking a non-blocking exclusive `flock` when it
+/// exists so a starting server still excludes inspection without touching disk.
+pub(crate) fn try_acquire_init_lock_readonly(
+    data_dir: &Path,
+) -> Result<Option<InitLockGuard>, ServerError> {
+    let meta = fs::symlink_metadata(data_dir)
+        .map_err(|e| err_io(format!("stat data-dir {}: {e}", data_dir.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(err_io(format!(
+            "data-dir {} must be an existing directory (not a symlink or file)",
+            data_dir.display()
+        )));
+    }
+    let lock_path = data_dir.join(".init.lock");
+    match fs::symlink_metadata(&lock_path) {
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(err_pki(format!(
+                "init lock path {} must be a regular file (not a symlink or directory)",
+                lock_path.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(err_io(format!(
+                "stat init lock {}: {e}",
+                lock_path.display()
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags};
+
+        let fd = rustix::fs::open(
+            &lock_path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+        File::from(fd)
+    };
+
+    #[cfg(not(unix))]
+    let file = File::open(&lock_path)
+        .map_err(|e| err_io(format!("open init lock {}: {e}", lock_path.display())))?;
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::FlockOperation;
+
+        loop {
+            match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                Ok(()) => return Ok(Some(InitLockGuard { _file: file })),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(rustix::io::Errno::WOULDBLOCK) => {
+                    return Err(err_storage(format!(
+                        "data-dir lock {} is held by another process; stop the server before running offline store repair",
+                        lock_path.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(err_io(format!(
+                        "acquire non-blocking exclusive flock on {}: {e}",
+                        lock_path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = lock_path;
+        Ok(Some(InitLockGuard { _file: file }))
     }
 }
 
@@ -365,8 +534,37 @@ pub struct ClusterPki {
     apiserver_key_pkcs8_der: Zeroizing<Vec<u8>>,
     admin_cert_pem: String,
     admin_key_pem: Zeroizing<String>,
+    webhook_client_cert_der: Vec<u8>,
+    webhook_client_key_pkcs8_der: Zeroizing<Vec<u8>>,
     sa_signing_key: SigningKey,
+    front_proxy: FrontProxyPki,
 }
+
+/// Front-proxy CA and the aggregator's client credentials signed by it.
+struct FrontProxyPki {
+    ca_cert_pem: String,
+    /// The full validated `front-proxy-client.crt` chain, leaf first and
+    /// every intermediate after it, exactly as presented to extension API
+    /// servers (an extension trusting only the front-proxy root needs the
+    /// intermediates to build the path).
+    client_chain_der: Vec<Vec<u8>>,
+    client_key_pkcs8_der: Zeroizing<Vec<u8>>,
+}
+
+impl FrontProxyPki {
+    /// The client certificate chain handed to `rustls` (leaf first).
+    fn client_chain(&self) -> Vec<CertificateDer<'static>> {
+        self.client_chain_der
+            .iter()
+            .map(|d| CertificateDer::from(d.clone()))
+            .collect()
+    }
+}
+
+/// Subdirectory of `<data-dir>/pki/` holding the front-proxy CA.
+const FRONT_PROXY_DIR: &str = "front-proxy";
+/// Common name of the front-proxy CA.
+pub const FRONT_PROXY_CA_COMMON_NAME: &str = "front-proxy-ca";
 
 impl core::fmt::Debug for ClusterPki {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -393,17 +591,36 @@ impl ClusterPki {
     /// [`InitLockGuard`] for `config.data_dir`.
     pub(crate) fn load_or_bootstrap_locked(config: &ServerConfig) -> Result<Self, ServerError> {
         let dir = config.pki_dir();
+        let shared_pki = config.pki_dir.is_some();
         ensure_private_dir(&dir)?;
+        // When using an explicit shared `--pki-dir`, serialize any lazy CA / SA /
+        // admin bootstrap under `<pki-dir>/.init.lock` so concurrent voters on one
+        // host never race while initializing shared material (reusing the
+        // caller's held `<data-dir>/.init.lock` when both name one directory).
+        let _shared_lock = acquire_shared_pki_lock(config, &dir)?;
         let clock = SystemClock;
 
         let ca = load_or_bootstrap_ca(config, clock)?;
 
         let (dns_sans, ip_sans) = apiserver_sans(config);
-        let (apiserver_cert_der, apiserver_key_pkcs8_der) =
-            load_or_issue_apiserver(&dir, &ca, &dns_sans, &ip_sans, clock)?;
+        let (apiserver_cert_der, apiserver_key_pkcs8_der) = if shared_pki {
+            load_shared_or_issue_local_apiserver(
+                &dir,
+                &config.data_dir.join("pki"),
+                &ca,
+                &dns_sans,
+                &ip_sans,
+                clock,
+            )?
+        } else {
+            load_or_issue_apiserver(&dir, &ca, &dns_sans, &ip_sans, clock)?
+        };
 
         let (admin_cert_pem, admin_key_pem) = load_or_issue_admin(&dir, &ca, clock)?;
+        let (webhook_client_cert_der, webhook_client_key_pkcs8_der) =
+            load_or_issue_webhook_client(&dir, &ca, clock)?;
         let sa_signing_key = load_or_create_sa_key(&dir)?;
+        let front_proxy = load_or_bootstrap_front_proxy(&dir, clock)?;
 
         Ok(Self {
             ca,
@@ -411,7 +628,111 @@ impl ClusterPki {
             apiserver_key_pkcs8_der,
             admin_cert_pem,
             admin_key_pem,
+            webhook_client_cert_der,
+            webhook_client_key_pkcs8_der,
             sa_signing_key,
+            front_proxy,
+        })
+    }
+
+    /// Front-proxy CA certificate PEM (`requestheader-client-ca-file`).
+    #[must_use]
+    pub fn front_proxy_ca_pem(&self) -> &str {
+        &self.front_proxy.ca_cert_pem
+    }
+
+    /// The aggregation layer's configuration over the persistent PKI: the
+    /// `front-proxy-client` certificate (signed by the front-proxy CA) is
+    /// presented to extension API servers, and
+    /// `kube-system/extension-apiserver-authentication` publishes the
+    /// cluster CA as `client-ca-file` and the front-proxy CA as
+    /// `requestheader-client-ca-file` (allowed names `[front-proxy-client]`,
+    /// `X-Remote-*` headers).
+    #[must_use]
+    pub fn aggregation_config(&self) -> AggregationConfig {
+        AggregationConfig::new(
+            self.front_proxy.client_chain(),
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                self.front_proxy.client_key_pkcs8_der.as_slice().to_vec(),
+            )),
+            self.front_proxy.ca_cert_pem.clone(),
+            self.ca.cert_pem().to_owned(),
+        )
+    }
+
+    /// HA control-plane voters: loads the PROVISIONED shared cluster identity
+    /// from `config.pki_dir()` and NEVER generates an independent cluster CA,
+    /// admin identity, or ServiceAccount signing key (`sa.key`).
+    ///
+    /// Every file of [`HA_REQUIRED_PKI_FILES`] (minted once by
+    /// `rustkube-server-single ha-pki --out <DIR>` and distributed to every
+    /// voter via `--pki-dir`) must already exist and validate; otherwise startup
+    /// fails closed so no voter can join quorum and serve under a divergent CA
+    /// or `sa.key` (clients would see TLS / token authentication failures
+    /// depending on which voter serves them). Only a per-node serving
+    /// certificate signed by the SHARED CA may be issued (under
+    /// `<data-dir>/pki`) when the shared `apiserver.crt` SANs do not cover this
+    /// voter's addresses.
+    ///
+    /// Assumes the caller holds [`InitLockGuard`] for `config.data_dir`.
+    ///
+    /// # Errors
+    /// [`ServerError`] naming every missing shared PKI file, or on any
+    /// validation / cryptographic failure.
+    pub(crate) fn load_provisioned_ha_locked(config: &ServerConfig) -> Result<Self, ServerError> {
+        let dir = config.pki_dir();
+        let mut missing = Vec::new();
+        for name in HA_REQUIRED_PKI_FILES {
+            if !path_entry_exists(&dir.join(name))? {
+                missing.push(name);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(err_pki(format!(
+                "HA control-plane voters require the provisioned shared cluster PKI in {} \
+                 (mint it once with `rustkube-server-single ha-pki --out <DIR>` and pass the \
+                 same directory to every voter via --pki-dir); refusing to generate an \
+                 independent cluster CA / sa.key; missing: {}",
+                dir.display(),
+                missing.join(", ")
+            )));
+        }
+        let _shared_lock = acquire_shared_pki_lock(config, &dir)?;
+        validate_public_file(&dir.join("ca.crt"))?;
+        validate_secret_file(&dir.join("ca.key"))?;
+        validate_public_file(&dir.join("admin.crt"))?;
+        validate_secret_file(&dir.join("admin.key"))?;
+        validate_public_file(&dir.join("apiserver.crt"))?;
+        validate_secret_file(&dir.join("apiserver.key"))?;
+        validate_secret_file(&dir.join("sa.key"))?;
+        let clock = SystemClock;
+        // Both `ca.crt` and `ca.key` exist (checked above), so this only loads.
+        let ca = ClusterCa::load_or_bootstrap(&dir, &CaBootstrapConfig::default(), &clock)
+            .map_err(|e| err_pki(format!("load provisioned cluster CA: {e}")))?;
+        let (dns_sans, ip_sans) = apiserver_sans(config);
+        let (apiserver_cert_der, apiserver_key_pkcs8_der) = load_shared_or_issue_local_apiserver(
+            &dir,
+            &config.data_dir.join("pki"),
+            &ca,
+            &dns_sans,
+            &ip_sans,
+            clock,
+        )?;
+        let (admin_cert_pem, admin_key_pem) = load_provisioned_admin(&dir, &ca, clock)?;
+        let (webhook_client_cert_der, webhook_client_key_pkcs8_der) =
+            load_or_issue_webhook_client(&dir, &ca, clock)?;
+        let sa_signing_key = load_existing_sa_key(&dir)?;
+        let front_proxy = load_or_bootstrap_front_proxy(&dir, clock)?;
+        Ok(Self {
+            ca,
+            apiserver_cert_der,
+            apiserver_key_pkcs8_der,
+            admin_cert_pem,
+            admin_key_pem,
+            webhook_client_cert_der,
+            webhook_client_key_pkcs8_der,
+            sa_signing_key,
+            front_proxy,
         })
     }
 
@@ -457,14 +778,50 @@ impl ClusterPki {
     pub fn service_account_token_authenticator(
         &self,
     ) -> Result<Arc<ServiceAccountTokenAuthenticator>, ServerError> {
+        self.service_account_token_authenticator_for(&[], None)
+    }
+
+    /// [`Self::service_account_token_authenticator`] for the
+    /// `--service-account-issuer` values `issuers` (empty: [`SA_ISSUER`]; the
+    /// first signs, all verify and are the default API audiences, upstream
+    /// `pkg/kubeapiserver/options/authentication.go:616`) and an optional
+    /// `--service-account-jwks-uri`.
+    ///
+    /// Matches upstream `StaticPublicKeysGetter` (`pkg/serviceaccount/jwt.go:292, :366`):
+    /// only the canonical SPKI-sha256 `kid` is indexed; tokens carrying an
+    /// unknown non-empty `kid` (such as a legacy RFC 7638 thumbprint) are
+    /// rejected with `401 Unauthorized`.
+    ///
+    /// # Errors
+    /// [`ServerError`] on an invalid issuer / JWKS URI or signing key.
+    pub fn service_account_token_authenticator_for(
+        &self,
+        issuers: &[String],
+        jwks_uri: Option<&str>,
+    ) -> Result<Arc<ServiceAccountTokenAuthenticator>, ServerError> {
         let sa_key = SigningKey::from_pkcs8_der(
             Zeroizing::new(self.sa_signing_key.pkcs8_der().to_vec()),
             Some(self.sa_signing_key.kid().to_owned()),
         )
         .map_err(|e| err_pki(format!("clone SA signing key: {e}")))?;
         let ring = Arc::new(SigningKeyRing::new(sa_key));
-        let sa_auth = ServiceAccountTokenAuthenticator::new(SA_ISSUER, ring)
-            .map_err(|e| err_pki(format!("SA token authenticator: {e}")))?;
+        let (primary, extra) = match issuers.split_first() {
+            Some((first, rest)) => (first.as_str(), rest.to_vec()),
+            None => (SA_ISSUER, Vec::new()),
+        };
+        let mut sa_auth = ServiceAccountTokenAuthenticator::new(primary, ring)
+            .and_then(|a| a.with_additional_issuers(extra))
+            .map_err(|e| err_pki(format!("--service-account-issuer: {e}")))?;
+        if !issuers.is_empty() {
+            sa_auth = sa_auth
+                .with_default_audiences(issuers.to_vec())
+                .map_err(|e| err_pki(format!("--service-account-issuer: {e}")))?;
+        }
+        if let Some(uri) = jwks_uri.filter(|u| !u.is_empty()) {
+            sa_auth = sa_auth
+                .with_jwks_uri(uri)
+                .map_err(|e| err_pki(format!("--service-account-jwks-uri: {e}")))?;
+        }
         Ok(Arc::new(sa_auth))
     }
 
@@ -609,6 +966,42 @@ impl ClusterPki {
         Ok(kc)
     }
 
+    /// Builds the webhook mTLS [`rk_apiserver::ClientIdentity`]: loads the
+    /// explicit `--admission-webhook-client-cert` /
+    /// `--admission-webhook-client-key` pair when configured, otherwise returns
+    /// the dedicated cluster-CA-signed `webhook-client` identity
+    /// (`CN=system:kube-apiserver-webhook-client`).
+    ///
+    /// # Errors
+    /// [`ServerError`] if configured files are missing, symlinked, overly
+    /// permissive, malformed, or mismatched.
+    pub fn webhook_client_identity(
+        &self,
+        config: &ServerConfig,
+    ) -> Result<rk_apiserver::ClientIdentity, ServerError> {
+        if let (Some(cert_path), Some(key_path)) = (
+            config.admission_webhook_client_cert.as_deref(),
+            config.admission_webhook_client_key.as_deref(),
+        ) {
+            validate_public_file(cert_path)?;
+            validate_secret_file(key_path)?;
+            let cert_pem = fs::read(cert_path)
+                .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+            let key_pem = Zeroizing::new(
+                fs::read(key_path)
+                    .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+            );
+            return rk_apiserver::ClientIdentity::from_pem_bytes(&cert_pem, &key_pem)
+                .map_err(err_pki);
+        }
+        Ok(rk_apiserver::ClientIdentity {
+            chain: vec![CertificateDer::from(self.webhook_client_cert_der.clone())],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                self.webhook_client_key_pkcs8_der.as_slice().to_vec(),
+            )),
+        })
+    }
+
     /// Signs a custom client certificate under the cluster CA (useful for
     /// tests or additional component credentials).
     ///
@@ -654,6 +1047,60 @@ impl ClusterPki {
             .sign_leaf(&spec, &SystemClock)
             .map_err(|e| err_pki(format!("sign kubelet serving cert for {node_name:?}: {e}")))
     }
+}
+
+/// Shared cluster identity files an HA voter requires in `--pki-dir` (written
+/// by `ha-pki`); a voter never generates any of them.
+pub const HA_REQUIRED_PKI_FILES: [&str; 7] = [
+    "ca.crt",
+    "ca.key",
+    "apiserver.crt",
+    "apiserver.key",
+    "admin.crt",
+    "admin.key",
+    "sa.key",
+];
+
+/// `true` iff `a` and `b` both exist and resolve to the same directory inode
+/// (`(st_dev, st_ino)` on Unix).
+pub(crate) fn same_directory(a: &Path, b: &Path) -> Result<bool, ServerError> {
+    let meta = |p: &Path| match fs::metadata(p) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err_io(format!("stat {}: {e}", p.display()))),
+    };
+    let (Some(ma), Some(mb)) = (meta(a)?, meta(b)?) else {
+        return Ok(false);
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        drop((ma, mb));
+        let canon = |p: &Path| {
+            fs::canonicalize(p).map_err(|e| err_io(format!("canonicalize {}: {e}", p.display())))
+        };
+        Ok(canon(a)? == canon(b)?)
+    }
+}
+
+/// Takes `<pki-dir>/.init.lock` for an explicit shared `--pki-dir`, EXCEPT when
+/// `pki_dir` is the very same directory inode as `<data-dir>`: the caller
+/// already holds that `.init.lock`, and a second independently opened
+/// descriptor's blocking exclusive `flock` would conflict with it inside this
+/// one process (deadlocking startup and SIGTERM shutdown), so the held lock is
+/// reused instead.
+fn acquire_shared_pki_lock(
+    config: &ServerConfig,
+    dir: &Path,
+) -> Result<Option<InitLockGuard>, ServerError> {
+    if config.pki_dir.is_none() || same_directory(dir, &config.data_dir)? {
+        return Ok(None);
+    }
+    acquire_init_lock(dir).map(Some)
 }
 
 fn path_entry_exists(path: &Path) -> Result<bool, ServerError> {
@@ -787,16 +1234,27 @@ fn apiserver_sans(config: &ServerConfig) -> (Vec<String>, Vec<IpAddr>) {
             ips.push(ip);
         }
     }
-    if let Some(adv) = &config.advertise_host {
-        let stripped = adv.trim_start_matches('[').trim_end_matches(']');
+    let add_host_san = |raw: &str, dns: &mut Vec<String>, ips: &mut Vec<IpAddr>| {
+        let host = crate::config::strip_optional_port(raw);
+        let stripped = host.trim_start_matches('[').trim_end_matches(']');
         if let Ok(ip) = stripped.parse::<IpAddr>() {
-            if !ips.contains(&ip) {
+            if !ip.is_unspecified() && !ips.contains(&ip) {
                 ips.push(ip);
             }
-        } else if !stripped.is_empty() && !dns.iter().any(|d| d == stripped) {
+        } else if !stripped.is_empty()
+            && stripped
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+            && !dns.iter().any(|d| d == stripped)
+        {
             dns.push(stripped.to_owned());
         }
+    };
+    if let Some(adv) = &config.advertise_host {
+        add_host_san(adv, &mut dns, &mut ips);
     }
+    let ext = config.external_host();
+    add_host_san(&ext, &mut dns, &mut ips);
     (dns, ips)
 }
 
@@ -808,12 +1266,54 @@ fn verify_ecdsa_key_matches_cert(key_der: &[u8], subject_public_key: &[u8]) -> b
     kp.public_key().as_ref() == subject_public_key
 }
 
+/// Mints shared cluster PKI material (`ca.{crt,key}`, `admin.{crt,key}`,
+/// `sa.key`, and `apiserver.{crt,key}` with default SANs plus `extra_sans`) into
+/// `dir` for multi-voter HA control planes (`ha-pki`). Refuses to overwrite an
+/// existing `ca.crt`.
+pub(crate) fn write_shared_cluster_pki(
+    dir: &Path,
+    extra_sans: &[String],
+) -> Result<(), ServerError> {
+    ensure_private_dir(dir)?;
+    let ca_cert_path = dir.join("ca.crt");
+    if path_entry_exists(&ca_cert_path)? {
+        return Err(err_pki(format!(
+            "{} already exists; refusing to replace an existing cluster CA",
+            ca_cert_path.display()
+        )));
+    }
+    let clock = SystemClock;
+    let ca = ClusterCa::load_or_bootstrap(dir, &CaBootstrapConfig::default(), &clock)
+        .map_err(|e| err_pki(format!("generate cluster CA: {e}")))?;
+    let cfg = ServerConfig::new(dir);
+    let (mut dns_sans, mut ip_sans) = apiserver_sans(&cfg);
+    for san in extra_sans {
+        let stripped = san.trim().trim_start_matches('[').trim_end_matches(']');
+        if stripped.is_empty() {
+            continue;
+        }
+        if let Ok(ip) = stripped.parse::<IpAddr>() {
+            if !ip_sans.contains(&ip) {
+                ip_sans.push(ip);
+            }
+        } else if !dns_sans.iter().any(|d| d == stripped) {
+            dns_sans.push(stripped.to_owned());
+        }
+    }
+    let _ = load_or_issue_apiserver(dir, &ca, &dns_sans, &ip_sans, clock)?;
+    let _ = load_or_issue_admin(dir, &ca, clock)?;
+    let _ = load_or_create_sa_key(dir)?;
+    let _ = load_or_bootstrap_front_proxy(dir, clock)?;
+    Ok(())
+}
+
 fn verify_server_cert_against_ca(
     leaf_der: &[u8],
     key_der: &[u8],
     ca: &ClusterCa,
     required_dns: &[String],
     required_ips: &[IpAddr],
+    allow_superset: bool,
     clock: SystemClock,
 ) -> bool {
     let Ok(parsed) = parse_certificate(leaf_der) else {
@@ -830,15 +1330,24 @@ fn verify_server_cert_against_ca(
         return false;
     }
 
-    // Verify exact required DNS and IP SAN sets (regenerate if advertised host/IPs changed).
+    // Verify required DNS and IP SAN sets (exact match for per-node single-node
+    // PKI so stale advertised hosts are pruned; superset match for shared HA PKI).
     let got_dns: BTreeSet<&str> = parsed.dns_names.iter().map(String::as_str).collect();
     let want_dns: BTreeSet<&str> = required_dns.iter().map(String::as_str).collect();
-    if got_dns != want_dns {
+    if allow_superset {
+        if !want_dns.is_subset(&got_dns) {
+            return false;
+        }
+    } else if got_dns != want_dns {
         return false;
     }
     let got_ips: BTreeSet<IpAddr> = parsed.ip_addresses.iter().copied().collect();
     let want_ips: BTreeSet<IpAddr> = required_ips.iter().copied().collect();
-    if got_ips != want_ips {
+    if allow_superset {
+        if !want_ips.is_subset(&got_ips) {
+            return false;
+        }
+    } else if got_ips != want_ips {
         return false;
     }
 
@@ -863,6 +1372,46 @@ fn verify_server_cert_against_ca(
             None,
         )
         .is_ok()
+}
+
+/// Shared `--pki-dir` serving cert resolution: reuses `shared_dir/apiserver.{crt,key}`
+/// read-only when its SANs already cover `(dns_sans, ip_sans)`; otherwise issues (or
+/// reloads) a per-node serving cert under `local_dir` signed by the shared `ca` so
+/// concurrent HA voters never overwrite each other's serving certificates.
+fn load_shared_or_issue_local_apiserver(
+    shared_dir: &Path,
+    local_dir: &Path,
+    ca: &ClusterCa,
+    dns_sans: &[String],
+    ip_sans: &[IpAddr],
+    clock: SystemClock,
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), ServerError> {
+    let cert_path = shared_dir.join("apiserver.crt");
+    let key_path = shared_dir.join("apiserver.key");
+    if path_entry_exists(&cert_path)? && path_entry_exists(&key_path)? {
+        validate_secret_file(&key_path)?;
+        validate_public_file(&cert_path)?;
+        let cert_pem = fs::read_to_string(&cert_path)
+            .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+        let key_pem = Zeroizing::new(
+            fs::read_to_string(&key_path)
+                .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+        );
+        if let (Ok(certs), Ok(key_der)) = (
+            decode_pem_all(&cert_pem, "CERTIFICATE"),
+            decode_pem_single_secret(&key_pem, "PRIVATE KEY"),
+        ) {
+            if let Some(leaf) = certs.into_iter().next() {
+                if verify_server_cert_against_ca(
+                    &leaf, &key_der, ca, dns_sans, ip_sans, true, clock,
+                ) {
+                    return Ok((leaf, key_der));
+                }
+            }
+        }
+    }
+    ensure_private_dir(local_dir)?;
+    load_or_issue_apiserver(local_dir, ca, dns_sans, ip_sans, clock)
 }
 
 fn load_or_issue_apiserver(
@@ -896,7 +1445,9 @@ fn load_or_issue_apiserver(
             decode_pem_single_secret(&key_pem, "PRIVATE KEY"),
         ) {
             if let Some(leaf) = certs.into_iter().next() {
-                if verify_server_cert_against_ca(&leaf, &key_der, ca, dns_sans, ip_sans, clock) {
+                if verify_server_cert_against_ca(
+                    &leaf, &key_der, ca, dns_sans, ip_sans, false, clock,
+                ) {
                     return Ok((leaf, key_der));
                 }
             }
@@ -971,6 +1522,193 @@ fn load_or_issue_admin(
     Ok((signed.cert_pem, signed.key_pem))
 }
 
+/// Loads (validating file types, `0600` keys, signature, validity, EKU,
+/// key-pair match and `CN=front-proxy-client`) or bootstraps the front-proxy
+/// CA under `<pki>/front-proxy/` and the aggregator's client certificate.
+/// A `ca.key` orphaned by an interrupted first bootstrap (no `ca.crt` was
+/// ever published and no client credential was issued, so nothing can trust
+/// it yet) is replaced; a `ca.key` whose `ca.crt` is missing while
+/// `front-proxy-client.{crt,key}` exist fails startup instead (the key is
+/// kept). A client certificate that no longer verifies against the CA is
+/// reissued; a verifying one is reused with its full chain (leaf +
+/// intermediates).
+fn load_or_bootstrap_front_proxy(
+    dir: &Path,
+    clock: SystemClock,
+) -> Result<FrontProxyPki, ServerError> {
+    let ca_dir = dir.join(FRONT_PROXY_DIR);
+    ensure_private_dir(&ca_dir)?;
+    let ca_cert_path = ca_dir.join("ca.crt");
+    let ca_key_path = ca_dir.join("ca.key");
+    let ca_cert_exists = path_entry_exists(&ca_cert_path)?;
+    let ca_key_exists = path_entry_exists(&ca_key_path)?;
+    if ca_key_exists {
+        validate_secret_file(&ca_key_path)?;
+    }
+    let cert_path = dir.join("front-proxy-client.crt");
+    let key_path = dir.join("front-proxy-client.key");
+    let cert_exists = path_entry_exists(&cert_path)?;
+    let key_exists = path_entry_exists(&key_path)?;
+    if ca_cert_exists {
+        validate_public_file(&ca_cert_path)?;
+    } else if ca_key_exists {
+        if cert_exists || key_exists {
+            // The CA already issued the persisted front-proxy client
+            // credentials (and `requestheader-client-ca-file` may have been
+            // handed to extension API servers): its certificate is missing,
+            // not orphaned. Never destroy an established CA key.
+            return Err(front_proxy_ca_cert_missing(&ca_cert_path, &ca_key_path));
+        }
+        // Interrupted first bootstrap: `ca.key` was written but `ca.crt`
+        // never published and nothing was issued, so nothing can trust it.
+        fs::remove_file(&ca_key_path)
+            .map_err(|e| err_io(format!("remove orphan {}: {e}", ca_key_path.display())))?;
+        sync_dir_path(&ca_dir)?;
+    }
+    let ca = ClusterCa::load_or_bootstrap(
+        &ca_dir,
+        &CaBootstrapConfig {
+            common_name: FRONT_PROXY_CA_COMMON_NAME.to_owned(),
+            organization: None,
+            ..CaBootstrapConfig::default()
+        },
+        &clock,
+    )
+    .map_err(|e| err_pki(format!("load front-proxy CA: {e}")))?;
+
+    if key_exists {
+        validate_secret_file(&key_path)?;
+    }
+    if cert_exists {
+        validate_public_file(&cert_path)?;
+    }
+    if cert_exists && key_exists {
+        let cert_pem = fs::read_to_string(&cert_path)
+            .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+        let key_pem = Zeroizing::new(
+            fs::read_to_string(&key_path)
+                .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+        );
+        // rk-authn's client-certificate verifier: CA signature, validity,
+        // clientAuth EKU and key-pair match, then the exact identity.
+        let probe = AdminKubeconfig {
+            cluster_name: CLUSTER_NAME.to_owned(),
+            server_url: "https://127.0.0.1:6443".to_owned(),
+            context_name: CONTEXT_NAME.to_owned(),
+            user_name: FRONT_PROXY_CLIENT_CN.to_owned(),
+            ca_cert_pem: ca.cert_pem().to_owned(),
+            client_cert_pem: cert_pem.clone(),
+            client_key_pem: key_pem.clone(),
+        };
+        if probe
+            .verify(&clock)
+            .is_ok_and(|id| id.username == FRONT_PROXY_CLIENT_CN)
+        {
+            // The whole verified chain (leaf + intermediates) is kept.
+            if let (Ok(chain), Ok(key_der)) = (
+                decode_pem_all(&cert_pem, "CERTIFICATE"),
+                decode_pem_single_secret(&key_pem, "PRIVATE KEY"),
+            ) {
+                if !chain.is_empty() {
+                    return Ok(FrontProxyPki {
+                        ca_cert_pem: ca.cert_pem().to_owned(),
+                        client_chain_der: chain,
+                        client_key_pkcs8_der: key_der,
+                    });
+                }
+            }
+        }
+    }
+    let signed = ca
+        .sign_leaf(
+            &LeafCertSpec::client(FRONT_PROXY_CLIENT_CN, Vec::new()),
+            &clock,
+        )
+        .map_err(|e| err_pki(format!("sign front-proxy client cert: {e}")))?;
+    write_secret_file_atomic(&key_path, signed.key_pem.as_bytes())
+        .map_err(|e| err_pki(format!("write {}: {e}", key_path.display())))?;
+    write_public_file_atomic(&cert_path, signed.cert_pem.as_bytes())
+        .map_err(|e| err_pki(format!("write {}: {e}", cert_path.display())))?;
+    Ok(FrontProxyPki {
+        ca_cert_pem: ca.cert_pem().to_owned(),
+        client_chain_der: vec![signed.cert_der],
+        client_key_pkcs8_der: signed.key_pkcs8_der,
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn front_proxy_ca_cert_missing(ca_cert_path: &Path, ca_key_path: &Path) -> ServerError {
+    err_pki(format!(
+        "front-proxy CA certificate {} is missing while its key {} and the front-proxy client \
+         credentials it issued exist; refusing to replace an established CA key: restore {} \
+         (or remove the whole front-proxy PKI deliberately)",
+        ca_cert_path.display(),
+        ca_key_path.display(),
+        ca_cert_path.display(),
+    ))
+}
+
+fn load_or_issue_webhook_client(
+    dir: &Path,
+    ca: &ClusterCa,
+    clock: SystemClock,
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), ServerError> {
+    let cert_path = dir.join("webhook-client.crt");
+    let key_path = dir.join("webhook-client.key");
+
+    let cert_exists = path_entry_exists(&cert_path)?;
+    let key_exists = path_entry_exists(&key_path)?;
+    if key_exists {
+        validate_secret_file(&key_path)?;
+    }
+    if cert_exists {
+        validate_public_file(&cert_path)?;
+    }
+
+    if cert_exists && key_exists {
+        let cert_pem = fs::read_to_string(&cert_path)
+            .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+        let key_pem = Zeroizing::new(
+            fs::read_to_string(&key_path)
+                .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+        );
+        let probe = AdminKubeconfig {
+            cluster_name: CLUSTER_NAME.to_owned(),
+            server_url: "https://127.0.0.1:6443".to_owned(),
+            context_name: CONTEXT_NAME.to_owned(),
+            user_name: WEBHOOK_CLIENT_COMMON_NAME.to_owned(),
+            ca_cert_pem: ca.cert_pem().to_owned(),
+            client_cert_pem: cert_pem.clone(),
+            client_key_pem: key_pem.clone(),
+        };
+        if let Ok(identity) = probe.verify(&clock) {
+            if identity.username == WEBHOOK_CLIENT_COMMON_NAME
+                && identity.groups.iter().all(|g| g == "system:authenticated")
+            {
+                if let (Ok(certs), Ok(key_der)) = (
+                    decode_pem_all(&cert_pem, "CERTIFICATE"),
+                    decode_pem_single_secret(&key_pem, "PRIVATE KEY"),
+                ) {
+                    if let Some(leaf) = certs.into_iter().next() {
+                        return Ok((leaf, key_der));
+                    }
+                }
+            }
+        }
+    }
+
+    let spec = LeafCertSpec::client(WEBHOOK_CLIENT_COMMON_NAME, Vec::new());
+    let signed = ca
+        .sign_leaf(&spec, &clock)
+        .map_err(|e| err_pki(format!("sign webhook client cert: {e}")))?;
+    write_secret_file_atomic(&key_path, signed.key_pem.as_bytes())
+        .map_err(|e| err_pki(format!("write {}: {e}", key_path.display())))?;
+    write_public_file_atomic(&cert_path, signed.cert_pem.as_bytes())
+        .map_err(|e| err_pki(format!("write {}: {e}", cert_path.display())))?;
+    Ok((signed.cert_der, signed.key_pkcs8_der))
+}
+
 fn load_or_create_sa_key(dir: &Path) -> Result<SigningKey, ServerError> {
     let path = dir.join("sa.key");
     if path_entry_exists(&path)? {
@@ -987,4 +1725,305 @@ fn load_or_create_sa_key(dir: &Path) -> Result<SigningKey, ServerError> {
     write_secret_file_atomic(&path, pem.as_bytes())
         .map_err(|e| err_pki(format!("write {}: {e}", path.display())))?;
     Ok(key)
+}
+
+/// HA: loads and verifies the PROVISIONED admin client identity
+/// (`CN=kubernetes-admin`, `O=system:masters`, signed by the shared CA);
+/// never re-issues it.
+fn load_provisioned_admin(
+    dir: &Path,
+    ca: &ClusterCa,
+    clock: SystemClock,
+) -> Result<(String, Zeroizing<String>), ServerError> {
+    let cert_path = dir.join("admin.crt");
+    let key_path = dir.join("admin.key");
+    let cert_pem = fs::read_to_string(&cert_path)
+        .map_err(|e| err_io(format!("read {}: {e}", cert_path.display())))?;
+    let key_pem = Zeroizing::new(
+        fs::read_to_string(&key_path)
+            .map_err(|e| err_io(format!("read {}: {e}", key_path.display())))?,
+    );
+    let probe = AdminKubeconfig {
+        cluster_name: CLUSTER_NAME.to_owned(),
+        server_url: "https://127.0.0.1:6443".to_owned(),
+        context_name: CONTEXT_NAME.to_owned(),
+        user_name: ADMIN_COMMON_NAME.to_owned(),
+        ca_cert_pem: ca.cert_pem().to_owned(),
+        client_cert_pem: cert_pem.clone(),
+        client_key_pem: key_pem.clone(),
+    };
+    let identity = probe.verify(&clock).map_err(|e| {
+        err_pki(format!(
+            "provisioned {} does not verify against the shared cluster CA: {e}",
+            cert_path.display()
+        ))
+    })?;
+    if identity.username != ADMIN_COMMON_NAME
+        || !identity.groups.iter().any(|g| g == GROUP_SYSTEM_MASTERS)
+    {
+        return Err(err_pki(format!(
+            "provisioned {} is not the cluster admin identity (CN={ADMIN_COMMON_NAME}, O={GROUP_SYSTEM_MASTERS})",
+            cert_path.display()
+        )));
+    }
+    Ok((cert_pem, key_pem))
+}
+
+/// HA: loads the PROVISIONED shared ServiceAccount signing key; never generates one.
+fn load_existing_sa_key(dir: &Path) -> Result<SigningKey, ServerError> {
+    let path = dir.join("sa.key");
+    validate_secret_file(&path)?;
+    let pem = Zeroizing::new(
+        fs::read_to_string(&path).map_err(|e| err_io(format!("read {}: {e}", path.display())))?,
+    );
+    SigningKey::from_pem(&pem, None).map_err(|e| err_pki(format!("parse {}: {e}", path.display())))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn front_proxy_dir() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("pki");
+        ensure_private_dir(&dir).unwrap();
+        (tmp, dir)
+    }
+
+    /// Astra R1 P1-1: a front-proxy `ca.key` whose `ca.crt` vanished after
+    /// it issued the persisted client credentials is never unlinked —
+    /// startup fails and the key survives; only a truly orphaned key (no
+    /// issuance evidence) is replaced.
+    #[test]
+    fn missing_front_proxy_ca_cert_with_issued_client_fails_and_keeps_key() {
+        let (_tmp, dir) = front_proxy_dir();
+        let first = load_or_bootstrap_front_proxy(&dir, SystemClock).unwrap();
+        let ca_crt = dir.join(FRONT_PROXY_DIR).join("ca.crt");
+        let ca_key = dir.join(FRONT_PROXY_DIR).join("ca.key");
+        let key_before = fs::read(&ca_key).unwrap();
+        fs::remove_file(&ca_crt).unwrap();
+
+        let err = load_or_bootstrap_front_proxy(&dir, SystemClock)
+            .err()
+            .expect("missing front-proxy CA cert must fail");
+        assert!(err.message().contains("refusing to replace"), "{err}");
+        assert_eq!(fs::read(&ca_key).unwrap(), key_before, "ca.key was touched");
+        assert!(!ca_crt.exists());
+
+        // Either issued credential alone is evidence too.
+        fs::remove_file(dir.join("front-proxy-client.crt")).unwrap();
+        assert!(load_or_bootstrap_front_proxy(&dir, SystemClock).is_err());
+        assert_eq!(fs::read(&ca_key).unwrap(), key_before);
+
+        // Restoring the certificate recovers the same CA.
+        fs::write(&ca_crt, &first.ca_cert_pem).unwrap();
+        let again = load_or_bootstrap_front_proxy(&dir, SystemClock).unwrap();
+        assert_eq!(again.ca_cert_pem, first.ca_cert_pem);
+
+        // No issuance evidence at all: an interrupted first bootstrap's
+        // orphan key is replaced by a fresh CA.
+        let (_tmp2, fresh) = front_proxy_dir();
+        let orphan_dir = fresh.join(FRONT_PROXY_DIR);
+        ensure_private_dir(&orphan_dir).unwrap();
+        write_secret_file_atomic(&orphan_dir.join("ca.key"), &key_before).unwrap();
+        let rebuilt = load_or_bootstrap_front_proxy(&fresh, SystemClock).unwrap();
+        assert!(fresh.join("front-proxy-client.crt").exists());
+        assert_ne!(fs::read(orphan_dir.join("ca.key")).unwrap(), key_before);
+        assert_eq!(rebuilt.client_chain_der.len(), 1);
+    }
+
+    /// Astra R1 P1-2: a front-proxy client certificate issued through an
+    /// intermediate (root -> intermediate -> leaf) is reused with its FULL
+    /// chain, and the whole chain is what `rustls` presents.
+    #[test]
+    fn front_proxy_client_chain_keeps_intermediates() {
+        let (_tmp, dir) = front_proxy_dir();
+        let _boot = load_or_bootstrap_front_proxy(&dir, SystemClock).unwrap();
+        let ca_dir = dir.join(FRONT_PROXY_DIR);
+        let root = ClusterCa::from_pem(
+            &fs::read_to_string(ca_dir.join("ca.crt")).unwrap(),
+            &fs::read_to_string(ca_dir.join("ca.key")).unwrap(),
+        )
+        .unwrap();
+        let inter = root
+            .sign_intermediate_ca(
+                &CaBootstrapConfig {
+                    common_name: "front-proxy-intermediate".to_owned(),
+                    organization: None,
+                    ..CaBootstrapConfig::default()
+                },
+                &SystemClock,
+            )
+            .unwrap();
+        let leaf = inter
+            .sign_leaf(
+                &LeafCertSpec::client(FRONT_PROXY_CLIENT_CN, Vec::new()),
+                &SystemClock,
+            )
+            .unwrap();
+        let chain_pem = format!("{}{}", leaf.cert_pem, inter.cert_pem());
+        write_public_file_atomic(&dir.join("front-proxy-client.crt"), chain_pem.as_bytes())
+            .unwrap();
+        write_secret_file_atomic(&dir.join("front-proxy-client.key"), leaf.key_pem.as_bytes())
+            .unwrap();
+
+        let fp = load_or_bootstrap_front_proxy(&dir, SystemClock).unwrap();
+        assert_eq!(
+            fp.client_chain_der,
+            vec![leaf.cert_der.clone(), inter.cert_der().to_vec()],
+            "the verified chain must be reused whole, not reissued or truncated"
+        );
+        let presented = fp.client_chain();
+        assert_eq!(presented.len(), 2);
+        assert_eq!(presented[0].as_ref(), leaf.cert_der.as_slice());
+        assert_eq!(presented[1].as_ref(), inter.cert_der());
+        // The files were reused, not rewritten.
+        assert_eq!(
+            fs::read_to_string(dir.join("front-proxy-client.crt")).unwrap(),
+            chain_pem
+        );
+    }
+
+    /// Runs `f` on a helper thread, failing (instead of hanging the suite) if it
+    /// does not finish within `secs` seconds.
+    fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _worker = std::thread::spawn(move || {
+            let _sent = tx.send(f());
+        });
+        match rx.recv_timeout(Duration::from_secs(secs)) {
+            Ok(v) => v,
+            Err(e) => panic!("operation did not complete within {secs}s (deadlock?): {e}"),
+        }
+    }
+
+    #[test]
+    fn same_data_and_pki_dir_reuses_held_init_lock_without_deadlock() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("rk");
+        let mut cfg = ServerConfig::for_tests(&root);
+        cfg.pki_dir = Some(root.clone());
+        // `--data-dir X --pki-dir X`: first boot generates, restart reloads.
+        let first = cfg.clone();
+        let pki = within(60, move || ClusterPki::load_or_bootstrap(&first)).unwrap();
+        let second = cfg.clone();
+        let again = within(60, move || ClusterPki::load_or_bootstrap(&second)).unwrap();
+        assert_eq!(pki.ca_cert_pem(), again.ca_cert_pem());
+        assert!(same_directory(&root, &cfg.pki_dir()).unwrap());
+
+        // A held `<data-dir>/.init.lock` (as `ControlPlaneServer` startup holds it)
+        // must be reused, not re-acquired through a second descriptor.
+        let held = cfg.clone();
+        within(60, move || {
+            let _guard = acquire_init_lock(&held.data_dir).unwrap();
+            ClusterPki::load_or_bootstrap_locked(&held).map(|_| ())
+        })
+        .unwrap();
+
+        // A distinct directory still gets its own `<pki-dir>/.init.lock`.
+        let other = tmp.path().join("other-pki");
+        ensure_private_dir(&other).unwrap();
+        assert!(!same_directory(&root, &other).unwrap());
+        assert!(!same_directory(&root, &tmp.path().join("absent")).unwrap());
+    }
+
+    #[test]
+    fn ha_voter_fails_closed_without_provisioned_shared_pki_and_sa_key() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let pki_dir = tmp.path().join("pki");
+        let mut cfg = ServerConfig::for_tests(tmp.path().join("node-1"));
+        cfg.pki_dir = Some(pki_dir.clone());
+
+        // 1. Empty / absent shared PKI: fail closed, generate NOTHING.
+        let err = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap_err();
+        assert!(err.to_string().contains("ca.crt"), "{err}");
+        assert!(err.to_string().contains("sa.key"), "{err}");
+        for name in HA_REQUIRED_PKI_FILES {
+            assert!(
+                !pki_dir.join(name).exists(),
+                "HA voter must never generate {name}"
+            );
+        }
+
+        // 2. Fully provisioned (`ha-pki`) shared PKI loads.
+        write_shared_cluster_pki(&pki_dir, &[]).unwrap();
+        let ca_before = fs::read(pki_dir.join("ca.crt")).unwrap();
+        let sa_before = fs::read(pki_dir.join("sa.key")).unwrap();
+        let pki = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap();
+        assert_eq!(pki.ca_cert_pem().as_bytes(), ca_before.as_slice());
+
+        // 3. Missing ONLY `sa.key`: fail closed and never mint an independent key.
+        fs::remove_file(pki_dir.join("sa.key")).unwrap();
+        let err = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap_err();
+        assert!(err.to_string().contains("sa.key"), "{err}");
+        assert!(!pki_dir.join("sa.key").exists());
+        assert!(!cfg.data_dir.join("pki").join("sa.key").exists());
+
+        // 4. Missing ONLY the CA key: fail closed, CA untouched.
+        fs::write(pki_dir.join("sa.key"), &sa_before).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(pki_dir.join("sa.key"), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(ClusterPki::load_provisioned_ha_locked(&cfg).is_ok());
+        fs::remove_file(pki_dir.join("ca.key")).unwrap();
+        let err = ClusterPki::load_provisioned_ha_locked(&cfg).unwrap_err();
+        assert!(err.to_string().contains("ca.key"), "{err}");
+        assert_eq!(fs::read(pki_dir.join("ca.crt")).unwrap(), ca_before);
+    }
+
+    #[test]
+    fn webhook_client_identity_auto_minted_and_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ServerConfig::for_tests(dir.path());
+        let pki = ClusterPki::load_or_bootstrap(&cfg).unwrap();
+
+        // Auto-minted dedicated webhook client cert is persisted and reused.
+        let cert_path = cfg.pki_dir().join("webhook-client.crt");
+        let key_path = cfg.pki_dir().join("webhook-client.key");
+        assert!(cert_path.is_file());
+        assert!(key_path.is_file());
+        let id1 = pki.webhook_client_identity(&cfg).unwrap();
+        assert_eq!(id1.chain.len(), 1);
+        let leaf1 = id1.chain.first().unwrap().as_ref();
+        let parsed = parse_certificate(leaf1).unwrap();
+        assert_eq!(
+            parsed.subject_cn.as_deref(),
+            Some(WEBHOOK_CLIENT_COMMON_NAME)
+        );
+        assert!(parsed.subject_orgs.is_empty());
+
+        let cert_bytes = fs::read(&cert_path).unwrap();
+        let pki2 = ClusterPki::load_or_bootstrap(&cfg).unwrap();
+        assert_eq!(fs::read(&cert_path).unwrap(), cert_bytes);
+        let id2 = pki2.webhook_client_identity(&cfg).unwrap();
+        assert_eq!(id2.chain.first().unwrap().as_ref(), leaf1);
+
+        // Explicit flag override loads a distinct client cert/key pair.
+        let custom = pki
+            .issue_client_cert("custom-webhook-client", Vec::new())
+            .unwrap();
+        let custom_cert = dir.path().join("custom.crt");
+        let custom_key = dir.path().join("custom.key");
+        write_public_file_atomic(&custom_cert, custom.cert_pem.as_bytes()).unwrap();
+        write_secret_file_atomic(&custom_key, custom.key_pem.as_bytes()).unwrap();
+
+        let mut cfg_override = cfg.clone();
+        cfg_override.admission_webhook_client_cert = Some(custom_cert.clone());
+        cfg_override.admission_webhook_client_key = Some(custom_key.clone());
+        let id3 = pki.webhook_client_identity(&cfg_override).unwrap();
+        assert_eq!(
+            id3.chain.first().unwrap().as_ref(),
+            custom.cert_der.as_slice()
+        );
+
+        // Mismatched cert/key override fails fast at startup.
+        let other = pki
+            .issue_client_cert("other-webhook-client", Vec::new())
+            .unwrap();
+        let bad_key = dir.path().join("other.key");
+        write_secret_file_atomic(&bad_key, other.key_pem.as_bytes()).unwrap();
+        cfg_override.admission_webhook_client_key = Some(bad_key);
+        assert!(pki.webhook_client_identity(&cfg_override).is_err());
+    }
 }

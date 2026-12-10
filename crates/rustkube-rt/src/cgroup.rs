@@ -115,6 +115,9 @@ pub struct LeafLimits {
     pub cpu_quota_us: u32,
     /// `cpu.max` period µs (0 = 100000).
     pub cpu_period_us: u32,
+    /// Cgroup v1-scale CPU shares (`2..=262144`, `0` = unset), converted to
+    /// cgroup v2 `cpu.weight` (`1..=10000`) via [`cpu_shares_to_weight`].
+    pub cpu_shares: u64,
 }
 
 /// Bits reported back in `Launched.aux`.
@@ -127,43 +130,358 @@ pub mod applied {
     pub const PIDS_MAX: u32 = 1 << 9;
     /// `cpu.max` written.
     pub const CPU_MAX: u32 = 1 << 10;
+    /// `cpu.weight` written.
+    pub const CPU_WEIGHT: u32 = 1 << 11;
 }
 
-/// Writes the limits into an existing leaf; returns [`applied`] bits.
+/// Minimum cgroup v2 `cpu.max` period / quota in microseconds (kernel `1ms`).
+pub const MIN_CPU_US: u32 = 1_000;
+/// Maximum cgroup v2 `cpu.max` period in microseconds (kernel `1s`).
+pub const MAX_CPU_PERIOD_US: u32 = 1_000_000;
+/// Default cgroup v2 `cpu.max` period in microseconds (`100ms`).
+pub const DEFAULT_CPU_PERIOD_US: u32 = 100_000;
+/// Floor of cgroup v1-scale CPU shares (upstream kubelet `cm.MinShares`); an
+/// explicit tiny request (`1m`/`2m`) maps to it.
+pub const MIN_CPU_SHARES: u64 = 2;
+
+/// `cpu.weight` of a container leaf **without** any CPU request
+/// (`cpu_shares == 0`): upstream `MinShares` converted, never the kernel
+/// default `100` (see [`UnsetShares::BestEffortFloor`]).
+pub const BEST_EFFORT_CPU_WEIGHT: u64 = 1;
+
+/// What `cpu_shares == 0` ("no CPU request") means for the cgroup written.
+///
+/// An explicit `cpu_shares > 0` — **including** [`MIN_CPU_SHARES`] from a
+/// `1m`/`2m` request — is always a requested bound: it is written, and fails
+/// closed with [`no_cpu_controller`] when the `cpu` controller is absent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnsetShares {
+    /// Leave `cpu.weight` untouched (pod-level parent cgroup).
+    Keep,
+    /// Container leaf: write [`BEST_EFFORT_CPU_WEIGHT`] where `cpu.weight`
+    /// exists and skip it (never an error) where the controller is not
+    /// delegated — without `+cpu` no sibling's weight is enforced either, so
+    /// skipping cannot hand this container more CPU than anyone else.
+    BestEffortFloor,
+}
+
+/// Converts Kubernetes / OCI cgroup v1 CPU shares (`2..=262144`, default `1024`)
+/// to cgroup v2 `cpu.weight` (`1..=10000`, default `100`), matching upstream
+/// `opencontainers/cgroups.ConvertCPUSharesToCgroupV2Value`.
+///
+/// `0` means unset and returns `0`.
+#[must_use]
+pub fn cpu_shares_to_weight(cpu_shares: u64) -> u64 {
+    if cpu_shares == 0 {
+        return 0;
+    }
+    if cpu_shares <= 2 {
+        return 1;
+    }
+    if cpu_shares >= 262_144 {
+        return 10_000;
+    }
+    // `2 < cpu_shares < 262144`, so the cast to `f64` is exact.
+    #[allow(clippy::cast_precision_loss)]
+    let l = (cpu_shares as f64).log2();
+    let exponent = (l * l + 125.0 * l) / 612.0 - 7.0 / 34.0;
+    let raw = 10.0_f64.powf(exponent).ceil();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let w = if raw.is_finite() && raw >= 1.0 {
+        raw as u64
+    } else {
+        1
+    };
+    w.clamp(1, 10_000)
+}
+
+/// Validates `cpu.max` quota and period before any cgroup file is written,
+/// returning the effective period in microseconds.
+fn validate_cpu_params(quota_us: u32, period_us: u32) -> io::Result<u32> {
+    let period = if period_us == 0 {
+        DEFAULT_CPU_PERIOD_US
+    } else {
+        period_us
+    };
+    if !(MIN_CPU_US..=MAX_CPU_PERIOD_US).contains(&period) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cpu_period_us ({period}) must be in {MIN_CPU_US}..={MAX_CPU_PERIOD_US}"),
+        ));
+    }
+    if quota_us > 0 && quota_us < MIN_CPU_US {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("cpu_quota_us ({quota_us}) must be 0 or >= {MIN_CPU_US}"),
+        ));
+    }
+    Ok(period)
+}
+
+/// Opens the cgroup directory `path` **once** (`O_RDONLY | O_DIRECTORY |
+/// O_NOFOLLOW | O_CLOEXEC`); every later interface-file access is
+/// descriptor-relative ([`apply_limits_at`], [`join_procs`],
+/// [`update_limits`]), so nothing outside that cgroup can be written whatever
+/// happens to the path afterwards.
+///
+/// # Errors
+/// The directory is missing, a symlink, or not a directory.
+pub fn open_cgroup_dir(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(i32::try_from(flags.bits()).unwrap_or(0))
+        .open(path)
+}
+
+/// Moves the calling process into the cgroup pinned by `dir` (`cgroup.procs`
+/// ← `0`, descriptor-relative).
+///
+/// # Errors
+/// Write failure.
+pub fn join_procs(dir: &std::fs::File) -> io::Result<()> {
+    write_at(dir, "cgroup.procs", "0")
+}
+
+/// Moves process `pid` (a raw pid of the caller's PID namespace) into the
+/// cgroup pinned by `dir` (`cgroup.procs` ← `pid`, descriptor-relative).
+///
+/// # Errors
+/// `pid <= 0` or a write failure.
+pub fn join_pid_at(dir: &std::fs::File, pid: i32) -> io::Result<()> {
+    if pid <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cgroup.procs: invalid pid",
+        ));
+    }
+    write_at(dir, "cgroup.procs", &pid.to_string())
+}
+
+/// The pids in `cgroup.procs` of the cgroup pinned by `dir` (raw pids of
+/// the caller's PID namespace; unparsable lines are skipped).
+///
+/// # Errors
+/// Read failure.
+pub fn procs_at(dir: &std::fs::File) -> io::Result<Vec<i32>> {
+    Ok(read_at(dir, "cgroup.procs")?
+        .split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect())
+}
+
+/// Writes `1` to `cgroup.kill` of the cgroup pinned by `dir`.
+///
+/// # Errors
+/// Write failure (e.g. kernel < 5.14).
+pub fn kill_all_at(dir: &std::fs::File) -> io::Result<()> {
+    write_at(dir, "cgroup.kill", "1")
+}
+
+/// The `cpu.weight` to write for `l` under `unset`, decided **before** any
+/// byte is written: `Some(w)` to write, `None` to leave it. An explicit
+/// `cpu_shares > 0` without a `cpu.weight` file fails closed.
+fn weight_plan(dir: &std::fs::File, l: &LeafLimits, unset: UnsetShares) -> io::Result<Option<u64>> {
+    let (weight, required) = match (l.cpu_shares, unset) {
+        (0, UnsetShares::Keep) => return Ok(None),
+        (0, UnsetShares::BestEffortFloor) => (BEST_EFFORT_CPU_WEIGHT, false),
+        (s, _) => (cpu_shares_to_weight(s), true),
+    };
+    match open_write_probe(dir, "cpu.weight") {
+        Ok(f) => {
+            drop(f);
+            Ok(Some(weight))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound && required => Err(no_cpu_controller()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Launch-time limits of a fresh container leaf pinned by `dir` (opened with
+/// [`open_cgroup_dir`]); returns [`applied`] bits. Never touches anything but
+/// that directory's own interface files (descriptor-relative, `O_NOFOLLOW`,
+/// never `O_CREAT`).
 ///
 /// `memory.oom.group = 1` makes an OOM kill take down the whole container (pid 1
 /// included), so the exit is `SIGKILL` + `oom_kill > 0` → `OOMKilled`, matching
 /// upstream kubelet semantics on cgroup v2. `memory.swap.max = 0` keeps the limit hard.
+/// `cpu_shares == 0` gets the best-effort floor ([`UnsetShares::BestEffortFloor`]).
+///
+/// Every CPU file (quota and weight) is probed **before** the first write, so
+/// a missing `cpu` controller fails the launch without writing anything.
 ///
 /// # Errors
-/// A requested limit could not be written.
-pub fn apply_limits(leaf: &Path, l: &LeafLimits) -> io::Result<u32> {
+/// A requested limit is invalid, its controller is absent, or a write failed.
+pub fn apply_limits_at(dir: &std::fs::File, l: &LeafLimits) -> io::Result<u32> {
+    let period = validate_cpu_params(l.cpu_quota_us, l.cpu_period_us)?;
+    if l.cpu_quota_us > 0 {
+        match open_write_probe(dir, "cpu.max") {
+            Ok(f) => drop(f),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(no_cpu_controller()),
+            Err(e) => return Err(e),
+        }
+    }
+    let weight = weight_plan(dir, l, UnsetShares::BestEffortFloor)?;
     let mut f = 0;
     if l.memory_max > 0 {
-        std::fs::write(leaf.join("memory.max"), l.memory_max.to_string())?;
-        let _ = std::fs::write(leaf.join("memory.swap.max"), "0");
-        let _ = std::fs::write(leaf.join("memory.oom.group"), "1");
+        write_at(dir, "memory.max", &l.memory_max.to_string())?;
+        let _ = write_at(dir, "memory.swap.max", "0");
+        let _ = write_at(dir, "memory.oom.group", "1");
         f |= applied::MEMORY_MAX;
     }
     if l.pids_max > 0 {
-        std::fs::write(leaf.join("pids.max"), l.pids_max.to_string())?;
+        write_at(dir, "pids.max", &l.pids_max.to_string())?;
         f |= applied::PIDS_MAX;
     }
     if l.cpu_quota_us > 0 {
-        let period = if l.cpu_period_us == 0 {
-            100_000
-        } else {
-            l.cpu_period_us
-        };
-        std::fs::write(leaf.join("cpu.max"), format!("{} {period}", l.cpu_quota_us)).map_err(
-            |e| match e.kind() {
-                io::ErrorKind::NotFound => no_cpu_controller(),
-                _ => e,
-            },
-        )?;
+        write_at(dir, "cpu.max", &format!("{} {period}", l.cpu_quota_us))?;
         f |= applied::CPU_MAX;
     }
+    if let Some(w) = weight {
+        write_at(dir, "cpu.weight", &w.to_string())?;
+        f |= applied::CPU_WEIGHT;
+    }
     Ok(f)
+}
+
+/// A resize was refused because the container already uses more memory than the new
+/// limit (the kernel would otherwise reclaim and OOM-kill it — i.e. restart it).
+#[cold]
+#[inline(never)]
+fn below_usage(limit: u64, usage: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("attempting to set memory limit ({limit}) below current usage ({usage})"),
+    )
+}
+
+fn open_write_probe(dir: &std::fs::File, name: &str) -> io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags};
+    // Probe existence, symlink confinement and write permissions WITHOUT `O_TRUNC`
+    // so a failing pre-check never alters or truncates any file.
+    let flags = OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(dir, name, flags, Mode::empty())?;
+    Ok(std::fs::File::from(fd))
+}
+
+fn write_at(dir: &std::fs::File, name: &str, value: &str) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Write as _;
+    // `O_TRUNC` like a shell redirect into cgroupfs (kernfs ignores it); never
+    // `O_CREAT`, so an absent controller file is `ENOENT` (kernfs answers an
+    // `O_CREAT` open of a missing file with `EACCES`).
+    let flags = OFlags::WRONLY | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(dir, name, flags, Mode::empty())?;
+    std::fs::File::from(fd).write_all(value.as_bytes())
+}
+
+fn read_at(dir: &std::fs::File, name: &str) -> io::Result<String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(dir, name, flags, Mode::empty())?;
+    let mut s = String::new();
+    std::fs::File::from(fd).read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// In-place resize of one container leaf (`Request::UpdateContainerResources`,
+/// `unset` = [`UnsetShares::BestEffortFloor`]) or pod cgroup
+/// (`Request::UpdatePodResources`, `unset` = [`UnsetShares::Keep`]): rewrites
+/// `memory.max`, `cpu.max` and `cpu.weight` of the **live** cgroup `leaf`,
+/// `0` = unlimited (`max`) for memory/quota. `pids.max` is never touched.
+///
+/// Invariants:
+///
+/// * the cgroup directory is opened once ([`open_cgroup_dir`]) and all
+///   files are opened and written relative to that descriptor (`openat(.., O_NOFOLLOW)`),
+///   so nothing outside the cgroup can be written, whatever happens to the path;
+/// * quota, period (`1000..=1_000_000` µs), `memory.current <= memory_max`, and
+///   controller availability / write access for every target file (`memory.max`,
+///   `cpu.max`, `cpu.weight`) are validated **before** a single byte is written;
+/// * if a later CPU write still fails after `memory.max` was updated, the
+///   previous `memory.max` value is rolled back on a best-effort basis and the
+///   error is returned (the caller still invalidates its actuation record);
+/// * no `cpu` controller in the cgroup: an unlimited CPU request with
+///   `cpu_shares == 0` is a no-op for CPU; any quota or explicit
+///   `cpu_shares > 0` (including [`MIN_CPU_SHARES`] from `1m`/`2m`) fails with
+///   [`no_cpu_controller`] before `memory.max` is touched;
+/// * removing a CPU limit (`cpu_quota_us == 0`) writes `max <period>`, removing a
+///   memory limit (`memory_max == 0`) writes `max` — exactly what upstream
+///   kubelet expects back in `cpu.max` / `memory.max`.
+///
+/// # Errors
+/// The cgroup is gone, parameters are invalid, the memory limit is below
+/// current usage, a required controller is absent, or a write failed.
+pub fn update_limits(leaf: &Path, l: &LeafLimits, unset: UnsetShares) -> io::Result<()> {
+    // 1. Validate CPU quota / period before opening or mutating anything.
+    let period = validate_cpu_params(l.cpu_quota_us, l.cpu_period_us)?;
+    let dir = open_cgroup_dir(leaf)?;
+
+    // 2. Validate memory usage before writing anything.
+    if l.memory_max > 0 {
+        let usage = read_at(&dir, "memory.current")?
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+        if usage > l.memory_max {
+            return Err(below_usage(l.memory_max, usage));
+        }
+    }
+
+    // 3. Probe-open all target files (verifying controller availability,
+    //    symlink confinement and permissions) BEFORE writing a single byte.
+    let prev_mem = read_at(&dir, "memory.max").ok();
+    drop(open_write_probe(&dir, "memory.max")?);
+
+    let write_cpu_max = match open_write_probe(&dir, "cpu.max") {
+        Ok(f) => {
+            drop(f);
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if l.cpu_quota_us > 0 {
+                return Err(no_cpu_controller());
+            }
+            false
+        }
+        Err(e) => return Err(e),
+    };
+    let cpu_weight = weight_plan(&dir, l, unset)?;
+
+    // 4. Perform the writes; if a subsequent CPU write fails, roll back `memory.max`
+    //    best-effort before returning the error.
+    let mem_val = if l.memory_max > 0 {
+        l.memory_max.to_string()
+    } else {
+        "max".to_owned()
+    };
+    write_at(&dir, "memory.max", &mem_val)?;
+
+    let cpu_res = (|| -> io::Result<()> {
+        if write_cpu_max {
+            let cpu = if l.cpu_quota_us > 0 {
+                format!("{} {period}", l.cpu_quota_us)
+            } else {
+                format!("max {period}")
+            };
+            write_at(&dir, "cpu.max", &cpu)?;
+        }
+        if let Some(weight) = cpu_weight {
+            write_at(&dir, "cpu.weight", &weight.to_string())?;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = cpu_res {
+        if let Some(prev) = prev_mem.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            write_at(&dir, "memory.max", prev).ok();
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// `cpu.max` requested but the host did not delegate the `cpu` controller.
@@ -192,12 +510,14 @@ pub fn has_controller(controllers: &str, name: &str) -> bool {
     controllers.split_ascii_whitespace().any(|c| c == name)
 }
 
-/// Writes `1` to `<dir>/cgroup.kill` (SIGKILLs every process in the subtree).
+/// Writes `1` to `<dir>/cgroup.kill` (SIGKILLs every process in the subtree)
+/// through [`open_cgroup_dir`] + [`kill_all_at`]: `O_NOFOLLOW`, never
+/// `O_CREAT` (a missing `cgroup.kill` is `NotFound`, nothing is created).
 ///
 /// # Errors
 /// Write failure (e.g. kernel < 5.14 or dir gone).
 pub fn kill_all(dir: &Path) -> io::Result<()> {
-    std::fs::write(dir.join("cgroup.kill"), "1")
+    kill_all_at(&open_cgroup_dir(dir)?)
 }
 
 /// Outcome of [`try_remove`].
@@ -225,6 +545,66 @@ pub fn try_remove(dir: &Path) -> io::Result<Removal> {
             Ok(Removal::Busy)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// `statfs(2)` `f_type` of cgroup v2.
+const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+
+/// [`try_remove`] for a cgroup directory pinned by `dir` ([`open_cgroup_dir`]),
+/// fully fd-anchored: the **parent** of `path` is opened once (`O_DIRECTORY |
+/// O_NOFOLLOW`) and must be a `cgroup2` directory (`fstatfs`); the entry
+/// `file_name(path)` beneath it must be **that** pinned directory
+/// (`fstatat(parent, name, AT_SYMLINK_NOFOLLOW)` vs `fstat(dir)` `(dev, ino)`);
+/// removal is `unlinkat(parent, name, AT_REMOVEDIR)` — no full-path
+/// re-resolution. On `EBUSY` the `cgroup.kill` write goes through the pin
+/// ([`kill_all_at`]), never the path. A non-cgroup2 parent or an identity
+/// mismatch is `InvalidData` and nothing is removed.
+///
+/// # Errors
+/// Identity / filesystem mismatch, a `path` without a plain final component,
+/// or an unexpected `open` / `stat` / `unlinkat` failure.
+pub fn try_remove_pinned(path: &Path, dir: &std::fs::File) -> io::Result<Removal> {
+    try_remove_pinned_in(path, dir, true)
+}
+
+fn try_remove_pinned_in(
+    path: &Path,
+    dir: &std::fs::File,
+    require_cgroup2: bool,
+) -> io::Result<Removal> {
+    use rustix::fs::AtFlags;
+    let mismatch = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(mismatch("cgroup path has no parent / final component"));
+    };
+    let parent = match open_cgroup_dir(parent) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Removal::Absent),
+        Err(e) => return Err(e),
+    };
+    #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+    let parent_fs = rustix::fs::fstatfs(&parent)?.f_type as i64;
+    if require_cgroup2 && parent_fs != CGROUP2_SUPER_MAGIC {
+        return Err(mismatch("cgroup parent is not a cgroup2 directory"));
+    }
+    let st = match rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(rustix::io::Errno::NOENT) => return Ok(Removal::Absent),
+        Err(e) => return Err(e.into()),
+    };
+    let pin = rustix::fs::fstat(dir)?;
+    if (st.st_dev, st.st_ino) != (pin.st_dev, pin.st_ino) {
+        return Err(mismatch("cgroup path no longer names the pinned directory"));
+    }
+    match rustix::fs::unlinkat(&parent, name, AtFlags::REMOVEDIR) {
+        Ok(()) => Ok(Removal::Removed),
+        Err(rustix::io::Errno::NOENT) => Ok(Removal::Absent),
+        Err(rustix::io::Errno::BUSY) => {
+            let _ = kill_all_at(dir);
+            Ok(Removal::Busy)
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -287,13 +667,499 @@ mod tests {
         assert_eq!(no_cpu_controller().kind(), io::ErrorKind::Unsupported);
     }
 
+    /// Launch-time limits through the pinned directory, as `LeafGuard::join` does.
+    fn apply(leaf: &Path, l: &LeafLimits) -> io::Result<u32> {
+        apply_limits_at(&open_cgroup_dir(leaf)?, l)
+    }
+
+    /// Exclusively created temporary directory; removes only what this
+    /// invocation created on drop and never deletes pre-existing paths.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> io::Result<Self> {
+            Self::create_in(&std::env::temp_dir(), tag)
+        }
+
+        fn create_in(base: &Path, tag: &str) -> io::Result<Self> {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            for attempt in 0..1024u64 {
+                let n = SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = base.join(format!("rk-cg-{tag}-{pid}-{nanos}-{n}-{attempt}"));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Ok(Self(path)),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted unique scratch directory names",
+            ))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `update_limits` against a directory standing in for a cgroup leaf: the
+    /// interface files are plain files here, which is exactly what the function
+    /// reads and writes (descriptor-relative).
+    #[test]
+    fn update_limits_rewrites_only_the_leaf_files() {
+        let d = ScratchDir::new("rewrite").unwrap();
+        let leaf = d.path().join("ctr-a");
+        std::fs::create_dir(&leaf).unwrap();
+        let read = |n: &str| std::fs::read_to_string(leaf.join(n)).unwrap();
+        for (n, v) in [
+            ("memory.current", "1000\n"),
+            ("memory.max", "max\n"),
+            ("cpu.max", "max 100000\n"),
+            ("pids.max", "64\n"),
+        ] {
+            std::fs::write(leaf.join(n), v).unwrap();
+        }
+        let l = |memory_max, cpu_quota_us| LeafLimits {
+            memory_max,
+            cpu_quota_us,
+            ..LeafLimits::default()
+        };
+        update_limits(&leaf, &l(4096, 20_000), UnsetShares::Keep).unwrap();
+        assert_eq!(read("memory.max"), "4096");
+        assert_eq!(read("cpu.max"), "20000 100000");
+        // Idempotent.
+        update_limits(&leaf, &l(4096, 20_000), UnsetShares::Keep).unwrap();
+        assert_eq!(read("memory.max"), "4096");
+        // Below current usage: refused before anything is written.
+        let e = update_limits(&leaf, &l(999, 50_000), UnsetShares::Keep).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains("below current usage (1000)"), "{e}");
+        assert_eq!(read("memory.max"), "4096");
+        assert_eq!(read("cpu.max"), "20000 100000");
+        // 0 = unlimited; pids.max is never touched.
+        update_limits(&leaf, &l(0, 0), UnsetShares::Keep).unwrap();
+        assert_eq!(read("memory.max"), "max");
+        assert_eq!(read("cpu.max"), "max 100000");
+        assert_eq!(read("pids.max"), "64\n");
+    }
+
+    #[test]
+    fn update_limits_fails_closed() {
+        let d = ScratchDir::new("closed").unwrap();
+        let leaf = d.path().join("ctr-a");
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::write(leaf.join("memory.current"), "0\n").unwrap();
+        std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        let quota = LeafLimits {
+            cpu_quota_us: 1000,
+            ..LeafLimits::default()
+        };
+        // No cpu controller: a quota is an error, "unlimited" is a no-op.
+        assert_eq!(
+            update_limits(&leaf, &quota, UnsetShares::Keep)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        update_limits(&leaf, &LeafLimits::default(), UnsetShares::Keep).unwrap();
+        // A symlinked leaf, or a symlinked interface file, is never followed.
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("memory.max"), "untouched").unwrap();
+        let link = d.path().join("ctr-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(update_limits(&link, &LeafLimits::default(), UnsetShares::Keep).is_err());
+        std::fs::remove_file(leaf.join("memory.max")).unwrap();
+        std::os::unix::fs::symlink(outside.join("memory.max"), leaf.join("memory.max")).unwrap();
+        assert!(update_limits(&leaf, &LeafLimits::default(), UnsetShares::Keep).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("memory.max")).unwrap(),
+            "untouched"
+        );
+        // A leaf that is gone.
+        assert_eq!(
+            update_limits(
+                &d.path().join("nope"),
+                &LeafLimits::default(),
+                UnsetShares::Keep
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn cpu_shares_to_weight_matches_upstream_and_updates_cpu_weight_only() {
+        assert_eq!(cpu_shares_to_weight(0), 0);
+        assert_eq!(cpu_shares_to_weight(1), 1);
+        assert_eq!(cpu_shares_to_weight(2), 1);
+        assert_eq!(cpu_shares_to_weight(1024), 100);
+        assert_eq!(cpu_shares_to_weight(262_144), 10_000);
+        assert_eq!(cpu_shares_to_weight(500_000), 10_000);
+        // Monotonic across standard Kubernetes CPU requests (100m, 250m, 500m, 1000m, 2000m).
+        let w100 = cpu_shares_to_weight(102);
+        let w250 = cpu_shares_to_weight(256);
+        let w500 = cpu_shares_to_weight(512);
+        let w1000 = cpu_shares_to_weight(1024);
+        let w2000 = cpu_shares_to_weight(2048);
+        assert!(w100 > 1 && w100 < w250 && w250 < w500 && w500 < w1000 && w1000 < w2000);
+
+        let d = ScratchDir::new("f29").unwrap();
+        let leaf = d.path().join("ctr-a");
+        std::fs::create_dir(&leaf).unwrap();
+        for (f, v) in [
+            ("memory.current", "0\n"),
+            ("memory.max", "max\n"),
+            ("cpu.max", "max 100000\n"),
+            ("cpu.weight", "100\n"),
+        ] {
+            std::fs::write(leaf.join(f), v).unwrap();
+        }
+        // Initial creation applies cpu.weight from cpu_shares.
+        let init = LeafLimits {
+            cpu_shares: 102,
+            ..LeafLimits::default()
+        };
+        let bits = apply(&leaf, &init).unwrap();
+        assert_ne!(bits & applied::CPU_WEIGHT, 0);
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("cpu.weight")).unwrap(),
+            w100.to_string()
+        );
+        // CPU-request-only resize (no quota / memory limit change) updates cpu.weight.
+        let resized = LeafLimits {
+            cpu_shares: 512,
+            ..LeafLimits::default()
+        };
+        update_limits(&leaf, &resized, UnsetShares::Keep).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("cpu.weight")).unwrap(),
+            w500.to_string()
+        );
+        // Missing cpu.weight when cpu_shares > 0 fails closed BEFORE writing memory.max.
+        std::fs::remove_file(leaf.join("cpu.weight")).unwrap();
+        std::fs::write(leaf.join("memory.max"), "4096").unwrap();
+        let err = update_limits(
+            &leaf,
+            &LeafLimits {
+                memory_max: 8192,
+                cpu_shares: 1024,
+                ..LeafLimits::default()
+            },
+            UnsetShares::Keep,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.max")).unwrap(),
+            "4096"
+        );
+    }
+
+    /// Astra R1 #1: "no CPU request" (`cpu_shares == 0`) and an explicit tiny
+    /// request (`1m`/`2m` → `MIN_CPU_SHARES`) stay distinct. Without `+cpu`,
+    /// the absent request is a best-effort no-op at launch AND on a container
+    /// resize, while the explicit `2` fails closed (nothing written) at
+    /// launch AND on resize. With `+cpu`, the absent request writes
+    /// `cpu.weight = 1` on a container leaf but is left untouched on a pod
+    /// cgroup (`UnsetShares::Keep`). Adding / removing CPU and memory limits
+    /// writes exactly what upstream expects back.
+    #[test]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
+    fn absent_vs_explicit_min_shares_and_limit_add_remove() {
+        assert_eq!(cpu_shares_to_weight(MIN_CPU_SHARES), BEST_EFFORT_CPU_WEIGHT);
+        let floor = UnsetShares::BestEffortFloor;
+
+        // No cpu controller (no cpu.* files).
+        let d = ScratchDir::new("floor").unwrap();
+        let leaf = d.path().join("ctr-a");
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::write(leaf.join("memory.current"), "0\n").unwrap();
+        std::fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        let absent = LeafLimits {
+            memory_max: 4096,
+            ..LeafLimits::default()
+        };
+        let bits = apply(&leaf, &absent).unwrap();
+        assert_eq!(bits & applied::CPU_WEIGHT, 0);
+        assert_ne!(bits & applied::MEMORY_MAX, 0);
+        update_limits(&leaf, &absent, floor).unwrap();
+        assert!(!leaf.join("cpu.weight").exists(), "never O_CREAT");
+        std::fs::write(leaf.join("memory.max"), "4096").unwrap();
+        for explicit in [MIN_CPU_SHARES, 20] {
+            let req = LeafLimits {
+                memory_max: 8192,
+                cpu_shares: explicit,
+                ..LeafLimits::default()
+            };
+            assert_eq!(
+                apply(&leaf, &req).unwrap_err().kind(),
+                io::ErrorKind::Unsupported,
+                "launch, explicit shares {explicit}"
+            );
+            assert_eq!(
+                update_limits(&leaf, &req, floor).unwrap_err().kind(),
+                io::ErrorKind::Unsupported,
+                "resize, explicit shares {explicit}"
+            );
+            // Fail closed BEFORE any write.
+            assert_eq!(
+                read_at(&open_cgroup_dir(&leaf).unwrap(), "memory.max").unwrap(),
+                "4096"
+            );
+        }
+        // A quota without `cpu.max` fails the launch before memory is written.
+        let quota = LeafLimits {
+            memory_max: 8192,
+            cpu_quota_us: 1000,
+            ..LeafLimits::default()
+        };
+        assert_eq!(
+            apply(&leaf, &quota).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.max")).unwrap(),
+            "4096"
+        );
+
+        // With the cpu controller.
+        let d = ScratchDir::new("floorcpu").unwrap();
+        let leaf = d.path().join("ctr-b");
+        std::fs::create_dir(&leaf).unwrap();
+        for (n, v) in [
+            ("memory.current", "0\n"),
+            ("memory.max", "max\n"),
+            ("cpu.max", "max 100000\n"),
+            ("cpu.weight", "100\n"),
+        ] {
+            std::fs::write(leaf.join(n), v).unwrap();
+        }
+        let read = |n: &str| std::fs::read_to_string(leaf.join(n)).unwrap();
+        // Absent request at launch: weight 1 (never the kernel default 100).
+        let bits = apply(&leaf, &LeafLimits::default()).unwrap();
+        assert_ne!(bits & applied::CPU_WEIGHT, 0);
+        assert_eq!(read("cpu.weight"), "1");
+        let l = |memory_max, cpu_quota_us, cpu_shares| LeafLimits {
+            memory_max,
+            cpu_quota_us,
+            cpu_period_us: if cpu_quota_us == 0 {
+                0
+            } else {
+                DEFAULT_CPU_PERIOD_US
+            },
+            cpu_shares,
+            ..LeafLimits::default()
+        };
+        // + CPU request (20m -> 20 shares -> weight 6).
+        update_limits(&leaf, &l(0, 0, 20), floor).unwrap();
+        assert_eq!(read("cpu.weight"), "6");
+        assert_eq!(read("cpu.max"), "max 100000");
+        // + CPU limit (35m -> 3500 us), request 25m -> weight 6.
+        update_limits(&leaf, &l(0, 3500, 25), floor).unwrap();
+        assert_eq!(read("cpu.max"), "3500 100000");
+        assert_eq!(read("cpu.weight"), "6");
+        // Equivalents: 10m and 5m both floor to the 1000 us minimum quota;
+        // explicit 1m/2m -> weight 1.
+        update_limits(&leaf, &l(0, 1000, MIN_CPU_SHARES), floor).unwrap();
+        assert_eq!(read("cpu.max"), "1000 100000");
+        assert_eq!(read("cpu.weight"), "1");
+        // Remove the CPU limit (and request): back to the floor.
+        update_limits(&leaf, &l(0, 0, 20), floor).unwrap();
+        update_limits(&leaf, &l(0, 0, 0), floor).unwrap();
+        assert_eq!(read("cpu.max"), "max 100000");
+        assert_eq!(read("cpu.weight"), "1");
+        // Pod cgroup: an absent request leaves cpu.weight untouched.
+        std::fs::write(leaf.join("cpu.weight"), "77").unwrap();
+        update_limits(&leaf, &l(0, 0, 0), UnsetShares::Keep).unwrap();
+        assert_eq!(read("cpu.weight"), "77");
+        // + / - memory limit (50Mi).
+        update_limits(&leaf, &l(50 << 20, 0, 20), floor).unwrap();
+        assert_eq!(read("memory.max"), (50u64 << 20).to_string());
+        update_limits(&leaf, &l(0, 0, 20), floor).unwrap();
+        assert_eq!(read("memory.max"), "max");
+        // The pinned directory never follows a symlinked leaf.
+        let link = d.path().join("ctr-link");
+        std::os::unix::fs::symlink(&leaf, &link).unwrap();
+        assert!(open_cgroup_dir(&link).is_err());
+        let dir = open_cgroup_dir(&leaf).unwrap();
+        join_target_is_descriptor_relative(&dir, &leaf);
+    }
+
+    /// Astra R2 #4: path-based `kill_all` never creates `cgroup.kill`, and
+    /// `try_remove_pinned` only removes the directory it pinned.
+    #[test]
+    fn kill_and_remove_never_create_and_respect_the_pin() {
+        let d = ScratchDir::new("pinrm").unwrap();
+        let leaf = d.path().join("ctr-a");
+        std::fs::create_dir(&leaf).unwrap();
+        assert_eq!(kill_all(&leaf).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!leaf.join("cgroup.kill").exists(), "never O_CREAT");
+        let link = d.path().join("ctr-link");
+        std::os::unix::fs::symlink(&leaf, &link).unwrap();
+        assert!(kill_all(&link).is_err(), "never follows a symlinked dir");
+
+        // The path was swapped for another directory: nothing is removed.
+        let dir = open_cgroup_dir(&leaf).unwrap();
+        let moved = d.path().join("ctr-a.moved");
+        std::fs::rename(&leaf, &moved).unwrap();
+        std::fs::create_dir(&leaf).unwrap();
+        let e = try_remove_pinned_in(&leaf, &dir, false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(leaf.is_dir() && moved.is_dir());
+        // A symlink at the path is never the pinned directory.
+        std::fs::remove_dir(&leaf).unwrap();
+        std::os::unix::fs::symlink(&moved, &leaf).unwrap();
+        assert_eq!(
+            try_remove_pinned_in(&leaf, &dir, false).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::remove_file(&leaf).unwrap();
+        // The real entry point refuses a parent that is not cgroup2 (this
+        // scratch directory), removing nothing.
+        assert_eq!(
+            try_remove_pinned(&moved, &dir).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(moved.is_dir());
+        // A symlinked parent is never followed.
+        let plink = d.path().join("parent-link");
+        std::os::unix::fs::symlink(d.path(), &plink).unwrap();
+        assert!(try_remove_pinned_in(&plink.join("ctr-a.moved"), &dir, false).is_err());
+        assert!(moved.is_dir());
+        // The pinned directory itself (fd-anchored unlinkat): removed, then absent.
+        assert_eq!(
+            try_remove_pinned_in(&moved, &dir, false).unwrap(),
+            Removal::Removed
+        );
+        assert!(!moved.exists());
+        assert_eq!(
+            try_remove_pinned_in(&moved, &dir, false).unwrap(),
+            Removal::Absent
+        );
+        assert_eq!(CGROUP2_SUPER_MAGIC, crate::launch::CGROUP2_SUPER_MAGIC);
+    }
+
+    /// `join_procs` / `kill_all_at` write the pinned directory's own files.
+    fn join_target_is_descriptor_relative(dir: &std::fs::File, leaf: &Path) {
+        std::fs::write(leaf.join("cgroup.procs"), "").unwrap();
+        std::fs::write(leaf.join("cgroup.kill"), "").unwrap();
+        // Renaming the path away after pinning does not redirect the writes.
+        let moved = leaf.with_extension("moved");
+        std::fs::rename(leaf, &moved).unwrap();
+        std::fs::create_dir(leaf).unwrap();
+        join_procs(dir).unwrap();
+        kill_all_at(dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(moved.join("cgroup.procs")).unwrap(),
+            "0"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("cgroup.kill")).unwrap(),
+            "1"
+        );
+        assert!(!leaf.join("cgroup.procs").exists());
+    }
+
+    #[test]
+    fn update_limits_validates_controllers_and_quota_before_writing_memory() {
+        let d = ScratchDir::new("f30").unwrap();
+        let leaf = d.path().join("ctr-a");
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::write(leaf.join("memory.current"), "0\n").unwrap();
+        std::fs::write(leaf.join("memory.max"), "4096").unwrap();
+        // No cpu.max file (cpu controller not delegated): memory.max MUST remain untouched.
+        let req = LeafLimits {
+            memory_max: 8192,
+            cpu_quota_us: 20_000,
+            cpu_period_us: 100_000,
+            ..LeafLimits::default()
+        };
+        assert_eq!(
+            update_limits(&leaf, &req, UnsetShares::Keep)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.max")).unwrap(),
+            "4096",
+            "memory.max must not be modified when cpu controller is unavailable"
+        );
+        // Invalid cpu period (< 1000) or quota (< 1000): rejected before writing memory.max.
+        std::fs::write(leaf.join("cpu.max"), "max 100000\n").unwrap();
+        let bad_period = LeafLimits {
+            memory_max: 8192,
+            cpu_quota_us: 20_000,
+            cpu_period_us: 500,
+            ..LeafLimits::default()
+        };
+        assert_eq!(
+            update_limits(&leaf, &bad_period, UnsetShares::Keep)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.max")).unwrap(),
+            "4096",
+            "memory.max must not be modified when cpu period is invalid"
+        );
+        let bad_quota = LeafLimits {
+            memory_max: 8192,
+            cpu_quota_us: 500,
+            cpu_period_us: 100_000,
+            ..LeafLimits::default()
+        };
+        assert_eq!(
+            update_limits(&leaf, &bad_quota, UnsetShares::Keep)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.max")).unwrap(),
+            "4096",
+            "memory.max must not be modified when cpu quota is invalid"
+        );
+    }
+
     #[test]
     fn removal_of_plain_dirs() {
-        let d = std::env::temp_dir().join(format!("rk-cg-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let root = ScratchDir::new("remove").unwrap();
+        let d = root.path().join("leaf");
         assert_eq!(try_remove(&d).unwrap(), Removal::Absent);
         std::fs::create_dir(&d).unwrap();
         assert_eq!(try_remove(&d).unwrap(), Removal::Removed);
+    }
+
+    #[test]
+    fn scratch_dir_creates_exclusively_and_only_cleans_its_own_dir() {
+        let parent = ScratchDir::new("parent").unwrap();
+        let sentinel = parent.path().join("preexisting");
+        std::fs::create_dir(&sentinel).unwrap();
+        std::fs::write(sentinel.join("keep"), b"keep").unwrap();
+        let a = ScratchDir::create_in(parent.path(), "same").unwrap();
+        let b = ScratchDir::create_in(parent.path(), "same").unwrap();
+        assert_ne!(a.path(), b.path());
+        let a_path = a.path().to_path_buf();
+        drop(a);
+        assert!(!a_path.exists());
+        assert!(b.path().exists());
+        assert_eq!(std::fs::read(sentinel.join("keep")).unwrap(), b"keep");
     }
 
     proptest! {

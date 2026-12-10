@@ -153,7 +153,7 @@ impl RemoteWatch {
                 }
                 Err(e) => {
                     self.finished = true;
-                    Some(Err(ClientError::stream_closed(format!(
+                    Some(Err(ClientError::codec(format!(
                         "watch stream ended with incomplete JSON frame: {e}"
                     ))))
                 }
@@ -162,7 +162,7 @@ impl RemoteWatch {
                 self.finished = true;
                 match d.finish() {
                     Ok(()) => None,
-                    Err(e) => Some(Err(ClientError::stream_closed(format!(
+                    Err(e) => Some(Err(ClientError::codec(format!(
                         "watch stream ended with incomplete protobuf frame: {e}"
                     )))),
                 }

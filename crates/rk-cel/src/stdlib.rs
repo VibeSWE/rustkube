@@ -9,6 +9,7 @@
 //! * Kubernetes Lists & Sets library (`lists.range`, `sets.contains`, `sets.equivalent`, `sets.intersects`, `isSorted`, `min`, `max`, `sum`, `distinct`, `flatten`, `reverse`, `slice`)
 //! * Kubernetes Format library (`format.dns1123Label`, `format.dns1123Subdomain`, `format.dns1035Label`, `format.qualifiedName`, `format.uuid`, `format.uri`, `format.date`, `format.datetime`, `format.named`, `.validate`)
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -27,6 +28,7 @@ use crate::error::{CelError, CelErrorKind, err_cold, err_msg1, err_oob};
 use crate::eval::EvalScratch;
 use crate::regex_nfa::{NfaRegex, NfaScratch};
 use crate::schema::{CelType, FnvHasher};
+use crate::semver::SemVer;
 use crate::value::{
     CelValue, F64_2_POW_63, F64_2_POW_64, F64_NEG_2_POW_63, FormatValidatorKind, ParsedCidr,
     ParsedUrl, cel_cmp, cel_eq_metered, is_visible_object_entry, parse_strict_ip,
@@ -70,6 +72,23 @@ pub(crate) fn eval_global<'a>(
         "isQuantity" => {
             let s = req_str(args, 0, "isQuantity")?;
             Ok(CelValue::Bool(Quantity::is_valid(s)))
+        }
+        "semver" => {
+            let s = req_str(args, 0, "semver")?;
+            let normalize = semver_normalize_flag(args)?;
+            let parsed = if normalize {
+                SemVer::parse_normalized(s)
+            } else {
+                SemVer::parse(s)
+            };
+            parsed
+                .map(|v| CelValue::Semver(Box::new(v)))
+                .ok_or_else(|| err_msg1(CelErrorKind::InvalidArgument, "invalid semver", s))
+        }
+        "isSemver" => {
+            let s = req_str(args, 0, "isSemver")?;
+            let normalize = semver_normalize_flag(args)?;
+            Ok(CelValue::Bool(SemVer::is_valid(s, normalize)))
         }
         "isURL" => {
             let s = req_str(args, 0, "isURL")?;
@@ -235,6 +254,7 @@ pub(crate) fn eval_method<'a>(
         }
         CelValue::Optional(opt) => eval_optional_method(opt.as_deref(), func, args),
         CelValue::Quantity(q) => eval_quantity_method(q, func, args),
+        CelValue::Semver(v) => eval_semver_method(v, func, args),
         CelValue::Url(u) => eval_url_method(u, func),
         CelValue::Ip(ip) => eval_ip_method(*ip, func),
         CelValue::Cidr(c) => eval_cidr_method(*c, func, args),
@@ -435,6 +455,7 @@ fn conv_string<'a>(v: &CelValue<'a>, scratch_bytes: &[u8]) -> Result<CelValue<'a
             Ok(CelValue::OwnedStr(s))
         }
         CelValue::Quantity(q) => Ok(CelValue::OwnedStr(q.as_str().to_owned())),
+        CelValue::Semver(v) => Ok(CelValue::OwnedStr(v.to_string())),
         CelValue::Url(u) => Ok(CelValue::OwnedStr(u.raw.clone())),
         CelValue::Ip(ip) => Ok(CelValue::OwnedStr(ip.to_string())),
         CelValue::Cidr(c) => Ok(CelValue::OwnedStr(c.to_string())),
@@ -1290,6 +1311,61 @@ fn eval_optional_method<'a>(
     }
 }
 
+// ---------- Kubernetes Semver Library ----------
+
+/// Optional second `semver(s, normalize)` / `isSemver(s, normalize)` argument.
+fn semver_normalize_flag(args: &[CelValue<'_>]) -> Result<bool, CelError> {
+    match args.get(1) {
+        None => Ok(false),
+        Some(CelValue::Bool(b)) => Ok(*b),
+        Some(_) => Err(err_cold(
+            CelErrorKind::TypeError,
+            "semver normalize argument must be bool",
+        )),
+    }
+}
+
+fn eval_semver_method<'a>(
+    v: &SemVer,
+    func: &str,
+    args: &[CelValue<'a>],
+) -> Result<CelValue<'a>, CelError> {
+    let as_int = |n: u64| {
+        i64::try_from(n)
+            .map(CelValue::Int)
+            .map_err(|_err| err_cold(CelErrorKind::IntegerOverflow, "semver field overflows int"))
+    };
+    match func {
+        "major" => as_int(v.major()),
+        "minor" => as_int(v.minor()),
+        "patch" => as_int(v.patch()),
+        "isGreaterThan" | "isLessThan" | "compareTo" => {
+            let CelValue::Semver(other) = arg_req(args, 0, func)? else {
+                return Err(err_msg1(
+                    CelErrorKind::TypeError,
+                    "expected semver argument for",
+                    func,
+                ));
+            };
+            let ord = v.precedence(other);
+            Ok(match func {
+                "isGreaterThan" => CelValue::Bool(ord == Ordering::Greater),
+                "isLessThan" => CelValue::Bool(ord == Ordering::Less),
+                _ => CelValue::Int(match ord {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                }),
+            })
+        }
+        _ => Err(err_msg1(
+            CelErrorKind::UnknownIdentifier,
+            "unknown semver method",
+            func,
+        )),
+    }
+}
+
 // ---------- Kubernetes Quantity Library ----------
 
 fn eval_quantity_method<'a>(
@@ -1740,12 +1816,15 @@ fn eval_cidr_method<'a>(
 
 // ---------- Kubernetes Lists & Sets Library ----------
 
-fn collect_list_items<'a>(
-    v: &CelValue<'a>,
+/// Items of a list value: borrowed from a materialized `List` (no per-call deep clone),
+/// projected into an owned `Vec` from a `DynDoc` array. Callers that consume the items
+/// (`distinct`, `reverse`, `sort`) take `into_owned()`, which clones exactly as before.
+fn collect_list_items<'v, 'a>(
+    v: &'v CelValue<'a>,
     scratch_bytes: &mut Vec<u8>,
-) -> Result<Vec<CelValue<'a>>, CelError> {
+) -> Result<Cow<'v, [CelValue<'a>]>, CelError> {
     match v {
-        CelValue::List(items) => Ok(items.clone()),
+        CelValue::List(items) => Ok(Cow::Borrowed(items.as_slice())),
         CelValue::DocRef(d, ty) if matches!(d.raw(), DynNode::Array(_)) => {
             let elem_ty = match ty {
                 Some(CelType::List(ls)) => Some(&ls.elem),
@@ -1759,7 +1838,7 @@ fn collect_list_items<'a>(
                     scratch_bytes,
                 )?);
             }
-            Ok(out)
+            Ok(Cow::Owned(out))
         }
         _ => Err(err_cold(CelErrorKind::TypeError, "expected list value")),
     }
@@ -1771,16 +1850,16 @@ fn eval_sets_contains<'a>(
     scratch_bytes: &mut Vec<u8>,
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
-    let list_a = collect_list_items(a, scratch_bytes)?;
-    let list_b = collect_list_items(b, scratch_bytes)?;
+    let list_a: &[CelValue<'a>] = &collect_list_items(a, scratch_bytes)?;
+    let list_b: &[CelValue<'a>] = &collect_list_items(b, scratch_bytes)?;
     cost.charge(
         (list_a.len() as u64)
             .saturating_mul(list_b.len() as u64)
             .max(1),
     )?;
-    for elem_b in &list_b {
+    for elem_b in list_b {
         let mut found = false;
-        for elem_a in &list_a {
+        for elem_a in list_a {
             if cel_eq_metered(elem_a, elem_b, scratch_bytes, cost)? {
                 found = true;
                 break;
@@ -1799,15 +1878,15 @@ fn eval_sets_intersects<'a>(
     scratch_bytes: &mut Vec<u8>,
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
-    let list_a = collect_list_items(a, scratch_bytes)?;
-    let list_b = collect_list_items(b, scratch_bytes)?;
+    let list_a: &[CelValue<'a>] = &collect_list_items(a, scratch_bytes)?;
+    let list_b: &[CelValue<'a>] = &collect_list_items(b, scratch_bytes)?;
     cost.charge(
         (list_a.len() as u64)
             .saturating_mul(list_b.len() as u64)
             .max(1),
     )?;
-    for elem_a in &list_a {
-        for elem_b in &list_b {
+    for elem_a in list_a {
+        for elem_b in list_b {
             if cel_eq_metered(elem_a, elem_b, scratch_bytes, cost)? {
                 return Ok(CelValue::Bool(true));
             }
@@ -1839,6 +1918,8 @@ fn eval_collection_method<'a>(
             | "indexOf"
             | "lastIndexOf"
             | "slice"
+            | "sort"
+            | "@sortByAssociatedKeys"
     ) {
         return Err(err_msg1(
             CelErrorKind::UnknownIdentifier,
@@ -1853,9 +1934,9 @@ fn eval_collection_method<'a>(
         "isSorted" => eval_list_is_sorted(&items, scratch_bytes),
         "min" | "max" => eval_list_minmax(&items, func == "max", scratch_bytes),
         "sum" => eval_list_sum(&items),
-        "distinct" => eval_list_distinct(items, scratch_bytes, cost),
+        "distinct" => eval_list_distinct(items.into_owned(), scratch_bytes, cost),
         "reverse" => {
-            let mut out = items;
+            let mut out = items.into_owned();
             out.reverse();
             Ok(CelValue::List(out))
         }
@@ -1864,6 +1945,12 @@ fn eval_collection_method<'a>(
             eval_list_index_of(&items, args, func == "lastIndexOf", scratch_bytes, cost)
         }
         "slice" => eval_list_slice(&items, args),
+        "sort" => eval_list_sort_by_keys(items.into_owned(), None, scratch_bytes, cost),
+        "@sortByAssociatedKeys" => {
+            let keys_val = arg_req(args, 0, "@sortByAssociatedKeys")?;
+            let keys: &[CelValue<'a>] = &collect_list_items(keys_val, scratch_bytes)?;
+            eval_list_sort_by_keys(items.into_owned(), Some(keys), scratch_bytes, cost)
+        }
         _ => Err(err_msg1(
             CelErrorKind::UnknownIdentifier,
             "unknown list method",
@@ -2001,6 +2088,84 @@ fn eval_list_slice<'a>(
     let end = usize::try_from(end_i).unwrap_or(len);
     let sub = items.get(start..end).unwrap_or(&[]).to_vec();
     Ok(CelValue::List(sub))
+}
+
+fn sortable_key_discriminant(v: &CelValue<'_>) -> Result<u8, CelError> {
+    match v {
+        CelValue::Bool(_) => Ok(0),
+        CelValue::Int(_) => Ok(1),
+        CelValue::Uint(_) => Ok(2),
+        CelValue::Double(d) => {
+            if d.is_nan() {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "values are not order-comparable",
+                ));
+            }
+            Ok(3)
+        }
+        CelValue::Str(_) | CelValue::OwnedStr(_) => Ok(4),
+        CelValue::Bytes(_) | CelValue::OwnedBytes(_) | CelValue::ScratchBytes(_, _) => Ok(5),
+        CelValue::Duration(_) => Ok(6),
+        CelValue::Timestamp(_) => Ok(7),
+        _ => Err(err_cold(
+            CelErrorKind::TypeError,
+            "list elements must be comparable",
+        )),
+    }
+}
+
+fn eval_list_sort_by_keys<'a>(
+    items: Vec<CelValue<'a>>,
+    keys_opt: Option<&[CelValue<'a>]>,
+    scratch_bytes: &[u8],
+    cost: &mut CostTracker,
+) -> Result<CelValue<'a>, CelError> {
+    let keys_slice: &[CelValue<'a>] = match keys_opt {
+        Some(keys) => {
+            if items.len() != keys.len() {
+                return Err(err_cold(
+                    CelErrorKind::InvalidArgument,
+                    "@sortByAssociatedKeys() list and key lengths must match",
+                ));
+            }
+            keys
+        }
+        None => items.as_slice(),
+    };
+    let n = items.len();
+    if n == 0 {
+        return Ok(CelValue::List(items));
+    }
+    let Some(first_key) = keys_slice.first() else {
+        return Ok(CelValue::List(items));
+    };
+    let first_tag = sortable_key_discriminant(first_key)?;
+    for key in keys_slice.iter().skip(1) {
+        if sortable_key_discriminant(key)? != first_tag {
+            return Err(err_cold(
+                CelErrorKind::TypeError,
+                "list elements must have the same type",
+            ));
+        }
+    }
+    let n_u64 = n as u64;
+    let cmp_budget = n_u64.saturating_mul(n_u64.saturating_sub(1)) / 2;
+    if cmp_budget > 0 {
+        cost.charge(cmp_budget)?;
+    }
+    let mut indices: Vec<usize> = (0..n).collect();
+    indices.sort_by(|&a, &b| match (keys_slice.get(a), keys_slice.get(b)) {
+        (Some(ka), Some(kb)) => cel_cmp(ka, kb, scratch_bytes).unwrap_or(Ordering::Equal),
+        _ => Ordering::Equal,
+    });
+    let mut out = Vec::with_capacity(n);
+    for idx in indices {
+        if let Some(item) = items.get(idx) {
+            out.push(item.clone());
+        }
+    }
+    Ok(CelValue::List(out))
 }
 
 fn eval_list_sum<'a>(items: &[CelValue<'a>]) -> Result<CelValue<'a>, CelError> {
@@ -2258,6 +2423,13 @@ fn canonical_scalar_hash(v: &CelValue<'_>, scratch_bytes: &[u8]) -> Option<u64> 
             for b in t.nanos().to_le_bytes() {
                 h.byte(b);
             }
+        }
+        CelValue::Semver(sv) => {
+            h.byte(20);
+            h.u64(sv.major());
+            h.u64(sv.minor());
+            h.u64(sv.patch());
+            h.str(sv.pre());
         }
         CelValue::Quantity(q) => {
             h.byte(8);

@@ -1,0 +1,35 @@
+{
+  "comment": "Pinned official kubernetes-client org libraries for build-graph node test-client-libs-polyglot. Each pin was read from its registry on 2026-12-05 and is the newest stable release generated from a Kubernetes v1.36-v1.38 OpenAPI spec (python 37.y = 1.37, client-node 2.0.2 = release-1.36 per its generated headers, client-java 28.0.0 = 1.36, KubernetesClient 21.0 = 1.37). run_polyglot.py refuses a driver result whose reported client_version differs from these pins. Bump all four together and re-run the K3s control first.",
+  "resolved_on": "2026-12-05",
+  "kubernetes_minor_range": ["1.36", "1.38"],
+  "languages": {
+    "python": {
+      "package": "kubernetes",
+      "registry": "https://pypi.org/project/kubernetes/",
+      "version": "37.0.3",
+      "generated_from": "1.37",
+      "toolchain": {"python": "3.9"}
+    },
+    "js": {
+      "package": "@kubernetes/client-node",
+      "registry": "https://www.npmjs.com/package/@kubernetes/client-node",
+      "version": "2.0.2",
+      "generated_from": "1.36",
+      "toolchain": {"node": "20", "npm": "9"}
+    },
+    "java": {
+      "package": "io.kubernetes:client-java",
+      "registry": "https://repo1.maven.org/maven2/io/kubernetes/client-java/",
+      "version": "28.0.0",
+      "generated_from": "1.36",
+      "toolchain": {"java": "17", "mvn": "3.8"}
+    },
+    "csharp": {
+      "package": "KubernetesClient",
+      "registry": "https://www.nuget.org/packages/KubernetesClient",
+      "version": "21.0.41",
+      "generated_from": "1.37",
+      "toolchain": {"dotnet_sdk": "8"}
+    }
+  }
+}

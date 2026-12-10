@@ -7,7 +7,9 @@
 //! * `nlmsghdr` and `nlattr` headers use host byte order (`to_ne_bytes`).
 //! * `nfgenmsg.res_id` and `NFTA_*` scalar attributes use big-endian (`to_be_bytes`).
 //! * Every batch is framed by `NFNL_MSG_BATCH_BEGIN` .. `NFNL_MSG_BATCH_END`
-//!   with `NLM_F_ACK` on `BATCH_END` (ADR-023 `BATCH_END`-only ACK).
+//!   (without `NLM_F_ACK` on `BATCH_END`, matching `libnftnl`) and confirmed by
+//!   a trailing `NFT_MSG_GETGEN` fence datagram so commit confirmation works
+//!   identically on Linux `< 6.10` and `>= 6.10`.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -483,11 +485,34 @@ pub(crate) fn push_nfgenmsg(buf: &mut Vec<u8>, family: u8, res_id: u16) {
     buf.extend_from_slice(&res_id.to_be_bytes());
 }
 
-pub(crate) fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) -> Result<(), NftError> {
-    let total = payload
-        .len()
+fn checked_nla_len(payload_len: usize) -> Result<u16, NftError> {
+    let total = payload_len
         .checked_add(4)
         .ok_or_else(|| NftError::new(NftErrorKind::InvalidInput, "push_nla", "length overflow"))?;
+    u16::try_from(total).map_err(|e| {
+        NftError::new(
+            NftErrorKind::InvalidInput,
+            "push_nla",
+            format!("attribute length {total} exceeds u16::MAX: {e}"),
+        )
+    })
+}
+
+/// Reserves an attribute header (`nla_len` left as a placeholder) and returns its
+/// start offset; call [`finalize_nla_at`] once the payload has been appended.
+///
+/// This lets nested attributes be encoded straight into their destination buffer
+/// instead of building a temporary `Vec` and copying it.
+pub(crate) fn push_nla_header(buf: &mut Vec<u8>, nla_type: u16) -> usize {
+    let start = buf.len();
+    buf.extend_from_slice(&0u16.to_ne_bytes());
+    buf.extend_from_slice(&nla_type.to_ne_bytes());
+    start
+}
+
+/// Backfills the `nla_len` of an attribute opened with [`push_nla_header`].
+pub(crate) fn finalize_nla_at(buf: &mut [u8], start: usize) -> Result<(), NftError> {
+    let total = buf.len().saturating_sub(start);
     let nla_len = u16::try_from(total).map_err(|e| {
         NftError::new(
             NftErrorKind::InvalidInput,
@@ -495,6 +520,19 @@ pub(crate) fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) -> Resu
             format!("attribute length {total} exceeds u16::MAX: {e}"),
         )
     })?;
+    let Some(dst) = buf.get_mut(start..start.saturating_add(2)) else {
+        return Err(NftError::new(
+            NftErrorKind::Protocol,
+            "push_nla",
+            "attribute header slice out of range",
+        ));
+    };
+    dst.copy_from_slice(&nla_len.to_ne_bytes());
+    Ok(())
+}
+
+pub(crate) fn push_nla(buf: &mut Vec<u8>, nla_type: u16, payload: &[u8]) -> Result<(), NftError> {
+    let nla_len = checked_nla_len(payload.len())?;
     buf.extend_from_slice(&nla_len.to_ne_bytes());
     buf.extend_from_slice(&nla_type.to_ne_bytes());
     buf.extend_from_slice(payload);
@@ -523,28 +561,29 @@ pub(crate) fn push_nla_str(buf: &mut Vec<u8>, nla_type: u16, s: &str) -> Result<
             "netlink string attribute contains interior NUL byte",
         ));
     }
-    let mut bytes = Vec::with_capacity(s.len() + 1);
-    bytes.extend_from_slice(s.as_bytes());
-    bytes.push(0);
-    push_nla(buf, nla_type, &bytes)
+    let payload_len = s.len().saturating_add(1);
+    let nla_len = checked_nla_len(payload_len)?;
+    buf.extend_from_slice(&nla_len.to_ne_bytes());
+    buf.extend_from_slice(&nla_type.to_ne_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    buf.push(0);
+    let pad = align4(payload_len) - payload_len;
+    buf.resize(buf.len() + pad, 0);
+    Ok(())
 }
 
-fn encode_data_value(bytes: &[u8]) -> Result<Vec<u8>, NftError> {
-    let mut out = Vec::with_capacity(bytes.len() + 8);
-    push_nla(&mut out, NFTA_DATA_VALUE, bytes)?;
-    Ok(out)
+fn push_data_value(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<(), NftError> {
+    push_nla(buf, NFTA_DATA_VALUE, bytes)
 }
 
-fn encode_data_verdict(code: u32, chain: Option<&str>) -> Result<Vec<u8>, NftError> {
-    let mut verdict = Vec::with_capacity(32);
-    push_nla_be32(&mut verdict, NFTA_VERDICT_CODE, code)?;
+fn push_data_verdict(buf: &mut Vec<u8>, code: u32, chain: Option<&str>) -> Result<(), NftError> {
+    let start = push_nla_header(buf, NFTA_DATA_VERDICT | NLA_F_NESTED);
+    push_nla_be32(buf, NFTA_VERDICT_CODE, code)?;
     if let Some(c) = chain {
         validate_nft_name("verdict chain", c)?;
-        push_nla_str(&mut verdict, NFTA_VERDICT_CHAIN, c)?;
+        push_nla_str(buf, NFTA_VERDICT_CHAIN, c)?;
     }
-    let mut out = Vec::with_capacity(verdict.len() + 8);
-    push_nla(&mut out, NFTA_DATA_VERDICT | NLA_F_NESTED, &verdict)?;
-    Ok(out)
+    finalize_nla_at(buf, start)
 }
 
 /// Base-chain hook specification for `NFT_MSG_NEWCHAIN`.
@@ -784,26 +823,53 @@ pub enum NftExpr {
 impl NftExpr {
     /// Encodes this expression as an `NFTA_EXPR_NAME` + `NFTA_EXPR_DATA` payload.
     pub fn encode(&self) -> Result<Vec<u8>, NftError> {
-        let (name, data) = self.encode_body()?;
-        let mut expr = Vec::with_capacity(data.len() + 24);
-        push_nla_str(&mut expr, NFTA_EXPR_NAME, name)?;
-        push_nla(&mut expr, NFTA_EXPR_DATA | NLA_F_NESTED, &data)?;
+        let mut expr = Vec::with_capacity(64);
+        self.encode_into(&mut expr)?;
         Ok(expr)
     }
 
-    fn encode_body(&self) -> Result<(&'static str, Vec<u8>), NftError> {
+    /// Appends this expression (`NFTA_EXPR_NAME` + nested `NFTA_EXPR_DATA`) to `out`,
+    /// encoding nested attributes in place instead of via temporary buffers.
+    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), NftError> {
+        push_nla_str(out, NFTA_EXPR_NAME, self.name())?;
+        let data_start = push_nla_header(out, NFTA_EXPR_DATA | NLA_F_NESTED);
+        self.encode_body_into(out)?;
+        finalize_nla_at(out, data_start)
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::MetaLoad { .. } | Self::MetaSet { .. } => "meta",
+            Self::PayloadLoad { .. } => "payload",
+            Self::BitwiseMaskXor { .. } => "bitwise",
+            Self::Cmp { .. } => "cmp",
+            Self::Lookup { .. } => "lookup",
+            Self::Dynset { .. } => "dynset",
+            Self::Fib { .. } => "fib",
+            Self::Nat { .. } => "nat",
+            Self::Masq { .. } => "masq",
+            Self::CtLoad { .. } => "ct",
+            Self::Numgen { .. } => "numgen",
+            Self::Reject { .. } => "reject",
+            Self::RtLoad { .. } => "rt",
+            Self::Byteorder { .. } => "byteorder",
+            Self::ExthdrTcpOptSet { .. } => "exthdr",
+            Self::ImmediateValue { .. } | Self::ImmediateVerdict { .. } => "immediate",
+            Self::Counter => "counter",
+        }
+    }
+
+    fn encode_body_into(&self, d: &mut Vec<u8>) -> Result<(), NftError> {
         match self {
             Self::MetaLoad { key, dreg } => {
-                let mut d = Vec::with_capacity(16);
-                push_nla_be32(&mut d, NFTA_META_KEY, *key)?;
-                push_nla_be32(&mut d, NFTA_META_DREG, *dreg)?;
-                Ok(("meta", d))
+                push_nla_be32(d, NFTA_META_KEY, *key)?;
+                push_nla_be32(d, NFTA_META_DREG, *dreg)?;
+                Ok(())
             }
             Self::MetaSet { key, sreg } => {
-                let mut d = Vec::with_capacity(16);
-                push_nla_be32(&mut d, NFTA_META_KEY, *key)?;
-                push_nla_be32(&mut d, NFTA_META_SREG, *sreg)?;
-                Ok(("meta", d))
+                push_nla_be32(d, NFTA_META_KEY, *key)?;
+                push_nla_be32(d, NFTA_META_SREG, *sreg)?;
+                Ok(())
             }
             Self::PayloadLoad {
                 base,
@@ -811,12 +877,11 @@ impl NftExpr {
                 len,
                 dreg,
             } => {
-                let mut d = Vec::with_capacity(32);
-                push_nla_be32(&mut d, NFTA_PAYLOAD_DREG, *dreg)?;
-                push_nla_be32(&mut d, NFTA_PAYLOAD_BASE, *base)?;
-                push_nla_be32(&mut d, NFTA_PAYLOAD_OFFSET, *offset)?;
-                push_nla_be32(&mut d, NFTA_PAYLOAD_LEN, *len)?;
-                Ok(("payload", d))
+                push_nla_be32(d, NFTA_PAYLOAD_DREG, *dreg)?;
+                push_nla_be32(d, NFTA_PAYLOAD_BASE, *base)?;
+                push_nla_be32(d, NFTA_PAYLOAD_OFFSET, *offset)?;
+                push_nla_be32(d, NFTA_PAYLOAD_LEN, *len)?;
+                Ok(())
             }
             Self::BitwiseMaskXor {
                 sreg,
@@ -825,23 +890,22 @@ impl NftExpr {
                 mask,
                 xor,
             } => {
-                let mut d = Vec::with_capacity(48);
-                push_nla_be32(&mut d, NFTA_BITWISE_SREG, *sreg)?;
-                push_nla_be32(&mut d, NFTA_BITWISE_DREG, *dreg)?;
-                push_nla_be32(&mut d, NFTA_BITWISE_LEN, *len)?;
-                let mask_val = encode_data_value(mask)?;
-                push_nla(&mut d, NFTA_BITWISE_MASK | NLA_F_NESTED, &mask_val)?;
-                let xor_val = encode_data_value(xor)?;
-                push_nla(&mut d, NFTA_BITWISE_XOR | NLA_F_NESTED, &xor_val)?;
-                Ok(("bitwise", d))
+                push_nla_be32(d, NFTA_BITWISE_SREG, *sreg)?;
+                push_nla_be32(d, NFTA_BITWISE_DREG, *dreg)?;
+                push_nla_be32(d, NFTA_BITWISE_LEN, *len)?;
+                let start = push_nla_header(d, NFTA_BITWISE_MASK | NLA_F_NESTED);
+                push_data_value(d, mask)?;
+                finalize_nla_at(d, start)?;
+                let start = push_nla_header(d, NFTA_BITWISE_XOR | NLA_F_NESTED);
+                push_data_value(d, xor)?;
+                finalize_nla_at(d, start)
             }
             Self::Cmp { sreg, op, data } => {
-                let mut d = Vec::with_capacity(32);
-                push_nla_be32(&mut d, NFTA_CMP_SREG, *sreg)?;
-                push_nla_be32(&mut d, NFTA_CMP_OP, *op)?;
-                let val = encode_data_value(data)?;
-                push_nla(&mut d, NFTA_CMP_DATA | NLA_F_NESTED, &val)?;
-                Ok(("cmp", d))
+                push_nla_be32(d, NFTA_CMP_SREG, *sreg)?;
+                push_nla_be32(d, NFTA_CMP_OP, *op)?;
+                let start = push_nla_header(d, NFTA_CMP_DATA | NLA_F_NESTED);
+                push_data_value(d, data)?;
+                finalize_nla_at(d, start)
             }
             Self::Lookup {
                 set,
@@ -850,16 +914,15 @@ impl NftExpr {
                 flags,
             } => {
                 validate_nft_name("lookup set", set)?;
-                let mut d = Vec::with_capacity(48);
-                push_nla_str(&mut d, NFTA_LOOKUP_SET, set)?;
-                push_nla_be32(&mut d, NFTA_LOOKUP_SREG, *sreg)?;
+                push_nla_str(d, NFTA_LOOKUP_SET, set)?;
+                push_nla_be32(d, NFTA_LOOKUP_SREG, *sreg)?;
                 if let Some(dr) = dreg {
-                    push_nla_be32(&mut d, NFTA_LOOKUP_DREG, *dr)?;
+                    push_nla_be32(d, NFTA_LOOKUP_DREG, *dr)?;
                 }
                 if let Some(fl) = flags {
-                    push_nla_be32(&mut d, NFTA_LOOKUP_FLAGS, *fl)?;
+                    push_nla_be32(d, NFTA_LOOKUP_FLAGS, *fl)?;
                 }
-                Ok(("lookup", d))
+                Ok(())
             }
             Self::Dynset {
                 set,
@@ -869,35 +932,33 @@ impl NftExpr {
                 timeout_ms,
             } => {
                 validate_nft_name("dynset set", set)?;
-                let mut d = Vec::with_capacity(56);
-                push_nla_str(&mut d, NFTA_DYNSET_SET_NAME, set)?;
-                push_nla_be32(&mut d, NFTA_DYNSET_OP, *op)?;
-                push_nla_be32(&mut d, NFTA_DYNSET_SREG_KEY, *sreg_key)?;
+                push_nla_str(d, NFTA_DYNSET_SET_NAME, set)?;
+                push_nla_be32(d, NFTA_DYNSET_OP, *op)?;
+                push_nla_be32(d, NFTA_DYNSET_SREG_KEY, *sreg_key)?;
                 if let Some(sd) = sreg_data {
-                    push_nla_be32(&mut d, NFTA_DYNSET_SREG_DATA, *sd)?;
+                    push_nla_be32(d, NFTA_DYNSET_SREG_DATA, *sd)?;
                 }
                 if let Some(t) = timeout_ms {
-                    push_nla_be64(&mut d, NFTA_DYNSET_TIMEOUT, *t)?;
+                    push_nla_be64(d, NFTA_DYNSET_TIMEOUT, *t)?;
                 }
-                Ok(("dynset", d))
+                Ok(())
             }
             Self::Fib {
                 dreg,
                 result,
                 flags,
             } => {
-                let mut d = Vec::with_capacity(24);
-                push_nla_be32(&mut d, NFTA_FIB_DREG, *dreg)?;
-                push_nla_be32(&mut d, NFTA_FIB_RESULT, *result)?;
-                push_nla_be32(&mut d, NFTA_FIB_FLAGS, *flags)?;
-                Ok(("fib", d))
+                push_nla_be32(d, NFTA_FIB_DREG, *dreg)?;
+                push_nla_be32(d, NFTA_FIB_RESULT, *result)?;
+                push_nla_be32(d, NFTA_FIB_FLAGS, *flags)?;
+                Ok(())
             }
-            _ => self.encode_aux_body(),
+            _ => self.encode_aux_body_into(d),
         }
     }
 
     #[allow(clippy::too_many_lines)]
-    fn encode_aux_body(&self) -> Result<(&'static str, Vec<u8>), NftError> {
+    fn encode_aux_body_into(&self, d: &mut Vec<u8>) -> Result<(), NftError> {
         match self {
             Self::Nat {
                 nat_type,
@@ -906,30 +967,27 @@ impl NftExpr {
                 proto_min_reg,
                 flags,
             } => {
-                let mut d = Vec::with_capacity(40);
-                push_nla_be32(&mut d, NFTA_NAT_TYPE, *nat_type)?;
-                push_nla_be32(&mut d, NFTA_NAT_FAMILY, *family)?;
-                push_nla_be32(&mut d, NFTA_NAT_REG_ADDR_MIN, *addr_min_reg)?;
+                push_nla_be32(d, NFTA_NAT_TYPE, *nat_type)?;
+                push_nla_be32(d, NFTA_NAT_FAMILY, *family)?;
+                push_nla_be32(d, NFTA_NAT_REG_ADDR_MIN, *addr_min_reg)?;
                 if let Some(pr) = proto_min_reg {
-                    push_nla_be32(&mut d, NFTA_NAT_REG_PROTO_MIN, *pr)?;
+                    push_nla_be32(d, NFTA_NAT_REG_PROTO_MIN, *pr)?;
                 }
                 if let Some(fl) = flags {
-                    push_nla_be32(&mut d, NFTA_NAT_FLAGS, *fl)?;
+                    push_nla_be32(d, NFTA_NAT_FLAGS, *fl)?;
                 }
-                Ok(("nat", d))
+                Ok(())
             }
             Self::Masq { flags } => {
-                let mut d = Vec::with_capacity(8);
                 if let Some(fl) = flags {
-                    push_nla_be32(&mut d, NFTA_MASQ_FLAGS, *fl)?;
+                    push_nla_be32(d, NFTA_MASQ_FLAGS, *fl)?;
                 }
-                Ok(("masq", d))
+                Ok(())
             }
             Self::CtLoad { key, dreg } => {
-                let mut d = Vec::with_capacity(16);
-                push_nla_be32(&mut d, NFTA_CT_DREG, *dreg)?;
-                push_nla_be32(&mut d, NFTA_CT_KEY, *key)?;
-                Ok(("ct", d))
+                push_nla_be32(d, NFTA_CT_DREG, *dreg)?;
+                push_nla_be32(d, NFTA_CT_KEY, *key)?;
+                Ok(())
             }
             Self::Numgen {
                 dreg,
@@ -937,29 +995,26 @@ impl NftExpr {
                 ng_type,
                 offset,
             } => {
-                let mut d = Vec::with_capacity(32);
-                push_nla_be32(&mut d, NFTA_NG_DREG, *dreg)?;
-                push_nla_be32(&mut d, NFTA_NG_MODULUS, *modulus)?;
-                push_nla_be32(&mut d, NFTA_NG_TYPE, *ng_type)?;
-                push_nla_be32(&mut d, NFTA_NG_OFFSET, *offset)?;
-                Ok(("numgen", d))
+                push_nla_be32(d, NFTA_NG_DREG, *dreg)?;
+                push_nla_be32(d, NFTA_NG_MODULUS, *modulus)?;
+                push_nla_be32(d, NFTA_NG_TYPE, *ng_type)?;
+                push_nla_be32(d, NFTA_NG_OFFSET, *offset)?;
+                Ok(())
             }
             Self::Reject {
                 reject_type,
                 icmp_code,
             } => {
-                let mut d = Vec::with_capacity(16);
-                push_nla_be32(&mut d, NFTA_REJECT_TYPE, *reject_type)?;
+                push_nla_be32(d, NFTA_REJECT_TYPE, *reject_type)?;
                 if let Some(code) = icmp_code {
-                    push_nla_u8(&mut d, NFTA_REJECT_ICMP_CODE, *code)?;
+                    push_nla_u8(d, NFTA_REJECT_ICMP_CODE, *code)?;
                 }
-                Ok(("reject", d))
+                Ok(())
             }
             Self::RtLoad { key, dreg } => {
-                let mut d = Vec::with_capacity(16);
-                push_nla_be32(&mut d, NFTA_RT_DREG, *dreg)?;
-                push_nla_be32(&mut d, NFTA_RT_KEY, *key)?;
-                Ok(("rt", d))
+                push_nla_be32(d, NFTA_RT_DREG, *dreg)?;
+                push_nla_be32(d, NFTA_RT_KEY, *key)?;
+                Ok(())
             }
             Self::Byteorder {
                 sreg,
@@ -968,13 +1023,12 @@ impl NftExpr {
                 len,
                 size,
             } => {
-                let mut d = Vec::with_capacity(40);
-                push_nla_be32(&mut d, NFTA_BYTEORDER_SREG, *sreg)?;
-                push_nla_be32(&mut d, NFTA_BYTEORDER_DREG, *dreg)?;
-                push_nla_be32(&mut d, NFTA_BYTEORDER_OP, *op)?;
-                push_nla_be32(&mut d, NFTA_BYTEORDER_LEN, *len)?;
-                push_nla_be32(&mut d, NFTA_BYTEORDER_SIZE, *size)?;
-                Ok(("byteorder", d))
+                push_nla_be32(d, NFTA_BYTEORDER_SREG, *sreg)?;
+                push_nla_be32(d, NFTA_BYTEORDER_DREG, *dreg)?;
+                push_nla_be32(d, NFTA_BYTEORDER_OP, *op)?;
+                push_nla_be32(d, NFTA_BYTEORDER_LEN, *len)?;
+                push_nla_be32(d, NFTA_BYTEORDER_SIZE, *size)?;
+                Ok(())
             }
             Self::ExthdrTcpOptSet {
                 opt_type,
@@ -982,29 +1036,26 @@ impl NftExpr {
                 len,
                 sreg,
             } => {
-                let mut d = Vec::with_capacity(40);
-                push_nla_be32(&mut d, NFTA_EXTHDR_SREG, *sreg)?;
-                push_nla_u8(&mut d, NFTA_EXTHDR_TYPE, *opt_type)?;
-                push_nla_be32(&mut d, NFTA_EXTHDR_OFFSET, *offset)?;
-                push_nla_be32(&mut d, NFTA_EXTHDR_LEN, *len)?;
-                push_nla_be32(&mut d, NFTA_EXTHDR_OP, NFT_EXTHDR_OP_TCPOPT)?;
-                Ok(("exthdr", d))
+                push_nla_be32(d, NFTA_EXTHDR_SREG, *sreg)?;
+                push_nla_u8(d, NFTA_EXTHDR_TYPE, *opt_type)?;
+                push_nla_be32(d, NFTA_EXTHDR_OFFSET, *offset)?;
+                push_nla_be32(d, NFTA_EXTHDR_LEN, *len)?;
+                push_nla_be32(d, NFTA_EXTHDR_OP, NFT_EXTHDR_OP_TCPOPT)?;
+                Ok(())
             }
             Self::ImmediateValue { dreg, data } => {
-                let mut d = Vec::with_capacity(24);
-                push_nla_be32(&mut d, NFTA_IMMEDIATE_DREG, *dreg)?;
-                let val = encode_data_value(data)?;
-                push_nla(&mut d, NFTA_IMMEDIATE_DATA | NLA_F_NESTED, &val)?;
-                Ok(("immediate", d))
+                push_nla_be32(d, NFTA_IMMEDIATE_DREG, *dreg)?;
+                let start = push_nla_header(d, NFTA_IMMEDIATE_DATA | NLA_F_NESTED);
+                push_data_value(d, data)?;
+                finalize_nla_at(d, start)
             }
             Self::ImmediateVerdict { code, chain } => {
-                let mut d = Vec::with_capacity(40);
-                push_nla_be32(&mut d, NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT)?;
-                let val = encode_data_verdict(*code, chain.as_deref())?;
-                push_nla(&mut d, NFTA_IMMEDIATE_DATA | NLA_F_NESTED, &val)?;
-                Ok(("immediate", d))
+                push_nla_be32(d, NFTA_IMMEDIATE_DREG, NFT_REG_VERDICT)?;
+                let start = push_nla_header(d, NFTA_IMMEDIATE_DATA | NLA_F_NESTED);
+                push_data_verdict(d, *code, chain.as_deref())?;
+                finalize_nla_at(d, start)
             }
-            Self::Counter => Ok(("counter", Vec::new())),
+            Self::Counter => Ok(()),
             _ => Err(NftError::new(
                 NftErrorKind::Protocol,
                 "NftExpr::encode_aux_body",
@@ -1019,8 +1070,11 @@ impl NftExpr {
 pub struct NftBatch {
     buf: Vec<u8>,
     begin_seq: u32,
+    begin_len: usize,
     msg_count: usize,
     msg_labels: Vec<(u32, String)>,
+    /// `false` only for crate-internal size probes ([`Self::unlabelled_probe`]).
+    record_labels: bool,
 }
 
 impl Default for NftBatch {
@@ -1040,6 +1094,19 @@ impl NftBatch {
     /// to detect concurrent kernel ruleset modifications.
     #[must_use]
     pub fn with_expected_genid(expected_genid: Option<u32>) -> Self {
+        Self::build(expected_genid, true)
+    }
+
+    /// Size-estimation probe: byte-identical wire encoding to
+    /// [`Self::with_expected_genid`], but it never renders per-message labels
+    /// (labels are only read from a [`FinalizedBatch`], and probes are never
+    /// finalized).
+    #[must_use]
+    pub(crate) fn unlabelled_probe(expected_genid: Option<u32>) -> Self {
+        Self::build(expected_genid, false)
+    }
+
+    fn build(expected_genid: Option<u32>, record_labels: bool) -> Self {
         let mut buf = Vec::with_capacity(1024);
         let begin_seq = next_seq();
         let start = push_nlmsghdr(&mut buf, NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST, begin_seq);
@@ -1048,12 +1115,23 @@ impl NftBatch {
             drop(push_nla_be32(&mut buf, NFNL_BATCH_GENID, genid));
         }
         drop(finalize_nlmsg_at(&mut buf, start));
+        let begin_len = buf.len();
         Self {
             buf,
             begin_seq,
+            begin_len,
             msg_count: 0,
             msg_labels: Vec::new(),
+            record_labels,
         }
+    }
+
+    /// Discards every queued operation, keeping the allocated wire/label buffers
+    /// warm for the next probe encode (used by batch-size estimation).
+    pub(crate) fn reset_for_reuse(&mut self) {
+        self.buf.truncate(self.begin_len);
+        self.msg_labels.clear();
+        self.msg_count = 0;
     }
 
     /// Number of inner `nf_tables` operations queued in this batch.
@@ -1077,12 +1155,23 @@ impl NftBatch {
         self.buf.len()
     }
 
-    fn begin_msg(&mut self, op: u16, flags: u16, family: u8, label: String) -> usize {
+    /// Starts one inner message. `label` is only rendered (into the same string the
+    /// former eager `format!` produced) when this batch records labels; size-probe
+    /// batches never reach `finalize`, so they skip the per-message `String`.
+    fn begin_msg(
+        &mut self,
+        op: u16,
+        flags: u16,
+        family: u8,
+        label: core::fmt::Arguments<'_>,
+    ) -> usize {
         let seq = next_seq();
         let start = push_nlmsghdr(&mut self.buf, nft_msg_type(op), flags, seq);
         push_nfgenmsg(&mut self.buf, family, 0);
         self.msg_count += 1;
-        self.msg_labels.push((seq, label));
+        if self.record_labels {
+            self.msg_labels.push((seq, std::fmt::format(label)));
+        }
         start
     }
 
@@ -1093,7 +1182,7 @@ impl NftBatch {
             NFT_MSG_NEWTABLE,
             NLM_F_REQUEST | NLM_F_CREATE,
             family,
-            format!("NEWTABLE {name}"),
+            format_args!("NEWTABLE {name}"),
         );
         push_nla_str(&mut self.buf, NFTA_TABLE_NAME, name)?;
         finalize_nlmsg_at(&mut self.buf, start)?;
@@ -1123,7 +1212,7 @@ impl NftBatch {
             NFT_MSG_NEWTABLE,
             NLM_F_REQUEST | NLM_F_CREATE | NLM_F_EXCL,
             family,
-            format!("NEWTABLE(excl) {name}"),
+            format_args!("NEWTABLE(excl) {name}"),
         );
         push_nla_str(&mut self.buf, NFTA_TABLE_NAME, name)?;
         push_nla(&mut self.buf, NFTA_TABLE_USERDATA, owner)?;
@@ -1138,7 +1227,7 @@ impl NftBatch {
             NFT_MSG_DELTABLE,
             NLM_F_REQUEST,
             family,
-            format!("DELTABLE {name}"),
+            format_args!("DELTABLE {name}"),
         );
         push_nla_str(&mut self.buf, NFTA_TABLE_NAME, name)?;
         finalize_nlmsg_at(&mut self.buf, start)?;
@@ -1160,7 +1249,7 @@ impl NftBatch {
             NFT_MSG_NEWCHAIN,
             NLM_F_REQUEST | NLM_F_CREATE,
             family,
-            format!("NEWCHAIN {table}.{name}"),
+            format_args!("NEWCHAIN {table}.{name}"),
         );
         push_nla_str(&mut self.buf, NFTA_CHAIN_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_CHAIN_NAME, name)?;
@@ -1191,7 +1280,7 @@ impl NftBatch {
             NFT_MSG_NEWCHAIN,
             NLM_F_REQUEST | NLM_F_CREATE,
             family,
-            format!("NEWCHAIN {table}.{name}"),
+            format_args!("NEWCHAIN {table}.{name}"),
         );
         push_nla_str(&mut self.buf, NFTA_CHAIN_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_CHAIN_NAME, name)?;
@@ -1212,7 +1301,7 @@ impl NftBatch {
             NFT_MSG_DELCHAIN,
             NLM_F_REQUEST,
             family,
-            format!("DELCHAIN {table}.{name}"),
+            format_args!("DELCHAIN {table}.{name}"),
         );
         push_nla_str(&mut self.buf, NFTA_CHAIN_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_CHAIN_NAME, name)?;
@@ -1233,7 +1322,7 @@ impl NftBatch {
             NFT_MSG_DELRULE,
             NLM_F_REQUEST,
             family,
-            format!("FLUSHRULE {table}.{chain}"),
+            format_args!("FLUSHRULE {table}.{chain}"),
         );
         push_nla_str(&mut self.buf, NFTA_RULE_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_RULE_CHAIN, chain)?;
@@ -1254,7 +1343,7 @@ impl NftBatch {
             NFT_MSG_NEWSET,
             NLM_F_REQUEST | NLM_F_CREATE,
             family,
-            format!("NEWSET {table}.{}", spec.name),
+            format_args!("NEWSET {table}.{}", spec.name),
         );
         push_nla_str(&mut self.buf, NFTA_SET_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_SET_NAME, &spec.name)?;
@@ -1293,7 +1382,7 @@ impl NftBatch {
             NFT_MSG_DELSET,
             NLM_F_REQUEST,
             family,
-            format!("DELSET {table}.{name}"),
+            format_args!("DELSET {table}.{name}"),
         );
         push_nla_str(&mut self.buf, NFTA_SET_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_SET_NAME, name)?;
@@ -1319,20 +1408,24 @@ impl NftBatch {
 
         let mut list = Vec::with_capacity(elems.len().min(MAX_SET_ELEMS_PER_MSG) * 40);
         let mut chunk_count = 0usize;
+        let mut item = Vec::with_capacity(64);
 
         for elem in elems {
-            let mut item = Vec::with_capacity(40);
-            let key_data = encode_data_value(&elem.key)?;
-            push_nla(&mut item, NFTA_SET_ELEM_KEY | NLA_F_NESTED, &key_data)?;
+            item.clear();
+            let key_start = push_nla_header(&mut item, NFTA_SET_ELEM_KEY | NLA_F_NESTED);
+            push_data_value(&mut item, &elem.key)?;
+            finalize_nla_at(&mut item, key_start)?;
             match &elem.data {
                 SetElemData::None => {}
                 SetElemData::Value(val) => {
-                    let v = encode_data_value(val)?;
-                    push_nla(&mut item, NFTA_SET_ELEM_DATA | NLA_F_NESTED, &v)?;
+                    let data_start = push_nla_header(&mut item, NFTA_SET_ELEM_DATA | NLA_F_NESTED);
+                    push_data_value(&mut item, val)?;
+                    finalize_nla_at(&mut item, data_start)?;
                 }
                 SetElemData::Verdict { code, chain } => {
-                    let v = encode_data_verdict(*code, chain.as_deref())?;
-                    push_nla(&mut item, NFTA_SET_ELEM_DATA | NLA_F_NESTED, &v)?;
+                    let data_start = push_nla_header(&mut item, NFTA_SET_ELEM_DATA | NLA_F_NESTED);
+                    push_data_verdict(&mut item, *code, chain.as_deref())?;
+                    finalize_nla_at(&mut item, data_start)?;
                 }
             }
             let item_nla_len = align4(item.len().saturating_add(4));
@@ -1387,11 +1480,13 @@ impl NftBatch {
 
         let mut list = Vec::with_capacity(keys.len().min(MAX_SET_ELEMS_PER_MSG) * 28);
         let mut chunk_count = 0usize;
+        let mut item = Vec::with_capacity(48);
 
         for key in keys {
-            let mut item = Vec::with_capacity(28);
-            let key_data = encode_data_value(key)?;
-            push_nla(&mut item, NFTA_SET_ELEM_KEY | NLA_F_NESTED, &key_data)?;
+            item.clear();
+            let key_start = push_nla_header(&mut item, NFTA_SET_ELEM_KEY | NLA_F_NESTED);
+            push_data_value(&mut item, key)?;
+            finalize_nla_at(&mut item, key_start)?;
             let item_nla_len = align4(item.len().saturating_add(4));
             if chunk_count > 0
                 && (chunk_count >= MAX_SET_ELEMS_PER_MSG
@@ -1443,7 +1538,12 @@ impl NftBatch {
         } else {
             "DELSETELEM"
         };
-        let start = self.begin_msg(op, flags, family, format!("{tag} {table}.{set} ({count})"));
+        let start = self.begin_msg(
+            op,
+            flags,
+            family,
+            format_args!("{tag} {table}.{set} ({count})"),
+        );
         push_nla_str(&mut self.buf, NFTA_SET_ELEM_LIST_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_SET_ELEM_LIST_SET, set)?;
         push_nla(
@@ -1465,7 +1565,7 @@ impl NftBatch {
             NFT_MSG_DELSETELEM,
             NLM_F_REQUEST,
             family,
-            format!("FLUSHSET {table}.{set}"),
+            format_args!("FLUSHSET {table}.{set}"),
         );
         push_nla_str(&mut self.buf, NFTA_SET_ELEM_LIST_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_SET_ELEM_LIST_SET, set)?;
@@ -1487,34 +1587,33 @@ impl NftBatch {
             NFT_MSG_NEWRULE,
             NLM_F_REQUEST | NLM_F_CREATE | NLM_F_APPEND,
             family,
-            format!("NEWRULE {table}.{chain}"),
+            format_args!("NEWRULE {table}.{chain}"),
         );
         push_nla_str(&mut self.buf, NFTA_RULE_TABLE, table)?;
         push_nla_str(&mut self.buf, NFTA_RULE_CHAIN, chain)?;
-        let mut expr_list = Vec::with_capacity(exprs.len() * 32);
+        let list_start = push_nla_header(&mut self.buf, NFTA_RULE_EXPRESSIONS | NLA_F_NESTED);
         for expr in exprs {
-            let encoded = expr.encode()?;
-            push_nla(&mut expr_list, NFTA_LIST_ELEM | NLA_F_NESTED, &encoded)?;
+            let expr_start = push_nla_header(&mut self.buf, NFTA_LIST_ELEM | NLA_F_NESTED);
+            expr.encode_into(&mut self.buf)?;
+            finalize_nla_at(&mut self.buf, expr_start)?;
         }
-        push_nla(
-            &mut self.buf,
-            NFTA_RULE_EXPRESSIONS | NLA_F_NESTED,
-            &expr_list,
-        )?;
+        finalize_nla_at(&mut self.buf, list_start)?;
         finalize_nlmsg_at(&mut self.buf, start)?;
         Ok(self)
     }
 
-    /// Finalizes the batch by appending `NFNL_MSG_BATCH_END` with `NLM_F_ACK`
-    /// (ADR-023 `BATCH_END`-only ACK).
+    /// Finalizes the batch by appending `NFNL_MSG_BATCH_END` (`NLM_F_REQUEST`).
+    ///
+    /// `NLM_F_ACK` is intentionally omitted on `NFNL_MSG_BATCH_END` (matching
+    /// `libnftnl`'s `nftnl_batch_end`): Linux kernels `< 6.10` ignore `NLM_F_ACK`
+    /// on `BATCH_END` and never emit a zero-errno ACK on success, whereas kernels
+    /// `>= 6.10` emit one when requested. Omitting it makes kernel behavior uniform
+    /// across all kernel versions; callers confirm completion via a trailing
+    /// `NFT_MSG_GETGEN` fence datagram (and [`parse_batch_commit_reply`] still
+    /// drains any `NLMSG_ERROR(0)` ACK cleanly if one arrives).
     pub fn finalize(mut self) -> Result<FinalizedBatch, NftError> {
         let end_seq = next_seq();
-        let start = push_nlmsghdr(
-            &mut self.buf,
-            NFNL_MSG_BATCH_END,
-            NLM_F_REQUEST | NLM_F_ACK,
-            end_seq,
-        );
+        let start = push_nlmsghdr(&mut self.buf, NFNL_MSG_BATCH_END, NLM_F_REQUEST, end_seq);
         push_nfgenmsg(&mut self.buf, AF_UNSPEC, NFNL_SUBSYS_NFTABLES);
         finalize_nlmsg_at(&mut self.buf, start)?;
         Ok(FinalizedBatch {
@@ -1651,9 +1750,14 @@ pub enum TableOwnerProbe {
 /// `expected_table`'s presence and `NFTA_TABLE_USERDATA` into `out`; returns
 /// `Ok(true)` on `NLMSG_DONE`. Enforces `NLM_F_DUMP_INTR` (`EAGAIN`) and a
 /// negative `NLMSG_DONE` status like the chain / set dumps.
+///
+/// R5 P1-4: only frames carrying BOTH `seq` and (when `Some`) the socket's
+/// own port ID `expected_pid` are interpreted; a matching-sequence frame
+/// from another port (including its `NLMSG_DONE`) is skipped.
 pub fn parse_table_dump_datagram(
     buf: &[u8],
     seq: u32,
+    expected_pid: Option<u32>,
     expected_table: &str,
     out: &mut TableOwnerProbe,
 ) -> Result<bool, NftError> {
@@ -1663,7 +1767,7 @@ pub fn parse_table_dump_datagram(
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, p @ ..]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
@@ -1683,7 +1787,11 @@ pub fn parse_table_dump_datagram(
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_flags = u16::from_ne_bytes([f0, f1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes(p);
+        // R5 P1-4: a frame is this dump's only when BOTH `nlmsg_seq` and
+        // `nlmsg_pid` match; anything else can neither update `out`, fail
+        // the dump, nor complete it (`NLMSG_DONE`).
+        if msg_seq == seq && expected_pid.is_none_or(|pid| pid == msg_pid) {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
                 return Err(NftError::kernel(
                     ERRNO_EAGAIN,
@@ -1786,10 +1894,12 @@ fn check_dump_done_status(payload: &[u8], ctx: &str) -> Result<(), NftError> {
 /// entries belonging to `expected_table` into `out` and returning `Ok(true)` on `NLMSG_DONE`.
 ///
 /// Enforces `NLM_F_DUMP_INTR`, negative `NLMSG_DONE` status, and ignores zero-error
-/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives.
+/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives. R5 P1-4: frames whose
+/// `nlmsg_pid` differs from `expected_pid` (when `Some`) are skipped.
 pub fn parse_chain_dump_datagram(
     buf: &[u8],
     seq: u32,
+    expected_pid: Option<u32>,
     expected_table: &str,
     out: &mut Vec<(String, bool)>,
 ) -> Result<bool, NftError> {
@@ -1798,7 +1908,7 @@ pub fn parse_chain_dump_datagram(
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, p @ ..]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
@@ -1818,7 +1928,11 @@ pub fn parse_chain_dump_datagram(
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_flags = u16::from_ne_bytes([f0, f1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes(p);
+        // R5 P1-4: a frame is this dump's only when BOTH `nlmsg_seq` and
+        // `nlmsg_pid` match; anything else can neither update `out`, fail
+        // the dump, nor complete it (`NLMSG_DONE`).
+        if msg_seq == seq && expected_pid.is_none_or(|pid| pid == msg_pid) {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
                 return Err(NftError::kernel(
                     ERRNO_EAGAIN,
@@ -1885,10 +1999,12 @@ pub fn parse_chain_dump_datagram(
 /// belonging to `expected_table` into `out` and returning `Ok(true)` on `NLMSG_DONE`.
 ///
 /// Enforces `NLM_F_DUMP_INTR`, negative `NLMSG_DONE` status, and ignores zero-error
-/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives.
+/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives. R5 P1-4: frames whose
+/// `nlmsg_pid` differs from `expected_pid` (when `Some`) are skipped.
 pub fn parse_set_dump_datagram(
     buf: &[u8],
     seq: u32,
+    expected_pid: Option<u32>,
     expected_table: &str,
     out: &mut Vec<String>,
 ) -> Result<bool, NftError> {
@@ -1897,7 +2013,7 @@ pub fn parse_set_dump_datagram(
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, f0, f1, s0, s1, s2, s3, p @ ..]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
@@ -1917,7 +2033,11 @@ pub fn parse_set_dump_datagram(
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_flags = u16::from_ne_bytes([f0, f1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes(p);
+        // R5 P1-4: a frame is this dump's only when BOTH `nlmsg_seq` and
+        // `nlmsg_pid` match; anything else can neither update `out`, fail
+        // the dump, nor complete it (`NLMSG_DONE`).
+        if msg_seq == seq && expected_pid.is_none_or(|pid| pid == msg_pid) {
             if msg_flags & NLM_F_DUMP_INTR != 0 {
                 return Err(NftError::kernel(
                     ERRNO_EAGAIN,
@@ -1984,6 +2104,21 @@ pub fn parse_set_dump_datagram(
     Ok(false)
 }
 
+/// Sequence and port-ID correlation bounds for a committed batch confirmed by a
+/// trailing `NFT_MSG_GETGEN` fence datagram.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct BatchReplyFilter {
+    /// Sequence number of `NFNL_MSG_BATCH_BEGIN`.
+    pub begin_seq: u32,
+    /// Sequence number of `NFNL_MSG_BATCH_END`.
+    pub end_seq: u32,
+    /// Sequence number of the trailing `NFT_MSG_GETGEN` fence request.
+    pub gen_seq: u32,
+    /// Optional expected netlink port ID (`nlmsg_pid`). When `Some(pid)`, frames
+    /// carrying a different `nlmsg_pid` are ignored.
+    pub expected_pid: Option<u32>,
+}
+
 /// Outcome of scanning one netlink reply datagram during batch commit.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum BatchAckOutcome {
@@ -2012,6 +2147,164 @@ fn parse_nlmsg_error_code(payload: &[u8], ctx: &str) -> Result<i32, NftError> {
         ));
     };
     Ok(i32::from_ne_bytes([e0, e1, e2, e3]))
+}
+
+fn parse_newgen_genid(payload: &[u8], ctx: &str) -> Result<u32, NftError> {
+    let Some(attrs) = payload.get(4..) else {
+        return Err(NftError::new(
+            NftErrorKind::Protocol,
+            ctx,
+            "truncated nfgenmsg",
+        ));
+    };
+    let mut genid: Option<u32> = None;
+    for item in nla_iter(attrs) {
+        let (kind, val) = item?;
+        if kind & NLA_TYPE_MASK == NFTA_GEN_ID {
+            let b4 = <[u8; 4]>::try_from(val).map_err(|err| {
+                NftError::new(
+                    NftErrorKind::Protocol,
+                    ctx,
+                    format!("NFTA_GEN_ID attribute is not 4 bytes: {err}"),
+                )
+            })?;
+            genid = Some(u32::from_be_bytes(b4));
+        }
+    }
+    genid.ok_or_else(|| {
+        NftError::new(
+            NftErrorKind::Protocol,
+            ctx,
+            "NFT_MSG_NEWGEN missing NFTA_GEN_ID attribute",
+        )
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn build_batch_op_error(
+    msg_seq: u32,
+    errno: i32,
+    begin_seq: u32,
+    end_seq: u32,
+    labels: &[(u32, String)],
+) -> NftError {
+    let pos_errno = errno.saturating_abs();
+    let io_err = std::io::Error::from_raw_os_error(pos_errno);
+    let label = if msg_seq == begin_seq {
+        "BATCH_BEGIN"
+    } else if msg_seq == end_seq {
+        "BATCH_END"
+    } else {
+        labels
+            .iter()
+            .find(|(s, _)| *s == msg_seq)
+            .map_or("unknown", |(_, l)| l.as_str())
+    };
+    NftError::kernel(
+        pos_errno,
+        format!("nft batch op `{label}` (seq={msg_seq})"),
+        format!("kernel error {errno}: {io_err}"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn build_getgen_fence_error(msg_seq: u32, errno: i32) -> NftError {
+    let pos_errno = errno.saturating_abs();
+    let io_err = std::io::Error::from_raw_os_error(pos_errno);
+    NftError::new(
+        NftErrorKind::AmbiguousCommit,
+        format!("nft batch fence GETGEN (seq={msg_seq})"),
+        format!("kernel error {errno}: {io_err}"),
+    )
+}
+
+/// Parses one netlink reply datagram for an `NFNL_MSG_BATCH_BEGIN..END` batch
+/// confirmed by a trailing `NFT_MSG_GETGEN` fence (`filter.gen_seq`).
+///
+/// * Filters frames by `filter.expected_pid` (when `Some`) and correlates batch
+///   `NLMSG_ERROR` messages against `[filter.begin_seq..=filter.end_seq]`
+///   (wrapping-safe) and the fence reply against `filter.gen_seq`.
+/// * Captures the first non-zero batch `NLMSG_ERROR` into `first_err` with its
+///   operation label (`BATCH_BEGIN`, inner op label, or `BATCH_END`).
+/// * Absorbs zero-errno `NLMSG_ERROR` ACKs (such as Linux `>= 6.10` `BATCH_END`
+///   ACKs or inner ACKs) without terminating early so the trailing `NFT_MSG_NEWGEN`
+///   is always drained and never desynchronizes the socket.
+/// * Returns `Ok(true)` once the fence reply for `filter.gen_seq` (`NFT_MSG_NEWGEN`
+///   or a NON-ZERO `NLMSG_ERROR`) has been observed, and `Ok(false)` while still
+///   awaiting it; a zero-errno `NLMSG_ERROR` for `filter.gen_seq` never completes it.
+pub fn parse_batch_commit_reply(
+    buf: &[u8],
+    filter: BatchReplyFilter,
+    labels: &[(u32, String)],
+    first_err: &mut Option<NftError>,
+) -> Result<bool, NftError> {
+    const CTX: &str = "nft batch reply";
+    let mut offset = 0usize;
+    let mut saw_fence = false;
+    while offset < buf.len() {
+        let Some(rest) = buf.get(offset..) else {
+            break;
+        };
+        let Some(&[l0, l1, l2, l3, t0, t1, _, _, s0, s1, s2, s3, p0, p1, p2, p3]) =
+            rest.first_chunk::<NLMSG_HDRLEN>()
+        else {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                CTX,
+                "truncated nlmsg header",
+            ));
+        };
+        let nl_len = u32::from_ne_bytes([l0, l1, l2, l3]) as usize;
+        if nl_len < NLMSG_HDRLEN || nl_len > rest.len() {
+            return Err(NftError::new(
+                NftErrorKind::Protocol,
+                CTX,
+                "malformed nlmsg length",
+            ));
+        }
+        let msg_type = u16::from_ne_bytes([t0, t1]);
+        let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
+        let msg_pid = u32::from_ne_bytes([p0, p1, p2, p3]);
+        if filter.expected_pid.is_none_or(|pid| msg_pid == pid) {
+            let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
+            if msg_seq == filter.gen_seq {
+                if msg_type == nft_msg_type(NFT_MSG_NEWGEN) {
+                    let _genid = parse_newgen_genid(payload, CTX)?;
+                    saw_fence = true;
+                } else if msg_type == NLMSG_ERROR {
+                    // R2: the fence `NFT_MSG_GETGEN` carries no `NLM_F_ACK`, so ONLY
+                    // `NFT_MSG_NEWGEN` or a FAILING `NLMSG_ERROR` answers it. A zero-errno
+                    // `NLMSG_ERROR` for `gen_seq` is absorbed and never completes the
+                    // commit ahead of a batch error or the real `NFT_MSG_NEWGEN`.
+                    let errno = parse_nlmsg_error_code(payload, CTX)?;
+                    if errno != 0 {
+                        saw_fence = true;
+                        if first_err.is_none() {
+                            *first_err = Some(build_getgen_fence_error(msg_seq, errno));
+                        }
+                    }
+                }
+            } else if msg_type == NLMSG_ERROR {
+                let errno = parse_nlmsg_error_code(payload, CTX)?;
+                if seq_in_range(msg_seq, filter.begin_seq, filter.end_seq)
+                    && errno != 0
+                    && first_err.is_none()
+                {
+                    *first_err = Some(build_batch_op_error(
+                        msg_seq,
+                        errno,
+                        filter.begin_seq,
+                        filter.end_seq,
+                        labels,
+                    ));
+                }
+            }
+        }
+        offset = offset.saturating_add(align4(nl_len));
+    }
+    Ok(saw_fence)
 }
 
 /// Parses one datagram of `NLMSG_ERROR` replies for a committed [`NftBatch`].
@@ -2055,22 +2348,8 @@ pub fn parse_batch_ack(
             let errno = parse_nlmsg_error_code(payload, "nft batch ack")?;
             if seq_in_range(msg_seq, begin_seq, end_seq) {
                 if errno != 0 && first_err.is_none() {
-                    let pos_errno = errno.saturating_abs();
-                    let io_err = std::io::Error::from_raw_os_error(pos_errno);
-                    let label = if msg_seq == begin_seq {
-                        "BATCH_BEGIN"
-                    } else if msg_seq == end_seq {
-                        "BATCH_END"
-                    } else {
-                        labels
-                            .iter()
-                            .find(|(s, _)| *s == msg_seq)
-                            .map_or("unknown", |(_, l)| l.as_str())
-                    };
-                    *first_err = Some(NftError::kernel(
-                        pos_errno,
-                        format!("nft batch op `{label}` (seq={msg_seq})"),
-                        format!("kernel error {errno}: {io_err}"),
+                    *first_err = Some(build_batch_op_error(
+                        msg_seq, errno, begin_seq, end_seq, labels,
                     ));
                 }
                 if msg_seq == end_seq {
@@ -2091,17 +2370,31 @@ pub fn parse_batch_ack(
 
 /// Parses an `NFT_MSG_NEWGEN` reply datagram for `seq`, extracting `NFTA_GEN_ID`.
 pub fn parse_genid_reply(buf: &[u8], seq: u32) -> Result<Option<u32>, NftError> {
+    parse_genid_reply_for_pid(buf, seq, None)
+}
+
+/// Parses an `NFT_MSG_NEWGEN` reply datagram for `(seq, expected_pid)`,
+/// extracting `NFTA_GEN_ID`.
+///
+/// When `expected_pid` is `Some(pid)`, frames carrying a different `nlmsg_pid`
+/// are skipped.
+pub fn parse_genid_reply_for_pid(
+    buf: &[u8],
+    seq: u32,
+    expected_pid: Option<u32>,
+) -> Result<Option<u32>, NftError> {
+    const CTX: &str = "GETGEN reply";
     let mut offset = 0usize;
     while offset < buf.len() {
         let Some(rest) = buf.get(offset..) else {
             break;
         };
-        let Some(&[l0, l1, l2, l3, t0, t1, _, _, s0, s1, s2, s3, _, _, _, _]) =
+        let Some(&[l0, l1, l2, l3, t0, t1, _, _, s0, s1, s2, s3, p0, p1, p2, p3]) =
             rest.first_chunk::<NLMSG_HDRLEN>()
         else {
             return Err(NftError::new(
                 NftErrorKind::Protocol,
-                "GETGEN reply",
+                CTX,
                 "truncated nlmsg header",
             ));
         };
@@ -2109,53 +2402,31 @@ pub fn parse_genid_reply(buf: &[u8], seq: u32) -> Result<Option<u32>, NftError> 
         if nl_len < NLMSG_HDRLEN || nl_len > rest.len() {
             return Err(NftError::new(
                 NftErrorKind::Protocol,
-                "GETGEN reply",
+                CTX,
                 "malformed nlmsg length",
             ));
         }
         let msg_type = u16::from_ne_bytes([t0, t1]);
         let msg_seq = u32::from_ne_bytes([s0, s1, s2, s3]);
-        if msg_seq == seq {
+        let msg_pid = u32::from_ne_bytes([p0, p1, p2, p3]);
+        if expected_pid.is_none_or(|pid| msg_pid == pid) && msg_seq == seq {
             let payload = rest.get(NLMSG_HDRLEN..nl_len).unwrap_or(&[]);
             if msg_type == NLMSG_ERROR {
-                let errno = parse_nlmsg_error_code(payload, "GETGEN reply")?;
+                let errno = parse_nlmsg_error_code(payload, CTX)?;
                 if errno != 0 {
                     let pos = errno.saturating_abs();
                     let io_err = std::io::Error::from_raw_os_error(pos);
                     if pos == ERRNO_EINVAL {
                         return Err(NftError::new(
                             NftErrorKind::Unsupported,
-                            "GETGEN reply",
+                            CTX,
                             format!("{errno}: {io_err} (nf_tables netlink subsystem unavailable)"),
                         ));
                     }
-                    return Err(NftError::kernel(
-                        pos,
-                        "GETGEN reply",
-                        format!("{errno}: {io_err}"),
-                    ));
+                    return Err(NftError::kernel(pos, CTX, format!("{errno}: {io_err}")));
                 }
             } else if msg_type == nft_msg_type(NFT_MSG_NEWGEN) {
-                let Some(attrs) = payload.get(4..) else {
-                    return Err(NftError::new(
-                        NftErrorKind::Protocol,
-                        "GETGEN reply",
-                        "truncated nfgenmsg",
-                    ));
-                };
-                for item in nla_iter(attrs) {
-                    let (kind, val) = item?;
-                    if kind & NLA_TYPE_MASK == NFTA_GEN_ID {
-                        let b4 = <[u8; 4]>::try_from(val).map_err(|err| {
-                            NftError::new(
-                                NftErrorKind::Protocol,
-                                "GETGEN reply",
-                                format!("NFTA_GEN_ID attribute is not 4 bytes: {err}"),
-                            )
-                        })?;
-                        return Ok(Some(u32::from_be_bytes(b4)));
-                    }
-                }
+                return Ok(Some(parse_newgen_genid(payload, CTX)?));
             }
         }
         offset = offset.saturating_add(align4(nl_len));

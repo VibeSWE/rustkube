@@ -31,13 +31,16 @@ struct ThreadAllocState {
     tracking: bool,
     calls: usize,
     bytes: usize,
+    /// Bytes released (`dealloc`, and the old block of a `realloc`), so
+    /// `bytes - freed` over a window is the live-heap delta it left behind.
+    freed: usize,
 }
 
 thread_local! {
     /// Per-thread counter in `const`-initialised native TLS (no destructor, no
     /// lazy heap allocation).
     static THREAD_ALLOC: Cell<ThreadAllocState> = const {
-        Cell::new(ThreadAllocState { tracking: false, calls: 0, bytes: 0 })
+        Cell::new(ThreadAllocState { tracking: false, calls: 0, bytes: 0, freed: 0 })
     };
 }
 
@@ -48,6 +51,17 @@ fn record_alloc(size: usize) {
         if state.tracking {
             state.calls = state.calls.saturating_add(1);
             state.bytes = state.bytes.saturating_add(size);
+            cell.set(state);
+        }
+    }) {}
+}
+
+#[inline]
+fn record_free(size: usize) {
+    if let Ok(()) = THREAD_ALLOC.try_with(|cell| {
+        let mut state = cell.get();
+        if state.tracking {
+            state.freed = state.freed.saturating_add(size);
             cell.set(state);
         }
     }) {}
@@ -64,6 +78,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        record_free(layout.size());
         // SAFETY: Delegates directly to the standard `System` allocator.
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -76,6 +91,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         record_alloc(new_size);
+        record_free(layout.size());
         // SAFETY: Delegates directly to the standard `System` allocator.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -104,7 +120,37 @@ fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     )
 }
 
+/// Live heap bytes `f` leaves behind on this thread (allocated minus freed
+/// inside the window) plus its allocation-call count: for `f` = build a
+/// snapshot from scratch, every temporary is freed again, so the delta is the
+/// heap retained by the returned snapshot.
+fn measure_retained<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
+    let set_tracking = |on: bool| {
+        THREAD_ALLOC.with(|cell| {
+            let mut state = cell.get();
+            state.tracking = on;
+            cell.set(state);
+        });
+    };
+    let before = THREAD_ALLOC.with(Cell::get);
+    set_tracking(true);
+    let result = f();
+    set_tracking(false);
+    let after = THREAD_ALLOC.with(Cell::get);
+    let allocated = after.bytes.saturating_sub(before.bytes);
+    let freed = after.freed.saturating_sub(before.freed);
+    (
+        result,
+        after.calls.saturating_sub(before.calls),
+        allocated.saturating_sub(freed),
+    )
+}
+
 fn corpus() -> RbacSnapshot {
+    corpus_builder().build()
+}
+
+fn corpus_builder() -> SnapshotBuilder {
     let mut b = SnapshotBuilder::new();
     b.add_cluster_role(
         "cluster-admin",
@@ -215,7 +261,50 @@ fn corpus() -> RbacSnapshot {
             ],
         ));
     }
-    b.build()
+    b
+}
+
+#[test]
+fn snapshot_build_allocation_budget() {
+    let (snapshot, calls, bytes) = measure_allocs(corpus);
+    eprintln!("rk-authz-eval build: {calls} allocations / {bytes} bytes");
+    assert_eq!(snapshot.stats().bindings, 206);
+    // Measured 5467 before the clone-free bound set and dense role table and
+    // 4591 after (on c14cc1c1); 4800 (~4.5% headroom) absorbs toolchain
+    // (stable vs MSRV) `Vec` growth differences while still failing a regression
+    // to the old 5467.
+    assert!(
+        calls <= 4800,
+        "snapshot build allocated {calls} times / {bytes} bytes"
+    );
+}
+
+/// Measurement probe: allocations of `SnapshotBuilder::build` alone (inputs
+/// built beforehand) and the heap bytes a built snapshot retains (the
+/// `KeyMap` transient vectors, `BindingRecord.target` and role-key string
+/// work in round 2 move these numbers).
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn snapshot_build_only_allocs_and_retained_bytes_probe() {
+    let builder = corpus_builder();
+    let (snapshot, n, bytes) = measure_allocs(|| builder.build());
+    assert_eq!(snapshot.stats().bindings, 206);
+    eprintln!("rk-authz-eval build-only: {n} allocations / {bytes} bytes");
+    const SNAPSHOT_BUILD_ONLY_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= SNAPSHOT_BUILD_ONLY_ALLOCS_BUDGET,
+        "SNAPSHOT_BUILD_ONLY_ALLOCS_BUDGET measured {n}"
+    );
+    drop(snapshot);
+
+    let (snapshot, calls, n) = measure_retained(corpus);
+    assert_eq!(snapshot.stats().bindings, 206);
+    eprintln!("rk-authz-eval snapshot retains {n} heap bytes ({calls} allocations incl. inputs)");
+    const SNAPSHOT_RETAINED_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= SNAPSHOT_RETAINED_BYTES_BUDGET,
+        "SNAPSHOT_RETAINED_BYTES_BUDGET measured {n}"
+    );
 }
 
 #[test]

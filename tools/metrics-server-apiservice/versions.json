@@ -1,0 +1,28 @@
+{
+  "comment": "Pins for the Phase-2 gate test-metrics-server-apiservice. The image digest is the multi-arch manifest-list digest registry.k8s.io serves for the tag (docker-content-digest, re-hashed locally from the downloaded manifest bytes on 2026-12-05). components_yaml.sha256 is the SHA-256 of the release asset (equal to the GitHub release asset API digest); the harness renders the same nine objects in Python (verified equal to the parsed release asset on 2026-12-05); rendered_objects_sha256 is the SHA-256 of their canonical JSON (sort_keys, compact separators) with the plain release tag, re-checked by the harness at run time. At deploy time only the image tag becomes tag@digest and an ownership label/annotation is added. v0.9.1 was published 2026-10-29 (more than two weeks before pinning). kubectl comes from the kubectl-skew-harness pin file (slot 1.37 = v1.37.3).",
+  "resolved_on": "2026-12-05",
+  "kubernetes_version": "v1.37.3",
+  "metrics_server": {
+    "version": "v0.9.1",
+    "release_url": "https://github.com/kubernetes-sigs/metrics-server/releases/tag/v0.9.1",
+    "image": "registry.k8s.io/metrics-server/metrics-server:v0.9.1@sha256:9b0ba1926e1d3089673f45461c3c1416109dea33b3ba3434048defd380df329b",
+    "index_media_type": "application/vnd.docker.distribution.manifest.list.v2+json",
+    "platforms": {
+      "linux/amd64": "sha256:4dbfba731a021437b4cab5ba2092569edbd898030c27d10c6ec85e03b63789f6",
+      "linux/arm/v7": "sha256:58426d9dba569b8226906c2b163cbdb650d42f7d250ab85f34a6a7878b56f39c",
+      "linux/arm64/v8": "sha256:4d400733c584c16d8208f565572e33114f3b8149bb6eb36d4712406be6065944",
+      "linux/ppc64le": "sha256:1b4e6de89c92acb007f763beb3ffa05e458950d22ecbb44b0504383b81fb615c",
+      "linux/s390x": "sha256:ffa04ec4afc30c543f1a491706f5bb874d714ba0ec7b4beae7c2fc826fb20a84"
+    },
+    "components_yaml": {
+      "url": "https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.1/components.yaml",
+      "sha256": "3c7f57cdbee0f57fb0259a150e8f6d6cb4f29d72d1aa5dce8803151dd6d4c2a1",
+      "rendered_objects_sha256": "6d12988d157147aaf7a5922f7557e28459abbdce3c22e1526d58db556bb028fb"
+    }
+  },
+  "kubectl": {
+    "pin_file": "tools/kubectl-skew-harness/versions.json",
+    "slot": "1.37",
+    "version": "v1.37.3"
+  }
+}

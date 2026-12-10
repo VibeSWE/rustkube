@@ -24,9 +24,46 @@
 # Usage:
 #   tools/kubectl-port-forward-proxy/run.sh [extra test_port_forward_proxy.py args...]
 set -euo pipefail
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(git -C "$script_dir/../.." rev-parse --show-toplevel 2>/dev/null || (cd "$script_dir/../.." && pwd))
+
+# Default driver: the SHIPPED release `rustkube-server-single` (pf_release.py; its
+# docstring lists the requirements, --fake-runtime / --node-local modes and the
+# verdict rules). The legacy `client_go_harness` driver below runs only when
+# RK_APISERVER_HARNESS_BIN is set (tools/kubectl-core-green does) or
+# RK_KUBECTL_GATE_DRIVER=client-go-harness.
+#   tools/kubectl-port-forward-proxy/run.sh [--fake-runtime] [--bin-dir <dir>] [...]   unprivileged pre-flight (never PASS)
+#   tools/kubectl-port-forward-proxy/run.sh --node-local --bin-dir <dir> [...]         the gate (root, real containers)
+#   tools/kubectl-port-forward-proxy/run.sh --self-test                                unit + mock-server tests
+# Without --bin-dir the release binaries are built (RK_RELEASE_BIN_DIR=<dir> skips the build).
+if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" && "${RK_KUBECTL_GATE_DRIVER:-release}" != "client-go-harness" ]]; then
+    have_bin_dir=0
+    for arg in "$@"; do
+        case "$arg" in
+            --bin-dir | --bin-dir=* | --self-test) have_bin_dir=1 ;;
+        esac
+    done
+    release_args=()
+    if [[ -n "${KUBECTL_SLOTS:-}" ]]; then
+        release_args+=(--kubectl "$KUBECTL_SLOTS")
+    fi
+    if (( ! have_bin_dir )) && [[ -n "${RK_RELEASE_BIN_DIR:-}" ]]; then
+        release_args+=(--bin-dir "$RK_RELEASE_BIN_DIR")
+        have_bin_dir=1
+    fi
+    if (( ! have_bin_dir )); then
+        # The release build runs under the supervised helper, which this PID becomes
+        # (`exec`): SIGINT/SIGTERM during the build kill Cargo's whole process group
+        # (and every adopted descendant) at once and exit 130/143; after a clean build
+        # it `exec`s pf_release.py with `--bin-dir <target>/release`.
+        exec python3 "${script_dir}/../kubectl-logs/rk_release_build.py" --gate test-kubectl-port-forward-proxy --repo-root "$repo_root" \
+            -- "${script_dir}/pf_release.py" "${release_args[@]}" "$@"
+    fi
+    exec python3 "${script_dir}/pf_release.py" "${release_args[@]}" "$@"
+fi
 
 profile="${RK_HARNESS_PROFILE:-debug}"
 if [[ -z "${RK_APISERVER_HARNESS_BIN:-}" ]]; then

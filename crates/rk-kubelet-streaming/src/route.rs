@@ -31,6 +31,8 @@ pub enum Route {
     PortForward(PodRef),
     /// `/metrics/resource`.
     MetricsResource,
+    /// `/stats/summary` (upstream `stats/v1alpha1` `Summary`; `GET` or `POST`).
+    StatsSummary,
     /// `/healthz`.
     Healthz,
 }
@@ -69,7 +71,10 @@ impl Route {
     #[must_use]
     pub const fn methods(&self) -> AllowedMethods {
         match self {
-            Self::Exec(_) | Self::Attach(_) | Self::PortForward(_) => AllowedMethods::GetOrPost,
+            // Upstream registers `/stats/summary` for both `GET` and `POST`.
+            Self::Exec(_) | Self::Attach(_) | Self::PortForward(_) | Self::StatsSummary => {
+                AllowedMethods::GetOrPost
+            }
             Self::ContainerLogs(_) | Self::MetricsResource | Self::Healthz => AllowedMethods::Get,
         }
     }
@@ -223,6 +228,7 @@ pub fn parse_route(path: &str) -> Result<Route, RouteError> {
     match *segs {
         ["healthz"] => Ok(Route::Healthz),
         ["metrics", "resource"] => Ok(Route::MetricsResource),
+        ["stats", "summary"] => Ok(Route::StatsSummary),
         ["containerLogs", ns, pod, c] => container_ref(ns, pod, None, c).map(Route::ContainerLogs),
         ["exec", ns, pod, c] => container_ref(ns, pod, None, c).map(Route::Exec),
         ["exec", ns, pod, uid, c] => container_ref(ns, pod, Some(uid), c).map(Route::Exec),
@@ -231,6 +237,27 @@ pub fn parse_route(path: &str) -> Result<Route, RouteError> {
         ["portForward", ns, pod] => pod_ref(ns, pod, None).map(Route::PortForward),
         ["portForward", ns, pod, uid] => pod_ref(ns, pod, Some(uid)).map(Route::PortForward),
         _ => Err(RouteError::NotFound),
+    }
+}
+
+/// `/containerLogs` query parameter naming the exact pod UID the caller resolved.
+///
+/// Upstream's `/containerLogs/{namespace}/{pod}/{container}` path has no UID
+/// segment (unlike `/exec`, `/attach` and `/portForward`): its kubelet binds the
+/// name to the pod it currently runs. An API server that already resolved the
+/// Pod object sends that UID here so a same-name replacement can never be served
+/// the previous pod's log; an upstream kubelet ignores the unknown parameter.
+pub const LOG_POD_UID_PARAM: &str = "podUID";
+
+/// The optional [`LOG_POD_UID_PARAM`] of a `/containerLogs` query.
+///
+/// # Errors
+/// A value that is not a pod UID.
+pub fn log_pod_uid(query: &Query) -> Result<Option<String>, RouteError> {
+    match query.get(LOG_POD_UID_PARAM) {
+        None | Some("") => Ok(None),
+        Some(uid) if is_uid(uid) => Ok(Some(uid.to_owned())),
+        Some(uid) => Err(RouteError::invalid(format!("invalid pod uid {uid:?}"))),
     }
 }
 
@@ -390,7 +417,22 @@ pub fn ports(query: &Query) -> Result<Vec<u16>, RouteError> {
 mod tests {
     use super::*;
 
+    /// R1 P1-3: `/containerLogs` carries the resolved pod UID as `podUID`.
     #[test]
+    fn log_pod_uid_parameter() {
+        let q = |raw: &str| Query::parse(raw).unwrap();
+        assert_eq!(log_pod_uid(&q("follow=true")).unwrap(), None);
+        assert_eq!(log_pod_uid(&q("podUID=")).unwrap(), None);
+        assert_eq!(
+            log_pod_uid(&q("podUID=0a1b-2c3d&tailLines=1")).unwrap(),
+            Some("0a1b-2c3d".to_owned())
+        );
+        assert!(log_pod_uid(&q("podUID=..%2Fetc")).is_err());
+        assert!(log_pod_uid(&q("podUID=not_a_uid")).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn routes_and_validation() {
         let r = parse_route("/containerLogs/default/web-0/nginx").unwrap();
         assert!(matches!(&r, Route::ContainerLogs(c) if c.container == "nginx"));
@@ -421,7 +463,17 @@ mod tests {
                 "{bad}"
             );
         }
-        assert_eq!(parse_route("/stats/summary"), Err(RouteError::NotFound));
+        let r = parse_route("/stats/summary").unwrap();
+        assert_eq!(r, Route::StatsSummary);
+        assert_eq!(r.methods(), AllowedMethods::GetOrPost);
+        assert!(!r.is_streaming());
+        assert_eq!(parse_route("/stats"), Err(RouteError::NotFound));
+        assert_eq!(parse_route("/stats/container"), Err(RouteError::NotFound));
+        assert_eq!(parse_route("/metrics/cadvisor"), Err(RouteError::NotFound));
+        assert!(matches!(
+            parse_route("/stats/../summary"),
+            Err(RouteError::Invalid(_))
+        ));
         assert_eq!(parse_route("/a/b/c/d/e/f/g"), Err(RouteError::NotFound));
         assert!(parse_route(&"/x".repeat(600)).is_err());
     }

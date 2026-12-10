@@ -3361,7 +3361,7 @@ pub struct EphemeralContainerCommon {
     /// JSON `workingDir,omitempty` · proto 5 · Go `string`
     pub working_dir: String,
     /// JSON `ports,omitempty` · proto 6 · Go `[]v1.ContainerPort`
-    pub ports: Vec<ContainerPort>,
+    pub ports: Option<Vec<ContainerPort>>,
     /// JSON `envFrom,omitempty` · proto 19 · Go `[]v1.EnvFromSource`
     pub env_from: Vec<EnvFromSource>,
     /// JSON `env,omitempty` · proto 7 · Go `[]v1.EnvVar`
@@ -3369,11 +3369,11 @@ pub struct EphemeralContainerCommon {
     /// JSON `resources,omitempty` · proto 8 · Go `v1.ResourceRequirements`
     pub resources: ResourceRequirements,
     /// JSON `resizePolicy,omitempty` · proto 23 · Go `[]v1.ContainerResizePolicy`
-    pub resize_policy: Vec<ContainerResizePolicy>,
+    pub resize_policy: Option<Vec<ContainerResizePolicy>>,
     /// JSON `restartPolicy,omitempty` · proto 24 · Go `*v1.ContainerRestartPolicy`
     pub restart_policy: Option<String>,
     /// JSON `restartPolicyRules,omitempty` · proto 25 · Go `[]v1.ContainerRestartRule`
-    pub restart_policy_rules: Vec<ContainerRestartRule>,
+    pub restart_policy_rules: Option<Vec<ContainerRestartRule>>,
     /// JSON `volumeMounts,omitempty` · proto 9 · Go `[]v1.VolumeMount`
     pub volume_mounts: Vec<VolumeMount>,
     /// JSON `volumeDevices,omitempty` · proto 21 · Go `[]v1.VolumeDevice`
@@ -9922,7 +9922,7 @@ pub struct PodSecurityContext {
     /// JSON `runAsNonRoot,omitempty` · proto 3 · Go `*bool`
     pub run_as_non_root: Option<bool>,
     /// JSON `supplementalGroups,omitempty` · proto 4 · Go `[]int64`
-    pub supplemental_groups: Vec<i64>,
+    pub supplemental_groups: Option<Vec<i64>>,
     /// JSON `supplementalGroupsPolicy,omitempty` · proto 12 · Go `*v1.SupplementalGroupsPolicy`
     pub supplemental_groups_policy: Option<String>,
     /// JSON `fsGroup,omitempty` · proto 5 · Go `*int64`
@@ -11945,7 +11945,7 @@ pub struct ResourceRequirements {
     /// JSON `requests,omitempty` · proto 2 · Go `v1.ResourceList`
     pub requests: Option<BTreeMap<String, wk::Quantity>>,
     /// JSON `claims,omitempty` · proto 3 · Go `[]v1.ResourceClaim`
-    pub claims: Vec<ResourceClaim>,
+    pub claims: Option<Vec<ResourceClaim>>,
 }
 
 impl ResourceRequirements {
@@ -15934,13 +15934,13 @@ pub static FIELDS: [FieldDesc; 1069] = [
     FieldDesc::new(3, 1056, 7, Kind::Str, Shape::List, NO_MSG, 33), // command
     FieldDesc::new(4, 1063, 4, Kind::Str, Shape::List, NO_MSG, 33), // args
     FieldDesc::new(5, 1067, 10, Kind::Str, Shape::Value, NO_MSG, 33), // workingDir
-    FieldDesc::new(6, 1077, 5, Kind::Msg, Shape::List, 69, 33), // ports
+    FieldDesc::new(6, 1077, 5, Kind::Msg, Shape::List, 69, 41), // ports
     FieldDesc::new(19, 1082, 7, Kind::Msg, Shape::List, 89, 33), // envFrom
     FieldDesc::new(7, 1082, 3, Kind::Msg, Shape::List, 90, 33), // env
     FieldDesc::new(8, 1089, 9, Kind::Msg, Shape::Value, 229, 33), // resources
-    FieldDesc::new(23, 1098, 12, Kind::Msg, Shape::List, 70, 33), // resizePolicy
+    FieldDesc::new(23, 1098, 12, Kind::Msg, Shape::List, 70, 41), // resizePolicy
     FieldDesc::new(24, 1110, 13, Kind::Str, Shape::Opt, NO_MSG, 33), // restartPolicy
-    FieldDesc::new(25, 1123, 18, Kind::Msg, Shape::List, 71, 33), // restartPolicyRules
+    FieldDesc::new(25, 1123, 18, Kind::Msg, Shape::List, 71, 41), // restartPolicyRules
     FieldDesc::new(9, 1141, 12, Kind::Msg, Shape::List, 272, 33), // volumeMounts
     FieldDesc::new(21, 1153, 13, Kind::Msg, Shape::List, 269, 33), // volumeDevices
     FieldDesc::new(10, 1166, 13, Kind::Msg, Shape::Opt, 210, 33), // livenessProbe
@@ -16474,7 +16474,7 @@ pub static FIELDS: [FieldDesc; 1069] = [
     FieldDesc::new(2, 6123, 9, Kind::I64, Shape::Opt, NO_MSG, 33), // runAsUser
     FieldDesc::new(6, 6132, 10, Kind::I64, Shape::Opt, NO_MSG, 33), // runAsGroup
     FieldDesc::new(3, 6142, 12, Kind::Bool, Shape::Opt, NO_MSG, 33), // runAsNonRoot
-    FieldDesc::new(4, 3276, 18, Kind::I64, Shape::List, NO_MSG, 33), // supplementalGroups
+    FieldDesc::new(4, 3276, 18, Kind::I64, Shape::List, NO_MSG, 41), // supplementalGroups
     FieldDesc::new(12, 3942, 24, Kind::Str, Shape::Opt, NO_MSG, 33), // supplementalGroupsPolicy
     FieldDesc::new(5, 6154, 7, Kind::I64, Shape::Opt, NO_MSG, 33), // fsGroup
     FieldDesc::new(7, 6161, 7, Kind::Msg, Shape::List, 259, 33), // sysctls
@@ -16679,7 +16679,7 @@ pub static FIELDS: [FieldDesc; 1069] = [
     // ResourceRequirements
     FieldDesc::new(1, 3249, 6, Kind::Quantity, Shape::Map, NO_MSG, 41), // limits
     FieldDesc::new(2, 7652, 8, Kind::Quantity, Shape::Map, NO_MSG, 41), // requests
-    FieldDesc::new(3, 7660, 6, Kind::Msg, Shape::List, 222, 33), // claims
+    FieldDesc::new(3, 7660, 6, Kind::Msg, Shape::List, 222, 41), // claims
     // ResourceStatus
     FieldDesc::new(1, 158, 4, Kind::Str, Shape::Value, NO_MSG, 0), // name
     FieldDesc::new(2, 1089, 9, Kind::Msg, Shape::List, 224, 1), // resources

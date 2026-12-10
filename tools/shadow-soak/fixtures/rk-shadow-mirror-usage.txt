@@ -1,0 +1,68 @@
+Usage: rk-shadow-mirror [verify] [options]
+
+One-way K3s-to-RustKube shadow mirror. Source cluster is accessed strictly via
+read-only HTTP GET discovery, list, and watch requests.
+
+WARNING - both mutating modes (the default continuous mode and --once) make
+the selected TARGET equal to the source for every mirrored GVR: they
+OVERWRITE target objects that share a name with a source object and PRUNE
+(delete) target objects that have no source counterpart, whoever created
+them. Use a dedicated shadow target. Objects that must survive on the target
+belong to a GVR excluded with --exclude-gvr: the mirror never creates,
+updates or deletes anything of an excluded GVR. `verify` writes nothing.
+
+An exclusion never ends at a version: every version of a resource is one
+stored collection, so `--exclude-gvr autoscaling/v1/horizontalpodautoscalers`
+also excludes autoscaling/v2, a CRD's exclusion covers all its served
+versions, and `<group>/<version>` excludes the whole group. Core v1 events
+and events.k8s.io events are one collection too; the built-in events.k8s.io
+exclusion only avoids replaying it twice - exclude v1/events to protect
+Events.
+
+Exclusions also stop deletes that would reach an excluded object by cascade.
+The mirror then HOLDS the object instead of deleting it (reported: /readyz
+503, held_objects metric, --once exits non-zero naming it) until you resolve
+it on the target:
+  * a CRD whose resource is excluded is never deleted;
+  * while an exclusion may select namespaced objects (anything but built-in
+    cluster-scoped resources), no Namespace is ever deleted;
+  * an object named in the owner chain of an excluded object is not deleted.
+
+The target must be a passive shadow cluster (API server and storage only; no
+kubelet, scheduler or controllers) whose Service ClusterIP range is the
+source's (RustKube server: --service-cidr): it must accept every source
+address and keep default/kubernetes and cluster DNS at the source's address.
+The mirror refuses to start otherwise, unless v1/services (range) or both
+v1/nodes and coordination.k8s.io/v1/leases (node agent) are excluded. The
+node-agent check is a start-up observation of the target's node Leases (one
+renew interval): an agent started later is not detected.
+
+Options:
+  --source-kubeconfig <path>       Path to source K3s/Kubernetes kubeconfig (required)
+  --target-kubeconfig <path>       Path to target RustKube kubeconfig (required)
+  --source-context <name>          Optional kubeconfig context name for source
+  --target-context <name>          Optional kubeconfig context name for target
+  --once                           Run one phased mirror pass (overwrites and prunes
+                                   like continuous mode) and exit 0 when converged
+  --verify                         Run read-only equality check (exit 0 equal, 1 drift)
+  --json                           Emit JSON report for --verify / --once
+  --exclude-gvr <pattern>          Exclude a group or a resource in all its versions
+                                   (repeatable; <group>, <group>/<version>,
+                                   <group>/<version>/<resource>, v1/<resource>): never
+                                   written, overwritten or pruned on the target
+  --include-gvr <pattern>          Include a group or resource (same patterns; overrides
+                                   defaults and exclusions that match it)
+  --status-addr <ip:port>          Optional HTTP bind address for /healthz, /readyz, /metrics
+  --max-concurrency <N>            Max concurrent GVR sync workers (default: 16)
+  --list-page-size <N>             LIST page size (default: 500; halved automatically on
+                                   response-too-large errors down to 1)
+  --reconcile-interval-secs <N>    Periodic full relist + prune seconds (default: 300, 0=off)
+  --source-qps <F>                 Pace every source GET (discovery, get, LIST page, watch
+                                   open) to F per second (default: unpaced)
+  --source-burst <N>               Source GETs allowed back-to-back before pacing
+                                   (default: 10; requires --source-qps)
+  --exclusive-passive-target       Attest that the target is an isolated passive shadow cluster
+                                   (no active GC, no concurrent CRD/ownerReference writers);
+                                   without this flag, cross-object CRD child writes and
+                                   excluded-GVR cascade deletes are held fail-closed
+  -h, --help                       Show this help

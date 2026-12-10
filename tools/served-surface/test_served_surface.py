@@ -27,6 +27,10 @@ production controller defaults), and with the real pinned `kubectl` v1.37:
      restart with a live CRD + CR still present;
    - `scheduling.k8s.io`: system `PriorityClass` bootstrap, delete protection,
      and Pod priority admission;
+   - `storagemigration.k8s.io`: a `StorageVersionMigration` of a served
+     resource reaches `Succeeded=True` with `status.resourceVersion` stamped by
+     the in-process storage version migrator, one of an unknown resource
+     reaches `Failed=True`, and `spec.resource` is immutable;
    - `worker-a-checks`: client checks for Worker A's R2 findings (default
      StorageClass on a PVC, RuntimeClass applied to a Pod, strategy `Warning:`
      header, and empty `inlineVolumeSpec` rejection on `VolumeAttachment`).
@@ -670,6 +674,77 @@ def prove_scheduling(k: Kubectl) -> dict:
     return {}
 
 
+SVM = """\
+apiVersion: storagemigration.k8s.io/v1
+kind: StorageVersionMigration
+metadata:
+  name: surface-svm
+spec:
+  resource:
+    group: ""
+    resource: configmaps
+"""
+
+
+def svm_conditions(obj: dict) -> dict:
+    return {c["type"]: c for c in (obj.get("status") or {}).get("conditions") or []}
+
+
+def prove_storagemigration(k: Kubectl) -> dict:
+    expect(
+        api_resources(k, "storagemigration.k8s.io") == {"storageversionmigrations.storagemigration.k8s.io"},
+        "kubectl api-resources --api-group=storagemigration.k8s.io does not list exactly storageversionmigrations",
+    )
+    # A target object that predates the migration must be rewritten by it
+    # (its resourceVersion moves even though nothing in it changed).
+    k.run("delete", "configmap", "surface-svm-target", "-n", "default", "--ignore-not-found=true")
+    k.ok("create", "configmap", "surface-svm-target", "-n", "default", "--from-literal=k=v")
+    target_rv = k.json("get", "configmap", "surface-svm-target", "-n", "default")["metadata"]["resourceVersion"]
+    k.ok("create", "-f", "-", stdin=SVM)
+
+    def finished(name: str, cond: str):
+        def probe():
+            got = k.json("get", "storageversionmigration", name)
+            c = svm_conditions(got).get(cond)
+            return got if c and c.get("status") == "True" else None
+
+        return probe
+
+    got = wait_for("StorageVersionMigration surface-svm to succeed", finished("surface-svm", "Succeeded"), timeout=60)
+    conds = svm_conditions(got)
+    rv = (got.get("status") or {}).get("resourceVersion", "")
+    expect(rv.isdigit() and int(rv) > 0, f"status.resourceVersion not stamped: {got.get('status')}")
+    expect("Failed" not in conds, f"unexpected Failed condition: {conds}")
+    expect(conds.get("Running", {}).get("status") == "False", f"Running must be False once Succeeded: {conds}")
+    target = k.json("get", "configmap", "surface-svm-target", "-n", "default")
+    expect(
+        int(target["metadata"]["resourceVersion"]) > int(target_rv) and target.get("data") == {"k": "v"},
+        f"the migration did not rewrite configmap surface-svm-target (resourceVersion {target_rv} -> {target['metadata']['resourceVersion']})",
+    )
+    k.ok("delete", "configmap", "surface-svm-target", "-n", "default")
+    row = k.ok("get", "storageversionmigration", "surface-svm", "--no-headers").split()
+    expect(row[:1] == ["surface-svm"], f"kubectl get storageversionmigration: {row}")
+    got["spec"]["resource"]["resource"] = "secrets"
+    k.fails("replace", "-f", "-", stdin=json.dumps(got), needle="field is immutable")
+
+    bad = SVM.replace("surface-svm", "surface-svm-unknown").replace('group: ""', "group: surface.invalid").replace(
+        "configmaps", "widgets"
+    )
+    k.ok("create", "-f", "-", stdin=bad)
+    failed = wait_for(
+        "StorageVersionMigration surface-svm-unknown to fail", finished("surface-svm-unknown", "Failed"), timeout=60
+    )
+    expect(
+        "Succeeded" not in svm_conditions(failed) and not (failed.get("status") or {}).get("resourceVersion"),
+        f"unknown resource must fail without a resourceVersion: {failed.get('status')}",
+    )
+    k.fails("create", "-f", "-", stdin=SVM.replace("surface-svm", "surface-svm-empty").replace("configmaps", '""'), needle="spec.resource.resource: Required value")
+
+    k.ok("delete", "storageversionmigration", "surface-svm", "surface-svm-unknown")
+    k.fails("get", "storageversionmigration", "surface-svm", needle='storageversionmigrations.storagemigration.k8s.io "surface-svm" not found')
+    return {"resourceVersion": rv}
+
+
 def prove_worker_a_checks(k: Kubectl) -> dict:
     """Release-gate checks that verify Worker A's R2 findings (3, 7, 11, 14).
 
@@ -912,6 +987,11 @@ def main() -> int:
     ap.add_argument("--server-bin", type=Path, required=True, help="release rustkube-server-single binary")
     ap.add_argument("--kubectl", type=Path, help="kubectl binary (default: the pinned v1.37 of the skew harness)")
     ap.add_argument("--report", type=Path, help="write the JSON report here")
+    ap.add_argument(
+        "--served-out",
+        type=Path,
+        help="write the served discovery snapshot here (input of `cargo xtask regen-surface --served`)",
+    )
     ap.add_argument("--work-dir", type=Path, help="keep server data and logs here (default: a removed temp dir)")
     args = ap.parse_args()
 
@@ -966,6 +1046,9 @@ def main() -> int:
         report["serverVersion"] = k.raw("/version")["gitVersion"]
 
         served = discover(k)
+        if args.served_out:
+            args.served_out.parent.mkdir(parents=True, exist_ok=True)
+            args.served_out.write_text(surface.dump(served))
         failures, tally = surface.compare(fixture, served, statuses)
         report["surface"] = {
             "served": len(tally["served"]),
@@ -982,6 +1065,7 @@ def main() -> int:
             ("node.k8s.io", lambda kk: prove_node(kk)),
             ("apiextensions.k8s.io", lambda kk: prove_crd(kk, restart_server)),
             ("scheduling.k8s.io", lambda kk: prove_scheduling(kk)),
+            ("storagemigration.k8s.io", lambda kk: prove_storagemigration(kk)),
             ("worker-a-checks", lambda kk: prove_worker_a_checks(kk)),
         )
         for group, proof in proofs:

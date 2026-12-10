@@ -23,13 +23,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rk_mvcc_cacher::{MvccCacher, MvccWatch};
 use rk_store_api::{
-    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
-    TxnOutcome, TxnRequest,
+    BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListBound, ListPage, ListPageOpts,
+    Revision, StoreError, TxnOutcome, TxnRequest,
 };
 use rk_wal::BlockStore;
 
@@ -39,6 +39,10 @@ use crate::ha::conf::{ConfChange, Membership, NodeId};
 use crate::ha::driver::{HaDriver, MonotonicClock, RaftTransport};
 use crate::ha::msg::Message;
 use crate::ha::node::{PersistJob, Role};
+use crate::ha::observe::{
+    FOREIGN_PEER_REPORT_MS, ForeignMismatch, READ_FAILURE_REPORT_MS, RaftObservation, RaftObserver,
+    SLOW_PERSIST_MS, TransitionLog, millis,
+};
 use crate::ha::persist::{PersistDone, PersistFailure, WalWriter, superseded_jobs};
 use crate::ha::replica::{HaConfig, MvccSlot, Replica, ReplicaStats, ReqId, Request, Response};
 use crate::ha::snapshot::{RunOutcome, SnapshotRun, SnapshotTask};
@@ -70,6 +74,9 @@ pub enum ReadConsistency {
     Serializable,
 }
 
+/// [`HaStoreConfig::on_poison`]: told once why a stopped replica stopped.
+pub type PoisonHook = Option<fn(&str)>;
+
 /// Store configuration.
 #[derive(Clone, Debug)]
 pub struct HaStoreConfig {
@@ -83,6 +90,12 @@ pub struct HaStoreConfig {
     pub queue_capacity: usize,
     /// Stack size of the store's threads.
     pub thread_stack_bytes: usize,
+    /// Receives every election / leader change, failed read barrier, slow WAL batch and
+    /// event-loop stall ([`crate::ha::observe`]); `None`: nothing is reported.
+    pub observer: Option<RaftObserver>,
+    /// Called once, on the event-loop thread, with [`Replica::poison_reason`] when the
+    /// replica stops after a fatal error, so a stop is never silent (the server logs it).
+    pub on_poison: PoisonHook,
 }
 
 impl HaStoreConfig {
@@ -95,6 +108,8 @@ impl HaStoreConfig {
             read_consistency: ReadConsistency::Linearizable,
             queue_capacity: 65_536,
             thread_stack_bytes: 1 << 20,
+            observer: None,
+            on_poison: None,
         }
     }
 }
@@ -118,6 +133,11 @@ pub struct HaStatus {
     pub membership: Membership,
     /// Stopped after a fatal error.
     pub poisoned: bool,
+    /// Why it stopped (`None` while it runs).
+    pub poison_reason: Option<String>,
+    /// Configured members that have not advertised WAL v3 support: log entries over
+    /// [`crate::ha::replica::LEGACY_WAL_ENTRY_BYTES`] are refused while non-empty (F-022).
+    pub wal_v3_missing: Vec<NodeId>,
     /// Counters.
     pub stats: ReplicaStats,
 }
@@ -154,6 +174,9 @@ struct Shared {
     capacity: usize,
     closed: AtomicBool,
     poisoned: AtomicBool,
+    /// [`Replica::poison_reason`], published once the replica stopped.
+    poison_reason: Mutex<Option<String>>,
+    on_poison: PoisonHook,
     slot: MvccSlot,
     leader: AtomicU64,
     term: AtomicU64,
@@ -262,6 +285,8 @@ struct ReadArgs {
     start_after: Option<Bytes>,
     limit: usize,
     at: Option<Revision>,
+    inclusive: bool,
+    require_lease: bool,
 }
 
 /// Future of a [`ReadConsistency::Linearizable`] read: waits for the ReadIndex barrier,
@@ -322,8 +347,21 @@ fn run_get(m: &MvccCacher, a: &ReadArgs) -> core::result::Result<GetOut, StoreEr
 }
 
 fn run_list(m: &MvccCacher, a: &ReadArgs) -> core::result::Result<ListPage, StoreError> {
-    m.list_page_counted(&a.key, a.start_after.as_deref(), a.limit, a.at)
-        .map(|c| c.page)
+    let bound = match a.start_after.as_deref() {
+        None => ListBound::Prefix,
+        Some(s) if a.inclusive => ListBound::From(s),
+        Some(s) => ListBound::After(s),
+    };
+    m.list_page_counted_opts(
+        &a.key,
+        ListPageOpts {
+            bound,
+            limit: a.limit,
+            at: a.at,
+            require_lease: a.require_lease,
+        },
+    )
+    .map(|c| c.page)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -412,7 +450,7 @@ fn start_io_threads<S, C>(
     writer: WalWriter<S>,
     ckpts: &Arc<Mutex<C>>,
     done: &SyncSender<Cmd>,
-    stack: usize,
+    (stack, watch): (usize, Option<WalWatch>),
 ) -> Result<IoThreads>
 where
     S: BlockStore + Send + 'static,
@@ -421,7 +459,7 @@ where
     let (wal_tx, wal_rx) = sync_channel::<WalCmd>(WAL_QUEUE);
     let (wal_done, wal_ckpts) = (done.clone(), Arc::clone(ckpts));
     let wal = spawn("rk-raft-ha-wal", stack, move || {
-        wal_loop(writer, &wal_rx, &wal_ckpts, &wal_done);
+        wal_loop(writer, &wal_rx, &wal_ckpts, &wal_done, watch.as_ref());
     })?;
     let (snap_tx, snap_rx) = sync_channel::<SnapshotTask>(2);
     let (snap_done, snap_ckpts) = (done.clone(), Arc::clone(ckpts));
@@ -457,14 +495,19 @@ impl HaRaftStore {
     {
         let (id, stack) = (cfg.ha.node.id, cfg.thread_stack_bytes);
         let (replica, writer) = Replica::open(cfg.ha, wal_store, &mut ckpts)?;
-        let reads = (cfg.queue_capacity, cfg.read_consistency);
+        let reads = (cfg.queue_capacity, cfg.read_consistency, cfg.on_poison);
         let (shared, tx, rx, inbound) = Self::channels(reads, &replica);
         let transport = transport(inbound)?;
         let ckpts = Arc::new(Mutex::new(ckpts));
-        let io = start_io_threads(writer, &ckpts, &tx, stack)?;
+        let watch = cfg.observer.clone().map(|observer| WalWatch {
+            observer,
+            node_id: id,
+        });
+        let io = start_io_threads(writer, &ckpts, &tx, (stack, watch))?;
         drop(tx);
         let clock = MonotonicClock::default();
         let driver = HaDriver::new(replica, transport, clock, tick_ms(cfg.tick));
+        let watch = LoopWatch::new(cfg.observer, tick_ms(cfg.tick));
         let ev = EventLoop {
             driver,
             rx,
@@ -474,6 +517,7 @@ impl HaRaftStore {
             snap_tx: io.snap_tx,
             pending: BTreeMap::new(),
             next_id: 0,
+            watch,
         };
         let mut threads = vec![spawn("rk-raft-ha-loop", stack, move || ev.run())?];
         threads.extend(io.handles);
@@ -487,7 +531,7 @@ impl HaRaftStore {
     /// Non-generic half of [`Self::open`]: the loop queue, the shared state and the
     /// transport's inbound callback.
     fn channels(
-        (queue_capacity, read_consistency): (usize, ReadConsistency),
+        (queue_capacity, read_consistency, on_poison): (usize, ReadConsistency, PoisonHook),
         replica: &Replica,
     ) -> (Arc<Shared>, SyncSender<Cmd>, Receiver<Cmd>, Inbound) {
         let capacity = queue_capacity.max(1);
@@ -501,6 +545,8 @@ impl HaRaftStore {
             capacity,
             closed: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
+            poison_reason: Mutex::new(None),
+            on_poison,
             slot: replica.mvcc_slot(),
             leader: AtomicU64::new(replica.node().leader()),
             term: AtomicU64::new(replica.node().term()),
@@ -574,6 +620,22 @@ impl HaRaftStore {
         self.shared.fence().is_err()
     }
 
+    /// Why the replica stopped after a fatal error (`None` while it runs or after a
+    /// plain shutdown), e.g. a WAL write it could not persist.
+    #[must_use]
+    pub fn poison_reason(&self) -> Option<String> {
+        if !self.shared.poisoned.load(Ordering::Acquire) {
+            return None;
+        }
+        lock(&self.shared.poison_reason).clone()
+    }
+
+    /// The replica's local applied MVCC cache (serializable point-in-time view).
+    #[must_use]
+    pub fn mvcc(&self) -> MvccCacher {
+        self.shared.mvcc()
+    }
+
     /// A consistent view of the replica (blocks for one event-loop turn).
     pub fn status(&self) -> core::result::Result<HaStatus, StoreError> {
         let shot = OneShot::new();
@@ -618,6 +680,21 @@ impl HaRaftStore {
     /// Hands leadership to a caught-up voter; resolves to the new leader.
     pub fn transfer_leadership(&self, to: NodeId) -> HaFuture<NodeId> {
         self.submit(Request::Transfer(to), map_transfer)
+    }
+
+    /// Graceful stop of the leader: hands leadership to the reachable voter with the
+    /// highest match index ([`crate::ha::node::RaftNode::best_transfer_target`]) and
+    /// resolves to the new leader once it took over. Proposals pause for the (bounded)
+    /// duration of the transfer; with [`crate::ha::HaConfig::forward_writes`] the
+    /// writes queued meanwhile follow the new leader instead of failing. Fails with a
+    /// retryable [`StoreError::Transient`] on a non-leader, without a reachable voter,
+    /// or when the target did not take over in time (the transfer is then abandoned and
+    /// this replica keeps leading).
+    pub fn step_down(&self) -> HaFuture<NodeId> {
+        self.submit(
+            Request::Transfer(crate::ha::replica::TRANSFER_TO_BEST),
+            map_transfer,
+        )
     }
 
     /// Linearizable read barrier (independent of [`HaStoreConfig::read_consistency`]).
@@ -701,6 +778,8 @@ impl HaRaftStore {
             start_after: None,
             limit: 0,
             at,
+            inclusive: false,
+            require_lease: false,
         };
         self.read(c, args, run_get)
     }
@@ -719,6 +798,31 @@ impl HaRaftStore {
             start_after: start_after.map(Bytes::copy_from_slice),
             limit,
             at,
+            inclusive: false,
+            require_lease: start_after.is_some() && at.is_some(),
+        };
+        self.read(c, args, run_list)
+    }
+
+    /// Range read with explicit cursor bound, lease control, and consistency.
+    pub fn list_page_opts_with(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+        c: ReadConsistency,
+    ) -> HaReadFuture<ListPage> {
+        let (start_after, inclusive) = match opts.bound {
+            ListBound::Prefix => (None, false),
+            ListBound::From(s) => (Some(Bytes::copy_from_slice(s)), true),
+            ListBound::After(s) => (Some(Bytes::copy_from_slice(s)), false),
+        };
+        let args = ReadArgs {
+            key: Bytes::copy_from_slice(prefix),
+            start_after,
+            limit: opts.limit,
+            at: opts.at,
+            inclusive,
+            require_lease: opts.require_lease,
         };
         self.read(c, args, run_list)
     }
@@ -762,6 +866,11 @@ impl KvStore for HaRaftStore {
         KvStore::compacted_revision(&self.shared.mvcc())
     }
 
+    /// The replicated floor ([`Self::compacted_rev`]) applied on this replica.
+    fn durable_compacted_revision(&self) -> Revision {
+        self.compacted_rev()
+    }
+
     fn read_index(
         &self,
     ) -> impl Future<Output = core::result::Result<Revision, StoreError>> + Send {
@@ -784,6 +893,14 @@ impl KvStore for HaRaftStore {
         at: Option<Revision>,
     ) -> impl Future<Output = core::result::Result<ListPage, StoreError>> + Send {
         self.list_page_with(prefix, start_after, limit, at, self.shared.read_consistency)
+    }
+
+    fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> impl Future<Output = core::result::Result<ListPage, StoreError>> + Send {
+        self.list_page_opts_with(prefix, opts, self.shared.read_consistency)
     }
 
     fn txn(
@@ -862,6 +979,118 @@ struct EventLoop<T: RaftTransport, C> {
     snap_tx: SyncSender<SnapshotTask>,
     pending: BTreeMap<ReqId, (Shot, bool)>,
     next_id: ReqId,
+    watch: LoopWatch,
+}
+
+/// The event loop's cold-path observability state ([`crate::ha::observe`]).
+struct LoopWatch {
+    observer: Option<RaftObserver>,
+    tick_ms: u64,
+    /// A poll gap at least this long is an [`RaftObservation::LoopStall`].
+    stall_ms: u64,
+    /// Start of the previous poll (`None` before the first, or without an observer).
+    last_poll: Option<Instant>,
+    /// [`Replica::read_barriers_failed`] already reported.
+    reads_failed_seen: u64,
+    last_read_report: Option<Instant>,
+    /// [`crate::ha::node::NodeStats::foreign_lineage`] already reported.
+    foreign_seen: u64,
+    last_foreign_report: Option<Instant>,
+}
+
+impl LoopWatch {
+    fn new(observer: Option<RaftObserver>, tick_ms: u64) -> Self {
+        LoopWatch {
+            observer,
+            tick_ms,
+            stall_ms: tick_ms.saturating_mul(5).max(500),
+            last_poll: None,
+            reads_failed_seen: 0,
+            last_read_report: None,
+            foreign_seen: 0,
+            last_foreign_report: None,
+        }
+    }
+
+    /// Before a poll: reports a stall since the previous one; returns the poll's start.
+    fn poll_started(&mut self, r: &Replica) -> Option<Instant> {
+        let obs = self.observer.as_ref()?;
+        let now = Instant::now();
+        if let Some(prev) = self.last_poll.replace(now) {
+            let gap_ms = millis(now.saturating_duration_since(prev));
+            if gap_ms >= self.stall_ms {
+                let n = r.node();
+                obs.emit(&RaftObservation::LoopStall {
+                    node_id: n.id(),
+                    gap_ms,
+                    term: n.term(),
+                    role: n.role(),
+                    leader: n.leader(),
+                });
+            }
+        }
+        Some(now)
+    }
+
+    /// After a poll: reports the recorded transitions and (rate-limited) failed read
+    /// barriers. Transitions are drained even without an observer.
+    fn poll_done(&mut self, r: &mut Replica, started: Option<Instant>) {
+        let tick_ms = self.tick_ms;
+        while let Some(transition) = r.pop_transition() {
+            if let Some(obs) = &self.observer {
+                obs.emit(&RaftObservation::Transition(TransitionLog {
+                    transition,
+                    tick_ms,
+                }));
+            }
+        }
+        let (Some(obs), Some(now)) = (&self.observer, started) else {
+            return;
+        };
+        let stats = r.node().stats();
+        let due = self
+            .last_foreign_report
+            .is_none_or(|at| millis(now.saturating_duration_since(at)) >= FOREIGN_PEER_REPORT_MS);
+        if stats.foreign_lineage > self.foreign_seen && due {
+            let (from, theirs) = stats.last_foreign_lineage;
+            obs.emit(&RaftObservation::ForeignPeer {
+                node_id: r.node().id(),
+                from,
+                mismatch: ForeignMismatch::Lineage,
+                ours: r.node().lineage_id(),
+                theirs,
+                count: stats.foreign_lineage - self.foreign_seen,
+            });
+            self.foreign_seen = stats.foreign_lineage;
+            self.last_foreign_report = Some(now);
+        }
+        let failed = r.read_barriers_failed();
+        if failed <= self.reads_failed_seen {
+            return;
+        }
+        let due = match self.last_read_report {
+            Some(at) => millis(now.saturating_duration_since(at)) >= READ_FAILURE_REPORT_MS,
+            None => true,
+        };
+        if due {
+            let n = r.node();
+            obs.emit(&RaftObservation::ReadsFailed {
+                node_id: n.id(),
+                count: failed - self.reads_failed_seen,
+                term: n.term(),
+                role: n.role(),
+                leader: n.leader(),
+            });
+            self.reads_failed_seen = failed;
+            self.last_read_report = Some(now);
+        }
+    }
+}
+
+/// The WAL writer's slow-batch reporting ([`RaftObservation::SlowPersist`]).
+struct WalWatch {
+    observer: RaftObserver,
+    node_id: NodeId,
 }
 
 impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
@@ -907,6 +1136,30 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
             }
         }
         self.driver.replica().mvcc_internal().close_watches();
+    }
+
+    /// A write queued for forwarding whose client went away (its future dropped: this
+    /// loop holds the only reference to its one-shot) is dropped before it is
+    /// dispatched, releasing its forwarding budget. Runs right before every
+    /// [`HaDriver::poll`]: a write re-queued during an advance (re-routed after a
+    /// refusal, or a deposed leader's own) stays parked until the next one, so it is
+    /// checked here before any dispatch. A write in flight is never cancelled (the
+    /// leader may commit it).
+    fn cancel_abandoned_forwards(&mut self) {
+        let pending = &self.pending;
+        let abandoned: Vec<ReqId> = self
+            .driver
+            .replica()
+            .queued_forwards()
+            .filter(|id| {
+                pending
+                    .get(id)
+                    .is_some_and(|(shot, _)| Arc::strong_count(shot) == 1)
+            })
+            .collect();
+        for id in abandoned {
+            self.driver.replica_mut().cancel_queued_forward(id);
+        }
     }
 
     /// `true` to stop.
@@ -957,15 +1210,20 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
             applied: r.applied(),
             membership: n.membership().clone(),
             poisoned: r.is_poisoned(),
+            poison_reason: r.poison_reason().map(str::to_owned),
+            wal_v3_missing: r.wal_v3_missing().to_vec(),
             stats: r.stats(),
         }
     }
 
     fn poll(&mut self) {
+        let started = self.watch.poll_started(self.driver.replica());
+        self.cancel_abandoned_forwards();
         let out = {
-            let mut ck = lock(&self.ckpts);
-            self.driver.poll(&mut *ck)
+            let mut ck = LazyCkpts::new(&self.ckpts);
+            self.driver.poll(&mut ck)
         };
+        self.watch.poll_done(self.driver.replica_mut(), started);
         let ready = out.ready;
         // One atomic command: the floor (it only ever covers completed jobs, and a full
         // ring must free space before the next job — e.g. a snapshot's reset marker —
@@ -997,9 +1255,88 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
         self.shared
             .compacted_rev
             .store(r.compacted_rev().get(), Ordering::Release);
-        if r.is_poisoned() {
+        if r.is_poisoned() && !self.shared.poisoned.load(Ordering::Acquire) {
+            let why = r.poison_reason().unwrap_or("stopped after a fatal error");
+            if let Some(hook) = self.shared.on_poison {
+                hook(why);
+            }
+            *lock(&self.shared.poison_reason) = Some(why.to_owned());
             self.shared.poisoned.store(true, Ordering::Release);
         }
+    }
+}
+
+/// The event loop's view of the shared checkpoint store: the lock is taken on the first
+/// [`CheckpointStore`] call and held until this is dropped at the end of the poll.
+///
+/// Only three rare snapshot paths of [`Replica::advance`] touch the store (installing a
+/// leader's snapshot, the full-ring floor refresh and the fenced reset snapshot); every
+/// other poll (ticks, heartbeats, `Append`s and their responses, votes, proposals,
+/// ReadIndex, commit, apply, persist completions) never calls it, so it never waits for
+/// the lock the WAL thread holds across a slow hard-state sidecar `fsync`. A stalled
+/// sidecar would otherwise freeze the loop — no heartbeats, a lost leader. Once taken,
+/// the lock is held for the rest of the poll, so a snapshot path's publish / list /
+/// prune sequence stays as atomic as it always was.
+struct LazyCkpts<'a, C> {
+    store: &'a Mutex<C>,
+    guard: Option<MutexGuard<'a, C>>,
+}
+
+impl<'a, C> LazyCkpts<'a, C> {
+    fn new(store: &'a Mutex<C>) -> Self {
+        LazyCkpts { store, guard: None }
+    }
+
+    fn locked(&mut self) -> &mut C {
+        let store = self.store;
+        self.guard.get_or_insert_with(|| lock(store))
+    }
+}
+
+impl<C: CheckpointStore> CheckpointStore for LazyCkpts<'_, C> {
+    fn bind(&mut self, owner: u64) {
+        self.locked().bind(owner);
+    }
+    fn bound_owner(&self) -> u64 {
+        match &self.guard {
+            Some(g) => g.bound_owner(),
+            None => lock(self.store).bound_owner(),
+        }
+    }
+    fn list(&mut self) -> std::io::Result<Vec<u64>> {
+        self.locked().list()
+    }
+    fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
+        self.locked().read(index, max_len)
+    }
+    fn read_prefix(&mut self, index: u64, len: usize) -> std::io::Result<Option<Vec<u8>>> {
+        self.locked().read_prefix(index, len)
+    }
+    fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+        self.locked().publish(index, bytes)
+    }
+    fn remove(&mut self, index: u64) -> std::io::Result<()> {
+        self.locked().remove(index)
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.locked().sync()
+    }
+    fn sweep_tmp(&mut self) -> std::io::Result<()> {
+        self.locked().sweep_tmp()
+    }
+    // The mark-slot methods forward too: the trait defaults would silently report "no
+    // mark slots" for a store that has them (only the WAL thread calls them today).
+    fn supports_mark_slots(&self) -> bool {
+        match &self.guard {
+            Some(g) => g.supports_mark_slots(),
+            None => lock(self.store).supports_mark_slots(),
+        }
+    }
+    fn read_mark_slots(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        self.locked().read_mark_slots()
+    }
+    fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> std::io::Result<()> {
+        self.locked().write_mark_slot(slot, bytes)
     }
 }
 
@@ -1029,7 +1366,8 @@ enum Blocked {
 
 /// Writes queued jobs in order (dropping the ones a queued reset marker supersedes,
 /// [`superseded_jobs`]), publishes the watermark of everything written once
-/// (one sidecar publish per batch, not per job), then reports the batch. A `RingFull`
+/// (one watermark write per batch, not per job: an in-place mark-slot write, or a
+/// sidecar publish on a store without mark slots), then reports the batch. A `RingFull`
 /// is reported on **every** attempt that hits it — never suppressed while blocked — so
 /// each floor update or retry tick lets the replica release more (e.g. drop the older
 /// retained snapshot) or take the snapshot that frees the ring.
@@ -1105,6 +1443,7 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
     rx: &Receiver<WalCmd>,
     ckpts: &Mutex<C>,
     done: &SyncSender<Cmd>,
+    watch: Option<&WalWatch>,
 ) {
     let mut queue: std::collections::VecDeque<PersistJob> = std::collections::VecDeque::new();
     let mut blocked = false;
@@ -1135,7 +1474,26 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
                 return;
             }
         }
-        match drain_jobs(&mut w, &mut queue, ckpts, done) {
+        // Cold unless observed: one clock read and a hard-state check per batch.
+        let timing = if watch.is_some() && !queue.is_empty() {
+            let hard_state = queue.iter().any(|j| w.needs_hard_state(j));
+            Some((Instant::now(), queue.len(), hard_state))
+        } else {
+            None
+        };
+        let outcome = drain_jobs(&mut w, &mut queue, ckpts, done);
+        if let (Some(wt), Some((started, jobs, hard_state))) = (watch, timing) {
+            let fsync_ms = millis(started.elapsed());
+            if fsync_ms >= SLOW_PERSIST_MS {
+                wt.observer.emit(&RaftObservation::SlowPersist {
+                    node_id: wt.node_id,
+                    fsync_ms,
+                    jobs,
+                    hard_state,
+                });
+            }
+        }
+        match outcome {
             Blocked::Idle => blocked = false,
             Blocked::RingFull => blocked = true,
             Blocked::Stop => return,
@@ -1314,7 +1672,7 @@ mod tests {
         let (done_tx, done_rx) = sync_channel::<Cmd>(4096);
         let thread = {
             let ckpts = Arc::clone(&ckpts);
-            std::thread::spawn(move || wal_loop(w, &rx, &ckpts, &done_tx))
+            std::thread::spawn(move || wal_loop(w, &rx, &ckpts, &done_tx, None))
         };
         let old = old_suffix(seq, last);
         let old_seqs: Vec<u64> = old.iter().map(|j| j.seq).collect();

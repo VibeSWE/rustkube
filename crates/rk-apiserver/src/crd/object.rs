@@ -9,7 +9,8 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 
 use rk_api_meta::validation::{
-    FieldPath, name_is_dns_subdomain, validate_object_meta, validate_object_meta_update,
+    FieldPath, name_is_dns_subdomain, validate_generic_object_meta,
+    validate_generic_object_meta_update,
 };
 use rk_api_meta::{ObjectMeta, Status, StatusCause};
 use rk_crd::{CompiledCrd, CompiledVersion};
@@ -18,6 +19,7 @@ use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::{Map, Value};
 
 use crate::error::{ApiError, ApiResult, gr};
+use crate::webhook::dispatch::Retype;
 
 /// `schema.GroupResource` of a custom resource.
 pub(crate) fn cr_gr(crd: &CompiledCrd) -> rk_api_meta::GroupResource<'_> {
@@ -190,6 +192,39 @@ pub(crate) fn set_rv(obj: &mut Value, rv: &str) {
         } else {
             m.insert("resourceVersion".to_owned(), Value::from(rv));
         }
+    }
+}
+
+/// [`Retype`] of a custom resource at version `ver`, between mutating hooks:
+/// `metadata` must decode as `ObjectMeta`, the object is otherwise kept as
+/// is (no typed decode drops fields) and defaulted by `ver`'s structural
+/// schema (upstream's CR `unstructuredDefaulter`; pruning still happens
+/// once, after admission).
+pub(crate) struct CrRetype<'a> {
+    /// The version the object is in (the request version, or the version
+    /// a `MutatingAdmissionPolicy` matched at).
+    pub(crate) ver: &'a CompiledVersion,
+}
+
+impl Retype for CrRetype<'_> {
+    fn canonical_and_defaulted(&self, v: &Value) -> Result<(Value, Value), String> {
+        let mut defaulted = v.clone();
+        self.defaulted(&mut defaulted)?;
+        Ok((v.clone(), defaulted))
+    }
+
+    fn defaulted(&self, v: &mut Value) -> Result<(), String> {
+        // `metadata` must still decode as `ObjectMeta` (e.g. a mutation
+        // turning `metadata.labels` into a list fails closed HERE, before
+        // the next hook ever sees it).
+        stored_meta(v).map_err(|e| e.message().to_owned())?;
+        let mut doc = value_doc(v).map_err(|e| e.message().to_owned())?;
+        self.ver
+            .schema
+            .apply_defaults(&mut doc)
+            .map_err(|e| format!("defaulting failed: {}", e.message()))?;
+        *v = doc_value(&doc).map_err(|e| e.message().to_owned())?;
+        Ok(())
     }
 }
 
@@ -795,9 +830,9 @@ pub(crate) fn validate(
     old: Option<(&Value, &ObjectMeta)>,
 ) -> ApiResult<()> {
     let mp = FieldPath::new("metadata");
-    let mut errs = validate_object_meta(meta, crd.namespaced, name_is_dns_subdomain, &mp);
+    let mut errs = validate_generic_object_meta(meta, crd.namespaced, name_is_dns_subdomain, &mp);
     if let Some((_, om)) = old {
-        errs.append(validate_object_meta_update(meta, om, &mp));
+        errs.append(validate_generic_object_meta_update(meta, om, &mp));
     }
     let mut causes: Vec<StatusCause> = errs
         .iter()

@@ -106,7 +106,7 @@ fn err(r: Result<String, PatchError>, kind: PatchErrorKind) -> PatchError {
 }
 
 // ---------------------------------------------------------------------------
-// JSON Patch (RFC 6902 / RFC 6901)
+// JSON Patch (RFC 6902 as `gopkg.in/evanphx/json-patch.v4` v4.13.0 applies it)
 // ---------------------------------------------------------------------------
 
 const DEPLOY: &str = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","labels":{"app":"web"}},"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"app","image":"nginx:1.0"},{"name":"sidecar","image":"envoy:1"}]}}}}"#;
@@ -139,7 +139,7 @@ fn json_patch_kubectl_ops() {
 }
 
 #[test]
-fn json_patch_rfc6901_escapes_and_indexes() {
+fn json_patch_v4_escapes_and_indexes() {
     let d = r#"{"a/b":1,"m~n":2,"~1":3,"arr":[0,1,2]}"#;
     ok(jp(d, r#"[{"op":"test","path":"/a~1b","value":1}]"#), d);
     ok(jp(d, r#"[{"op":"test","path":"/~01","value":3}]"#), d);
@@ -154,14 +154,57 @@ fn json_patch_rfc6901_escapes_and_indexes() {
         ),
         r#"{"a/b":1,"m~n":2,"~1":3,"arr":[-1,0,1,2,3]}"#,
     );
+    // `strconv.Atoi` indexes (signs, leading zeros) and negative indexes
+    // counted from the end; `replace` of an absent member adds it.
+    for (good, want) in [
+        (
+            r#"[{"op":"replace","path":"/arr/01","value":9}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[0,9,2]}"#,
+        ),
+        (
+            r#"[{"op":"replace","path":"/arr/-1","value":9}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[0,1,9]}"#,
+        ),
+        (
+            r#"[{"op":"add","path":"/arr/-1","value":9}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[0,1,2,9]}"#,
+        ),
+        (
+            r#"[{"op":"add","path":"/arr/-4","value":9}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[9,0,1,2]}"#,
+        ),
+        (
+            r#"[{"op":"remove","path":"/arr/+0"}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[1,2]}"#,
+        ),
+        (
+            r#"[{"op":"remove","path":"/arr/-0"}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[1,2]}"#,
+        ),
+        (
+            r#"[{"op":"replace","path":"/nope","value":0}]"#,
+            r#"{"a/b":1,"m~n":2,"~1":3,"arr":[0,1,2],"nope":0}"#,
+        ),
+        // `findObject` drops the first segment whatever it holds.
+        (
+            r#"[{"op":"replace","path":"x/m~0n","value":9}]"#,
+            r#"{"a/b":1,"m~n":9,"~1":3,"arr":[0,1,2]}"#,
+        ),
+    ] {
+        ok(jp(d, good), want);
+    }
     for bad in [
-        r#"[{"op":"replace","path":"/arr/01","value":0}]"#,
         r#"[{"op":"add","path":"/arr/4","value":0}]"#,
+        r#"[{"op":"add","path":"/arr/-5","value":0}]"#,
         r#"[{"op":"remove","path":"/arr/-"}]"#,
-        r#"[{"op":"replace","path":"/arr/-1","value":0}]"#,
+        r#"[{"op":"replace","path":"/arr/-4","value":0}]"#,
+        r#"[{"op":"replace","path":"/arr/-","value":0}]"#,
         r#"[{"op":"remove","path":"/arr/3"}]"#,
+        r#"[{"op":"remove","path":"/arr/1.0"}]"#,
+        r#"[{"op":"remove","path":"/arr/+"}]"#,
+        r#"[{"op":"remove","path":"/arr/ 1"}]"#,
+        r#"[{"op":"remove","path":"/arr/99999999999999999999"}]"#,
         r#"[{"op":"add","path":"/missing/x","value":0}]"#,
-        r#"[{"op":"replace","path":"/nope","value":0}]"#,
         r#"[{"op":"add","path":"a","value":0}]"#,
     ] {
         err(jp(d, bad), PatchErrorKind::Invalid);
@@ -222,7 +265,8 @@ fn json_patch_whole_document_and_move_rules() {
         ),
         r#"{"a":{},"c":[1]}"#,
     );
-    // RFC 6902 §4.4: "from" must not be a proper prefix of "path".
+    // v4 removes "from" first, so a move into its own child has no
+    // destination left.
     err(
         jp(
             r#"{"a":{"b":1}}"#,
@@ -253,10 +297,10 @@ fn json_patch_test_failure_is_generic_422_and_atomic() {
     );
     assert_eq!(s.status, "Failure");
     assert!(s.details.is_some());
-    // RFC 6902 §4.6: numbers are equal when their values are (1 == 1.0).
-    ok(
+    // v4 compares the stored `1` with the literal `1.0` byte-wise: unequal.
+    err(
         jp(d, r#"[{"op":"test","path":"/spec/replicas","value":1.0}]"#),
-        d,
+        PatchErrorKind::Invalid,
     );
     err(
         jp(d, r#"[{"op":"test","path":"/spec/replicas","value":1.5}]"#),
@@ -293,7 +337,6 @@ fn json_patch_decode_errors_are_400_and_apply_errors_422() {
             PatchErrorKind::Invalid,
         ),
         (r#"[{"op":"add","value":1}]"#, PatchErrorKind::Invalid),
-        (r#"[{"op":"add","path":"/b"}]"#, PatchErrorKind::Invalid),
         (r#"[{"op":"copy","path":"/b"}]"#, PatchErrorKind::Invalid),
         (r#"[null]"#, PatchErrorKind::Invalid),
     ] {
@@ -304,6 +347,12 @@ fn json_patch_decode_errors_are_400_and_apply_errors_422() {
     assert_eq!(e.to_status().reason, "BadRequest");
     ok(jp(d, "null"), d);
     ok(jp(d, "[]"), d);
+    // v4: a missing `value` is a nil node that encodes as `null`.
+    ok(
+        jp(d, r#"[{"op":"add","path":"/b"}]"#),
+        r#"{"a":1,"b":null}"#,
+    );
+    ok(jp(d, r#"[{"op":"replace","path":"/a"}]"#), r#"{"a":null}"#);
 }
 
 #[test]
@@ -884,15 +933,25 @@ fn patch_kind_and_error_contracts() {
 #[test]
 fn json_patch_test_null_only_passes_for_missing_object_members() {
     let d = r#"{"obj":{"n":null},"arr":[null,1]}"#;
-    // Missing object member and present `null` member / element: pass.
-    for good in ["/obj/absent", "/obj/n", "/arr/0", "/absent"] {
+    // Missing object member and present `null` member / element: pass, with
+    // `value: null` and without `value` alike (both are nil in v4).
+    for good in ["/obj/absent", "/obj/n", "/arr/0", "/arr/-2", "/absent"] {
         let p = format!(r#"[{{"op":"test","path":"{good}","value":null}}]"#);
         ok(jp(d, &p), d);
+        let p = format!(r#"[{{"op":"test","path":"{good}"}}]"#);
+        ok(jp(d, &p), d);
+    }
+    // A present non-null target fails against `null` or a missing `value`.
+    for bad in [
+        r#"[{"op":"test","path":"/arr/1","value":null}]"#,
+        r#"[{"op":"test","path":"/arr/-1"}]"#,
+        r#"[{"op":"test","path":"/obj"}]"#,
+        r#"[{"op":"test","path":"/obj/absent","value":0}]"#,
+    ] {
+        err(jp(d, bad), PatchErrorKind::Invalid);
     }
     // Invalid array indices propagate `partialArray.get` errors first.
-    for bad in [
-        "/arr/99", "/arr/2", "/arr/-", "/arr/01", "/arr/x", "/arr/-1", "/arr/",
-    ] {
+    for bad in ["/arr/99", "/arr/2", "/arr/-", "/arr/-3", "/arr/x", "/arr/"] {
         let p = format!(r#"[{{"op":"test","path":"{bad}","value":null}}]"#);
         err(jp(d, &p), PatchErrorKind::Invalid);
     }
@@ -912,55 +971,84 @@ fn json_patch_test_null_only_passes_for_missing_object_members() {
 }
 
 #[test]
-fn json_patch_rejects_malformed_pointer_escapes() {
-    let d = r#"{"a~b":1,"~1":2}"#;
-    for bad in ["/a~2b", "/a~", "/~", "/x~~0", "/~a"] {
-        for op in [
-            format!(r#"[{{"op":"test","path":"{bad}","value":1}}]"#),
-            format!(r#"[{{"op":"add","path":"{bad}","value":1}}]"#),
-            format!(r#"[{{"op":"copy","from":"{bad}","path":"/c"}}]"#),
-        ] {
-            let e = err(jp(d, &op), PatchErrorKind::Invalid);
-            assert!(e.detail().contains("invalid '~' escape"), "{e}");
-        }
+fn json_patch_tilde_escapes_follow_v4_replacer() {
+    // `decodePatchKey` is `strings.NewReplacer("~1", "/", "~0", "~")`: one
+    // left-to-right pass, any other `~` stays literal (no error).
+    let d = r#"{"a~b":1,"~1":2,"a~2b":3,"a~":4,"~":5,"x~/":6}"#;
+    for (path, value) in [
+        ("/a~2b", "3"),
+        ("/a~", "4"),
+        ("/~", "5"),
+        ("/x~~1", "6"),
+        ("/~01", "2"),
+        ("/a~0b", "1"),
+        ("/~a", "null"),
+    ] {
+        let p = format!(r#"[{{"op":"test","path":"{path}","value":{value}}}]"#);
+        ok(jp(d, &p), d);
     }
-    // One pass: `~01` is `~1` (not `/`), `~0` is `~`.
-    ok(jp(d, r#"[{"op":"test","path":"/~01","value":2}]"#), d);
-    ok(jp(d, r#"[{"op":"test","path":"/a~0b","value":1}]"#), d);
+    ok(
+        jp(d, r#"[{"op":"copy","from":"/a~2b","path":"/c~"}]"#),
+        r#"{"a~b":1,"~1":2,"a~2b":3,"a~":4,"~":5,"x~/":6,"c~":3}"#,
+    );
 }
 
 #[test]
-fn json_patch_test_uses_numeric_value_equality_everywhere() {
-    let d = r#"{"o":{"i":1,"f":2.5,"l":[1,2.0,{"z":0}]},"big":18446744073709551615}"#;
+fn json_patch_test_compares_like_v4_compact_bytes() {
+    // The original object is Go-encoded: integral floats are bare integers.
+    let d = r#"{"o":{"i":1,"f":2.5,"g":2.0,"l":[1,2.0,{"z":0}]},"big":18446744073709551615}"#;
     for (path, value) in [
-        ("/o/i", "1.0"),
-        ("/o/l", "[1.0,2,{\"z\":0.0}]"),
-        ("/o", r#"{"l":[1.0,2,{"z":-0.0}],"f":2.5,"i":1.0}"#),
+        ("/o/i", "1"),
+        ("/o/f", "2.5"),
+        ("/o/g", "2"),
+        ("/o/l", r#"[1,2,{"z":0}]"#),
+        ("/o", r#"{"l":[1,2,{"z":0}],"g":2,"f":2.5,"i":1}"#),
+        ("/big", "18446744073709551615"),
         (
             "",
-            r#"{"o":{"i":1.0,"f":2.5,"l":[1,2,{"z":0}]},"big":18446744073709551615}"#,
+            r#"{"o":{"i":1,"f":2.5,"g":2,"l":[1,2,{"z":0}]},"big":18446744073709551615}"#,
         ),
     ] {
         let p = format!(r#"[{{"op":"test","path":"{path}","value":{value}}}]"#);
         ok(jp(d, &p), d);
     }
-    // Same through expanded overlay nodes (after an edit) and pruned values.
-    ok(
-        jp(
-            d,
-            r#"[{"op":"add","path":"/o/new","value":3},{"op":"test","path":"/o","value":{"i":1.0,"f":2.5,"l":[1,2,{"z":0}],"new":3.0}}]"#,
-        ),
-        r#"{"o":{"i":1,"f":2.5,"l":[1,2.0,{"z":0}],"new":3},"big":18446744073709551615}"#,
-    );
+    // A literal with a fraction or exponent never matches a Go integer.
     for (path, value) in [
-        ("/o/i", "1.5"),
+        ("/o/i", "1.0"),
+        ("/o/i", "1e0"),
+        ("/o/g", "2.0"),
+        ("/o/l", r#"[1.0,2,{"z":0}]"#),
         ("/o/l", "[1,2]"),
         ("/o", r#"{"i":1}"#),
         ("/o/i", r#""1""#),
+        ("/o/i", "1.5"),
     ] {
         let p = format!(r#"[{{"op":"test","path":"{path}","value":{value}}}]"#);
         err(jp(d, &p), PatchErrorKind::Invalid);
     }
+    // A value written by an earlier operation keeps the client's literal.
+    ok(
+        jp(
+            d,
+            r#"[{"op":"add","path":"/o/new","value":3.0},{"op":"test","path":"/o/new","value":3.0}]"#,
+        ),
+        r#"{"o":{"i":1,"f":2.5,"g":2.0,"l":[1,2.0,{"z":0}],"new":3.0},"big":18446744073709551615}"#,
+    );
+    err(
+        jp(
+            d,
+            r#"[{"op":"add","path":"/o/new","value":3.0},{"op":"test","path":"/o/new","value":3}]"#,
+        ),
+        PatchErrorKind::Invalid,
+    );
+    // Through expanded overlay nodes: member order is irrelevant.
+    ok(
+        jp(
+            d,
+            r#"[{"op":"add","path":"/o/new","value":3},{"op":"test","path":"/o","value":{"new":3,"i":1,"g":2,"f":2.5,"l":[1,2,{"z":0}]}}]"#,
+        ),
+        r#"{"o":{"i":1,"f":2.5,"g":2.0,"l":[1,2.0,{"z":0}],"new":3},"big":18446744073709551615}"#,
+    );
 }
 
 #[test]
@@ -2019,4 +2107,1235 @@ fn diagnostics_carry_array_indices_and_strict_detail() {
     )
     .unwrap_err();
     assert_eq!(e.to_status().message, GENERIC_422_MESSAGE);
+}
+
+// ---------------------------------------------------------------------------
+// PA-2: differential corpus pinned against upstream kube-apiserver v1.37.3
+// (`gopkg.in/evanphx/json-patch.v4` v4.13.0)
+// ---------------------------------------------------------------------------
+
+const PA2_CM: &str = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"c","annotations":{"an":"1"},"labels":{"l":"v"},"finalizers":["e.io/a","e.io/b","e.io/c"]},"data":{"a":"1","b":"2","d":"a&b"}}"#;
+const PA2_DP: &str = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"d","labels":{"l":"v"}},"spec":{"replicas":1,"selector":{"matchLabels":{"app":"d"}},"template":{"metadata":{"labels":{"app":"d"}},"spec":{"containers":[{"name":"c","image":"busybox","args":["x","y","z"]},{"name":"d","image":"busybox"}]}}}}"#;
+
+/// PA-2 corpus row: `(case id, original object, JSON patch, upstream outcome)`.
+///
+/// Every row was run as a `PATCH` with `application/json-patch+json` on a
+/// fresh ConfigMap / Deployment against upstream v1.37.3 (audit round 2,
+/// finding PA-2); `None` is upstream's generic 422, `Some((path, json))`
+/// the patched value upstream stored. Upstream's typed decode then turns a
+/// `null` map value into `""` and rejects a `null` finalizer / image in
+/// validation; this table pins the JSON-patch layer before that decode.
+type Pa2Row = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<(&'static str, &'static str)>,
+);
+
+const PA2_CORPUS: &[Pa2Row] = &[
+    (
+        "c01-replace-missing-key",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/data/zzz","value":"1"}]"#,
+        Some(("data", r#"{"a":"1","b":"2","d":"a&b","zzz":"1"}"#)),
+    ),
+    (
+        "c02-add-no-value",
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/x"}]"#,
+        Some(("data.x", r#"null"#)),
+    ),
+    (
+        "c03-replace-no-value",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/data/a"}]"#,
+        Some(("data.a", r#"null"#)),
+    ),
+    (
+        "c04-remove-neg1",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/-1"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/a", "e.io/b"]"#)),
+    ),
+    (
+        "c05-replace-leading-zero",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/finalizers/01","value":"e.io/q"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/a", "e.io/q", "e.io/c"]"#)),
+    ),
+    (
+        "c06-add-neg2",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/-2","value":"e.io/n"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a", "e.io/b", "e.io/n", "e.io/c"]"#,
+        )),
+    ),
+    (
+        "c07-test-neg1",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/finalizers/-1","value":"e.io/c"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c08-add-plus1",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/+1","value":"e.io/p"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a", "e.io/p", "e.io/b", "e.io/c"]"#,
+        )),
+    ),
+    (
+        "c09-add-neg-len1",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/-4","value":"e.io/p"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/p", "e.io/a", "e.io/b", "e.io/c"]"#,
+        )),
+    ),
+    (
+        "c10-add-neg-oob",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/-5","value":"e.io/p"}]"#,
+        None,
+    ),
+    (
+        "c11a-add-oob",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/4","value":"e.io/p"}]"#,
+        None,
+    ),
+    (
+        "c11b-add-end",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/3","value":"e.io/p"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a", "e.io/b", "e.io/c", "e.io/p"]"#,
+        )),
+    ),
+    (
+        "c12-add-dash",
+        PA2_CM,
+        r#"[{"op":"add","path":"/metadata/finalizers/-","value":"e.io/z"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a", "e.io/b", "e.io/c", "e.io/z"]"#,
+        )),
+    ),
+    (
+        "c13-remove-dash",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/-"}]"#,
+        None,
+    ),
+    (
+        "c14-remove-oob",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/3"}]"#,
+        None,
+    ),
+    (
+        "c15-replace-neg3",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/finalizers/-3","value":"e.io/q"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/q", "e.io/b", "e.io/c"]"#)),
+    ),
+    (
+        "c16-replace-neg-oob",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/finalizers/-4","value":"e.io/q"}]"#,
+        None,
+    ),
+    (
+        "c17-test-missing-null",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/zzz","value":null},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c18-test-missing-novalue",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/zzz"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c19-test-present-novalue",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a"}]"#,
+        None,
+    ),
+    (
+        "c20-test-missing-value",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/zzz","value":"x"}]"#,
+        None,
+    ),
+    (
+        "c21-test-present-null",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a","value":null}]"#,
+        None,
+    ),
+    (
+        "c22-test-root-mismatch",
+        PA2_CM,
+        r#"[{"op":"test","path":"","value":{}}]"#,
+        None,
+    ),
+    (
+        "c25-noslash-first-seg-ignored",
+        PA2_CM,
+        r#"[{"op":"replace","path":"x/data","value":{"q":"1"}}]"#,
+        Some(("data", r#"{"q":"1"}"#)),
+    ),
+    (
+        "c26-noslash-single",
+        PA2_CM,
+        r#"[{"op":"add","path":"data","value":{"q":"1"}}]"#,
+        None,
+    ),
+    (
+        "c27-bad-escape-tilde2",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a~2b","value":null},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c28-trailing-tilde",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a~","value":null},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c29-move-missing-from",
+        PA2_CM,
+        r#"[{"op":"move","from":"/data/zzz","path":"/data/c"}]"#,
+        None,
+    ),
+    (
+        "c30-copy-missing-from",
+        PA2_CM,
+        r#"[{"op":"copy","from":"/data/zzz","path":"/data/c"}]"#,
+        Some(("data.c", r#"null"#)),
+    ),
+    (
+        "c31-move-into-child",
+        PA2_CM,
+        r#"[{"op":"move","from":"/data","path":"/data/x"}]"#,
+        None,
+    ),
+    (
+        "c32-move-same",
+        PA2_CM,
+        r#"[{"op":"move","from":"/data/a","path":"/data/a"}]"#,
+        Some(("data", r#"{"a":"1","b":"2","d":"a&b"}"#)),
+    ),
+    (
+        "c33-move-arr-to-end",
+        PA2_CM,
+        r#"[{"op":"move","from":"/metadata/finalizers/0","path":"/metadata/finalizers/-"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/b", "e.io/c", "e.io/a"]"#)),
+    ),
+    (
+        "c34-move-neg1-to-0",
+        PA2_CM,
+        r#"[{"op":"move","from":"/metadata/finalizers/-1","path":"/metadata/finalizers/0"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/c", "e.io/a", "e.io/b"]"#)),
+    ),
+    (
+        "c35-copy-neg1-neg1",
+        PA2_CM,
+        r#"[{"op":"copy","from":"/metadata/finalizers/-1","path":"/metadata/finalizers/-1"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a", "e.io/b", "e.io/c", "e.io/c"]"#,
+        )),
+    ),
+    (
+        "c36-replace-dash",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/finalizers/-","value":"e.io/q"}]"#,
+        None,
+    ),
+    (
+        "c37-test-dash-null",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/finalizers/-","value":null}]"#,
+        None,
+    ),
+    (
+        "c38-test-oob-null",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/finalizers/5","value":null}]"#,
+        None,
+    ),
+    (
+        "c39-remove-missing-key",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/data/zzz"}]"#,
+        None,
+    ),
+    (
+        "c40-add-missing-parent",
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/zzz/q","value":"1"}]"#,
+        None,
+    ),
+    (
+        "c46-test-html-escaped",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/d","value":"a\u0026b"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c47-add-null",
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/x","value":null}]"#,
+        Some(("data.x", r#"null"#)),
+    ),
+    (
+        "c48-test-equal",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a","value":"1"},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c55-unknown-op",
+        PA2_CM,
+        r#"[{"op":"foo","path":"/data/a"}]"#,
+        None,
+    ),
+    ("c56-missing-op", PA2_CM, r#"[{"path":"/data/a"}]"#, None),
+    (
+        "c59-remove-neg0",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/-0"}]"#,
+        Some(("metadata.finalizers", r#"["e.io/b", "e.io/c"]"#)),
+    ),
+    (
+        "c59b-remove-float-idx",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/1.0"}]"#,
+        None,
+    ),
+    (
+        "c60-remove-overflow-idx",
+        PA2_CM,
+        r#"[{"op":"remove","path":"/metadata/finalizers/99999999999999999999"}]"#,
+        None,
+    ),
+    (
+        "c61a-annot-missing-key",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/annotations/foo","value":"bar"}]"#,
+        Some(("metadata.annotations", r#"{"an":"1","foo":"bar"}"#)),
+    ),
+    (
+        "c61b-label-missing-key",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/metadata/labels/foo","value":"bar"}]"#,
+        Some(("metadata.labels", r#"{"foo":"bar","l":"v"}"#)),
+    ),
+    (
+        "c62-test-obj-eq",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/labels","value":{"l":"v"}},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c63-test-arr-eq",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/finalizers","value":["e.io/a","e.io/b","e.io/c"]},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c64-test-obj-extra-null",
+        PA2_CM,
+        r#"[{"op":"test","path":"/metadata/labels","value":{"l":"v","z":null}},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        None,
+    ),
+    (
+        "c65-add-then-traverse-null",
+        PA2_CM,
+        r#"[{"op":"add","path":"/data/x","value":null},{"op":"add","path":"/data/x/y","value":"1"}]"#,
+        None,
+    ),
+    (
+        "c66-copy-missing-to-arr",
+        PA2_CM,
+        r#"[{"op":"copy","from":"/data/zzz","path":"/metadata/finalizers/-"}]"#,
+        Some((
+            "metadata.finalizers",
+            r#"["e.io/a","e.io/b","e.io/c",null]"#,
+        )),
+    ),
+    (
+        "c67-move-missing-into-arr",
+        PA2_CM,
+        r#"[{"op":"move","from":"/metadata/finalizers/9","path":"/data/c"}]"#,
+        None,
+    ),
+    (
+        "c68-test-scalar-vs-obj",
+        PA2_CM,
+        r#"[{"op":"test","path":"/data/a","value":{"x":"1"}}]"#,
+        None,
+    ),
+    (
+        "c69-test-root-dash-path",
+        PA2_CM,
+        r#"[{"op":"test","path":"/","value":null},{"op":"add","path":"/data/t","value":"ok"}]"#,
+        Some(("data.t", r#""ok""#)),
+    ),
+    (
+        "c70-remove-root",
+        PA2_CM,
+        r#"[{"op":"remove","path":""}]"#,
+        None,
+    ),
+    (
+        "c74-replace-intermediate-scalar",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/data/a/x","value":"1"}]"#,
+        None,
+    ),
+    (
+        "c75-missing-path",
+        PA2_CM,
+        r#"[{"op":"add","value":"1"}]"#,
+        None,
+    ),
+    (
+        "c76-move-missing-from-field",
+        PA2_CM,
+        r#"[{"op":"move","path":"/data/q"}]"#,
+        None,
+    ),
+    (
+        "c77-path-number-ignore",
+        PA2_CM,
+        r#"[{"op":"replace","path":"/data/a","value":"9"},{"op":"test","path":"/data/a","value":"9"}]"#,
+        Some(("data.a", r#""9""#)),
+    ),
+    (
+        "d42-test-int-vs-float",
+        PA2_DP,
+        r#"[{"op":"test","path":"/spec/replicas","value":1.0},{"op":"replace","path":"/spec/replicas","value":3}]"#,
+        None,
+    ),
+    (
+        "d43-test-int",
+        PA2_DP,
+        r#"[{"op":"test","path":"/spec/replicas","value":1},{"op":"replace","path":"/spec/replicas","value":3}]"#,
+        Some(("spec.replicas", r#"3"#)),
+    ),
+    (
+        "d49-add-args-neg1",
+        PA2_DP,
+        r#"[{"op":"add","path":"/spec/template/spec/containers/0/args/-1","value":"new"}]"#,
+        Some((
+            "spec.template.spec.containers[0].args",
+            r#"["x","y","z","new"]"#,
+        )),
+    ),
+    (
+        "d50-replace-neg-intermediate",
+        PA2_DP,
+        r#"[{"op":"replace","path":"/spec/template/spec/containers/-1/image","value":"busybox:2"}]"#,
+        Some(("spec.template.spec.containers[1].image", r#""busybox:2""#)),
+    ),
+    (
+        "d51-remove-args-neg3",
+        PA2_DP,
+        r#"[{"op":"remove","path":"/spec/template/spec/containers/0/args/-3"}]"#,
+        Some(("spec.template.spec.containers[0].args", r#"["y","z"]"#)),
+    ),
+    (
+        "d52-replace-missing-minready",
+        PA2_DP,
+        r#"[{"op":"replace","path":"/spec/minReadySeconds","value":5}]"#,
+        Some(("spec.minReadySeconds", r#"5"#)),
+    ),
+    (
+        "d53-test-missing-paused-null",
+        PA2_DP,
+        r#"[{"op":"test","path":"/spec/paused","value":null},{"op":"replace","path":"/spec/replicas","value":2}]"#,
+        Some(("spec.replicas", r#"2"#)),
+    ),
+    (
+        "d54-leading-zero-intermediate",
+        PA2_DP,
+        r#"[{"op":"replace","path":"/spec/template/spec/containers/00/image","value":"busybox:3"}]"#,
+        Some(("spec.template.spec.containers[0].image", r#""busybox:3""#)),
+    ),
+    (
+        "d55-move-container-neg",
+        PA2_DP,
+        r#"[{"op":"move","from":"/spec/template/spec/containers/-1","path":"/spec/template/spec/containers/0"}]"#,
+        Some(("spec.template.spec.containers[0].name", r#""d""#)),
+    ),
+    (
+        "d56-copy-args-plus",
+        PA2_DP,
+        r#"[{"op":"copy","from":"/spec/template/spec/containers/0/args/+2","path":"/spec/template/spec/containers/0/args/+0"}]"#,
+        Some((
+            "spec.template.spec.containers[0].args",
+            r#"["z","x","y","z"]"#,
+        )),
+    ),
+    (
+        "d57-replace-image-no-value",
+        PA2_DP,
+        r#"[{"op":"replace","path":"/spec/template/spec/containers/0/image"}]"#,
+        Some(("spec.template.spec.containers[0].image", r#"null"#)),
+    ),
+    (
+        "d58-test-float-eq",
+        PA2_DP,
+        r#"[{"op":"test","path":"/spec/replicas","value":1.0},{"op":"replace","path":"/spec/replicas","value":4}]"#,
+        None,
+    ),
+];
+
+#[test]
+fn json_patch_v4_upstream_differential_corpus() {
+    for &(id, orig, patch, want) in PA2_CORPUS {
+        let got = jp(orig, patch);
+        match (want, got) {
+            (None, Err(e)) => assert_eq!(e.kind(), PatchErrorKind::Invalid, "{id}: {e}"),
+            (None, Ok(out)) => panic!("{id}: upstream 422, got Ok({out})"),
+            (Some((path, value)), Ok(out)) => {
+                let d = doc(&out);
+                let v = d
+                    .get_path(path)
+                    .unwrap_or_else(|| panic!("{id}: {path} missing in {out}"));
+                let mut buf = Vec::new();
+                d.encode_node_canonical(v.node_id(), &mut buf);
+                assert_eq!(String::from_utf8(buf).unwrap(), canon(value), "{id}");
+            }
+            (Some(_), Err(e)) => panic!("{id}: upstream 200, got {e}"),
+        }
+    }
+}
+
+/// Server-side apply / `managedFields` tracking: per-thread allocation
+/// probes of the hot paths (every write runs `smd::track_update`, every
+/// apply runs `smd::apply`) and a golden digest of their exact output
+/// (`managedFields` entries and `FieldsV1` bytes, merged objects, conflict
+/// and decode error messages) over a varied apply / update fixture.
+mod ssa_perf {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::hint::black_box;
+
+    use rk_api_apps::apps_v1::Deployment;
+    use rk_api_core::core_v1::ConfigMap;
+    use rk_api_meta::schema::Message;
+    use rk_api_meta::{FieldsV1, ManagedFieldsEntry, Time};
+    use rk_ssa::smd::{
+        self, Applied, FieldScope, FieldSet, SsaError, Target, Tracked, UpdateInput, Value,
+    };
+    use rk_ssa::{MessageDescriptor, ParseLimits};
+
+    thread_local! {
+        static COUNTING: Cell<bool> = const { Cell::new(false) };
+        static ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// `CountingAlloc`, counted per thread (libtest's other test threads
+    /// never pollute a measurement).
+    struct CountingAlloc;
+
+    #[inline]
+    fn record() {
+        if let Ok(()) = COUNTING.try_with(|on| {
+            if on.get() {
+                if let Ok(()) = ALLOCS.try_with(|c| c.set(c.get().saturating_add(1))) {}
+            }
+        }) {}
+    }
+
+    // SAFETY: Delegates directly to `std::alloc::System` while recording
+    // per-thread allocation counts via re-entrancy-safe TLS `Cell` counters.
+    #[allow(unsafe_code)]
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+            record();
+            // SAFETY: Delegates directly to `System`.
+            unsafe { System.alloc(l) }
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+            // SAFETY: Delegates directly to `System`.
+            unsafe { System.dealloc(p, l) }
+        }
+
+        unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+            record();
+            // SAFETY: Delegates directly to `System`.
+            unsafe { System.alloc_zeroed(l) }
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+            record();
+            // SAFETY: Delegates directly to `System`.
+            unsafe { System.realloc(p, l, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static A: CountingAlloc = CountingAlloc;
+
+    /// Heap allocations (alloc + alloc_zeroed + realloc) `f` makes on this
+    /// thread.
+    fn allocs_of(f: impl FnOnce()) -> usize {
+        ALLOCS.with(|c| c.set(0));
+        COUNTING.with(|on| on.set(true));
+        f();
+        COUNTING.with(|on| on.set(false));
+        ALLOCS.with(Cell::get)
+    }
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn v(j: &str) -> Value {
+        Value::from_json(j.as_bytes(), ParseLimits::default())
+            .unwrap_or_else(|e| panic!("bad fixture {j}: {e}"))
+    }
+
+    fn desc<M: Message>() -> MessageDescriptor {
+        MessageDescriptor::builtin::<M>().expect("builtin descriptor")
+    }
+
+    fn cm_target(manager: &str, now: i64) -> Target<'_> {
+        Target {
+            descriptor: desc::<ConfigMap>(),
+            api_version: "v1",
+            kind: "ConfigMap",
+            manager,
+            subresource: "",
+            scope: FieldScope::All,
+            now: Time::from_unix_seconds(now),
+            empty: None,
+            registry: None,
+        }
+    }
+
+    fn deploy_target<'a>(manager: &'a str, sub: &'a str, now: i64) -> Target<'a> {
+        Target {
+            descriptor: desc::<Deployment>(),
+            api_version: "apps/v1",
+            kind: "Deployment",
+            manager,
+            subresource: sub,
+            scope: if sub == "status" {
+                FieldScope::Only(&["status"])
+            } else {
+                FieldScope::Exclude(&["status"])
+            },
+            now: Time::from_unix_seconds(now),
+            empty: None,
+            registry: None,
+        }
+    }
+
+    fn entry(manager: &str, operation: &str, api_version: &str, raw: &[u8]) -> ManagedFieldsEntry {
+        ManagedFieldsEntry {
+            manager: manager.to_owned(),
+            operation: operation.to_owned(),
+            api_version: api_version.to_owned(),
+            time: Some(Time::from_unix_seconds(NOW - 100)),
+            fields_type: "FieldsV1".to_owned(),
+            fields_v1: Some(FieldsV1::new(raw.to_vec())),
+            subresource: String::new(),
+        }
+    }
+
+    /// `metadata.managedFields` as the apiserver's unstructured conversion
+    /// carries it (the tracked values are full objects).
+    fn mf_value(mf: &[ManagedFieldsEntry]) -> Value {
+        Value::List(
+            mf.iter()
+                .map(|e| {
+                    let mut m = BTreeMap::new();
+                    let s = |x: &str| Value::Str(x.to_owned());
+                    m.insert("manager".to_owned(), s(e.manager.as_str()));
+                    m.insert("operation".to_owned(), s(e.operation.as_str()));
+                    m.insert("apiVersion".to_owned(), s(e.api_version.as_str()));
+                    m.insert("fieldsType".to_owned(), s(e.fields_type.as_str()));
+                    m.insert("time".to_owned(), s("2023-11-14T22:13:20Z"));
+                    if !e.subresource.is_empty() {
+                        m.insert("subresource".to_owned(), s(e.subresource.as_str()));
+                    }
+                    if let Some(f) = &e.fields_v1 {
+                        let fv = Value::from_json(f.raw(), ParseLimits::default())
+                            .unwrap_or(Value::Null);
+                        m.insert("fieldsV1".to_owned(), fv);
+                    }
+                    Value::Map(m)
+                })
+                .collect(),
+        )
+    }
+
+    /// `obj` with `metadata.uid` = `uid` (when non-empty) and
+    /// `metadata.managedFields` = `mf` (when non-empty).
+    fn object(obj: &Value, uid: &str, mf: &[ManagedFieldsEntry]) -> Value {
+        let mut o = obj.clone();
+        if let Some(meta) = o
+            .as_map_mut()
+            .and_then(|m| m.get_mut("metadata"))
+            .and_then(Value::as_map_mut)
+        {
+            if !uid.is_empty() {
+                meta.insert("uid".to_owned(), Value::Str(uid.to_owned()));
+            }
+            if !mf.is_empty() {
+                meta.insert("managedFields".to_owned(), mf_value(mf));
+            }
+        }
+        o
+    }
+
+    /// Sets `path` (map keys) of `obj` to `val`, creating maps on the way.
+    fn set(obj: &mut Value, path: &[&str], val: Value) {
+        let Some((last, dirs)) = path.split_last() else {
+            *obj = val;
+            return;
+        };
+        let mut cur = obj;
+        for d in dirs {
+            let m = cur.as_map_mut().expect("map on path");
+            cur = m
+                .entry((*d).to_owned())
+                .or_insert_with(|| Value::Map(BTreeMap::new()));
+        }
+        cur.as_map_mut()
+            .expect("map at path")
+            .insert((*last).to_owned(), val);
+    }
+
+    /// FNV-1a 64 over a length-prefixed transcript.
+    struct Fnv(u64);
+
+    impl Fnv {
+        fn new() -> Self {
+            Self(0xcbf2_9ce4_8422_2325)
+        }
+
+        fn bytes(&mut self, b: &[u8]) {
+            for &x in b {
+                self.0 ^= u64::from(x);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+
+        fn field(&mut self, b: &[u8]) {
+            self.bytes(&u64::try_from(b.len()).unwrap().to_le_bytes());
+            self.bytes(b);
+        }
+
+        fn managed(&mut self, mf: &[ManagedFieldsEntry]) {
+            self.field(b"managedFields");
+            self.bytes(&u64::try_from(mf.len()).unwrap().to_le_bytes());
+            for e in mf {
+                self.field(e.manager.as_bytes());
+                self.field(e.operation.as_bytes());
+                self.field(e.api_version.as_bytes());
+                self.bytes(&e.time.map_or(i64::MIN, |t| t.unix_seconds()).to_le_bytes());
+                self.field(e.fields_type.as_bytes());
+                self.field(e.fields_v1.as_ref().map_or(&b"<none>"[..], FieldsV1::raw));
+                self.field(e.subresource.as_bytes());
+            }
+        }
+
+        fn error(&mut self, e: &SsaError) {
+            self.field(b"error");
+            self.field(e.to_string().as_bytes());
+            for c in smd::conflicts_of(e) {
+                self.field(c.manager.as_bytes());
+                self.field(c.path.as_bytes());
+            }
+        }
+
+        /// Hashes an apply outcome; returns the new `(object, managedFields)`
+        /// on success.
+        fn applied(
+            &mut self,
+            r: Result<Applied, SsaError>,
+        ) -> Option<(Value, Vec<ManagedFieldsEntry>)> {
+            match r {
+                Ok(a) => {
+                    self.field(b"applied");
+                    self.field(&a.object.to_json());
+                    self.bytes(&[u8::from(a.changed)]);
+                    self.managed(&a.managed_fields);
+                    Some((a.object, a.managed_fields))
+                }
+                Err(e) => {
+                    self.error(&e);
+                    None
+                }
+            }
+        }
+
+        fn tracked(&mut self, t: &Tracked) -> Option<Vec<ManagedFieldsEntry>> {
+            match t {
+                Tracked::Managed(mf) => {
+                    self.managed(mf);
+                    Some(mf.clone())
+                }
+                Tracked::Untouched => {
+                    self.field(b"untouched");
+                    None
+                }
+            }
+        }
+    }
+
+    fn cm_config(data: &str, labels: &str) -> Value {
+        v(&format!(
+            r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"cm","namespace":"ns","labels":{labels}}},"data":{data}}}"#
+        ))
+    }
+
+    /// The ConfigMap half of the golden transcript: legacy object, conflicts
+    /// (single and multi), force, shared ownership, pruning, updates with
+    /// echoed / reset / empty / undecodable managed fields, a malformed and
+    /// a duplicate-key `FieldsV1`, and the update-manager cap.
+    fn golden_configmap(h: &mut Fnv) {
+        let legacy = object(
+            &v(
+                r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"},"data":{"legacy":"1","x":"0"}}"#,
+            ),
+            "u1",
+            &[],
+        );
+        let c1 = cm_config(
+            r#"{"x":"1","y":"2","we\"ird<&>":"\u00e9\u2028","esc\\aped":"tab\t"}"#,
+            r#"{"a":"1","app.kubernetes.io/name":"web"}"#,
+        );
+        // before-first-apply owns `x`: a conflict, then forced.
+        h.applied(smd::apply(&cm_target("m1", NOW), &legacy, &[], &c1, false));
+        let Some((o1, mf1)) = h.applied(smd::apply(&cm_target("m1", NOW), &legacy, &[], &c1, true))
+        else {
+            return;
+        };
+        let live1 = object(&o1, "u1", &mf1);
+        // Two conflicts with m1 (multi-line message), then shared ownership.
+        let c2 = cm_config(r#"{"x":"9","y":"2"}"#, r#"{"a":"2"}"#);
+        h.applied(smd::apply(
+            &cm_target("m2", NOW + 1),
+            &live1,
+            &mf1,
+            &c2,
+            false,
+        ));
+        let c2b = cm_config(r#"{"y":"2","z":"3"}"#, r#"{"b":"1"}"#);
+        let Some((o2, mf2)) = h.applied(smd::apply(
+            &cm_target("m2", NOW + 2),
+            &live1,
+            &mf1,
+            &c2b,
+            false,
+        )) else {
+            return;
+        };
+        let live2 = object(&o2, "u1", &mf2);
+        // m1 drops `y` (co-owned: kept) and the odd keys (pruned).
+        let c3 = cm_config(r#"{"x":"1"}"#, r#"{"a":"1"}"#);
+        let Some((o3, mf3)) = h.applied(smd::apply(
+            &cm_target("m1", NOW + 3),
+            &live2,
+            &mf2,
+            &c3,
+            false,
+        )) else {
+            return;
+        };
+        let live3 = object(&o3, "u1", &mf3);
+        // A plain update echoing the live managed fields.
+        let mut new3 = live3.clone();
+        set(&mut new3, &["data", "x"], Value::Str("edited".to_owned()));
+        set(&mut new3, &["data", "w"], Value::Int(-7));
+        set(
+            &mut new3,
+            &["metadata", "labels", "c"],
+            Value::Str("3".to_owned()),
+        );
+        let t = cm_target("kube-controller", NOW + 4);
+        let input = UpdateInput {
+            live: &live3,
+            live_managed: &mf3,
+            live_uid: "u1",
+            new: &new3,
+            new_managed: &mf3,
+        };
+        let mf4 = h
+            .tracked(&smd::track_update(&t, &input))
+            .unwrap_or_default();
+        // A reset (`[{}]`) and an empty request list.
+        let reset = smd::reset_marker();
+        let none: &[ManagedFieldsEntry] = &[];
+        for nm in [&reset[..], none] {
+            let input = UpdateInput {
+                live: &live3,
+                live_managed: &mf3,
+                live_uid: "u1",
+                new: &new3,
+                new_managed: nm,
+            };
+            h.tracked(&smd::track_update(&t, &input));
+        }
+        // Create (no uid, no live managed fields).
+        let empty = v("{}");
+        let input = UpdateInput {
+            live: &empty,
+            live_managed: &[],
+            live_uid: "",
+            new: &new3,
+            new_managed: &[],
+        };
+        h.tracked(&smd::track_update(&t, &input));
+        // Malformed and duplicate-key `FieldsV1`.
+        let bad = [entry("old", "Update", "v1", br#"{"zz":{},"f-data":{}}"#)];
+        let input = UpdateInput {
+            live: &live3,
+            live_managed: &bad,
+            live_uid: "u1",
+            new: &new3,
+            new_managed: &[],
+        };
+        h.tracked(&smd::track_update(&t, &input));
+        h.applied(smd::apply(&cm_target("m1", NOW), &live3, &bad, &c3, false));
+        let dup = [entry(
+            "old",
+            "Update",
+            "v1",
+            br#"{"f:data":{"f:x":{}},"f:data":{"f:y":{},"f:z":{},".":{}},"x:future":{}}"#,
+        )];
+        h.applied(smd::apply(
+            &cm_target("m4", NOW + 5),
+            &object(&o3, "u1", &dup),
+            &dup,
+            &cm_config(r#"{"x":"1","y":"other","z":"3"}"#, "{}"),
+            false,
+        ));
+        golden_cap_managers(h, object(&new3, "u1", &mf4), mf4);
+    }
+
+    /// More than `MAX_UPDATE_MANAGERS` updaters: `ancient-changes`.
+    fn golden_cap_managers(h: &mut Fnv, mut live: Value, mut mf: Vec<ManagedFieldsEntry>) {
+        for i in 0..13_i64 {
+            let manager = format!("mgr-{i:02}");
+            let mut new = live.clone();
+            let key = format!("k{i}");
+            set(&mut new, &["data", key.as_str()], Value::Str(i.to_string()));
+            let t = cm_target(&manager, NOW + 10 + (i % 4));
+            let input = UpdateInput {
+                live: &live,
+                live_managed: &mf,
+                live_uid: "u1",
+                new: &new,
+                new_managed: &mf,
+            };
+            let Some(next) = h.tracked(&smd::track_update(&t, &input)) else {
+                return;
+            };
+            mf = next;
+            live = object(&new, "u1", &mf);
+        }
+    }
+
+    const DEPLOY_SPEC: &str = r#"{"replicas":3,"selector":{"matchLabels":{"app":"web"}},"strategy":{"type":"RollingUpdate","rollingUpdate":{"maxSurge":"25%","maxUnavailable":1}},"template":{"metadata":{"labels":{"app":"web","tier":"fe"},"annotations":{"checksum/config":"abc"}},"spec":{"containers":[{"name":"app","image":"nginx:1.25","args":["--port","80"],"ports":[{"containerPort":80,"protocol":"TCP","name":"http"},{"containerPort":443,"name":"https"}],"env":[{"name":"A","value":"1"},{"name":"B","value":"two"},{"name":"C","valueFrom":{"fieldRef":{"fieldPath":"metadata.name"}}}],"resources":{"limits":{"cpu":"500m","memory":"128Mi"},"requests":{"cpu":"100m"}},"volumeMounts":[{"name":"cfg","mountPath":"/etc/cfg","readOnly":true}]},{"name":"sidecar","image":"envoy:1.30","ports":[{"containerPort":9901,"protocol":"TCP"}]}],"volumes":[{"name":"cfg","configMap":{"name":"web-cfg"}}],"tolerations":[{"key":"k","operator":"Exists","effect":"NoSchedule"}]}}}"#;
+
+    fn deploy_config(spec: &str) -> Value {
+        v(&format!(
+            r#"{{"apiVersion":"apps/v1","kind":"Deployment","metadata":{{"name":"web","namespace":"ns","labels":{{"app":"web"}},"finalizers":["example.com/x","example.com/y"]}},"spec":{spec}}}"#
+        ))
+    }
+
+    /// A deployment created by `deployer`'s apply, then given a status by
+    /// the controller: `(live object with managed fields, managed fields)`.
+    fn deploy_fixture() -> (Value, Vec<ManagedFieldsEntry>) {
+        let empty = v("{}");
+        let a = smd::apply(
+            &deploy_target("deployer", "", NOW),
+            &empty,
+            &[],
+            &deploy_config(DEPLOY_SPEC),
+            false,
+        )
+        .unwrap_or_else(|e| panic!("fixture apply: {e}"));
+        let live = object(&a.object, "u-d", &a.managed_fields);
+        let mut new = live.clone();
+        set(
+            &mut new,
+            &["status"],
+            v(
+                r#"{"replicas":3,"readyReplicas":2,"observedGeneration":1,"conditions":[{"type":"Available","status":"True","reason":"MinimumReplicasAvailable"},{"type":"Progressing","status":"True"}]}"#,
+            ),
+        );
+        let input = UpdateInput {
+            live: &live,
+            live_managed: &a.managed_fields,
+            live_uid: "u-d",
+            new: &new,
+            new_managed: &a.managed_fields,
+        };
+        let t = deploy_target("kube-controller-manager", "status", NOW + 1);
+        let Tracked::Managed(mf) = smd::track_update(&t, &input) else {
+            panic!("fixture status update untouched");
+        };
+        (object(&new, "u-d", &mf), mf)
+    }
+
+    /// The Deployment half: a `kubectl` apply over a client-side-applied
+    /// legacy object (`last-applied-configuration` bridging), status
+    /// tracking, re-apply with pruning, keyed / set conflicts, typed
+    /// conversion errors and a plain update.
+    fn golden_deployment(h: &mut Fnv) {
+        let spec0 = r#"{"replicas":1,"selector":{"matchLabels":{"app":"web"}},"template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"app","image":"nginx:1.24"}]}}}"#;
+        let csa = format!(
+            r#"{{"apiVersion":"apps/v1","kind":"Deployment","metadata":{{"name":"web","namespace":"ns"}},"spec":{spec0}}}"#
+        );
+        let mut legacy = object(&v(&csa), "u-d", &[]);
+        set(
+            &mut legacy,
+            &[
+                "metadata",
+                "annotations",
+                "kubectl.kubernetes.io/last-applied-configuration",
+            ],
+            Value::Str(csa),
+        );
+        let config = deploy_config(DEPLOY_SPEC);
+        let Some((o1, mf1)) = h.applied(smd::apply(
+            &deploy_target("kubectl", "", NOW),
+            &legacy,
+            &[],
+            &config,
+            false,
+        )) else {
+            return;
+        };
+        let live1 = object(&o1, "u-d", &mf1);
+        let mut new1 = live1.clone();
+        set(&mut new1, &["status", "replicas"], Value::Int(3));
+        set(
+            &mut new1,
+            &["status", "observedGeneration"],
+            Value::Float(1.5),
+        );
+        let input = UpdateInput {
+            live: &live1,
+            live_managed: &mf1,
+            live_uid: "u-d",
+            new: &new1,
+            new_managed: &mf1,
+        };
+        let t = deploy_target("kube-controller-manager", "status", NOW + 1);
+        let mf2 = h
+            .tracked(&smd::track_update(&t, &input))
+            .unwrap_or_default();
+        let live2 = object(&new1, "u-d", &mf2);
+        // Re-apply: drop env `B`, the sidecar and a finalizer; bump image.
+        let spec3 = DEPLOY_SPEC
+            .replace(r#",{"name":"B","value":"two"}"#, "")
+            .replace("nginx:1.25", "nginx:1.26")
+            .replace(
+                r#",{"name":"sidecar","image":"envoy:1.30","ports":[{"containerPort":9901,"protocol":"TCP"}]}"#,
+                "",
+            );
+        let mut c3 = deploy_config(&spec3);
+        set(
+            &mut c3,
+            &["metadata", "finalizers"],
+            v(r#"["example.com/x"]"#),
+        );
+        let Some((o3, mf3)) = h.applied(smd::apply(
+            &deploy_target("kubectl", "", NOW + 2),
+            &live2,
+            &mf2,
+            &c3,
+            false,
+        )) else {
+            return;
+        };
+        let live3 = object(&o3, "u-d", &mf3);
+        // Another applier: keyed-list and set conflicts, then forced.
+        let mut c4 = deploy_config(
+            r#"{"template":{"spec":{"containers":[{"name":"app","image":"nginx:evil","ports":[{"containerPort":80,"protocol":"TCP","hostPort":8080}]}]}}}"#,
+        );
+        set(
+            &mut c4,
+            &["metadata", "finalizers"],
+            v(r#"["example.com/x","example.com/z"]"#),
+        );
+        for force in [false, true] {
+            h.applied(smd::apply(
+                &deploy_target("helm", "", NOW + 3),
+                &live3,
+                &mf3,
+                &c4,
+                force,
+            ));
+        }
+        // An invalid configuration (typed conversion errors).
+        let bad = deploy_config(
+            r#"{"replicas":"three","bogus":1,"template":{"spec":{"containers":[{"name":"a"},{"name":"a"},{"image":"x"}]}}}"#,
+        );
+        h.applied(smd::apply(
+            &deploy_target("helm", "", NOW + 3),
+            &live3,
+            &mf3,
+            &bad,
+            false,
+        ));
+        // A plain update of the fixture deployment.
+        let (live, mf) = deploy_fixture();
+        let mut new = live.clone();
+        set(&mut new, &["spec", "replicas"], Value::Int(5));
+        set(
+            &mut new,
+            &["metadata", "labels", "rev"],
+            Value::Str("2".to_owned()),
+        );
+        let input = UpdateInput {
+            live: &live,
+            live_managed: &mf,
+            live_uid: "u-d",
+            new: &new,
+            new_managed: &mf,
+        };
+        h.tracked(&smd::track_update(
+            &deploy_target("hpa", "", NOW + 4),
+            &input,
+        ));
+    }
+
+    /// Byte identity of the whole SSA / tracking surface across perf work.
+    #[test]
+    #[ignore = "golden pending pin"]
+    fn ssa_managed_fields_golden_digest() {
+        let mut h = Fnv::new();
+        golden_configmap(&mut h);
+        golden_deployment(&mut h);
+        let (live, mf) = deploy_fixture();
+        h.field(&live.to_json());
+        h.managed(&mf);
+        // `FieldsV1` decode / encode round trip of every entry.
+        for e in &mf {
+            let raw = e.fields_v1.as_ref().map_or(&b""[..], FieldsV1::raw);
+            match FieldSet::from_fields_v1(raw) {
+                Ok(s) => {
+                    h.field(&s.to_fields_v1());
+                    for p in s.paths() {
+                        h.field(p.to_string().as_bytes());
+                    }
+                }
+                Err(e) => h.field(e.as_bytes()),
+            }
+        }
+        h.field(&smd::field_set(desc::<Deployment>(), &live).to_fields_v1());
+        const GOLDEN: u64 = 0; // owner pins from 87613e85
+        assert_eq!(h.0, GOLDEN, "SSA golden digest = {:#018x}", h.0);
+    }
+
+    /// Allocations of one `track_update` (every non-apply write): an
+    /// HPA-style replicas bump by a plain PUT echoing the live managed
+    /// fields, values carrying `metadata.managedFields` like the apiserver's.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_track_update_allocs() {
+        let (live, mf) = deploy_fixture();
+        let mut new = live.clone();
+        set(&mut new, &["spec", "replicas"], Value::Int(5));
+        let t = deploy_target("hpa", "", NOW + 4);
+        let input = UpdateInput {
+            live: &live,
+            live_managed: &mf,
+            live_uid: "u-d",
+            new: &new,
+            new_managed: &mf,
+        };
+        let Tracked::Managed(warm) = smd::track_update(&t, &input) else {
+            panic!("untouched");
+        };
+        assert!(!warm.is_empty());
+        let n = allocs_of(|| {
+            black_box(smd::track_update(&t, black_box(&input)));
+        });
+        const TRACK_UPDATE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= TRACK_UPDATE_ALLOCS_BUDGET,
+            "TRACK_UPDATE_ALLOCS measured {n}"
+        );
+    }
+
+    /// Allocations of a steady-state re-apply of an unchanged configuration
+    /// (the prune pass runs: the manager applied before).
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_apply_reapply_allocs() {
+        let (live, mf) = deploy_fixture();
+        let config = deploy_config(DEPLOY_SPEC);
+        let t = deploy_target("deployer", "", NOW + 5);
+        let warm =
+            smd::apply(&t, &live, &mf, &config, false).unwrap_or_else(|e| panic!("re-apply: {e}"));
+        assert!(!warm.managed_fields.is_empty());
+        let n = allocs_of(|| {
+            black_box(smd::apply(&t, black_box(&live), &mf, &config, false).is_ok());
+        });
+        const APPLY_REAPPLY_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= APPLY_REAPPLY_ALLOCS_BUDGET,
+            "APPLY_REAPPLY_ALLOCS measured {n}"
+        );
+    }
+
+    /// Allocations of decoding and re-encoding every `FieldsV1` of the
+    /// fixture (the per-write `managedFields` round trip).
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_fields_v1_round_trip_allocs() {
+        let (_, mf) = deploy_fixture();
+        let raws: Vec<&[u8]> = mf
+            .iter()
+            .filter_map(|e| e.fields_v1.as_ref().map(FieldsV1::raw))
+            .collect();
+        assert!(!raws.is_empty());
+        let n = allocs_of(|| {
+            for raw in &raws {
+                let s = FieldSet::from_fields_v1(black_box(raw)).unwrap_or_default();
+                black_box(s.to_fields_v1());
+            }
+        });
+        const FIELDS_V1_ROUND_TRIP_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= FIELDS_V1_ROUND_TRIP_ALLOCS_BUDGET,
+            "FIELDS_V1_ROUND_TRIP_ALLOCS measured {n}"
+        );
+    }
+
+    /// Allocations of `ToFieldSet` over the fixture deployment.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+    fn probe_field_set_allocs() {
+        let (live, _) = deploy_fixture();
+        let d = desc::<Deployment>();
+        let n = allocs_of(|| {
+            black_box(smd::field_set(d, black_box(&live)));
+        });
+        const FIELD_SET_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= FIELD_SET_ALLOCS_BUDGET,
+            "FIELD_SET_ALLOCS measured {n}"
+        );
+    }
 }

@@ -58,7 +58,7 @@ use super::convert_ctx::{ConversionCache, MAX_ROUNDS, Resolving, resolve_owned, 
 use super::object::decode_storage;
 use super::rest::{CrRef, CrSelectors, partial};
 use crate::error::{ApiError, ApiResult};
-use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, rv_string};
+use crate::pipeline::{ApiPipeline, Clock, decode_stored, parse_rv, rv_string};
 use crate::rest::{RestWatch, WatchOut, encode_msg};
 use crate::watch::{
     FreshOpener, INITIAL_EVENTS_END, ThreadAlarm, WATCH_FRESH_WAIT, WaitFresh, WatchListOpened,
@@ -70,8 +70,10 @@ use crate::watch::{
 pub(crate) enum WatchTarget {
     /// The custom resource itself.
     Object,
-    /// `meta.k8s.io` `Table` rows: `(includeObject, now, apiVersion)`.
-    Table(IncludeObject, i64, &'static str),
+    /// `meta.k8s.io` `Table` rows: `(includeObject, apiVersion)`. Ages are
+    /// relative to "now" at each event and `columnDefinitions` are sent with
+    /// the first event only (upstream `handlers/response.go:80-99`).
+    Table(IncludeObject, &'static str),
     /// `meta.k8s.io` `PartialObjectMetadata` of `apiVersion`.
     Partial(&'static str),
 }
@@ -387,11 +389,19 @@ pub(crate) struct CrWatch<W> {
     /// this revision.
     last_emitted_rv: Revision,
     min_rev: Revision,
+    /// `true` while an atomic multi-object live revision is only partially
+    /// consumed (`WatchCursor::rev_has_more()`).
+    rev_open: bool,
     target: WatchTarget,
+    /// `Table` "now" source, sampled per event.
+    clock: Arc<dyn Clock>,
+    /// A `Table` event was sent: later ones omit `columnDefinitions`.
+    table_headers_sent: bool,
     /// An event of a `strategy: Webhook` CRD waiting for its conversion
     /// webhook call (driven by `poll_out`, on the watch's own task;
-    /// dropping the watch cancels it): the event, the round and the call.
-    converting: Option<(WatchEvent, usize, Resolving)>,
+    /// dropping the watch cancels it): the event, its `rev_has_more()` flag,
+    /// the round and the call.
+    converting: Option<(WatchEvent, bool, usize, Resolving)>,
 }
 
 struct CrWatchOpener<S> {
@@ -427,15 +437,18 @@ impl<W: WatchCursor> CrWatch<W> {
     fn map_converted(
         &mut self,
         ev: WatchEvent,
+        more: bool,
         cache: ConversionCache,
         round: usize,
     ) -> Option<Item> {
         let delivered = self.last_rev;
-        let (item, cache, misses) = run_sync(cache, || self.map_event(ev.clone()));
+        let was_open = self.rev_open;
+        let (item, cache, misses) = run_sync(cache, || self.map_event(ev.clone(), more));
         if misses.is_empty() {
             return item;
         }
         self.last_rev = delivered;
+        self.rev_open = was_open;
         if round >= MAX_ROUNDS {
             self.cursor = None;
             let e = ApiError::internal(
@@ -443,7 +456,7 @@ impl<W: WatchCursor> CrWatch<W> {
             );
             return Some(Item::Error(Box::new(e.into_status())));
         }
-        self.converting = Some((ev, round, resolve_owned(cache, misses)));
+        self.converting = Some((ev, more, round, resolve_owned(cache, misses)));
         None
     }
 
@@ -492,7 +505,7 @@ impl<W: WatchCursor> CrWatch<W> {
         }
     }
 
-    fn map_event(&mut self, ev: WatchEvent) -> Option<Item> {
+    fn map_event(&mut self, ev: WatchEvent, more: bool) -> Option<Item> {
         let rev = ev.rev();
         if let WatchEvent::Bookmark {
             rev,
@@ -504,6 +517,7 @@ impl<W: WatchCursor> CrWatch<W> {
             }
             let show = if initial_events_end {
                 self.initial_done = true;
+                self.rev_open = false;
                 !self.hide_initial_end
             } else {
                 self.allow_bookmarks && self.initial_done
@@ -517,7 +531,10 @@ impl<W: WatchCursor> CrWatch<W> {
             });
         }
         if self.initial_done && rev <= self.min_rev {
-            self.last_rev = self.last_rev.max(rev);
+            self.rev_open = more;
+            if !more {
+                self.last_rev = self.last_rev.max(rev);
+            }
             return None;
         }
         let item = match ev {
@@ -527,7 +544,10 @@ impl<W: WatchCursor> CrWatch<W> {
             WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev),
         };
         if self.initial_done {
-            self.last_rev = self.last_rev.max(rev);
+            self.rev_open = more;
+            if !more {
+                self.last_rev = self.last_rev.max(rev);
+            }
         }
         item
     }
@@ -550,7 +570,7 @@ impl<W: WatchCursor> CrWatch<W> {
         Value::Object(o)
     }
 
-    fn encode_obj(&self, event: EventType, obj: &Value, bookmark: bool, end: bool) -> WatchOut {
+    fn encode_obj(&mut self, event: EventType, obj: &Value, bookmark: bool, end: bool) -> WatchOut {
         let rv = obj
             .get("metadata")
             .and_then(|m| m.get("resourceVersion"))
@@ -560,7 +580,7 @@ impl<W: WatchCursor> CrWatch<W> {
         let encoded = match self.target {
             WatchTarget::Object => serde_json::to_vec(obj),
             WatchTarget::Partial(mav) => serde_json::to_vec(&partial(obj, mav)),
-            WatchTarget::Table(include, now, mav) => {
+            WatchTarget::Table(include, mav) => {
                 let mut include_object = include;
                 if bookmark && end && include == IncludeObject::None {
                     include_object = IncludeObject::Metadata;
@@ -568,11 +588,15 @@ impl<W: WatchCursor> CrWatch<W> {
                 let opts = TableOpts {
                     meta_api_version: mav,
                     include_object,
-                    no_headers: false,
-                    now_unix: now,
+                    no_headers: core::mem::replace(&mut self.table_headers_sent, true),
+                    now_unix: self.clock.now().unix_seconds(),
                 };
+                // Upstream `apiextensions-apiserver` `tableconvertor.go:97-99`
+                // sets `table.ResourceVersion = m.GetResourceVersion()` on
+                // single-object Table conversions (both bookmarks and ordinary
+                // watch events).
                 let meta = TableListMeta {
-                    resource_version: if bookmark { rv.clone() } else { String::new() },
+                    resource_version: rv.clone(),
                     ..TableListMeta::default()
                 };
                 serde_json::to_vec(&rk_crd::table::table(
@@ -656,15 +680,15 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
                 self.wait_fresh = None;
                 return Poll::Ready(Some(self.encode(Item::Error(e))));
             }
-            if let Some((_, _, call)) = self.converting.as_mut() {
+            if let Some((_, _, _, call)) = self.converting.as_mut() {
                 let Poll::Ready(done) = call.as_mut().poll(cx) else {
                     return Poll::Pending;
                 };
-                let Some((ev, round, _)) = self.converting.take() else {
+                let Some((ev, more, round, _)) = self.converting.take() else {
                     continue;
                 };
                 let item = match done {
-                    Ok(cache) => self.map_converted(ev, cache, round + 1),
+                    Ok(cache) => self.map_converted(ev, more, cache, round + 1),
                     Err(e) => {
                         self.cursor = None;
                         Some(Item::Error(Box::new(e.into_status())))
@@ -733,12 +757,19 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
             };
             match cursor.poll_event(cx) {
                 Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(StoreError::Transient(why)))
+                    if why == rk_store_api::WATCH_OVERFLOWED =>
+                {
+                    self.cursor = None;
+                    return Poll::Ready(None);
+                }
                 Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
                 Poll::Ready(Ok(ev)) => {
+                    let more = cursor.rev_has_more();
                     let item = if self.r.crd.conversion.is_some() {
-                        self.map_converted(ev, ConversionCache::default(), 0)
+                        self.map_converted(ev, more, ConversionCache::default(), 0)
                     } else {
-                        self.map_event(ev)
+                        self.map_event(ev, more)
                     };
                     if let Some(item) = item {
                         return Poll::Ready(Some(self.encode(item)));
@@ -750,6 +781,7 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
 
     fn progress_bookmark(&mut self) -> Option<WatchOut> {
         if !(self.allow_bookmarks && self.initial_done)
+            || self.rev_open
             || self
                 .cursor
                 .as_ref()
@@ -770,7 +802,7 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
         if self
             .converting
             .as_ref()
-            .is_some_and(|(ev, _, _)| ev.rev() <= self.last_rev.max(self.last_emitted_rv))
+            .is_some_and(|(ev, _, _, _)| ev.rev() <= self.last_rev.max(self.last_emitted_rv))
         {
             return None;
         }
@@ -887,8 +919,8 @@ where
     }
 
     /// WATCH (or WatchList) of custom resources with an optional linearizable
-    /// `read_index()` revision obtained when `sendInitialEvents` is set and
-    /// `resourceVersion` is omitted (upstream `cacher.go:1313`).
+    /// `read_index()` revision obtained when `resourceVersion` is unset (see
+    /// [`crate::watch::watch_needs_read_index`]; upstream `cacher.go:1313`).
     pub(crate) fn cr_watch_with_min_rev(
         &self,
         r: CrRef,
@@ -905,11 +937,12 @@ where
         }
         let binding = self.bind_crd(&r)?;
         let parsed_rv = parse_rv(p.resource_version.as_str())?;
+        let cur = self.store.current_revision();
         let fresh_target = match (p.send_initial_events, parsed_rv) {
-            (Some(true), Some(x)) if x > self.store.current_revision() => Some(x),
-            (Some(true), None) if linear_rev.is_some_and(|x| x > self.store.current_revision()) => {
-                linear_rev
-            }
+            (Some(true), Some(x)) if x > cur => Some(x),
+            // `RV=""` with or without `sendInitialEvents`: never open the
+            // initial snapshot below the linearizable revision.
+            (Some(true) | None, None) => linear_rev.filter(|&x| x > cur),
             _ => None,
         };
         if let Some(x) = fresh_target {
@@ -925,13 +958,18 @@ where
                 binding,
                 sel,
                 allow_bookmarks: p.allow_bookmarks,
-                hide_initial_end: !p.allow_bookmarks,
+                // The legacy (`sendInitialEvents` unset) watch never emits the
+                // initial-events-end bookmark.
+                hide_initial_end: p.send_initial_events.is_none() || !p.allow_bookmarks,
                 initial_done: false,
                 pending_error: None,
                 last_rev: Revision(0),
                 last_emitted_rv: Revision(0),
                 min_rev: Revision(0),
+                rev_open: false,
                 target,
+                clock: Arc::clone(&self.clock),
+                table_headers_sent: false,
                 converting: None,
             });
         }
@@ -1007,7 +1045,10 @@ where
             last_rev,
             last_emitted_rv: Revision(0),
             min_rev,
+            rev_open: false,
             target,
+            clock: Arc::clone(&self.clock),
+            table_headers_sent: false,
             converting: None,
         })
     }

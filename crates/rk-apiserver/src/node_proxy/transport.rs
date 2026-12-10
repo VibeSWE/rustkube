@@ -58,8 +58,8 @@ pub(crate) type ReqBody = BoxBody<Bytes, BoxError>;
 /// Smallest `max_buf_size` hyper accepts.
 const MIN_HEAD_BYTES: usize = 8192;
 
-/// `502 Bad Gateway` (upstream unreachable, TLS verification failure, bad
-/// upgrade answer).
+/// `502 Bad Gateway` (upstream unreachable on upgrade / stream paths, TLS
+/// verification failure, bad upgrade answer).
 #[cold]
 #[inline(never)]
 pub(crate) fn bad_gateway(msg: impl core::fmt::Display) -> ApiError {
@@ -68,6 +68,68 @@ pub(crate) fn bad_gateway(msg: impl core::fmt::Display) -> ApiError {
         "BadGateway",
         format!("error dialing backend: {msg}"),
     ))
+}
+
+/// Whether the (chain-verified) kubelet serving leaf `der` identifies
+/// `node`: a Subject with more than one `CN` is ambiguous and refused; a
+/// `system:node:<name>` subject must name exactly `node`; any other leaf
+/// (also one without a `CN`) must carry `node` as an exact, non-wildcard DNS
+/// SAN (ignoring ASCII case). Fails closed on a missing or unparseable
+/// leaf.
+///
+/// # Errors
+/// Why the leaf does not identify `node`.
+pub(crate) fn kubelet_leaf_identifies(der: Option<&[u8]>, node: &str) -> Result<(), String> {
+    let der = der.ok_or("no peer certificate")?;
+    let leaf = rk_authn::parse_certificate(der).map_err(|e| e.to_string())?;
+    if leaf.subject_cn_count > 1 {
+        return Err(format!(
+            "its subject carries {} common names",
+            leaf.subject_cn_count
+        ));
+    }
+    if let Some(cn) = leaf.subject_cn.as_deref() {
+        if let Some(named) = cn.strip_prefix(rk_authn::csr::NODE_CN_PREFIX) {
+            return if named == node {
+                Ok(())
+            } else {
+                Err(format!("it is the certificate of node {named:?}"))
+            };
+        }
+    }
+    if leaf
+        .dns_names
+        .iter()
+        .any(|d| rk_authn::is_exact_dns_name(d) && d.eq_ignore_ascii_case(node))
+    {
+        Ok(())
+    } else {
+        Err("no system:node subject or exact DNS SAN names it".to_owned())
+    }
+}
+
+/// `503 ServiceUnavailable` for ordinary (non-upgrade) proxy reachability
+/// failures (TCP connect, DNS resolution, dial timeout, mid-exchange I/O),
+/// matching upstream `apimachinery/pkg/util/proxy/transport.go:104`:
+/// `errors.NewServiceUnavailable(fmt.Sprintf("error trying to reach service: %v", err))`.
+/// TLS verification / handshake errors stay `502 BadGateway: error dialing backend`.
+#[cold]
+#[inline(never)]
+pub(crate) fn service_unavailable_reach(err: ApiError) -> ApiError {
+    if err.code() != 502 {
+        return err;
+    }
+    let detail = err
+        .message()
+        .strip_prefix("error dialing backend: ")
+        .unwrap_or_else(|| err.message());
+    ApiError::unavailable(format!("error trying to reach service: {detail}"))
+}
+
+#[cold]
+#[inline(never)]
+fn service_unavailable_reach_msg(msg: impl core::fmt::Display) -> ApiError {
+    ApiError::unavailable(format!("error trying to reach service: {msg}"))
 }
 
 #[cold]
@@ -158,6 +220,9 @@ impl ConnGuard {
 /// Streamed upstream response body (`pods/log`, proxied responses).
 #[derive(Debug)]
 pub struct ProxyBody {
+    /// Bytes already read from `inner` (an oversized `text/html` body that
+    /// is relayed unmodified), sent first.
+    head: Option<Bytes>,
     inner: Incoming,
     _guard: ConnGuard,
 }
@@ -165,6 +230,16 @@ pub struct ProxyBody {
 impl ProxyBody {
     pub(crate) const fn new(inner: Incoming, guard: ConnGuard) -> Self {
         Self {
+            head: None,
+            inner,
+            _guard: guard,
+        }
+    }
+
+    /// `head` (already read from `inner`) followed by the rest of `inner`.
+    pub(crate) fn with_head(head: Bytes, inner: Incoming, guard: ConnGuard) -> Self {
+        Self {
+            head: (!head.is_empty()).then_some(head),
             inner,
             _guard: guard,
         }
@@ -179,15 +254,29 @@ impl Body for ProxyBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.get_mut().inner).poll_frame(cx)
+        let this = self.get_mut();
+        if let Some(head) = this.head.take() {
+            return Poll::Ready(Some(Ok(Frame::data(head))));
+        }
+        Pin::new(&mut this.inner).poll_frame(cx)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.head.is_none() && self.inner.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.inner.size_hint()
+        let inner = self.inner.size_hint();
+        let Some(head) = &self.head else {
+            return inner;
+        };
+        let extra = u64::try_from(head.len()).unwrap_or(u64::MAX);
+        let mut hint = SizeHint::new();
+        hint.set_lower(inner.lower().saturating_add(extra));
+        if let Some(upper) = inner.upper() {
+            hint.set_upper(upper.saturating_add(extra));
+        }
+        hint
     }
 }
 
@@ -219,8 +308,10 @@ impl Drop for TunnelGuard {
 
 /// Dials and talks HTTP/1.1 to kubelets and proxy backends.
 pub(crate) struct Dialer {
-    pub(crate) kubelet: TlsConnector,
+    pub(crate) kubelet: super::tls::KubeletTls,
     pub(crate) backend: Option<TlsConnector>,
+    /// `https:` pod / service endpoints (`None`: refused).
+    pub(crate) endpoint: Option<TlsConnector>,
     pub(crate) dial_timeout: Duration,
     pub(crate) header_timeout: Duration,
     pub(crate) upload_idle_timeout: Duration,
@@ -230,10 +321,41 @@ pub(crate) struct Dialer {
 }
 
 impl Dialer {
+    /// Upstream `node/strategy.go:274` (`isProxyableHostname`) and
+    /// `pod/strategy.go:608`: validates that a proxy target resolves exclusively
+    /// to global-unicast addresses BEFORE `proxyRedirectsforRootPath` (`301`).
+    pub(crate) async fn validate_proxyable(&self, up: &Upstream) -> ApiResult<()> {
+        if !up.proxyable_only || self.allow_non_global_unicast {
+            return Ok(());
+        }
+        match &up.host {
+            Host::Ip(ip) => {
+                if !is_global_unicast(*ip) {
+                    return Err(ApiError::bad_request("address not allowed"));
+                }
+                Ok(())
+            }
+            Host::Name(n) => {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((n.as_str(), 0_u16))
+                    .await
+                    .map_err(|e| ApiError::bad_request(e.to_string()))?
+                    .collect();
+                if addrs.is_empty() {
+                    return Err(ApiError::bad_request("no addresses for hostname"));
+                }
+                if addrs.iter().any(|a| !is_global_unicast(a.ip())) {
+                    return Err(ApiError::bad_request("address not allowed"));
+                }
+                Ok(())
+            }
+        }
+    }
+
     async fn resolve(&self, up: &Upstream) -> ApiResult<Vec<SocketAddr>> {
+        let port = up.port.dial_port().map_err(bad_gateway)?;
         let addrs: Vec<SocketAddr> = match &up.host {
-            Host::Ip(ip) => vec![SocketAddr::new(*ip, up.port)],
-            Host::Name(n) => tokio::net::lookup_host((n.as_str(), up.port))
+            Host::Ip(ip) => vec![SocketAddr::new(*ip, port)],
+            Host::Name(n) => tokio::net::lookup_host((n.as_str(), port))
                 .await
                 .map_err(|e| bad_gateway(format_args!("resolving {n:?}: {e}")))?
                 .collect(),
@@ -251,16 +373,30 @@ impl Dialer {
     }
 
     /// TCP connect + (verified) TLS handshake, bounded by the dial timeout.
-    pub(crate) async fn dial(&self, up: &Upstream) -> ApiResult<Conn> {
-        let tls = match up.via {
-            Via::Kubelet => Some(&self.kubelet),
-            Via::Backend { https: false } => None,
-            Via::Backend { https: true } => Some(self.backend.as_ref().ok_or_else(|| {
+    async fn dial_with_mode(&self, up: &Upstream, ordinary_proxy: bool) -> ApiResult<Conn> {
+        let map_reach = |msg: String| {
+            if ordinary_proxy {
+                service_unavailable_reach_msg(msg)
+            } else {
+                bad_gateway(msg)
+            }
+        };
+        let tls = match &up.via {
+            Via::Kubelet { node } => Some(self.kubelet.connector_for(node)?),
+            Via::Backend { https: false } | Via::Endpoint { https: false } => None,
+            Via::Backend { https: true } => Some(self.backend.clone().ok_or_else(|| {
                 bad_gateway("https backends require a configured backend CA bundle")
+            })?),
+            Via::Endpoint { https: true } => Some(self.endpoint.clone().ok_or_else(|| {
+                bad_gateway("https pod / service backends require a configured backend CA bundle")
             })?),
         };
         let fut = async {
-            let addrs = self.resolve(up).await?;
+            let addrs = match self.resolve(up).await {
+                Ok(a) => a,
+                Err(e) if ordinary_proxy => return Err(service_unavailable_reach(e)),
+                Err(e) => return Err(e),
+            };
             let mut last = None;
             let mut tcp = None;
             for a in addrs {
@@ -273,7 +409,7 @@ impl Dialer {
                 }
             }
             let tcp = tcp.ok_or_else(|| {
-                bad_gateway(last.map_or_else(|| "connect failed".to_owned(), |e| e.to_string()))
+                map_reach(last.map_or_else(|| "connect failed".to_owned(), |e| e.to_string()))
             })?;
             drop(tcp.set_nodelay(true));
             let Some(tls) = tls else {
@@ -285,11 +421,21 @@ impl Dialer {
                     .map_err(|e| bad_gateway(format_args!("invalid server name {n:?}: {e}")))?,
             };
             let s = tls.connect(name, tcp).await.map_err(bad_gateway)?;
+            if let Via::Kubelet { node } = &up.via {
+                // Before any HTTP byte: a genuine kubelet certificate of
+                // ANOTHER node (published at this node's address) is refused.
+                let leaf = s.get_ref().1.peer_certificates().and_then(<[_]>::first);
+                kubelet_leaf_identifies(leaf.map(AsRef::as_ref), node).map_err(|why| {
+                    bad_gateway(format_args!(
+                        "kubelet serving certificate does not identify node {node:?}: {why}"
+                    ))
+                })?;
+            }
             Ok(Conn::Tls(Box::new(s)))
         };
         tokio::time::timeout(self.dial_timeout, fut)
             .await
-            .map_err(|_elapsed| bad_gateway("dial timeout"))?
+            .map_err(|_elapsed| map_reach("dial timeout".to_owned()))?
     }
 
     /// Dials `up` and sends one request (upgrades enabled); see
@@ -299,8 +445,26 @@ impl Dialer {
         up: &Upstream,
         req: Request<ReqBody>,
     ) -> ApiResult<(Response<Incoming>, ConnGuard)> {
-        let conn = Box::pin(self.dial(up)).await?;
-        Box::pin(self.exchange(conn, req)).await
+        Box::pin(self.send_proxy(up, req, false)).await
+    }
+
+    /// Like [`Dialer::send`], mapping ordinary-proxy reachability failures
+    /// (resolve, TCP connect, dial timeout, HTTP exchange I/O) to `503
+    /// ServiceUnavailable` while preserving `502 BadGateway: error dialing
+    /// backend` for TLS verification / handshake failures.
+    pub(crate) async fn send_proxy(
+        &self,
+        up: &Upstream,
+        req: Request<ReqBody>,
+        ordinary_proxy: bool,
+    ) -> ApiResult<(Response<Incoming>, ConnGuard)> {
+        let conn = Box::pin(self.dial_with_mode(up, ordinary_proxy)).await?;
+        let sent = Box::pin(self.exchange(conn, req)).await;
+        if ordinary_proxy {
+            sent.map_err(service_unavailable_reach)
+        } else {
+            sent
+        }
     }
 
     /// Sends one request over the dialed `io` (upgrades enabled). While
@@ -734,6 +898,84 @@ mod tests {
         watch::channel(None)
     }
 
+    /// A kubelet leaf of another node is refused even with a valid chain:
+    /// `system:node:<other>` never matches, and a non-node leaf needs the
+    /// node's exact (non-wildcard) DNS name.
+    #[test]
+    fn kubelet_leaf_must_identify_the_dialed_node() {
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let leaf = |cn: &str, dns: &[&str]| {
+            let dns = dns.iter().map(|d| (*d).to_owned()).collect();
+            let spec = rk_authn::LeafCertSpec::server(cn, dns, vec!["10.0.0.1".parse().unwrap()]);
+            ca.sign_leaf(&spec, &rk_authn::SystemClock)
+                .unwrap()
+                .cert_der
+        };
+        for (cn, dns) in [
+            ("system:node:node-a", &[][..]),
+            ("system:node:node-a", &["node-b"][..]),
+            ("server", &["node-a"][..]),
+            ("server", &["NODE-A", "x"][..]),
+        ] {
+            assert_eq!(
+                kubelet_leaf_identifies(Some(leaf(cn, dns).as_slice()), "node-a"),
+                Ok(()),
+                "{cn} {dns:?}"
+            );
+        }
+        for (cn, dns) in [
+            ("system:node:node-b", &["node-a"][..]),
+            ("system:node:NODE-A", &[][..]),
+            ("server", &[][..]),
+            ("server", &["node-b"][..]),
+            ("server", &["*"][..]),
+            ("node-a", &["*.node-a"][..]),
+        ] {
+            assert!(
+                kubelet_leaf_identifies(Some(leaf(cn, dns).as_slice()), "node-a").is_err(),
+                "{cn} {dns:?}"
+            );
+        }
+        assert!(kubelet_leaf_identifies(None, "node-a").is_err());
+        assert!(kubelet_leaf_identifies(Some(&b"junk"[..]), "node-a").is_err());
+
+        // Two Subject CNs (an `O` retyped to `CN`; the signature is not
+        // checked here), both naming node-a, with node-a's DNS SAN: refused.
+        let mut spec = rk_authn::LeafCertSpec::server(
+            "system:node:node-a",
+            vec!["node-a".to_owned()],
+            vec!["10.0.0.1".parse().unwrap()],
+        );
+        spec.organizations = vec!["system:node:node-a".to_owned()];
+        let mut der = ca
+            .sign_leaf(&spec, &rk_authn::SystemClock)
+            .unwrap()
+            .cert_der;
+        assert_eq!(
+            kubelet_leaf_identifies(Some(der.as_slice()), "node-a"),
+            Ok(())
+        );
+        let subject = rk_authn::parse_certificate(&der).unwrap().subject_der;
+        let at = der
+            .windows(subject.len())
+            .position(|w| w == subject.as_slice())
+            .unwrap();
+        let o = subject
+            .windows(5)
+            .position(|w| w == [0x06, 0x03, 0x55, 0x04, 0x0a])
+            .unwrap();
+        der[at + o + 4] = 0x03;
+        assert_eq!(
+            rk_authn::parse_certificate(&der).unwrap().subject_cn_count,
+            2
+        );
+        assert!(kubelet_leaf_identifies(Some(der.as_slice()), "node-a").is_err());
+    }
+
     /// Orderly EOF of one side keeps the other direction flowing, in both
     /// orders, and the tunnel ends once both are done.
     #[tokio::test]
@@ -860,16 +1102,23 @@ mod tests {
     }
 
     fn test_dialer(upload_idle: Duration, header: Duration) -> Dialer {
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(rustls::RootCertStore::empty())
-            .with_no_client_auth();
+        let ca = rk_authn::ClusterCa::generate(
+            &rk_authn::CaBootstrapConfig::default(),
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+        let kubelet =
+            crate::node_proxy::tls::kubelet_client(crate::node_proxy::tls::KubeletClientConfig {
+                ca: vec![rustls_pki_types::CertificateDer::from(
+                    ca.cert_der().to_vec(),
+                )],
+                ..crate::node_proxy::tls::KubeletClientConfig::default()
+            })
+            .unwrap();
         Dialer {
-            kubelet: TlsConnector::from(Arc::new(tls)),
+            kubelet,
             backend: None,
+            endpoint: None,
             dial_timeout: Duration::from_secs(5),
             header_timeout: header,
             upload_idle_timeout: upload_idle,

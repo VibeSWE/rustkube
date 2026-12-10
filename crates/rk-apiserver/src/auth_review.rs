@@ -13,6 +13,8 @@
 //! * `core/v1`:
 //!   - `POST /api/v1/namespaces/{ns}/serviceaccounts/{name}/token`
 
+use std::sync::Arc;
+
 use rk_admission::AdmissionObject;
 use rk_api_authentication::{
     SelfSubjectReview, TokenRequest, TokenReview, TokenReviewStatus, UserInfo,
@@ -32,8 +34,7 @@ use rk_store_api::KvStore;
 use rk_wire::{EndpointKind, RequestInfo, Verb};
 
 use crate::auth::{
-    AuthzAttributes, AuthzBridge, BoundObjectSource, BoundObjects, bound_record, check,
-    peek_bound_claims,
+    AuthzAttributes, AuthzBridge, BoundObjects, bound_record, check, finish_with_live_bound_objects,
 };
 use crate::error::{ApiError, ApiResult, gr};
 use crate::pipeline::{ApiPipeline, TokenReviewer, WriteOpts};
@@ -118,6 +119,7 @@ where
     pub(crate) fn try_empty_crd_list(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<&rk_wire::WireError>,
         req: &RestRequest<'_>,
     ) -> ApiResult<Option<RestReply>> {
         if !(info.api_group == "apiextensions.k8s.io"
@@ -138,6 +140,12 @@ where
         {
             return Ok(None);
         }
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            info.verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -145,13 +153,19 @@ where
                 verb: info.verb.as_str(),
                 resource_request: true,
                 api_group: "apiextensions.k8s.io",
+                api_version: info.api_version,
                 resource: "customresourcedefinitions",
                 subresource: "",
                 namespace: "",
                 name: "",
                 path: info.path,
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(e));
+        }
         let rv = crate::pipeline::rv_string(self.store.current_revision());
         let body = serde_json::json!({
             "apiVersion": "apiextensions.k8s.io/v1",
@@ -176,6 +190,7 @@ where
     pub(crate) async fn try_auth_review(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<&rk_wire::WireError>,
         req: &RestRequest<'_>,
     ) -> ApiResult<Option<RestReply>> {
         let (group, namespaced) = match (info.api_group, info.api_version, info.resource) {
@@ -207,12 +222,6 @@ where
         {
             return Err(ApiError::route_not_found());
         }
-        if info.verb != Verb::Create {
-            return Err(ApiError::method_not_supported(
-                gr(group, info.resource),
-                info.verb.as_str(),
-            ));
-        }
         let ns = if namespaced { info.namespace } else { "" };
         check(
             &*self.authz,
@@ -221,13 +230,22 @@ where
                 verb: info.verb.as_str(),
                 resource_request: true,
                 api_group: group,
+                api_version: info.api_version,
                 resource: info.resource,
                 subresource: "",
                 namespace: ns,
                 name: "",
                 path: info.path,
+                field_selector: "",
+                label_selector: "",
             },
         )?;
+        if info.verb != Verb::Create {
+            return Err(ApiError::method_not_allowed());
+        }
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(e));
+        }
         let n = negotiate_for_review(req.accept, EndpointKind::Other)?;
         let pretty = n.pretty() || info.query.pretty();
         check_write_options("CreateOptions", info.query.field_manager)?;
@@ -345,20 +363,21 @@ where
         &self,
         mut review: TokenReview,
     ) -> ApiResult<TokenReview> {
-        if let Some(chain) = self.token_authenticator() {
-            let bearer = format!("Bearer {}", review.spec.token);
-            let bound = match peek_bound_claims(Some(&bearer)) {
-                Some(claims) => self.prefetch(&claims).await?,
-                None => BoundObjects::default(),
-            };
-            Ok(chain.handle_token_review(&review, &bound, &SystemClock))
-        } else if let Some(issuer) = &self.token_issuer {
-            let bearer = format!("Bearer {}", review.spec.token);
-            let bound = match peek_bound_claims(Some(&bearer)) {
-                Some(claims) => self.prefetch(&claims).await?,
-                None => BoundObjects::default(),
-            };
-            Ok(issuer.handle_token_review(&review, &bound, &SystemClock))
+        // Bound objects are read only for a signature-verified token, and a
+        // storage failure is reported as a generic unauthenticated review. A
+        // ServiceAccount-only chain reviews exactly like
+        // `ServiceAccountTokenAuthenticator::handle_token_review`.
+        let chain = self.token_authenticator().or_else(|| {
+            self.token_issuer.as_ref().map(|issuer| {
+                Arc::new(
+                    rk_authn::AuthenticatorChain::new().with_service_account(Arc::clone(issuer)),
+                )
+            })
+        });
+        if let Some(chain) = chain {
+            let step = chain.token_review_begin(&review, &SystemClock);
+            let result = finish_with_live_bound_objects(&chain, self, step).await;
+            Ok(rk_authn::token_review_response(&review, result))
         } else {
             review.status = TokenReviewStatus {
                 authenticated: false,
@@ -686,6 +705,7 @@ pub(crate) mod tests {
             });
             full.uid = &attrs.identity.uid;
             full.extra = rk_authz::sar::Extra::Identity(&attrs.identity.extra);
+            full.api_version = attrs.api_version;
             full
         }
     }
@@ -696,7 +716,11 @@ pub(crate) mod tests {
             match self.0.decide(&full) {
                 RbacDecision::Allow => Decision::Allow,
                 RbacDecision::Deny | RbacDecision::NoOpinion => {
-                    Decision::Deny(self.0.explain(&full).reason)
+                    let res = self.0.explain(&full);
+                    Decision::Deny(crate::auth::format_authz_denial_reason(
+                        &res.reason,
+                        &res.error,
+                    ))
                 }
             }
         }
@@ -1116,6 +1140,43 @@ pub(crate) mod tests {
             .with_group("system:authenticated")
     }
 
+    // F-089 forced interleaving: a SECOND publisher of the same `SnapshotStore`
+    // (the server's watch-fed RBAC syncer) that loaded its snapshot before the
+    // pipeline's RBAC write and publishes after the pipeline's post-write
+    // refresh must neither hide a grant nor restore a revoked one.
+    #[tokio::test]
+    async fn stale_second_publisher_never_regresses_pipeline_rbac_writes() {
+        let pipe = build_pipeline().await;
+        let store = Arc::clone(pipe.rbac_store.as_ref().expect("rbac store"));
+        let admin = Identity::new("admin")
+            .with_group("system:masters")
+            .with_group("system:authenticated");
+        let get = async |id: &Identity| {
+            pipe.handle(&get_json("/api/v1/namespaces/demo/configmaps", id))
+                .await
+                .into_response()
+                .expect("resp")
+                .code
+        };
+
+        // Syncer pass loaded before the grant commits...
+        let (pre_grant, pre_grant_rev) = pipe.rbac_snapshot_with_rev().await.expect("snap");
+        let sa_id = grant_cm_reader(&pipe, &admin).await;
+        // ...and publishes after the pipeline published the grant: discarded.
+        assert!(!store.store_at(Arc::new(pre_grant), pre_grant_rev.get()));
+        assert_eq!(get(&sa_id).await, 200, "grant visible on the next request");
+
+        // Same race on the security-relevant side: a revocation.
+        let (pre_revoke, pre_revoke_rev) = pipe.rbac_snapshot_with_rev().await.expect("snap");
+        let opts = WriteOpts::new(&admin, false);
+        Box::pin(pipe.delete::<RoleBinding>("demo", "reader-cm", &DeleteOptions::default(), &opts))
+            .await
+            .expect("delete rb");
+        assert!(!store.store_at(Arc::new(pre_revoke), pre_revoke_rev.get()));
+        assert_eq!(get(&sa_id).await, 403, "revoked grant never reappears");
+        assert!(store.revision() > Some(pre_revoke_rev.get()));
+    }
+
     // P1-1 regression: publishing an older RBAC snapshot revision after a newer
     // revocation is rejected/ignored and never restores revoked permissions.
     #[tokio::test]
@@ -1137,7 +1198,7 @@ pub(crate) mod tests {
 
         // Revoke by deleting RoleBinding -> newer revision published.
         let opts = WriteOpts::new(&admin, false);
-        pipe.delete::<RoleBinding>("demo", "reader-cm", &DeleteOptions::default(), &opts)
+        Box::pin(pipe.delete::<RoleBinding>("demo", "reader-cm", &DeleteOptions::default(), &opts))
             .await
             .expect("delete rb");
         let r_after = pipe
@@ -1298,9 +1359,13 @@ pub(crate) mod tests {
 
         // Inject transient store failure right before revoking the RoleBinding.
         fail_lists.store(true, core::sync::atomic::Ordering::Release);
-        let del_res = pipe
-            .delete::<RoleBinding>("demo", "reader-cm", &DeleteOptions::default(), &opts)
-            .await;
+        let del_res = Box::pin(pipe.delete::<RoleBinding>(
+            "demo",
+            "reader-cm",
+            &DeleteOptions::default(),
+            &opts,
+        ))
+        .await;
         assert!(del_res.is_err(), "post-commit refresh error must propagate");
         assert!(pipe.rbac_is_dirty(), "RBAC snapshot must be marked dirty");
 
@@ -1579,10 +1644,15 @@ pub(crate) mod tests {
         );
     }
 
-    // P1-6 regression: HTTP ingress rejects empty or repeated Impersonate-User /
-    // Impersonate-Uid headers with 400 Bad Request and NEVER proceeds as caller.
+    // Upstream `constrained_impersonation.go:123-168` (`req.Header.Get`):
+    // - Repeated `Impersonate-User` / `Impersonate-Uid` uses the FIRST value
+    //   (no 400 error on duplicates).
+    // - Empty `Impersonate-User` with no other impersonation headers is a no-op
+    //   (runs as authenticated caller), while empty `Impersonate-User` combined
+    //   with `Impersonate-Group` / `Impersonate-Uid` / `Impersonate-Extra-*`
+    //   returns 400 Bad Request and never falls back to the caller.
     #[tokio::test]
-    async fn http_ingress_rejects_empty_and_repeated_impersonate_headers() {
+    async fn http_ingress_impersonate_header_first_value_and_empty_user_rules() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
         struct FixedAdminAuthn;
@@ -1609,12 +1679,7 @@ pub(crate) mod tests {
             .expect("serve");
         let addr = handle.local_addr();
 
-        for raw_headers in [
-            "Impersonate-User: \r\n",
-            "Impersonate-User: alice\r\nImpersonate-User: \r\n",
-            "Impersonate-User: alice\r\nImpersonate-User: bob\r\n",
-            "Impersonate-User: alice\r\nImpersonate-Uid: u1\r\nImpersonate-Uid: u2\r\n",
-        ] {
+        let send = |raw_headers: &'static str| async move {
             let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
             let req = format!(
                 "POST /apis/authentication.k8s.io/v1/selfsubjectreviews HTTP/1.1\r\n\
@@ -1628,14 +1693,45 @@ pub(crate) mod tests {
             stream.write_all(req.as_bytes()).await.expect("write");
             let mut resp = Vec::new();
             stream.read_to_end(&mut resp).await.expect("read");
-            let resp_str = String::from_utf8_lossy(&resp);
+            String::from_utf8_lossy(&resp).into_owned()
+        };
+
+        // Empty Impersonate-User alone: `req.Header.Get` is "", no impersonation.
+        let r_empty = send("Impersonate-User: \r\n").await;
+        assert!(r_empty.starts_with("HTTP/1.1 201 "), "{r_empty}");
+        assert!(
+            r_empty.contains("\"username\":\"rustkube-admin\""),
+            "{r_empty}"
+        );
+
+        // Repeated Impersonate-User: first value ("alice") wins.
+        for raw_headers in [
+            "Impersonate-User: alice\r\nImpersonate-User: \r\n",
+            "Impersonate-User: alice\r\nImpersonate-User: bob\r\n",
+        ] {
+            let r = send(raw_headers).await;
+            assert!(r.starts_with("HTTP/1.1 201 "), "{raw_headers:?}: {r}");
+            assert!(r.contains("\"username\":\"alice\""), "{raw_headers:?}: {r}");
+            assert!(!r.contains("\"bob\""), "{raw_headers:?}: {r}");
+        }
+
+        // Repeated Impersonate-Uid: first value ("u1") wins.
+        let r_uid =
+            send("Impersonate-User: alice\r\nImpersonate-Uid: u1\r\nImpersonate-Uid: u2\r\n").await;
+        assert!(r_uid.starts_with("HTTP/1.1 201 "), "{r_uid}");
+        assert!(r_uid.contains("\"username\":\"alice\""), "{r_uid}");
+        assert!(r_uid.contains("\"uid\":\"u1\""), "{r_uid}");
+
+        // Empty first Impersonate-User + Impersonate-Group -> 400, never caller.
+        for raw_headers in [
+            "Impersonate-User: \r\nImpersonate-Group: devs\r\n",
+            "Impersonate-User: \r\nImpersonate-User: alice\r\nImpersonate-Group: devs\r\n",
+        ] {
+            let r = send(raw_headers).await;
+            assert!(r.starts_with("HTTP/1.1 400 "), "{raw_headers:?}: {r}");
             assert!(
-                resp_str.starts_with("HTTP/1.1 400 "),
-                "expected 400 Bad Request for headers {raw_headers:?}, got: {resp_str}"
-            );
-            assert!(
-                !resp_str.contains("rustkube-admin"),
-                "must never fall back to original caller for headers {raw_headers:?}, got: {resp_str}"
+                !r.contains("rustkube-admin"),
+                "must never fall back to caller for {raw_headers:?}: {r}"
             );
         }
         handle.shutdown().await;
@@ -1669,21 +1765,20 @@ pub(crate) mod tests {
             )
             .await
             .expect("sa");
-        let secret = pipe
-            .create::<Secret>(
-                "demo",
-                Secret {
-                    metadata: ObjectMeta {
-                        name: "bound-sec".to_owned(),
-                        namespace: "demo".to_owned(),
-                        ..ObjectMeta::default()
-                    },
-                    ..Secret::default()
+        let secret = Box::pin(pipe.create::<Secret>(
+            "demo",
+            Secret {
+                metadata: ObjectMeta {
+                    name: "bound-sec".to_owned(),
+                    namespace: "demo".to_owned(),
+                    ..ObjectMeta::default()
                 },
-                &opts,
-            )
-            .await
-            .expect("secret");
+                ..Secret::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("secret");
 
         // P2-1: Empty spec.token rejected with 422 Invalid.
         let r_empty = pipe
@@ -2613,21 +2708,20 @@ pub(crate) mod tests {
             )
             .await
             .expect("sa");
-        let secret = pipe
-            .create::<Secret>(
-                "demo",
-                Secret {
-                    metadata: ObjectMeta {
-                        name: "bound-sec".to_owned(),
-                        namespace: "demo".to_owned(),
-                        ..ObjectMeta::default()
-                    },
-                    ..Secret::default()
+        let secret = Box::pin(pipe.create::<Secret>(
+            "demo",
+            Secret {
+                metadata: ObjectMeta {
+                    name: "bound-sec".to_owned(),
+                    namespace: "demo".to_owned(),
+                    ..ObjectMeta::default()
                 },
-                &opts,
-            )
-            .await
-            .expect("secret");
+                ..Secret::default()
+            },
+            &opts,
+        ))
+        .await
+        .expect("secret");
 
         // Issue a Secret-bound token while both objects exist in `pipe`'s store.
         let tr_body = serde_json::json!({
@@ -2676,6 +2770,7 @@ pub(crate) mod tests {
         let creds = crate::auth::Credentials {
             client_cert_chain: &[],
             authorization: Some(&bearer),
+            x509_cache: None,
         };
         assert!(
             crate::auth::Authenticator::authenticate(chain_authn.as_ref(), &creds)

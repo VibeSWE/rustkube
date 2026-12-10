@@ -593,8 +593,14 @@ pub fn selector_string(sel: Option<&LabelSelector>) -> Option<String> {
         reqs.push((&e.key, requirement(&e.key, &e.operator, &e.values)));
     }
     reqs.sort_by(|a, b| a.0.cmp(b.0));
-    let parts: Vec<&str> = reqs.iter().map(|(_, s)| s.as_str()).collect();
-    Some(parts.join(","))
+    let mut out = String::new();
+    for (i, (_, r)) in reqs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(r);
+    }
+    Some(out)
 }
 
 /// `labels.Requirement.String()`.
@@ -616,7 +622,12 @@ fn requirement(key: &str, op: &str, values: &[String]) -> String {
     if parens {
         s.push('(');
     }
-    s.push_str(&sorted.join(","));
+    for (i, v) in sorted.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(v);
+    }
     if parens {
         s.push(')');
     }
@@ -635,9 +646,20 @@ pub fn format_label_selector(sel: Option<&LabelSelector>) -> String {
 
 /// `layoutContainerCells`: comma-joined names and images.
 fn container_cells(containers: &[Container]) -> (String, String) {
-    let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
-    let images: Vec<&str> = containers.iter().map(|c| c.image.as_str()).collect();
-    (names.join(","), images.join(","))
+    let seps = containers.len().saturating_sub(1);
+    let names_len = containers.iter().map(|c| c.name.len()).sum::<usize>() + seps;
+    let images_len = containers.iter().map(|c| c.image.len()).sum::<usize>() + seps;
+    let mut names = String::with_capacity(names_len);
+    let mut images = String::with_capacity(images_len);
+    for (i, c) in containers.iter().enumerate() {
+        if i > 0 {
+            names.push(',');
+            images.push(',');
+        }
+        names.push_str(&c.name);
+        images.push_str(&c.image);
+    }
+    (names, images)
 }
 
 /// Returns `s` when non-empty, otherwise `placeholder`.
@@ -1099,7 +1121,16 @@ impl Printer for Node {
         row.push_str(node_address(self, "InternalIP"));
         row.push_str(node_address(self, "ExternalIP"));
         row.push_str(&or_placeholder(&info.os_image, "<unknown>"));
-        row.push_str(&or_placeholder(&info.kernel_version, "<unknown>"));
+        // Upstream `pkg/printers/internalversion/printers.go:2060-2069`:
+        // default empty `kernelVersion` to `<unknown>`, then append
+        // ` (<architecture>)` whenever `nodeInfo.architecture` is non-empty.
+        let mut kernel = or_placeholder(&info.kernel_version, "<unknown>");
+        if !info.architecture.is_empty() {
+            kernel.push_str(" (");
+            kernel.push_str(&info.architecture);
+            kernel.push(')');
+        }
+        row.push_str(&kernel);
         row.push_str(&or_placeholder(
             &info.container_runtime_version,
             "<unknown>",
@@ -2190,7 +2221,7 @@ impl Printer for RoleBinding {
         col(
             "Role",
             "string",
-            "RoleRef can reference a Role in the current namespace or a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.",
+            "roleRef can reference a Role in the current namespace or a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.",
         ),
         AGE,
         wide("Users", "string", "Users in the roleBinding"),
@@ -2223,7 +2254,7 @@ impl Printer for ClusterRoleBinding {
         col(
             "Role",
             "string",
-            "RoleRef can only reference a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.",
+            "roleRef can only reference a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.",
         ),
         AGE,
         wide("Users", "string", "Users in the clusterRoleBinding"),
@@ -2534,5 +2565,55 @@ mod tests {
         let cells = row_cells(&t);
         assert_eq!(cells.get(3).map(String::as_str), Some("\"0\""));
         assert_eq!(cells.get(4).map(String::as_str), Some("\"RWO,RWX,RWOP\""));
+    }
+
+    #[test]
+    fn node_kernel_version_appends_architecture() {
+        let opts = TableOptions::at(1000);
+        let mk = |kernel_version: &str, architecture: &str| {
+            let mut n = Node::default();
+            n.metadata.name = "n1".into();
+            n.metadata.creation_timestamp = Time::from_unix(940, 0);
+            n.status.node_info.kernel_version = kernel_version.into();
+            n.status.node_info.architecture = architecture.into();
+            let t = table_for_object(&n, &opts).unwrap();
+            row_cells(&t).get(8).cloned()
+        };
+        assert_eq!(
+            mk("6.8.0-117-generic", "amd64").as_deref(),
+            Some("\"6.8.0-117-generic (amd64)\"")
+        );
+        assert_eq!(
+            mk("", "arm64").as_deref(),
+            Some("\"\\u003cunknown\\u003e (arm64)\"")
+        );
+        assert_eq!(
+            mk("6.8.0-117-generic", "").as_deref(),
+            Some("\"6.8.0-117-generic\"")
+        );
+    }
+
+    /// LS8: the binding `Role` column descriptions are upstream's
+    /// `rbacv1beta1.{,Cluster}RoleBinding{}.SwaggerDoc()["roleRef"]`
+    /// (`pkg/printers/internalversion/printers.go:394,405`).
+    #[test]
+    fn binding_role_column_descriptions_match_upstream() {
+        let role = |cols: &[Column]| {
+            cols.iter()
+                .find(|c| c.name == "Role")
+                .map(|c| c.description)
+        };
+        assert_eq!(
+            role(<RoleBinding as Printer>::COLUMNS),
+            Some(
+                "roleRef can reference a Role in the current namespace or a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error."
+            )
+        );
+        assert_eq!(
+            role(<ClusterRoleBinding as Printer>::COLUMNS),
+            Some(
+                "roleRef can only reference a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error."
+            )
+        );
     }
 }

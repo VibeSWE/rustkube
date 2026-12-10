@@ -23,8 +23,9 @@
 //! `restore --force` and against re-pointed symlink aliases: it pins the data dir as one
 //! fd, takes its **parent's** and its own exclusive `flock`s (a forced restore holds the
 //! parent lock across every swap), re-verifies `stat(path) == fstat(fd)` under them, and
-//! from then on never resolves a path again — `rk-wal` and `rk-checkpoints` are opened
-//! relative to the locked fd and handed to the store as descriptors, so neither startup
+//! from then on never resolves a path again — `store/`, `store/wal/` and
+//! `store/checkpoints/` are opened component-wise with `O_NOFOLLOW` relative to the locked
+//! fd and handed to the store as descriptors, so neither startup
 //! nor the running store's checkpoint thread can ever be redirected to another voter's
 //! directory (Astra 6.2 R4 P1-2). It verifies the manifest and, on **every** open, the
 //! newest checkpoint (present, within `RaftConfig::max_checkpoint_bytes`, decoding
@@ -41,6 +42,7 @@
 //! | :--- | :--- |
 //! | archive format: header CRC32C, per-record CRC32C frames, whole-file SHA-256 trailer | [`format`] |
 //! | cold / read-only checkpoint / live save, WAL geometry inference | [`save`] |
+//! | HA cold save: quorum-committed state of stopped voters, fenced by head revision | [`ha_save`] |
 //! | staged, `fsync`ed, refusal-first restore into 1..=9 voters | [`restore`] |
 //! | restored cluster identity + explicit voter set (`rk-cluster.manifest`) | [`manifest`] |
 //!
@@ -78,7 +80,7 @@
 //!    `rustkube ctl snapshot restore /backup/rk-….rksnap --data-dir /var/lib/rustkube
 //!    --name n1 --initial-cluster n1=https://10.0.0.1:2380`.
 //!    A non-empty data dir is refused unless `--force`, which (only while no store holds
-//!    its `rk-wal` lock) atomically exchanges it with the restored dir and keeps the
+//!    its `store/wal` lock) atomically exchanges it with the restored dir and keeps the
 //!    previous contents as `<data-dir>.pre-restore-<nonce>` (never deleted). A
 //!    checkpoint larger than `--max-checkpoint-bytes` (default 8 GiB, the store's own
 //!    read bound) is refused before any target is touched.
@@ -101,12 +103,27 @@
 //!    `cluster_id` makes them a different cluster (a restore that would reuse the source
 //!    cluster ID recorded in the archive is refused).
 //!
+//! ## Data-dir layouts (F-031)
+//!
+//! `ctl snapshot save` reads the layout the shipped binaries write, detected through the
+//! pinned data-dir fd (`AT_SYMLINK_NOFOLLOW`, then component-wise `O_NOFOLLOW` opens):
+//!
+//! | layout | written by | cold save | `--from-checkpoint` |
+//! | :--- | :--- | :--- | :--- |
+//! | `store/{wal,checkpoints}` | `rustkube-server-single`, `migrate import-snapshot`, `restore` | yes | yes |
+//! | `ha/{wal,checkpoints}` | `rustkube-server-single` HA voter | refused (HA) | yes (`RKHS`) |
+//! | `{rk-wal,rk-checkpoints}` | `rk-etcd-shim` (`raft`, `raft-ha`) | yes; refused for a `raft-ha` voter (hard-state sidecar present) or next to `rk-cluster.manifest` | yes (`RKCK` or `RKHS`) |
+//!
+//! A data dir holding more than one of them (`store/` + `ha/`, or either of them next to
+//! `rk-wal`/`rk-checkpoints`) is ambiguous and refused, as is a dir holding none; refusals
+//! write nothing. `restore` only ever writes the `store/` layout.
+//!
 //! ## Layout of a restored data dir
 //!
 //! ```text
-//! <data-dir>/rk-checkpoints/checkpoint-00000000000000000001.chk   RKCK v2, term 1, index 1
-//! <data-dir>/rk-cluster.manifest                                  ClusterManifest (CRC32C)
-//! <data-dir>/rk-wal/                                              empty, 0700 (the store's lock dir)
+//! <data-dir>/store/checkpoints/checkpoint-00000000000000000001.chk   RKCK v2, term 1, index 1
+//! <data-dir>/store/wal/                                              empty, 0700 (the store's lock dir)
+//! <data-dir>/rk-cluster.manifest                                     ClusterManifest (CRC32C)
 //! ```
 
 #![forbid(unsafe_code)]
@@ -125,6 +142,7 @@ pub mod error;
 pub mod format;
 pub(crate) mod fsx;
 pub(crate) mod guard;
+pub mod ha_save;
 pub mod manifest;
 pub mod restore;
 pub mod save;
@@ -135,18 +153,21 @@ pub use crate::format::{
     SnapshotRecord, SnapshotWriter, SourceIdentity, SourceKind, TOOL, VerifyReport, hex,
     verify_reader,
 };
+pub use crate::ha_save::{HaSaveOptions, record_voter_identity, save_ha_data_dirs};
 pub use crate::manifest::{
     ClusterManifest, MANIFEST_FILE, MAX_VOTERS, Voter, parse_initial_cluster, validate_voters,
 };
 pub use crate::restore::{
-    DEFAULT_CLUSTER_TOKEN, DEFAULT_MAX_CHECKPOINT_BYTES, LoadedSnapshot, RESTORE_INDEX,
-    RESTORE_TERM, RestoreOptions, RestoreReport, RestoreTarget, RestoredVoter, derive_cluster_id,
-    load_verified, restore, restore_all_voters,
+    DEFAULT_CLUSTER_TOKEN, DEFAULT_MAX_CHECKPOINT_BYTES, HaSeedOptions, HaSeedRecord, HaSeedReport,
+    HaSeedTarget, LoadedSnapshot, RESTORE_INDEX, RESTORE_TERM, RestoreOptions, RestoreReport,
+    RestoreTarget, RestoredVoter, SEED_CONSUMED_FILE, SEED_FILE, derive_cluster_id, load_verified,
+    restore, restore_all_voters, seed_ha,
 };
 pub use crate::save::{
-    CHECKPOINT_SUBDIR, CaptureMeta, DataDirOptions, SaveOptions, SaveReport, WAL_SUBDIR,
-    infer_wal_geometry, save_checkpoint_only, save_data_dir, save_live, save_mvcc_snapshot,
-    write_archive,
+    CHECKPOINT_DIR_NAME, CHECKPOINT_SUBDIR, CaptureMeta, DataDirOptions, HA_SUBDIR,
+    LEGACY_CHECKPOINT_SUBDIR, LEGACY_WAL_SUBDIR, STORE_SUBDIR, SaveOptions, SaveReport,
+    WAL_DIR_NAME, WAL_SUBDIR, infer_wal_geometry, save_checkpoint_only, save_data_dir, save_live,
+    save_mvcc_snapshot, write_archive,
 };
 /// Re-exported so CLI callers configure a cold save without depending on `rk-wal`.
 pub use rk_wal::{SyncChoice, SyncMode};
@@ -158,9 +179,9 @@ pub fn verify_file(path: &std::path::Path) -> Result<VerifyReport> {
     verify_reader(&mut inp)
 }
 
-/// Opens a data dir the way the single-voter server does: `rk-wal` in
-/// `<data_dir>/rk-wal` with `wal`'s geometry / sync mode, checkpoints in
-/// `<data_dir>/rk-checkpoints`. It does **not** read `rk-cluster.manifest`: for a
+/// Opens a data dir the way `rustkube-server-single` does: `rk-wal` in
+/// `<data_dir>/store/wal` with `wal`'s geometry / sync mode, checkpoints in
+/// `<data_dir>/store/checkpoints`. It does **not** read `rk-cluster.manifest`: for a
 /// restored data dir use [`open_restored_single_voter`].
 pub fn open_data_dir(
     data_dir: &std::path::Path,
@@ -168,6 +189,11 @@ pub fn open_data_dir(
     raft: rk_raft_store::RaftConfig,
 ) -> core::result::Result<(rk_raft_store::RaftStore, rk_raft_store::OpenReport), rk_raft_store::Error>
 {
+    let store_dir = data_dir.join(STORE_SUBDIR);
+    if std::fs::symlink_metadata(&store_dir).is_err() && fsx::create_private_dir(&store_dir).is_ok()
+    {
+        drop(fsx::sync_dir(data_dir));
+    }
     wal.dir = data_dir.join(WAL_SUBDIR);
     rk_raft_store::RaftStore::open_linux(wal, data_dir.join(CHECKPOINT_SUBDIR), raft)
 }
@@ -239,13 +265,13 @@ fn require_single_voter(m: &ClusterManifest, data_dir: &std::path::Path) -> Resu
 ///    lock, or when the path was exchanged before the locks were taken);
 /// 2. [`verify_single_voter_manifest`] through that fd (a multi-voter bootstrap
 ///    directory is refused before anything is touched);
-/// 3. makes sure `rk-wal/` exists (created through the fd);
+/// 3. makes sure `store/wal/` exists (created through the fd);
 /// 4. runs [`open_restored_pinned`]: the pre-open checkpoint check through the fd
 ///    (exact `bootstrap_checkpoint_sha256` while it is the restore checkpoint), then the
 ///    **descriptor-pinned, strict** store open, then the post-open check.
 ///
-/// From step 1 on, no path is ever resolved again: `rk-wal` and `rk-checkpoints` are
-/// opened `openat(O_NOFOLLOW)` relative to the locked data-dir fd and handed to the store
+/// From step 1 on, no path is ever resolved again: `store/`, `store/wal` and
+/// `store/checkpoints` are opened component-wise `openat(O_NOFOLLOW)` relative to the locked data-dir fd and handed to the store
 /// as fds, so re-pointing an ancestor symlink alias (voter A → voter B) during or after
 /// the open can neither race startup onto B nor make A's checkpoint thread publish into
 /// B's directory (Astra 6.2 R4 P1-2).
@@ -263,7 +289,7 @@ pub fn open_restored_single_voter(
     let m = single_voter_manifest_at(lock.fd.as_fd(), data_dir)?;
     lock.ensure_wal_dir(data_dir)?;
     let (store, report) = open_restored_pinned(&lock, data_dir, &m, wal, raft)?;
-    // The store now holds `rk-wal`'s lock, which a forced restore also needs.
+    // The store now holds `store/wal`'s lock, which a forced restore also needs.
     drop(lock);
     Ok((m, store, report))
 }
@@ -278,8 +304,9 @@ pub fn open_restored_single_voter(
 ///    cleanly, carrying the manifest's header **and exact SHA-256** while it is the
 ///    restore checkpoint, or continuing it (term, head, monotonic compaction floor) once
 ///    the store wrote a later one — fails closed before anything is touched;
-/// 2. `rk-wal/` and `rk-checkpoints/` opened `O_NOFOLLOW` **relative to the locked
-///    data-dir fd** (which is `fsync`ed so both entries are durable) and handed to
+/// 2. `store/`, then `store/wal/` and `store/checkpoints/` opened `O_NOFOLLOW`
+///    **relative to the locked data-dir fd** (`store/` and the data dir are `fsync`ed so
+///    every entry is durable) and handed to
 ///    `RaftStore` as fds (`LinuxDirectStore::open_pinned`,
 ///    `DirCheckpointStore::open_pinned`): no path is ever re-resolved (Astra 6.2 R4
 ///    P1-2);
@@ -313,13 +340,17 @@ pub(crate) fn open_restored_pinned(
         raft.max_checkpoint_bytes,
     )?;
     fsx::fault::hit("open:before-store", data_dir)?;
+    let store_path = data_dir.join(STORE_SUBDIR);
     let wal_path = data_dir.join(WAL_SUBDIR);
     let ck_path = data_dir.join(CHECKPOINT_SUBDIR);
-    let wal_fd = fsx::open_subdir_at(lock.fd.as_fd(), WAL_SUBDIR)
+    let store_fd = fsx::open_subdir_at(lock.fd.as_fd(), STORE_SUBDIR)
+        .map_err(|e| error::io_err("open store directory", &store_path, e.into()))?;
+    let wal_fd = fsx::open_subdir_at(store_fd.as_fd(), WAL_DIR_NAME)
         .map_err(|e| error::io_err("open WAL directory", &wal_path, e.into()))?;
-    let ck_fd = fsx::open_subdir_at(lock.fd.as_fd(), CHECKPOINT_SUBDIR)
+    let ck_fd = fsx::open_subdir_at(store_fd.as_fd(), CHECKPOINT_DIR_NAME)
         .map_err(|e| error::io_err("open checkpoint directory", &ck_path, e.into()))?;
-    // Both leaves exist: re-`fsync` their parent (what `create_dir_durable` does).
+    // Both leaves exist: re-`fsync` their parents (what `create_dir_durable` does).
+    fsx::sync_fd(store_fd.as_fd(), &store_path)?;
     fsx::sync_fd(lock.fd.as_fd(), data_dir)?;
     let ck_opts = rk_raft_store::DirCheckpointOptions {
         allow_volatile: wal.allow_volatile,

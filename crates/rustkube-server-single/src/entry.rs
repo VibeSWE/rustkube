@@ -1,0 +1,823 @@
+//! The `rustkube-server-single` command line ([`run`]): shared by the
+//! `rustkube-server-single` binary and the multicall `rustkube server`.
+
+use std::io::{self, Write as _};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::cli::{Command, USAGE, parse_args};
+use crate::diagnose::{self, Context, HostFacts, OutputOptions};
+#[cfg(unix)]
+use crate::managed_rt::{ManagedRuntime, READY_TIMEOUT};
+use crate::store_repair::{StoreDeleteKeyConfig, delete_key};
+use crate::{ControlPlaneServer, ErrorCode, ErrorKind, ServerConfig, ServerError};
+use rk_informer::ShutdownController;
+
+fn write_stdout(msg: &str) {
+    let mut out = io::stdout().lock();
+    let _ignored = out.write_all(msg.as_bytes());
+}
+
+/// Every server stderr line goes through [`crate::redact::redact_text`]
+/// (F-108): no credential-bearing URL from argv or a private `--config`
+/// file reaches a journal or log collector.
+fn write_stderr(msg: &str) {
+    let msg = crate::redact::redact_text(msg);
+    let mut err = io::stderr().lock();
+    let _ignored = err.write_all(msg.as_bytes());
+}
+
+/// Prints `e` as an actionable diagnosis (code, cause, fix; text or one JSON
+/// line per `opts`) under `action` and returns its stable exit code.
+fn report(
+    e: &ServerError,
+    action: &str,
+    cfg: Option<&ServerConfig>,
+    opts: OutputOptions,
+) -> ExitCode {
+    let ctx = Context {
+        action,
+        cfg,
+        facts: HostFacts::probe(),
+    };
+    let d = diagnose::diagnose(e, &ctx);
+    write_stderr(&diagnose::render(
+        core::slice::from_ref(&d),
+        action,
+        "server",
+        opts,
+    ));
+    ExitCode::from(d.exit_code)
+}
+
+/// Runs [`diagnose::preflight`] (unless `--no-preflight`), prints every
+/// finding, and returns the exit code when any finding is fatal.
+fn run_host_preflight(cfg: &ServerConfig, opts: OutputOptions) -> Result<(), ExitCode> {
+    if opts.skip_preflight {
+        return Ok(());
+    }
+    let findings = diagnose::preflight(cfg, HostFacts::probe());
+    if findings.is_empty() {
+        return Ok(());
+    }
+    write_stderr(&diagnose::render(&findings, "preflight", "server", opts));
+    match diagnose::exit_code_of(&findings) {
+        0 => Ok(()),
+        code => {
+            if !opts.json {
+                write_stderr(
+                    "rustkube-server-single: not starting; fix the problems above, or pass --no-preflight to skip these checks\n",
+                );
+            }
+            Err(ExitCode::from(code))
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_signal(mut sigterm: Option<tokio::signal::unix::Signal>) {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async {
+            if let Some(s) = sigterm.as_mut() {
+                s.recv().await;
+            } else {
+                core::future::pending::<()>().await;
+            }
+        } => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_signal() {
+    let _ignored = tokio::signal::ctrl_c().await;
+}
+
+/// `--spawn-runtime`: spawns the server-owned `rustkube-anchor` + `rustkube-rt`
+/// and waits for OUR rt to serve `rt.sock` (cancellable by SIGINT/SIGTERM).
+/// `Ok(None)` when the runtime is supervised externally.
+#[cfg(unix)]
+async fn start_managed_runtime(
+    cfg: &crate::ServerConfig,
+    shutdown_ctl: &ShutdownController,
+    opts: OutputOptions,
+) -> Result<Option<ManagedRuntime>, ExitCode> {
+    let Some(m) = cfg.managed_runtime.as_ref() else {
+        return Ok(None);
+    };
+    // F-128: adopting may wait (bounded, `managed_rt::ADOPT_WAIT`) for a
+    // recorded runtime that is respawning its rt: never on a runtime thread.
+    let (spawn_cfg, spawn_m) = (cfg.clone(), m.clone());
+    let spawned = tokio::task::spawn_blocking(move || ManagedRuntime::spawn(&spawn_cfg, &spawn_m))
+        .await
+        .unwrap_or_else(|e| {
+            Err(crate::ServerError::new(
+                crate::ErrorKind::Server,
+                format!("managed runtime start task: {e}"),
+            ))
+        });
+    let mut rt = spawned.map_err(|e| report(&e, "start managed runtime", Some(cfg), opts))?;
+    // R4 P1-1: what crash recovery of a predecessor did (its subtree and
+    // every socket-LB pin directory released).
+    if let Some(recovery) = rt.recovery() {
+        write_stdout(&format!(
+            "rustkube-server-single runtime recovery: {recovery}\n"
+        ));
+    }
+    let mut sig = shutdown_ctl.signal();
+    let ready = tokio::select! {
+        () = sig.cancelled() => Err(None),
+        r = rt.wait_ready(READY_TIMEOUT) => r.map_err(Some),
+    };
+    if let Err(e) = ready {
+        let status = release_unready_runtime(rt).await;
+        return Err(match e {
+            Some(e) => {
+                let code = match e.code() {
+                    ErrorCode::Unclassified => ErrorCode::RuntimeNotReady,
+                    c => c,
+                };
+                let e = ServerError::new(e.kind(), format!("{} (anchor: {status})", e.message()))
+                    .with_code(code);
+                report(&e, "managed runtime not ready", Some(cfg), opts)
+            }
+            None => {
+                write_stderr("startup cancelled while starting runtime\n");
+                ExitCode::FAILURE
+            }
+        });
+    }
+    write_stdout(&format!(
+        "rustkube-server-single runtime ready: rustkube-anchor pid={} rustkube-rt pid={} cgroup={}\n",
+        rt.anchor_pid(),
+        rt.rt_pid()
+            .map_or_else(|| "?".to_owned(), |p| p.to_string()),
+        rt.owned_cgroup().display(),
+    ));
+    Ok(Some(rt))
+}
+
+/// What happens to the managed runtime when this server stops.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RuntimeExit {
+    /// Detach: the runtime and every pod keep running; the next start
+    /// adopts them (the default).
+    Detach,
+    /// Stop it for good, after the kubelet tore every pod down.
+    Stop,
+}
+
+/// The policy once the runtime was ready: stop it with
+/// `--stop-runtime-on-exit`, or when its anchor died (nothing is left to
+/// adopt, and the kubelet's teardown releases what the pods held); detach
+/// otherwise — a restart or an upgrade never restarts workloads.
+fn runtime_exit(stop_on_exit: bool, runtime_failed: bool) -> RuntimeExit {
+    if stop_on_exit || runtime_failed {
+        RuntimeExit::Stop
+    } else {
+        RuntimeExit::Detach
+    }
+}
+
+/// A runtime that never became usable for this server (readiness, pinning
+/// or supervision failed): one this server spawned is stopped (it holds no
+/// pods yet); an ADOPTED one is detached from, so its pods survive a failed
+/// start.
+#[cfg(unix)]
+async fn release_unready_runtime(rt: ManagedRuntime) -> String {
+    if rt.is_adopted() {
+        let status = rt.detach();
+        write_stdout(&format!(
+            "rustkube-server-single runtime detached: rustkube-anchor {status}\n"
+        ));
+        status
+    } else {
+        stop_managed_runtime(rt).await
+    }
+}
+
+/// Lets the managed runtime go as `exit` says; prints a status line and
+/// returns whether it failed.
+#[cfg(unix)]
+async fn release_managed_runtime(rt: ManagedRuntime, exit: RuntimeExit) -> bool {
+    match exit {
+        RuntimeExit::Detach => {
+            write_stdout(&format!(
+                "rustkube-server-single runtime detached: rustkube-anchor {}\n",
+                rt.detach()
+            ));
+            false
+        }
+        RuntimeExit::Stop => stop_managed_runtime(rt).await.starts_with("FAILED"),
+    }
+}
+
+/// Stops the managed runtime; prints and returns a
+/// status line (errors included) — R4 P1-2: the retired subtree's released
+/// socket-LB pins are reported on this path too.
+#[cfg(unix)]
+async fn stop_managed_runtime(rt: ManagedRuntime) -> String {
+    match rt.shutdown().await {
+        Ok(s) => {
+            write_stdout(&format!(
+                "rustkube-server-single runtime stopped: rustkube-anchor {s}\n"
+            ));
+            s
+        }
+        Err(e) => {
+            write_stderr(&format!("error: {e}\n"));
+            format!("FAILED: {e}")
+        }
+    }
+}
+
+/// Continuous anchor supervision: if `rustkube-anchor` exits at ANY point
+/// (rest of startup or serving), flags the failure and triggers the
+/// coordinated shutdown (the server then exits non-zero).
+#[cfg(unix)]
+fn supervise_anchor(
+    rt: Option<&ManagedRuntime>,
+    shutdown_ctl: &ShutdownController,
+    failed: &Arc<AtomicBool>,
+    diag_cfg: &ServerConfig,
+    opts: OutputOptions,
+) -> Result<Option<tokio::task::JoinHandle<()>>, String> {
+    let Some(rt) = rt else {
+        return Ok(None);
+    };
+    let watch = rt.exit_watch().map_err(|e| e.to_string())?;
+    let ctl = shutdown_ctl.clone();
+    let failed = Arc::clone(failed);
+    let pid = rt.anchor_pid();
+    let diag_cfg = diag_cfg.clone();
+    Ok(Some(tokio::spawn(async move {
+        watch.exited().await;
+        failed.store(true, Ordering::SeqCst);
+        let e = ServerError::new(
+            ErrorKind::Kubelet,
+            format!("rustkube-anchor (pid {pid}) exited unexpectedly; shutting down"),
+        )
+        .with_code(ErrorCode::AnchorExited);
+        let _code = report(&e, "", Some(&diag_cfg), opts);
+        ctl.shutdown();
+    })))
+}
+
+/// Runs `server --single-node` until SIGINT/SIGTERM (or a managed-runtime
+/// failure) and returns the process exit code.
+#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions) -> ExitCode {
+    // Host checks first: report every missing prerequisite at once, before
+    // anything is spawned or any port / data dir is touched.
+    if let Err(code) = run_host_preflight(&cfg, opts) {
+        return code;
+    }
+    // Kept for diagnoses after `cfg` moves into the server.
+    let diag_cfg = cfg.as_ref().clone();
+    // `--stop-runtime-on-exit`: a stop tears every pod down and stops the
+    // managed runtime; by default the server detaches from it.
+    let stop_on_exit = cfg.tears_down_pods_on_stop();
+    // Register SIGINT/SIGTERM handlers BEFORE start() and wire them to
+    // the startup ShutdownController so early termination cancels startup
+    // cleanly, drains partial components, and closes RaftStore.
+    let shutdown_ctl = ShutdownController::new();
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let signal_ctl = shutdown_ctl.clone();
+    let signal_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        wait_for_signal(sigterm).await;
+        #[cfg(not(unix))]
+        wait_for_signal().await;
+        signal_ctl.shutdown();
+    });
+
+    // Fail closed before spawning any managed runtime or touching storage if
+    // `csi-local` still holds a live adopted publication outside enabled roots.
+    if let Err(e) = crate::csi::check_startup_csi_preflight(&cfg) {
+        signal_task.abort();
+        return report(&e, "start server", Some(&diag_cfg), opts);
+    }
+
+    // `--spawn-runtime`: bring up the server-owned anchor + rt first.
+    #[cfg(unix)]
+    let mut managed_rt = match start_managed_runtime(&cfg, &shutdown_ctl, opts).await {
+        Ok(rt) => rt,
+        Err(code) => {
+            signal_task.abort();
+            return code;
+        }
+    };
+    // rt's pod cgroups live in the owned subtree: the kubelet can stop a
+    // pod's processes through it if the runtime dies with live pods.
+    // The kubelet gets a PINNED fd of the verified subtree root (the path is
+    // for diagnostics only): offline teardown never re-resolves the path, so
+    // a tree that replaced it there is never killed.
+    #[cfg(unix)]
+    {
+        let pinned = managed_rt.as_ref().map(|rt| {
+            rt.owned_cgroup_fd()
+                .map(|fd| (rt.owned_cgroup().to_path_buf(), fd))
+        });
+        match pinned {
+            None => {}
+            Some(Ok((path, fd))) => {
+                cfg.rt_pod_cgroup_parent = Some(path);
+                cfg.rt_pod_cgroup_root = Some(rustkube_kubelet_rt::PinnedDir::new(fd));
+            }
+            Some(Err(e)) => {
+                signal_task.abort();
+                let code = report(&e, "pin managed runtime cgroup", Some(&diag_cfg), opts);
+                if let Some(rt) = managed_rt.take() {
+                    let _status = release_unready_runtime(rt).await;
+                }
+                return code;
+            }
+        }
+    }
+    // R4 P1-2: the `hybrid` socket-LB wiring the add-ons start `rk-proxy`
+    // with (owned pod cgroup + its verified fd's id + node pin directory),
+    // observable from outside the process.
+    #[cfg(target_os = "linux")]
+    if !cfg.disable_agent && cfg.enable_proxy && cfg.proxy_mode == rk_proxy::ProxyMode::Hybrid {
+        write_stdout(&format!(
+            "rustkube-server-single proxy: {}\n",
+            crate::describe_socket_lb_wiring(&cfg)
+        ));
+    }
+    let runtime_failed = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let anchor_watch = match supervise_anchor(
+        managed_rt.as_ref(),
+        &shutdown_ctl,
+        &runtime_failed,
+        &diag_cfg,
+        opts,
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            signal_task.abort();
+            write_stderr(&format!("error: supervise managed runtime: {e}\n"));
+            if let Some(rt) = managed_rt.take() {
+                let _status = release_unready_runtime(rt).await;
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let handle = match Box::pin(ControlPlaneServer::start_with_shutdown(
+        *cfg,
+        shutdown_ctl.signal(),
+    ))
+    .await
+    {
+        Ok(h) => h,
+        Err(e) => {
+            signal_task.abort();
+            #[cfg(unix)]
+            if let Some(w) = anchor_watch {
+                w.abort();
+            }
+            #[cfg(unix)]
+            if let Some(rt) = managed_rt.take() {
+                let exit = runtime_exit(stop_on_exit, runtime_failed.load(Ordering::SeqCst));
+                let _failed = release_managed_runtime(rt, exit).await;
+            }
+            if runtime_failed.load(Ordering::SeqCst) {
+                write_stderr(&format!(
+                    "error: startup aborted: managed runtime died ({e})\n"
+                ));
+            } else if e.kind() == ErrorKind::Cancelled {
+                write_stderr(&format!("startup cancelled: {e}\n"));
+            } else {
+                return report(&e, "start server", Some(&diag_cfg), opts);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = if let Some(raft_addr) = handle.raft_addr() {
+        format!(
+            "ha-control-plane listening (raft={raft_addr}; /readyz 200 once quorum+bootstrap converge)"
+        )
+    } else if handle.is_ready() {
+        "ready".to_owned()
+    } else if handle.admission_syncer_healthy().load(Ordering::Acquire) {
+        "DEGRADED (corrupt persisted RBAC; /readyz 503 until repaired offline via `rustkube-server-single store delete-key`)".to_owned()
+    } else {
+        // F-045: writes stay refused (`503`) until the undecodable entry is gone.
+        "DEGRADED (corrupt persisted admission configuration; writes and /readyz 503 until the undecodable entry is deleted via break-glass API DELETE or `rustkube-server-single store delete-key`)".to_owned()
+    };
+    write_stdout(&format!(
+        "rustkube-server-single {state} in {}ms: api={} node={} agent={} kms={} kubeconfig={}\n",
+        handle.boot_duration().as_millis(),
+        handle.server_url(),
+        handle.node_name(),
+        if handle.disable_agent() {
+            "disabled"
+        } else {
+            "enabled"
+        },
+        if handle.store().is_encrypted() {
+            "enabled"
+        } else {
+            "disabled"
+        },
+        handle.kubeconfig_path().display(),
+    ));
+    if handle.is_ready() && handle.raft_addr().is_none() {
+        write_stdout(&format!(
+            "next: export KUBECONFIG={} && kubectl get nodes\n",
+            handle.kubeconfig_path().display()
+        ));
+    }
+    let mut run_sig = shutdown_ctl.signal();
+    run_sig.cancelled().await;
+    signal_task.abort();
+    // Stop watching BEFORE the orderly stop (an anchor exit from
+    // here on is ours, not a failure).
+    #[cfg(unix)]
+    if let Some(w) = anchor_watch {
+        w.abort();
+        let _joined = w.await;
+    }
+    // A managed runtime is detached from by default (every pod keeps
+    // running; the next start adopts it). When it is stopped instead
+    // (`--stop-runtime-on-exit`, or its anchor died), the server's shutdown
+    // first tears every pod sandbox down (CNI DEL, netns, overlay) while rt
+    // and CNI are still up; Pod objects stay in the API.
+    let mut failed = runtime_failed.load(Ordering::SeqCst);
+    let exit = runtime_exit(stop_on_exit, failed);
+    #[cfg(unix)]
+    let teardown = managed_rt.is_some() && exit == RuntimeExit::Stop && !stop_on_exit;
+    #[cfg(not(unix))]
+    let teardown = false;
+    let res = if teardown {
+        handle.shutdown_tearing_down_pods().await
+    } else {
+        handle.shutdown().await
+    };
+    #[cfg(unix)]
+    if let Some(rt) = managed_rt.take() {
+        if release_managed_runtime(rt, exit).await {
+            failed = true;
+        }
+    }
+    if let Err(e) = res {
+        write_stderr(&format!("error: shutdown failed: {e}\n"));
+        return ExitCode::FAILURE;
+    }
+    if failed {
+        write_stderr("rustkube-server-single stopped after a managed runtime failure\n");
+        return ExitCode::FAILURE;
+    }
+    write_stdout("rustkube-server-single stopped\n");
+    ExitCode::SUCCESS
+}
+
+/// `server --ha-voter`: serve one durable `rk-raft-store-ha` voter until
+/// `SIGTERM` / `SIGINT`, then stop the client API and the replica cleanly.
+async fn run_ha_voter(cfg: Box<crate::HaVoterConfig>) -> ExitCode {
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let voters = cfg.voters();
+    let voter = match crate::HaVoter::start(*cfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            write_stderr(&format!("error: start HA voter: {e}\n"));
+            return ExitCode::FAILURE;
+        }
+    };
+    write_stdout(&format!(
+        "rustkube-server-single ha-voter ready: node={} raft={} client={} cluster_id={:#x} voters={voters:?}\n",
+        voter.store().id(),
+        voter.raft_addr(),
+        voter.client_addr(),
+        voter.cluster_id(),
+    ));
+    #[cfg(unix)]
+    wait_for_signal(sigterm).await;
+    #[cfg(not(unix))]
+    wait_for_signal().await;
+    voter.shutdown().await;
+    write_stdout("rustkube-server-single ha-voter stopped\n");
+    ExitCode::SUCCESS
+}
+
+/// `server ... --reseal-encryption-marker`: re-seal the durable cluster KMS
+/// canary under the current KMS write key, then exit WITHOUT serving
+/// (`crate::reseal`).
+async fn run_reseal(cfg: &crate::ServerConfig) -> ExitCode {
+    use crate::reseal::{ResealOutcome, reseal_encryption_marker_offline};
+
+    let ctl = ShutdownController::new();
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let signal_ctl = ctl.clone();
+    let signal_task = tokio::spawn(async move {
+        #[cfg(unix)]
+        wait_for_signal(sigterm).await;
+        #[cfg(not(unix))]
+        wait_for_signal().await;
+        signal_ctl.shutdown();
+    });
+    let res = Box::pin(reseal_encryption_marker_offline(cfg, ctl.signal())).await;
+    signal_task.abort();
+    match res {
+        Ok(ResealOutcome::Resealed) => {
+            write_stdout(
+                "rustkube-server-single reseal-encryption-marker: RESEALED the cluster KMS canary under the current KMS write key; restart every voter normally with this KMS configuration\n",
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(ResealOutcome::Verified) => {
+            write_stdout(
+                "rustkube-server-single reseal-encryption-marker: VERIFIED the cluster KMS canary is sealed under the current KMS write key (nothing left to re-seal); restart every voter normally with this KMS configuration\n",
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            write_stderr(&format!("error: reseal-encryption-marker: {e}\n"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs offline `store delete-key` and prints the machine-readable outcome.
+fn run_store_delete_key(cfg: &StoreDeleteKeyConfig) -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            write_stderr(&format!("error: build tokio runtime: {e}\n"));
+            return ExitCode::FAILURE;
+        }
+    };
+    match rt.block_on(delete_key(cfg)) {
+        Ok(outcome) => {
+            if let Some(rev) = outcome.delete_revision {
+                write_stdout(&format!(
+                    "deleted: key={} value_bytes={} prev_mod_revision={} revision={rev}\n",
+                    outcome.key, outcome.value_bytes, outcome.prev_mod_revision
+                ));
+            } else if outcome.geometry_unverified {
+                write_stderr(
+                    "warning: WAL geometry sidecar missing; geometry is unverified (read-only dry-run)\n",
+                );
+                write_stdout(&format!(
+                    "dry-run: key={} value_bytes={} mod_revision={} geometry=unverified\n",
+                    outcome.key, outcome.value_bytes, outcome.prev_mod_revision
+                ));
+            } else {
+                write_stdout(&format!(
+                    "dry-run: key={} value_bytes={} mod_revision={}\n",
+                    outcome.key, outcome.value_bytes, outcome.prev_mod_revision
+                ));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            write_stderr(&format!("error: store delete-key: {e}\n"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Raises the soft `RLIMIT_NOFILE` to the hard limit before a long-running
+/// command opens its listeners (see [`crate::rlimit`]).
+fn raise_nofile_limit() {
+    #[cfg(unix)]
+    match crate::rlimit::raise_nofile_limit() {
+        Some(r) => crate::log::info("process", "rlimit-nofile", r.detail()),
+        None => crate::log::warn(
+            "process",
+            "rlimit-nofile",
+            "setrlimit failed; keeping the inherited soft limit",
+        ),
+    }
+}
+
+fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(16)
+        .thread_stack_size(WORKER_THREAD_STACK_SIZE)
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            write_stderr(&format!("error: build tokio runtime: {e}\n"));
+            ExitCode::FAILURE
+        })
+}
+
+/// Tokio worker thread stack size (8 MiB): provides ample headroom for deep
+/// unoptimised debug async chains (kubelet status writes over loopback and
+/// HTTP/1.1 workload writes) as well as release admission/webhook stacks.
+const WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+/// Parses `args` (config file applied) into the command and its output
+/// options; a parse failure is reported here and becomes exit 2.
+fn parse_with_options(args: &[String]) -> Result<(Command, OutputOptions), ExitCode> {
+    let env_format = std::env::var("RUSTKUBE_ERROR_FORMAT").ok();
+    // `error-format` / `no-preflight` may also come from the config file
+    // (best effort here: a bad file is reported by `parse_args`).
+    let with_config = (args.first().map(String::as_str) == Some("server"))
+        .then(|| {
+            let env_config = std::env::var("RUSTKUBE_CONFIG").ok();
+            crate::config_file::with_config_args(
+                args.get(1..).unwrap_or_default().to_vec(),
+                env_config.as_deref(),
+                std::path::Path::new(crate::config_file::DEFAULT_CONFIG_PATH),
+            )
+            .ok()
+        })
+        .flatten();
+    let opts = OutputOptions::scan(
+        with_config.as_deref().unwrap_or(args),
+        env_format.as_deref(),
+    );
+    match parse_args(args) {
+        Ok(c) => Ok((c, opts)),
+        Err(e) => {
+            // Every parse failure is a usage error (exit 2), whatever its kind.
+            let ctx = Context {
+                action: "",
+                cfg: None,
+                facts: HostFacts::probe(),
+            };
+            let mut d = diagnose::diagnose(&e, &ctx);
+            d.exit_code = diagnose::EXIT_USAGE;
+            write_stderr(&diagnose::render(
+                core::slice::from_ref(&d),
+                "",
+                "server",
+                opts,
+            ));
+            if !opts.json {
+                write_stderr("\nrun `rustkube server --help` for every mode and flag\n");
+            }
+            Err(ExitCode::from(diagnose::EXIT_USAGE))
+        }
+    }
+}
+
+/// Runs the server command line `args` (without the program name) to
+/// completion and returns the process exit code.
+pub fn run(args: &[String]) -> ExitCode {
+    let (cmd, opts) = match parse_with_options(args) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    match cmd {
+        Command::Help => {
+            write_stdout(crate::cli::QUICKSTART);
+            write_stdout(USAGE);
+            #[cfg(feature = "cri")]
+            write_stdout(crate::cli::CRI_USAGE);
+            ExitCode::SUCCESS
+        }
+        Command::Version => {
+            write_stdout(&format!(
+                "rustkube-server-single {} (kubernetes {})\n",
+                env!("CARGO_PKG_VERSION"),
+                rk_apiserver::KUBE_VERSION
+            ));
+            ExitCode::SUCCESS
+        }
+        Command::StoreDeleteKey(cfg) => run_store_delete_key(&cfg),
+        Command::RunSingleNode(cfg) => {
+            raise_nofile_limit();
+            let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+            match build_runtime(workers) {
+                Ok(rt) => rt.block_on(run_single_node(cfg, opts)),
+                Err(code) => code,
+            }
+        }
+        Command::ResealEncryptionMarker(cfg) => match build_runtime(2) {
+            Ok(rt) => rt.block_on(run_reseal(&cfg)),
+            Err(code) => code,
+        },
+        Command::RunHaVoter(cfg) => {
+            raise_nofile_limit();
+            match build_runtime(2) {
+                Ok(rt) => rt.block_on(run_ha_voter(cfg)),
+                Err(code) => code,
+            }
+        }
+        Command::HaPki {
+            out,
+            voters,
+            dns_suffix,
+            extra_sans,
+        } => match crate::ha_voter::write_ha_pki_with_sans(&out, &voters, &dns_suffix, &extra_sans)
+        {
+            Ok(()) => {
+                write_stdout(&format!(
+                    "rustkube-server-single ha-pki: wrote cluster PKI, ca.der and {} peer identities to {}\n",
+                    voters.len(),
+                    out.display()
+                ));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                write_stderr(&format!("error: ha-pki: {e}\n"));
+                ExitCode::FAILURE
+            }
+        },
+        Command::Preflight(cfg) => run_preflight(&cfg),
+        Command::CsiClearStalePublication {
+            data_dir,
+            volume_id,
+            target,
+            confirm_consumers_stopped,
+        } => match crate::csi::clear_stale_csi_publication(
+            &data_dir,
+            &volume_id,
+            &target,
+            confirm_consumers_stopped,
+        ) {
+            Ok((removed, remaining)) => {
+                let kind = match removed.kind {
+                    rk_csi_local::PublicationKind::Stage => "stage",
+                    rk_csi_local::PublicationKind::Publish => "publish",
+                };
+                write_stdout(&format!(
+                    "rustkube-server-single csi-clear-stale-publication: cleared stale {kind} \
+                     record for volume={} source={} target={} (remaining_publications={remaining}; \
+                     source data untouched)\n",
+                    removed.volume_id,
+                    removed.source.display(),
+                    removed.target.display(),
+                ));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                write_stderr(&format!("error: csi-clear-stale-publication: {e}\n"));
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+/// Read-only offline upgrade preflight (`rustkube-server-single preflight`):
+/// reuses the startup CSI adoption fence, prints every outstanding adopted
+/// publication (with drain and offline stale-clear instructions), and exits
+/// non-zero while any remain.
+fn run_preflight(cfg: &crate::ServerConfig) -> ExitCode {
+    match crate::csi::run_csi_preflight(cfg) {
+        Ok(active) if active.is_empty() => {
+            write_stdout(
+                "rustkube-server-single preflight: OK (no outstanding adopted local-path publications outside enabled roots)\n",
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(active) => {
+            write_stdout(&format!(
+                "rustkube-server-single preflight: BLOCKED ({} adopted volume(s) with outstanding writable publications)\n",
+                active.len()
+            ));
+            for entry in &active {
+                for (kind, target) in &entry.targets {
+                    let kind_str = match kind {
+                        rk_csi_local::PublicationKind::Stage => "stage",
+                        rk_csi_local::PublicationKind::Publish => "publish",
+                    };
+                    write_stdout(&format!(
+                        "  volume={} state={} kind={} source={} disabled_root={} target={}\n",
+                        entry.volume_id,
+                        entry.record_state.as_str(),
+                        kind_str,
+                        entry.source_path.display(),
+                        entry.local_path_root.display(),
+                        target.display(),
+                    ));
+                }
+            }
+            let refusal =
+                rk_csi_local::format_adopted_publications_refusal(&active, Some(&cfg.data_dir));
+            write_stderr(&format!("error: preflight: {refusal}\n"));
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            write_stderr(&format!("error: preflight: {e}\n"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Item 1: only `--stop-runtime-on-exit` or a dead runtime stops the
+    /// managed runtime; every other exit detaches (pods keep running).
+    #[test]
+    fn runtime_exit_detaches_unless_asked_or_failed() {
+        assert_eq!(runtime_exit(false, false), RuntimeExit::Detach);
+        assert_eq!(runtime_exit(true, false), RuntimeExit::Stop);
+        assert_eq!(runtime_exit(false, true), RuntimeExit::Stop);
+        assert_eq!(runtime_exit(true, true), RuntimeExit::Stop);
+    }
+}

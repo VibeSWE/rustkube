@@ -1,0 +1,27 @@
+# Reserved IDs of RustKube's numbered, durable migration sequences.
+# APPEND ONLY. Checked by `cargo xtask migration-ledger` (part of `ci-fast`)
+# and by `rbac_migration::tests::migrations_follow_the_reserved_ledger`.
+# The contract lives in the docs of `crates/xtask/src/migration_ledger.rs`.
+#
+# To add a migration: append `<next id> = "v<next id>-<slug>"` to its table
+# in a one-line reservation commit and land it FIRST; then the code row uses
+# exactly that marker. Never edit, reorder or reuse an entry; an abandoned
+# reservation becomes `<id> = "withdrawn"` (its id is never reused).
+
+# `crates/rustkube-server-single/src/rbac_migration.rs` `MIGRATIONS`
+# (store key `/registry/rustkube.internal/single-node-rbac-migration`).
+[rbac]
+3 = "v3-controller-manager"
+4 = "v4-controller-manager"
+5 = "v5-controller-manager"
+6 = "v6-controller-identities"
+7 = "v7-storage-protection"
+8 = "v8-workload-controllers"
+9 = "v9-volume-controllers"
+10 = "v10-device-taint-eviction"
+11 = "v11-controllers-rest"
+12 = "v12-csr-autoapprove"
+13 = "v13-storage-version-migrator"
+14 = "v14-controller-service-accounts"
+15 = "v15-ephemeral-volume-controller"
+16 = "v16-clusterrole-aggregation-controller"

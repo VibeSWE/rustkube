@@ -1414,3 +1414,196 @@ async fn r17_p1_opaque_live_update_supersedes_numeric_seed_keeps_blocker() {
 
     rig.stop().await;
 }
+
+/// LEAK-2 repro: upstream's garbage collector ignores Events in both `""` and
+/// `"events.k8s.io"` (`pkg/controller/garbagecollector/graph_builder.go:255,411-421`),
+/// so GC must neither monitor/graph Events nor garbage-collect an Event whose
+/// `ownerReferences` point to a deleted owner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leak2_gc_ignores_events_in_core_and_events_k8s_io() {
+    let ns = "leak2-gc";
+    let server = FakeServer::new();
+    server.serve_generic("events.k8s.io", "events", true);
+    super::make_ns(&server, ns).await;
+
+    let owner = server.create_obj(cm_with_owner(ns, "owner", &[])).await;
+    let dep_cm = server
+        .create_obj(cm_with_owner(
+            ns,
+            "dep-cm",
+            &[("owner", &owner.metadata.uid, false)],
+        ))
+        .await;
+
+    let mut core_ev = rk_api_core::Event {
+        metadata: super::meta(ns, "ev-core"),
+        ..rk_api_core::Event::default()
+    };
+    core_ev.metadata.owner_references = vec![owner_ref(
+        "v1",
+        "ConfigMap",
+        "owner",
+        &owner.metadata.uid,
+        false,
+    )];
+    let core_ev = server.create_obj(core_ev).await;
+
+    let mut k8s_ev = generic("events.k8s.io/v1", "Event", ns, "ev-k8s");
+    k8s_ev.0.metadata.owner_references = vec![owner_ref(
+        "v1",
+        "ConfigMap",
+        "owner",
+        &owner.metadata.uid,
+        false,
+    )];
+    let k8s_ev = server
+        .create_generic("events.k8s.io", "v1", "events", k8s_ev)
+        .await;
+
+    // Wire authoritative discovery returning the same resource inventory as the
+    // shipped server (including both `v1/events` and `events.k8s.io/v1/events`).
+    let registry = ResourceRegistry::builtin();
+    registry.set_discovery_source(Arc::new(|| {
+        Box::pin(async { Ok(ResourceRegistry::builtin().all()) })
+    }));
+    let mut cfg = gc_config();
+    cfg.registry = registry;
+    let h = start(&server, cfg).await;
+    let state = gc(&h);
+
+    eventually(
+        &server,
+        ns,
+        "GC synced and graphed non-Event objects",
+        || {
+            state.monitors_synced()
+                && in_graph(&state, &owner.metadata.uid)
+                && in_graph(&state, &dep_cm.metadata.uid)
+        },
+    )
+    .await;
+
+    assert!(
+        !in_graph(&state, &core_ev.metadata.uid),
+        "GC must not monitor or graph core v1/events (uid={})",
+        core_ev.metadata.uid
+    );
+    assert!(
+        !in_graph(&state, &k8s_ev.uid),
+        "GC must not monitor or graph events.k8s.io/v1/events (uid={})",
+        k8s_ev.uid
+    );
+    eventually(
+        &server,
+        ns,
+        "non-ignored metadata monitor (batch/v1/jobs) opened a watch",
+        || server.watcher_count("batch", "jobs") >= 1,
+    )
+    .await;
+    assert_eq!(
+        server.watcher_count("", "events"),
+        0,
+        "GC must not open a watch on core v1/events"
+    );
+    assert_eq!(
+        server.watcher_count("events.k8s.io", "events"),
+        0,
+        "GC must not open a watch on events.k8s.io/v1/events"
+    );
+
+    // Delete the owner: control ConfigMap dependent IS garbage-collected, while
+    // Events in both groups are NOT garbage-collected (matching upstream).
+    server
+        .delete_obj::<ConfigMap>(ns, "owner", Some("Background"))
+        .await
+        .unwrap();
+    eventually(
+        &server,
+        ns,
+        "control ConfigMap dependent garbage-collected",
+        || server.get::<ConfigMap>(ns, "dep-cm").is_none(),
+    )
+    .await;
+    consistently(
+        "Events with ownerReferences to deleted owner are NOT garbage-collected",
+        Duration::from_millis(400),
+        || {
+            server.get::<rk_api_core::Event>(ns, "ev-core").is_some()
+                && server
+                    .get_meta("events.k8s.io", "events", ns, "ev-k8s")
+                    .is_some()
+                && !in_graph(&state, &core_ev.metadata.uid)
+                && !in_graph(&state, &k8s_ev.uid)
+        },
+    )
+    .await;
+
+    stop(h).await;
+}
+
+/// LEAK-2 companion test: while GC ignores Events, Namespace deletion is NOT
+/// affected and still deletes Events in both `""` and `"events.k8s.io"`
+/// (upstream `pkg/controller/namespace/deletion/namespaced_resources_deleter.go:510-588`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leak2_namespace_deletion_still_removes_events() {
+    use rk_api_core::Namespace;
+    use rk_controller_manager::ControllerName;
+
+    let ns = "leak2-ns-del";
+    let server = FakeServer::new();
+    server.serve_generic("events.k8s.io", "events", true);
+    super::make_ns(&server, ns).await;
+
+    let core_ev = server
+        .create_obj(rk_api_core::Event {
+            metadata: super::meta(ns, "ev-core"),
+            ..rk_api_core::Event::default()
+        })
+        .await;
+    let k8s_ev = server
+        .create_generic(
+            "events.k8s.io",
+            "v1",
+            "events",
+            generic("events.k8s.io/v1", "Event", ns, "ev-k8s"),
+        )
+        .await;
+
+    let registry = ResourceRegistry::builtin();
+    registry.set_discovery_source(Arc::new(|| {
+        Box::pin(async { Ok(ResourceRegistry::builtin().all()) })
+    }));
+    let mut cfg =
+        super::base_config(&[ControllerName::Namespace, ControllerName::GarbageCollector]);
+    cfg.registry = registry;
+    let h = start(&server, cfg).await;
+    let state = gc(&h);
+
+    eventually(&server, ns, "GC monitors synced", || {
+        state.monitors_synced()
+    })
+    .await;
+    assert!(!in_graph(&state, &core_ev.metadata.uid));
+    assert!(!in_graph(&state, &k8s_ev.uid));
+
+    server.delete_obj::<Namespace>("", ns, None).await.unwrap();
+    eventually(
+        &server,
+        ns,
+        "namespace finalized and Events removed",
+        || server.get::<Namespace>("", ns).is_none(),
+    )
+    .await;
+    assert!(
+        server.get::<rk_api_core::Event>(ns, "ev-core").is_none(),
+        "namespace deletion must still delete core v1/events"
+    );
+    assert!(
+        server
+            .get_meta("events.k8s.io", "events", ns, "ev-k8s")
+            .is_none(),
+        "namespace deletion must still delete events.k8s.io/v1/events"
+    );
+
+    stop(h).await;
+}

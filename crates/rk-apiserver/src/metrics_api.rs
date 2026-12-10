@@ -214,9 +214,11 @@ where
 
     /// One `metrics.k8s.io/v1beta1` resource request (cold: boxed by the
     /// caller).
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn metrics_resource(
         &self,
         info: &RequestInfo<'_>,
+        query_err: Option<rk_wire::WireError>,
         req: &RestRequest<'_>,
     ) -> ApiResult<RestReply> {
         let Some(api) = self.metrics_api.clone() else {
@@ -230,12 +232,16 @@ where
         if !info.subresource.is_empty() || (!namespaced && !info.namespace.is_empty()) {
             return Err(ApiError::route_not_found());
         }
-        let raw_query = req.target.split_once('?').map_or("", |(_, q)| q);
-        let verb = if info.verb == Verb::Get && crate::rest::query_routes_watch(raw_query) {
-            Verb::Watch
-        } else {
-            info.verb
-        };
+        // Upstream `requestinfo.go:222-271`: named `GET` keeps verb `"get"`
+        // even with `?watch=true`, and collection `list` / `watch` forwards
+        // `fieldSelector` / `labelSelector` to the authorizer.
+        let verb = info.verb;
+        let no_frag = req.target.split_once('#').map_or(req.target, |(t, _)| t);
+        let (field_selector, label_selector) = crate::auth::extract_request_selectors(
+            info.path,
+            verb.as_str(),
+            no_frag.split_once('?').map(|(_, q)| q),
+        );
         check(
             &*self.authz,
             &AuthzAttributes {
@@ -243,13 +249,28 @@ where
                 verb: verb.as_str(),
                 resource_request: true,
                 api_group: GROUP,
+                api_version: info.api_version,
                 resource: info.resource,
                 subresource: "",
                 namespace: if namespaced { info.namespace } else { "" },
                 name: &info.name,
                 path: info.path,
+                field_selector: &field_selector,
+                label_selector: &label_selector,
             },
         )?;
+        if verb == Verb::Get {
+            if let Some(err) = ApiError::invalid_name_param(&info.name) {
+                return Err(err);
+            }
+        }
+        if namespaced && matches!(info.namespace, "." | "..") {
+            let key = format!(
+                "/registry/{GROUP}/{}/{}/{}",
+                info.resource, info.namespace, info.name
+            );
+            ApiError::validate_storage_key(&key)?;
+        }
         let endpoint = match verb {
             Verb::Get => EndpointKind::Get,
             Verb::List => EndpointKind::List,
@@ -260,6 +281,9 @@ where
                 ));
             }
         };
+        if let Some(e) = query_err {
+            return Err(ApiError::wire(&e));
+        }
         let n = rk_wire::negotiate_output(
             req.accept,
             &NegotiationContext {
@@ -355,12 +379,13 @@ where
             .next()
             .ok_or_else(|| ApiError::not_found(gr(GROUP, "nodemetrics"), &r.info.name))?;
         let m = wire::node_metrics(&item, r.now);
-        Ok(single(
+        single(
             r.shape,
+            "NodeMetrics",
             &m.metadata,
             |pretty| wire::to_json(&m, pretty),
             |sh| wire::node_table(core::slice::from_ref(&m), sh.include, sh.meta_api_version),
-        ))
+        )
     }
 
     async fn node_metrics_list(&self, r: &Req<'_, '_>) -> ApiResult<RestReply> {
@@ -373,7 +398,12 @@ where
                 &wire::node_table(&list.items, r.shape.include, r.shape.meta_api_version),
                 r.shape.pretty,
             ),
-            Target::PartialObjectMetadataList | Target::PartialObjectMetadata => render_value(
+            Target::PartialObjectMetadata => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadata, but the requested object is a list (*metrics.NodeMetricsList)",
+                ));
+            }
+            Target::PartialObjectMetadataList => render_value(
                 &wire::partial_object_metadata_list(
                     list.items.iter().map(|i| &i.metadata),
                     r.shape.meta_api_version,
@@ -411,12 +441,13 @@ where
         })?;
         let totals = item.item.totals();
         let m = wire::pod_metrics(&item, r.now);
-        Ok(single(
+        single(
             r.shape,
+            "PodMetrics",
             &m.metadata,
             |pretty| wire::to_json(&m, pretty),
             |sh| wire::pod_table(&[(m.clone(), totals)], sh.include, sh.meta_api_version),
-        ))
+        )
     }
 
     async fn pod_metrics_list(&self, r: &Req<'_, '_>) -> ApiResult<RestReply> {
@@ -438,7 +469,12 @@ where
                     r.shape.pretty,
                 )
             }
-            Target::PartialObjectMetadataList | Target::PartialObjectMetadata => {
+            Target::PartialObjectMetadata => {
+                return Err(ApiError::not_acceptable(
+                    "you requested PartialObjectMetadata, but the requested object is a list (*metrics.PodMetricsList)",
+                ));
+            }
+            Target::PartialObjectMetadataList => {
                 let list = wire::pod_metrics_list(&items, r.now);
                 render_value(
                     &wire::partial_object_metadata_list(
@@ -459,18 +495,24 @@ where
 /// A single-object reply in the negotiated shape.
 fn single(
     shape: &Shape,
+    kind: &str,
     meta: &wire::ObjectMeta,
     object: impl FnOnce(bool) -> Vec<u8>,
     table: impl FnOnce(&Shape) -> Value,
-) -> RestReply {
-    match shape.target {
+) -> ApiResult<RestReply> {
+    Ok(match shape.target {
         Target::Table => render_value(&table(shape), shape.pretty),
-        Target::PartialObjectMetadata | Target::PartialObjectMetadataList => render_value(
+        Target::PartialObjectMetadata => render_value(
             &wire::partial_object_metadata(meta, shape.meta_api_version),
             shape.pretty,
         ),
+        Target::PartialObjectMetadataList => {
+            return Err(ApiError::not_acceptable(format!(
+                "you requested PartialObjectMetadataList, but the requested object is not a list (*metrics.{kind})"
+            )));
+        }
         Target::Object => json_reply(object(shape.pretty)),
-    }
+    })
 }
 
 /// metrics-server's lister `NotFound` (`node "x" not found`); other errors

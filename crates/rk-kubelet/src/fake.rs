@@ -23,20 +23,23 @@ use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use rk_api_authentication::TokenRequest;
+use rk_api_certificates::{ClusterTrustBundle, PodCertificateRequest};
 use rk_api_coordination::Lease;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::{GroupResource, ListMeta, Status};
 use rk_api_node::RuntimeClass;
+use rk_api_storage::{CSIDriver, VolumeAttachment};
 use rk_client_api::{
     ClientError, ClientWatchEvent, CollectionRef, ContentFormat, CreateOptions,
     DeleteCollectionOptions, DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody,
     GetOptions, ListOptions, ListResult, MappedWatchStream, NamespaceScope, ObjectRef, PatchBody,
-    PatchOptions, RawObject, RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions,
-    WatchOptions, WatchStream, watch_typed_mapped,
+    PatchOptions, PatchType, RawObject, RequestContext, ResourceObject, RkClient, Subresource,
+    UpdateOptions, WatchOptions, WatchStream, watch_typed_mapped,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -49,10 +52,10 @@ use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
     ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, ImageAccess,
     ImageRef, ImageService, LeakedRootfsInventory, NetworkAttachment, PodIps, PodNetwork,
-    PodRuntime, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo, TeardownHold, fnv1a64,
-    parse_attempt,
+    PodRuntime, RegistryAuth, RuntimeEvent, RuntimeEventKind, SandboxConfig, SandboxInfo,
+    SandboxNetworkMode, TeardownHold, VolumeHandle, fnv1a64, parse_attempt,
 };
-use crate::volumes::{PodVolumes, VolumeManager, VolumePlan};
+use crate::volumes::{PodVolumes, VolumeKind, VolumeManager, VolumePlan};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -81,6 +84,8 @@ pub enum FakeVerb {
     Watch,
     /// `POST …/<subresource>` (e.g. `serviceaccounts/token`).
     CreateSubresource,
+    /// `PATCH` (events only: see [`FakeApiServer`]'s `patch`).
+    Patch,
 }
 
 /// One recorded API call.
@@ -146,8 +151,36 @@ impl FakeKind for v1::Node {
 impl FakeKind for v1::Event {}
 impl FakeKind for v1::ConfigMap {}
 impl FakeKind for v1::Secret {}
+impl FakeKind for v1::Service {}
+impl FakeKind for v1::PersistentVolumeClaim {
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+}
+impl FakeKind for v1::PersistentVolume {
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+}
 impl FakeKind for Lease {}
+impl FakeKind for v1::ServiceAccount {}
+impl FakeKind for ClusterTrustBundle {}
 impl FakeKind for RuntimeClass {}
+impl FakeKind for CSIDriver {}
+impl FakeKind for VolumeAttachment {
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+}
+impl FakeKind for PodCertificateRequest {
+    fn copy_status_from(&mut self, other: &Self) -> bool {
+        self.status = other.status.clone();
+        true
+    }
+}
 
 type Key = (String, String, String);
 
@@ -396,6 +429,26 @@ fn load<T: FakeKind>(st: &ApiState, key: &Key) -> Result<(T, u64), ClientError> 
     Ok((decode_message(&s.body)?, s.rv))
 }
 
+fn op_patch_event(
+    st: &mut ApiState,
+    target: &ObjectRef,
+    patch: &PatchBody,
+) -> Result<RawObject, ClientError> {
+    let p: v1::Event = decode_message(&EncodedBody::json(patch.bytes.clone()))?;
+    let key = key_of::<v1::Event>(target);
+    let (mut cur, _rv) = load::<v1::Event>(st, &key)?;
+    if p.count != 0 {
+        cur.count = p.count;
+    }
+    if !p.last_timestamp.is_zero() {
+        cur.last_timestamp = p.last_timestamp;
+    }
+    if !p.message.is_empty() {
+        cur.message = p.message;
+    }
+    store_obj(st, key, cur, LogKind::Modified)
+}
+
 fn op_update<T: FakeKind>(
     st: &mut ApiState,
     target: &ObjectRef,
@@ -488,6 +541,14 @@ fn op_delete<T: FakeKind>(
             m.deletion_grace_period_seconds = Some(g);
             store_obj(st, key, current, LogKind::Modified).map(DeleteResult::Object)
         }
+        None if !current.meta().finalizers.is_empty() => {
+            let m = current.meta_mut();
+            if m.deletion_timestamp.is_none() {
+                m.deletion_timestamp = Some(to_time(now));
+            }
+            m.deletion_grace_period_seconds = Some(0);
+            store_obj(st, key, current, LogKind::Modified).map(DeleteResult::Object)
+        }
         None => store_obj(st, key, current, LogKind::Deleted).map(DeleteResult::Object),
     }
 }
@@ -525,7 +586,16 @@ macro_rules! dispatch {
             "events" => $f::<v1::Event>($($arg),*),
             "configmaps" => $f::<v1::ConfigMap>($($arg),*),
             "secrets" => $f::<v1::Secret>($($arg),*),
+            "services" => $f::<v1::Service>($($arg),*),
+            "persistentvolumeclaims" => $f::<v1::PersistentVolumeClaim>($($arg),*),
+            "persistentvolumes" => $f::<v1::PersistentVolume>($($arg),*),
             "leases" => $f::<Lease>($($arg),*),
+            "serviceaccounts" => $f::<v1::ServiceAccount>($($arg),*),
+            "clustertrustbundles" => $f::<ClusterTrustBundle>($($arg),*),
+            "podcertificaterequests" => $f::<PodCertificateRequest>($($arg),*),
+            "runtimeclasses" => $f::<RuntimeClass>($($arg),*),
+            "csidrivers" => $f::<CSIDriver>($($arg),*),
+            "volumeattachments" => $f::<VolumeAttachment>($($arg),*),
             other => Err(unsupported(other, "access")),
         }
     };
@@ -724,6 +794,28 @@ impl FakeApiServer {
         decode_message(&raw.body)
     }
 
+    /// Replaces an object's `/status` subresource, ignoring `resourceVersion`
+    /// (out-of-band status writer for tests).
+    ///
+    /// # Errors
+    /// `NotFound` / `Unsupported` / codec failures.
+    pub fn force_update_status<T: FakeKind>(&self, obj: &T) -> Result<T, ClientError> {
+        let mut o = obj.clone();
+        o.meta_mut().resource_version.clear();
+        let target = ObjectRef::new(
+            Typed::<T>::gvr(),
+            if T::NAMESPACED {
+                NamespaceScope::namespaced(o.meta().namespace.clone())
+            } else {
+                NamespaceScope::Cluster
+            },
+            o.meta().name.clone(),
+        );
+        let body = encode_message(&o, ContentFormat::Protobuf)?;
+        let raw = op_update::<T>(&mut lock(&self.inner.state), &target, &body, true)?;
+        decode_message(&raw.body)
+    }
+
     /// `DELETE` with an optional grace period, as a user would issue it.
     ///
     /// # Errors
@@ -893,14 +985,35 @@ impl RkClient for FakeApiServer {
         ready(out)
     }
 
+    /// Only `events` accept a merge / strategic-merge patch, and only of the scalar
+    /// fields the kubelet's event correlator updates (`count`, `lastTimestamp`,
+    /// `message`); every other resource or patch type is refused.
     fn patch(
         &self,
         _ctx: &RequestContext,
         target: &ObjectRef,
-        _patch: PatchBody,
+        patch: PatchBody,
         _opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        ready(Err(unsupported(&target.gvr.resource, "patch")))
+        let res = target.gvr.resource.as_str();
+        let out = self
+            .begin(
+                FakeVerb::Patch,
+                res,
+                &ns_of(&target.namespace),
+                &target.name,
+            )
+            .and_then(|mut st| {
+                let merge = matches!(
+                    patch.patch_type,
+                    PatchType::MergePatch | PatchType::StrategicMergePatch
+                );
+                if res != "events" || !merge {
+                    return Err(unsupported(res, "patch"));
+                }
+                op_patch_event(&mut st, target, &patch)
+            });
+        ready(out)
     }
 
     fn delete(
@@ -1081,6 +1194,13 @@ pub struct ContainerScript {
     pub sigterm_exit_code: i32,
     /// `create_container` fails.
     pub fail_create: bool,
+    /// `create_container` fails with this error kind (e.g. a CRI backend's
+    /// [`ErrorKind::ImageNeverPull`] from its own image check).
+    pub create_error: Option<ErrorKind>,
+    /// `create_container` fails like a runtime whose registry rejected the
+    /// pull and echoed the request's credential (password and
+    /// `Authorization: Basic` header) in its error text.
+    pub create_error_echoes_auth: bool,
     /// `exec` handler (default: exit 0 immediately).
     pub exec: Option<ExecHandler>,
 }
@@ -1093,6 +1213,8 @@ impl Default for ContainerScript {
             sigterm_exit_after: Some(Duration::ZERO),
             sigterm_exit_code: 143,
             fail_create: false,
+            create_error: None,
+            create_error_echoes_auth: false,
             exec: None,
         }
     }
@@ -1105,6 +1227,7 @@ impl core::fmt::Debug for ContainerScript {
             .field("exit_codes", &self.exit_codes)
             .field("sigterm_exit_after", &self.sigterm_exit_after)
             .field("fail_create", &self.fail_create)
+            .field("create_error", &self.create_error)
             .finish_non_exhaustive()
     }
 }
@@ -1176,6 +1299,12 @@ struct RtState {
     /// `observed_runtime_handler == None` models a legacy sandbox whose
     /// handler provenance was never recorded.
     sandboxes: BTreeMap<String, (SandboxConfig, bool, u64, Option<String>)>,
+    /// The last `create_sandbox` request per pod (also refused ones).
+    sandbox_requests: BTreeMap<String, SandboxConfig>,
+    /// Pod IPs the runtime itself assigns (a CRI runtime running CNI):
+    /// `Some` makes [`PodRuntime::sandbox_ips`] report them for every
+    /// existing sandbox ([`FakeRuntime::manage_network`]).
+    managed_ips: Option<Vec<String>>,
     containers: BTreeMap<String, FakeContainer>,
     scripts: HashMap<String, ContainerScript>,
     ops: Vec<RuntimeOp>,
@@ -1188,11 +1317,31 @@ struct RtState {
     unhealthy: bool,
     /// `list_sandboxes` never answers (see [`FakeRuntime::set_wedged`]).
     wedged: bool,
+    /// Delay applied to `list_sandboxes` until one call actually completes
+    /// sleeping through it (cancelling the future leaves the delay armed).
+    first_list_sandboxes_delay: Option<Duration>,
+    /// Tokio-time latency of every `create_sandbox` reply (a slow runtime
+    /// launch), see [`FakeRuntime::delay_sandbox_creates`].
+    create_sandbox_delay: Option<Duration>,
+    /// `create_sandbox` calls currently waiting out that latency.
+    creates_in_flight: usize,
+    /// High-water mark of [`Self::creates_in_flight`].
+    max_creates_in_flight: usize,
+    /// Total number of `list_sandboxes` calls started.
+    list_sandboxes_started: u64,
     events: Option<mpsc::Sender<RuntimeEvent>>,
     /// Pods with a leaked container rootfs (no sandbox record).
     leaked: BTreeSet<String>,
     /// Remaining injected `start_container` failures per container name.
     fail_starts: HashMap<String, u32>,
+    /// Remaining `start_container` calls per container name that start the
+    /// container but then lose the reply (F-119).
+    lose_start_replies: HashMap<String, u32>,
+    /// `list_containers` failures armed by every lost start reply (the
+    /// runtime is still unreachable right after it).
+    list_outage_after_lost_start: u32,
+    /// `remove_container` refuses a running container (like `rustkube-rt`).
+    refuse_remove_running: bool,
     /// Remaining injected `stop_container` failures per container name
     /// (the container keeps running, like a stuck `SIGKILL`).
     fail_stops: HashMap<String, u32>,
@@ -1201,6 +1350,14 @@ struct RtState {
     /// Remaining injected `list_leaked_pod_uids` failures (unreadable
     /// rootfs owner marker).
     fail_leaked_listing: u32,
+    /// `supports_resource_update` (default `true`).
+    resource_update: bool,
+    /// `supports_user_namespaces` (default `false`).
+    user_namespaces: bool,
+    /// `supports_pid_target` (default `true`).
+    pid_target: bool,
+    /// Remaining injected `update_container_resources` failures per name.
+    fail_updates: HashMap<String, u32>,
     /// Leaked rootfs whose owner marker is unreadable (owner unknown):
     /// reported as [`LeakedRootfsInventory::unreadable_markers`], never
     /// released by any `remove_sandbox`.
@@ -1222,13 +1379,52 @@ struct RtState {
     hold_log_drain: HashSet<String>,
     /// Container IDs that simulate a protocol v1 runtime peer (`logs_drained = None`).
     unknown_log_drain: HashSet<String>,
-    /// Non-default runtime handlers explicitly configured on this fake runtime.
-    supported_handlers: BTreeSet<String>,
     /// Pod UID -> provenance of a Ready sandbox that "appears" (created by
     /// another actor) right before that pod's next `create_sandbox` runs.
     create_races: BTreeMap<String, Option<String>>,
+    /// Pod UID -> `(host_pid, host_ipc, share_pid, host_network)` of the
+    /// `create_races` sandbox (default: the request's own modes).
+    race_modes: BTreeMap<String, (bool, bool, bool, bool)>,
     /// Remaining injected transient `list_sandboxes` failures.
     fail_list_sandboxes: u32,
+    fail_list_containers: u32,
+    list_containers_failures: u32,
+    arm_fail_list_containers_on_stop: HashMap<String, u32>,
+    /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
+    /// `check_sandbox` / `create_sandbox` (see
+    /// [`FakeRuntime::reject_user_namespaces`]). Default `false`: the fake
+    /// establishes user namespaces when given a valid mapping.
+    reject_user_namespaces: bool,
+    /// Like `CriPodRuntime::list_sandboxes`: report `user_namespace: None`
+    /// from whole-node `list_sandboxes` and only return the actual mapping
+    /// from per-pod `pod_sandbox`.
+    omit_user_namespace_in_list: bool,
+    /// Pod UIDs whose CURRENT sandbox reports `host_network: None` (a
+    /// legacy backend that never recorded it) until that sandbox is removed.
+    unobserved_host_network: HashSet<String>,
+    /// Current pod-level cgroup limits recorded by `update_pod_resources`.
+    pod_resources: HashMap<String, crate::runtime::ResourceLimits>,
+    /// Remaining partial `update_container_resources` failures per container
+    /// name: writes `memory_max` then returns a CPU write error (simulating
+    /// a mid-update kernel failure for Finding 30 tests).
+    fail_updates_partial: HashMap<String, u32>,
+    /// One-shot barrier `(entered, release)` per container name held inside
+    /// `update_container_resources` (for Finding 6 visibility tests).
+    update_barriers: HashMap<String, (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// Configured non-default runtime handlers -> whether each supports userns.
+    runtime_handlers: BTreeMap<String, bool>,
+    /// Remaining injected `update_pod_resources` failures.
+    fail_pod_updates: u32,
+    /// Seccomp profile support flags (`RuntimeDefault`, `Localhost`).
+    seccomp_runtime_default: bool,
+    seccomp_localhost: bool,
+    /// Number of `reclaim_rootfs_cache` calls observed.
+    rootfs_cache_reclaims: u64,
+    /// One-shot barrier `(entered, release)` held inside `list_leaked_pod_uids`.
+    list_leaked_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// `Some(root)`: sandboxes get netns pin files `<root>/<uid>/net`
+    /// ([`FakeRuntime::pin_netns_under`]).
+    netns_root: Option<PathBuf>,
 }
 
 /// Side effect of another actor run when a `create_races` sandbox appears.
@@ -1240,6 +1436,18 @@ struct RtInner {
     /// Pod UID -> hook run right after that pod's raced sandbox appeared
     /// (outside the state lock), e.g. the other actor attaching its network.
     race_hooks: Mutex<HashMap<String, RaceHook>>,
+    /// Number of currently in-flight `list_sandboxes` futures.
+    active_list_sandboxes: Arc<AtomicUsize>,
+}
+
+/// One delayed `create_sandbox` in flight ([`FakeRuntime::delay_sandbox_creates`]).
+struct CreateInFlight(Arc<RtInner>);
+
+impl Drop for CreateInFlight {
+    fn drop(&mut self) {
+        let mut st = lock(&self.0.state);
+        st.creates_in_flight = st.creates_in_flight.saturating_sub(1);
+    }
 }
 
 /// Fake [`PodRuntime`] (see module docs). Share it across kubelet restarts via `Arc`.
@@ -1259,6 +1467,13 @@ impl core::fmt::Debug for FakeRuntime {
 
 fn rt_err(msg: impl Into<String>) -> crate::error::Error {
     err(ErrorKind::Runtime, msg)
+}
+
+fn user_namespace_unsupported() -> crate::error::Error {
+    err(
+        ErrorKind::Config,
+        "hostUsers: false requires user-namespace isolation, which this runtime cannot establish",
+    )
 }
 
 impl RtInner {
@@ -1328,6 +1543,8 @@ impl FakeRuntime {
             inner: Arc::new(RtInner {
                 state: Mutex::new(RtState {
                     sandboxes: BTreeMap::new(),
+                    sandbox_requests: BTreeMap::new(),
+                    managed_ips: None,
                     containers: BTreeMap::new(),
                     scripts: HashMap::new(),
                     ops: Vec::new(),
@@ -1336,30 +1553,297 @@ impl FakeRuntime {
                     remove_sandbox_delay: BTreeMap::new(),
                     unhealthy: false,
                     wedged: false,
+                    first_list_sandboxes_delay: None,
+                    create_sandbox_delay: None,
+                    creates_in_flight: 0,
+                    max_creates_in_flight: 0,
+                    list_sandboxes_started: 0,
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
+                    lose_start_replies: HashMap::new(),
+                    list_outage_after_lost_start: 0,
+                    refuse_remove_running: false,
                     fail_stops: HashMap::new(),
                     list_calls: 0,
                     fail_leaked_listing: 0,
+                    resource_update: true,
+                    user_namespaces: false,
+                    pid_target: true,
+                    fail_updates: HashMap::new(),
                     unreadable_markers: 0,
                     unreadable_on_remove: HashSet::new(),
                     transient_unreadable_on_remove: HashSet::new(),
                     hold_log_drain: HashSet::new(),
                     unknown_log_drain: HashSet::new(),
-                    supported_handlers: BTreeSet::new(),
                     create_races: BTreeMap::new(),
+                    race_modes: BTreeMap::new(),
                     fail_list_sandboxes: 0,
+                    fail_list_containers: 0,
+                    list_containers_failures: 0,
+                    arm_fail_list_containers_on_stop: HashMap::new(),
+                    reject_user_namespaces: false,
+                    omit_user_namespace_in_list: false,
+                    unobserved_host_network: HashSet::new(),
+                    pod_resources: HashMap::new(),
+                    fail_updates_partial: HashMap::new(),
+                    update_barriers: HashMap::new(),
+                    runtime_handlers: BTreeMap::new(),
+                    fail_pod_updates: 0,
+                    seccomp_runtime_default: true,
+                    seccomp_localhost: false,
+                    rootfs_cache_reclaims: 0,
+                    list_leaked_barrier: None,
+                    netns_root: None,
                 }),
                 clock,
                 race_hooks: Mutex::new(HashMap::new()),
+                active_list_sandboxes: Arc::new(AtomicUsize::new(0)),
             }),
         }
+    }
+
+    /// Whether the runtime can update container resources in place.
+    pub fn set_resource_update(&self, v: bool) {
+        lock(&self.inner.state).resource_update = v;
+    }
+
+    /// Whether the runtime supports `hostUsers: false` pods on the default handler.
+    pub fn set_user_namespaces(&self, v: bool) {
+        lock(&self.inner.state).user_namespaces = v;
+    }
+
+    /// Registers a non-default runtime handler (`RuntimeClass.handler`) and
+    /// whether it supports `hostUsers: false` user namespaces.
+    pub fn set_runtime_handler(&self, handler: &str, supports_user_namespaces: bool) {
+        lock(&self.inner.state)
+            .runtime_handlers
+            .insert(handler.to_owned(), supports_user_namespaces);
+    }
+
+    /// Fails the next `n` `update_pod_resources` calls (pod-level parent cgroup).
+    pub fn fail_pod_resource_updates(&self, n: u32) {
+        lock(&self.inner.state).fail_pod_updates = n;
+    }
+
+    /// Configures whether the fake runtime enforces `RuntimeDefault` and
+    /// `Localhost` seccomp profiles.
+    pub fn set_seccomp_support(&self, runtime_default: bool, localhost: bool) {
+        let mut st = lock(&self.inner.state);
+        st.seccomp_runtime_default = runtime_default;
+        st.seccomp_localhost = localhost;
+    }
+
+    /// Number of `reclaim_rootfs_cache` calls observed.
+    #[must_use]
+    pub fn rootfs_cache_reclaims(&self) -> u64 {
+        lock(&self.inner.state).rootfs_cache_reclaims
+    }
+
+    /// Installs a one-shot `(entered, release)` barrier inside
+    /// `list_leaked_pod_uids` so tests can pause an orphan sweep mid-pass.
+    pub fn arm_list_leaked_barrier(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        lock(&self.inner.state).list_leaked_barrier =
+            Some((Arc::clone(&entered), Arc::clone(&release)));
+        (entered, release)
+    }
+
+    /// Whether the runtime honours `ContainerConfig::pid_target`.
+    pub fn set_pid_target(&self, v: bool) {
+        lock(&self.inner.state).pid_target = v;
+    }
+
+    /// The next `n` `update_container_resources` of containers named
+    /// `name` fail (e.g. a memory limit below current usage).
+    pub fn fail_updates(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .fail_updates
+            .insert(name.to_owned(), n);
+    }
+
+    /// The next `n` `update_container_resources` calls for `name` mutate
+    /// `memory_max` in the runtime and then fail on CPU write (partial failure).
+    pub fn fail_updates_partial(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .fail_updates_partial
+            .insert(name.to_owned(), n);
+    }
+
+    /// Installs a one-shot barrier inside `update_container_resources` for
+    /// container `name`: returns `(entered, release)` so tests can observe
+    /// in-flight API status before releasing the runtime RPC.
+    #[must_use]
+    pub fn block_updates(
+        &self,
+        name: &str,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        lock(&self.inner.state).update_barriers.insert(
+            name.to_owned(),
+            (Arc::clone(&entered), Arc::clone(&release)),
+        );
+        (entered, release)
+    }
+
+    /// Current effective [`crate::runtime::ResourceLimits`] of container `id`.
+    #[must_use]
+    pub fn container_resources(&self, id: &str) -> Option<crate::runtime::ResourceLimits> {
+        lock(&self.inner.state)
+            .containers
+            .get(id)
+            .map(|c| c.cfg.resources)
+    }
+
+    /// Current effective pod-level [`crate::runtime::ResourceLimits`] of `pod_uid`.
+    #[must_use]
+    pub fn pod_resources(&self, pod_uid: &str) -> Option<crate::runtime::ResourceLimits> {
+        lock(&self.inner.state).pod_resources.get(pod_uid).copied()
     }
 
     /// Scripts every container named `name`.
     pub fn script(&self, name: &str, s: ContainerScript) {
         lock(&self.inner.state).scripts.insert(name.to_owned(), s);
+    }
+
+    /// Models `rustkube-rt`'s netns pins under `root`:
+    /// [`PodRuntime::sandbox_netns`] is `<root>/<uid>/net`, a (non-
+    /// `hostNetwork`) `create_sandbox` creates that pin as an empty regular
+    /// file BEFORE the sandbox is published — exactly what a DETACHED pin
+    /// (its `nsfs` bind mount gone) looks like; unprivileged tests cannot
+    /// mount `nsfs` — and `stop_sandbox` /
+    /// `remove_sandbox` / `release_pod_offline` unpin it (unlink), like
+    /// `rustkube-rt`'s `unpin_sandbox`.
+    pub fn pin_netns_under(&self, root: PathBuf) {
+        lock(&self.inner.state).netns_root = Some(root);
+    }
+
+    /// The pin of `pod_uid` under [`Self::pin_netns_under`]'s root (`Ok(None)`
+    /// without one). `Err` unless `pod_uid` is exactly ONE normal path
+    /// component (no `/`, `.`, `..`, NUL or empty): no filesystem operation
+    /// ever reaches outside `<root>/<uid>/`.
+    fn netns_pin(st: &RtState, pod_uid: &str) -> Result<Option<PathBuf>> {
+        let Some(root) = &st.netns_root else {
+            return Ok(None);
+        };
+        let mut comps = std::path::Path::new(pod_uid).components();
+        match (comps.next(), comps.next()) {
+            (Some(std::path::Component::Normal(c)), None)
+                if c == std::ffi::OsStr::new(pod_uid) && !pod_uid.contains('\0') =>
+            {
+                Ok(Some(root.join(pod_uid).join("net")))
+            }
+            _ => Err(err(
+                ErrorKind::Invalid,
+                format!("pod uid {pod_uid:?} is not a single path component"),
+            )),
+        }
+    }
+
+    /// Opens `<root>/<uid>` fd-anchored: `<root>` with `O_DIRECTORY`, then
+    /// (`create`: `mkdirat`, `EEXIST` tolerated) `openat(root, uid,
+    /// O_DIRECTORY | O_NOFOLLOW)` — a `<uid>` that is a symlink (or anything
+    /// but a directory) is refused, so no pin is ever created or removed
+    /// outside the root. `uid` must already be validated ([`Self::netns_pin`]).
+    fn open_pin_dir(
+        root: &std::path::Path,
+        uid: &str,
+        create: bool,
+    ) -> std::io::Result<std::os::fd::OwnedFd> {
+        use rk_mount::rustix::fs::{CWD, Mode, OFlags, mkdirat, openat};
+        let dir = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        if create {
+            std::fs::create_dir_all(root)?;
+        }
+        let root_fd = openat(CWD, root, dir, Mode::empty())?;
+        if create {
+            match mkdirat(&root_fd, uid, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rk_mount::rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(openat(
+            &root_fd,
+            uid,
+            dir | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?)
+    }
+
+    /// Creates the (non-`hostNetwork`) sandbox's pin, anchored on the
+    /// verified `<root>/<uid>` dirfd ([`Self::open_pin_dir`]):
+    /// `openat(O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)`; an already
+    /// existing `net` (a sandbox re-created over its pin) is kept only when
+    /// `fstatat(AT_SYMLINK_NOFOLLOW)` shows a REGULAR file — a planted
+    /// symlink or anything else fails.
+    fn pin_netns(st: &RtState, cfg: &SandboxConfig) -> Result<()> {
+        use rk_mount::rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat};
+        if cfg.host_network {
+            return Ok(());
+        }
+        let (Some(root), Some(pin)) = (&st.netns_root, Self::netns_pin(st, &cfg.pod_uid)?) else {
+            return Ok(());
+        };
+        let made = Self::open_pin_dir(root, &cfg.pod_uid, true).and_then(|dir| {
+            match openat(
+                &dir,
+                "net",
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(_) => Ok(()),
+                Err(rk_mount::rustix::io::Errno::EXIST) => {
+                    let meta = statat(&dir, "net", AtFlags::SYMLINK_NOFOLLOW)?;
+                    if FileType::from_raw_mode(meta.st_mode) == FileType::RegularFile {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("existing pin is not a regular file"))
+                    }
+                }
+                Err(e) => Err(e.into()),
+            }
+        });
+        made.map_err(|e| rt_err(format!("pin netns {}: {e}", pin.display())))
+    }
+
+    /// Unpins (`unlinkat(<root>/<uid> dirfd, "net")`) through the verified
+    /// `O_NOFOLLOW` dirfd ([`Self::open_pin_dir`]); never follows a link.
+    fn unpin_netns(st: &RtState, pod_uid: &str) {
+        let (Some(root), Ok(Some(_))) = (&st.netns_root, Self::netns_pin(st, pod_uid)) else {
+            return;
+        };
+        if let Ok(dir) = Self::open_pin_dir(root, pod_uid, false) {
+            let _gone =
+                rk_mount::rustix::fs::unlinkat(&dir, "net", rk_mount::rustix::fs::AtFlags::empty())
+                    .is_err();
+        }
+    }
+
+    /// `reject = true`: the runtime cannot establish user namespaces (like
+    /// `RtPodRuntime`), so `hostUsers: false` sandboxes fail
+    /// `check_sandbox` and `create_sandbox` with [`ErrorKind::Config`].
+    /// Existing sandboxes are kept (an upgrade over a sandbox created
+    /// before the check existed).
+    pub fn reject_user_namespaces(&self, reject: bool) {
+        lock(&self.inner.state).reject_user_namespaces = reject;
+    }
+
+    /// `omit = true`: mimics `CriPodRuntime`, where whole-node
+    /// `list_sandboxes` reports `user_namespace: None` and only per-pod
+    /// `pod_sandbox` reports the verified `SandboxInfo::user_namespace`.
+    pub fn omit_user_namespace_in_list(&self, omit: bool) {
+        lock(&self.inner.state).omit_user_namespace_in_list = omit;
+    }
+
+    /// `pod_uid`'s current sandbox reports `host_network: None` (unknown,
+    /// e.g. created by a legacy backend) from `pod_sandbox` /
+    /// `list_sandboxes` until it is removed; a replacement reports its own.
+    pub fn hide_sandbox_host_network(&self, pod_uid: &str) {
+        lock(&self.inner.state)
+            .unobserved_host_network
+            .insert(pod_uid.to_owned());
     }
 
     /// Fails the next `n` sandbox creations.
@@ -1371,6 +1855,27 @@ impl FakeRuntime {
     /// observation error).
     pub fn fail_list_sandboxes(&self, n: u32) {
         lock(&self.inner.state).fail_list_sandboxes = n;
+    }
+
+    /// Fails the next `n` `list_containers` calls (a transient runtime
+    /// observation error).
+    pub fn fail_list_containers(&self, n: u32) {
+        lock(&self.inner.state).fail_list_containers = n;
+    }
+
+    /// Arms `fail_list_containers(n)` once when `stop_sandbox(pod_uid)` runs,
+    /// allowing `kill_pod` to succeed and forcing the subsequent
+    /// `write_terminating_status` container listing to fail.
+    pub fn fail_list_containers_after_stop_sandbox(&self, pod_uid: &str, n: u32) {
+        lock(&self.inner.state)
+            .arm_fail_list_containers_on_stop
+            .insert(pod_uid.to_owned(), n);
+    }
+
+    /// Number of injected `list_containers` failures observed so far.
+    #[must_use]
+    pub fn list_containers_failures(&self) -> u32 {
+        lock(&self.inner.state).list_containers_failures
     }
 
     /// Inserts a Running container out of band (another actor started it in
@@ -1423,11 +1928,13 @@ impl FakeRuntime {
     }
 
     /// Configures a non-default CRI runtime handler as supported by this fake
-    /// runtime (empty/default handler `""` is always supported).
+    /// runtime (empty/default handler `""` is always supported; any other
+    /// handler is rejected with [`ErrorKind::Unsupported`] unless allowed here).
     pub fn allow_runtime_handler(&self, handler: impl Into<String>) {
         lock(&self.inner.state)
-            .supported_handlers
-            .insert(handler.into());
+            .runtime_handlers
+            .entry(handler.into())
+            .or_insert(false);
     }
 
     /// Stored [`SandboxConfig`] for `pod_uid`, if created.
@@ -1448,6 +1955,22 @@ impl FakeRuntime {
         }
     }
 
+    /// Overrides the observed user-namespace mapping reported by
+    /// `list_sandboxes` for `pod_uid` (`None` simulates a sandbox running in
+    /// the host user namespace).
+    pub fn set_sandbox_user_namespace(
+        &self,
+        pod_uid: &str,
+        mapping: Option<crate::runtime::UserNamespaceMapping>,
+    ) {
+        if let Some(sb) = lock(&self.inner.state).sandboxes.get_mut(pod_uid) {
+            sb.0.user_ns = mapping
+                .as_ref()
+                .and_then(crate::runtime::UserNamespaceMapping::to_user_ns);
+            sb.0.user_namespace = mapping;
+        }
+    }
+
     /// Models a race: right before `pod_uid`'s NEXT `create_sandbox` runs, a
     /// Ready sandbox for that UID appears with observed handler provenance
     /// `handler` (`None` = legacy, unknown). The idempotent create then
@@ -1456,6 +1979,20 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .create_races
             .insert(pod_uid.to_owned(), handler);
+    }
+
+    /// [`Self::race_sandbox_on_next_create`] (default handler), but the
+    /// raced sandbox has the given `(host_pid, host_ipc, share_pid,
+    /// host_network)` namespace modes instead of the request's.
+    pub fn race_sandbox_modes_on_next_create(
+        &self,
+        pod_uid: &str,
+        modes: (bool, bool, bool, bool),
+    ) {
+        let mut st = lock(&self.inner.state);
+        st.race_modes.insert(pod_uid.to_owned(), modes);
+        st.create_races
+            .insert(pod_uid.to_owned(), Some(String::new()));
     }
 
     /// [`Self::race_sandbox_on_next_create`], and the racing actor also runs
@@ -1476,6 +2013,28 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .fail_starts
             .insert(name.to_owned(), n);
+    }
+
+    /// The next `n` `start_container` calls of containers named `name`
+    /// really start the container (`ContainerStarted` is emitted) but then
+    /// return a [`ErrorKind::Timeout`] error: the reply was lost (adapter
+    /// receive timeout, runtime restart between commit and reply).
+    pub fn lose_start_replies(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .lose_start_replies
+            .insert(name.to_owned(), n);
+    }
+
+    /// Every lost start reply ([`Self::lose_start_replies`]) also fails the
+    /// next `n` `list_containers` calls (the runtime is still restarting).
+    pub fn list_outage_after_lost_start(&self, n: u32) {
+        lock(&self.inner.state).list_outage_after_lost_start = n;
+    }
+
+    /// `remove_container` of a running container fails instead of removing
+    /// it, like `rustkube-rt` (which only removes stopped containers).
+    pub fn refuse_remove_running(&self, on: bool) {
+        lock(&self.inner.state).refuse_remove_running = on;
     }
 
     /// Fails the next `n` `stop_container` calls of running containers
@@ -1525,6 +2084,11 @@ impl FakeRuntime {
             )));
         }
         st.sandboxes.remove(pod_uid);
+        st.unobserved_host_network.remove(pod_uid);
+        Self::unpin_netns(&st, pod_uid);
+        // Like `rustkube-rt`: removing the sandbox removes its pod parent
+        // cgroup, so a replacement sandbox starts with default limits.
+        st.pod_resources.remove(pod_uid);
         if st.unreadable_on_remove.remove(pod_uid) && st.leaked.remove(pod_uid) {
             // Owner now unknown: the rootfs stays leaked, unattributed.
             st.unreadable_markers += 1;
@@ -1570,6 +2134,39 @@ impl FakeRuntime {
     /// but its API never answers).
     pub fn set_wedged(&self, wedged: bool) {
         lock(&self.inner.state).wedged = wedged;
+    }
+
+    /// Delays `list_sandboxes` by `delay` (tokio time) until a call actually
+    /// sleeps to completion; a cancelled call leaves the delay armed so a
+    /// caller that aborts before `delay` elapses never observes completion.
+    pub fn delay_first_list_sandboxes(&self, delay: Duration) {
+        lock(&self.inner.state).first_list_sandboxes_delay = Some(delay);
+    }
+
+    /// Makes every `create_sandbox` answer only after `d` of tokio time
+    /// (a slow sandbox launch); concurrent creates overlap.
+    pub fn delay_sandbox_creates(&self, d: Duration) {
+        lock(&self.inner.state).create_sandbox_delay = Some(d);
+    }
+
+    /// Most `create_sandbox` calls ever in flight at once (with
+    /// [`Self::delay_sandbox_creates`]): proves independent pods start
+    /// concurrently.
+    #[must_use]
+    pub fn max_concurrent_sandbox_creates(&self) -> usize {
+        lock(&self.inner.state).max_creates_in_flight
+    }
+
+    /// Total number of `list_sandboxes` calls started on this runtime.
+    #[must_use]
+    pub fn list_sandboxes_started(&self) -> u64 {
+        lock(&self.inner.state).list_sandboxes_started
+    }
+
+    /// Number of currently in-flight `list_sandboxes` futures on this runtime.
+    #[must_use]
+    pub fn active_list_sandboxes(&self) -> usize {
+        self.inner.active_list_sandboxes.load(Ordering::Acquire)
     }
 
     /// Simulates an out-of-band sandbox loss (e.g. runtime restart): the
@@ -1640,6 +2237,23 @@ impl FakeRuntime {
     #[must_use]
     pub fn sandbox_ready(&self, pod_uid: &str) -> Option<bool> {
         lock(&self.inner.state).sandboxes.get(pod_uid).map(|s| s.1)
+    }
+
+    /// Makes the runtime own pod networking (like a CRI runtime running
+    /// CNI itself): every existing sandbox reports `ips` through
+    /// [`PodRuntime::sandbox_ips`]. `None` restores kubelet-managed CNI.
+    pub fn manage_network(&self, ips: Option<Vec<String>>) {
+        lock(&self.inner.state).managed_ips = ips;
+    }
+
+    /// The last `create_sandbox` request of `pod_uid`, including one the
+    /// runtime refused (e.g. `hostUsers: false` without a valid mapping).
+    #[must_use]
+    pub fn sandbox_request(&self, pod_uid: &str) -> Option<SandboxConfig> {
+        lock(&self.inner.state)
+            .sandbox_requests
+            .get(pod_uid)
+            .cloned()
     }
 
     /// Op log.
@@ -1722,6 +2336,46 @@ impl FakeRuntime {
         }
     }
 
+    /// Puts container `id` into the indeterminate
+    /// [`ContainerRunState::Unknown`] state (CRI `CONTAINER_UNKNOWN`, e.g. a
+    /// dead shim) with no exit record; `stop_container` leaves it there
+    /// until [`Self::resolve_unknown`].
+    pub fn set_unknown(&self, id: &str) {
+        let mut st = lock(&self.inner.state);
+        if let Some(c) = st.containers.get_mut(id) {
+            c.info.state = ContainerRunState::Unknown;
+            c.info.exit = None;
+            if let Some(t) = c.exit_task.take() {
+                t.abort();
+            }
+        }
+    }
+
+    /// Resolves an [`ContainerRunState::Unknown`] container `id` to a
+    /// definite exit with `code`.
+    pub fn resolve_unknown(&self, id: &str, code: i32) {
+        let now = self.inner.now_ns();
+        let mut st = lock(&self.inner.state);
+        let held = st.hold_log_drain.contains(id);
+        let unknown = st.unknown_log_drain.contains(id);
+        let Some(c) = st.containers.get_mut(id) else {
+            return;
+        };
+        if c.info.state != ContainerRunState::Unknown {
+            return;
+        }
+        c.info.state = ContainerRunState::Exited;
+        c.info.logs_drained = if unknown { None } else { Some(!held) };
+        c.info.exit = Some(ContainerExit {
+            code,
+            signal: 0,
+            reason: if code == 0 { "Completed" } else { "Error" }.to_owned(),
+            finished_ns: now,
+        });
+        let (uid, name, attempt) = (c.info.pod_uid.clone(), c.info.name.clone(), c.info.attempt);
+        RtInner::op(&mut st, format!("exited {name}#{attempt} code={code}"));
+        RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+    }
     fn arm_exit(&self, id: &str, script: &ContainerScript, attempt: u32) -> Option<JoinHandle<()>> {
         let after = script.exit_after?;
         let code = script.code_for(attempt);
@@ -1742,6 +2396,12 @@ impl PodRuntime for FakeRuntime {
             RtInner::op(&mut st, format!("race_sandbox {}", cfg.pod_uid));
             let mut raced = cfg.clone();
             raced.runtime_handler = handler.clone().unwrap_or_default();
+            if let Some((hp, hi, sp, hn)) = st.race_modes.remove(&cfg.pod_uid) {
+                raced.host_pid = hp;
+                raced.host_ipc = hi;
+                raced.share_pid = sp;
+                raced.host_network = hn;
+            }
             st.sandboxes
                 .entry(cfg.pod_uid.clone())
                 .or_insert((raced, true, now, handler));
@@ -1753,12 +2413,34 @@ impl PodRuntime for FakeRuntime {
             }
         }
         RtInner::op(&mut st, format!("create_sandbox {}", cfg.pod_uid));
-        let out = if st.fail_sandbox > 0 {
+        st.sandbox_requests.insert(cfg.pod_uid.clone(), cfg.clone());
+        let handler_ok = cfg.runtime_handler.is_empty()
+            || st.runtime_handlers.contains_key(&cfg.runtime_handler);
+        let userns_supported = if cfg.runtime_handler.is_empty() {
+            st.user_namespaces
+        } else {
+            st.runtime_handlers
+                .get(&cfg.runtime_handler)
+                .copied()
+                .unwrap_or(false)
+        };
+        let mapping_ok = cfg
+            .user_namespace
+            .as_ref()
+            .is_none_or(crate::runtime::UserNamespaceMapping::is_valid)
+            && (!cfg.user_namespace_required
+                || cfg.user_namespace.is_some()
+                || cfg.user_ns.is_some());
+        let out = if st.reject_user_namespaces
+            && (cfg.user_namespace_required
+                || cfg.user_namespace.is_some()
+                || cfg.user_ns.is_some())
+        {
+            Err(user_namespace_unsupported())
+        } else if st.fail_sandbox > 0 {
             st.fail_sandbox -= 1;
             Err(rt_err("injected sandbox creation failure"))
-        } else if !cfg.runtime_handler.is_empty()
-            && !st.supported_handlers.contains(&cfg.runtime_handler)
-        {
+        } else if !handler_ok {
             Err(err(
                 ErrorKind::Unsupported,
                 format!(
@@ -1766,6 +2448,49 @@ impl PodRuntime for FakeRuntime {
                     cfg.runtime_handler
                 ),
             ))
+        } else if cfg.user_ns.is_some() && !userns_supported {
+            Err(err(
+                ErrorKind::Unsupported,
+                format!(
+                    "user namespaces are not supported by runtime handler {:?}",
+                    cfg.runtime_handler
+                ),
+            ))
+        } else if cfg.user_ns.is_some() && cfg.host_network {
+            Err(err(
+                ErrorKind::Invalid,
+                "user namespaces are incompatible with hostNetwork",
+            ))
+        } else if cfg.user_ns.is_some() && (cfg.host_pid || cfg.host_ipc) {
+            Err(err(
+                ErrorKind::Invalid,
+                "user namespaces are incompatible with hostPID / hostIPC",
+            ))
+        } else if cfg.host_pid && cfg.share_pid {
+            Err(err(
+                ErrorKind::Invalid,
+                "shareProcessNamespace and hostPID cannot both be enabled",
+            ))
+        } else if let Some(u) = cfg.user_ns.filter(|u| {
+            u.length == 0 || u.host_start == 0 || u.host_start.checked_add(u.length).is_none()
+        }) {
+            Err(err(
+                ErrorKind::Invalid,
+                format!("invalid user namespace mapping {u:?}"),
+            ))
+        } else if !mapping_ok {
+            // The `SandboxConfig::user_namespace_required` contract: no
+            // valid mapping, no sandbox (never the host user namespace).
+            Err(err(
+                ErrorKind::Config,
+                format!(
+                    "pod {}: hostUsers: false requires a valid user-namespace mapping",
+                    cfg.pod_uid
+                ),
+            ))
+        } else if let Err(e) = Self::pin_netns(&st, cfg) {
+            // Never published: no sandbox without its pin.
+            Err(e)
         } else {
             st.sandboxes
                 .entry(cfg.pod_uid.clone())
@@ -1773,8 +2498,31 @@ impl PodRuntime for FakeRuntime {
                 .or_insert_with(|| (cfg.clone(), true, now, Some(cfg.runtime_handler.clone())));
             Ok(())
         };
+        let delay = st.create_sandbox_delay;
+        if delay.is_some() {
+            st.creates_in_flight += 1;
+            st.max_creates_in_flight = st.max_creates_in_flight.max(st.creates_in_flight);
+        }
         drop(st);
-        ready(out)
+        // Created before the future is first polled: dropping it unpolled
+        // still releases the in-flight count.
+        let in_flight = delay.map(|_| CreateInFlight(Arc::clone(&self.inner)));
+        async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            drop(in_flight);
+            out
+        }
+    }
+
+    fn check_sandbox(&self, cfg: &SandboxConfig) -> Result<()> {
+        if (cfg.user_namespace_required || cfg.user_namespace.is_some())
+            && lock(&self.inner.state).reject_user_namespaces
+        {
+            return Err(user_namespace_unsupported());
+        }
+        Ok(())
     }
 
     fn stop_sandbox(
@@ -1785,9 +2533,13 @@ impl PodRuntime for FakeRuntime {
         let running: Vec<String> = {
             let mut st = lock(&self.inner.state);
             RtInner::op(&mut st, format!("stop_sandbox {pod_uid}"));
+            if let Some(n) = st.arm_fail_list_containers_on_stop.remove(pod_uid) {
+                st.fail_list_containers = n;
+            }
             if let Some(s) = st.sandboxes.get_mut(pod_uid) {
                 s.1 = false;
             }
+            Self::unpin_netns(&st, pod_uid);
             st.containers
                 .values()
                 .filter(|c| c.info.pod_uid == pod_uid && c.info.is_running())
@@ -1805,6 +2557,23 @@ impl PodRuntime for FakeRuntime {
 
     fn remove_sandbox(&self, pod_uid: &str) -> impl Future<Output = Result<()>> + Send {
         ready(Self::remove_sandbox_now(&self.inner, pod_uid))
+    }
+
+    fn release_container_filesystems(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, format!("release_container_filesystems {pod_uid}"));
+        drop(st);
+        ready(Ok(()))
+    }
+
+    fn unstage_all_staging_mounts(&self) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        RtInner::op(&mut st, "unstage_all_staging_mounts".to_owned());
+        drop(st);
+        ready(Ok(()))
     }
 
     fn remove_sandbox_held(
@@ -1849,6 +2618,86 @@ impl PodRuntime for FakeRuntime {
     }
 
     fn list_sandboxes(&self) -> impl Future<Output = Result<Vec<SandboxInfo>>> + Send {
+        let inner = Arc::clone(&self.inner);
+        let delay = {
+            let mut st = lock(&inner.state);
+            st.list_sandboxes_started += 1;
+            st.first_list_sandboxes_delay
+        };
+        let active = Arc::clone(&inner.active_list_sandboxes);
+        async move {
+            struct ActiveGuard(Arc<AtomicUsize>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            active.fetch_add(1, Ordering::AcqRel);
+            let _guard = ActiveGuard(active);
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+                lock(&inner.state).first_list_sandboxes_delay = None;
+            }
+            let out = {
+                let mut st = lock(&inner.state);
+                if st.wedged {
+                    None
+                } else if st.unhealthy {
+                    Some(Err(rt_err("runtime is down")))
+                } else if st.fail_list_sandboxes > 0 {
+                    st.fail_list_sandboxes -= 1;
+                    RtInner::op(&mut st, "list_sandboxes_failed".to_owned());
+                    Some(Err(rt_err("injected list_sandboxes failure")))
+                } else {
+                    Some(Ok(st
+                        .sandboxes
+                        .values()
+                        .map(|(cfg, ready_, created, handler)| SandboxInfo {
+                            pod_uid: cfg.pod_uid.clone(),
+                            name: cfg.name.clone(),
+                            namespace: cfg.namespace.clone(),
+                            ready: *ready_,
+                            created_ns: *created,
+                            runtime_handler: handler.clone(),
+                            user_namespace: if st.omit_user_namespace_in_list {
+                                None
+                            } else {
+                                cfg.user_namespace.clone().or_else(|| {
+                                    cfg.user_ns
+                                        .map(crate::runtime::UserNsMapping::to_user_namespace)
+                                })
+                            },
+                            user_ns: if st.omit_user_namespace_in_list {
+                                None
+                            } else {
+                                cfg.user_ns.or_else(|| {
+                                    cfg.user_namespace
+                                        .as_ref()
+                                        .and_then(crate::runtime::UserNamespaceMapping::to_user_ns)
+                                })
+                            },
+                            host_pid: Some(cfg.host_pid),
+                            host_ipc: Some(cfg.host_ipc),
+                            share_pid: Some(cfg.share_pid),
+                            host_network: (!st.unobserved_host_network.contains(&cfg.pod_uid))
+                                .then_some(cfg.host_network),
+                        })
+                        .collect()))
+                }
+            };
+            match out {
+                Some(r) => r,
+                // Wedged: never answers.
+                None => core::future::pending().await,
+            }
+        }
+    }
+
+    fn pod_sandbox(
+        &self,
+        pod_uid: &str,
+        _runtime_handler: &str,
+    ) -> impl Future<Output = Result<Option<SandboxInfo>>> + Send {
         let mut st = lock(&self.inner.state);
         let out = if st.wedged {
             None
@@ -1859,18 +2708,30 @@ impl PodRuntime for FakeRuntime {
             RtInner::op(&mut st, "list_sandboxes_failed".to_owned());
             Some(Err(rt_err("injected list_sandboxes failure")))
         } else {
-            Some(Ok(st
-                .sandboxes
-                .values()
-                .map(|(cfg, ready_, created, handler)| SandboxInfo {
+            Some(Ok(st.sandboxes.get(pod_uid).map(
+                |(cfg, ready_, created, handler)| SandboxInfo {
                     pod_uid: cfg.pod_uid.clone(),
                     name: cfg.name.clone(),
                     namespace: cfg.namespace.clone(),
                     ready: *ready_,
                     created_ns: *created,
                     runtime_handler: handler.clone(),
-                })
-                .collect()))
+                    user_namespace: cfg.user_namespace.clone().or_else(|| {
+                        cfg.user_ns
+                            .map(crate::runtime::UserNsMapping::to_user_namespace)
+                    }),
+                    user_ns: cfg.user_ns.or_else(|| {
+                        cfg.user_namespace
+                            .as_ref()
+                            .and_then(crate::runtime::UserNamespaceMapping::to_user_ns)
+                    }),
+                    host_pid: Some(cfg.host_pid),
+                    host_ipc: Some(cfg.host_ipc),
+                    share_pid: Some(cfg.share_pid),
+                    host_network: (!st.unobserved_host_network.contains(pod_uid))
+                        .then_some(cfg.host_network),
+                },
+            )))
         };
         drop(st);
         async move {
@@ -1887,11 +2748,52 @@ impl PodRuntime for FakeRuntime {
         let mut st = lock(&self.inner.state);
         RtInner::op(&mut st, format!("create {}#{}", cfg.name, cfg.attempt));
         let script = st.scripts.get(&cfg.name).cloned().unwrap_or_default();
-        let out = if script.fail_create {
+        let target_err = cfg.pid_target.as_deref().and_then(|target_id| {
+            if !st.pid_target {
+                return Some(err(
+                    ErrorKind::Unsupported,
+                    "pid_target is not supported by fake runtime",
+                ));
+            }
+            if target_id == cfg.id {
+                return Some(err(
+                    ErrorKind::Invalid,
+                    "pid_target cannot reference the container itself",
+                ));
+            }
+            match st.containers.get(target_id) {
+                Some(t) if t.info.pod_uid != cfg.pod_uid => Some(err(
+                    ErrorKind::Invalid,
+                    format!("pid_target {target_id} belongs to a different pod"),
+                )),
+                Some(t) if t.info.is_running() => None,
+                Some(_) => Some(rt_err(format!(
+                    "pid_target container {target_id} is not running"
+                ))),
+                None => Some(err(
+                    ErrorKind::NotFound,
+                    format!("pid_target container {target_id} not found"),
+                )),
+            }
+        });
+        let out = if script.create_error_echoes_auth {
+            let a = cfg.pull_auth.clone().unwrap_or_default();
+            Err(rt_err(format!(
+                "pull access denied for {:?}: registry said password {:?} identity {:?} (Authorization: Basic dXNlcjp{})",
+                cfg.image.image, a.password, a.identity_token, a.password
+            )))
+        } else if let Some(kind) = script.create_error {
+            Err(err(
+                kind,
+                format!("injected {kind:?} create failure for {:?}", cfg.name),
+            ))
+        } else if script.fail_create {
             Err(rt_err(format!(
                 "injected create failure for {:?}",
                 cfg.name
             )))
+        } else if let Some(e) = target_err {
+            Err(e)
         } else if !st.sandboxes.get(&cfg.pod_uid).is_some_and(|s| s.1) {
             Err(rt_err(format!("sandbox {} not ready", cfg.pod_uid)))
         } else if st.containers.contains_key(&cfg.id) {
@@ -1933,6 +2835,23 @@ impl PodRuntime for FakeRuntime {
                 return ready(Err(rt_err(format!("injected start failure for {name:?}"))));
             }
         }
+        let pid_target_check = st.containers.get(id).and_then(|c| {
+            let target_id = c.cfg.pid_target.as_deref()?;
+            match st.containers.get(target_id) {
+                Some(t) if t.info.pod_uid == c.info.pod_uid && t.info.is_running() => None,
+                Some(_) => Some(rt_err(format!(
+                    "pid_target container {target_id} is not running"
+                ))),
+                None => Some(err(
+                    ErrorKind::NotFound,
+                    format!("pid_target container {target_id} not found"),
+                )),
+            }
+        });
+        if let Some(e) = pid_target_check {
+            drop(st);
+            return ready(Err(e));
+        }
         let out = match st.containers.get_mut(id) {
             Some(c) if c.info.state == ContainerRunState::Created => {
                 c.info.state = ContainerRunState::Running;
@@ -1947,6 +2866,16 @@ impl PodRuntime for FakeRuntime {
                 let mut st = lock(&self.inner.state);
                 if let Some(c) = st.containers.get_mut(id) {
                     c.exit_task = task;
+                }
+                if let Some(n) = st.lose_start_replies.get_mut(&name).filter(|n| **n > 0) {
+                    *n -= 1;
+                    RtInner::op(&mut st, format!("start_reply_lost {name}#{attempt}"));
+                    st.fail_list_containers += st.list_outage_after_lost_start;
+                    drop(st);
+                    return ready(Err(err(
+                        ErrorKind::Timeout,
+                        format!("injected lost start reply for {name:?}"),
+                    )));
                 }
                 return ready(Ok(()));
             }
@@ -1966,6 +2895,11 @@ impl PodRuntime for FakeRuntime {
                 let Some(c) = st.containers.get(&id) else {
                     return Ok(());
                 };
+                if c.info.state == ContainerRunState::Unknown {
+                    let op = format!("stop_unknown {}#{}", c.info.name, c.info.attempt);
+                    RtInner::op(&mut st, op);
+                    return Ok(());
+                }
                 if c.info.state != ContainerRunState::Running {
                     return Ok(());
                 }
@@ -2004,8 +2938,154 @@ impl PodRuntime for FakeRuntime {
         }
     }
 
+    fn supports_resource_update(&self) -> bool {
+        lock(&self.inner.state).resource_update
+    }
+
+    fn supports_user_namespaces(&self) -> bool {
+        lock(&self.inner.state).user_namespaces
+    }
+
+    fn supports_runtime_handler(&self, runtime_handler: &str) -> bool {
+        runtime_handler.is_empty()
+            || lock(&self.inner.state)
+                .runtime_handlers
+                .contains_key(runtime_handler)
+    }
+
+    fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
+        let st = lock(&self.inner.state);
+        if runtime_handler.is_empty() {
+            st.user_namespaces
+        } else {
+            st.runtime_handlers
+                .get(runtime_handler)
+                .copied()
+                .unwrap_or(false)
+        }
+    }
+
+    fn supports_seccomp_profile(&self, profile: &crate::runtime::SeccompProfile) -> bool {
+        let st = lock(&self.inner.state);
+        match profile {
+            crate::runtime::SeccompProfile::Unconfined => true,
+            crate::runtime::SeccompProfile::RuntimeDefault => st.seccomp_runtime_default,
+            crate::runtime::SeccompProfile::Localhost(_) => st.seccomp_localhost,
+        }
+    }
+
+    fn reclaim_rootfs_cache(&self) -> impl Future<Output = Result<usize>> + Send {
+        lock(&self.inner.state).rootfs_cache_reclaims += 1;
+        ready(Ok(1))
+    }
+
+    fn supports_pid_target(&self) -> bool {
+        lock(&self.inner.state).pid_target
+    }
+
+    fn update_container_resources(
+        &self,
+        id: &str,
+        limits: &crate::runtime::ResourceLimits,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let inner = Arc::clone(&self.inner);
+        let id = id.to_owned();
+        let limits = *limits;
+        async move {
+            let barrier = {
+                let mut st = lock(&inner.state);
+                let name = st.containers.get(&id).map(|c| c.info.name.clone());
+                name.and_then(|n| st.update_barriers.remove(&n))
+            };
+            if let Some((entered, release)) = barrier {
+                entered.notify_one();
+                release.notified().await;
+            }
+            let mut st = lock(&inner.state);
+            match st
+                .containers
+                .get(&id)
+                .map(|c| (c.info.clone(), c.info.is_running()))
+            {
+                None => Err(rt_err(format!("container {id} not found"))),
+                Some((_, false)) => Err(rt_err(format!("container {id} is not running"))),
+                Some((info, true)) => {
+                    let (name, attempt) = (info.name, info.attempt);
+                    RtInner::op(
+                        &mut st,
+                        format!(
+                            "update {name}#{attempt} memory={} cpu={}/{} shares={}",
+                            limits.memory_max,
+                            limits.cpu_quota_us,
+                            limits.cpu_period_us,
+                            limits.cpu_shares
+                        ),
+                    );
+                    if let Some(n) = st.fail_updates.get_mut(&name).filter(|n| **n > 0) {
+                        *n -= 1;
+                        Err(err(
+                            ErrorKind::Invalid,
+                            format!(
+                                "attempting to set container {name} memory limit below current usage"
+                            ),
+                        ))
+                    } else if let Some(n) =
+                        st.fail_updates_partial.get_mut(&name).filter(|n| **n > 0)
+                    {
+                        *n -= 1;
+                        if let Some(c) = st.containers.get_mut(&id) {
+                            // Simulates memory.max written before cpu.max fails.
+                            c.cfg.resources.memory_max = limits.memory_max;
+                        }
+                        Err(rt_err(format!(
+                            "partial cgroup update for {name}: cpu.max write failed after memory.max"
+                        )))
+                    } else {
+                        if let Some(c) = st.containers.get_mut(&id) {
+                            c.cfg.resources = limits;
+                        }
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_pod_resources(
+        &self,
+        pod_uid: &str,
+        limits: &crate::runtime::ResourceLimits,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let mut st = lock(&self.inner.state);
+        let out = if st.fail_pod_updates > 0 {
+            st.fail_pod_updates -= 1;
+            Err(rt_err("injected pod cgroup update failure"))
+        } else if !st.sandboxes.contains_key(pod_uid) {
+            Err(rt_err(format!("sandbox {pod_uid} not found")))
+        } else {
+            RtInner::op(
+                &mut st,
+                format!(
+                    "update-pod {pod_uid} memory={} cpu={}/{} shares={}",
+                    limits.memory_max, limits.cpu_quota_us, limits.cpu_period_us, limits.cpu_shares
+                ),
+            );
+            st.pod_resources.insert(pod_uid.to_owned(), *limits);
+            Ok(())
+        };
+        drop(st);
+        core::future::ready(out)
+    }
+
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send {
         let mut st = lock(&self.inner.state);
+        if st.refuse_remove_running && st.containers.get(id).is_some_and(|c| c.info.is_running()) {
+            RtInner::op(&mut st, format!("remove_refused {id}"));
+            drop(st);
+            return ready(Err(rt_err(format!(
+                "container {id} is running; stop it first"
+            ))));
+        }
         if let Some(mut c) = st.containers.remove(id) {
             if let Some(t) = c.exit_task.take() {
                 t.abort();
@@ -2026,6 +3106,15 @@ impl PodRuntime for FakeRuntime {
     ) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send {
         let mut st = lock(&self.inner.state);
         st.list_calls += 1;
+        if st.fail_list_containers > 0 {
+            st.fail_list_containers -= 1;
+            st.list_containers_failures += 1;
+            drop(st);
+            return ready(Err(err(
+                ErrorKind::Runtime,
+                "injected list_containers failure",
+            )));
+        }
         let out = st
             .containers
             .values()
@@ -2080,20 +3169,28 @@ impl PodRuntime for FakeRuntime {
     }
 
     fn list_leaked_pod_uids(&self) -> impl Future<Output = Result<LeakedRootfsInventory>> + Send {
-        let unreadable_markers = {
-            let mut st = lock(&self.inner.state);
-            if st.fail_leaked_listing > 0 {
-                st.fail_leaked_listing -= 1;
-                return ready(Err(rt_err(
-                    "list container rootfs: input/output error (injected)",
-                )));
+        let inner = Arc::clone(&self.inner);
+        async move {
+            let barrier = lock(&inner.state).list_leaked_barrier.take();
+            if let Some((entered, release)) = barrier {
+                entered.notify_one();
+                release.notified().await;
             }
-            st.unreadable_markers
-        };
-        ready(Ok(LeakedRootfsInventory {
-            pod_uids: self.leaked_rootfs(),
-            unreadable_markers,
-        }))
+            let (pod_uids, unreadable_markers) = {
+                let mut st = lock(&inner.state);
+                if st.fail_leaked_listing > 0 {
+                    st.fail_leaked_listing -= 1;
+                    return Err(rt_err(
+                        "list container rootfs: input/output error (injected)",
+                    ));
+                }
+                (st.leaked.iter().cloned().collect(), st.unreadable_markers)
+            };
+            Ok(LeakedRootfsInventory {
+                pod_uids,
+                unreadable_markers,
+            })
+        }
     }
 
     /// The on-host inventory of a dead runtime: every sandbox still held.
@@ -2145,6 +3242,8 @@ impl PodRuntime for FakeRuntime {
             ))));
         }
         st.sandboxes.remove(pod_uid);
+        st.unobserved_host_network.remove(pod_uid);
+        Self::unpin_netns(&st, pod_uid);
         st.leaked.remove(pod_uid);
         let ids: Vec<String> = st
             .containers
@@ -2163,11 +3262,57 @@ impl PodRuntime for FakeRuntime {
         ready(Ok(()))
     }
 
+    /// The recorded network mode of a held sandbox — on-host state, so it
+    /// answers while the runtime is unhealthy too. A missing (already removed)
+    /// sandbox reports [`SandboxNetworkMode::Unknown`], never `Pod`.
+    fn sandbox_network_mode(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<SandboxNetworkMode>> + Send {
+        let mode = match lock(&self.inner.state).sandboxes.get(pod_uid) {
+            Some((cfg, ..)) if cfg.host_network => SandboxNetworkMode::Host,
+            Some(_) => SandboxNetworkMode::Pod,
+            None => SandboxNetworkMode::Unknown,
+        };
+        ready(Ok(mode))
+    }
+
+    fn sandbox_ips(
+        &self,
+        pod_uid: &str,
+    ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send {
+        let st = lock(&self.inner.state);
+        let out = match &st.managed_ips {
+            None => Ok(None),
+            Some(_) if !st.sandboxes.contains_key(pod_uid) => Err(err(
+                ErrorKind::NotFound,
+                format!("sandbox {pod_uid} not found"),
+            )),
+            Some(ips) => Ok(Some(ips.clone())),
+        };
+        drop(st);
+        ready(out)
+    }
+
     /// Each call replaces the previous subscriber (a restarted kubelet re-subscribes).
     fn take_events(&self) -> Option<mpsc::Receiver<RuntimeEvent>> {
         let (tx, rx) = mpsc::channel(1024);
         lock(&self.inner.state).events = Some(tx);
         Some(rx)
+    }
+
+    /// `<root>/<uid>/net` under [`FakeRuntime::pin_netns_under`] (empty —
+    /// refused by `ADD` — for a uid that is not one path component); else
+    /// the `rustkube-rt` default layout.
+    fn sandbox_netns(&self, pod_uid: &str) -> PathBuf {
+        match Self::netns_pin(&lock(&self.inner.state), pod_uid) {
+            Ok(Some(pin)) => pin,
+            Ok(None) => PathBuf::from(crate::runtime::DEFAULT_RUN_DIR)
+                .join("sandboxes")
+                .join(pod_uid)
+                .join("net"),
+            Err(_) => PathBuf::new(),
+        }
     }
 }
 
@@ -2188,6 +3333,7 @@ pub struct FakeImages {
     pulls: Mutex<Vec<String>>,
     private: Mutex<HashMap<String, String>>,
     delays: Mutex<HashMap<String, Duration>>,
+    reclaimed: Mutex<Vec<String>>,
 }
 
 impl FakeImages {
@@ -2208,7 +3354,10 @@ impl FakeImages {
             working_dir: "/".to_owned(),
             user: String::new(),
             access: ImageAccess::Public,
-            layers: vec![PathBuf::from(format!("/fake/layers/{h:016x}"))],
+            // Shaped like a real store layer (`layers/sha256/<diff_id>/rootfs`).
+            layers: vec![PathBuf::from(format!(
+                "/fake/images/layers/sha256/{h:016x}{h:016x}{h:016x}{h:016x}/rootfs"
+            ))],
         }
     }
 
@@ -2252,6 +3401,12 @@ impl FakeImages {
     #[must_use]
     pub fn pulls(&self) -> Vec<String> {
         lock(&self.pulls).clone()
+    }
+
+    /// Unused images reclaimed by eviction disk GC so far.
+    #[must_use]
+    pub fn reclaimed(&self) -> Vec<String> {
+        lock(&self.reclaimed).clone()
     }
 
     fn pull_now(&self, image: &str, ids: &[String]) -> Result<ImageRef> {
@@ -2311,6 +3466,16 @@ impl ImageService for FakeImages {
             .unwrap_or_default()
     }
 
+    /// The effective (last) Secret as the credential: username
+    /// [`Self::credential_id`] of it, password the Secret payload.
+    fn registry_auth(&self, _image: &str, pull_secrets: &[Vec<u8>]) -> Option<RegistryAuth> {
+        pull_secrets.last().map(|s| RegistryAuth {
+            username: Self::credential_id(s),
+            password: String::from_utf8_lossy(s).into_owned(),
+            ..RegistryAuth::default()
+        })
+    }
+
     fn pull_image(
         &self,
         image: &str,
@@ -2326,6 +3491,31 @@ impl ImageService for FakeImages {
             }
             self.pull_now(&image, &ids)
         }
+    }
+
+    fn reclaim_unused(
+        &self,
+        in_use: &HashSet<String>,
+    ) -> impl Future<Output = Result<usize>> + Send {
+        let mut present = lock(&self.present);
+        let unused: Vec<String> = present
+            .iter()
+            .filter(|(k, v)| {
+                !in_use.contains(k.as_str())
+                    && !in_use.contains(v.image.as_str())
+                    && !in_use.contains(v.image_id.as_str())
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &unused {
+            present.remove(k);
+        }
+        drop(present);
+        let count = unused.len();
+        if count > 0 {
+            lock(&self.reclaimed).extend(unused);
+        }
+        ready(Ok(count))
     }
 }
 
@@ -2344,6 +3534,33 @@ pub struct FakeVolumes {
     failing_teardowns: Mutex<BTreeSet<String>>,
     /// Remaining injected `list_pods` failures.
     fail_list_pods: Mutex<u32>,
+    /// Pods whose memory-backed volumes were released (in order).
+    memory_releases: Mutex<Vec<String>>,
+    /// The trusted memory `emptyDir` names each release received (latest
+    /// per pod UID).
+    memory_release_trusted: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    /// Termination-message files `(pod_uid, file)` → contents (what the
+    /// container "wrote").
+    termination_logs: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    /// [`VolumeManager::write_termination_source`] records (they survive a
+    /// simulated kubelet restart, like the host manager's files).
+    termination_sources: Mutex<BTreeMap<(String, String), Vec<u8>>>,
+    /// [`Self::with_termination_log_mounts`]: hand out a (synthetic) pinned
+    /// handle so the container config carries the termination-message mount.
+    termination_log_mounts: Mutex<bool>,
+    /// [`Self::with_pinned_host_paths`]: `hostPath` volumes get a real
+    /// pinned `O_PATH` handle on their (existing) host path.
+    pin_host_paths: Mutex<bool>,
+    /// Recorded `image` volumes by pod UID (like the host manager's
+    /// records: written by setup, kept across a simulated kubelet restart,
+    /// dropped by teardown).
+    image_records: Mutex<BTreeMap<String, BTreeMap<String, crate::volumes::ImageVolume>>>,
+    /// Weak refs to `VolumeHandle`s returned by [`VolumeManager::setup`] per
+    /// pod UID, inspected when [`VolumeManager::teardown`] runs.
+    issued_handles: Mutex<BTreeMap<String, Vec<std::sync::Weak<std::os::fd::OwnedFd>>>>,
+    /// Number of issued `VolumeHandle`s still alive when
+    /// [`VolumeManager::teardown`] ran for each pod UID.
+    live_handles_at_teardown: Mutex<BTreeMap<String, usize>>,
 }
 
 impl FakeVolumes {
@@ -2357,6 +3574,46 @@ impl FakeVolumes {
     #[must_use]
     pub fn teardowns(&self) -> Vec<String> {
         lock(&self.teardowns).clone()
+    }
+
+    /// Pods whose memory-backed volumes were released (in order), see
+    /// [`VolumeManager::release_memory_volumes`].
+    #[must_use]
+    pub fn memory_releases(&self) -> Vec<String> {
+        lock(&self.memory_releases).clone()
+    }
+
+    /// The `trusted_memory_empty_dirs` the latest
+    /// [`VolumeManager::release_memory_volumes`] of `pod_uid` received
+    /// (`None`: never released).
+    #[must_use]
+    pub fn memory_release_trusted(&self, pod_uid: &str) -> Option<BTreeSet<String>> {
+        lock(&self.memory_release_trusted).get(pod_uid).cloned()
+    }
+
+    /// Termination-message files created so far (`(pod_uid, file)`, sorted).
+    #[must_use]
+    pub fn termination_logs(&self) -> Vec<(String, String)> {
+        lock(&self.termination_logs).keys().cloned().collect()
+    }
+
+    /// Simulates the container writing `data` to its termination-message
+    /// file `file` (see [`crate::termination::file_name`]).
+    pub fn write_termination_log(&self, pod_uid: &str, file: &str, data: &[u8]) {
+        lock(&self.termination_logs).insert((pod_uid.to_owned(), file.to_owned()), data.to_vec());
+    }
+
+    /// Makes [`VolumeManager::create_termination_log`] return a host path
+    /// with a synthetic pinned handle (`/dev/null`), so container configs
+    /// carry the termination-message bind mount.
+    pub fn with_termination_log_mounts(&self) {
+        *lock(&self.termination_log_mounts) = true;
+    }
+
+    /// Makes `setup` pin every existing `hostPath` volume root (`O_PATH`),
+    /// like the host manager, so mounts of it resolve real host files.
+    pub fn with_pinned_host_paths(&self) {
+        *lock(&self.pin_host_paths) = true;
     }
 
     /// Fails the next `n` setups.
@@ -2401,6 +3658,13 @@ impl FakeVolumes {
     pub fn setup_count(&self, pod_uid: &str) -> u32 {
         lock(&self.setups).get(pod_uid).copied().unwrap_or(0)
     }
+
+    /// Number of `VolumeHandle`s issued by [`VolumeManager::setup`] that were
+    /// still alive when [`VolumeManager::teardown`] ran for `pod_uid`.
+    #[must_use]
+    pub fn live_handles_at_teardown(&self, pod_uid: &str) -> Option<usize> {
+        lock(&self.live_handles_at_teardown).get(pod_uid).copied()
+    }
 }
 
 impl VolumeManager for FakeVolumes {
@@ -2414,15 +3678,65 @@ impl VolumeManager for FakeVolumes {
         }
         lock(&self.active).insert(pod_uid.to_owned(), plans.to_vec());
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
+        for p in plans {
+            if let VolumeKind::Image(iv) = &p.kind {
+                lock(&self.image_records)
+                    .entry(pod_uid.to_owned())
+                    .or_default()
+                    .insert(p.name.clone(), iv.as_ref().clone());
+            }
+        }
+        let mut handles = BTreeMap::new();
+        if *lock(&self.pin_host_paths) {
+            use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
+            for p in plans {
+                if let crate::volumes::VolumeKind::HostPath { path, .. } = &p.kind {
+                    if let Ok(fd) = openat(
+                        CWD,
+                        path.as_str(),
+                        OFlags::PATH | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        let handle = VolumeHandle::new(fd);
+                        lock(&self.issued_handles)
+                            .entry(pod_uid.to_owned())
+                            .or_default()
+                            .push(handle.downgrade());
+                        handles.insert(p.name.clone(), handle);
+                    }
+                }
+            }
+        }
         Ok(PodVolumes {
-            handles: BTreeMap::new(),
+            handles,
+            managed: plans
+                .iter()
+                .filter(|p| p.kubelet_managed())
+                .map(|p| p.name.clone())
+                .collect(),
+            kubelet_managed: plans
+                .iter()
+                .filter(|p| !matches!(p.kind, VolumeKind::HostPath { .. } | VolumeKind::Image(_)))
+                .map(|p| p.name.clone())
+                .collect(),
+            host_paths: plans
+                .iter()
+                .filter(|p| matches!(p.kind, VolumeKind::HostPath { .. }))
+                .map(|p| p.name.clone())
+                .collect(),
+            images: plans
+                .iter()
+                .filter(|p| matches!(p.kind, VolumeKind::Image(_)))
+                .map(|p| p.name.clone())
+                .collect(),
             paths: plans
                 .iter()
                 .map(|p| {
-                    (
-                        p.name.clone(),
-                        PathBuf::from(format!("/fake/pods/{pod_uid}/volumes/{}", p.name)),
-                    )
+                    let path = match &p.kind {
+                        crate::volumes::VolumeKind::HostPath { path, .. } => PathBuf::from(path),
+                        _ => PathBuf::from(format!("/fake/pods/{pod_uid}/volumes/{}", p.name)),
+                    };
+                    (p.name.clone(), path)
                 })
                 .collect(),
         })
@@ -2452,9 +3766,116 @@ impl VolumeManager for FakeVolumes {
                 return Err(err(ErrorKind::Volume, "injected volume teardown failure"));
             }
         }
+        let live = lock(&self.issued_handles)
+            .get(pod_uid)
+            .map_or(0, |ws| ws.iter().filter(|w| w.upgrade().is_some()).count());
+        lock(&self.live_handles_at_teardown).insert(pod_uid.to_owned(), live);
         lock(&self.active).remove(pod_uid);
+        lock(&self.image_records).remove(pod_uid);
         lock(&self.teardowns).push(pod_uid.to_owned());
         Ok(())
+    }
+
+    fn recorded_image_volumes(
+        &self,
+        pod_uid: &str,
+    ) -> Result<BTreeMap<String, crate::volumes::ImageVolume>> {
+        Ok(lock(&self.image_records)
+            .get(pod_uid)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn image_volume_gc_roots(&self) -> Result<Vec<String>> {
+        let records = lock(&self.image_records);
+        let mut out = Vec::new();
+        for iv in records.values().flat_map(BTreeMap::values) {
+            out.extend(crate::image_volume::gc_roots(iv, None)?);
+        }
+        drop(records);
+        Ok(out)
+    }
+
+    fn release_memory_volumes(
+        &self,
+        pod_uid: &str,
+        trusted_memory_empty_dirs: &BTreeSet<String>,
+    ) -> Result<usize> {
+        let n = lock(&self.active).get(pod_uid).map_or(0, |plans| {
+            plans
+                .iter()
+                // Payload mounts only: a memory `emptyDir` survives the
+                // shutdown release (see `HostVolumeManager`).
+                .filter(|p| matches!(&p.kind, VolumeKind::Payload { memory: true, .. }))
+                .count()
+        });
+        lock(&self.memory_releases).push(pod_uid.to_owned());
+        lock(&self.memory_release_trusted)
+            .insert(pod_uid.to_owned(), trusted_memory_empty_dirs.clone());
+        Ok(n)
+    }
+
+    fn create_termination_log(
+        &self,
+        pod_uid: &str,
+        file: &str,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        lock(&self.termination_logs).insert((pod_uid.to_owned(), file.to_owned()), Vec::new());
+        lock(&self.termination_sources).remove(&(pod_uid.to_owned(), file.to_owned()));
+        if !*lock(&self.termination_log_mounts) {
+            return Ok(None);
+        }
+        let fd = std::fs::File::open("/dev/null")
+            .map_err(|e| err(ErrorKind::Volume, format!("open /dev/null: {e}")))?;
+        Ok(Some((
+            PathBuf::from(format!(
+                "/fake/pods/{pod_uid}/{}/{file}",
+                crate::termination::TERMINATION_LOG_DIR
+            )),
+            VolumeHandle::new(fd.into()),
+        )))
+    }
+
+    fn read_termination_log(
+        &self,
+        pod_uid: &str,
+        file: &str,
+        max: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        Ok(lock(&self.termination_logs)
+            .get(&(pod_uid.to_owned(), file.to_owned()))
+            .map(|d| {
+                d.get(d.len().saturating_sub(max)..)
+                    .unwrap_or_default()
+                    .to_vec()
+            }))
+    }
+
+    fn write_termination_source(&self, pod_uid: &str, file: &str, record: &[u8]) -> Result<()> {
+        lock(&self.termination_sources)
+            .insert((pod_uid.to_owned(), file.to_owned()), record.to_vec());
+        Ok(())
+    }
+
+    fn read_termination_source(&self, pod_uid: &str, file: &str) -> Result<Option<Vec<u8>>> {
+        Ok(lock(&self.termination_sources)
+            .get(&(pod_uid.to_owned(), file.to_owned()))
+            .cloned())
+    }
+
+    fn volumes_in_use(&self) -> Vec<String> {
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        for plans in lock(&self.active).values() {
+            for p in plans {
+                if let VolumeKind::Csi(v) = &p.kind {
+                    out.insert(rk_volume_binding::csi_unique_volume_name(
+                        &v.driver,
+                        &v.volume_handle,
+                    ));
+                }
+            }
+        }
+        out.into_iter().collect()
     }
 
     fn list_pods(&self) -> Result<Vec<String>> {
@@ -2495,6 +3916,8 @@ pub struct FakeNetwork {
     fail_status: Mutex<u32>,
     /// Runtime whose op log also records `cni_add` / `cni_del` calls.
     op_log: Mutex<Option<Arc<FakeRuntime>>>,
+    /// `hostPort` forwards of the latest `ADD` of each pod UID.
+    port_mappings: Mutex<BTreeMap<String, Vec<crate::runtime::HostPortMapping>>>,
 }
 
 impl FakeNetwork {
@@ -2632,12 +4055,20 @@ impl FakeNetwork {
     pub fn teardowns(&self) -> Vec<String> {
         lock(&self.teardowns).clone()
     }
+
+    /// The `hostPort` forwards (CNI `portMappings`) the latest `ADD` of
+    /// `pod_uid` carried (`None`: never attached).
+    #[must_use]
+    pub fn port_mappings(&self, pod_uid: &str) -> Option<Vec<crate::runtime::HostPortMapping>> {
+        lock(&self.port_mappings).get(pod_uid).cloned()
+    }
 }
 
 impl PodNetwork for FakeNetwork {
     fn setup(&self, att: &NetworkAttachment) -> impl Future<Output = Result<PodIps>> + Send {
         self.log_op("cni_add", &att.pod_uid);
         lock(&self.setups).push(att.pod_uid.clone());
+        lock(&self.port_mappings).insert(att.pod_uid.clone(), att.port_mappings.clone());
         if lock(&self.deleting).contains(&att.pod_uid) {
             *lock(&self.stale_adds) += 1;
         }

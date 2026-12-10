@@ -1,4 +1,4 @@
-//! Built-in resource registry (36 resources over 11 API groups).
+//! Built-in resource registry (57 resources over 17 API groups).
 //!
 //! One `'static` [`ResourceDef`] per served `group/version/resource`, carrying
 //! everything the request pipeline needs that is not typed behaviour: scope,
@@ -23,6 +23,10 @@ pub const SUB_EVICTION: u8 = 1 << 3;
 pub const SUB_FINALIZE: u8 = 1 << 4;
 /// `certificatesigningrequests/approval`.
 pub const SUB_APPROVAL: u8 = 1 << 5;
+/// `pods/ephemeralcontainers`.
+pub const SUB_EPHEMERAL_CONTAINERS: u8 = 1 << 6;
+/// `pods/resize` (KEP-1287, `podResizeStrategy`).
+pub const SUB_RESIZE: u8 = 1 << 7;
 
 /// Stable identifier of every registered resource (static dispatch key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -64,6 +68,8 @@ pub enum ResourceId {
     HorizontalPodAutoscalers,
     PriorityClasses,
     CertificateSigningRequests,
+    ClusterTrustBundles,
+    PodCertificateRequests,
     // ---- served-surface additions (kept together; see `ALL`) --------------
     /// `batch/v1` `jobs`.
     Jobs,
@@ -81,6 +87,27 @@ pub enum ResourceId {
     VolumeAttributesClasses,
     /// `node.k8s.io/v1` `runtimeclasses`.
     RuntimeClasses,
+    /// `admissionregistration.k8s.io/v1` `mutatingwebhookconfigurations`.
+    MutatingWebhookConfigurations,
+    /// `admissionregistration.k8s.io/v1` `validatingwebhookconfigurations`.
+    ValidatingWebhookConfigurations,
+    /// `admissionregistration.k8s.io/v1` `validatingadmissionpolicies`.
+    ValidatingAdmissionPolicies,
+    /// `admissionregistration.k8s.io/v1` `validatingadmissionpolicybindings`.
+    ValidatingAdmissionPolicyBindings,
+    /// `admissionregistration.k8s.io/v1` `mutatingadmissionpolicies`.
+    MutatingAdmissionPolicies,
+    /// `admissionregistration.k8s.io/v1` `mutatingadmissionpolicybindings`.
+    MutatingAdmissionPolicyBindings,
+    FlowSchemas,
+    PriorityLevelConfigurations,
+    /// `batch/v1` `cronjobs`.
+    CronJobs,
+    /// `autoscaling/v2` `horizontalpodautoscalers` (cohabits with, and is
+    /// the storage version of, `autoscaling/v1`).
+    HorizontalPodAutoscalersV2,
+    /// `storagemigration.k8s.io/v1` `storageversionmigrations` (KEP-4192).
+    StorageVersionMigrations,
     /// `apiextensions.k8s.io/v1` `customresourcedefinitions` (opt-in:
     /// served only by a pipeline built with CRDs enabled, never in
     /// [`ALL`]).
@@ -88,6 +115,22 @@ pub enum ResourceId {
     /// `apiregistration.k8s.io/v1` `apiservices` (opt-in: served only by a
     /// pipeline built with the aggregation layer enabled, never in [`ALL`]).
     ApiServices,
+    /// `resource.k8s.io/v1` `deviceclasses` (opt-in: served only when dynamic
+    /// resource allocation is enabled, never in [`ALL`]).
+    DeviceClasses,
+    /// `resource.k8s.io/v1` `resourceclaims` (opt-in: served only by a
+    /// pipeline built with dynamic resource allocation enabled, never in
+    /// [`ALL`]).
+    ResourceClaims,
+    /// `resource.k8s.io/v1` `resourceclaimtemplates` (opt-in: served only when
+    /// dynamic resource allocation is enabled, never in [`ALL`]).
+    ResourceClaimTemplates,
+    /// `resource.k8s.io/v1` `resourceslices` (opt-in: served only when dynamic
+    /// resource allocation is enabled, never in [`ALL`]).
+    ResourceSlices,
+    /// `resource.k8s.io/v1` `devicetaintrules` (KEP-5055; opt-in: served only
+    /// when dynamic resource allocation is enabled, never in [`ALL`]).
+    DeviceTaintRules,
 }
 
 const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
@@ -120,7 +163,13 @@ pub struct ResourceDef {
     pub tracks_generation: bool,
     /// DELETE answers with the deleted object instead of a `Status`.
     pub return_deleted: bool,
-    /// PUT on a missing object creates it (`AllowCreateOnUpdate`).
+    /// PUT on a missing object creates it (`AllowCreateOnUpdate`). Matches
+    /// the upstream v1.37.3 strategies: `true` only for `services`
+    /// (`pkg/registry/core/service/strategy.go:103-105`), `endpoints`,
+    /// both `events` APIs, `limitranges`
+    /// (`core/limitrange/strategy.go:69-71`), `leases` and the four RBAC
+    /// kinds (`rbac/{role,rolebinding,clusterrole,clusterrolebinding}/strategy.go`).
+    /// Pinned by the `create_on_update_matches_upstream` test.
     pub create_on_update: bool,
     /// PUT without `metadata.resourceVersion` overwrites the latest stored
     /// state (`AllowUnconditionalUpdate`). `false` rejects it with `422`
@@ -150,15 +199,31 @@ impl ResourceDef {
             ("rbac.authorization.k8s.io", _) => "rbac.authorization.k8s.io/v1",
             ("networking.k8s.io", _) => "networking.k8s.io/v1",
             ("policy", _) => "policy/v1",
+            ("autoscaling", "v2") => "autoscaling/v2",
             ("autoscaling", _) => "autoscaling/v1",
             ("scheduling.k8s.io", _) => "scheduling.k8s.io/v1",
             ("certificates.k8s.io", _) => "certificates.k8s.io/v1",
             ("batch", _) => "batch/v1",
             ("storage.k8s.io", _) => "storage.k8s.io/v1",
             ("node.k8s.io", _) => "node.k8s.io/v1",
+            ("admissionregistration.k8s.io", _) => "admissionregistration.k8s.io/v1",
+            ("flowcontrol.apiserver.k8s.io", _) => "flowcontrol.apiserver.k8s.io/v1",
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
+            ("resource.k8s.io", _) => "resource.k8s.io/v1",
+            ("storagemigration.k8s.io", _) => "storagemigration.k8s.io/v1",
             _ => "",
+        }
+    }
+
+    /// Upstream Go internal package name for `fmt.Sprintf("%T", obj)` in
+    /// `endpoints/handlers/response.go:418,438` (e.g. `core`, `apps`, `rbac`).
+    #[must_use]
+    pub fn go_pkg(&self) -> &str {
+        if self.group.is_empty() {
+            "core"
+        } else {
+            self.group.split('.').next().unwrap_or(self.group)
         }
     }
 
@@ -166,6 +231,42 @@ impl ResourceDef {
     #[must_use]
     pub const fn has(&self, sub: u8) -> bool {
         self.sub & sub != 0
+    }
+
+    /// Whether `DELETE` on the collection (`deletecollection`) is supported.
+    ///
+    /// Upstream `pkg/registry/core/namespace/storage/storage.go:44-308`:
+    /// `namespaces` implements `rest.GracefulDeleter` but not
+    /// `rest.CollectionDeleter`, so no `deletecollection` route is installed.
+    #[must_use]
+    pub const fn allows_delete_collection(&self) -> bool {
+        !matches!(self.id, ResourceId::Namespaces)
+    }
+
+    /// Whether the upstream REST storage implements
+    /// `rest.CorruptObjectDeleterProvider`
+    /// (`staging/src/k8s.io/apiserver/pkg/endpoints/handlers/delete.go:147`).
+    ///
+    /// Upstream deletable storages that do NOT implement it (and therefore
+    /// fail `ignoreStoreReadErrorWithClusterBreakingPotential=true` with
+    /// `500 InternalError` before authorization and before reading storage):
+    /// - `namespaces`: `pkg/registry/core/namespace/storage/storage.go:44` holds
+    ///   `store *genericregistry.Store` as a named field rather than embedding it.
+    /// - `roles`, `rolebindings`, `clusterroles`, `clusterrolebindings`: wrapped
+    ///   in `pkg/registry/rbac/*/policybased/storage.go` (wired at
+    ///   `pkg/registry/rbac/rest/storage_rbac.go:110-125`), which embeds the
+    ///   `rest.StandardStorage` interface (omitting `CorruptObjectDeleterProvider`)
+    ///   and does not forward `GetCorruptObjDeleter`.
+    #[must_use]
+    pub const fn allows_unsafe_delete(&self) -> bool {
+        !matches!(
+            self.id,
+            ResourceId::Namespaces
+                | ResourceId::Roles
+                | ResourceId::RoleBindings
+                | ResourceId::ClusterRoles
+                | ResourceId::ClusterRoleBindings
+        )
     }
 
     /// Storage key of one object.
@@ -234,12 +335,72 @@ impl ResourceDef {
         Some(k)
     }
 
-    /// Whether `label` is a supported field-selector label.
+    /// Which upstream field-label conversion func serves this kind
+    /// (`Scheme.ConvertFieldLabel`,
+    /// `staging/src/k8s.io/apimachinery/pkg/runtime/scheme.go:472-478`).
+    #[must_use]
+    pub const fn field_label_conversion(&self) -> FieldLabelConversion {
+        use ResourceId as R;
+        match self.id {
+            // `pkg/apis/core/v1/conversion.go:34-55` (Pod), `:75-87` (ReplicationController),
+            // `:267-289` (Event), `:304-316` (Secret), `:318-331` (Service);
+            // `pkg/apis/events/v1/conversion.go:63-86` (events.k8s.io Event);
+            // `pkg/apis/batch/v1/conversion.go` (Job: `status.successful`);
+            // `pkg/apis/certificates/v1/conversion.go` (PodCertificateRequest).
+            R::Pods
+            | R::ReplicationControllers
+            | R::Events
+            | R::Secrets
+            | R::Services
+            | R::EventsV1
+            | R::Jobs
+            | R::PodCertificateRequests => FieldLabelConversion::Custom { namespace: true },
+            // `pkg/apis/core/v1/conversion.go:60-72` (Node), `:291-302` (Namespace);
+            // `pkg/apis/certificates/v1/conversion.go:30-41` (CertificateSigningRequest, ClusterTrustBundle);
+            // `pkg/apis/resource/v1/conversion.go` (ResourceSlice).
+            R::Nodes
+            | R::Namespaces
+            | R::CertificateSigningRequests
+            | R::ClusterTrustBundles
+            | R::ResourceSlices => FieldLabelConversion::Custom { namespace: false },
+            _ => FieldLabelConversion::Default,
+        }
+    }
+
+    /// Whether `label` is a supported field-selector label, exactly as
+    /// upstream's conversion func accepts it ([`Self::field_label_conversion`]):
+    /// the default func takes only `metadata.name` / `metadata.namespace`
+    /// (even on cluster-scoped kinds); a kind-specific func takes
+    /// `metadata.name`, its [`Self::field_labels`] and `metadata.namespace`
+    /// only where it lists it.
     #[must_use]
     pub fn supports_field(&self, label: &str) -> bool {
-        matches!(label, "metadata.name" | "metadata.namespace")
-            || self.field_labels.contains(&label)
+        match self.field_label_conversion() {
+            FieldLabelConversion::Default => {
+                matches!(label, "metadata.name" | "metadata.namespace")
+            }
+            FieldLabelConversion::Custom { namespace } => {
+                label == "metadata.name"
+                    || (namespace && label == "metadata.namespace")
+                    || self.field_labels.contains(&label)
+            }
+        }
     }
+}
+
+/// Upstream field-label conversion func of a kind (`fieldSelector` keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldLabelConversion {
+    /// `runtime.DefaultMetaV1FieldSelectorConversion`: `metadata.name` and
+    /// `metadata.namespace` only; rejects with `"X" is not a known field
+    /// selector: only "metadata.name", "metadata.namespace"`.
+    Default,
+    /// A kind-specific `AddFieldLabelConversionFunc`; rejects with `field
+    /// label not supported: X`.
+    Custom {
+        /// Whether the func lists `metadata.namespace`.
+        namespace: bool,
+    },
 }
 
 macro_rules! def {
@@ -274,13 +435,15 @@ macro_rules! def {
 }
 
 // ---- core/v1 ---------------------------------------------------------------
+// `pkg/apis/core/v1/conversion.go:34-55`: Pod field label conversion accepts
+// `status.podIPs` and legacy alias `spec.host` (mapped to `spec.nodeName`).
 def!(PODS, Pods, "", "v1", "pods", "pod", "Pod", "PodList", ns = true, prefix = "/registry/pods/",
-    sub = SUB_STATUS | SUB_BINDING | SUB_EVICTION, gen = true, ret = true, cou = false, uu = true, ttl = 0,
+    sub = SUB_STATUS | SUB_BINDING | SUB_EVICTION | SUB_EPHEMERAL_CONTAINERS | SUB_RESIZE, gen = true, ret = true, cou = false, uu = true, ttl = 0,
     short = ["po"], fields = ["spec.nodeName", "spec.restartPolicy", "spec.schedulerName",
     "spec.serviceAccountName", "spec.hostNetwork", "status.phase", "status.podIP",
-    "status.nominatedNodeName"]);
+    "status.podIPs", "status.nominatedNodeName", "spec.host"]);
 def!(SERVICES, Services, "", "v1", "services", "service", "Service", "ServiceList", ns = true,
-    prefix = "/registry/services/specs/", sub = SUB_STATUS, gen = false, ret = true, cou = false, uu = true,
+    prefix = "/registry/services/specs/", sub = SUB_STATUS, gen = false, ret = true, cou = true, uu = true,
     ttl = 0, short = ["svc"], fields = ["spec.clusterIP", "spec.type"]);
 def!(ENDPOINTS, Endpoints, "", "v1", "endpoints", "endpoints", "Endpoints", "EndpointsList",
     ns = true, prefix = "/registry/services/endpoints/", sub = 0, gen = false, ret = false,
@@ -291,9 +454,13 @@ def!(CONFIGMAPS, ConfigMaps, "", "v1", "configmaps", "configmap", "ConfigMap", "
 def!(SECRETS, Secrets, "", "v1", "secrets", "secret", "Secret", "SecretList", ns = true,
     prefix = "/registry/secrets/", sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0,
     short = [], fields = ["type"]);
+// `ret = true`: `ReturnDeletedObject: true` in upstream
+// `pkg/registry/core/{serviceaccount,persistentvolume,persistentvolumeclaim,
+// resourcequota,podtemplate}/storage/storage.go` (also pods, services and
+// namespaces; every other served store returns a `Status`).
 def!(SERVICEACCOUNTS, ServiceAccounts, "", "v1", "serviceaccounts", "serviceaccount",
     "ServiceAccount", "ServiceAccountList", ns = true, prefix = "/registry/serviceaccounts/",
-    sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["sa"], fields = []);
+    sub = 0, gen = false, ret = true, cou = false, uu = true, ttl = 0, short = ["sa"], fields = []);
 def!(NAMESPACES, Namespaces, "", "v1", "namespaces", "namespace", "Namespace", "NamespaceList",
     ns = false, prefix = "/registry/namespaces/", sub = SUB_STATUS | SUB_FINALIZE, gen = false,
     ret = true, cou = false, uu = true, ttl = 0, short = ["ns"], fields = ["status.phase"]);
@@ -302,10 +469,10 @@ def!(NODES, Nodes, "", "v1", "nodes", "node", "Node", "NodeList", ns = false,
     short = ["no"], fields = ["spec.unschedulable"]);
 def!(PERSISTENTVOLUMES, PersistentVolumes, "", "v1", "persistentvolumes", "persistentvolume",
     "PersistentVolume", "PersistentVolumeList", ns = false, prefix = "/registry/persistentvolumes/",
-    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["pv"], fields = []);
+    sub = SUB_STATUS, gen = false, ret = true, cou = false, uu = true, ttl = 0, short = ["pv"], fields = []);
 def!(PERSISTENTVOLUMECLAIMS, PersistentVolumeClaims, "", "v1", "persistentvolumeclaims",
     "persistentvolumeclaim", "PersistentVolumeClaim", "PersistentVolumeClaimList", ns = true,
-    prefix = "/registry/persistentvolumeclaims/", sub = SUB_STATUS, gen = false, ret = false,
+    prefix = "/registry/persistentvolumeclaims/", sub = SUB_STATUS, gen = false, ret = true,
     cou = false, uu = true, ttl = 0, short = ["pvc"], fields = []);
 def!(EVENTS, Events, "", "v1", "events", "event", "Event", "EventList", ns = true,
     prefix = "/registry/events/", sub = 0, gen = false, ret = false, cou = true, uu = true, ttl = 3600,
@@ -315,18 +482,18 @@ def!(EVENTS, Events, "", "v1", "events", "event", "Event", "EventList", ns = tru
     "reportingComponent", "source", "type"]);
 def!(LIMITRANGES, LimitRanges, "", "v1", "limitranges", "limitrange", "LimitRange",
     "LimitRangeList", ns = true, prefix = "/registry/limitranges/", sub = 0, gen = false,
-    ret = false, cou = false, uu = true, ttl = 0, short = ["limits"], fields = []);
+    ret = false, cou = true, uu = true, ttl = 0, short = ["limits"], fields = []);
 def!(RESOURCEQUOTAS, ResourceQuotas, "", "v1", "resourcequotas", "resourcequota",
     "ResourceQuota", "ResourceQuotaList", ns = true, prefix = "/registry/resourcequotas/",
-    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["quota"],
+    sub = SUB_STATUS, gen = false, ret = true, cou = false, uu = true, ttl = 0, short = ["quota"],
     fields = []);
 def!(REPLICATIONCONTROLLERS, ReplicationControllers, "", "v1", "replicationcontrollers",
     "replicationcontroller", "ReplicationController", "ReplicationControllerList", ns = true,
     prefix = "/registry/controllers/", sub = SUB_STATUS | SUB_SCALE, gen = true, ret = false,
     cou = false, uu = true, ttl = 0, short = ["rc"], fields = ["status.replicas"]);
 def!(PODTEMPLATES, PodTemplates, "", "v1", "podtemplates", "podtemplate", "PodTemplate",
-    "PodTemplateList", ns = true, prefix = "/registry/podtemplates/", sub = 0, gen = false,
-    ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+    "PodTemplateList", ns = true, prefix = "/registry/podtemplates/", sub = 0, gen = true,
+    ret = true, cou = false, uu = true, ttl = 0, short = [], fields = []);
 
 // ---- apps/v1 ---------------------------------------------------------------
 def!(DEPLOYMENTS, Deployments, "apps", "v1", "deployments", "deployment", "Deployment",
@@ -334,7 +501,7 @@ def!(DEPLOYMENTS, Deployments, "apps", "v1", "deployments", "deployment", "Deplo
     gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["deploy"], fields = []);
 def!(REPLICASETS, ReplicaSets, "apps", "v1", "replicasets", "replicaset", "ReplicaSet",
     "ReplicaSetList", ns = true, prefix = "/registry/replicasets/", sub = SUB_STATUS | SUB_SCALE,
-    gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["rs"], fields = ["status.replicas"]);
+    gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["rs"], fields = []);
 def!(DAEMONSETS, DaemonSets, "apps", "v1", "daemonsets", "daemonset", "DaemonSet",
     "DaemonSetList", ns = true, prefix = "/registry/daemonsets/", sub = SUB_STATUS, gen = true,
     ret = false, cou = false, uu = true, ttl = 0, short = ["ds"], fields = []);
@@ -363,18 +530,18 @@ def!(EVENTS_V1, EventsV1, "events.k8s.io", "v1", "events", "event", "Event", "Ev
 
 // ---- rbac.authorization.k8s.io/v1 ------------------------------------------
 def!(ROLES, Roles, "rbac.authorization.k8s.io", "v1", "roles", "role", "Role", "RoleList",
-    ns = true, prefix = "/registry/roles/", sub = 0, gen = false, ret = false, cou = false, uu = true,
+    ns = true, prefix = "/registry/roles/", sub = 0, gen = false, ret = false, cou = true, uu = true,
     ttl = 0, short = [], fields = []);
 def!(ROLEBINDINGS, RoleBindings, "rbac.authorization.k8s.io", "v1", "rolebindings",
     "rolebinding", "RoleBinding", "RoleBindingList", ns = true, prefix = "/registry/rolebindings/",
-    sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+    sub = 0, gen = false, ret = false, cou = true, uu = true, ttl = 0, short = [], fields = []);
 def!(CLUSTERROLES, ClusterRoles, "rbac.authorization.k8s.io", "v1", "clusterroles",
     "clusterrole", "ClusterRole", "ClusterRoleList", ns = false, prefix = "/registry/clusterroles/",
-    sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+    sub = 0, gen = false, ret = false, cou = true, uu = true, ttl = 0, short = [], fields = []);
 def!(CLUSTERROLEBINDINGS, ClusterRoleBindings, "rbac.authorization.k8s.io", "v1",
     "clusterrolebindings", "clusterrolebinding", "ClusterRoleBinding", "ClusterRoleBindingList",
     ns = false, prefix = "/registry/clusterrolebindings/", sub = 0, gen = false, ret = false,
-    cou = false, uu = true, ttl = 0, short = [], fields = []);
+    cou = true, uu = true, ttl = 0, short = [], fields = []);
 
 // ---- networking.k8s.io/v1 ----------------------------------------------------
 def!(INGRESSES, Ingresses, "networking.k8s.io", "v1", "ingresses", "ingress", "Ingress",
@@ -386,7 +553,7 @@ def!(NETWORKPOLICIES, NetworkPolicies, "networking.k8s.io", "v1", "networkpolici
     short = ["netpol"], fields = []);
 def!(INGRESSCLASSES, IngressClasses, "networking.k8s.io", "v1", "ingressclasses",
     "ingressclass", "IngressClass", "IngressClassList", ns = false,
-    prefix = "/registry/ingressclasses/", sub = 0, gen = false, ret = false, cou = false, uu = true, ttl = 0,
+    prefix = "/registry/ingressclasses/", sub = 0, gen = true, ret = false, cou = false, uu = true, ttl = 0,
     short = [], fields = []);
 def!(IPADDRESSES, IpAddresses, "networking.k8s.io", "v1", "ipaddresses", "ipaddress",
     "IPAddress", "IPAddressList", ns = false, prefix = "/registry/ipaddresses/", sub = 0,
@@ -403,7 +570,19 @@ def!(PODDISRUPTIONBUDGETS, PodDisruptionBudgets, "policy", "v1", "poddisruptionb
 def!(HORIZONTALPODAUTOSCALERS, HorizontalPodAutoscalers, "autoscaling", "v1",
     "horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler",
     "HorizontalPodAutoscalerList", ns = true, prefix = "/registry/horizontalpodautoscalers/",
-    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"], fields = []);
+    sub = SUB_STATUS, gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"], fields = []);
+// `autoscaling/v2` is the preferred and the storage version; both versions
+// share one storage prefix and convert on the way in and out
+// (`pkg/apis/autoscaling/v1/conversion.go`).
+def!(HORIZONTALPODAUTOSCALERS_V2, HorizontalPodAutoscalersV2, "autoscaling", "v2",
+    "horizontalpodautoscalers", "horizontalpodautoscaler", "HorizontalPodAutoscaler",
+    "HorizontalPodAutoscalerList", ns = true, prefix = "/registry/horizontalpodautoscalers/",
+    sub = SUB_STATUS, gen = true, ret = false, cou = false, uu = true, ttl = 0, short = ["hpa"], fields = []);
+
+// ---- batch/v1 ----------------------------------------------------------------
+def!(CRONJOBS, CronJobs, "batch", "v1", "cronjobs", "cronjob", "CronJob", "CronJobList",
+    ns = true, prefix = "/registry/cronjobs/", sub = SUB_STATUS, gen = true, ret = false,
+    cou = false, uu = true, ttl = 0, short = ["cj"], fields = []);
 
 // ---- scheduling.k8s.io/v1 ----------------------------------------------------
 def!(PRIORITYCLASSES, PriorityClasses, "scheduling.k8s.io", "v1", "priorityclasses",
@@ -418,6 +597,18 @@ def!(CERTIFICATESIGNINGREQUESTS, CertificateSigningRequests, "certificates.k8s.i
     prefix = "/registry/certificatesigningrequests/", sub = SUB_STATUS | SUB_APPROVAL,
     gen = false, ret = false, cou = false, uu = true, ttl = 0, short = ["csr"],
     fields = ["spec.signerName"]);
+def!(CLUSTERTRUSTBUNDLES, ClusterTrustBundles, "certificates.k8s.io", "v1",
+    "clustertrustbundles", "clustertrustbundle", "ClusterTrustBundle",
+    "ClusterTrustBundleList", ns = false,
+    prefix = "/registry/clustertrustbundles/", sub = 0,
+    gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [],
+    fields = ["spec.signerName"]);
+def!(PODCERTIFICATEREQUESTS, PodCertificateRequests, "certificates.k8s.io", "v1",
+    "podcertificaterequests", "podcertificaterequest", "PodCertificateRequest",
+    "PodCertificateRequestList", ns = true,
+    prefix = "/registry/podcertificaterequests/", sub = SUB_STATUS,
+    gen = false, ret = false, cou = false, uu = true, ttl = 0, short = [],
+    fields = ["spec.signerName", "spec.nodeName"]);
 
 // ---- batch/v1 ----------------------------------------------------------------
 // `cronjobs` stay unserved: their owner node (`rk-controllers-rest`) is not
@@ -455,6 +646,105 @@ def!(RUNTIMECLASSES, RuntimeClasses, "node.k8s.io", "v1", "runtimeclasses", "run
     "RuntimeClass", "RuntimeClassList", ns = false, prefix = "/registry/runtimeclasses/", sub = 0,
     gen = false, ret = false, cou = true, uu = false, ttl = 0, short = [], fields = []);
 
+// ---- admissionregistration.k8s.io/v1 ------------------------------------------
+// Upstream storage `pkg/registry/admissionregistration/**/storage`: generic
+// stores under `/registry/<resource>/<name>`; every strategy tracks
+// `metadata.generation` (bumped on spec / `webhooks` changes), disallows
+// unconditional PUT updates (`AllowUnconditionalUpdate() = false`), and only
+// `validatingadmissionpolicies` serves `/status` (`status.typeChecking`).
+def!(MUTATINGWEBHOOKCONFIGURATIONS, MutatingWebhookConfigurations,
+    "admissionregistration.k8s.io", "v1", "mutatingwebhookconfigurations",
+    "mutatingwebhookconfiguration", "MutatingWebhookConfiguration",
+    "MutatingWebhookConfigurationList", ns = false,
+    prefix = "/registry/mutatingwebhookconfigurations/", sub = 0, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(VALIDATINGWEBHOOKCONFIGURATIONS, ValidatingWebhookConfigurations,
+    "admissionregistration.k8s.io", "v1", "validatingwebhookconfigurations",
+    "validatingwebhookconfiguration", "ValidatingWebhookConfiguration",
+    "ValidatingWebhookConfigurationList", ns = false,
+    prefix = "/registry/validatingwebhookconfigurations/", sub = 0, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(VALIDATINGADMISSIONPOLICIES, ValidatingAdmissionPolicies,
+    "admissionregistration.k8s.io", "v1", "validatingadmissionpolicies",
+    "validatingadmissionpolicy", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyList",
+    ns = false, prefix = "/registry/validatingadmissionpolicies/", sub = SUB_STATUS, gen = true,
+    ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(VALIDATINGADMISSIONPOLICYBINDINGS, ValidatingAdmissionPolicyBindings,
+    "admissionregistration.k8s.io", "v1", "validatingadmissionpolicybindings",
+    "validatingadmissionpolicybinding", "ValidatingAdmissionPolicyBinding",
+    "ValidatingAdmissionPolicyBindingList", ns = false,
+    prefix = "/registry/validatingadmissionpolicybindings/", sub = 0, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(MUTATINGADMISSIONPOLICIES, MutatingAdmissionPolicies,
+    "admissionregistration.k8s.io", "v1", "mutatingadmissionpolicies",
+    "mutatingadmissionpolicy", "MutatingAdmissionPolicy", "MutatingAdmissionPolicyList",
+    ns = false, prefix = "/registry/mutatingadmissionpolicies/", sub = 0, gen = true,
+    ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
+def!(MUTATINGADMISSIONPOLICYBINDINGS, MutatingAdmissionPolicyBindings,
+    "admissionregistration.k8s.io", "v1", "mutatingadmissionpolicybindings",
+    "mutatingadmissionpolicybinding", "MutatingAdmissionPolicyBinding",
+    "MutatingAdmissionPolicyBindingList", ns = false,
+    prefix = "/registry/mutatingadmissionpolicybindings/", sub = 0, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+
+/// The six `admissionregistration.k8s.io/v1` resources whose objects
+/// configure dynamic admission. Upstream webhook
+/// `IsExemptAdmissionConfigurationResource`: requests on all six never reach
+/// admission webhooks (a broken webhook can always be repaired).
+pub static ADMISSION_CONFIGURATION: [&ResourceDef; 6] = [
+    &MUTATINGWEBHOOKCONFIGURATIONS,
+    &VALIDATINGWEBHOOKCONFIGURATIONS,
+    &VALIDATINGADMISSIONPOLICIES,
+    &VALIDATINGADMISSIONPOLICYBINDINGS,
+    &MUTATINGADMISSIONPOLICIES,
+    &MUTATINGADMISSIONPOLICYBINDINGS,
+];
+
+/// The four `admissionregistration.k8s.io/v1` policy and binding resources.
+/// Upstream `policy/generic/plugin.go` `IsExemptAdmissionConfigurationResource`:
+/// CEL admission policies exempt only these four resources so VAP/MAP can
+/// protect `ValidatingWebhookConfiguration` and `MutatingWebhookConfiguration`.
+pub static ADMISSION_POLICY_CONFIGURATION: [&ResourceDef; 4] = [
+    &VALIDATINGADMISSIONPOLICIES,
+    &VALIDATINGADMISSIONPOLICYBINDINGS,
+    &MUTATINGADMISSIONPOLICIES,
+    &MUTATINGADMISSIONPOLICYBINDINGS,
+];
+
+/// Whether `group` / `resource` is an [`ADMISSION_CONFIGURATION`] resource
+/// (exempt from dynamic admission webhooks).
+#[must_use]
+pub fn is_admission_configuration(group: &str, resource: &str) -> bool {
+    group == "admissionregistration.k8s.io"
+        && ADMISSION_CONFIGURATION
+            .iter()
+            .any(|d| d.resource == resource)
+}
+
+/// Whether `group` / `resource` is an [`ADMISSION_POLICY_CONFIGURATION`]
+/// resource (exempt from CEL admission policies).
+#[must_use]
+pub fn is_admission_policy_configuration(group: &str, resource: &str) -> bool {
+    group == "admissionregistration.k8s.io"
+        && ADMISSION_POLICY_CONFIGURATION
+            .iter()
+            .any(|d| d.resource == resource)
+}
+
+// ---- flowcontrol.apiserver.k8s.io/v1 ------------------------------------------
+// Upstream `registry/flowcontrol/{flowschema,prioritylevelconfiguration}`:
+// generation tracked (`Generation = 1` on create, `+1` on spec change),
+// status preserved on main updates, unconditional updates allowed.
+def!(FLOWSCHEMAS, FlowSchemas, "flowcontrol.apiserver.k8s.io", "v1", "flowschemas",
+    "flowschema", "FlowSchema", "FlowSchemaList", ns = false,
+    prefix = "/registry/flowschemas/", sub = SUB_STATUS, gen = true, ret = false, cou = false,
+    uu = true, ttl = 0, short = [], fields = []);
+def!(PRIORITYLEVELCONFIGURATIONS, PriorityLevelConfigurations, "flowcontrol.apiserver.k8s.io",
+    "v1", "prioritylevelconfigurations", "prioritylevelconfiguration",
+    "PriorityLevelConfiguration", "PriorityLevelConfigurationList", ns = false,
+    prefix = "/registry/prioritylevelconfigurations/", sub = SUB_STATUS, gen = true,
+    ret = false, cou = false, uu = true, ttl = 0, short = [], fields = []);
+
 // ---- apiextensions.k8s.io/v1 (opt-in) ---------------------------------------
 def!(CUSTOMRESOURCEDEFINITIONS, CustomResourceDefinitions, "apiextensions.k8s.io", "v1",
     "customresourcedefinitions", "customresourcedefinition", "CustomResourceDefinition",
@@ -472,8 +762,58 @@ def!(APISERVICES, ApiServices, "apiregistration.k8s.io", "v1", "apiservices", "a
     prefix = "/registry/apiregistration.k8s.io/apiservices/", sub = SUB_STATUS, gen = false,
     ret = false, cou = false, uu = false, ttl = 0, short = [], fields = []);
 
+// ---- resource.k8s.io/v1 (opt-in) -------------------------------------------
+// Upstream `pkg/registry/resource/*`: `deviceclasses`, `resourceclaims`
+// (`/status` carries allocation and `reservedFor`), `resourceclaimtemplates`
+// and `resourceslices`. The `deviceclass` and `resourceslice` strategies
+// maintain `metadata.generation` (1 on create, `+1` per spec change); the
+// claim and template strategies do not. `resourceslices` select on the
+// field labels of `resourceslice.toSelectableFields` (the upstream
+// ResourceSlice controller lists and watches by `spec.driver`).
+// Upstream `pkg/registry/resource/{deviceclass,resourceclaim,resourceclaimtemplate,resourceslice}/storage/storage.go`:
+// all four set `ReturnDeletedObject: true`.
+def!(DEVICECLASSES, DeviceClasses, "resource.k8s.io", "v1", "deviceclasses",
+    "deviceclass", "DeviceClass", "DeviceClassList", ns = false,
+    prefix = "/registry/deviceclasses/", sub = 0, gen = true, ret = true,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCECLAIMS, ResourceClaims, "resource.k8s.io", "v1", "resourceclaims",
+    "resourceclaim", "ResourceClaim", "ResourceClaimList", ns = true,
+    prefix = "/registry/resourceclaims/", sub = SUB_STATUS, gen = false, ret = true,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCECLAIMTEMPLATES, ResourceClaimTemplates, "resource.k8s.io", "v1",
+    "resourceclaimtemplates", "resourceclaimtemplate", "ResourceClaimTemplate",
+    "ResourceClaimTemplateList", ns = true,
+    prefix = "/registry/resourceclaimtemplates/", sub = 0, gen = false, ret = true,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCESLICES, ResourceSlices, "resource.k8s.io", "v1", "resourceslices",
+    "resourceslice", "ResourceSlice", "ResourceSliceList", ns = false,
+    prefix = "/registry/resourceslices/", sub = 0, gen = true, ret = true,
+    cou = false, uu = true, ttl = 0, short = [],
+    fields = ["spec.nodeName", "spec.driver", "spec.pool.name"]);
+// Upstream `pkg/registry/resource/devicetaintrule/storage/storage.go:42-44`
+// (`NewRESTv1`, KEP-5055, GA and default-on in v1.37 through
+// `DRADeviceTaintRules`): cluster-scoped, a `/status` subresource
+// (`ResetObjectMetaForStatus`), `metadata.generation` tracks the spec,
+// `ReturnDeletedObject: false` for `v1`, and `AllowUnconditionalUpdate() ==
+// false` for `v1` (a PUT must carry `metadata.resourceVersion`).
+def!(DEVICETAINTRULES, DeviceTaintRules, "resource.k8s.io", "v1", "devicetaintrules",
+    "devicetaintrule", "DeviceTaintRule", "DeviceTaintRuleList", ns = false,
+    prefix = "/registry/devicetaintrules/", sub = SUB_STATUS, gen = true, ret = false,
+    cou = false, uu = false, ttl = 0, short = [], fields = []);
+
+// ---- storagemigration.k8s.io/v1 -------------------------------------------------
+// Upstream `pkg/registry/storagemigration/storageversionmigration` (KEP-4192,
+// GA in v1.37): cluster-scoped, a `/status` subresource that keeps `spec`,
+// no `metadata.generation` tracking, and `AllowUnconditionalUpdate() ==
+// false` (a PUT must carry `metadata.resourceVersion`).
+def!(STORAGEVERSIONMIGRATIONS, StorageVersionMigrations, "storagemigration.k8s.io", "v1",
+    "storageversionmigrations", "storageversionmigration", "StorageVersionMigration",
+    "StorageVersionMigrationList", ns = false, prefix = "/registry/storageversionmigrations/",
+    sub = SUB_STATUS, gen = false, ret = false, cou = false, uu = false, ttl = 0, short = [],
+    fields = []);
+
 /// Every registered resource in discovery order.
-pub static ALL: [&ResourceDef; 44] = [
+pub static ALL: [&ResourceDef; 57] = [
     &PODS,
     &SERVICES,
     &ENDPOINTS,
@@ -510,6 +850,8 @@ pub static ALL: [&ResourceDef; 44] = [
     &HORIZONTALPODAUTOSCALERS,
     &PRIORITYCLASSES,
     &CERTIFICATESIGNINGREQUESTS,
+    &CLUSTERTRUSTBUNDLES,
+    &PODCERTIFICATEREQUESTS,
     // Served-surface additions.
     &JOBS,
     &STORAGECLASSES,
@@ -519,23 +861,38 @@ pub static ALL: [&ResourceDef; 44] = [
     &VOLUMEATTACHMENTS,
     &VOLUMEATTRIBUTESCLASSES,
     &RUNTIMECLASSES,
+    &MUTATINGADMISSIONPOLICIES,
+    &MUTATINGADMISSIONPOLICYBINDINGS,
+    &MUTATINGWEBHOOKCONFIGURATIONS,
+    &VALIDATINGADMISSIONPOLICIES,
+    &VALIDATINGADMISSIONPOLICYBINDINGS,
+    &VALIDATINGWEBHOOKCONFIGURATIONS,
+    &FLOWSCHEMAS,
+    &PRIORITYLEVELCONFIGURATIONS,
+    &CRONJOBS,
+    &HORIZONTALPODAUTOSCALERS_V2,
+    &STORAGEVERSIONMIGRATIONS,
 ];
 
 /// Served API groups (preferred version first), in discovery order.
-pub static GROUPS: [(&str, &str); 14] = [
+pub static GROUPS: [(&str, &str); 18] = [
     ("apps", "v1"),
     ("events.k8s.io", "v1"),
+    ("autoscaling", "v2"),
     ("autoscaling", "v1"),
     ("policy", "v1"),
     ("rbac.authorization.k8s.io", "v1"),
     ("certificates.k8s.io", "v1"),
     ("networking.k8s.io", "v1"),
+    ("admissionregistration.k8s.io", "v1"),
     ("coordination.k8s.io", "v1"),
     ("discovery.k8s.io", "v1"),
     ("scheduling.k8s.io", "v1"),
     ("batch", "v1"),
     ("storage.k8s.io", "v1"),
     ("node.k8s.io", "v1"),
+    ("flowcontrol.apiserver.k8s.io", "v1"),
+    ("storagemigration.k8s.io", "v1"),
     ("", "v1"),
 ];
 
@@ -556,6 +913,33 @@ pub fn lookup_with(
     crds: bool,
 ) -> Option<&'static ResourceDef> {
     lookup_opt(group, version, resource, crds, false)
+}
+
+/// [`lookup_opt`] plus the opt-in `resource.k8s.io/v1` kinds when
+/// `dynamic_resources`.
+#[must_use]
+pub fn lookup_served(
+    group: &str,
+    version: &str,
+    resource: &str,
+    crds: bool,
+    aggregation: bool,
+    dynamic_resources: bool,
+) -> Option<&'static ResourceDef> {
+    lookup_opt(group, version, resource, crds, aggregation).or_else(|| {
+        if !dynamic_resources {
+            return None;
+        }
+        const DRA: [&ResourceDef; 5] = [
+            &DEVICECLASSES,
+            &RESOURCECLAIMS,
+            &RESOURCECLAIMTEMPLATES,
+            &RESOURCESLICES,
+            &DEVICETAINTRULES,
+        ];
+        DRA.into_iter()
+            .find(|d| d.group == group && d.version == version && d.resource == resource)
+    })
 }
 
 /// [`lookup`] plus the opt-in [`CUSTOMRESOURCEDEFINITIONS`] when `crds` and
@@ -745,6 +1129,14 @@ macro_rules! with_kind {
                 type $K = $crate::kind::types::CertificateSigningRequest;
                 $body
             }
+            __Rid::ClusterTrustBundles => {
+                type $K = $crate::kind::types::ClusterTrustBundle;
+                $body
+            }
+            __Rid::PodCertificateRequests => {
+                type $K = $crate::kind::types::PodCertificateRequest;
+                $body
+            }
             __Rid::Jobs => {
                 type $K = $crate::kind::types::Job;
                 $body
@@ -777,12 +1169,76 @@ macro_rules! with_kind {
                 type $K = $crate::kind::types::RuntimeClass;
                 $body
             }
+            __Rid::MutatingWebhookConfigurations => {
+                type $K = $crate::kind::types::MutatingWebhookConfiguration;
+                $body
+            }
+            __Rid::ValidatingWebhookConfigurations => {
+                type $K = $crate::kind::types::ValidatingWebhookConfiguration;
+                $body
+            }
+            __Rid::ValidatingAdmissionPolicies => {
+                type $K = $crate::kind::types::ValidatingAdmissionPolicy;
+                $body
+            }
+            __Rid::ValidatingAdmissionPolicyBindings => {
+                type $K = $crate::kind::types::ValidatingAdmissionPolicyBinding;
+                $body
+            }
+            __Rid::MutatingAdmissionPolicies => {
+                type $K = $crate::kind::types::MutatingAdmissionPolicy;
+                $body
+            }
+            __Rid::MutatingAdmissionPolicyBindings => {
+                type $K = $crate::kind::types::MutatingAdmissionPolicyBinding;
+                $body
+            }
+            __Rid::FlowSchemas => {
+                type $K = $crate::kind::types::FlowSchema;
+                $body
+            }
+            __Rid::PriorityLevelConfigurations => {
+                type $K = $crate::kind::types::PriorityLevelConfiguration;
+                $body
+            }
+            __Rid::CronJobs => {
+                type $K = $crate::kind::types::CronJob;
+                $body
+            }
+            __Rid::HorizontalPodAutoscalersV2 => {
+                type $K = $crate::kind::types::HorizontalPodAutoscalerV2;
+                $body
+            }
+            __Rid::StorageVersionMigrations => {
+                type $K = $crate::kind::types::StorageVersionMigration;
+                $body
+            }
             __Rid::CustomResourceDefinitions => {
                 type $K = $crate::kind::types::CustomResourceDefinition;
                 $body
             }
             __Rid::ApiServices => {
                 type $K = $crate::kind::types::APIService;
+                $body
+            }
+            __Rid::DeviceClasses => {
+                type $K = $crate::kind::types::DeviceClass;
+                $body
+            }
+            __Rid::ResourceClaims => {
+                type $K = $crate::kind::types::ResourceClaim;
+                $body
+            }
+            __Rid::ResourceClaimTemplates => {
+                type $K = $crate::kind::types::ResourceClaimTemplate;
+                $body
+            }
+            __Rid::ResourceSlices => {
+                type $K = $crate::kind::types::ResourceSlice;
+                $body
+            }
+            __Rid::DeviceTaintRules => {
+                type $K = $crate::kind::types::DeviceTaintRule;
                 $body
             }
         }
@@ -816,5 +1272,175 @@ mod tests {
         assert_eq!(PODS.collection_prefix("a"), "/registry/pods/a/");
         assert!(PODS.supports_field("spec.nodeName") && !PODS.supports_field("spec.bogus"));
         assert!(lookup("", "v1", "bogus").is_none());
+        for d in ADMISSION_CONFIGURATION {
+            assert!(ALL.iter().any(|a| core::ptr::eq(*a, d)), "{}", d.resource);
+            assert!(is_admission_configuration(d.group, d.resource));
+            assert_eq!(d.api_version(), "admissionregistration.k8s.io/v1");
+        }
+        assert!(!is_admission_configuration(
+            "admissionregistration.k8s.io",
+            "pods"
+        ));
+        assert!(!is_admission_configuration(
+            "",
+            "validatingwebhookconfigurations"
+        ));
+    }
+
+    /// DL6: exactly the stores upstream builds with `ReturnDeletedObject:
+    /// true` return the deleted object from `DELETE`.
+    #[test]
+    fn return_deleted_matches_upstream_stores() {
+        let mut ret: Vec<&str> = ALL
+            .iter()
+            .filter(|d| d.return_deleted)
+            .map(|d| d.resource)
+            .collect();
+        ret.sort_unstable();
+        assert_eq!(
+            ret,
+            [
+                "csidrivers",
+                "csinodes",
+                "namespaces",
+                "persistentvolumeclaims",
+                "persistentvolumes",
+                "pods",
+                "podtemplates",
+                "resourcequotas",
+                "serviceaccounts",
+                "services",
+                "storageclasses",
+                "volumeattachments",
+                "volumeattributesclasses",
+            ]
+        );
+    }
+
+    /// LS7: field-label acceptance follows upstream's per-kind conversion
+    /// funcs; the default func ignores kind-specific labels entirely.
+    #[test]
+    fn field_label_acceptance_matches_upstream_conversion_funcs() {
+        for d in ALL {
+            if d.field_label_conversion() == FieldLabelConversion::Default {
+                assert!(d.field_labels.is_empty(), "{}", d.resource);
+                assert!(d.supports_field("metadata.namespace"), "{}", d.resource);
+            }
+            assert!(d.supports_field("metadata.name"), "{}", d.resource);
+            assert!(!d.supports_field(" metadata.name"), "{}", d.resource);
+        }
+        assert!(!NAMESPACES.supports_field("metadata.namespace"));
+        assert!(!NODES.supports_field("metadata.namespace"));
+        assert!(!CERTIFICATESIGNINGREQUESTS.supports_field("metadata.namespace"));
+        assert!(PODS.supports_field("metadata.namespace"));
+        assert!(EVENTS_V1.supports_field("metadata.namespace"));
+        assert!(JOBS.supports_field("status.successful"));
+        assert!(JOBS.supports_field("metadata.namespace"));
+        assert!(!REPLICASETS.supports_field("status.replicas"));
+        assert!(REPLICATIONCONTROLLERS.supports_field("status.replicas"));
+        // Cluster-scoped default kinds still accept `metadata.namespace`.
+        assert!(CLUSTERROLES.supports_field("metadata.namespace"));
+        assert!(PERSISTENTVOLUMES.supports_field("metadata.namespace"));
+    }
+
+    /// Upstream v1.37.3 `AllowCreateOnUpdate()` per served resource
+    /// (`pkg/registry/**/strategy.go`; `kube-aggregator` / `apiextensions`
+    /// registries for the opt-in kinds). The exhaustive `match` makes every
+    /// new [`ResourceId`] pick a value.
+    const fn upstream_allow_create_on_update(id: ResourceId) -> bool {
+        match id {
+            // core/service/strategy.go:103-105, core/endpoint/strategy.go:71-73,
+            // core/event/strategy.go:74-76 (both Event APIs),
+            // core/limitrange/strategy.go:69-71, coordination/lease/strategy.go:85-87,
+            // node/runtimeclass/strategy.go:53-55,
+            // rbac/{role,rolebinding,clusterrolebinding}/strategy.go:53-55,
+            // rbac/clusterrole/strategy.go:54-56.
+            ResourceId::Services
+            | ResourceId::Endpoints
+            | ResourceId::Events
+            | ResourceId::EventsV1
+            | ResourceId::LimitRanges
+            | ResourceId::Leases
+            | ResourceId::RuntimeClasses
+            | ResourceId::Roles
+            | ResourceId::RoleBindings
+            | ResourceId::ClusterRoles
+            | ResourceId::ClusterRoleBindings => true,
+            ResourceId::Pods
+            | ResourceId::ConfigMaps
+            | ResourceId::Secrets
+            | ResourceId::ServiceAccounts
+            | ResourceId::Namespaces
+            | ResourceId::Nodes
+            | ResourceId::PersistentVolumes
+            | ResourceId::PersistentVolumeClaims
+            | ResourceId::ResourceQuotas
+            | ResourceId::ReplicationControllers
+            | ResourceId::PodTemplates
+            | ResourceId::Deployments
+            | ResourceId::ReplicaSets
+            | ResourceId::DaemonSets
+            | ResourceId::StatefulSets
+            | ResourceId::ControllerRevisions
+            | ResourceId::EndpointSlices
+            | ResourceId::Ingresses
+            | ResourceId::NetworkPolicies
+            | ResourceId::IngressClasses
+            | ResourceId::IpAddresses
+            | ResourceId::ServiceCidrs
+            | ResourceId::PodDisruptionBudgets
+            | ResourceId::HorizontalPodAutoscalers
+            | ResourceId::PriorityClasses
+            | ResourceId::CertificateSigningRequests
+            | ResourceId::ClusterTrustBundles
+            | ResourceId::PodCertificateRequests
+            | ResourceId::Jobs
+            | ResourceId::StorageClasses
+            | ResourceId::CsiDrivers
+            | ResourceId::CsiNodes
+            | ResourceId::CsiStorageCapacities
+            | ResourceId::VolumeAttachments
+            | ResourceId::VolumeAttributesClasses
+            | ResourceId::MutatingWebhookConfigurations
+            | ResourceId::ValidatingWebhookConfigurations
+            | ResourceId::ValidatingAdmissionPolicies
+            | ResourceId::ValidatingAdmissionPolicyBindings
+            | ResourceId::MutatingAdmissionPolicies
+            | ResourceId::MutatingAdmissionPolicyBindings
+            | ResourceId::FlowSchemas
+            | ResourceId::PriorityLevelConfigurations
+            | ResourceId::CronJobs
+            | ResourceId::HorizontalPodAutoscalersV2
+            | ResourceId::StorageVersionMigrations
+            | ResourceId::CustomResourceDefinitions
+            | ResourceId::ApiServices
+            | ResourceId::DeviceClasses
+            | ResourceId::ResourceClaims
+            | ResourceId::ResourceClaimTemplates
+            | ResourceId::ResourceSlices
+            | ResourceId::DeviceTaintRules => false,
+        }
+    }
+
+    #[test]
+    fn create_on_update_matches_upstream() {
+        for d in ALL.iter().copied().chain([
+            &CUSTOMRESOURCEDEFINITIONS,
+            &APISERVICES,
+            &DEVICECLASSES,
+            &RESOURCECLAIMS,
+            &RESOURCECLAIMTEMPLATES,
+            &RESOURCESLICES,
+            &DEVICETAINTRULES,
+        ]) {
+            assert_eq!(
+                d.create_on_update,
+                upstream_allow_create_on_update(d.id),
+                "{}/{} {}: AllowCreateOnUpdate differs from upstream v1.37.3",
+                d.group,
+                d.version,
+                d.resource
+            );
+        }
     }
 }

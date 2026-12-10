@@ -55,7 +55,7 @@ use bytes::Bytes;
 use ring::digest;
 use rk_mvcc_cacher::MAX_KEY_VERSION;
 use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
-use rk_wal::crc32c;
+use rk_wal::{crc32c, crc32c_append};
 
 use crate::error::{ErrorKind, Result, corrupt, err, io_op, truncated};
 
@@ -186,13 +186,16 @@ impl InventoryBuilder {
     pub fn observe(&mut self, key: &[u8], value: &[u8]) {
         if value.starts_with(ENC_PREFIX) {
             self.encrypted = self.encrypted.saturating_add(1);
+            // Borrowed label + one lookup: an already-known provider never allocates.
             let label = provider_label(value);
-            let slot = if self.providers.contains_key(&label) {
-                label
-            } else if self.folded {
-                OTHER_BUCKET.to_owned()
+            if let Some(n) = self.providers.get_mut(label) {
+                *n = n.saturating_add(1);
+                return;
+            }
+            let slot = if self.folded {
+                OTHER_BUCKET
             } else if self.providers.len() < MAX_PROVIDERS {
-                self.last_admitted = Some(label.clone());
+                self.last_admitted = Some(label.to_owned());
                 label
             } else {
                 // The 1,025th distinct prefix: fold the 1,024th into `<other>` with it.
@@ -204,9 +207,9 @@ impl InventoryBuilder {
                     .unwrap_or(0);
                 let n = self.providers.entry(OTHER_BUCKET.to_owned()).or_insert(0);
                 *n = n.saturating_add(moved);
-                OTHER_BUCKET.to_owned()
+                OTHER_BUCKET
             };
-            let n = self.providers.entry(slot).or_insert(0);
+            let n = self.providers.entry(slot.to_owned()).or_insert(0);
             *n = n.saturating_add(1);
         } else if key.starts_with(SECRETS_PREFIX) {
             self.plaintext_secrets = self.plaintext_secrets.saturating_add(1);
@@ -251,7 +254,7 @@ impl InventoryBuilder {
 /// `k8s:enc:<a>:<b>:<c>:` — the envelope prefix up to and including its fifth `:`
 /// (`k8s:enc:kms:v2:<provider>:`, `k8s:enc:rk-aead:v1:<key>:`, `k8s:enc:aesgcm:v1:<key>:`),
 /// printable ASCII only; anything else is reported as unparsed.
-fn provider_label(value: &[u8]) -> String {
+fn provider_label(value: &[u8]) -> &str {
     let head = value.get(..value.len().min(160)).unwrap_or_default();
     let mut colons = 0u8;
     for (i, &b) in head.iter().enumerate() {
@@ -262,12 +265,13 @@ fn provider_label(value: &[u8]) -> String {
             colons += 1;
             if colons == 5 {
                 if let Some(p) = head.get(..=i) {
-                    return String::from_utf8_lossy(p).into_owned();
+                    // The accepted bytes are printable ASCII, so this is always valid.
+                    return core::str::from_utf8(p).unwrap_or(UNPARSED_PROVIDER);
                 }
             }
         }
     }
-    UNPARSED_PROVIDER.to_owned()
+    UNPARSED_PROVIDER
 }
 
 /// The archive header (the `meta` section plus the envelope's format version).
@@ -538,7 +542,6 @@ pub struct Finished {
 pub struct SnapshotWriter<'w> {
     out: &'w mut dyn Write,
     sha: digest::Context,
-    scratch: Vec<u8>,
     head: Revision,
     expect_keys: u64,
     expect_value_bytes: u64,
@@ -593,7 +596,6 @@ impl<'w> SnapshotWriter<'w> {
         let mut w = SnapshotWriter {
             out,
             sha: digest::Context::new(&digest::SHA256),
-            scratch: Vec::new(),
             head: header.head_rev,
             expect_keys: header.key_count,
             expect_value_bytes: header.value_bytes,
@@ -642,29 +644,37 @@ impl<'w> SnapshotWriter<'w> {
             .ok_or_else(|| err(ErrorKind::InvalidArgument, "record larger than 256 MiB"))?;
         let key_len = u32::try_from(e.key.len()).unwrap_or(u32::MAX);
         let value_len = u32::try_from(e.value.len()).unwrap_or(u32::MAX);
-        let mut s = core::mem::take(&mut self.scratch);
-        s.clear();
-        s.push(RECORD_TAG);
-        s.extend_from_slice(&body.to_le_bytes());
-        s.extend_from_slice(&key_len.to_le_bytes());
-        s.extend_from_slice(&e.key);
-        s.extend_from_slice(&value_len.to_le_bytes());
-        s.extend_from_slice(&e.value);
-        s.extend_from_slice(&e.create_rev.get().to_le_bytes());
-        s.extend_from_slice(&e.mod_rev.get().to_le_bytes());
-        s.extend_from_slice(&e.version.to_le_bytes());
-        s.push(u8::from(ttl_secs.is_some()));
-        s.extend_from_slice(&ttl_secs.unwrap_or(0).to_le_bytes());
-        let crc = crc32c(&s);
-        s.extend_from_slice(&crc.to_le_bytes());
-        let res = self.emit(&s, true);
-        // ScratchBuf discipline: never pin a huge value's capacity for the whole stream.
-        s.clear();
-        if s.capacity() > 64 * 1024 {
-            s = Vec::new();
-        }
-        self.scratch = s;
-        res?;
+        // Stream the frame in parts, continuing CRC32C (and the whole-file SHA-256 in
+        // `emit`) incrementally: the value is never copied into a staging buffer. The
+        // concatenation of the parts is byte-for-byte the old staged frame.
+        let mut lead = [0u8; 9];
+        let (tag, rest) = lead.split_at_mut(1);
+        let (body_dst, key_dst) = rest.split_at_mut(4);
+        tag.copy_from_slice(&[RECORD_TAG]);
+        body_dst.copy_from_slice(&body.to_le_bytes());
+        key_dst.copy_from_slice(&key_len.to_le_bytes());
+        let mut crc = crc32c_append(0, &lead);
+        self.emit(&lead, true)?;
+        crc = crc32c_append(crc, &e.key);
+        self.emit(&e.key, true)?;
+        let value_len = value_len.to_le_bytes();
+        crc = crc32c_append(crc, &value_len);
+        self.emit(&value_len, true)?;
+        crc = crc32c_append(crc, &e.value);
+        self.emit(&e.value, true)?;
+        let mut tail = [0u8; 29];
+        let (create, rest) = tail.split_at_mut(8);
+        let (mod_rev, rest) = rest.split_at_mut(8);
+        let (version, rest) = rest.split_at_mut(8);
+        let (ttl_flag, ttl) = rest.split_at_mut(1);
+        create.copy_from_slice(&e.create_rev.get().to_le_bytes());
+        mod_rev.copy_from_slice(&e.mod_rev.get().to_le_bytes());
+        version.copy_from_slice(&e.version.to_le_bytes());
+        ttl_flag.copy_from_slice(&[u8::from(ttl_secs.is_some())]);
+        ttl.copy_from_slice(&ttl_secs.unwrap_or(0).to_le_bytes());
+        let crc = crc32c_append(crc, &tail);
+        self.emit(&tail, true)?;
+        self.emit(&crc.to_le_bytes(), true)?;
         self.keys += 1;
         self.value_bytes = self.value_bytes.saturating_add(u64_of(e.value.len()));
         self.last_key = Some(e.key.clone());
@@ -735,6 +745,11 @@ fn pull(
     offset: &mut u64,
     what: &str,
 ) -> Result<()> {
+    // One reservation instead of `read_to_end`'s repeated growth, but never a
+    // speculative allocation for a whole (possibly corrupt) length: callers already
+    // bound `n`, and anything past this cap still grows with the bytes that arrive.
+    const RESERVE_CAP: usize = 1 << 20;
+    out.reserve(n.min(RESERVE_CAP));
     let before = out.len();
     let got = Read::take(&mut *inp, u64_of(n))
         .read_to_end(out)
@@ -1021,7 +1036,12 @@ pub fn verify_reader(inp: &mut dyn Read) -> Result<VerifyReport> {
     while let Some(rec) = r.next_record()? {
         let raw = resource_of(&rec.entry.key);
         let label = String::from_utf8_lossy(raw);
-        let slot = if resources.len() < MAX_RESOURCES || resources.contains_key(&*label) {
+        // Already-known prefixes count in place: no per-record String allocation.
+        if let Some(n) = resources.get_mut(&*label) {
+            *n = n.saturating_add(1);
+            continue;
+        }
+        let slot = if resources.len() < MAX_RESOURCES {
             label.into_owned()
         } else {
             OTHER_BUCKET.to_owned()
@@ -1153,5 +1173,232 @@ mod tests {
     #[test]
     fn hex_encodes() {
         assert_eq!(hex(&[0x00, 0xab, 0xff]), "00abff");
+    }
+
+    /// SHA-256 of the concatenated pre-streaming frames for [`sample_entries`] (447 B),
+    /// captured from the old staging layout before the streaming change: the streamed
+    /// writer must reproduce it byte for byte.
+    const GOLDEN_RECORDS_SHA256: &str =
+        "769bca96c2729bb08aeeae56cc1c526f45ccfbfc8f9776659157cecbd232a6aa";
+
+    /// The pre-streaming record framing, byte for byte (kept as the reference the
+    /// streamed writer is tested against; never used by the archive itself).
+    #[allow(clippy::vec_init_then_push)]
+    fn staged_frame(e: &KvEntry, ttl_secs: Option<u32>) -> Vec<u8> {
+        let body = e.key.len() + e.value.len() + RECORD_FIXED;
+        let mut s = Vec::new();
+        s.push(RECORD_TAG);
+        s.extend_from_slice(&u32::try_from(body).unwrap().to_le_bytes());
+        s.extend_from_slice(&u32::try_from(e.key.len()).unwrap().to_le_bytes());
+        s.extend_from_slice(&e.key);
+        s.extend_from_slice(&u32::try_from(e.value.len()).unwrap().to_le_bytes());
+        s.extend_from_slice(&e.value);
+        s.extend_from_slice(&e.create_rev.get().to_le_bytes());
+        s.extend_from_slice(&e.mod_rev.get().to_le_bytes());
+        s.extend_from_slice(&e.version.to_le_bytes());
+        s.push(u8::from(ttl_secs.is_some()));
+        s.extend_from_slice(&ttl_secs.unwrap_or(0).to_le_bytes());
+        let crc = crc32c(&s);
+        s.extend_from_slice(&crc.to_le_bytes());
+        s
+    }
+
+    fn sample_entries(head: Revision) -> [(KvEntry, Option<u32>); 3] {
+        let entry = |key: &[u8], value: Vec<u8>| KvEntry {
+            key: Bytes::copy_from_slice(key),
+            value: Bytes::from(value),
+            create_rev: Revision(INITIAL_REVISION + 1),
+            mod_rev: head,
+            version: 1,
+        };
+        [
+            (entry(b"a", Vec::new()), None),
+            (entry(b"bb", vec![1, 2, 3]), Some(30)),
+            (entry(b"ccc", vec![9; 300]), None),
+        ]
+    }
+
+    /// The streamed frame's parts concatenate to exactly the old staged bytes, and the
+    /// record region's digest still matches the captured pre-change fixture.
+    #[test]
+    fn streamed_records_are_byte_identical_to_staged() {
+        let head = Revision(INITIAL_REVISION + 10);
+        let entries = sample_entries(head);
+        let value_bytes = entries
+            .iter()
+            .map(|(e, _)| u64_of(e.value.len()))
+            .sum::<u64>();
+        let header = measure_header(u64_of(entries.len()), value_bytes);
+        let mut out = Vec::new();
+        let mut w = SnapshotWriter::begin(&mut out, &header).unwrap();
+        for (e, ttl) in &entries {
+            w.push(e, *ttl).unwrap();
+        }
+        w.finish().unwrap();
+
+        let meta_len = u32::from_le_bytes(out[12..16].try_into().unwrap());
+        let start = HEADER_FIXED_LEN + usize::try_from(meta_len).unwrap() + 4;
+        let mut pos = start;
+        for (e, ttl) in &entries {
+            let want = staged_frame(e, *ttl);
+            assert_eq!(&out[pos..pos + want.len()], &want[..]);
+            pos += want.len();
+        }
+        let d = digest::digest(&digest::SHA256, &out[start..pos]);
+        assert_eq!(hex(d.as_ref()), GOLDEN_RECORDS_SHA256);
+        // Only the trailer (tag + count, sha256, end magic) is left.
+        assert_eq!(out.len() - pos, 1 + 8 + 32 + 8);
+        let mut inp = &out[..];
+        let rep = verify_reader(&mut inp).unwrap();
+        assert_eq!(rep.file_len, u64_of(out.len()));
+        assert_eq!(rep.sha256, archive_sha256(&out));
+    }
+
+    fn archive_sha256(archive: &[u8]) -> [u8; 32] {
+        let mut inp = archive;
+        let mut r = SnapshotReader::open(&mut inp).unwrap();
+        while r.next_record().unwrap().is_some() {}
+        r.sha256().unwrap()
+    }
+
+    /// `verify_reader` counts known resource prefixes without a per-record String.
+    #[test]
+    fn verify_counts_repeated_resource_prefixes() {
+        let head = Revision(INITIAL_REVISION + 10);
+        let mut entries = Vec::new();
+        let mut inv = InventoryBuilder::default();
+        for i in 0..20u8 {
+            let e = KvEntry {
+                key: Bytes::from(format!("/registry/pods/ns/p{i:02}")),
+                value: Bytes::from_static(b"k8s:enc:kms:v2:p:\x01"),
+                create_rev: Revision(INITIAL_REVISION + 1),
+                mod_rev: head,
+                version: 1,
+            };
+            inv.observe(&e.key, &e.value);
+            entries.push(e);
+        }
+        let value_bytes = entries.iter().map(|e| u64_of(e.value.len())).sum::<u64>();
+        let mut header = measure_header(u64_of(entries.len()), value_bytes);
+        header.head_rev = head;
+        header.inventory = inv.finish();
+        let mut out = Vec::new();
+        let mut w = SnapshotWriter::begin(&mut out, &header).unwrap();
+        for e in &entries {
+            w.push(e, None).unwrap();
+        }
+        w.finish().unwrap();
+        let mut inp = &out[..];
+        let rep = verify_reader(&mut inp).unwrap();
+        assert_eq!(rep.resources, vec![("/registry/pods/".to_owned(), 20)]);
+    }
+
+    // Measurement workloads (`cargo test --lib -- --ignored`, profiled with heaptrack).
+    fn measure_header(key_count: u64, value_bytes: u64) -> SnapshotHeader {
+        SnapshotHeader {
+            format_version: FORMAT_VERSION,
+            created_unix_secs: 1,
+            head_rev: Revision(INITIAL_REVISION + 1_000_000),
+            compacted_rev: Revision(0),
+            source_term: 0,
+            source_applied_index: 0,
+            key_count,
+            value_bytes,
+            source: SourceKind::Other,
+            identity: SourceIdentity::default(),
+            tool: TOOL.to_owned(),
+            inventory: Inventory::default(),
+        }
+    }
+
+    fn measure_entry(i: u64, value: &Bytes) -> KvEntry {
+        let head = Revision(INITIAL_REVISION + 1_000_000);
+        KvEntry {
+            key: Bytes::from(format!("k{i:08}")),
+            value: value.clone(),
+            create_rev: head,
+            mod_rev: head,
+            version: 1,
+        }
+    }
+
+    #[test]
+    #[ignore = "measurement workload"]
+    fn measure_writer_streams_large_values() {
+        const N: u64 = 64;
+        const VALUE: usize = 4 << 20;
+        let value = Bytes::from(vec![0xab; VALUE]);
+        let mut out = io::sink();
+        let header = measure_header(N, N * u64_of(VALUE));
+        let mut w = SnapshotWriter::begin(&mut out, &header).unwrap();
+        for i in 0..N {
+            w.push(&measure_entry(i, &value), None).unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    #[test]
+    #[ignore = "measurement workload"]
+    fn measure_writer_stages_large_values() {
+        const N: u64 = 64;
+        const VALUE: usize = 4 << 20;
+        let value = Bytes::from(vec![0xab; VALUE]);
+        let mut out = io::sink();
+        let mut scratch = Vec::new();
+        for i in 0..N {
+            let e = measure_entry(i, &value);
+            scratch.clear();
+            let _ = staged_frame_into(&mut scratch, &e, None);
+            out.write_all(&scratch).unwrap();
+            if scratch.capacity() > 64 * 1024 {
+                scratch = Vec::new();
+            }
+        }
+    }
+
+    #[allow(clippy::vec_init_then_push)]
+    fn staged_frame_into(s: &mut Vec<u8>, e: &KvEntry, ttl_secs: Option<u32>) -> u32 {
+        let body = e.key.len() + e.value.len() + RECORD_FIXED;
+        s.push(RECORD_TAG);
+        s.extend_from_slice(&u32::try_from(body).unwrap().to_le_bytes());
+        s.extend_from_slice(&u32::try_from(e.key.len()).unwrap().to_le_bytes());
+        s.extend_from_slice(&e.key);
+        s.extend_from_slice(&u32::try_from(e.value.len()).unwrap().to_le_bytes());
+        s.extend_from_slice(&e.value);
+        s.extend_from_slice(&e.create_rev.get().to_le_bytes());
+        s.extend_from_slice(&e.mod_rev.get().to_le_bytes());
+        s.extend_from_slice(&e.version.to_le_bytes());
+        s.push(u8::from(ttl_secs.is_some()));
+        s.extend_from_slice(&ttl_secs.unwrap_or(0).to_le_bytes());
+        let crc = crc32c(s);
+        s.extend_from_slice(&crc.to_le_bytes());
+        crc
+    }
+
+    #[test]
+    #[ignore = "measurement workload"]
+    fn measure_inventory_known_provider() {
+        let mut b = InventoryBuilder::default();
+        let value = b"k8s:enc:kms:v2:vault:\x01\x02payload";
+        for _ in 0..100_000 {
+            b.observe(b"/registry/secrets/ns/s", value);
+        }
+        let inv = b.finish();
+        assert_eq!(inv.encrypted_values, 100_000);
+        assert_eq!(inv.providers.len(), 1);
+    }
+
+    #[test]
+    #[ignore = "measurement workload"]
+    fn measure_inventory_known_provider_staged() {
+        let mut providers: BTreeMap<String, u64> = BTreeMap::new();
+        let value = b"k8s:enc:kms:v2:vault:\x01\x02payload";
+        for _ in 0..100_000 {
+            let label = provider_label(value).to_owned();
+            let n = providers.entry(label).or_insert(0);
+            *n = n.saturating_add(1);
+        }
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers.values().sum::<u64>(), 100_000);
     }
 }

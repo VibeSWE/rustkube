@@ -121,7 +121,7 @@ impl DstMvcc {
                 (None, Some(e)) => WatchEvent::Added { entry: e.clone() },
                 (Some(p), Some(e)) => WatchEvent::Modified {
                     entry: e.clone(),
-                    prev: p.clone(),
+                    prev: Arc::new(p.clone()),
                 },
                 (Some(p), None) => WatchEvent::Deleted {
                     prev: p.clone(),
@@ -243,10 +243,10 @@ impl KvStore for DstMvcc {
                         (None, Some(e)) => WatchEvent::Added { entry: e.clone() },
                         (Some(p), Some(e)) => WatchEvent::Modified {
                             entry: e.clone(),
-                            prev: p.clone(),
+                            prev: Arc::clone(p),
                         },
                         (Some(p), None) => WatchEvent::Deleted {
-                            prev: p.clone(),
+                            prev: KvEntry::clone(p),
                             rev: resp.rev,
                         },
                         (None, None) => continue,

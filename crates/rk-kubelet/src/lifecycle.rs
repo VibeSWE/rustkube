@@ -4,7 +4,7 @@
 //! over the image `Entrypoint` / `Cmd`, `securityContext` → [`SecurityConfig`],
 //! cgroup limits, CRI log paths and termination grace periods.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use crate::config::defaults;
 use crate::downward::{PodRuntimeFacts, expand, field_ref_value, resource_field_value};
 use crate::error::{ErrorKind, Result, err};
-use crate::runtime::{ImageRef, ResourceLimits, SecurityConfig};
+use crate::runtime::{ImageRef, ResourceLimits, SeccompProfile, SecurityConfig};
 use crate::volumes::VolumeSources;
 
 #[derive(Clone, Copy, Debug)]
@@ -135,14 +135,39 @@ pub fn pull_policy(c: &v1::Container) -> &str {
     if !c.image_pull_policy.is_empty() {
         return c.image_pull_policy.as_str();
     }
-    let img = c.image.as_str();
-    if img.contains('@') {
-        return "IfNotPresent";
+    default_pull_policy(&c.image)
+}
+
+/// Upstream defaulting of an omitted pull policy (`SetDefaults_Container`,
+/// `SetDefaults_ImageVolumeSource`, both via `parsers.ParseImageName`):
+/// the `:latest` tag → `Always`, even next to a digest
+/// (`repo:latest@sha256:…`); neither tag nor digest (implicitly `latest`)
+/// → `Always`; any other tag, or a digest without a tag → `IfNotPresent`.
+#[must_use]
+pub fn default_pull_policy(img: &str) -> &'static str {
+    let (name, digest) = match img.split_once('@') {
+        Some((name, digest)) => (name, Some(digest)),
+        None => (img, None),
+    };
+    let last = name.rsplit('/').next().unwrap_or(name);
+    match (last.split_once(':'), digest) {
+        (Some((_, "latest")), _) | (None, None) => "Always",
+        _ => "IfNotPresent",
     }
-    let last = img.rsplit('/').next().unwrap_or(img);
-    match last.split_once(':') {
-        None | Some((_, "latest")) => "Always",
-        Some(_) => "IfNotPresent",
+}
+
+/// Effective `pullPolicy` of an `image` volume (KEP-4639, GA in 1.35):
+/// the explicit policy, else [`default_pull_policy`] of its `reference`.
+/// `None` for an explicit value other than `Always` / `IfNotPresent` /
+/// `Never` — never guessed (the volume is not set up).
+#[must_use]
+pub fn image_volume_pull_policy(src: &v1::ImageVolumeSource) -> Option<&'static str> {
+    match src.pull_policy.as_str() {
+        "" => Some(default_pull_policy(&src.reference)),
+        "Always" => Some("Always"),
+        "IfNotPresent" => Some("IfNotPresent"),
+        "Never" => Some("Never"),
+        _ => None,
     }
 }
 
@@ -181,24 +206,22 @@ fn push_env(out: &mut Vec<(String, String)>, k: String, v: String) {
 }
 
 /// The standard `default/kubernetes` Service environment variables
-/// (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, ...).
+/// (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, ...) of a master
+/// Service at `host:port` (one `https`/TCP port), built by the same
+/// formatter as every Service link ([`service_link_env`]: an IPv6 `host` is
+/// bracketed in the URLs, the port variables carry the real port).
 #[must_use]
 pub fn kubernetes_service_env(host: &str, port: u16) -> Vec<(String, String)> {
-    let port_str = port.to_string();
-    let tcp_url = format!("tcp://{host}:{port}");
-    [
-        ("KUBERNETES_SERVICE_HOST", host.to_owned()),
-        ("KUBERNETES_SERVICE_PORT", port_str.clone()),
-        ("KUBERNETES_SERVICE_PORT_HTTPS", port_str.clone()),
-        ("KUBERNETES_PORT", tcp_url.clone()),
-        ("KUBERNETES_PORT_443_TCP", tcp_url),
-        ("KUBERNETES_PORT_443_TCP_PROTO", "tcp".to_owned()),
-        ("KUBERNETES_PORT_443_TCP_PORT", port_str),
-        ("KUBERNETES_PORT_443_TCP_ADDR", host.to_owned()),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_owned(), v))
-    .collect()
+    let mut svc = v1::Service::default();
+    svc.metadata.name = "kubernetes".to_owned();
+    svc.spec.cluster_ip = host.to_owned();
+    svc.spec.ports = vec![v1::ServicePort {
+        name: "https".to_owned(),
+        port: i32::from(port),
+        protocol: "TCP".to_owned(),
+        ..v1::ServicePort::default()
+    }];
+    service_link_env(&svc)
 }
 
 /// Injects [`kubernetes_service_env`] unless already present in `env` (so
@@ -209,6 +232,107 @@ pub fn inject_kubernetes_service_env(env: &mut Vec<(String, String)>, host: &str
             env.push((k, v));
         }
     }
+}
+
+/// Upstream `v1helper.IsServiceIPSet`: a `ClusterIP` that is neither empty
+/// (`ExternalName`) nor `None` (headless).
+#[must_use]
+pub fn is_service_ip_set(svc: &v1::Service) -> bool {
+    !svc.spec.cluster_ip.is_empty() && svc.spec.cluster_ip != "None"
+}
+
+/// Upstream `envvars.makeEnvVariableName`: upper-cased, `-` → `_`.
+fn env_var_name(s: &str) -> String {
+    s.replace('-', "_").to_ascii_uppercase()
+}
+
+/// Upstream `envvars.FromServices` for one Service: `<NAME>_SERVICE_HOST`,
+/// `<NAME>_SERVICE_PORT` (first port), `<NAME>_SERVICE_PORT_<PORTNAME>` (named
+/// ports) and the Docker-link variables `<NAME>_PORT` (first port) and
+/// `<NAME>_PORT_<port>_<PROTO>{,_PROTO,_PORT,_ADDR}`. Empty for a Service
+/// without a cluster IP ([`is_service_ip_set`]) or without ports.
+#[must_use]
+pub fn service_link_env(svc: &v1::Service) -> Vec<(String, String)> {
+    let Some(first) = svc.spec.ports.first() else {
+        return Vec::new();
+    };
+    if !is_service_ip_set(svc) {
+        return Vec::new();
+    }
+    let ip = svc.spec.cluster_ip.as_str();
+    let prefix = env_var_name(&svc.metadata.name);
+    let mut out = vec![
+        (format!("{prefix}_SERVICE_HOST"), ip.to_owned()),
+        (format!("{prefix}_SERVICE_PORT"), first.port.to_string()),
+    ];
+    for sp in &svc.spec.ports {
+        if !sp.name.is_empty() {
+            out.push((
+                format!("{prefix}_SERVICE_PORT_{}", env_var_name(&sp.name)),
+                sp.port.to_string(),
+            ));
+        }
+    }
+    for (i, sp) in svc.spec.ports.iter().enumerate() {
+        let proto = if sp.protocol.is_empty() {
+            "TCP"
+        } else {
+            sp.protocol.as_str()
+        };
+        let lower = proto.to_ascii_lowercase();
+        // `net.JoinHostPort`: IPv6 literals are bracketed.
+        let host_port = if ip.contains(':') {
+            format!("[{ip}]:{}", sp.port)
+        } else {
+            format!("{ip}:{}", sp.port)
+        };
+        let url = format!("{lower}://{host_port}");
+        if i == 0 {
+            out.push((format!("{prefix}_PORT"), url.clone()));
+        }
+        let port_prefix = format!("{prefix}_PORT_{}_{}", sp.port, proto.to_ascii_uppercase());
+        out.push((port_prefix.clone(), url));
+        out.push((format!("{port_prefix}_PROTO"), lower));
+        out.push((format!("{port_prefix}_PORT"), sp.port.to_string()));
+        out.push((format!("{port_prefix}_ADDR"), ip.to_owned()));
+    }
+    out
+}
+
+/// Upstream `getServiceEnvVarMap`: the service environment of a container
+/// of `pod`. `master` (the `default/kubernetes` variables, see
+/// [`kubernetes_service_env`]) is always included, even with
+/// `enableServiceLinks: false`; with service links enabled (the default)
+/// every Service of the **pod's own namespace** in `services` that has a
+/// cluster IP is added (sorted by name, so the result is deterministic; a
+/// same-namespace Service named `kubernetes` replaces `master`). Services of
+/// other namespaces are ignored. Duplicate names keep the last value.
+#[must_use]
+pub fn pod_service_env(
+    pod: &v1::Pod,
+    services: &[v1::Service],
+    master: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut by_name: BTreeMap<&str, &v1::Service> = BTreeMap::new();
+    if pod.spec.enable_service_links != Some(false) {
+        for svc in services {
+            if svc.metadata.namespace == pod.metadata.namespace && is_service_ip_set(svc) {
+                by_name.insert(svc.metadata.name.as_str(), svc);
+            }
+        }
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    if !by_name.contains_key("kubernetes") {
+        for (k, v) in master {
+            push_env(&mut out, k.clone(), v.clone());
+        }
+    }
+    for svc in by_name.values() {
+        for (k, v) in service_link_env(svc) {
+            push_env(&mut out, k, v);
+        }
+    }
+    out
 }
 
 /// `envFrom` (in order) into `out`, recording every defined name in `explicit`.
@@ -687,6 +811,7 @@ pub fn security_config(
         .map(|s| {
             s.supplemental_groups
                 .iter()
+                .flatten()
                 .filter_map(|g| u32::try_from(*g).ok())
                 .collect()
         })
@@ -721,6 +846,7 @@ pub fn security_config(
             }
         }
     }
+    let seccomp_profile = resolve_seccomp_profile(&c.name, privileged, psc, csc)?;
     Ok(SecurityConfig {
         uid,
         gid,
@@ -731,41 +857,221 @@ pub fn security_config(
         no_new_privs: !privileged && csc.and_then(|s| s.allow_privilege_escalation) == Some(false),
         privileged,
         capabilities: caps,
+        // `procMount` is container-level only (upstream
+        // `ConvertToRuntimeMaskedPaths`): anything but `Unmasked` is `Default`.
+        unmasked_proc_mount: csc.and_then(|s| s.proc_mount.as_deref()) == Some("Unmasked"),
+        seccomp_profile,
     })
 }
 
-/// cgroup limits from `resources.limits`.
+/// Upstream `kubecontainer.HasPrivilegedContainer`: any regular, init or
+/// ephemeral container of `pod` sets `securityContext.privileged: true`
+/// (the CRI sandbox must then be privileged too).
 #[must_use]
-pub fn resource_limits(c: &v1::Container) -> ResourceLimits {
-    let lim = c.resources.limits.as_ref();
-    let mem = lim
-        .and_then(|m| m.get("memory"))
-        .and_then(rk_api_meta::Quantity::as_bytes_i64)
-        .and_then(|b| u64::try_from(b).ok())
-        .unwrap_or(0);
-    let cpu_milli = lim
-        .and_then(|m| m.get("cpu"))
-        .and_then(rk_api_meta::Quantity::as_milli_i64)
-        .and_then(|m| u64::try_from(m).ok())
-        .unwrap_or(0);
-    let period: u32 = 100_000;
-    let quota = if cpu_milli == 0 {
-        0
-    } else {
-        u32::try_from(
-            cpu_milli
-                .saturating_mul(u64::from(period))
-                .div_ceil(1000)
-                .max(1000),
-        )
-        .unwrap_or(u32::MAX)
+pub fn has_privileged_container(pod: &v1::Pod) -> bool {
+    let privileged =
+        |sc: Option<&v1::SecurityContext>| sc.and_then(|s| s.privileged).unwrap_or(false);
+    pod.spec
+        .containers
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .chain(&pod.spec.init_containers)
+        .any(|c| privileged(c.security_context.as_deref()))
+        || pod
+            .spec
+            .ephemeral_containers
+            .iter()
+            .any(|c| privileged(c.ephemeral_container_common.security_context.as_deref()))
+}
+
+/// Resolves the effective seccomp profile for one container.
+///
+/// Privileged containers (regular, init, or ephemeral `kubectl debug
+/// --profile=sysadmin`) always run `Unconfined`, overriding any pod- or
+/// container-level `RuntimeDefault`/`Localhost` profile — matching the CRI
+/// runtimes Kubernetes ships with (containerd `generateSeccompSpecOpts` and
+/// CRI-O skip seccomp entirely when `privileged: true`), so a privileged
+/// container can `mount` and is never rejected for its pod's profile.
+fn resolve_seccomp_profile(
+    container_name: &str,
+    privileged: bool,
+    psc: Option<&v1::PodSecurityContext>,
+    csc: Option<&v1::SecurityContext>,
+) -> Result<SeccompProfile> {
+    if privileged {
+        return Ok(SeccompProfile::Unconfined);
+    }
+    let effective = csc
+        .and_then(|s| s.seccomp_profile.as_deref())
+        .or_else(|| psc.and_then(|s| s.seccomp_profile.as_deref()));
+    let Some(sp) = effective else {
+        return Ok(SeccompProfile::Unconfined);
     };
-    ResourceLimits {
+    match sp.type_.as_str() {
+        "Unconfined" => Ok(SeccompProfile::Unconfined),
+        "RuntimeDefault" => Ok(SeccompProfile::RuntimeDefault),
+        "Localhost" => {
+            let Some(path) = sp.localhost_profile.as_deref().filter(|p| !p.is_empty()) else {
+                return Err(err(
+                    ErrorKind::Config,
+                    format!(
+                        "container {container_name:?}: seccompProfile.type Localhost requires non-empty localhostProfile"
+                    ),
+                ));
+            };
+            if path.starts_with('/')
+                || path.contains('\0')
+                || path.split('/').any(|seg| seg == "..")
+            {
+                return Err(err(
+                    ErrorKind::Config,
+                    format!(
+                        "container {container_name:?}: invalid seccompProfile.localhostProfile {path:?}"
+                    ),
+                ));
+            }
+            Ok(SeccompProfile::Localhost(path.to_owned()))
+        }
+        other => Err(err(
+            ErrorKind::Config,
+            format!("container {container_name:?}: unsupported seccompProfile.type {other:?}"),
+        )),
+    }
+}
+
+/// Minimum cgroup v1-scale CPU shares (upstream `cm.MinShares`).
+pub const MIN_CPU_SHARES: u64 = 2;
+/// Maximum cgroup v1-scale CPU shares (upstream `cm.MaxShares`).
+pub const MAX_CPU_SHARES: u64 = 262_144;
+/// Shares per full CPU core (upstream `cm.SharesPerCPU`).
+pub const SHARES_PER_CPU: u64 = 1024;
+/// Default CFS quota period in microseconds (upstream `cm.QuotaPeriod`).
+pub const CPU_QUOTA_PERIOD_US: u32 = 100_000;
+
+/// Converts millicores to cgroup v1-scale CPU shares (upstream
+/// `pkg/kubelet/cm/helpers_linux.go:MilliCPUToShares`).
+#[must_use]
+pub fn milli_cpu_to_shares(milli_cpu: u64) -> u64 {
+    if milli_cpu == 0 {
+        return MIN_CPU_SHARES;
+    }
+    (milli_cpu.saturating_mul(SHARES_PER_CPU) / 1000).clamp(MIN_CPU_SHARES, MAX_CPU_SHARES)
+}
+
+fn parse_bytes_limit(label: &str, q: &rk_api_meta::Quantity) -> Result<u64> {
+    q.as_bytes_i64()
+        .and_then(|b| u64::try_from(b).ok())
+        .ok_or_else(|| {
+            err(
+                ErrorKind::Invalid,
+                format!("unrepresentable {label} quantity {:?}", q.as_str()),
+            )
+        })
+}
+
+fn parse_milli_cpu(label: &str, q: &rk_api_meta::Quantity) -> Result<u64> {
+    q.as_milli_i64()
+        .and_then(|m| u64::try_from(m).ok())
+        .ok_or_else(|| {
+            err(
+                ErrorKind::Invalid,
+                format!("unrepresentable {label} quantity {:?}", q.as_str()),
+            )
+        })
+}
+
+/// Computes cgroup limits (`memory.max`, `cpu.max` quota/period, `cpu_shares`)
+/// from a [`v1::ResourceRequirements`] block (container or pod-level).
+///
+/// Absent values map to `0` (unlimited / unset). Unrepresentable, negative, or
+/// overflowing quantities are rejected with [`ErrorKind::Invalid`] instead of
+/// falling back to `0` (unlimited).
+///
+/// # Errors
+/// Any present `cpu` / `memory` quantity cannot be represented in cgroup units.
+pub fn requirements_limits(r: &v1::ResourceRequirements) -> Result<ResourceLimits> {
+    let lim = r.limits.as_ref();
+    let req = r.requests.as_ref();
+    let mem = match lim.and_then(|m| m.get("memory")) {
+        None => 0,
+        Some(q) => parse_bytes_limit("limits.memory", q)?,
+    };
+    let cpu_lim = match lim.and_then(|m| m.get("cpu")) {
+        None => None,
+        Some(q) => Some(parse_milli_cpu("limits.cpu", q)?),
+    };
+    let cpu_req = match req.and_then(|m| m.get("cpu")) {
+        None => None,
+        Some(q) => Some(parse_milli_cpu("requests.cpu", q)?),
+    };
+    // Also validate `requests.memory` if present so an unrepresentable request
+    // never slips through actuation unnoticed.
+    if let Some(q) = req.and_then(|m| m.get("memory")) {
+        let _ = parse_bytes_limit("requests.memory", q)?;
+    }
+    let period = CPU_QUOTA_PERIOD_US;
+    let quota = match cpu_lim {
+        None | Some(0) => 0,
+        Some(cpu_milli) => {
+            let scaled = cpu_milli
+                .checked_mul(u64::from(period))
+                .ok_or_else(|| {
+                    err(
+                        ErrorKind::Invalid,
+                        format!("limits.cpu ({cpu_milli}m) overflows cgroup quota"),
+                    )
+                })?
+                .div_ceil(1000)
+                .max(1000);
+            u32::try_from(scaled).map_err(|e| {
+                err(
+                    ErrorKind::Invalid,
+                    format!("limits.cpu ({cpu_milli}m) exceeds u32 cgroup quota: {e}"),
+                )
+            })?
+        }
+    };
+    // Upstream `calculateLinuxResources`: if `requests.cpu` is unset and
+    // `limits.cpu` is set, default shares to the limit; if neither is set,
+    // leave `cpu_shares = 0` (unset) so BestEffort pods do not require `+cpu`.
+    let cpu_shares = match (cpu_req, cpu_lim) {
+        (Some(r_milli), _) => milli_cpu_to_shares(r_milli),
+        (None, Some(l_milli)) => milli_cpu_to_shares(l_milli),
+        (None, None) => 0,
+    };
+    Ok(ResourceLimits {
         memory_max: mem,
         cpu_quota_us: quota,
         cpu_period_us: if quota == 0 { 0 } else { period },
         pids_max: 0,
-    }
+        cpu_shares,
+    })
+}
+
+/// cgroup limits from `c.resources` (requests + limits) for one container's
+/// own cgroup.
+///
+/// A container with **no** CPU request and no CPU limit gets `cpu_shares = 0`
+/// ("no CPU request"), which is deliberately distinct from an explicit tiny
+/// request (`1m`/`2m` → [`MIN_CPU_SHARES`]): for a container leaf the runtime
+/// turns `0` into upstream `MinShares` (`cpu.weight = 1`, never the kernel
+/// default `100`) **best effort** — only where the `cpu` controller is
+/// delegated — while any explicit nonzero `cpu_shares` (including `2`) fails
+/// closed without it (`rustkube_rt::cgroup::UnsetShares::BestEffortFloor`).
+///
+/// # Errors
+/// Any present `cpu` / `memory` quantity is unrepresentable or overflows cgroup units.
+pub fn resource_limits(c: &v1::Container) -> Result<ResourceLimits> {
+    requirements_limits(&c.resources)
+}
+
+/// Pod-level parent-cgroup limits from `spec.resources`.
+///
+/// # Errors
+/// Any present `cpu` / `memory` quantity is unrepresentable or overflows cgroup units.
+pub fn pod_resource_limits(r: &v1::ResourceRequirements) -> Result<ResourceLimits> {
+    requirements_limits(r)
 }
 
 /// `<log_root>/<ns>_<name>_<uid>/<container>/<attempt>.log`.
@@ -776,13 +1082,21 @@ pub fn log_path(
     container: &str,
     attempt: u32,
 ) -> String {
-    let m = &pod.metadata;
     log_root
-        .join(format!("{}_{}_{}", m.namespace, m.name, m.uid))
-        .join(container)
-        .join(format!("{attempt}.log"))
+        .join(log_rel_path(pod, container, attempt))
         .to_string_lossy()
         .into_owned()
+}
+
+/// [`log_path`] relative to the log root:
+/// `<ns>_<name>_<uid>/<container>/<attempt>.log`.
+#[must_use]
+pub fn log_rel_path(pod: &v1::Pod, container: &str, attempt: u32) -> String {
+    let m = &pod.metadata;
+    format!(
+        "{}_{}_{}/{container}/{attempt}.log",
+        m.namespace, m.name, m.uid
+    )
 }
 
 #[cfg(test)]
@@ -966,6 +1280,53 @@ mod tests {
         assert_eq!(pull_policy(&c), "Always");
     }
 
+    /// `ImageVolumeSource.pullPolicy`: explicit values win; omitted defaults
+    /// like a container image (`:latest` / untagged → `Always`, otherwise
+    /// `IfNotPresent`); an unknown value is refused, never guessed.
+    #[test]
+    fn image_volume_pull_policy_defaults_like_upstream() {
+        let src = |reference: &str, policy: &str| v1::ImageVolumeSource {
+            reference: reference.to_owned(),
+            pull_policy: policy.to_owned(),
+        };
+        let kitten = "registry.k8s.io/e2e-test-images/kitten:1.8";
+        assert_eq!(
+            image_volume_pull_policy(&src(kitten, "Always")),
+            Some("Always")
+        );
+        assert_eq!(
+            image_volume_pull_policy(&src(kitten, "Never")),
+            Some("Never")
+        );
+        assert_eq!(
+            image_volume_pull_policy(&src(kitten, "")),
+            Some("IfNotPresent")
+        );
+        for untagged in ["busybox", "busybox:latest", "registry:5000/img"] {
+            assert_eq!(
+                image_volume_pull_policy(&src(untagged, "")),
+                Some("Always"),
+                "{untagged}"
+            );
+        }
+        assert_eq!(
+            image_volume_pull_policy(&src("img@sha256:00", "")),
+            Some("IfNotPresent")
+        );
+        // Upstream `ParseImageName`: a `latest` tag wins over a digest.
+        for (img, want) in [
+            ("repo:latest@sha256:00", "Always"),
+            ("registry:5000/repo:latest@sha256:00", "Always"),
+            ("registry:5000/repo@sha256:00", "IfNotPresent"),
+            ("repo:1.8@sha256:00", "IfNotPresent"),
+        ] {
+            assert_eq!(default_pull_policy(img), want, "{img}");
+            assert_eq!(image_volume_pull_policy(&src(img, "")), Some(want), "{img}");
+        }
+        assert_eq!(image_volume_pull_policy(&src(kitten, "always")), None);
+        assert_eq!(image_volume_pull_policy(&src(kitten, "Sometimes")), None);
+    }
+
     #[test]
     fn security_context_caps() {
         let pod = v1::Pod::default();
@@ -987,6 +1348,42 @@ mod tests {
         assert_eq!(s.capabilities, cap_bit("NET_ADMIN").unwrap());
         assert_eq!(s.uid, 1000);
         assert!(s.no_new_privs && s.readonly_rootfs);
+    }
+
+    #[test]
+    fn proc_mount_and_privileged_pod_detection() {
+        let mut pod = v1::Pod::default();
+        let mut c = v1::Container::default();
+        let s = security_config(&pod, &c, &ImageRef::default()).unwrap();
+        assert!(!s.unmasked_proc_mount, "Default procMount keeps masking");
+        c.security_context = Some(Box::new(v1::SecurityContext {
+            proc_mount: Some("Unmasked".to_owned()),
+            ..v1::SecurityContext::default()
+        }));
+        let s = security_config(&pod, &c, &ImageRef::default()).unwrap();
+        assert!(s.unmasked_proc_mount);
+
+        assert!(!has_privileged_container(&pod));
+        pod.spec.containers = Some(vec![c.clone()]);
+        assert!(!has_privileged_container(&pod));
+        let privileged = Some(Box::new(v1::SecurityContext {
+            privileged: Some(true),
+            ..v1::SecurityContext::default()
+        }));
+        pod.spec.init_containers = vec![v1::Container {
+            security_context: privileged.clone(),
+            ..v1::Container::default()
+        }];
+        assert!(has_privileged_container(&pod), "init container");
+        pod.spec.init_containers.clear();
+        pod.spec.ephemeral_containers = vec![v1::EphemeralContainer {
+            ephemeral_container_common: v1::EphemeralContainerCommon {
+                security_context: privileged,
+                ..v1::EphemeralContainerCommon::default()
+            },
+            ..v1::EphemeralContainer::default()
+        }];
+        assert!(has_privileged_container(&pod), "ephemeral container");
     }
 
     fn image_with_user(user: &str) -> ImageRef {
@@ -1139,6 +1536,385 @@ mod tests {
                 .unwrap()
                 .uid,
             0
+        );
+    }
+
+    #[test]
+    fn resource_limits_rejects_unrepresentable_quantities_and_computes_cpu_shares() {
+        use std::collections::BTreeMap;
+        let mut c = v1::Container {
+            name: "app".to_owned(),
+            ..v1::Container::default()
+        };
+        // Absent quantities -> unlimited and `cpu_shares = 0` ("no CPU
+        // request", the runtime's best-effort `MinShares` floor), never the
+        // explicit-request value `MIN_CPU_SHARES`.
+        let empty = resource_limits(&c).unwrap();
+        assert_eq!(empty.memory_max, 0);
+        assert_eq!(empty.cpu_quota_us, 0);
+        assert_eq!(empty.cpu_period_us, 0);
+        assert_eq!(empty.cpu_shares, 0);
+        assert_eq!(pod_resource_limits(&c.resources).unwrap().cpu_shares, 0);
+
+        // Memory-only container: still no CPU request.
+        c.resources.requests = Some(BTreeMap::from([(
+            "memory".to_owned(),
+            rk_api_meta::Quantity::parse("35Mi").unwrap(),
+        )]));
+        assert_eq!(resource_limits(&c).unwrap().cpu_shares, 0);
+
+        // Request-only CPU computes shares with no quota.
+        c.resources.requests = Some(BTreeMap::from([(
+            "cpu".to_owned(),
+            rk_api_meta::Quantity::parse("500m").unwrap(),
+        )]));
+        let req_only = resource_limits(&c).unwrap();
+        assert_eq!(req_only.cpu_quota_us, 0);
+        assert_eq!(req_only.cpu_shares, 512);
+
+        // Negative or i64-overflowing quantities are rejected instead of collapsing to 0.
+        c.resources.limits = Some(BTreeMap::from([(
+            "memory".to_owned(),
+            rk_api_meta::Quantity::parse("-100Mi").unwrap(),
+        )]));
+        assert!(resource_limits(&c).is_err());
+
+        c.resources.limits = Some(BTreeMap::from([(
+            "memory".to_owned(),
+            rk_api_meta::Quantity::parse("99999999999999999999999").unwrap(),
+        )]));
+        assert!(resource_limits(&c).is_err());
+
+        c.resources.limits = Some(BTreeMap::from([(
+            "cpu".to_owned(),
+            rk_api_meta::Quantity::parse("99999999999999999999").unwrap(),
+        )]));
+        assert!(resource_limits(&c).is_err());
+    }
+
+    /// Upstream conformance `Pod InPlace Resize Container` cgroup
+    /// expectations (`test/e2e/common/node/framework/cgroups`): `cpu.max`
+    /// quota is `MilliCPUToQuota` (floor `1000`, period `100000`), no limit is
+    /// `max`, and `cpu.weight` follows `MilliCPUToShares` (floor `2`).
+    #[test]
+    fn resize_cgroup_values_match_upstream_conformance_expectations() {
+        use std::collections::BTreeMap;
+        let res = |req: &[(&str, &str)], lim: &[(&str, &str)]| {
+            let m = |kv: &[(&str, &str)]| {
+                (!kv.is_empty()).then(|| {
+                    kv.iter()
+                        .map(|(k, v)| ((*k).to_owned(), rk_api_meta::Quantity::parse(v).unwrap()))
+                        .collect::<BTreeMap<_, _>>()
+                })
+            };
+            let c = v1::Container {
+                name: "c".to_owned(),
+                resources: v1::ResourceRequirements {
+                    requests: m(req),
+                    limits: m(lim),
+                    ..v1::ResourceRequirements::default()
+                },
+                ..v1::Container::default()
+            };
+            resource_limits(&c).unwrap()
+        };
+        // "6 containers": c1 CPU request only -> + CPU limit.
+        let c1_before = res(&[("cpu", "20m")], &[]);
+        assert_eq!((c1_before.cpu_quota_us, c1_before.cpu_shares), (0, 20));
+        let c1_after = res(&[("cpu", "25m")], &[("cpu", "35m")]);
+        assert_eq!(
+            (
+                c1_after.cpu_quota_us,
+                c1_after.cpu_period_us,
+                c1_after.cpu_shares
+            ),
+            (3500, CPU_QUOTA_PERIOD_US, 25)
+        );
+        // c2 memory request only -> + memory limit: still no CPU request.
+        let c2_after = res(&[("memory", "30Mi")], &[("memory", "50Mi")]);
+        assert_eq!(c2_after.memory_max, 50 << 20);
+        assert_eq!((c2_after.cpu_quota_us, c2_after.cpu_shares), (0, 0));
+        // An explicit tiny request is NOT "no request": 1m/2m -> 2 (explicit),
+        // which the runtime enforces fail-closed (unlike the `0` floor).
+        assert_eq!(res(&[("cpu", "1m")], &[]).cpu_shares, MIN_CPU_SHARES);
+        assert_eq!(res(&[("cpu", "2m")], &[]).cpu_shares, MIN_CPU_SHARES);
+        // c5 memory only -> + CPU request: shares (and so cpu.weight) never decrease.
+        let c5_before = res(&[("memory", "35Mi")], &[]);
+        let c5_after = res(&[("cpu", "20m"), ("memory", "40Mi")], &[]);
+        assert!(c5_after.cpu_shares >= c5_before.cpu_shares);
+        // Rollback removing the CPU limit -> unlimited quota (`max 100000`).
+        assert_eq!(res(&[("cpu", "20m")], &[]).cpu_quota_us, 0);
+        // "resize with equivalents": 2m/10m -> 1m/5m are the same cgroup values.
+        let eq_before = res(&[("cpu", "2m")], &[("cpu", "10m")]);
+        let eq_after = res(&[("cpu", "1m")], &[("cpu", "5m")]);
+        assert_eq!((eq_before.cpu_quota_us, eq_before.cpu_shares), (1000, 2));
+        assert_eq!(eq_before, eq_after);
+        // Limit-only CPU: shares default to the limit (upstream).
+        assert_eq!(res(&[], &[("cpu", "500m")]).cpu_shares, 512);
+    }
+
+    #[test]
+    fn security_config_propagates_explicit_and_inherited_seccomp_for_ephemeral_containers() {
+        let img = ImageRef::default();
+        let mut pod = v1::Pod::default();
+        pod.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+            seccomp_profile: Some(Box::new(v1::SeccompProfile {
+                type_: "RuntimeDefault".to_owned(),
+                localhost_profile: None,
+            })),
+            ..v1::PodSecurityContext::default()
+        }));
+        // Ephemeral container without its own seccompProfile inherits pod RuntimeDefault.
+        let ec_inherit = v1::EphemeralContainer {
+            ephemeral_container_common: v1::EphemeralContainerCommon {
+                name: "dbg-inherit".to_owned(),
+                image: "busybox".to_owned(),
+                ..v1::EphemeralContainerCommon::default()
+            },
+            target_container_name: "app".to_owned(),
+        };
+        let as_ctr =
+            rk_api_core::validation::ephemeral_as_container(&ec_inherit.ephemeral_container_common);
+        let sec = security_config(&pod, &as_ctr, &img).unwrap();
+        assert_eq!(sec.seccomp_profile, SeccompProfile::RuntimeDefault);
+
+        // Explicit container Localhost overrides pod RuntimeDefault.
+        let ec_local = v1::EphemeralContainer {
+            ephemeral_container_common: v1::EphemeralContainerCommon {
+                name: "dbg-local".to_owned(),
+                image: "busybox".to_owned(),
+                security_context: Some(Box::new(v1::SecurityContext {
+                    seccomp_profile: Some(Box::new(v1::SeccompProfile {
+                        type_: "Localhost".to_owned(),
+                        localhost_profile: Some("profiles/audit.json".to_owned()),
+                    })),
+                    ..v1::SecurityContext::default()
+                })),
+                ..v1::EphemeralContainerCommon::default()
+            },
+            target_container_name: "app".to_owned(),
+        };
+        let as_ctr_local =
+            rk_api_core::validation::ephemeral_as_container(&ec_local.ephemeral_container_common);
+        let sec_local = security_config(&pod, &as_ctr_local, &img).unwrap();
+        assert_eq!(
+            sec_local.seccomp_profile,
+            SeccompProfile::Localhost("profiles/audit.json".to_owned())
+        );
+
+        // Traversal or empty localhostProfile fails closed.
+        let mut bad_ctr = as_ctr_local;
+        bad_ctr
+            .security_context
+            .as_deref_mut()
+            .unwrap()
+            .seccomp_profile = Some(Box::new(v1::SeccompProfile {
+            type_: "Localhost".to_owned(),
+            localhost_profile: Some("../escape.json".to_owned()),
+        }));
+        assert!(security_config(&pod, &bad_ctr, &img).is_err());
+    }
+
+    #[test]
+    fn privileged_regular_and_ephemeral_containers_resolve_unconfined_seccomp() {
+        let img = ImageRef::default();
+        let privileged_sc = || {
+            Some(Box::new(v1::SecurityContext {
+                privileged: Some(true),
+                ..v1::SecurityContext::default()
+            }))
+        };
+        for pod_profile in [
+            v1::SeccompProfile {
+                type_: "RuntimeDefault".to_owned(),
+                localhost_profile: None,
+            },
+            v1::SeccompProfile {
+                type_: "Localhost".to_owned(),
+                localhost_profile: Some("profiles/deny-mount.json".to_owned()),
+            },
+        ] {
+            let mut pod = v1::Pod::default();
+            pod.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+                seccomp_profile: Some(Box::new(pod_profile.clone())),
+                ..v1::PodSecurityContext::default()
+            }));
+
+            // Regular privileged container inherits nothing: Unconfined.
+            let regular = v1::Container {
+                name: "app".to_owned(),
+                image: "busybox".to_owned(),
+                security_context: privileged_sc(),
+                ..v1::Container::default()
+            };
+            let sec = security_config(&pod, &regular, &img).unwrap();
+            assert!(sec.privileged);
+            assert_eq!(
+                sec.seccomp_profile,
+                SeccompProfile::Unconfined,
+                "privileged regular container under pod {:?}",
+                pod_profile.type_
+            );
+
+            // Privileged ephemeral (kubectl debug --profile=sysadmin) container.
+            let ec = v1::EphemeralContainer {
+                ephemeral_container_common: v1::EphemeralContainerCommon {
+                    name: "dbg".to_owned(),
+                    image: "busybox".to_owned(),
+                    security_context: privileged_sc(),
+                    ..v1::EphemeralContainerCommon::default()
+                },
+                target_container_name: "app".to_owned(),
+            };
+            let as_ctr =
+                rk_api_core::validation::ephemeral_as_container(&ec.ephemeral_container_common);
+            let sec = security_config(&pod, &as_ctr, &img).unwrap();
+            assert!(sec.privileged);
+            assert_eq!(
+                sec.seccomp_profile,
+                SeccompProfile::Unconfined,
+                "privileged ephemeral container under pod {:?}",
+                pod_profile.type_
+            );
+
+            // Even an explicit container-level profile is overridden for privileged.
+            let mut explicit = regular.clone();
+            explicit
+                .security_context
+                .as_deref_mut()
+                .unwrap()
+                .seccomp_profile = Some(Box::new(pod_profile.clone()));
+            assert_eq!(
+                security_config(&pod, &explicit, &img)
+                    .unwrap()
+                    .seccomp_profile,
+                SeccompProfile::Unconfined
+            );
+
+            // Non-privileged sibling still inherits the pod profile.
+            let mut plain = regular.clone();
+            plain.security_context = None;
+            assert_ne!(
+                security_config(&pod, &plain, &img).unwrap().seccomp_profile,
+                SeccompProfile::Unconfined
+            );
+            // privileged: Some(false) is not privileged.
+            plain.security_context = Some(Box::new(v1::SecurityContext {
+                privileged: Some(false),
+                ..v1::SecurityContext::default()
+            }));
+            assert_ne!(
+                security_config(&pod, &plain, &img).unwrap().seccomp_profile,
+                SeccompProfile::Unconfined
+            );
+        }
+    }
+
+    fn svc(ns: &str, name: &str, ip: &str, ports: &[(&str, i32, &str)]) -> v1::Service {
+        let mut s = v1::Service::default();
+        s.metadata.namespace = ns.to_owned();
+        s.metadata.name = name.to_owned();
+        s.spec.cluster_ip = ip.to_owned();
+        s.spec.ports = ports
+            .iter()
+            .map(|(n, p, proto)| v1::ServicePort {
+                name: (*n).to_owned(),
+                port: *p,
+                protocol: (*proto).to_owned(),
+                ..v1::ServicePort::default()
+            })
+            .collect();
+        s
+    }
+
+    #[test]
+    fn service_link_env_matches_upstream_from_services() {
+        let env = service_link_env(&svc(
+            "ns",
+            "my-svc",
+            "fd00::1",
+            &[("", 53, "UDP"), ("metrics", 9090, "")],
+        ));
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("MY_SVC_SERVICE_HOST"), Some("fd00::1"));
+        assert_eq!(get("MY_SVC_SERVICE_PORT"), Some("53"));
+        assert_eq!(get("MY_SVC_SERVICE_PORT_METRICS"), Some("9090"));
+        assert_eq!(get("MY_SVC_PORT"), Some("udp://[fd00::1]:53"));
+        assert_eq!(get("MY_SVC_PORT_53_UDP"), Some("udp://[fd00::1]:53"));
+        assert_eq!(get("MY_SVC_PORT_53_UDP_PROTO"), Some("udp"));
+        assert_eq!(get("MY_SVC_PORT_9090_TCP"), Some("tcp://[fd00::1]:9090"));
+        assert_eq!(get("MY_SVC_PORT_9090_TCP_ADDR"), Some("fd00::1"));
+        // No cluster IP (headless / ExternalName) or no ports: nothing.
+        assert!(service_link_env(&svc("ns", "h", "None", &[("", 80, "TCP")])).is_empty());
+        assert!(service_link_env(&svc("ns", "x", "", &[("", 80, "TCP")])).is_empty());
+        assert!(service_link_env(&svc("ns", "p", "10.0.0.1", &[])).is_empty());
+    }
+
+    #[test]
+    fn master_service_env_uses_the_service_link_formatter() {
+        let env = kubernetes_service_env("fd00:10:96::1", 6443);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("KUBERNETES_SERVICE_HOST"), Some("fd00:10:96::1"));
+        assert_eq!(get("KUBERNETES_SERVICE_PORT"), Some("6443"));
+        assert_eq!(get("KUBERNETES_SERVICE_PORT_HTTPS"), Some("6443"));
+        assert_eq!(get("KUBERNETES_PORT"), Some("tcp://[fd00:10:96::1]:6443"));
+        assert_eq!(
+            get("KUBERNETES_PORT_6443_TCP"),
+            Some("tcp://[fd00:10:96::1]:6443")
+        );
+        assert_eq!(get("KUBERNETES_PORT_6443_TCP_ADDR"), Some("fd00:10:96::1"));
+        assert_eq!(get("KUBERNETES_PORT_443_TCP"), None);
+        // Identical to the link env of the equivalent `default/kubernetes`.
+        assert_eq!(
+            kubernetes_service_env("10.96.0.1", 443),
+            service_link_env(&svc(
+                "default",
+                "kubernetes",
+                "10.96.0.1",
+                &[("https", 443, "TCP")]
+            ))
+        );
+    }
+
+    #[test]
+    fn pod_service_env_honours_enable_service_links_and_namespace() {
+        let master = kubernetes_service_env("10.96.0.1", 443);
+        let services = vec![
+            svc("ns", "foo", "10.0.0.2", &[("", 80, "TCP")]),
+            svc("other", "bar", "10.0.0.3", &[("", 80, "TCP")]),
+        ];
+        let mut pod = v1::Pod::default();
+        pod.metadata.namespace = "ns".to_owned();
+        let env = pod_service_env(&pod, &services, &master);
+        let has = |e: &[(String, String)], k: &str| e.iter().any(|(n, _)| n == k);
+        assert!(has(&env, "FOO_SERVICE_HOST") && has(&env, "KUBERNETES_SERVICE_HOST"));
+        assert!(
+            !has(&env, "BAR_SERVICE_HOST"),
+            "other namespaces never leak in"
+        );
+        pod.spec.enable_service_links = Some(false);
+        let env = pod_service_env(&pod, &services, &master);
+        assert!(!has(&env, "FOO_SERVICE_HOST"));
+        assert!(
+            has(&env, "KUBERNETES_SERVICE_HOST"),
+            "master service always present"
+        );
+        // A same-namespace `kubernetes` Service replaces the master variables.
+        pod.spec.enable_service_links = None;
+        let local = vec![svc(
+            "ns",
+            "kubernetes",
+            "10.0.0.9",
+            &[("https", 443, "TCP")],
+        )];
+        let env = pod_service_env(&pod, &local, &master);
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("KUBERNETES_SERVICE_HOST"), Some("10.0.0.9"));
+        assert_eq!(
+            env.iter()
+                .filter(|(n, _)| n == "KUBERNETES_SERVICE_HOST")
+                .count(),
+            1
         );
     }
 }

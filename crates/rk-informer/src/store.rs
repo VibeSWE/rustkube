@@ -3,10 +3,12 @@
 //!
 //! * Objects are stored once as `Arc<T>` — zero `DeepCopy` across [`Lister<T>`]
 //!   reads and event handler notifications (`Arc::ptr_eq` preserved).
-//! * Namespace buckets (`Arc<BTreeMap<Arc<str>, Arc<T>>>`) and reverse secondary
-//!   indexes (`Arc<SnapshotReverseIndex>`) use per-bucket copy-on-write structural
-//!   sharing so readers clone an immutable `Arc<CacheSnapshot<T>>` under a brief
-//!   shared [`tokio::sync::watch`] read lock and execute all traversals completely
+//! * Namespace buckets (`Arc<ChunkedBucket<T>>`: `Arc`'d sorted chunks of at
+//!   most 64 entries) and reverse secondary indexes (`Arc<SnapshotReverseIndex>`)
+//!   use copy-on-write structural sharing, so a watch event copies one chunk of
+//!   its namespace rather than the whole namespace, and readers clone an
+//!   immutable `Arc<CacheSnapshot<T>>` under a brief shared
+//!   [`tokio::sync::watch`] read lock and execute all traversals completely
 //!   outside the writer mutex.
 //! * Label selector queries (`list_by_selector` / `list_namespace_by_selector`)
 //!   take a shared [`std::sync::RwLock`] read lock over the `rk-meta-soa` index
@@ -23,6 +25,7 @@ use rk_client_api::ResourceObject;
 use rk_meta_soa::LabelSelector;
 use tokio::sync::watch;
 
+use crate::bucket::ChunkedBucket;
 use crate::error::InformerError;
 use crate::events::{
     DispatchTargets, EventHub, EventSubscription, InformerEvent, SubscriptionConfig,
@@ -30,15 +33,57 @@ use crate::events::{
 use crate::index::{IndexDef, RegisteredIndex, SnapshotReverseIndex, SoaMetaIndex};
 use crate::key::{ObjectKey, validate_meta_key};
 
-type NamespaceBucket<T> = BTreeMap<Arc<str>, Arc<T>>;
+type NamespaceBucket<T> = ChunkedBucket<T>;
 type RelistKeySet = HashMap<Arc<str>, HashSet<Arc<str>>>;
+
+/// Last observed `resourceVersion`: an owned string, or a cached object whose
+/// own `metadata.resourceVersion` it is. Watch upserts use the latter, so the
+/// hot path shares the object instead of allocating an `Arc<str>` per event.
+enum LastRv<T> {
+    Owned(Arc<str>),
+    Object(Arc<T>, fn(&T) -> &str),
+}
+
+impl<T> Clone for LastRv<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Owned(rv) => Self::Owned(Arc::clone(rv)),
+            Self::Object(obj, rv_of) => Self::Object(Arc::clone(obj), *rv_of),
+        }
+    }
+}
+
+impl<T> LastRv<T> {
+    fn owned(rv: &str) -> Self {
+        Self::Owned(Arc::from(rv))
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Owned(rv) => rv,
+            Self::Object(obj, rv_of) => rv_of(obj),
+        }
+    }
+
+    /// Shared handle; allocates only when the version lives in an object.
+    fn to_arc(&self) -> Arc<str> {
+        match self {
+            Self::Owned(rv) => Arc::clone(rv),
+            Self::Object(obj, rv_of) => Arc::from(rv_of(obj)),
+        }
+    }
+}
+
+fn object_resource_version<T: ResourceObject>(obj: &T) -> &str {
+    obj.metadata().resource_version()
+}
 
 /// Immutable point-in-time snapshot shared across all [`Lister<T>`] clones.
 pub(crate) struct CacheSnapshot<T> {
     by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>>,
     indexes: BTreeMap<Arc<str>, Arc<SnapshotReverseIndex>>,
     len: usize,
-    last_rv: Arc<str>,
+    last_rv: LastRv<T>,
     generation: u64,
     relist_generation: u64,
     last_relist_rv: Arc<str>,
@@ -52,7 +97,7 @@ impl<T> Default for CacheSnapshot<T> {
             by_ns: BTreeMap::new(),
             indexes: BTreeMap::new(),
             len: 0,
-            last_rv: Arc::from(""),
+            last_rv: LastRv::owned(""),
             generation: 0,
             relist_generation: 0,
             last_relist_rv: Arc::from(""),
@@ -68,6 +113,13 @@ impl<T> CacheSnapshot<T> {
             .get(namespace)
             .and_then(|bucket| bucket.get(name))
             .map(Arc::clone)
+    }
+
+    /// Borrowed `(namespace, name, object)` entry for a key, if cached.
+    fn get_entry(&self, namespace: &str, name: &str) -> Option<(&str, &str, &Arc<T>)> {
+        let (ns_arc, bucket) = self.by_ns.get_key_value(namespace)?;
+        let (name_arc, obj) = bucket.get_key_value(name)?;
+        Some((ns_arc.as_ref(), name_arc.as_ref(), obj))
     }
 
     fn list_all(&self) -> Vec<Arc<T>> {
@@ -136,7 +188,7 @@ impl<T> fmt::Debug for StoreSnapshot<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoreSnapshot")
             .field("len", &self.inner.len)
-            .field("last_rv", &self.inner.last_rv)
+            .field("last_rv", &self.inner.last_rv.as_str())
             .field("generation", &self.inner.generation)
             .field("relist_generation", &self.inner.relist_generation)
             .field("last_relist_rv", &self.inner.last_relist_rv)
@@ -207,7 +259,7 @@ impl<T> StoreSnapshot<T> {
     #[inline]
     #[must_use]
     pub fn last_resource_version(&self) -> &str {
-        &self.inner.last_rv
+        self.inner.last_rv.as_str()
     }
 
     /// Monotonic local snapshot generation counter.
@@ -380,8 +432,9 @@ impl<T> Lister<T> {
     /// via `rk-meta-soa`, returning matching `Arc<T>` objects in lexical order.
     ///
     /// Holds a shared read lock over the `rk-meta-soa` metadata table during
-    /// the Bloom/label scan and releases it before sorting and resolving
-    /// objects from the paired snapshot.
+    /// the Bloom/label scan (resolving each match to a borrowed entry of the
+    /// paired snapshot, with no per-match `String` copies) and releases it
+    /// before sorting and materializing the `Arc<T>` handles.
     #[must_use]
     pub fn list_by_selector(&self, selector: &LabelSelector) -> Vec<Arc<T>> {
         self.select_with_soa(None, selector)
@@ -391,8 +444,9 @@ impl<T> Lister<T> {
     /// via `rk-meta-soa`, returning matching `Arc<T>` objects in lexical order.
     ///
     /// Holds a shared read lock over the `rk-meta-soa` metadata table during
-    /// the Bloom/label scan and releases it before sorting and resolving
-    /// objects from the paired snapshot.
+    /// the Bloom/label scan (resolving each match to a borrowed entry of the
+    /// paired snapshot, with no per-match `String` copies) and releases it
+    /// before sorting and materializing the `Arc<T>` handles.
     #[must_use]
     pub fn list_namespace_by_selector(
         &self,
@@ -419,15 +473,19 @@ impl<T> Lister<T> {
     /// Last observed Kubernetes `resourceVersion`.
     #[must_use]
     pub fn last_resource_version(&self) -> String {
-        let rv = self.last_resource_version_arc();
-        rv.as_ref().to_owned()
+        self.current_snapshot().last_rv.as_str().to_owned()
     }
 
-    /// Last observed Kubernetes `resourceVersion` as a shared `Arc<str>` (zero-alloc).
+    /// Last observed Kubernetes `resourceVersion` as a shared `Arc<str>`.
+    ///
+    /// Zero-alloc when the version was set by a bookmark, relist or delete;
+    /// after a watch upsert the version lives in the cached object, and one
+    /// `Arc<str>` copy is made per call (the write path no longer allocates
+    /// one per event).
     #[inline]
     #[must_use]
     pub fn last_resource_version_arc(&self) -> Arc<str> {
-        Arc::clone(&self.snap_rx.borrow().last_rv)
+        self.current_snapshot().last_rv.to_arc()
     }
 
     /// Monotonic local snapshot generation counter.
@@ -483,18 +541,21 @@ impl<T> Lister<T> {
     }
 
     fn select_with_soa(&self, namespace: Option<&str>, selector: &LabelSelector) -> Vec<Arc<T>> {
-        let (mut keys, snap) = {
-            let guard = self.meta.read().unwrap_or_else(PoisonError::into_inner);
-            let keys = guard.soa.select_keys(namespace, selector);
-            let snap = Arc::clone(&guard.snapshot);
-            (keys, snap)
-        };
-        keys.sort_unstable();
-        let mut out = Vec::with_capacity(keys.len());
-        for (ns, name) in keys {
-            if let Some(obj) = snap.get_object(&ns, &name) {
-                out.push(obj);
+        let guard = self.meta.read().unwrap_or_else(PoisonError::into_inner);
+        let snap = Arc::clone(&guard.snapshot);
+        // Borrowed from `snap` (not from the SoA table), so the entries
+        // outlive the read lock; keys missing from the snapshot are skipped.
+        let mut hits: Vec<(&str, &str, &Arc<T>)> = Vec::new();
+        guard.soa.for_each_match(namespace, selector, |ns, name| {
+            if let Some(hit) = snap.get_entry(ns, name) {
+                hits.push(hit);
             }
+        });
+        drop(guard);
+        hits.sort_unstable_by_key(|&(ns, name, _)| (ns, name));
+        let mut out = Vec::with_capacity(hits.len());
+        for (_, _, obj) in hits {
+            out.push(Arc::clone(obj));
         }
         out
     }
@@ -517,7 +578,6 @@ struct DeleteOutcome<T> {
 /// Outcome of an atomic store replacement on [`WriterState`].
 struct ReplaceOutcome<T> {
     deltas: Vec<InformerEvent<T>>,
-    flat: BTreeMap<ObjectKey, Arc<T>>,
     snapshot: Arc<CacheSnapshot<T>>,
 }
 
@@ -527,7 +587,7 @@ struct WriterState<T> {
     indexes: BTreeMap<Arc<str>, RegisteredIndex<T>>,
     len: usize,
     max_objects: usize,
-    last_rv: Arc<str>,
+    last_rv: LastRv<T>,
     generation: u64,
     relist_generation: u64,
     last_relist_rv: Arc<str>,
@@ -543,7 +603,7 @@ impl<T: ResourceObject> WriterState<T> {
             indexes: BTreeMap::new(),
             len: 0,
             max_objects,
-            last_rv: Arc::from(""),
+            last_rv: LastRv::owned(""),
             generation: 0,
             relist_generation: 0,
             last_relist_rv: Arc::from(""),
@@ -592,7 +652,7 @@ impl<T: ResourceObject> WriterState<T> {
             by_ns: self.by_ns.clone(),
             indexes: idx_snaps,
             len: self.len,
-            last_rv: Arc::clone(&self.last_rv),
+            last_rv: self.last_rv.clone(),
             generation: self.generation,
             relist_generation: self.relist_generation,
             last_relist_rv: Arc::clone(&self.last_relist_rv),
@@ -650,10 +710,12 @@ impl<T: ResourceObject> WriterState<T> {
             None => ObjectKey::from_arcs(self.intern_ns(ns_str), Arc::from(name_str)),
         };
 
+        // Copy-on-write: clones this namespace's chunk spine and the one chunk
+        // holding the key; every other chunk stays shared with snapshots.
         let bucket = self
             .by_ns
             .entry(Arc::clone(key.namespace_arc()))
-            .or_insert_with(|| Arc::new(BTreeMap::new()));
+            .or_default();
         Arc::make_mut(bucket).insert(Arc::clone(key.name_arc()), Arc::clone(obj));
 
         if existing.is_none() {
@@ -665,7 +727,7 @@ impl<T: ResourceObject> WriterState<T> {
             idx.upsert_extracted(&key, vals);
         }
 
-        self.maybe_advance_rv(obj.metadata().resource_version(), rv_override);
+        self.maybe_advance_rv(obj, rv_override, true);
         self.last_write_was_relist = false;
         self.generation = self.generation.saturating_add(1);
 
@@ -690,7 +752,7 @@ impl<T: ResourceObject> WriterState<T> {
     ) -> Result<DeleteOutcome<T>, InformerError> {
         let (ns_str, name_str) = validate_meta_key(obj.metadata(), T::is_namespaced())?;
         let existing = self.lookup_arc(ns_str, name_str);
-        self.maybe_advance_rv(obj.metadata().resource_version(), rv_override);
+        self.maybe_advance_rv(&obj, rv_override, false);
 
         let Some((key, _old)) = existing else {
             // Object was already absent; still advance RV/snapshot cleanly.
@@ -729,7 +791,7 @@ impl<T: ResourceObject> WriterState<T> {
 
     fn update_rv(&mut self, rv: &str) -> Arc<CacheSnapshot<T>> {
         if !rv.is_empty() && rv != "0" {
-            self.last_rv = Arc::from(rv);
+            self.last_rv = LastRv::owned(rv);
         }
         self.generation = self.generation.saturating_add(1);
         self.build_snapshot()
@@ -751,19 +813,20 @@ impl<T: ResourceObject> WriterState<T> {
             ));
         }
 
-        let mut old_flat: BTreeMap<ObjectKey, Arc<T>> = BTreeMap::new();
-        for (ns_arc, bucket) in &self.by_ns {
-            for (name_arc, obj) in bucket.iter() {
-                old_flat.insert(
-                    ObjectKey::from_arcs(Arc::clone(ns_arc), Arc::clone(name_arc)),
-                    Arc::clone(obj),
-                );
-            }
-        }
-
-        let mut next_flat: BTreeMap<ObjectKey, Arc<T>> = BTreeMap::new();
+        // No `old_flat` / `next_flat` materialization: the previous state is
+        // read directly from `self.by_ns` (immutable until the commit below)
+        // and the next state is already `next_by_ns`, so a relist of N objects
+        // builds two B-trees instead of four.
         let mut next_by_ns: BTreeMap<Arc<str>, Arc<NamespaceBucket<T>>> = BTreeMap::new();
-        let mut index_keys: Vec<(ObjectKey, bool)> = Vec::with_capacity(incoming.len());
+        let mut next_len: usize = 0;
+        // Keys for the secondary-index rebuild; not materialized at all when
+        // no secondary index is registered.
+        let track_index_keys = !self.indexes.is_empty();
+        let mut index_keys: Vec<(ObjectKey, bool)> = if track_index_keys {
+            Vec::with_capacity(incoming.len())
+        } else {
+            Vec::new()
+        };
 
         // Delta ORDER is part of the contract: every relist delta that
         // INSTALLS state is delivered before any delta that WITHDRAWS it, so a
@@ -781,7 +844,11 @@ impl<T: ResourceObject> WriterState<T> {
         let mut installs: Vec<InformerEvent<T>> = Vec::new();
         let mut replacements: Vec<InformerEvent<T>> = Vec::new();
         for (key, new_obj) in incoming {
-            let (final_obj, retained_old) = match old_flat.get(&key) {
+            let old_obj = self
+                .by_ns
+                .get(key.namespace())
+                .and_then(|bucket| bucket.get(key.name()));
+            let (final_obj, retained_old) = match old_obj {
                 None => {
                     installs.push(InformerEvent::Added(Arc::clone(&new_obj)));
                     (new_obj, false)
@@ -798,22 +865,25 @@ impl<T: ResourceObject> WriterState<T> {
             } else {
                 Arc::clone(key.namespace_arc())
             };
-            let canonical_key =
-                ObjectKey::from_arcs(Arc::clone(&ns_arc), Arc::clone(key.name_arc()));
-            let bucket = next_by_ns
-                .entry(ns_arc)
-                .or_insert_with(|| Arc::new(BTreeMap::new()));
-            Arc::make_mut(bucket)
-                .insert(Arc::clone(canonical_key.name_arc()), Arc::clone(&final_obj));
-            index_keys.push((canonical_key.clone(), retained_old));
-            next_flat.insert(canonical_key, final_obj);
+            let name_arc = Arc::clone(key.name_arc());
+            let canonical_key = track_index_keys
+                .then(|| ObjectKey::from_arcs(Arc::clone(&ns_arc), Arc::clone(&name_arc)));
+            let bucket = next_by_ns.entry(ns_arc).or_default();
+            Arc::make_mut(bucket).insert(name_arc, final_obj);
+            if let Some(canonical_key) = canonical_key {
+                index_keys.push((canonical_key, retained_old));
+            }
+            next_len = next_len.saturating_add(1);
         }
 
         let mut deltas = installs;
         deltas.append(&mut replacements);
-        for (old_key, old_obj) in &old_flat {
-            if !next_flat.contains_key(old_key) {
-                deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
+        for (ns_arc, bucket) in &self.by_ns {
+            let next_bucket = next_by_ns.get(ns_arc.as_ref());
+            for (name_arc, old_obj) in bucket.iter() {
+                if !next_bucket.is_some_and(|b| b.contains_key(name_arc.as_ref())) {
+                    deltas.push(InformerEvent::Deleted(Arc::clone(old_obj)));
+                }
             }
         }
 
@@ -821,7 +891,7 @@ impl<T: ResourceObject> WriterState<T> {
         let empty_precomputed: BTreeMap<ObjectKey, Vec<String>> = BTreeMap::new();
         for (name, idx) in &mut self.indexes {
             let precomputed = extracted.get(name).unwrap_or(&empty_precomputed);
-            idx.rebuild_from_relist(index_keys.iter().map(|(k, r)| (k.clone(), *r)), precomputed);
+            idx.rebuild_from_relist(index_keys.iter().map(|(k, r)| (k, *r)), precomputed);
         }
 
         let mut relist_keys: RelistKeySet = HashMap::with_capacity(next_by_ns.len());
@@ -834,10 +904,10 @@ impl<T: ResourceObject> WriterState<T> {
         }
 
         self.by_ns = next_by_ns;
-        self.len = next_flat.len();
+        self.len = next_len;
         if !list_rv.is_empty() {
             let rv_arc: Arc<str> = Arc::from(list_rv);
-            self.last_rv = Arc::clone(&rv_arc);
+            self.last_rv = LastRv::Owned(Arc::clone(&rv_arc));
             self.last_relist_rv = rv_arc;
         } else {
             self.last_relist_rv = Arc::from("");
@@ -847,22 +917,29 @@ impl<T: ResourceObject> WriterState<T> {
         self.generation = self.generation.saturating_add(1);
         self.relist_generation = self.relist_generation.saturating_add(1);
         let snapshot = self.build_snapshot();
-        Ok(ReplaceOutcome {
-            deltas,
-            flat: next_flat,
-            snapshot,
-        })
+        Ok(ReplaceOutcome { deltas, snapshot })
     }
 
-    fn maybe_advance_rv(&mut self, obj_rv: &str, rv_override: Option<&str>) {
+    /// Advances `last_rv` from `rv_override` or the object's own version.
+    ///
+    /// With `share_obj` (watch upserts, whose object stays cached) the
+    /// snapshot borrows the object's `resourceVersion` instead of allocating
+    /// an `Arc<str>` copy per event; a deleted object is not retained just
+    /// for its version string.
+    fn maybe_advance_rv(&mut self, obj: &Arc<T>, rv_override: Option<&str>, share_obj: bool) {
         if let Some(rv) = rv_override {
             if !rv.is_empty() && rv != "0" {
-                self.last_rv = Arc::from(rv);
+                self.last_rv = LastRv::owned(rv);
                 return;
             }
         }
+        let obj_rv = obj.metadata().resource_version();
         if !obj_rv.is_empty() && obj_rv != "0" {
-            self.last_rv = Arc::from(obj_rv);
+            self.last_rv = if share_obj {
+                LastRv::Object(Arc::clone(obj), object_resource_version::<T>)
+            } else {
+                LastRv::owned(obj_rv)
+            };
         }
     }
 }
@@ -942,20 +1019,28 @@ impl<T: ResourceObject> IndexerStore<T> {
         }
     }
 
-    /// Captures all current cached objects together with the current `EventHub`
-    /// subscriber list atomically under `writer` (used for local periodic resync).
-    pub(crate) fn snapshot_all_and_capture(
+    /// Captures all current cached objects as [`InformerEvent::Resync`] events
+    /// together with the current `EventHub` subscriber list atomically under
+    /// `writer` (used for local periodic resync).
+    ///
+    /// Builds the event vector directly (one `Vec`, not an intermediate
+    /// `Vec<Arc<T>>`), and captures the subscriber list first so a resync pass
+    /// with no subscribers clones no objects at all.
+    pub(crate) fn snapshot_resync_and_capture(
         &self,
         hub: &EventHub<T>,
-    ) -> (Vec<Arc<T>>, DispatchTargets<T>) {
+    ) -> (Vec<InformerEvent<T>>, DispatchTargets<T>) {
         let guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let targets = hub.snapshot_targets();
+        if targets.is_empty() {
+            return (Vec::new(), targets);
+        }
         let mut out = Vec::with_capacity(guard.len);
         for bucket in guard.by_ns.values() {
             for obj in bucket.values() {
-                out.push(Arc::clone(obj));
+                out.push(InformerEvent::Resync(Arc::clone(obj)));
             }
         }
-        let targets = hub.snapshot_targets();
         (out, targets)
     }
 
@@ -1180,7 +1265,13 @@ impl<T: ResourceObject> IndexerStore<T> {
             let outcome = guard.replace_map(incoming, list_rv, &extracted)?;
             {
                 let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
-                meta_guard.soa.rebuild_from(outcome.flat.iter());
+                meta_guard
+                    .soa
+                    .rebuild_from(outcome.snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
+                        bucket
+                            .iter()
+                            .map(move |(name, obj)| (ns.as_ref(), name.as_ref(), obj))
+                    }));
                 meta_guard.snapshot = Arc::clone(&outcome.snapshot);
             }
             self.snap_tx.send_replace(outcome.snapshot);

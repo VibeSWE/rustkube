@@ -4,18 +4,19 @@
 use core::fmt;
 use std::borrow::Cow;
 
-use rk_api_apps::{DaemonSet, Deployment, ReplicaSet};
+use rk_api_apps::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
 use rk_api_authentication::{SelfSubjectReview, TokenRequest, TokenReview};
 use rk_api_authorization::{
     LocalSubjectAccessReview, SelfSubjectAccessReview, SelfSubjectRulesReview, SubjectAccessReview,
 };
 use rk_api_autoscaling::Scale;
-use rk_api_certificates::CertificateSigningRequest;
+use rk_api_batch::{CronJob, Job};
+use rk_api_certificates::{CertificateSigningRequest, PodCertificateRequest};
 use rk_api_coordination::Lease;
 use rk_api_core::{
     Binding, ConfigMap, Namespace, Node, NodeProxyOptions, PersistentVolumeClaim, Pod,
-    PodAttachOptions, PodExecOptions, PodPortForwardOptions, PodProxyOptions, Secret, Service,
-    ServiceAccount, ServiceProxyOptions,
+    PodAttachOptions, PodExecOptions, PodPortForwardOptions, PodProxyOptions, PodTemplate,
+    PodTemplateSpec, ReplicationController, Secret, Service, ServiceAccount, ServiceProxyOptions,
 };
 use rk_api_meta::{ObjectMeta, PartialObjectMetadata};
 use rk_api_networking::Ingress;
@@ -250,10 +251,31 @@ impl AdmissionAttributes {
     #[inline]
     #[must_use]
     pub fn effective_namespace<'a>(&'a self, obj: &'a AdmissionObject) -> &'a str {
+        self.effective_namespace_in(obj.metadata())
+    }
+
+    /// [`Self::effective_namespace`] over the object's already borrowed
+    /// `metadata` (lets a plugin hold it while mutating a disjoint field
+    /// such as `spec` instead of copying it into a `String`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn effective_namespace_in<'a>(&'a self, meta: &'a ObjectMeta) -> &'a str {
         if !self.namespace.is_empty() {
             &self.namespace
         } else {
-            &obj.metadata().namespace
+            &meta.namespace
+        }
+    }
+
+    /// [`Self::effective_name`] over the object's already borrowed
+    /// `metadata` (see [`Self::effective_namespace_in`]).
+    #[inline]
+    #[must_use]
+    pub(crate) fn effective_name_in<'a>(&'a self, meta: &'a ObjectMeta) -> &'a str {
+        if !self.name.is_empty() {
+            &self.name
+        } else {
+            &meta.name
         }
     }
 
@@ -262,11 +284,7 @@ impl AdmissionAttributes {
     #[inline]
     #[must_use]
     pub fn effective_name<'a>(&'a self, obj: &'a AdmissionObject) -> &'a str {
-        if !self.name.is_empty() {
-            &self.name
-        } else {
-            &obj.metadata().name
-        }
+        self.effective_name_in(obj.metadata())
     }
 
     /// Returns `true` if this request targets core `v1/<resource>`.
@@ -389,6 +407,8 @@ pub enum AdmissionObject {
     PriorityClass(Box<PriorityClass>),
     /// `certificates.k8s.io/v1` `CertificateSigningRequest`.
     CertificateSigningRequest(Box<CertificateSigningRequest>),
+    /// `certificates.k8s.io/v1` `PodCertificateRequest`.
+    PodCertificateRequest(Box<PodCertificateRequest>),
     /// `networking.k8s.io/v1` `Ingress`.
     Ingress(Box<Ingress>),
     /// `apps/v1` `Deployment`.
@@ -397,6 +417,16 @@ pub enum AdmissionObject {
     ReplicaSet(Box<ReplicaSet>),
     /// `apps/v1` `DaemonSet`.
     DaemonSet(Box<DaemonSet>),
+    /// `apps/v1` `StatefulSet`.
+    StatefulSet(Box<StatefulSet>),
+    /// Core `v1` `ReplicationController`.
+    ReplicationController(Box<ReplicationController>),
+    /// Core `v1` `PodTemplate`.
+    PodTemplate(Box<PodTemplate>),
+    /// `batch/v1` `Job`.
+    Job(Box<Job>),
+    /// `batch/v1` `CronJob`.
+    CronJob(Box<CronJob>),
     /// The decoded options of a `CONNECT` (`pods/exec`, …, `nodes/proxy`).
     Connect(Box<ConnectRequest>),
     /// Any other Phase-1/CRD object carrying [`PartialObjectMetadata`].
@@ -532,6 +562,12 @@ impl AdmissionObject {
         Self::CertificateSigningRequest(Box::new(csr))
     }
 
+    /// Wraps a [`PodCertificateRequest`].
+    #[must_use]
+    pub fn pod_certificate_request(pcr: PodCertificateRequest) -> Self {
+        Self::PodCertificateRequest(Box::new(pcr))
+    }
+
     /// Wraps a `networking.k8s.io/v1` [`Ingress`].
     #[must_use]
     pub fn ingress(ingress: Ingress) -> Self {
@@ -554,6 +590,34 @@ impl AdmissionObject {
     #[must_use]
     pub fn daemon_set(ds: DaemonSet) -> Self {
         Self::DaemonSet(Box::new(ds))
+    }
+
+    /// The pod template of a pod-template-bearing object (Deployment,
+    /// ReplicaSet, DaemonSet, StatefulSet, ReplicationController,
+    /// PodTemplate, Job, CronJob).
+    #[must_use]
+    pub fn pod_template(&self) -> Option<&PodTemplateSpec> {
+        match self {
+            Self::Deployment(o) => Some(&o.spec.template),
+            Self::ReplicaSet(o) => Some(&o.spec.template),
+            Self::DaemonSet(o) => Some(&o.spec.template),
+            Self::StatefulSet(o) => Some(&o.spec.template),
+            Self::ReplicationController(o) => o.spec.template.as_deref(),
+            Self::PodTemplate(o) => Some(&o.template),
+            Self::Job(o) => Some(&o.spec.template),
+            Self::CronJob(o) => Some(&o.spec.job_template.spec.template),
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(&Service)` if this object is a [`Service`].
+    #[inline]
+    #[must_use]
+    pub fn as_service(&self) -> Option<&Service> {
+        match self {
+            Self::Service(s) => Some(s),
+            _ => None,
+        }
     }
 
     /// Wraps the decoded options of a `CONNECT` to `metadata`'s object.
@@ -648,10 +712,16 @@ impl AdmissionObject {
             Self::Eviction(o) => &o.metadata,
             Self::PriorityClass(o) => &o.metadata,
             Self::CertificateSigningRequest(o) => &o.metadata,
+            Self::PodCertificateRequest(o) => &o.metadata,
             Self::Ingress(o) => &o.metadata,
             Self::Deployment(o) => &o.metadata,
             Self::ReplicaSet(o) => &o.metadata,
             Self::DaemonSet(o) => &o.metadata,
+            Self::StatefulSet(o) => &o.metadata,
+            Self::ReplicationController(o) => &o.metadata,
+            Self::PodTemplate(o) => &o.metadata,
+            Self::Job(o) => &o.metadata,
+            Self::CronJob(o) => &o.metadata,
             Self::Connect(o) => &o.metadata,
             Self::Other(o) => &o.metadata,
             Self::Custom(o) => &o.metadata,
@@ -684,10 +754,16 @@ impl AdmissionObject {
             Self::Eviction(o) => &mut o.metadata,
             Self::PriorityClass(o) => &mut o.metadata,
             Self::CertificateSigningRequest(o) => &mut o.metadata,
+            Self::PodCertificateRequest(o) => &mut o.metadata,
             Self::Ingress(o) => &mut o.metadata,
             Self::Deployment(o) => &mut o.metadata,
             Self::ReplicaSet(o) => &mut o.metadata,
             Self::DaemonSet(o) => &mut o.metadata,
+            Self::StatefulSet(o) => &mut o.metadata,
+            Self::ReplicationController(o) => &mut o.metadata,
+            Self::PodTemplate(o) => &mut o.metadata,
+            Self::Job(o) => &mut o.metadata,
+            Self::CronJob(o) => &mut o.metadata,
             Self::Connect(o) => &mut o.metadata,
             Self::Other(o) => &mut o.metadata,
             Self::Custom(o) => &mut o.metadata,
@@ -925,6 +1001,16 @@ impl AdmissionObject {
         }
     }
 
+    /// Returns `Some(&PodCertificateRequest)` for a PCR.
+    #[inline]
+    #[must_use]
+    pub fn as_pod_certificate_request(&self) -> Option<&PodCertificateRequest> {
+        match self {
+            Self::PodCertificateRequest(p) => Some(p),
+            _ => None,
+        }
+    }
+
     /// Returns `Some(&Ingress)` for a `networking.k8s.io/v1` `Ingress`.
     #[inline]
     #[must_use]
@@ -1083,6 +1169,12 @@ impl From<DaemonSet> for AdmissionObject {
 impl From<CertificateSigningRequest> for AdmissionObject {
     fn from(v: CertificateSigningRequest) -> Self {
         Self::certificate_signing_request(v)
+    }
+}
+
+impl From<PodCertificateRequest> for AdmissionObject {
+    fn from(v: PodCertificateRequest) -> Self {
+        Self::pod_certificate_request(v)
     }
 }
 

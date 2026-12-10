@@ -66,6 +66,158 @@ pub enum LeafKeyUsage {
 
 const _: () = assert!(core::mem::size_of::<LeafKeyUsage>() == 1);
 
+/// X.509 v3 `KeyUsage` extension bitmask (RFC 5280 §4.2.1.3).
+///
+/// Bit positions match the ASN.1 `KeyUsage` `BIT STRING` definition (`0` =
+/// `digitalSignature` through `8` = `decipherOnly`).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+pub struct KeyUsageBits(u16);
+
+const _: () = assert!(core::mem::size_of::<KeyUsageBits>() == 2);
+
+impl KeyUsageBits {
+    /// Empty key usage mask (no bits set).
+    pub const EMPTY: Self = Self(0);
+    /// `digitalSignature` (bit 0) — Kubernetes `"digital signature"` / `"signing"`.
+    pub const DIGITAL_SIGNATURE: Self = Self(1 << 0);
+    /// `contentCommitment` / `nonRepudiation` (bit 1) — Kubernetes `"content commitment"`.
+    pub const CONTENT_COMMITMENT: Self = Self(1 << 1);
+    /// `keyEncipherment` (bit 2) — Kubernetes `"key encipherment"`.
+    pub const KEY_ENCIPHERMENT: Self = Self(1 << 2);
+    /// `dataEncipherment` (bit 3) — Kubernetes `"data encipherment"`.
+    pub const DATA_ENCIPHERMENT: Self = Self(1 << 3);
+    /// `keyAgreement` (bit 4) — Kubernetes `"key agreement"`.
+    pub const KEY_AGREEMENT: Self = Self(1 << 4);
+    /// `keyCertSign` (bit 5) — Kubernetes `"cert sign"`.
+    pub const KEY_CERT_SIGN: Self = Self(1 << 5);
+    /// `cRLSign` (bit 6) — Kubernetes `"crl sign"`.
+    pub const CRL_SIGN: Self = Self(1 << 6);
+    /// `encipherOnly` (bit 7) — Kubernetes `"encipher only"`.
+    pub const ENCIPHER_ONLY: Self = Self(1 << 7);
+    /// `decipherOnly` (bit 8) — Kubernetes `"decipher only"`.
+    pub const DECIPHER_ONLY: Self = Self(1 << 8);
+
+    /// Raw bit representation (only bits `0..=8` are valid).
+    #[inline]
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// `true` when no `KeyUsage` bits are set.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// `true` when every bit set in `other` is also set in `self`.
+    #[inline]
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Bitwise union of two `KeyUsageBits` masks.
+    #[inline]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Maps Kubernetes `certificates.k8s.io/v1` `spec.usages` strings to X.509
+    /// `KeyUsage` bits (matching upstream `KeyUsagesFromStrings`).
+    ///
+    /// Extended key usage strings (`"client auth"`, `"server auth"`, etc.) do
+    /// not map to `KeyUsage` bits and are ignored here.
+    #[must_use]
+    pub fn from_csr_usages<S: AsRef<str>>(usages: &[S]) -> Self {
+        let mut mask = Self::EMPTY;
+        for u in usages {
+            let bit = match u.as_ref() {
+                "signing" | "digital signature" => Self::DIGITAL_SIGNATURE,
+                "content commitment" => Self::CONTENT_COMMITMENT,
+                "key encipherment" => Self::KEY_ENCIPHERMENT,
+                "data encipherment" => Self::DATA_ENCIPHERMENT,
+                "key agreement" => Self::KEY_AGREEMENT,
+                "cert sign" => Self::KEY_CERT_SIGN,
+                "crl sign" => Self::CRL_SIGN,
+                "encipher only" => Self::ENCIPHER_ONLY,
+                "decipher only" => Self::DECIPHER_ONLY,
+                _ => Self::EMPTY,
+            };
+            mask = mask.union(bit);
+        }
+        mask
+    }
+
+    /// Encodes `self` as a canonical RFC 5280 / X.690 §11.2.2 DER `BIT STRING`
+    /// with all trailing zero bits stripped.
+    #[must_use]
+    pub(crate) fn encode_der_bit_string(self) -> Vec<u8> {
+        let mut b0: u8 = 0;
+        for bit in 0u8..8u8 {
+            if (self.0 & (1u16 << u16::from(bit))) != 0 {
+                b0 |= 0x80u8 >> bit;
+            }
+        }
+        if (self.0 & Self::DECIPHER_ONLY.0) != 0 {
+            der::encode_bit_string(&[b0, 0x80], 7)
+        } else if b0 != 0 {
+            let unused = u8::try_from(b0.trailing_zeros()).unwrap_or(0);
+            der::encode_bit_string(&[b0], unused)
+        } else {
+            der::encode_bit_string(&[], 0)
+        }
+    }
+
+    /// Decodes X.509 `KeyUsage` `BIT STRING` octets and `unused` bit count into
+    /// [`KeyUsageBits`].
+    #[must_use]
+    pub(crate) fn from_der_bit_string_octets(octets: &[u8], unused: u8) -> Self {
+        let mut mask: u16 = 0;
+        if let Some(&first) = octets.first() {
+            let valid_in_first = if octets.len() == 1 {
+                8u8.saturating_sub(unused)
+            } else {
+                8
+            };
+            for bit in 0u8..valid_in_first {
+                if (first & (0x80u8 >> bit)) != 0 {
+                    mask |= 1u16 << u16::from(bit);
+                }
+            }
+        }
+        if let Some(&second) = octets.get(1) {
+            let valid_in_second = if octets.len() == 2 {
+                8u8.saturating_sub(unused)
+            } else {
+                8
+            };
+            if valid_in_second >= 1 && (second & 0x80) != 0 {
+                mask |= Self::DECIPHER_ONLY.0;
+            }
+        }
+        Self(mask)
+    }
+}
+
+impl core::ops::BitOr for KeyUsageBits {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl core::ops::BitOrAssign for KeyUsageBits {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// Parameters describing a leaf certificate to be signed by [`ClusterCa`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LeafCertSpec {
@@ -81,6 +233,8 @@ pub struct LeafCertSpec {
     pub ip_addresses: Vec<IpAddr>,
     /// Extended key usage (`clientAuth`, `serverAuth`, or both).
     pub usages: LeafKeyUsage,
+    /// X.509 `KeyUsage` extension bits (default: [`KeyUsageBits::DIGITAL_SIGNATURE`]).
+    pub key_usage: KeyUsageBits,
     /// Validity window in seconds from `clock.now_unix_secs()`.
     pub validity_secs: u64,
     /// Backdate `notBefore` by this many seconds (default 300 s).
@@ -98,6 +252,7 @@ impl LeafCertSpec {
             dns_names: Vec::new(),
             ip_addresses: Vec::new(),
             usages: LeafKeyUsage::ClientAuth,
+            key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
             validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
             not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
         }
@@ -117,6 +272,7 @@ impl LeafCertSpec {
             dns_names,
             ip_addresses,
             usages: LeafKeyUsage::ServerAuth,
+            key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
             validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
             not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
         }
@@ -147,6 +303,21 @@ impl LeafCertSpec {
     #[must_use]
     pub const fn with_usages(mut self, usages: LeafKeyUsage) -> Self {
         self.usages = usages;
+        self
+    }
+
+    /// Overrides the X.509 `KeyUsage` extension bits.
+    #[must_use]
+    pub const fn with_key_usage(mut self, key_usage: KeyUsageBits) -> Self {
+        self.key_usage = key_usage;
+        self
+    }
+
+    /// Populates [`Self::key_usage`] from validated Kubernetes CSR `spec.usages`
+    /// strings (e.g. `["digital signature", "key encipherment", "client auth"]`).
+    #[must_use]
+    pub fn with_csr_usages<S: AsRef<str>>(mut self, requested_usages: &[S]) -> Self {
+        self.key_usage = KeyUsageBits::from_csr_usages(requested_usages);
         self
     }
 }
@@ -256,6 +427,95 @@ impl ClusterCa {
         let cert_pem = der::encode_pem("CERTIFICATE", &cert_der);
         let key_pem = der::encode_secret_pem("PRIVATE KEY", &key_pkcs8_der);
 
+        Ok(Self {
+            cert_der,
+            cert_pem,
+            key_pkcs8_der,
+            key_pem,
+            key_pair,
+            subject_der,
+            subject_key_id: subject_key_id.to_vec(),
+            not_before_unix,
+            not_after_unix,
+        })
+    }
+
+    /// Generates a fresh ECDSA P-256 **intermediate** CA signed by `self`
+    /// (`BasicConstraints CA=true`, `keyCertSign`, `AuthorityKeyIdentifier` =
+    /// this CA's SKI; `notAfter` never past this CA's). Leaves it signs
+    /// verify against `self` only with the intermediate's certificate in the
+    /// presented chain (multi-tier PKIs, chain-handling tests).
+    pub fn sign_intermediate_ca(
+        &self,
+        config: &CaBootstrapConfig,
+        clock: &dyn Clock,
+    ) -> AuthResult<Self> {
+        validate_dn_component("intermediate CA common_name", &config.common_name)?;
+        if let Some(org) = &config.organization {
+            validate_dn_component("intermediate CA organization", org)?;
+        }
+        if config.validity_secs == 0 {
+            return Err(AuthError::invalid_argument(
+                "intermediate CA validity_secs must be greater than zero",
+            ));
+        }
+        let now = clock.now_unix_secs();
+        if now < self.not_before_unix || now > self.not_after_unix {
+            return Err(AuthError::expired_token(
+                "issuing CA certificate is not valid at signing time",
+            ));
+        }
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
+            .map_err(|_err| AuthError::crypto("failed to generate P-256 intermediate keypair"))?;
+        let key_pkcs8_der = Zeroizing::new(pkcs8.as_ref().to_vec());
+        let key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8_der, &rng)
+                .map_err(|_err| AuthError::crypto("failed to parse P-256 intermediate keypair"))?;
+        let skew = i64::try_from(config.not_before_skew_secs)
+            .map_err(|_err| AuthError::invalid_argument("CA not_before_skew_secs overflow"))?;
+        let validity = i64::try_from(config.validity_secs)
+            .map_err(|_err| AuthError::invalid_argument("CA validity_secs overflow"))?;
+        let not_before_unix = now.saturating_sub(skew).max(self.not_before_unix);
+        let not_after_unix = now
+            .checked_add(validity)
+            .ok_or_else(|| AuthError::invalid_argument("CA notAfter timestamp overflow"))?
+            .min(self.not_after_unix);
+        let orgs: Vec<String> = config.organization.iter().cloned().collect();
+        let subject_der = der::encode_name(&config.common_name, &orgs);
+        let pub_key = key_pair.public_key().as_ref();
+        let subject_key_id = compute_ski(pub_key);
+        let serial = random_positive_serial(&rng)?;
+        let mut exts_body = Vec::new();
+        let bc_val = der::encode_sequence(&der::encode_boolean(true));
+        exts_body.extend_from_slice(&der::encode_extension(OID_BASIC_CONSTRAINTS, true, &bc_val));
+        let ku_val = der::encode_bit_string(&[0x06], 1);
+        exts_body.extend_from_slice(&der::encode_extension(OID_KEY_USAGE, true, &ku_val));
+        let ski_val = der::encode_octet_string(&subject_key_id);
+        exts_body.extend_from_slice(&der::encode_extension(
+            OID_SUBJECT_KEY_IDENTIFIER,
+            false,
+            &ski_val,
+        ));
+        let aki_val =
+            der::encode_sequence(&der::encode_tlv(TAG_CTX_IMPLICIT_0, &self.subject_key_id));
+        exts_body.extend_from_slice(&der::encode_extension(
+            OID_AUTHORITY_KEY_IDENTIFIER,
+            false,
+            &aki_val,
+        ));
+        let tbs = build_tbs_certificate(
+            &serial,
+            &self.subject_der,
+            not_before_unix,
+            not_after_unix,
+            &subject_der,
+            pub_key,
+            &der::encode_sequence(&exts_body),
+        )?;
+        let cert_der = sign_tbs(&tbs, &self.key_pair, &rng)?;
+        let cert_pem = der::encode_pem("CERTIFICATE", &cert_der);
+        let key_pem = der::encode_secret_pem("PRIVATE KEY", &key_pkcs8_der);
         Ok(Self {
             cert_der,
             cert_pem,
@@ -462,9 +722,44 @@ impl ClusterCa {
         self.issue(spec, uncompressed_point, &serial, clock, &rng)
     }
 
+    /// Signs an X.509 v3 leaf certificate carrying an EXTERNALLY held,
+    /// already-verified DER `SubjectPublicKeyInfo` (`spki_der`: e.g. RSA,
+    /// ECDSA P-256/P-384, or Ed25519 from [`crate::csr::ParsedCsr::spki_der`]).
+    ///
+    /// Uses a time-ordered serial ([`time_ordered_serial`]) and computes the
+    /// SubjectKeyIdentifier from the `subjectPublicKey` bit string bytes.
+    pub fn sign_spki(
+        &self,
+        spec: &LeafCertSpec,
+        spki_der: &[u8],
+        clock: &dyn Clock,
+    ) -> AuthResult<IssuedCertificate> {
+        validate_leaf_spec(spec)?;
+        let mut r = der::DerReader::new(spki_der);
+        let spki_body = r.expect_tag(der::TAG_SEQUENCE)?;
+        r.ensure_empty()?;
+        let pub_key_bytes = der::parse_spki_key_bytes(spki_body)?;
+        let rng = SystemRandom::new();
+        let serial = time_ordered_serial(&rng)?;
+        self.issue_spki(spec, spki_der, &pub_key_bytes, &serial, clock, &rng)
+    }
+
     fn issue(
         &self,
         spec: &LeafCertSpec,
+        leaf_pub: &[u8],
+        serial: &[u8; 16],
+        clock: &dyn Clock,
+        rng: &SystemRandom,
+    ) -> AuthResult<IssuedCertificate> {
+        let spki_der = der::encode_ec_p256_spki(leaf_pub)?;
+        self.issue_spki(spec, &spki_der, leaf_pub, serial, clock, rng)
+    }
+
+    fn issue_spki(
+        &self,
+        spec: &LeafCertSpec,
+        spki_der: &[u8],
         leaf_pub: &[u8],
         serial: &[u8; 16],
         clock: &dyn Clock,
@@ -499,18 +794,19 @@ impl ClusterCa {
 
         let exts = build_leaf_extensions(
             spec.usages,
+            spec.key_usage,
             &leaf_ski,
             &self.subject_key_id,
             &spec.dns_names,
             &spec.ip_addresses,
         );
-        let tbs = build_tbs_certificate(
+        let tbs = build_tbs_certificate_with_spki(
             serial,
             &self.subject_der,
             not_before_unix,
             not_after_unix,
             &subject_der,
-            leaf_pub,
+            spki_der,
             &exts,
         )?;
         let cert_der = sign_tbs(&tbs, &self.key_pair, rng)?;
@@ -840,6 +1136,7 @@ fn build_ca_extensions(ski: &[u8; 20]) -> Vec<u8> {
 
 fn build_leaf_extensions(
     usages: LeafKeyUsage,
+    key_usage: KeyUsageBits,
     leaf_ski: &[u8; 20],
     ca_ski: &[u8],
     dns_names: &[String],
@@ -851,9 +1148,12 @@ fn build_leaf_extensions(
     let bc_val = der::encode_sequence(&[]);
     seq_body.extend_from_slice(&der::encode_extension(OID_BASIC_CONSTRAINTS, true, &bc_val));
 
-    // KeyUsage (critical): digitalSignature (bit 0 = 0x80), 7 unused bits.
-    let ku_val = der::encode_bit_string(&[0x80], 7);
-    seq_body.extend_from_slice(&der::encode_extension(OID_KEY_USAGE, true, &ku_val));
+    // KeyUsage (critical): emit the requested/validated X.509 KeyUsage bits
+    // (e.g. digitalSignature | keyEncipherment for RSA TLS CSRs).
+    if !key_usage.is_empty() {
+        let ku_val = key_usage.encode_der_bit_string();
+        seq_body.extend_from_slice(&der::encode_extension(OID_KEY_USAGE, true, &ku_val));
+    }
 
     // ExtendedKeyUsage
     let mut eku_body = Vec::new();
@@ -926,6 +1226,27 @@ fn build_tbs_certificate(
     pub_key_bytes: &[u8],
     extensions_seq: &[u8],
 ) -> AuthResult<Vec<u8>> {
+    let spki_der = der::encode_ec_p256_spki(pub_key_bytes)?;
+    build_tbs_certificate_with_spki(
+        serial,
+        issuer_der,
+        not_before_unix,
+        not_after_unix,
+        subject_der,
+        &spki_der,
+        extensions_seq,
+    )
+}
+
+fn build_tbs_certificate_with_spki(
+    serial: &[u8],
+    issuer_der: &[u8],
+    not_before_unix: i64,
+    not_after_unix: i64,
+    subject_der: &[u8],
+    spki_der: &[u8],
+    extensions_seq: &[u8],
+) -> AuthResult<Vec<u8>> {
     let mut tbs_body = Vec::with_capacity(512);
     // [0] EXPLICIT Version ::= INTEGER 2 (v3)
     tbs_body.extend_from_slice(&der::encode_tlv(
@@ -946,7 +1267,7 @@ fn build_tbs_certificate(
     // subject
     tbs_body.extend_from_slice(subject_der);
     // subjectPublicKeyInfo
-    tbs_body.extend_from_slice(&der::encode_ec_p256_spki(pub_key_bytes)?);
+    tbs_body.extend_from_slice(spki_der);
     // [3] EXPLICIT Extensions
     tbs_body.extend_from_slice(&der::encode_tlv(TAG_CTX_EXPLICIT_3, extensions_seq));
     Ok(der::encode_sequence(&tbs_body))
@@ -967,8 +1288,15 @@ fn sign_tbs(tbs_der: &[u8], signer: &EcdsaKeyPair, rng: &SystemRandom) -> AuthRe
 }
 
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
+    push_hex(&mut out, bytes);
+    out
+}
+
+/// Appends the lowercase hex encoding of `bytes` to `out` (no allocation when
+/// `out` already has `2 * bytes.len()` spare capacity).
+pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     for &b in bytes {
         let hi = usize::from(b >> 4);
         let lo = usize::from(b & 0x0F);
@@ -977,7 +1305,6 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
             out.push(char::from(c2));
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -987,6 +1314,41 @@ mod tests {
     use crate::error::AuthErrorKind;
 
     const TEST_NOW: i64 = 1_750_000_000;
+
+    /// root -> intermediate -> leaf: the leaf authenticates against the root
+    /// only when the intermediate is part of the presented chain.
+    #[test]
+    fn intermediate_ca_chains_to_the_root() {
+        let clock = FixedClock::new(TEST_NOW);
+        let root = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("root");
+        let inter = root
+            .sign_intermediate_ca(
+                &CaBootstrapConfig {
+                    common_name: "rustkube-intermediate".to_owned(),
+                    organization: None,
+                    ..CaBootstrapConfig::default()
+                },
+                &clock,
+            )
+            .expect("intermediate");
+        assert!(inter.not_after_unix() <= root.not_after_unix());
+        let leaf = inter
+            .sign_leaf(&LeafCertSpec::client("chained-user", Vec::new()), &clock)
+            .expect("leaf");
+        let authn = crate::X509Authenticator::new(
+            crate::CaBundle::from_pem(root.cert_pem()).expect("bundle"),
+        );
+        let chain = format!("{}{}", leaf.cert_pem, inter.cert_pem());
+        let id = authn
+            .authenticate_pem_chain(&chain, &clock)
+            .expect("leaf + intermediate verify against the root");
+        assert_eq!(id.username, "chained-user");
+        assert!(
+            authn
+                .authenticate_pem_chain(&leaf.cert_pem, &clock)
+                .is_err()
+        );
+    }
 
     #[test]
     fn r4_p2_try_load_existing_ca_reads_cert_first_and_zeroizes_key_bytes() {
@@ -1017,5 +1379,134 @@ mod tests {
             .expect("some ca");
         assert_eq!(loaded.cert_der(), ca.cert_der());
         assert_eq!(loaded.key_pkcs8_der(), ca.key_pkcs8_der());
+    }
+
+    #[test]
+    fn r3a_p2_2_key_usage_bits_maps_all_k8s_csr_usages_and_encodes_canonically() {
+        let all = KeyUsageBits::from_csr_usages(&[
+            "digital signature",
+            "content commitment",
+            "key encipherment",
+            "data encipherment",
+            "key agreement",
+            "cert sign",
+            "crl sign",
+            "encipher only",
+            "decipher only",
+            // EKU strings must be ignored by KeyUsage mapping.
+            "client auth",
+            "server auth",
+        ]);
+        for bit in [
+            KeyUsageBits::DIGITAL_SIGNATURE,
+            KeyUsageBits::CONTENT_COMMITMENT,
+            KeyUsageBits::KEY_ENCIPHERMENT,
+            KeyUsageBits::DATA_ENCIPHERMENT,
+            KeyUsageBits::KEY_AGREEMENT,
+            KeyUsageBits::KEY_CERT_SIGN,
+            KeyUsageBits::CRL_SIGN,
+            KeyUsageBits::ENCIPHER_ONLY,
+            KeyUsageBits::DECIPHER_ONLY,
+        ] {
+            assert!(all.contains(bit), "missing bit {bit:?}");
+        }
+        assert_eq!(
+            KeyUsageBits::from_csr_usages(&["signing"]),
+            KeyUsageBits::DIGITAL_SIGNATURE
+        );
+        // Canonical DER BIT STRING for digitalSignature | keyEncipherment:
+        // byte0 = 0x80 | 0x20 = 0xA0, 5 trailing unused bits.
+        let rsa_ku = KeyUsageBits::from_csr_usages(&[
+            "digital signature",
+            "key encipherment",
+            "server auth",
+        ]);
+        assert_eq!(
+            rsa_ku,
+            KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_ENCIPHERMENT
+        );
+        assert_eq!(rsa_ku.encode_der_bit_string(), vec![0x03, 0x02, 0x05, 0xA0]);
+        // Canonical DER BIT STRING for digitalSignature | decipherOnly:
+        // 2 octets [0x80, 0x80], 7 trailing unused bits.
+        let two_byte = KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::DECIPHER_ONLY;
+        assert_eq!(
+            two_byte.encode_der_bit_string(),
+            vec![0x03, 0x03, 0x07, 0x80, 0x80]
+        );
+    }
+
+    #[test]
+    fn r3a_p2_2_issued_rsa_and_ec_leaf_certs_carry_requested_key_usage_bits() {
+        let clock = FixedClock::new(TEST_NOW);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("gen ca");
+
+        // Construct a minimal syntactically valid DER RSA SubjectPublicKeyInfo
+        // (rsaEncryption OID 1.2.840.113549.1.1.1 + NULL + BIT STRING RSAPublicKey)
+        // to exercise ClusterCa::sign_spki with RSA keys.
+        let oid_rsa: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+        let mut alg_body = der::encode_oid(oid_rsa);
+        alg_body.extend_from_slice(&[0x05, 0x00]); // ASN.1 NULL
+        let alg = der::encode_sequence(&alg_body);
+        let mut rsa_pub_body = der::encode_integer_unsigned(&[0x01; 256]);
+        rsa_pub_body.extend_from_slice(&der::encode_integer_unsigned(&[0x01, 0x00, 0x01]));
+        let rsa_pub = der::encode_sequence(&rsa_pub_body);
+        let mut spki_body = alg;
+        spki_body.extend_from_slice(&der::encode_bit_string(&rsa_pub, 0));
+        let rsa_spki_der = der::encode_sequence(&spki_body);
+
+        let requested = [
+            "digital signature".to_owned(),
+            "key encipherment".to_owned(),
+            "server auth".to_owned(),
+        ];
+        let spec = LeafCertSpec::server(
+            "system:node:rsa-worker",
+            vec!["rsa-worker.cluster.local".to_owned()],
+            Vec::new(),
+        )
+        .with_csr_usages(&requested);
+
+        let issued = ca
+            .sign_spki(&spec, &rsa_spki_der, &clock)
+            .expect("sign rsa spki");
+        let parsed = der::parse_certificate(&issued.cert_der).expect("parse rsa leaf cert");
+        assert!(parsed.has_key_usage_extension());
+        assert_eq!(
+            parsed.key_usage(),
+            KeyUsageBits::DIGITAL_SIGNATURE | KeyUsageBits::KEY_ENCIPHERMENT,
+            "issued RSA leaf cert must carry both digitalSignature and keyEncipherment"
+        );
+        assert!(parsed.has_server_auth_eku());
+
+        // Default LeafCertSpec::client without .with_csr_usages keeps digitalSignature only.
+        let default_leaf = ca
+            .sign_leaf(
+                &LeafCertSpec::client("system:node:ec-worker", vec!["system:nodes".to_owned()]),
+                &clock,
+            )
+            .expect("sign default leaf");
+        let parsed_default = der::parse_certificate(&default_leaf.cert_der).expect("parse default");
+        assert_eq!(parsed_default.key_usage(), KeyUsageBits::DIGITAL_SIGNATURE);
+
+        // Extended bit (decipherOnly) round-trips cleanly through sign_leaf + parse_certificate.
+        let ext_leaf = ca
+            .sign_leaf(
+                &LeafCertSpec::client("system:node:ext-worker", vec!["system:nodes".to_owned()])
+                    .with_csr_usages(&[
+                        "digital signature",
+                        "key agreement",
+                        "decipher only",
+                        "client auth",
+                    ]),
+                &clock,
+            )
+            .expect("sign extended leaf");
+        let parsed_ext = der::parse_certificate(&ext_leaf.cert_der).expect("parse ext");
+        assert_eq!(
+            parsed_ext.key_usage(),
+            KeyUsageBits::DIGITAL_SIGNATURE
+                | KeyUsageBits::KEY_AGREEMENT
+                | KeyUsageBits::DECIPHER_ONLY
+        );
     }
 }

@@ -476,7 +476,7 @@ fn inline_table_has_opt_level_3(val: &str) -> bool {
     false
 }
 
-fn strip_toml_comment(line: &str) -> &str {
+pub(crate) fn strip_toml_comment(line: &str) -> &str {
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;

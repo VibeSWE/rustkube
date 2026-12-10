@@ -12,6 +12,9 @@
 //! * Channel `3` error (`metav1.Status` JSON on v4+ with `Success` or `NonZeroExitCode`,
 //!   plain text on v1–v3 via [`rk_stream::channel::status`]).
 //! * Channel `4` TTY resize (`{"Width":W,"Height":H}` → `TIOCSWINSZ` via `rustix`).
+//! * [`ProcessStdio::AttachTty`] (attach to a running TTY container): output from the
+//!   runtime's fan-out pipe, input written to the master, resize on the master, and a
+//!   stdin half-close that only ends this session's input (never `VEOF`).
 
 use core::fmt;
 use std::collections::VecDeque;
@@ -35,11 +38,54 @@ use rk_stream::{
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, mpsc, watch};
 
-use crate::backend::{ProcessIo, ProcessStdio};
+use crate::backend::{BoxFuture, ProcessIo, ProcessStdio};
 use crate::body::{self, ResBody};
+use crate::error::BackendError;
 use crate::fdio::FdIo;
 
 const CHANNEL_CAPACITY: usize = 32;
+
+/// How long a deferred TTY exec ([`ProcSource::AwaitTtySize`]) waits after the upgrade
+/// for the client's first terminal-size event before starting the process unsized.
+///
+/// kubectl sends its initial size as the first resize frame right after the upgrade,
+/// so the wait normally ends within one round trip; a client that never resizes only
+/// delays its process start by this bound and is never hung.
+pub(crate) const INITIAL_TTY_SIZE_WAIT: Duration = Duration::from_secs(2);
+
+/// Starts a deferred TTY exec with the client's initial terminal size (`None` when the
+/// client sent none within [`INITIAL_TTY_SIZE_WAIT`]).
+pub(crate) type DeferredExec = Box<
+    dyn FnOnce(Option<TerminalSize>) -> BoxFuture<'static, Result<ProcessIo, BackendError>> + Send,
+>;
+
+/// Where an upgraded exec/attach session gets its process from.
+pub(crate) enum ProcSource {
+    /// Already started before the upgrade.
+    Ready(ProcessIo),
+    /// A TTY exec started only once the client's initial terminal size is known, so the
+    /// process never observes a 0x0 window (`stty size`, curses start-up layout).
+    AwaitTtySize(DeferredExec),
+}
+
+/// The client's first terminal size, or `None` once `wait` elapses or the wire side
+/// is gone.
+async fn first_tty_size(
+    rrx: &mut watch::Receiver<Option<TerminalSize>>,
+    wait: Duration,
+) -> Option<TerminalSize> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let current = *rrx.borrow_and_update();
+        if current.is_some() {
+            return current;
+        }
+        match tokio::time::timeout_at(deadline, rrx.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => return None,
+        }
+    }
+}
 const IO_CHUNK_BYTES: usize = 8 * 1024;
 /// Maximum slice size pushed into the PTY stdin queue so oversized frames (up to 1 MiB+)
 /// stream smoothly into the PTY writer task with zero silent drops.
@@ -49,18 +95,22 @@ const PTY_STDIN_MIN_QUEUE_BYTES: usize = 1024 * 1024;
 /// Liveness WebSocket Ping cadence while stdin writes are stalled in backpressure.
 const STALLED_STDIN_PING_INTERVAL: Duration = Duration::from_millis(120);
 const HEADER_STREAM_PROTOCOL: &str = "x-stream-protocol-version";
+const HEADER_ACCEPTED_STREAM_PROTOCOLS: &str = "x-accepted-stream-protocol-versions";
 const HEADER_WS_KEY: &str = "sec-websocket-key";
 const HEADER_WS_VERSION: &str = "sec-websocket-version";
 const HEADER_WS_ACCEPT: &str = "sec-websocket-accept";
 
-/// Rejection reason during HTTP upgrade negotiation (`400 Bad Request` or
-/// `405 Method Not Allowed`).
+/// Rejection reason during HTTP upgrade negotiation (`400 Bad Request`,
+/// `403 Forbidden`, or `405 Method Not Allowed`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpgradeError {
-    /// HTTP status code (`400` or `405`).
+    /// HTTP status code (`400`, `403`, or `405`).
     pub status: StatusCode,
     /// Optional `Allow` header value (for `405`).
     pub allow: Option<&'static str>,
+    /// Optional `X-Accepted-Stream-Protocol-Versions` header values (for `403`,
+    /// upstream `k8s.io/streaming/pkg/httpstream/httpstream.go:189-197`).
+    pub accepted_protocols: &'static [&'static str],
     /// Human-readable reason.
     pub reason: String,
 }
@@ -72,6 +122,23 @@ impl UpgradeError {
         Self {
             status: StatusCode::BAD_REQUEST,
             allow: None,
+            accepted_protocols: &[],
+            reason: reason.into(),
+        }
+    }
+
+    /// `403 Forbidden` SPDY subprotocol negotiation failure advertising the
+    /// accepted stream protocols in `X-Accepted-Stream-Protocol-Versions`
+    /// (`k8s.io/streaming/pkg/httpstream/httpstream.go:189-197`).
+    #[cold]
+    pub fn forbidden_protocols(
+        accepted_protocols: &'static [&'static str],
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            allow: None,
+            accepted_protocols,
             reason: reason.into(),
         }
     }
@@ -82,6 +149,7 @@ impl UpgradeError {
         Self {
             status: StatusCode::METHOD_NOT_ALLOWED,
             allow: Some(allow),
+            accepted_protocols: &[],
             reason: reason.into(),
         }
     }
@@ -386,6 +454,28 @@ pub async fn serve_websocket_with_shutdown<T>(
     opts: StreamOptions,
     proc_io: ProcessIo,
     max_ws_message: usize,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    serve_websocket_src(
+        io,
+        protocol,
+        opts,
+        ProcSource::Ready(proc_io),
+        max_ws_message,
+        shutdown,
+    )
+    .await
+}
+
+async fn serve_websocket_src<T>(
+    io: T,
+    protocol: StreamProtocol,
+    opts: StreamOptions,
+    proc_src: ProcSource,
+    max_ws_message: usize,
     mut shutdown: watch::Receiver<bool>,
 ) -> rk_stream::Result<()>
 where
@@ -422,7 +512,7 @@ where
         ws_opts,
     ));
     let mut process = Box::pin(pump_process(
-        proc_io,
+        proc_src,
         opts,
         proc_set,
         Some(stdin_stalled_tx),
@@ -509,11 +599,24 @@ pub async fn serve_spdy_with_shutdown<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_spdy_src(io, protocol, opts, ProcSource::Ready(proc_io), shutdown).await
+}
+
+async fn serve_spdy_src<T>(
+    io: T,
+    protocol: StreamProtocol,
+    opts: StreamOptions,
+    proc_src: ProcSource,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     if *shutdown.borrow() {
         return Ok(());
     }
     let (session, conn) = Session::new(io, Role::Server, SessionConfig::default());
-    drive_spdy_exec(session, Box::pin(conn), protocol, opts, proc_io, shutdown).await
+    drive_spdy_exec(session, Box::pin(conn), protocol, opts, proc_src, shutdown).await
 }
 
 async fn drive_spdy_exec(
@@ -523,7 +626,7 @@ async fn drive_spdy_exec(
     >,
     protocol: StreamProtocol,
     opts: StreamOptions,
-    proc_io: ProcessIo,
+    proc_src: ProcSource,
     mut shutdown: watch::Receiver<bool>,
 ) -> rk_stream::Result<()> {
     let (wire_set, proc_set) = ChannelSet::pair(CHANNEL_CAPACITY);
@@ -533,7 +636,7 @@ async fn drive_spdy_exec(
         let streams = ExecStreams::accept(&session_work, opts, protocol).await?;
         let mut serve_fut = Box::pin(streams.serve_with_resize(wire_set, resize_tx));
         let mut proc_fut = Box::pin(pump_process(
-            proc_io,
+            proc_src,
             opts,
             proc_set,
             None,
@@ -598,29 +701,74 @@ pub async fn serve_upgraded_with_shutdown<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_upgraded_src(
+        io,
+        upgrade,
+        opts,
+        ProcSource::Ready(proc_io),
+        max_ws_message,
+        shutdown,
+    )
+    .await
+}
+
+/// [`serve_upgraded_with_shutdown`] over a [`ProcSource`] (deferred TTY exec start).
+pub(crate) async fn serve_upgraded_src<T>(
+    io: T,
+    upgrade: ExecUpgrade,
+    opts: StreamOptions,
+    proc_src: ProcSource,
+    max_ws_message: usize,
+    shutdown: watch::Receiver<bool>,
+) -> rk_stream::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     match upgrade {
         ExecUpgrade::WebSocket { protocol, .. } => {
-            serve_websocket_with_shutdown(io, protocol, opts, proc_io, max_ws_message, shutdown)
-                .await
+            serve_websocket_src(io, protocol, opts, proc_src, max_ws_message, shutdown).await
         }
         ExecUpgrade::Spdy { protocol, .. } => {
-            serve_spdy_with_shutdown(io, protocol, opts, proc_io, shutdown).await
+            serve_spdy_src(io, protocol, opts, proc_src, shutdown).await
         }
     }
 }
 
 /// Pump a [`ProcessIo`] against one side of a [`ChannelSet`], finishing with the exit
 /// [`rk_stream::channel::status`] message on channel 3.
+///
+/// A [`ProcSource::AwaitTtySize`] process is started here, after the upgrade, once the
+/// client's first resize event arrived (bounded by [`INITIAL_TTY_SIZE_WAIT`]); a start
+/// failure is reported as a `Failure` status. Client stdin sent meanwhile stays queued
+/// in the bounded channel set and is delivered once the process runs.
 async fn pump_process(
-    proc_io: ProcessIo,
+    proc_src: ProcSource,
     opts: StreamOptions,
     set: ChannelSet,
     stdin_stalled: Option<watch::Sender<bool>>,
-    resize_rx: Option<watch::Receiver<Option<TerminalSize>>>,
+    mut resize_rx: Option<watch::Receiver<Option<TerminalSize>>>,
     max_ws_message: usize,
 ) {
-    let ProcessIo { stdio, exit } = proc_io;
     let ChannelSet { tx, rx } = set;
+    let proc_io = match proc_src {
+        ProcSource::Ready(proc_io) => proc_io,
+        ProcSource::AwaitTtySize(start) => {
+            let size = match resize_rx.as_mut() {
+                Some(rrx) => first_tty_size(rrx, INITIAL_TTY_SIZE_WAIT).await,
+                None => None,
+            };
+            match start(size).await {
+                // `pump_pty` applies the latest size from `resize_rx` on entry as well.
+                Ok(proc_io) => proc_io,
+                Err(err) => {
+                    let status = rk_stream::channel::status::failure(err.message());
+                    drop(tx.send(ChannelMsg::Status(status)).await);
+                    return;
+                }
+            }
+        }
+    };
+    let ProcessIo { stdio, exit } = proc_io;
     let exit_res = match stdio {
         ProcessStdio::Pty { master } => {
             pump_pty(
@@ -639,7 +787,28 @@ async fn pump_process(
             stdin,
             stdout,
             stderr,
-        } => pump_pipes(stdin, stdout, stderr, opts, exit, &tx, rx, stdin_stalled).await,
+        } => {
+            let pipes = PipeStdio {
+                stdin,
+                stdout,
+                stderr,
+                tty_master: None,
+            };
+            pump_pipes(pipes, opts, exit, &tx, rx, stdin_stalled, None).await
+        }
+        ProcessStdio::AttachTty {
+            output,
+            master,
+            stdin,
+        } => {
+            let pipes = PipeStdio {
+                stdin,
+                stdout: Some(output),
+                stderr: None,
+                tty_master: Some(master),
+            };
+            pump_pipes(pipes, opts, exit, &tx, rx, stdin_stalled, resize_rx).await
+        }
     };
 
     let status_bytes = match exit_res {
@@ -832,11 +1001,23 @@ async fn pump_pty(
     let done_fut = async move {
         let out_fut = async move {
             if opts.stdout {
-                pump_fd_out(&reader_io, Channel::Stdout, &out_tx).await;
+                pump_fd_out(&reader_io, Channel::Stdout, &out_tx, None).await;
             }
         };
         let ((), exit_res) = tokio::join!(out_fut, exit);
         exit_res
+    };
+
+    // Unrequested PTY output is still drained concurrently with exit (upstream
+    // `io.Discard`), never awaited for EOF: a process writing more than the PTY
+    // buffer never deadlocks, and a background child holding the slave cannot
+    // keep the session open.
+    let discard_io = (!opts.stdout).then(|| Arc::clone(&master_io));
+    let discard_fut = async move {
+        if let Some(fd) = discard_io {
+            drain_fd_ref(&fd).await;
+        }
+        core::future::pending::<()>().await;
     };
 
     let stdin_queue = Arc::new(PtyStdinQueue::new(max_ws_message));
@@ -909,6 +1090,7 @@ async fn pump_pty(
     };
 
     tokio::pin!(done_fut);
+    tokio::pin!(discard_fut);
     tokio::pin!(ctrl_fut);
     tokio::pin!(resize_fut);
     tokio::pin!(writer_fut);
@@ -919,6 +1101,7 @@ async fn pump_pty(
     loop {
         tokio::select! {
             exit_res = &mut done_fut => return exit_res,
+            () = &mut discard_fut => {}
             () = &mut resize_fut, if resize_active => {
                 resize_active = false;
             }
@@ -932,17 +1115,33 @@ async fn pump_pty(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn pump_pipes(
+/// The descriptors [`pump_pipes`] drives.
+struct PipeStdio {
     stdin: Option<std::os::fd::OwnedFd>,
     stdout: Option<std::os::fd::OwnedFd>,
     stderr: Option<std::os::fd::OwnedFd>,
+    /// A running TTY container's master, resized on channel `4` / out-of-band
+    /// resize events ([`ProcessStdio::AttachTty`]); never read here.
+    tty_master: Option<std::os::fd::OwnedFd>,
+}
+
+#[allow(clippy::too_many_lines)]
+async fn pump_pipes(
+    pipes: PipeStdio,
     opts: StreamOptions,
     exit: crate::backend::ExitFuture,
     tx: &mpsc::Sender<ChannelMsg>,
     mut rx: mpsc::Receiver<ChannelMsg>,
     stdin_stalled: Option<watch::Sender<bool>>,
+    mut resize_rx: Option<watch::Receiver<Option<TerminalSize>>>,
 ) -> Result<i32, crate::error::BackendError> {
+    let PipeStdio {
+        stdin,
+        stdout,
+        stderr,
+        tty_master,
+    } = pipes;
+    let master = tty_master.as_ref();
     let stdin_io = if opts.stdin {
         stdin
             .map(FdIo::new)
@@ -951,34 +1150,54 @@ async fn pump_pipes(
     } else {
         None
     };
-    let stdout_io = if opts.stdout {
-        stdout
-            .map(FdIo::new)
-            .transpose()
-            .map_err(crate::error::BackendError::from)?
+    // An output the client did not ask for is still DRAINED (upstream's
+    // `io.Discard`): a held but unread pipe would block the process once it
+    // fills (~64 KiB), and closing it early could kill it with `SIGPIPE`.
+    let (stdout, stdout_unread) = if opts.stdout {
+        (stdout, None)
     } else {
-        None
+        (None, stdout)
     };
-    let stderr_io = if opts.stderr {
-        stderr
-            .map(FdIo::new)
-            .transpose()
-            .map_err(crate::error::BackendError::from)?
+    let (stderr, stderr_unread) = if opts.stderr {
+        (stderr, None)
     } else {
-        None
+        (None, stderr)
     };
+    let stdout_io = stdout
+        .map(FdIo::new)
+        .transpose()
+        .map_err(crate::error::BackendError::from)?;
+    let stderr_io = stderr
+        .map(FdIo::new)
+        .transpose()
+        .map_err(crate::error::BackendError::from)?;
+    let discard_out = stdout_unread
+        .map(FdIo::new)
+        .transpose()
+        .map_err(crate::error::BackendError::from)?;
+    let discard_err = stderr_unread
+        .map(FdIo::new)
+        .transpose()
+        .map_err(crate::error::BackendError::from)?;
 
+    // An attached TTY's output is interactive: never delayed. Plain pipes coalesce a
+    // burst's back-to-back writes into one frame ([`PIPE_OUTPUT_COALESCE`]).
+    let out_coalesce = if master.is_some() {
+        None
+    } else {
+        Some(PIPE_OUTPUT_COALESCE)
+    };
     let out_tx = tx.clone();
     let err_tx = tx.clone();
     let done_fut = async move {
         let out_fut = async move {
             if let Some(fd) = stdout_io {
-                pump_fd_out(&fd, Channel::Stdout, &out_tx).await;
+                pump_fd_out(&fd, Channel::Stdout, &out_tx, out_coalesce).await;
             }
         };
         let err_fut = async move {
             if let Some(fd) = stderr_io {
-                pump_fd_out(&fd, Channel::Stderr, &err_tx).await;
+                pump_fd_out(&fd, Channel::Stderr, &err_tx, Some(PIPE_OUTPUT_COALESCE)).await;
             }
         };
         let ((), (), exit_res) = tokio::join!(out_fut, err_fut, exit);
@@ -1006,8 +1225,14 @@ async fn pump_pipes(
                     }
                 }
                 ChannelMsg::Close(Channel::Stdin) => {
-                    // Drop write end immediately so the process receives EOF on stdin.
+                    // Drop write end immediately so the process receives EOF on stdin
+                    // (for an attached TTY this only ends this session's input).
                     stdin_io = None;
+                }
+                ChannelMsg::Resize(size) => {
+                    if let Some(m) = master {
+                        drop(set_tty_size(m, size));
+                    }
                 }
                 _ => {}
             }
@@ -1018,35 +1243,135 @@ async fn pump_pipes(
         drop(stdin_io);
     };
 
+    // Out-of-band resize (WebSocket): never queued behind a blocked stdin write.
+    let resize_fut = async move {
+        let (Some(m), Some(rrx)) = (master, resize_rx.as_mut()) else {
+            return;
+        };
+        if let Some(size) = *rrx.borrow_and_update() {
+            drop(set_tty_size(m, size));
+        }
+        while rrx.changed().await.is_ok() {
+            if let Some(size) = *rrx.borrow_and_update() {
+                drop(set_tty_size(m, size));
+            }
+        }
+    };
+
+    // Drained alongside the session, never awaited for EOF: a background child
+    // still holding an unrequested pipe cannot keep the session open.
+    let discard_fut = async move {
+        tokio::join!(drain_fd(discard_out), drain_fd(discard_err));
+        core::future::pending::<()>().await;
+    };
+
     tokio::pin!(done_fut);
     tokio::pin!(stdin_fut);
+    tokio::pin!(discard_fut);
+    tokio::pin!(resize_fut);
 
     let mut stdin_active = true;
+    let mut resize_active = true;
     loop {
         tokio::select! {
             exit_res = &mut done_fut => return exit_res,
             () = &mut stdin_fut, if stdin_active => {
                 stdin_active = false;
             }
+            () = &mut resize_fut, if resize_active => {
+                resize_active = false;
+            }
+            () = &mut discard_fut => {}
         }
     }
 }
 
-async fn pump_fd_out(fd: &FdIo, channel: Channel, tx: &mpsc::Sender<ChannelMsg>) {
+/// Reads `fd` to EOF, discarding every byte.
+async fn drain_fd_ref(fd: &FdIo) {
     let mut buf = vec![0u8; IO_CHUNK_BYTES];
-    loop {
-        match fd.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let slice = buf.get(..n).unwrap_or_default();
-                if tx
-                    .send(ChannelMsg::Data(channel, Bytes::copy_from_slice(slice)))
-                    .await
-                    .is_err()
-                {
-                    break;
+    while matches!(fd.read(&mut buf).await, Ok(n) if n > 0) {}
+}
+
+/// Reads `fd` (if any) to EOF, discarding every byte.
+async fn drain_fd(fd: Option<FdIo>) {
+    if let Some(fd) = fd {
+        drain_fd_ref(&fd).await;
+    }
+}
+
+/// Pipe (non-TTY) output read within this window of a burst's first read
+/// rides the same frame.
+///
+/// A program's last writes before it exits are typically separate `write(2)`s
+/// microseconds apart, e.g. `gzip.Writer.Close` flushes the final deflate block
+/// and only then writes the 8-byte CRC32/ISIZE trailer. A reader that wakes
+/// between the two would otherwise ship the trailer as its own frame. Consumers
+/// such as `sonobuoy retrieve` stop at the tar EOF inside the gzip stream and then
+/// reject any non-zero byte still unread on the exec stdout pipe ("non-zero data
+/// (byte N) read after tar EOF"). They only work when the stream's tail arrives in
+/// the same frame as the data before it. Upstream's multi-hop CRI path
+/// (shim → fifo → containerd → kubelet) coalesces those writes in practice.
+/// This window gives the single-hop fd pump the same tail framing. Interactive
+/// TTY output is never delayed ([`pump_pty`] passes no window).
+pub(crate) const PIPE_OUTPUT_COALESCE: Duration = Duration::from_millis(5);
+
+/// Largest coalesced pipe-output frame (upstream `io.Copy` buffer size).
+const PIPE_OUTPUT_FRAME_BYTES: usize = 32 * 1024;
+
+/// Forwards `fd` to EOF as `channel` data, byte-exact: every byte read is sent once,
+/// in order, and nothing else is ever added to the channel.
+///
+/// With `coalesce`, after a burst's first read the pump keeps reading for up to
+/// that long (or until [`PIPE_OUTPUT_FRAME_BYTES`] are buffered, or EOF), so
+/// back-to-back writes, notably a program's final writes before it exits, leave
+/// as one frame ([`PIPE_OUTPUT_COALESCE`]).
+async fn pump_fd_out(
+    fd: &FdIo,
+    channel: Channel,
+    tx: &mpsc::Sender<ChannelMsg>,
+    coalesce: Option<Duration>,
+) {
+    let Some(window) = coalesce else {
+        let mut buf = vec![0u8; IO_CHUNK_BYTES];
+        loop {
+            match fd.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let slice = buf.get(..n).unwrap_or_default();
+                    if tx
+                        .send(ChannelMsg::Data(channel, Bytes::copy_from_slice(slice)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             }
+        }
+        return;
+    };
+    let mut buf = vec![0u8; PIPE_OUTPUT_FRAME_BYTES];
+    loop {
+        let mut filled = match fd.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        let mut eof = false;
+        let deadline = tokio::time::Instant::now() + window;
+        while let Some(room) = buf.get_mut(filled..).filter(|r| !r.is_empty()) {
+            // `FdIo::read` is cancel safe: the syscall runs inside one poll.
+            match tokio::time::timeout_at(deadline, fd.read(room)).await {
+                Err(_elapsed) => break,
+                Ok(Ok(0) | Err(_)) => {
+                    eof = true;
+                    break;
+                }
+                Ok(Ok(n)) => filled += n,
+            }
+        }
+        let frame = Bytes::copy_from_slice(buf.get(..filled).unwrap_or_default());
+        if tx.send(ChannelMsg::Data(channel, frame)).await.is_err() || eof {
+            return;
         }
     }
 }
@@ -1056,6 +1381,12 @@ pub(crate) fn upgrade_error_response(err: &UpgradeError) -> Response<ResBody> {
     if let Some(allow) = err.allow {
         resp.headers_mut()
             .insert(ALLOW, HeaderValue::from_static(allow));
+    }
+    for proto in err.accepted_protocols {
+        resp.headers_mut().append(
+            HeaderName::from_static(HEADER_ACCEPTED_STREAM_PROTOCOLS),
+            HeaderValue::from_static(proto),
+        );
     }
     resp
 }
@@ -1220,6 +1551,638 @@ mod tests {
                 .unwrap_err()
                 .status,
             StatusCode::BAD_REQUEST
+        );
+    }
+
+    /// R1 P1-5: a stdout-only session whose process first writes far more than a
+    /// pipe buffer to its (unrequested) stderr neither hangs nor leaks the
+    /// stderr bytes: the unrequested pipe is drained to nothing (upstream
+    /// `io.Discard`), then stdout and the exit code arrive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unrequested_stderr_flood_is_drained_not_blocking() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("head -c 262144 /dev/zero >&2; echo out-marker; exit 0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let stdout = child.stdout.take().map(std::os::fd::OwnedFd::from);
+        let stderr = child.stderr.take().map(std::os::fd::OwnedFd::from);
+        let exit: crate::backend::ExitFuture = Box::pin(async move {
+            let status = tokio::task::spawn_blocking(move || child.wait())
+                .await
+                .expect("join")
+                .expect("wait");
+            Ok(status.code().unwrap_or(-1))
+        });
+        let (tx, mut out_rx) = mpsc::channel(1024);
+        let (_stdin_tx, stdin_rx) = mpsc::channel(1);
+        let opts = StreamOptions {
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        };
+        let code = tokio::time::timeout(
+            Duration::from_secs(30),
+            pump_pipes(
+                PipeStdio {
+                    stdin: None,
+                    stdout,
+                    stderr,
+                    tty_master: None,
+                },
+                opts,
+                exit,
+                &tx,
+                stdin_rx,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("a stdout-only exec flooding stderr must not hang")
+        .expect("exit");
+        assert_eq!(code, 0);
+        drop(tx);
+        let mut stdout_bytes = Vec::new();
+        while let Some(msg) = out_rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdout, b) => stdout_bytes.extend_from_slice(&b),
+                ChannelMsg::Data(Channel::Stderr, b) => {
+                    panic!("unrequested stderr leaked {} bytes", b.len())
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(stdout_bytes, b"out-marker\n");
+    }
+
+    /// `sonobuoy retrieve` regression ("non-zero data \r (byte 13) read after tar
+    /// EOF"): `/sonobuoy splat` writes a gzip'd tar to exec stdout, and its final
+    /// deflate flush and 8-byte gzip trailer are separate `write(2)`s. Stdout must
+    /// be byte-exact (every byte once, in order, nothing appended after the
+    /// end-of-archive NUL blocks). The trailer must leave in the same frame as the
+    /// bytes before it, never alone, because the client stops reading at tar EOF
+    /// and rejects any non-zero byte still unread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pipe_stdout_is_byte_exact_and_never_strands_the_trailing_write() {
+        use std::os::fd::OwnedFd;
+
+        fn write_all(fd: &OwnedFd, mut data: &[u8]) {
+            while !data.is_empty() {
+                let n = rustix::io::write(fd, data).expect("write pipe");
+                data = data.get(n..).unwrap_or_default();
+            }
+        }
+
+        // Pseudo-binary body (every byte value, NULs, `\n`, `\r`), then a final
+        // "deflate block" ending in two 512-byte NUL tar EOF blocks, then the
+        // trailer as its own write.
+        let body: Vec<u8> = (0..20_000u32)
+            .map(|i| u8::try_from((i * 7 + i / 3) % 256).unwrap_or(0))
+            .collect();
+        let mut last_block: Vec<u8> = (0..300u32)
+            .map(|i| u8::try_from((i * 13) % 256).unwrap_or(0))
+            .collect();
+        last_block.extend_from_slice(&[0u8; 1024]);
+        let trailer: [u8; 8] = [0x0d, 0x0a, 0xff, 0x00, 0x01, 0x80, 0x0d, 0x7f];
+        let mut expected = body.clone();
+        expected.extend_from_slice(&last_block);
+        expected.extend_from_slice(&trailer);
+
+        let (out_r, out_w) = rustix::pipe::pipe().expect("pipe");
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel::<()>();
+        let (body_w, last_w) = (body.clone(), last_block.clone());
+        std::thread::spawn(move || {
+            // Small writes like Go's flate bit writer (~240 B each).
+            for chunk in body_w.chunks(240) {
+                write_all(&out_w, chunk);
+            }
+            // Let the pump flush the body, then the program's final writes.
+            std::thread::sleep(Duration::from_millis(60));
+            for chunk in last_w.chunks(240) {
+                write_all(&out_w, chunk);
+            }
+            write_all(&out_w, &trailer);
+            drop(out_w); // the process exits: EOF
+            let _sent = written_tx.send(());
+        });
+        let exit: crate::backend::ExitFuture = Box::pin(async move {
+            drop(written_rx.await);
+            Ok(0)
+        });
+        let (tx, mut out_rx) = mpsc::channel(4096);
+        let (_stdin_tx, stdin_rx) = mpsc::channel(1);
+        let opts = StreamOptions {
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        };
+        let code = tokio::time::timeout(
+            Duration::from_secs(30),
+            pump_pipes(
+                PipeStdio {
+                    stdin: None,
+                    stdout: Some(out_r),
+                    stderr: None,
+                    tty_master: None,
+                },
+                opts,
+                exit,
+                &tx,
+                stdin_rx,
+                None,
+                None,
+            ),
+        )
+        .await
+        .expect("pipe exec must finish")
+        .expect("exit");
+        assert_eq!(code, 0);
+        drop(tx);
+        let mut frames: Vec<Bytes> = Vec::new();
+        while let Some(msg) = out_rx.recv().await {
+            match msg {
+                ChannelMsg::Data(Channel::Stdout, b) => frames.push(b),
+                other => panic!("unexpected message on a stdout-only exec: {other:?}"),
+            }
+        }
+        let got: Vec<u8> = frames.iter().flat_map(|f| f.iter().copied()).collect();
+        assert_eq!(got.len(), expected.len(), "stdout byte count");
+        assert!(got == expected, "stdout must be byte-exact");
+        assert!(frames.iter().all(|f| !f.is_empty()), "no empty frames");
+        let last = frames.last().expect("at least one frame");
+        assert!(
+            last.ends_with(&trailer) && last.len() >= last_block.len() + trailer.len(),
+            "the trailing write must share a frame with the final block (last frame {} B)",
+            last.len()
+        );
+    }
+
+    async fn collect_ws_exec_no_255<R: AsyncRead + Unpin>(
+        client_io: &mut R,
+        ws: &mut rk_stream::ws::frame::WsCodec,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        use bytes::BytesMut;
+        use rk_stream::channel::CLOSE_CHANNEL;
+        use rk_stream::ws::frame::Message;
+        use tokio::io::AsyncReadExt as _;
+
+        let mut buf = BytesMut::new();
+        let (mut got_out, mut got_err, mut got_status, mut closed) =
+            (Vec::new(), Vec::new(), Vec::new(), false);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !closed {
+                while let Some(msg) = ws.decode(&mut buf).unwrap() {
+                    match msg {
+                        Message::Binary(p) => {
+                            if let Some((&ch, body)) = p.split_first() {
+                                assert_ne!(
+                                    ch, CLOSE_CHANNEL,
+                                    "server must not emit channel 255 on v5 exec: {p:?}"
+                                );
+                                match ch {
+                                    1 => got_out.extend_from_slice(body),
+                                    2 => got_err.extend_from_slice(body),
+                                    3 => got_status.extend_from_slice(body),
+                                    _ => panic!("unexpected exec channel {ch}: {p:?}"),
+                                }
+                            }
+                        }
+                        Message::Close(_) => closed = true,
+                        _ => {}
+                    }
+                }
+                if !closed {
+                    let n = client_io.read_buf(&mut buf).await.unwrap();
+                    assert_ne!(n, 0, "EOF before Close");
+                }
+            }
+        })
+        .await
+        .expect("v5 ws exec did not close");
+        (got_out, got_err, got_status)
+    }
+
+    /// Regression for upstream `client-go/tools/remotecommand/websocket.go`:
+    /// direct kubelet WebSocket `v5.channel.k8s.io` exec honors client → server
+    /// `[255, 0]` stdin half-close while never emitting channel `255` frames
+    /// server → client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_v5_exec_never_emits_channel_255_while_accepting_stdin_close() {
+        use bytes::BytesMut;
+        use rk_stream::channel::{CLOSE_CHANNEL, status};
+        use rk_stream::ws::frame::{Message, WsCodec};
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("cat; echo out; echo err >&2; exit 3")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let proc_io = ProcessIo {
+            stdio: ProcessStdio::Pipes {
+                stdin: child.stdin.take().map(std::os::fd::OwnedFd::from),
+                stdout: child.stdout.take().map(std::os::fd::OwnedFd::from),
+                stderr: child.stderr.take().map(std::os::fd::OwnedFd::from),
+            },
+            exit: Box::pin(async move {
+                let st = tokio::task::spawn_blocking(move || child.wait())
+                    .await
+                    .expect("join")
+                    .expect("wait");
+                Ok(st.code().unwrap_or(-1))
+            }),
+        };
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: true,
+            stderr: true,
+            tty: false,
+        };
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
+        let srv = tokio::spawn(serve_websocket(
+            server_io,
+            StreamProtocol::V5,
+            opts,
+            proc_io,
+            1 << 20,
+        ));
+        let mut ws = WsCodec::new(Role::Client, 1 << 20);
+        let mut out = BytesMut::new();
+        ws.encode(&Message::Binary(Bytes::from_static(b"\x00hi\n")), &mut out);
+        ws.encode(
+            &Message::Binary(Bytes::from_static(&[CLOSE_CHANNEL, 0])),
+            &mut out,
+        );
+        client_io.write_all(&out).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let (got_out, got_err, got_status) = collect_ws_exec_no_255(&mut client_io, &mut ws).await;
+        assert_eq!(got_out, b"hi\nout\n");
+        assert_eq!(got_err, b"err\n");
+        assert_eq!(
+            status::parse(&got_status).unwrap(),
+            status::Outcome::ExitCode(3)
+        );
+        drop(client_io);
+        tokio::time::timeout(Duration::from_secs(5), srv)
+            .await
+            .expect("server task did not finish")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// R2 P1-1: a valid TTY session with `stdin=true, stdout=false` whose
+    /// process floods far more than the kernel PTY buffer neither deadlocks
+    /// nor forwards any output: the PTY master is drained and discarded
+    /// concurrently with process exit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unrequested_pty_output_flood_is_drained_not_deadlocking() {
+        use rustix::pty::OpenptFlags;
+
+        let master =
+            rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+                .expect("openpt");
+        rustix::pty::grantpt(&master).expect("grantpt");
+        rustix::pty::unlockpt(&master).expect("unlockpt");
+        let slave = rustix::pty::ioctl_tiocgptpeer(
+            &master,
+            OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+        )
+        .expect("tiocgptpeer");
+        let slave_out = slave.try_clone().expect("clone slave stdout");
+        let slave_err = slave.try_clone().expect("clone slave stderr");
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("head -c 262144 /dev/zero | tr '\\0' 'A'; exit 7")
+            .stdin(std::process::Stdio::from(slave))
+            .stdout(std::process::Stdio::from(slave_out))
+            .stderr(std::process::Stdio::from(slave_err))
+            .spawn()
+            .expect("spawn sh on pty");
+        let exit: crate::backend::ExitFuture = Box::pin(async move {
+            let status = tokio::task::spawn_blocking(move || child.wait())
+                .await
+                .expect("join")
+                .expect("wait");
+            Ok(status.code().unwrap_or(-1))
+        });
+        let (tx, mut out_rx) = mpsc::channel(1024);
+        let (_stdin_tx, stdin_rx) = mpsc::channel(1);
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: false,
+            stderr: false,
+            tty: true,
+        };
+        let code = tokio::time::timeout(
+            Duration::from_secs(30),
+            pump_pty(master, opts, exit, &tx, stdin_rx, None, None, 1 << 20),
+        )
+        .await
+        .expect("a tty+stdin-only exec flooding the PTY must not deadlock")
+        .expect("exit");
+        assert_eq!(code, 7);
+        drop(tx);
+        if let Some(msg) = out_rx.recv().await {
+            panic!("unrequested PTY output leaked: {msg:?}");
+        }
+    }
+
+    /// R3 P1-5: attaching to a running `tty: true` container forwards the
+    /// runtime's output pipe (never the master's echo), writes stdin to the
+    /// terminal, applies in-band and out-of-band resizes to the master, and a
+    /// stdin half-close only ends this session's input: no `VEOF` reaches the
+    /// container's terminal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn attach_tty_forwards_output_writes_stdin_resizes_and_never_sends_veof() {
+        use rustix::pty::OpenptFlags;
+        use std::os::fd::OwnedFd;
+
+        async fn wait_winsize(fd: &OwnedFd, cols: u16, rows: u16) {
+            for _ in 0..1000 {
+                let ws = rustix::termios::tcgetwinsize(fd).expect("tcgetwinsize");
+                if (ws.ws_col, ws.ws_row) == (cols, rows) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("terminal never resized to {cols}x{rows}");
+        }
+
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let master = rustix::pty::openpt(flags).expect("openpt");
+        rustix::pty::grantpt(&master).expect("grantpt");
+        rustix::pty::unlockpt(&master).expect("unlockpt");
+        let slave = rustix::pty::ioctl_tiocgptpeer(&master, flags).expect("tiocgptpeer");
+        let (out_r, out_w) =
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("output pipe");
+        let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<i32>();
+        let exit: crate::backend::ExitFuture =
+            Box::pin(async move { Ok(exit_rx.await.unwrap_or(-1)) });
+        let pipes = PipeStdio {
+            stdin: Some(master.try_clone().expect("dup master for stdin")),
+            stdout: Some(out_r),
+            stderr: None,
+            tty_master: Some(master.try_clone().expect("dup master for resize")),
+        };
+        let opts = StreamOptions {
+            stdin: true,
+            stdout: true,
+            stderr: false,
+            tty: true,
+        };
+        let (tx, mut out_rx) = mpsc::channel(64);
+        let (in_tx, in_rx) = mpsc::channel(8);
+        let (resize_tx, resize_rx) = watch::channel::<Option<TerminalSize>>(None);
+        let pump = tokio::spawn(async move {
+            pump_pipes(pipes, opts, exit, &tx, in_rx, None, Some(resize_rx)).await
+        });
+
+        // In-band resize, then a line of input: both reach the terminal in order.
+        in_tx
+            .send(ChannelMsg::Resize(TerminalSize {
+                width: 100,
+                height: 40,
+            }))
+            .await
+            .expect("send resize");
+        in_tx
+            .send(ChannelMsg::Data(
+                Channel::Stdin,
+                Bytes::from_static(b"ping\n"),
+            ))
+            .await
+            .expect("send stdin");
+        let reader = slave.try_clone().expect("dup slave");
+        let line = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::task::spawn_blocking(move || {
+                let mut buf = [0u8; 64];
+                let n = rustix::io::read(&reader, &mut buf).expect("read terminal");
+                buf[..n].to_vec()
+            }),
+        )
+        .await
+        .expect("stdin never reached the container terminal")
+        .expect("join");
+        assert_eq!(line, b"ping\n");
+        wait_winsize(&slave, 100, 40).await;
+
+        // Output comes from the runtime's fan-out pipe only; the master's echo of
+        // "ping" is never read or forwarded.
+        rustix::io::write(&out_w, b"from-the-container").expect("write output");
+        match tokio::time::timeout(Duration::from_secs(10), out_rx.recv())
+            .await
+            .expect("output never forwarded")
+        {
+            Some(ChannelMsg::Data(Channel::Stdout, data)) => {
+                assert_eq!(&data[..], b"from-the-container");
+            }
+            other => panic!("expected the container output on stdout, got {other:?}"),
+        }
+
+        // A stdin half-close followed (in order) by a resize: once the resize
+        // lands the close has been processed, and the terminal saw no VEOF.
+        in_tx
+            .send(ChannelMsg::Close(Channel::Stdin))
+            .await
+            .expect("send close");
+        in_tx
+            .send(ChannelMsg::Resize(TerminalSize {
+                width: 132,
+                height: 50,
+            }))
+            .await
+            .expect("send resize");
+        wait_winsize(&slave, 132, 50).await;
+        rustix::io::ioctl_fionbio(&slave, true).expect("nonblocking slave");
+        let mut buf = [0u8; 8];
+        match rustix::io::read(&slave, &mut buf) {
+            Err(e) if e == rustix::io::Errno::AGAIN => {}
+            other => panic!("closing an attach's stdin must not send VEOF: {other:?}"),
+        }
+
+        // The out-of-band (WebSocket) resize path reaches the same master.
+        resize_tx.send_replace(Some(TerminalSize {
+            width: 80,
+            height: 24,
+        }));
+        wait_winsize(&slave, 80, 24).await;
+
+        drop(out_w);
+        drop(in_tx);
+        exit_tx.send(0).expect("exit");
+        let code = tokio::time::timeout(Duration::from_secs(10), pump)
+            .await
+            .expect("pump never finished")
+            .expect("join")
+            .expect("exit code");
+        assert_eq!(code, 0);
+        if let Some(msg) = out_rx.recv().await {
+            panic!("unexpected trailing output (master echo leaked?): {msg:?}");
+        }
+        drop(master);
+    }
+
+    fn exited_process(code: i32) -> ProcessIo {
+        ProcessIo {
+            stdio: ProcessStdio::Pipes {
+                stdin: None,
+                stdout: None,
+                stderr: None,
+            },
+            exit: Box::pin(async move { Ok(code) }),
+        }
+    }
+
+    /// A deferred TTY exec starter that records the size it was started with.
+    fn recording_start(
+        seen: &Arc<Mutex<Vec<Option<TerminalSize>>>>,
+        result: Result<i32, &'static str>,
+    ) -> DeferredExec {
+        let seen = Arc::clone(seen);
+        Box::new(
+            move |size| -> BoxFuture<'static, Result<ProcessIo, BackendError>> {
+                seen.lock().expect("seen lock").push(size);
+                Box::pin(async move { result.map(exited_process).map_err(BackendError::internal) })
+            },
+        )
+    }
+
+    async fn final_status(rx: &mut mpsc::Receiver<ChannelMsg>) -> Bytes {
+        loop {
+            match rx.recv().await {
+                Some(ChannelMsg::Status(status)) => return status,
+                Some(_) => {}
+                None => panic!("no status was sent"),
+            }
+        }
+    }
+
+    const TTY_OPTS: StreamOptions = StreamOptions {
+        stdin: true,
+        stdout: true,
+        stderr: false,
+        tty: true,
+    };
+
+    /// Regression (`kubectl exec -it -- stty size` printed `0 0` / failed): a
+    /// deferred TTY exec is not started before the client's first resize, and is
+    /// started with exactly that size.
+    #[tokio::test]
+    async fn deferred_tty_exec_starts_only_with_the_first_resize() {
+        let (wire, proc_set) = ChannelSet::pair(CHANNEL_CAPACITY);
+        let ChannelSet {
+            tx: wire_tx,
+            rx: mut wire_rx,
+        } = wire;
+        let (resize_tx, resize_rx) = watch::channel::<Option<TerminalSize>>(None);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let pump = tokio::spawn(pump_process(
+            ProcSource::AwaitTtySize(recording_start(&seen, Ok(0))),
+            TTY_OPTS,
+            proc_set,
+            None,
+            Some(resize_rx),
+            PTY_STDIN_MIN_QUEUE_BYTES,
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            seen.lock().expect("seen lock").is_empty(),
+            "the process must not start before the client's initial size"
+        );
+        let size = TerminalSize {
+            width: 132,
+            height: 43,
+        };
+        resize_tx.send_replace(Some(size));
+        drop(wire_tx);
+        tokio::time::timeout(Duration::from_secs(5), pump)
+            .await
+            .expect("the session ends once the started process exits")
+            .expect("pump task");
+        assert_eq!(*seen.lock().expect("seen lock"), vec![Some(size)]);
+        assert_eq!(
+            final_status(&mut wire_rx).await,
+            rk_stream::channel::status::success()
+        );
+    }
+
+    /// A client that never resizes is not hung: the wait is bounded and the process
+    /// then starts unsized; a vanished wire side ends the wait at once.
+    #[tokio::test]
+    async fn initial_tty_size_wait_is_bounded_and_ends_with_the_wire() {
+        let (resize_tx, mut resize_rx) = watch::channel::<Option<TerminalSize>>(None);
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            first_tty_size(&mut resize_rx, Duration::from_millis(150)).await,
+            None
+        );
+        assert!(started.elapsed() >= Duration::from_millis(150));
+
+        drop(resize_tx);
+        let started = tokio::time::Instant::now();
+        assert_eq!(
+            first_tty_size(&mut resize_rx, Duration::from_secs(30)).await,
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let (resize_tx, mut resize_rx) = watch::channel(Some(TerminalSize {
+            width: 80,
+            height: 24,
+        }));
+        assert_eq!(
+            first_tty_size(&mut resize_rx, Duration::from_millis(1)).await,
+            Some(TerminalSize {
+                width: 80,
+                height: 24
+            })
+        );
+        drop(resize_tx);
+    }
+
+    /// A deferred start that fails after the upgrade is reported as a `Failure`
+    /// status, never a silently dropped session.
+    #[tokio::test]
+    async fn deferred_tty_exec_start_failure_is_a_failure_status() {
+        let (wire, proc_set) = ChannelSet::pair(CHANNEL_CAPACITY);
+        let ChannelSet {
+            tx: wire_tx,
+            rx: mut wire_rx,
+        } = wire;
+        let (resize_tx, resize_rx) = watch::channel(Some(TerminalSize {
+            width: 80,
+            height: 24,
+        }));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            pump_process(
+                ProcSource::AwaitTtySize(recording_start(&seen, Err("container is gone"))),
+                TTY_OPTS,
+                proc_set,
+                None,
+                Some(resize_rx),
+                PTY_STDIN_MIN_QUEUE_BYTES,
+            ),
+        )
+        .await
+        .expect("a failed deferred start ends the session");
+        drop((wire_tx, resize_tx));
+        assert_eq!(seen.lock().expect("seen lock").len(), 1);
+        assert_eq!(
+            final_status(&mut wire_rx).await,
+            rk_stream::channel::status::failure("container is gone")
         );
     }
 }

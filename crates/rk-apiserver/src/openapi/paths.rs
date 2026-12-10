@@ -21,6 +21,10 @@ pub(crate) struct Scope {
     pub api_root: bool,
     /// `/apis/`.
     pub apis_root: bool,
+    /// `/.well-known/openid-configuration/` (upstream `swagger.json:26215`).
+    pub oidc_discovery: bool,
+    /// `/openid/v1/jwks/` (upstream `swagger.json:110353`).
+    pub oidc_jwks: bool,
     /// `/apis/{group}/`.
     pub groups: BTreeSet<String>,
     /// `/api/v1/…`, `/apis/{group}/{version}/…`.
@@ -34,6 +38,10 @@ impl Scope {
     /// Everything served (the v2 document).
     pub(crate) fn all(snap: &CatalogSnapshot) -> Self {
         let mut s = Self::default();
+        if snap.oidc_discovery() {
+            s.oidc_discovery = true;
+            s.oidc_jwks = true;
+        }
         for g in snap.groups() {
             if g.name.is_empty() {
                 s.api_root = true;
@@ -49,7 +57,8 @@ impl Scope {
     }
 
     /// The v3 document `key` (`api`, `api/v1`, `apis`, `apis/{g}`,
-    /// `apis/{g}/{v}`); `None` when not served.
+    /// `apis/{g}/{v}`, `.well-known/openid-configuration`, `openid/v1/jwks`);
+    /// `None` when not served.
     pub(crate) fn v3(snap: &CatalogSnapshot, key: &str) -> Option<Self> {
         let mut s = Self::default();
         let mut parts = key.split('/');
@@ -74,15 +83,28 @@ impl Scope {
                 snap.version(g, v)?;
                 s.gvs.push((g.to_owned(), v.to_owned()));
             }
+            (Some(".well-known"), Some("openid-configuration"), None, _)
+                if snap.oidc_discovery() =>
+            {
+                s.oidc_discovery = true;
+            }
+            (Some("openid"), Some("v1"), Some("jwks"), None) if snap.oidc_discovery() => {
+                s.oidc_jwks = true;
+            }
             _ => return None,
         }
         Some(s)
     }
 }
 
-/// Every v3 document key of `snap`, in index order.
+/// Every v3 document key of `snap`, in index order (matching upstream
+/// `routes.OpenAPI.InstallV3`, `staging/src/k8s.io/apiserver/pkg/server/routes/openapi.go:67`).
 pub(crate) fn v3_keys(snap: &CatalogSnapshot) -> Vec<String> {
     let mut out = Vec::new();
+    if snap.oidc_discovery() {
+        out.push(".well-known/openid-configuration".to_owned());
+        out.push("openid/v1/jwks".to_owned());
+    }
     for g in snap.groups() {
         if g.name.is_empty() {
             out.push("api".to_owned());
@@ -373,8 +395,10 @@ const MT_LIST: [&str; 5] = [
     "application/vnd.kubernetes.protobuf;stream=watch",
 ];
 const MT_ANY: [&str; 1] = ["*/*"];
-/// [`ResourceInfo::json_only`] resources.
+/// [`ResourceInfo::json_only`] resources and `/.well-known/openid-configuration/`.
 const MT_JSON: [&str; 1] = ["application/json"];
+/// `/openid/v1/jwks/` (`pkg/routes/openidmetadata.go:42`).
+const MT_JWKS: [&str; 1] = ["application/jwk-set+json"];
 /// `pods/log` (upstream `LogREST.ProducesMIMETypes`).
 const MT_LOG: [&str; 4] = [
     "text/plain",
@@ -498,7 +522,9 @@ fn render_op_v2(op: &Op) -> Value {
         responses.insert((*code).to_owned(), Value::Object(r));
     }
     let mut o = Map::new();
-    o.insert("consumes".to_owned(), json!(op.consumes));
+    if !op.consumes.is_empty() {
+        o.insert("consumes".to_owned(), json!(op.consumes));
+    }
     o.insert("description".to_owned(), Value::from(op.desc.as_str()));
     o.insert("operationId".to_owned(), Value::from(op.id.as_str()));
     if !params.is_empty() {
@@ -665,7 +691,8 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
         let om = defs.reference_msg(rk_api_meta::ObjectMeta::MSG);
         let lm = defs.reference_msg(rk_api_meta::ListMeta::MSG);
         let kind_ref = defs.flavor().reference(&kind_name);
-        let mut k = crd_kind_schema(schema, defs.flavor(), &om);
+        let flavor = defs.flavor();
+        let mut k = crd_kind_schema(schema, flavor, &om);
         if let Value::Object(obj) = &mut k {
             obj.insert(
                 "x-kubernetes-group-version-kind".to_owned(),
@@ -673,21 +700,27 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
             );
         }
         defs.insert(kind_name, k);
+        // Upstream `builder.buildListSchema`.
         defs.insert(
             list_name.clone(),
             json!({
+                "description": format!("{} is a list of {}", r.list_kind, r.kind),
                 "properties": {
-                    "apiVersion": { "type": "string" },
-                    "items": { "items": kind_ref, "type": "array" },
-                    "kind": { "type": "string" },
-                    "metadata": lm
+                    "apiVersion": type_meta_api_version(),
+                    "items": {
+                        "description": format!("List of {}. {LIST_ITEMS_MORE_INFO}", r.resource),
+                        "items": kind_ref,
+                        "type": "array"
+                    },
+                    "kind": type_meta_kind(),
+                    "metadata": described_ref(&lm, LIST_META_DESCRIPTION, flavor)
                 },
                 "required": ["items"],
                 "type": "object",
                 "x-kubernetes-group-version-kind": [ctx.gvk(&r.list_kind)]
             }),
         );
-        let list_ref = defs.flavor().reference(&list_name);
+        let list_ref = flavor.reference(&list_name);
         return (kind_ref, list_ref);
     }
     let resolve = |defs: &mut Definitions, kind: &str| {
@@ -697,11 +730,59 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
     (resolve(defs, &r.kind), resolve(defs, &r.list_kind))
 }
 
+/// `metav1.TypeMeta` `apiVersion` doc (`openapi-gen` / `SwaggerDoc`).
+pub(crate) const TYPE_META_API_VERSION_DESCRIPTION: &str = "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
+/// `metav1.TypeMeta` `kind` doc.
+pub(crate) const TYPE_META_KIND_DESCRIPTION: &str = "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+/// `metav1beta1.PartialObjectMetadata{}.SwaggerDoc()["metadata"]`.
+pub(crate) const OBJECT_META_DESCRIPTION: &str = "Standard object's metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#metadata";
+/// `metav1beta1.PartialObjectMetadataList{}.SwaggerDoc()["metadata"]`.
+pub(crate) const LIST_META_DESCRIPTION: &str = "Standard list metadata. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+/// Suffix of a custom resource list's `items` doc (`List of <plural>. …`).
+const LIST_ITEMS_MORE_INFO: &str = "More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md";
+/// `addEmbeddedProperties` `apiVersion` doc of an embedded resource.
+pub(crate) const EMBEDDED_API_VERSION_DESCRIPTION: &str = "apiVersion defines the versioned schema of this representation of an object. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources";
+/// `addEmbeddedProperties` `kind` doc of an embedded resource.
+pub(crate) const EMBEDDED_KIND_DESCRIPTION: &str = "kind is a string value representing the type of this object. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds";
+
+/// `getDefinition(typeMetaType).Properties["apiVersion"]`.
+fn type_meta_api_version() -> Value {
+    json!({ "description": TYPE_META_API_VERSION_DESCRIPTION, "type": "string" })
+}
+
+/// `getDefinition(typeMetaType).Properties["kind"]`.
+fn type_meta_kind() -> Value {
+    json!({ "description": TYPE_META_KIND_DESCRIPTION, "type": "string" })
+}
+
+/// `spec.RefSchema(r).WithDescription(desc)` as `kube-openapi` serializes
+/// it: `{"$ref", "description"}` in Swagger 2.0, the `$ref` wrapped in a
+/// one-element `allOf` next to the description in OpenAPI 3.0.
+fn described_ref(reference: &Value, desc: &str, flavor: Flavor) -> Value {
+    let mut m = reference.as_object().cloned().unwrap_or_default();
+    if flavor == Flavor::V3 {
+        if let Some(r) = m.remove("$ref") {
+            let mut one = Map::new();
+            one.insert("$ref".to_owned(), r);
+            m.insert("allOf".to_owned(), Value::Array(vec![Value::Object(one)]));
+        }
+    }
+    m.insert("description".to_owned(), Value::from(desc));
+    Value::Object(m)
+}
+
 /// The definition of a CRD-style kind from its structural schema
 /// (upstream `apiextensions-apiserver` `builder.buildKubeNative`): Swagger
 /// 2.0 gets [`structural_to_v2`] and, when the root preserves unknown
 /// fields, a bare `{"type": "object"}` (fixed `properties` would make
 /// `kubectl`'s v2 validation reject every custom field).
+///
+/// The root `apiVersion` / `kind` are ALWAYS replaced by the `TypeMeta`
+/// definitions (with their upstream descriptions, so `kubectl explain`
+/// never prints `<no description>`) and `metadata` by the `ObjectMeta`
+/// reference described as `PartialObjectMetadata.metadata`: upstream
+/// `SetProperty` overwrites whatever the CRD's `openAPIV3Schema` declared
+/// for these three. Every other property (and its description) is kept.
 fn crd_kind_schema(schema: &Value, flavor: Flavor, object_meta: &Value) -> Value {
     let preserve = schema
         .get("x-kubernetes-preserve-unknown-fields")
@@ -719,9 +800,12 @@ fn crd_kind_schema(schema: &Value, flavor: Flavor, object_meta: &Value) -> Value
             .entry("properties")
             .or_insert_with(|| Value::Object(Map::new()));
         if let Value::Object(props) = props {
-            props.insert("apiVersion".to_owned(), json!({ "type": "string" }));
-            props.insert("kind".to_owned(), json!({ "type": "string" }));
-            props.insert("metadata".to_owned(), object_meta.clone());
+            props.insert(
+                "metadata".to_owned(),
+                described_ref(object_meta, OBJECT_META_DESCRIPTION, flavor),
+            );
+            props.insert("apiVersion".to_owned(), type_meta_api_version());
+            props.insert("kind".to_owned(), type_meta_kind());
         }
     }
     add_embedded_properties(&mut k, flavor, object_meta);
@@ -730,8 +814,9 @@ fn crd_kind_schema(schema: &Value, flavor: Flavor, object_meta: &Value) -> Value
 
 /// Upstream `builder.addEmbeddedProperties`: every node (root included)
 /// marked `x-kubernetes-embedded-resource: true` (`spec.template`, …) gets
-/// `apiVersion` / `kind` (strings, both `required`) and `metadata`
-/// (`ObjectMeta`) properties, so `kubectl` validation accepts the embedded
+/// `apiVersion` / `kind` (described strings, both `required`) and
+/// `metadata` (described `ObjectMeta`) properties, so `kubectl` validation
+/// accepts the embedded
 /// object's type and object meta — except, in Swagger 2.0, a node that
 /// also preserves unknown fields (fixed properties would make `kubectl`
 /// reject its unknown fields).
@@ -765,9 +850,18 @@ fn add_embedded_properties(s: &mut Value, flavor: Flavor, object_meta: &Value) {
         .entry("properties")
         .or_insert_with(|| Value::Object(Map::new()));
     if let Value::Object(props) = props {
-        props.insert("apiVersion".to_owned(), json!({ "type": "string" }));
-        props.insert("kind".to_owned(), json!({ "type": "string" }));
-        props.insert("metadata".to_owned(), object_meta.clone());
+        props.insert(
+            "apiVersion".to_owned(),
+            json!({ "description": EMBEDDED_API_VERSION_DESCRIPTION, "type": "string" }),
+        );
+        props.insert(
+            "kind".to_owned(),
+            json!({ "description": EMBEDDED_KIND_DESCRIPTION, "type": "string" }),
+        );
+        props.insert(
+            "metadata".to_owned(),
+            described_ref(object_meta, OBJECT_META_DESCRIPTION, flavor),
+        );
     }
     let req = m
         .entry("required")
@@ -1531,6 +1625,31 @@ fn build(
 ) -> (Map<String, Value>, BTreeMap<String, Value>) {
     let mut defs = Definitions::new(flavor, gvk_map(snap, scope));
     let mut specs = Vec::new();
+    if scope.oidc_discovery {
+        // Upstream `api/openapi-spec/swagger.json:26215` and
+        // `api/openapi-spec/v3/.well-known__openid-configuration_openapi.json`.
+        specs.push(PathSpec {
+            path: "/.well-known/openid-configuration/".to_owned(),
+            path_params: Vec::new(),
+            pretty: false,
+            ops: vec![Op {
+                method: "get",
+                id: "getServiceAccountIssuerOpenIDConfiguration".to_owned(),
+                desc: "get service account issuer OpenID configuration, also known as the 'OIDC discovery doc'".to_owned(),
+                tag: "WellKnown".to_owned(),
+                action: None,
+                gvk: None,
+                query: &[],
+                body: Body::None,
+                responses: vec![
+                    ("200", Some(json!({ "type": "string" }))),
+                    ("401", None),
+                ],
+                produces: &MT_JSON,
+                consumes: &[],
+            }],
+        });
+    }
     if scope.api_root {
         let r = meta_ref(&mut defs, "APIVersions");
         specs.push(discovery_path(
@@ -1575,6 +1694,31 @@ fn build(
         let only = scope.only.get(&(g.clone(), v.clone()));
         gv_paths(&mut defs, gi, vi, only, &mut specs);
     }
+    if scope.oidc_jwks {
+        // Upstream `api/openapi-spec/swagger.json:110353` and
+        // `api/openapi-spec/v3/openid__v1__jwks_openapi.json`.
+        specs.push(PathSpec {
+            path: "/openid/v1/jwks/".to_owned(),
+            path_params: Vec::new(),
+            pretty: false,
+            ops: vec![Op {
+                method: "get",
+                id: "getServiceAccountIssuerOpenIDKeyset".to_owned(),
+                desc: "get service account issuer OpenID JSON Web Key Set (contains public token verification keys)".to_owned(),
+                tag: "openid".to_owned(),
+                action: None,
+                gvk: None,
+                query: &[],
+                body: Body::None,
+                responses: vec![
+                    ("200", Some(json!({ "type": "string" }))),
+                    ("401", None),
+                ],
+                produces: &MT_JWKS,
+                consumes: &[],
+            }],
+        });
+    }
     defs.queue_kinds();
     let paths = render_paths(flavor, specs);
     (paths, defs.finish())
@@ -1605,11 +1749,16 @@ pub(crate) fn build_v2(snap: &CatalogSnapshot, scope: &Scope) -> Value {
 /// The OpenAPI 3.0 document of `scope`.
 pub(crate) fn build_v3(snap: &CatalogSnapshot, scope: &Scope) -> Value {
     let (paths, defs) = build(snap, Flavor::V3, scope);
+    let mut components = Map::new();
+    if !defs.is_empty() {
+        components.insert("schemas".to_owned(), json!(defs));
+    }
+    components.insert(
+        "securitySchemes".to_owned(),
+        json!({ "BearerToken": bearer() }),
+    );
     json!({
-        "components": {
-            "schemas": defs,
-            "securitySchemes": { "BearerToken": bearer() }
-        },
+        "components": components,
         "info": { "title": "Kubernetes", "version": KUBE_VERSION },
         "openapi": "3.0.0",
         "paths": paths,
@@ -1683,7 +1832,11 @@ mod tests {
         let keys = v3_keys(&snap);
         assert!(keys.contains(&"api/v1".to_owned()));
         assert!(keys.contains(&"apis/apps/v1".to_owned()));
-        assert!(Scope::v3(&snap, "apis/flowcontrol.apiserver.k8s.io/v1").is_none());
+        // Served GA `storagemigration.k8s.io/v1` has a scope; its unserved
+        // beta does not.
+        assert!(keys.contains(&"apis/storagemigration.k8s.io/v1".to_owned()));
+        assert!(Scope::v3(&snap, "apis/storagemigration.k8s.io/v1").is_some());
+        assert!(Scope::v3(&snap, "apis/storagemigration.k8s.io/v1beta1").is_none());
         let doc = build_v3(&snap, &Scope::v3(&snap, "apis/apps/v1").unwrap());
         assert_eq!(doc["openapi"], "3.0.0");
         assert!(doc["paths"].get("/apis/apps/v1/").is_some());

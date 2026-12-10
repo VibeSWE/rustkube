@@ -16,6 +16,9 @@
 //!    (outside opt-in interop shims), `hickory-*` (in core daemon/crates),
 //!    `serde_json`'s `preserve_order` feature, and `aws-lc-rs` unless behind an
 //!    explicit `fips` feature.
+//! 6. Opt-in backends ([`OPT_IN_BACKEND_CRATES`], e.g. `rustkube-cri-client`)
+//!    are never in another workspace crate's normal (default-feature)
+//!    dependency closure, so they are never linked into a default build.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -83,6 +86,12 @@ pub enum RuleId {
     HotCrateMissingOptLevel3,
     /// Hot `opt-level = 3` Tier-0/1 kernel crate transitively pulling a heavy/cold normal dependency.
     HotCrateColdDep,
+    /// Workspace crate linking an opt-in backend ([`OPT_IN_BACKEND_CRATES`])
+    /// through its default normal-dependency closure.
+    OptInBackendLinkedByDefault,
+    /// Crate-local `[lints]` mirror that differs from `[workspace.lints]` (other than
+    /// `unsafe_code = "deny"`), so later workspace lint additions would silently skip it.
+    LintMirrorDrift,
 }
 
 impl fmt::Display for RuleId {
@@ -99,6 +108,8 @@ impl fmt::Display for RuleId {
             Self::Adr020AwsLcWithoutFips => "adr020-aws-lc-without-fips",
             Self::HotCrateMissingOptLevel3 => "hot-crate-missing-opt-level-3",
             Self::HotCrateColdDep => "hot-crate-cold-dep",
+            Self::OptInBackendLinkedByDefault => "opt-in-backend-linked-by-default",
+            Self::LintMirrorDrift => "lint-mirror-drift",
         };
         f.write_str(s)
     }
@@ -170,6 +181,9 @@ pub struct Package {
     /// Declared features on this package.
     #[serde(default)]
     pub features: BTreeMap<String, Vec<String>>,
+    /// Path to this package's `Cargo.toml` (used by the `[lints]` mirror check).
+    #[serde(default)]
+    pub manifest_path: Option<String>,
 }
 
 /// Declared dependency entry inside [`Package::dependencies`].
@@ -243,8 +257,12 @@ const TIER0_EXACT: &[&str] = &[
 ];
 
 /// Explicit Tier-1 leaf engine crates that would otherwise match a Tier-2 or
-/// Tier-3 prefix (for example `rustkube-oci`, `rustkube-cri-client`,
-/// `rk-controller-runtime`, `rk-proxy-model`, `rk-proxy-ebpf`, `rk-proxy-nft`).
+/// Tier-3 prefix (for example `rustkube-oci`, `rk-controller-runtime`,
+/// `rk-proxy-model`, `rk-proxy-ebpf`, `rk-proxy-nft`).
+///
+/// `rustkube-cri-client` is deliberately **not** listed: it implements the
+/// Tier-2 `rk-kubelet` `PodRuntime` trait (build-graph `depends_on:
+/// rk-kubelet-core`), so it is a Tier-3 adapter like `rustkube-kubelet-rt`.
 const TIER1_EXACT: &[&str] = &[
     "rk-wal",
     "rk-mvcc",
@@ -278,8 +296,19 @@ const TIER1_EXACT: &[&str] = &[
     "rk-dns-wire",
     "rk-metrics-api",
     "rustkube-oci",
-    "rustkube-cri-client",
 ];
+
+/// Opt-in backend crates (build-graph "not linked in default build"): no
+/// other non-test workspace crate may reach them through its resolved normal
+/// dependency closure. Wiring one into a binary must go through a
+/// non-default Cargo feature.
+pub const OPT_IN_BACKEND_CRATES: &[&str] = &["rustkube-cri-client"];
+
+/// Returns `true` if `name` is in [`OPT_IN_BACKEND_CRATES`].
+#[must_use]
+pub fn is_opt_in_backend_crate(name: &str) -> bool {
+    OPT_IN_BACKEND_CRATES.contains(&name)
+}
 
 /// Async runtime crates forbidden in Tier 0.
 const TIER0_BANNED_ASYNC_RUNTIMES: &[&str] = &[
@@ -692,20 +721,157 @@ fn aws_lc_properly_fips_gated(pkg: &Package) -> bool {
 /// `cargo metadata`), this automatically reads `<workspace_root>/Cargo.toml`
 /// to parse `[profile.release.package.<name>] opt-level = 3` overrides and
 /// enforce [`RuleId::HotCrateMissingOptLevel3`] and [`RuleId::HotCrateColdDep`].
+///
+/// It also enforces [`RuleId::LintMirrorDrift`]: every workspace member whose
+/// `Cargo.toml` carries its own `[lints.*]` tables must mirror `[workspace.lints]`
+/// exactly, except that `unsafe_code` may be `"deny"` instead of `"forbid"`.
 pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
-    let hot_crates = if let Some(ref ws_root) = metadata.workspace_root {
-        let manifest_path = Path::new(ws_root).join("Cargo.toml");
-        let raw = fs::read_to_string(&manifest_path).map_err(|err| {
-            format!(
-                "failed to read workspace manifest `{}` for hot-crate profile checks: {err}",
-                manifest_path.display()
-            )
-        })?;
-        Some(parse_hot_crates_from_cargo_toml(&raw))
-    } else {
-        None
+    let Some(ref ws_root) = metadata.workspace_root else {
+        return check_metadata_with_hot_crates(metadata, None);
     };
-    check_metadata_with_hot_crates(metadata, hot_crates.as_ref())
+    let manifest_path = Path::new(ws_root).join("Cargo.toml");
+    let raw = fs::read_to_string(&manifest_path).map_err(|err| {
+        format!(
+            "failed to read workspace manifest `{}` for hot-crate profile checks: {err}",
+            manifest_path.display()
+        )
+    })?;
+    let hot_crates = parse_hot_crates_from_cargo_toml(&raw);
+    let mut report = check_metadata_with_hot_crates(metadata, Some(&hot_crates))?;
+    let ws_lints = parse_lint_tables(&raw, "workspace.lints");
+    let members: BTreeSet<&str> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    for pkg in &metadata.packages {
+        let Some(path) = pkg.manifest_path.as_deref() else {
+            continue;
+        };
+        if !members.contains(pkg.id.as_str()) {
+            continue;
+        }
+        let crate_raw = fs::read_to_string(path)
+            .map_err(|err| format!("failed to read crate manifest `{path}`: {err}"))?;
+        let drift = lint_mirror_drift(
+            &ws_lints,
+            &parse_lint_tables(&crate_raw, "lints"),
+            lint_mirror_exemptions(&pkg.name),
+        );
+        if !drift.is_empty() {
+            report.violations.push(Violation {
+                rule: RuleId::LintMirrorDrift,
+                crate_name: pkg.name.clone(),
+                message: format!(
+                    "crate-local `[lints]` must mirror `[workspace.lints]` exactly (only `unsafe_code = \"deny\"` may differ): {}",
+                    drift.join("; ")
+                ),
+                path: Vec::new(),
+            });
+        }
+    }
+    Ok(report)
+}
+
+/// Parses the `[<prefix>.<tool>]` lint tables of a `Cargo.toml` into
+/// `"<tool>.<lint>" -> value` with all whitespace removed from the value
+/// (so `{ level = "warn", priority = -1 }` compares by content).
+///
+/// Only the dotted-table form (`[lints.rust]`, `[workspace.lints.clippy]`) is
+/// recognised; `[lints] workspace = true` yields an empty map.
+#[must_use]
+pub fn parse_lint_tables(cargo_toml: &str, prefix: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut tool: Option<String> = None;
+    for raw_line in cargo_toml.lines() {
+        let line = crate::perf_lint::strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            tool = header
+                .trim()
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .filter(|t| !t.is_empty() && !t.contains('.'))
+                .map(str::to_owned);
+            continue;
+        }
+        if let (Some(t), Some((k, v))) = (tool.as_deref(), line.split_once('=')) {
+            let value: String = v.chars().filter(|c| !c.is_whitespace()).collect();
+            out.insert(format!("{t}.{}", k.trim()), value);
+        }
+    }
+    out
+}
+
+/// Pre-existing lint-mirror drift, tolerated per crate until the code is cleaned up
+/// (ratchet: a NEW missing lint still fails, and an entry whose lint is now present
+/// fails as stale, so this list can only shrink).
+///
+/// - `rustkube-rt`: about 177 `let _ =` and 23 `map_err(|_| ..)` sites predate these
+///   workspace lints; enabling them is a dedicated cleanup, not a perf change.
+/// - `rk-runtime-spike`: throwaway spike; `disallowed_methods` was never mirrored.
+pub const LINT_MIRROR_EXEMPT: &[(&str, &[&str])] = &[
+    (
+        "rustkube-rt",
+        &[
+            "clippy.cast_lossless",
+            "clippy.checked_conversions",
+            "clippy.let_underscore_future",
+            "clippy.let_underscore_must_use",
+            "clippy.map_err_ignore",
+        ],
+    ),
+    ("rk-runtime-spike", &["clippy.disallowed_methods"]),
+];
+
+/// The [`LINT_MIRROR_EXEMPT`] entries for `crate_name` (empty when none).
+#[must_use]
+pub fn lint_mirror_exemptions(crate_name: &str) -> &'static [&'static str] {
+    for (name, lints) in LINT_MIRROR_EXEMPT {
+        if *name == crate_name {
+            return lints;
+        }
+    }
+    &[]
+}
+
+/// Differences between a crate-local lint mirror and `[workspace.lints]`.
+///
+/// Returns an empty list when `krate` is empty (the crate inherits with
+/// `[lints] workspace = true`, or declares no lints) or matches exactly, with the
+/// single allowed deviation `rust.unsafe_code = "deny"`. Lints listed in `exempt`
+/// may be missing; an exempt lint that is present reports a stale exemption.
+#[must_use]
+pub fn lint_mirror_drift(
+    workspace: &BTreeMap<String, String>,
+    krate: &BTreeMap<String, String>,
+    exempt: &[&str],
+) -> Vec<String> {
+    if krate.is_empty() {
+        return Vec::new();
+    }
+    let mut drift = Vec::new();
+    for (lint, want) in workspace {
+        let is_exempt = exempt.contains(&lint.as_str());
+        match krate.get(lint) {
+            None if is_exempt => {}
+            Some(_) if is_exempt => drift.push(format!(
+                "`{lint}` is mirrored now: remove its stale `LINT_MIRROR_EXEMPT` entry"
+            )),
+            None => drift.push(format!("missing `{lint} = {want}`")),
+            Some(got) if got == want => {}
+            Some(got) if lint == "rust.unsafe_code" && got == "\"deny\"" => {}
+            Some(got) => drift.push(format!("`{lint}` is {got}, workspace has {want}")),
+        }
+    }
+    for lint in krate.keys() {
+        if !workspace.contains_key(lint) {
+            drift.push(format!("extra `{lint}` not in `[workspace.lints]`"));
+        }
+    }
+    drift
 }
 
 /// Validates a parsed [`CargoMetadata`] graph using an explicitly supplied set
@@ -807,17 +973,8 @@ pub fn check_metadata_with_hot_crates(
                 check_workspace_dep(root_name, root_tier, dep_name, path, &mut violations);
             }
 
-            // Rule 3: Tier-0 zero-async-runtime purity.
-            if root_tier == CrateTier::Tier0 && TIER0_BANNED_ASYNC_RUNTIMES.contains(&dep_name) {
-                violations.push(Violation {
-                    rule: RuleId::Tier0AsyncRuntime,
-                    crate_name: root_name.to_owned(),
-                    message: format!(
-                        "Tier-0 crate `{root_name}` must not depend on async runtime `{dep_name}`"
-                    ),
-                    path: path.clone(),
-                });
-            }
+            check_opt_in_backend_dep(root_name, root_tier, dep_name, path, &mut violations);
+            check_tier0_async_dep(root_name, root_tier, dep_name, path, &mut violations);
 
             // Rule 4: Storage isolation (`rk-store-*`, `rk-wal`, `rk-mvcc*`, `rk-cacher`, `rk-raft-store*`).
             if is_store_crate(dep_name) && !is_allowed_store_edge(root_name, dep_name) {
@@ -919,6 +1076,49 @@ fn check_hot_crate_boundaries(
                 path: path.clone(),
             });
         }
+    }
+}
+
+/// Rule 6: opt-in backends stay out of every default build.
+fn check_opt_in_backend_dep(
+    root_name: &str,
+    root_tier: CrateTier,
+    dep_name: &str,
+    path: &[String],
+    violations: &mut Vec<Violation>,
+) {
+    if is_opt_in_backend_crate(dep_name)
+        && dep_name != root_name
+        && root_tier != CrateTier::TestTooling
+    {
+        violations.push(Violation {
+            rule: RuleId::OptInBackendLinkedByDefault,
+            crate_name: root_name.to_owned(),
+            message: format!(
+                "opt-in backend `{dep_name}` must not be linked by default; gate the dependency of `{root_name}` behind a non-default Cargo feature"
+            ),
+            path: path.to_vec(),
+        });
+    }
+}
+
+/// Rule 3: Tier-0 zero-async-runtime purity.
+fn check_tier0_async_dep(
+    root_name: &str,
+    root_tier: CrateTier,
+    dep_name: &str,
+    path: &[String],
+    violations: &mut Vec<Violation>,
+) {
+    if root_tier == CrateTier::Tier0 && TIER0_BANNED_ASYNC_RUNTIMES.contains(&dep_name) {
+        violations.push(Violation {
+            rule: RuleId::Tier0AsyncRuntime,
+            crate_name: root_name.to_owned(),
+            message: format!(
+                "Tier-0 crate `{root_name}` must not depend on async runtime `{dep_name}`"
+            ),
+            path: path.to_vec(),
+        });
     }
 }
 
@@ -1152,6 +1352,7 @@ mod tests {
                 name: name.to_owned(),
                 dependencies: Vec::new(),
                 features: BTreeMap::new(),
+                manifest_path: None,
             });
             if workspace {
                 self.workspace_members.push(id.clone());
@@ -1195,6 +1396,49 @@ mod tests {
     }
 
     #[test]
+    fn lint_mirror_drift_allows_only_unsafe_code_deny() {
+        let ws = parse_lint_tables(
+            "[workspace.lints.rust]\nunsafe_code = \"forbid\"\nrust_2018_idioms = { level = \"warn\", priority = -1 }\n\n[workspace.lints.clippy]\ntodo = \"deny\" # trailing\n[profile.release]\nopt-level = 3\n",
+            "workspace.lints",
+        );
+        assert_eq!(ws.len(), 3);
+        let exact = parse_lint_tables(
+            "[package]\nname = \"x\"\n[lints.rust]\nunsafe_code = \"deny\"\nrust_2018_idioms = {level=\"warn\",priority=-1}\n[lints.clippy]\ntodo = \"deny\"\n",
+            "lints",
+        );
+        assert!(lint_mirror_drift(&ws, &exact, &[]).is_empty());
+        let inherits = parse_lint_tables("[lints]\nworkspace = true\n", "lints");
+        assert!(inherits.is_empty());
+        assert!(lint_mirror_drift(&ws, &inherits, &[]).is_empty());
+        let drifted = parse_lint_tables(
+            "[lints.rust]\nunsafe_code = \"allow\"\nrust_2018_idioms = { level = \"warn\", priority = -1 }\n[lints.clippy]\nextra = \"warn\"\n",
+            "lints",
+        );
+        assert_eq!(
+            lint_mirror_drift(&ws, &drifted, &[]),
+            vec![
+                "missing `clippy.todo = \"deny\"`".to_owned(),
+                "`rust.unsafe_code` is \"allow\", workspace has \"forbid\"".to_owned(),
+                "extra `clippy.extra` not in `[workspace.lints]`".to_owned(),
+            ]
+        );
+        // Exempt + missing passes; exempt + present is a stale exemption.
+        let no_todo = parse_lint_tables(
+            "[lints.rust]\nunsafe_code = \"deny\"\nrust_2018_idioms = { level = \"warn\", priority = -1 }\n",
+            "lints",
+        );
+        assert!(lint_mirror_drift(&ws, &no_todo, &["clippy.todo"]).is_empty());
+        let stale = lint_mirror_drift(&ws, &exact, &["clippy.todo"]);
+        assert_eq!(stale.len(), 1);
+        assert!(stale[0].contains("stale `LINT_MIRROR_EXEMPT` entry"));
+        assert_eq!(
+            lint_mirror_exemptions("rk-runtime-spike"),
+            ["clippy.disallowed_methods"]
+        );
+        assert!(lint_mirror_exemptions("rk-wal").is_empty());
+    }
+
+    #[test]
     fn tier_classification_matches_track10_and_graph_yaml() {
         let cases = [
             ("rk-store-api", CrateTier::Tier0),
@@ -1210,7 +1454,7 @@ mod tests {
             ("rk-controller-runtime", CrateTier::Tier1),
             ("rk-proxy-ebpf", CrateTier::Tier1),
             ("rustkube-oci", CrateTier::Tier1),
-            ("rustkube-cri-client", CrateTier::Tier1),
+            ("rustkube-cri-client", CrateTier::Tier3),
             ("rk-brand-new-leaf", CrateTier::Tier1),
             ("rk-apiserver", CrateTier::Tier2),
             ("rk-apiserver-core", CrateTier::Tier2),
@@ -1398,6 +1642,58 @@ mod tests {
         assert!(rules.contains(&RuleId::Adr020BannedCrate));
         assert!(rules.contains(&RuleId::Adr020SerdeJsonPreserveOrder));
         assert!(rules.contains(&RuleId::Adr020AwsLcWithoutFips));
+    }
+
+    #[test]
+    fn opt_in_backend_is_never_in_a_default_closure() {
+        // `rustkube-cri-client` itself may use tonic/prost and depend on the
+        // Tier-2 kubelet core; dev-dependencies on it are fine.
+        let mut g = MockGraph::new();
+        g.add_pkg("tonic", false, &[], &[], &[]);
+        g.add_pkg("prost", false, &[], &[], &[]);
+        g.add_pkg("rk-kubelet", true, &[], &[], &[]);
+        g.add_pkg(
+            "rustkube-cri-client",
+            true,
+            &["rk-kubelet", "tonic", "prost"],
+            &[],
+            &[],
+        );
+        g.add_pkg(
+            "rustkube-kubelet-rt",
+            true,
+            &["rk-kubelet"],
+            &["rustkube-cri-client"],
+            &[],
+        );
+        let report = check_metadata(&g.build()).expect("valid metadata");
+        assert!(report.is_ok(), "{:?}", report.violations);
+
+        // A shipped binary linking it (directly or transitively) is rejected.
+        let mut g = MockGraph::new();
+        g.add_pkg("rk-kubelet", true, &[], &[], &[]);
+        g.add_pkg("rustkube-cri-client", true, &["rk-kubelet"], &[], &[]);
+        g.add_pkg(
+            "rustkube-kubelet-rt",
+            true,
+            &["rustkube-cri-client"],
+            &[],
+            &[],
+        );
+        g.add_pkg("rustkube", true, &["rustkube-kubelet-rt"], &[], &[]);
+        let report = check_metadata(&g.build()).expect("valid metadata");
+        let offenders: BTreeSet<&str> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == RuleId::OptInBackendLinkedByDefault)
+            .map(|v| v.crate_name.as_str())
+            .collect();
+        assert_eq!(
+            offenders,
+            BTreeSet::from(["rustkube", "rustkube-kubelet-rt"]),
+            "{:?}",
+            report.violations
+        );
     }
 
     #[test]

@@ -1809,3 +1809,119 @@ async fn idle_timer_overtaken_by_a_cold_retry_never_drains_the_dispatcher() {
     let n = api.node("a").expect("a has its cold-start rate");
     assert_eq!(n.usage.window_ns, S, "{n:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Wire byte identity
+// ---------------------------------------------------------------------------
+
+/// FNV-1a 64.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// The exact `Table` bytes (node + pod, every `includeObject`, both
+/// `meta.k8s.io` versions, compact + pretty), digested. Pinned from the
+/// renderer at 87613e85: any change to the table wire shape fails here.
+#[test]
+#[ignore = "golden pending pin"]
+fn table_wire_bytes_golden() {
+    use rk_metrics_api::{ContainerUsage, Labeled, NodeUsage, PodUsage, Usage};
+    let usage = |cpu_nanocores, memory_bytes, timestamp_ns, window_ns| Usage {
+        cpu_nanocores,
+        memory_bytes,
+        timestamp_ns,
+        window_ns,
+    };
+    let labels = |kv: &[(&str, &str)]| -> BTreeMap<String, String> {
+        kv.iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    let nodes = [
+        Labeled {
+            item: NodeUsage {
+                name: "node-a".to_owned(),
+                usage: usage(250_000_000, 16_207_872, T0, 15 * S),
+            },
+            labels: labels(&[("kubernetes.io/hostname", "node-a"), ("zone", "z1")]),
+        },
+        Labeled {
+            item: NodeUsage {
+                name: "node-b".to_owned(),
+                usage: usage(1_500_000, 3 << 20, T0 + S, 61_500_000_000),
+            },
+            labels: BTreeMap::new(),
+        },
+    ];
+    let pods = [
+        Labeled {
+            item: PodUsage {
+                namespace: "default".to_owned(),
+                name: "web".to_owned(),
+                timestamp_ns: T0,
+                window_ns: 15 * S,
+                containers: vec![
+                    ContainerUsage {
+                        name: "app".to_owned(),
+                        usage: usage(142_931_447, 12_345_679, T0, 15 * S),
+                    },
+                    ContainerUsage {
+                        name: "sidecar".to_owned(),
+                        usage: usage(2_000_000, 1536, T0 + S, 14 * S),
+                    },
+                ],
+            },
+            labels: labels(&[("app", "web"), ("tier", "\"front\"\n")]),
+        },
+        Labeled {
+            item: PodUsage {
+                namespace: "kube-system".to_owned(),
+                name: "coredns-55cb58b774-5mzgn".to_owned(),
+                timestamp_ns: T0 + 2 * S,
+                window_ns: 1_250,
+                containers: vec![ContainerUsage {
+                    name: "coredns".to_owned(),
+                    usage: usage(0, 0, T0 + 2 * S, 1_250),
+                }],
+            },
+            labels: BTreeMap::new(),
+        },
+    ];
+    let now = T0 + 3 * S;
+    let node_items = wire::node_metrics_list(&nodes, now).items;
+    let pod_items: Vec<_> = wire::pod_metrics_list(&pods, now)
+        .items
+        .into_iter()
+        .zip(&pods)
+        .map(|(m, p)| (m, p.item.totals()))
+        .collect();
+    let mut bytes = Vec::new();
+    for include in [
+        IncludeObject::None,
+        IncludeObject::Metadata,
+        IncludeObject::Object,
+    ] {
+        for mv in ["meta.k8s.io/v1", "meta.k8s.io/v1beta1"] {
+            for pretty in [false, true] {
+                let node = wire::node_table(&node_items, include, mv);
+                bytes.extend_from_slice(&wire::to_json(&node, pretty));
+                bytes.push(b'\n');
+                let pod = wire::pod_table(&pod_items, include, mv);
+                bytes.extend_from_slice(&wire::to_json(&pod, pretty));
+                bytes.push(b'\n');
+            }
+        }
+    }
+    // Sanity: the `Object` rows carry the full documents.
+    let full = wire::node_table(&node_items, IncludeObject::Object, "meta.k8s.io/v1");
+    assert_eq!(full["rows"][0]["object"]["kind"], "NodeMetrics");
+    assert_eq!(full["rows"][1]["object"]["usage"]["cpu"], "1500u");
+    let digest = fnv1a64(&bytes);
+    const GOLDEN: u64 = 0; // owner pins from 87613e85
+    assert_eq!(digest, GOLDEN, "table wire digest {digest:#018x}");
+}

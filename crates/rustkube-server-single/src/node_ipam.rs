@@ -1,0 +1,637 @@
+//! Node IPAM: one non-overlapping `spec.podCIDR` block per Node, carved
+//! from the cluster pod CIDR (`--pod-cidr`) in `--node-cidr-mask-size`
+//! blocks (upstream kube-controller-manager `--allocate-node-cidrs` with
+//! the range allocator; default `/24` for IPv4).
+//!
+//! The node controller ([`crate::controllers::run_node_controller_with_join`],
+//! leader-only in HA) owns one [`SharedIpam`] per run. It records every
+//! member Node's existing `spec.podCIDR` first ([`NodeCidrAllocator::observe`]:
+//! a CIDR set at registration, e.g. `rustkube agent --pod-cidr`, is kept and
+//! never handed out again), then assigns the lowest free block to each
+//! member Node without one ([`NodeCidrAllocator::allocate`], idempotent per
+//! Node name). A block is reused only after its Node is deleted
+//! ([`NodeCidrAllocator::release`]). Overlapping or exhausted assignments
+//! are queued as [`IpamReport`]s (logged and posted as Node Events by the
+//! controller loop), never silently fixed: `spec.podCIDR` is set-once.
+//!
+//! F-131: a Node holding more than one block (a release before node IPAM
+//! stored the whole cluster pod CIDR on the server's own Node) is never
+//! narrowed or reassigned here: `spec.podCIDR` is set-once and its pods may
+//! hold addresses anywhere in it. Expansion is refused instead: nodes
+//! that find no free block get a `CIDRNotAvailable` report naming the
+//! holder and the workload-safe steps to re-register it with one block
+//! ([`legacy_pod_cidr_steps`]), and the server logs the same at start
+//! ([`NodeCidrAllocator::multi_block_hint`]).
+//!
+//! The server's own Node claims its block synchronously after the
+//! controller's initial pass ([`SharedIpam::allocate`]), so on a fresh
+//! cluster it is the first block (`10.244.0.0/24`), where the old
+//! single-node host-local range handed out its first addresses.
+
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rk_api_core::{Event, EventSource, ObjectReference};
+use rk_client_api::{CreateOptions, RequestContext, RkClient};
+use rk_controller_manager::Kube;
+
+use crate::config::Ipv4Cidr;
+
+/// Default `--node-cidr-mask-size` for IPv4 (upstream default `/24`).
+pub const DEFAULT_NODE_CIDR_MASK: u8 = 24;
+/// Largest accepted node block prefix (a `/30` still holds two pod IPs).
+pub const MAX_NODE_CIDR_MASK: u8 = 30;
+/// Event reason: no free block for a Node (upstream `CIDRNotAvailable`).
+pub const REASON_CIDR_NOT_AVAILABLE: &str = "CIDRNotAvailable";
+/// Event reason: a Node's `spec.podCIDR` overlaps another Node's.
+pub const REASON_POD_CIDR_OVERLAP: &str = "PodCIDROverlap";
+
+/// The cluster pod CIDR and the per-Node block size.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NodeCidrPolicy {
+    /// Cluster pod CIDR (`--pod-cidr`).
+    pub cluster: Ipv4Cidr,
+    /// Per-Node block prefix length (`--node-cidr-mask-size`).
+    pub mask: u8,
+}
+
+impl NodeCidrPolicy {
+    /// `mask` must lie in `cluster.prefix..=`[`MAX_NODE_CIDR_MASK`].
+    ///
+    /// # Errors
+    /// A human-readable message for an invalid combination.
+    pub fn new(cluster: Ipv4Cidr, mask: u8) -> Result<Self, String> {
+        if mask < cluster.prefix || mask > MAX_NODE_CIDR_MASK {
+            return Err(format!(
+                "--node-cidr-mask-size {mask} must be between the --pod-cidr prefix ({}) and \
+                 {MAX_NODE_CIDR_MASK}",
+                cluster.prefix
+            ));
+        }
+        Ok(Self { cluster, mask })
+    }
+
+    /// The default block size for `cluster`: `/24`, or the cluster prefix
+    /// itself when the cluster CIDR is smaller than a `/24`.
+    #[must_use]
+    pub fn default_mask(cluster: Ipv4Cidr) -> u8 {
+        DEFAULT_NODE_CIDR_MASK.max(cluster.prefix)
+    }
+
+    /// Number of blocks (`2^(mask - prefix)`, at most `2^30`).
+    #[must_use]
+    pub fn blocks(self) -> u64 {
+        1u64 << (self.mask - self.cluster.prefix)
+    }
+
+    fn host_bits(self) -> u32 {
+        32 - u32::from(self.mask)
+    }
+
+    /// Block number `idx` (caller keeps `idx < blocks()`).
+    #[must_use]
+    pub fn block(self, idx: u32) -> Ipv4Cidr {
+        let base = u64::from(u32::from(self.cluster.addr));
+        let addr = base + (u64::from(idx) << self.host_bits());
+        Ipv4Cidr {
+            addr: Ipv4Addr::from(u32::try_from(addr).unwrap_or(u32::MAX)),
+            prefix: self.mask,
+        }
+    }
+
+    /// Inclusive block-index span of the blocks `c` touches inside the
+    /// cluster CIDR (`None`: disjoint from it).
+    #[must_use]
+    pub fn span(self, c: Ipv4Cidr) -> Option<(u32, u32)> {
+        let (cs, ce) = range(self.cluster);
+        let (s, e) = range(c);
+        let (lo, hi) = (s.max(cs), e.min(ce));
+        if lo > hi {
+            return None;
+        }
+        let first = u32::try_from((lo - cs) >> self.host_bits()).ok()?;
+        let last = u32::try_from((hi - cs) >> self.host_bits()).ok()?;
+        Some((first, last))
+    }
+}
+
+/// `[first, last]` addresses of `c` as `u64`.
+fn range(c: Ipv4Cidr) -> (u64, u64) {
+    let start = u64::from(u32::from(c.addr));
+    let size = 1u64 << (32 - u32::from(c.prefix.min(32)));
+    (start, start + size - 1)
+}
+
+/// Parses a Node `spec.podCIDR` as an IPv4 CIDR (host bits must be zero).
+#[must_use]
+pub fn parse_pod_cidr(s: &str) -> Option<Ipv4Cidr> {
+    s.parse::<Ipv4Cidr>().ok()
+}
+
+/// What [`NodeCidrAllocator::observe`] found for a Node's `spec.podCIDR`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Observe {
+    /// Recorded (or already recorded) with no overlap.
+    Held,
+    /// Not an IPv4 CIDR or outside the cluster pod CIDR: nothing reserved.
+    Outside,
+    /// Recorded, but it overlaps blocks of these other Nodes.
+    Overlap(Vec<String>),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Held {
+    cidr: String,
+    span: Option<(u32, u32)>,
+}
+
+/// A problem for the controller loop to log and post as a Node Event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IpamReport {
+    /// Node name.
+    pub node: String,
+    /// [`REASON_CIDR_NOT_AVAILABLE`] or [`REASON_POD_CIDR_OVERLAP`].
+    pub reason: &'static str,
+    /// Actionable message.
+    pub message: String,
+}
+
+/// In-memory block occupancy, rebuilt from the Nodes on every controller
+/// start (no persisted state: `spec.podCIDR` is the record).
+#[derive(Debug)]
+pub struct NodeCidrAllocator {
+    policy: NodeCidrPolicy,
+    held: BTreeMap<String, Held>,
+    reported: BTreeMap<String, (&'static str, String)>,
+    reports: Vec<IpamReport>,
+}
+
+impl NodeCidrAllocator {
+    /// An empty allocator.
+    #[must_use]
+    pub fn new(policy: NodeCidrPolicy) -> Self {
+        Self {
+            policy,
+            held: BTreeMap::new(),
+            reported: BTreeMap::new(),
+            reports: Vec::new(),
+        }
+    }
+
+    /// The policy.
+    #[must_use]
+    pub const fn policy(&self) -> NodeCidrPolicy {
+        self.policy
+    }
+
+    /// The CIDR recorded for `node`.
+    #[must_use]
+    pub fn assigned(&self, node: &str) -> Option<&str> {
+        self.held.get(node).map(|h| h.cidr.as_str())
+    }
+
+    /// Records `node`'s existing `spec.podCIDR` (set at registration or
+    /// by an earlier allocation). Never reassigns; an overlap is recorded
+    /// as well (the block stays unavailable while either Node exists) and
+    /// reported once.
+    pub fn observe(&mut self, node: &str, cidr: &str) -> Observe {
+        if self.held.get(node).is_some_and(|h| h.cidr == cidr) {
+            return self.overlap_of(node);
+        }
+        let span = parse_pod_cidr(cidr).and_then(|c| self.policy.span(c));
+        self.held.insert(
+            node.to_owned(),
+            Held {
+                cidr: cidr.to_owned(),
+                span,
+            },
+        );
+        if span.is_none() {
+            return Observe::Outside;
+        }
+        let out = self.overlap_of(node);
+        if let Observe::Overlap(others) = &out {
+            self.report(
+                node,
+                REASON_POD_CIDR_OVERLAP,
+                format!(
+                    "spec.podCIDR {cidr} overlaps the pod CIDR of node(s) {}: pods on these \
+                     nodes can get the same IPs; delete and re-register the node without \
+                     --pod-cidr so the controller assigns a free block",
+                    others.join(", ")
+                ),
+            );
+        }
+        out
+    }
+
+    fn overlap_of(&self, node: &str) -> Observe {
+        let Some((s, e)) = self.held.get(node).and_then(|h| h.span) else {
+            return Observe::Outside;
+        };
+        let others: Vec<String> = self
+            .held
+            .iter()
+            .filter(|(n, h)| {
+                n.as_str() != node && h.span.is_some_and(|(os, oe)| os <= e && s <= oe)
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        if others.is_empty() {
+            Observe::Held
+        } else {
+            Observe::Overlap(others)
+        }
+    }
+
+    /// The lowest free block, recorded for `node` (idempotent: a Node that
+    /// already holds a CIDR gets that one back). `None` when every block is
+    /// taken (reported once).
+    pub fn allocate(&mut self, node: &str) -> Option<String> {
+        if let Some(h) = self.held.get(node) {
+            return Some(h.cidr.clone());
+        }
+        let Some(idx) = self.lowest_free() else {
+            let msg = if let Some((holder, cidr)) = self.multi_block_holder(node) {
+                format!(
+                    "no free /{} block left in the cluster pod CIDR {}: {}",
+                    self.policy.mask,
+                    self.policy.cluster,
+                    legacy_pod_cidr_steps(holder, cidr, self.policy)
+                )
+            } else {
+                format!(
+                    "no free /{} block left in the cluster pod CIDR {} ({} blocks): delete \
+                     unused Nodes or restart the control plane with a larger --pod-cidr or a \
+                     longer --node-cidr-mask-size",
+                    self.policy.mask,
+                    self.policy.cluster,
+                    self.policy.blocks()
+                )
+            };
+            self.report(node, REASON_CIDR_NOT_AVAILABLE, msg);
+            return None;
+        };
+        let cidr = self.policy.block(idx).to_string();
+        self.held.insert(
+            node.to_owned(),
+            Held {
+                cidr: cidr.clone(),
+                span: Some((idx, idx)),
+            },
+        );
+        self.reported.remove(node);
+        Some(cidr)
+    }
+
+    /// Frees `node`'s block (its Node was deleted).
+    pub fn release(&mut self, node: &str) {
+        self.held.remove(node);
+        self.reported.remove(node);
+    }
+
+    /// F-131: the steps to free `node`'s multi-block `spec.podCIDR`
+    /// (`None`: it holds at most one block, or nothing).
+    #[must_use]
+    pub fn multi_block_hint(&self, node: &str) -> Option<String> {
+        let h = self.held.get(node)?;
+        let (s, e) = h.span?;
+        (e > s).then(|| legacy_pod_cidr_steps(node, &h.cidr, self.policy))
+    }
+
+    /// The first other Node (by name) holding more than one block.
+    fn multi_block_holder(&self, except: &str) -> Option<(&str, &str)> {
+        self.held
+            .iter()
+            .find(|(n, h)| n.as_str() != except && h.span.is_some_and(|(s, e)| e > s))
+            .map(|(n, h)| (n.as_str(), h.cidr.as_str()))
+    }
+
+    fn lowest_free(&self) -> Option<u32> {
+        let mut spans: Vec<(u32, u32)> = self.held.values().filter_map(|h| h.span).collect();
+        spans.sort_unstable();
+        let mut cursor: u64 = 0;
+        for (s, e) in spans {
+            if cursor < u64::from(s) {
+                break;
+            }
+            cursor = cursor.max(u64::from(e) + 1);
+        }
+        if cursor < self.policy.blocks() {
+            u32::try_from(cursor).ok()
+        } else {
+            None
+        }
+    }
+
+    fn report(&mut self, node: &str, reason: &'static str, message: String) {
+        if self
+            .reported
+            .get(node)
+            .is_some_and(|(r, m)| *r == reason && *m == message)
+        {
+            return;
+        }
+        self.reported
+            .insert(node.to_owned(), (reason, message.clone()));
+        self.reports.push(IpamReport {
+            node: node.to_owned(),
+            reason,
+            message,
+        });
+    }
+
+    /// Takes the queued reports.
+    pub fn take_reports(&mut self) -> Vec<IpamReport> {
+        core::mem::take(&mut self.reports)
+    }
+}
+
+/// F-131: why `holder`'s multi-block `spec.podCIDR` `cidr` blocks new
+/// nodes, and the workload-safe way to re-register it with one block.
+///
+/// `spec.podCIDR` is set-once and a running kubelet re-registers a deleted
+/// Node from its own (stale) configuration, so the Node is deleted while no
+/// kubelet runs on it (`--disable-agent`), and only after its pods are gone
+/// (none may keep an address of the old range).
+#[must_use]
+pub fn legacy_pod_cidr_steps(holder: &str, cidr: &str, policy: NodeCidrPolicy) -> String {
+    format!(
+        "node {holder} holds spec.podCIDR {cidr}, more than one /{mask} block of {cluster} \
+         (assigned by a release before per-node pod CIDRs); a podCIDR cannot change in place, \
+         so no block is free for new nodes. To re-register {holder} with one block without \
+         losing workloads: (1) `kubectl drain {holder} --ignore-daemonsets \
+         --delete-emptydir-data`, then `kubectl delete pods -A --field-selector \
+         spec.nodeName={holder}` and wait until none are left; (2) restart its rustkube server \
+         once with --disable-agent (an agent: stop it) and run `kubectl delete node {holder}`; \
+         (3) start it again normally (an agent: without --pod-cidr): it re-registers with one \
+         block and drained workloads are scheduled again. Waiting nodes then get their blocks \
+         automatically",
+        mask = policy.mask,
+        cluster = policy.cluster,
+    )
+}
+
+/// A [`NodeCidrAllocator`] shared by the node controller and the server's
+/// own Node claim (the lock is never held across an `.await`).
+#[derive(Clone, Debug)]
+pub struct SharedIpam(Arc<Mutex<NodeCidrAllocator>>);
+
+impl SharedIpam {
+    /// An empty shared allocator.
+    #[must_use]
+    pub fn new(policy: NodeCidrPolicy) -> Self {
+        Self(Arc::new(Mutex::new(NodeCidrAllocator::new(policy))))
+    }
+
+    /// Runs `f` under the lock.
+    pub fn with<T>(&self, f: impl FnOnce(&mut NodeCidrAllocator) -> T) -> T {
+        let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        f(&mut guard)
+    }
+
+    /// A fresh allocator for `config`'s [`crate::config::ServerConfig::node_cidr_policy`]
+    /// (the default block size if it does not validate).
+    #[must_use]
+    pub fn for_config(config: &crate::config::ServerConfig) -> Self {
+        let policy = config.node_cidr_policy().unwrap_or(NodeCidrPolicy {
+            cluster: config.pod_cidr,
+            mask: NodeCidrPolicy::default_mask(config.pod_cidr),
+        });
+        Self::new(policy)
+    }
+
+    /// [`NodeCidrAllocator::allocate`].
+    #[must_use]
+    pub fn allocate(&self, node: &str) -> Option<String> {
+        self.with(|a| a.allocate(node))
+    }
+}
+
+/// Best-effort legacy `core/v1` Warning Event about Node `node` (involved
+/// object uid = node name, as the kubelet does, so `kubectl describe node`
+/// lists it).
+pub async fn post_node_event<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node: &str,
+    component: &str,
+    reason: &str,
+    message: String,
+) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = i64::try_from(now.as_secs()).unwrap_or(i64::MAX);
+    let nanos = i64::try_from(now.as_nanos()).unwrap_or(i64::MAX);
+    let at = rk_api_meta::Time::from_unix_seconds(secs);
+    let mut ev = Event::default();
+    ev.metadata.name = rk_controller_manager::util::generate_event_name(node, nanos);
+    ev.metadata.namespace = "default".to_owned();
+    ev.involved_object = ObjectReference {
+        kind: "Node".to_owned(),
+        name: node.to_owned(),
+        uid: node.to_owned(),
+        api_version: "v1".to_owned(),
+        ..ObjectReference::default()
+    };
+    ev.reason = reason.to_owned();
+    ev.message = message;
+    ev.source = EventSource {
+        component: component.to_owned(),
+        host: String::new(),
+    };
+    ev.first_timestamp = at;
+    ev.last_timestamp = at;
+    ev.count = 1;
+    ev.type_ = "Warning".to_owned();
+    ev.reporting_component = component.to_owned();
+    let ev = Kube::new(ev);
+    if let Err(e) = Box::pin(client.create_typed(ctx, &ev, &CreateOptions::default())).await {
+        crate::log::warn(
+            "node-network",
+            "event_failed",
+            format!(
+                "node={} reason={reason} error={}",
+                crate::log::quote_value(node),
+                crate::log::quote_value(&e.to_string())
+            ),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cidr(s: &str) -> Ipv4Cidr {
+        s.parse().unwrap_or_else(|e| panic!("{s}: {e}"))
+    }
+
+    fn alloc(cluster: &str, mask: u8) -> NodeCidrAllocator {
+        NodeCidrAllocator::new(
+            NodeCidrPolicy::new(cidr(cluster), mask).unwrap_or_else(|e| panic!("{e}")),
+        )
+    }
+
+    #[test]
+    fn policy_validates_the_mask_and_defaults_to_slash_24() {
+        assert!(NodeCidrPolicy::new(cidr("10.244.0.0/16"), 15).is_err());
+        assert!(NodeCidrPolicy::new(cidr("10.244.0.0/16"), 31).is_err());
+        assert!(NodeCidrPolicy::new(cidr("10.244.0.0/16"), 16).is_ok());
+        assert_eq!(NodeCidrPolicy::default_mask(cidr("10.244.0.0/16")), 24);
+        assert_eq!(NodeCidrPolicy::default_mask(cidr("10.244.0.0/26")), 26);
+        let p = NodeCidrPolicy::new(cidr("10.244.0.0/16"), 24).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(p.blocks(), 256);
+        assert_eq!(p.block(0).to_string(), "10.244.0.0/24");
+        assert_eq!(p.block(255).to_string(), "10.244.255.0/24");
+        assert_eq!(p.span(cidr("10.244.3.128/25")), Some((3, 3)));
+        assert_eq!(p.span(cidr("10.244.0.0/16")), Some((0, 255)));
+        assert_eq!(p.span(cidr("10.0.0.0/8")), Some((0, 255)));
+        assert_eq!(p.span(cidr("10.245.0.0/24")), None);
+        let whole = NodeCidrPolicy::new(cidr("0.0.0.0/0"), 24).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(whole.block(0xff_ffff).to_string(), "255.255.255.0/24");
+    }
+
+    #[test]
+    fn allocates_lowest_free_ipv4_block_idempotently_per_node() {
+        let mut a = alloc("10.244.0.0/16", 24);
+        assert_eq!(a.allocate("cp").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.allocate("w1").as_deref(), Some("10.244.1.0/24"));
+        assert_eq!(a.allocate("cp").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.assigned("w1"), Some("10.244.1.0/24"));
+        let mut b = alloc("10.42.0.0/16", 26);
+        assert_eq!(b.allocate("a").as_deref(), Some("10.42.0.0/26"));
+        assert_eq!(b.allocate("b").as_deref(), Some("10.42.0.64/26"));
+        assert!(a.take_reports().is_empty());
+    }
+
+    #[test]
+    fn exhaustion_is_reported_once_and_release_frees_the_block() {
+        let mut a = alloc("10.244.0.0/23", 24);
+        assert_eq!(a.allocate("a").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.allocate("b").as_deref(), Some("10.244.1.0/24"));
+        assert_eq!(a.allocate("c"), None);
+        assert_eq!(a.allocate("c"), None);
+        let reports = a.take_reports();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(
+            reports.first().map(|r| r.reason),
+            Some(REASON_CIDR_NOT_AVAILABLE)
+        );
+        // No reuse while the Node exists; released on delete.
+        a.release("a");
+        assert_eq!(a.allocate("c").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.allocate("a"), None);
+    }
+
+    #[test]
+    fn a_pre_ipam_node_holding_the_whole_pool_refuses_expansion_with_safe_steps() {
+        // F-131: an rc2 server stored the cluster CIDR on its own Node.
+        let mut a = alloc("10.244.0.0/16", 24);
+        assert_eq!(a.observe("cp", "10.244.0.0/16"), Observe::Held);
+        // Kept as is (set-once; its pods may use any address of it).
+        assert_eq!(a.allocate("cp").as_deref(), Some("10.244.0.0/16"));
+        let hint = a
+            .multi_block_hint("cp")
+            .unwrap_or_else(|| panic!("no hint"));
+        for want in [
+            "node cp holds spec.podCIDR 10.244.0.0/16",
+            "kubectl drain cp",
+            "spec.nodeName=cp",
+            "--disable-agent",
+            "kubectl delete node cp",
+        ] {
+            assert!(hint.contains(want), "{want:?} missing: {hint}");
+        }
+        // A joining worker finds no block, and its report names the holder
+        // and the steps instead of "use a larger --pod-cidr".
+        assert_eq!(a.allocate("w1"), None);
+        let reports = a.take_reports();
+        let [r] = reports.as_slice() else {
+            panic!("{reports:?}");
+        };
+        assert_eq!(
+            (r.node.as_str(), r.reason),
+            ("w1", REASON_CIDR_NOT_AVAILABLE)
+        );
+        assert!(r.message.contains(&hint), "{}", r.message);
+        assert!(!r.message.contains("larger --pod-cidr"), "{}", r.message);
+        // After the steps: re-registered with one block, workers get theirs.
+        a.release("cp");
+        assert_eq!(a.allocate("w1").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.allocate("cp").as_deref(), Some("10.244.1.0/24"));
+        assert_eq!(a.multi_block_hint("cp"), None);
+        assert_eq!(a.multi_block_hint("w1"), None);
+        assert_eq!(a.multi_block_hint("absent"), None);
+        // Plain exhaustion keeps the plain advice.
+        let mut b = alloc("10.244.0.0/24", 24);
+        assert_eq!(b.allocate("a").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(b.allocate("b"), None);
+        assert!(
+            b.take_reports()
+                .first()
+                .is_some_and(|r| r.message.contains("larger --pod-cidr"))
+        );
+    }
+
+    #[test]
+    fn preset_pod_cidrs_are_kept_skipped_and_overlaps_flagged() {
+        let mut a = alloc("10.244.0.0/16", 24);
+        assert_eq!(a.observe("w1", "10.244.1.0/24"), Observe::Held);
+        assert_eq!(a.observe("w2", "10.244.2.0/24"), Observe::Held);
+        // Idempotent re-observe.
+        assert_eq!(a.observe("w1", "10.244.1.0/24"), Observe::Held);
+        assert_eq!(a.allocate("cp").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.allocate("w3").as_deref(), Some("10.244.3.0/24"));
+        // Outside the cluster range or not IPv4: nothing reserved.
+        assert_eq!(a.observe("x", "198.51.100.0/24"), Observe::Outside);
+        assert_eq!(a.observe("v6", "fd00::/64"), Observe::Outside);
+        assert_eq!(a.allocate("w4").as_deref(), Some("10.244.4.0/24"));
+        // A sub-block and a legacy whole-cluster CIDR overlap; reported once.
+        assert_eq!(
+            a.observe("bad", "10.244.1.128/25"),
+            Observe::Overlap(vec!["w1".to_owned()])
+        );
+        assert_eq!(
+            a.observe("bad", "10.244.1.128/25"),
+            Observe::Overlap(vec!["w1".to_owned()])
+        );
+        let reports = a.take_reports();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert_eq!(
+            reports.first().map(|r| r.reason),
+            Some(REASON_POD_CIDR_OVERLAP)
+        );
+        let mut legacy = alloc("10.244.0.0/16", 24);
+        assert_eq!(legacy.observe("cp", "10.244.0.0/16"), Observe::Held);
+        assert_eq!(legacy.allocate("cp").as_deref(), Some("10.244.0.0/16"));
+        assert_eq!(
+            legacy.allocate("w1"),
+            None,
+            "a legacy /16 Node holds every block"
+        );
+        // Both overlapping Nodes keep the block reserved until both are gone.
+        a.release("w1");
+        assert_eq!(a.allocate("w5").as_deref(), Some("10.244.5.0/24"));
+        a.release("bad");
+        assert_eq!(a.allocate("w6").as_deref(), Some("10.244.1.0/24"));
+    }
+
+    #[test]
+    fn shared_handle_serializes_claims() {
+        let ipam = SharedIpam::new(
+            NodeCidrPolicy::new(cidr("10.244.0.0/16"), 24).unwrap_or_else(|e| panic!("{e}")),
+        );
+        let other = ipam.clone();
+        assert_eq!(ipam.allocate("cp").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(other.allocate("w").as_deref(), Some("10.244.1.0/24"));
+        assert_eq!(
+            other
+                .with(|a| a.assigned("cp").map(str::to_owned))
+                .as_deref(),
+            Some("10.244.0.0/24")
+        );
+    }
+}

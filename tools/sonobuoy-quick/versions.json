@@ -1,0 +1,35 @@
+{
+  "comment": "Pins for the Phase-2 gate test-sonobuoy-quick. Sonobuoy archive SHA-256s are the publisher's own sonobuoy_<v>_checksums.txt (whose own digest is checksums_sha256, as reported by the GitHub release asset API); binary_sha256 is the SHA-256 of the `sonobuoy` member extracted from the verified archive. All values were re-derived from the downloaded bytes on 2026-12-05. v0.57.6 (published 2026-12-04) is deliberately not used yet: pin a release only after it has been public for at least two weeks. Image digests are the multi-arch index digests served by the registries for the given tags (manifest bytes re-hashed locally). kubectl comes from the kubectl-skew-harness pin file (slot 1.37 = v1.37.3).",
+  "resolved_on": "2026-12-05",
+  "kubernetes_version": "v1.37.3",
+  "sonobuoy": {
+    "version": "v0.57.5",
+    "release_url": "https://github.com/vmware-tanzu/sonobuoy/releases/tag/v0.57.5",
+    "checksums_url": "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.5/sonobuoy_0.57.5_checksums.txt",
+    "checksums_sha256": "2f038de79c79d2773e4cb5e429cf073e2fb147f99c6cb3a8a349c402539fd9c9",
+    "artifacts": {
+      "linux/amd64": {
+        "url": "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.5/sonobuoy_0.57.5_linux_amd64.tar.gz",
+        "sha256": "7c5c2250e5103c98f4dad2bcab86baf954e319c57c419c113f28f5060e62f129",
+        "member": "sonobuoy",
+        "binary_sha256": "d7c005bfd997b39cc14fbb59eec07f5e62129909436560ebcfc4493ea04c6788"
+      },
+      "linux/arm64": {
+        "url": "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.5/sonobuoy_0.57.5_linux_arm64.tar.gz",
+        "sha256": "ec482b5d1ec237f4c94b6fd7be5a69f95678a4331001b3edcb6ad7835ec40695",
+        "member": "sonobuoy",
+        "binary_sha256": "478dd3fa604dd0072ed318cc1f7222e108ed6b3e5c8e3577e41ed842662beff3"
+      }
+    }
+  },
+  "images": {
+    "conformance": "registry.k8s.io/conformance:v1.37.3@sha256:538e0c8a9a07739b9f5de902c512f7cc49d6bda94c7dd2f3ce72179cdd170a8f",
+    "sonobuoy": "sonobuoy/sonobuoy:v0.57.5@sha256:7a65a613a53017dfbe674f61890f8f5b16b4a8085286f625eeb42b6ae64c48b8",
+    "systemd_logs": "sonobuoy/systemd-logs:v0.4@sha256:0b8b2b7b43b03f7db26e7e4b99be402495b77b496f5a5b0425b3c226bc1e9cbd"
+  },
+  "kubectl": {
+    "pin_file": "tools/kubectl-skew-harness/versions.json",
+    "slot": "1.37",
+    "version": "v1.37.3"
+  }
+}

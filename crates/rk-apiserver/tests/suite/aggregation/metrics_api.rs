@@ -863,7 +863,6 @@ async fn builtin_metrics_api_over_https() {
         ("POST", DEFAULT_PODS.to_owned(), &json_ct[..]),
         ("GET", format!("{NODES}?watch=true"), &[][..]),
         ("GET", format!("{DEFAULT_PODS}?watch=1"), &[][..]),
-        ("GET", format!("{NODES}/n1?watch=true"), &[][..]),
     ] {
         let body: &[u8] = if method == "GET" || method == "DELETE" {
             b""
@@ -880,6 +879,24 @@ async fn builtin_metrics_api_over_https() {
             "",
         );
     }
+    // Upstream `requestinfo.go:222`: named `GET ?watch=true` keeps verb `get`
+    // and returns `200 NodeMetrics`, never `405` watch.
+    let (code, _, b) = srv
+        .raw(
+            Some("admin"),
+            "GET",
+            &format!("{NODES}/n1?watch=true"),
+            &[],
+            b"",
+        )
+        .await;
+    let v: Value = serde_json::from_slice(&b).unwrap_or(Value::Null);
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "named metrics ?watch=true must return 200: {v}"
+    );
+    assert_eq!(v["kind"], "NodeMetrics", "{v}");
 
     // --- Table / PartialObjectMetadata / 406 -----------------------------
     let (code, _, t) = srv.call_h("admin", NODES, TABLE).await;
@@ -1017,12 +1034,17 @@ async fn builtin_metrics_api_over_https() {
         "bob:list:metrics.k8s.io:nodes::",
         "alice:create:metrics.k8s.io:nodes::",
         "admin:watch:metrics.k8s.io:nodes::",
-        "admin:watch:metrics.k8s.io:nodes::n1",
+        "admin:get:metrics.k8s.io:nodes::n1",
         "admin:deletecollection:metrics.k8s.io:pods:default:",
         "admin:list:metrics.k8s.io:pods::",
     ] {
         assert!(log.iter().any(|l| l == want), "{want} not in {log:#?}");
     }
+    assert!(
+        !log.iter()
+            .any(|l| l == "admin:watch:metrics.k8s.io:nodes::n1"),
+        "named metrics ?watch=true must never authorize watch: {log:#?}"
+    );
 
     // --- Zero writes -----------------------------------------------------
     assert_eq!(
@@ -1152,6 +1174,90 @@ async fn metrics_server_apiservice_takes_over_and_falls_back() {
     .await;
     rig.reconcile().await;
     assert_local(&rig, &local_op).await;
+}
+
+/// Whether `a` (an `APIService` JSON) carries an `Available` condition with
+/// the `Local` reason.
+fn has_local_available(a: &Value) -> bool {
+    a["status"]["conditions"].as_array().is_some_and(|cs| {
+        cs.iter()
+            .any(|c| c["type"] == "Available" && c["reason"] == "Local")
+    })
+}
+
+/// A local → Service takeover, by PATCH (`kubectl apply` of metrics-server's
+/// `components.yaml`) or PUT, drops the stale `Available=True` / `Local` in
+/// the write itself: neither the write's response nor a GET right after it
+/// reads the Service-backed `APIService` as available before the first
+/// discovery probe, which then writes the real `Passed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takeover_drops_the_stale_local_available_before_the_probe() {
+    let (metrics, _) = engine().await;
+    let mut rig = Rig::start_full(|c| c, |p| p.with_metrics_api(Arc::clone(&metrics))).await;
+    let (st, reason, _) = rig.available(APISERVICE).await;
+    assert_eq!((st.as_str(), reason.as_str()), ("True", "Local"));
+    let _ext = rig.start_metrics_server().await;
+    rig.service("kube-system", "metrics-server").await;
+    let path = format!("{APISERVICES}/{APISERVICE}");
+    let service = json!({"namespace": "kube-system", "name": "metrics-server", "port": 443});
+
+    // PATCH (merge patch, in process: the HTTPS rig always sends JSON).
+    let id = Identity::new("admin").with_group("system:masters");
+    let patch = json!({"spec": {"service": service.clone(), "caBundle": rig.ext_ca_bundle()}});
+    let body = serde_json::to_vec(&patch).unwrap();
+    let reply = rig
+        .pipeline
+        .handle(&RestRequest {
+            method: rk_wire::Method::Patch,
+            target: &path,
+            accept: "application/json",
+            content_type: "application/merge-patch+json",
+            body: &body,
+            identity: &id,
+            user_agent: "test",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await
+        .into_response()
+        .expect("a PATCH answers with a complete response");
+    let patched: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(reply.code, 200, "{patched}");
+    assert!(patched["spec"]["service"].is_object(), "{patched}");
+    assert!(!has_local_available(&patched), "PATCH response: {patched}");
+    let got = rig.get_api_service(APISERVICE).await;
+    assert!(!has_local_available(&got), "GET after PATCH: {got}");
+    rig.reconcile().await;
+    let (st, reason, msg) = rig.available(APISERVICE).await;
+    assert_eq!((st.as_str(), reason.as_str()), ("True", "Passed"), "{msg}");
+
+    // Back to local: `Local` again once reconciled (and kept on a no-op PUT).
+    let mut a = rig.get_api_service(APISERVICE).await;
+    a["spec"]["service"] = Value::Null;
+    a["spec"]["caBundle"] = Value::Null;
+    rig.admin("PUT", &path, &a).await;
+    rig.reconcile().await;
+    assert_eq!(rig.available(APISERVICE).await.1, "Local");
+    let same = rig.get_api_service(APISERVICE).await;
+    let put = rig.admin("PUT", &path, &same).await;
+    assert!(
+        has_local_available(&put),
+        "a local APIService stays Local: {put}"
+    );
+
+    // PUT takeover: same guarantee.
+    let mut a = put;
+    a["spec"]["service"] = service;
+    a["spec"]["caBundle"] = json!(rig.ext_ca_bundle());
+    let put = rig.admin("PUT", &path, &a).await;
+    assert!(put["spec"]["service"].is_object(), "{put}");
+    assert!(!has_local_available(&put), "PUT response: {put}");
+    let got = rig.get_api_service(APISERVICE).await;
+    assert!(!has_local_available(&got), "GET after PUT: {got}");
+    rig.reconcile().await;
+    let (st, reason, msg) = rig.available(APISERVICE).await;
+    assert_eq!((st.as_str(), reason.as_str()), ("True", "Passed"), "{msg}");
 }
 
 /// Routing, discovery and OpenAPI all come from the remote metrics-server.
@@ -1715,4 +1821,152 @@ async fn named_pod_get_reads_its_current_node_not_a_stale_one() {
         "node A's stale container served: {pm}"
     );
     assert_eq!(pm["window"], "1s", "{pm}");
+}
+
+/// P1-1: `metrics.k8s.io` named `GET ?watch=true` keeps verb `get` (returns 200
+/// PodMetrics for a get-only reader, never 403/405 watch), and collection
+/// requests forward `fieldSelector` and `labelSelector` to the authorizer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn metrics_named_watch_keeps_get_and_collection_forwards_selectors() {
+    type SeenMetricsAttrs = (String, String, String, String);
+    struct MetricsAttrAuthz {
+        seen: Arc<Mutex<Vec<SeenMetricsAttrs>>>,
+    }
+    impl rk_apiserver::Authorizer for MetricsAttrAuthz {
+        fn authorize(&self, a: &rk_apiserver::AuthzAttributes<'_>) -> rk_apiserver::Decision {
+            if a.identity.groups.iter().any(|g| g == "system:masters") {
+                return rk_apiserver::Decision::Allow;
+            }
+            self.seen.lock().unwrap().push((
+                a.verb.to_owned(),
+                a.name.to_owned(),
+                a.field_selector.to_owned(),
+                a.label_selector.to_owned(),
+            ));
+            // Only allow `get` and `list` (NOT `watch`!).
+            if a.api_group == "metrics.k8s.io"
+                && a.resource == "pods"
+                && matches!(a.verb, "get" | "list")
+            {
+                rk_apiserver::Decision::Allow
+            } else {
+                rk_apiserver::Decision::Deny("verb not granted".to_owned())
+            }
+        }
+    }
+
+    let api = Arc::new(MetricsApi::new(MetricsConfig::default()));
+    let src = Arc::new(TextSource::new("n1", || {
+        "node_cpu_usage_seconds_total 10.0\n\
+         node_memory_working_set_bytes 1048576\n\
+         container_cpu_usage_seconds_total{container=\"c\",namespace=\"default\",pod=\"p1\"} 1.0\n\
+         container_memory_working_set_bytes{container=\"c\",namespace=\"default\",pod=\"p1\"} 1048576\n\
+         scrape_error 0\n"
+            .to_owned()
+    }));
+    api.set_sources(vec![src]);
+    api.scrape_now().await;
+    api.scrape_now().await;
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let pipe = ApiPipeline::new(MvccCacher::new())
+        .with_metrics_api(api)
+        .with_authorizer(MetricsAttrAuthz {
+            seen: Arc::clone(&seen),
+        });
+    let admin = Identity::new("admin").with_group("system:masters");
+    let _ = pipe
+        .handle(&RestRequest {
+            method: rk_wire::Method::Post,
+            target: "/api/v1/namespaces",
+            accept: "application/json",
+            content_type: "application/json",
+            body: br#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"default"}}"#,
+            identity: &admin,
+            user_agent: "test",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await;
+    let _ = pipe
+        .handle(&RestRequest {
+            method: rk_wire::Method::Post,
+            target: "/api/v1/namespaces/default/pods",
+            accept: "application/json",
+            content_type: "application/json",
+            body: br#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p1","namespace":"default"},"spec":{"nodeName":"n1","containers":[{"name":"c","image":"busybox"}]}}"#,
+            identity: &admin,
+            user_agent: "test",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await;
+
+    let reader = Identity::new("metrics-reader");
+    // Named GET with `?watch=true` must authorize `get` and return 200 PodMetrics.
+    let reply = pipe
+        .handle(&RestRequest {
+            method: rk_wire::Method::Get,
+            target: "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods/p1?watch=true",
+            accept: "application/json",
+            content_type: "",
+            body: &[],
+            identity: &reader,
+            user_agent: "test",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await;
+    let resp = reply.into_response().expect("PodMetrics response");
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(
+        resp.code, 200,
+        "named metrics ?watch=true must return 200 PodMetrics: {body}"
+    );
+    assert_eq!(body["kind"], "PodMetrics", "{body}");
+
+    // Collection list forwards both fieldSelector and labelSelector.
+    let reply = pipe
+        .handle(&RestRequest {
+            method: rk_wire::Method::Get,
+            target: "/apis/metrics.k8s.io/v1beta1/namespaces/default/pods?labelSelector=app%3Dweb&fieldSelector=metadata.name%3Dp1",
+            accept: "application/json",
+            content_type: "",
+            body: &[],
+            identity: &reader,
+            user_agent: "test",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        })
+        .await;
+    let resp = reply.into_response().expect("PodMetricsList response");
+    let body: Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(
+        resp.code, 200,
+        "collection metrics list must succeed: {body}"
+    );
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.as_slice(),
+        &[
+            (
+                "get".to_owned(),
+                "p1".to_owned(),
+                String::new(),
+                String::new()
+            ),
+            (
+                "list".to_owned(),
+                "p1".to_owned(),
+                "metadata.name=p1".to_owned(),
+                "app=web".to_owned(),
+            ),
+        ]
+    );
 }

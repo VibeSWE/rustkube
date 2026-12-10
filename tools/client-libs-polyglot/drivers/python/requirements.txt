@@ -1,0 +1,2 @@
+# Pinned in versions.json (languages.python.version); bump together.
+kubernetes==37.0.3

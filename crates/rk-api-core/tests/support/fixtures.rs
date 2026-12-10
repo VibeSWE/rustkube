@@ -62,7 +62,7 @@ pub fn container(name: &str) -> Container {
         resources: ResourceRequirements {
             limits: Some(resources(&[("cpu", "500m"), ("memory", "128Mi")])),
             requests: Some(resources(&[("cpu", "250m"), ("memory", "64Mi")])),
-            claims: Vec::new(),
+            claims: None,
         },
         volume_mounts: vec![VolumeMount {
             name: "config".to_owned(),

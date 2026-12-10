@@ -2,6 +2,8 @@
 
 use core::fmt;
 
+pub use crate::diagnose::ErrorCode;
+
 /// Category of a [`ServerError`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(u8)]
@@ -33,6 +35,7 @@ const _: () = assert!(core::mem::size_of::<ErrorKind>() == 1);
 #[derive(Debug)]
 struct ErrorInner {
     kind: ErrorKind,
+    code: ErrorCode,
     detail: String,
 }
 
@@ -64,6 +67,22 @@ impl ServerError {
     pub fn message(&self) -> &str {
         &self.0.detail
     }
+
+    /// Stable diagnosis code ([`ErrorCode::Unclassified`] unless the failing
+    /// site tagged it with [`Self::with_code`]); see [`crate::diagnose`].
+    #[inline]
+    #[must_use]
+    pub fn code(&self) -> ErrorCode {
+        self.0.code
+    }
+
+    /// Tags this error with a stable diagnosis code, so
+    /// [`crate::diagnose::diagnose`] can attach a cause and a fix.
+    #[must_use]
+    pub fn with_code(mut self, code: ErrorCode) -> Self {
+        self.0.code = code;
+        self
+    }
 }
 
 impl fmt::Display for ServerError {
@@ -77,7 +96,11 @@ impl std::error::Error for ServerError {}
 #[cold]
 #[inline(never)]
 fn make_err(kind: ErrorKind, detail: String) -> ServerError {
-    ServerError(Box::new(ErrorInner { kind, detail }))
+    ServerError(Box::new(ErrorInner {
+        kind,
+        code: ErrorCode::Unclassified,
+        detail,
+    }))
 }
 
 /// Configuration error.

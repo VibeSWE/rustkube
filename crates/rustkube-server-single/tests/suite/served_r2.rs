@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::*;
 
 /// One HTTPS identity (client certificate) against a running server.
-struct Https {
+pub(super) struct Https {
     addr: SocketAddr,
     ca: String,
     cert: String,
@@ -32,7 +32,7 @@ impl Https {
         }
     }
 
-    fn admin(handle: &ServerHandle) -> Self {
+    pub(super) fn admin(handle: &ServerHandle) -> Self {
         Self::new(
             handle,
             "served-r2-admin",
@@ -77,35 +77,69 @@ impl Https {
         }
     }
 
-    async fn get(&self, path: &str) -> Reply {
+    pub(super) async fn get(&self, path: &str) -> Reply {
         self.send("GET", path, None).await
     }
 
-    async fn post(&self, path: &str, body: &Value) -> Reply {
+    pub(super) async fn post(&self, path: &str, body: &Value) -> Reply {
         self.send("POST", path, Some(body)).await
     }
 
-    async fn put(&self, path: &str, body: &Value) -> Reply {
+    /// Sends only an HTTP/1.1 POST header declaring `content_len` bytes and reads
+    /// the server's immediate response (avoids the HTTP/1.1 client write-vs-close
+    /// race when the server rejects an oversized `Content-Length` with `413`).
+    pub(super) async fn post_declared_len(&self, path: &str, content_len: usize) -> Reply {
+        let head = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Accept: application/json\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {content_len}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let (code, raw) = raw_tls_exchange_bytes(
+            self.addr,
+            &self.ca,
+            Some((&self.cert, &self.key)),
+            head.as_bytes(),
+            Duration::from_secs(10),
+            true,
+        )
+        .await
+        .unwrap();
+        let body = raw
+            .split_once("\r\n\r\n")
+            .map_or(raw.as_str(), |(_, b)| b)
+            .to_owned();
+        Reply {
+            code,
+            warnings: Vec::new(),
+            json: serde_json::from_str(&body).unwrap_or(Value::Null),
+            text: body,
+        }
+    }
+
+    pub(super) async fn put(&self, path: &str, body: &Value) -> Reply {
         self.send("PUT", path, Some(body)).await
     }
 
-    async fn delete(&self, path: &str) -> Reply {
+    pub(super) async fn delete(&self, path: &str) -> Reply {
         self.send("DELETE", path, None).await
     }
 }
 
 /// A decoded HTTPS reply.
 #[derive(Debug)]
-struct Reply {
-    code: u16,
+pub(super) struct Reply {
+    pub(super) code: u16,
     warnings: Vec<String>,
-    json: Value,
-    text: String,
+    pub(super) json: Value,
+    pub(super) text: String,
 }
 
 impl Reply {
     #[track_caller]
-    fn expect(self, code: u16) -> Self {
+    pub(super) fn expect(self, code: u16) -> Self {
         assert_eq!(self.code, code, "{}", self.text);
         self
     }
@@ -1264,4 +1298,328 @@ async fn served_r3_p2_1_componentstatuses_live_health() {
         .json;
     assert_eq!(etcd["conditions"][0]["status"], json!("True"), "{etcd}");
     handle2.shutdown().await.unwrap();
+}
+
+/// Astra R6 P1 (rk-csi-local): the PV reclaim marker is rejected on create
+/// by the served API itself (`ApiKind::validate` on the HTTPS create path),
+/// not only by the `validate_pv_create` helper: a real `POST
+/// /api/v1/persistentvolumes` of an otherwise valid PV carrying
+/// `local.csi.rustkube.io/reclaim-in-progress` is `422` on
+/// `metadata.annotations` and stores nothing; the same PV without the marker
+/// is `201`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn served_r6_pv_create_with_reclaim_marker_is_422_over_https() {
+    use rk_apiserver::kind::PV_RECLAIM_IN_PROGRESS_ANNOTATION;
+
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "node-a"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let mut pv = json!({
+        "apiVersion": "v1",
+        "kind": "PersistentVolume",
+        "metadata": {
+            "name": "pv-premarked",
+            "annotations": {"example.com/note": "kept"},
+        },
+        "spec": {
+            "capacity": {"storage": "1Gi"},
+            "accessModes": ["ReadWriteOnce"],
+            "persistentVolumeReclaimPolicy": "Delete",
+            "csi": {"driver": "csi.example.com", "volumeHandle": "h-premarked"},
+        },
+    });
+    let annotations = pv["metadata"]["annotations"].as_object_mut().unwrap();
+    annotations.insert(
+        PV_RECLAIM_IN_PROGRESS_ANNOTATION.to_owned(),
+        json!("node-a:1"),
+    );
+
+    let rejected = admin.post("/api/v1/persistentvolumes", &pv).await;
+    assert_eq!(rejected.code, 422, "{}", rejected.text);
+    assert_eq!(
+        rejected.json["reason"],
+        json!("Invalid"),
+        "{}",
+        rejected.text
+    );
+    assert!(
+        rejected.text.contains("metadata.annotations"),
+        "{}",
+        rejected.text
+    );
+    assert!(
+        rejected.text.contains(PV_RECLAIM_IN_PROGRESS_ANNOTATION),
+        "{}",
+        rejected.text
+    );
+    admin
+        .get("/api/v1/persistentvolumes/pv-premarked")
+        .await
+        .expect(404);
+
+    // The marker is the only problem: the same PV without it is created.
+    pv["metadata"]["annotations"]
+        .as_object_mut()
+        .unwrap()
+        .remove(PV_RECLAIM_IN_PROGRESS_ANNOTATION);
+    let created = admin
+        .post("/api/v1/persistentvolumes", &pv)
+        .await
+        .expect(201)
+        .json;
+    assert_eq!(
+        created["metadata"]["annotations"]["example.com/note"],
+        json!("kept"),
+        "{created}"
+    );
+    assert!(
+        created["metadata"]["annotations"]
+            .get(PV_RECLAIM_IN_PROGRESS_ANNOTATION)
+            .is_none(),
+        "{created}"
+    );
+    admin
+        .get("/api/v1/persistentvolumes/pv-premarked")
+        .await
+        .expect(200);
+    handle.shutdown().await.unwrap();
+}
+
+/// LEAK-2 shipped-server proof over HTTPS (`SingleNodeServer::start` with
+/// `enable_controllers = true`):
+/// 1. Discovery serves deletable `v1/events` and `events.k8s.io/v1/events`.
+/// 2. Real client requests: GC ignores Events in both groups (an Event with
+///    `ownerReferences` pointing to a deleted ConfigMap survives while a
+///    sibling ConfigMap dependent is garbage-collected, matching upstream
+///    `pkg/controller/garbagecollector/graph_builder.go:255,411-421`).
+/// 3. Namespace deletion still removes Events in both groups (matching
+///    upstream `pkg/controller/namespace/deletion/namespaced_resources_deleter.go:510-588`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn served_leak2_gc_ignores_events_while_namespace_deletion_removes_them() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = durable_cfg(dir.path(), "node-a");
+    cfg.enable_controllers = true;
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&handle);
+
+    // 1. Discovery confirms both v1/events and events.k8s.io/v1/events are served.
+    for path in ["/api/v1", "/apis/events.k8s.io/v1"] {
+        let disc = admin.get(path).await.expect(200).json;
+        let has_events = disc["resources"].as_array().is_some_and(|rs| {
+            rs.iter().any(|r| {
+                r["name"] == "events"
+                    && r["verbs"].as_array().is_some_and(|vs| {
+                        ["list", "watch", "delete"]
+                            .iter()
+                            .all(|need| vs.iter().any(|v| v == need))
+                    })
+            })
+        });
+        assert!(
+            has_events,
+            "discovery at {path} missing deletable/listable/watchable events: {disc}"
+        );
+    }
+
+    // 2. Real client requests: Event dependents survive owner deletion while a
+    //    control ConfigMap dependent is garbage-collected.
+    let cms = "/api/v1/namespaces/default/configmaps";
+    let owner = admin
+        .post(
+            cms,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": "leak2-owner", "namespace": "default"},
+            }),
+        )
+        .await
+        .expect(201)
+        .json;
+    let owner_uid = owner["metadata"]["uid"].as_str().unwrap().to_owned();
+    let owner_refs = json!([{
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "name": "leak2-owner",
+        "uid": owner_uid,
+    }]);
+
+    admin
+        .post(
+            cms,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "leak2-dep-cm",
+                    "namespace": "default",
+                    "ownerReferences": owner_refs,
+                },
+            }),
+        )
+        .await
+        .expect(201);
+
+    admin
+        .post(
+            "/api/v1/namespaces/default/events",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Event",
+                "metadata": {
+                    "name": "leak2-ev-core",
+                    "namespace": "default",
+                    "ownerReferences": owner_refs,
+                },
+                "involvedObject": {"kind": "ConfigMap", "name": "leak2-owner", "namespace": "default"},
+                "reason": "Leak2Test",
+                "message": "core v1 event owned by ConfigMap",
+                "type": "Normal",
+                "eventTime": "2026-01-01T00:00:00.000000Z",
+                "reportingComponent": "leak2-test",
+                "reportingInstance": "inst-1",
+                "action": "Test",
+            }),
+        )
+        .await
+        .expect(201);
+
+    admin
+        .post(
+            "/apis/events.k8s.io/v1/namespaces/default/events",
+            &json!({
+                "apiVersion": "events.k8s.io/v1",
+                "kind": "Event",
+                "metadata": {
+                    "name": "leak2-ev-k8s",
+                    "namespace": "default",
+                    "ownerReferences": owner_refs,
+                },
+                "regarding": {"kind": "ConfigMap", "name": "leak2-owner", "namespace": "default"},
+                "reason": "Leak2Test",
+                "note": "events.k8s.io/v1 event owned by ConfigMap",
+                "type": "Normal",
+                "eventTime": "2026-01-01T00:00:00.000000Z",
+                "reportingController": "leak2-test",
+                "reportingInstance": "inst-1",
+                "action": "Test",
+            }),
+        )
+        .await
+        .expect(201);
+
+    admin
+        .delete(&format!("{cms}/leak2-owner"))
+        .await
+        .expect(200);
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if admin.get(&format!("{cms}/leak2-dep-cm")).await.code == 404 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "GC did not collect control ConfigMap dependent leak2-dep-cm"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Give GC a quiet window to prove neither Event is collected.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    admin
+        .get("/api/v1/namespaces/default/events/leak2-ev-core")
+        .await
+        .expect(200);
+    admin
+        .get("/apis/events.k8s.io/v1/namespaces/default/events/leak2-ev-k8s")
+        .await
+        .expect(200);
+
+    // 3. Namespace deletion still removes Events in both groups.
+    admin
+        .post(
+            "/api/v1/namespaces",
+            &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "leak2-ns-del"}}),
+        )
+        .await
+        .expect(201);
+    admin
+        .post(
+            "/api/v1/namespaces/leak2-ns-del/events",
+            &json!({
+                "apiVersion": "v1",
+                "kind": "Event",
+                "metadata": {"name": "ns-ev-core", "namespace": "leak2-ns-del"},
+                "involvedObject": {"kind": "ConfigMap", "name": "ns-cm", "namespace": "leak2-ns-del"},
+                "reason": "Leak2NsDel",
+                "message": "core event inside terminating namespace",
+                "type": "Normal",
+                "eventTime": "2026-01-01T00:00:00.000000Z",
+                "reportingComponent": "leak2-test",
+                "reportingInstance": "inst-1",
+                "action": "Test",
+            }),
+        )
+        .await
+        .expect(201);
+    admin
+        .post(
+            "/apis/events.k8s.io/v1/namespaces/leak2-ns-del/events",
+            &json!({
+                "apiVersion": "events.k8s.io/v1",
+                "kind": "Event",
+                "metadata": {"name": "ns-ev-k8s", "namespace": "leak2-ns-del"},
+                "regarding": {"kind": "ConfigMap", "name": "ns-cm", "namespace": "leak2-ns-del"},
+                "reason": "Leak2NsDel",
+                "note": "events.k8s.io event inside terminating namespace",
+                "type": "Normal",
+                "eventTime": "2026-01-01T00:00:00.000000Z",
+                "reportingController": "leak2-test",
+                "reportingInstance": "inst-1",
+                "action": "Test",
+            }),
+        )
+        .await
+        .expect(201);
+
+    admin
+        .delete("/api/v1/namespaces/leak2-ns-del")
+        .await
+        .expect(200);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if admin.get("/api/v1/namespaces/leak2-ns-del").await.code == 404 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "namespace leak2-ns-del never finalized"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Recreate namespace and verify neither old Event remained in storage.
+    admin
+        .post(
+            "/api/v1/namespaces",
+            &json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "leak2-ns-del"}}),
+        )
+        .await
+        .expect(201);
+    for path in [
+        "/api/v1/namespaces/leak2-ns-del/events",
+        "/apis/events.k8s.io/v1/namespaces/leak2-ns-del/events",
+    ] {
+        let list = admin.get(path).await.expect(200).json;
+        let items = list["items"].as_array().unwrap();
+        assert!(
+            items.is_empty(),
+            "stale events survived namespace deletion at {path}: {list}"
+        );
+    }
+
+    handle.shutdown().await.unwrap();
 }

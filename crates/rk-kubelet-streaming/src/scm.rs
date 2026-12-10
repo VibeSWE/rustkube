@@ -966,6 +966,15 @@ fn serve_helper_conn(conn: &OwnedFd, handler: &dyn HelperHandler) {
             }
             send_started(conn, StartedKind::Pipes(mask), &fds)
         }
+        // The helper wire protocol has no TTY-attach shape; a handler that hands
+        // one back is refused rather than silently downgraded to pipes.
+        ProcessStdio::AttachTty { .. } => {
+            reply_error(
+                conn,
+                &BackendError::internal("runtime helper cannot relay a TTY attach"),
+            );
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
     };
     // Close the helper's copies so EOF / SIGPIPE propagate between kubelet and process.
     drop(stdio);
@@ -992,12 +1001,41 @@ fn serve_helper_conn(conn: &OwnedFd, handler: &dyn HelperHandler) {
 /// `Refused` when nothing listens on the port, `NotFound` for a missing namespace,
 /// other I/O failures otherwise.
 pub fn dial_in_netns(netns: &Path, port: u16, timeout: Duration) -> Result<OwnedFd, BackendError> {
+    dial_in_netns_pinned(netns, None, port, timeout)
+}
+
+/// Like [`dial_in_netns`], and when `expected_dev_ino` is `Some((dev, ino))`, verifies
+/// via `fstat` on the opened netns fd BEFORE `setns(CLONE_NEWNET)` that the bind-mounted
+/// network namespace inode matches the sandbox pinned at port-forward session creation
+/// (upstream `pkg/kubelet/kuberuntime/kuberuntime_sandbox.go:355`).
+///
+/// # Errors
+/// `NotFound` when the namespace file is missing or its `(dev, ino)` changed (sandbox
+/// replaced), `Refused` when nothing listens on `port`, or other I/O errors.
+pub fn dial_in_netns_pinned(
+    netns: &Path,
+    expected_dev_ino: Option<(u64, u64)>,
+    port: u16,
+    timeout: Duration,
+) -> Result<OwnedFd, BackendError> {
     let ns = rustix::fs::open(
         netns,
         rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )
     .map_err(|e| BackendError::from(e).with_context(&format!("open {}", netns.display())))?;
+    if let Some((want_dev, want_ino)) = expected_dev_ino {
+        let st = rustix::fs::fstat(&ns)
+            .map_err(|e| BackendError::from(e).with_context("fstat netns"))?;
+        #[allow(clippy::useless_conversion)]
+        let got = (u64::from(st.st_dev), u64::from(st.st_ino));
+        if got != (want_dev, want_ino) {
+            return Err(BackendError::not_found(format!(
+                "sandbox network namespace replaced (expected {want_dev}:{want_ino}, found {}:{})",
+                got.0, got.1
+            )));
+        }
+    }
     let joined = std::thread::Builder::new()
         .name("rk-netns-dial".into())
         .stack_size(NETNS_THREAD_STACK)

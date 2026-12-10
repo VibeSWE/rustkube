@@ -124,8 +124,9 @@ pub struct RtConfig {
     pub cgroup_parent: PathBuf,
     /// Base for default log paths (`--log-root`).
     pub log_root: PathBuf,
-    /// Authorized pod-volumes root (`--volume-root`): every bind-mount
-    /// `source_root` must lie strictly below it. `None` disables mounts.
+    /// Authorized pod-volumes root (`--volume-root`): every non-`source_fd`
+    /// bind-mount `source_root` must lie strictly below it. `None` disables
+    /// path-based mounts (passed-fd mounts via `SCM_RIGHTS` still work).
     pub volume_root: Option<PathBuf>,
     /// API uid allow-list (`--allow-uid`, repeatable; default: own uid).
     pub allow_uids: Vec<u32>,
@@ -193,7 +194,19 @@ impl RtConfig {
             "--isolation" => {
                 self.isolation = Isolation::parse(&s).ok_or_else(|| bad("bad --isolation"))?;
             }
-            "--cgroup-parent" => self.cgroup_parent = PathBuf::from(v),
+            "--cgroup-parent" => {
+                // Astra R3 P2-4: every leaf / pod cgroup path is built
+                // beneath it (`ids::child_path`), which requires a
+                // normalized absolute parent — refused at startup, never
+                // discovered as an "absent" leaf at teardown.
+                let p = PathBuf::from(v);
+                if !crate::ids::is_normalized_absolute(&p) || p == Path::new("/") {
+                    return Err(bad(
+                        "--cgroup-parent must be a normalized absolute non-root path",
+                    ));
+                }
+                self.cgroup_parent = p;
+            }
             "--log-root" => self.log_root = PathBuf::from(v),
             "--volume-root" => {
                 let p = PathBuf::from(v);
@@ -203,6 +216,22 @@ impl RtConfig {
                     ));
                 }
                 self.volume_root = Some(p);
+            }
+            // B3 (rolling-upgrade compatibility): pre-P0#7 `managed_rt`
+            // passes `--allow-host-path <kubelet-dir>` and surviving
+            // `rustkube-anchor` processes reuse that argv on every respawn.
+            // Accept and ignore it as a deprecated no-op (still validating the
+            // argument shape so malformed argv cannot misalign flags), never
+            // re-enabling path-only `hostPath` grants.
+            "--allow-host-path" => {
+                let p = PathBuf::from(v);
+                if !crate::ids::is_normalized_absolute(&p) {
+                    return Err(bad("--allow-host-path must be a normalized absolute path"));
+                }
+                emit!(
+                    "RK rt deprecated_flag flag=--allow-host-path value={} action=ignored",
+                    p.display()
+                );
             }
             "--allow-uid" => self
                 .allow_uids
@@ -237,6 +266,35 @@ impl RtConfig {
     }
 }
 
+/// The `rustkube-rt` command line, shared by the `rustkube-rt` binary and the
+/// multicall `rustkube __rt` / argv\[0\] `rustkube-rt`: runs rt with `args`
+/// (without the program name; `RK_RT_GENERATION` from the anchor) and returns
+/// the exit code. `--probe-exit N` just exits with `N` (the self-spawned
+/// `PIDFD_INFO_EXIT` probe child).
+#[must_use]
+pub fn main_with_args(args: Vec<OsString>) -> u8 {
+    if args.first().and_then(|a| a.to_str()) == Some("--probe-exit") {
+        return args
+            .get(1)
+            .and_then(|v| v.to_str().and_then(|s| s.parse::<u8>().ok()))
+            .unwrap_or(1);
+    }
+    let generation = std::env::var("RK_RT_GENERATION")
+        .ok()
+        .and_then(|g| g.parse().ok())
+        .unwrap_or(1);
+    match RtConfig::parse(args, generation).and_then(run) {
+        Ok(()) => 0,
+        Err(e) => {
+            drop(std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("rustkube-rt: {e}\n"),
+            ));
+            1
+        }
+    }
+}
+
 /// `rustkube-launch` next to the running binary.
 #[must_use]
 pub fn sibling_launch_bin() -> PathBuf {
@@ -265,9 +323,29 @@ pub struct Rt {
     /// Leaves whose `rmdir` hit `EBUSY`: retried on `populated 0` and every
     /// [`BUSY_RETRY`].
     pub(crate) busy_leaves: BTreeMap<ContainerId, PathBuf>,
+    /// Astra R5 P1-2: the OTHER candidate leaf (`ctr-<id>` vs pre-R2 `<id>`)
+    /// of a recovered container whose presence could not be ruled out
+    /// (exists, or its inspection failed with other than `ENOENT`): parked
+    /// and gated exactly like [`Self::busy_leaves`], so the cleanup is done
+    /// only once BOTH candidates are provably gone.
+    pub(crate) busy_leaf_alts: BTreeMap<ContainerId, PathBuf>,
     /// Pod cgroups whose `rmdir` hit `EBUSY` (`RemoveSandbox`): retried every
     /// [`BUSY_RETRY`].
     pub(crate) busy_pods: BTreeMap<PodUid, PathBuf>,
+    /// Astra R2 P2-2: stopped sandboxes whose teardown (pod PID-namespace
+    /// reaper + namespace / procfs pins) did not complete at recovery:
+    /// retried every [`BUSY_RETRY`] until it does (or the sandbox is gone).
+    pub(crate) stop_retry_pods: BTreeSet<PodUid>,
+    /// Astra R3 P1-5: the PINNED run dir ([`open_run_dir`]); sandbox pins are
+    /// released strictly beneath it ([`Rt::unpin_sandbox_pinned`]), never by
+    /// walking `cfg.run_dir` again. `None` only before [`run`] sets it.
+    pub(crate) run_dir_fd: Option<OwnedFd>,
+    /// Astra R4 P1-5: the sandbox directory each `CreateSandbox` of this
+    /// process created beneath [`Self::run_dir_fd`] — the very descriptor
+    /// the launcher pinned the namespaces into — reused by its rollback and
+    /// by the stopped-sandbox teardown ([`Rt::unpin_sandbox_pinned`]).
+    /// Dropped once the directory is removed.
+    pub(crate) sandbox_dirs: BTreeMap<PodUid, OwnedFd>,
     pub(crate) last_busy_retry: Instant,
     /// Outbound anchor records waiting for `EPOLLOUT` (see module docs).
     pub(crate) anchor_out: VecDeque<(Msg, Option<OwnedFd>)>,
@@ -284,6 +362,12 @@ pub struct Rt {
     /// startup, or at first use when the kubelet creates it lazily) and
     /// retained for the life of this rt (P1-1).
     pub(crate) volume_root_pin: Option<crate::launch::PinnedVolumeRoot>,
+    /// Pinned bind-mount source fds received over `SCM_RIGHTS` in
+    /// `CreateContainer`, keyed by `ContainerId` (parallel to `spec.mounts`,
+    /// `Some(fd)` iff `spec.mounts[idx].source_fd`). Dropped when the
+    /// container starts, rolls back, or is removed; never persists across an
+    /// rt restart/reexec (fail closed at `StartContainer`).
+    pub(crate) pending_mount_fds: BTreeMap<ContainerId, Vec<Option<OwnedFd>>>,
     /// R4 P1-1: the `--isolation` mode each container was created under
     /// (durable, next to the journal); start / exec refuse a weaker mode.
     pub(crate) iso_ledger: crate::isoledger::IsolationLedger,
@@ -366,6 +450,7 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
             rt.cfg.cgroup_parent.display()
         );
     }
+    rt.run_dir_fd = Some(run_dir_fd.try_clone()?);
     rt.recover(run_dir_fd.as_fd())?;
     rt.bind_api(&run_dir_fd)?;
     emit!(
@@ -383,6 +468,8 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
 fn probe_support(force_fallback: bool) -> io::Result<ExitInfoSupport> {
     let (kernel, release) = KernelVersion::running();
     let mut cmd = Command::new("/proc/self/exe");
+    // argv[0] picks the rt role in the multicall `rustkube` binary.
+    std::os::unix::process::CommandExt::arg0(&mut cmd, crate::RT_ARGV0);
     cmd.args(["--probe-exit", "42"])
         .env_clear()
         .stdin(Stdio::null())
@@ -487,7 +574,11 @@ impl Rt {
             next_serial: 1,
             waiters: Vec::new(),
             busy_leaves: BTreeMap::new(),
+            busy_leaf_alts: BTreeMap::new(),
             busy_pods: BTreeMap::new(),
+            stop_retry_pods: BTreeSet::new(),
+            run_dir_fd: None,
+            sandbox_dirs: BTreeMap::new(),
             last_busy_retry: Instant::now(),
             anchor_out: VecDeque::new(),
             anchor_want_out: false,
@@ -501,6 +592,7 @@ impl Rt {
                 .volume_root
                 .as_deref()
                 .and_then(|p| crate::launch::PinnedVolumeRoot::pin(p).ok()),
+            pending_mount_fds: BTreeMap::new(),
             cfg,
         };
         epoll::add(
@@ -569,10 +661,16 @@ impl Rt {
             let (msg, mut fds) = self.anchor_recv(ANCHOR_TIMEOUT)?;
             match msg.op {
                 Op::Entry => {
-                    let fds3 = fds
-                        .take3()
+                    // R3 P1-4: a 4th fd is the container's still-open stdin
+                    // writer the anchor parked for exactly this recovery.
+                    let parked = if fds.count() == 4 {
+                        fds.take4().map(|[p, o, e, i]| ([p, o, e], Some(i)))
+                    } else {
+                        fds.take3().map(|f| (f, None))
+                    };
+                    let (fds3, stdin) = parked
                         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "entry fds"))?;
-                    entries.push((msg, fds3));
+                    entries.push((msg, fds3, stdin));
                 }
                 Op::Reaped => reaped_notes.push(msg),
                 Op::End => break msg.aux2,
@@ -581,7 +679,7 @@ impl Rt {
         };
         let mut seen = BTreeSet::new();
         let (mut adopted, mut drained, mut killed, mut uncommitted) = (0u32, 0u32, 0u32, 0u32);
-        for (msg, fds3) in entries {
+        for (msg, fds3, parked_stdin) in entries {
             let rec = self
                 .journal
                 .state()
@@ -600,14 +698,20 @@ impl Rt {
                         rustix::process::pidfd_send_signal(&fds3[0], rustix::process::Signal::KILL);
                 }
             }
+            let anchor_stdin = parked_stdin.is_some();
             let i = self.adopt(
                 msg.id,
                 msg.pid,
                 fds3,
+                parked_stdin,
                 msg.status,
                 msg.flags & wire::flags::LOG_ERROR != 0,
                 true,
             )?;
+            if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
+                // The anchor still holds its dup: `stdinOnce` must close it.
+                l.anchor_stdin = anchor_stdin;
+            }
             match decision {
                 Reconcile::Adopt => {}
                 Reconcile::Drain => self.mark_exit_done(i),
@@ -643,17 +747,16 @@ impl Rt {
             .map(|(id, _)| *id)
             .collect();
         for id in &lost {
-            // Whatever is left of it is untracked: kill the leaf, park it for removal.
-            let leaf = self
+            // Whatever is left of it is untracked: kill the leaf (and any
+            // unresolved other candidate), park it for removal.
+            let pod = self
                 .journal
                 .state()
                 .containers
                 .get(id)
-                .and_then(|c| c.spec.pod_uid.as_ref())
-                .and_then(|p| self.existing_leaf_for(p, id));
-            if let Some(leaf) = leaf {
-                let _ = crate::cgroup::kill_all(&leaf);
-                let _ = self.remove_leaf(*id, leaf);
+                .and_then(|c| c.spec.pod_uid.clone());
+            if let Some(pod) = pod {
+                let _ = self.reclaim_existing_leaf(&pod, id);
             }
             let exit = pleg::classify_exit(
                 exitinfo::WaitStatus::Other(exitinfo::UNKNOWN_EXIT_CODE << 8),
@@ -663,8 +766,29 @@ impl Rt {
             );
             self.append(EventKind::ContainerExited { id: *id, exit })?;
         }
+        let slotless_leaves = self.reclaim_slotless_leaves(&seen);
         let orphan_sandboxes = self.sweep_orphan_sandboxes(run_dir_fd);
+        let unretained_sandboxes = self.retain_sandbox_dirs(run_dir_fd);
         let orphan_pod_cgroups = self.sweep_orphan_pod_cgroups();
+        // Astra R1 P1-3 / R2 P2-2: a `StopPodSandbox` that crashed after
+        // journaling `SandboxStopped` may have left its pod PID-namespace
+        // reaper alive and its namespace / procfs pins mounted: run the full
+        // stopped-sandbox teardown now (reaper + every pin), and keep each
+        // failure for the background retry instead of only logging it.
+        let stopped: Vec<PodUid> = self
+            .journal
+            .state()
+            .sandboxes
+            .iter()
+            .filter(|(_, s)| s.stopped)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for pod in stopped {
+            if let Err((_, why)) = self.finish_stop_sandbox(&pod) {
+                emit!("RK rt recovery_stopped_sandbox_teardown pod={pod} error=\"{why}\" retry=1");
+                self.stop_retry_pods.insert(pod);
+            }
+        }
         // Crash-window exits resolve now (bounded by the pending deadline).
         let pending: Vec<usize> = (0..self.slots.len()).collect();
         let mut crash_window_exits = 0u32;
@@ -681,7 +805,7 @@ impl Rt {
             self.resolve_blocking(i);
         }
         emit!(
-            "RK rt recovery_done gen={} entries={} adopted={adopted} uncommitted_rolled_back={uncommitted} drained={drained} killed_untracked={killed} lost={} crash_window_exits={crash_window_exits} reaped_during_replay={} orphan_sandboxes={orphan_sandboxes} orphan_pod_cgroups={orphan_pod_cgroups} anchor_capacity={capacity} head_seq={} took_us={}",
+            "RK rt recovery_done gen={} entries={} adopted={adopted} uncommitted_rolled_back={uncommitted} drained={drained} killed_untracked={killed} lost={} slotless_leaves_parked={slotless_leaves} crash_window_exits={crash_window_exits} reaped_during_replay={} orphan_sandboxes={orphan_sandboxes} unretained_sandboxes={unretained_sandboxes} orphan_pod_cgroups={orphan_pod_cgroups} anchor_capacity={capacity} head_seq={} took_us={}",
             self.cfg.generation,
             seen.len(),
             lost.len(),
@@ -690,6 +814,80 @@ impl Rt {
             t0.elapsed().as_micros()
         );
         Ok(())
+    }
+
+    /// Astra R4 P1-2: the in-memory [`Self::busy_leaves`] are lost on restart.
+    /// Every journaled container WITHOUT a live anchor entry (`seen`) that is
+    /// not `Running` (those are handled as lost) — e.g. one already recovered
+    /// as lost by an earlier restart whose leaf had not drained yet — gets its
+    /// existing leaf (or one that cannot be inspected) `cgroup.kill`ed and
+    /// removed, or parked again in `busy_leaves`, so `StopContainer`,
+    /// `RemoveContainer` and `pod_has_running` keep waiting for it. Returns how
+    /// many were parked.
+    pub(crate) fn reclaim_slotless_leaves(&mut self, seen: &BTreeSet<ContainerId>) -> u32 {
+        let slotless: Vec<(ContainerId, PodUid)> = self
+            .journal
+            .state()
+            .containers
+            .iter()
+            .filter(|(id, c)| c.state != crate::api::ContainerState::Running && !seen.contains(*id))
+            .filter_map(|(id, c)| c.spec.pod_uid.clone().map(|p| (*id, p)))
+            .collect();
+        let mut parked = 0u32;
+        for (id, pod) in slotless {
+            let r = self.reclaim_existing_leaf(&pod, &id);
+            if self.leaf_cleanup_parked(&id) {
+                parked += 1;
+            }
+            if r != "none" && r != "absent" {
+                emit!("RK rt recovery_slotless_leaf id={id} result={r}");
+            }
+        }
+        parked
+    }
+
+    /// Astra R5 P1-2: the candidate leaf of `(pod, id)` OTHER than `chosen`
+    /// (`ctr-<id>` vs the pre-R2 `<id>`) that is not provably absent: an
+    /// existing directory, or one whose inspection failed with other than
+    /// `ENOENT` (`EACCES`, I/O) — never collapsed into `chosen` alone.
+    pub(crate) fn other_leaf_candidate(
+        &self,
+        pod: &PodUid,
+        id: &ContainerId,
+        chosen: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let cur = crate::ids::container_leaf(&self.cfg.cgroup_parent, pod, id).ok();
+        let legacy = crate::ids::legacy_container_leaf(&self.cfg.cgroup_parent, pod, id);
+        [cur, legacy]
+            .into_iter()
+            .flatten()
+            .filter(|p| Some(p.as_path()) != chosen)
+            .find(|p| match std::fs::symlink_metadata(p) {
+                Ok(m) => m.file_type().is_dir(),
+                Err(e) => e.kind() != io::ErrorKind::NotFound,
+            })
+    }
+
+    /// Kills and removes (or parks) the existing leaf of a container WITHOUT a
+    /// live slot ([`Self::existing_leaf_for`]) and — Astra R5 P1-2 — any
+    /// unresolved other candidate ([`Self::other_leaf_candidate`], parked in
+    /// [`Self::busy_leaf_alts`]). Returns the primary leaf's result (`"none"`
+    /// without one).
+    pub(crate) fn reclaim_existing_leaf(&mut self, pod: &PodUid, id: &ContainerId) -> &'static str {
+        let leaf = self.existing_leaf_for(pod, id);
+        let alt = self.other_leaf_candidate(pod, id, leaf.as_deref());
+        let r = match leaf {
+            Some(leaf) => {
+                let _ = crate::cgroup::kill_all(&leaf);
+                self.remove_leaf(*id, leaf)
+            }
+            None => "none",
+        };
+        if let Some(alt) = alt {
+            let a = self.park_alt_leaf(*id, alt);
+            emit!("RK rt leaf_alt_candidate id={id} result={a}");
+        }
+        r
     }
 
     /// Removes `<run_dir>/sandboxes/<pod>` directories (unpinning their namespaces)
@@ -729,6 +927,12 @@ impl Rt {
                 Err(_) => continue,
             };
             let _ = rustix::fs::unlinkat(&sandboxes, pod.as_str(), AtFlags::REMOVEDIR);
+            // An orphaned shared-PID reaper keeps its leaf (and the pod
+            // cgroup) populated: kill it (verified) so the pod cgroup can go.
+            let reaper = self.teardown_pidns_init(&pod);
+            if reaper != Ok("absent") {
+                emit!("RK rt orphan_sandbox_reaper pod={pod} result={reaper:?}");
+            }
             if self.cfg.isolation == Isolation::Full {
                 if let Ok(cg) = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, &pod) {
                     self.remove_pod_cgroup(pod.clone(), cg);
@@ -781,6 +985,9 @@ impl Rt {
     /// Empty child cgroups (leftover leaves nothing tracks any more) are `rmdir`ed
     /// first; populated ones just keep the pod `Busy`.
     pub(crate) fn remove_pod_cgroup(&mut self, pod: PodUid, path: PathBuf) -> &'static str {
+        // Astra R1 P1-3: a shared-PID reaper still alive in its leaf is
+        // `cgroup.kill`ed first on every attempt (also every busy retry).
+        let _ = crate::cgroup::kill_all(&path.join(crate::ids::PIDNS_INIT_LEAF));
         if let Ok(rd) = std::fs::read_dir(&path) {
             for e in rd.flatten() {
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
@@ -816,16 +1023,47 @@ impl Rt {
         self.remove_pod_cgroup(pod, dir)
     }
 
+    /// Astra R2 P2-2: one pass over [`Self::stop_retry_pods`]. An entry
+    /// whose sandbox is gone or no longer stopped is dropped untouched; a
+    /// completed teardown drops it; a failure stays queued.
+    pub(crate) fn retry_stopped_sandboxes(&mut self) {
+        let pods: Vec<PodUid> = self.stop_retry_pods.iter().cloned().collect();
+        for pod in pods {
+            let stopped = self.journal.state().sandboxes.get(&pod).map(|s| s.stopped);
+            if stopped != Some(true) {
+                self.stop_retry_pods.remove(&pod);
+                continue;
+            }
+            if self.finish_stop_sandbox(&pod).is_ok() {
+                self.stop_retry_pods.remove(&pod);
+                emit!("RK rt stopped_sandbox_teardown_retry pod={pod} result=done");
+            }
+        }
+    }
+
+    /// `true` while anything waits for the [`BUSY_RETRY`] safety net.
+    fn retry_pending(&self) -> bool {
+        !self.busy_leaves.is_empty()
+            || !self.busy_leaf_alts.is_empty()
+            || !self.busy_pods.is_empty()
+            || !self.stop_retry_pods.is_empty()
+    }
+
     /// Safety net for a missed `populated 0` wakeup: retries every parked leaf and pod
-    /// cgroup at most once per [`BUSY_RETRY`].
+    /// cgroup (and every incomplete stopped-sandbox teardown) at most once per
+    /// [`BUSY_RETRY`].
     fn retry_busy(&mut self) {
-        if (self.busy_leaves.is_empty() && self.busy_pods.is_empty())
-            || self.last_busy_retry.elapsed() < BUSY_RETRY
-        {
+        if !self.retry_pending() || self.last_busy_retry.elapsed() < BUSY_RETRY {
             return;
         }
+        self.retry_stopped_sandboxes();
         self.last_busy_retry = Instant::now();
-        let leaves: Vec<ContainerId> = self.busy_leaves.keys().copied().collect();
+        let leaves: BTreeSet<ContainerId> = self
+            .busy_leaves
+            .keys()
+            .chain(self.busy_leaf_alts.keys())
+            .copied()
+            .collect();
         for id in leaves {
             self.retry_busy_leaf(&id);
         }
@@ -1000,10 +1238,11 @@ impl Rt {
 
     pub(crate) fn timeout(&self) -> Option<Duration> {
         let now = Instant::now();
-        let mut t: Option<Duration> = (!self.busy_leaves.is_empty() || !self.busy_pods.is_empty())
+        let mut t: Option<Duration> = self
+            .retry_pending()
             .then(|| BUSY_RETRY.saturating_sub(self.last_busy_retry.elapsed()));
         for l in self.slots.iter().flatten() {
-            let d = if l.exit_pending().is_some() {
+            let d = if l.exit_pending().is_some() || l.leaf_cleanup_pending {
                 Some(PENDING_TICK)
             } else {
                 let persist = l.needs_log_persist().then(|| {
@@ -1020,6 +1259,13 @@ impl Rt {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+        }
+        if let Some(d) = self
+            .conns
+            .next_exec_ack_deadline()
+            .map(|d| d.saturating_duration_since(now))
+        {
+            t = Some(t.map_or(d, |a| a.min(d)));
         }
         t
     }
@@ -1081,15 +1327,27 @@ impl Rt {
     /// `log_incomplete` journal retries (running or done, rate-limited), finalizing
     /// drained containers, answering waiters, streaming events.
     pub(crate) fn tick(&mut self) {
+        let expired = self.conns.expire_exec_acks(Instant::now());
+        if expired > 0 {
+            emit!("RK rt exec_ack_expired count={expired}");
+        }
         for i in 0..self.slots.len() {
+            if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
+                l.prune_dead_attach();
+            }
             self.stop_deadline(i);
             self.try_resolve(i);
+            self.retry_leaf_cleanup(i);
             self.retry_log_persist(i);
             self.maybe_finalize(i);
         }
         self.retry_busy();
         self.wake_waiters();
-        for i in self.conns.indices() {
+        // Runs after every epoll wakeup (each container log read): walk the slot
+        // range in place instead of collecting `Conns::indices` into a `Vec`.
+        // `after_flow` only ever closes a slot, so the range cannot grow under us
+        // and closed slots are skipped exactly as before.
+        for i in 0..self.conns.slot_count() {
             let flow = match self.conns.get_mut(i) {
                 Some(c) if c.next_seq.is_some() => c.pump_events(&self.journal, &mut self.scratch),
                 _ => continue,
@@ -1207,16 +1465,16 @@ impl Rt {
             };
             match transport::recv_frame(&c.fd, &mut self.buf) {
                 Ok(Some((n, fds))) => {
-                    drop(fds); // requests never carry fds
                     let frame = self.buf.get(..n).map(crate::api::decode_frame_version);
                     match frame {
                         Some(Ok((ver, Frame::Request { req_id, req }))) => {
                             if let Some(c) = self.conns.get_mut(i) {
                                 c.proto = ver;
                             }
-                            self.handle(i, req_id, req);
+                            self.handle(i, req_id, req, fds);
                         }
                         _ => {
+                            drop(fds);
                             emit!("RK rt api_protocol_error conn={i}");
                             return self.drop_conn(i);
                         }
@@ -1252,14 +1510,23 @@ impl Rt {
         for i in 0..self.slots.len() {
             self.flush_partials(i);
         }
+        // R3 P1-2: `execve` closes every `O_CLOEXEC` pidfd and connection
+        // without running `Drop`, so no `ExecGuard` could fire afterwards and
+        // no `ExecAck` could ever arrive: kill every exec still awaiting its
+        // ack (or whose reply is still queued) now, never orphan it. A client
+        // that already holds the reply sees its `ExecAck` fail on the closed
+        // connection and kills its own copy too (`Client::exec`).
+        let aborted_execs = self.conns.abort_exec_handoffs();
         emit!(
-            "RK rt reexec gen={} pid={}",
+            "RK rt reexec gen={} pid={} aborted_unacked_execs={aborted_execs}",
             self.cfg.generation,
             rustix::process::getpid().as_raw_nonzero()
         );
+        let mut cmd = Command::new("/proc/self/exe");
+        // argv[0] picks the rt role in the multicall `rustkube` binary.
+        std::os::unix::process::CommandExt::arg0(&mut cmd, crate::RT_ARGV0);
         let err = std::os::unix::process::CommandExt::exec(
-            Command::new("/proc/self/exe")
-                .args(&self.cfg.argv)
+            cmd.args(&self.cfg.argv)
                 .env("RK_RT_GENERATION", self.cfg.generation.to_string()),
         );
         Err(err)
@@ -1275,15 +1542,148 @@ impl Rt {
 
     /// Leaf of an existing (adopted / recovered / removed) container: `ctr-<id>`, or
     /// an existing pre-R2 `<id>` leaf ([`crate::ids::resolve_existing_leaf`]).
+    ///
+    /// Astra R3 P1-3: the CURRENT `--isolation` does not decide it — a container
+    /// launched under `full` keeps its leaf (and maybe workers) when rt restarts
+    /// under a weaker mode. Under `full` the path is returned as before; otherwise
+    /// only a leaf that actually exists on disk (a weaker mode never creates one),
+    /// so `StopContainer` / recovery still kill its workers and wait for it to
+    /// empty.
+    ///
+    /// Astra R4 P1-4: only a leaf that is provably absent (`ENOENT`) — or not a
+    /// directory — is `None` there; an `EACCES` / I/O error keeps the path, so
+    /// the cleanup obligation of an adopted `full`-isolation container is
+    /// tracked (fail closed) instead of silently dropped.
     pub(crate) fn existing_leaf_for(&self, pod: &PodUid, id: &ContainerId) -> Option<PathBuf> {
-        if self.cfg.isolation != Isolation::Full {
-            return None;
-        }
         let leaf = crate::ids::resolve_existing_leaf(&self.cfg.cgroup_parent, pod, id).ok()?;
+        if self.cfg.isolation != Isolation::Full {
+            match std::fs::symlink_metadata(&leaf) {
+                Ok(m) if m.file_type().is_dir() => {}
+                Ok(_) => return None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+                Err(e) => emit!(
+                    "RK rt leaf_unverifiable id={id} path={} error=\"{e}\" tracked=1",
+                    leaf.display()
+                ),
+            }
+        }
         if leaf.file_name().and_then(|n| n.to_str()) == Some(id.as_str()) {
             emit!("RK rt legacy_leaf id={id} path={}", leaf.display());
         }
         Some(leaf)
+    }
+
+    /// Astra R3 P1-5 / P2-1: releases every namespace / procfs pin of `pod`'s
+    /// sandbox strictly through the pinned run dir and, with `remove_dir`,
+    /// removes the then-empty directory (`unlinkat(.., AT_REMOVEDIR)`, best
+    /// effort). `Ok(0)` when there is no sandbox directory.
+    ///
+    /// Astra R4 P1-5: the directory is the very descriptor `CreateSandbox`
+    /// created and handed the launcher ([`Self::sandbox_dirs`]) whenever this
+    /// process created it; otherwise (after a restart) it is opened
+    /// `openat(run_dir_fd, "sandboxes/<pod>", O_DIRECTORY | O_NOFOLLOW)`. The
+    /// pins go through [`crate::launch::unpin_sandbox_at_checked`] on that
+    /// descriptor; the directory entry is only removed while it still IS
+    /// that directory (same `(st_dev, st_ino)`).
+    ///
+    /// # Errors
+    /// The run dir is not pinned, an open failure, or a pin that is still mounted
+    /// / present.
+    pub(crate) fn unpin_sandbox_pinned(
+        &mut self,
+        pod: &PodUid,
+        remove_dir: bool,
+    ) -> Result<usize, String> {
+        use rustix::fs::{AtFlags, Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let open_sandboxes = |run: Option<&OwnedFd>| -> Result<Option<OwnedFd>, String> {
+            let run = run.ok_or_else(|| "run dir is not pinned".to_owned())?;
+            match rustix::fs::openat(run, SANDBOXES_DIR, flags, Mode::empty()) {
+                Ok(fd) => Ok(Some(fd)),
+                Err(rustix::io::Errno::NOENT) => Ok(None),
+                Err(e) => Err(format!("open <run_dir>/{SANDBOXES_DIR}: {e}")),
+            }
+        };
+        // Astra R5 P2-2: the retained descriptor first — detaching its pins
+        // never depends on the `sandboxes/` parent being reachable.
+        let dir = match self.sandbox_dirs.get(pod) {
+            Some(fd) => fd
+                .try_clone()
+                .map_err(|e| format!("dup pinned sandbox dir of {pod}: {e}"))?,
+            None => {
+                let Some(sb) = open_sandboxes(self.run_dir_fd.as_ref())? else {
+                    return Ok(0);
+                };
+                match rustix::fs::openat(&sb, pod.as_str(), flags, Mode::empty()) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::NOENT) => return Ok(0),
+                    Err(e) => return Err(format!("open <run_dir>/{SANDBOXES_DIR}/{pod}: {e}")),
+                }
+            }
+        };
+        let n = crate::launch::unpin_sandbox_at_checked(dir.as_fd()).map_err(|(_, why)| why)?;
+        if remove_dir {
+            // Best effort, and only while the entry still IS that directory.
+            if let Ok(Some(sb)) = open_sandboxes(self.run_dir_fd.as_ref()) {
+                let same = match (
+                    rustix::fs::fstat(&dir),
+                    rustix::fs::statat(&sb, pod.as_str(), AtFlags::SYMLINK_NOFOLLOW),
+                ) {
+                    (Ok(a), Ok(b)) => (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino),
+                    _ => false,
+                };
+                if same {
+                    let _ = rustix::fs::unlinkat(&sb, pod.as_str(), AtFlags::REMOVEDIR);
+                }
+            }
+            self.sandbox_dirs.remove(pod);
+        }
+        Ok(n)
+    }
+
+    /// Astra R5 P1-3: a path to `pod`'s sandbox directory that resolves
+    /// through the RETAINED descriptor itself ([`Self::sandbox_dirs`]):
+    /// `/proc/<rt pid>/fd/<n>/.` — valid for rt and for the launcher / `init`
+    /// it spawns (root, host procfs) for as long as rt keeps the descriptor,
+    /// so neither the container launch (`--sandbox`) nor a readiness check
+    /// ever walks `cfg.run_dir` by pathname. `None` without a retained
+    /// directory (rt reopens every journaled sandbox beneath its pinned run
+    /// dir at recovery: [`Self::retain_sandbox_dirs`]).
+    pub(crate) fn retained_sandbox_path(&self, pod: &PodUid) -> Option<PathBuf> {
+        use std::os::fd::AsRawFd as _;
+        let fd = self.sandbox_dirs.get(pod)?;
+        Some(PathBuf::from(format!(
+            "/proc/{}/fd/{}/.",
+            std::process::id(),
+            fd.as_raw_fd()
+        )))
+    }
+
+    /// Astra R5 P1-3: after a restart, every journaled sandbox's directory is
+    /// opened beneath the pinned run dir (`openat(.., O_DIRECTORY |
+    /// O_NOFOLLOW)`) and retained in [`Self::sandbox_dirs`]. Returns how many
+    /// could not be opened (those report not-ready / refuse launches).
+    fn retain_sandbox_dirs(&mut self, run_dir_fd: BorrowedFd<'_>) -> u32 {
+        use rustix::fs::{Mode, OFlags};
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let pods: Vec<PodUid> = self.journal.state().sandboxes.keys().cloned().collect();
+        let sandboxes = rustix::fs::openat(run_dir_fd, SANDBOXES_DIR, flags, Mode::empty()).ok();
+        let mut missing = 0u32;
+        for pod in pods {
+            let fd = sandboxes
+                .as_ref()
+                .and_then(|sb| rustix::fs::openat(sb, pod.as_str(), flags, Mode::empty()).ok());
+            match fd {
+                Some(fd) => {
+                    self.sandbox_dirs.insert(pod, fd);
+                }
+                None => {
+                    missing += 1;
+                    emit!("RK rt sandbox_dir_unretained pod={pod}");
+                }
+            }
+        }
+        missing
     }
 
     /// Sandbox ns-pin directory.
@@ -1305,11 +1705,6 @@ impl Rt {
             epoll::EventData::new_u64(t),
             epoll::EventFlags::IN,
         )?)
-    }
-
-    /// Run-dir path helper used by sandboxes.
-    pub(crate) fn run_dir(&self) -> &Path {
-        &self.cfg.run_dir
     }
 }
 
@@ -1350,7 +1745,15 @@ pub(crate) mod testkit {
             None,
         )
         .unwrap();
-        let rt = Rt::assemble(cfg, ExitInfoSupport::Supported, journal, ours).unwrap();
+        let mut rt = Rt::assemble(cfg, ExitInfoSupport::Supported, journal, ours).unwrap();
+        rt.run_dir_fd = Some(
+            rustix::fs::open(
+                &dir,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap(),
+        );
         (rt, peer, dir)
     }
 }
@@ -1359,6 +1762,29 @@ pub(crate) mod testkit {
 mod tests {
     use super::*;
     use crate::api::ContainerState as S;
+
+    /// Astra R2 P2-2 (source guard): restart recovery runs the FULL
+    /// stopped-sandbox teardown (`finish_stop_sandbox`: reaper + pins) and
+    /// queues each failure for the background retry, which `retry_busy`
+    /// (every tick) drives.
+    #[test]
+    fn recovery_runs_full_stopped_sandbox_teardown_with_retry() {
+        let src = include_str!("rt.rs");
+        let src = src.split("#[cfg(test)]").next().unwrap_or_default();
+        let recovery = src
+            .split("R2 P2-2: a `StopPodSandbox` that crashed")
+            .nth(1)
+            .and_then(|s| s.split("Crash-window exits").next())
+            .unwrap_or_default();
+        assert!(recovery.contains("self.finish_stop_sandbox(&pod)"));
+        assert!(recovery.contains("self.stop_retry_pods.insert(pod)"));
+        assert!(!recovery.contains("teardown_pidns_init"));
+        let retry = src
+            .split("fn retry_busy(&mut self)")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(retry.contains("self.retry_stopped_sandboxes();"));
+    }
 
     #[test]
     fn tags_roundtrip() {
@@ -1421,6 +1847,68 @@ mod tests {
         assert_eq!(c.socket_path(), PathBuf::from("/run/rk/rt.sock"));
         assert!(RtConfig::parse(vec!["--anchor".into(), "a".into()], 1).is_err());
         assert!(RtConfig::parse(vec!["--bogus".into(), "x".into()], 1).is_err());
+        // Astra R3 P2-4: `--cgroup-parent` must be normalized + absolute.
+        for bad_parent in ["rel/cg", "/sys/fs/cgroup/../x", "/sys/fs/cgroup/./x", "/"] {
+            let a: Vec<OsString> = [
+                "--anchor",
+                "a",
+                "--run-dir",
+                "/run/rk",
+                "--cgroup-parent",
+                bad_parent,
+            ]
+            .iter()
+            .map(OsString::from)
+            .collect();
+            assert!(RtConfig::parse(a, 1).is_err(), "{bad_parent}");
+        }
+        // B3: legacy `--allow-host-path` is accepted as a deprecated no-op so
+        // a surviving pre-upgrade anchor can respawn the upgraded rt without
+        // crash-looping, while malformed/relative values are still rejected so
+        // argv cannot misalign.
+        for ok_path in ["/var/lib/kubelet", "/"] {
+            let cfg = RtConfig::parse(
+                [
+                    "--anchor",
+                    "a",
+                    "--run-dir",
+                    "/run/rk",
+                    "--volume-root",
+                    "/var/lib/kubelet/pods",
+                    "--allow-host-path",
+                    ok_path,
+                ]
+                .into_iter()
+                .map(OsString::from)
+                .collect(),
+                1,
+            )
+            .unwrap();
+            assert_eq!(
+                cfg.volume_root.as_deref(),
+                Some(Path::new("/var/lib/kubelet/pods"))
+            );
+        }
+        for bad_path in ["relative/path", "/a/../b", "--isolation"] {
+            assert!(
+                RtConfig::parse(
+                    [
+                        "--anchor",
+                        "a",
+                        "--run-dir",
+                        "/run/rk",
+                        "--allow-host-path",
+                        bad_path,
+                    ]
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect(),
+                    1,
+                )
+                .is_err(),
+                "malformed --allow-host-path {bad_path:?} must be rejected"
+            );
+        }
     }
 
     /// R3 P1-1: an EXISTING `--run-dir` that is not a private `0700`

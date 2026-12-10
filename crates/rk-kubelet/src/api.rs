@@ -7,12 +7,14 @@ use core::ops::{Deref, DerefMut};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rk_api_authentication::TokenRequest;
+use rk_api_certificates::{ClusterTrustBundle, PodCertificateRequest};
 use rk_api_coordination::Lease;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::schema::Message;
 use rk_api_meta::wellknown::{MicroTime, Time};
 use rk_api_meta::{ObjectMeta, TypeMeta};
 use rk_api_node::RuntimeClass;
+use rk_api_storage::{CSIDriver, VolumeAttachment};
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ResourceObject,
 };
@@ -69,6 +71,31 @@ kube_kind!(v1::Node, "", "v1", "nodes", "Node", false);
 kube_kind!(v1::Event, "", "v1", "events", "Event", true);
 kube_kind!(v1::ConfigMap, "", "v1", "configmaps", "ConfigMap", true);
 kube_kind!(v1::Secret, "", "v1", "secrets", "Secret", true);
+kube_kind!(v1::Service, "", "v1", "services", "Service", true);
+kube_kind!(
+    v1::ServiceAccount,
+    "",
+    "v1",
+    "serviceaccounts",
+    "ServiceAccount",
+    true
+);
+kube_kind!(
+    ClusterTrustBundle,
+    "certificates.k8s.io",
+    "v1",
+    "clustertrustbundles",
+    "ClusterTrustBundle",
+    false
+);
+kube_kind!(
+    PodCertificateRequest,
+    "certificates.k8s.io",
+    "v1",
+    "podcertificaterequests",
+    "PodCertificateRequest",
+    true
+);
 kube_kind!(
     v1::PersistentVolumeClaim,
     "",
@@ -102,6 +129,22 @@ kube_kind!(
     "RuntimeClass",
     false
 );
+kube_kind!(
+    CSIDriver,
+    "storage.k8s.io",
+    "v1",
+    "csidrivers",
+    "CSIDriver",
+    false
+);
+kube_kind!(
+    VolumeAttachment,
+    "storage.k8s.io",
+    "v1",
+    "volumeattachments",
+    "VolumeAttachment",
+    false
+);
 
 /// A generated API object usable with every typed [`rk_client_api::RkClient`] verb.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -119,14 +162,26 @@ pub type EventObj = Typed<v1::Event>;
 pub type ConfigMapObj = Typed<v1::ConfigMap>;
 /// `Typed<v1::Secret>`.
 pub type SecretObj = Typed<v1::Secret>;
+/// `Typed<v1::Service>` (service-link environment variables).
+pub type ServiceObj = Typed<v1::Service>;
+/// `Typed<v1::ServiceAccount>`.
+pub type ServiceAccountObj = Typed<v1::ServiceAccount>;
+/// `Typed<ClusterTrustBundle>`.
+pub type ClusterTrustBundleObj = Typed<ClusterTrustBundle>;
+/// `Typed<PodCertificateRequest>`.
+pub type PodCertificateRequestObj = Typed<PodCertificateRequest>;
 /// `Typed<v1::PersistentVolumeClaim>`.
 pub type PvcObj = Typed<v1::PersistentVolumeClaim>;
 /// `Typed<v1::PersistentVolume>`.
 pub type PvObj = Typed<v1::PersistentVolume>;
 /// `Typed<TokenRequest>`.
 pub type TokenRequestObj = Typed<TokenRequest>;
-/// `Typed<RuntimeClass>`.
+/// `Typed<RuntimeClass>` (`node.k8s.io/v1`).
 pub type RuntimeClassObj = Typed<RuntimeClass>;
+/// `Typed<CSIDriver>`.
+pub type CsiDriverObj = Typed<CSIDriver>;
+/// `Typed<VolumeAttachment>`.
+pub type VolumeAttachmentObj = Typed<VolumeAttachment>;
 
 impl<T> Deref for Typed<T> {
     type Target = T;

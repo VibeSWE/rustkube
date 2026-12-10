@@ -5,14 +5,15 @@
 use core::ops::ControlFlow;
 use std::sync::Arc;
 
-use crate::crc32c::{crc32c, crc32c_append};
+use crate::crc32c::{crc32c, crc32c_append, crc32c_append_soft};
 use crate::engine::{EngineOptions, WalEngine};
 use crate::error::WalErrorKind;
 use crate::frame::{
-    BLOCK, BatchBuf, Expect, FRAME_HEADER_LEN, FrameError, HeaderState, MAX_FRAME_BYTES, Records,
-    SCRATCH_KEEP, SegmentHeader, WalRecordKind, classify_segment_header, decode_frame,
-    encode_frame, encode_segment_header, frame_len_for, max_single_record_len, peek_frame_len,
-    split_frame_payload,
+    BLOCK, BatchBuf, Expect, FORMAT_VERSION_LARGE, FRAME_HEADER_LEN, FrameError, HeaderState,
+    LEGACY_MAX_FRAME_BYTES, MAX_FRAME_BYTES, Records, SCRATCH_KEEP, SegmentHeader, WalRecordKind,
+    classify_segment_header, decode_frame, encode_frame, encode_segment_header,
+    encode_segment_header_versioned, frame_len_for, frame_payload_cap, max_frame_len,
+    max_single_record_len, peek_frame_len, split_frame_payload,
 };
 use crate::io::{AlignedBuf, BlockStore, Geometry, MemStore};
 use crate::recovery::{ChainBreakPolicy, SlotState, StopReason};
@@ -99,10 +100,62 @@ fn crc32c_append_is_concatenation_at_every_split() {
     }
 }
 
+/// The hardware `crc32c` crate path is bit-identical to the slicing-by-8 reference on fixed
+/// vectors: every length 0..=1100, every start offset 0..16 (unaligned loads), and chained
+/// continuations from non-trivial seeds.
+#[test]
+fn crc32c_hardware_matches_software_on_fixed_vectors() {
+    let data: Vec<u8> = (0..1200u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
+    for seed in [0u32, 1, 0xE306_9283, u32::MAX] {
+        for off in 0..16 {
+            for len in 0..=1100 {
+                let s = &data[off..off + len];
+                assert_eq!(
+                    crc32c_append(seed, s),
+                    crc32c_append_soft(seed, s),
+                    "seed {seed:#x} off {off} len {len}"
+                );
+            }
+        }
+    }
+    assert_eq!(crc32c_append_soft(0, b"123456789"), 0xE306_9283);
+}
+
+/// Throughput probe (owner pins numbers from a release run): hardware vs software GiB/s over
+/// 64 MiB. Ignored by default (timing-only, asserts nothing beyond equality).
+#[test]
+#[ignore = "throughput probe: run with --release --ignored"]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn crc32c_throughput_probe() {
+    const CRC32C_HW_SPEEDUP_BUDGET: usize = usize::MAX; // owner pins after measuring
+    let data: Vec<u8> = (0..64u32 << 20).map(|i| (i ^ (i >> 7)) as u8).collect();
+    let time = |f: &dyn Fn(u32, &[u8]) -> u32| {
+        let t = std::time::Instant::now();
+        let mut c = 0;
+        for _ in 0..4 {
+            c = f(c, &data);
+        }
+        (c, t.elapsed())
+    };
+    let (soft, ts) = time(&crc32c_append_soft);
+    let (hw, th) = time(&crc32c_append);
+    assert_eq!(soft, hw);
+    let gib = |d: std::time::Duration| 0.25 / d.as_secs_f64();
+    let speedup = usize::try_from(ts.as_nanos() / th.as_nanos().max(1)).unwrap_or(usize::MAX);
+    assert!(
+        speedup <= CRC32C_HW_SPEEDUP_BUDGET,
+        "CRC32C soft {:.2} GiB/s -> hw {:.2} GiB/s (x{speedup})",
+        gib(ts),
+        gib(th)
+    );
+}
+
 fn hex(bytes: &[u8]) -> String {
     use core::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
+        let _ignored = write!(s, "{b:02x}");
         s
     })
 }
@@ -241,7 +294,10 @@ fn crc_valid_unknown_kind_or_bad_framing_is_bad_records() {
     let payload = [&((9u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
     let mut out = vec![0u8; BLOCK];
     encode_frame(&mut out, 1, 1, 1, 1, &payload).unwrap();
-    assert_eq!(decode_frame(&out, exp), Err(FrameError::BadRecords));
+    assert_eq!(
+        decode_frame(&out, exp),
+        Err(FrameError::UnknownRecordKind(9))
+    );
     // Record count disagrees with the payload.
     let ok = [&((1u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
     encode_frame(&mut out, 1, 1, 1, 2, &ok).unwrap();
@@ -273,6 +329,226 @@ fn zero_base_or_corrupt_headers_are_corrupt_not_unused() {
     ));
     block[9] ^= 1;
     assert_eq!(classify_segment_header(&block), HeaderState::Corrupt);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Format version contract (N <-> N+1 upgrade / rollback; `frame` module docs)
+// ---------------------------------------------------------------------------------------------
+
+/// [`reopen`] borrowing the store, so a refused open can be checked for untouched bytes.
+fn reopen_ref(
+    store: &mut MemStore,
+    policy: ChainBreakPolicy,
+) -> crate::Result<WalEngine<&mut MemStore>> {
+    reopen_at(store, policy, 0)
+}
+
+/// A WAL with `n` committed records over a 4-slot ring (slot 0 activated).
+fn written_ring(n: u64) -> MemStore {
+    let mut eng = reopen(mem(4 * BLOCK as u64, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, n, 100);
+    eng.into_store()
+}
+
+/// Rewrites byte `at` of `slot`'s segment header and re-seals its CRC, so the header is a
+/// well-formed header of another (major or minor) revision rather than bit rot.
+fn reseal_header_byte(store: &mut MemStore, slot: u32, at: usize, value: u8) {
+    let img = store.image_mut(slot).unwrap();
+    img[at] = value;
+    let crc = crc32c(&img[..48]);
+    img[48..52].copy_from_slice(&crc.to_le_bytes());
+}
+
+#[test]
+fn format_contract_version_is_recorded_in_every_segment_header() {
+    let mut eng = reopen(mem(2 * BLOCK as u64, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 3, 100);
+    let store = eng.into_store();
+    let used: Vec<_> = store.images().iter().filter(|i| i[..4] != [0; 4]).collect();
+    assert_eq!(
+        used.len(),
+        3,
+        "one frame per segment: three activated segments"
+    );
+    for (slot, img) in used.into_iter().enumerate() {
+        assert_eq!(&img[..4], b"RKWS", "slot {slot}");
+        assert_eq!(img[4], crate::FORMAT_VERSION, "slot {slot}");
+        assert_eq!(img[5], crate::FORMAT_MINOR, "slot {slot}");
+        assert_eq!(
+            img[BLOCK + 4],
+            crate::FORMAT_VERSION,
+            "frame of slot {slot}"
+        );
+    }
+    assert_eq!((crate::FORMAT_VERSION, crate::FORMAT_MINOR), (2, 0));
+}
+
+#[test]
+fn format_contract_other_major_refuses_under_every_policy_and_touches_nothing() {
+    for (found, newer) in [(4u8, true), (u8::MAX, true), (1, false), (0, false)] {
+        for policy in [ChainBreakPolicy::Refuse, ChainBreakPolicy::TruncateToPrefix] {
+            let mut store = written_ring(5);
+            reseal_header_byte(&mut store, 0, 4, found);
+            assert_eq!(
+                classify_segment_header(&store.images()[0][..BLOCK]),
+                HeaderState::Unsupported(found)
+            );
+            let before = store.images().to_vec();
+            let writes = store.writes();
+            let e = reopen_ref(&mut store, policy).expect_err("must refuse");
+            assert_eq!(
+                e.kind(),
+                WalErrorKind::UnsupportedFormat,
+                "v{found} {policy:?}"
+            );
+            assert_eq!(e.found_format_version(), Some(found));
+            let msg = e.to_string();
+            assert!(msg.contains("nothing modified"), "{msg}");
+            assert!(msg.contains(&format!("format v{found}")), "{msg}");
+            assert_eq!(msg.contains("newer RustKube"), newer, "{msg}");
+            assert_eq!(store.writes(), writes, "no write under {policy:?}");
+            assert_eq!(
+                store.images(),
+                &before[..],
+                "bytes untouched under {policy:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn format_contract_garbled_header_keeping_the_magic_stays_corrupt() {
+    // A torn / garbled block 0 can keep the magic and scramble the version byte (the DST
+    // crash model does exactly that): without a valid envelope CRC it is still `Corrupt`, so
+    // crash recovery (`TruncateToPrefix` scrubbing) is unchanged.
+    let mut store = written_ring(5);
+    let img = store.image_mut(0).unwrap();
+    img[4] = 34;
+    assert_eq!(classify_segment_header(&img[..BLOCK]), HeaderState::Corrupt);
+    img[6..8].copy_from_slice(&600u16.to_le_bytes());
+    let crc = crc32c(&img[..596]);
+    img[596..600].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(
+        classify_segment_header(&img[..BLOCK]),
+        HeaderState::Corrupt,
+        "an envelope longer than one sector is not trusted"
+    );
+    // A future header with its own (longer) envelope is recognised.
+    img[6..8].copy_from_slice(&64u16.to_le_bytes());
+    let crc = crc32c(&img[..60]);
+    img[60..64].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(
+        classify_segment_header(&img[..BLOCK]),
+        HeaderState::Unsupported(34)
+    );
+}
+
+#[test]
+fn format_contract_unsupported_middle_segment_is_never_scrubbed() {
+    // Three segments; the middle one comes from a newer binary. Under
+    // `TruncateToPrefix` a merely corrupt header would be scrubbed; a newer-format one must
+    // refuse instead (a rollback never destroys the newer binary's acknowledged records).
+    let mut eng = reopen(mem(2 * BLOCK as u64, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 3, 100);
+    let mut store = eng.into_store();
+    let pristine = store.clone();
+    reseal_header_byte(&mut store, 1, 4, crate::FORMAT_VERSION_LARGE + 1);
+    let before = store.images().to_vec();
+    let e = reopen_ref(&mut store, ChainBreakPolicy::TruncateToPrefix).expect_err("must refuse");
+    assert_eq!(e.kind(), WalErrorKind::UnsupportedFormat);
+    assert_eq!(store.images(), &before[..]);
+    // Whereas genuine rot in that header is still scrubbed under the HA policy.
+    let mut rotted = pristine;
+    rotted.image_mut(1).unwrap()[9] ^= 1;
+    assert_eq!(
+        classify_segment_header(&rotted.images()[1][..BLOCK]),
+        HeaderState::Corrupt
+    );
+    let eng = reopen_ref(&mut rotted, ChainBreakPolicy::TruncateToPrefix).unwrap();
+    assert_eq!(
+        eng.recovery().records,
+        1,
+        "valid prefix kept, rest scrubbed"
+    );
+}
+
+#[test]
+fn format_contract_any_minor_revision_is_accepted_both_ways() {
+    for minor in [1u8, 7, u8::MAX] {
+        let mut store = written_ring(5);
+        reseal_header_byte(&mut store, 0, 5, minor);
+        let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
+        assert_eq!(eng.recovery().records, 5, "minor {minor}");
+        assert_eq!(collect(&mut eng, 1).len(), 5);
+        // New writes still go out under this build's own minor.
+        commit_n(&mut eng, 6, 2, 10);
+        let store = eng.into_store();
+        let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
+        assert_eq!(collect(&mut eng, 1).len(), 7);
+    }
+}
+
+#[test]
+fn format_contract_crc_valid_unknown_record_kind_refuses_instead_of_truncating() {
+    for policy in [ChainBreakPolicy::Refuse, ChainBreakPolicy::TruncateToPrefix] {
+        let mut store = written_ring(3);
+        // Replace frame 2 (block 2 of slot 0) by a CRC-valid frame with record kind 9.
+        let payload = [&((9u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
+        let mut frame = vec![0u8; BLOCK];
+        encode_frame(&mut frame, 1, 2, 2, 1, &payload).unwrap();
+        store.image_mut(0).unwrap()[2 * BLOCK..3 * BLOCK].copy_from_slice(&frame);
+        let before = store.images().to_vec();
+        let e = reopen_ref(&mut store, policy).expect_err("must refuse");
+        assert_eq!(e.kind(), WalErrorKind::UnsupportedFormat, "{policy:?}");
+        assert_eq!(e.found_format_version(), None);
+        assert_eq!(store.images(), &before[..]);
+    }
+}
+
+#[test]
+fn format_contract_orphan_after_gap_with_unknown_record_kind_refuses_without_writes() {
+    // 3 segments (one frame per segment): slot 0 = epoch 1, slot 1 = epoch 2, slot 2 = epoch 3.
+    // Corrupt slot 1's header so slot 2 becomes an orphan segment after a chain gap, and place
+    // a CRC-valid frame matching slot 2's own epoch/base with an unknown record kind (9) at
+    // block 1 of slot 2. Under both policies open must refuse with UnsupportedFormat and write
+    // zero bytes (never scrub slot 1 or slot 2).
+    let mut eng = reopen(mem(2 * BLOCK as u64, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 3, 100);
+    let pristine = eng.into_store();
+
+    for policy in [ChainBreakPolicy::Refuse, ChainBreakPolicy::TruncateToPrefix] {
+        let mut store = pristine.clone();
+        // Corrupt slot 1's header (bit rot -> chain break before slot 2).
+        store.image_mut(1).unwrap()[9] ^= 1;
+        // Replace slot 2's first frame (epoch=3, seq=3, first_index=3) with unknown kind 9.
+        let payload = [&((9u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
+        let mut frame = vec![0u8; BLOCK];
+        encode_frame(&mut frame, 3, 3, 3, 1, &payload).unwrap();
+        store.image_mut(2).unwrap()[BLOCK..2 * BLOCK].copy_from_slice(&frame);
+
+        let before = store.images().to_vec();
+        let before_writes = store.writes();
+        let e = reopen_ref(&mut store, policy).expect_err("must refuse");
+        assert_eq!(e.kind(), WalErrorKind::UnsupportedFormat, "{policy:?}");
+        assert_eq!(e.found_format_version(), None);
+        assert_eq!(
+            store.writes(),
+            before_writes,
+            "zero writes under {policy:?}"
+        );
+        assert_eq!(
+            store.images(),
+            &before[..],
+            "bytes untouched under {policy:?}"
+        );
+    }
+
+    // Positive control: with normal known records in the orphan segment, TruncateToPrefix
+    // still scrubs the damaged slot and orphan cleanly.
+    let mut rotted = pristine;
+    rotted.image_mut(1).unwrap()[9] ^= 1;
+    let eng = reopen_ref(&mut rotted, ChainBreakPolicy::TruncateToPrefix).unwrap();
+    assert_eq!(eng.recovery().records, 1);
 }
 
 #[test]
@@ -314,7 +590,13 @@ fn batch_and_aligned_buffers_shrink_when_idle() {
 #[test]
 fn record_limits_follow_segment_geometry() {
     assert_eq!(max_single_record_len(8192), 4096 - 52);
-    assert_eq!(max_single_record_len(64 << 20), (1 << 20) - 52);
+    assert_eq!(max_single_record_len(64 << 20), (4 << 20) - 52);
+    // Group commit still packs into 1 MiB frames (pre-v3 readers' cap); only one oversized
+    // record gets a longer frame.
+    assert_eq!(frame_payload_cap(64 << 20), (1 << 20) - 48);
+    assert_eq!(max_frame_len(64 << 20), 4 << 20);
+    assert_eq!(max_single_record_len((2 << 20) + 4096), (2 << 20) - 52);
+    assert_eq!(frame_payload_cap((2 << 20) + 4096), (1 << 20) - 48);
     assert!(geo(4096, 2).validate().is_err());
     assert!(geo(8192, 1).validate().is_err());
     assert!(geo(8193, 2).validate().is_err());
@@ -816,7 +1098,7 @@ fn two_phase_scrub_never_resurrects_an_orphan() {
     for budget in 0..=total as u32 {
         let mut cut = cut_after(base.clone(), budget);
         let opened = reopen_at(&mut cut, ChainBreakPolicy::TruncateToPrefix, 0).is_ok();
-        assert_eq!(opened, budget as u64 == total, "budget {budget}");
+        assert_eq!(opened, u64::from(budget) == total, "budget {budget}");
         let mut store = cut.inner;
         // A single voter (Refuse) after the cut either refuses or opens — never with record 2.
         match reopen_at(&mut store, ChainBreakPolicy::Refuse, 0) {
@@ -1489,4 +1771,260 @@ fn batch_mark_and_truncate_roll_back_exactly() {
     assert_eq!((recs.len(), recs[0].data), (1, &b"keep"[..]));
     b.truncate((5, 1 << 20)); // a mark from the future is ignored
     assert_eq!(b.records(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Large records (1.5 MiB Kubernetes objects + Raft envelope): v3 large-frame segments
+// ---------------------------------------------------------------------------------------------
+
+/// The etcd / Kubernetes request limit a stored object may reach.
+const K8S_MAX_OBJECT: usize = 1_572_864;
+
+/// `(header version byte, [frame_len])` of every activated slot, in slot order.
+fn segment_versions_and_frames(store: &MemStore) -> Vec<(u8, Vec<usize>)> {
+    let mut out = Vec::new();
+    for img in store.images() {
+        if img[..4] == [0; 4] {
+            continue;
+        }
+        let mut frames = Vec::new();
+        let mut off = BLOCK;
+        while off + BLOCK <= img.len() {
+            let Some(flen) = peek_frame_len(&img[off..off + FRAME_HEADER_LEN]) else {
+                break;
+            };
+            frames.push(flen);
+            off += flen;
+        }
+        out.push((img[4], frames));
+    }
+    out
+}
+
+/// No v2 segment ever holds a frame a pre-v3 reader would refuse as `BadLength` (and cut the
+/// log there): every frame over 1 MiB sits in a v3 segment.
+fn assert_pre_v3_readers_never_meet_a_large_frame(store: &MemStore) {
+    for (version, frames) in segment_versions_and_frames(store) {
+        assert!(
+            version == crate::FORMAT_VERSION || version == FORMAT_VERSION_LARGE,
+            "v{version}"
+        );
+        if version == crate::FORMAT_VERSION {
+            assert!(
+                frames.iter().all(|&f| f <= LEGACY_MAX_FRAME_BYTES),
+                "v2 segment with a large frame: {frames:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn large_record_seals_a_v2_segment_and_replays_after_reopen() {
+    let seg = 8 << 20;
+    let big = rec(2, K8S_MAX_OBJECT + (64 << 10)); // 1.5 MiB object + 64 KiB envelope
+    let mut eng = reopen(mem(seg, 4), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 1, 100);
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &big));
+    let info = eng.commit(&b).unwrap();
+    assert_eq!((info.first_index, info.activations), (2, 1));
+    assert_eq!(info.frames, 1);
+    // The v3 segment keeps taking small frames until it rotates.
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &rec(3, 100)));
+    assert_eq!(eng.commit(&b).unwrap().activations, 0);
+    assert!(eng.scratch_len() > SCRATCH_KEEP);
+    eng.release_scratch();
+    assert_eq!(eng.scratch_len(), SCRATCH_KEEP);
+    let store = eng.into_store();
+    let segs = segment_versions_and_frames(&store);
+    assert_eq!(segs.len(), 2);
+    assert_eq!(segs[0], (crate::FORMAT_VERSION, vec![BLOCK]));
+    assert_eq!(segs[1].0, FORMAT_VERSION_LARGE);
+    assert_eq!(segs[1].1.len(), 2);
+    assert!(segs[1].1[0] > LEGACY_MAX_FRAME_BYTES);
+    assert_pre_v3_readers_never_meet_a_large_frame(&store);
+    for img in store.images().iter().filter(|i| i[..4] != [0; 4]) {
+        let state = classify_segment_header(&img[..BLOCK]);
+        assert!(matches!(state, HeaderState::Valid(_)), "{state:?}");
+    }
+
+    // Restart: recovery reads the v3 segment (growing its 1 MiB window once), replay is
+    // byte-exact, and the open releases the grown window again.
+    let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
+    assert_eq!(eng.recovery().records, 3);
+    assert_eq!(eng.scratch_len(), SCRATCH_KEEP);
+    let all = collect(&mut eng, 1);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].2, rec(1, 100));
+    assert_eq!(all[1].2, big);
+    assert_eq!(all[2].2, rec(3, 100));
+    eng.release_scratch();
+    // Seal-on-open: the next small commit activates a v2 segment again.
+    commit_n(&mut eng, 4, 1, 100);
+    let store = eng.into_store();
+    let segs = segment_versions_and_frames(&store);
+    assert_eq!(segs.len(), 3);
+    assert_eq!(segs[2], (crate::FORMAT_VERSION, vec![BLOCK]));
+    assert_pre_v3_readers_never_meet_a_large_frame(&store);
+}
+
+#[test]
+fn mixed_batch_puts_only_the_oversized_record_behind_a_v3_header() {
+    let seg = 8 << 20;
+    let big = rec(9, (3 << 20) / 2);
+    let mut eng = reopen(mem(seg, 4), ChainBreakPolicy::Refuse).unwrap();
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &rec(1, 10)));
+    assert!(b.push(WalRecordKind::Entry, &big));
+    assert!(b.push(WalRecordKind::HardState, &rec(3, 10)));
+    let info = eng.commit(&b).unwrap();
+    // [small] in a v2 segment, then the big record seals it: [big, small] in a v3 segment.
+    assert_eq!(
+        (
+            info.first_index,
+            info.last_index,
+            info.frames,
+            info.activations
+        ),
+        (1, 3, 3, 2)
+    );
+    let store = eng.into_store();
+    assert_pre_v3_readers_never_meet_a_large_frame(&store);
+    let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
+    let all = collect(&mut eng, 1);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[1].1, WalRecordKind::Entry);
+    assert_eq!(all[1].2, big);
+    assert_eq!(all[2].1, WalRecordKind::HardState);
+}
+
+#[test]
+fn record_at_the_4_mib_frame_cap_round_trips_and_one_byte_more_is_too_large() {
+    let seg = 8 << 20;
+    let max = max_single_record_len(seg) as usize;
+    assert_eq!(max, MAX_FRAME_BYTES - FRAME_HEADER_LEN - 4);
+    assert!(
+        max > K8S_MAX_OBJECT + (512 << 10),
+        "1.5 MiB object + 512 KiB envelope fits"
+    );
+    let mut eng = reopen(mem(seg, 4), ChainBreakPolicy::Refuse).unwrap();
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &vec![0u8; max + 1]));
+    assert_eq!(
+        eng.commit(&b).unwrap_err().kind(),
+        WalErrorKind::RecordTooLarge
+    );
+    assert!(!eng.is_poisoned());
+    assert_eq!(eng.next_index(), 1, "no index consumed");
+    let biggest = rec(1, max);
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, &biggest));
+    let info = eng.commit(&b).unwrap();
+    assert_eq!((info.first_index, info.frames), (1, 1));
+    let mut eng = reopen(eng.into_store(), ChainBreakPolicy::Refuse).unwrap();
+    let got = collect(&mut eng, 1);
+    assert_eq!(got, vec![(1, WalRecordKind::Entry, biggest)]);
+
+    // The group-commit layer refuses it up front (non-sticky, nothing queued) and maps it to
+    // the store contract's `413`, never a retryable `503`.
+    let wal = Wal::open(mem(seg, 4), EngineOptions::default()).unwrap();
+    let e = wal
+        .append(WalRecordKind::Entry, &vec![0u8; max + 1])
+        .unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::RecordTooLarge);
+    assert_eq!(e.to_store_error(), rk_store_api::StoreError::EntityTooLarge);
+    assert_eq!(e.to_store_error().http_status(), 413);
+    assert_eq!(wal.append(WalRecordKind::Entry, b"next").unwrap(), 1);
+}
+
+#[test]
+fn large_records_rotate_and_recycle_without_an_activation_loop() {
+    // 4 MiB + 4 KiB segments: two 1.6 MiB frames per segment, so every third record
+    // rotates; the ring recycles behind the compaction floor and never spins.
+    let seg = (4 << 20) + 4096;
+    let big = (8 << 20) / 5;
+    let mut eng = reopen(mem(seg, 3), ChainBreakPolicy::Refuse).unwrap();
+    for i in 1..=12u64 {
+        let mut b = BatchBuf::new();
+        assert!(b.push(WalRecordKind::Entry, &rec(i, big)));
+        let info = eng.commit(&b).unwrap();
+        assert_eq!(info.first_index, 2 * i - 1);
+        assert!(info.activations <= 1);
+        // A small record between the large ones lands in the same v3 segment.
+        let mut b = BatchBuf::new();
+        assert!(b.push(WalRecordKind::HardState, &rec(i, 32)));
+        assert_eq!(eng.commit(&b).unwrap().activations, 0);
+        for s in eng.segments() {
+            assert!(s.end_offset <= seg);
+        }
+        eng.advance_compacted_index(eng.durable_index().saturating_sub(4))
+            .unwrap();
+    }
+    let st = eng.stats();
+    assert_eq!(st.records, 24);
+    assert!(st.activations <= 12, "{st:?}");
+    assert!(st.recycled > 0, "{st:?}");
+    let floor = eng.compacted_index();
+    let store = eng.into_store();
+    assert_pre_v3_readers_never_meet_a_large_frame(&store);
+    let mut eng = reopen_at(store, ChainBreakPolicy::Refuse, floor).unwrap();
+    let first = eng.first_index();
+    let all = collect(&mut eng, first);
+    assert_eq!(all.last().map(|r| r.0), Some(24));
+    for (index, kind, data) in all {
+        let i = index.div_ceil(2);
+        if kind == WalRecordKind::Entry {
+            assert_eq!(data, rec(i, big), "record {index}");
+        } else {
+            assert_eq!(data, rec(i, 32), "record {index}");
+        }
+    }
+}
+
+#[test]
+fn wal_releases_large_record_scratch_after_idle_rounds() {
+    let wal = Wal::open(mem(8 << 20, 4), EngineOptions::default()).unwrap();
+    let big = rec(1, K8S_MAX_OBJECT + 4096);
+    let scratch = || wal.with_engine(WalEngine::scratch_len);
+    wal.append(WalRecordKind::Entry, &big).unwrap();
+    assert!(scratch() > K8S_MAX_OBJECT);
+    for _ in 0..SCRATCH_IDLE_ROUNDS {
+        wal.append(WalRecordKind::Entry, b"small").unwrap();
+    }
+    assert_eq!(scratch(), SCRATCH_KEEP, "idle PSS does not stay inflated");
+    let mut eng = wal.into_engine();
+    let got = collect(&mut eng, 1);
+    assert_eq!(got[0].2, big);
+    assert!(
+        eng.scratch_len() > K8S_MAX_OBJECT,
+        "replay grew the read window once"
+    );
+    eng.release_scratch();
+    assert_eq!(eng.scratch_len(), SCRATCH_KEEP);
+}
+
+#[test]
+fn v3_header_round_trips_and_v4_is_still_unsupported() {
+    let h = SegmentHeader {
+        epoch: 7,
+        slot: 1,
+        base_seq: 3,
+        base_index: 5,
+        segment_len: 8 << 20,
+    };
+    let mut block = vec![0u8; BLOCK];
+    encode_segment_header_versioned(&mut block, &h, true);
+    assert_eq!(block[4], FORMAT_VERSION_LARGE);
+    assert_eq!(classify_segment_header(&block), HeaderState::Valid(h));
+    encode_segment_header(&mut block, &h);
+    assert_eq!(block[4], crate::FORMAT_VERSION);
+    assert_eq!(classify_segment_header(&block), HeaderState::Valid(h));
+    block[4] = FORMAT_VERSION_LARGE + 1;
+    let crc = crc32c(&block[..48]);
+    block[48..52].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(
+        classify_segment_header(&block),
+        HeaderState::Unsupported(FORMAT_VERSION_LARGE + 1)
+    );
 }

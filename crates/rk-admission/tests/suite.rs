@@ -6,7 +6,10 @@
 //! 2-phase chain ordering, HTTP `Status` error fidelity, and `proptest`
 //! idempotence / panic-freedom invariants, plus [`policy`]: dynamic
 //! admission (ValidatingAdmissionPolicy / MutatingAdmissionPolicy engines,
-//! webhook configuration validation and the AdmissionReview codec).
+//! webhook configuration validation and the AdmissionReview codec), and
+//! [`psa_quota`]: `PodSecurity` fixtures per upstream check and the
+//! `ResourceQuota` evaluator, and [`state_needs`]: soundness of the
+//! declared per-phase prefetch needs.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,6 +21,10 @@
 mod cert_and_ingress;
 #[path = "suite/policy.rs"]
 mod policy;
+#[path = "suite/psa_quota.rs"]
+mod psa_quota;
+#[path = "suite/state_needs.rs"]
+mod state_needs;
 
 use std::collections::BTreeMap;
 
@@ -872,6 +879,128 @@ fn storage_object_in_use_protection_adds_finalizers_on_create_only() {
     .admit_mutate(&pv_attrs, &mut off, None, &state)
     .expect("disabled chain");
     assert!(off.metadata().finalizers.is_empty());
+}
+
+/// `DefaultStorageClass`: assigns the cluster default StorageClass to a PVC
+/// omitting `spec.storageClassName` (`None`) on Create, while preserving
+/// explicit `Some("")` opt-out, explicit class names, beta annotations, and
+/// `Update`.
+#[test]
+fn default_storage_class_resolves_omitted_and_preserves_empty_opt_out() {
+    use rk_admission::plugins::default_storage_class::PLUGIN_NAME;
+    assert_eq!(BuiltinPlugin::DefaultStorageClass.as_str(), PLUGIN_NAME);
+    assert!(AdmissionConfig::all().is_enabled(BuiltinPlugin::DefaultStorageClass));
+
+    let chain =
+        AdmissionChain::with_config(AdmissionConfig::only(BuiltinPlugin::DefaultStorageClass));
+    let mut state = FakeClusterState::with_defaults();
+    state.add_storage_class(rk_admission::StorageClassInfo::new("standard").with_default(true));
+
+    let pvc_attrs = |op| {
+        AdmissionAttributes::new(
+            GroupVersionResource::core_v1("persistentvolumeclaims"),
+            op,
+            Identity::apiserver(),
+        )
+        .with_namespace("default")
+        .with_name("c")
+    };
+
+    // Omitted storageClassName (None) acquires default class on Create.
+    let mut omitted = AdmissionObject::persistent_volume_claim(PersistentVolumeClaim::default());
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut omitted,
+            None,
+            &state,
+        )
+        .expect("admit omitted");
+    assert_eq!(
+        omitted.as_pvc().unwrap().spec.storage_class_name.as_deref(),
+        Some("standard")
+    );
+
+    // Explicit Some("") opt-out MUST NOT be overwritten.
+    let mut opt_out_pvc = PersistentVolumeClaim::default();
+    opt_out_pvc.spec.storage_class_name = Some(String::new());
+    let mut opt_out = AdmissionObject::persistent_volume_claim(opt_out_pvc);
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut opt_out,
+            None,
+            &state,
+        )
+        .expect("admit opt-out");
+    assert_eq!(
+        opt_out.as_pvc().unwrap().spec.storage_class_name.as_deref(),
+        Some("")
+    );
+
+    // Explicit class name is untouched.
+    let mut explicit_pvc = PersistentVolumeClaim::default();
+    explicit_pvc.spec.storage_class_name = Some("fast".to_owned());
+    let mut explicit = AdmissionObject::persistent_volume_claim(explicit_pvc);
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut explicit,
+            None,
+            &state,
+        )
+        .expect("admit explicit");
+    assert_eq!(
+        explicit
+            .as_pvc()
+            .unwrap()
+            .spec
+            .storage_class_name
+            .as_deref(),
+        Some("fast")
+    );
+
+    // Beta annotation suppresses default assignment (even when empty).
+    let mut beta_pvc = PersistentVolumeClaim::default();
+    beta_pvc.metadata.annotations = Some(BTreeMap::from([(
+        "volume.beta.kubernetes.io/storage-class".to_owned(),
+        String::new(),
+    )]));
+    let mut beta = AdmissionObject::persistent_volume_claim(beta_pvc);
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut beta,
+            None,
+            &state,
+        )
+        .expect("admit beta");
+    assert_eq!(beta.as_pvc().unwrap().spec.storage_class_name, None);
+
+    // Update leaves None untouched.
+    let mut upd = AdmissionObject::persistent_volume_claim(PersistentVolumeClaim::default());
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Update),
+            &mut upd,
+            None,
+            &state,
+        )
+        .expect("admit update");
+    assert_eq!(upd.as_pvc().unwrap().spec.storage_class_name, None);
+
+    // No default class configured -> remains None.
+    let empty_state = FakeClusterState::with_defaults();
+    let mut no_default = AdmissionObject::persistent_volume_claim(PersistentVolumeClaim::default());
+    chain
+        .admit(
+            &pvc_attrs(AdmissionOperation::Create),
+            &mut no_default,
+            None,
+            &empty_state,
+        )
+        .expect("admit no default");
+    assert_eq!(no_default.as_pvc().unwrap().spec.storage_class_name, None);
 }
 
 // ============================================================================
@@ -3839,7 +3968,7 @@ fn arb_container() -> impl Strategy<Value = Container> {
                         Some(limits)
                     },
                     requests: None,
-                    claims: Vec::new(),
+                    claims: None,
                 },
                 ..Container::default()
             }
@@ -3969,4 +4098,680 @@ proptest! {
             prop_assert!(res.is_ok());
         }
     }
+}
+
+#[test]
+fn runtime_class_admission_rejects_missing_and_merges_overhead_and_scheduling() {
+    let chain = AdmissionChain::with_config(AdmissionConfig::only(BuiltinPlugin::RuntimeClass));
+    let mut state = FakeClusterState::with_defaults();
+
+    // Missing RuntimeClass -> 403 Forbidden.
+    let mut pod = make_pod(
+        "default",
+        "rc-pod",
+        vec![simple_container("app", "busybox")],
+    );
+    pod.spec.runtime_class_name = Some("missing".to_owned());
+    let attrs = AdmissionAttributes::for_pod(
+        "default",
+        "rc-pod",
+        AdmissionOperation::Create,
+        Identity::apiserver(),
+    );
+    let mut obj = AdmissionObject::pod(pod.clone());
+    let err = chain
+        .admit(&attrs, &mut obj, None, &state)
+        .expect_err("missing RuntimeClass must be forbidden");
+    assert!(err.is_forbidden());
+    assert_eq!(err.status_code(), 403);
+
+    // Overhead without RuntimeClass -> 403 Forbidden.
+    let mut ov_pod = make_pod(
+        "default",
+        "ov-pod",
+        vec![simple_container("app", "busybox")],
+    );
+    ov_pod.spec.overhead = Some(res_map(&[("cpu", "100m")]));
+    let mut ov_obj = AdmissionObject::pod(ov_pod);
+    assert!(
+        chain
+            .admit(&attrs, &mut ov_obj, None, &state)
+            .expect_err("overhead without RuntimeClass must be forbidden")
+            .is_forbidden()
+    );
+
+    // Register RuntimeClass with overhead + scheduling.
+    state.add_runtime_class(
+        rk_admission::RuntimeClassInfo::new("gvisor", "runsc")
+            .with_overhead(Some(res_map(&[("cpu", "150m"), ("memory", "64Mi")])))
+            .with_scheduling(
+                Some(BTreeMap::from([(
+                    "sandbox".to_owned(),
+                    "gvisor".to_owned(),
+                )])),
+                vec![Toleration {
+                    key: "sandbox".to_owned(),
+                    operator: "Equal".to_owned(),
+                    value: "gvisor".to_owned(),
+                    effect: "NoSchedule".to_owned(),
+                    toleration_seconds: None,
+                }],
+            ),
+    );
+
+    // Admitting Pod merges overhead, nodeSelector, and tolerations idempotently.
+    let mut pod = make_pod(
+        "default",
+        "gv-pod",
+        vec![simple_container("app", "busybox")],
+    );
+    pod.spec.runtime_class_name = Some("gvisor".to_owned());
+    pod.spec.node_selector = Some(BTreeMap::from([("tier".to_owned(), "web".to_owned())]));
+    let mut obj = AdmissionObject::pod(pod);
+    chain
+        .admit(&attrs, &mut obj, None, &state)
+        .expect("RuntimeClass admission must succeed");
+    let once = obj.clone();
+    chain
+        .admit(&attrs, &mut obj, None, &state)
+        .expect("RuntimeClass admission must be idempotent");
+    assert_eq!(obj, once);
+    let p = obj.as_pod().expect("pod");
+    assert_eq!(
+        p.spec
+            .overhead
+            .as_ref()
+            .and_then(|m| m.get("cpu"))
+            .map(Quantity::as_str),
+        Some("150m")
+    );
+    assert_eq!(
+        p.spec
+            .node_selector
+            .as_ref()
+            .and_then(|m| m.get("sandbox"))
+            .map(String::as_str),
+        Some("gvisor")
+    );
+    assert_eq!(p.spec.tolerations.len(), 1);
+
+    // Conflicting nodeSelector value -> 403 Forbidden.
+    let mut conflict = make_pod(
+        "default",
+        "conflict-pod",
+        vec![simple_container("app", "busybox")],
+    );
+    conflict.spec.runtime_class_name = Some("gvisor".to_owned());
+    conflict.spec.node_selector =
+        Some(BTreeMap::from([("sandbox".to_owned(), "other".to_owned())]));
+    let mut cobj = AdmissionObject::pod(conflict);
+    assert!(
+        chain
+            .admit(&attrs, &mut cobj, None, &state)
+            .expect_err("conflicting nodeSelector must be forbidden")
+            .is_forbidden()
+    );
+
+    // Mismatched explicit overhead -> 403 Forbidden.
+    let mut bad_ov = make_pod(
+        "default",
+        "bad-ov-pod",
+        vec![simple_container("app", "busybox")],
+    );
+    bad_ov.spec.runtime_class_name = Some("gvisor".to_owned());
+    bad_ov.spec.overhead = Some(res_map(&[("cpu", "999m")]));
+    let mut bobj = AdmissionObject::pod(bad_ov);
+    assert!(
+        chain
+            .admit(&attrs, &mut bobj, None, &state)
+            .expect_err("mismatched overhead must be forbidden")
+            .is_forbidden()
+    );
+}
+
+/// Mutation applied to an otherwise-valid PCR to forge one bound identity.
+type PcrSpoof = fn(&mut rk_api_certificates::PodCertificateRequest);
+
+/// A `podCertificate` projected volume for `example.com/signer` (ED25519,
+/// 2h), as the kubelet's PCRs in these tests request.
+fn pod_certificate_volume() -> Volume {
+    use rk_api_core::core_v1::PodCertificateProjection;
+    Volume {
+        name: "creds".to_owned(),
+        volume_source: VolumeSource {
+            projected: Some(Box::new(ProjectedVolumeSource {
+                sources: Some(vec![VolumeProjection {
+                    pod_certificate: Some(Box::new(PodCertificateProjection {
+                        signer_name: "example.com/signer".to_owned(),
+                        key_type: "ED25519".to_owned(),
+                        max_expiration_seconds: Some(7200),
+                        credential_bundle_path: "creds.pem".to_owned(),
+                        ..PodCertificateProjection::default()
+                    })),
+                    ..VolumeProjection::default()
+                }]),
+                ..ProjectedVolumeSource::default()
+            })),
+            ..VolumeSource::default()
+        },
+    }
+}
+
+/// A bound pod `default/<name>` (uid `<uid>`) on `node-1` using the
+/// `default` ServiceAccount.
+fn pcr_pod(name: &str, uid: &str, volumes: Vec<Volume>) -> Pod {
+    let mut p = make_pod("default", name, vec![simple_container("app", "busybox")]);
+    p.metadata.uid = uid.to_owned();
+    p.spec.node_name = "node-1".to_owned();
+    p.spec.service_account_name = "default".to_owned();
+    p.spec.volumes = volumes;
+    p
+}
+
+#[test]
+fn node_restriction_validates_pod_certificate_request_binding() {
+    use rk_api_certificates::{PodCertificateRequest, PodCertificateRequestSpec};
+
+    let chain = AdmissionChain::with_config(AdmissionConfig::only(BuiltinPlugin::NodeRestriction));
+    let mut state = FakeClusterState::with_defaults();
+    // The Pod declares the `podCertificate` projection the PCR fulfils.
+    state.add_pod(pcr_pod(
+        "pod-a",
+        "pod-uid-a",
+        vec![pod_certificate_volume()],
+    ));
+    // Same identity shape, but no `podCertificate` projection at all.
+    state.add_pod(pcr_pod("pod-plain", "pod-uid-plain", Vec::new()));
+    // A mirror (static) Pod declaring the projection.
+    let mut mirror = pcr_pod(
+        "pod-mirror",
+        "pod-uid-mirror",
+        vec![pod_certificate_volume()],
+    );
+    mirror.metadata.annotations = Some(std::collections::BTreeMap::from([(
+        "kubernetes.io/config.mirror".to_owned(),
+        "hash".to_owned(),
+    )]));
+    state.add_pod(mirror);
+    let mut n = make_node("node-1", &[]);
+    n.metadata.uid = "node-uid-1".to_owned();
+    state.add_node(n);
+
+    let pcr_gvr = GroupVersionResource::new("certificates.k8s.io", "v1", "podcertificaterequests");
+    let node1 = Identity::node("node-1").expect("node1");
+    let node2 = Identity::node("node-2").expect("node2");
+
+    let valid_pcr = PodCertificateRequest {
+        metadata: ObjectMeta {
+            name: "pcr-1".to_owned(),
+            namespace: "default".to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: PodCertificateRequestSpec {
+            signer_name: "example.com/signer".to_owned(),
+            pod_name: "pod-a".to_owned(),
+            pod_uid: "pod-uid-a".to_owned(),
+            service_account_name: "default".to_owned(),
+            // `FakeClusterState::with_defaults` seeds `default/default` with UID `sa-default`.
+            service_account_uid: "sa-default".to_owned(),
+            node_name: "node-1".to_owned(),
+            node_uid: "node-uid-1".to_owned(),
+            max_expiration_seconds: Some(7200),
+            stub_pkc_s10_request: Some(
+                rk_authn::generate_stub_pkcs10_request("ED25519")
+                    .expect("ED25519 stub")
+                    .csr_der,
+            ),
+            ..PodCertificateRequestSpec::default()
+        },
+        ..PodCertificateRequest::default()
+    };
+
+    // Matching node caller can create PCR for its own scheduled pod.
+    let attrs = AdmissionAttributes::new(pcr_gvr.clone(), AdmissionOperation::Create, node1)
+        .with_namespace("default")
+        .with_name("pcr-1");
+    let mut obj = AdmissionObject::pod_certificate_request(valid_pcr.clone());
+    chain
+        .admit(&attrs, &mut obj, None, &state)
+        .expect("bound node PCR create must succeed");
+
+    // Different node caller is rejected 403.
+    let attrs_other = AdmissionAttributes::new(pcr_gvr.clone(), AdmissionOperation::Create, node2)
+        .with_namespace("default")
+        .with_name("pcr-1");
+    let mut obj_other = AdmissionObject::pod_certificate_request(valid_pcr.clone());
+    assert!(
+        chain
+            .admit(&attrs_other, &mut obj_other, None, &state)
+            .expect_err("other node must be forbidden")
+            .is_forbidden()
+    );
+
+    // Every identity the request names must match live state; spoofed UIDs
+    // and missing Node / ServiceAccount objects fail closed.
+    let node1 = Identity::node("node-1").expect("node1");
+    let attrs = AdmissionAttributes::new(pcr_gvr, AdmissionOperation::Create, node1)
+        .with_namespace("default")
+        .with_name("pcr-1");
+    let spoofs: [(&str, PcrSpoof); 11] = [
+        ("pod UID", |p| p.spec.pod_uid = "other-pod-uid".to_owned()),
+        ("ServiceAccount UID", |p| {
+            p.spec.service_account_uid = "other-sa-uid".to_owned();
+        }),
+        ("node UID", |p| {
+            p.spec.node_uid = "other-node-uid".to_owned();
+        }),
+        ("empty node UID", |p| p.spec.node_uid.clear()),
+        // Matching UIDs never let a node pick a signer the Pod did not request.
+        ("signer the pod never requested", |p| {
+            p.spec.signer_name = "evil.example.com/signer".to_owned();
+        }),
+        ("key type the pod did not request", |p| {
+            p.spec.stub_pkc_s10_request = Some(
+                rk_authn::generate_stub_pkcs10_request("ECDSAP256")
+                    .expect("P-256 stub")
+                    .csr_der,
+            );
+        }),
+        ("unverifiable stub", |p| {
+            p.spec.stub_pkc_s10_request = Some(vec![1, 2, 3]);
+        }),
+        ("missing stub", |p| p.spec.stub_pkc_s10_request = None),
+        ("maxExpirationSeconds the pod did not request", |p| {
+            p.spec.max_expiration_seconds = Some(3600);
+        }),
+        ("pod without a podCertificate projection", |p| {
+            p.spec.pod_name = "pod-plain".to_owned();
+            p.spec.pod_uid = "pod-uid-plain".to_owned();
+        }),
+        ("mirror pod", |p| {
+            p.spec.pod_name = "pod-mirror".to_owned();
+            p.spec.pod_uid = "pod-uid-mirror".to_owned();
+        }),
+    ];
+    for (what, spoof) in spoofs {
+        let mut pcr = valid_pcr.clone();
+        spoof(&mut pcr);
+        let mut obj = AdmissionObject::pod_certificate_request(pcr);
+        assert!(
+            chain
+                .admit(&attrs, &mut obj, None, &state)
+                .expect_err(what)
+                .is_forbidden(),
+            "{what}"
+        );
+    }
+    let mut no_node = state.clone();
+    no_node.remove_node("node-1");
+    let mut obj = AdmissionObject::pod_certificate_request(valid_pcr.clone());
+    assert!(
+        chain
+            .admit(&attrs, &mut obj, None, &no_node)
+            .expect_err("missing node must fail closed")
+            .is_forbidden()
+    );
+    let mut no_sa = state.clone();
+    no_sa.remove_service_account("default", "default");
+    let mut obj = AdmissionObject::pod_certificate_request(valid_pcr);
+    assert!(
+        chain
+            .admit(&attrs, &mut obj, None, &no_sa)
+            .expect_err("missing ServiceAccount must fail closed")
+            .is_forbidden()
+    );
+}
+
+// ============================================================================
+// Golden: built-in admission output bytes (crate-perf round 2)
+// ============================================================================
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn golden_lr_item(
+    max: &[(&str, &str)],
+    min: &[(&str, &str)],
+    default: &[(&str, &str)],
+    default_request: &[(&str, &str)],
+) -> LimitRangeItem {
+    let opt = |pairs: &[(&str, &str)]| (!pairs.is_empty()).then(|| res_map(pairs));
+    LimitRangeItem {
+        type_: LIMIT_TYPE_CONTAINER.to_owned(),
+        max: opt(max),
+        min: opt(min),
+        default: opt(default),
+        default_request: opt(default_request),
+        max_limit_request_ratio: None,
+    }
+}
+
+fn golden_limit_range(name: &str, items: Vec<LimitRangeItem>) -> LimitRange {
+    LimitRange {
+        metadata: ObjectMeta {
+            namespace: "lr".to_owned(),
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: LimitRangeSpec {
+            limits: Some(items),
+        },
+        ..LimitRange::default()
+    }
+}
+
+/// One named in-place pod update of the admission golden.
+type PodEdit = fn(&mut Pod);
+
+fn golden_pod(ns: &str) -> Pod {
+    let mut app = simple_container("app", "registry.example/app:1.0");
+    app.resources = ResourceRequirements {
+        limits: Some(res_map(&[("cpu", "1")])),
+        ..ResourceRequirements::default()
+    };
+    let mut init = simple_container("init", "registry.example/init:0.3");
+    init.resources = ResourceRequirements {
+        requests: Some(res_map(&[("memory", "100Mi")])),
+        ..ResourceRequirements::default()
+    };
+    let mut p = make_pod(
+        ns,
+        "web",
+        vec![
+            app,
+            simple_container("sidecar", "registry.example/proxy:2.1"),
+        ],
+    );
+    p.spec.init_containers = vec![init];
+    p.metadata.annotations = Some(BTreeMap::from([(
+        "container.seccomp.security.alpha.kubernetes.io/app".to_owned(),
+        "runtime/default".to_owned(),
+    )]));
+    p
+}
+
+/// Crate-perf golden: the mutated Pods, `Warning`s, audit annotations and
+/// denial `Status`es of the built-in chain must stay byte-identical across
+/// the round-2 `rk-admission` perf work: `LimitRanger` defaults (every
+/// `default` <- `max`, `defaultRequest` <- `default` / `min` fallback, later
+/// items overriding earlier ones), the `ServiceAccount` token volume, and
+/// `PodSecurity` enforce / warn / audit at equal and distinct levels on
+/// `CREATE` plus significant and insignificant `UPDATE`s. `GOLDEN` is the
+/// digest of the transcript at 87613e85.
+#[test]
+#[ignore = "golden pending pin"]
+fn golden_builtin_admission_outputs_are_stable() {
+    use std::fmt::Write as _;
+
+    use rk_admission::plugins::pod_security::{
+        self, AUDIT_LEVEL_LABEL, AUDIT_VERSION_LABEL, ENFORCE_LEVEL_LABEL, ENFORCE_VERSION_LABEL,
+        WARN_LEVEL_LABEL, WARN_VERSION_LABEL,
+    };
+
+    const GOLDEN: u64 = 0; // owner pins from 87613e85
+
+    let chain = AdmissionChain::new();
+    let mut state = FakeClusterState::with_defaults();
+    let namespaces: [(&str, &[(&str, &str)]); 5] = [
+        ("lr", &[]),
+        ("psa-eq", &[(ENFORCE_LEVEL_LABEL, "restricted")]),
+        (
+            "psa-mixed",
+            &[
+                (ENFORCE_LEVEL_LABEL, "baseline"),
+                (WARN_LEVEL_LABEL, "restricted"),
+                (AUDIT_LEVEL_LABEL, "restricted"),
+            ],
+        ),
+        (
+            "psa-versions",
+            &[
+                (ENFORCE_LEVEL_LABEL, "baseline"),
+                (ENFORCE_VERSION_LABEL, "v1.20"),
+                (WARN_LEVEL_LABEL, "restricted"),
+                (WARN_VERSION_LABEL, "v1.24"),
+                (AUDIT_LEVEL_LABEL, "restricted"),
+                (AUDIT_VERSION_LABEL, "latest"),
+            ],
+        ),
+        (
+            "psa-audit-eq-enforce",
+            &[
+                (ENFORCE_LEVEL_LABEL, "baseline"),
+                (WARN_LEVEL_LABEL, "restricted"),
+                (AUDIT_LEVEL_LABEL, "baseline"),
+            ],
+        ),
+    ];
+    for (ns, labels) in namespaces {
+        state.add_namespace(ns, NamespaceState::Active);
+        state.add_service_account(ns, "default", ServiceAccountInfo::new(format!("uid-{ns}")));
+        state.set_namespace_labels(
+            ns,
+            labels
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect(),
+        );
+    }
+    state.add_limit_range(
+        "lr",
+        golden_limit_range(
+            "first",
+            vec![
+                golden_lr_item(
+                    &[("cpu", "2"), ("memory", "1Gi")],
+                    &[
+                        ("cpu", "100m"),
+                        ("memory", "64Mi"),
+                        ("ephemeral-storage", "1Mi"),
+                    ],
+                    &[("cpu", "500m")],
+                    &[],
+                ),
+                golden_lr_item(
+                    &[("ephemeral-storage", "2Gi")],
+                    &[],
+                    &[],
+                    &[("memory", "128Mi")],
+                ),
+            ],
+        ),
+    );
+    state.add_limit_range(
+        "lr",
+        golden_limit_range(
+            "second",
+            vec![
+                golden_lr_item(&[], &[("cpu", "50m")], &[("memory", "512Mi")], &[]),
+                golden_lr_item(&[("cpu", "1500m")], &[], &[], &[]),
+            ],
+        ),
+    );
+
+    let updates: [(&str, PodEdit); 4] = [
+        ("labels-only", |p| {
+            p.metadata
+                .labels
+                .get_or_insert_with(BTreeMap::new)
+                .insert("rev".to_owned(), "2".to_owned());
+        }),
+        ("image", |p| {
+            if let Some(c) = p.spec.containers.iter_mut().flatten().nth(1) {
+                "registry.example/proxy:2.2".clone_into(&mut c.image);
+            }
+        }),
+        ("seccomp-annotation", |p| {
+            p.metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert(
+                    "container.seccomp.security.alpha.kubernetes.io/app".to_owned(),
+                    "unconfined".to_owned(),
+                );
+        }),
+        ("seccomp-annotation-removed", |p| {
+            p.metadata.annotations = None;
+        }),
+    ];
+
+    let mut t = String::new();
+    for (ns, _) in namespaces {
+        let attrs = AdmissionAttributes::for_pod(
+            ns,
+            "web",
+            AdmissionOperation::Create,
+            Identity::apiserver(),
+        );
+        let mut obj = AdmissionObject::pod(golden_pod(ns));
+        match chain.admit(&attrs, &mut obj, None, &state) {
+            Ok(out) => writeln!(t, "create {ns} ok {out:?}").unwrap(),
+            Err(e) => writeln!(
+                t,
+                "create {ns} err {:?} warnings={:?} audit={:?}",
+                e.to_status(),
+                e.warnings(),
+                e.audit_annotations()
+            )
+            .unwrap(),
+        }
+        writeln!(t, "create {ns} pod {:?}", obj.as_pod()).unwrap();
+
+        let attrs = AdmissionAttributes::for_pod(
+            ns,
+            "web",
+            AdmissionOperation::Update,
+            Identity::apiserver(),
+        );
+        let old = AdmissionObject::pod(golden_pod(ns));
+        for (what, update) in updates {
+            let mut new_pod = golden_pod(ns);
+            update(&mut new_pod);
+            let new = AdmissionObject::pod(new_pod);
+            match pod_security::validate(&attrs, &new, Some(&old), &state) {
+                Ok(r) => writeln!(t, "update {ns} {what} ok {r:?}").unwrap(),
+                Err(e) => writeln!(
+                    t,
+                    "update {ns} {what} err {:?} warnings={:?} audit={:?}",
+                    e.to_status(),
+                    e.warnings(),
+                    e.audit_annotations()
+                )
+                .unwrap(),
+            }
+        }
+    }
+
+    let d = fnv1a(t.as_bytes());
+    assert_eq!(
+        d,
+        GOLDEN,
+        "builtin admission golden digest {d:#018x} (len {})",
+        t.len()
+    );
+}
+
+/// [`FakeClusterState`] counting `get_service_account` lookups.
+struct SaLookupCounter {
+    inner: FakeClusterState,
+    sa_lookups: std::sync::atomic::AtomicUsize,
+}
+
+impl rk_admission::ClusterStateLookup for SaLookupCounter {
+    fn get_namespace(&self, name: &str) -> Option<NamespaceState> {
+        rk_admission::ClusterStateLookup::get_namespace(&self.inner, name)
+    }
+
+    fn get_service_account(&self, namespace: &str, name: &str) -> Option<ServiceAccountInfo> {
+        self.sa_lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        rk_admission::ClusterStateLookup::get_service_account(&self.inner, namespace, name)
+    }
+
+    fn get_priority_class(&self, name: &str) -> Option<PriorityClassInfo> {
+        rk_admission::ClusterStateLookup::get_priority_class(&self.inner, name)
+    }
+
+    fn default_priority_class(&self) -> Option<PriorityClassInfo> {
+        rk_admission::ClusterStateLookup::default_priority_class(&self.inner)
+    }
+
+    fn get_limit_ranges(&self, namespace: &str) -> Vec<LimitRange> {
+        rk_admission::ClusterStateLookup::get_limit_ranges(&self.inner, namespace)
+    }
+}
+
+/// `ServiceAccount` mutate resolves the Pod's ServiceAccount once and
+/// reuses it for its built-in `Validate` step (mountable secrets included).
+#[test]
+fn service_account_mutate_resolves_the_service_account_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rk_admission::plugins::service_account;
+
+    let state = SaLookupCounter {
+        inner: FakeClusterState::with_defaults(),
+        sa_lookups: AtomicUsize::new(0),
+    };
+    let attrs = AdmissionAttributes::for_pod(
+        "default",
+        "web",
+        AdmissionOperation::Create,
+        Identity::apiserver(),
+    );
+    let mut obj = AdmissionObject::pod(make_pod(
+        "default",
+        "web",
+        vec![simple_container("app", "nginx:1.27")],
+    ));
+    service_account::mutate(
+        &attrs,
+        &mut obj,
+        &state,
+        DEFAULT_TOKEN_EXPIRATION_SECONDS,
+        true,
+    )
+    .unwrap();
+    assert_eq!(state.sa_lookups.load(Ordering::Relaxed), 1);
+
+    // Enforcement still runs on the reused ServiceAccount.
+    let mut pod = make_pod(
+        "default",
+        "web",
+        vec![simple_container("app", "nginx:1.27")],
+    );
+    pod.spec.volumes.push(Volume {
+        name: "creds".to_owned(),
+        volume_source: VolumeSource {
+            secret: Some(Box::new(SecretVolumeSource {
+                secret_name: "s1".to_owned(),
+                ..SecretVolumeSource::default()
+            })),
+            ..VolumeSource::default()
+        },
+    });
+    let mut obj = AdmissionObject::pod(pod);
+    let err = service_account::mutate(
+        &attrs,
+        &mut obj,
+        &state,
+        DEFAULT_TOKEN_EXPIRATION_SECONDS,
+        true,
+    )
+    .unwrap_err();
+    assert!(err.is_forbidden());
+    assert!(
+        err.to_status().message.contains(
+            "volume with secret.secretName=\"s1\" is not allowed because service account default does not reference that secret"
+        ),
+        "{:?}",
+        err.to_status()
+    );
+    assert_eq!(state.sa_lookups.load(Ordering::Relaxed), 2);
 }

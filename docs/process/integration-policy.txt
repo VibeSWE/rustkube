@@ -1,0 +1,148 @@
+RustKube integration policy (fast integration, merge-first)
+==========================================================
+
+This file is the single current rulebook for integrating work into RustKube. When another note
+disagrees with it, this file wins. Private operational detail (hosts, credentials, budgets) is
+kept outside the repository and must not contradict this file.
+
+Roles below are functions, not people:
+  - maintainer: owns decisions, approves cutover and any exception;
+  - supervisor: coordinates the work, triages findings, keeps this file current;
+  - merge queue: the ONLY writer to the integration branch; it lands heads and nothing else;
+  - verifier: owns release candidates and the release-binary gates, and asks the merge queue to
+    flip graph nodes;
+  - owners: the threads or people who write branches.
+
+The integration branch is `t3/wave5-batch`. `main` is updated only by pull request and lags it.
+
+1. Branches
+-----------
+1.1 Keep a branch to about 1,000 changed lines (excluding goldens and generated files) and land
+    it at least daily. Split bigger work into stacked slices that each land on their own.
+1.2 Push feature branches (`t3/*`) to the public remote often, but ONLY through the
+    privacy-checked push script. It never force-pushes and never pushes `main`. If it refuses,
+    fix the commit; never work around the scan.
+1.3 Rebase at the source. Resolve conflicts, re-run fmt and xtask, and hand off again. A rebase
+    never triggers a review.
+
+2. Handoff (owner -> merge queue)
+---------------------------------
+2.1 Required: `cargo fmt --check` and the `cargo xtask` lints (doc-lint, dep-lint, perf-lint).
+2.2 Changes that touch a trust boundary (TLS, authn/authz, runtime confinement, storage, CSI or
+    mounts, CRD/CEL admission) must include at least one NEGATIVE test against the real release
+    binary or a real upstream artifact (impostor certificate, symlink escape, real upstream CRD or
+    Helm chart, ...). A unit test alone is not enough.
+2.3 Tests assert observable behaviour. A test must never pass by searching source text.
+2.4 BLOCKER fixes come with a regression test that fails without the fix.
+
+3. Merge trains (merge queue)
+-----------------------------
+3.1 When two or more handoffs wait, the merge queue merges them onto the tip as one candidate and
+    gates it once: fmt, xtask, `cargo check --workspace --all-targets --locked`, and
+    `cargo clippy --no-deps --all-targets -D warnings` on every crate the train touches.
+3.2 On red, bisect within the train, bounce only the culprit to its owner and land the rest.
+3.3 The gate runs on one persistent warm build VM, so incremental builds stay fast.
+3.4 Soak-lane handoffs land alone and immediately.
+3.5 The merge queue checks rule 2.2 at pre-audit and bounces branches that lack the negative test,
+    and flags branches over the size in 1.1.
+
+4. Tests on the tip (hourly)
+----------------------------
+4.1 Once an hour, if the tip has moved, the merge queue runs the full workspace test suite
+    (nextest, no fail-fast) on the warm VM, serialized with train gates.
+4.2 A new red: bisect the merges since the last green run, bounce the culprit (fix forward within
+    about an hour, else revert). A red tip pauses new lands only for branches touching the failing
+    crates.
+
+5. Reviews
+----------
+5.1 Routine pre-merge reviews are suspended by the maintainer until further notice.
+5.2 Exception: one focused security and storage review runs on the release candidate (section 7)
+    before cutover, at full effort.
+
+6. Definition of done
+---------------------
+Merging is not done. A graph node is done only when it is proven on the RELEASE
+rustkube-server-single binary: discovery plus one real client request (kubectl or similar).
+
+7. Release candidates
+---------------------
+7.1 Every cutover-path result (conformance-70/100, HA and shadow soaks, crash/power-loss,
+    rollback drill, benchmark, release-artifact qualification, the section 5.2 review) is
+    recorded against ONE release-candidate manifest: commit, branch, full release build profile,
+    and the sha256 of every shipped binary. Results from other commits or profiles are
+    informative only.
+7.2 The verifier cuts candidates (rc1, rc2, ...) from the tip with `tools/release-candidate`.
+    A candidate is a pinned tip, not a freeze: trains keep landing.
+    `tools/release-candidate/run.sh status --rc <manifest>` is the qualification check: it exits
+    0 only when every 7.1 gate has its counting PASS results recorded against that manifest
+    (two full conformance runs each for conformance-70 and conformance-100). A result counts only
+    if the gate verified at least one staged binary's sha256 against the manifest.
+    The HA leader-kill failover run (`three-node-ha --leader-kills 20`, p99 < 5 s) is its own
+    required gate, three-node-ha-leader-kills. Status is fail-closed: any FAIL recorded on the RC,
+    on any gate, blocks until the supervisor waives that one FAIL with a reason
+    (`run.sh waive --fail-id <id> --reason ... --by supervisor`); a later PASS never erases it.
+    INCOMPLETE runs (preemption) are listed but do not block.
+    One declared exception: the shadow-soak gate may run the soak mirror (harness tooling, not a
+    cutover binary) from another full-release build, recorded as `--harness-override
+    rk-shadow-mirror=<sha256>@<commit>` and listed by `status`. The server never takes an override.
+    A real cut also needs `--workspace-evidence` from `tools/release-candidate/workspace-test.sh`:
+    a full-workspace nextest on the candidate commit, run as a NON-ROOT user, recorded in the
+    manifest. It must be green except for reds listed in `--known-reds` against an open
+    FINDINGS.tsv entry with an owner; `status` blocks any manifest without it.
+7.3 Release and gate builders default to the integration branch, never `main`.
+
+8. Conformance
+--------------
+8.1 Runs fail closed: every expected spec ID ends with an explicit disposition. A slice that does
+    not launch, or a spec with no result, makes the run INCOMPLETE, and an incomplete run never
+    counts toward a conformance gate.
+8.2 `conformance/ledger.toml` is the one authoritative pass ledger, updated only from qualifying
+    release-candidate runs.
+8.3 Full certified runs use a multi-node venue.
+
+9. Rollback
+-----------
+9.1 A rollback from RustKube to K3s must lose zero acknowledged writes: API objects and volume
+    contents on every storage class, verified from a client.
+9.2 Target downtime for a rollback: at most 15 minutes.
+9.3 Before cutover, prove on-disk format compatibility with a mixed-version quorum and a
+    downgrade, and record the last safe rollback point.
+
+10. Deploy and cutover gates
+----------------------------
+- Nothing deploys next to a live production cluster while the findings register has an open P0
+  in code that deployment runs.
+- Shadow soaks also need read-only access to the live cluster, resource caps, the health kill
+  switch and watchdog, and a fresh restorable backup.
+- The cutover itself needs the maintainer's explicit go.
+
+11. Findings
+------------
+All cutover-relevant findings live in one register (kept outside the repository because it may
+reference private infrastructure): id, severity, owner, affected deployment, status, fixing
+commit and verifier result. A finding is closed only with a fixing commit AND a verifier result.
+
+12. Hot-file conflicts
+----------------------
+- Generated surface files (surface.json, served-surface fixtures) are generated at land time, not
+  hand-merged.
+- Migrations take IDs from a reserved-ID ledger.
+- Very large files are split along module lines when they become conflict hot spots; production
+  files are split only after cutover.
+
+13. Build priority lanes
+------------------------
+Offloaded builds honour RK_COLAB_LANE=soak|cutover|other (default other), FIFO within a lane.
+Apply the same ordering to cloud VM builds.
+
+14. Reporting
+-------------
+Routine landings and gate passes go to the supervisor as ONE digest per hour, at most 5 lines.
+Report immediately only for: a decision needed, a P0 or tip build break, a production-host
+anomaly, or a node flip on the soak or cutover path.
+
+15. Unchanged safety rules
+--------------------------
+Production-host safety rules, load caps, the kill switch and watchdog, and the merge queue as the
+only writer to the integration branch all stay in force.

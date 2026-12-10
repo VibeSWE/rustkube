@@ -5,8 +5,15 @@
 //!   agreement and convergence checked per seed;
 //! * [`catchup`] — exit criteria 2 and 3: learner catch-up from a chunked zstd snapshot
 //!   after compaction + promotion, and a 12 s stalled follower fsync;
+//! * [`forward`] — `three-node-ha`: follower → leader write forwarding (exactly-once
+//!   staging under duplication / reordering, CAS + Lease-fence on the leader, `503`
+//!   fallback for a leader that never acknowledges the capability probe, `504` for a
+//!   lost forward, never a hidden retry), graceful step-down within one election
+//!   timeout with zero dropped writes, and crash failover within budget;
 //! * [`mtls`] — real TCP + rustls TLS 1.3 mutual auth, three `HaRaftStore`s on
 //!   loopback, failover, learner catch-up, clean shutdown, impostor rejection;
+//! * [`seed`] — F-060: voters seeded offline from one archive checkpoint elect, serve
+//!   it and accept writes; voters seeded from different archives never form a quorum;
 //! * [`regress`] — one regression test per Phase-2 review finding;
 //! * [`regress_r2`] — one regression test per Astra 6.2 R2 review finding (`P1-1` …
 //!   `P1-7`, `P2-8`, `P2-9`);
@@ -51,10 +58,23 @@
 //!   learner, `P2-4` lineage-free sidecar never bypassing damaged-WAL rejection, `P2-5`
 //!   runtime `RingFull` floor refresh resealing an above-cap local snapshot, `P2-6` WAL
 //!   limits validated before any corrupt checkpoint is removed);
+//! * [`backup`] — cold backup / restore of 3-voter stores through
+//!   `ha::backup::copy_snapshot_store`: the design-C `hard-state.marks` file travels
+//!   with the `"HK"` sidecar, an `"HL"`-only backup still restores (and upgrades), and a
+//!   copy that drops the mark file under `"HK"` fails closed (`CheckpointCorrupt`);
 //! * [`regress_r15`] — Astra 6.2 R15 findings, closed by construction in R16 (`P1-1`
 //!   unreleased `"HV"` / `"HW"` sidecars and lineage-free authoritative or wire HA
 //!   snapshots fail closed without touching the WAL, `P1-2` only an unassigned joining
 //!   learner ever adopts a lineage).
+//! * [`transitions`] — election / leader-change observability: every role, term and
+//!   leader transition recorded with reason, elapsed and idle ticks, bounded when not
+//!   drained, and delivered by the threaded store to its observer.
+//! * [`offline`] — F-046: the committed state of stopped voters rebuilt offline (no
+//!   snapshot, snapshot + WAL tail, recycled WAL prefixes, majority, conflicts).
+//! * [`slow_sidecar`] — a >1 s hard-state sidecar `fsync` on the WAL thread never stalls
+//!   the event loop (no loop stall, step-down or election; writes and reads succeed).
+//! * [`regress_f053`] — F-053: leader-crash failover p99 below the `three-node-ha`
+//!   budget at the production election timing (split pre-votes converge in one round).
 
 #![allow(
     clippy::unwrap_used,
@@ -71,11 +91,15 @@
     missing_docs
 )]
 
+mod backup;
 mod catchup;
 mod dst;
+mod forward;
 mod mtls;
+mod offline;
 mod regress;
 mod regress_check_align;
+mod regress_f053;
 mod regress_r11;
 mod regress_r12;
 mod regress_r13;
@@ -89,4 +113,8 @@ mod regress_r6;
 mod regress_r7;
 mod regress_r8;
 mod regress_r9;
+mod seed;
 mod sim;
+mod slow_sidecar;
+mod transitions;
+mod ttl_expiry;

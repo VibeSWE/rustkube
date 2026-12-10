@@ -45,7 +45,9 @@ pub const DISTINGUISHER_BY_NAMESPACE: &str = "ByNamespace";
 
 /// `FlowSchema` condition type indicating whether its referenced priority level exists.
 pub const CONDITION_DANGLING: &str = "Dangling";
-/// `PriorityLevelConfiguration` condition type indicating whether any `FlowSchema` references it.
+/// Upstream `PriorityLevelConfiguration` condition type (`ConcurrencyShared`).
+pub const CONDITION_CONCURRENCY_SHARED: &str = "ConcurrencyShared";
+/// Legacy alias for the `PriorityLevelConfiguration` condition type.
 pub const CONDITION_FLOW_SCHEMA_REFERENCE: &str = "FlowSchemaReference";
 /// Condition status `"True"`.
 pub const CONDITION_STATUS_TRUE: &str = "True";
@@ -55,9 +57,9 @@ pub const CONDITION_STATUS_FALSE: &str = "False";
 pub const REASON_FOUND: &str = "Found";
 /// `Dangling=True` reason when the referenced priority level is missing.
 pub const REASON_NOT_FOUND: &str = "NotFound";
-/// `FlowSchemaReference=True` reason when at least one `FlowSchema` targets this level.
+/// `ConcurrencyShared=True` reason when at least one `FlowSchema` targets this level.
 pub const REASON_REFERENCED: &str = "Referenced";
-/// `FlowSchemaReference=False` reason when no `FlowSchema` targets this level.
+/// `ConcurrencyShared=False` reason when no `FlowSchema` targets this level.
 pub const REASON_UNREFERENCED: &str = "Unreferenced";
 
 /// Mandatory bootstrap priority level `exempt`.

@@ -46,6 +46,9 @@ use crate::util::{
 
 type DObj = Kube<Deployment>;
 type RsObj = Kube<ReplicaSet>;
+/// A ReplicaSet as the sync works on it: the lister's shared cache entry
+/// (borrowed, never deep-cloned) or the API server's reply to a write.
+type RsRef = Arc<RsObj>;
 type PodObj = Kube<Pod>;
 
 /// `Deployment` reconciler.
@@ -129,12 +132,12 @@ fn map_pod_event(
     owner_deployment_of_rs(d_lister, &rs)
 }
 
-fn replace_rs(list: &mut [RsObj], updated: &RsObj) {
+fn replace_rs(list: &mut [RsRef], updated: &RsRef) {
     if let Some(slot) = list
         .iter_mut()
         .find(|r| r.metadata.name == updated.metadata.name)
     {
-        *slot = updated.clone();
+        *slot = Arc::clone(updated);
     }
 }
 
@@ -142,7 +145,7 @@ fn same_rs(a: &ReplicaSet, b: &ReplicaSet) -> bool {
     a.metadata.name == b.metadata.name && a.metadata.namespace == b.metadata.namespace
 }
 
-fn all_rs<'a>(old: &'a [RsObj], new_rs: Option<&'a RsObj>) -> Vec<&'a ReplicaSet> {
+fn all_rs<'a>(old: &'a [RsRef], new_rs: Option<&'a RsObj>) -> Vec<&'a ReplicaSet> {
     old.iter()
         .map(|r| &r.0)
         .chain(new_rs.map(|r| &r.0))
@@ -291,15 +294,16 @@ where
         Ok(())
     }
 
-    /// Upstream `getReplicaSetsForDeployment` (`ClaimReplicaSets`).
-    async fn claim_replica_sets(&self, d: &Deployment) -> Result<Vec<RsObj>, ControllerError> {
+    /// Upstream `getReplicaSetsForDeployment` (`ClaimReplicaSets`). Owned
+    /// ReplicaSets are the lister's shared entries (no deep clone).
+    async fn claim_replica_sets(&self, d: &Deployment) -> Result<Vec<RsRef>, ControllerError> {
         let selector = d.spec.selector.as_deref();
         let mut out = Vec::new();
         let mut checked = false;
         for rs in self.rs_lister.list_namespace(&d.metadata.namespace) {
             let matches = selector_matches(selector, rs.metadata.labels_or_empty());
             match classify_claim(&d.metadata, &rs.metadata, matches) {
-                ClaimDecision::Owned => out.push((*rs).clone()),
+                ClaimDecision::Owned => out.push(rs),
                 ClaimDecision::Ignore => {}
                 ClaimDecision::Adopt => {
                     if !checked {
@@ -309,7 +313,7 @@ where
                     let mut copy = (*rs).clone();
                     copy.metadata.owner_references.push(new_controller_ref(d));
                     match self.update_rs(&copy).await {
-                        Ok(updated) => out.push(updated),
+                        Ok(updated) => out.push(Arc::new(updated)),
                         Err(e) if is_not_found(&e) => {}
                         Err(e) => return Err(e),
                     }
@@ -393,17 +397,17 @@ where
     async fn get_new_rs(
         &self,
         d: &mut DObj,
-        rs_list: &[RsObj],
-        old: &[RsObj],
+        rs_list: &[RsRef],
+        old: &[RsRef],
         create: bool,
-    ) -> Result<Option<RsObj>, ControllerError> {
+    ) -> Result<Option<RsRef>, ControllerError> {
         let new_revision = max_revision(old.iter().map(|r| &r.0)) + 1;
         let now = self.ctx.now();
         if let Some(existing) = find_new_rs(d, rs_list) {
             return self
                 .sync_existing_new_rs(d, existing, new_revision)
                 .await
-                .map(Some);
+                .map(|rs| Some(Arc::new(rs)));
         }
         if !create {
             return Ok(None);
@@ -490,18 +494,18 @@ where
         if needs_update {
             *d = self.update_status(d).await?;
         }
-        Ok(Some(created))
+        Ok(Some(Arc::new(created)))
     }
 
     /// Upstream `getAllReplicaSetsAndSyncRevision`; refreshes `rs_list` in place.
     async fn get_all_and_sync_revision(
         &self,
         d: &mut DObj,
-        rs_list: &mut Vec<RsObj>,
+        rs_list: &mut Vec<RsRef>,
         create: bool,
-    ) -> Result<(Option<RsObj>, Vec<RsObj>), ControllerError> {
+    ) -> Result<(Option<RsRef>, Vec<RsRef>), ControllerError> {
         let new_ref = find_new_rs(d, rs_list).cloned();
-        let old: Vec<RsObj> = rs_list
+        let old: Vec<RsRef> = rs_list
             .iter()
             .filter(|r| new_ref.as_ref().is_none_or(|n| !same_rs(r, n)))
             .cloned()
@@ -511,26 +515,28 @@ where
             if rs_list.iter().any(|r| same_rs(r, n)) {
                 replace_rs(rs_list, n);
             } else {
-                rs_list.push(n.clone());
+                rs_list.push(Arc::clone(n));
             }
         }
         Ok((new_rs, old))
     }
 
+    /// Scales `rs` to `new_scale` (and syncs its replicas annotations). An
+    /// unchanged ReplicaSet is returned as the same shared handle.
     async fn scale_rs(
         &self,
-        rs: &RsObj,
+        rs: &RsRef,
         new_scale: i32,
         d: &DObj,
-    ) -> Result<(bool, RsObj), ControllerError> {
+    ) -> Result<(bool, RsRef), ControllerError> {
         let desired = d_replicas(d);
         let max = desired.saturating_add(max_surge(d));
         let old_scale = rs_spec_replicas(rs);
         let size_needs = old_scale != new_scale;
         if !size_needs && !replicas_annotations_need_update(rs, desired, max) {
-            return Ok((false, rs.clone()));
+            return Ok((false, Arc::clone(rs)));
         }
-        let mut copy = rs.clone();
+        let mut copy = (**rs).clone();
         copy.spec.replicas = Some(new_scale);
         set_replicas_annotations(&mut copy, desired, max);
         let updated = self.update_rs(&copy).await?;
@@ -547,13 +553,13 @@ where
                 ),
             );
         }
-        Ok((size_needs, updated))
+        Ok((size_needs, Arc::new(updated)))
     }
 
     async fn sync_deployment_status(
         &self,
         d: &mut DObj,
-        old: &[RsObj],
+        old: &[RsRef],
         new_rs: Option<&RsObj>,
     ) -> Result<ReconcileAction, ControllerError> {
         let all = all_rs(old, new_rs);
@@ -569,7 +575,7 @@ where
     async fn sync_rollout_status(
         &self,
         d: &mut DObj,
-        old: &[RsObj],
+        old: &[RsRef],
         new_rs: Option<&RsObj>,
     ) -> Result<ReconcileAction, ControllerError> {
         let now = self.ctx.now();
@@ -647,9 +653,9 @@ where
     }
 
     /// Upstream `cleanupDeployment` (`revisionHistoryLimit`).
-    async fn cleanup(&self, old: &[RsObj], d: &DObj) -> Result<(), ControllerError> {
+    async fn cleanup(&self, old: &[RsRef], d: &DObj) -> Result<(), ControllerError> {
         let limit = usize::try_from(revision_history_limit(d).max(0)).unwrap_or(0);
-        let mut cleanable: Vec<&RsObj> = old
+        let mut cleanable: Vec<&RsRef> = old
             .iter()
             .filter(|r| r.metadata.deletion_timestamp.is_none())
             .collect();
@@ -698,12 +704,12 @@ where
     async fn scale(
         &self,
         d: &DObj,
-        new_rs: Option<RsObj>,
-        mut old: Vec<RsObj>,
-    ) -> Result<(Option<RsObj>, Vec<RsObj>), ControllerError> {
+        new_rs: Option<RsRef>,
+        mut old: Vec<RsRef>,
+    ) -> Result<(Option<RsRef>, Vec<RsRef>), ControllerError> {
         // FindActiveOrLatest.
         old.sort_by(|a, b| by_creation(b, a));
-        let active: Vec<RsObj> = old
+        let active: Vec<RsRef> = old
             .iter()
             .chain(new_rs.iter())
             .filter(|r| rs_spec_replicas(r) > 0)
@@ -721,8 +727,8 @@ where
             let (_, updated) = self.scale_rs(&rs, d_replicas(d), d).await?;
             return Ok(apply_update(new_rs, old, updated));
         }
-        if is_saturated(d, new_rs.as_deref()) {
-            let to_zero: Vec<&RsObj> = active
+        if is_saturated(d, new_rs.as_deref().map(|r| &r.0)) {
+            let to_zero: Vec<&RsRef> = active
                 .iter()
                 .filter(|r| new_rs.as_ref().is_none_or(|n| !same_rs(r, n)))
                 .collect();
@@ -777,7 +783,7 @@ where
     async fn sync_scale(
         &self,
         d: &mut DObj,
-        mut rs_list: Vec<RsObj>,
+        mut rs_list: Vec<RsRef>,
     ) -> Result<ReconcileAction, ControllerError> {
         let (new_rs, old) =
             Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, false)).await?;
@@ -785,14 +791,14 @@ where
         if d.spec.paused && rollback_to(d).is_none() {
             Box::pin(self.cleanup(&old, d)).await?;
         }
-        Box::pin(self.sync_deployment_status(d, &old, new_rs.as_ref())).await
+        Box::pin(self.sync_deployment_status(d, &old, new_rs.as_deref())).await
     }
 
     /// Upstream `isScalingEvent`.
     async fn is_scaling_event(
         &self,
         d: &mut DObj,
-        rs_list: &mut Vec<RsObj>,
+        rs_list: &mut Vec<RsRef>,
     ) -> Result<bool, ControllerError> {
         let (new_rs, old) = self.get_all_and_sync_revision(d, rs_list, false).await?;
         Ok(old
@@ -858,12 +864,12 @@ where
     async fn rollback(
         &self,
         d: &mut DObj,
-        mut rs_list: Vec<RsObj>,
+        mut rs_list: Vec<RsRef>,
     ) -> Result<ReconcileAction, ControllerError> {
         let (new_rs, old) = self
             .get_all_and_sync_revision(d, &mut rs_list, true)
             .await?;
-        let all = all_rs(&old, new_rs.as_ref());
+        let all = all_rs(&old, new_rs.as_deref());
         let mut target = rollback_to(d).unwrap_or(0);
         if target == 0 {
             target = last_revision(all.iter().copied());
@@ -883,19 +889,19 @@ where
     /// Upstream `reconcileNewReplicaSet`.
     async fn reconcile_new_rs(
         &self,
-        old: &[RsObj],
-        new_rs: &RsObj,
+        old: &[RsRef],
+        new_rs: &RsRef,
         d: &DObj,
-    ) -> Result<(bool, RsObj), ControllerError> {
+    ) -> Result<(bool, RsRef), ControllerError> {
         let want = d_replicas(d);
         let have = rs_spec_replicas(new_rs);
         if have == want {
-            return Ok((false, new_rs.clone()));
+            return Ok((false, Arc::clone(new_rs)));
         }
         if have > want {
             return self.scale_rs(new_rs, want, d).await;
         }
-        let all = all_rs(old, Some(new_rs));
+        let all = all_rs(old, Some(&**new_rs));
         let count = new_rs_new_replicas(d, &all, new_rs);
         self.scale_rs(new_rs, count, d).await
     }
@@ -903,10 +909,10 @@ where
     /// Upstream `cleanupUnhealthyReplicas`.
     async fn cleanup_unhealthy(
         &self,
-        mut old: Vec<RsObj>,
+        mut old: Vec<RsRef>,
         d: &DObj,
         max_cleanup: i32,
-    ) -> Result<(Vec<RsObj>, i32), ControllerError> {
+    ) -> Result<(Vec<RsRef>, i32), ControllerError> {
         old.sort_by(|a, b| by_creation(a, b));
         let mut total = 0;
         for slot in &mut old {
@@ -938,10 +944,10 @@ where
     /// Upstream `scaleDownOldReplicaSetsForRollingUpdate`.
     async fn scale_down_old_for_rolling(
         &self,
-        mut old: Vec<RsObj>,
+        mut old: Vec<RsRef>,
         new_rs: &RsObj,
         d: &DObj,
-    ) -> Result<(Vec<RsObj>, i32), ControllerError> {
+    ) -> Result<(Vec<RsRef>, i32), ControllerError> {
         let min_available = d_replicas(d) - max_unavailable(d);
         let available = available_replica_sum(all_rs(&old, Some(new_rs)));
         if available <= min_available {
@@ -969,10 +975,10 @@ where
     /// Upstream `reconcileOldReplicaSets`.
     async fn reconcile_old_rss(
         &self,
-        old: Vec<RsObj>,
+        old: Vec<RsRef>,
         new_rs: &RsObj,
         d: &DObj,
-    ) -> Result<(bool, Vec<RsObj>), ControllerError> {
+    ) -> Result<(bool, Vec<RsRef>), ControllerError> {
         let old_pods = spec_replica_sum(old.iter().map(|r| &r.0));
         if old_pods == 0 {
             return Ok((false, old));
@@ -993,7 +999,7 @@ where
     async fn rollout_rolling(
         &self,
         d: &mut DObj,
-        mut rs_list: Vec<RsObj>,
+        mut rs_list: Vec<RsRef>,
     ) -> Result<ReconcileAction, ControllerError> {
         let (new_rs, old) = Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, true)).await?;
         let Some(new_rs) = new_rs else {
@@ -1001,16 +1007,16 @@ where
         };
         let (scaled_up, new_rs) = Box::pin(self.reconcile_new_rs(&old, &new_rs, d)).await?;
         if scaled_up {
-            return Box::pin(self.sync_rollout_status(d, &old, Some(&new_rs))).await;
+            return Box::pin(self.sync_rollout_status(d, &old, Some(&*new_rs))).await;
         }
         let (scaled_down, old) = Box::pin(self.reconcile_old_rss(old, &new_rs, d)).await?;
         if scaled_down {
-            return Box::pin(self.sync_rollout_status(d, &old, Some(&new_rs))).await;
+            return Box::pin(self.sync_rollout_status(d, &old, Some(&*new_rs))).await;
         }
         if deployment_complete(d, &d.status) {
             Box::pin(self.cleanup(&old, d)).await?;
         }
-        Box::pin(self.sync_rollout_status(d, &old, Some(&new_rs))).await
+        Box::pin(self.sync_rollout_status(d, &old, Some(&*new_rs))).await
     }
 
     /// Upstream `oldPodsRunning` over `getPodMapForDeployment`: `true` while
@@ -1023,8 +1029,8 @@ where
         &self,
         d: &Deployment,
         new_rs: Option<&RsObj>,
-        old: &[RsObj],
-        rs_list: &[RsObj],
+        old: &[RsRef],
+        rs_list: &[RsRef],
     ) -> bool {
         if actual_replica_sum(old.iter().map(|r| &r.0)) > 0 {
             return true;
@@ -1046,7 +1052,7 @@ where
     async fn rollout_recreate(
         &self,
         d: &mut DObj,
-        mut rs_list: Vec<RsObj>,
+        mut rs_list: Vec<RsRef>,
     ) -> Result<ReconcileAction, ControllerError> {
         let (mut new_rs, mut old) =
             Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, false)).await?;
@@ -1060,10 +1066,10 @@ where
             *slot = updated;
         }
         if scaled_down {
-            return Box::pin(self.sync_rollout_status(d, &old, new_rs.as_ref())).await;
+            return Box::pin(self.sync_rollout_status(d, &old, new_rs.as_deref())).await;
         }
-        if self.old_pods_running(d, new_rs.as_ref(), &old, &rs_list) {
-            return Box::pin(self.sync_rollout_status(d, &old, new_rs.as_ref())).await;
+        if self.old_pods_running(d, new_rs.as_deref(), &old, &rs_list) {
+            return Box::pin(self.sync_rollout_status(d, &old, new_rs.as_deref())).await;
         }
         if new_rs.is_none() {
             (new_rs, old) = Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, true)).await?;
@@ -1075,7 +1081,7 @@ where
         if deployment_complete(d, &d.status) {
             Box::pin(self.cleanup(&old, d)).await?;
         }
-        Box::pin(self.sync_rollout_status(d, &old, new_rs.as_ref())).await
+        Box::pin(self.sync_rollout_status(d, &old, new_rs.as_deref())).await
     }
 
     /// Upstream `syncDeployment`.
@@ -1099,7 +1105,7 @@ where
         if d.metadata.deletion_timestamp.is_some() {
             let (new_rs, old) =
                 Box::pin(self.get_all_and_sync_revision(&mut d, &mut rs_list, false)).await?;
-            return Box::pin(self.sync_deployment_status(&mut d, &old, new_rs.as_ref())).await;
+            return Box::pin(self.sync_deployment_status(&mut d, &old, new_rs.as_deref())).await;
         }
         Box::pin(self.check_paused_conditions(&mut d)).await?;
         if d.spec.paused {
@@ -1120,10 +1126,10 @@ where
 }
 
 fn apply_update(
-    new_rs: Option<RsObj>,
-    mut old: Vec<RsObj>,
-    updated: RsObj,
-) -> (Option<RsObj>, Vec<RsObj>) {
+    new_rs: Option<RsRef>,
+    mut old: Vec<RsRef>,
+    updated: RsRef,
+) -> (Option<RsRef>, Vec<RsRef>) {
     if new_rs.as_ref().is_some_and(|n| same_rs(n, &updated)) {
         return (Some(updated), old);
     }
@@ -1133,8 +1139,8 @@ fn apply_update(
 
 /// Upstream `FindNewReplicaSet`: oldest RS whose template equals the
 /// Deployment's (ignoring `pod-template-hash`).
-fn find_new_rs<'a>(d: &Deployment, rs_list: &'a [RsObj]) -> Option<&'a RsObj> {
-    let mut sorted: Vec<&RsObj> = rs_list.iter().collect();
+fn find_new_rs<'a>(d: &Deployment, rs_list: &'a [RsRef]) -> Option<&'a RsRef> {
+    let mut sorted: Vec<&RsRef> = rs_list.iter().collect();
     sorted.sort_by(|a, b| by_creation(a, b));
     sorted
         .into_iter()
@@ -1202,7 +1208,7 @@ where
 
 /// Builds the new ReplicaSet for `d` (hash-labelled template + selector,
 /// controller ref, initial replicas within the surge budget, annotations).
-fn build_new_rs(d: &DObj, old: &[RsObj], new_revision: i64) -> ReplicaSet {
+fn build_new_rs(d: &DObj, old: &[RsRef], new_revision: i64) -> ReplicaSet {
     let mut template = d.spec.template.clone();
     let hash = compute_hash(&template, d.status.collision_count);
     template

@@ -49,16 +49,23 @@ impl PatchKind {
 
 /// Descriptor tables of every group served by `rk-apiserver` (strategic
 /// merge patch resolves nested messages across groups, e.g. `Scale` →
-/// `ObjectMeta`).
-pub static SERVED_GROUPS: [GroupTables; 16] = [
+/// `ObjectMeta`). Every group of [`crate::registry::ALL`] and of the opt-in
+/// kinds ([`crate::registry::lookup_served`]) must be listed: a kind without
+/// a descriptor answers a strategic merge patch with `415` (the custom
+/// resource contract), loses `managedFields` tracking and fails server-side
+/// apply.
+pub static SERVED_GROUPS: [GroupTables; 22] = [
     group_tables!(rk_api_meta::generated::meta_v1),
     group_tables!(rk_api_core::generated::core_v1),
     group_tables!(rk_api_apps::generated::apps_v1),
     group_tables!(rk_api_autoscaling::generated::autoscaling_v1),
+    group_tables!(rk_api_autoscaling::generated::autoscaling_v2),
+    group_tables!(rk_api_admissionregistration::generated::admissionregistration_v1),
     group_tables!(rk_api_certificates::generated::certificates_v1),
     group_tables!(rk_api_coordination::generated::coordination_v1),
     group_tables!(rk_api_discovery::generated::discovery_v1),
     group_tables!(rk_api_events::generated::events_v1),
+    group_tables!(rk_api_flowcontrol::generated::flowcontrol_v1),
     group_tables!(rk_api_networking::generated::networking_v1),
     group_tables!(rk_api_policy::generated::policy_v1),
     group_tables!(rk_api_rbac::generated::rbac_v1),
@@ -67,6 +74,11 @@ pub static SERVED_GROUPS: [GroupTables; 16] = [
     group_tables!(rk_api_storage::generated::storage_v1),
     group_tables!(rk_api_node::generated::node_v1),
     group_tables!(rk_api_apiextensions::generated::apiextensions_v1),
+    group_tables!(rk_api_apiregistration::generated::apiregistration_v1),
+    // Opt-in `resource.k8s.io/v1` (`with_dynamic_resources`): the DRA CRUD
+    // conformance specs patch every kind with a strategic merge patch.
+    group_tables!(rk_api_resource::generated::resource_v1),
+    group_tables!(rk_api_storagemigration::generated::storagemigration_v1),
 ];
 
 /// Strategic-merge registry over [`SERVED_GROUPS`].
@@ -156,7 +168,120 @@ mod tests {
                 def.resource
             ));
         }
+        // The opt-in kinds (`lookup_served`) are not in `ALL`.
+        for def in [
+            &crate::registry::CUSTOMRESOURCEDEFINITIONS,
+            &crate::registry::APISERVICES,
+            &crate::registry::DEVICECLASSES,
+            &crate::registry::RESOURCECLAIMS,
+            &crate::registry::RESOURCECLAIMTEMPLATES,
+            &crate::registry::RESOURCESLICES,
+            &crate::registry::DEVICETAINTRULES,
+        ] {
+            crate::with_kind!(def.id, |K| assert!(
+                descriptor::<K>().is_some(),
+                "{}",
+                def.resource
+            ));
+        }
         assert!(descriptor::<rk_api_autoscaling::Scale>().is_some());
+    }
+
+    /// `resource.k8s.io/v1` strategic merge: `ResourceClaimStatus.reservedFor`
+    /// merges by `uid` (`patchStrategy=merge`, `patchMergeKey=uid`),
+    /// `DeviceTaintRuleStatus.conditions` by `type`, and the atomic lists
+    /// (`DeviceClassSpec.selectors`, `ResourceSliceSpec.devices`) are
+    /// replaced, like upstream v1.37.3 `k8s.io/api/resource/v1`.
+    #[test]
+    fn strategic_merge_resource_v1() {
+        use rk_api_resource::{DeviceClass, DeviceTaintRule, ResourceClaim, ResourceSlice};
+        let (out, _) = apply::<ResourceClaim>(
+            PatchKind::Strategic,
+            br#"{"metadata":{"name":"c","labels":{"a":"1"}},
+                 "status":{"reservedFor":[{"resource":"pods","name":"p1","uid":"u1"}]}}"#,
+            br#"{"metadata":{"labels":{"b":"2"}},
+                 "status":{"reservedFor":[{"resource":"pods","name":"p2","uid":"u2"}]}}"#,
+            Fv::Strict,
+        )
+        .unwrap();
+        let o = json(&out);
+        assert_eq!(
+            o["metadata"]["labels"],
+            serde_json::json!({"a": "1", "b": "2"})
+        );
+        let mut uids: Vec<_> = o["status"]["reservedFor"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["uid"].as_str().unwrap().to_owned())
+            .collect();
+        uids.sort();
+        assert_eq!(uids, ["u1", "u2"], "{o}");
+
+        let cond = |t: &str, s: &str| {
+            format!(
+                r#"{{"type":"{t}","status":"{s}","reason":"R","message":"m","lastTransitionTime":"2026-01-01T00:00:00Z"}}"#
+            )
+        };
+        let cur = format!(
+            r#"{{"spec":{{"taint":{{"key":"k","effect":"None"}}}},"status":{{"conditions":[{},{}]}}}}"#,
+            cond("A", "True"),
+            cond("B", "True")
+        );
+        let patch = format!(
+            r#"{{"spec":{{"taint":{{"effect":"NoExecute"}}}},"status":{{"conditions":[{}]}}}}"#,
+            cond("B", "False")
+        );
+        let (out, _) = apply::<DeviceTaintRule>(
+            PatchKind::Strategic,
+            cur.as_bytes(),
+            patch.as_bytes(),
+            Fv::Strict,
+        )
+        .unwrap();
+        let o = json(&out);
+        assert_eq!(
+            o["spec"]["taint"],
+            serde_json::json!({"key": "k", "effect": "NoExecute"})
+        );
+        let conds = o["status"]["conditions"].as_array().unwrap();
+        assert_eq!(conds.len(), 2, "{o}");
+        assert!(
+            conds
+                .iter()
+                .any(|c| c["type"] == "A" && c["status"] == "True")
+        );
+        assert!(
+            conds
+                .iter()
+                .any(|c| c["type"] == "B" && c["status"] == "False")
+        );
+
+        let (out, _) = apply::<DeviceClass>(
+            PatchKind::Strategic,
+            br#"{"spec":{"selectors":[{"cel":{"expression":"false"}},{"cel":{"expression":"true"}}]}}"#,
+            br#"{"spec":{"selectors":[{"cel":{"expression":"1 == 0"}}]}}"#,
+            Fv::Strict,
+        )
+        .unwrap();
+        assert_eq!(
+            json(&out)["spec"]["selectors"],
+            serde_json::json!([{"cel": {"expression": "1 == 0"}}])
+        );
+
+        let (out, _) = apply::<ResourceSlice>(
+            PatchKind::Strategic,
+            br#"{"spec":{"driver":"d","devices":[{"name":"a"},{"name":"b"}]}}"#,
+            br#"{"spec":{"devices":[{"name":"device-0"}]}}"#,
+            Fv::Strict,
+        )
+        .unwrap();
+        let o = json(&out);
+        assert_eq!(
+            o["spec"]["devices"],
+            serde_json::json!([{"name": "device-0"}])
+        );
+        assert_eq!(o["spec"]["driver"], "d");
     }
 
     #[test]
@@ -219,6 +344,25 @@ mod tests {
         let e = apply::<ConfigMap>(PatchKind::Json, cur.as_bytes(), body.as_bytes(), Fv::Warn)
             .unwrap_err();
         assert_eq!(e.code(), 422, "{}", e.message());
+    }
+
+    /// `kubectl apply` of an existing `APIService` sends a strategic merge
+    /// patch: like upstream's typed `kube-aggregator` storage it is applied
+    /// (never `415`), merging into the stored spec.
+    #[test]
+    fn strategic_merge_patches_api_services() {
+        let cur = br#"{"apiVersion":"apiregistration.k8s.io/v1","kind":"APIService","metadata":{"name":"v1alpha1.wardle.example.com"},"spec":{"group":"wardle.example.com","version":"v1alpha1","service":{"namespace":"w","name":"api","port":443},"caBundle":"QQ==","groupPriorityMinimum":1000,"versionPriority":15}}"#;
+        let (out, _) = apply::<rk_api_apiregistration::APIService>(
+            PatchKind::Strategic,
+            cur,
+            br#"{"spec":{"caBundle":"Qg=="}}"#,
+            Fv::Strict,
+        )
+        .unwrap();
+        let v = json(&out);
+        assert_eq!(v["spec"]["caBundle"], "Qg==");
+        assert_eq!(v["spec"]["service"]["name"], "api");
+        assert_eq!(v["spec"]["versionPriority"], 15);
     }
 
     #[test]

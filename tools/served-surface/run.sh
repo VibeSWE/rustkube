@@ -15,7 +15,11 @@
 #   SKEW_HARNESS_CACHE=<dir>    Pinned kubectl cache directory
 #
 # Usage:
-#   tools/served-surface/run.sh [--report <file.json>] [--work-dir <dir>] [--kubectl <path>]
+#   tools/served-surface/run.sh [--report <file.json>] [--served-out <file.json>] [--work-dir <dir>] [--kubectl <path>]
+#
+# `--served-out` writes the served discovery snapshot; `cargo xtask
+# regen-surface --served <file.json>` then drops every served key from
+# `missing` (prune-only).
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)

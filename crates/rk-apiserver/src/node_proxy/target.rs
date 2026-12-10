@@ -30,12 +30,63 @@ impl Host {
 }
 
 /// How an upstream is reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Via {
-    /// Verified-kubelet mTLS transport.
-    Kubelet,
-    /// Plain (`http:`) or backend-CA verified (`https:`) proxy transport.
+    /// Verified-kubelet mTLS transport to the kubelet of `node`: besides
+    /// the chain / address verification, its serving leaf must identify
+    /// `node` itself (see `transport::kubelet_leaf_identifies`).
+    Kubelet { node: String },
+    /// Plain (`http:`) or backend-CA verified (`https:`) proxy transport
+    /// (non-kubelet node ports).
     Backend { https: bool },
+    /// Pod / service endpoint proxy transport: plain (`http:`) or, for
+    /// `https:`, the [`super::tls::EndpointTls`] client (upstream
+    /// `CreateProxyTransport` by default).
+    Endpoint { https: bool },
+}
+
+/// Upstream TCP port representation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TargetPort {
+    /// Scheme default (omitted in `loc.Host`, matching upstream
+    /// `pkg/registry/core/pod/strategy.go:615-622`).
+    Default(u16),
+    /// Canonical explicit numeric port (e.g., `8080`, `10250`).
+    Numeric(u16),
+    /// Non-canonical or non-numeric explicit port string passed literally into
+    /// `loc.Host` (upstream `pkg/registry/core/pod/strategy.go:598`,
+    /// `pkg/registry/core/node/strategy.go:291`), e.g., `"010250"` or `"ui"`.
+    Literal(String),
+}
+
+impl TargetPort {
+    pub(crate) fn from_explicit(port: &str) -> Self {
+        if let Some(n) = numeric_port(port) {
+            if n.to_string() == port {
+                return Self::Numeric(n);
+            }
+        }
+        Self::Literal(port.to_owned())
+    }
+
+    /// TCP port to dial, or an error message if a literal port is not a valid
+    /// decimal TCP port (matching Go's `url.Parse` / `net.Dial` rejection of
+    /// non-numeric ports like `:ui`).
+    pub(crate) fn dial_port(&self) -> Result<u16, String> {
+        match self {
+            Self::Default(p) | Self::Numeric(p) => Ok(*p),
+            Self::Literal(s) => {
+                if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(p) = s.parse::<u16>() {
+                        if p != 0 {
+                            return Ok(p);
+                        }
+                    }
+                }
+                Err(format!("invalid port \":{s}\" after host"))
+            }
+        }
+    }
 }
 
 /// A resolved upstream location.
@@ -43,19 +94,32 @@ pub(crate) enum Via {
 pub(crate) struct Upstream {
     pub(crate) via: Via,
     pub(crate) host: Host,
-    pub(crate) port: u16,
+    pub(crate) port: TargetPort,
     /// Proxy kinds: every resolved address must be global unicast
     /// (upstream `address not allowed`).
     pub(crate) proxyable_only: bool,
 }
 
 impl Upstream {
-    /// `host:port` (`[v6]:port`).
+    /// `host:port` (`[v6]:port`), or bare `host` (`[v6]`) when the scheme
+    /// default port was implicit (upstream `loc.Host`).
     pub(crate) fn authority(&self) -> String {
-        match &self.host {
-            Host::Ip(IpAddr::V6(v6)) => format!("[{v6}]:{}", self.port),
-            Host::Ip(IpAddr::V4(v4)) => format!("{v4}:{}", self.port),
-            Host::Name(n) => format!("{n}:{}", self.port),
+        match &self.port {
+            TargetPort::Default(_) => match &self.host {
+                Host::Ip(IpAddr::V6(v6)) => format!("[{v6}]"),
+                Host::Ip(IpAddr::V4(v4)) => v4.to_string(),
+                Host::Name(n) => n.clone(),
+            },
+            TargetPort::Numeric(p) => match &self.host {
+                Host::Ip(IpAddr::V6(v6)) => format!("[{v6}]:{p}"),
+                Host::Ip(IpAddr::V4(v4)) => format!("{v4}:{p}"),
+                Host::Name(n) => format!("{n}:{p}"),
+            },
+            TargetPort::Literal(s) => match &self.host {
+                Host::Ip(IpAddr::V6(v6)) => format!("[{v6}]:{s}"),
+                Host::Ip(IpAddr::V4(v4)) => format!("{v4}:{s}"),
+                Host::Name(n) => format!("{n}:{s}"),
+            },
         }
     }
 }
@@ -112,6 +176,16 @@ pub(crate) async fn get_pod<S: KvStore>(
     p.lookup::<Pod>(ns, name)
         .await?
         .ok_or_else(|| ApiError::not_found(gr("", "pods"), name))
+}
+
+/// The UID the kubelet request names so it reaches exactly this Pod (never a
+/// same-name previous Pod whose sandbox is still on the node): the kubelet API
+/// UID segment grammar (hex digits and dashes, at most 64 bytes; every UID the
+/// API server assigns is a UUID). `None` only for a UID outside that grammar.
+pub(crate) fn kubelet_pod_uid(pod: &Pod) -> Option<&str> {
+    let uid = pod.metadata.uid.as_str();
+    (!uid.is_empty() && uid.len() <= 64 && uid.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
+        .then_some(uid)
 }
 
 /// Upstream `validateContainer`: the named container must exist (regular,
@@ -171,6 +245,8 @@ pub const KUBELET_WEBSOCKETS_FEATURE: &str = "ExtendWebSocketsToKubelet";
 /// A kubelet's address, port and declared streaming capability.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KubeletEndpoint {
+    /// The `Node` name (the identity its serving certificate must carry).
+    pub(crate) node: String,
     pub(crate) host: Host,
     pub(crate) port: u16,
     /// The node declares [`KUBELET_WEBSOCKETS_FEATURE`].
@@ -218,6 +294,7 @@ pub(crate) async fn kubelet_endpoint<S: KvStore>(
         .iter()
         .any(|f| f == KUBELET_WEBSOCKETS_FEATURE);
     Ok(KubeletEndpoint {
+        node: node_name.to_owned(),
         host: Host::parse(&host.address),
         port,
         websockets,
@@ -238,51 +315,50 @@ fn numeric_port(s: &str) -> Option<u16> {
     s.parse::<u16>().ok().filter(|&p| p != 0)
 }
 
-/// `pods/proxy` target: pod IP + the requested (numeric, or named container)
-/// port, else the first declared container port, else the scheme default.
-pub(crate) fn pod_proxy_target(pod: &Pod, scheme: &str, port: &str) -> ApiResult<(IpAddr, u16)> {
+/// `pods/proxy` target (upstream `pkg/registry/core/pod/strategy.go:585-627`):
+/// pod IP + the first declared container port ONLY when `port` is omitted
+/// (falling back to the scheme default); any explicit `port` (numeric or
+/// non-numeric like `web:ui`) is passed literally into the backend URL without
+/// resolving named container ports.
+pub(crate) fn pod_proxy_target(
+    pod: &Pod,
+    scheme: &str,
+    port: &str,
+) -> ApiResult<(IpAddr, TargetPort)> {
     let ip = pod_ip(pod).ok_or_else(|| ApiError::bad_request("address not allowed"))?;
-    let containers = pod.spec.containers.as_deref().unwrap_or_default();
-    let declared = containers.iter().flat_map(|c| c.ports.iter());
-    let port = if port.is_empty() {
+    let target_port = if port.is_empty() {
+        let containers = pod.spec.containers.as_deref().unwrap_or_default();
         containers
             .iter()
             .find_map(|c| c.ports.first())
             .and_then(|p| u16::try_from(p.container_port).ok())
             .filter(|&p| p != 0)
-            .unwrap_or(if scheme == "https" { 443 } else { 80 })
-    } else if let Some(n) = numeric_port(port) {
-        n
+            .map_or_else(
+                || TargetPort::Default(if scheme == "https" { 443 } else { 80 }),
+                TargetPort::Numeric,
+            )
     } else {
-        let mut named = declared.filter(|p| p.name == port);
-        named
-            .next()
-            .and_then(|p| u16::try_from(p.container_port).ok())
-            .filter(|&p| p != 0)
-            .ok_or_else(|| {
-                ApiError::bad_request(format!(
-                    "pod {} has no container port named {port:?}",
-                    pod.metadata.name
-                ))
-            })?
+        TargetPort::from_explicit(port)
     };
-    Ok((ip, port))
+    Ok((ip, target_port))
 }
 
-/// Upstream Service `ResourceLocation`: a numeric port selects the Service
-/// port of that number (its name keys the EndpointSlice port), a name (or
-/// `""`) is used directly; a random ready endpoint whose address belongs to
-/// a pod in the namespace is chosen (`503` when there is none).
+/// Upstream Service `ResourceLocation`
+/// (`pkg/registry/core/service/storage/storage.go:407-462`): a numeric port
+/// looks up the Service object to map the number to its declared port name
+/// (`404` if the Service does not exist, `503` if the port is not declared);
+/// a non-numeric port (or `""`) skips the Service lookup (so a missing Service
+/// with no EndpointSlices returns `503 no endpoints available for service …`,
+/// matching upstream `storage.go:415,447`); a random ready endpoint whose
+/// address belongs to a pod in the namespace is chosen (`503` when none).
 ///
 /// * Only the Service's own slices are decoded: a stored slice whose bytes
 ///   cannot contain the `kubernetes.io/service-name: <name>` label (both
 ///   strings must appear verbatim in the protobuf) is skipped undecoded, and
 ///   the label is checked exactly after decoding.
 /// * Dual-stack: endpoints of the Service's primary IP family
-///   (`spec.ipFamilies[0]`) are tried first, the other family only when no
-///   primary-family endpoint qualifies.
-/// * Unless `allow_host_network`, endpoints backed by `spec.hostNetwork`
-///   pods are refused (see [`guard_host_network`]).
+///   (`spec.ipFamilies[0]`, when the Service exists) are tried first, the
+///   other family only when no primary-family endpoint qualifies.
 pub(crate) async fn service_target<S: KvStore>(
     p: &ApiPipeline<S>,
     ns: &str,
@@ -290,23 +366,36 @@ pub(crate) async fn service_target<S: KvStore>(
     port: &str,
     allow_host_network: bool,
 ) -> ApiResult<(IpAddr, u16)> {
-    let svc = p
-        .lookup::<Service>(ns, name)
-        .await?
-        .ok_or_else(|| ApiError::not_found(gr("", "services"), name))?;
-    let port_name = match port.parse::<i64>() {
-        Ok(n) => svc
-            .spec
-            .ports
-            .iter()
-            .find(|sp| i64::from(sp.port) == n)
-            .map(|sp| sp.name.clone())
-            .ok_or_else(|| {
-                ApiError::unavailable(format!("no service port {n} found for service {name:?}"))
-            })?,
-        Err(_) => port.to_owned(),
+    let (port_name, primary) = match port.parse::<i64>() {
+        Ok(n) => {
+            let svc = p
+                .lookup::<Service>(ns, name)
+                .await?
+                .ok_or_else(|| ApiError::not_found(gr("", "services"), name))?;
+            let pn = svc
+                .spec
+                .ports
+                .iter()
+                .find(|sp| i64::from(sp.port) == n)
+                .map(|sp| sp.name.clone())
+                .ok_or_else(|| {
+                    ApiError::unavailable(format!("no service port {n} found for service {name:?}"))
+                })?;
+            (pn, svc.spec.ip_families.first().cloned())
+        }
+        Err(_) => {
+            // Upstream `pkg/registry/core/service/storage/storage.go:415`:
+            // only read the Service object for a numeric port. If the Service
+            // happens to exist we still honour its primary IP family, but a
+            // missing Service must fall through to EndpointSlice lookup (`503`).
+            let primary = p
+                .lookup::<Service>(ns, name)
+                .await?
+                .and_then(|svc| svc.spec.ip_families.first().cloned());
+            (port.to_owned(), primary)
+        }
     };
-    let primary = svc.spec.ip_families.first().map(String::as_str);
+    let primary = primary.as_deref();
     let slices = service_slices(p, ns, name).await?;
     // (primary family, address, port, pod)
     let mut candidates: Vec<(bool, IpAddr, u16, String)> = Vec::new();
@@ -361,7 +450,8 @@ pub(crate) async fn service_target<S: KvStore>(
             let Some(&&(_, addr, num, ref pod_name)) = group.get((start + i) % n) else {
                 continue;
             };
-            // Upstream `isValidAddress`: only proxy to addresses that are pods.
+            // Upstream `isValidAddress` (`pkg/registry/core/service/storage/storage.go:464-489`):
+            // only proxy to addresses that belong to a pod in this namespace.
             let Some(pod) = p.lookup::<Pod>(ns, pod_name).await? else {
                 continue;
             };
@@ -450,33 +540,37 @@ fn random_index(n: usize) -> usize {
     usize::try_from(r % u64::try_from(n).unwrap_or(u64::MAX)).unwrap_or(0)
 }
 
-/// `nodes/proxy` target: the kubelet (no port, or the kubelet port) over the
-/// verified kubelet transport, else `scheme://address:port` over the proxy
-/// transport.
+/// `nodes/proxy` target (upstream `pkg/registry/core/node/strategy.go:263-292`):
+/// selects the verified kubelet mTLS transport for `node` ONLY when the
+/// requested port is omitted or matches the published kubelet port **string**
+/// (`port == kport.to_string()`), so leading-zero spellings such as
+/// `nodes/N:010250/proxy` or `nodes/https:N:010250/proxy` use the ordinary
+/// proxy transport without the kubelet client certificate.
 pub(crate) fn node_proxy_target(
+    node: &str,
     kubelet: (Host, u16),
     scheme: &str,
     port: &str,
-) -> ApiResult<Upstream> {
+) -> Upstream {
     let (host, kport) = kubelet;
-    if port.is_empty() || numeric_port(port) == Some(kport) {
-        return Ok(Upstream {
-            via: Via::Kubelet,
+    if port.is_empty() || port == kport.to_string() {
+        return Upstream {
+            via: Via::Kubelet {
+                node: node.to_owned(),
+            },
             host,
-            port: kport,
+            port: TargetPort::Numeric(kport),
             proxyable_only: true,
-        });
+        };
     }
-    let port = numeric_port(port)
-        .ok_or_else(|| ApiError::bad_request(format!("invalid node port {port:?}")))?;
-    Ok(Upstream {
+    Upstream {
         via: Via::Backend {
             https: scheme == "https",
         },
         host,
-        port,
+        port: TargetPort::from_explicit(port),
         proxyable_only: true,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -529,13 +623,27 @@ mod tests {
     fn pod_proxy_ports() {
         let p = pod(&[("a", &[]), ("b", &[("http", 8080), ("metrics", 9090)])]);
         let ip: IpAddr = "10.1.2.3".parse().unwrap();
-        assert_eq!(pod_proxy_target(&p, "", "").unwrap(), (ip, 8080));
-        assert_eq!(pod_proxy_target(&p, "", "metrics").unwrap(), (ip, 9090));
-        assert_eq!(pod_proxy_target(&p, "", "81").unwrap(), (ip, 81));
-        assert_eq!(pod_proxy_target(&p, "", "nope").unwrap_err().code(), 400);
+        // Omitted port picks the first declared container port (`pod/strategy.go:599`).
+        assert_eq!(
+            pod_proxy_target(&p, "", "").unwrap(),
+            (ip, TargetPort::Numeric(8080))
+        );
+        // Explicit port is passed literally, NEVER resolved against container port names.
+        assert_eq!(
+            pod_proxy_target(&p, "", "metrics").unwrap(),
+            (ip, TargetPort::Literal("metrics".to_owned()))
+        );
+        assert_eq!(
+            pod_proxy_target(&p, "", "81").unwrap(),
+            (ip, TargetPort::Numeric(81))
+        );
+        assert_eq!(
+            pod_proxy_target(&p, "", "nope").unwrap(),
+            (ip, TargetPort::Literal("nope".to_owned()))
+        );
         assert_eq!(
             pod_proxy_target(&pod(&[("a", &[])]), "https", "").unwrap(),
-            (ip, 443)
+            (ip, TargetPort::Default(443))
         );
     }
 
@@ -593,13 +701,34 @@ mod tests {
     #[test]
     fn node_targets() {
         let k = (Host::Ip("10.0.0.9".parse().unwrap()), 10250);
-        let t = node_proxy_target(k.clone(), "", "").unwrap();
-        assert_eq!((t.via, t.port), (Via::Kubelet, 10250));
-        let t = node_proxy_target(k.clone(), "", "10250").unwrap();
-        assert_eq!(t.via, Via::Kubelet);
-        let t = node_proxy_target(k.clone(), "https", "9100").unwrap();
-        assert_eq!((t.via, t.port), (Via::Backend { https: true }, 9100));
+        let kubelet = Via::Kubelet {
+            node: "n1".to_owned(),
+        };
+        let t = node_proxy_target("n1", k.clone(), "", "");
+        assert_eq!((&t.via, &t.port), (&kubelet, &TargetPort::Numeric(10250)));
+        let t = node_proxy_target("n1", k.clone(), "", "10250");
+        assert_eq!(t.via, kubelet);
+        // Leading-zero port string does NOT match published kubelet port string
+        // (`node/strategy.go:281`), so it must select the ordinary proxy transport.
+        let t = node_proxy_target("n1", k.clone(), "https", "010250");
+        assert_eq!(
+            (&t.via, &t.port),
+            (
+                &Via::Backend { https: true },
+                &TargetPort::Literal("010250".to_owned())
+            )
+        );
+        assert_eq!(t.port.dial_port().unwrap(), 10250);
+        let t = node_proxy_target("n1", k.clone(), "", "010250");
+        assert_eq!(t.via, Via::Backend { https: false });
+        let t = node_proxy_target("n1", k.clone(), "https", "9100");
+        assert_eq!(
+            (&t.via, &t.port),
+            (&Via::Backend { https: true }, &TargetPort::Numeric(9100))
+        );
         assert_eq!(t.authority(), "10.0.0.9:9100");
-        assert_eq!(node_proxy_target(k, "", "x").unwrap_err().code(), 400);
+        let t = node_proxy_target("n1", k, "", "x");
+        assert_eq!(t.via, Via::Backend { https: false });
+        assert!(t.port.dial_port().is_err());
     }
 }

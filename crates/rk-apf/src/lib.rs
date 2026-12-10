@@ -14,7 +14,7 @@
 //!   `global-default`, `catch-all`) with deterministic RFC 4122 UIDs.
 //! * [`classifier`]: compiles `FlowSchema` + `PriorityLevelConfiguration` sets
 //!   ordered by `(matchingPrecedence, name)`, evaluates `Dangling` and
-//!   `FlowSchemaReference` status conditions, matches subjects / resource rules
+//!   `ConcurrencyShared` status conditions, matches subjects / resource rules
 //!   / non-resource URL rules, computes flow distinguishers (`ByUser`,
 //!   `ByNamespace`, `None`), and guarantees total `catch-all` fallback.
 //! * [`shuffle`]: deterministic zero-duplicate shuffle-sharding [`Dealer`]
@@ -53,17 +53,18 @@ pub mod shuffle;
 pub use rk_api_flowcontrol;
 
 pub use bootstrap::{
-    AUTOUPDATE_ANNOTATION, CONDITION_DANGLING, CONDITION_FLOW_SCHEMA_REFERENCE,
-    CONDITION_STATUS_FALSE, CONDITION_STATUS_TRUE, DISTINGUISHER_BY_NAMESPACE,
-    DISTINGUISHER_BY_USER, FS_CATCH_ALL, FS_EXEMPT, FS_GLOBAL_DEFAULT, FS_KUBE_CONTROLLER_MANAGER,
-    FS_KUBE_SCHEDULER, FS_KUBE_SYSTEM_SERVICE_ACCOUNTS, FS_PROBES, FS_SERVICE_ACCOUNTS,
-    FS_SYSTEM_LEADER_ELECTION, FS_SYSTEM_NODE_HIGH, FS_SYSTEM_NODES, LIMIT_RESPONSE_QUEUE,
-    LIMIT_RESPONSE_REJECT, PL_CATCH_ALL, PL_EXEMPT, PL_GLOBAL_DEFAULT, PL_LEADER_ELECTION,
-    PL_NODE_HIGH, PL_SYSTEM, PL_WORKLOAD_HIGH, PL_WORKLOAD_LOW, PRIORITY_LEVEL_TYPE_EXEMPT,
-    PRIORITY_LEVEL_TYPE_LIMITED, REASON_FOUND, REASON_NOT_FOUND, REASON_REFERENCED,
-    REASON_UNREFERENCED, bootstrap_flow_schemas, bootstrap_priority_level_configurations,
-    flow_schema_uid, mandatory_catch_all_flow_schema, mandatory_catch_all_priority_level,
-    mandatory_exempt_flow_schema, mandatory_exempt_priority_level, mandatory_flow_schemas,
+    AUTOUPDATE_ANNOTATION, CONDITION_CONCURRENCY_SHARED, CONDITION_DANGLING,
+    CONDITION_FLOW_SCHEMA_REFERENCE, CONDITION_STATUS_FALSE, CONDITION_STATUS_TRUE,
+    DISTINGUISHER_BY_NAMESPACE, DISTINGUISHER_BY_USER, FS_CATCH_ALL, FS_EXEMPT, FS_GLOBAL_DEFAULT,
+    FS_KUBE_CONTROLLER_MANAGER, FS_KUBE_SCHEDULER, FS_KUBE_SYSTEM_SERVICE_ACCOUNTS, FS_PROBES,
+    FS_SERVICE_ACCOUNTS, FS_SYSTEM_LEADER_ELECTION, FS_SYSTEM_NODE_HIGH, FS_SYSTEM_NODES,
+    LIMIT_RESPONSE_QUEUE, LIMIT_RESPONSE_REJECT, PL_CATCH_ALL, PL_EXEMPT, PL_GLOBAL_DEFAULT,
+    PL_LEADER_ELECTION, PL_NODE_HIGH, PL_SYSTEM, PL_WORKLOAD_HIGH, PL_WORKLOAD_LOW,
+    PRIORITY_LEVEL_TYPE_EXEMPT, PRIORITY_LEVEL_TYPE_LIMITED, REASON_FOUND, REASON_NOT_FOUND,
+    REASON_REFERENCED, REASON_UNREFERENCED, bootstrap_flow_schemas,
+    bootstrap_priority_level_configurations, flow_schema_uid, mandatory_catch_all_flow_schema,
+    mandatory_catch_all_priority_level, mandatory_exempt_flow_schema,
+    mandatory_exempt_priority_level, mandatory_flow_schemas,
     mandatory_priority_level_configurations, priority_level_uid, suggested_flow_schemas,
     suggested_priority_level_configurations,
 };

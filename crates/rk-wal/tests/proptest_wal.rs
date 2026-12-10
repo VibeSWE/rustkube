@@ -63,6 +63,19 @@ fn records(max_len: usize, max_n: usize) -> impl Strategy<Value = Vec<(WalRecord
 proptest! {
     #![proptest_config(cfg(1))]
 
+    /// Hardware CRC32C (pinned `crc32c` crate) == slicing-by-8 reference on random input,
+    /// random seeds and random split points.
+    #[test]
+    fn crc32c_hardware_matches_software(data in prop::collection::vec(any::<u8>(), 0..5000), seed in any::<u32>(), cut in any::<prop::sample::Index>()) {
+        prop_assert_eq!(rk_wal::crc32c_append(seed, &data), rk_wal::crc32c_append_soft(seed, &data));
+        let at = cut.index(data.len() + 1);
+        let (a, b) = data.split_at(at);
+        prop_assert_eq!(
+            rk_wal::crc32c_append(rk_wal::crc32c(a), b),
+            rk_wal::crc32c_append_soft(rk_wal::crc32c_append_soft(0, a), b)
+        );
+    }
+
     #[test]
     fn frame_round_trip(recs in records(3000, 12), epoch in 1u64..u64::MAX, seq in 1u64..1 << 40, idx in 1u64..1 << 40) {
         let mut b = BatchBuf::new();
@@ -90,13 +103,13 @@ proptest! {
         bytes in prop::collection::vec(any::<u8>(), 0..9000),
         epoch in any::<u64>(), seq in any::<u64>(), idx in any::<u64>(), cap in 0usize..5000,
     ) {
-        let _ = decode_frame(&bytes, Expect { epoch, seq, index: idx });
-        let _ = peek_frame_len(&bytes);
-        let _ = classify_segment_header(&bytes);
+        let _ignored = decode_frame(&bytes, Expect { epoch, seq, index: idx });
+        let _ignored = peek_frame_len(&bytes);
+        let _ignored = classify_segment_header(&bytes);
         let mut it = Records::new(&bytes, idx);
         for _ in it.by_ref().take(10_000) {}
-        let _ = it.is_malformed();
-        let _ = split_frame_payload(&bytes, cap);
+        let _ignored = it.is_malformed();
+        let _ignored = split_frame_payload(&bytes, cap);
     }
 
     #[test]

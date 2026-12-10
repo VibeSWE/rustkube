@@ -143,6 +143,11 @@ pub struct Attributes<'a> {
     pub label_selector: Option<&'a LabelSelectorAttributes>,
     /// Label selector parse outcome.
     pub label_selector_status: SelectorStatus,
+    /// Optional raw subresource bytes (e.g. legacy `Impersonate-Extra-*` key
+    /// whose percent-decoded bytes are not valid UTF-8, upstream
+    /// `impersonation.go:204-210`). When `Some`, RBAC compares against these
+    /// raw bytes instead of `request.target.subresource`.
+    pub raw_subresource: Option<&'a [u8]>,
 }
 
 const _: () = assert!(core::mem::size_of::<Attributes<'static>>() <= 256);
@@ -160,6 +165,7 @@ impl<'a> Attributes<'a> {
             field_selector_status: SelectorStatus::Absent,
             label_selector: None,
             label_selector_status: SelectorStatus::Absent,
+            raw_subresource: None,
         }
     }
 
@@ -377,8 +383,18 @@ impl RbacAuthorizer {
     }
 }
 
+fn rbac_decide(snapshot: &RbacSnapshot, attrs: &Attributes<'_>) -> Decision {
+    match attrs.raw_subresource {
+        Some(raw) => snapshot.authorize_raw_subresource(&attrs.request, raw),
+        None => snapshot.authorize(&attrs.request),
+    }
+}
+
 fn rbac_explain(snapshot: &RbacSnapshot, attrs: &Attributes<'_>) -> AuthorizerResult {
-    let e = snapshot.explain(&attrs.request);
+    let e = match attrs.raw_subresource {
+        Some(raw) => snapshot.explain_raw_subresource(&attrs.request, raw),
+        None => snapshot.explain(&attrs.request),
+    };
     AuthorizerResult {
         decision: e.decision,
         reason: e.reason,
@@ -398,7 +414,7 @@ fn rbac_rules_for(snapshot: &RbacSnapshot, user: &Subject<'_>, namespace: &str) 
 
 impl Authorizer for RbacAuthorizer {
     fn decide(&self, attrs: &Attributes<'_>) -> Decision {
-        self.store.load().authorize(&attrs.request)
+        rbac_decide(&self.store.load(), attrs)
     }
 
     fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
@@ -412,7 +428,7 @@ impl Authorizer for RbacAuthorizer {
 
 impl Authorizer for RbacSnapshot {
     fn decide(&self, attrs: &Attributes<'_>) -> Decision {
-        self.authorize(&attrs.request)
+        rbac_decide(self, attrs)
     }
 
     fn explain(&self, attrs: &Attributes<'_>) -> AuthorizerResult {
@@ -794,6 +810,7 @@ pub fn resource_attributes<'a>(user: Subject<'a>, attrs: &'a ResourceAttributes)
         field_selector_status: field_selector_status(field_selector),
         label_selector,
         label_selector_status: label_selector_status(label_selector),
+        raw_subresource: None,
     }
 }
 
@@ -849,17 +866,24 @@ fn review_status(
         }
     };
     let result = authz.explain(&attrs);
-    // Upstream `BuildEvaluationError`.
-    let mut evaluation_errors = Vec::with_capacity(3);
-    if !result.error.is_empty() {
-        evaluation_errors.push(result.error);
+    // Upstream `BuildEvaluationError`: the authorizer error (when non-empty)
+    // then every selector error, joined with "; ". Appended in place onto the
+    // authorizer's error `String` instead of collecting a per-review `Vec`
+    // (which allocated on EVERY review) and `join`ing it.
+    let mut evaluation_error = result.error;
+    let mut has_part = !evaluation_error.is_empty();
+    for selector_error in attrs.selector_errors() {
+        if has_part {
+            evaluation_error.push_str("; ");
+        }
+        evaluation_error.push_str(&selector_error);
+        has_part = true;
     }
-    evaluation_errors.extend(attrs.selector_errors());
     SubjectAccessReviewStatus {
         allowed: result.decision == Decision::Allow,
         denied: result.decision == Decision::Deny,
         reason: result.reason,
-        evaluation_error: evaluation_errors.join("; "),
+        evaluation_error,
     }
 }
 
@@ -1060,4 +1084,178 @@ pub fn self_subject_rules_review(
         evaluation_error: listing.error,
     };
     Ok(review)
+}
+
+#[cfg(test)]
+mod tests {
+    use rk_api_meta::{FieldSelectorRequirement, LabelSelectorRequirement};
+
+    use super::*;
+
+    /// Pre-change reference for [`review_status`] (per-review `Vec` + `join`).
+    fn review_status_reference(
+        authz: &dyn Authorizer,
+        user: Subject<'_>,
+        resource: Option<&ResourceAttributes>,
+        non_resource: Option<&NonResourceAttributes>,
+    ) -> SubjectAccessReviewStatus {
+        let attrs = match (resource, non_resource) {
+            (Some(ra), _) => resource_attributes(user, ra),
+            (None, Some(nra)) => non_resource_attributes(user, nra),
+            (None, None) => {
+                return SubjectAccessReviewStatus::default();
+            }
+        };
+        let result = authz.explain(&attrs);
+        let mut evaluation_errors = Vec::with_capacity(3);
+        if !result.error.is_empty() {
+            evaluation_errors.push(result.error);
+        }
+        evaluation_errors.extend(attrs.selector_errors());
+        SubjectAccessReviewStatus {
+            allowed: result.decision == Decision::Allow,
+            denied: result.decision == Decision::Deny,
+            reason: result.reason,
+            evaluation_error: evaluation_errors.join("; "),
+        }
+    }
+
+    /// Authorizer with a fixed explained outcome.
+    struct Fixed(Decision, &'static str, &'static str);
+
+    impl Authorizer for Fixed {
+        fn decide(&self, _attrs: &Attributes<'_>) -> Decision {
+            self.0
+        }
+
+        fn explain(&self, _attrs: &Attributes<'_>) -> AuthorizerResult {
+            AuthorizerResult {
+                decision: self.0,
+                reason: self.1.to_owned(),
+                error: self.2.to_owned(),
+            }
+        }
+    }
+
+    fn field_req(op: &str, values: &[&str]) -> FieldSelectorRequirement {
+        FieldSelectorRequirement {
+            key: "spec.nodeName".to_owned(),
+            operator: op.to_owned(),
+            values: values.iter().map(|v| (*v).to_owned()).collect(),
+        }
+    }
+
+    fn label_req(op: &str, values: &[&str]) -> LabelSelectorRequirement {
+        LabelSelectorRequirement {
+            key: "app".to_owned(),
+            operator: op.to_owned(),
+            values: values.iter().map(|v| (*v).to_owned()).collect(),
+        }
+    }
+
+    /// Field selectors: absent, parsed (raw + requirements), ignored (raw
+    /// parse error, bad operator), partially ignored.
+    fn field_selectors() -> Vec<Option<Box<FieldSelectorAttributes>>> {
+        let raw = |r: &str| {
+            Some(Box::new(FieldSelectorAttributes {
+                raw_selector: r.to_owned(),
+                requirements: Vec::new(),
+            }))
+        };
+        let reqs = |rs: Vec<FieldSelectorRequirement>| {
+            Some(Box::new(FieldSelectorAttributes {
+                raw_selector: String::new(),
+                requirements: rs,
+            }))
+        };
+        vec![
+            None,
+            raw("spec.nodeName=n1"),
+            raw("spec.nodeName"),
+            reqs(vec![field_req("In", &["n1"])]),
+            reqs(vec![field_req("Exists", &[])]),
+            reqs(vec![field_req("In", &["n1"]), field_req("Exists", &[])]),
+        ]
+    }
+
+    /// Label selectors: absent, parsed, ignored, partially ignored.
+    fn label_selectors() -> Vec<Option<Box<LabelSelectorAttributes>>> {
+        let reqs = |rs: Vec<LabelSelectorRequirement>| {
+            Some(Box::new(LabelSelectorAttributes {
+                raw_selector: String::new(),
+                requirements: rs,
+            }))
+        };
+        vec![
+            None,
+            reqs(vec![label_req("In", &["web"])]),
+            reqs(vec![label_req("Bogus", &["web"])]),
+            reqs(vec![label_req("Exists", &[]), label_req("In", &[])]),
+        ]
+    }
+
+    /// Every decision x reason x authorizer error.
+    fn authorizers() -> Vec<Fixed> {
+        let mut out = Vec::new();
+        for decision in [Decision::Allow, Decision::Deny, Decision::NoOpinion] {
+            for reason in ["", "why"] {
+                for error in ["", "boom"] {
+                    out.push(Fixed(decision, reason, error));
+                }
+            }
+        }
+        out
+    }
+
+    /// Every field selector status x label selector status.
+    fn resource_cases() -> Vec<ResourceAttributes> {
+        let mut out = Vec::new();
+        for field in field_selectors() {
+            for label in label_selectors() {
+                out.push(ResourceAttributes {
+                    namespace: "ns".to_owned(),
+                    verb: "list".to_owned(),
+                    resource: "pods".to_owned(),
+                    field_selector: field.clone(),
+                    label_selector: label,
+                    ..ResourceAttributes::default()
+                });
+            }
+        }
+        out
+    }
+
+    /// The in-place `BuildEvaluationError` join is byte-identical to the
+    /// reference `Vec` + `join("; ")` (and `allowed` / `denied` / `reason`
+    /// are untouched) for every decision x reason x authorizer error x field
+    /// selector status x label selector status, plus non-resource and
+    /// attribute-less reviews.
+    #[test]
+    fn review_status_matches_reference() {
+        let groups = vec!["system:authenticated".to_owned()];
+        let subject = Subject::bare(UserInfo::new("alice", &groups));
+        let non_resource = NonResourceAttributes {
+            path: "/healthz".to_owned(),
+            verb: "get".to_owned(),
+        };
+        let cases = resource_cases();
+        let mut multi_part = 0usize;
+        for authz in &authorizers() {
+            for ra in &cases {
+                let got = review_status(authz, subject, Some(ra), None);
+                let want = review_status_reference(authz, subject, Some(ra), None);
+                assert_eq!(got, want, "{ra:?} {:?} {:?}", authz.0, authz.2);
+                if got.evaluation_error.matches("; ").count() >= 2 {
+                    multi_part += 1;
+                }
+            }
+            for nra in [Some(&non_resource), None] {
+                assert_eq!(
+                    review_status(authz, subject, None, nra),
+                    review_status_reference(authz, subject, None, nra)
+                );
+            }
+        }
+        assert!(multi_part > 0, "no review joined three error parts");
+    }
 }

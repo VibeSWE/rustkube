@@ -6,11 +6,15 @@
 //!    verifying live Service/EndpointSlice updates, bounded debounce coalescing,
 //!    out-of-band kernel desync (`ENOENT`) automatic full-resync recovery,
 //!    JSON + Protobuf `ResourceObject` codecs, and `rk-metrics::ProxyMetrics`.
+//! 3. Reconcile-path allocation probes, counted per thread by a `CountingAlloc`
+//!    global allocator (the only `unsafe` in this binary).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use core::future::Future;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1858,7 +1862,10 @@ async fn r3_p2_6_graceful_shutdown_propagates_final_flush_error() {
     let stop_sig = shutdown.signal();
     // R3 P1-6: `run_retaining` hands the applier back even though the
     // final flush fails.
-    let task = tokio::spawn(async move { controller.run_retaining(&factory_bg, stop_sig).await });
+    let task =
+        tokio::spawn(
+            async move { Box::pin(controller.run_retaining(&factory_bg, stop_sig)).await },
+        );
 
     assert!(
         tokio::time::timeout(Duration::from_secs(5), handle.wait_synced())
@@ -2134,7 +2141,9 @@ async fn r4_p1_3_permanent_startup_error_eperm_aborts_immediately_while_transien
         let factory_bg = Arc::clone(&factory);
         let stop_sig = shutdown.signal();
         let task =
-            tokio::spawn(async move { controller.run_retaining(&factory_bg, stop_sig).await });
+            tokio::spawn(
+                async move { Box::pin(controller.run_retaining(&factory_bg, stop_sig)).await },
+            );
 
         let synced = tokio::time::timeout(Duration::from_secs(2), handle.wait_synced())
             .await
@@ -2684,4 +2693,1018 @@ async fn r7_p1_2_adopted_marker_cancelled_before_cache_sync_still_tears_down_sur
         TableOwnerProbe::Absent,
         "crash survivor deleted"
     );
+}
+
+/// Shares an [`rk_proxy_ebpf::InMemoryBpfMaps`] between the controller's fast
+/// path and the test.
+#[derive(Clone)]
+struct SharedBpfMaps(Arc<Mutex<rk_proxy_ebpf::InMemoryBpfMaps>>);
+
+impl rk_proxy_ebpf::BpfMapBackend for SharedBpfMaps {
+    fn update(
+        &mut self,
+        map: rk_proxy_ebpf::MapKind,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), rk_proxy_ebpf::EbpfError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .update(map, key, value)
+    }
+    fn delete(
+        &mut self,
+        map: rk_proxy_ebpf::MapKind,
+        key: &[u8],
+    ) -> Result<bool, rk_proxy_ebpf::EbpfError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .delete(map, key)
+    }
+    fn lookup(
+        &self,
+        map: rk_proxy_ebpf::MapKind,
+        key: &[u8],
+        value: &mut [u8],
+    ) -> Result<bool, rk_proxy_ebpf::EbpfError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .lookup(map, key, value)
+    }
+    fn keys(&self, map: rk_proxy_ebpf::MapKind) -> Result<Vec<Vec<u8>>, rk_proxy_ebpf::EbpfError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys(map)
+    }
+}
+
+/// `hybrid` mode end to end: nftables is programmed as in nftables-only
+/// mode, and the socket-LB maps follow every apply; a loader `EPERM` /
+/// `ENOSYS` degrades to nftables-only with the proxy fully synced.
+#[tokio::test]
+async fn hybrid_mode_programs_socket_lb_after_nftables_and_falls_back_on_eperm() {
+    use rk_proxy::ProxyMode;
+    use rk_proxy_ebpf::{EbpfConfig, EbpfError, EbpfErrorKind, HybridDataplane, InMemoryBpfMaps};
+
+    for load_errno in [None, Some(1), Some(38)] {
+        let mock = MockClient::with_format(ContentFormat::Protobuf);
+        let svc = ServiceResource(build_service(
+            "default",
+            "hybrid",
+            "1",
+            ServiceSpec {
+                type_: "ClusterIP".to_owned(),
+                cluster_ip: "10.96.92.1".to_owned(),
+                ports: vec![ServicePort {
+                    name: "http".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 80,
+                    target_port: IntOrString::from_int(8080),
+                    ..ServicePort::default()
+                }],
+                ..ServiceSpec::default()
+            },
+        ));
+        let eps = EndpointSliceResource(build_slice(
+            "default",
+            "hybrid-eps",
+            "hybrid",
+            "2",
+            "IPv4",
+            vec![EndpointPort {
+                name: Some("http".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(8080),
+                app_protocol: None,
+            }],
+            vec![
+                ep_on_node("10.244.1.92", "node-1", true, true, false),
+                ep_on_node("10.244.2.92", "node-2", true, true, false),
+            ],
+        ));
+        mock.seed_object(
+            &svc.object_ref().expect("svc ref"),
+            encode_raw(&svc, ContentFormat::Protobuf),
+        )
+        .expect("seed svc");
+        mock.seed_object(
+            &eps.object_ref().expect("eps ref"),
+            encode_raw(&eps, ContentFormat::Protobuf),
+        )
+        .expect("seed eps");
+        let (svc_watch_tx, svc_watch_rx) = MockWatchStream::pair();
+        let (eps_watch_tx, eps_watch_rx) = MockWatchStream::pair();
+        let client = RoutingMockClient::new(mock);
+        client.enqueue_watch_for("services", svc_watch_rx);
+        client.enqueue_watch_for("endpointslices", eps_watch_rx);
+        let factory = Arc::new(SharedInformerFactory::new(client));
+        let backend = Arc::new(FakeNftBackend::new());
+
+        let maps = SharedBpfMaps(Arc::new(Mutex::new(InMemoryBpfMaps::new().with_audit())));
+        let loaded = match load_errno {
+            None => Ok(maps.clone()),
+            Some(errno) => Err(EbpfError::new(
+                EbpfErrorKind::Unsupported,
+                errno,
+                "BPF_MAP_CREATE rk_svc_v4",
+            )),
+        };
+        let ebpf_cfg = EbpfConfig {
+            netns_scope: rk_proxy_ebpf::NetnsScope::AllInCgroup,
+            ..EbpfConfig::default()
+        };
+        let cfg = ProxyControllerConfig::for_node("node-1")
+            .with_mode(ProxyMode::Hybrid)
+            .with_debounce(Duration::from_millis(15), Duration::from_millis(50));
+        let controller = ProxyController::new(cfg, Arc::clone(&backend))
+            .expect("controller")
+            .with_fast_path(HybridDataplane::from_load(loaded, ebpf_cfg));
+        assert_eq!(
+            controller
+                .fast_path_status()
+                .map(rk_proxy_ebpf::FastPathStatus::is_active),
+            Some(load_errno.is_none())
+        );
+        let handle = controller.handle();
+        let shutdown = ShutdownController::new();
+        let factory_bg = Arc::clone(&factory);
+        let stop_sig = shutdown.signal();
+        let task = tokio::spawn(async move { controller.run(&factory_bg, stop_sig).await });
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), handle.wait_synced())
+                .await
+                .expect("sync timeout"),
+            "hybrid mode must sync (errno {load_errno:?})"
+        );
+        let st = handle.stats();
+        assert_eq!(
+            st.full_syncs, 1,
+            "nftables programmed exactly as nft-only mode"
+        );
+        assert_eq!(st.tracked_services, 1);
+        assert!(backend.batch_count() >= 1, "nftables batch committed");
+        match load_errno {
+            None => {
+                assert!(st.fast_path_active);
+                assert!(st.fast_path_syncs >= 1);
+                assert_eq!(st.fast_path_frontends, 1);
+                assert_eq!(st.fast_path_fallbacks, 0);
+                let maps = maps.0.lock().unwrap_or_else(PoisonError::into_inner);
+                // 1 master + 2 slots, 2 backends, 1 wildcard netns entry.
+                assert_eq!(maps.len(rk_proxy_ebpf::MapKind::SvcV4), 3);
+                assert_eq!(maps.len(rk_proxy_ebpf::MapKind::Backend), 2);
+                assert_eq!(maps.len(rk_proxy_ebpf::MapKind::Netns), 1);
+                assert!(maps.violations().is_empty());
+            }
+            Some(_) => {
+                assert!(!st.fast_path_active);
+                assert_eq!(st.fast_path_syncs, 0);
+                assert_eq!(st.fast_path_fallbacks, 1);
+            }
+        }
+
+        handle.shutdown();
+        drop(svc_watch_tx);
+        drop(eps_watch_tx);
+        let _ = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("shutdown timeout")
+            .expect("join")
+            .expect("clean exit");
+    }
+}
+
+/// P1-1 regression test: when nftables commits endpoint replacement A -> B
+/// and only post-commit cleanup (UDP conntrack eviction) fails carrying
+/// `committed_report()`, `ModeApplier` MUST sync BPF against the committed
+/// state BEFORE propagating the cleanup error so BPF never keeps serving
+/// retired endpoint A while cleanup retries.
+#[tokio::test]
+async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
+    use rk_proxy::ProxyMode;
+    use rk_proxy_ebpf::{
+        BackendVal, BpfPod, EbpfConfig, HybridDataplane, InMemoryBpfMaps, MapKind, NetnsScope,
+    };
+    use rk_proxy_nft::{
+        ConntrackCleaner, NftError, NftErrorKind, UdpConntrackEviction, UdpSourceClassifier,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct AlwaysFailCleaner(Arc<AtomicUsize>);
+    impl ConntrackCleaner for AlwaysFailCleaner {
+        fn evict_udp_endpoints(
+            &mut self,
+            _removed: &[UdpConntrackEviction],
+            _classifier: &UdpSourceClassifier,
+        ) -> Result<usize, NftError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(NftError::new(
+                NftErrorKind::Io,
+                "conntrack",
+                "injected persistent post-commit cleanup failure",
+            ))
+        }
+    }
+
+    let mock = MockClient::with_format(ContentFormat::Protobuf);
+    let svc = ServiceResource(build_service(
+        "default",
+        "cleanup-race",
+        "1",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.93.1".to_owned(),
+            ports: vec![
+                ServicePort {
+                    name: "http".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 80,
+                    target_port: IntOrString::from_int(8080),
+                    ..ServicePort::default()
+                },
+                ServicePort {
+                    name: "dns".to_owned(),
+                    protocol: "UDP".to_owned(),
+                    port: 53,
+                    target_port: IntOrString::from_int(5353),
+                    ..ServicePort::default()
+                },
+            ],
+            ..ServiceSpec::default()
+        },
+    ));
+    let ports = || {
+        vec![
+            EndpointPort {
+                name: Some("http".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(8080),
+                app_protocol: None,
+            },
+            EndpointPort {
+                name: Some("dns".to_owned()),
+                protocol: Some("UDP".to_owned()),
+                port: Some(5353),
+                app_protocol: None,
+            },
+        ]
+    };
+    let eps_a = EndpointSliceResource(build_slice(
+        "default",
+        "cleanup-race-eps",
+        "cleanup-race",
+        "2",
+        "IPv4",
+        ports(),
+        vec![ep_on_node("10.244.1.10", "node-1", true, true, false)],
+    ));
+    mock.seed_object(
+        &svc.object_ref().expect("svc ref"),
+        encode_raw(&svc, ContentFormat::Protobuf),
+    )
+    .expect("seed svc");
+    mock.seed_object(
+        &eps_a.object_ref().expect("eps ref"),
+        encode_raw(&eps_a, ContentFormat::Protobuf),
+    )
+    .expect("seed eps A");
+
+    let (svc_watch_tx, svc_watch_rx) = MockWatchStream::pair();
+    let (eps_watch_tx, eps_watch_rx) = MockWatchStream::pair();
+    let client = RoutingMockClient::new(mock);
+    client.enqueue_watch_for("services", svc_watch_rx);
+    client.enqueue_watch_for("endpointslices", eps_watch_rx);
+    let factory = Arc::new(SharedInformerFactory::new(client));
+    let backend = Arc::new(FakeNftBackend::new());
+
+    let maps = SharedBpfMaps(Arc::new(Mutex::new(InMemoryBpfMaps::new().with_audit())));
+    let cleaner_calls = Arc::new(AtomicUsize::new(0));
+    let ebpf_cfg = EbpfConfig {
+        netns_scope: NetnsScope::AllInCgroup,
+        ..EbpfConfig::default()
+    };
+    let cfg = ProxyControllerConfig::for_node("node-1")
+        .with_mode(ProxyMode::Hybrid)
+        .with_debounce(Duration::from_millis(15), Duration::from_millis(40))
+        .with_retry_backoff(Duration::from_millis(25), Duration::from_millis(100));
+    let controller = ProxyController::new(cfg, Arc::clone(&backend))
+        .expect("controller")
+        .with_conntrack_cleaner(AlwaysFailCleaner(Arc::clone(&cleaner_calls)))
+        .with_fast_path(HybridDataplane::from_load(Ok(maps.clone()), ebpf_cfg));
+    let handle = controller.handle();
+
+    let shutdown = ShutdownController::new();
+    let factory_bg = Arc::clone(&factory);
+    let stop_sig = shutdown.signal();
+    let task = tokio::spawn(async move { controller.run(&factory_bg, stop_sig).await });
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), handle.wait_synced())
+            .await
+            .expect("initial sync timeout")
+    );
+    let backend_ips = || -> Vec<IpAddr> {
+        let g = maps.0.lock().unwrap_or_else(PoisonError::into_inner);
+        g.entries(MapKind::Backend)
+            .into_iter()
+            .filter_map(|(_, v)| BackendVal::decode(&v).map(|b| b.ip()))
+            .collect()
+    };
+    assert_eq!(
+        backend_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 244, 1, 10))]
+    );
+
+    // Replace endpoint A (10.244.1.10) with endpoint B (10.244.1.20).
+    // nftables commits B, then `AlwaysFailCleaner` fails post-commit UDP cleanup
+    // with an error carrying `committed_report()`.
+    let eps_b = EndpointSliceResource(build_slice(
+        "default",
+        "cleanup-race-eps",
+        "cleanup-race",
+        "3",
+        "IPv4",
+        ports(),
+        vec![ep_on_node("10.244.1.20", "node-1", true, true, false)],
+    ));
+    assert!(
+        eps_watch_tx.push_event(ClientWatchEvent::Modified(encode_raw(
+            &eps_b,
+            ContentFormat::Protobuf
+        )))
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if cleaner_calls.load(Ordering::SeqCst) >= 1 && handle.stats().sync_errors >= 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for post-commit cleanup error"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Even while post-commit cleanup is STILL failing for retry, BPF MUST already
+    // serve ONLY endpoint B and never retired endpoint A!
+    assert_eq!(
+        backend_ips(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 244, 1, 20))],
+        "BPF must sync to committed endpoint B before propagating post-commit cleanup error"
+    );
+    assert!(
+        maps.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .violations()
+            .is_empty()
+    );
+
+    handle.shutdown();
+    drop(svc_watch_tx);
+    drop(eps_watch_tx);
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("shutdown timeout")
+            .expect("join"),
+    );
+}
+
+#[test]
+fn proxy_mode_parses_flag_values() {
+    use rk_proxy::ProxyMode;
+    assert_eq!(ProxyMode::parse("nftables"), Some(ProxyMode::Nftables));
+    assert_eq!(ProxyMode::parse("hybrid"), Some(ProxyMode::Hybrid));
+    assert_eq!(ProxyMode::parse("iptables"), None);
+    assert_eq!(ProxyMode::default(), ProxyMode::Nftables);
+    assert_eq!(ProxyMode::Hybrid.to_string(), "hybrid");
+    assert_eq!(
+        ProxyControllerConfig::for_node("n").mode,
+        ProxyMode::Nftables,
+        "nftables-only stays the default"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Reconcile-path allocation probes.
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts allocations (including `realloc` growth) made by the measuring
+/// thread only, so libtest's other threads and the Tokio workers of
+/// concurrently running async tests never pollute a probe.
+struct CountingAlloc;
+
+#[inline]
+fn record_alloc() {
+    if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        if let Ok(()) = ALLOCS.try_with(|c| c.set(c.get().saturating_add(1))) {}
+    }
+}
+
+// SAFETY: every method forwards unchanged to `System`, which upholds the
+// `GlobalAlloc` contract; the only extra work is a per-thread counter update.
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        record_alloc();
+        // SAFETY: same `layout` contract as the caller's.
+        unsafe { System.alloc(l) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: same `ptr`/`layout` contract as the caller's.
+        unsafe { System.dealloc(p, l) }
+    }
+
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        record_alloc();
+        // SAFETY: same `layout` contract as the caller's.
+        unsafe { System.alloc_zeroed(l) }
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new_size: usize) -> *mut u8 {
+        record_alloc();
+        // SAFETY: same `ptr`/`layout`/`new_size` contract as the caller's.
+        unsafe { System.realloc(p, l, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+/// Runs `f` with this thread's allocation counter armed and returns the
+/// number of allocations it made plus its output (dropped by the caller,
+/// outside the measured window).
+fn count_allocs<R>(f: impl FnOnce() -> R) -> (usize, R) {
+    ALLOCS.with(|c| c.set(0));
+    COUNTING.with(|on| on.set(true));
+    let out = f();
+    COUNTING.with(|on| on.set(false));
+    (ALLOCS.with(Cell::get), out)
+}
+
+/// The 43-Service corpus as the informer cache holds it: one `Arc` per object
+/// (what `Lister::list_all` hands back).
+fn informer_cache_corpus() -> (
+    ProxyConfig,
+    Vec<Arc<ServiceResource>>,
+    Vec<Arc<EndpointSliceResource>>,
+) {
+    let (services, slices) = build_43_service_homelab_corpus();
+    let svc_cache = services
+        .into_iter()
+        .map(|svc| Arc::new(ServiceResource::from(svc)))
+        .collect();
+    let eps_cache = slices
+        .into_iter()
+        .map(|eps| Arc::new(EndpointSliceResource::from(eps)))
+        .collect();
+    (ProxyConfig::for_node("node-1"), svc_cache, eps_cache)
+}
+
+/// Per-reconcile target compilation exactly as `compile_from_listers` did it
+/// at 87613e85: `list_all()` (one `Vec<Arc<_>>` each) followed by a deep clone
+/// of every cached Service and EndpointSlice before compiling.
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_reconcile_lister_compile_allocations() {
+    let (cfg, svc_cache, eps_cache) = informer_cache_corpus();
+    let (n, state) = count_allocs(|| {
+        let listed_svcs = svc_cache.clone();
+        let listed_eps = eps_cache.clone();
+        let svcs: Vec<Service> = listed_svcs.into_iter().map(|arc| arc.0.clone()).collect();
+        let slices: Vec<EndpointSlice> = listed_eps.into_iter().map(|arc| arc.0.clone()).collect();
+        ProxyState::from_snapshots(&cfg, &svcs, &slices)
+    });
+    assert!(state.service_count() >= 45);
+    const LISTER_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= LISTER_COMPILE_ALLOCS_BUDGET,
+        "LISTER_COMPILE_ALLOCS measured {n}"
+    );
+}
+
+/// Per-reconcile target compilation as `compile_from_listers` does it now:
+/// `list_all()` then `from_snapshot_refs` over the cached `Arc`s, with no deep
+/// clone; the result must equal `from_snapshots` over owned copies.
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_reconcile_lister_refs_compile_allocations() {
+    let (cfg, svc_cache, eps_cache) = informer_cache_corpus();
+    let (n, state) = count_allocs(|| {
+        let listed_svcs = svc_cache.clone();
+        let listed_eps = eps_cache.clone();
+        ProxyState::from_snapshot_refs(
+            &cfg,
+            listed_svcs.iter().map(|svc| &svc.0),
+            listed_eps.iter().map(|eps| &eps.0),
+        )
+    });
+    let (services, slices) = build_43_service_homelab_corpus();
+    assert_eq!(state, ProxyState::from_snapshots(&cfg, &services, &slices));
+    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= LISTER_REFS_COMPILE_ALLOCS_BUDGET,
+        "LISTER_REFS_COMPILE_ALLOCS measured {n}"
+    );
+}
+
+/// `ProxyState::from_snapshots` alone over owned snapshots (model compile cost).
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_model_compile_allocations() {
+    let cfg = ProxyConfig::for_node("node-1");
+    let (services, slices) = build_43_service_homelab_corpus();
+    let (n, state) = count_allocs(|| ProxyState::from_snapshots(&cfg, &services, &slices));
+    assert!(state.service_count() >= 45);
+    const MODEL_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= MODEL_COMPILE_ALLOCS_BUDGET,
+        "MODEL_COMPILE_ALLOCS measured {n}"
+    );
+}
+
+/// The full `ProxyState` deep clone `reconcile_once` made at 87613e85 to hand
+/// the target to the blocking apply task (`initial_sync` did the same for
+/// `sync_full`).
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_reconcile_target_clone_allocations() {
+    let cfg = ProxyConfig::for_node("node-1");
+    let (services, slices) = build_43_service_homelab_corpus();
+    let state = ProxyState::from_snapshots(&cfg, &services, &slices);
+    let (n, cloned) = count_allocs(|| state.clone());
+    assert_eq!(cloned, state);
+    const TARGET_CLONE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= TARGET_CLONE_ALLOCS_BUDGET,
+        "TARGET_CLONE_ALLOCS measured {n}"
+    );
+}
+
+/// `diff` for a one-endpoint EndpointSlice change in the 43-Service corpus.
+#[test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+fn probe_model_diff_allocations() {
+    let cfg = ProxyConfig::for_node("node-1");
+    let (services, mut slices) = build_43_service_homelab_corpus();
+    let old = ProxyState::from_snapshots(&cfg, &services, &slices);
+    let target_slice = slices
+        .iter_mut()
+        .find(|s| s.metadata.name == "app-cluster-01-v4")
+        .expect("app-cluster-01-v4 slice");
+    target_slice.endpoints = Some(vec![ep_on_node(
+        "10.244.1.250",
+        "node-1",
+        true,
+        true,
+        false,
+    )]);
+    let new = ProxyState::from_snapshots(&cfg, &services, &slices);
+    let (n, delta) = count_allocs(|| diff(&old, &new));
+    assert_eq!(delta.touched_service_count(), 1);
+    const DIFF_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(n <= DIFF_ALLOCS_BUDGET, "DIFF_ALLOCS measured {n}");
+}
+
+// ---------------------------------------------------------------------------
+// Golden digest over compiled rules, diffs and the nftables ops they produce.
+// ---------------------------------------------------------------------------
+
+/// Number of fixture steps in [`golden_rules_and_nft_ops_digest`].
+const GOLDEN_STEPS: usize = 6;
+
+/// FNV-1a 64 over `bytes`, continuing from `h`.
+fn fnv1a64(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// `ep` with KEP-2433 `hints.forZones` (and `zone`) set to `zones`.
+fn zoned(mut ep: Endpoint, zones: &[&str]) -> Endpoint {
+    use rk_api_discovery::{EndpointHints, ForZone};
+    ep.zone = zones.first().copied().map(str::to_owned);
+    ep.hints = Some(Box::new(EndpointHints {
+        for_zones: zones
+            .iter()
+            .map(|&zone| ForZone {
+                name: zone.to_owned(),
+            })
+            .collect(),
+        ..EndpointHints::default()
+    }));
+    ep
+}
+
+fn fixture_slice<'a>(slices: &'a mut [EndpointSlice], name: &str) -> &'a mut EndpointSlice {
+    slices
+        .iter_mut()
+        .find(|s| s.metadata.name == name)
+        .expect("fixture EndpointSlice")
+}
+
+fn fixture_service<'a>(services: &'a mut [Service], name: &str) -> &'a mut Service {
+    services
+        .iter_mut()
+        .find(|s| s.metadata.name == name)
+        .expect("fixture Service")
+}
+
+/// `topo-web` endpoints: all zone-hinted (2 for `zone-a`) until step 1 moves
+/// one to `zone-b`; step 3 adds an unhinted endpoint (KEP-2433 safeguard:
+/// topology routing switches off).
+fn topo_web_endpoints(step: usize) -> Vec<Endpoint> {
+    let third_zone = if step >= 1 { "zone-b" } else { "zone-a" };
+    let mut eps = vec![
+        zoned(
+            ep_on_node("10.244.6.1", "node-1", true, true, false),
+            &["zone-a"],
+        ),
+        zoned(
+            ep_on_node("10.244.6.2", "node-2", true, true, false),
+            &["zone-b"],
+        ),
+        zoned(
+            ep_on_node("10.244.6.3", "node-3", true, true, false),
+            &[third_zone],
+        ),
+    ];
+    if step >= 3 {
+        eps.push(ep_on_node("10.244.6.4", "node-4", true, true, false));
+    }
+    eps
+}
+
+/// `dual-lb` IPv4 endpoints: local ready + local terminating + remote ready +
+/// remote non-serving; step 1 drops the remote ready one (UDP conntrack
+/// eviction), step 4 turns the local ready one terminating (KEP-1669 fallback).
+fn dual_lb_v4_endpoints(step: usize) -> Vec<Endpoint> {
+    let mut eps = vec![
+        ep_on_node("10.244.7.1", "node-1", step < 4, true, step >= 4),
+        ep_on_node("10.244.7.2", "node-1", false, true, true),
+    ];
+    if step < 1 {
+        eps.push(ep_on_node("10.244.7.3", "node-2", true, true, false));
+    }
+    eps.push(ep_on_node("10.244.7.4", "node-2", false, false, true));
+    eps
+}
+
+fn dual_lb_ports(https_app_protocol: &str) -> Vec<EndpointPort> {
+    vec![
+        EndpointPort {
+            name: Some("https".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8443),
+            app_protocol: Some(https_app_protocol.to_owned()),
+        },
+        EndpointPort {
+            name: Some("quic".to_owned()),
+            protocol: Some("UDP".to_owned()),
+            port: Some(8444),
+            app_protocol: None,
+        },
+    ]
+}
+
+fn client_ip_affinity(timeout_seconds: i32) -> Option<Box<SessionAffinityConfig>> {
+    Some(Box::new(SessionAffinityConfig {
+        client_ip: Some(Box::new(ClientIPConfig {
+            timeout_seconds: Some(timeout_seconds),
+        })),
+    }))
+}
+
+/// Golden-only fixtures on top of the homelab corpus: KEP-2433 topology hints,
+/// a dual-stack `LoadBalancer` (`externalTrafficPolicy: Local`, health check,
+/// ClientIP affinity, source ranges, externalIPs, an `ipMode: Proxy` ingress,
+/// two IPv4 slices with differing `appProtocol`, local terminating endpoints)
+/// and an SCTP service with a non-serving endpoint.
+fn golden_extra_fixtures(services: &mut Vec<Service>, slices: &mut Vec<EndpointSlice>) {
+    services.push(build_service(
+        "golden",
+        "topo-web",
+        "1",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.6.1".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                target_port: IntOrString::from_int(8080),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    ));
+    slices.push(build_slice(
+        "golden",
+        "topo-web-v4",
+        "topo-web",
+        "1",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(8080),
+            app_protocol: None,
+        }],
+        topo_web_endpoints(0),
+    ));
+
+    let mut dual_lb = build_service(
+        "golden",
+        "dual-lb",
+        "1",
+        ServiceSpec {
+            type_: "LoadBalancer".to_owned(),
+            cluster_ip: "10.96.6.2".to_owned(),
+            cluster_ips: vec!["10.96.6.2".to_owned(), "fd00:10:96::62".to_owned()],
+            external_ips: vec!["203.0.113.60".to_owned(), "2001:db8::60".to_owned()],
+            external_traffic_policy: "Local".to_owned(),
+            health_check_node_port: 32_100,
+            session_affinity: "ClientIP".to_owned(),
+            session_affinity_config: client_ip_affinity(1200),
+            load_balancer_source_ranges: vec![
+                "192.0.2.0/24".to_owned(),
+                "2001:db8::/32".to_owned(),
+                "10.0.0.0/8".to_owned(),
+            ],
+            ports: vec![
+                ServicePort {
+                    name: "https".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 443,
+                    target_port: IntOrString::from_int(8443),
+                    node_port: 30_443,
+                    ..ServicePort::default()
+                },
+                ServicePort {
+                    name: "quic".to_owned(),
+                    protocol: "UDP".to_owned(),
+                    port: 443,
+                    target_port: IntOrString::from_int(8444),
+                    node_port: 30_444,
+                    ..ServicePort::default()
+                },
+            ],
+            ..ServiceSpec::default()
+        },
+    );
+    dual_lb.status = ServiceStatus {
+        load_balancer: LoadBalancerStatus {
+            ingress: vec![
+                LoadBalancerIngress {
+                    ip: "198.51.100.60".to_owned(),
+                    ..LoadBalancerIngress::default()
+                },
+                LoadBalancerIngress {
+                    ip: "2001:db8:1::60".to_owned(),
+                    ..LoadBalancerIngress::default()
+                },
+                LoadBalancerIngress {
+                    ip: "198.51.100.61".to_owned(),
+                    ip_mode: Some("Proxy".to_owned()),
+                    ..LoadBalancerIngress::default()
+                },
+            ],
+        },
+        ..ServiceStatus::default()
+    };
+    services.push(dual_lb);
+    slices.push(build_slice(
+        "golden",
+        "dual-lb-v4",
+        "dual-lb",
+        "1",
+        "IPv4",
+        dual_lb_ports("h2"),
+        dual_lb_v4_endpoints(0),
+    ));
+    slices.push(build_slice(
+        "golden",
+        "dual-lb-v4-b",
+        "dual-lb",
+        "1",
+        "IPv4",
+        dual_lb_ports("grpc"),
+        vec![ep_on_node("10.244.7.5", "node-3", true, true, false)],
+    ));
+    slices.push(build_slice(
+        "golden",
+        "dual-lb-v6",
+        "dual-lb",
+        "1",
+        "IPv6",
+        dual_lb_ports("h2"),
+        vec![
+            ep_on_node("fd00:10:244::71", "node-1", true, true, false),
+            ep_on_node("fd00:10:244::73", "node-2", true, true, false),
+        ],
+    ));
+
+    services.push(build_service(
+        "golden",
+        "sctp-sig",
+        "1",
+        ServiceSpec {
+            type_: "ClusterIP".to_owned(),
+            cluster_ip: "10.96.6.3".to_owned(),
+            ports: vec![ServicePort {
+                name: "diameter".to_owned(),
+                protocol: "SCTP".to_owned(),
+                port: 3868,
+                target_port: IntOrString::from_str("diameter"),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    ));
+    slices.push(build_slice(
+        "golden",
+        "sctp-sig-v4",
+        "sctp-sig",
+        "1",
+        "IPv4",
+        vec![EndpointPort {
+            name: Some("diameter".to_owned()),
+            protocol: Some("SCTP".to_owned()),
+            port: Some(3868),
+            app_protocol: None,
+        }],
+        vec![
+            ep_on_node("10.244.8.1", "node-1", true, true, false),
+            ep_on_node("10.244.8.2", "node-2", false, false, false),
+        ],
+    ));
+}
+
+/// Applies the fixture mutation for `step` (step 0 is the initial snapshot).
+fn golden_mutate(step: usize, services: &mut Vec<Service>, slices: &mut Vec<EndpointSlice>) {
+    match step {
+        1 => {
+            fixture_slice(slices, "topo-web-v4").endpoints = Some(topo_web_endpoints(step));
+            fixture_slice(slices, "dual-lb-v4").endpoints = Some(dual_lb_v4_endpoints(step));
+        }
+        2 => {
+            let svc = fixture_service(services, "dual-lb");
+            svc.spec.session_affinity_config = client_ip_affinity(60);
+            svc.spec.ports[0].node_port = 30_445;
+            svc.status.load_balancer.ingress.push(LoadBalancerIngress {
+                ip: "198.51.100.62".to_owned(),
+                ..LoadBalancerIngress::default()
+            });
+            fixture_slice(slices, "app-cluster-04-v4").endpoints = Some(vec![ep_on_node(
+                "10.244.1.204",
+                "node-1",
+                true,
+                true,
+                false,
+            )]);
+        }
+        3 => {
+            services.retain(|s| s.metadata.name != "terminating-fallback");
+            slices.retain(|s| {
+                s.metadata
+                    .labels
+                    .as_ref()
+                    .and_then(|l| l.get(LABEL_SERVICE_NAME))
+                    .map(String::as_str)
+                    != Some("terminating-fallback")
+            });
+            services.push(build_service(
+                "golden",
+                "late-np",
+                "1",
+                ServiceSpec {
+                    type_: "NodePort".to_owned(),
+                    cluster_ip: "10.96.6.4".to_owned(),
+                    ports: vec![ServicePort {
+                        name: "web".to_owned(),
+                        protocol: "TCP".to_owned(),
+                        port: 8080,
+                        target_port: IntOrString::from_int(8080),
+                        node_port: 30_999,
+                        ..ServicePort::default()
+                    }],
+                    ..ServiceSpec::default()
+                },
+            ));
+            slices.push(build_slice(
+                "golden",
+                "late-np-v4",
+                "late-np",
+                "1",
+                "IPv4",
+                vec![EndpointPort {
+                    name: Some("web".to_owned()),
+                    protocol: Some("TCP".to_owned()),
+                    port: Some(8080),
+                    app_protocol: None,
+                }],
+                vec![ep_on_node("10.244.9.1", "node-2", true, true, false)],
+            ));
+            fixture_slice(slices, "topo-web-v4").endpoints = Some(topo_web_endpoints(step));
+        }
+        4 => {
+            fixture_slice(slices, "dual-lb-v4").endpoints = Some(dual_lb_v4_endpoints(step));
+            fixture_service(services, "np-svc-01")
+                .spec
+                .external_traffic_policy = "Cluster".to_owned();
+            fixture_slice(slices, "kube-dns-v6")
+                .endpoints
+                .get_or_insert_with(Vec::new)
+                .push(ep_on_node("fd00:10:244::54", "node-2", true, true, false));
+        }
+        5 => {
+            services.clear();
+            slices.clear();
+        }
+        _ => {}
+    }
+}
+
+/// Byte-identity guard for the compiled model and the nftables ops handed to
+/// `rk-proxy-nft`: FNV-1a 64 over, per fixture step, the compiled
+/// `ProxyState`, the `ProxyDiff` against the previous step, the apply outcome
+/// and applier flags, the ops of every newly committed batch, and the UDP
+/// conntrack evictions. Covers ClusterIP, NodePort, LoadBalancer (dual-stack,
+/// source ranges, `ipMode: Proxy`, health check), externalIPs, session
+/// affinity, KEP-2433 topology hints, KEP-1669 terminating endpoints, SCTP,
+/// service deletion/addition and a final full teardown. Route and NodePort
+/// address discovery are stubbed and conntrack is faked: no real netlink.
+#[test]
+#[ignore = "golden pending pin"]
+fn golden_rules_and_nft_ops_digest() {
+    use rk_proxy_nft::{FakeConntrackCleaner, NftError, OWNER_MARKER_PREFIX};
+
+    let mut cfg = ProxyConfig::for_node("node-1");
+    cfg.node_zone = Some("zone-a".to_owned());
+    let (mut services, mut slices) = build_43_service_homelab_corpus();
+    golden_extra_fixtures(&mut services, &mut slices);
+
+    let backend = Arc::new(FakeNftBackend::new());
+    let cleaner = FakeConntrackCleaner::new();
+    let mut applier =
+        ProxyNftApplier::with_proxy_config(Arc::clone(&backend), RUSTKUBE_TABLE, &cfg)
+            .expect("applier")
+            .with_owner_marker(format!("{OWNER_MARKER_PREFIX}golden").into_bytes())
+            .expect("owner marker")
+            .with_conntrack_cleaner(cleaner.clone())
+            .with_node_port_addr_discoverer(|_| Ok(Vec::new()))
+            .with_local_route_discoverer(|| Ok(Vec::new()));
+
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut prev = ProxyState::empty(cfg.clone());
+    let mut seen_batches = 0usize;
+    for step in 0..GOLDEN_STEPS {
+        golden_mutate(step, &mut services, &mut slices);
+        let next = ProxyState::from_snapshots(&cfg, &services, &slices);
+        let delta = diff(&prev, &next);
+        let res = if step == 0 {
+            applier.sync_full(&next)
+        } else {
+            applier.apply_diff(&delta, &next)
+        };
+        h = fnv1a64(h, format!("step {step}\n{next:?}\n{delta:?}\n").as_bytes());
+        h = fnv1a64(
+            h,
+            format!(
+                "{:?} {} {} {}\n",
+                res.as_ref().map_err(NftError::kind),
+                applier.needs_full_resync(),
+                applier.has_pending_cleanup(),
+                applier.has_pending_udp_evictions()
+            )
+            .as_bytes(),
+        );
+        let history = backend.history();
+        for batch in history.iter().skip(seen_batches) {
+            h = fnv1a64(h, format!("{:?}\n", batch.transaction.ops).as_bytes());
+        }
+        seen_batches = history.len();
+        h = fnv1a64(h, format!("{:?}\n", cleaner.evicted()).as_bytes());
+        prev = next;
+    }
+    assert!(
+        seen_batches >= 2,
+        "the fixture sequence must commit incremental batches (got {seen_batches})"
+    );
+    const GOLDEN: u64 = 0; // owner pins from 87613e85
+    assert_eq!(h, GOLDEN, "proxy rules + nft ops golden digest = {h:#018x}");
 }

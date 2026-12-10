@@ -2,7 +2,7 @@
 //! (`apiextensions-apiserver/pkg/registry/customresource/tableconvertor`).
 
 use rk_api_meta::Time;
-use rk_dyndoc::DynDoc;
+use rk_dyndoc::{DynDoc, KeepAllGuide, ParseLimits, ParseScratch};
 use rk_wire::table::{CREATION_TIMESTAMP_DESCRIPTION, NAME_DESCRIPTION, human_duration};
 use rk_wire::url::IncludeObject;
 use serde_json::{Map, Value, json};
@@ -88,17 +88,45 @@ fn date_cell(v: &Value, now_unix: i64) -> Value {
     }
 }
 
-/// `cellForJSONValue` (and the string-column JSONPath printer).
-fn cell(c: &PrinterColumn, doc: Option<&DynDoc>, now_unix: i64) -> Value {
+/// Buffers shared by every row (and cell) of one `Table`: the object
+/// re-encoded for JSONPath evaluation, its parser scratch, and one cell
+/// value's canonical encoding. Scoped to a single [`table`] call, so a large
+/// object's capacity is never retained past it.
+#[derive(Default)]
+struct RowScratch {
+    obj: Vec<u8>,
+    parse: ParseScratch,
+    cell: Vec<u8>,
+}
+
+impl RowScratch {
+    /// `obj` as a [`DynDoc`] (what `DynDoc::parse(&serde_json::to_vec(obj)?)`
+    /// returns, through the reused buffers).
+    fn doc_of(&mut self, obj: &Value) -> Option<DynDoc> {
+        self.obj.clear();
+        serde_json::to_writer(&mut self.obj, obj).ok()?;
+        DynDoc::parse_with_scratch(
+            &self.obj,
+            ParseLimits::default(),
+            &mut self.parse,
+            &mut KeepAllGuide,
+        )
+        .ok()
+    }
+}
+
+/// `cellForJSONValue` (and the string-column JSONPath printer); `buf` is
+/// scratch for the value's canonical encoding.
+fn cell(c: &PrinterColumn, doc: Option<&DynDoc>, now_unix: i64, buf: &mut Vec<u8>) -> Value {
     let Some(doc) = doc else {
         return Value::Null;
     };
     let Some(v) = c.path.eval_first(doc) else {
         return Value::Null;
     };
-    let mut buf = Vec::new();
-    doc.encode_node_canonical(v.node_id(), &mut buf);
-    let v: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+    buf.clear();
+    doc.encode_node_canonical(v.node_id(), buf);
+    let v: Value = serde_json::from_slice(buf).unwrap_or(Value::Null);
     cell_for(&c.type_, &v, now_unix)
 }
 
@@ -145,12 +173,19 @@ fn row_object(obj: &Value, opts: &TableOpts<'_>) -> Option<Value> {
 /// One table row of `obj`.
 #[must_use]
 pub fn row(v: &CompiledVersion, obj: &Value, opts: &TableOpts<'_>) -> Value {
+    row_with(v, obj, opts, &mut RowScratch::default())
+}
+
+/// [`row`] through the buffers of the enclosing [`table`].
+fn row_with(v: &CompiledVersion, obj: &Value, opts: &TableOpts<'_>, sc: &mut RowScratch) -> Value {
     let name = obj
         .get("metadata")
         .and_then(|m| m.get("name"))
         .cloned()
         .unwrap_or(Value::Null);
     let mut cells = vec![name];
+    // Name + (Age or the printer columns), sized once.
+    cells.reserve(v.columns.len().max(1));
     if v.columns.is_empty() {
         let ts = obj
             .get("metadata")
@@ -161,18 +196,19 @@ pub fn row(v: &CompiledVersion, obj: &Value, opts: &TableOpts<'_>) -> Value {
     let doc = if v.columns.is_empty() {
         None
     } else {
-        serde_json::to_vec(obj)
-            .ok()
-            .and_then(|b| DynDoc::parse(&b).ok())
+        sc.doc_of(obj)
     };
     for c in &v.columns {
-        cells.push(cell(c, doc.as_ref(), opts.now_unix));
+        cells.push(cell(c, doc.as_ref(), opts.now_unix, &mut sc.cell));
     }
     let mut r = Map::new();
     r.insert("cells".into(), Value::Array(cells));
-    if let Some(o) = row_object(obj, opts) {
-        r.insert("object".into(), o);
-    }
+    // Go `metav1.TableRow.Object` is a value `runtime.RawExtension`, which
+    // always serialises `"object": null` when empty (`includeObject=None`).
+    r.insert(
+        "object".into(),
+        row_object(obj, opts).unwrap_or(Value::Null),
+    );
     Value::Object(r)
 }
 
@@ -185,7 +221,11 @@ pub fn table<'a>(
     meta: &TableListMeta,
     opts: &TableOpts<'_>,
 ) -> Value {
-    let rows: Vec<Value> = items.into_iter().map(|o| row(v, o, opts)).collect();
+    let mut sc = RowScratch::default();
+    let rows: Vec<Value> = items
+        .into_iter()
+        .map(|o| row_with(v, o, opts, &mut sc))
+        .collect();
     let mut lm = Map::new();
     if !meta.resource_version.is_empty() {
         lm.insert(
@@ -203,9 +243,16 @@ pub fn table<'a>(
     t.insert("kind".into(), Value::from("Table"));
     t.insert("apiVersion".into(), Value::from(opts.meta_api_version));
     t.insert("metadata".into(), Value::Object(lm));
-    if !opts.no_headers {
-        t.insert("columnDefinitions".into(), Value::Array(column_defs(v)));
-    }
+    // Go `metav1.Table.ColumnDefinitions` has no `omitempty` tag, so later
+    // watch frames (`noHeaders=true`) serialise `"columnDefinitions": null`.
+    t.insert(
+        "columnDefinitions".into(),
+        if opts.no_headers {
+            Value::Null
+        } else {
+            Value::Array(column_defs(v))
+        },
+    );
     t.insert("rows".into(), Value::Array(rows));
     Value::Object(t)
 }
@@ -228,5 +275,57 @@ mod tests {
             json!("3s")
         );
         assert_eq!(cell_for("date", &json!("bogus"), now), json!("<invalid>"));
+    }
+
+    #[test]
+    fn no_headers_and_include_object_none_serialise_explicit_nulls() {
+        use super::{TableListMeta, TableOpts, table};
+        use crate::compile::compile_version;
+        use rk_api_meta::validation::{ErrorList, FieldPath};
+        use rk_wire::url::IncludeObject;
+
+        let raw = serde_json::to_vec(&json!({
+            "name": "v1",
+            "served": true,
+            "storage": true,
+            "schema": {"openAPIV3Schema": {"type": "object"}}
+        }))
+        .unwrap();
+        let mut warnings = Vec::new();
+        let ver_spec =
+            rk_wire::decode_json(&raw, &rk_wire::DecodeOptions::default(), &mut warnings).unwrap();
+        let mut errs = ErrorList::new();
+        let ver = compile_version(
+            &ver_spec,
+            &FieldPath::new("spec").child("versions").index(0),
+            &mut errs,
+        )
+        .unwrap();
+        assert!(errs.is_empty(), "{errs:?}");
+        let obj = json!({
+            "apiVersion": "example.com/v1",
+            "kind": "Widget",
+            "metadata": {
+                "name": "w1",
+                "resourceVersion": "42",
+                "creationTimestamp": "2023-11-14T22:13:17Z"
+            }
+        });
+        let meta = TableListMeta {
+            resource_version: "42".to_owned(),
+            ..TableListMeta::default()
+        };
+        let opts = TableOpts {
+            meta_api_version: "meta.k8s.io/v1",
+            include_object: IncludeObject::None,
+            no_headers: true,
+            now_unix: 1_700_000_000,
+        };
+        let out = table(&ver, core::iter::once(&obj), &meta, &opts);
+        let map = out.as_object().unwrap();
+        assert_eq!(map.get("columnDefinitions"), Some(&Value::Null), "{out}");
+        assert_eq!(out["metadata"]["resourceVersion"], json!("42"), "{out}");
+        let row = out["rows"][0].as_object().unwrap();
+        assert_eq!(row.get("object"), Some(&Value::Null), "{out}");
     }
 }

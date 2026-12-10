@@ -14,7 +14,11 @@
 //! dropping its registration socket into `<kubelet-root>/plugins_registry`)
 //! are discovered by an `rk-csi-node` [`PluginWatcher`] feeding the same
 //! [`CsiPluginRegistry`] that [`HybridBackend`] routes every non-built-in
-//! driver through; the watcher lives and stops with [`NodeCsi`].
+//! driver through; the watcher lives and stops with [`NodeCsi`]. Started
+//! with an API client ([`NodeCsi::start_with_driver_synced`], what the
+//! server does), every registered external driver is also published into
+//! the node's `CSINode` (and removed again on deregistration) by
+//! [`crate::csi_node_sync`] before the registration is acknowledged.
 //!
 //! Unprivileged start-up keeps working: the driver falls back to the
 //! portable backend (no btrfs) and symlink publications (no
@@ -27,18 +31,40 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rk_csi_local::{HybridBackend, LocalDriver, LocalDriverConfig, PublicationKind, PublishMode};
-use rk_csi_node::csi::{AccessModeKind, NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest};
-use rk_csi_node::{CsiPluginRegistry, PluginWatcher, PluginWatcherConfig, PluginWatcherHandle};
-use rk_kubelet::error::{Error, ErrorKind};
-use rk_kubelet::volumes::{CsiVolume, CsiVolumeHost};
-use rk_volume_manager::{
-    CsiRegistryBackend, CsiVolumeSpec, MountInfoSource, MountTable, PodUid, PodVolumes,
-    ProcSelfMountInfo, VolumeManager, VolumeManagerConfig, VolumeSpec,
+use rk_csi_local::{
+    AdoptedDeletePolicy, HybridBackend, LocalDriver, LocalDriverConfig, PublicationKind,
+    PublishMode,
 };
+use rk_csi_node::csi::{AccessModeKind, NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest};
+use rk_csi_node::{
+    Code, CsiPluginRegistry, PluginWatcher, PluginWatcherConfig, PluginWatcherHandle,
+    RegistrationHook,
+};
+use rk_kubelet::error::{Error, ErrorKind};
+use rk_kubelet::volumes::{CsiExpandOutcome, CsiVolume, CsiVolumeHost, FinalExpandError};
+use rk_store_api::KvStore;
+use rk_volume_manager::{
+    CsiRegistryBackend, CsiVolumeSpec, MountInfoSource, MountTable, NodeExpansion, PodUid,
+    PodVolumes, ProcSelfMountInfo, UniqueVolumeName, VolumeManager, VolumeManagerConfig,
+    VolumeSpec,
+};
+use tokio::task::JoinHandle;
+
+use crate::audit::AuditingLoopback;
+use crate::csi_node_sync::CsiNodeSync;
 
 /// How long one publish / unpublish waits before the kubelet retries.
 pub const CSI_OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default K3s `local-path-provisioner` storage root guarded by [`LocalCsi::open`].
+///
+/// Adopting an existing K3s local-path storage tree is not supported yet:
+/// opening the built-in local CSI driver alongside an unmigrated K3s storage
+/// directory risks publishing or deleting volume data that a K3s installation
+/// on the same host still owns. Until a dedicated opt-in migration design
+/// replaces this guard, [`LocalCsi::open`] fails closed whenever this path
+/// exists in any form.
+pub const K3S_LOCAL_PATH_STORAGE_ROOT: &str = "/var/lib/rancher/k3s/storage";
 
 /// The CSI root beneath the kubelet root (`<kubelet-root>/csi`).
 #[must_use]
@@ -53,15 +79,428 @@ pub fn plugins_registry_dir(kubelet_root: &Path) -> PathBuf {
     kubelet_root.join("plugins_registry")
 }
 
-/// Driver configuration of the node: storage under `<data-dir>/csi-local`,
-/// targets confined to `csi_root`, existing local-path roots adopted.
+/// Default K3s `local-path-provisioner` storage root on Linux hosts.
+///
+/// NEVER added to [`LocalDriverConfig::local_path_roots`] unless the operator
+/// explicitly opts in via `--adopt-k3s-local-path`
+/// ([`crate::ServerConfig::adopt_k3s_local_path`]).
+pub const K3S_LOCAL_PATH_ROOT: &str = "/var/lib/rancher/k3s/storage";
+
+/// Driver configuration of the node: storage under `<data-dir>/csi-local`
+/// (confined to `data_dir` without following symlinks), targets confined to
+/// `csi_root`, `adopted_delete_policy = Retain`, and K3s local-path adoption
+/// disabled by default.
+///
+/// The per-data-dir `<data-dir>/local-path-provisioner` root stays included
+/// (when present as a real, non-symlink, readable directory) because
+/// `<data-dir>` is private to this RustKube server instance rather than a
+/// shared host K3s path: directories only appear there when explicitly placed
+/// under this server's own state directory, and publishing any adopted
+/// directory still requires an explicit per-volume ownership handoff
+/// (`local.csi.rustkube.io/ownership-handoff=true` PV annotation or
+/// [`LocalDriver::handoff_adopted_volume`]).
+///
+/// `/var/lib/rancher/k3s/storage` is NEVER included here; use
+/// [`local_driver_config_for`] with `adopt_k3s_local_path = true`
+/// (`--adopt-k3s-local-path`) to opt in explicitly.
 #[must_use]
 pub fn local_driver_config(data_dir: &Path, node_name: &str, csi_root: &Path) -> LocalDriverConfig {
+    local_driver_config_with_options(
+        data_dir,
+        node_name,
+        csi_root,
+        false,
+        Path::new(K3S_LOCAL_PATH_ROOT),
+    )
+}
+
+/// Resolves a possibly relative `--data-dir` against the current working
+/// directory and strips benign `.` components (without following symlinks or
+/// rewriting `..`, which `ConfinedRoot` rejects fail-closed).
+fn resolve_abs_data_dir(data_dir: &Path) -> io::Result<PathBuf> {
+    let joined = if data_dir.is_absolute() {
+        data_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(data_dir)
+    };
+    let mut clean = PathBuf::new();
+    for c in joined.components() {
+        if !matches!(c, std::path::Component::CurDir) {
+            clean.push(c.as_os_str());
+        }
+    }
+    Ok(clean)
+}
+
+/// [`local_driver_config`] driven by `config` (honors
+/// [`crate::ServerConfig::adopt_k3s_local_path`]).
+#[must_use]
+pub fn local_driver_config_for(config: &crate::ServerConfig, csi_root: &Path) -> LocalDriverConfig {
+    let data_dir =
+        resolve_abs_data_dir(&config.data_dir).unwrap_or_else(|_| config.data_dir.clone());
+    local_driver_config_with_options(
+        &data_dir,
+        &config.node_name,
+        csi_root,
+        config.adopt_k3s_local_path,
+        &config.k3s_storage_root,
+    )
+}
+
+/// Read-only preflight query returning every blocking adopted local-path
+/// publication under `<data-dir>/csi-local/state` whose root is not enabled
+/// (or whose volume record is quarantined or missing).
+///
+/// Mutates nothing: no unmount, no delete, no record rewrite, no directory
+/// creation. Returns an empty list when `--disable-agent` or `--no-local-csi`
+/// is set or when no CSI state exists yet.
+///
+/// # Errors
+/// [`crate::ServerError`] (`Config`) on unreadable, symlinked, or corrupt CSI
+/// state, or if a relative `--data-dir` cannot be resolved against the working
+/// directory.
+pub fn run_csi_preflight(
+    config: &crate::ServerConfig,
+) -> Result<Vec<rk_csi_local::AdoptedPublicationOutsideRoot>, crate::ServerError> {
+    if config.disable_agent || !config.local_csi {
+        return Ok(Vec::new());
+    }
+    let data_dir = resolve_abs_data_dir(&config.data_dir).map_err(|e| {
+        crate::ServerError::new(
+            crate::ErrorKind::Config,
+            format!("resolve --data-dir {}: {e}", config.data_dir.display()),
+        )
+    })?;
+    let kubelet_root = data_dir.join("kubelet");
+    let root = csi_root(&kubelet_root);
+    let driver_cfg = local_driver_config_with_options(
+        &data_dir,
+        &config.node_name,
+        &root,
+        config.adopt_k3s_local_path,
+        &config.k3s_storage_root,
+    );
+    rk_csi_local::recovery::adopted_publications_at_storage_root(
+        &driver_cfg.storage_root,
+        driver_cfg.storage_base.as_deref(),
+        &driver_cfg.local_path_roots,
+    )
+    .map_err(|e| crate::ServerError::new(crate::ErrorKind::Config, e.message().to_owned()))
+}
+
+/// Read-only startup preflight run before PKI, store, runtime, or kubelet
+/// initialization: fails closed when `<data-dir>/csi-local/state` still holds
+/// a recorded writable publication or stage for an adopted
+/// `rancher.io/local-path` volume whose local-path root is no longer enabled
+/// (or whose volume record is quarantined or missing).
+///
+/// Skipped when `--disable-agent` or `--no-local-csi` is set (no built-in CSI
+/// driver is started). Accepts relative `--data-dir` paths.
+///
+/// Mutates nothing: no unmount, no delete, no record rewrite. A missing
+/// `csi-local` or `state` directory (fresh node) passes.
+///
+/// # Errors
+/// [`crate::ServerError`] (`Config`) naming every blocking volume id, its
+/// source path, and every recorded publication/stage target with drain and
+/// offline recovery instructions, or reporting an unreadable/symlinked state
+/// directory.
+pub fn check_startup_csi_preflight(config: &crate::ServerConfig) -> Result<(), crate::ServerError> {
+    if config.disable_agent || !config.local_csi {
+        return Ok(());
+    }
+    let data_dir = resolve_abs_data_dir(&config.data_dir).map_err(|e| {
+        crate::ServerError::new(
+            crate::ErrorKind::Config,
+            format!("resolve --data-dir {}: {e}", config.data_dir.display()),
+        )
+    })?;
+    let active = run_csi_preflight(config)?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    let msg = rk_csi_local::format_adopted_publications_refusal(&active, Some(&data_dir));
+    crate::log::error(
+        "csi-local",
+        "startup_preflight_blocked",
+        format!("error={}", crate::log::quote_value(&msg)),
+    );
+    Err(crate::ServerError::new(crate::ErrorKind::Config, msg))
+}
+
+/// Acquires the same non-blocking exclusive `flock` a running server holds on
+/// `<data-dir>/store/wal` so offline CSI maintenance never races a live server.
+fn lock_stopped_server_wal(data_dir: &Path) -> Result<Option<std::fs::File>, crate::ServerError> {
+    let wal = data_dir.join("store").join("wal");
+    let file = match std::fs::File::open(&wal) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(crate::ServerError::new(
+                crate::ErrorKind::Config,
+                format!("open {} to confirm server is stopped: {e}", wal.display()),
+            ));
+        }
+    };
+    match rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Some(file)),
+        Err(rustix::io::Errno::WOULDBLOCK) => Err(crate::ServerError::new(
+            crate::ErrorKind::Config,
+            format!(
+                "{} is locked by a running server; stop rustkube-server-single before running \
+                 csi-clear-stale-publication",
+                wal.display()
+            ),
+        )),
+        Err(e) => Err(crate::ServerError::new(
+            crate::ErrorKind::Config,
+            format!("lock {} to confirm server is stopped: {e}", wal.display()),
+        )),
+    }
+}
+
+/// Offline operator recovery (`rustkube-server-single csi-clear-stale-publication`):
+/// after verifying the server is stopped and the operator explicitly confirmed
+/// all consumers are stopped (`confirm_consumers_stopped == true`), clears ONLY
+/// the single named stale publication `(volume_id, target)` from
+/// `<data-dir>/csi-local/state/publications.json`, preserving all other
+/// publication records, all volume/quarantine records, and all source data.
+///
+/// # Errors
+/// [`crate::ServerError`] (`Config`) when confirmation is missing, the server
+/// is still running, the target still appears live on disk, or the entry is
+/// not found.
+pub fn clear_stale_csi_publication(
+    data_dir: &Path,
+    volume_id: &str,
+    target: &Path,
+    confirm_consumers_stopped: bool,
+) -> Result<(rk_csi_local::PublicationRecord, usize), crate::ServerError> {
+    if !confirm_consumers_stopped {
+        return Err(crate::ServerError::new(
+            crate::ErrorKind::Config,
+            "refusing to clear stale publication without --confirm-consumers-stopped: \
+             verify that all consumers across every mount namespace are stopped while the \
+             server is stopped, then re-run with --confirm-consumers-stopped",
+        ));
+    }
+    let abs_data_dir = resolve_abs_data_dir(data_dir).map_err(|e| {
+        crate::ServerError::new(
+            crate::ErrorKind::Config,
+            format!("resolve --data-dir {}: {e}", data_dir.display()),
+        )
+    })?;
+    let _wal_lock = lock_stopped_server_wal(&abs_data_dir)?;
+    let storage_root = abs_data_dir.join("csi-local");
+    rk_csi_local::clear_stale_publication(&storage_root, Some(&abs_data_dir), volume_id, target)
+        .map_err(|e| crate::ServerError::new(crate::ErrorKind::Config, e.message().to_owned()))
+}
+
+/// Internal builder and test seam for [`local_driver_config_for`], allowing an
+/// injected stand-in K3s storage root without ever touching
+/// `/var/lib/rancher/k3s/storage`.
+#[must_use]
+fn local_driver_config_with_options(
+    data_dir: &Path,
+    node_name: &str,
+    csi_root: &Path,
+    adopt_k3s_local_path: bool,
+    k3s_root: &Path,
+) -> LocalDriverConfig {
     let mut c = LocalDriverConfig::new(node_name, data_dir.join("csi-local"));
+    c.storage_base = Some(data_dir.to_path_buf());
     c.allowed_target_roots = vec![csi_root.to_path_buf()];
-    // Only roots that exist on this host (`/opt/local-path-provisioner`).
-    c.local_path_roots.retain(|p| p.is_dir());
+    // Explicit defense-in-depth: server-single NEVER defaults to Delete on
+    // adopted directories.
+    c.adopted_delete_policy = AdoptedDeletePolicy::Retain;
+    // Start empty: never inherit global host roots like `/opt/local-path-provisioner`.
+    // Only the per-data-dir `local-path-provisioner` directory (private to this
+    // RustKube server instance) is checked by default; the host K3s root is
+    // added strictly when `--adopt-k3s-local-path` is opted into.
+    c.local_path_roots.clear();
+    c.local_path_roots
+        .push(data_dir.join("local-path-provisioner"));
+    if adopt_k3s_local_path {
+        let k3s = k3s_root.to_path_buf();
+        if !c.local_path_roots.contains(&k3s) {
+            c.local_path_roots.push(k3s);
+        }
+    }
+    c.local_path_roots.retain(|p| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            && std::fs::read_dir(p).is_ok()
+    });
+    c.adopt_local_path_on_start = !c.local_path_roots.is_empty();
     c
+}
+
+/// Fail-closed pre-flight guard for [`LocalCsi::open`]: refuses to start the
+/// built-in local CSI driver when an existing K3s local-path storage root is
+/// present on the host in any form (directory, symlink, or file) or cannot be
+/// verified absent.
+///
+/// Uses [`std::fs::symlink_metadata`] so symlinks (including dangling ones)
+/// are detected without following them and nothing under `k3s_root`, the
+/// server data directory, or `<data-dir>/csi-local` is read, created,
+/// chmodded, or modified. A later opt-in migration design will replace this
+/// guard.
+fn check_k3s_storage_root_absent(k3s_root: &Path) -> Result<(), Arc<str>> {
+    match std::fs::symlink_metadata(k3s_root) {
+        Ok(_) => Err(Arc::from(format!(
+            "refusing to start local CSI: K3s local-path storage exists at {}; \
+             adopting it is not supported yet. Run this host with --no-local-csi, \
+             or remove the K3s storage after migrating it.",
+            k3s_root.display()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Arc::from(format!(
+            "refusing to start local CSI: could not verify K3s local-path storage at {} ({e}); \
+             adopting it is not supported yet. Run this host with --no-local-csi, \
+             or remove the K3s storage after migrating it.",
+            k3s_root.display()
+        ))),
+    }
+}
+
+/// The node's built-in driver, opened **once** per server process and
+/// shared by the node CSI stack ([`NodeCsi`]) and the in-process
+/// provisioner ([`crate::csi_provisioner`]): two driver instances over one
+/// storage root would each keep their own in-memory volume tables.
+#[derive(Clone)]
+pub enum LocalCsi {
+    /// `--no-local-csi`.
+    Disabled,
+    /// The opened driver.
+    Ready(LocalDriver),
+    /// Why the driver could not be opened (CSI volumes then fail their setup
+    /// with this reason; nothing is provisioned).
+    Failed(Arc<str>),
+}
+
+impl core::fmt::Debug for LocalCsi {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Disabled => f.write_str("LocalCsi::Disabled"),
+            Self::Ready(d) => f.debug_tuple("LocalCsi::Ready").field(&d.name()).finish(),
+            Self::Failed(why) => f.debug_tuple("LocalCsi::Failed").field(why).finish(),
+        }
+    }
+}
+
+impl LocalCsi {
+    /// Opens the driver of `config` (crash recovery included) under
+    /// `<data-dir>/csi-local`, targets confined to `<kubelet-root>/csi`.
+    ///
+    /// Before opening [`LocalDriver`], unless `config.adopt_k3s_local_path` is
+    /// enabled, checks `config.k3s_storage_root`
+    /// ([`K3S_LOCAL_PATH_STORAGE_ROOT`] in production) with
+    /// [`std::fs::symlink_metadata`]. If that path exists in any form
+    /// (directory, symlink, or file) or cannot be verified absent, returns
+    /// [`Self::Failed`] without running crash recovery or touching driver
+    /// state. `--no-local-csi` and `--disable-agent` return [`Self::Disabled`]
+    /// without checking the path.
+    ///
+    /// Loudly logs which local-path roots (if any) are configured for adoption
+    /// and which volume ids were adopted at startup.
+    #[must_use]
+    pub fn open(config: &crate::ServerConfig) -> Self {
+        Self::open_with_k3s_root(config, &config.k3s_storage_root)
+    }
+
+    /// Test seam for [`Self::open`] with an injected stand-in K3s root path.
+    #[must_use]
+    fn open_with_k3s_root(config: &crate::ServerConfig, k3s_root: &Path) -> Self {
+        if !config.local_csi || config.disable_agent {
+            return Self::Disabled;
+        }
+        if !config.adopt_k3s_local_path {
+            match check_k3s_storage_root_absent(k3s_root) {
+                Ok(()) => {}
+                Err(why) => return Self::Failed(why),
+            }
+        }
+        let abs_data_dir = match resolve_abs_data_dir(&config.data_dir) {
+            Ok(d) => d,
+            Err(e) => {
+                return Self::Failed(Arc::from(format!(
+                    "resolve --data-dir {}: {e}",
+                    config.data_dir.display()
+                )));
+            }
+        };
+        let kubelet_root = abs_data_dir.join("kubelet");
+        let root = csi_root(&kubelet_root);
+        let cfg = local_driver_config_with_options(
+            &abs_data_dir,
+            &config.node_name,
+            &root,
+            config.adopt_k3s_local_path,
+            k3s_root,
+        );
+        let configured_roots: Vec<String> = cfg
+            .local_path_roots
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let delete_policy = cfg.adopted_delete_policy;
+        match LocalDriver::open(cfg) {
+            Ok(d) => {
+                let adopted = &d.recovery_report().adopted;
+                if !configured_roots.is_empty() {
+                    crate::log::warn(
+                        "csi-local",
+                        "local_path_roots_adopted",
+                        format!(
+                            "adopt_k3s_local_path={} roots={} adopted_count={} adopted={} delete_policy={delete_policy:?}",
+                            config.adopt_k3s_local_path,
+                            crate::log::quote_value(&configured_roots.join(",")),
+                            adopted.len(),
+                            crate::log::quote_value(&adopted.join(",")),
+                        ),
+                    );
+                } else if config.adopt_k3s_local_path {
+                    crate::log::warn(
+                        "csi-local",
+                        "local_path_roots_adopted",
+                        format!(
+                            "adopt_k3s_local_path=true roots=\"\" adopted_count=0 \
+                             delete_policy={delete_policy:?} \
+                             note=\"requested root missing or unreadable\""
+                        ),
+                    );
+                } else {
+                    crate::log::info(
+                        "csi-local",
+                        "local_path_roots_none",
+                        format!("adopt_k3s_local_path=false delete_policy={delete_policy:?}"),
+                    );
+                }
+                Self::Ready(d)
+            }
+            Err(e) => Self::Failed(Arc::from(format!(
+                "open {}: {e}",
+                rk_csi_local::DRIVER_NAME
+            ))),
+        }
+    }
+
+    /// The opened driver.
+    #[must_use]
+    pub const fn driver(&self) -> Option<&LocalDriver> {
+        match self {
+            Self::Ready(d) => Some(d),
+            Self::Disabled | Self::Failed(_) => None,
+        }
+    }
+
+    /// The startup refusal or open failure reason when [`Self::Failed`].
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Failed(why) => Some(why),
+            Self::Disabled | Self::Ready(_) => None,
+        }
+    }
 }
 
 type Backend = HybridBackend<CsiRegistryBackend>;
@@ -82,6 +521,16 @@ impl MountInfoSource for NodeMounts {
     }
 }
 
+/// A spawned background task, aborted when dropped.
+#[derive(Debug)]
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The node's CSI stack (see the module docs).
 pub struct NodeCsi {
     driver: LocalDriver,
@@ -90,6 +539,9 @@ pub struct NodeCsi {
     registry: CsiPluginRegistry,
     /// The running plugin watcher (taken by [`Self::shutdown`]).
     watcher: Mutex<Option<PluginWatcherHandle>>,
+    /// The `CSINode` convergence loop, when started with a client (taken
+    /// by [`Self::shutdown`]).
+    csi_node_sync: Mutex<Option<AbortOnDrop>>,
     plugins_dir: PathBuf,
     runtime: tokio::runtime::Handle,
     root: PathBuf,
@@ -124,6 +576,42 @@ fn access_mode(modes: &[String], read_only: bool) -> AccessModeKind {
     }
 }
 
+/// Maps a `NodeExpandVolume` result onto the kubelet's
+/// [`CsiExpandOutcome`] (upstream `csiDriverClient.NodeExpandVolume`
+/// `isFinalError`, `inUseError`, `isInfeasibleError`): `CANCELLED`,
+/// `DEADLINE_EXCEEDED`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `ABORTED` and
+/// non-RPC failures (volume not published yet, start-up) are retryable
+/// `Err`s; every other gRPC code is final.
+///
+/// # Errors
+/// [`ErrorKind::Volume`] for the retryable failures.
+pub fn expand_outcome(
+    result: rk_volume_manager::Result<NodeExpansion>,
+) -> Result<CsiExpandOutcome, Error> {
+    let e = match result {
+        Ok(NodeExpansion::Expanded { .. }) => return Ok(CsiExpandOutcome::Expanded),
+        Ok(NodeExpansion::NotSupported) => return Ok(CsiExpandOutcome::NotSupported),
+        Err(e) => e,
+    };
+    let Some(code) = e.grpc_status().map(rk_csi_node::Status::code) else {
+        return Err(vol_err("NodeExpandVolume", e));
+    };
+    let class = match code {
+        Code::Cancelled
+        | Code::DeadlineExceeded
+        | Code::Unavailable
+        | Code::ResourceExhausted
+        | Code::Aborted => return Err(vol_err("NodeExpandVolume", e)),
+        Code::FailedPrecondition => FinalExpandError::FailedPrecondition,
+        Code::InvalidArgument | Code::OutOfRange | Code::NotFound => FinalExpandError::Infeasible,
+        _ => FinalExpandError::Other,
+    };
+    Ok(CsiExpandOutcome::Failed {
+        class,
+        message: e.detail().to_owned(),
+    })
+}
+
 /// The `rk-volume-manager` spec of a kubelet [`CsiVolume`].
 #[must_use]
 pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
@@ -136,6 +624,7 @@ pub fn volume_spec(v: &CsiVolume) -> VolumeSpec {
         mount_flags: v.mount_options.clone(),
         access_mode: Some(access_mode(&v.access_modes, v.read_only)),
         volume_attributes: v.volume_attributes.clone(),
+        publish_context: v.publish_context.clone(),
         ..CsiVolumeSpec::default()
     })
 }
@@ -154,14 +643,84 @@ impl NodeCsi {
         plugins_dir: &Path,
         node_name: &str,
     ) -> Result<Self, String> {
-        let runtime = tokio::runtime::Handle::try_current()
-            .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
         for dir in [csi_root, plugins_dir] {
             std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
         let driver = LocalDriver::open(config)
             .map_err(|e| format!("open {}: {e}", rk_csi_local::DRIVER_NAME))?;
+        Self::start_with_driver(driver, csi_root, plugins_dir, node_name)
+    }
+
+    /// [`Self::start`] over an already opened (shared) driver.
+    ///
+    /// # Errors
+    /// Registration-directory or volume-manager start-up failures.
+    pub fn start_with_driver(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+    ) -> Result<Self, String> {
+        Self::start_inner(
+            driver,
+            csi_root,
+            plugins_dir,
+            node_name,
+            CsiPluginRegistry::new(),
+            None,
+        )
+    }
+
+    /// [`Self::start_with_driver`] that also publishes registered external
+    /// drivers into `CSINode/<node_name>` through the server's loopback (as
+    /// `system:node:<node_name>`, see [`crate::csi_node_sync`]): a driver is
+    /// acknowledged to its `node-driver-registrar` only once published, and
+    /// removed again when it deregisters.
+    ///
+    /// # Errors
+    /// Registration-directory or volume-manager start-up failures, or an
+    /// invalid node name.
+    pub fn start_with_driver_synced<S>(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        loopback: AuditingLoopback<S>,
+    ) -> Result<Self, String>
+    where
+        S: KvStore + 'static,
+        S::Watch: 'static,
+    {
         let registry = CsiPluginRegistry::new();
+        let sync = CsiNodeSync::for_loopback(loopback, node_name, registry.clone())?;
+        let csi = Self::start_inner(
+            driver,
+            csi_root,
+            plugins_dir,
+            node_name,
+            registry,
+            Some(sync.hook()),
+        )?;
+        let task = csi.runtime.spawn(sync.run());
+        *csi.csi_node_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(AbortOnDrop(task));
+        Ok(csi)
+    }
+
+    fn start_inner(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        registry: CsiPluginRegistry,
+        hook: Option<Arc<dyn RegistrationHook>>,
+    ) -> Result<Self, String> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|e| format!("the CSI volume manager needs a Tokio runtime: {e}"))?;
+        for dir in [csi_root, plugins_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        }
         let backend = HybridBackend::new(driver.clone(), CsiRegistryBackend::new(registry.clone()));
         let manager = VolumeManager::new(
             VolumeManagerConfig::new(csi_root, node_name),
@@ -171,7 +730,12 @@ impl NodeCsi {
         .map_err(|e| format!("start the CSI volume manager: {e}"))?;
         let watcher = {
             let _entered = runtime.enter();
-            PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone()).spawn()
+            let w = PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone());
+            match hook {
+                Some(hook) => w.with_registration_hook(hook),
+                None => w,
+            }
+            .spawn()
         };
         Ok(Self {
             root: manager.paths().root().to_path_buf(),
@@ -179,6 +743,7 @@ impl NodeCsi {
             manager,
             registry,
             watcher: Mutex::new(Some(watcher)),
+            csi_node_sync: Mutex::new(None),
             plugins_dir: plugins_dir.to_path_buf(),
             runtime,
             known: Mutex::new(BTreeSet::new()),
@@ -218,9 +783,25 @@ impl NodeCsi {
         self
     }
 
-    /// Stops the plugin watcher (no further registrations) and the volume
-    /// manager's actors. Idempotent.
+    /// Whether registered external drivers are published into `CSINode`
+    /// ([`Self::start_with_driver_synced`], until [`Self::shutdown`]).
+    #[must_use]
+    pub fn syncs_csi_node(&self) -> bool {
+        self.csi_node_sync
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Stops the plugin watcher (no further registrations), the `CSINode`
+    /// sync and the volume manager's actors. Idempotent.
     pub fn shutdown(&self) {
+        drop(
+            self.csi_node_sync
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
         let watcher = self
             .watcher
             .lock()
@@ -362,6 +943,57 @@ impl CsiVolumeHost for NodeCsi {
         }
         self.sweep(pod_uid)
     }
+
+    fn expand(
+        &self,
+        pod_uid: &str,
+        volume_name: &str,
+        required_bytes: i64,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<CsiExpandOutcome, Error> {
+        let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        // Upstream `csiTimeout` bounds the RPC (the driver keeps its own
+        // per-RPC deadline underneath).
+        let expanded = self.runtime.block_on(tokio::time::timeout(
+            self.timeout,
+            self.manager
+                .expand_pod_volume(&uid, volume_name, required_bytes, secrets.clone()),
+        ));
+        match expanded {
+            Ok(result) => expand_outcome(result),
+            Err(_elapsed) => Err(vol_err(
+                "NodeExpandVolume",
+                format!(
+                    "volume {volume_name:?} of pod {pod_uid} did not expand within {:?}",
+                    self.timeout
+                ),
+            )),
+        }
+    }
+
+    fn expand_supported(&self, pod_uid: &str, volume_name: &str) -> Result<bool, Error> {
+        let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        let supported = self.runtime.block_on(tokio::time::timeout(
+            self.timeout,
+            self.manager.node_expand_supported(&uid, volume_name),
+        ));
+        match supported {
+            Ok(result) => result.map_err(|e| vol_err("NodeGetCapabilities", e)),
+            Err(_elapsed) => Err(vol_err(
+                "NodeGetCapabilities",
+                format!("driver of volume {volume_name:?} of pod {pod_uid} did not answer"),
+            )),
+        }
+    }
+
+    fn volumes_in_use(&self) -> Vec<String> {
+        let mut out: BTreeSet<String> = self.manager.csi_volumes_in_use().into_iter().collect();
+        let drv = self.driver.name();
+        for p in self.driver.publication_records() {
+            out.insert(UniqueVolumeName::csi(drv, &p.volume_id).as_str().to_owned());
+        }
+        out.into_iter().collect()
+    }
 }
 
 /// Stand-in host when the driver could not start: CSI volumes fail with
@@ -389,6 +1021,15 @@ impl CsiVolumeHost for UnavailableCsi {
     fn unpublish(&self, _pod_uid: &str) -> Result<(), Error> {
         Ok(())
     }
+
+    fn expand_supported(&self, _pod_uid: &str, _volume_name: &str) -> Result<bool, Error> {
+        // Unknown, not "unsupported": a recovery-mode claim must not be
+        // marked failed while the node CSI stack is down.
+        Err(Error::new(
+            ErrorKind::Volume,
+            format!("the node CSI stack failed to start: {}", self.0),
+        ))
+    }
 }
 
 /// The kubelet's CSI host for `data_dir` / `kubelet_root`: [`NodeCsi`], or
@@ -401,12 +1042,95 @@ pub fn node_csi_host(
 ) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>) {
     let root = csi_root(kubelet_root);
     let config = local_driver_config(data_dir, node_name, &root);
+    node_csi_host_from_driver_config(config, kubelet_root, node_name)
+}
+
+/// [`node_csi_host`] honoring `server_cfg` (including
+/// [`crate::ServerConfig::adopt_k3s_local_path`]).
+#[must_use]
+pub fn node_csi_host_for(
+    server_cfg: &crate::ServerConfig,
+    kubelet_root: &Path,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>) {
+    let root = csi_root(kubelet_root);
+    let config = local_driver_config_for(server_cfg, &root);
+    node_csi_host_from_driver_config(config, kubelet_root, &server_cfg.node_name)
+}
+
+fn node_csi_host_from_driver_config(
+    config: LocalDriverConfig,
+    kubelet_root: &Path,
+    node_name: &str,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>) {
+    let root = csi_root(kubelet_root);
     match NodeCsi::start(
         config,
         &root,
         &plugins_registry_dir(kubelet_root),
         node_name,
     ) {
+        Ok(csi) => {
+            let csi = Arc::new(csi);
+            (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
+        }
+        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+    }
+}
+
+/// [`node_csi_host_with`] that also publishes external drivers into the
+/// node's `CSINode` through the server's `loopback`
+/// ([`NodeCsi::start_with_driver_synced`]); what the server's production
+/// kubelets use.
+#[must_use]
+pub fn node_csi_host_synced<S>(
+    local: &LocalCsi,
+    kubelet_root: &Path,
+    node_name: &str,
+    loopback: AuditingLoopback<S>,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>)
+where
+    S: KvStore + 'static,
+    S::Watch: 'static,
+{
+    let started = match local {
+        LocalCsi::Ready(driver) => NodeCsi::start_with_driver_synced(
+            driver.clone(),
+            &csi_root(kubelet_root),
+            &plugins_registry_dir(kubelet_root),
+            node_name,
+            loopback,
+        ),
+        LocalCsi::Failed(why) => Err(why.to_string()),
+        LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),
+    };
+    match started {
+        Ok(csi) => {
+            let csi = Arc::new(csi);
+            (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
+        }
+        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+    }
+}
+
+/// [`node_csi_host`] over the server's shared [`LocalCsi`] driver (never a
+/// second driver instance on the same storage root).
+#[must_use]
+pub fn node_csi_host_with(
+    local: &LocalCsi,
+    kubelet_root: &Path,
+    node_name: &str,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>) {
+    let started = match local {
+        LocalCsi::Ready(driver) => NodeCsi::start_with_driver(
+            driver.clone(),
+            &csi_root(kubelet_root),
+            &plugins_registry_dir(kubelet_root),
+            node_name,
+        ),
+        LocalCsi::Failed(why) => Err(why.to_string()),
+        LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),
+    };
+    match started {
         Ok(csi) => {
             let csi = Arc::new(csi);
             (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
@@ -657,5 +1381,524 @@ mod tests {
             .expect_err("unavailable");
         assert!(e.detail().contains("storage root unusable"), "{e}");
         host.unpublish("uid").expect("nothing to tear down");
+    }
+
+    /// Astra R1 P1-4: `<data-dir>/csi-local` (or `<data-dir>/csi-local/volumes`)
+    /// being a symlink to another directory must fail `LocalCsi::open` before
+    /// creating anything in the symlink target.
+    #[test]
+    fn local_csi_open_refuses_symlinked_csi_local_and_volumes_dirs() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&outside).expect("outside");
+        std::os::unix::fs::symlink(&outside, data.join("csi-local")).expect("symlink");
+
+        let cfg = crate::ServerConfig::new(&data);
+        let opened = LocalCsi::open(&cfg);
+        assert!(
+            matches!(opened, LocalCsi::Failed(_)),
+            "symlinked csi-local must be refused, got {opened:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("read outside")
+                .next()
+                .is_none(),
+            "startup must not create anything in the symlink target"
+        );
+
+        // Replace with real `csi-local` dir, but plant a symlink at `volumes`.
+        std::fs::remove_file(data.join("csi-local")).expect("rm link");
+        std::fs::create_dir_all(data.join("csi-local")).expect("mkdir csi-local");
+        std::os::unix::fs::symlink(&outside, data.join("csi-local").join("volumes"))
+            .expect("symlink volumes");
+        let opened2 = LocalCsi::open(&cfg);
+        assert!(
+            matches!(opened2, LocalCsi::Failed(_)),
+            "symlinked csi-local/volumes must be refused, got {opened2:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("read outside")
+                .next()
+                .is_none(),
+            "startup must not create anything in symlinked volumes target"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
+    async fn external_csi_receives_publish_context_and_tracks_volumes_in_use_through_unstage() {
+        use rk_csi_node::mock::{Fault, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent};
+        const EXT: &str = "ctx.csi.example.com";
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
+        let csi = csi.expect("the node CSI stack starts");
+        let reg_dir = plugins_registry_dir(&kubelet);
+
+        let ext_dir = tmp.path().join("plugins").join(EXT);
+        std::fs::create_dir_all(&ext_dir).expect("plugin dir");
+        let endpoint = ext_dir.join("csi.sock");
+        let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
+        driver.require_publish_context("devicePath", "/dev/nvme1n1");
+        driver.set_mount_hook(|ev| match ev {
+            MountEvent::Published { path, .. } => {
+                std::fs::create_dir_all(path).expect("create target");
+            }
+            MountEvent::Unpublished { path, .. } => {
+                drop(std::fs::remove_dir(path));
+            }
+            MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
+        });
+        let _csi_srv = driver.serve(&endpoint).expect("serve CSI");
+        let registrar = MockRegistrar::csi(EXT, &endpoint);
+        let _reg_srv = registrar
+            .serve(&reg_dir.join(format!("{EXT}-reg.sock")))
+            .expect("serve registration");
+        assert!(
+            csi.plugin_registry()
+                .wait_for_driver(EXT, Duration::from_secs(20))
+                .await
+                .is_some()
+        );
+
+        let unique = format!("kubernetes.io/csi/{EXT}^ctx-vol-1");
+        let mut publish_context = BTreeMap::new();
+        publish_context.insert("devicePath".to_owned(), "/dev/nvme1n1".to_owned());
+        let plan = vec![VolumePlan {
+            name: "ext".to_owned(),
+            kind: VolumeKind::Csi(Box::new(CsiVolume {
+                pv_name: "pv-ctx".to_owned(),
+                driver: EXT.to_owned(),
+                volume_handle: "ctx-vol-1".to_owned(),
+                access_modes: vec!["ReadWriteOnce".to_owned()],
+                publish_context,
+                ..CsiVolume::default()
+            })),
+        }];
+
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        assert!(mgr.volumes_in_use().is_empty());
+        let m = Arc::clone(&mgr);
+        blocking(move || m.setup("uid-ctx", &plan))
+            .await
+            .expect("setup with required attachmentMetadata publish_context");
+
+        let stages = driver.stage_requests();
+        assert_eq!(stages.len(), 1);
+        assert_eq!(
+            stages
+                .first()
+                .expect("stage request")
+                .publish_context
+                .get("devicePath")
+                .map(String::as_str),
+            Some("/dev/nvme1n1"),
+            "NodeStageVolume received attachmentMetadata in publish_context"
+        );
+        let pubs = driver.publish_requests();
+        assert_eq!(pubs.len(), 1);
+        assert_eq!(
+            pubs.first()
+                .expect("publish request")
+                .publish_context
+                .get("devicePath")
+                .map(String::as_str),
+            Some("/dev/nvme1n1"),
+            "NodePublishVolume received attachmentMetadata in publish_context"
+        );
+        assert_eq!(mgr.volumes_in_use(), vec![unique.clone()]);
+
+        // Delay NodeUnstageVolume: volumes_in_use MUST keep the volume through
+        // unpublish AND unstage until teardown finishes.
+        driver.inject(
+            rk_csi_node::csi::NODE_UNSTAGE_VOLUME,
+            Fault::Delay(Duration::from_millis(400)),
+        );
+        let m = Arc::clone(&mgr);
+        let teardown = tokio::task::spawn_blocking(move || m.teardown("uid-ctx"));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            mgr.volumes_in_use(),
+            vec![unique],
+            "volume stays in volumes_in_use while unstage is still in flight"
+        );
+        teardown.await.expect("join").expect("teardown");
+        assert!(
+            mgr.volumes_in_use().is_empty(),
+            "volume leaves volumes_in_use once unpublish + unstage complete"
+        );
+        csi.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
+    async fn external_csi_node_expand_volume_uses_publish_and_staging_paths() {
+        use rk_csi_node::csi::NODE_EXPAND_VOLUME;
+        use rk_csi_node::mock::{Fault, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent};
+        const EXT: &str = "expand.csi.example.com";
+        const GI2: i64 = 2 * 1024 * 1024 * 1024;
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
+        let csi = csi.expect("the node CSI stack starts");
+        let ext_dir = tmp.path().join("plugins").join(EXT);
+        std::fs::create_dir_all(&ext_dir).expect("plugin dir");
+        let endpoint = ext_dir.join("csi.sock");
+        // Stock capabilities: STAGE_UNSTAGE_VOLUME + GET_VOLUME_STATS +
+        // EXPAND_VOLUME (like seaweedfs-csi-driver v1.4.40).
+        let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
+        driver.set_mount_hook(|ev| match ev {
+            MountEvent::Published { path, .. } => {
+                std::fs::create_dir_all(path).expect("create target");
+            }
+            MountEvent::Unpublished { path, .. } => drop(std::fs::remove_dir(path)),
+            MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
+        });
+        let _csi_srv = driver.serve(&endpoint).expect("serve CSI");
+        let registrar = MockRegistrar::csi(EXT, &endpoint);
+        let _reg_srv = registrar
+            .serve(&plugins_registry_dir(&kubelet).join(format!("{EXT}-reg.sock")))
+            .expect("serve registration");
+        assert!(
+            csi.plugin_registry()
+                .wait_for_driver(EXT, Duration::from_secs(20))
+                .await
+                .is_some()
+        );
+        let plan = vec![VolumePlan {
+            name: "data".to_owned(),
+            kind: VolumeKind::Csi(Box::new(CsiVolume {
+                pv_name: "pv-grow".to_owned(),
+                driver: EXT.to_owned(),
+                volume_handle: "grow-vol-1".to_owned(),
+                fs_type: "ext4".to_owned(),
+                access_modes: vec!["ReadWriteMany".to_owned()],
+                mount_options: vec!["noatime".to_owned()],
+                ..CsiVolume::default()
+            })),
+        }];
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        let grow = |bytes: i64, secrets: BTreeMap<String, String>| {
+            let m = Arc::clone(&mgr);
+            blocking(move || m.expand_csi("uid-grow", "data", bytes, &secrets))
+        };
+
+        // Not published yet: retryable, no RPC.
+        let early = grow(GI2, BTreeMap::new()).await;
+        assert!(early.is_err(), "unpublished volume: {early:?}");
+        assert!(driver.expand_requests().is_empty());
+
+        let m = Arc::clone(&mgr);
+        blocking(move || m.setup("uid-grow", &plan))
+            .await
+            .expect("setup");
+        let secrets = BTreeMap::from([("csi.storage.k8s.io/x".to_owned(), "v".to_owned())]);
+        let m = Arc::clone(&mgr);
+        let supported = blocking(move || m.csi_expand_supported("uid-grow", "data")).await;
+        assert!(supported.expect("capability"), "EXPAND_VOLUME advertised");
+        let out = grow(GI2, secrets.clone()).await;
+        assert_eq!(out.expect("expand"), CsiExpandOutcome::Expanded);
+        let stage = driver.stage_requests().pop().expect("stage request");
+        let publish = driver.publish_requests().pop().expect("publish request");
+        let reqs = driver.expand_requests();
+        let [req] = reqs.as_slice() else {
+            panic!("exactly one NodeExpandVolume: {reqs:?}");
+        };
+        assert_eq!(req.volume_id, "grow-vol-1");
+        assert_eq!(
+            req.volume_path, publish.target_path,
+            "volume_path is the pod publish target (upstream DeviceMountPath)"
+        );
+        assert!(
+            req.volume_path.ends_with("/pv-grow/mount"),
+            "{}",
+            req.volume_path
+        );
+        assert_eq!(
+            req.staging_target_path, stage.staging_target_path,
+            "staging_target_path is set for a STAGE_UNSTAGE_VOLUME driver"
+        );
+        assert!(!req.staging_target_path.is_empty());
+        assert_eq!(
+            req.capacity_range,
+            Some(CapacityRange {
+                required_bytes: GI2,
+                limit_bytes: 0
+            })
+        );
+        assert_eq!(
+            req.volume_capability, publish.volume_capability,
+            "same access mode / fsType / mount flags as the publication"
+        );
+        assert_eq!(req.secrets, secrets, "nodeExpandSecretRef secrets");
+
+        // Final vs retryable gRPC codes (upstream isFinalError / inUseError /
+        // isInfeasibleError). Request a larger target (3 GiB) so the
+        // per-handle applied-size cache does not short-circuit the RPC.
+        const GI3: i64 = 3 * 1024 * 1024 * 1024;
+        for (code, want) in [
+            (
+                Code::FailedPrecondition,
+                Some(FinalExpandError::FailedPrecondition),
+            ),
+            (Code::OutOfRange, Some(FinalExpandError::Infeasible)),
+            (Code::Internal, Some(FinalExpandError::Other)),
+            (Code::Unavailable, None),
+        ] {
+            driver.inject(NODE_EXPAND_VOLUME, Fault::Fail(code, "boom".to_owned()));
+            let got = grow(GI3, BTreeMap::new()).await;
+            match (want, &got) {
+                (Some(class), Ok(CsiExpandOutcome::Failed { class: c, message })) => {
+                    assert_eq!(*c, class, "{code:?}");
+                    assert!(message.contains("boom"), "{message}");
+                }
+                (None, Err(_)) => {}
+                _ => panic!("{code:?}: unexpected {got:?}"),
+            }
+        }
+
+        let m = Arc::clone(&mgr);
+        blocking(move || m.teardown("uid-grow"))
+            .await
+            .expect("teardown");
+        let gone = grow(GI3, BTreeMap::new()).await;
+        assert!(gone.is_err(), "torn-down volume: {gone:?}");
+        assert_eq!(driver.expand_requests().len(), 5);
+        csi.shutdown();
+    }
+
+    #[test]
+    fn expand_outcome_maps_volume_manager_results() {
+        assert_eq!(
+            expand_outcome(Ok(NodeExpansion::Expanded {
+                capacity_bytes: None
+            }))
+            .expect("expanded"),
+            CsiExpandOutcome::Expanded
+        );
+        assert_eq!(
+            expand_outcome(Ok(NodeExpansion::NotSupported)).expect("unsupported"),
+            CsiExpandOutcome::NotSupported
+        );
+        let not_published =
+            rk_volume_manager::Error::new(rk_volume_manager::ErrorKind::NotPublished, "not yet");
+        assert!(expand_outcome(Err(not_published)).is_err());
+        for code in [
+            Code::Cancelled,
+            Code::DeadlineExceeded,
+            Code::Unavailable,
+            Code::ResourceExhausted,
+            Code::Aborted,
+        ] {
+            let e = rk_volume_manager::Error::csi(
+                "NodeExpandVolume",
+                rk_csi_node::Status::new(code, "x"),
+            );
+            assert!(expand_outcome(Err(e)).is_err(), "{code:?} is retryable");
+        }
+        for (code, class) in [
+            (
+                Code::FailedPrecondition,
+                FinalExpandError::FailedPrecondition,
+            ),
+            (Code::InvalidArgument, FinalExpandError::Infeasible),
+            (Code::OutOfRange, FinalExpandError::Infeasible),
+            (Code::NotFound, FinalExpandError::Infeasible),
+            (Code::Internal, FinalExpandError::Other),
+            (Code::Unimplemented, FinalExpandError::Other),
+        ] {
+            let e = rk_volume_manager::Error::csi(
+                "NodeExpandVolume",
+                rk_csi_node::Status::new(code, "x"),
+            );
+            match expand_outcome(Err(e)) {
+                Ok(CsiExpandOutcome::Failed { class: c, .. }) => assert_eq!(c, class, "{code:?}"),
+                other => panic!("{code:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn local_csi_open_refuses_k3s_storage_root_in_any_form() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let default_cfg = crate::ServerConfig::new(tmp.path().join("default-check"));
+        assert_eq!(
+            default_cfg.k3s_storage_root,
+            Path::new(K3S_LOCAL_PATH_STORAGE_ROOT),
+            "production config must default to the K3s storage root constant"
+        );
+
+        // `local_driver_config` keeps `<data-dir>/local-path-provisioner` and
+        // never adds `K3S_LOCAL_PATH_STORAGE_ROOT`.
+        let lp_data = tmp.path().join("lp-data");
+        let per_data_lp = lp_data.join("local-path-provisioner");
+        std::fs::create_dir_all(&per_data_lp).expect("mkdir local-path-provisioner");
+        let dcfg = local_driver_config(&lp_data, "node-a", &csi_root(&lp_data.join("kubelet")));
+        assert!(dcfg.local_path_roots.contains(&per_data_lp));
+        assert!(
+            !dcfg
+                .local_path_roots
+                .contains(&PathBuf::from(K3S_LOCAL_PATH_STORAGE_ROOT))
+        );
+
+        // 1. Existing directory (with sentinel), 2. regular file, 3. symlink
+        // to an existing dir, 4. dangling symlink.
+        let k3s_dir = tmp.path().join("k3s-dir");
+        std::fs::create_dir_all(&k3s_dir).expect("mkdir k3s-dir");
+        let sentinel = k3s_dir.join("sentinel");
+        std::fs::write(&sentinel, b"keep-me").expect("write sentinel");
+
+        let k3s_file = tmp.path().join("k3s-file");
+        std::fs::write(&k3s_file, b"file-marker").expect("write k3s-file");
+
+        let link_target = tmp.path().join("link-target");
+        std::fs::create_dir_all(&link_target).expect("mkdir link-target");
+        let k3s_link = tmp.path().join("k3s-link");
+        std::os::unix::fs::symlink(&link_target, &k3s_link).expect("symlink");
+
+        let k3s_dangling = tmp.path().join("k3s-dangling");
+        std::os::unix::fs::symlink(tmp.path().join("does-not-exist"), &k3s_dangling)
+            .expect("dangling symlink");
+
+        for (label, path) in [
+            ("dir", &k3s_dir),
+            ("file", &k3s_file),
+            ("symlink", &k3s_link),
+            ("dangling-symlink", &k3s_dangling),
+        ] {
+            let data = tmp.path().join(format!("data-{label}"));
+            let mut cfg = crate::ServerConfig::new(&data);
+            cfg.k3s_storage_root = path.clone();
+
+            let opened = LocalCsi::open(&cfg);
+            let expected = format!(
+                "refusing to start local CSI: K3s local-path storage exists at {}; \
+                 adopting it is not supported yet. Run this host with --no-local-csi, \
+                 or remove the K3s storage after migrating it.",
+                path.display()
+            );
+            assert_eq!(
+                opened.failure_reason(),
+                Some(expected.as_str()),
+                "{label}: expected Failed with actionable message, got {opened:?}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&data).is_err(),
+                "{label}: guard must not create data_dir or csi-local state"
+            );
+
+            // `--no-local-csi` and `--disable-agent` return `Disabled` with no
+            // check even when the K3s path is present.
+            let mut no_csi = cfg.clone();
+            no_csi.local_csi = false;
+            assert!(
+                matches!(LocalCsi::open(&no_csi), LocalCsi::Disabled),
+                "{label}: --no-local-csi must return Disabled"
+            );
+
+            let mut no_agent = cfg;
+            no_agent.disable_agent = true;
+            assert!(
+                matches!(LocalCsi::open(&no_agent), LocalCsi::Disabled),
+                "{label}: --disable-agent must return Disabled"
+            );
+        }
+
+        // Sentinel and directory listing in `k3s_dir` remain untouched.
+        assert_eq!(std::fs::read(&sentinel).expect("read sentinel"), b"keep-me");
+        let entries: Vec<String> = std::fs::read_dir(&k3s_dir)
+            .expect("read_dir k3s_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["sentinel".to_owned()]);
+
+        // Absent K3s root opens `Ready` as before.
+        let ok_data = tmp.path().join("data-absent");
+        let mut ok_cfg = crate::ServerConfig::new(&ok_data);
+        ok_cfg.k3s_storage_root = tmp.path().join("absent-k3s-storage");
+        let opened = LocalCsi::open(&ok_cfg);
+        assert!(
+            matches!(opened, LocalCsi::Ready(_)),
+            "absent K3s storage root must open Ready, got {opened:?}"
+        );
+    }
+
+    /// Finding D-7 repro (1): default server config with an injected stand-in
+    /// K3s storage root holding a `pvc-<uid>_<ns>_<pvc>` dir must NOT include
+    /// that root in `local_path_roots`, must fail closed under D-7g when the
+    /// K3s root is present, and must default `adopted_delete_policy` to
+    /// `Retain`. Opting in via `adopt_k3s_local_path = true` adopts the
+    /// stand-in root with `Retain` policy and logs loudly which roots were
+    /// adopted.
+    #[test]
+    fn default_server_config_does_not_adopt_k3s_local_path_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let k3s_standin = tmp.path().join("fake-k3s-storage");
+        let pvc_dir = k3s_standin.join("pvc-11111111_default_db");
+        std::fs::create_dir_all(&data).expect("data");
+        std::fs::create_dir_all(&pvc_dir).expect("pvc dir");
+        std::fs::write(pvc_dir.join("data.bin"), b"live-k3s-data").expect("write");
+
+        let default_server_cfg = crate::ServerConfig::new(&data);
+        assert!(
+            !default_server_cfg.adopt_k3s_local_path,
+            "ServerConfig::new must default adopt_k3s_local_path to false"
+        );
+        let root = csi_root(&kubelet);
+        let cfg = local_driver_config_with_options(
+            &data,
+            "node-a",
+            &root,
+            default_server_cfg.adopt_k3s_local_path,
+            &k3s_standin,
+        );
+        assert!(
+            !cfg.local_path_roots.contains(&k3s_standin),
+            "default config must NOT include K3s storage root in local_path_roots: {:?}",
+            cfg.local_path_roots
+        );
+        assert_eq!(
+            cfg.adopted_delete_policy,
+            AdoptedDeletePolicy::Retain,
+            "server-single must default adopted_delete_policy to Retain"
+        );
+        let opened = LocalCsi::open_with_k3s_root(&default_server_cfg, &k3s_standin);
+        assert!(
+            matches!(opened, LocalCsi::Failed(_)),
+            "default startup with K3s root present must fail closed (D-7g), got {opened:?}"
+        );
+
+        // Opt-in (`--adopt-k3s-local-path`): adopts the stand-in root with
+        // Retain policy and emits a WARN log listing the adopted root.
+        let mut optin_cfg = crate::ServerConfig::new(&data);
+        optin_cfg.adopt_k3s_local_path = true;
+        let cursor = crate::log::cursor();
+        let opened_optin = LocalCsi::open_with_k3s_root(&optin_cfg, &k3s_standin);
+        let driver_optin = opened_optin.driver().expect("open opt-in driver");
+        assert_eq!(
+            driver_optin.config().adopted_delete_policy,
+            AdoptedDeletePolicy::Retain,
+            "opt-in K3s adoption must still use Retain delete policy"
+        );
+        assert_eq!(driver_optin.recovery_report().adopted, ["pvc-11111111"]);
+        let rec = driver_optin.volume("pvc-11111111").expect("adopted record");
+        assert!(!rec.ownership_handed_off);
+        let entries = crate::log::entries_since(cursor);
+        assert!(
+            entries.iter().any(|e| e.level == crate::log::LogLevel::Warn
+                && e.component == "csi-local"
+                && e.event == "local_path_roots_adopted"
+                && e.detail.contains(&k3s_standin.display().to_string())
+                && e.detail.contains("pvc-11111111")),
+            "opt-in startup must loudly WARN which roots/volumes were adopted: {entries:?}"
+        );
     }
 }

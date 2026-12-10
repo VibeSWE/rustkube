@@ -8,7 +8,7 @@
 //! (limits, `start_after`, historical `at`, continuations, `unpin`, lease TTL via a
 //! manual clock, lease-capacity eviction), `Compact` (valid, below-floor, future),
 //! ring-budget implicit compaction (event and byte budgets), `Watch` / `WatchList`
-//! (prefixes, `queue_capacity` 0/1/4/16, bookmarks, WatchList cursor limit), polling
+//! (prefixes, `queue_capacity` 0/1/4/16, bookmarks, WatchList distinct-snapshot limit), polling
 //! and dropping watchers.
 //!
 //! Asserted on every step:
@@ -37,7 +37,7 @@
     clippy::needless_pass_by_value
 )]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,8 +47,8 @@ use proptest::sample::Index;
 use proptest::test_runner::RngSeed;
 use rk_meta_soa::{LabelSelector, Op as SelOp, Requirement};
 use rk_mvcc_cacher::{
-    CountedPage, DELTA_OVERHEAD_BYTES, IndexSpec, MvccCacher, MvccConfig, MvccWatch, WatchOptions,
-    decode_continue, encode_continue,
+    CountedPage, DELTA_OVERHEAD_BYTES, IndexSpec, MvccCacher, MvccConfig, MvccWatch, Snapshot,
+    WatchOptions, decode_continue, encode_continue,
 };
 use rk_store_api::{
     Clock, ExpectRev, INITIAL_REVISION, KvEntry, KvStore, ListPage, REVISION_DIGITS, Revision,
@@ -108,7 +108,8 @@ const INDEXED: &[(&str, bool)] = &[
 ];
 
 const LKEYS: &[&str] = &["app", "tier", "env"];
-const LVALS: &[&str] = &["web", "db", "a", ""];
+const LVALS: &[&str] = &["web", "db", "a", "", "0", "3", "10"];
+const LINT_VALS: &[&str] = &["0", "1", "3", "5", "10"];
 const NAMESPACES: &[Option<&str>] = &[None, Some("default"), Some("kube")];
 
 /// Labels live before the first `|` of a value: `k=v,k2=v2|payload`.
@@ -299,15 +300,19 @@ fn requirement() -> impl Strategy<Value = Requirement> {
         SelOp::NotIn,
         SelOp::Exists,
         SelOp::DoesNotExist,
+        SelOp::Gt,
+        SelOp::Lt,
     ]);
     (
         prop::sample::select(LKEYS),
         ops,
         prop::collection::vec(prop::sample::select(LVALS), 1..3),
+        prop::sample::select(LINT_VALS),
     )
-        .prop_map(|(k, op, vals)| {
+        .prop_map(|(k, op, vals, int_val)| {
             let vals: Vec<&str> = match op {
                 SelOp::Eq | SelOp::NotEq => vec![vals[0]],
+                SelOp::Gt | SelOp::Lt => vec![int_val],
                 SelOp::In | SelOp::NotIn => vals,
                 SelOp::Exists | SelOp::DoesNotExist => vec![],
             };
@@ -367,6 +372,8 @@ struct WModel {
     last_bookmark: u64,
     registered: bool,
     holds_watchlist_slot: bool,
+    /// Snapshot revision pinned while `holds_watchlist_slot`.
+    pos_pinned: u64,
     failed: Option<StoreError>,
     pos: u64,
 }
@@ -382,8 +389,9 @@ struct Model {
     events: Vec<(u64, Bytes, WatchEvent)>,
     ring: VecDeque<(u64, usize)>,
     charged: usize,
-    /// Active `continue` leases in insertion order: `(rev, expires_ns)`.
-    leases: VecDeque<(u64, u64)>,
+    /// Active `continue` leases in insertion order: `(rev, expires_ns, snapshot)`;
+    /// `snapshot` leases (issued on the head) survive budget eviction (F-075).
+    leases: VecDeque<(u64, u64, bool)>,
     now: u64,
     watchers: Vec<WModel>,
     watchlists: usize,
@@ -394,7 +402,10 @@ struct Model {
 fn to_event(rev: u64, prev: Option<KvEntry>, cur: Option<KvEntry>) -> WatchEvent {
     match (prev, cur) {
         (None, Some(entry)) => WatchEvent::Added { entry },
-        (Some(prev), Some(entry)) => WatchEvent::Modified { entry, prev },
+        (Some(prev), Some(entry)) => WatchEvent::Modified {
+            entry,
+            prev: Arc::new(prev),
+        },
         (Some(prev), None) => WatchEvent::Deleted {
             prev,
             rev: Revision(rev),
@@ -404,6 +415,16 @@ fn to_event(rev: u64, prev: Option<KvEntry>, cur: Option<KvEntry>) -> WatchEvent
 }
 
 impl Model {
+    /// Distinct snapshot revisions pinned by WatchLists still streaming.
+    fn pinned_revisions(&self) -> usize {
+        self.watchers
+            .iter()
+            .filter(|w| w.holds_watchlist_slot)
+            .map(|w| w.pos_pinned)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    }
+
     fn new(s: Setup) -> Self {
         Model {
             s,
@@ -441,22 +462,28 @@ impl Model {
 
     fn expire(&mut self) {
         let now = self.now;
-        self.leases.retain(|&(_, exp)| exp > now);
+        self.leases.retain(|&(_, exp, _)| exp > now);
     }
 
     fn has_lease(&mut self, rev: u64) -> bool {
         self.expire();
-        self.leases.iter().any(|&(r, _)| r == rev)
+        self.leases.iter().any(|&(r, _, _)| r == rev)
     }
 
-    fn lease_insert(&mut self, rev: u64) {
+    fn has_snapshot_lease(&mut self, rev: u64) -> bool {
+        self.expire();
+        self.leases.iter().any(|&(r, _, snap)| r == rev && snap)
+    }
+
+    fn lease_insert(&mut self, rev: u64, snap: bool) {
         self.expire();
         let exp = self.now.saturating_add(self.s.ttl);
         if let Some(l) = self.leases.iter_mut().find(|l| l.0 == rev) {
             l.1 = exp;
+            l.2 |= snap;
             return;
         }
-        self.leases.push_back((rev, exp));
+        self.leases.push_back((rev, exp, snap));
         while self.leases.len() > self.s.pin_cap {
             self.leases.pop_front();
         }
@@ -470,9 +497,16 @@ impl Model {
         }
     }
 
+    /// Explicit compaction: every lease below the floor ends.
     fn prune_leases(&mut self) {
         let floor = self.floor;
-        self.leases.retain(|&(r, _)| r >= floor);
+        self.leases.retain(|&(r, _, _)| r >= floor);
+    }
+
+    /// Budget eviction: only overlay leases below the floor end.
+    fn prune_overlay_leases(&mut self) {
+        let floor = self.floor;
+        self.leases.retain(|&(r, _, snap)| r >= floor || snap);
     }
 
     fn commit(&mut self, key: Bytes, cur: Option<KvEntry>) {
@@ -500,7 +534,7 @@ impl Model {
             self.floor = r;
         }
         if self.floor > old_floor {
-            self.prune_leases();
+            self.prune_overlay_leases();
         }
         let ev = to_event(rev, prev, cur);
         self.events.push((rev, key.clone(), ev.clone()));
@@ -547,18 +581,20 @@ impl Model {
         let more = matching.len() > limit;
         let entries: Vec<KvEntry> = matching.iter().take(limit).map(|e| (*e).clone()).collect();
         let continue_after = more.then(|| entries.last().unwrap().key.clone());
+        let remaining = if more {
+            (matching.len() - limit) as u64
+        } else {
+            0
+        };
         (
             CountedPage {
                 page: ListPage {
                     entries,
                     rev: Revision(at),
                     continue_after,
+                    remaining_item_count: Some(remaining),
                 },
-                remaining_item_count: if more {
-                    (matching.len() - limit) as u64
-                } else {
-                    0
-                },
+                remaining_item_count: remaining,
             },
             more,
         )
@@ -575,6 +611,7 @@ impl Model {
         let continuation = start_after.is_some() && at.is_some();
         let at = match at {
             None => self.head,
+            Some(r) if r < self.floor && continuation && self.has_snapshot_lease(r) => r,
             Some(r) if r < self.floor => {
                 return Err(StoreError::Compacted {
                     requested: Revision(r),
@@ -597,7 +634,8 @@ impl Model {
             if continuation {
                 self.lease_renew(at);
             } else {
-                self.lease_insert(at);
+                let snap = at == self.head;
+                self.lease_insert(at, snap);
             }
         }
         Ok(page)
@@ -630,11 +668,15 @@ impl Model {
         }
         // Overflow is checked before every delivery; a catch-up cursor finds its
         // history compacted on its first fill (first poll).
-        let err = if let Some(lost) = w.overflow {
-            Some(StoreError::Compacted {
-                requested: Revision(w.pos),
-                compacted: Revision(lost),
-            })
+        let err = if w.overflow.is_some() {
+            if w.pos < floor {
+                Some(StoreError::Compacted {
+                    requested: Revision(w.pos),
+                    compacted: Revision(floor),
+                })
+            } else {
+                Some(StoreError::Transient(rk_store_api::WATCH_OVERFLOWED))
+            }
         } else if !w.first_polled {
             w.first_polled = true;
             match w.kind {
@@ -769,7 +811,8 @@ impl Run {
                 watch_queue_capacity: 16,
                 pin_capacity: s.pin_cap,
                 pin_ttl_ns: s.ttl,
-                max_watchlist_cursors: s.max_watchlists,
+                max_watchlist_snapshots: s.max_watchlists,
+                ..MvccConfig::default()
             })
             .clock(clock.clone());
         if s.index {
@@ -950,7 +993,7 @@ impl Run {
                     self.m.cursors[i.index(self.m.cursors.len())].rev
                 };
                 self.store.unpin(Revision(rev));
-                self.m.leases.retain(|&(r, _)| r != rev);
+                self.m.leases.retain(|&(r, _, _)| r != rev);
             }
             Op::Compact(at) => {
                 let target = match at {
@@ -1020,6 +1063,7 @@ impl Run {
                     last_bookmark: self.m.head,
                     registered: true,
                     holds_watchlist_slot: false,
+                    pos_pinned: 0,
                     failed: None,
                     pos: from,
                     last: from,
@@ -1035,7 +1079,14 @@ impl Run {
                     bookmarks: *bookmarks,
                 };
                 let got = self.store.watch_list_with(&prefix(*p), opts);
-                if self.m.watchlists >= self.m.s.max_watchlists {
+                let head = self.m.head;
+                if !self
+                    .m
+                    .watchers
+                    .iter()
+                    .any(|w| w.holds_watchlist_slot && w.pos_pinned == head)
+                    && self.m.pinned_revisions() >= self.m.s.max_watchlists
+                {
                     assert_eq!(
                         got.err(),
                         Some(StoreError::Transient(
@@ -1074,6 +1125,7 @@ impl Run {
                     last_bookmark: self.m.head,
                     registered: true,
                     holds_watchlist_slot: true,
+                    pos_pinned: self.m.head,
                     failed: None,
                     pos: self.m.head,
                     last: 0,
@@ -1189,29 +1241,33 @@ impl Run {
         }
     }
 
-    /// After an overflow `410`, a fresh watch from `position()` must replay exactly the
-    /// undelivered suffix, starting with the first lost event or earlier (nothing at
-    /// or before `position()` was skipped).
+    /// After an overflow close (or `410` if history compacted past `pos`), a
+    /// fresh watch from `position()` must replay exactly the undelivered
+    /// suffix when `pos >= floor`, starting with the first lost event or
+    /// earlier (nothing at or before `position()` was skipped).
     fn check_resume(&mut self, i: usize, err: &StoreError) {
         let w = &self.m.watchers[i];
-        let StoreError::Compacted {
-            requested,
-            compacted,
-        } = err
-        else {
-            panic!("watch failed with {err:?}");
-        };
         let Some(lost) = w.overflow else {
+            assert!(
+                matches!(err, StoreError::Compacted { .. }),
+                "watch failed with {err:?}"
+            );
             return;
         };
         let pos = w.pos;
-        assert_eq!(requested.get(), pos);
-        assert_eq!(compacted.get(), lost);
         // The first lost event is strictly after the position.
         assert!(lost > pos, "position {pos} past lost event {lost}");
         if pos < self.m.floor {
+            assert!(
+                matches!(
+                    err,
+                    StoreError::Compacted { requested, .. } if requested.get() == pos
+                ) || *err == StoreError::Transient(rk_store_api::WATCH_OVERFLOWED),
+                "unexpected overflow error after compaction: {err:?}"
+            );
             return;
         }
+        assert_eq!(*err, StoreError::Transient(rk_store_api::WATCH_OVERFLOWED));
         let prefix = w.prefix.clone();
         let opts = WatchOptions {
             queue_capacity: 1024,
@@ -1341,6 +1397,7 @@ impl Run {
         assert_eq!(st.watch_overflows, m.overflows);
         assert_eq!(st.pins, m.leases.len(), "leases {:?}", m.leases);
         assert_eq!(st.watchlist_snapshots, m.watchlists);
+        assert_eq!(st.watchlist_snapshot_revisions, m.pinned_revisions());
         if m.s.index {
             let rows = m
                 .head_state()
@@ -1442,6 +1499,173 @@ proptest! {
     }
 }
 
+/// One step of [`historical_pages_match_brute_force`].
+#[derive(Clone, Debug)]
+enum HistOp {
+    /// Put (`false`) or delete (`true`) `KEYS[k]`.
+    Write(usize, bool),
+    /// Advance cursor `c` by one page of `limit`. An idle cursor starts a fresh
+    /// `LIST` of `PREFIXES[p]` at the uncompacted recorded revision `rev` picks.
+    Page {
+        c: usize,
+        limit: usize,
+        p: usize,
+        rev: Index,
+    },
+    /// Release the lease on cursor `c`'s revision (`unpin`).
+    Unpin(usize),
+    /// Compact to the recorded revision the index picks.
+    Compact(Index),
+}
+
+fn hist_op() -> impl Strategy<Value = HistOp> {
+    prop_oneof![
+        6 => (0..KEYS.len(), any::<bool>()).prop_map(|(k, del)| HistOp::Write(k, del)),
+        8 => (0..3usize, 1..5usize, 0..PREFIXES.len(), any::<Index>())
+            .prop_map(|(c, limit, p, rev)| HistOp::Page { c, limit, p, rev }),
+        1 => (0..3usize).prop_map(HistOp::Unpin),
+        1 => any::<Index>().prop_map(HistOp::Compact),
+    ]
+}
+
+/// An in-flight historical `LIST`: revision, `PREFIXES` index, continuation key.
+#[derive(Debug)]
+struct HistCursor {
+    at: u64,
+    prefix: usize,
+    after: Bytes,
+}
+
+/// Brute-force expected page: the first `limit` entries of `prefix` after `after`
+/// in the snapshot captured while its revision was the head, recomputed from
+/// scratch (no overlay, no lease).
+fn brute_page(snap: &Snapshot, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> CountedPage {
+    let mut entries: Vec<KvEntry> = snap
+        .iter_prefix(prefix)
+        .filter(|e| after.is_none_or(|a| e.key.as_ref() > a))
+        .map(|e| KvEntry::clone(e))
+        .collect();
+    let total = entries.len();
+    entries.truncate(limit);
+    let remaining = u64::try_from(total - entries.len()).unwrap();
+    let continue_after = if total > limit {
+        entries.last().map(|e| e.key.clone())
+    } else {
+        None
+    };
+    CountedPage {
+        page: ListPage {
+            entries,
+            rev: snap.revision(),
+            continue_after,
+            remaining_item_count: Some(remaining),
+        },
+        remaining_item_count: remaining,
+    }
+}
+
+proptest! {
+    #![proptest_config(cfg(2))]
+
+    /// Paginated historical `LIST`s interleaved with writes, `unpin`s and
+    /// compactions equal a brute-force recompute from the snapshot captured while
+    /// their revision was the head (entries, `continue`, `remainingItemCount`), and
+    /// fail with exactly the reference `410` once their lease or revision is gone.
+    /// Writes between pages exercise the lease-cached overlay's extension; cursors
+    /// of different prefixes on one revision exercise its rebuild.
+    #[test]
+    fn historical_pages_match_brute_force(ops in prop::collection::vec(hist_op(), 1..60)) {
+        let store = MvccCacher::new();
+        let mut snaps: BTreeMap<u64, Arc<Snapshot>> = BTreeMap::new();
+        snaps.insert(store.current_revision().get(), store.snapshot());
+        let mut leases: BTreeSet<u64> = BTreeSet::new();
+        let mut floor = store.compacted_revision().get();
+        let mut cursors: [Option<HistCursor>; 3] = [None, None, None];
+        for (n, op) in ops.iter().enumerate() {
+            let head = store.current_revision().get();
+            match *op {
+                HistOp::Write(k, del) => {
+                    let req = if del {
+                        TxnRequest::delete(key(k), None)
+                    } else {
+                        TxnRequest::put(key(k), format!("v{n}"))
+                    };
+                    if let Ok(TxnOutcome::Committed { rev, .. }) = store.txn_sync(req) {
+                        let snap = store.snapshot();
+                        prop_assert_eq!(snap.revision(), rev);
+                        snaps.insert(rev.get(), snap);
+                    }
+                }
+                HistOp::Page { c, limit, p, rev } => match cursors[c].take() {
+                    None => {
+                        let live: Vec<u64> = snaps.range(floor..).map(|(r, _)| *r).collect();
+                        let at = live[rev.index(live.len())];
+                        let pfx = prefix(p);
+                        let got = store
+                            .list_page_counted(&pfx, None, limit, Some(Revision(at)))
+                            .unwrap();
+                        prop_assert_eq!(&got, &brute_page(&snaps[&at], &pfx, None, limit));
+                        if let Some(after) = got.page.continue_after {
+                            leases.insert(at);
+                            cursors[c] = Some(HistCursor { at, prefix: p, after });
+                        }
+                    }
+                    Some(cur) => {
+                        let pfx = prefix(cur.prefix);
+                        let got = store.list_page_counted(
+                            &pfx,
+                            Some(cur.after.as_ref()),
+                            limit,
+                            Some(Revision(cur.at)),
+                        );
+                        let want = if cur.at < floor {
+                            Err(StoreError::Compacted {
+                                requested: Revision(cur.at),
+                                compacted: Revision(floor),
+                            })
+                        } else if !leases.contains(&cur.at) {
+                            Err(StoreError::Compacted {
+                                requested: Revision(cur.at),
+                                compacted: Revision(floor.max(head)),
+                            })
+                        } else {
+                            Ok(brute_page(
+                                &snaps[&cur.at],
+                                &pfx,
+                                Some(cur.after.as_ref()),
+                                limit,
+                            ))
+                        };
+                        prop_assert_eq!(&got, &want);
+                        if let Ok(CountedPage {
+                            page: ListPage { continue_after: Some(after), .. },
+                            ..
+                        }) = got
+                        {
+                            cursors[c] = Some(HistCursor { after, ..cur });
+                        }
+                    }
+                },
+                HistOp::Unpin(c) => {
+                    if let Some(cur) = &cursors[c] {
+                        store.unpin(Revision(cur.at));
+                        leases.remove(&cur.at);
+                    }
+                }
+                HistOp::Compact(idx) => {
+                    let revs: Vec<u64> = snaps.keys().copied().collect();
+                    let target = revs[idx.index(revs.len())];
+                    let want = floor.max(target.min(head));
+                    floor = store.compact_sync(Revision(target)).get();
+                    prop_assert_eq!(floor, want);
+                    leases.retain(|&r| r >= floor);
+                }
+            }
+        }
+        prop_assert_eq!(store.stats().pins, leases.len());
+    }
+}
+
 proptest! {
     #![proptest_config(cfg(1))]
 
@@ -1486,6 +1710,12 @@ proptest! {
                     match w.try_next() {
                         Ok(Some(ev)) => seen.push(ev),
                         Ok(None) => break,
+                        Err(StoreError::Transient(why))
+                            if why == rk_store_api::WATCH_OVERFLOWED =>
+                        {
+                            *dead = true;
+                            break;
+                        }
                         Err(StoreError::Compacted { requested, compacted }) => {
                             prop_assert_eq!(requested, w.position());
                             prop_assert!(compacted > requested);
@@ -1502,6 +1732,9 @@ proptest! {
                 match w.try_next() {
                     Ok(Some(ev)) => seen.push(ev),
                     Ok(None) => break,
+                    Err(StoreError::Transient(why)) if why == rk_store_api::WATCH_OVERFLOWED => {
+                        *dead = true;
+                    }
                     Err(StoreError::Compacted {
                         requested,
                         compacted,

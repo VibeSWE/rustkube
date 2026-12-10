@@ -10,6 +10,12 @@
 //!   `csi-<sha256(handle + driver + node)>` (`spec.attacher` = driver,
 //!   `spec.source.persistentVolumeName`). A deleted node desires nothing.
 //! * **Actual state**: the node's `VolumeAttachment` objects.
+//! * **Ownership**: only an attachment named like the CSI attacher names
+//!   its objects (`csi-` + 64 lowercase hex, `controller_owned`) is ever
+//!   detached. Upstream detaches by recomputing that name from the
+//!   volume's `(handle, driver, node)`, so a user-created or external
+//!   `VolumeAttachment` (e.g. `surface-va` on a node that does not exist)
+//!   is never deleted -- not even when its node is gone.
 //! * **Identity**: every attachment's CSI `(driver, handle)` is resolved
 //!   from (1) the in-process cache, (2) the node's `volumesInUse` /
 //!   `volumesAttached` entries whose hash matches the attachment name,
@@ -459,6 +465,16 @@ impl<C, S> core::fmt::Debug for AttachDetachController<C, S> {
     }
 }
 
+/// `true` when `name` has the shape of an attachment the CSI attacher
+/// creates: `csi-<sha256(handle + driver + node)>` (64 lowercase hex
+/// digits, upstream `getAttachmentName`). Any other attachment belongs to
+/// a user or another controller and is never detached here.
+fn controller_owned(name: &str) -> bool {
+    name.strip_prefix("csi-").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 fn node_key(name: &str) -> Option<ObjectKey> {
     (!name.is_empty()).then(|| ObjectKey::cluster(name))
 }
@@ -760,17 +776,20 @@ where
         va: &VolumeAttachment,
         now: RuntimeInstant,
     ) -> Detach {
+        // Require verified volume identity (cached from this controller,
+        // reported on the node, or matching the PV / inline CSI spec hash)
+        // before authorizing any detach, including force-detach on a missing,
+        // out-of-service, or unhealthy node.
+        let Some(id) = self.identity(va, node) else {
+            return Detach::Wait(None);
+        };
         let Some(node) = node else {
             return Detach::Now { force: true };
         };
         if out_of_service(node) {
             return Detach::Now { force: true };
         }
-        // An attachment whose volume identity is unknown is treated as
-        // mounted: never detach a disk we cannot prove is unused.
-        let in_use = self
-            .identity(va, Some(node))
-            .is_none_or(|id| node.status.volumes_in_use.contains(&id.unique()));
+        let in_use = node.status.volumes_in_use.contains(&id.unique());
         if !in_use {
             return Detach::Now { force: false };
         }
@@ -886,7 +905,8 @@ where
             });
     }
 
-    /// Detaches the attachments nothing needs once safe. A detach the
+    /// Detaches the controller-owned (`controller_owned`) attachments
+    /// nothing needs once safe; any other attachment is left alone. A detach the
     /// cache allows is confirmed against a live quorum `GET` of the node
     /// first: the pod deletion may be observed before the kubelet's
     /// `volumesInUse` update reaches the node cache, and a mounted volume
@@ -902,6 +922,10 @@ where
         let mut pass = DetachPass::default();
         for va in actual {
             let name = &va.metadata.name;
+            // Never touch an attachment this controller does not own.
+            if !controller_owned(name) {
+                continue;
+            }
             if va.metadata.deletion_timestamp.is_none()
                 && self.is_deleting(va)
                 && Box::pin(self.retry_delete(node_name, node, va, desired, now, &mut pass)).await?
@@ -1573,6 +1597,23 @@ mod tests {
             code,
             ..rk_api_meta::Status::default()
         })
+    }
+
+    #[test]
+    fn only_csi_attacher_names_are_controller_owned() {
+        let owned = VolumeId::new("csi.example.com", "vol-1").attachment_on("node-a");
+        assert!(controller_owned(&owned));
+        for foreign in [
+            "surface-va",
+            "csi-orphan",
+            "csi-",
+            "pv-csi-664f93e6befe920d56b73708bbb3eb1888cad5fb3e7203b1b501f466d0bea90f",
+            "csi-664F93E6BEFE920D56B73708BBB3EB1888CAD5FB3E7203B1B501F466D0BEA90F",
+            "csi-664f93e6befe920d56b73708bbb3eb1888cad5fb3e7203b1b501f466d0bea90",
+            "csi-664f93e6befe920d56b73708bbb3eb1888cad5fb3e7203b1b501f466d0bea90f0",
+        ] {
+            assert!(!controller_owned(foreign), "{foreign}");
+        }
     }
 
     #[test]

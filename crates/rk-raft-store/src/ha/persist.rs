@@ -30,13 +30,26 @@
 //! recovery or WAL compaction can drop the WAL record holding the newest hard state; the
 //! sidecar never regresses, so a recovered replica never forgets a vote it granted.
 //!
-//! **Durable log watermark:** the sidecar also holds the job's
-//! [`PersistJob::watermark`] — the log end `(term, index)` the replica made durable —
-//! published *after* the job is durable and *before* the job is reported
-//! ([`WalWriter::persist`], [`WalWriter::sync_watermark`]), so before any `AppendResp` or
-//! leader commit counts it. When `TruncateToPrefix` later drops an acknowledged suffix,
-//! recovery still knows it ([`Recovered::watermark`]): the replica then neither votes for
-//! a candidate behind it nor campaigns until the suffix is re-replicated.
+//! **Durable log watermark:** the job's [`PersistJob::watermark`] — the log end
+//! `(term, index)` the replica made durable — is made durable *after* the job is durable
+//! and *before* the job is reported ([`WalWriter::persist`],
+//! [`WalWriter::sync_watermark`]), so before any `AppendResp` or leader commit counts it.
+//! When `TruncateToPrefix` later drops an acknowledged suffix, recovery still knows it
+//! ([`Recovered::watermark`]): the replica then neither votes for a candidate behind it
+//! nor campaigns until the suffix is re-replicated.
+//!
+//! **Mark slots (design C, `crate::ha::durability`):** when the snapshot store holds
+//! them ([`CheckpointStore::supports_mark_slots`]), the per-batch watermark goes to a
+//! two-slot mark file instead of a sidecar republish: generation `g` is written **in
+//! place** into slot `g % 2` (`"WM" | version | g | mark | lineage | crc32c`), never into
+//! the slot holding the newest valid generation, so a torn write leaves the previous
+//! one intact. The first mark write precedes the first `"HK"` sidecar (the `"HL"` fields
+//! under a magic that makes the mark file **required**); from then on a deleted mark
+//! file, two corrupt slots, a slot of another format version, a slot of the other
+//! slot's generation parity or of a foreign lineage fail [`load_hard_state`] closed. The
+//! recovered watermark is `max(sidecar mark, newest valid slot)`, then raised to the
+//! recovered log end ([`WalWriter::adopt_recovered_tip`]). A store without mark slots
+//! keeps the sidecar republish (`"HL"` only, never `"HK"`).
 //!
 //! **Recovered tip:** a crash between a job's WAL commit and its watermark publish
 //! leaves the sidecar below the log replay recovers. Before
@@ -61,12 +74,29 @@
 //! `"HS"` record) is never mistaken for an un-upgraded pre-HA WAL, while a pre-HA
 //! store never has a sidecar at all.
 //!
-//! **One sidecar format:** `"HL"` is the only sidecar this (first-ever) HA release
-//! writes or reads. No released binary ever wrote another one — the shipped single-node
-//! `rk-raft-store-single` stores never have a sidecar — so any other magic (including
-//! the unreleased pre-lineage `"HV"` / `"HW"` drafts) is [`ErrorKind::CheckpointCorrupt`]
-//! at [`load_hard_state`], before the WAL is opened: a sidecar never decodes into
-//! lineage `0` by accident.
+//! **Sidecar formats:** `"HL"` and `"HK"` (the same fields; `"HK"` requires the mark
+//! file) are the only sidecars this (first-ever) HA release writes or reads. No released
+//! binary ever wrote another one — the shipped single-node `rk-raft-store-single` stores
+//! never have a sidecar — so any other magic (including the unreleased pre-lineage
+//! `"HV"` / `"HW"` drafts) is [`ErrorKind::CheckpointCorrupt`] at [`load_hard_state`],
+//! before the WAL is opened: a sidecar never decodes into lineage `0` by accident, and a
+//! binary that does not know `"HK"` refuses it instead of ignoring the mark file.
+//!
+//! **Format transition (F-050, Astra rc1 #10):** the first `"HK"` publish is the first
+//! on-disk state a pre-design-C binary refuses, so it never precedes the first WAL
+//! frame such a binary refuses (gated cluster-wide on every voter advertising v3). That
+//! frame is the first holding a record over
+//! [`LEGACY_WAL_ENTRY_BYTES`](crate::ha::replica::LEGACY_WAL_ENTRY_BYTES): group commit
+//! packs records into frames of at most [`rk_wal::LEGACY_MAX_FRAME_BYTES`], so only such
+//! a record travels alone in a frame over that cap, which only a format-v3 segment
+//! holds (F-074: the threshold is the record payload, `FRAME_HEADER_LEN +
+//! RECORD_PREFIX_LEN` below the frame cap, not the cap itself).
+//! A writer uses mark slots only once [`WalWriter::mark_slots_enabled`]: when its
+//! sidecar is already `"HK"` or a valid mark slot exists, after it committed a job
+//! holding such a record, or after an explicit [`WalWriter::enable_mark_slots`]
+//! (`HaConfig::mark_slots_from_start`). Until then it keeps the pre-design-C `"HL"`
+//! protocol exactly (sidecar republish per watermark, no mark file), so a stopped voter
+//! can return in place to the pre-design-C release during the whole reversible phase.
 
 use std::collections::VecDeque;
 use std::ops::ControlFlow;
@@ -77,17 +107,40 @@ use rk_wal::{
     WalEngine, WalErrorKind, WalRecordKind,
 };
 
-use crate::checkpoint::CheckpointStore;
+use crate::checkpoint::{CheckpointStore, MARK_FILE_LEN, MARK_SLOT_LEN};
 use crate::codec::CodecError;
 use crate::error::{Error, ErrorKind, Result, codec_err, err, io_err, wal_err};
+use crate::ha::lineage;
 use crate::ha::log::{HaEntry, RaftLog};
 use crate::ha::node::{HardState, LogMark, PersistJob};
+use crate::ha::replica::LEGACY_WAL_ENTRY_BYTES;
+
+// F-074: a record of `LEGACY_WAL_ENTRY_BYTES` still fits a format-v2 frame alone; one
+// byte more needs a format-v3 segment. The `"HK"` transition keys on exactly this.
+const _: () = assert!(
+    !rk_wal::frame::needs_large_segment(
+        LEGACY_WAL_ENTRY_BYTES + rk_wal::frame::FRAME_HEADER_LEN + rk_wal::frame::RECORD_PREFIX_LEN
+    ) && rk_wal::frame::needs_large_segment(
+        LEGACY_WAL_ENTRY_BYTES
+            + 1
+            + rk_wal::frame::FRAME_HEADER_LEN
+            + rk_wal::frame::RECORD_PREFIX_LEN
+    )
+);
 use crate::ha::wire::{Rd, check_crc, put_u64, seal_crc};
 
 const HS_MAGIC: [u8; 2] = *b"HS";
 const MARK_MAGIC: [u8; 2] = *b"HM";
-/// The only sidecar format: `(term, vote, mark_term, mark_index, lineage)` (module docs).
+/// Sidecar format `(term, vote, mark_term, mark_index, lineage)` (module docs).
 const SIDE_MAGIC: [u8; 2] = *b"HL";
+/// The same fields, and the two-slot mark file is **required** ([`Sidecar::marks_required`]).
+const SIDE_MAGIC_MARKS: [u8; 2] = *b"HK";
+/// Magic of one mark slot record.
+const MARK_SLOT_MAGIC: [u8; 2] = *b"WM";
+/// The only mark-slot format version this build reads or writes (module docs).
+pub const MARK_SLOT_VERSION: u16 = 1;
+/// One mark slot record: magic, version, generation, mark term, mark index, lineage, CRC32C.
+const MARK_REC_LEN: usize = 2 + 2 + 4 * 8 + 4;
 
 /// Reserved snapshot-store index of the hard-state sidecar (never a snapshot index:
 /// snapshot listing and pruning skip it).
@@ -266,6 +319,11 @@ pub struct Sidecar {
     pub lineage_id: u64,
     /// `true` when a sidecar file was present on disk (as opposed to `NotFound`).
     pub present: bool,
+    /// The sidecar is an `"HK"` one: the two-slot mark file exists and is required, so a
+    /// missing or unreadable mark file fails the open (module docs).
+    pub marks_required: bool,
+    /// Newest valid mark-slot generation (`0`: no valid slot).
+    pub mark_generation: u64,
 }
 
 /// How [`WalWriter::open`] replays above the restored snapshot.
@@ -292,11 +350,17 @@ pub struct WalWriter<S: BlockStore> {
     sidecar: Sidecar,
     /// Watermark of the last job written (published by [`Self::sync_watermark`]).
     written_mark: LogMark,
+    /// Design-C mark slots are in use (module docs, "Format transition").
+    marks_on: bool,
 }
 
 fn encode_side(side: Sidecar) -> Vec<u8> {
     let mut out = Vec::with_capacity(48);
-    out.extend_from_slice(&SIDE_MAGIC);
+    out.extend_from_slice(if side.marks_required {
+        &SIDE_MAGIC_MARKS
+    } else {
+        &SIDE_MAGIC
+    });
     put_u64(&mut out, side.term);
     put_u64(&mut out, side.vote);
     put_u64(&mut out, side.watermark.term);
@@ -308,10 +372,15 @@ fn encode_side(side: Sidecar) -> Vec<u8> {
 
 fn decode_side(buf: &[u8]) -> core::result::Result<Sidecar, CodecError> {
     let mut r = Rd::new(check_crc(buf)?);
-    // `"HL"` only: no released binary wrote any other sidecar (module docs).
-    if r.take(2)? != SIDE_MAGIC {
+    // `"HL"` / `"HK"` only: no released binary wrote any other sidecar (module docs).
+    let magic = r.take(2)?;
+    let marks_required = if magic == SIDE_MAGIC_MARKS {
+        true
+    } else if magic == SIDE_MAGIC {
+        false
+    } else {
         return Err(CodecError::BadMagic);
-    }
+    };
     let term = r.u64()?;
     let vote = r.u64()?;
     let mark_term = r.u64()?;
@@ -324,7 +393,149 @@ fn decode_side(buf: &[u8]) -> core::result::Result<Sidecar, CodecError> {
         watermark: LogMark::at(mark_index, mark_term),
         lineage_id,
         present: true,
+        marks_required,
+        mark_generation: 0,
     })
+}
+
+/// One decoded mark slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkSlot {
+    /// Never written (all zero).
+    Empty,
+    /// Not a valid record: a torn in-flight write (or damage).
+    Torn,
+    /// A complete record of this build's version.
+    Valid {
+        generation: u64,
+        mark: LogMark,
+        lineage_id: u64,
+    },
+}
+
+fn encode_mark_slot(generation: u64, mark: LogMark, lineage_id: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MARK_REC_LEN);
+    out.extend_from_slice(&MARK_SLOT_MAGIC);
+    out.extend_from_slice(&MARK_SLOT_VERSION.to_le_bytes());
+    put_u64(&mut out, generation);
+    put_u64(&mut out, mark.term);
+    put_u64(&mut out, mark.index);
+    put_u64(&mut out, lineage_id);
+    seal_crc(&mut out, 0);
+    out
+}
+
+fn decode_mark_rec(body: &[u8]) -> core::result::Result<MarkSlot, CodecError> {
+    let mut r = Rd::new(body);
+    if r.take(2)? != MARK_SLOT_MAGIC || r.u16()? != MARK_SLOT_VERSION {
+        return Err(CodecError::BadMagic);
+    }
+    let generation = r.u64()?;
+    let term = r.u64()?;
+    let index = r.u64()?;
+    let lineage_id = r.u64()?;
+    r.finish()?;
+    if generation == 0 {
+        return Err(CodecError::BadMagic);
+    }
+    Ok(MarkSlot::Valid {
+        generation,
+        mark: LogMark::at(index, term),
+        lineage_id,
+    })
+}
+
+/// Decodes one slot. A slot carrying the mark magic with another nonzero version is
+/// [`ErrorKind::UnsupportedFormat`] before its checksum is looked at: a torn write of
+/// this build's record only ever mixes it with zeros or an older record of the same
+/// version, so another version was written by another binary — never guess.
+fn decode_mark_slot(slot: &[u8]) -> Result<MarkSlot> {
+    if slot.iter().all(|&b| b == 0) {
+        return Ok(MarkSlot::Empty);
+    }
+    let mut probe = Rd::new(slot);
+    if let (Ok(magic), Ok(version)) = (probe.take(2), probe.u16()) {
+        if magic == MARK_SLOT_MAGIC && version != 0 && version != MARK_SLOT_VERSION {
+            return Err(err(
+                ErrorKind::UnsupportedFormat,
+                "hard-state mark slot was written in another format version (a newer \
+                 RustKube); refusing to start (nothing modified)",
+            ));
+        }
+    }
+    let Some(rec) = slot.get(..MARK_REC_LEN) else {
+        return Ok(MarkSlot::Torn);
+    };
+    Ok(check_crc(rec)
+        .and_then(decode_mark_rec)
+        .unwrap_or(MarkSlot::Torn))
+}
+
+/// Resolves the two mark slots against the sidecar `side` (module docs): the newest
+/// valid generation and its mark. Fails closed on a mark file the sidecar requires but
+/// that is missing or holds no valid slot, on two corrupt slots, on a wrong length, on a
+/// slot holding the other slot's generation parity and on a foreign lineage.
+fn load_marks(ckpts: &mut dyn CheckpointStore, side: &Sidecar) -> Result<(u64, Option<LogMark>)> {
+    let corrupt = |detail: &'static str| err(ErrorKind::CheckpointCorrupt, detail);
+    if !ckpts.supports_mark_slots() {
+        if side.marks_required {
+            return Err(corrupt(
+                "hard-state sidecar requires mark slots this snapshot store cannot hold",
+            ));
+        }
+        return Ok((0, None));
+    }
+    let file = ckpts
+        .read_mark_slots()
+        .map_err(|e| io_err("read hard-state mark slots", e))?;
+    let Some(file) = file else {
+        if side.marks_required {
+            return Err(corrupt(
+                "hard-state mark file is missing (deleted?) but the sidecar requires it",
+            ));
+        }
+        return Ok((0, None));
+    };
+    if file.len() != MARK_FILE_LEN {
+        return Err(corrupt("hard-state mark file has the wrong length"));
+    }
+    let (first, second) = file.split_at(MARK_SLOT_LEN);
+    let slots = [decode_mark_slot(first)?, decode_mark_slot(second)?];
+    let mut best: Option<(u64, LogMark)> = None;
+    let mut torn = 0u8;
+    for (at, slot) in (0u64..).zip(slots) {
+        match slot {
+            MarkSlot::Empty => {}
+            MarkSlot::Torn => torn += 1,
+            MarkSlot::Valid {
+                generation,
+                mark,
+                lineage_id,
+            } => {
+                if generation % 2 != at {
+                    return Err(corrupt(
+                        "hard-state mark slot holds a generation of the other slot",
+                    ));
+                }
+                if lineage::conflicts(lineage_id, side.lineage_id) {
+                    return Err(corrupt(
+                        "hard-state mark slot and sidecar disagree on the cluster lineage",
+                    ));
+                }
+                if best.is_none_or(|(g, _)| generation > g) {
+                    best = Some((generation, mark));
+                }
+            }
+        }
+    }
+    match best {
+        Some((generation, mark)) => Ok((generation, Some(mark))),
+        None if torn == 2 => Err(corrupt("both hard-state mark slots are corrupt")),
+        None if side.marks_required => Err(corrupt(
+            "hard-state mark file holds no valid slot but the sidecar requires one",
+        )),
+        None => Ok((0, None)),
+    }
 }
 
 /// How many leading jobs of a writer queue a later queued snapshot reset marker
@@ -344,12 +555,18 @@ pub fn superseded_jobs<'a>(queue: impl IntoIterator<Item = &'a PersistJob>) -> u
 /// decode failure is fatal: a replica that cannot prove which vote it granted (or which
 /// log it acknowledged) must not start.
 pub fn load_hard_state(ckpts: &mut dyn CheckpointStore) -> Result<Sidecar> {
-    match ckpts.read(HARD_STATE_INDEX, 64) {
+    let mut side = match ckpts.read(HARD_STATE_INDEX, 64) {
         Ok(buf) => decode_side(&buf)
-            .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "decode hard-state sidecar", e)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Sidecar::default()),
-        Err(e) => Err(io_err("read hard-state sidecar", e)),
+            .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "decode hard-state sidecar", e))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Sidecar::default(),
+        Err(e) => return Err(io_err("read hard-state sidecar", e)),
+    };
+    let (generation, mark) = load_marks(ckpts, &side)?;
+    side.mark_generation = generation;
+    if let Some(mark) = mark {
+        side.watermark = side.watermark.max(mark);
     }
+    Ok(side)
 }
 
 /// Raises the WAL's hard state to the sidecar's `(term, vote)` (never lowers anything)
@@ -419,6 +636,45 @@ fn decode_mark(buf: &[u8]) -> core::result::Result<(u64, u64), CodecError> {
     let v = (r.u64()?, r.u64()?);
     r.finish()?;
     Ok(v)
+}
+
+fn is_unsupported_ha_entry(raw: &[u8], e: CodecError) -> bool {
+    if raw.starts_with(b"RC") {
+        matches!(e, CodecError::BadVersion(v) if v > 2) || matches!(e, CodecError::BadTag(_))
+    } else {
+        e.is_unsupported_format()
+    }
+}
+
+/// Maps an HA WAL entry decode error: CRC-valid future format versions / unknown tags
+/// refuse with [`ErrorKind::UnsupportedFormat`], while genuinely corrupt bytes and legacy
+/// pre-release `"RC"` versions (`< 2`) stay [`ErrorKind::EntryCorrupt`].
+#[cold]
+#[inline(never)]
+fn decode_ha_entry_err(raw: &[u8], e: CodecError) -> Error {
+    if is_unsupported_ha_entry(raw, e) {
+        codec_err(
+            ErrorKind::UnsupportedFormat,
+            "HA log entry was written in another on-disk format (a newer RustKube); \
+             refusing to start (nothing modified): run the newer binary again",
+            e,
+        )
+    } else {
+        codec_err(ErrorKind::EntryCorrupt, "decode HA WAL record", e)
+    }
+}
+
+/// Pre-scrub format check run under the store lock before `rk-wal` prepares or scrubs
+/// any slot: surfaces CRC-valid future `RE`/`RC` entries as
+/// [`ErrorKind::UnsupportedFormat`] with zero writes.
+fn check_ha_entry_format(rec: RecordRef<'_>) -> Result<()> {
+    if rec.kind != WalRecordKind::Entry {
+        return Ok(());
+    }
+    match HaEntry::check_format(rec.data) {
+        Err(e) if is_unsupported_ha_entry(rec.data, e) => Err(decode_ha_entry_err(rec.data, e)),
+        Ok(()) | Err(_) => Ok(()),
+    }
 }
 
 struct ReplayState {
@@ -503,7 +759,8 @@ impl ReplayState {
                 self.overwrite_span(rec.index, self.base.0);
             }
             WalRecordKind::Entry => {
-                let e = HaEntry::from_raw(Bytes::copy_from_slice(rec.data)).map_err(corrupt)?;
+                let e = HaEntry::from_raw(Bytes::copy_from_slice(rec.data))
+                    .map_err(|err| decode_ha_entry_err(rec.data, err))?;
                 if e.raw.get(..2) == Some(b"RC".as_slice()) {
                     self.saw_ha_only = true;
                 }
@@ -658,7 +915,9 @@ impl<S: BlockStore> WalWriter<S> {
                         }
                     },
                     WalRecordKind::Entry => {
-                        match HaEntry::from_raw(Bytes::copy_from_slice(rec.data)).map_err(corrupt) {
+                        match HaEntry::from_raw(Bytes::copy_from_slice(rec.data))
+                            .map_err(|err| decode_ha_entry_err(rec.data, err))
+                        {
                             Ok(e) => {
                                 let idx = e.index;
                                 if out.snapshot.is_some_and(|(s, _)| idx <= s) {
@@ -705,7 +964,23 @@ impl<S: BlockStore> WalWriter<S> {
             chain_break,
             compacted_index: floor,
         };
-        let mut wal = WalEngine::open(store, opts).map_err(|e| wal_err("open HA WAL", e))?;
+        let mut format_err: Option<Error> = None;
+        let wal = WalEngine::open_checked(store, opts, |rec| match check_ha_entry_format(rec) {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(e) => {
+                format_err = Some(e);
+                ControlFlow::Break(())
+            }
+        })
+        .map_err(|e| wal_err("open HA WAL", e))?;
+        let Some(mut wal) = wal else {
+            return Err(format_err.unwrap_or_else(|| {
+                err(
+                    ErrorKind::UnsupportedFormat,
+                    "unsupported HA WAL entry format",
+                )
+            }));
+        };
         let mut st = ReplayState {
             log: RaftLog::new(base.0, base.1),
             hs: HardState::default(),
@@ -751,6 +1026,7 @@ impl<S: BlockStore> WalWriter<S> {
             scratch: Vec::new(),
             sidecar,
             written_mark: sidecar.watermark,
+            marks_on: sidecar.marks_required || sidecar.mark_generation > 0,
         };
         Ok((w, rec))
     }
@@ -769,13 +1045,8 @@ impl<S: BlockStore> WalWriter<S> {
         if mark == self.sidecar.watermark {
             return Ok(());
         }
-        let side = Sidecar {
-            watermark: mark,
-            present: true,
-            ..self.sidecar
-        };
         self.written_mark = mark;
-        match self.publish_side(side, ckpts) {
+        match self.publish_mark(mark, ckpts) {
             Ok(()) => Ok(()),
             Err(PersistFailure::Fatal(e)) => Err(e),
             Err(PersistFailure::RingFull) => Err(err(ErrorKind::Replay, "sidecar ring full")),
@@ -817,6 +1088,23 @@ impl<S: BlockStore> WalWriter<S> {
         self.sidecar
     }
 
+    /// Explicit format transition (module docs): from now on a snapshot store with mark
+    /// slots receives the watermark there, and the next publish makes the sidecar
+    /// `"HK"`, which pre-design-C binaries refuse. Irreversible once that publish ran.
+    pub fn enable_mark_slots(&mut self) {
+        self.marks_on = true;
+    }
+
+    /// `true` once this writer uses mark slots (module docs, "Format transition").
+    #[must_use]
+    pub fn mark_slots_enabled(&self) -> bool {
+        self.marks_on
+    }
+
+    fn use_marks(&self, ckpts: &dyn CheckpointStore) -> bool {
+        self.marks_on && ckpts.supports_mark_slots()
+    }
+
     fn publish_side(
         &mut self,
         side: Sidecar,
@@ -826,6 +1114,57 @@ impl<S: BlockStore> WalWriter<S> {
             .publish(HARD_STATE_INDEX, &encode_side(side))
             .map_err(|e| PersistFailure::Fatal(io_err("publish hard-state sidecar", e)))?;
         self.sidecar = side;
+        Ok(())
+    }
+
+    /// Durably writes `mark` as generation `g + 1` into slot `(g + 1) % 2` — never the
+    /// slot holding the newest valid generation `g` — with one in-place write.
+    fn write_mark(
+        &mut self,
+        mark: LogMark,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> core::result::Result<(), PersistFailure> {
+        let generation = self.sidecar.mark_generation.checked_add(1).ok_or_else(|| {
+            PersistFailure::Fatal(err(
+                ErrorKind::Replay,
+                "hard-state mark generation exhausted",
+            ))
+        })?;
+        let slot = u8::from(generation % 2 == 1);
+        let rec = encode_mark_slot(generation, mark, self.sidecar.lineage_id);
+        ckpts
+            .write_mark_slot(slot, &rec)
+            .map_err(|e| PersistFailure::Fatal(io_err("write hard-state mark slot", e)))?;
+        self.sidecar.mark_generation = generation;
+        self.sidecar.watermark = self.sidecar.watermark.max(mark);
+        Ok(())
+    }
+
+    /// Makes `mark` the durable watermark: one in-place mark-slot write when the
+    /// snapshot store holds mark slots — plus, once, the `"HK"` sidecar that makes them
+    /// required — else a sidecar publish (module docs).
+    fn publish_mark(
+        &mut self,
+        mark: LogMark,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> core::result::Result<(), PersistFailure> {
+        if !self.use_marks(ckpts) {
+            let side = Sidecar {
+                watermark: mark,
+                present: true,
+                ..self.sidecar
+            };
+            return self.publish_side(side, ckpts);
+        }
+        self.write_mark(mark, ckpts)?;
+        if !self.sidecar.marks_required {
+            let side = Sidecar {
+                present: true,
+                marks_required: true,
+                ..self.sidecar
+            };
+            self.publish_side(side, ckpts)?;
+        }
         Ok(())
     }
 
@@ -839,6 +1178,11 @@ impl<S: BlockStore> WalWriter<S> {
         if !self.needs_hard_state(job) {
             return Ok(());
         }
+        let marks = self.use_marks(ckpts);
+        if marks && self.sidecar.mark_generation == 0 {
+            // The mark file exists durably before any `"HK"` sidecar requires it.
+            self.write_mark(self.written_mark, ckpts)?;
+        }
         // Only a watermark of jobs already durable is ever published.
         let lineage_id = match job.hard_state.lineage_id {
             0 => self.sidecar.lineage_id,
@@ -847,9 +1191,16 @@ impl<S: BlockStore> WalWriter<S> {
         let side = Sidecar {
             term: job.hard_state.term,
             vote: job.hard_state.vote,
-            watermark: self.written_mark,
+            // Only a mark-slot store keeps the sidecar mark monotone (see `sync_watermark`).
+            watermark: if marks {
+                self.written_mark.max(self.sidecar.watermark)
+            } else {
+                self.written_mark
+            },
             lineage_id,
             present: true,
+            marks_required: self.sidecar.marks_required || marks,
+            mark_generation: self.sidecar.mark_generation,
         };
         self.publish_side(side, ckpts)
     }
@@ -861,15 +1212,16 @@ impl<S: BlockStore> WalWriter<S> {
         &mut self,
         ckpts: &mut dyn CheckpointStore,
     ) -> core::result::Result<(), PersistFailure> {
-        if self.written_mark == self.sidecar.watermark {
+        // Mark slots: the published mark only ever rises (recovery takes the max of the
+        // sidecar and the newest slot). Sidecar-only stores keep their exact pre-mark
+        // behavior: republish whenever the written mark differs (regress_r2 p1_4).
+        let published = self.sidecar.watermark;
+        if self.written_mark == published
+            || (self.use_marks(ckpts) && self.written_mark < published)
+        {
             return Ok(());
         }
-        let side = Sidecar {
-            watermark: self.written_mark,
-            present: true,
-            ..self.sidecar
-        };
-        self.publish_side(side, ckpts)
+        self.publish_mark(self.written_mark, ckpts)
     }
 
     /// The whole durable protocol of one job: hard-state sidecar (if `(term, vote)`
@@ -905,7 +1257,9 @@ impl<S: BlockStore> WalWriter<S> {
                 return Err(too_large());
             }
         }
+        let mut max_raft = job.reset.map_or(0, |r| r.0);
         for e in &job.entries {
+            max_raft = max_raft.max(e.index);
             if !self.batch.push(WalRecordKind::Entry, &e.raw) {
                 return Err(too_large());
             }
@@ -917,6 +1271,17 @@ impl<S: BlockStore> WalWriter<S> {
         match self.wal.commit(&self.batch) {
             Ok(info) => {
                 self.written_mark = job.watermark;
+                // F-050: the first record over every pre-v3 reader's frame cap went to a
+                // v3 segment, so `"HK"` no longer moves the downgrade boundary (F-074:
+                // exactly the records whose own frame needs a v3 segment).
+                if !self.marks_on
+                    && job
+                        .entries
+                        .iter()
+                        .any(|e| e.raw.len() > LEGACY_WAL_ENTRY_BYTES)
+                {
+                    self.marks_on = true;
+                }
                 Ok(PersistDone {
                     seq: job.seq,
                     last: job.last(),
@@ -924,13 +1289,7 @@ impl<S: BlockStore> WalWriter<S> {
                     wal_last: info.last_index,
                     reset: job.reset.map(|r| r.0),
                     first: job.entries.first().map(|e| e.index),
-                    max_raft: job
-                        .entries
-                        .iter()
-                        .map(|e| e.index)
-                        .chain(job.reset.map(|r| r.0))
-                        .max()
-                        .unwrap_or(0),
+                    max_raft,
                 })
             }
             Err(e) if e.kind() == WalErrorKind::RingFull && !self.wal.is_poisoned() => {
@@ -1191,6 +1550,150 @@ mod tests {
         );
     }
 
+    fn big_put(term: u64, index: u64) -> HaEntry {
+        HaEntry::store(
+            term,
+            index,
+            EntryKind::Put(crate::codec::PutEntry {
+                key: Bytes::from_static(b"/registry/configmaps/default/big"),
+                value: Bytes::from(vec![7u8; rk_wal::LEGACY_MAX_FRAME_BYTES + 1]),
+                create_rev: rk_store_api::Revision(1_000_000_000_001),
+                mod_rev: rk_store_api::Revision(1_000_000_000_001),
+                version: 1,
+                lease_ttl_secs: None,
+            }),
+        )
+        .unwrap()
+    }
+
+    /// F-050 (Astra rc1 #10): on a mark-capable snapshot store the writer keeps the
+    /// pre-design-C `"HL"` protocol — sidecar republish, no mark file — until it commits
+    /// a record over every pre-v3 reader's frame cap; only then the mark slot and the
+    /// `"HK"` sidecar appear, and a reopen keeps design C.
+    #[test]
+    fn hl_sidecar_until_the_first_v3_record() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 16 << 20,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        assert!(side.supports_mark_slots());
+        let (mut w, _) =
+            WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, ReplayBase::default()).unwrap();
+        assert!(!w.mark_slots_enabled());
+        for i in 1..=3 {
+            let mut j = job(i, None, vec![noop(1, i)], 1);
+            j.watermark = LogMark::at(i, 1);
+            w.persist(&j, &mut side).unwrap();
+            assert_eq!(&side.read(HARD_STATE_INDEX, 64).unwrap()[..2], b"HL");
+            assert!(side.read_mark_slots().unwrap().is_none(), "job {i}");
+            let sc = load_hard_state(&mut side).unwrap();
+            assert_eq!(
+                (sc.watermark, sc.marks_required),
+                (LogMark::at(i, 1), false)
+            );
+        }
+        drop(w);
+        // A restart before any v3 record stays on `"HL"`.
+        let base = ReplayBase {
+            sidecar: load_hard_state(&mut side).unwrap(),
+            ..ReplayBase::default()
+        };
+        let (mut w, _) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, base).unwrap();
+        assert!(!w.mark_slots_enabled());
+
+        let mut j = job(4, None, vec![big_put(1, 4)], 1);
+        j.watermark = LogMark::at(4, 1);
+        w.persist(&j, &mut side).unwrap();
+        assert!(w.mark_slots_enabled());
+        assert_eq!(&side.read(HARD_STATE_INDEX, 64).unwrap()[..2], b"HK");
+        assert!(side.read_mark_slots().unwrap().is_some());
+        let sc = load_hard_state(&mut side).unwrap();
+        assert_eq!(
+            (sc.watermark, sc.marks_required, sc.mark_generation),
+            (LogMark::at(4, 1), true, 1)
+        );
+        drop(w);
+        let base = ReplayBase {
+            sidecar: sc,
+            ..ReplayBase::default()
+        };
+        let (w, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, base).unwrap();
+        assert!(w.mark_slots_enabled());
+        assert_eq!(rec.watermark, LogMark::at(4, 1));
+    }
+
+    /// A `Put` at `index` whose encoded entry (`raw`) is exactly `raw_len` bytes.
+    fn sized_put(index: u64, raw_len: usize) -> HaEntry {
+        let mk = |value_len: usize| {
+            HaEntry::store(
+                1,
+                index,
+                EntryKind::Put(crate::codec::PutEntry {
+                    key: Bytes::from_static(b"/registry/configmaps/default/band"),
+                    value: Bytes::from(vec![7u8; value_len]),
+                    create_rev: rk_store_api::Revision(1_000_000_000_000 + index),
+                    mod_rev: rk_store_api::Revision(1_000_000_000_000 + index),
+                    version: 1,
+                    lease_ttl_secs: None,
+                }),
+            )
+            .unwrap()
+        };
+        let overhead = mk(raw_len).raw.len() - raw_len;
+        let e = mk(raw_len - overhead);
+        assert_eq!(e.raw.len(), raw_len);
+        e
+    }
+
+    /// F-074: the transition is exact. A record of [`LEGACY_WAL_ENTRY_BYTES`] still fits
+    /// a format-v2 frame and keeps `"HL"`; one byte more is the first v3 frame and flips
+    /// to `"HK"` (the band between it and the frame cap no longer stays `"HL"`).
+    #[test]
+    fn hk_transition_is_the_exact_v3_record_boundary() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 16 << 20,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        let (mut w, _) =
+            WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, ReplayBase::default()).unwrap();
+        let mut j = job(1, None, vec![sized_put(1, LEGACY_WAL_ENTRY_BYTES)], 1);
+        j.watermark = LogMark::at(1, 1);
+        w.persist(&j, &mut side).unwrap();
+        assert!(!w.mark_slots_enabled());
+        assert_eq!(&side.read(HARD_STATE_INDEX, 64).unwrap()[..2], b"HL");
+        assert!(side.read_mark_slots().unwrap().is_none());
+
+        let mut j = job(2, None, vec![sized_put(2, LEGACY_WAL_ENTRY_BYTES + 1)], 1);
+        j.watermark = LogMark::at(2, 1);
+        w.persist(&j, &mut side).unwrap();
+        assert!(w.mark_slots_enabled());
+        assert_eq!(&side.read(HARD_STATE_INDEX, 64).unwrap()[..2], b"HK");
+        assert!(side.read_mark_slots().unwrap().is_some());
+    }
+
+    /// The explicit transition ([`WalWriter::enable_mark_slots`]) switches at once.
+    #[test]
+    fn explicit_transition_switches_at_once() {
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        let (mut w, _) =
+            WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, ReplayBase::default()).unwrap();
+        w.enable_mark_slots();
+        let mut j = job(1, None, vec![noop(1, 1)], 1);
+        j.watermark = LogMark::at(1, 1);
+        w.persist(&j, &mut side).unwrap();
+        assert_eq!(&side.read(HARD_STATE_INDEX, 64).unwrap()[..2], b"HK");
+        assert!(side.read_mark_slots().unwrap().is_some());
+    }
+
     #[test]
     fn sidecar_watermark_follows_durable_jobs() {
         let mut mem = MemStore::new(Geometry {
@@ -1276,6 +1779,86 @@ mod tests {
         assert_eq!(rec.pending_reset, None);
         let sc = load_hard_state(&mut side).unwrap();
         assert_eq!((rec.hard_state.term, sc.term, sc.vote), (3, 3, 1));
+    }
+
+    /// F-121 (pin): a stale `"RC"` entry in the durable pre-install suffix never takes
+    /// effect across a crash after a snapshot install. Replay skips everything before the
+    /// installed snapshot's own marker, so [`RaftNode::new`] keeps the snapshot's
+    /// membership both while the marker is still pending and after it is written.
+    #[test]
+    fn installed_snapshot_membership_beats_durable_rc_suffix_across_crash() {
+        use crate::ha::conf::{ConfChange, Membership};
+        use crate::ha::node::{NodeConfig, NodeState, RaftNode};
+
+        let snap_membership = Membership::with_voters(&[1, 2, 3]);
+        let stale = Membership::with_voters(&[1, 2, 3, 4]);
+        let stale_rc = HaEntry::conf(1, 11, ConfChange::PromoteLearner(4), &stale);
+        let restore = |rec: Recovered| {
+            RaftNode::new(
+                NodeConfig::new(7, 1),
+                NodeState {
+                    hard_state: rec.hard_state,
+                    log: rec.log,
+                    membership: snap_membership.clone(),
+                    pending_reset: rec.pending_reset,
+                    watermark: rec.watermark,
+                },
+            )
+        };
+
+        let mut mem = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let mut side = MemCheckpointStore::default();
+        {
+            let (mut w, _) =
+                WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+            // A divergent (term 1) suffix 1..=12 whose entry 11 reconfigures to {1,2,3,4},
+            // durable before a snapshot (10, 3) with voters {1,2,3} was installed...
+            let mut suffix: Vec<HaEntry> = (1..=10).map(|i| noop(1, i)).collect();
+            suffix.push(stale_rc.clone());
+            suffix.push(noop(1, 12));
+            write(&mut w, &mut side, &job(1, None, suffix, 1));
+        }
+        // Without the install the RC entry is live: the fixture really carries it.
+        let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+        assert_eq!(rec.log.entry(11).map(|e| e.raw.clone()), Some(stale_rc.raw));
+        assert_eq!(restore(rec).membership(), &stale);
+
+        // ...and the replica crashed after publishing it, before its marker was written.
+        let installed = ReplayBase {
+            at: (10, 3),
+            requires_reset: true,
+            sidecar: load_hard_state(&mut side).unwrap(),
+            min_replay_lsn: 0,
+        };
+        let (mut w, rec) =
+            WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, installed).unwrap();
+        assert_eq!(rec.pending_reset, Some((10, 3)));
+        let node = restore(rec);
+        assert_eq!(node.membership(), &snap_membership, "marker pending");
+        assert_eq!(node.membership_at(10), snap_membership);
+        assert_eq!(
+            (node.log().last_index(), node.log().len()),
+            (10, 0),
+            "pre-install suffix (incl. the RC at 11) ignored"
+        );
+
+        // The marker is written first on the next job; a post-marker entry overwrites 11.
+        write(
+            &mut w,
+            &mut side,
+            &job(1, Some((10, 3)), vec![noop(3, 11)], 3),
+        );
+        drop(w);
+        let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, installed).unwrap();
+        assert_eq!((rec.log.last_index(), rec.log.term(11)), (11, Some(3)));
+        assert_eq!(rec.pending_reset, None);
+        let node = restore(rec);
+        assert_eq!(node.membership(), &snap_membership, "marker durable");
+        assert_eq!(node.membership_at(11), snap_membership);
     }
 
     /// P1-3 (R3): records below a local snapshot's replay floor never replay above it,
@@ -1407,6 +1990,141 @@ mod tests {
         };
         let (_, rec) = WalWriter::open(&mut mem, 0, ChainBreakPolicy::Refuse, base).unwrap();
         assert_eq!(rec.hard_state.lineage_id, 0xAB);
+    }
+
+    // ------------------------------------------------------------ durable-ops probe
+
+    /// Durable steps of one rename-published sidecar (`DirCheckpointStore::publish`):
+    /// tmp write, `fsync`, `rename`, `fsync(dir)`.
+    const SIDECAR_PUBLISH_OPS: usize = 4;
+
+    /// A `BlockStore` counting its durable writes (WAL frames and segment headers).
+    struct CountingWal<S> {
+        inner: S,
+        writes: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl<S: BlockStore> BlockStore for CountingWal<S> {
+        fn geometry(&self) -> Geometry {
+            self.inner.geometry()
+        }
+
+        fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> rk_wal::Result<()> {
+            self.inner.read_at(slot, offset, buf)
+        }
+
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> rk_wal::Result<()> {
+            self.writes.set(self.writes.get() + 1);
+            self.inner.write_durable(slot, offset, data)
+        }
+
+        fn prepare_for_writes(&mut self) -> rk_wal::Result<()> {
+            self.inner.prepare_for_writes()
+        }
+    }
+
+    /// A snapshot store counting sidecar publishes and mark-slot writes; `marks: false`
+    /// hides the mark slots (the sidecar-republish path every store took before them).
+    #[derive(Debug, Default)]
+    struct CountingCkpts {
+        inner: MemCheckpointStore,
+        marks: bool,
+        publishes: usize,
+        mark_writes: usize,
+    }
+
+    impl CheckpointStore for CountingCkpts {
+        fn bind(&mut self, owner: u64) {
+            self.inner.bind(owner);
+        }
+        fn bound_owner(&self) -> u64 {
+            self.inner.bound_owner()
+        }
+        fn list(&mut self) -> std::io::Result<Vec<u64>> {
+            self.inner.list()
+        }
+        fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
+            self.inner.read(index, max_len)
+        }
+        fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+            self.publishes += 1;
+            self.inner.publish(index, bytes)
+        }
+        fn remove(&mut self, index: u64) -> std::io::Result<()> {
+            self.inner.remove(index)
+        }
+        fn supports_mark_slots(&self) -> bool {
+            self.marks
+        }
+        fn read_mark_slots(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+            if self.marks {
+                self.inner.read_mark_slots()
+            } else {
+                Ok(None)
+            }
+        }
+        fn write_mark_slot(&mut self, slot: u8, bytes: &[u8]) -> std::io::Result<()> {
+            self.mark_writes += 1;
+            self.inner.write_mark_slot(slot, bytes)
+        }
+    }
+
+    /// Average durable ops of one steady-state batch (one job, no `(term, vote)` change,
+    /// the watermark advancing), exactly as the production writer runs it
+    /// (`WalWriter::persist` = sidecar if changed → WAL commit → watermark publish).
+    fn durable_ops_per_batch(ck: &mut CountingCkpts) -> usize {
+        const BATCHES: usize = 8;
+        let writes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let wal = CountingWal {
+            inner: MemStore::new(Geometry {
+                segment_len: 64 * 1024,
+                slots: 4,
+            })
+            .unwrap(),
+            writes: std::rc::Rc::clone(&writes),
+        };
+        let (mut w, _) = WalWriter::open(wal, 0, ChainBreakPolicy::Refuse, at(0, 0)).unwrap();
+        // Design C after its format transition (F-050); a slotless store ignores it.
+        w.enable_mark_slots();
+        // Warm-up: the term / vote change and the first segment activation.
+        let mut first = job(1, None, vec![noop(1, 1)], 1);
+        first.watermark = LogMark::at(1, 1);
+        w.persist(&first, &mut *ck).unwrap();
+        writes.set(0);
+        ck.publishes = 0;
+        ck.mark_writes = 0;
+        for i in (2u64..).take(BATCHES) {
+            let mut j = job(i, None, vec![noop(1, i)], 1);
+            j.watermark = LogMark::at(i, 1);
+            w.persist(&j, &mut *ck).unwrap();
+        }
+        let ops = writes.get() + SIDECAR_PUBLISH_OPS * ck.publishes + ck.mark_writes;
+        ops / BATCHES
+    }
+
+    /// Probe (crate-perf HANDOFF §2 item 2): durable ops per watermark-advancing batch,
+    /// with mark slots (design C, measured) and without them (the sidecar republish every
+    /// batch paid before: 1 WAL frame + a 4-step publish).
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)]
+    fn durable_ops_per_batch_probe() {
+        const DURABLE_OPS_PER_BATCH_BUDGET: usize = usize::MAX; // owner pins after measuring
+        let mut ck = CountingCkpts {
+            marks: true,
+            ..CountingCkpts::default()
+        };
+        let n = durable_ops_per_batch(&mut ck);
+        assert_eq!(
+            ck.publishes, 0,
+            "steady batches never republish the sidecar"
+        );
+        let mut legacy = CountingCkpts::default();
+        let before = durable_ops_per_batch(&mut legacy);
+        assert!(n < before, "mark slots {n} >= sidecar republish {before}");
+        assert!(
+            n <= DURABLE_OPS_PER_BATCH_BUDGET,
+            "DURABLE_OPS_PER_BATCH measured {n} (sidecar republish: {before})"
+        );
     }
 
     /// P1-7 (R3): jobs queued ahead of a snapshot reset marker are dropped, never written.

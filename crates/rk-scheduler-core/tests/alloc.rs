@@ -371,3 +371,291 @@ fn unschedulable_diagnosis_path_is_allocation_free() {
     assert!(msg.contains("Insufficient cpu"), "{msg}");
     assert!(msg.contains("Insufficient example.com/fpga"), "{msg}");
 }
+
+#[test]
+fn dra_steady_state_solve_node_is_allocation_free() {
+    use rk_scheduler_core::{
+        AcceptAllSelectors, DeviceClassInput, DraAllocatedDevice, DraAllocationMode,
+        DraAttributeValue, DraCapacity, DraClaimAllocation, DraConstraintInput, DraConsumerRef,
+        DraCounterConsumption, DraCounterSet, DraDeviceInput, DraNodeSelection, DraRequestInput,
+        DraRequestMode, DraScratch, DraState, DraSubRequestInput,
+        FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE, NANO, PodDraClaimRef, RequirementInput,
+        ResourceClaimInput, ResourceSliceInput,
+    };
+
+    let mut snap = ClusterSnapshot::new();
+    let n1 = snap
+        .upsert_node(&NodeInput::new("n1", 8_000, 32 * GI, 110))
+        .unwrap();
+    let mut dra = DraState::new();
+    dra.upsert_device_class(DeviceClassInput {
+        name: "gpu".to_owned(),
+        cel_selectors: Vec::new(),
+        ..DeviceClassInput::default()
+    });
+    dra.upsert_resource_slice(ResourceSliceInput {
+        name: "s-n1".to_owned(),
+        driver: "gpu.example.com".to_owned(),
+        pool_name: "n1".to_owned(),
+        pool_generation: 1,
+        resource_slice_count: 2,
+        node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+        devices: (0..8)
+            .map(|i| DraDeviceInput {
+                name: format!("g{i}"),
+                attributes: vec![(
+                    "fabric".to_owned(),
+                    DraAttributeValue::Strings(vec![format!("f{}", i / 4), "shared".to_owned()]),
+                )],
+                capacity: vec![DraCapacity::new("memory", 40 * NANO, "40")],
+                allow_multiple_allocations: true,
+                // Every device draws on the pool's shared counter set, so the
+                // steady-state search below also runs the counter accounting.
+                consumes_counters: vec![DraCounterConsumption {
+                    counter_set: "board".to_owned(),
+                    counters: vec![("memory".to_owned(), 40 * NANO)],
+                    ..DraCounterConsumption::default()
+                }],
+                ..DraDeviceInput::default()
+            })
+            .collect(),
+    });
+    dra.upsert_counter_slice(
+        ResourceSliceInput {
+            name: "s-n1-counters".to_owned(),
+            driver: "gpu.example.com".to_owned(),
+            pool_name: "n1".to_owned(),
+            pool_generation: 1,
+            resource_slice_count: 2,
+            node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+            devices: Vec::new(),
+        },
+        vec![DraCounterSet {
+            name: "board".to_owned(),
+            counters: vec![("memory".to_owned(), 320 * NANO)],
+            ..DraCounterSet::default()
+        }],
+    );
+    dra.upsert_resource_claim(ResourceClaimInput {
+        namespace: "ns".to_owned(),
+        name: "c1".to_owned(),
+        uid: "uid-c1".to_owned(),
+        resource_version: "1".to_owned(),
+        requests: vec![DraRequestInput {
+            name: "r1".to_owned(),
+            mode: DraRequestMode::FirstAvailable(vec![DraSubRequestInput {
+                name: "sub0".to_owned(),
+                device_class_name: "gpu".to_owned(),
+                allocation_mode: DraAllocationMode::ExactCount(2),
+                capacity_requests: vec![("memory".to_owned(), 10 * NANO)],
+                ..DraSubRequestInput::default()
+            }]),
+        }],
+        constraints: vec![DraConstraintInput {
+            requests: vec!["r1".to_owned()],
+            match_attribute: Some("fabric".to_owned()),
+            distinct_attribute: None,
+        }],
+        ..ResourceClaimInput::default()
+    });
+    // Also include an already-allocated claim with existing consumers and a
+    // `nodeSelector` to prove `check_allocated` performs zero allocations too.
+    dra.upsert_resource_claim(ResourceClaimInput {
+        namespace: "ns".to_owned(),
+        name: "c-alloc".to_owned(),
+        uid: "uid-c-alloc".to_owned(),
+        resource_version: "2".to_owned(),
+        requests: vec![DraRequestInput {
+            name: "pre".to_owned(),
+            mode: DraRequestMode::FirstAvailable(vec![
+                DraSubRequestInput {
+                    name: "fast".to_owned(),
+                    device_class_name: "gpu".to_owned(),
+                    ..DraSubRequestInput::default()
+                },
+                DraSubRequestInput {
+                    name: "slow".to_owned(),
+                    device_class_name: "gpu".to_owned(),
+                    ..DraSubRequestInput::default()
+                },
+            ]),
+        }],
+        allocation: Some(DraClaimAllocation {
+            results: vec![DraAllocatedDevice {
+                request: "pre/slow".to_owned(),
+                driver: "gpu.example.com".to_owned(),
+                pool: "n1".to_owned(),
+                device: "g7".to_owned(),
+                share_id: Some("00000000-0000-5000-8000-000000000001".to_owned()),
+                consumed_capacity: vec![("memory".to_owned(), 10 * NANO)],
+                ..DraAllocatedDevice::default()
+            }],
+            node_selector: Some(vec![NodeSelectorTermInput {
+                match_expressions: Vec::new(),
+                match_fields: vec![RequirementInput::new("metadata.name", "In", &["n1"])],
+            }]),
+        }),
+        reserved_for: vec![
+            DraConsumerRef {
+                api_group: String::new(),
+                resource: "pods".to_owned(),
+                name: "other-1".to_owned(),
+                uid: "uid-other-1".to_owned(),
+            },
+            DraConsumerRef {
+                api_group: String::new(),
+                resource: "pods".to_owned(),
+                name: "other-2".to_owned(),
+                uid: "uid-other-2".to_owned(),
+            },
+        ],
+        ..ResourceClaimInput::default()
+    });
+    let pf = dra
+        .prefilter_pod(
+            "pod-uid",
+            &[
+                PodDraClaimRef {
+                    pod_claim_name: "gpu".to_owned(),
+                    claim_key: "ns/c1".to_owned(),
+                    from_template: false,
+                },
+                PodDraClaimRef {
+                    pod_claim_name: "pre".to_owned(),
+                    claim_key: "ns/c-alloc".to_owned(),
+                    from_template: false,
+                },
+            ],
+        )
+        .unwrap();
+    let usage = dra.usage(&[]);
+    let mut scratch = DraScratch::new();
+    let mut eval = AcceptAllSelectors;
+
+    // Warm up reusable scratch buffers once.
+    dra.solve_node(&snap, n1, &pf, &[], &usage, &mut eval, &mut scratch)
+        .unwrap();
+
+    // Steady-state node evaluation (unallocated + already-allocated claims)
+    // must perform zero heap allocations.
+    let (res, calls, bytes) = measure_allocs(|| {
+        let mut last = 0i64;
+        for _ in 0..50 {
+            last = black_box(
+                dra.solve_node(&snap, n1, &pf, &[], &usage, &mut eval, &mut scratch)
+                    .unwrap(),
+            );
+        }
+        last
+    });
+    assert_eq!(
+        res,
+        FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE + (FIRST_AVAILABLE_DEVICE_REQUEST_MAX_SIZE - 1)
+    );
+    assert_eq!(
+        (calls, bytes),
+        (0, 0),
+        "steady-state DRA solve_node (including already-allocated claims) must not allocate"
+    );
+}
+
+#[test]
+fn dra_extended_resource_solve_node_steady_state_zero_allocs() {
+    use rk_scheduler_core::{
+        AcceptAllSelectors, DeviceClassInput, DraAllocationMode, DraDeviceInput,
+        DraExtendedResourceRequest, DraNodeSelection, DraPodPreFilter, DraRequestInput,
+        DraRequestMode, DraScratch, DraState, DraSubRequestInput, ResourceSliceInput,
+    };
+
+    let mut snap = ClusterSnapshot::new();
+    let mut node = NodeInput::new("n1", 4000, 8 * GI, 110);
+    node.labels
+        .push(("kubernetes.io/hostname".to_owned(), "n1".to_owned()));
+    let n1 = snap.upsert_node(&node).unwrap();
+
+    let mut dra = DraState::new();
+    dra.upsert_device_class(DeviceClassInput {
+        name: "gpu".to_owned(),
+        extended_resource_name: Some("example.com/gpu".to_owned()),
+        ..DeviceClassInput::default()
+    });
+    dra.upsert_device_class(DeviceClassInput {
+        name: "nic".to_owned(),
+        extended_resource_name: Some("example.com/nic".to_owned()),
+        ..DeviceClassInput::default()
+    });
+    dra.upsert_resource_slice(ResourceSliceInput {
+        name: "s-ext-n1".to_owned(),
+        driver: "gpu.example.com".to_owned(),
+        pool_name: "n1".to_owned(),
+        pool_generation: 1,
+        resource_slice_count: 1,
+        node_selection: DraNodeSelection::NodeName("n1".to_owned()),
+        devices: (0..4)
+            .map(|i| DraDeviceInput {
+                name: format!("d{i}"),
+                ..DraDeviceInput::default()
+            })
+            .collect(),
+    });
+
+    // Two DRA-backed extended resource groups with unsorted request names so
+    // the per-node request gathering and sorting path is fully exercised.
+    let pf = DraPodPreFilter {
+        pod_uid: "pod-ext-uid".to_owned(),
+        extended_resources: vec![
+            DraExtendedResourceRequest {
+                resource_name: "example.com/gpu".to_owned(),
+                device_class_name: "gpu".to_owned(),
+                requests: vec![DraRequestInput {
+                    name: "container-1-request-0".to_owned(),
+                    mode: DraRequestMode::Exactly(DraSubRequestInput {
+                        device_class_name: "gpu".to_owned(),
+                        allocation_mode: DraAllocationMode::ExactCount(1),
+                        ..DraSubRequestInput::default()
+                    }),
+                }],
+            },
+            DraExtendedResourceRequest {
+                resource_name: "example.com/nic".to_owned(),
+                device_class_name: "nic".to_owned(),
+                requests: vec![DraRequestInput {
+                    name: "container-0-request-0".to_owned(),
+                    mode: DraRequestMode::Exactly(DraSubRequestInput {
+                        device_class_name: "nic".to_owned(),
+                        allocation_mode: DraAllocationMode::ExactCount(1),
+                        ..DraSubRequestInput::default()
+                    }),
+                }],
+            },
+        ],
+        extended_claim_key: Some("ns/<extended-resources>/pod-ext-uid".to_owned()),
+        ..DraPodPreFilter::default()
+    };
+
+    let usage = dra.usage(&[]);
+    let mut scratch = DraScratch::new();
+    let mut eval = AcceptAllSelectors;
+
+    // Warm up reusable scratch buffers once.
+    dra.solve_node(&snap, n1, &pf, &[], &usage, &mut eval, &mut scratch)
+        .unwrap();
+
+    // Steady-state extended-resource Filter evaluation must perform zero heap allocations.
+    let (res, calls, bytes) = measure_allocs(|| {
+        let mut last = 0i64;
+        for _ in 0..50 {
+            last = black_box(
+                dra.solve_node(&snap, n1, &pf, &[], &usage, &mut eval, &mut scratch)
+                    .unwrap(),
+            );
+        }
+        last
+    });
+    assert_eq!(res, 0);
+    assert_eq!(
+        (calls, bytes),
+        (0, 0),
+        "steady-state extended-resource DRA solve_node must not allocate"
+    );
+}

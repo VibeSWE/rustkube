@@ -255,41 +255,43 @@ impl LogicalNftState {
 pub fn diff(old: &ProxyState, new: &ProxyState) -> ProxyDiff {
     let mut out = ProxyDiff::default();
 
-    // 1. Deleted & updated services.
-    for (id, old_rule) in &old.services {
-        match new.services.get(id) {
-            None => out.deleted_services.push(id.clone()),
-            Some(new_rule) if new_rule != old_rule => {
-                let (added_internal_endpoints, removed_internal_endpoints) = diff_sorted_endpoints(
-                    &old_rule.internal_endpoints,
-                    &new_rule.internal_endpoints,
-                );
-                let (added_external_endpoints, removed_external_endpoints) = diff_sorted_endpoints(
-                    &old_rule.external_endpoints,
-                    &new_rule.external_endpoints,
-                );
-                out.updated_services.push(ServiceUpdate {
-                    id: id.clone(),
-                    old: old_rule.clone(),
-                    new: new_rule.clone(),
-                    added_internal_endpoints,
-                    removed_internal_endpoints,
-                    added_external_endpoints,
-                    removed_external_endpoints,
-                    affinity_changed: old_rule.session_affinity != new_rule.session_affinity,
-                    policy_changed: old_rule.internal_traffic_policy
-                        != new_rule.internal_traffic_policy
-                        || old_rule.external_traffic_policy != new_rule.external_traffic_policy,
-                });
+    // 1 + 2. Deleted, updated & added services in ONE ordered merge-join over both
+    // `BTreeMap`s (no per-rule map lookups or repeated `ServicePortId` string compares):
+    // deleted & updated services come out in `old` key order and added services in
+    // `new` key order, exactly as separate lookup passes over each map would emit them.
+    let mut old_iter = old.services.iter();
+    let mut new_iter = new.services.iter();
+    let mut old_next = old_iter.next();
+    let mut new_next = new_iter.next();
+    loop {
+        match (old_next, new_next) {
+            (Some((old_id, old_rule)), Some((new_id, new_rule))) => match old_id.cmp(new_id) {
+                core::cmp::Ordering::Less => {
+                    out.deleted_services.push(old_id.clone());
+                    old_next = old_iter.next();
+                }
+                core::cmp::Ordering::Greater => {
+                    out.added_services.push(new_rule.clone());
+                    new_next = new_iter.next();
+                }
+                core::cmp::Ordering::Equal => {
+                    if new_rule != old_rule {
+                        out.updated_services
+                            .push(service_update(old_id, old_rule, new_rule));
+                    }
+                    old_next = old_iter.next();
+                    new_next = new_iter.next();
+                }
+            },
+            (Some((old_id, _)), None) => {
+                out.deleted_services.push(old_id.clone());
+                old_next = old_iter.next();
             }
-            Some(_) => {}
-        }
-    }
-
-    // 2. Added services.
-    for (id, new_rule) in &new.services {
-        if !old.services.contains_key(id) {
-            out.added_services.push(new_rule.clone());
+            (None, Some((_, new_rule))) => {
+                out.added_services.push(new_rule.clone());
+                new_next = new_iter.next();
+            }
+            (None, None) => break,
         }
     }
 
@@ -327,6 +329,31 @@ impl ProxyState {
     #[must_use]
     pub fn diff(&self, target: &Self) -> ProxyDiff {
         diff(self, target)
+    }
+}
+
+/// Builds the [`ServiceUpdate`] for a rule present in both states whose
+/// compiled form changed.
+fn service_update(
+    id: &ServicePortId,
+    old_rule: &ServicePortRule,
+    new_rule: &ServicePortRule,
+) -> ServiceUpdate {
+    let (added_internal_endpoints, removed_internal_endpoints) =
+        diff_sorted_endpoints(&old_rule.internal_endpoints, &new_rule.internal_endpoints);
+    let (added_external_endpoints, removed_external_endpoints) =
+        diff_sorted_endpoints(&old_rule.external_endpoints, &new_rule.external_endpoints);
+    ServiceUpdate {
+        id: id.clone(),
+        old: old_rule.clone(),
+        new: new_rule.clone(),
+        added_internal_endpoints,
+        removed_internal_endpoints,
+        added_external_endpoints,
+        removed_external_endpoints,
+        affinity_changed: old_rule.session_affinity != new_rule.session_affinity,
+        policy_changed: old_rule.internal_traffic_policy != new_rule.internal_traffic_policy
+            || old_rule.external_traffic_policy != new_rule.external_traffic_policy,
     }
 }
 

@@ -170,6 +170,36 @@ pub const BUILTIN_RESOURCES: &[(&str, &str, &str, &str, bool)] = &[
         "ClusterRoleBinding",
         false,
     ),
+    (
+        "storage.k8s.io",
+        "v1",
+        "csistoragecapacities",
+        "CSIStorageCapacity",
+        true,
+    ),
+    (
+        "storage.k8s.io",
+        "v1",
+        "storageclasses",
+        "StorageClass",
+        false,
+    ),
+    ("storage.k8s.io", "v1", "csidrivers", "CSIDriver", false),
+    ("storage.k8s.io", "v1", "csinodes", "CSINode", false),
+    (
+        "storage.k8s.io",
+        "v1",
+        "volumeattachments",
+        "VolumeAttachment",
+        false,
+    ),
+    (
+        "storage.k8s.io",
+        "v1",
+        "volumeattributesclasses",
+        "VolumeAttributesClass",
+        false,
+    ),
 ];
 
 /// One read of the server's discovery: every resource a controller may have
@@ -194,6 +224,11 @@ pub(crate) type ChangeHookFn = dyn Fn(&[(u64, ResourceInfo)], &[(u64, ResourceIn
 
 /// Internal change hook.
 pub(crate) type ChangeHook = Arc<ChangeHookFn>;
+
+/// Dynamic discovery subresource lookup checking whether a `GroupVersionResource`
+/// advertises the `/scale` subresource
+/// (`pkg/controller/disruption/disruption.go:411-432`).
+pub type ScaleLookup = Arc<dyn Fn(&GroupVersionResource) -> Option<bool> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 struct ResourceEntry {
@@ -230,6 +265,8 @@ struct RegistryState {
     source: Option<DiscoverySource>,
     /// Why the last [`ResourceRegistry::refresh`] could not read `source`.
     source_error: Option<String>,
+    /// Optional live discovery check for `/scale` subresource advertisement.
+    scale_lookup: Option<ScaleLookup>,
     /// `(id, hook)`; weak: owned by the [`RegisterHookGuard`] returned at
     /// installation, which removes its `id` when dropped.
     hooks: Vec<(u64, StoredHook)>,
@@ -245,6 +282,7 @@ impl Default for RegistryState {
             discovery_error: None,
             source: None,
             source_error: None,
+            scale_lookup: None,
             hooks: Vec::new(),
             next_hook_id: 0,
         }
@@ -322,6 +360,7 @@ impl core::fmt::Debug for RegistryState {
             .field("discovery_error", &self.discovery_error)
             .field("source", &self.source.is_some())
             .field("source_error", &self.source_error)
+            .field("scale_lookup", &self.scale_lookup.is_some())
             .field("hooks", &self.hooks.len())
             .finish()
     }
@@ -445,6 +484,65 @@ impl ResourceRegistry {
         // Published after the state write lock is dropped (lock order: never
         // the watch lock under the state lock), monotonically.
         self.inner.publish_generation(next_gen);
+    }
+
+    /// Replaces the full resource list from a served discovery snapshot,
+    /// firing registration/change hooks for any newly added, changed, or
+    /// removed resources and bumping the generation only when the list
+    /// actually changed.
+    pub fn sync_resources(&self, resources: Vec<ResourceInfo>) -> bool {
+        let mut deduped: Vec<ResourceInfo> = Vec::with_capacity(resources.len());
+        for info in resources {
+            if let Some(pos) = deduped.iter().position(|r| r.gvr == info.gvr) {
+                deduped.remove(pos);
+            }
+            deduped.push(info);
+        }
+        let next_gen = {
+            let mut st = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let old_entries = core::mem::take(&mut st.resources);
+            let mut kept_ids = std::collections::BTreeSet::new();
+            let mut next = Vec::with_capacity(deduped.len());
+            let mut added = Vec::new();
+            for info in deduped {
+                if let Some(existing) = old_entries.iter().find(|e| e.info == info) {
+                    kept_ids.insert(existing.id);
+                    next.push(existing.clone());
+                } else {
+                    let id = st.alloc_entry_id();
+                    added.push((id, info.clone()));
+                    next.push(ResourceEntry { id, info });
+                }
+            }
+            let removed: Vec<(u64, ResourceInfo)> = old_entries
+                .into_iter()
+                .filter(|e| !kept_ids.contains(&e.id))
+                .map(|e| (e.id, e.info))
+                .collect();
+            st.resources = next;
+            let changed = !added.is_empty() || !removed.is_empty();
+            changed.then(|| {
+                st.prune_hooks();
+                for (_, info) in &added {
+                    st.notify_register(info);
+                }
+                st.notify_change(&added, &removed);
+                self.inner
+                    .generation_counter
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    .wrapping_add(1)
+            })
+        };
+        if let Some(next_gen) = next_gen {
+            self.inner.publish_generation(next_gen);
+            true
+        } else {
+            false
+        }
     }
 
     /// Installs `hook`, run synchronously by every later
@@ -698,6 +796,23 @@ impl ResourceRegistry {
             .collect()
     }
 
+    /// Installs a live discovery check reporting whether a `GroupVersionResource`
+    /// serves the `/scale` subresource.
+    pub fn set_scale_lookup(&self, lookup: ScaleLookup) {
+        self.inner
+            .state
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .scale_lookup = Some(lookup);
+    }
+
+    /// Builder form of [`Self::set_scale_lookup`].
+    #[must_use]
+    pub fn with_scale_lookup(self, lookup: ScaleLookup) -> Self {
+        self.set_scale_lookup(lookup);
+        self
+    }
+
     /// Resolves `(apiVersion, kind)` (RESTMapper equivalent).
     #[must_use]
     pub fn lookup_kind(&self, api_version: &str, kind: &str) -> Option<ResourceInfo> {
@@ -709,6 +824,20 @@ impl ResourceRegistry {
             .iter()
             .find(|r| r.info.kind == kind && r.info.gvr.api_version() == api_version)
             .map(|r| r.info.clone())
+    }
+
+    /// Reports whether `gvr` advertises a `/scale` subresource in live
+    /// discovery (`None` when no scale lookup is attached).
+    #[must_use]
+    pub fn implements_scale(&self, gvr: &GroupVersionResource) -> Option<bool> {
+        let lookup = self
+            .inner
+            .state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .scale_lookup
+            .clone();
+        lookup.and_then(|f| f(gvr))
     }
 }
 

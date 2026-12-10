@@ -38,23 +38,26 @@
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{JoinHandle, ThreadId};
+use std::time::{Duration, Instant};
 
-use rk_mvcc_cacher::{MvccCacher, MvccWatch};
+use bytes::Bytes;
+use rk_mvcc_cacher::{MvccCacher, MvccWatch, Snapshot};
 use rk_store_api::{
-    BatchTxnRequest, BatchTxnResponse, KvStore, ListPage, Revision, StoreError, TxnOutcome,
-    TxnRequest,
+    BatchTxnRequest, BatchTxnResponse, KvStore, ListPage, ListPageOpts, Revision, StoreError,
+    TxnOutcome, TxnRequest,
 };
 use rk_wal::{BlockStore, LinuxDirectStore, LinuxStoreConfig};
 
 use crate::checkpoint::{CheckpointStore, DirCheckpointOptions, DirCheckpointStore};
 use crate::error::{ErrorKind, Result, err, wal_err};
+use crate::ha::{MonotonicClock, RaftClock};
 use crate::raft::{
     CheckpointJob, CheckpointRun, OpenReport, Proposal, ProposalOutcome, ProposalResult,
     RaftConfig, RaftCore, ReadOnlyMvcc, Slot,
@@ -165,6 +168,22 @@ fn ckpt_lost() -> core::result::Result<u64, StoreError> {
     Err(StoreError::Transient("checkpoint abandoned"))
 }
 
+/// Point-in-time consistent capture of applied state, replicated compaction
+/// floor, and live TTL leases (taken atomically on the writer thread).
+#[derive(Clone, Debug)]
+pub struct StoreCapture {
+    /// Applied MVCC snapshot.
+    pub snapshot: Arc<Snapshot>,
+    /// Replicated compaction floor at the exact applied revision of `snapshot`.
+    pub compacted_rev: Revision,
+    /// Active `key -> ttl_secs` map at that exact state (`None` when empty).
+    pub ttls: Option<Arc<BTreeMap<Bytes, u32>>>,
+}
+
+fn capture_lost() -> core::result::Result<StoreCapture, StoreError> {
+    Err(StoreError::Transient("snapshot capture abandoned"))
+}
+
 // ---------------------------------------------------------------------- futures
 
 #[derive(Debug)]
@@ -261,6 +280,7 @@ fn as_compact(r: ProposalResult) -> Option<Revision> {
 enum Cmd {
     Write(Proposal, Reply<ProposalOutcome>),
     Checkpoint(Reply<core::result::Result<u64, StoreError>>),
+    Capture(Reply<core::result::Result<StoreCapture, StoreError>>),
 }
 
 impl Cmd {
@@ -270,6 +290,7 @@ impl Cmd {
         match self {
             Cmd::Write(_, r) => r.disarm(),
             Cmd::Checkpoint(r) => r.disarm(),
+            Cmd::Capture(r) => r.disarm(),
         }
     }
 
@@ -278,6 +299,7 @@ impl Cmd {
         match self {
             Cmd::Write(_, r) => r.send(Err(e)),
             Cmd::Checkpoint(r) => r.send(Err(e)),
+            Cmd::Capture(r) => r.send(Err(e)),
         }
     }
 }
@@ -287,6 +309,7 @@ impl core::fmt::Debug for Cmd {
         f.write_str(match self {
             Cmd::Write(..) => "Write",
             Cmd::Checkpoint(_) => "Checkpoint",
+            Cmd::Capture(_) => "Capture",
         })
     }
 }
@@ -297,6 +320,8 @@ struct QueueState {
     cmds: VecDeque<Cmd>,
     /// Checkpoint results (out of band; at most one job is ever in flight).
     done: VecDeque<Result<CheckpointRun>>,
+    /// Out-of-band wakeup for TTL expiry checks (e.g. injected test clock advance).
+    ttl_nudge: bool,
     /// Stop requested: refuse new commands, drain, exit.
     stop: bool,
     /// The writer exited: nothing will ever be processed again.
@@ -388,6 +413,17 @@ impl CmdQueue {
         self.ready.notify_one();
     }
 
+    /// Out-of-band wakeup for TTL expiry checks.
+    fn nudge_ttl(&self) {
+        let mut st = lock(&self.state);
+        if st.closed {
+            return;
+        }
+        st.ttl_nudge = true;
+        drop(st);
+        self.ready.notify_one();
+    }
+
     /// Out-of-band stop request: a flag + notification, never a queue slot.
     fn request_stop(&self) {
         lock(&self.state).stop = true;
@@ -395,19 +431,47 @@ impl CmdQueue {
         self.space.notify_all();
     }
 
-    /// Writer: blocks until there is work; moves at most `max` commands into `cmds`
-    /// and every checkpoint result into `done`. Returns `true` when the writer must exit
-    /// after processing them (stop requested and nothing left queued).
-    fn pop_round(
+    /// Writer: blocks until there is work (or `timeout` elapses, when `Some`);
+    /// moves at most `max` commands into `cmds` and every checkpoint result into
+    /// `done`. Returns `true` when the writer must exit after processing them
+    /// (stop requested and nothing left queued).
+    fn pop_round_timeout(
         &self,
         max: usize,
+        timeout: Option<Duration>,
         cmds: &mut Vec<Cmd>,
         done: &mut Vec<Result<CheckpointRun>>,
     ) -> bool {
         let mut st = lock(&self.state);
-        while st.cmds.is_empty() && st.done.is_empty() && !st.stop {
-            st = self.ready.wait(st).unwrap_or_else(PoisonError::into_inner);
+        let deadline = timeout.and_then(|d| {
+            if d.is_zero() {
+                None
+            } else {
+                Instant::now().checked_add(d)
+            }
+        });
+        let immediate = timeout.is_some_and(|d| d.is_zero());
+        while !immediate && st.cmds.is_empty() && st.done.is_empty() && !st.stop && !st.ttl_nudge {
+            match deadline {
+                None => {
+                    st = self.ready.wait(st).unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(until) => {
+                    let Some(left) = until.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (next, res) = self
+                        .ready
+                        .wait_timeout(st, left)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st = next;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
         }
+        st.ttl_nudge = false;
         done.extend(st.done.drain(..));
         let n = st.cmds.len().min(max);
         cmds.extend(st.cmds.drain(..n));
@@ -502,13 +566,29 @@ pub struct RaftStore {
 
 impl RaftStore {
     /// Recovers ([`RaftCore::open`]) and starts the writer + checkpoint threads.
-    pub fn open<S, C>(wal_store: S, mut ckpts: C, cfg: RaftConfig) -> Result<(Self, OpenReport)>
+    pub fn open<S, C>(wal_store: S, ckpts: C, cfg: RaftConfig) -> Result<(Self, OpenReport)>
     where
         S: BlockStore + Send + 'static,
         C: CheckpointStore + Send + 'static,
     {
-        let (core, report) = RaftCore::open(wal_store, &mut ckpts, cfg)?;
-        Ok((Self::start(core, ckpts)?, report))
+        Self::open_with_clock(wal_store, ckpts, cfg, MonotonicClock::default())
+    }
+
+    /// [`Self::open`] with an injectable monotonic clock for TTL expiry (tests / DST).
+    pub fn open_with_clock<S, C, K>(
+        wal_store: S,
+        mut ckpts: C,
+        cfg: RaftConfig,
+        clock: K,
+    ) -> Result<(Self, OpenReport)>
+    where
+        S: BlockStore + Send + 'static,
+        C: CheckpointStore + Send + 'static,
+        K: RaftClock + 'static,
+    {
+        let (mut core, report) = RaftCore::open(wal_store, &mut ckpts, cfg)?;
+        core.set_now_ms(clock.now_ms());
+        Ok((Self::start_with_clock(core, ckpts, clock)?, report))
     }
 
     /// Production layout: `rk-wal` in `wal.dir`, checkpoints in `checkpoint_dir`.
@@ -518,9 +598,10 @@ impl RaftStore {
     /// re-`fsync`ed on every open whether the leaf was just created or already existed.
     ///
     /// Order matters: the WAL store opens first and takes `rk-wal`'s exclusive `flock`
-    /// (a second opener is refused before touching anything), and only then is the
-    /// checkpoint directory opened (stale `.tmp` files swept). Both directories get the
-    /// same volatile-filesystem policy ([`LinuxStoreConfig::allow_volatile`]).
+    /// (a second opener is refused before touching anything), the checkpoint directory is
+    /// opened read-only, and stale `.tmp` files are swept only after compatibility
+    /// validation succeeds under that lock. Both directories get the same
+    /// volatile-filesystem policy ([`LinuxStoreConfig::allow_volatile`]).
     pub fn open_linux(
         wal: LinuxStoreConfig,
         checkpoint_dir: impl Into<PathBuf>,
@@ -531,7 +612,7 @@ impl RaftStore {
         };
         let store = LinuxDirectStore::open(wal).map_err(|e| wal_err("open WAL store", e))?;
         let ckpts = DirCheckpointStore::open_with(checkpoint_dir, opts)?;
-        Self::open(store, ckpts, cfg)
+        Self::open_linux_store(store, ckpts, cfg)
     }
 
     /// [`Self::open_linux`] on **already opened, descriptor-pinned** directories:
@@ -555,7 +636,23 @@ impl RaftStore {
         let store = LinuxDirectStore::open_pinned(wal_dir, wal)
             .map_err(|e| wal_err("open WAL store", e))?;
         let ckpts = DirCheckpointStore::open_pinned(checkpoint_dir, checkpoint_display, opts)?;
-        Self::open(store, ckpts, cfg)
+        Self::open_linux_store(store, ckpts, cfg)
+    }
+
+    /// [`Self::open`] for the production block store, additionally recording its
+    /// [`rk_wal::StoreReport`] in [`OpenReport::wal_store`]. The sync mode (and the
+    /// start-up probe behind it) is chosen while the WAL engine opens, so the report is
+    /// read only after [`RaftCore::open`] returns.
+    fn open_linux_store(
+        store: LinuxDirectStore,
+        mut ckpts: DirCheckpointStore,
+        cfg: RaftConfig,
+    ) -> Result<(Self, OpenReport)> {
+        let (mut core, mut report) = RaftCore::open(store, &mut ckpts, cfg)?;
+        report.wal_store = Some(core.wal().store().report().clone());
+        let clock = MonotonicClock::default();
+        core.set_now_ms(clock.now_ms());
+        Ok((Self::start_with_clock(core, ckpts, clock)?, report))
     }
 
     /// Starts the writer and checkpoint threads around an opened core. `ckpts` must be
@@ -564,6 +661,16 @@ impl RaftStore {
     where
         S: BlockStore + Send + 'static,
         C: CheckpointStore + Send + 'static,
+    {
+        Self::start_with_clock(core, ckpts, MonotonicClock::default())
+    }
+
+    /// [`Self::start`] with an injectable monotonic clock for TTL expiry.
+    pub fn start_with_clock<S, C, K>(core: RaftCore<S>, ckpts: C, clock: K) -> Result<Self>
+    where
+        S: BlockStore + Send + 'static,
+        C: CheckpointStore + Send + 'static,
+        K: RaftClock + 'static,
     {
         if ckpts.bound_owner() != core.instance_id() {
             return Err(err(
@@ -597,6 +704,7 @@ impl RaftStore {
             h1,
             ckpts,
             Arc::clone(&stats),
+            clock,
         );
         let h2 = spawn("rk-raft-writer", cfg.thread_stack_bytes, move || {
             writer.run();
@@ -612,6 +720,12 @@ impl RaftStore {
                 compacted,
             }),
         })
+    }
+
+    /// Wakes the writer thread to re-evaluate TTL expiry deadlines immediately
+    /// (useful after advancing an injected clock in tests).
+    pub fn wake_ttl_sweep(&self) {
+        self.shared.queue.nudge_ttl();
     }
 
     /// Read-only view of the applied state machine (direct reads, watches, stats). It
@@ -716,6 +830,20 @@ impl RaftStore {
         as_compact(r).ok_or(StoreError::UncertainWrite)
     }
 
+    /// Captures a point-in-time consistent `(snapshot, compacted_rev, ttls)` on
+    /// the writer thread without pausing writes.
+    pub fn capture_blocking(&self) -> core::result::Result<StoreCapture, StoreError> {
+        let shot = OneShot::new();
+        let reply = Reply {
+            shot: Some(Arc::clone(&shot)),
+            fallback: capture_lost,
+        };
+        if !self.shared.queue.push_blocking(Cmd::Capture(reply)) {
+            return Err(SHUT_DOWN);
+        }
+        shot.wait()
+    }
+
     /// Requests a checkpoint of the state applied by now; resolves once it is durable
     /// (or a newer checkpoint covering it is). Refused with `503` when the queue is full,
     /// the store is shut down, or [`RaftConfig::max_checkpoint_waiters`] are pending.
@@ -778,6 +906,12 @@ impl KvStore for RaftStore {
         self.shared.mvcc.compacted_revision()
     }
 
+    /// The replicated floor ([`Self::compacted_rev`]): what any recovery path
+    /// (newest checkpoint, or an older one + WAL replay) reproduces.
+    fn durable_compacted_revision(&self) -> Revision {
+        self.compacted_rev()
+    }
+
     /// Single voter + apply-before-ack: the applied head already covers every
     /// acknowledged write. Fails closed (`503`) once the writer stopped or is poisoned.
     fn read_index(
@@ -810,6 +944,19 @@ impl KvStore for RaftStore {
             self.shared
                 .mvcc
                 .list_page_counted(prefix, start_after, limit, at)
+                .map(|c| c.page)
+        }))
+    }
+
+    fn list_page_opts(
+        &self,
+        prefix: &[u8],
+        opts: ListPageOpts<'_>,
+    ) -> impl Future<Output = core::result::Result<ListPage, StoreError>> + Send {
+        core::future::ready(self.fence().and_then(|()| {
+            self.shared
+                .mvcc
+                .list_page_counted_opts(prefix, opts)
                 .map(|c| c.page)
         }))
     }
@@ -956,15 +1103,18 @@ impl Drop for ExitGuard {
 /// The writer thread's state. Its `Drop` raises the read / watch fence (closing every
 /// watch), then stops and joins the checkpoint thread, all **before** any field — the
 /// pending replies, then `core` and with it the WAL's exclusive lock — is dropped.
-struct Writer<S: BlockStore, C> {
+struct Writer<S: BlockStore, C, K> {
     jobs: Option<SyncSender<CkptWork>>,
     ckpt_thread: Option<JoinHandle<()>>,
     core: RaftCore<S>,
     mvcc: MvccCacher,
     queue: Arc<CmdQueue>,
     ckpts: Arc<Mutex<C>>,
+    clock: K,
+    expiry_backoff_until_ms: u64,
     in_flight: bool,
     ckpt_waiters: Vec<Reply<core::result::Result<u64, StoreError>>>,
+    capture_waiters: Vec<Reply<core::result::Result<StoreCapture, StoreError>>>,
     cmds: Vec<Cmd>,
     done: Vec<Result<CheckpointRun>>,
     slots: Vec<Slot>,
@@ -972,7 +1122,7 @@ struct Writer<S: BlockStore, C> {
     stats: Arc<Stats>,
 }
 
-impl<S: BlockStore, C: CheckpointStore> Writer<S, C> {
+impl<S: BlockStore, C: CheckpointStore, K: RaftClock> Writer<S, C, K> {
     fn new(
         core: RaftCore<S>,
         queue: Arc<CmdQueue>,
@@ -980,6 +1130,7 @@ impl<S: BlockStore, C: CheckpointStore> Writer<S, C> {
         ckpt_thread: JoinHandle<()>,
         ckpts: Arc<Mutex<C>>,
         stats: Arc<Stats>,
+        clock: K,
     ) -> Self {
         let max = core.config().max_batch;
         Writer {
@@ -989,12 +1140,15 @@ impl<S: BlockStore, C: CheckpointStore> Writer<S, C> {
             jobs: Some(jobs),
             ckpt_thread: Some(ckpt_thread),
             ckpts,
+            clock,
+            expiry_backoff_until_ms: 0,
             in_flight: false,
             ckpt_waiters: Vec::new(),
+            capture_waiters: Vec::new(),
             cmds: Vec::with_capacity(max),
             done: Vec::new(),
-            slots: Vec::with_capacity(max),
-            replies: Vec::with_capacity(max),
+            slots: Vec::with_capacity(max + 1),
+            replies: Vec::with_capacity(max + 1),
             stats,
         }
     }
@@ -1014,19 +1168,38 @@ impl<S: BlockStore, C: CheckpointStore> Writer<S, C> {
     fn run_loop(&mut self) {
         let max = self.core.config().max_batch;
         loop {
-            let exit = self.queue.pop_round(max, &mut self.cmds, &mut self.done);
+            let timeout = self.core.next_ttl_deadline_ms().map(|deadline| {
+                let target = deadline.max(self.expiry_backoff_until_ms);
+                Duration::from_millis(target.saturating_sub(self.clock.now_ms()))
+            });
+            let exit = self
+                .queue
+                .pop_round_timeout(max, timeout, &mut self.cmds, &mut self.done);
             let mut done = core::mem::take(&mut self.done);
             for res in &done {
                 self.on_checkpoint_done(res);
             }
             done.clear();
             self.done = done;
+            let now_ms = self.clock.now_ms();
+            self.core.set_now_ms(now_ms);
+            let expiry_slot = if !exit && now_ms >= self.expiry_backoff_until_ms {
+                self.core.build_expiry_proposal(now_ms).map(|expiry| {
+                    let idx = self.slots.len();
+                    self.slots.push(Slot::new(expiry));
+                    self.replies.push(None);
+                    idx
+                })
+            } else {
+                None
+            };
             let mut cmds = core::mem::take(&mut self.cmds);
             for cmd in cmds.drain(..) {
                 self.absorb(cmd);
             }
             self.cmds = cmds;
-            self.round();
+            self.round(expiry_slot);
+            self.flush_captures();
             self.maybe_checkpoint();
             if exit {
                 break;
@@ -1058,10 +1231,33 @@ impl<S: BlockStore, C: CheckpointStore> Writer<S, C> {
                     self.ckpt_waiters.push(reply);
                 }
             }
+            Cmd::Capture(reply) => {
+                self.capture_waiters.push(reply);
+            }
         }
     }
 
-    fn round(&mut self) {
+    fn flush_captures(&mut self) {
+        if self.capture_waiters.is_empty() {
+            return;
+        }
+        if self.core.is_poisoned() {
+            for r in self.capture_waiters.drain(..) {
+                r.send(Err(StoreError::Transient("store is poisoned")));
+            }
+            return;
+        }
+        let cap = StoreCapture {
+            snapshot: self.mvcc.snapshot(),
+            compacted_rev: self.core.compacted_rev(),
+            ttls: self.core.snapshot_ttls(),
+        };
+        for r in self.capture_waiters.drain(..) {
+            r.send(Ok(cap.clone()));
+        }
+    }
+
+    fn round(&mut self, expiry_slot: Option<usize>) {
         if self.slots.is_empty() {
             return;
         }
@@ -1106,6 +1302,17 @@ impl<S: BlockStore, C: CheckpointStore> Writer<S, C> {
         self.stats.wal_rounds.fetch_add(1, Ordering::Relaxed);
         self.stats.proposals.fetch_add(n, Ordering::Relaxed);
         self.stats.max_round.fetch_max(n, Ordering::Relaxed);
+        if let Some(idx) = expiry_slot {
+            let failed = self
+                .slots
+                .get(idx)
+                .is_some_and(|s| matches!(s.outcome, Some(Err(_)) | None));
+            self.expiry_backoff_until_ms = if failed {
+                self.clock.now_ms().saturating_add(100)
+            } else {
+                0
+            };
+        }
         if self.core.is_poisoned() {
             // Fail closed *before* answering: readers and watchers must not keep
             // consuming a state the WAL can no longer extend, and a caller woken by its
@@ -1153,12 +1360,15 @@ impl<S: BlockStore, C: CheckpointStore> Writer<S, C> {
         for r in self.ckpt_waiters.drain(..) {
             r.send(Err(SHUT_DOWN));
         }
+        for r in self.capture_waiters.drain(..) {
+            r.send(Err(SHUT_DOWN));
+        }
         // `Drop` joins the checkpointer, then the core (WAL lock) goes; `ExitGuard`
         // then closes + fences the queue, rejects stragglers, closes watches.
     }
 }
 
-impl<S: BlockStore, C> Drop for Writer<S, C> {
+impl<S: BlockStore, C, K> Drop for Writer<S, C, K> {
     fn drop(&mut self) {
         // Fail closed **first**: `Drop::drop` runs before any field is dropped, and the
         // fields hold every still-pending reply (`replies`, `cmds`, `ckpt_waiters`), each
@@ -2003,5 +2213,440 @@ mod tests {
         let (core, _) = RaftCore::open(wal, &mut ck, RaftConfig::default()).unwrap();
         let e = RaftStore::start(core, MemCheckpointStore::default()).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::ForeignCheckpoint);
+    }
+
+    #[derive(Clone, Default)]
+    struct SharedMemCkpt(Arc<Mutex<MemCheckpointStore>>);
+
+    impl CheckpointStore for SharedMemCkpt {
+        fn bind(&mut self, owner: u64) {
+            lock(&self.0).bind(owner);
+        }
+        fn bound_owner(&self) -> u64 {
+            lock(&self.0).bound_owner()
+        }
+        fn list(&mut self) -> std::io::Result<Vec<u64>> {
+            lock(&self.0).list()
+        }
+        fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
+            lock(&self.0).read(index, max_len)
+        }
+        fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
+            lock(&self.0).publish(index, bytes)
+        }
+        fn remove(&mut self, index: u64) -> std::io::Result<()> {
+            lock(&self.0).remove(index)
+        }
+    }
+
+    #[test]
+    fn single_node_ttl_key_expires_from_store_and_checkpoint() {
+        use bytes::Bytes;
+        use rk_store_api::{ExpectRev, TxnReturnFlags, WriteOp};
+
+        let wal = MemStore::new(Geometry {
+            segment_len: 64 * 1024,
+            slots: 4,
+        })
+        .unwrap();
+        let ck = SharedMemCkpt::default();
+        let (store, _) = RaftStore::open(wal, ck.clone(), RaftConfig::default()).unwrap();
+
+        let ev_key = Bytes::from_static(b"/registry/events/default/ev-ttl-repro");
+        let cm_key = Bytes::from_static(b"/registry/configmaps/default/cm-keep");
+
+        store
+            .txn_blocking(TxnRequest {
+                key: ev_key.clone(),
+                expect: ExpectRev::Absent,
+                op: WriteOp::Put {
+                    value: Bytes::from_static(b"event-payload"),
+                    ttl_secs: Some(1),
+                    rv_offset: None,
+                },
+                return_flags: TxnReturnFlags::default(),
+            })
+            .unwrap();
+        store
+            .txn_blocking(TxnRequest::put(cm_key.clone(), b"cm-payload".as_slice()))
+            .unwrap();
+
+        assert!(block(store.get(&ev_key, None)).unwrap().0.is_some());
+        assert!(block(store.get(&cm_key, None)).unwrap().0.is_some());
+
+        std::thread::sleep(std::time::Duration::from_millis(1400));
+
+        let (got_ev, _) = block(store.get(&ev_key, None)).unwrap();
+        let listed_ev = block(store.list_page(b"/registry/events/", None, 100, None)).unwrap();
+        let ckpt_idx = block(store.checkpoint()).unwrap();
+        let raw = {
+            let mut g = lock(&ck.0);
+            g.read(ckpt_idx, u64::MAX).unwrap()
+        };
+        let decoded = crate::checkpoint::decode_checkpoint(&raw).unwrap();
+        let ckpt_has_ev = decoded.entries.iter().any(|e| e.key == ev_key);
+        let ckpt_has_cm = decoded.entries.iter().any(|e| e.key == cm_key);
+
+        store.shutdown();
+
+        assert!(
+            got_ev.is_none(),
+            "expired event must be gone from GET, still found: {got_ev:?}"
+        );
+        assert!(
+            listed_ev.entries.is_empty(),
+            "expired event must be gone from LIST, still found {} entries",
+            listed_ev.entries.len()
+        );
+        assert!(
+            !ckpt_has_ev,
+            "expired event must be gone from persisted checkpoint entry table (entries={})",
+            decoded.entries.len()
+        );
+        assert!(ckpt_has_cm, "non-TTL key must remain in checkpoint");
+    }
+
+    #[derive(Clone, Default)]
+    struct AtomicClock(Arc<AtomicU64>);
+
+    impl AtomicClock {
+        fn advance_ms(&self, delta: u64) {
+            self.0.fetch_add(delta, Ordering::SeqCst);
+        }
+    }
+
+    impl RaftClock for AtomicClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Clone)]
+    struct SharedWal(Arc<Mutex<MemStore>>);
+
+    impl BlockStore for SharedWal {
+        fn geometry(&self) -> Geometry {
+            lock(&self.0).geometry()
+        }
+        fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> rk_wal::Result<()> {
+            lock(&self.0).read_at(slot, offset, buf)
+        }
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> rk_wal::Result<()> {
+            lock(&self.0).write_durable(slot, offset, data)
+        }
+    }
+
+    #[test]
+    fn single_node_injected_clock_bounded_ttl_sweep_and_checkpoint_restart() {
+        use bytes::Bytes;
+        use rk_store_api::{ExpectRev, TxnReturnFlags, WriteOp};
+
+        let wal = SharedWal(Arc::new(Mutex::new(
+            MemStore::new(Geometry {
+                segment_len: 256 * 1024,
+                slots: 4,
+            })
+            .unwrap(),
+        )));
+        let ck = SharedMemCkpt::default();
+        let clock1 = AtomicClock::default();
+        let (store, _) =
+            RaftStore::open_with_clock(wal.clone(), ck.clone(), RaftConfig::default(), clock1)
+                .unwrap();
+
+        // Write 150 TTL keys (> MAX_TTL_EXPIRE_BATCH = 64) plus 1 non-TTL key.
+        for i in 0..150u32 {
+            store
+                .txn_blocking(TxnRequest {
+                    key: Bytes::from(format!("/registry/events/default/ev-{i:04}")),
+                    expect: ExpectRev::Absent,
+                    op: WriteOp::Put {
+                        value: Bytes::from_static(b"ev"),
+                        ttl_secs: Some(3600),
+                        rv_offset: None,
+                    },
+                    return_flags: TxnReturnFlags::default(),
+                })
+                .unwrap();
+        }
+        let keep_key = Bytes::from_static(b"/registry/configmaps/default/keep");
+        store
+            .txn_blocking(TxnRequest::put(keep_key.clone(), b"stay".as_slice()))
+            .unwrap();
+
+        // Persist a checkpoint BEFORE expiry and restart the store to verify
+        // TTL metadata survives checkpoint + reopen.
+        let pre_ckpt = block(store.checkpoint()).unwrap();
+        let pre_raw = {
+            let mut g = lock(&ck.0);
+            g.read(pre_ckpt, u64::MAX).unwrap()
+        };
+        let pre_decoded = crate::checkpoint::decode_checkpoint(&pre_raw).unwrap();
+        assert_eq!(pre_decoded.ttls().len(), 150);
+        store.shutdown();
+
+        let clock2 = AtomicClock::default();
+        let (store, _) =
+            RaftStore::open_with_clock(wal, ck.clone(), RaftConfig::default(), clock2.clone())
+                .unwrap();
+
+        let rounds_before = store.stats().wal_rounds;
+        // Advance injected clock past the 3600s TTL without sleeping.
+        clock2.advance_ms(3_601_000);
+        store.wake_ttl_sweep();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !block(store.list_page(b"/registry/events/", None, 10, None))
+            .unwrap()
+            .entries
+            .is_empty()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let listed = block(store.list_page(b"/registry/events/", None, 10, None)).unwrap();
+        assert!(
+            listed.entries.is_empty(),
+            "all 150 events must expire after clock advance, {} left",
+            listed.entries.len()
+        );
+        // 150 keys with MAX_TTL_EXPIRE_BATCH = 64 must take at least 3 bounded rounds.
+        let rounds_after = store.stats().wal_rounds;
+        assert!(
+            rounds_after - rounds_before >= 3,
+            "expected >= 3 bounded sweep rounds for 150 keys, got {}",
+            rounds_after - rounds_before
+        );
+
+        let post_ckpt = block(store.checkpoint()).unwrap();
+        let post_raw = {
+            let mut g = lock(&ck.0);
+            g.read(post_ckpt, u64::MAX).unwrap()
+        };
+        let post_decoded = crate::checkpoint::decode_checkpoint(&post_raw).unwrap();
+        assert_eq!(post_decoded.entries.len(), 1);
+        assert_eq!(post_decoded.entries[0].key, keep_key);
+        assert!(post_decoded.ttls().is_empty());
+
+        store.shutdown();
+    }
+
+    #[test]
+    fn pre_existing_lease_less_events_stay_after_reopen_without_ttl_table() {
+        use bytes::Bytes;
+
+        let wal = SharedWal(Arc::new(Mutex::new(
+            MemStore::new(Geometry {
+                segment_len: 256 * 1024,
+                slots: 4,
+            })
+            .unwrap(),
+        )));
+        let ck = SharedMemCkpt::default();
+
+        let ev_core = Bytes::from_static(b"/registry/events/default/legacy-core");
+        let ev_alias = Bytes::from_static(b"/registry/events.k8s.io/events/default/legacy-v1");
+        let cm_keep = Bytes::from_static(b"/registry/configmaps/default/keep");
+
+        // 1. Pre-upgrade store writes Events with ttl_secs=None and checkpoints
+        //    with flags == 0 (no CHECKPOINT_FLAG_TTLS).
+        {
+            let (store, _) = RaftStore::open_with_clock(
+                wal.clone(),
+                ck.clone(),
+                RaftConfig::default(),
+                AtomicClock::default(),
+            )
+            .unwrap();
+            store
+                .txn_blocking(TxnRequest::put(ev_core.clone(), b"e1".as_slice()))
+                .unwrap();
+            store
+                .txn_blocking(TxnRequest::put(ev_alias.clone(), b"e2".as_slice()))
+                .unwrap();
+            store
+                .txn_blocking(TxnRequest::put(cm_keep.clone(), b"cm".as_slice()))
+                .unwrap();
+            let ckpt_idx = block(store.checkpoint()).unwrap();
+            let raw = lock(&ck.0).read(ckpt_idx, u64::MAX).unwrap();
+            assert_eq!(u16::from_le_bytes([raw[4], raw[5]]), 2);
+            assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), 0);
+            let decoded = crate::checkpoint::decode_checkpoint(&raw).unwrap();
+            assert!(!decoded.has_ttl_table());
+            assert!(decoded.ttls().is_empty());
+            store.shutdown();
+        }
+
+        // 2. Reopen: pre-existing lease-less Events are NEVER retroactively
+        //    leased or swept; checkpoint continues to have flags == 0.
+        {
+            let clock = AtomicClock::default();
+            clock.advance_ms(50_000);
+            let (store, _) =
+                RaftStore::open_with_clock(wal, ck.clone(), RaftConfig::default(), clock.clone())
+                    .unwrap();
+            clock.advance_ms(4_000_000);
+            store.wake_ttl_sweep();
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(block(store.get(&ev_core, None)).unwrap().0.is_some());
+            assert!(block(store.get(&ev_alias, None)).unwrap().0.is_some());
+            assert!(block(store.get(&cm_keep, None)).unwrap().0.is_some());
+
+            let ckpt_idx = block(store.checkpoint()).unwrap();
+            let raw = lock(&ck.0).read(ckpt_idx, u64::MAX).unwrap();
+            assert_eq!(u16::from_le_bytes([raw[6], raw[7]]), 0);
+            let decoded = crate::checkpoint::decode_checkpoint(&raw).unwrap();
+            assert!(!decoded.has_ttl_table());
+            assert_eq!(decoded.entries.len(), 3);
+            store.shutdown();
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lease_less_event_survives_checkpoint_and_wal_reopen_while_leased_event_expires() {
+        use bytes::Bytes;
+        use rk_store_api::{ExpectRev, TxnReturnFlags, WriteOp};
+
+        let ev_zero = Bytes::from_static(b"/registry/events/default/zero-ttl-ev");
+        let ev_leased = Bytes::from_static(b"/registry/events/default/leased-2s-ev");
+
+        // Sub-case A: checkpointed recovery.
+        {
+            let wal = SharedWal(Arc::new(Mutex::new(
+                MemStore::new(Geometry {
+                    segment_len: 256 * 1024,
+                    slots: 4,
+                })
+                .unwrap(),
+            )));
+            let ck = SharedMemCkpt::default();
+            {
+                let (store, _) = RaftStore::open_with_clock(
+                    wal.clone(),
+                    ck.clone(),
+                    RaftConfig::default(),
+                    AtomicClock::default(),
+                )
+                .unwrap();
+                store
+                    .txn_blocking(TxnRequest::put(ev_zero.clone(), b"zero".as_slice()))
+                    .unwrap();
+                store
+                    .txn_blocking(TxnRequest {
+                        key: ev_leased.clone(),
+                        expect: ExpectRev::Absent,
+                        op: WriteOp::Put {
+                            value: Bytes::from_static(b"leased"),
+                            ttl_secs: Some(2),
+                            rv_offset: None,
+                        },
+                        return_flags: TxnReturnFlags::default(),
+                    })
+                    .unwrap();
+                let ckpt_idx = block(store.checkpoint()).unwrap();
+                let raw = lock(&ck.0).read(ckpt_idx, u64::MAX).unwrap();
+                assert_eq!(
+                    u16::from_le_bytes([raw[6], raw[7]]),
+                    crate::CHECKPOINT_FLAG_TTLS
+                );
+                store.shutdown();
+            }
+
+            let clock = AtomicClock::default();
+            let (store, _) =
+                RaftStore::open_with_clock(wal, ck, RaftConfig::default(), clock.clone()).unwrap();
+            clock.advance_ms(4_000);
+            store.wake_ttl_sweep();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while block(store.get(&ev_leased, None)).unwrap().0.is_some()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                block(store.get(&ev_leased, None)).unwrap().0.is_none(),
+                "leased 2s event must expire after checkpoint reopen"
+            );
+            assert!(
+                block(store.get(&ev_zero, None)).unwrap().0.is_some(),
+                "lease-less zero-TTL event must survive checkpoint reopen"
+            );
+            store.shutdown();
+        }
+
+        // Sub-case B: WAL-only recovery (no checkpoint at all).
+        {
+            let wal = SharedWal(Arc::new(Mutex::new(
+                MemStore::new(Geometry {
+                    segment_len: 256 * 1024,
+                    slots: 4,
+                })
+                .unwrap(),
+            )));
+            let ck = SharedMemCkpt::default();
+            {
+                let (store, _) = RaftStore::open_with_clock(
+                    wal.clone(),
+                    ck.clone(),
+                    RaftConfig {
+                        checkpoint_every_entries: 0,
+                        ..RaftConfig::default()
+                    },
+                    AtomicClock::default(),
+                )
+                .unwrap();
+                store
+                    .txn_blocking(TxnRequest::put(ev_zero.clone(), b"zero".as_slice()))
+                    .unwrap();
+                store
+                    .txn_blocking(TxnRequest {
+                        key: ev_leased.clone(),
+                        expect: ExpectRev::Absent,
+                        op: WriteOp::Put {
+                            value: Bytes::from_static(b"leased"),
+                            ttl_secs: Some(2),
+                            rv_offset: None,
+                        },
+                        return_flags: TxnReturnFlags::default(),
+                    })
+                    .unwrap();
+                store.shutdown();
+            }
+            assert!(
+                lock(&ck.0).list().unwrap().is_empty(),
+                "WAL-only: no checkpoints"
+            );
+
+            let clock = AtomicClock::default();
+            let (store, _) = RaftStore::open_with_clock(
+                wal,
+                ck,
+                RaftConfig {
+                    checkpoint_every_entries: 0,
+                    ..RaftConfig::default()
+                },
+                clock.clone(),
+            )
+            .unwrap();
+            clock.advance_ms(4_000);
+            store.wake_ttl_sweep();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while block(store.get(&ev_leased, None)).unwrap().0.is_some()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                block(store.get(&ev_leased, None)).unwrap().0.is_none(),
+                "WAL-only leased 2s event must expire"
+            );
+            assert!(
+                block(store.get(&ev_zero, None)).unwrap().0.is_some(),
+                "WAL-only lease-less zero-TTL event must survive reopen"
+            );
+            store.shutdown();
+        }
     }
 }

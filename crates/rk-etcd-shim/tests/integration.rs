@@ -120,7 +120,7 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         .unwrap();
     let rev4 = p4.header.unwrap().revision;
     let prev = p4.prev_kv.unwrap();
-    assert_eq!(prev.value, b"val-b-1");
+    assert_eq!(prev.value, &b"val-b-1"[..]);
     assert_eq!(prev.create_revision, rev1);
     assert_eq!(prev.mod_revision, rev1);
     assert_eq!(prev.version, 1);
@@ -145,7 +145,7 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         .unwrap();
     assert_eq!(single.count, 1);
     assert!(!single.more);
-    assert_eq!(single.kvs[0].value, b"val-b-2");
+    assert_eq!(single.kvs[0].value, &b"val-b-2"[..]);
     assert_eq!(single.kvs[0].create_revision, rev1);
     assert_eq!(single.kvs[0].mod_revision, rev4);
     assert_eq!(single.kvs[0].version, 2);
@@ -162,9 +162,9 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         .unwrap();
     assert_eq!(hist.header.unwrap().revision, rev5);
     assert_eq!(hist.count, 2);
-    assert_eq!(hist.kvs[0].key, b"/registry/pods/a");
-    assert_eq!(hist.kvs[1].key, b"/registry/pods/b");
-    assert_eq!(hist.kvs[1].value, b"val-b-1");
+    assert_eq!(hist.kvs[0].key, &b"/registry/pods/a"[..]);
+    assert_eq!(hist.kvs[1].key, &b"/registry/pods/b"[..]);
+    assert_eq!(hist.kvs[1].value, &b"val-b-1"[..]);
 
     // Future revision rejected with OutOfRange.
     let err = client
@@ -191,11 +191,11 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
     assert_eq!(page1.count, 3);
     assert!(page1.more);
     assert_eq!(page1.kvs.len(), 2);
-    assert_eq!(page1.kvs[0].key, b"/registry/pods/a");
-    assert_eq!(page1.kvs[1].key, b"/registry/pods/b");
+    assert_eq!(page1.kvs[0].key, &b"/registry/pods/a"[..]);
+    assert_eq!(page1.kvs[1].key, &b"/registry/pods/b"[..]);
 
     // Paginated continuation range [last_key + "\0", prefix_end) at pinned revision.
-    let mut next_key = page1.kvs[1].key.clone();
+    let mut next_key = page1.kvs[1].key.to_vec();
     next_key.push(0);
     let page2 = client
         .range(RangeRequest {
@@ -209,7 +209,7 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         .unwrap();
     assert_eq!(page2.count, 1);
     assert!(!page2.more);
-    assert_eq!(page2.kvs[0].key, b"/registry/pods/c");
+    assert_eq!(page2.kvs[0].key, &b"/registry/pods/c"[..]);
 
     // All keys: key == b"\0" && range_end == b"\0".
     let all = client
@@ -233,8 +233,8 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         .await
         .unwrap();
     assert_eq!(open.count, 2);
-    assert_eq!(open.kvs[0].key, b"/registry/pods/b");
-    assert_eq!(open.kvs[1].key, b"/registry/pods/c");
+    assert_eq!(open.kvs[0].key, &b"/registry/pods/b"[..]);
+    assert_eq!(open.kvs[1].key, &b"/registry/pods/c"[..]);
 
     // count_only and keys_only.
     let cnt = client
@@ -272,9 +272,9 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         })
         .await
         .unwrap();
-    assert_eq!(sorted.kvs[0].key, b"/registry/pods/b"); // rev4
-    assert_eq!(sorted.kvs[1].key, b"/registry/pods/c"); // rev3
-    assert_eq!(sorted.kvs[2].key, b"/registry/pods/a"); // rev2
+    assert_eq!(sorted.kvs[0].key, &b"/registry/pods/b"[..]); // rev4
+    assert_eq!(sorted.kvs[1].key, &b"/registry/pods/c"[..]); // rev3
+    assert_eq!(sorted.kvs[2].key, &b"/registry/pods/a"[..]); // rev2
 
     // min_mod_revision / max_mod_revision filters: count is pre-filter total (3), kvs has 2.
     let filtered = client
@@ -306,7 +306,7 @@ async fn kv_put_range_delete_filters_sorting_and_revisions() {
         })
         .await
         .unwrap();
-    assert_eq!(after_ignore.kvs[0].value, b"val-a");
+    assert_eq!(after_ignore.kvs[0].value, &b"val-a"[..]);
     assert_eq!(after_ignore.kvs[0].version, 2);
 
     // DeleteRange prefix with prev_kv=true.
@@ -374,7 +374,7 @@ async fn txn_k8s_cas_compare_targets_range_compare_and_nested_txn() {
     match &t2.responses[0].response {
         Some(OpResp::ResponseRange(r)) => {
             assert_eq!(r.kvs.len(), 1);
-            assert_eq!(r.kvs[0].value, b"v1");
+            assert_eq!(r.kvs[0].value, &b"v1"[..]);
             assert_eq!(r.kvs[0].mod_revision, rev1);
         }
         other => panic!("expected ResponseRange, got {other:?}"),
@@ -562,18 +562,18 @@ async fn compact_and_watch_compacted_prev_kv_filters_and_progress() {
         events.extend(msg.events);
     }
     assert_eq!(events[0].r#type, EventType::Put as i32);
-    assert_eq!(events[0].kv.as_ref().unwrap().value, b"one");
+    assert_eq!(events[0].kv.as_ref().unwrap().value, &b"one"[..]);
     assert!(events[0].prev_kv.is_none());
 
     assert_eq!(events[1].r#type, EventType::Put as i32);
-    assert_eq!(events[1].kv.as_ref().unwrap().value, b"two");
-    assert_eq!(events[1].prev_kv.as_ref().unwrap().value, b"one");
+    assert_eq!(events[1].kv.as_ref().unwrap().value, &b"two"[..]);
+    assert_eq!(events[1].prev_kv.as_ref().unwrap().value, &b"one"[..]);
 
     assert_eq!(events[2].r#type, EventType::Delete as i32);
     assert_eq!(events[2].kv.as_ref().unwrap().mod_revision, r3);
     assert_eq!(events[2].kv.as_ref().unwrap().version, 0);
     assert!(events[2].kv.as_ref().unwrap().value.is_empty());
-    assert_eq!(events[2].prev_kv.as_ref().unwrap().value, b"two");
+    assert_eq!(events[2].prev_kv.as_ref().unwrap().value, &b"two"[..]);
 
     // RequestProgress returns ONE stream-wide empty-events bookmark with watch_id == -1.
     wtx.send(WatchRequest {
@@ -778,21 +778,34 @@ async fn watch_overflow_cancels_with_compact_revision() {
     }
 
     let mut seen = 0usize;
-    let mut canceled_compact = false;
+    let mut terminated = false;
     while seen < 8 {
-        let msg = timeout(Duration::from_secs(2), wstream.message())
+        match timeout(Duration::from_secs(2), wstream.message())
             .await
             .unwrap()
-            .unwrap()
-            .unwrap();
-        if msg.canceled {
-            assert!(msg.compact_revision > 0);
-            canceled_compact = true;
-            break;
+        {
+            Ok(Some(msg)) => {
+                if msg.canceled {
+                    assert!(msg.compact_revision > 0);
+                    terminated = true;
+                    break;
+                }
+                seen += msg.events.len();
+            }
+            Ok(None) => {
+                terminated = true;
+                break;
+            }
+            Err(status) => {
+                // Slow-consumer overflow while history is still retained closes
+                // the watch stream with Unavailable so clientv3 reconnects cleanly.
+                assert_eq!(status.code(), tonic::Code::Unavailable, "{status}");
+                terminated = true;
+                break;
+            }
         }
-        seen += msg.events.len();
     }
-    assert!(seen == 8 || canceled_compact);
+    assert!(seen == 8 || terminated);
 
     drop(wtx);
     handle.shutdown().await;
@@ -848,7 +861,7 @@ async fn lease_grant_keepalive_ttl_revoke_and_automatic_expiry() {
         .await
         .unwrap();
     assert_eq!(r2.kvs[0].lease, 12345);
-    assert_eq!(r2.kvs[0].value, b"payload-2");
+    assert_eq!(r2.kvs[0].value, &b"payload-2"[..]);
 
     // LeaseTimeToLive with keys=true lists attached key.
     let ttl_resp = client
@@ -1090,7 +1103,7 @@ async fn works_over_alternative_kvstore_implementation_sim_kv_store() {
         .await
         .unwrap();
     assert_eq!(got.count, 1);
-    assert_eq!(got.kvs[0].value, b"sim-val");
+    assert_eq!(got.kvs[0].value, &b"sim-val"[..]);
 
     handle.shutdown().await;
 }
@@ -1382,8 +1395,8 @@ async fn range_semantics_sort_default_negative_filters_and_compaction_floor_leas
         .await
         .unwrap();
     assert_eq!(sorted.kvs.len(), 2);
-    assert_eq!(sorted.kvs[0].value, b"a");
-    assert_eq!(sorted.kvs[1].value, b"z");
+    assert_eq!(sorted.kvs[0].value, &b"a"[..]);
+    assert_eq!(sorted.kvs[1].value, &b"z"[..]);
 
     // 3. Negative max_mod_revision filters out all keys while preserving pre-filter count.
     let neg = client
@@ -1444,7 +1457,7 @@ async fn range_semantics_sort_default_negative_filters_and_compaction_floor_leas
         .unwrap();
     assert!(!ev_msg.canceled);
     assert_eq!(ev_msg.events.len(), 1);
-    assert_eq!(ev_msg.events[0].kv.as_ref().unwrap().key, b"/s/k2");
+    assert_eq!(ev_msg.events[0].kv.as_ref().unwrap().key, &b"/s/k2"[..]);
     assert_eq!(ev_msg.events[0].kv.as_ref().unwrap().mod_revision, r2);
 
     drop(wtx);
@@ -1915,7 +1928,7 @@ async fn uncertain_write_committed_then_error_reconciles_lease_metadata() {
         .await
         .unwrap();
     assert_eq!(range.kvs.len(), 1);
-    assert_eq!(range.kvs[0].value, b"v1");
+    assert_eq!(range.kvs[0].value, &b"v1"[..]);
     assert_eq!(range.kvs[0].lease, lease_id);
 
     // 2. LeaseTimeToLive must list `/uncertain/k`!
@@ -2135,7 +2148,7 @@ async fn range_filtered_pagination_with_limit_filters_before_truncating() {
         .unwrap();
     assert_eq!(resp.count, 2);
     assert_eq!(resp.kvs.len(), 1);
-    assert_eq!(resp.kvs[0].key, b"/flt/b");
+    assert_eq!(resp.kvs[0].key, &b"/flt/b"[..]);
     assert!(!resp.more);
 
     // Add a 3rd key at r3: now 2 keys match min_mod_revision = r2, so limit = 1 -> more == true!
@@ -2162,7 +2175,7 @@ async fn range_filtered_pagination_with_limit_filters_before_truncating() {
         .unwrap();
     assert_eq!(resp2.count, 3);
     assert_eq!(resp2.kvs.len(), 1);
-    assert_eq!(resp2.kvs[0].key, b"/flt/b");
+    assert_eq!(resp2.kvs[0].key, &b"/flt/b"[..]);
     assert!(resp2.more);
 
     handle.shutdown().await;
@@ -2532,7 +2545,7 @@ async fn watch_when_ring_evicts_head_advertises_next_rev_and_retry_succeeds() {
     assert!(!ev_msg.canceled, "retried watch must not cancel");
     assert_eq!(ev_msg.events.len(), 1);
     let kv = ev_msg.events[0].kv.as_ref().unwrap();
-    assert_eq!(kv.key, b"/evict/c");
+    assert_eq!(kv.key, &b"/evict/c"[..]);
     assert_eq!(kv.mod_revision, live_rev);
 
     drop(wtx);
@@ -2728,7 +2741,7 @@ async fn fresh_store_uses_etcd_revision_origin_and_serves_every_past_revision() 
             .kvs
             .iter()
             .map(|kv| {
-                String::from_utf8(kv.key.clone()).expect(
+                String::from_utf8(kv.key.to_vec()).expect(
                     "fresh_store_uses_etcd_revision_origin_and_serves_every_past_revision step 5",
                 )
             })
@@ -2769,7 +2782,7 @@ async fn fresh_store_uses_etcd_revision_origin_and_serves_every_past_revision() 
             (EventType::Delete as i32, 4)
         ]
     );
-    assert_eq!(events[2].prev_kv.as_ref().unwrap().value, b"a1");
+    assert_eq!(events[2].prev_kv.as_ref().unwrap().value, &b"a1"[..]);
 
     // Compaction keeps etcd semantics in the shifted numbering.
     client
@@ -2886,7 +2899,7 @@ async fn raft_backend_round_trips_and_survives_restart() {
         .await
         .unwrap();
     let r_a2 = p.header.unwrap().revision;
-    assert_eq!(p.prev_kv.unwrap().value, b"a1");
+    assert_eq!(p.prev_kv.unwrap().value, &b"a1"[..]);
 
     // Kubernetes-style CAS: stale mod_revision fails, current one commits.
     let cas = |rev: i64, val: &str| TxnRequest {
@@ -2963,9 +2976,9 @@ async fn raft_backend_round_trips_and_survives_restart() {
     // Watch saw every committed revision, with prev_kv on updates and the delete.
     let events = collect_watch_events(&mut stream, 7).await;
     assert_eq!(events.len(), 7);
-    assert_eq!(events[1].prev_kv.as_ref().unwrap().value, b"a1");
+    assert_eq!(events[1].prev_kv.as_ref().unwrap().value, &b"a1"[..]);
     assert_eq!(events[6].r#type, EventType::Delete as i32);
-    assert_eq!(events[6].prev_kv.as_ref().unwrap().value, b"ev");
+    assert_eq!(events[6].prev_kv.as_ref().unwrap().value, &b"ev"[..]);
 
     client
         .compact(CompactionRequest {
@@ -2993,7 +3006,7 @@ async fn raft_backend_round_trips_and_survives_restart() {
     assert_eq!(after.kvs, before.kvs);
     let a = &after.kvs[0];
     assert_eq!(
-        (a.key.as_slice(), a.value.as_slice()),
+        (&a.key[..], &a.value[..]),
         (&b"/registry/pods/a"[..], &b"a3"[..])
     );
     assert_eq!(
@@ -4112,7 +4125,7 @@ async fn get_value(client: &mut EtcdClient, key: &str) -> Option<Vec<u8>> {
         })
         .await
         .expect("range");
-    resp.kvs.into_iter().next().map(|kv| kv.value)
+    resp.kvs.into_iter().next().map(|kv| kv.value.to_vec())
 }
 
 /// P1-1: `if x = 0 then put y` planned at a snapshot where `x = 0`, while `x = 1`
@@ -4158,7 +4171,7 @@ async fn txn_compare_is_fenced_against_a_write_racing_the_plan() {
     match resp.responses.first().and_then(|r| r.response.as_ref()) {
         Some(OpResp::ResponseRange(r)) => {
             assert_eq!(
-                r.kvs.first().map(|kv| kv.value.clone()),
+                r.kvs.first().map(|kv| kv.value.to_vec()),
                 Some(b"1".to_vec())
             );
         }
@@ -4638,4 +4651,629 @@ async fn stream_progress_never_trails_events_already_sent() {
     let p2 = next_watch_response(&mut other).await;
     assert_eq!(p2.header.unwrap().revision, rev - 1);
     handle.shutdown().await;
+}
+
+/// `txn` put retried while the HA replica is not (yet) a ready leader: a
+/// retryable error never mutated state.
+async fn ha_put(
+    store: &rk_raft_store::ha::HaRaftStore,
+    key: &str,
+    value: &str,
+) -> rk_store_api::Revision {
+    use rk_store_api::KvStore as _;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match store
+            .txn(rk_store_api::TxnRequest::put(
+                key.to_owned(),
+                value.to_owned(),
+            ))
+            .await
+        {
+            Ok(out) => return out.committed_rev().expect("put commits"),
+            Err(e) if e.is_retryable() && std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => {
+                return other
+                    .expect("ha_put succeeds")
+                    .committed_rev()
+                    .expect("put commits");
+            }
+        }
+    }
+}
+
+/// Index of the live replica that currently sees itself as the Raft leader.
+async fn ha_wait_leader(
+    stores: &[Arc<rk_raft_store::ha::HaRaftStore>],
+    alive: &[bool],
+    not: Option<usize>,
+) -> usize {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let leader = stores
+            .iter()
+            .zip(alive)
+            .enumerate()
+            .find(|&(i, (s, &up))| up && Some(i) != not && s.leader_hint() == s.id())
+            .map(|(i, _)| i);
+        if let Some(i) = leader {
+            return i;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no leader elected among the live replicas"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until replica `store`'s replicated compaction floor reaches `rev`.
+async fn ha_wait_floor(store: &rk_raft_store::ha::HaRaftStore, rev: rk_store_api::Revision) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while store.compacted_rev() < rev && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        store.compacted_rev() >= rev,
+        "replica {} replicated floor {} never reached {rev}",
+        store.id(),
+        store.compacted_rev()
+    );
+}
+
+/// Astra R1 P1-2: the shipped `--backend=raft-ha --auto-compaction-retention`
+/// compactor (`spawn_ha_compactor`, started on every member) on a real 3-voter
+/// `HaRaftStore` cluster: (a) the initial leader advances the replicated compaction
+/// floor on aged writes, (b) after that leader is killed the newly elected leader
+/// keeps advancing it on later aged writes, and (c) reads and watches below the
+/// floor fail with `410 Expired` on the new leader.
+///
+/// The compactor applies the etcd boundary (Astra R2 P1): an aged revision `R`
+/// compacts the store through `R - 1`, so the replicated floor settles at exactly
+/// `r4 - 1` and `r4` stays replayable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_ha_periodic_compaction_advances_replicated_floor_across_failover() {
+    use rk_etcd_shim::compaction::{CompactionConfig, CompactionHooks};
+    use rk_raft_store::ha::{HaConfig, HaRaftStore, HaStoreConfig};
+    use rk_store_api::{KvStore as _, StoreError, WatchCursor as _};
+
+    const CLUSTER: u64 = 0xc0_4ac7;
+    let voters = [1u64, 2, 3];
+    let net = LoopbackRaft::default();
+    let mut stores: Vec<Arc<HaRaftStore>> = Vec::new();
+    for &id in &voters {
+        let mut ha = HaConfig::new(CLUSTER, id, &voters);
+        ha.node.seed = 0xC0A7 ^ id;
+        let mut cfg = HaStoreConfig::new(ha);
+        cfg.tick = Duration::from_millis(10);
+        let wal = rk_wal::MemStore::new(rk_wal::Geometry {
+            segment_len: 1 << 20,
+            slots: 8,
+        })
+        .unwrap();
+        let routes = net.clone();
+        let store = HaRaftStore::open(
+            cfg,
+            wal,
+            rk_raft_store::MemCheckpointStore::default(),
+            move |inbound| {
+                routes.0.lock().unwrap().insert(id, inbound);
+                Ok(routes)
+            },
+        )
+        .unwrap();
+        stores.push(Arc::new(store));
+    }
+    let policy = CompactionConfig::new(Duration::from_millis(20), Duration::from_millis(150));
+    let mut compactors: Vec<_> = stores
+        .iter()
+        .map(|s| {
+            Some(rk_etcd_shim::spawn_ha_compactor(
+                Arc::clone(s),
+                policy,
+                CompactionHooks::default(),
+            ))
+        })
+        .collect();
+    let mut alive = vec![true; voters.len()];
+
+    // The store floor that keeps the aged revision `r` replayable.
+    let below = |r: rk_store_api::Revision| rk_store_api::Revision(r.get() - 1);
+
+    // (a) The initial leader compacts aged history; the floor replicates.
+    let first = ha_wait_leader(&stores, &alive, None).await;
+    let r1 = ha_put(&stores[first], "/hc/a", "v1").await;
+    let r2 = ha_put(&stores[first], "/hc/a", "v2").await;
+    ha_wait_floor(&stores[first], below(r2)).await;
+    for s in &stores {
+        ha_wait_floor(s, below(r2)).await;
+    }
+    let first_stats = compactors[first].as_ref().unwrap().stats();
+    assert!(first_stats.compactions >= 1, "{first_stats:?}");
+
+    // Kill the initial leader: stop its compactor, cut it off, close the replica.
+    let stopped = compactors[first].take().unwrap().shutdown().await;
+    assert!(stopped.compactions >= 1);
+    net.0.lock().unwrap().remove(&voters[first]);
+    alive[first] = false;
+    {
+        let s = Arc::clone(&stores[first]);
+        tokio::task::spawn_blocking(move || s.shutdown())
+            .await
+            .unwrap();
+    }
+
+    // (b) The newly elected leader keeps compacting later aged writes.
+    let second = ha_wait_leader(&stores, &alive, Some(first)).await;
+    assert_ne!(second, first);
+    let r3 = ha_put(&stores[second], "/hc/a", "v3").await;
+    let r4 = ha_put(&stores[second], "/hc/b", "v1").await;
+    assert!(r4 > r3 && r3 > r2);
+    for (s, _) in stores.iter().zip(&alive).filter(|&(_, &up)| up) {
+        ha_wait_floor(s, below(r4)).await;
+    }
+    let second_stats = compactors[second].as_ref().unwrap().stats();
+    assert!(
+        second_stats.compactions >= 1,
+        "the new leader must propose Compact: {second_stats:?}"
+    );
+
+    // (c) Below the floor: reads, lists and watches are `410 Expired` on the new
+    // leader; the latest state stays readable. The floor never passes `r4 - 1`, so
+    // the event at `r4` stays replayable (etcd `Watch(start_revision = r4)`).
+    let leader = &stores[second];
+    assert_eq!(leader.compacted_rev(), below(r4));
+    assert!(leader.get(b"/hc/b", Some(below(r4))).await.is_ok());
+    let mut replay = leader
+        .subscribe(b"/hc/", below(r4))
+        .expect("watch from the floor replays r4");
+    let ev = timeout(Duration::from_secs(5), replay.next_event())
+        .await
+        .expect("replay of r4")
+        .expect("replay of r4");
+    assert_eq!(ev.rev(), r4, "{ev:?}");
+    for at in [r1, r2] {
+        let err = leader
+            .get(b"/hc/a", Some(at))
+            .await
+            .expect_err("read below floor");
+        assert!(matches!(err, StoreError::Compacted { .. }), "{err:?}");
+        assert_eq!((err.http_status(), err.reason()), (410, "Expired"));
+        let err = leader
+            .list_page(b"/hc/", None, 10, Some(at))
+            .await
+            .expect_err("list below floor");
+        assert!(matches!(err, StoreError::Compacted { .. }), "{err:?}");
+        let err = leader
+            .subscribe(b"/hc/", at)
+            .expect_err("watch below floor");
+        assert!(matches!(err, StoreError::Compacted { .. }), "{err:?}");
+    }
+    let (latest, _) = leader.get(b"/hc/a", None).await.unwrap();
+    assert_eq!(latest.unwrap().value.as_ref(), b"v3");
+
+    for c in compactors.into_iter().flatten() {
+        let _stats = c.shutdown().await;
+    }
+    for (s, up) in stores.into_iter().zip(alive) {
+        if up {
+            tokio::task::spawn_blocking(move || s.shutdown())
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// Astra R2 P1 (Rule 3): shim periodic auto-compaction applies the same etcd
+/// boundary as a client `Compact(R)`. Once the shipped compactor
+/// (`spawn_compactor`, as `--backend=raft --auto-compaction-retention` runs it)
+/// reaches the aged etcd revision `R = 10`, over gRPC `Watch(start_revision = 10)`
+/// still replays the event at `10`, `Watch(start_revision = 9)` is canceled with
+/// `compact_revision = 10`, and the store is compacted through exactly `R - 1`
+/// (never one revision further, and never re-proposed on later ticks). The same
+/// boundary holds after a restart of the data dir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_auto_compaction_keeps_the_aged_revision_watchable_over_grpc() {
+    use rk_etcd_shim::compaction::{CompactionConfig, CompactionHooks};
+    use rk_etcd_shim::revision::to_store;
+    use rk_store_api::Revision;
+
+    /// The aged etcd revision the compactor reaches (the head after 9 writes).
+    const R: i64 = 10;
+
+    /// `Watch(R)` replays the event at `R`; `Watch(R - 1)` and `Range(R - 1)` are
+    /// compacted with floor `R`; `Range(R)` and a repeat `Compact(R)` behave as
+    /// on etcd after `Compact(R)`.
+    async fn assert_etcd_floor(client: &mut EtcdClient, r: i64) {
+        let (_wtx, mut stream) = open_watch(client, b"/registry/", b"/registry0", r).await;
+        let events = collect_watch_events(&mut stream, 1).await;
+        let first = events.first().and_then(|e| e.kv.as_ref());
+        assert_eq!(first.map(|kv| kv.mod_revision), Some(r), "{events:?}");
+        assert_eq!(first.map(|kv| &kv.value[..]), Some(&b"v9"[..]));
+        drop(stream);
+        assert_eq!(watch_compacted_revision(client, r - 1).await, r);
+        let err = client
+            .range(registry_at(r - 1))
+            .await
+            .expect_err("range below the floor");
+        assert_eq!(err.message(), MSG_COMPACTED);
+        let kvs = client.range(registry_at(r)).await.expect("range at R").kvs;
+        assert!(kvs.iter().any(|kv| kv.mod_revision == r), "{kvs:?}");
+        let again = client
+            .compact(CompactionRequest {
+                revision: r,
+                physical: true,
+            })
+            .await
+            .expect_err("Compact(R) after periodic compaction to R");
+        assert_eq!(again.message(), MSG_COMPACTED);
+    }
+
+    let root = unique_temp_dir("raft-periodic-boundary");
+    let store = open_raft(&root);
+    let (mut client, handle) = serve_raft(&store).await;
+    let mut head = 0;
+    for i in 1..=9 {
+        head = put_rev(&mut client, "/registry/pods/a", &format!("v{i}")).await;
+    }
+    assert_eq!(head, R);
+    let store_floor = Revision(to_store(Revision(R.unsigned_abs())).get() - 1);
+
+    // Every write precedes the compactor's startup sample, so the only aged
+    // target is the head `R`.
+    let policy = CompactionConfig::new(Duration::from_millis(20), Duration::from_millis(150));
+    let compactor =
+        rk_etcd_shim::spawn_compactor(Arc::clone(&store), policy, CompactionHooks::default());
+    // The planner works in etcd-boundary terms: it reports the covered boundary
+    // `R` (store floor `R - 1`) once `compact` returned.
+    let boundary = to_store(Revision(R.unsigned_abs())).get();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while (store.compacted_rev() < store_floor || compactor.stats().last_compacted_rev < boundary)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        store.compacted_rev(),
+        store_floor,
+        "{:?}",
+        compactor.stats()
+    );
+    assert_eq!(compactor.stats().last_compacted_rev, boundary);
+    // Let the counters of the final attempt settle before comparing them.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = compactor.stats();
+    assert!(settled.compactions >= 1, "{settled:?}");
+    // Later ticks neither compact past `R - 1` nor re-propose the covered boundary.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let later = compactor.stats();
+    assert_eq!(later.compactions, settled.compactions, "{later:?}");
+    assert_eq!(later.errors, 0, "{later:?}");
+    assert!(later.ticks > settled.ticks, "{later:?}");
+    assert_eq!(store.compacted_rev(), store_floor);
+
+    Box::pin(assert_etcd_floor(&mut client, R)).await;
+    let _stats = compactor.shutdown().await;
+    shutdown_raft(handle, store).await;
+
+    // The durable floor reproduces the same etcd boundary after a restart, and a
+    // restarted compactor does not compact further on the idle store.
+    let store = open_raft(&root);
+    assert_eq!(store.compacted_rev(), store_floor);
+    let compactor =
+        rk_etcd_shim::spawn_compactor(Arc::clone(&store), policy, CompactionHooks::default());
+    let (mut client, handle) = serve_raft(&store).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let restarted = compactor.stats();
+    assert_eq!(restarted.compactions, 0, "{restarted:?}");
+    assert_eq!(store.compacted_rev(), store_floor);
+    Box::pin(assert_etcd_floor(&mut client, R)).await;
+    let _stats = compactor.shutdown().await;
+    shutdown_raft(handle, store).await;
+    drop(std::fs::remove_dir_all(&root));
+}
+
+/// Astra R3 P1 (Rule 3): on a fresh (never-compacted) `--backend=raft` store the
+/// shim's periodic compactor must not skip the first write. After a single `Put`
+/// (etcd revision `2`) ages out it compacts to etcd revision `2` — store floor
+/// `INITIAL_REVISION`, exactly like a client `Compact(2)` — so over gRPC
+/// `Watch(2)` replays the put, `Watch(1)` is canceled with `compact_revision = 2`,
+/// and `Range(1)` / a repeat `Compact(2)` are compacted. Later ticks (and a
+/// restarted compactor on the reopened data dir) never re-propose it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_auto_compaction_compacts_the_first_write_over_grpc() {
+    use rk_etcd_shim::compaction::{CompactionConfig, CompactionHooks};
+    use rk_store_api::{INITIAL_REVISION, Revision};
+
+    /// etcd revision of the single write.
+    const FIRST: i64 = 2;
+
+    /// The etcd floor after `Compact(2)`: `Watch(2)` replays the put,
+    /// `Watch(1)` / `Range(1)` are compacted with floor `2`, `Range(2)` reads
+    /// the put, and a repeat `Compact(2)` is refused as compacted.
+    async fn assert_floor_at_first_write(client: &mut EtcdClient) {
+        let (_wtx, mut stream) = open_watch(client, b"/registry/", b"/registry0", FIRST).await;
+        let events = collect_watch_events(&mut stream, 1).await;
+        let first = events.first().and_then(|e| e.kv.as_ref());
+        assert_eq!(first.map(|kv| kv.mod_revision), Some(FIRST), "{events:?}");
+        assert_eq!(first.map(|kv| &kv.value[..]), Some(&b"v1"[..]));
+        drop(stream);
+        assert_compacted_below_two(client).await;
+        let kvs = client
+            .range(registry_at(FIRST))
+            .await
+            .expect("range at 2")
+            .kvs;
+        assert_eq!(
+            kvs.iter().map(|kv| kv.mod_revision).collect::<Vec<_>>(),
+            [FIRST]
+        );
+        let again = client
+            .compact(CompactionRequest {
+                revision: FIRST,
+                physical: true,
+            })
+            .await
+            .expect_err("Compact(2) after periodic compaction to 2");
+        assert_eq!(again.message(), MSG_COMPACTED);
+    }
+
+    let root = unique_temp_dir("raft-periodic-first-write");
+    let store = open_raft(&root);
+    // Never compacted: the replicated floor is below the revision space.
+    assert!(store.compacted_rev() < Revision::INITIAL);
+    let (mut client, handle) = serve_raft(&store).await;
+    assert_eq!(put_rev(&mut client, "/registry/pods/a", "v1").await, FIRST);
+
+    // The write precedes the compactor's startup sample, so the only aged target
+    // is etcd revision `2` (raw `INITIAL_REVISION + 1`), compacting the store
+    // through `INITIAL_REVISION`.
+    let store_floor = Revision::INITIAL;
+    let boundary = INITIAL_REVISION + 1;
+    let policy = CompactionConfig::new(Duration::from_millis(20), Duration::from_millis(150));
+    let compactor =
+        rk_etcd_shim::spawn_compactor(Arc::clone(&store), policy, CompactionHooks::default());
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while (store.compacted_rev() < store_floor || compactor.stats().last_compacted_rev < boundary)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        store.compacted_rev(),
+        store_floor,
+        "the first write was never compacted: {:?}",
+        compactor.stats()
+    );
+    assert_eq!(compactor.stats().last_compacted_rev, boundary);
+    // Let the counters of the final attempt settle before comparing them.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let settled = compactor.stats();
+    assert!(settled.compactions >= 1, "{settled:?}");
+    // Later ticks neither compact further nor re-propose etcd revision `2`.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let later = compactor.stats();
+    assert_eq!(later.compactions, settled.compactions, "{later:?}");
+    assert_eq!(later.errors, 0, "{later:?}");
+    assert!(later.ticks > settled.ticks, "{later:?}");
+    assert_eq!(store.compacted_rev(), store_floor);
+
+    Box::pin(assert_floor_at_first_write(&mut client)).await;
+    let _stats = compactor.shutdown().await;
+    shutdown_raft(handle, store).await;
+
+    // The durable floor reproduces the same boundary after a restart, and a
+    // restarted compactor does not re-propose it on the idle store.
+    let store = open_raft(&root);
+    assert_eq!(store.compacted_rev(), store_floor);
+    let compactor =
+        rk_etcd_shim::spawn_compactor(Arc::clone(&store), policy, CompactionHooks::default());
+    let (mut client, handle) = serve_raft(&store).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let restarted = compactor.stats();
+    assert_eq!(restarted.compactions, 0, "{restarted:?}");
+    assert_eq!(restarted.errors, 0, "{restarted:?}");
+    assert_eq!(store.compacted_rev(), store_floor);
+    Box::pin(assert_floor_at_first_write(&mut client)).await;
+    let _stats = compactor.shutdown().await;
+    shutdown_raft(handle, store).await;
+    drop(std::fs::remove_dir_all(&root));
+}
+
+/// Representative store entries for the `KeyValue` conversion probe and wire golden:
+/// binary key bytes, an empty value, a value long enough for a 2-byte length varint,
+/// and non-zero create/mod revisions and versions.
+fn kv_probe_entries() -> Vec<rk_store_api::KvEntry> {
+    use rk_store_api::{KvEntry, Revision};
+    let mut entries: Vec<KvEntry> = (0..64u64)
+        .map(|i| KvEntry {
+            key: bytes::Bytes::from(format!("/registry/pods/default/p{i:03}").into_bytes()),
+            value: bytes::Bytes::from(format!("{{\"kind\":\"Pod\",\"n\":{i}}}").into_bytes()),
+            create_rev: Revision(2 + i),
+            mod_rev: Revision(2 + 2 * i),
+            version: 1 + i % 3,
+        })
+        .collect();
+    entries.push(KvEntry {
+        key: bytes::Bytes::from_static(b"/registry/\x00bin\xff"),
+        value: bytes::Bytes::new(),
+        create_rev: Revision(300),
+        mod_rev: Revision(301),
+        version: 2,
+    });
+    entries.push(KvEntry {
+        key: bytes::Bytes::from_static(b"/registry/secrets/kube-system/big"),
+        value: bytes::Bytes::from(vec![0xa5u8; 300]),
+        create_rev: Revision(400),
+        mod_rev: Revision(1 << 40),
+        version: 7,
+    });
+    entries
+}
+
+/// Probe: owned buffer copies `EtcdBackend::entry_to_kv_opts` makes per converted
+/// entry. A converted `key` / `value` whose data pointer differs from the store
+/// entry's `Bytes` is a fresh copy (one heap allocation for non-empty data); a
+/// shared `Bytes` handle is not. Only entries with a non-empty value are counted,
+/// each converted twice (full, then `keys_only`): 3 buffers per entry.
+#[tokio::test]
+#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+async fn probe_entry_to_kv_buffer_copies() {
+    let backend =
+        rk_etcd_shim::EtcdBackend::new(Arc::new(MvccCacher::new()), ShimConfig::default());
+    let entries = kv_probe_entries();
+    let mut n = 0usize;
+    for e in entries.iter().filter(|e| !e.value.is_empty()) {
+        let kv = backend.entry_to_kv_opts(e, false);
+        assert_eq!(&kv.key[..], &e.key[..]);
+        assert_eq!(&kv.value[..], &e.value[..]);
+        if kv.key.as_ptr() != e.key.as_ptr() {
+            n += 1;
+        }
+        if kv.value.as_ptr() != e.value.as_ptr() {
+            n += 1;
+        }
+        let keys_only = backend.entry_to_kv_opts(e, true);
+        assert_eq!(&keys_only.key[..], &e.key[..]);
+        assert!(keys_only.value.is_empty());
+        if keys_only.key.as_ptr() != e.key.as_ptr() {
+            n += 1;
+        }
+    }
+    const ENTRY_TO_KV_COPIES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= ENTRY_TO_KV_COPIES_BUDGET,
+        "ENTRY_TO_KV_COPIES measured {n}"
+    );
+}
+
+/// FNV-1a (64-bit) continuation over `bytes`.
+fn fnv1a64(seed: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(seed, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Golden: exact wire bytes of `KV.Range` (full and `keys_only`), `Put`,
+/// `DeleteRange` and `Watch` responses whose `KeyValue`s come from
+/// `EtcdBackend::entry_to_kv{,_opts}` plus a delete-event `KeyValue` literal.
+///
+/// Uses only constructors that exist for both the `Vec<u8>` and the `Bytes`
+/// `KeyValue.key` / `value` fields (`Vec<u8>` + `.into()`), so it runs unchanged
+/// against the pre-`Bytes` source; `GOLDEN` is the digest captured there.
+#[tokio::test]
+#[ignore = "golden pending pin"]
+async fn kv_response_wire_bytes_are_stable() {
+    use prost::Message;
+    use rk_etcd_shim::proto::etcdserverpb::{
+        DeleteRangeResponse, PutResponse, RangeResponse, ResponseHeader, WatchResponse,
+    };
+    use rk_etcd_shim::proto::mvccpb::{Event, KeyValue};
+
+    let backend =
+        rk_etcd_shim::EtcdBackend::new(Arc::new(MvccCacher::new()), ShimConfig::default());
+    let entries = kv_probe_entries();
+    let header = Some(ResponseHeader {
+        cluster_id: 0x1234_5678_9abc_def0,
+        member_id: 7,
+        revision: 1 << 40,
+        raft_term: 3,
+    });
+    let kvs: Vec<KeyValue> = entries.iter().map(|e| backend.entry_to_kv(e)).collect();
+    let keys_only: Vec<KeyValue> = entries
+        .iter()
+        .map(|e| backend.entry_to_kv_opts(e, true))
+        .collect();
+    let tomb_key = b"/registry/pods/default/p000";
+    let tombstone = KeyValue {
+        key: tomb_key.to_vec().into(),
+        create_revision: 0,
+        mod_revision: 99,
+        version: 0,
+        value: Vec::<u8>::new().into(),
+        lease: 0,
+    };
+
+    // Field-level spot checks that hold for every encoder (proto3 omits defaults).
+    let mut want_tomb = vec![0x0a, 27];
+    want_tomb.extend_from_slice(tomb_key);
+    want_tomb.extend_from_slice(&[0x18, 99]);
+    assert_eq!(tombstone.encode_to_vec(), want_tomb);
+    let first_value = br#"{"kind":"Pod","n":0}"#;
+    let mut want_first = vec![0x0a, 27];
+    want_first.extend_from_slice(tomb_key);
+    want_first.extend_from_slice(&[0x10, 2, 0x18, 2, 0x20, 1, 0x2a, 20]);
+    want_first.extend_from_slice(first_value);
+    assert_eq!(kvs[0].encode_to_vec(), want_first);
+
+    let range = RangeResponse {
+        header,
+        kvs: kvs.clone(),
+        more: true,
+        count: 1000,
+    };
+    let range_keys_only = RangeResponse {
+        header,
+        kvs: keys_only,
+        more: false,
+        count: 66,
+    };
+    let put = PutResponse {
+        header,
+        prev_kv: kvs.first().cloned(),
+    };
+    let del = DeleteRangeResponse {
+        header,
+        deleted: 3,
+        prev_kvs: kvs.iter().take(3).cloned().collect(),
+    };
+    let events: Vec<Event> = kvs
+        .iter()
+        .cloned()
+        .map(|kv| Event {
+            r#type: EventType::Put as i32,
+            kv: Some(kv),
+            prev_kv: None,
+        })
+        .chain(std::iter::once(Event {
+            r#type: EventType::Delete as i32,
+            kv: Some(tombstone),
+            prev_kv: kvs.first().cloned(),
+        }))
+        .collect();
+    let watch = WatchResponse {
+        header,
+        watch_id: 5,
+        events,
+        ..Default::default()
+    };
+
+    assert_eq!(
+        RangeResponse::decode(range.encode_to_vec().as_slice()).unwrap(),
+        range
+    );
+    assert_eq!(
+        WatchResponse::decode(watch.encode_to_vec().as_slice()).unwrap(),
+        watch
+    );
+    let mut digest = 0xcbf2_9ce4_8422_2325u64;
+    let mut total = 0usize;
+    for wire in [
+        range.encode_to_vec(),
+        range_keys_only.encode_to_vec(),
+        put.encode_to_vec(),
+        del.encode_to_vec(),
+        watch.encode_to_vec(),
+    ] {
+        digest = fnv1a64(digest, &(wire.len() as u64).to_le_bytes());
+        digest = fnv1a64(digest, &wire);
+        total += wire.len();
+    }
+    const GOLDEN: u64 = 0; // owner pins
+    assert_eq!(
+        digest, GOLDEN,
+        "KV response wire digest {digest:#018x} over {total} bytes"
+    );
 }

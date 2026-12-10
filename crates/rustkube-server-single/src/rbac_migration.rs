@@ -9,7 +9,19 @@
 //! after that one, in order, committing each row's marker after its steps.
 //!
 //! **Row format** — to change a built-in role or grant a new one, append ONE
-//! row (never edit or reorder an existing row, never reuse a marker):
+//! row (never edit or reorder an existing row, never reuse a marker).
+//!
+//! **Reserve the marker first** (collision-free IDs, see
+//! `crates/xtask/src/migration_ledger.rs`): append
+//! `<next id> = "v<next id>-<slug>"` to the `[rbac]` table of
+//! `migrations/ledger.toml` in a one-line commit that lands before the code;
+//! the row's constant is then `MIGRATION_V<id>_*` with exactly that marker.
+//! The table's markers must be a prefix of the ledger's non-withdrawn
+//! entries, in order (`cargo xtask migration-ledger`, part of `ci-fast`, and
+//! `tests::migrations_follow_the_reserved_ledger`), so two branches can
+//! never both claim `v<N>` and a row can never land BEHIND a marker a store
+//! may already have recorded (which the single "last applied" marker below
+//! would skip forever). The stored marker format is unchanged.
 //!
 //! ```ignore
 //! Row {
@@ -25,6 +37,12 @@
 //!         // function narrows/extends `rules` in place and returns whether
 //!         // it changed anything; it MUST be idempotent.
 //!         Step::Edit { role: "system:node", edit: narrow_volume_attachment_reads },
+//!         // A NEW role + binding whose binding may only ever bind the role's
+//!         // exact default (fail closed on a conflicting existing object).
+//!         Step::FencedGrant { role: my_cluster_role, binding: my_cluster_role_binding },
+//!         // A binding to an EXISTING stock bootstrap role, created only while
+//!         // that role is exactly stock (skipped with a warning otherwise).
+//!         Step::VerifiedBinding { binding: my_node_binding },
 //!     ],
 //! },
 //! ```
@@ -57,19 +75,35 @@ use rk_api_rbac::{ClusterRole, ClusterRoleBinding, PolicyRule};
 use rk_client_api::{
     CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
 };
-use rk_raft_store::RaftStore;
+use rk_store_api::KvStore;
 
 use crate::authz::{
     MIGRATION_V3_CONTROLLER_MANAGER, MIGRATION_V4_CONTROLLER_MANAGER,
     MIGRATION_V5_CONTROLLER_MANAGER, MIGRATION_V6_CONTROLLER_IDENTITIES,
-    MIGRATION_V7_STORAGE_PROTECTION, ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
+    MIGRATION_V7_STORAGE_PROTECTION, MIGRATION_V8_WORKLOAD_CONTROLLERS,
+    MIGRATION_V9_VOLUME_CONTROLLERS, MIGRATION_V10_DEVICE_TAINT_EVICTION,
+    MIGRATION_V11_CONTROLLERS_REST, MIGRATION_V12_CSR_AUTOAPPROVE,
+    MIGRATION_V13_STORAGE_VERSION_MIGRATOR, MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS,
+    ROLE_CONTROLLER_MANAGER, controller_manager_cluster_role,
     controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
-    garbage_collector_cluster_role, garbage_collector_cluster_role_binding,
-    namespace_controller_cluster_role, namespace_controller_cluster_role_binding,
-    read_rbac_migration_marker, storage_protection_cluster_role,
-    storage_protection_cluster_role_binding, write_rbac_migration_marker,
+    controller_manager_rest_cluster_role, controller_manager_rest_cluster_role_binding,
+    device_taint_eviction_controller_cluster_role,
+    device_taint_eviction_controller_cluster_role_binding, garbage_collector_cluster_role,
+    garbage_collector_cluster_role_binding, namespace_controller_cluster_role,
+    namespace_controller_cluster_role_binding, node_autoapprove_bootstrap_cluster_role_binding,
+    node_autoapprove_rotation_cluster_role_binding, node_controller_cluster_role,
+    node_controller_cluster_role_binding, read_rbac_migration_marker,
+    resourceclaim_controller_cluster_role, resourceclaim_controller_cluster_role_binding,
+    sa_controller_cluster_role, sa_controller_cluster_role_binding,
+    storage_protection_cluster_role, storage_protection_cluster_role_binding,
+    storage_version_migrator_controller_cluster_role,
+    storage_version_migrator_controller_cluster_role_binding, volume_controllers_cluster_role,
+    volume_controllers_cluster_role_binding, write_rbac_migration_marker,
 };
-use crate::bootstrap::{ClusterRoleBindingObj, ClusterRoleObj};
+use crate::bootstrap::{
+    ClusterRoleBindingObj, ClusterRoleObj, ensure_fenced_role_grant,
+    ensure_verified_csr_autoapprove_binding, reconcile_stock_grant,
+};
 use crate::error::{ServerError, err_bootstrap};
 
 /// One step of a [`Row`] (see the module documentation).
@@ -100,6 +134,42 @@ pub enum Step {
         role: &'static str,
         /// Idempotent rule-wise edit.
         edit: fn(&mut Vec<PolicyRule>) -> bool,
+    },
+    /// First grant of a built-in `ClusterRole` whose binding may only bind
+    /// the role's EXACT default: an absent role is created; the binding is
+    /// created through the audited bootstrap API fenced on the storage
+    /// revision at which the role was verified to carry exactly `role`'s
+    /// rules (no `aggregationRule`). An existing role or binding that
+    /// differs from its default fails the start closed (nothing written,
+    /// marker not recorded): see [`crate::bootstrap::ensure_fenced_role_grant`].
+    FencedGrant {
+        /// The role's current default.
+        role: fn() -> ClusterRole,
+        /// The binding's default.
+        binding: fn() -> ClusterRoleBinding,
+    },
+    /// A binding to an EXISTING stock bootstrap `ClusterRole`, created
+    /// (audited, fenced on the target role's verified storage revision) only
+    /// while that role carries exactly its stock rules with no
+    /// `aggregationRule`; a widened, aggregated or absent target is skipped
+    /// with a warning and an existing binding is left as it is: see
+    /// [`crate::bootstrap::ensure_verified_csr_autoapprove_binding`].
+    VerifiedBinding {
+        /// The binding's default.
+        binding: fn() -> ClusterRoleBinding,
+    },
+    /// Upstream-style additive reconciliation
+    /// (`pkg/registry/rbac/reconciliation`, `RemoveExtraSubjects = false`,
+    /// `Confirm = true`): creates absent roles/bindings, respects
+    /// `rbac.authorization.kubernetes.io/autoupdate: "false"`, adds missing
+    /// rules/subjects without removing extra ones, and recreates a binding
+    /// with a differing immutable `roleRef` using a UID precondition: see
+    /// [`crate::bootstrap::reconcile_stock_grant`].
+    Reconcile {
+        /// The role's current default.
+        role: fn() -> ClusterRole,
+        /// The binding's default.
+        binding: fn() -> ClusterRoleBinding,
     },
 }
 
@@ -168,6 +238,118 @@ pub const MIGRATIONS: &[Row] = &[
             role: storage_protection_cluster_role,
             binding: storage_protection_cluster_role_binding,
         }],
+    },
+    // The DaemonSet, StatefulSet, Disruption and NodeLifecycle controllers
+    // run in the server (`controllerrevisions` / PVC creates, their status
+    // subresources, `*/scale` reads).
+    Row {
+        marker: MIGRATION_V8_WORKLOAD_CONTROLLERS,
+        steps: &[Step::Replace {
+            role: ROLE_CONTROLLER_MANAGER,
+            from: controller_manager_rules_v5,
+            to: controller_manager_rules_v8,
+        }],
+    },
+    // The PV / PVC binder and the CSI attach-detach controller run in the
+    // server under their own identity: a separate, narrowly scoped,
+    // revocable grant (the V7 pattern) — the controller-manager role is not
+    // patched.
+    Row {
+        marker: MIGRATION_V9_VOLUME_CONTROLLERS,
+        steps: &[Step::Grant {
+            role: volume_controllers_cluster_role,
+            binding: volume_controllers_cluster_role_binding,
+        }],
+    },
+    // The DRA device taint eviction controller (KEP-5055, default-on
+    // upstream in v1.37) runs in the server under upstream's own
+    // `system:controller:device-taint-eviction-controller` identity: a
+    // separate, revocable grant (the V7 / V9 pattern).
+    Row {
+        marker: MIGRATION_V10_DEVICE_TAINT_EVICTION,
+        steps: &[Step::Grant {
+            role: device_taint_eviction_controller_cluster_role,
+            binding: device_taint_eviction_controller_cluster_role_binding,
+        }],
+    },
+    // The `rk-controllers-rest` controllers (CronJob, HPA, ResourceQuota,
+    // ReplicationController, Endpoints, EndpointSlice mirroring) run in the
+    // server: their additive role (the V9 pattern — the controller-manager
+    // role is not patched), bound only while it is exactly stock.
+    Row {
+        marker: MIGRATION_V11_CONTROLLERS_REST,
+        steps: &[Step::FencedGrant {
+            role: controller_manager_rest_cluster_role,
+            binding: controller_manager_rest_cluster_role_binding,
+        }],
+    },
+    // The in-process CSR approver auto-approves kubelet client certificates
+    // through these revocable bindings to the stock `nodeclient` /
+    // `selfnodeclient` bootstrap roles, each created only while its target
+    // role is exactly stock.
+    Row {
+        marker: MIGRATION_V12_CSR_AUTOAPPROVE,
+        steps: &[
+            Step::VerifiedBinding {
+                binding: node_autoapprove_rotation_cluster_role_binding,
+            },
+            Step::VerifiedBinding {
+                binding: node_autoapprove_bootstrap_cluster_role_binding,
+            },
+        ],
+    },
+    // The storage version migrator (KEP-4192, GA and default-on upstream in
+    // v1.37) runs in the server under upstream's own `kube-system`
+    // `storage-version-migrator-controller` ServiceAccount identity. Use
+    // upstream additive reconciliation so stores imported from K3s/upstream
+    // (which already carry this stock role + SA binding) reconcile cleanly
+    // while honouring `autoupdate: "false"`.
+    Row {
+        marker: MIGRATION_V13_STORAGE_VERSION_MIGRATOR,
+        steps: &[Step::Reconcile {
+            role: storage_version_migrator_controller_cluster_role,
+            binding: storage_version_migrator_controller_cluster_role_binding,
+        }],
+    },
+    // Reconcile all 7 in-process `system:controller:*` roles and bindings to
+    // upstream's `kube-system` ServiceAccount subjects (`RemoveExtraSubjects=false`):
+    // - imported K3s/upstream stores already hold SA subjects and gain any
+    //   missing controller rules without losing extra rules/subjects;
+    // - existing RustKube stores (User-subject bindings) gain the SA subject
+    //   while keeping the legacy User subjects so rollback to a pre-V14
+    //   binary remains authorized.
+    Row {
+        marker: MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS,
+        steps: &[
+            Step::Reconcile {
+                role: node_controller_cluster_role,
+                binding: node_controller_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: sa_controller_cluster_role,
+                binding: sa_controller_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: resourceclaim_controller_cluster_role,
+                binding: resourceclaim_controller_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: garbage_collector_cluster_role,
+                binding: garbage_collector_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: namespace_controller_cluster_role,
+                binding: namespace_controller_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: device_taint_eviction_controller_cluster_role,
+                binding: device_taint_eviction_controller_cluster_role_binding,
+            },
+            Step::Reconcile {
+                role: storage_version_migrator_controller_cluster_role,
+                binding: storage_version_migrator_controller_cluster_role_binding,
+            },
+        ],
     },
 ];
 
@@ -360,6 +542,53 @@ const CONTROLLER_MANAGER_V4: &[FrozenRule] = &[
 const CONTROLLER_MANAGER_V5_EXTRA: &[FrozenRule] =
     &[(&["patch", "update"], "batch", &["jobs/status"])];
 
+/// Number of leading [`CONTROLLER_MANAGER_V4`] rules (the per-group
+/// garbage-collector / namespace-cleanup rules and the two RBAC rules) that
+/// v8 keeps verbatim; v8 replaces everything after them by
+/// [`CONTROLLER_MANAGER_V8_TAIL`].
+const CONTROLLER_MANAGER_V8_KEPT: usize = 12;
+
+/// The `create`, status-subresource and `*/scale` rules of the v8 default
+/// (marker `v8-workload-controllers`), in the order the role derivation
+/// emits them. FROZEN.
+const CONTROLLER_MANAGER_V8_TAIL: &[FrozenRule] = &[
+    (
+        &["create"],
+        "",
+        &["configmaps", "events", "persistentvolumeclaims", "pods"],
+    ),
+    (&["create"], "apps", &["controllerrevisions", "replicasets"]),
+    (&["create"], "discovery.k8s.io", &["endpointslices"]),
+    (&["create"], "events.k8s.io", &["events"]),
+    (
+        &["patch", "update"],
+        "",
+        &[
+            "namespaces/finalize",
+            "namespaces/status",
+            "nodes/status",
+            "pods/status",
+        ],
+    ),
+    (
+        &["patch", "update"],
+        "apps",
+        &[
+            "daemonsets/status",
+            "deployments/status",
+            "replicasets/status",
+            "statefulsets/status",
+        ],
+    ),
+    (&["patch", "update"], "batch", &["jobs/status"]),
+    (
+        &["patch", "update"],
+        "policy",
+        &["poddisruptionbudgets/status"],
+    ),
+    (&["get"], "*", &["*/scale"]),
+];
+
 fn thaw(rules: &[FrozenRule]) -> Vec<PolicyRule> {
     let strs = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     rules
@@ -393,6 +622,19 @@ pub fn controller_manager_rules_v4() -> Vec<PolicyRule> {
 pub fn controller_manager_rules_v5() -> Vec<PolicyRule> {
     let mut rules = thaw(CONTROLLER_MANAGER_V4);
     rules.extend(thaw(CONTROLLER_MANAGER_V5_EXTRA));
+    rules
+}
+
+/// Frozen v8 rules of the controller-manager role (marker
+/// `v8-workload-controllers`): the v4 garbage-collector / RBAC rules, then
+/// [`CONTROLLER_MANAGER_V8_TAIL`].
+#[must_use]
+pub fn controller_manager_rules_v8() -> Vec<PolicyRule> {
+    let kept = CONTROLLER_MANAGER_V4
+        .get(..CONTROLLER_MANAGER_V8_KEPT)
+        .unwrap_or(CONTROLLER_MANAGER_V4);
+    let mut rules = thaw(kept);
+    rules.extend(thaw(CONTROLLER_MANAGER_V8_TAIL));
     rules
 }
 
@@ -433,16 +675,23 @@ pub fn position(marker: Option<&[u8]>) -> Position {
     }
 }
 
+/// `true` while rows of [`MIGRATIONS`] remain to be applied to a store at
+/// `marker` (a marker no row has, i.e. written by a newer server, has none).
+#[must_use]
+pub fn pending(marker: Option<&[u8]>) -> bool {
+    matches!(position(marker), Position::Next(n) if n < MIGRATIONS.len())
+}
+
 /// Applies every row of [`MIGRATIONS`] after the store's marker (see the
 /// module documentation for the guarantees).
 ///
 /// # Errors
 /// [`ServerError`] on API or storage failure; the failed row's marker is
 /// not recorded.
-pub(crate) async fn run<C: RkClient>(
+pub(crate) async fn run<C: RkClient, S: KvStore>(
     client: &C,
     ctx: &RequestContext,
-    store: &RaftStore,
+    store: &S,
 ) -> Result<(), ServerError> {
     let marker = read_rbac_migration_marker(store).await?;
     let Position::Next(start) = position(marker.as_deref()) else {
@@ -450,16 +699,17 @@ pub(crate) async fn run<C: RkClient>(
     };
     for row in MIGRATIONS.iter().skip(start) {
         for step in row.steps {
-            apply(client, ctx, step).await?;
+            apply(client, ctx, store, step).await?;
         }
         write_rbac_migration_marker(store, row.marker).await?;
     }
     Ok(())
 }
 
-async fn apply<C: RkClient>(
+async fn apply<C: RkClient, S: KvStore>(
     client: &C,
     ctx: &RequestContext,
+    store: &S,
     step: &Step,
 ) -> Result<(), ServerError> {
     match *step {
@@ -493,6 +743,28 @@ async fn apply<C: RkClient>(
                 }
             })
             .await?;
+        }
+        Step::FencedGrant { role, binding } => {
+            Box::pin(ensure_fenced_role_grant(
+                client,
+                ctx,
+                store,
+                &role(),
+                &binding(),
+            ))
+            .await?;
+        }
+        Step::VerifiedBinding { binding } => {
+            Box::pin(ensure_verified_csr_autoapprove_binding(
+                client,
+                ctx,
+                store,
+                &binding(),
+            ))
+            .await?;
+        }
+        Step::Reconcile { role, binding } => {
+            Box::pin(reconcile_stock_grant(client, ctx, &role(), &binding())).await?;
         }
     }
     Ok(())
@@ -574,12 +846,60 @@ async fn edit_role<C: RkClient>(
 mod tests {
     use super::*;
 
+    /// The reserved-ID ledger (`migrations/ledger.toml`, `[rbac]`): the
+    /// table's markers are exactly a prefix of its non-withdrawn entries, in
+    /// order, and every marker carries its ledger id (`v<id>-<slug>`).
+    /// Pending reservations may follow; a row may never skip one.
+    #[test]
+    fn migrations_follow_the_reserved_ledger() {
+        const LEDGER: &str = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../migrations/ledger.toml"
+        ));
+        let mut in_rbac = false;
+        let mut reserved: Vec<(u32, String)> = Vec::new();
+        for line in LEDGER.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_rbac = line == "[rbac]";
+                continue;
+            }
+            if !in_rbac || line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (id, value) = line.split_once('=').expect("`<id> = \"<marker>\"`");
+            let id: u32 = id.trim().parse().expect("integer id");
+            let value = value.split(" #").next().unwrap().trim().trim_matches('"');
+            if let Some(&(last, _)) = reserved.last() {
+                assert_eq!(
+                    id,
+                    last + 1,
+                    "ledger ids must be consecutive without skips: {last} then {id}"
+                );
+            }
+            reserved.push((id, value.to_owned()));
+        }
+        let live: Vec<&(u32, String)> = reserved.iter().filter(|(_, m)| m != "withdrawn").collect();
+        assert!(
+            MIGRATIONS.len() <= live.len(),
+            "every MIGRATIONS row needs a reservation in migrations/ledger.toml"
+        );
+        for (row, (id, marker)) in MIGRATIONS.iter().zip(live) {
+            assert_eq!(
+                std::str::from_utf8(row.marker).unwrap(),
+                marker,
+                "MIGRATIONS must follow migrations/ledger.toml [rbac] in order"
+            );
+            assert!(marker.starts_with(&format!("v{id}-")), "{id} = {marker:?}");
+        }
+    }
+
     /// The table is append-only data: unique markers in the recorded
     /// historical order, and every `Replace` chain of a role links (each
     /// `from` is the previous `to`) and ENDS at the role's current default —
     /// so a role created today and a role migrated from any earlier default
     /// are the same role. Changing a default without a new row fails here.
     #[test]
+    #[allow(clippy::cognitive_complexity)]
     fn table_is_ordered_and_replace_chains_end_at_the_current_default() {
         let markers: Vec<&[u8]> = MIGRATIONS.iter().map(|r| r.marker).collect();
         assert_eq!(
@@ -590,9 +910,36 @@ mod tests {
                 b"v5-controller-manager",
                 b"v6-controller-identities",
                 b"v7-storage-protection",
+                b"v8-workload-controllers",
+                b"v9-volume-controllers",
+                b"v10-device-taint-eviction",
+                b"v11-controllers-rest",
+                b"v12-csr-autoapprove",
+                b"v13-storage-version-migrator",
+                b"v14-controller-service-accounts",
             ]
         );
-        assert_eq!(latest_marker(), b"v7-storage-protection");
+        assert_eq!(latest_marker(), b"v14-controller-service-accounts");
+        assert_eq!(
+            position(Some(b"v13-storage-version-migrator")),
+            Position::Next(MIGRATIONS.len() - 1)
+        );
+        assert_eq!(
+            position(Some(b"v12-csr-autoapprove")),
+            Position::Next(MIGRATIONS.len() - 2)
+        );
+        assert_eq!(
+            position(Some(b"v11-controllers-rest")),
+            Position::Next(MIGRATIONS.len() - 3)
+        );
+        assert_eq!(
+            position(Some(b"v10-device-taint-eviction")),
+            Position::Next(MIGRATIONS.len() - 4)
+        );
+        assert_eq!(
+            position(Some(b"v9-volume-controllers")),
+            Position::Next(MIGRATIONS.len() - 5)
+        );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
         assert_eq!(position(Some(b"v5-controller-manager")), Position::Next(3));
@@ -600,7 +947,26 @@ mod tests {
             position(Some(latest_marker())),
             Position::Next(MIGRATIONS.len())
         );
-        assert_eq!(position(Some(b"v8-from-the-future")), Position::Unknown);
+        assert_eq!(position(Some(b"v15-from-the-future")), Position::Unknown);
+        assert!(pending(None));
+        assert!(pending(Some(b"v13-storage-version-migrator")));
+        assert!(!pending(Some(latest_marker())));
+        assert!(!pending(Some(b"v15-from-the-future")));
+        // The markers of the unmerged `rk-controllers-rest` drafts were never
+        // shipped on this line: unknown, so nothing runs over them.
+        for draft in [
+            &b"v5-controller-manager-rest"[..],
+            b"v6-controllers-rest-rbac",
+            b"v7-controller-manager-gc",
+        ] {
+            assert_eq!(position(Some(draft)), Position::Unknown);
+        }
+        // The rejected rk-csi-local draft marker (a controller-manager role
+        // patch) was never shipped: unknown, so nothing runs over it.
+        assert_eq!(
+            position(Some(b"v5-controller-manager-storage")),
+            Position::Unknown
+        );
         assert_eq!(position(Some(b"")), Position::Unknown);
 
         let mut last: std::collections::BTreeMap<&str, Vec<PolicyRule>> =
@@ -620,9 +986,259 @@ mod tests {
             last.get(ROLE_CONTROLLER_MANAGER),
             controller_manager_cluster_role().rules.as_ref(),
             "the controller-manager default changed: append a `Step::Replace` row \
-             from the frozen v5 rules to a new frozen literal"
+             from the frozen v8 rules to a new frozen literal"
         );
         assert_eq!(last.len(), 1);
+    }
+
+    /// V9 is a pure `Grant` of the volume controllers' OWN role (the V7
+    /// pattern): it never touches the controller-manager role, never
+    /// overlaps the storage-protection role's resources it does not need,
+    /// and holds no wildcard, `escalate`/`bind`, secrets or events grant.
+    #[test]
+    #[allow(clippy::cognitive_complexity)]
+    fn v9_grants_only_the_volume_controllers_own_role() {
+        use crate::authz::{
+            ROLE_VOLUME_CONTROLLERS, storage_protection_cluster_role,
+            volume_controllers_cluster_role,
+        };
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V9_VOLUME_CONTROLLERS)
+            .unwrap();
+        assert_eq!(row.steps.len(), 1);
+        let Some(Step::Grant { role, binding }) = row.steps.first().copied() else {
+            panic!("V9 must be a single Grant step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_VOLUME_CONTROLLERS);
+        assert_ne!(role.metadata.name, ROLE_CONTROLLER_MANAGER);
+        assert_eq!(binding.role_ref.name, ROLE_VOLUME_CONTROLLERS);
+        assert_eq!(binding.subjects.len(), 1);
+        assert_eq!(
+            binding.subjects.first().map(|s| s.name.as_str()),
+            Some(crate::volume_controllers::VOLUME_CONTROLLERS_USER)
+        );
+        assert!(role.aggregation_rule.is_none());
+        let rules = volume_controllers_cluster_role().rules.unwrap();
+        let allows = |verb: &str, group: &str, res: &str| {
+            rules.iter().any(|r| {
+                r.verbs.iter().flatten().any(|v| v == verb)
+                    && r.api_groups.iter().any(|g| g == group)
+                    && r.resources.iter().any(|x| x == res)
+            })
+        };
+        for rule in &rules {
+            assert!(!rule.api_groups.iter().any(|g| g == "*"), "{rule:?}");
+            assert!(!rule.resources.iter().any(|r| r.contains('*')), "{rule:?}");
+            for v in rule.verbs.iter().flatten() {
+                assert!(
+                    !matches!(v.as_str(), "*" | "escalate" | "bind" | "impersonate"),
+                    "{rule:?}"
+                );
+            }
+            for r in &rule.resources {
+                assert!(
+                    !matches!(
+                        r.as_str(),
+                        "secrets" | "events" | "volumeattributesclasses" | "configmaps"
+                    ),
+                    "{rule:?}"
+                );
+            }
+        }
+        // PV binder.
+        for res in ["persistentvolumes", "persistentvolumeclaims"] {
+            for verb in ["get", "list", "watch", "update"] {
+                assert!(allows(verb, "", res), "{verb} {res}");
+            }
+            for verb in ["create", "delete", "patch", "deletecollection"] {
+                assert!(!allows(verb, "", res), "unexpected {verb} {res}");
+            }
+            assert!(allows("update", "", &format!("{res}/status")));
+        }
+        for verb in ["get", "list", "watch"] {
+            assert!(allows(verb, "storage.k8s.io", "storageclasses"));
+        }
+        // Attach-detach.
+        for verb in ["create", "delete", "get", "list", "watch"] {
+            assert!(
+                allows(verb, "storage.k8s.io", "volumeattachments"),
+                "{verb}"
+            );
+        }
+        for verb in ["update", "patch", "deletecollection"] {
+            assert!(
+                !allows(verb, "storage.k8s.io", "volumeattachments"),
+                "{verb}"
+            );
+        }
+        for res in ["csidrivers", "csinodes", "storageclasses"] {
+            for verb in ["create", "update", "patch", "delete"] {
+                assert!(!allows(verb, "storage.k8s.io", res), "{verb} {res}");
+            }
+        }
+        assert!(allows("patch", "", "nodes/status"));
+        assert!(!allows("update", "", "nodes"));
+        assert!(!allows("delete", "", "pods"));
+        // Nothing V7 grants for the protection finalizers is duplicated.
+        let v7 = storage_protection_cluster_role().rules.unwrap();
+        assert!(
+            v7.iter()
+                .all(|r| !r.resources.iter().any(|x| x == "volumeattachments"))
+        );
+        // The controller-manager default is untouched by V9.
+        assert_eq!(
+            controller_manager_cluster_role().rules,
+            Some(controller_manager_rules_v8())
+        );
+    }
+
+    /// V10 is a pure `Grant` of upstream's
+    /// `system:controller:device-taint-eviction-controller` role (KEP-5055):
+    /// pod eviction, read-only DRA objects, `devicetaintrules/status` and
+    /// events; nothing else, and no other role is touched.
+    #[test]
+    fn v10_grants_only_upstreams_device_taint_eviction_role() {
+        use crate::authz::{
+            KUBE_SYSTEM_SA_NAMESPACE, ROLE_DEVICE_TAINT_EVICTION_CONTROLLER,
+            SA_DEVICE_TAINT_EVICTION_CONTROLLER,
+        };
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V10_DEVICE_TAINT_EVICTION)
+            .unwrap();
+        assert_eq!(row.steps.len(), 1);
+        let Some(Step::Grant { role, binding }) = row.steps.first().copied() else {
+            panic!("V10 must be a single Grant step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_DEVICE_TAINT_EVICTION_CONTROLLER);
+        assert_eq!(binding.role_ref.name, ROLE_DEVICE_TAINT_EVICTION_CONTROLLER);
+        let subj = binding.subjects.first().expect("SA subject");
+        assert_eq!(subj.kind, "ServiceAccount");
+        assert_eq!(subj.namespace, KUBE_SYSTEM_SA_NAMESPACE);
+        assert_eq!(subj.name, SA_DEVICE_TAINT_EVICTION_CONTROLLER);
+        let rules = role.rules.unwrap();
+        let allows = |verb: &str, group: &str, res: &str| {
+            rules.iter().any(|r| {
+                r.verbs.iter().flatten().any(|v| v == verb)
+                    && r.api_groups.iter().any(|g| g == group)
+                    && r.resources.iter().any(|x| x == res)
+            })
+        };
+        assert!(allows("delete", "", "pods"));
+        assert!(allows("update", "", "pods/status"));
+        assert!(allows(
+            "update",
+            "resource.k8s.io",
+            "devicetaintrules/status"
+        ));
+        for res in [
+            "resourceclaims",
+            "resourceslices",
+            "deviceclasses",
+            "devicetaintrules",
+        ] {
+            for verb in ["get", "list", "watch"] {
+                assert!(allows(verb, "resource.k8s.io", res), "{verb} {res}");
+            }
+            for verb in ["create", "update", "patch", "delete"] {
+                assert!(
+                    !allows(verb, "resource.k8s.io", res),
+                    "unexpected {verb} {res}"
+                );
+            }
+        }
+        assert!(!allows("create", "", "pods"));
+        assert!(!allows("update", "", "pods"));
+        for rule in &rules {
+            for v in rule.verbs.iter().flatten() {
+                assert!(!matches!(v.as_str(), "*" | "escalate" | "bind"), "{rule:?}");
+            }
+        }
+        assert_eq!(
+            controller_manager_cluster_role().rules,
+            Some(controller_manager_rules_v8())
+        );
+    }
+
+    /// V13 reconciles upstream's
+    /// `system:controller:storage-version-migrator-controller` role
+    /// (KEP-4192) and binds its `kube-system` ServiceAccount subject via
+    /// `Step::Reconcile`: `list` / `patch` on every resource, the CRD reads
+    /// and status patch, `storageversionmigrations/status` updates, and the
+    /// controller's own reads of `storageversionmigrations`; nothing else,
+    /// and no other role is touched.
+    #[test]
+    fn v13_grants_only_upstreams_storage_version_migrator_role() {
+        use crate::authz::{
+            KUBE_SYSTEM_SA_NAMESPACE, ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+            SA_STORAGE_VERSION_MIGRATOR_CONTROLLER,
+        };
+        let row = MIGRATIONS
+            .iter()
+            .find(|r| r.marker == MIGRATION_V13_STORAGE_VERSION_MIGRATOR)
+            .unwrap();
+        assert_eq!(row.steps.len(), 1);
+        let Some(Step::Reconcile { role, binding }) = row.steps.first().copied() else {
+            panic!("V13 must be a single Reconcile step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER);
+        assert_eq!(
+            binding.role_ref.name,
+            ROLE_STORAGE_VERSION_MIGRATOR_CONTROLLER
+        );
+        let subj = binding.subjects.first().expect("SA subject");
+        assert_eq!(subj.kind, "ServiceAccount");
+        assert_eq!(subj.namespace, KUBE_SYSTEM_SA_NAMESPACE);
+        assert_eq!(subj.name, SA_STORAGE_VERSION_MIGRATOR_CONTROLLER);
+        let rules = role.rules.unwrap();
+        let allows = |verb: &str, group: &str, res: &str| {
+            rules.iter().any(|r| {
+                r.verbs.iter().flatten().any(|v| v == verb)
+                    && r.api_groups.iter().any(|g| g == group)
+                    && r.resources.iter().any(|x| x == res)
+            })
+        };
+        assert!(allows("list", "*", "*"));
+        assert!(allows("patch", "*", "*"));
+        assert!(allows(
+            "update",
+            "storagemigration.k8s.io",
+            "storageversionmigrations/status"
+        ));
+        for verb in ["get", "list", "watch"] {
+            assert!(allows(
+                verb,
+                "storagemigration.k8s.io",
+                "storageversionmigrations"
+            ));
+        }
+        assert!(allows(
+            "get",
+            "apiextensions.k8s.io",
+            "customresourcedefinitions"
+        ));
+        for verb in ["create", "delete", "deletecollection", "update"] {
+            assert!(!allows(verb, "*", "*"), "unexpected {verb} */*");
+        }
+        for rule in &rules {
+            for v in rule.verbs.iter().flatten() {
+                assert!(
+                    !matches!(v.as_str(), "*" | "escalate" | "bind" | "impersonate"),
+                    "{rule:?}"
+                );
+            }
+            let mut sorted = rule.verbs.clone().unwrap_or_default();
+            sorted.sort();
+            assert_eq!(rule.verbs.as_deref(), Some(sorted.as_slice()), "{rule:?}");
+        }
+        assert_eq!(
+            controller_manager_cluster_role().rules,
+            Some(controller_manager_rules_v8())
+        );
     }
 
     /// The frozen literals are what the old servers derived: v4 is v5
@@ -644,6 +1260,62 @@ mod tests {
         // No frozen default ever held a wildcard.
         for rule in v4.iter().chain(&v5) {
             assert!(!rule.api_groups.iter().any(|g| g == "*"));
+            assert!(!rule.resources.iter().any(|r| r == "*"));
+        }
+    }
+
+    /// v8 keeps every v4 garbage-collector / RBAC rule, only ADDS grants to
+    /// the v5 `create` / status rules (nothing v5 allowed is dropped), and
+    /// its only wildcard is the read-only `get` on `*/scale`.
+    #[test]
+    fn frozen_v8_extends_v5_with_the_workload_controller_grants() {
+        let (v4, v5, v8) = (
+            controller_manager_rules_v4(),
+            controller_manager_rules_v5(),
+            controller_manager_rules_v8(),
+        );
+        assert_eq!(v8.len(), 21);
+        assert_eq!(v8.get(..12), v4.get(..12));
+        assert_eq!(v8, controller_manager_cluster_role().rules.unwrap());
+        let grants = |rules: &[PolicyRule]| {
+            let mut out = std::collections::BTreeSet::new();
+            for r in rules {
+                for v in r.verbs.iter().flatten() {
+                    for g in &r.api_groups {
+                        for res in &r.resources {
+                            out.insert((v.clone(), g.clone(), res.clone()));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let (g5, g8) = (grants(&v5), grants(&v8));
+        assert!(g5.is_subset(&g8), "v8 dropped {:?}", g5.difference(&g8));
+        let added: Vec<(String, String, String)> = g8.difference(&g5).cloned().collect();
+        let t = |v: &str, g: &str, r: &str| (v.to_owned(), g.to_owned(), r.to_owned());
+        let mut want = vec![
+            t("create", "", "persistentvolumeclaims"),
+            t("create", "apps", "controllerrevisions"),
+            t("get", "*", "*/scale"),
+        ];
+        for (g, r) in [
+            ("", "nodes/status"),
+            ("", "pods/status"),
+            ("apps", "daemonsets/status"),
+            ("apps", "statefulsets/status"),
+            ("policy", "poddisruptionbudgets/status"),
+        ] {
+            want.push(t("patch", g, r));
+            want.push(t("update", g, r));
+        }
+        want.sort();
+        assert_eq!(added, want);
+        for rule in &v8 {
+            if rule.api_groups.iter().any(|g| g == "*") {
+                assert_eq!(rule.resources, ["*/scale"]);
+                assert_eq!(rule.verbs.as_deref(), Some(&["get".to_owned()][..]));
+            }
             assert!(!rule.resources.iter().any(|r| r == "*"));
         }
     }

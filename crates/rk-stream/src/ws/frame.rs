@@ -375,12 +375,13 @@ fn decode_close(mut payload: Bytes) -> Result<Message> {
 pub(crate) fn apply_mask(buf: &mut [u8], key: [u8; 4], offset: usize) {
     let mut k = key;
     k.rotate_left(offset & 3);
-    let wide = u64::from_ne_bytes([k[0], k[1], k[2], k[3], k[0], k[1], k[2], k[3]]);
+    // Little-endian on both load and store, so the word XOR is endianness-independent.
+    let wide = u64::from_le_bytes([k[0], k[1], k[2], k[3], k[0], k[1], k[2], k[3]]);
     let mut chunks = buf.chunks_exact_mut(8);
     for chunk in &mut chunks {
         let mut word = [0u8; 8];
         word.copy_from_slice(chunk);
-        chunk.copy_from_slice(&(u64::from_ne_bytes(word) ^ wide).to_ne_bytes());
+        chunk.copy_from_slice(&(u64::from_le_bytes(word) ^ wide).to_le_bytes());
     }
     for (&mask_byte, byte) in k.iter().cycle().zip(chunks.into_remainder()) {
         *byte ^= mask_byte;

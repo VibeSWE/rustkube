@@ -26,6 +26,13 @@
 //! * nothing outside the upstream surface is served.
 //!
 //! There is no ledger of exceptions.
+//!
+//! `missing` is never merged by hand: with `RK_SERVED_SURFACE_OUT=<file>` the
+//! test writes the served snapshot it fetched (before comparing), and
+//! `cargo xtask regen-surface --served <file>` (or `--boot`, which runs this
+//! test) drops every served key from `missing` — prune-only, so the ratchet
+//! still fails on a resource that stopped being served. See
+//! `crates/xtask/src/served_surface.rs`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -422,6 +429,9 @@ async fn served_surface_matches_upstream_for_done_nodes() {
     };
 
     let served = fetch_served(admin).await;
+    if let Some(out) = std::env::var_os("RK_SERVED_SURFACE_OUT") {
+        std::fs::write(&out, format!("{served:#}\n")).unwrap();
+    }
     let failures = compare(&fixture, &served, &statuses);
     assert!(
         failures.is_empty(),
@@ -1297,17 +1307,19 @@ async fn finding_4_namespace_reuse_incomplete_listing_gc_and_legacy_core() {
         "{owner_fg}"
     );
     // Release the CR dependent's custom finalizer -> both dependent and owner disappear.
-    let (code, mut dep_fg) = admin
-        .get("/apis/f4.example.com/v1/namespaces/default/widgets/f4-dep-fg")
-        .await;
-    assert_eq!(code, 200);
-    dep_fg["metadata"]["finalizers"] = json!([]);
-    let (code, resp) = admin
-        .put(
-            "/apis/f4.example.com/v1/namespaces/default/widgets/f4-dep-fg",
-            &dep_fg,
-        )
-        .await;
+    // The garbage collector is updating this dependent concurrently.
+    let dep_fg_path = "/apis/f4.example.com/v1/namespaces/default/widgets/f4-dep-fg";
+    let (code, resp) = retry_on_conflict(
+        "release f4-dep-fg finalizer",
+        async || {
+            let (code, dep_fg) = admin.get(dep_fg_path).await;
+            assert_eq!(code, 200, "{dep_fg}");
+            dep_fg
+        },
+        |dep_fg| dep_fg["metadata"]["finalizers"] = json!([]),
+        async |dep_fg| admin.put(dep_fg_path, dep_fg).await,
+    )
+    .await;
     assert_eq!(code, 200, "{resp}");
     poll_until(
         "foreground owner and CR dependent both deleted",

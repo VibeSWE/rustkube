@@ -1389,7 +1389,8 @@ proptest! {
                 ),
                 ChannelMsg::Close(ch) => (
                     s.outbound(*ch) && s.enabled(*ch),
-                    protocol.supports_close().then(|| (CLOSE_CHANNEL, Bytes::from(vec![*ch as u8]))),
+                    (protocol.supports_close() && s.role == Role::Client)
+                        .then(|| (CLOSE_CHANNEL, Bytes::from(vec![*ch as u8]))),
                 ),
             };
             prop_assert_eq!(res.is_ok(), ok, "encode {:?}", msg);

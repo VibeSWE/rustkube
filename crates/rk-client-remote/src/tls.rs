@@ -207,55 +207,58 @@ pub(crate) fn load_client_cert_sync(
         ClientCertSource::Files {
             cert_path,
             key_path,
-            private: true,
+            private,
             ..
         } => {
-            if cert_path == key_path {
-                let raw = read_private_file_bounded(
-                    cert_path,
-                    MAX_CERT_MATERIAL_BYTES,
-                    "client certificate",
-                )?;
-                return parse_client_cert_pair(raw.to_vec(), raw);
-            }
-            let cert_raw = read_private_file_bounded(
-                cert_path,
-                MAX_CERT_MATERIAL_BYTES,
-                "client certificate",
-            )?
-            .to_vec();
-            let key_raw =
-                read_private_file_bounded(key_path, MAX_CERT_MATERIAL_BYTES, "client private key")?;
-            parse_client_cert_pair(cert_raw, key_raw)
-        }
-        ClientCertSource::Files {
-            cert_path,
-            key_path,
-            private: false,
-            ..
-        } => {
-            if cert_path == key_path {
-                // One combined cert + key PEM: read it ONCE so a concurrent
-                // atomic rotation can never pair a new cert with an old key.
-                let raw = read_file_bounded_zeroizing(
-                    cert_path,
-                    MAX_CERT_MATERIAL_BYTES,
-                    "client certificate",
-                    false,
-                )?;
-                return parse_client_cert_pair(raw.to_vec(), raw);
-            }
-            let cert_raw =
-                read_file_bounded(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")?;
-            let key_raw = read_file_bounded_zeroizing(
-                key_path,
-                MAX_CERT_MATERIAL_BYTES,
-                "client private key",
-                false,
-            )?;
+            let (cert_raw, key_raw) = read_client_cert_files_sync(cert_path, key_path, *private)?;
             parse_client_cert_pair(cert_raw, key_raw)
         }
     }
+}
+
+/// Synchronously reads client cert and key files (the initial load of a
+/// [`ClientCertSource::Files`]); same combined-file and `private` rules as
+/// [`read_client_cert_files_async`].
+pub(crate) fn read_client_cert_files_sync(
+    cert_path: &Path,
+    key_path: &Path,
+    private: bool,
+) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), ClientError> {
+    if private {
+        if cert_path == key_path {
+            let raw = read_private_file_bounded(
+                cert_path,
+                MAX_CERT_MATERIAL_BYTES,
+                "client certificate",
+            )?;
+            return Ok((raw.to_vec(), raw));
+        }
+        let cert_raw =
+            read_private_file_bounded(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")?
+                .to_vec();
+        let key_raw =
+            read_private_file_bounded(key_path, MAX_CERT_MATERIAL_BYTES, "client private key")?;
+        return Ok((cert_raw, key_raw));
+    }
+    if cert_path == key_path {
+        // One combined cert + key PEM: read it ONCE so a concurrent atomic
+        // rotation can never pair a new cert with an old key.
+        let raw = read_file_bounded_zeroizing(
+            cert_path,
+            MAX_CERT_MATERIAL_BYTES,
+            "client certificate",
+            false,
+        )?;
+        return Ok((raw.to_vec(), raw));
+    }
+    let cert_raw = read_file_bounded(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")?;
+    let key_raw = read_file_bounded_zeroizing(
+        key_path,
+        MAX_CERT_MATERIAL_BYTES,
+        "client private key",
+        false,
+    )?;
+    Ok((cert_raw, key_raw))
 }
 
 /// Asynchronously reads client cert and key files from disk for live rotation checks.

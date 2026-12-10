@@ -48,9 +48,18 @@
 //! * **[`csr`] (agent join):** `certificates.k8s.io/v1` kubelet CSR
 //!   auto-approver (`nodeclient` / `selfnodeclient` policy) and cluster-CA
 //!   signer for `kube-apiserver-client-kubelet` / `kubelet-serving`.
+//! * **[`storageversionmigrator::StorageVersionMigrator`] (opt-in):**
+//!   `storagemigration.k8s.io/v1` `StorageVersionMigration`s: the resource's
+//!   current list `resourceVersion` is stamped, then `Succeeded` (or
+//!   `Failed` for a resource that is not served).
 //! * **[`manager::ControllerManager`]:** unified runner with shared
 //!   informers, optional fenced leader election, per-controller graceful
 //!   shutdown, and `--dry-run`.
+//! * **[`shadow`] (`--shadow-read-only`):** the Deployment, ReplicaSet and
+//!   EndpointSlice controllers against a live cluster through a fail-closed
+//!   read-only client gate, diffing their intended writes against what the
+//!   cluster's own controller manager wrote (per-controller semantic report,
+//!   read-only RBAC manifest + self access / rules review preflight).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -66,35 +75,58 @@
 
 pub mod csr;
 pub mod deployment;
+pub mod devicetainteviction;
 pub mod discovery;
+pub mod endpoints;
 pub mod endpointslice;
+pub mod endpointslice_mirroring;
 pub mod gc;
 mod gc_monitor;
 pub mod manager;
 pub mod namespace;
+pub mod podautoscaler;
+pub mod podgc;
 pub mod registry;
 pub mod replicaset;
 pub mod resource;
+pub mod resourceclaim;
+pub mod resourcequota;
 pub mod rootca;
 pub mod serviceaccount;
+pub mod shadow;
 pub mod sink;
 pub mod storage;
+pub mod storageversionmigrator;
+pub mod template_hash;
 pub mod util;
 pub mod workloads;
 
 pub use deployment::DeploymentController;
+pub use devicetainteviction::{
+    DeviceTaintEvictionController, DeviceTaintEvictionInformers, DeviceTaintEvictionKey,
+};
+pub use endpoints::{EndpointsController, EndpointsInformers};
 pub use endpointslice::EndpointSliceController;
-pub use gc::{DependencyGraph, GarbageCollector, GcKey, GcState, GcStats};
+pub use endpointslice_mirroring::{
+    EndpointSliceMirroringController, EndpointSliceMirroringInformers,
+};
+pub use gc::{
+    DEFAULT_IGNORED_RESOURCES, DependencyGraph, GarbageCollector, GcKey, GcState, GcStats,
+    default_ignored_resources, is_ignored_resource,
+};
 pub use manager::{
     ControllerManager, ControllerManagerConfig, ControllerName, ManagerHandle, ShutdownReport,
     default_holder_identity,
 };
 pub use namespace::NamespaceController;
+pub use podgc::{PodGcConfig, PodGcController};
 pub use registry::{
     DiscoveryFuture, DiscoverySource, RegisterHookGuard, ResourceInfo, ResourceRegistry,
+    ScaleLookup,
 };
 pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};
+pub use resourceclaim::{ResourceClaimController, ResourceClaimInformers, ResourceClaimKey};
 pub use rootca::RootCaPublisher;
 pub use serviceaccount::ServiceAccountController;
 pub use sink::{DeleteCollectionSink, FencedCollectionWriteClient, ManagerWriteSink, NoFencing};
@@ -102,4 +134,5 @@ pub use storage::{
     AttachDetachController, PersistentVolumeController, PvProtectionController,
     PvcProtectionController,
 };
-pub use util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder};
+pub use storageversionmigrator::StorageVersionMigrator;
+pub use util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder, RecordedEvent};

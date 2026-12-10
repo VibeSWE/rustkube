@@ -19,20 +19,32 @@ path = "src/lib.rs"
 name = "rustkube-server-single"
 path = "src/main.rs"
 
+# Opt-in only (`cargo xtask dep-lint` rule 6): `cri` links the Tier-3
+# `rustkube-cri-client` backend (and with it `tonic` / `prost`) for
+# `--cri-endpoint <socket>` (`RuntimeMode::Cri`). Never a default feature:
+# the default `rustkube-server-single` build does not contain it.
+[features]
+default = []
+cri = ["dep:rustkube-cri-client"]
+
 [dependencies]
 bytes.workspace = true
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper = { version = "1", features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
 rk-admission.workspace = true
+rk-apf.workspace = true
+rk-api-apps.workspace = true
 rk-api-certificates.workspace = true
 rk-api-coordination.workspace = true
 rk-api-core.workspace = true
 rk-api-discovery.workspace = true
 rk-api-meta.workspace = true
+rk-api-networking.workspace = true
 rk-api-rbac.workspace = true
+rk-api-resource.workspace = true
 rk-api-scheduling.workspace = true
 rk-api-storage.workspace = true
 rk-apiserver.workspace = true
@@ -41,22 +53,33 @@ rk-authz.workspace = true
 rk-client-api.workspace = true
 rk-cni.workspace = true
 rk-controller-manager.workspace = true
+rk-controller-runtime.workspace = true
+rk-crypto-kms.workspace = true
 rk-csi-local.workspace = true
 rk-csi-node.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
+# Built-in metrics.k8s.io/v1beta1 (`node_metrics`): the kubelet's cgroup v2
+# reader + `/metrics/resource` encoder, the metrics engine, and rustkube-rt's
+# `pod-<uid>/ctr-<id>` cgroup layout (already linked via rustkube-kubelet-rt).
 rk-kubelet-streaming.workspace = true
 rk-metrics.workspace = true
+rk-metrics-api.workspace = true
+rk-mvcc-cacher.workspace = true
 rk-proxy.workspace = true
 rk-raft-store.workspace = true
+# F-043: restored data dirs open only through the fail-closed restored-store opener.
+rk-raft-store-snapshot.workspace = true
 rk-scheduler.workspace = true
 rk-store-api.workspace = true
 rk-volume-manager.workspace = true
 rk-wal.workspace = true
 rk-wire.workspace = true
 ring = "0.17"
+rustkube-cri-client = { workspace = true, optional = true }
 rustkube-kubelet-rt.workspace = true
 rustkube-oci.workspace = true
+rustkube-rt.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
@@ -66,17 +89,29 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["event", "fs"] }
+rustix = { workspace = true, features = ["event", "fs", "process", "pty", "termios"] }
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "http1", "http2"] }
-rk-api-networking.workspace = true
+# The `--features cri` gate test serves a mock CRI v1 runtime (`tonic` server)
+# on a real Unix socket; dev-only, never in a shipped closure.
+prost = "0.13"
+rk-api-admissionregistration.workspace = true
+rk-api-autoscaling.workspace = true
+rk-api-batch.workspace = true
+rk-client-api = { workspace = true, features = ["testutil"] }
+rk-mvcc-cacher.workspace = true
 rk-client-remote.workspace = true
-# The runtime's real CRI log writer: the follower is tested against the files
-# and rotations it produces, not against hand-written names.
+rk-volume-binding.workspace = true
+# The runtime's real CRI log writer and wire protocol (tested by log-follower
+# and node-stream tests against real files/rotations and wire frames).
 rustkube-rt.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "process"] }
 tempfile = "3.27"
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "sync", "time", "io-util", "test-util"] }
+tokio-stream = { version = "0.1", default-features = false, features = ["net"] }
+tonic = { version = "0.12", default-features = false, features = ["channel", "prost", "server"] }
+tower-service = "0.3"
 
 [lints]
 workspace = true

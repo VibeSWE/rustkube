@@ -5,7 +5,10 @@
 //! unbounded nested comprehensions (`all`/`exists`/`filter`/`map`) are rejected at
 //! CRD compile time before ever serving traffic.
 
-use crate::ast::{BinaryOp, CompKind, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY};
+use crate::ast::{
+    BinaryOp, CompKind, CompKind2, Expr, ExprArena, ExprId, SELECT_OPTIONAL, SELECT_TEST_ONLY,
+    TwoVarComp,
+};
 use crate::error::{CelError, err_cost_budget, err_depth_limit};
 use crate::regex_nfa::{MAX_CAPTURE_GROUPS, MAX_REGEX_BYTES, MAX_REGEX_STATES, NfaRegex};
 use crate::schema::{CelListType, CelType, ListSchema, ObjectSchema, UNBOUNDED};
@@ -159,6 +162,7 @@ pub(crate) fn min_serialized_bytes(ty: &CelType, depth: usize) -> u64 {
         CelType::Bool | CelType::Null | CelType::Duration => 4,
         CelType::Timestamp => 12,
         CelType::Quantity => 3,
+        CelType::Semver => 7,
         CelType::String { .. } | CelType::Bytes { .. } | CelType::List(_) | CelType::Map(_) => 2,
         CelType::Optional(inner) => min_serialized_bytes(inner, depth + 1),
         CelType::Object(obj) => {
@@ -261,7 +265,7 @@ fn worst_case_size(ty: &CelType) -> u64 {
         CelType::Object(obj) => object_worst_case_visible_entries(obj),
         CelType::Optional(inner) => worst_case_size(inner),
         CelType::Quantity => MAX_K8S_OBJECT_BYTES.saturating_add(QUANTITY_PARSE_STRING_HEADROOM),
-        CelType::IntOrString | CelType::Dyn => MAX_K8S_OBJECT_BYTES,
+        CelType::IntOrString | CelType::Dyn | CelType::Semver => MAX_K8S_OBJECT_BYTES,
         _ => 1,
     }
 }
@@ -279,7 +283,7 @@ fn type_relies_on_object_size_cap(ty: &CelType, depth: usize) -> bool {
         CelType::Bytes { max_length } => {
             *max_length == UNBOUNDED || *max_length > MAX_K8S_OBJECT_BYTES
         }
-        CelType::IntOrString | CelType::Dyn | CelType::Quantity => true,
+        CelType::IntOrString | CelType::Dyn | CelType::Quantity | CelType::Semver => true,
         CelType::Optional(inner) => type_relies_on_object_size_cap(inner, depth + 1),
         CelType::List(ls) => {
             ls.max_items == UNBOUNDED || type_relies_on_object_size_cap(&ls.elem, depth + 1)
@@ -792,6 +796,7 @@ fn is_hashable_scalar_type(ty: &CelType) -> bool {
     !matches!(
         ty,
         CelType::Quantity
+            | CelType::Semver
             | CelType::List(_)
             | CelType::Map(_)
             | CelType::Object(_)
@@ -1337,6 +1342,7 @@ fn is_scalar_eq_type(ty: &CelType) -> bool {
             | CelType::Duration
             | CelType::Timestamp
             | CelType::Quantity
+            | CelType::Semver
             | CelType::Url
             | CelType::Ip
             | CelType::Cidr
@@ -2274,7 +2280,12 @@ impl<'a> StaticCostEstimator<'a> {
                     }
                 } else {
                     match func_name {
-                        "value" | "reverse" | "slice" | "distinct" => {
+                        "value"
+                        | "reverse"
+                        | "slice"
+                        | "distinct"
+                        | "sort"
+                        | "@sortByAssociatedKeys" => {
                             return self.map_key_lookup_overhead(
                                 target,
                                 self.type_of(target),
@@ -2762,7 +2773,9 @@ impl<'a> StaticCostEstimator<'a> {
                 }
                 true
             }
-            "reverse" | "slice" | "distinct" if unwrap_opt == 0 => {
+            "reverse" | "slice" | "distinct" | "sort" | "@sortByAssociatedKeys"
+                if unwrap_opt == 0 =>
+            {
                 self.collect_list_elem_reachable_types(target, 0, depth + 1, out);
                 true
             }
@@ -2864,7 +2877,7 @@ impl<'a> StaticCostEstimator<'a> {
                 }
                 true
             }
-            "reverse" | "slice" | "distinct"
+            "reverse" | "slice" | "distinct" | "sort" | "@sortByAssociatedKeys"
                 if unwrap_opt == 0 && matches!(self.type_of(id), CelType::Dyn) =>
             {
                 self.collect_reachable_types(target, 0, wrap_opt, depth + 1, out);
@@ -3117,6 +3130,13 @@ impl<'a> StaticCostEstimator<'a> {
                 filter,
                 body,
             } => self.eval_comprehension(iter_range, iter_var, kind, filter, body, next_depth),
+            Expr::Comprehension2(idx) => {
+                let Some(comp) = self.arena.two_var_comp(idx) else {
+                    return Ok((CostEstimate::constant(1), NodeSize::leaf(1)));
+                };
+                self.eval_comprehension2(comp, next_depth)
+            }
+            Expr::Bind { var, init, body } => self.eval_bind(var, init, body, next_depth),
         }?;
         if self.zero_pass_var.is_none() {
             if let Some(slot) = self.node_costs.get_mut(id.as_usize()) {
@@ -3811,8 +3831,18 @@ impl<'a> StaticCostEstimator<'a> {
             | "charAt" | "contains" | "indexOf" | "lastIndexOf" | "split" | "format" => {
                 self.estimate_string_method_op(target, func, arg_ids, recv_ns, arg0_ns)
             }
-            "join" | "distinct" | "reverse" | "slice" | "min" | "max" | "flatten" | "isSorted"
-            | "sum" | "range" => {
+            "join"
+            | "distinct"
+            | "reverse"
+            | "slice"
+            | "min"
+            | "max"
+            | "flatten"
+            | "isSorted"
+            | "sum"
+            | "range"
+            | "sort"
+            | "@sortByAssociatedKeys" => {
                 self.estimate_list_method_op(target, func, arg_ids, recv_ns, arg0_ns, res_ty)
             }
             "value" if target.is_present() && arg_ids.is_empty() => {
@@ -3844,7 +3874,7 @@ impl<'a> StaticCostEstimator<'a> {
                     .map_or(&CelType::Dyn, |&id| self.type_of(id));
                 let out_len = match arg0_ty {
                     CelType::String { .. } | CelType::Bytes { .. } | CelType::Url => arg0_ns.size,
-                    CelType::Quantity => arg0_ns.size.max(64),
+                    CelType::Quantity | CelType::Semver => arg0_ns.size.max(64),
                     CelType::Bool => 5,
                     CelType::Int | CelType::Uint => 20,
                     CelType::Timestamp => 35,
@@ -4261,6 +4291,13 @@ impl<'a> StaticCostEstimator<'a> {
                 (cost, recv_ns)
             }
             "reverse" | "slice" => (1u64.saturating_add(recv_ns.size.max(1)), recv_ns),
+            "sort" | "@sortByAssociatedKeys" => {
+                let pairs = recv_ns.size.saturating_mul(recv_ns.size.saturating_sub(1)) / 2;
+                let cost = 1u64
+                    .saturating_add(recv_ns.size.max(1))
+                    .saturating_add(pairs);
+                (cost, recv_ns)
+            }
             "min" | "max" => (
                 1u64.saturating_add(recv_ns.size.max(1)),
                 recv_ns.index_elem(res_ty),
@@ -4572,6 +4609,154 @@ impl<'a> StaticCostEstimator<'a> {
         Ok((total, out_size))
     }
 
+    fn eval_bind(
+        &mut self,
+        var: u32,
+        init: ExprId,
+        body: ExprId,
+        depth: usize,
+    ) -> Result<(CostEstimate, NodeSize), CelError> {
+        let (ic, init_ns) = self.eval_node(init, depth)?;
+        self.scopes.push(ScopeVar {
+            name_idx: var,
+            size: init_ns,
+        });
+        let body_res = self.eval_node(body, depth);
+        self.scopes.pop();
+        let (bc, body_ns) = body_res?;
+        Ok((
+            CostEstimate {
+                min: bc.min,
+                max: ic.max.saturating_add(bc.max),
+            },
+            body_ns,
+        ))
+    }
+
+    fn eval_comprehension2(
+        &mut self,
+        comp: TwoVarComp,
+        depth: usize,
+    ) -> Result<(CostEstimate, NodeSize), CelError> {
+        let (rc, range_ns) = self.eval_node(comp.iter_range, depth)?;
+        let range_ty = self.type_of(comp.iter_range);
+        let (var1_ns, var2_ns) = match range_ty {
+            CelType::List(ls) => (NodeSize::leaf(1), range_ns.index_elem(&ls.elem)),
+            CelType::Map(ms) => (
+                NodeSize::leaf(
+                    range_ns
+                        .key_max_size()
+                        .unwrap_or_else(|| worst_case_size(&ms.key)),
+                ),
+                range_ns.index_elem(&ms.value),
+            ),
+            CelType::Object(_) => (
+                NodeSize::leaf(
+                    range_ns
+                        .key_max_size()
+                        .unwrap_or_else(|| worst_case_size(&CelType::string())),
+                ),
+                range_ns.index_elem(&CelType::Dyn),
+            ),
+            _ => (
+                NodeSize::leaf(range_ns.key_max_size().unwrap_or(MAX_K8S_OBJECT_BYTES)),
+                range_ns.index_elem(&CelType::Dyn),
+            ),
+        };
+        self.scopes.push(ScopeVar {
+            name_idx: comp.iter_var1,
+            size: var1_ns,
+        });
+        self.scopes.push(ScopeVar {
+            name_idx: comp.iter_var2,
+            size: var2_ns,
+        });
+        let inner_res = (|| {
+            let (fc, _) = if comp.filter.is_present() {
+                self.eval_node(comp.filter, depth)?
+            } else {
+                (CostEstimate::constant(0), NodeSize::leaf(1))
+            };
+            let (bc, body_ns) = self.eval_node(comp.body, depth)?;
+            Ok((fc, bc, body_ns))
+        })();
+        self.scopes.pop();
+        self.scopes.pop();
+        let (fc, bc, body_ns) = inner_res?;
+
+        let per_iter_max = 1u64.saturating_add(fc.max).saturating_add(bc.max).max(1);
+        let loop_max = range_ns.size.saturating_mul(per_iter_max);
+        let alloc_overhead = match comp.kind {
+            CompKind2::All | CompKind2::Exists | CompKind2::ExistsOne => 1u64,
+            CompKind2::TransformList | CompKind2::TransformListFilter => 10u64,
+            CompKind2::TransformMap
+            | CompKind2::TransformMapFilter
+            | CompKind2::TransformMapEntry
+            | CompKind2::TransformMapEntryFilter => 30u64,
+        };
+        // `transformMapEntry` merges every entry of each per-item body map into the output, and
+        // the evaluator (`insert_map_entry_value`) charges one unit per merged entry, so the
+        // static insertion bound is `outer_size * body_map_size`, not one per outer item.
+        let body_map_size = body_ns.size.max(1);
+        let entry_insertions = range_ns.size.saturating_mul(body_map_size);
+        let dup_check_max = match comp.kind {
+            CompKind2::TransformMap | CompKind2::TransformMapFilter => range_ns.size,
+            CompKind2::TransformMapEntry | CompKind2::TransformMapEntryFilter => entry_insertions,
+            _ => 0,
+        };
+        let total = CostEstimate {
+            min: rc.min.saturating_add(alloc_overhead),
+            max: rc
+                .max
+                .saturating_add(alloc_overhead)
+                .saturating_add(loop_max)
+                .saturating_add(dup_check_max),
+        };
+        let out_size = match comp.kind {
+            CompKind2::All | CompKind2::Exists | CompKind2::ExistsOne => NodeSize::leaf(1),
+            CompKind2::TransformList | CompKind2::TransformListFilter => {
+                if range_ns.is_empty() || range_ns.size == 0 {
+                    NodeSize::empty_list()
+                } else {
+                    let body_ty = self.type_of(comp.body);
+                    NodeSize::list(
+                        range_ns.size,
+                        Some(body_ns.size),
+                        body_ns.nested_bound(body_ty),
+                    )
+                }
+            }
+            CompKind2::TransformMap | CompKind2::TransformMapFilter => {
+                if range_ns.is_empty() || range_ns.size == 0 {
+                    NodeSize::leaf(0)
+                } else {
+                    NodeSize::container(
+                        range_ns.size,
+                        Some(body_ns.size),
+                        Some(MAX_K8S_OBJECT_BYTES),
+                        Some(var1_ns.size),
+                        Some(var1_ns.size),
+                    )
+                }
+            }
+            CompKind2::TransformMapEntry | CompKind2::TransformMapEntryFilter => {
+                if range_ns.is_empty() || range_ns.size == 0 {
+                    NodeSize::leaf(0)
+                } else {
+                    // Output entries/keys/values come from the body maps, not the range.
+                    NodeSize::container(
+                        entry_insertions,
+                        body_ns.elem_max_size(),
+                        Some(MAX_K8S_OBJECT_BYTES),
+                        body_ns.key_max_size(),
+                        body_ns.key_max_size(),
+                    )
+                }
+            }
+        };
+        Ok((total, out_size))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn conserved_zero_iter_cost(
         &mut self,
@@ -4719,6 +4904,28 @@ impl<'a> StaticCostEstimator<'a> {
                 }
                 self.expr_uses_var(filter, var_idx, depth + 1)
                     || self.expr_uses_var(body, var_idx, depth + 1)
+            }
+            Expr::Comprehension2(idx) => {
+                let Some(c) = self.arena.two_var_comp(idx) else {
+                    return false;
+                };
+                if self.expr_uses_var(c.iter_range, var_idx, depth + 1) {
+                    return true;
+                }
+                if c.iter_var1 == var_idx || c.iter_var2 == var_idx {
+                    return false;
+                }
+                self.expr_uses_var(c.filter, var_idx, depth + 1)
+                    || self.expr_uses_var(c.body, var_idx, depth + 1)
+            }
+            Expr::Bind { var, init, body } => {
+                if self.expr_uses_var(init, var_idx, depth + 1) {
+                    return true;
+                }
+                if var == var_idx {
+                    return false;
+                }
+                self.expr_uses_var(body, var_idx, depth + 1)
             }
             Expr::Null
             | Expr::Bool(_)

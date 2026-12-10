@@ -52,12 +52,13 @@ pub use payload::{
     clean_item_path, top_level, validate_item_path, validate_mode, validate_payload,
 };
 pub use sources::{
-    ConfigMapData, ConfigMapProjection, DEFAULT_MODE, DEFAULT_TOKEN_EXPIRATION_SECONDS,
-    DownwardApiField, DownwardApiItem, KeyToPath, MAX_TOKEN_EXPIRATION_SECONDS,
-    MIN_TOKEN_EXPIRATION_SECONDS, PodMetadata, ProjectedPayload, ProjectionSource, SecretData,
-    SecretProjection, ServiceAccountTokenProjection, TOKEN_OWNER_MODE, configmap_payload,
-    downward_api_payload, format_map, go_quote, projected_payload, secret_payload, token_file_mode,
-    token_payload,
+    ClusterTrustBundleProjection, ConfigMapData, ConfigMapProjection, DEFAULT_MODE,
+    DEFAULT_TOKEN_EXPIRATION_SECONDS, DownwardApiField, DownwardApiItem, KeyToPath,
+    MAX_TOKEN_EXPIRATION_SECONDS, MIN_TOKEN_EXPIRATION_SECONDS, PodCertificateProjection,
+    PodMetadata, ProjectedPayload, ProjectionSource, SecretData, SecretProjection,
+    ServiceAccountTokenProjection, TOKEN_OWNER_MODE, cluster_trust_bundle_payload,
+    configmap_payload, deduplicate_pem_certificates, downward_api_payload, format_map, go_quote,
+    pod_certificate_payload, projected_payload, secret_payload, token_file_mode, token_payload,
 };
 pub use token::{MAX_REFRESH_INTERVAL_SECONDS, TokenLifetime, TokenRotator, unix_seconds};
 pub use writer::{

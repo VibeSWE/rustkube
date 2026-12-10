@@ -9,7 +9,7 @@
 //! ```
 //!
 //! The anchor holds only what `rustkube-rt` cannot recover after a crash: per container
-//! `(id, pid, pidfd, stdout_r, stderr_r, reaped status, log_error)` in a fixed-capacity
+//! `(id, pid, pidfd, stdout_r, stderr_r, [stdin_w], reaped status, log_error)` in a fixed-capacity
 //! [`table::FdTable`]. It parses no container spec, applies no policy, runs no async
 //! runtime and allocates nothing in steady state, so it virtually never changes or
 //! crashes. Everything else (specs, state, events) lives in rt's durable journal.
@@ -26,6 +26,7 @@
 //! | non-blocking client: stalled rt dropped on `EAGAIN`, reaping continues | [`anchor`] | `stalled_client_is_dropped_not_blocked` |
 //! | resumable replay (pause on `EAGAIN`, resume on `EPOLLOUT`) | [`anchor`] | `replay_resumes_after_eagain` |
 //! | `LogError` sticky across rt generations | [`anchor`] | `log_error_is_sticky_across_replay` |
+//! | optional parked stdin writer (4-fd `Store`/`Entry`), closed by `CloseStdin` | [`anchor`] | `stdin_writer_is_parked_replayed_and_closed` |
 //! | epoch-tagged epoll slot tags (stale events for reused slots ignored) | [`table::slot_tag`] | `table::tests::slot_tags_carry_epoch` |
 //! | exponential respawn backoff, reset after a stable run | [`table::Backoff`] | `table::tests::backoff_doubles_caps_and_resets_when_stable` |
 //! | bounded `Watch` table (prompt reaping of exec sessions) | [`anchor`] | `watch_table_is_bounded_and_released_on_fire` |
@@ -39,7 +40,7 @@
 //!   zero-downtime upgrade path needs no anchor cooperation.
 //! * `spawn_rt` is atomic: if `pidfd_open` or `epoll_ctl` fails after `fork`, the new
 //!   rt is `SIGKILL`ed and reaped before the error is returned and a respawn scheduled.
-//! * `RLIMIT_NOFILE` is raised soft → hard at startup (3 fds per slot).
+//! * `RLIMIT_NOFILE` is raised soft → hard at startup (up to 4 fds per slot).
 //!
 //! ## Measured (privileged `gboat` `large` VM, Linux 7.0)
 //!
@@ -60,6 +61,7 @@
 #![warn(missing_docs)]
 
 pub mod anchor;
+pub mod cli;
 pub mod log;
 pub mod table;
 pub mod wire;

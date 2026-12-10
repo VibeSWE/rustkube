@@ -31,14 +31,19 @@
     )
 )]
 
+mod drop_disabled;
 mod misc;
 mod persistent_volume;
 mod pod;
+mod pod_subresource;
+mod pv;
+mod rc;
 mod service;
 mod template_security;
 
 pub use rk_api_meta::validation::*;
 
+pub use self::drop_disabled::{drop_disabled_pod_spec_fields, drop_disabled_pod_template_fields};
 pub use self::misc::{
     validate_binding, validate_config_map, validate_config_map_update, validate_endpoints,
     validate_endpoints_update, validate_limit_range, validate_limit_range_update,
@@ -50,15 +55,26 @@ pub use self::persistent_volume::validate_inline_persistent_volume_spec;
 pub use self::pod::{
     APPARMOR_BETA_CONTAINER_ANNOTATION_PREFIX, MIRROR_POD_ANNOTATION_KEY, POD_DELETION_COST,
     PodValidationOptions, ValidVolumes, is_valid_sysctl_name, validate_container_ports,
-    validate_containers, validate_env, validate_env_from, validate_pod, validate_pod_spec,
-    validate_pod_spec_with_options, validate_pod_specific_annotation_updates,
-    validate_pod_specific_annotations, validate_pod_specific_annotations_with_options,
-    validate_pod_template_spec, validate_pod_template_spec_with_options, validate_pod_update,
-    validate_probe, validate_resource_requirements, validate_volume_devices, validate_volumes,
+    validate_container_resource_name, validate_containers, validate_env, validate_env_from,
+    validate_host_users, validate_node_selector, validate_pod,
+    validate_pod_ephemeral_containers_update, validate_pod_spec, validate_pod_spec_with_options,
+    validate_pod_specific_annotation_updates, validate_pod_specific_annotations,
+    validate_pod_specific_annotations_with_options, validate_pod_template,
+    validate_pod_template_spec, validate_pod_template_spec_with_options,
+    validate_pod_template_update, validate_pod_update, validate_probe, validate_resize_policy,
+    validate_resource_requirements, validate_volume_devices, validate_volumes,
 };
+pub use self::pod_subresource::{
+    RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, compute_pod_qos,
+    drop_non_ephemeral_container_updates, drop_non_resize_updates, ephemeral_as_container,
+    get_pod_qos, validate_pod_resize,
+};
+pub use self::pv::{validate_persistent_volume, validate_persistent_volume_update};
+pub use self::rc::{validate_replication_controller, validate_replication_controller_update};
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
-    validate_service, validate_service_update, validate_service_update_with_options,
+    validate_load_balancer_status, validate_service, validate_service_cluster_ips_related_fields,
+    validate_service_status_update, validate_service_update, validate_service_update_with_options,
     validate_service_with_options,
 };
 pub use self::template_security::{
@@ -102,11 +118,14 @@ fn validate_protocol(protocol: &str, path: &FieldPath) -> ErrorList {
 }
 
 /// `ValidateNonSpecialIP` / `ValidateEndpointIP`: a valid IP outside the
-/// unspecified, loopback and link-local (unicast / multicast) ranges.
+/// unspecified, loopback and link-local (unicast / multicast) ranges
+/// (parsed with `netutils.ParseIPSloppy`, so leading-zero IPv4 octets are
+/// left to [`is_valid_ip_for_legacy_field`]; pkg/apis/core/validation/
+/// validation.go:8748-8768).
 #[must_use]
 pub fn validate_non_special_ip(ip: &str, path: &FieldPath) -> ErrorList {
     use std::net::IpAddr;
-    let Ok(addr) = ip.parse::<IpAddr>() else {
+    let Some(addr) = parse_ip_sloppy(ip) else {
         return FieldError::invalid(path, ip, "must be a valid IP address").into();
     };
     let first6 = |a: std::net::Ipv6Addr| a.segments().first().copied().unwrap_or_default();
