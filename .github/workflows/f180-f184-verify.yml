@@ -1,0 +1,92 @@
+# F-180 r1 + F-184 diag verify (branch-only, never lands). HEAD~1 = F-184 diag,
+# HEAD~2 = F-180 r1, both on the wave5 tip. Gates: fmt, xtask lints, clippy all
+# targets, full rk-controller-manager suite, 200 runs of the F-180 test under
+# load, and the ha_server module (which runs the new wait_ha_ready diag).
+name: F-180 F-184 verify
+on:
+  push:
+    branches: ["t3/a2-f180-f184-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  cm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f180-f184-verify-cm
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: rustfmt (both crates)
+        run: cargo fmt -p rk-controller-manager -p rustkube-server-single -- --check
+      - name: xtask lints
+        run: |
+          set -euo pipefail
+          cargo xtask doc-lint
+          cargo xtask dep-lint
+          cargo xtask perf-lint
+      - name: clippy rk-controller-manager (all targets)
+        run: cargo clippy --locked -p rk-controller-manager --no-deps --all-targets -- -D warnings
+      - name: full rk-controller-manager suite (nextest, no retries)
+        run: cargo nextest run --locked -p rk-controller-manager --retries 0 --no-fail-fast
+      - name: F-180 test 200x at -P8 with 8 busy loops
+        shell: bash {0}
+        run: |
+          set -uo pipefail
+          BIN=$(cargo test --locked -p rk-controller-manager --test suite --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.reason=="compiler-artifact" and .target.name=="suite" and .executable!=null) | .executable' | tail -1)
+          export BIN T=storage::omitted_class_pvc_pv_write_only_after_class_a_is_persisted
+          "$BIN" --list | grep -F "$T" || exit 1
+          for i in $(seq 1 8); do (while :; do :; done) & done
+          mkdir -p out
+          run() { "$BIN" "$T" --exact --test-threads=1 > "out/$1.log" 2>&1 && rm -f "out/$1.log" || echo "FAIL $1"; }
+          export -f run
+          seq 1 200 | xargs -P 8 -I{} bash -c 'run l-{}' | tee fails.txt
+          kill $(jobs -p) 2>/dev/null || true
+          n=$(grep -c FAIL fails.txt || true)
+          echo "F180 R1 RESULT: $n failures of 200 runs under load"
+          for f in $(ls out/*.log 2>/dev/null | head -3); do echo "===== $f"; grep -a 'panicked' -A4 "$f" | head -20; done
+          [ "$n" = 0 ]
+  hs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f180-f184-verify-hs
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: clippy rustkube-server-single (all targets)
+        run: cargo clippy --locked -p rustkube-server-single --no-deps --all-targets -- -D warnings
+      - name: ha_server module (nextest, no retries)
+        run: cargo nextest run --locked -p rustkube-server-single --test suite --retries 0 --no-fail-fast -E 'test(/^ha_server::/)'
