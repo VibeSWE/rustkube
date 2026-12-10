@@ -5812,6 +5812,7 @@ mod local_claim_quiesce_tests {
             internal_ip: None,
             vtep_mac: None,
             backend: None,
+            vxlan: None,
         };
         let gate = CniAddGate::closed();
         let withheld = embedded_config(&config, first.as_deref()).with_add_gate(gate.clone());

@@ -57,6 +57,9 @@ pub const DEFAULT_PORT: u16 = 8472;
 pub const ANNOTATION_VTEP_MAC: &str = "rustkube.io/vtep-mac";
 /// Node annotation: the node's `--pod-network-backend`.
 pub const ANNOTATION_BACKEND: &str = "rustkube.io/pod-network-backend";
+/// Node annotation: the node's VXLAN identity, `<vni>/<udp-port>`
+/// ([`format_vxlan_id`]); a peer with a different one gets no overlay route.
+pub const ANNOTATION_VXLAN: &str = "rustkube.io/vxlan";
 /// Routing table of the reply-path routes (and `rtm_protocol` 82's twin).
 pub const REPLY_TABLE: u8 = 82;
 /// Priority of the reply-path source rule (before `main` at 32766).
@@ -609,18 +612,36 @@ pub const fn pod_route(
     }
 }
 
+/// [`ANNOTATION_VXLAN`]'s value: `<vni>/<udp-port>`.
+#[must_use]
+pub fn format_vxlan_id(vxlan: &VxlanSettings) -> String {
+    format!("{}/{}", vxlan.vni, vxlan.port)
+}
+
+/// Parses [`ANNOTATION_VXLAN`] into `(vni, port)` (`None`: malformed).
+#[must_use]
+pub fn parse_vxlan_id(s: &str) -> Option<(u32, u16)> {
+    let (vni, port) = s.trim().split_once('/')?;
+    Some((parse_vni(vni).ok()?, parse_port(port).ok()?))
+}
+
 /// The merge patch publishing (or, `None`, removing) this node's overlay
 /// annotations.
 #[must_use]
-pub fn annotation_patch(backend: PodNetworkBackend, mac: Option<MacAddr>) -> String {
+pub fn annotation_patch(
+    backend: PodNetworkBackend,
+    vxlan: &VxlanSettings,
+    mac: Option<MacAddr>,
+) -> String {
     match mac {
         Some(m) => format!(
-            r#"{{"metadata":{{"annotations":{{"{ANNOTATION_VTEP_MAC}":"{}","{ANNOTATION_BACKEND}":"{}"}}}}}}"#,
+            r#"{{"metadata":{{"annotations":{{"{ANNOTATION_VTEP_MAC}":"{}","{ANNOTATION_BACKEND}":"{}","{ANNOTATION_VXLAN}":"{}"}}}}}}"#,
             format_mac(m),
-            backend.as_str()
+            backend.as_str(),
+            format_vxlan_id(vxlan)
         ),
         None => format!(
-            r#"{{"metadata":{{"annotations":{{"{ANNOTATION_VTEP_MAC}":null,"{ANNOTATION_BACKEND}":null}}}}}}"#
+            r#"{{"metadata":{{"annotations":{{"{ANNOTATION_VTEP_MAC}":null,"{ANNOTATION_BACKEND}":null,"{ANNOTATION_VXLAN}":null}}}}}}"#
         ),
     }
 }
