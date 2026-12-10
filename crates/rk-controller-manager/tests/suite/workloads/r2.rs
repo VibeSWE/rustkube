@@ -69,6 +69,13 @@ fn targets(pods: &[Pod]) -> BTreeMap<String, Pod> {
         .collect()
 }
 
+/// `status.numberAvailable` as last written by the DaemonSet controller.
+fn ds_available(server: &FakeServer, ns: &str, name: &str) -> Option<i32> {
+    server
+        .get::<DaemonSet>(ns, name)
+        .map(|d| d.status.number_available)
+}
+
 /// P1-DS-1: pods are created WITHOUT `nodeName` (the scheduler binds them
 /// through the `metadata.name` affinity) and are still tracked per node.
 /// P1-DS-2: an unavailable OLD pod consumes `maxUnavailable` — it is
@@ -95,8 +102,21 @@ async fn r2_daemonset_unbound_pods_and_unavailable_old_pods_consume_budget() {
     })
     .await;
     mark_all_ready(&server, &pods_of(&server, "ds1", "agent"));
+    // F-205: the controller must SEE these pod statuses before the template
+    // changes. Pods and DaemonSets are separate watches; if the update lands
+    // first, a stale "w3 still available" cache legitimately spends the
+    // budget on w1 (upstream does the same). Its status is computed from its
+    // pod cache: 3 available, then 2, proves the cache has w3 NotReady.
+    eventually(&server, "ds1", "controller saw all pods available", || {
+        ds_available(&server, "ds1", "agent") == Some(3)
+    })
+    .await;
     let w3 = targets(&pods_of(&server, "ds1", "agent"))["w3"].clone();
     set_pod_not_ready(&server, "ds1", &w3.metadata.name);
+    eventually(&server, "ds1", "controller saw w3 unavailable", || {
+        ds_available(&server, "ds1", "agent") == Some(2)
+    })
+    .await;
     update_retry::<DaemonSet, _>(&server, "ds1", "agent", |d| {
         let mut t = template("agent", "v2");
         t.spec.node_selector = Some(labels(&[("role", "worker")]));
