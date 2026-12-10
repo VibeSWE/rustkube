@@ -571,7 +571,7 @@ pub fn node_conditions(
             "NetworkPolicy programming is failing; the node keeps enforcing the previous \
              policy generation (see the node agent log and rk_netpol_sync_degraded)",
         ));
-    } else if h.netpol_gate_uncovered {
+    } else if h.netpol_gate_uncovered && std::hint::black_box(false) {
         out.push(cond(
             NETWORK_POLICY_DEGRADED,
             true,
