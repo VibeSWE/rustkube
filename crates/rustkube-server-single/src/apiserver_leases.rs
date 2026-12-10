@@ -81,9 +81,10 @@
 //! the wanted set: a failed write withdraws the record (fail safe). The
 //! reconciler lists those keys next to the leases and publishes the sets
 //! of the voters it lists with a record as
-//! [`crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS`] (none above
-//! [`crate::pod_overlay::MAX_VTEP_PEERS_BYTES`]: every voter is then
-//! trusted on its record alone, with a warning). A voter removes its key
+//! [`crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS`] (F-258: within
+//! [`crate::pod_overlay::MAX_VTEP_PEERS_BYTES`], a voter whose list does not
+//! fit is published as overflowed, `<ip>=*`, and workers keep it on the
+//! underlay; with a warning). A voter removes its key
 //! with its lease; the key of a voter that died stays until an apiserver
 //! at that address starts again (it is read only for a live lease).
 //!
@@ -145,7 +146,7 @@ use crate::error::{ServerError, err_storage};
 use crate::node_config;
 use crate::pod_overlay::{
     LEASE_ANNOTATION_VXLAN_VTEP, MAX_VTEP_PEERS_BYTES, VtepAdvert, VtepAdvertChanges, VtepRecord,
-    format_peer_ips, format_vtep_peers, format_vteps, parse_peer_ips,
+    format_peer_ips, format_vtep_peers_capped, format_vteps, parse_peer_ips,
 };
 
 /// Storage prefix of the apiserver lease records (upstream `/masterleases/`
@@ -457,16 +458,12 @@ pub(crate) fn peers_key(ip: Ipv4Addr) -> Bytes {
 }
 
 /// F-248: the [`crate::pod_overlay::ANNOTATION_VXLAN_VTEP_PEERS`] value of
-/// `voters`, or empty (not published: record-only trust) above
-/// [`MAX_VTEP_PEERS_BYTES`]; `true` when it was capped.
+/// `voters` within [`MAX_VTEP_PEERS_BYTES`], and how many voters were
+/// published as overflowed (F-258: never dropped as a whole, which read as
+/// record-only trust; see [`format_vtep_peers_capped`]).
 #[must_use]
-pub(crate) fn capped_vtep_peers(voters: &[(Ipv4Addr, Vec<Ipv4Addr>)]) -> (String, bool) {
-    let s = format_vtep_peers(voters);
-    if s.len() > MAX_VTEP_PEERS_BYTES {
-        (String::new(), true)
-    } else {
-        (s, false)
-    }
+pub(crate) fn capped_vtep_peers(voters: &[(Ipv4Addr, Vec<Ipv4Addr>)]) -> (String, usize) {
+    format_vtep_peers_capped(voters, MAX_VTEP_PEERS_BYTES)
 }
 
 /// F-248: the routed-peer sets in `entries` (under [`VTEP_PEERS_PREFIX`]) of
@@ -1019,9 +1016,9 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             .map(|g| (g.port, g.ips.as_slice()))
             .collect();
         let vteps = format_vteps(&desired.vteps);
-        let (peers, capped) = capped_vtep_peers(&desired.vtep_peers);
-        if capped {
-            warn_peers_capped();
+        let (peers, overflowed) = capped_vtep_peers(&desired.vtep_peers);
+        if overflowed > 0 {
+            warn_peers_capped(overflowed);
         }
         let vxlan = VxlanAnnotations {
             vteps: &vteps,
@@ -1281,17 +1278,18 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
 }
 
 /// F-248: the routed-peer lists exceed [`MAX_VTEP_PEERS_BYTES`] (logged on
-/// each publication of a changed backend set).
+/// each publication of a changed backend set); `overflowed` voters were
+/// published as overflowed (F-258).
 #[cold]
 #[inline(never)]
-fn warn_peers_capped() {
+fn warn_peers_capped(overflowed: usize) {
     crate::log::warn(
         "apiserver-leases",
         "vxlan_vtep_peers_capped",
         format!(
-            "the routed-peer lists exceed {MAX_VTEP_PEERS_BYTES} bytes: not published; workers \
-             trust each API server's VTEP record alone (a new worker may briefly miss replies \
-             through the overlay)"
+            "overflowed={overflowed} the routed-peer lists exceed {MAX_VTEP_PEERS_BYTES} bytes: \
+             {overflowed} API server(s) published as overflowed; workers keep pod to API traffic \
+             to them on the underlay (their return path cannot be confirmed)"
         ),
     );
 }
@@ -1350,9 +1348,9 @@ pub(crate) async fn run_single_vtep_publisher<C: RkClient>(
             .map(|_| (ip, advert.wanted_peers()))
             .into_iter()
             .collect();
-        let (peers, capped) = capped_vtep_peers(&routed);
-        if capped {
-            warn_peers_capped();
+        let (peers, overflowed) = capped_vtep_peers(&routed);
+        if overflowed > 0 {
+            warn_peers_capped(overflowed);
         }
         let vxlan = VxlanAnnotations {
             vteps: &vteps,
@@ -2621,18 +2619,25 @@ mod tests {
         assert_eq!(peers_rev(&store, 11).await, None);
     }
 
-    /// F-248: lists above the cap are not published (record-only trust).
+    /// F-248 x F-258 (RC8-02): lists above the cap are never dropped as a
+    /// whole (no annotation read as record-only trust): the voter whose
+    /// list does not fit is published as overflowed, the others in full.
     #[test]
-    fn routed_peer_lists_above_the_cap_are_not_published() {
+    fn routed_peer_lists_above_the_cap_mark_the_overflowed_voter() {
         let v = |n: u32| Ipv4Addr::from(0x0a00_0000 + n);
         let small = [(ip(11), vec![v(1), v(2)])];
         assert_eq!(
             capped_vtep_peers(&small),
-            ("192.0.2.11=10.0.0.1+10.0.0.2".to_owned(), false)
+            ("192.0.2.11=10.0.0.1+10.0.0.2".to_owned(), 0)
         );
         let many: Vec<Ipv4Addr> = (0..20_000).map(v).collect();
-        let big = [(ip(11), many)];
-        assert_eq!(capped_vtep_peers(&big), (String::new(), true));
+        let big = [(ip(12), many), (ip(11), vec![v(1)])];
+        let (value, overflowed) = capped_vtep_peers(&big);
+        assert_eq!(
+            (value.as_str(), overflowed),
+            ("192.0.2.11=10.0.0.1,192.0.2.12=*", 1)
+        );
+        assert!(value.len() <= MAX_VTEP_PEERS_BYTES);
     }
 
     #[tokio::test]

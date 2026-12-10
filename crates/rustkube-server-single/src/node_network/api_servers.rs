@@ -35,7 +35,7 @@ use rk_controller_manager::Kube;
 use super::{Applied, HostRoute, NodeNetworkConfig, Onlink, PeerNode, RTPROT_RUSTKUBE, on_link};
 use crate::pod_overlay::{
     self, ANNOTATION_VXLAN_VTEP_PEERS, ANNOTATION_VXLAN_VTEPS, OverlayPeer, VtepRecord,
-    parse_vtep_peers, parse_vteps,
+    parse_vtep_peers, parse_vteps, vtep_peers_all_overflowed,
 };
 
 /// One API server address `default/kubernetes` publishes.
@@ -61,6 +61,11 @@ pub enum RoutesBack {
     /// Its list (possibly empty) does not name it: not yet (it has not seen
     /// this node's VTEP annotation, or has no route to its pods).
     No,
+    /// F-258 (RC8-02): its list did not fit the published annotation
+    /// ([`crate::pod_overlay::PEERS_OVERFLOW`]): its return path to this
+    /// node cannot be confirmed, so it stays on the underlay (like
+    /// [`Self::No`], never trusted on its record alone).
+    Unconfirmed,
 }
 
 /// Every IPv4 address `default/kubernetes` publishes (sorted, deduped), with
@@ -80,14 +85,19 @@ pub(super) fn published_api_servers_for(ep: &Endpoints, own: Option<Ipv4Addr>) -
         .and_then(|a| a.get(ANNOTATION_VXLAN_VTEPS))
         .map(|s| parse_vteps(s))
         .unwrap_or_default();
-    let peers = annotations
-        .and_then(|a| a.get(ANNOTATION_VXLAN_VTEP_PEERS))
-        .map(|s| parse_vtep_peers(s))
-        .unwrap_or_default();
-    let routes_back = |ip: &Ipv4Addr| match peers.get(ip) {
-        None => RoutesBack::Unlisted,
-        Some(listed) if own.is_some_and(|o| listed.contains(&o)) => RoutesBack::Yes,
-        Some(_) => RoutesBack::No,
+    let peers_value = annotations.and_then(|a| a.get(ANNOTATION_VXLAN_VTEP_PEERS));
+    let all_overflowed = peers_value.is_some_and(|s| vtep_peers_all_overflowed(s));
+    let peers = peers_value.map(|s| parse_vtep_peers(s)).unwrap_or_default();
+    let routes_back = |ip: &Ipv4Addr| {
+        if all_overflowed {
+            return RoutesBack::Unconfirmed;
+        }
+        match peers.get(ip) {
+            None => RoutesBack::Unlisted,
+            Some(None) => RoutesBack::Unconfirmed,
+            Some(Some(listed)) if own.is_some_and(|o| listed.contains(&o)) => RoutesBack::Yes,
+            Some(Some(_)) => RoutesBack::No,
+        }
     };
     let mut ips: Vec<Ipv4Addr> = ep
         .subsets
@@ -122,7 +132,9 @@ pub type ApiServerPlan = (Vec<OverlayPeer>, Vec<(String, String)>);
 ///   [`RoutesBack::Unlisted`] for an older binary). Until then it stays on
 ///   the underlay, without a problem: a voter that has not yet seen this
 ///   node's VTEP annotation has no route to its pods, and its replies to
-///   pod -> API traffic through the overlay would be lost.
+///   pod -> API traffic through the overlay would be lost. F-258: so does a
+///   voter whose list overflowed ([`RoutesBack::Unconfirmed`]; the voter
+///   warns about it).
 ///
 /// An address that passes the first two but has no record, or a different
 /// one, is a problem and gets no entries.
@@ -149,7 +161,12 @@ pub fn plan_api_servers(
         let ip = s.ip;
         let name = format!("api-server {ip}");
         let why = match s.vtep {
-            Some(r) if r == mine && s.routes_back == RoutesBack::No => continue,
+            Some(r)
+                if r == mine
+                    && matches!(s.routes_back, RoutesBack::No | RoutesBack::Unconfirmed) =>
+            {
+                continue;
+            }
             Some(r) if r == mine => {
                 plan.0.push(OverlayPeer {
                     dst: ip,
