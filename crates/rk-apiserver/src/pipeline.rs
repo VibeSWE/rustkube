@@ -181,6 +181,12 @@ pub struct WriteOpts<'a> {
     /// checks (`resourceclaims/binding`, `resourceclaims/driver`) repeat the
     /// verb of the request.
     pub patch: bool,
+    /// An internal write whose whole change its caller fixed (F-251: the
+    /// legacy-token last-used stamp may change one label and nothing else):
+    /// if mutating admission (a built-in plugin or a webhook) changes the
+    /// object, the write is abandoned before validation and commit with
+    /// [`ApiError::admission_changed_exact_write`].
+    pub exact: bool,
 }
 
 impl<'a> WriteOpts<'a> {
@@ -192,6 +198,7 @@ impl<'a> WriteOpts<'a> {
             dry_run,
             tracking: Tracking::Off,
             patch: false,
+            exact: false,
         }
     }
 
