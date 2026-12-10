@@ -723,20 +723,32 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(&v).ok()
 }
 
-/// Appends request-scope warnings (recorded outside dispatch, e.g. by
-/// authentication; F-231) as `Warning: 299` headers: a warning whose value is
-/// already present is not repeated (upstream dedupes per request), and the
-/// total stays within the diagnostics cap.
+/// Adds request-scope warnings (recorded outside dispatch, e.g. by
+/// authentication; F-231) as `Warning: 299` headers AHEAD of the dispatch
+/// warnings already on the response (upstream's recorder keeps record
+/// order, and authentication runs first): a value is never repeated
+/// (upstream dedupes per request), and the total stays within the
+/// diagnostics cap.
 fn append_request_warnings(h: &mut http::HeaderMap, warnings: &[String]) {
-    for w in warnings {
-        let Some(v) = warning_value(w) else { continue };
-        let present = h.get_all(http::header::WARNING);
-        if present.iter().any(|e| *e == v) {
-            continue;
-        }
-        if present.iter().count() >= rk_wire::json::MAX_FIELD_DIAGNOSTICS {
+    if warnings.is_empty() {
+        return;
+    }
+    let dispatch: Vec<HeaderValue> = h.get_all(http::header::WARNING).iter().cloned().collect();
+    h.remove(http::header::WARNING);
+    let mut kept: Vec<HeaderValue> = Vec::with_capacity(warnings.len() + dispatch.len());
+    for v in warnings
+        .iter()
+        .filter_map(|w| warning_value(w.as_str()))
+        .chain(dispatch)
+    {
+        if kept.len() >= rk_wire::json::MAX_FIELD_DIAGNOSTICS {
             break;
         }
+        if !kept.contains(&v) {
+            kept.push(v);
+        }
+    }
+    for v in kept {
         h.append(http::header::WARNING, v);
     }
 }

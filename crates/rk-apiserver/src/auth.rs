@@ -415,6 +415,19 @@ pub trait BoundObjectSource: Send + Sync {
     }
 }
 
+/// Runs one TokenReview evaluation as its own authentication (upstream
+/// `pkg/registry/authentication/tokenreview/storage.go` authenticates a
+/// fresh `fakeReq` with its own context, v1.37.3 `:94-105`): the warnings
+/// and audit annotations the REVIEWED token records (e.g. the auto-generated
+/// legacy token Warning and annotation) are discarded, never joining the
+/// reviewer's response or audit event (F-231).
+pub(crate) async fn review_isolated<F: Future>(fut: F) -> F::Output {
+    let ((out, _annotations), _warnings) =
+        crate::webhook::collect_warnings(crate::webhook::scope_audit_annotations(Box::pin(fut)))
+            .await;
+    out
+}
+
 /// Finishes a lookup-free chain step ([`AuthenticatorChain::authenticate_begin`]
 /// / [`AuthenticatorChain::token_review_begin`]): bound objects are read from
 /// `source` ONLY for a ServiceAccount JWT whose signature and standard claims

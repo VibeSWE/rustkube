@@ -339,19 +339,25 @@ where
                 if review.spec.token.is_empty() {
                     return Err(empty_token_review_error());
                 }
-                let mut out = match self.token_reviewer() {
-                    TokenReviewer::Live(reviewer) => {
-                        if let Some(fut) = reviewer.review_token(&review) {
-                            fut.await?
-                        } else {
-                            self.evaluate_token_review_fallback(review).await?
+                // The reviewed token's authentication is isolated from this
+                // (the reviewer's) request: its warnings and audit
+                // annotations are discarded (F-231).
+                let mut out = crate::auth::review_isolated(async {
+                    match self.token_reviewer() {
+                        TokenReviewer::Live(reviewer) => {
+                            if let Some(fut) = reviewer.review_token(&review) {
+                                fut.await
+                            } else {
+                                self.evaluate_token_review_fallback(review).await
+                            }
+                        }
+                        TokenReviewer::Unset => self.evaluate_token_review_fallback(review).await,
+                        TokenReviewer::Dropped => {
+                            Err(ApiError::unavailable("token reviewer is unavailable"))
                         }
                     }
-                    TokenReviewer::Unset => self.evaluate_token_review_fallback(review).await?,
-                    TokenReviewer::Dropped => {
-                        return Err(ApiError::unavailable("token reviewer is unavailable"));
-                    }
-                };
+                })
+                .await?;
                 out.type_meta = tm;
                 with_warnings_for_review(message_reply_for_review(n, pretty, 201, &out), warnings)
             }
