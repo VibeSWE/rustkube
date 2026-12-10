@@ -539,6 +539,24 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(&v).ok()
 }
 
+/// Appends request-scope warnings (recorded outside dispatch, e.g. by
+/// authentication; F-231) as `Warning: 299` headers: a warning whose value is
+/// already present is not repeated (upstream dedupes per request), and the
+/// total stays within the diagnostics cap.
+fn append_request_warnings(h: &mut http::HeaderMap, warnings: &[String]) {
+    for w in warnings {
+        let Some(v) = warning_value(w) else { continue };
+        let present = h.get_all(http::header::WARNING);
+        if present.iter().any(|e| *e == v) {
+            continue;
+        }
+        if present.iter().count() >= rk_wire::json::MAX_FIELD_DIAGNOSTICS {
+            break;
+        }
+        h.append(http::header::WARNING, v);
+    }
+}
+
 /// Converts a pipeline response with the same wire semantics as
 /// `rk-apiserver`'s own HTTPS server: the pipeline's extra headers (`ETag`,
 /// `Vary`, `Cache-Control`, **`Content-Encoding`**, `Location`, `Expires`)
@@ -1991,11 +2009,13 @@ where
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let path = req.uri().path().to_owned();
 
-    let (mut outcome, captured) = scope_audit_capture(
-        shared.audit.enabled(),
-        handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
-    )
-    .await;
+    let ((mut outcome, captured), authn_warnings) =
+        rk_apiserver::webhook::scope_request_warnings(scope_audit_capture(
+            shared.audit.enabled(),
+            handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
+        ))
+        .await;
+    append_request_warnings(outcome.response.headers_mut(), &authn_warnings);
     let duration = started.elapsed();
 
     let completion =
