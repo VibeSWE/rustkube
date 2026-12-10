@@ -106,6 +106,12 @@ impl<G: GateTarget + Clone> ServerGate<G> {
         health: &Arc<NodeHealth>,
         stop: ShutdownSignal,
     ) {
+        // DO-NOT-LAND negative control (F-245 slice 2): the server never
+        // learns its Node's families (the pre-fix IPv4-only gate).
+        if std::hint::black_box(true) {
+            drop((node, health, stop));
+            return;
+        }
         let read = Arc::clone(&self.read);
         let learner = netpol_gate_learner(
             move || read(),
