@@ -275,6 +275,92 @@ pub(crate) fn conflict_event_refresh_interval(event_ttl: Duration) -> Option<Dur
     Some((event_ttl / 2).clamp(MASTER_LEASE_RENEW_INTERVAL, CONFLICT_EVENT_REFRESH_MAX))
 }
 
+/// How a [`REASON_ENDPOINT_SLICE_CONFLICT`] Event create ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EventDelivery {
+    /// Created.
+    Delivered,
+    /// Already created (by another voter, or an earlier pass or start): the
+    /// deterministic name makes a retry idempotent.
+    AlreadyExists,
+    /// Not created (logged): F-233, never remembered as reported.
+    Failed,
+}
+
+fn warn_disagreement(d: &SettingsDisagreement, reposted: bool, message: &str) {
+    crate::log::warn(
+        "apiserver-leases",
+        "cluster_settings_disagree",
+        format!(
+            "settings={} reposted={reposted} message={}",
+            d.settings.join(","),
+            crate::log::quote_value(message)
+        ),
+    );
+}
+
+/// F-240: creates the Warning Event `event` (`reason`, `message`) on
+/// `Service/default/kubernetes`, as `post_conflict_event` does.
+async fn post_warning_event<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    event: String,
+    reason: &str,
+    message: String,
+) -> EventDelivery {
+    let svc_uid = Box::pin(client.get_typed::<ServiceObj>(
+        ctx,
+        NamespaceScope::Namespaced("default".to_owned()),
+        "kubernetes",
+        &GetOptions::default(),
+    ))
+    .await
+    .map(|s| s.0.metadata.uid)
+    .unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let at = rk_api_meta::Time::from_unix_seconds(i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
+    let mut ev = Event::default();
+    ev.metadata.name = event;
+    ev.metadata.namespace = "default".to_owned();
+    ev.involved_object = ObjectReference {
+        kind: "Service".to_owned(),
+        namespace: "default".to_owned(),
+        name: "kubernetes".to_owned(),
+        uid: svc_uid,
+        api_version: "v1".to_owned(),
+        ..ObjectReference::default()
+    };
+    ev.reason = reason.to_owned();
+    ev.message = message;
+    ev.source = EventSource {
+        component: EVENT_COMPONENT.to_owned(),
+        host: String::new(),
+    };
+    ev.first_timestamp = at;
+    ev.last_timestamp = at;
+    ev.count = 1;
+    ev.type_ = "Warning".to_owned();
+    ev.reporting_component = EVENT_COMPONENT.to_owned();
+    let ev = Kube::new(ev);
+    match Box::pin(client.create_typed(ctx, &ev, &CreateOptions::default())).await {
+        Ok(_) => EventDelivery::Delivered,
+        Err(e) if e.is_already_exists() => EventDelivery::AlreadyExists,
+        Err(e) => {
+            crate::log::warn(
+                "apiserver-leases",
+                "event_failed",
+                format!(
+                    "reason={reason} error={}",
+                    crate::log::quote_value(&e.to_string())
+                ),
+            );
+            EventDelivery::Failed
+        }
+    }
+}
+
 /// One reported conflict: the blocking slice's `uid` and when this voter
 /// last posted (or re-posted) its Event.
 #[derive(Clone, Debug)]
@@ -999,11 +1085,44 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
     /// persisted [`DISAGREE_GRACE`] is logged and posted as a
     /// [`REASON_SETTINGS_DISAGREE`] Warning Event (one deterministic name
     /// per disagreement, cluster-wide), re-posted every `event_refresh`
-    /// while it lasts (F-224).
+    /// while it lasts (F-224). A failed create is never recorded as posted
+    /// (F-233), so the next pass retries it.
     async fn report_disagreement(&mut self, fingerprints: &[(Ipv4Addr, String)], now: Instant) {
+        let Some((d, refresh)) = self.disagreement_due(fingerprints, now) else {
+            return;
+        };
+        let message = d.message();
+        if !refresh {
+            warn_disagreement(&d, false, &message);
+        }
+        let name = conflict_event_name("cluster-settings", &format!("{d:?}"));
+        let post = post_warning_event(
+            &self.client,
+            &self.ctx,
+            name,
+            REASON_SETTINGS_DISAGREE,
+            message.clone(),
+        );
+        let delivery = Box::pin(post).await;
+        if refresh && delivery == EventDelivery::Delivered {
+            // The previous Event expired (or was deleted) meanwhile.
+            warn_disagreement(&d, true, &message);
+        }
+        self.disagreement_posted(delivery, now);
+    }
+
+    /// F-240: tracks the disagreement among `fingerprints` at `now`; returns
+    /// it when its Event is due (`true`: a refresh of a delivered one): it
+    /// persisted [`DISAGREE_GRACE`] and was never posted, or its last post is
+    /// `event_refresh` old. A changed disagreement starts over.
+    fn disagreement_due(
+        &mut self,
+        fingerprints: &[(Ipv4Addr, String)],
+        now: Instant,
+    ) -> Option<(SettingsDisagreement, bool)> {
         let Some(d) = settings_disagreement(fingerprints) else {
             self.disagree = None;
-            return;
+            return None;
         };
         let (since, posted) = match self.disagree.take() {
             Some((prev, since, posted)) if prev == d => (since, posted),
@@ -1014,32 +1133,19 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
                 self.event_refresh
                     .is_some_and(|every| now.saturating_duration_since(at) >= every)
             });
-        let mut posted = posted;
-        if due {
-            let message = d.message();
-            let warn = |reposted: bool| {
-                crate::log::warn(
-                    "apiserver-leases",
-                    "cluster_settings_disagree",
-                    format!(
-                        "settings={} reposted={reposted} message={}",
-                        d.settings.join(","),
-                        crate::log::quote_value(&message)
-                    ),
-                );
-            };
-            let refresh = posted.is_some();
-            if !refresh {
-                warn(false);
-            }
-            let name = conflict_event_name("cluster-settings", &format!("{d:?}"));
-            let event = Box::pin(self.post_event(name, REASON_SETTINGS_DISAGREE, message.clone()));
-            if event.await && refresh {
-                warn(true);
-            }
-            posted = Some(now);
+        self.disagree = Some((d.clone(), since, posted));
+        due.then_some((d, posted.is_some()))
+    }
+
+    /// F-240 x F-233: records the due Event as posted at `now` unless its
+    /// create failed (the last delivered post is kept: still due).
+    fn disagreement_posted(&mut self, delivery: EventDelivery, now: Instant) {
+        if delivery == EventDelivery::Failed {
+            return;
         }
-        self.disagree = Some((d, since, posted));
+        if let Some((_, _, posted)) = &mut self.disagree {
+            *posted = Some(now);
+        }
     }
 
     /// Creates the [`REASON_ENDPOINT_SLICE_CONFLICT`] Warning Event about
@@ -1047,14 +1153,6 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
     /// this call created it (`false`: it already existed, or the write failed
     /// and was logged).
     async fn post_conflict_event(&self, name: &str, uid: &str, message: String) -> bool {
-        let event = conflict_event_name(name, uid);
-        Box::pin(self.post_event(event, REASON_ENDPOINT_SLICE_CONFLICT, message)).await
-    }
-
-    /// Creates the Warning Event `event` (`reason`) on
-    /// `Service/default/kubernetes`. Returns whether this call created it
-    /// (`false`: it already existed, or the write failed and was logged).
-    async fn post_event(&self, event: String, reason: &str, message: String) -> bool {
         let svc_uid = Box::pin(self.client.get_typed::<ServiceObj>(
             &self.ctx,
             NamespaceScope::Namespaced("default".to_owned()),
@@ -1070,7 +1168,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         let at =
             rk_api_meta::Time::from_unix_seconds(i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
         let mut ev = Event::default();
-        ev.metadata.name = event;
+        ev.metadata.name = conflict_event_name(name, uid);
         ev.metadata.namespace = "default".to_owned();
         ev.involved_object = ObjectReference {
             kind: "Service".to_owned(),
@@ -1080,7 +1178,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             api_version: "v1".to_owned(),
             ..ObjectReference::default()
         };
-        ev.reason = reason.to_owned();
+        ev.reason = REASON_ENDPOINT_SLICE_CONFLICT.to_owned();
         ev.message = message;
         ev.source = EventSource {
             component: EVENT_COMPONENT.to_owned(),
@@ -1101,7 +1199,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
                     "apiserver-leases",
                     "event_failed",
                     format!(
-                        "reason={reason} error={}",
+                        "reason={REASON_ENDPOINT_SLICE_CONFLICT} slice=default/{name} error={}",
                         crate::log::quote_value(&e.to_string())
                     ),
                 );
@@ -1925,6 +2023,56 @@ mod tests {
         pass_at(&mut voters, t0 + 3 * DISAGREE_GRACE).await;
         assert!(voters.iter().all(|v| v.disagree.is_none()));
         assert_eq!(events().await.len(), 1);
+    }
+
+    /// F-240 x F-233: a disagreement whose Event create failed is not
+    /// recorded as posted, so the next pass retries it (a first report, and
+    /// a due refresh that keeps its last delivered post); a delivered or
+    /// already existing one waits for `event_refresh`.
+    #[tokio::test]
+    async fn a_failed_settings_event_is_retried_on_the_next_pass() {
+        let (store, client, _clock) = cluster().await;
+        let mut v = voter(&store, &client, 11).with_event_ttl(Duration::from_secs(120));
+        let every = v.event_refresh.unwrap();
+        let fps = [
+            (ip(11), voter_fingerprint(11, 1)),
+            (ip(12), voter_fingerprint(12, 7)),
+        ];
+        let t0 = Instant::now();
+        assert_eq!(v.disagreement_due(&fps, t0), None, "within the grace");
+        let t1 = t0 + DISAGREE_GRACE;
+        assert_eq!(v.disagreement_due(&fps, t1).map(|d| d.1), Some(false));
+        v.disagreement_posted(EventDelivery::Failed, t1);
+        let t2 = t1 + MASTER_LEASE_RENEW_INTERVAL;
+        let retry = v.disagreement_due(&fps, t2);
+        assert_eq!(
+            retry.map(|d| d.1),
+            Some(false),
+            "failed first post not retried"
+        );
+        v.disagreement_posted(EventDelivery::AlreadyExists, t2);
+        assert_eq!(
+            v.disagreement_due(&fps, t2 + MASTER_LEASE_RENEW_INTERVAL),
+            None
+        );
+
+        let t3 = t2 + every;
+        assert_eq!(v.disagreement_due(&fps, t3).map(|d| d.1), Some(true));
+        v.disagreement_posted(EventDelivery::Failed, t3);
+        let t4 = t3 + MASTER_LEASE_RENEW_INTERVAL;
+        let retry = v.disagreement_due(&fps, t4);
+        assert_eq!(retry.map(|d| d.1), Some(true), "failed refresh not retried");
+        v.disagreement_posted(EventDelivery::Delivered, t4);
+        assert_eq!(
+            v.disagreement_due(&fps, t4 + MASTER_LEASE_RENEW_INTERVAL),
+            None
+        );
+        assert!(v.disagreement_due(&fps, t4 + every).is_some());
+
+        // The full pass posts it once delivery works.
+        Box::pin(v.report_disagreement(&fps, t4 + 2 * every)).await;
+        let got = events_with_reason(&client, REASON_SETTINGS_DISAGREE).await;
+        assert_eq!(got.len(), 1, "{got:?}");
     }
 
     #[test]
