@@ -608,3 +608,168 @@ fn f223_detection_matches_upstream_toleration_rules_and_bounds_the_names() {
     assert!(msg.contains("could not list them when this was written (list pods: forbidden)"));
     assert!(msg.contains(LIST_DAEMONSETS_CMD), "{msg}");
 }
+
+#[tokio::test]
+async fn f223b_node_get_failure_reports_unverified_with_placeholder_not_holder_name() {
+    // F-223b: the holder's Node get fails. Its hostname label is unread, so
+    // nothing may be classified with a guessed value (a `NotIn` on a value
+    // that is not the real label leaves the node selected): the DaemonSets
+    // are named as unverified, the patches carry the placeholder, and a
+    // WARN names the holder and the error class (never the error text).
+    let mock = MockClient::with_format(ContentFormat::Json);
+    let admin = RequestContext::new(Identity::new("test-admin"));
+    let node = Node {
+        metadata: ObjectMeta {
+            name: "cp".to_owned(),
+            labels: Some(BTreeMap::from([(
+                HOSTNAME_LABEL.to_owned(),
+                "cp-host".to_owned(),
+            )])),
+            ..ObjectMeta::default()
+        },
+        ..Node::default()
+    };
+    mock.create_typed(&admin, &Typed(node), &CreateOptions::default())
+        .await
+        .expect("node");
+    let sets = [
+        ds("kube-system", "cni", vec![exists_all()], true, None, 2),
+        ds(
+            "monitoring",
+            "agent",
+            vec![exists_all()],
+            false,
+            Some(two_terms()),
+            7,
+        ),
+    ];
+    for d in sets {
+        let p = daemon_pod(&d.metadata.namespace, &d.metadata.name, "cp");
+        mock.create_typed(&admin, &Kube::new(d), &CreateOptions::default())
+            .await
+            .expect("ds");
+        mock.create_typed(&admin, &Kube::new(p), &CreateOptions::default())
+            .await
+            .expect("pod");
+    }
+    let secret = "bearer-s3cr3t-in-error-text";
+    mock.inject_error(
+        "/api/v1/nodes/cp",
+        rk_client_api::ClientError::transport(format!("connection reset ({secret})")),
+    );
+
+    let ipam = SharedIpam::new(policy());
+    ipam.with(|a| {
+        let _seen = a.observe("cp", "10.244.0.0/16");
+    });
+    assert_eq!(ipam.allocate("w1"), None);
+    let before = mock.recorded_calls().len();
+    let mark = crate::log::cursor();
+    let node_ctx = RequestContext::new(crate::authz::node_controller_identity());
+    crate::controllers::post_ipam_reports(&mock, &node_ctx, &ipam).await;
+
+    let events = mock
+        .list_typed::<Kube<Event>>(
+            &admin,
+            NamespaceScope::Namespaced("default".to_owned()),
+            &ListOptions::default(),
+        )
+        .await
+        .expect("events");
+    let [ev] = events.items.as_slice() else {
+        panic!("{:?}", events.items);
+    };
+    let msg = ev.0.message.as_str();
+    // Behaviour: named, marked unverified, with how to read the label.
+    assert!(
+        msg.contains(
+            "kube-system/cni, monitoring/agent (list again if this is stale); they are \
+             unverified (node lookup failed: transport): cp's kubernetes.io/hostname label \
+             unread; check `kubectl get node cp -L kubernetes.io/hostname`"
+        ),
+        "{msg}"
+    );
+    // Not classified with a guess: neither the holder name nor any value
+    // is presented as the hostname label, the placeholder is.
+    for guessed in [expr_json("cp"), expr_json("cp-host")] {
+        assert!(!msg.contains(&guessed), "guessed {guessed}: {msg}");
+    }
+    let e = expr_json(HOSTNAME_PLACEHOLDER);
+    let cni_patch = format!(
+        "kube-system/cni: `kubectl patch daemonset cni -n kube-system --type=json -p \
+         '[{{\"op\":\"test\",\"path\":\"/metadata/generation\",\"value\":2}},\
+         {{\"op\":\"add\",\"path\":\"/spec/template/spec/affinity\",\"value\":\
+         {{\"nodeAffinity\":{{\"requiredDuringSchedulingIgnoredDuringExecution\":\
+         {{\"nodeSelectorTerms\":[{{\"matchExpressions\":[{e}]}}]}}}}}}}}]'`"
+    );
+    let agent_undo = format!(
+        "monitoring/agent: `kubectl patch daemonset agent -n monitoring --type=json -p \
+         '[{{\"op\":\"test\",\"path\":\"{REQ}/nodeSelectorTerms/0/matchExpressions/1\",\"value\":{e}}},\
+         {{\"op\":\"remove\",\"path\":\"{REQ}/nodeSelectorTerms/0/matchExpressions/1\"}},\
+         {{\"op\":\"test\",\"path\":\"{REQ}/nodeSelectorTerms/1/matchExpressions\",\"value\":[{e}]}},\
+         {{\"op\":\"remove\",\"path\":\"{REQ}/nodeSelectorTerms/1/matchExpressions\"}}]'`"
+    );
+    let step4 = "(unverified (node lookup failed), not classified here: kube-system/cni, \
+                 monitoring/agent; check each by the rule above with the listing command";
+    let order = [
+        pos(msg, "(3)"),
+        pos(msg, LIST_DAEMONSETS_CMD),
+        pos(msg, &cni_patch),
+        pos(msg, "(4)"),
+        pos(msg, step4),
+        pos(msg, "(6)"),
+        pos(
+            msg,
+            "(with the same kubernetes.io/hostname value in place of <hostname-label-value>)",
+        ),
+        pos(msg, &agent_undo),
+    ];
+    assert!(order.is_sorted(), "{order:?}: {msg}");
+    for classified in [
+        "only these run with hostNetwork",
+        "no pod of these may remain",
+    ] {
+        assert!(!msg.contains(classified), "{classified:?}: {msg}");
+    }
+    assert!(!msg.contains(secret), "{msg}");
+
+    // The WARN path: holder and error class, no error text.
+    let warns: Vec<_> = crate::log::entries_since(mark)
+        .into_iter()
+        .filter(|l| l.event == "migration_node_lookup_failed")
+        .collect();
+    let [w] = warns.as_slice() else {
+        panic!("{warns:?}");
+    };
+    assert_eq!(
+        (w.level, w.component),
+        (crate::log::LogLevel::Warn, "node-ipam")
+    );
+    assert!(
+        w.detail.contains("node=\"cp\" error_class=\"transport\""),
+        "{w:?}"
+    );
+    assert!(!w.format_line().contains(secret), "{w:?}");
+
+    // The Node get was attempted (and failed); still only reads plus the
+    // node controller's one Event.
+    let calls = mock.recorded_calls();
+    let calls = calls.get(before..).unwrap_or_default();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.verb == MockVerb::Get && c.path == "/api/v1/nodes/cp"),
+        "{calls:?}"
+    );
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|c| !matches!(c.verb, MockVerb::Get | MockVerb::List))
+        .collect();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert!(
+        writes
+            .iter()
+            .all(|c| c.verb == MockVerb::Create && c.path.ends_with("/events")),
+        "{writes:?}"
+    );
+}

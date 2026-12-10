@@ -30,6 +30,14 @@
 //! DaemonSets with a pod on the holder; the rendered text stays
 //! deterministic (sorted by namespace/name) and bounded
 //! ([`MAX_NAMED_DAEMONSETS`] names with their patches, then "and K more").
+//!
+//! F-223b: the exclusion needs the holder's real `kubernetes.io/hostname`
+//! label value; a `NotIn` on any other value leaves the node selected (a
+//! silent no-op). When the Node get fails nothing is guessed: a WARN names
+//! the holder and the error class, the DaemonSets are reported
+//! [`DaemonSetScan::Unverified`] (named, not classified for step (4)) and
+//! their patches carry [`HOSTNAME_PLACEHOLDER`] for the operator to fill in
+//! from `kubectl get node <holder> -L kubernetes.io/hostname`.
 
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
@@ -52,6 +60,9 @@ pub const MIGRATION_TAINT_KEY: &str = "rustkube.io/pod-cidr-migration";
 pub const MAX_NAMED_DAEMONSETS: usize = 5;
 /// Node label the exclusion matches (upstream well-known label).
 pub const HOSTNAME_LABEL: &str = "kubernetes.io/hostname";
+/// F-223b: stands for the holder's unread hostname label value in the
+/// patches of a [`DaemonSetScan::Unverified`] scan.
+pub const HOSTNAME_PLACEHOLDER: &str = "<hostname-label-value>";
 const AFFINITY: &str = "/spec/template/spec/affinity";
 const REQUIRED: &str =
     "/spec/template/spec/affinity/nodeAffinity/requiredDuringSchedulingIgnoredDuringExecution";
@@ -93,8 +104,28 @@ pub struct ToleratingDaemonSet {
 pub enum DaemonSetScan {
     /// Listed: the tolerating DaemonSets, sorted by namespace/name.
     Listed(Vec<ToleratingDaemonSet>),
+    /// F-223b: listed (sorted, non-empty), but the holder's Node get failed,
+    /// so its hostname label is unread: each exclusion carries
+    /// [`HOSTNAME_PLACEHOLDER`] and step (4) does not classify them.
+    Unverified {
+        /// The tolerating DaemonSets.
+        found: Vec<ToleratingDaemonSet>,
+        /// The Node get's error class ([`error_class`]: no message text).
+        node_error: String,
+    },
     /// The lists failed (the text keeps only the listing command).
     Failed(String),
+}
+
+/// F-223b: a client error's class for logs and steps: its kind and, for an
+/// API status, the HTTP code (never the message, which may echo request
+/// data).
+#[must_use]
+pub fn error_class(e: &rk_client_api::ClientError) -> String {
+    match e.status_code() {
+        Some(code) => format!("{} {code}", e.kind()),
+        None => e.kind().to_string(),
+    }
 }
 
 /// `true` when `tolerations` tolerate the migration taint (upstream
@@ -294,11 +325,26 @@ fn and_more(rest: usize) -> String {
 }
 
 /// Step (3) guidance for tolerate-all DaemonSets, valid without any lookup
-/// (the listing command, the patch and undo shapes).
+/// (the listing command, the patch and undo shapes). F-223b: after an
+/// [`DaemonSetScan::Unverified`] scan the shapes carry
+/// [`HOSTNAME_PLACEHOLDER`] instead of `holder`.
 #[must_use]
-pub fn step3_guidance(holder: &str) -> String {
-    let expr = exclusion_expr(holder);
-    let fresh = exclusion_patches(None, holder, 0);
+pub fn step3_guidance(holder: &str, scan: Option<&DaemonSetScan>) -> String {
+    let unread = matches!(scan, Some(DaemonSetScan::Unverified { .. }));
+    let read = format!("kubectl get node {holder} -L {HOSTNAME_LABEL}");
+    let (value, which) = if unread {
+        (
+            HOSTNAME_PLACEHOLDER,
+            format!("fill in {holder}'s {HOSTNAME_LABEL} label value from `{read}`"),
+        )
+    } else {
+        (
+            holder,
+            format!("use {holder}'s {HOSTNAME_LABEL} label value, `{read}`, where it differs"),
+        )
+    };
+    let expr = exclusion_expr(value);
+    let fresh = exclusion_patches(None, value, 0);
     let add_term = op(
         "add",
         &format!("{REQUIRED}/nodeSelectorTerms/I/matchExpressions/-"),
@@ -317,8 +363,7 @@ pub fn step3_guidance(holder: &str) -> String {
          them with `{LIST_DAEMONSETS_CMD}` (a TOLERATIONS entry with operator:Exists and no key, \
          or key {MIGRATION_TAINT_KEY}) and, for each with a pod on {holder}, as an explicit \
          opt-in edit of that DaemonSet that RustKube never makes for you (agree it with its \
-         owner), exclude only this node: add {expr} (use {holder}'s {HOSTNAME_LABEL} label \
-         value, `kubectl get node {holder} -L {HOSTNAME_LABEL}`, where it differs) to every \
+         owner), exclude only this node: add {expr} ({which}) to every \
          term of its spec.template.spec.affinity.nodeAffinity.\
          requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms (they are ORed, so \
          each needs it; existing terms and expressions stay) with `kubectl patch daemonset \
@@ -351,15 +396,26 @@ pub fn step3_detected(holder: &str, scan: &DaemonSetScan) -> String {
                  taint (list again before waiting for zero pods)"
             );
         }
-        DaemonSetScan::Listed(found) => found,
+        DaemonSetScan::Listed(found) | DaemonSetScan::Unverified { found, .. } => found,
     };
     let (named, rest) = shown(found);
     let mut s = format!(
         ". When this was written these DaemonSets with a pod on {holder} tolerated the taint: \
-         {}{} (list again if this is stale); their exact opt-in exclusions: ",
+         {}{} (list again if this is stale)",
         names(named.iter()),
         and_more(rest)
     );
+    if let DaemonSetScan::Unverified { node_error, .. } = scan {
+        let written = write!(
+            s,
+            "; they are unverified (node lookup failed: {node_error}): {holder}'s \
+             {HOSTNAME_LABEL} label unread; check `kubectl get node {holder} -L \
+             {HOSTNAME_LABEL}` and put that value in place of {HOSTNAME_PLACEHOLDER} in each \
+             patch and undo below before applying any"
+        );
+        debug_assert!(written.is_ok());
+    }
+    s.push_str("; their exact opt-in exclusions: ");
     for (i, d) in named.iter().enumerate() {
         let sep = if i == 0 { "" } else { "; " };
         let written = match &d.exclusion.patch {
@@ -390,8 +446,18 @@ pub const fn step4_guidance() -> &'static str {
 /// from the zero-pods count (hostNetwork) or must have no pod left.
 #[must_use]
 pub fn step4_detected(scan: &DaemonSetScan) -> String {
-    let DaemonSetScan::Listed(found) = scan else {
-        return String::new();
+    let found = match scan {
+        DaemonSetScan::Failed(_) => return String::new(),
+        DaemonSetScan::Unverified { found, .. } => {
+            let (named, rest) = shown(found);
+            return format!(
+                " (unverified (node lookup failed), not classified here: {}{}; check each by \
+                 the rule above with the listing command before excluding it from the count)",
+                names(named.iter()),
+                and_more(rest)
+            );
+        }
+        DaemonSetScan::Listed(found) => found,
     };
     if found.is_empty() {
         return String::new();
@@ -424,14 +490,22 @@ pub const fn step6_guidance() -> &'static str {
 /// Step (6) text with each named DaemonSet's exact undo patch.
 #[must_use]
 pub fn step6_detected(scan: &DaemonSetScan) -> String {
-    let DaemonSetScan::Listed(found) = scan else {
-        return String::new();
+    let found = match scan {
+        DaemonSetScan::Failed(_) => return String::new(),
+        DaemonSetScan::Listed(found) | DaemonSetScan::Unverified { found, .. } => found,
     };
     if found.is_empty() {
         return String::new();
     }
     let (named, rest) = shown(found);
     let mut s = String::from(": ");
+    if matches!(scan, DaemonSetScan::Unverified { .. }) {
+        let written = write!(
+            s,
+            "(with the same {HOSTNAME_LABEL} value in place of {HOSTNAME_PLACEHOLDER}) "
+        );
+        debug_assert!(written.is_ok());
+    }
     for (i, d) in named.iter().enumerate() {
         let sep = if i == 0 { "" } else { "; " };
         let when = if d.exclusion.patch.is_some() {
@@ -487,7 +561,9 @@ async fn list_pages<C: RkClient, T: ResourceObject>(
 
 /// Read-only: the DaemonSets with a pod on `holder` whose template
 /// tolerates the migration taint (two lists and one Node get; nothing is
-/// written).
+/// written). F-223b: when the Node get fails, a WARN names `holder` and the
+/// error class and the result is [`DaemonSetScan::Unverified`] (the holder
+/// name is never used as its hostname label).
 pub async fn scan_tolerating_daemonsets<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -500,15 +576,32 @@ pub async fn scan_tolerating_daemonsets<C: RkClient>(
         &GetOptions::default(),
     ))
     .await;
-    let hostname = node
-        .ok()
-        .and_then(|n| {
+    let (hostname, node_error) = match node {
+        Ok(n) => (
             n.0.metadata
                 .labels
                 .and_then(|mut l| l.remove(HOSTNAME_LABEL))
-        })
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| holder.to_owned());
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| holder.to_owned()),
+            None,
+        ),
+        Err(e) => {
+            let class = error_class(&e);
+            crate::log::warn(
+                "node-ipam",
+                "migration_node_lookup_failed",
+                format!(
+                    "node={} error_class={} effect={}",
+                    crate::log::quote_value(holder),
+                    crate::log::quote_value(&class),
+                    crate::log::quote_value(
+                        "tolerating DaemonSets reported unverified; hostname label unread"
+                    )
+                ),
+            );
+            (HOSTNAME_PLACEHOLDER.to_owned(), Some(class))
+        }
+    };
     let selector = format!("spec.nodeName={holder}");
     let pods = match Box::pin(list_pages::<C, Kube<Pod>>(client, ctx, &selector, "pods")).await {
         Ok(p) => p,
@@ -527,7 +620,11 @@ pub async fn scan_tolerating_daemonsets<C: RkClient>(
         Err(e) => return DaemonSetScan::Failed(e),
     };
     let dss: Vec<DaemonSet> = dss.into_iter().map(|k| k.0).collect();
-    DaemonSetScan::Listed(tolerating_daemonsets(holder, &hostname, &dss, &pods))
+    let found = tolerating_daemonsets(holder, &hostname, &dss, &pods);
+    match node_error {
+        Some(node_error) if !found.is_empty() => DaemonSetScan::Unverified { found, node_error },
+        _ => DaemonSetScan::Listed(found),
+    }
 }
 
 #[cfg(test)]
