@@ -1,8 +1,8 @@
-# Per-slice verify for the netpol r6 stack (r1-r5 slices + netpol-6): scripts/verify-crate.sh
-# (fmt, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each slice SHA, as the
-# MQ handoff requires; plus the union crate set on the r5 head (Colab's crate-test). Non-landing: lives
-# only on its own t3/* branch and runs on pushes to exactly that branch.
-name: netpol r6 slice verify
+# Branch-only verify runner for netpol follow-ups (F-189..F-192): scripts/verify-crate.sh (fmt, xtask
+# ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each listed SHA, plus negative controls
+# (a DO-NOT-LAND SHA whose named tests must FAIL). Non-landing: lives only on its own t3/* branch and runs on
+# pushes to exactly that branch. ubuntu-24.04: ubuntu-26.04's uutils sleep breaks a managed_rt test (F-177).
+name: netpol follow-up verify
 
 on:
   push:
@@ -16,68 +16,35 @@ concurrency:
   group: netpol-r6-verify-${{ github.ref }}
   cancel-in-progress: true
 
-# Run 1 (48431915114): 8/12 green on ubuntu-latest (= ubuntu-26.04); this run repeats the 4 reds:
-#  - 2b: clippy green, nextest exit 4 "no tests to run" (the crate's tests arrive in 2c) -> NEXTEST_NO_TESTS=pass;
-#  - 3b/5all/6: only managed_rt::tests::stop_unpinned_anchor_confirms_the_whole_group_dead failed. It is not in the
-#    netpol diff; `probe-base` runs it at the base fa891126 on ubuntu-26.04 to show it is venue / pre-existing, and the
-#    verify jobs pin ubuntu-24.04.
 env:
   NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: always
 
 jobs:
-  probe-base:
-    name: base fa891126 managed_rt probe (ubuntu-26.04)
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: fa89112658e8ecce0c29823ec606283a0946bcd9
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: Probe
-        run: |
-          set +e
-          . /etc/os-release; echo "$PRETTY_NAME"; ls -l /bin/sleep /usr/bin/sleep; readlink -f /usr/bin/sleep
-          cargo nextest run --locked -p rustkube-server-single -E 'test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
-          echo "base probe rc=$? (non-zero = the failure predates netpol)"
-
   verify:
-    name: ${{ matrix.id }} @ ${{ matrix.sha }}
+    name: verify ${{ matrix.id }} @ ${{ matrix.sha }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { id: "2b", sha: 0525b6e048f8aa2290b49694a7155e73d84eb26b, crates: "rk-netpol-nft" }
-          - { id: "3b", sha: d89a44405bbd0178f085cbc4069a46784ae0a813, crates: "rk-proxy rustkube-server-single" }
-          - { id: "5all", sha: 5e697de0e5d01a2b0df354f787a73db942a5682d, crates: "rk-netpol rk-netpol-nft rk-metrics rk-proxy rustkube-server-single rustkube" }
-          - { id: "6", sha: 72b6d9c29607185f77be59c7059b6300f919667f, crates: "rk-proxy rustkube-server-single rustkube" }
+          - { id: "f189", sha: dd3ede8f48003856d96299487554d04f45285a42, crates: "rustkube-server-single rustkube" }
     steps:
       - name: Free runner disk
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
           df -h /; nproc; free -g
-
-      - name: Checkout the slice
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           ref: ${{ matrix.sha }}
           fetch-depth: 0
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-
       - name: verify-crate.sh
         env:
           CRATES: ${{ matrix.crates }}
@@ -86,3 +53,36 @@ jobs:
           git log --oneline -1
           # shellcheck disable=SC2086
           ./scripts/verify-crate.sh $CRATES
+
+  negative-control:
+    name: negative control ${{ matrix.id }} @ ${{ matrix.sha }} (tests must FAIL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: "f189", sha: b0c23aee79375a4a3a8f4bc81ff977955621853b, pkg: rustkube, filter: "test(/netpol_mode::|netpol_follows_the_published_mode/)" }
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Named tests fail without the fix
+        env:
+          FILTER: ${{ matrix.filter }}
+        run: |
+          set +e
+          git log --oneline -1
+          cargo nextest run --locked -p "${{ matrix.pkg }}" --no-fail-fast -E "$FILTER" 2>&1 | tee nc.log
+          rc=${PIPESTATUS[0]}
+          grep -E '^\s+(PASS|FAIL) ' nc.log | sed 's/\x1b\[[0-9;]*m//g'
+          ran=$(grep -cE '^\s+(PASS|FAIL) ' nc.log); failed=$(grep -cE '^\s+FAIL ' nc.log)
+          echo "ran=$ran failed=$failed rc=$rc"
+          [ "$ran" -gt 0 ] && [ "$failed" = "$ran" ] && { echo "NEGATIVE CONTROL OK: every named test fails without the fix"; exit 0; }
+          echo "NEGATIVE CONTROL BROKEN"; exit 1
