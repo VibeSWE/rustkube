@@ -9,3 +9,11 @@ final-status-level = "flaky"
 [[profile.default.overrides]]
 filter = 'package(rk-raft-store) & test(/^ha::durability::tests::(kill9_at_every|power_loss_at_every|three_voter_kill9)/)'
 slow-timeout = { period = "300s", terminate-after = 96 }
+
+# F-186: boot_to_ready_under_two_seconds is a wall-clock gate (< 2 s). It boots in ~0.2 s
+# alone (GHA 48451932500: rc4/rc5/tip medians 212-214 ms) but read 1.7-2.4 s under
+# neighbour-test CPU contention in loaded parallel runs. Run it ALONE so it measures the
+# boot path, not the load; the 2 s limit and the boot path are unchanged.
+[[profile.default.overrides]]
+filter = 'package(rustkube-server-single) & binary(suite) & test(=exit_criteria::boot_to_ready_under_two_seconds)'
+threads-required = "num-test-threads"
