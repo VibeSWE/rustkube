@@ -3721,6 +3721,7 @@ mod netpol_controller {
         NamespaceResource, NetpolController, NetpolControllerConfig, NetworkPolicyResource,
         NodeResource, PodResource,
     };
+    use rk_proxy_nft::{NftBackend, NftTransaction};
 
     fn meta(ns: &str, name: &str, labels: &[(&str, &str)]) -> ObjectMeta {
         ObjectMeta {
@@ -3770,8 +3771,19 @@ mod netpol_controller {
         (keys(SET_KNOWN[0]), keys(MAP_INGRESS[0]))
     }
 
-    #[tokio::test]
-    async fn programs_local_pods_and_follows_policy_deletion() {
+    struct Running {
+        backend: Arc<FakeNftBackend>,
+        handle: rk_proxy::NetpolHandle,
+        metrics: &'static ProxyMetrics,
+        shutdown: ShutdownController,
+        task: tokio::task::JoinHandle<Result<(), rk_proxy::ProxyError>>,
+        np_tx: MockWatchHandle,
+        keep: Vec<MockWatchHandle>,
+    }
+
+    /// A synced controller on `node-1` enforcing `deny-a` over pods a, b
+    /// (local) and c (remote).
+    async fn start(resync: Duration) -> Running {
         let mock = MockClient::with_format(ContentFormat::Protobuf);
         let mut node = Node {
             metadata: meta("", "node-1", &[]),
@@ -3785,17 +3797,17 @@ mod netpol_controller {
         let np = deny_a();
         let objs: Vec<(ObjectRef, RawObject)> = vec![
             (
-                np.object_ref().unwrap(),
+                np.object_ref().expect("object ref"),
                 encode_raw(&np, ContentFormat::Protobuf),
             ),
             (
-                ns.object_ref().unwrap(),
+                ns.object_ref().expect("object ref"),
                 encode_raw(&ns, ContentFormat::Protobuf),
             ),
             {
                 let n = NodeResource(node);
                 (
-                    n.object_ref().unwrap(),
+                    n.object_ref().expect("object ref"),
                     encode_raw(&n, ContentFormat::Protobuf),
                 )
             },
@@ -3809,7 +3821,7 @@ mod netpol_controller {
             pod("c", "node-2", "10.244.1.10"),
         ] {
             mock.seed_object(
-                &p.object_ref().unwrap(),
+                &p.object_ref().expect("object ref"),
                 encode_raw(&p, ContentFormat::Protobuf),
             )
             .expect("seed pod");
@@ -3827,7 +3839,9 @@ mod netpol_controller {
         let backend = Arc::new(FakeNftBackend::new());
         let mut cfg = NetpolControllerConfig::for_node("node-1");
         cfg.debounce = Duration::from_millis(10);
-        cfg.extra_gate_cidrs = vec![rk_proxy::rk_netpol::Cidr::parse("10.244.0.0/16").unwrap()];
+        cfg.resync_interval = resync;
+        cfg.extra_gate_cidrs =
+            vec![rk_proxy::rk_netpol::Cidr::parse("10.244.0.0/16").expect("cidr")];
         let marker = format!("{NETPOL_OWNER_PREFIX}node-1").into_bytes();
         let metrics: &'static ProxyMetrics = Box::leak(Box::new(ProxyMetrics::new()));
         let ctl = NetpolController::new(cfg, Arc::clone(&backend), marker)
@@ -3842,6 +3856,28 @@ mod netpol_controller {
                 .await
                 .expect("sync timeout")
         );
+        Running {
+            backend,
+            handle,
+            metrics,
+            shutdown,
+            task,
+            np_tx,
+            keep,
+        }
+    }
+
+    #[tokio::test]
+    async fn programs_local_pods_and_follows_policy_deletion() {
+        let Running {
+            backend,
+            handle,
+            metrics,
+            shutdown,
+            task,
+            np_tx,
+            keep,
+        } = start(Duration::ZERO).await;
         // x/a is isolated; every pod IP (the remote one too) is known.
         let (known, ing) = table_view(&backend);
         assert_eq!(known.len(), 3);
@@ -3875,5 +3911,138 @@ mod netpol_controller {
                 .contains_key(&(NFPROTO_INET, NETPOL_TABLE.to_owned()))
         );
         drop(keep);
+    }
+
+    /// Kernel drift (a known set flushed by hand, which while a policy exists
+    /// drops every pod) is repaired by the periodic resync even though no
+    /// object changed.
+    #[tokio::test]
+    async fn periodic_resync_repairs_a_flushed_known_set() {
+        let resync = Duration::from_millis(300);
+        let Running {
+            backend,
+            handle,
+            shutdown,
+            task,
+            metrics,
+            np_tx,
+            keep,
+        } = start(resync).await;
+        let before = table_view(&backend);
+        assert_eq!(before.0.len(), 3);
+        let generation = handle.stats().generation;
+        let programs = metrics
+            .network_policy_program_duration_seconds
+            .snapshot()
+            .count;
+        let latencies = metrics
+            .network_policy_sync_duration_seconds
+            .snapshot()
+            .count;
+        let mut flush = NftTransaction::new();
+        for set in [SET_KNOWN[0], MAP_INGRESS[0]] {
+            flush.push(NftOp::FlushSet {
+                family: NFPROTO_INET,
+                table: NETPOL_TABLE.to_owned(),
+                set: set.to_owned(),
+            });
+        }
+        backend.apply_transaction(&flush).expect("flush");
+        assert_eq!(table_view(&backend), (Vec::new(), Vec::new()));
+        let started = tokio::time::Instant::now();
+        while table_view(&backend) != before {
+            assert!(
+                started.elapsed() < resync * 3,
+                "flushed sets not repaired within the resync interval"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stats = handle.stats();
+        assert!(stats.generation > generation, "{stats:?}");
+        assert!(stats.repairs >= 1, "{stats:?}");
+        assert_eq!(stats.syncs, 1, "a repair is not a policy change: {stats:?}");
+        // The repair's cost is visible; it is not a change-latency sample.
+        assert!(
+            metrics
+                .network_policy_program_duration_seconds
+                .snapshot()
+                .count
+                > programs
+        );
+        assert_eq!(
+            metrics
+                .network_policy_sync_duration_seconds
+                .snapshot()
+                .count,
+            latencies
+        );
+        shutdown.shutdown();
+        task.await.expect("join").expect("clean exit");
+        drop((np_tx, keep));
+    }
+
+    /// Steady pod churn (a write every third of the interval) must not starve
+    /// drift repair: every write is a full program, so a set flushed mid-churn
+    /// is back within one interval (fleet scale: writes every 20 s, 60 s).
+    #[tokio::test]
+    async fn drift_is_repaired_under_steady_pod_churn() {
+        let resync = Duration::from_millis(600);
+        let Running {
+            backend,
+            handle,
+            shutdown,
+            task,
+            np_tx,
+            keep,
+            ..
+        } = start(resync).await;
+        let pods = keep.first().expect("pod watch");
+        let mut flushed_at = None;
+        let mut repaired = None;
+        for i in 0..9u8 {
+            let p = pod(
+                &format!("churn-{i}"),
+                "node-2",
+                &format!("10.244.1.{}", 100 + i),
+            );
+            assert!(pods.push_event(ClientWatchEvent::Added(encode_raw(
+                &p,
+                ContentFormat::Protobuf
+            ))));
+            if i == 3 {
+                let mut flush = NftTransaction::new();
+                flush.push(NftOp::FlushSet {
+                    family: NFPROTO_INET,
+                    table: NETPOL_TABLE.to_owned(),
+                    set: SET_KNOWN[0].to_owned(),
+                });
+                backend.apply_transaction(&flush).expect("flush");
+                flushed_at = Some(tokio::time::Instant::now());
+            }
+            let tick = tokio::time::Instant::now() + resync / 3;
+            while tokio::time::Instant::now() < tick {
+                if let (Some(at), None) = (flushed_at, repaired) {
+                    if table_view(&backend).0.contains(&vec![10, 244, 0, 10]) {
+                        repaired = Some(at.elapsed());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let took = repaired.expect("known set never repaired under churn");
+        assert!(took <= resync * 2, "repair took {took:?} under churn");
+        // Every pod, the churned ones too, is known at the end.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while table_view(&backend).0.len() != 12 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{:?}",
+                handle.stats()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        shutdown.shutdown();
+        task.await.expect("join").expect("clean exit");
+        drop((np_tx, keep));
     }
 }
