@@ -17,9 +17,11 @@
 pub mod cidr;
 pub mod compile;
 pub mod input;
+pub mod plan;
 
 pub use cidr::Cidr;
 pub use compile::{
     Allow, Compiled, Isolation, Issue, PeerMatch, PodRules, PortRange, Scope, compile,
 };
 pub use input::{NAMESPACE_NAME_LABEL, NamedPort, NamespaceInfo, PodInfo, Protocol};
+pub use plan::{AddrMatch, ChainPlan, PodPlan, RulePlan, Ruleset, Verdict, subtract};
