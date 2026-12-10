@@ -16,6 +16,12 @@
 //!    needs all nodes on one L2 segment, otherwise use `--cni-conf-dir` with
 //!    a multi-node CNI.
 //!
+//!    With `--pod-network-backend=vxlan|auto` ([`crate::pod_overlay`]) an
+//!    off-link peer (or, with `vxlan`, every peer) that published its vtep
+//!    MAC is reached through the VXLAN overlay instead: an onlink route
+//!    through the overlay device plus its neighbour / FDB / reply-path
+//!    entries; this node publishes its own vtep MAC on its Node.
+//!
 //! 3. (egress) keeps the node's pod masquerade rule ([`crate::pod_masq`]:
 //!    pod sources to destinations outside the pod ranges only, so pod ->
 //!    pod traffic across nodes keeps its source IP), installed before the
@@ -52,6 +58,7 @@ use std::time::Duration;
 
 use rk_api_core::Node;
 use rk_client_api::{Identity, RequestContext, RkClient};
+use rk_cni::overlay::MacAddr;
 use rk_informer::{
     InformerConfig, OverflowPolicy, SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
 };
@@ -61,11 +68,23 @@ use crate::config::{Ipv4Cidr, ServerConfig};
 use crate::default_cni::{WriteOutcome, conf_dir, remove_owned, render, write_owned};
 use crate::log;
 use crate::node_ipam::{NodeCidrPolicy, parse_pod_cidr, post_node_event};
+use crate::pod_overlay::{
+    self, ANNOTATION_BACKEND, ANNOTATION_VTEP_MAC, OverlayPeer, PodNetworkBackend,
+    PodNetworkSettings, VxlanSettings,
+};
+
+mod overlay;
+
+pub use overlay::{Published, vtep_annotation_patch};
+use overlay::{
+    apply_overlay_entries, ensure_overlay, plan_overlay_peer, publish_vtep, wants_overlay,
+};
 
 mod routes;
 
 pub use routes::{
-    GatewayRoute, HostRoute, OnLink, RouteDiff, desired_routes, diff_routes, on_link,
+    GatewayRoute, HostRoute, OnLink, PeerPlan, RouteDiff, desired_routes, diff_routes, on_link,
+    plan_peers,
 };
 
 /// `rtm_protocol` of the routes this module owns (`ip route ... proto 82`;
@@ -94,6 +113,10 @@ pub struct PeerNode {
     pub pod_cidr: String,
     /// First IPv4 `InternalIP`.
     pub internal_ip: Option<Ipv4Addr>,
+    /// [`ANNOTATION_VTEP_MAC`] as published.
+    pub vtep_mac: Option<String>,
+    /// [`ANNOTATION_BACKEND`] as published.
+    pub backend: Option<String>,
 }
 
 impl PeerNode {
@@ -106,12 +129,88 @@ impl PeerNode {
             .iter()
             .filter(|a| a.type_ == "InternalIP")
             .find_map(|a| a.address.parse::<Ipv4Addr>().ok());
+        let annotation = |k: &str| n.metadata.annotations.as_ref()?.get(k).cloned();
         Self {
             name: n.metadata.name.clone(),
             pod_cidr: n.spec.pod_cidr.clone(),
             internal_ip,
+            vtep_mac: annotation(ANNOTATION_VTEP_MAC),
+            backend: annotation(ANNOTATION_BACKEND),
         }
     }
+}
+
+/// The overlay half of a [`GatewayRoute`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Onlink {
+    /// Overlay device index.
+    pub oif: u32,
+    /// Own InternalIP (`src`).
+    pub src: Ipv4Addr,
+}
+
+/// A peer's IPv4 pod CIDR and InternalIP, or a problem.
+fn peer_target(
+    p: &PeerNode,
+    own_cidr: Option<Ipv4Cidr>,
+    policy: Option<NodeCidrPolicy>,
+    claimed: &[(&str, Ipv4Cidr)],
+    problems: &mut Vec<(String, String)>,
+) -> Option<(Ipv4Cidr, Ipv4Addr)> {
+    let Some(cidr) = parse_pod_cidr(&p.pod_cidr) else {
+        problems.push((
+            p.name.clone(),
+            format!(
+                "peer node {} has spec.podCIDR {:?}, not an IPv4 CIDR: the default pod network \
+                 routes IPv4 only",
+                p.name, p.pod_cidr
+            ),
+        ));
+        return None;
+    };
+    if let Some(why) = outside_policy(cidr, policy) {
+        problems.push((
+            p.name.clone(),
+            format!("peer node {} spec.podCIDR {cidr} {why}: not routed", p.name),
+        ));
+        return None;
+    }
+    if let Some((other, _)) = claimed
+        .iter()
+        .find(|(n, o)| *n != p.name && (o.contains_cidr(cidr) || cidr.contains_cidr(*o)))
+    {
+        problems.push((
+            p.name.clone(),
+            format!(
+                "peer node {} spec.podCIDR {cidr} overlaps peer node {other}'s: ambiguous \
+                 owner, not routed",
+                p.name
+            ),
+        ));
+        return None;
+    }
+    if own_cidr.is_some_and(|o| o.contains_cidr(cidr) || cidr.contains_cidr(o)) {
+        problems.push((
+            p.name.clone(),
+            format!(
+                "peer node {} spec.podCIDR {cidr} overlaps this node's podCIDR: not routed",
+                p.name
+            ),
+        ));
+        return None;
+    }
+    let Some(ip) = p.internal_ip else {
+        problems.push((
+            p.name.clone(),
+            format!(
+                "peer node {} has no IPv4 InternalIP: its pods ({cidr}) are unreachable from \
+                 this node",
+                p.name
+            ),
+        ));
+        return None;
+    };
+    Some((cidr, ip))
 }
 
 /// F-141: why `node` must not hand out pod addresses from `own_cidr` (its
@@ -207,6 +306,15 @@ fn outside_policy(cidr: Ipv4Cidr, policy: Option<NodeCidrPolicy>) -> Option<Stri
     }
 }
 
+/// Whether the owned kernel route `r` already is `d`.
+fn route_is(d: &GatewayRoute, r: &HostRoute) -> bool {
+    r.gateway == Some(d.via)
+        && match d.onlink {
+            None => !r.onlink,
+            Some(o) => r.onlink && r.oif == Some(o.oif) && r.prefsrc == Some(o.src),
+        }
+}
+
 /// Which pod ranges the node's egress masquerade rule covers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Masquerade {
@@ -238,6 +346,8 @@ pub fn route_only_config(cfg: &ServerConfig) -> NodeNetworkConfig {
         masquerade: Masquerade::Off,
         pod_network: cfg.node_cidr_policy().ok(),
         component: "rustkube-server",
+        backend: cfg.pod_overlay.backend,
+        vxlan: cfg.pod_overlay.vxlan.clone(),
     }
 }
 
@@ -254,17 +364,21 @@ pub fn embedded_config(cfg: &ServerConfig, claim: Option<&str>) -> NodeNetworkCo
         masquerade: Masquerade::Cluster(cfg.pod_cidr),
         pod_network: cfg.node_cidr_policy().ok(),
         component: "rustkube-server",
+        backend: cfg.pod_overlay.backend,
+        vxlan: cfg.pod_overlay.vxlan.clone(),
     }
 }
 
 /// [`NodeNetworkConfig`] of a `rustkube agent` worker on the default
 /// network, under the trusted pod network `policy` (F-126/F-140: a Node
-/// object can neither widen nor narrow what is masqueraded).
+/// object can neither widen nor narrow what is masqueraded), reaching other
+/// Nodes as `overlay` says (`--pod-network-backend`, `--vxlan-*`).
 #[must_use]
 pub fn worker_config(
     node_name: &str,
     data_dir: PathBuf,
     policy: NodeCidrPolicy,
+    overlay: &PodNetworkSettings,
 ) -> NodeNetworkConfig {
     NodeNetworkConfig {
         node_name: node_name.to_owned(),
@@ -274,6 +388,8 @@ pub fn worker_config(
         masquerade: Masquerade::Cluster(policy.cluster),
         pod_network: Some(policy),
         component: "rustkube-agent",
+        backend: overlay.backend,
+        vxlan: overlay.vxlan.clone(),
     }
 }
 
@@ -321,6 +437,10 @@ pub struct NodeNetworkConfig {
     pub pod_network: Option<NodeCidrPolicy>,
     /// Event source component.
     pub component: &'static str,
+    /// `--pod-network-backend`.
+    pub backend: PodNetworkBackend,
+    /// The overlay device settings (with `vxlan` / `auto`).
+    pub vxlan: VxlanSettings,
 }
 
 /// A request context as `system:node:<name>` (what a node's informer and
@@ -338,10 +458,13 @@ pub fn node_context(node_name: &str) -> RequestContext {
 struct Applied {
     conflist: Option<Result<WriteOutcome, String>>,
     problems: Vec<(String, String)>,
+    pending: Vec<String>,
     errors: Vec<String>,
     changed: usize,
     /// F-158: quiescing failed: retry soon (fail closed, never write).
     quiesce_failed: bool,
+    /// This node's vtep MAC once its overlay device is up.
+    vtep_mac: Option<MacAddr>,
 }
 
 /// The default conflist step of one pass ([`ConflistMode`]): `None` when
@@ -414,9 +537,38 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
             return out;
         }
     };
-    let (want, problems) = desired_routes(&cfg.node_name, own, cfg.pod_network, peers, &routes);
-    out.problems = problems;
-    let diff = diff_routes(&want, &routes, RTPROT_RUSTKUBE);
+    let overlay = if cfg.backend.uses_overlay() {
+        ensure_overlay(cfg, peers, &routes, &mut out)
+    } else {
+        None
+    };
+    let plan = plan_peers(
+        &cfg.node_name,
+        own,
+        cfg.pod_network,
+        peers,
+        &routes,
+        cfg.backend,
+        overlay,
+    );
+    out.problems = plan.problems;
+    out.pending = plan.pending;
+    if cfg.backend.uses_overlay() {
+        // Neighbours and FDB before the routes that need them.
+        apply_overlay_entries(cfg, own, overlay, &plan.overlay, &routes, &mut out);
+    }
+    apply_routes(&plan.routes, &routes, &mut out);
+    if !cfg.backend.uses_overlay() {
+        let (n, errors) = pod_overlay::teardown(&cfg.vxlan, &routes, RTPROT_RUSTKUBE);
+        out.changed += n;
+        out.errors.extend(errors);
+    }
+    out
+}
+
+/// Installs / removes the owned main-table pod routes (blocking).
+fn apply_routes(want: &[GatewayRoute], routes: &[HostRoute], out: &mut Applied) {
+    let diff = diff_routes(want, routes, RTPROT_RUSTKUBE);
     for (d, gw) in &diff.foreign {
         out.errors.push(format!(
             "route {}/{} already exists via {} (not installed by rustkube): left alone, so pods \
@@ -428,12 +580,19 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
         ));
     }
     for r in &diff.install {
-        match rk_cni::host_routes::replace_ipv4_owned_route(
-            r.dst,
-            r.dst_len,
-            r.via,
-            RTPROT_RUSTKUBE,
-        ) {
+        let res = match r.onlink {
+            None => rk_cni::host_routes::replace_ipv4_owned_route(
+                r.dst,
+                r.dst_len,
+                r.via,
+                RTPROT_RUSTKUBE,
+            ),
+            Some(o) => rk_cni::overlay::replace_ipv4_onlink_route(
+                &pod_overlay::pod_route(r.dst, r.dst_len, r.via, o.oif, o.src),
+                RTPROT_RUSTKUBE,
+            ),
+        };
+        match res {
             Ok(()) => out.changed += 1,
             Err(e) => out
                 .errors
@@ -446,7 +605,6 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
             Err(e) => out.errors.push(format!("delete route {dst}/{len}: {e}")),
         }
     }
-    out
 }
 
 /// The pod ranges [`crate::pod_masq`] covers (empty: nothing to install);
@@ -474,6 +632,7 @@ struct Reported {
     waiting: bool,
     conflist: Option<String>,
     problems: BTreeSet<(String, String)>,
+    pending: BTreeSet<String>,
     errors: BTreeSet<String>,
 }
 
@@ -492,11 +651,12 @@ where
         "node-network",
         "started",
         format!(
-            "node={} conflist={:?} routes={} masquerade={:?}",
+            "node={} conflist={:?} routes={} masquerade={:?} backend={}",
             log::quote_value(&cfg.node_name),
             cfg.conflist,
             cfg.routes,
-            cfg.masquerade
+            cfg.masquerade,
+            cfg.backend
         ),
     );
     let mut reported = Reported::default();
@@ -595,6 +755,10 @@ where
             .is_some_and(|(c, p)| *c == own_cidr && *p == peers);
         if force || !unchanged {
             last = Some((own_cidr.clone(), peers.clone()));
+            let published = peers
+                .iter()
+                .find(|p| !cfg.node_name.is_empty() && p.name == cfg.node_name)
+                .map(|p| (p.vtep_mac.clone(), p.backend.clone()));
             let job_cfg = cfg.clone();
             let job_cidr = own_cidr.clone();
             let applied =
@@ -602,6 +766,9 @@ where
             match applied {
                 Ok(a) => {
                     retry_quiesce = a.quiesce_failed;
+                    if let Some(published) = published {
+                        Box::pin(publish_vtep(client, ctx, cfg, &published, a.vtep_mac)).await;
+                    }
                     Box::pin(report(client, ctx, cfg, &own_cidr, a, reported)).await;
                 }
                 Err(e) => {
@@ -679,6 +846,19 @@ async fn report<C: RkClient>(
             format!("node={node} changed={}", a.changed),
         );
     }
+    let pending: BTreeSet<String> = a.pending.into_iter().collect();
+    for peer in pending.difference(&reported.pending) {
+        log::info(
+            "node-network",
+            "overlay_peer_pending",
+            format!(
+                "node={node} peer={} (no {ANNOTATION_VTEP_MAC} yet: no overlay entries until it \
+                 publishes one)",
+                log::quote_value(peer)
+            ),
+        );
+    }
+    reported.pending = pending;
     let errors: BTreeSet<String> = a.errors.into_iter().collect();
     for e in errors.difference(&reported.errors) {
         log::warn(
