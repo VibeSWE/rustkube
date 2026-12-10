@@ -67,6 +67,8 @@ pub mod envelope;
 mod error;
 mod flight;
 pub mod frame;
+#[cfg(test)]
+mod golden_fixture;
 #[cfg(unix)]
 mod grpc;
 #[cfg(unix)]

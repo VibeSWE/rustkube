@@ -1382,11 +1382,11 @@ mod tests {
     /// ciphertext, tag) for a fixed key, salt and nonce under both algorithms, built
     /// with exactly the steps of [`LocalAeadTransformer::encrypt_into`] (whose salt /
     /// nonce come from the CSPRNG). The production read path must open each one, so
-    /// the AAD it rebuilds matches byte for byte; the digest pins the on-disk bytes.
-    #[test]
-    #[ignore = "golden pending pin"]
-    fn golden_rk_aead_v1_frame_bytes() {
-        const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
+    /// the AAD it rebuilds matches byte for byte. F-038: the full stored bytes
+    /// are pinned in `src/testdata/rk_aead_v1_frames.hex` (captured from the
+    /// wave5 tip); key, salt and nonce are fixed synthetic test values, never
+    /// real key material.
+    fn golden_rk_aead_v1_frames() -> Vec<u8> {
         let key = SecretKey::from_bytes([0x3C; 32]);
         let storage_key: &[u8] = b"/registry/secrets/default/golden";
         let plaintext: &[u8] = b"k8s\0golden-secret-payload";
@@ -1415,8 +1415,32 @@ mod tests {
             );
             all.extend_from_slice(&stored);
         }
-        let digest = fnv1a64(&all);
-        assert_eq!(digest, GOLDEN, "rk-aead v1 frames digest {digest:#018x}");
+        all
+    }
+
+    const RK_AEAD_V1_FIXTURE: &str = "src/testdata/rk_aead_v1_frames.hex";
+
+    #[test]
+    fn golden_rk_aead_v1_frame_bytes() {
+        let all = golden_rk_aead_v1_frames();
+        crate::golden_fixture::assert_golden(
+            &format!("rk-aead v1 frames (fnv1a64 {:#018x})", fnv1a64(&all)),
+            include_str!("testdata/rk_aead_v1_frames.hex"),
+            &all,
+        );
+    }
+
+    /// Regenerates [`RK_AEAD_V1_FIXTURE`] (a deliberate format change only).
+    #[test]
+    #[ignore = "regenerates the golden fixture; run deliberately"]
+    fn regenerate_rk_aead_v1_frames_fixture() {
+        crate::golden_fixture::regenerate(
+            &format!("{}/{RK_AEAD_V1_FIXTURE}", env!("CARGO_MANIFEST_DIR")),
+            "F-038 golden: rk-aead v1 stored values, AES-256-GCM then ChaCha20-Poly1305 \
+             (transformer::tests::golden_rk_aead_v1_frames); regenerate: cargo test -p \
+             rk-crypto-kms --lib regenerate_rk_aead_v1_frames_fixture -- --ignored",
+            &golden_rk_aead_v1_frames(),
+        );
     }
 
     /// crate-perf: the KMS write path seals `encryptedData` straight into the output

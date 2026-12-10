@@ -805,24 +805,91 @@ mod tests {
         })
     }
 
-    /// Crate-perf item 14 golden: the forwarded-outcome bytes (including a batch
-    /// result whose `prev` is populated) must stay identical across in-memory
-    /// layout changes of `BatchOpResult` / `KvEntry`. `GOLDEN` is the digest of
-    /// the encoder at 87613e85.
-    #[test]
-    #[ignore = "golden pending pin"]
-    fn outcome_bytes_are_stable() {
-        const GOLDEN: u64 = 0; // owner pins from 87613e85
+    /// Every [`ProposalOutcome`] variant (exhaustive: no wildcard), so a new
+    /// variant fails to compile here until the golden covers it.
+    fn outcome_variant(o: &ProposalOutcome) -> &'static str {
+        match o {
+            Ok(ProposalResult::Txn(TxnOutcome::Committed { .. })) => "txn-committed",
+            Ok(ProposalResult::Txn(TxnOutcome::Conflict { .. })) => "txn-conflict",
+            Ok(ProposalResult::Batch(_)) => "batch",
+            Ok(ProposalResult::Compact(_)) => "compact",
+            Err(StoreError::Conflict { .. }) => "err-conflict",
+            Err(StoreError::Compacted { .. }) => "err-compacted",
+            Err(StoreError::NotFound) => "err-not-found",
+            Err(StoreError::Transient(_)) => "err-transient",
+            Err(StoreError::UncertainWrite) => "err-uncertain",
+            Err(StoreError::EntityTooLarge) => "err-too-large",
+        }
+    }
+
+    /// The labels [`outcome_variant`] returns, one per variant.
+    const ALL_OUTCOME_VARIANTS: [&str; 10] = [
+        "txn-committed",
+        "txn-conflict",
+        "batch",
+        "compact",
+        "err-conflict",
+        "err-compacted",
+        "err-not-found",
+        "err-transient",
+        "err-uncertain",
+        "err-too-large",
+    ];
+
+    /// The forwarded-reply bytes the golden pins: every [`outcomes`] entry,
+    /// then a `Transient` error for every [`TRANSIENT`] message (its table
+    /// index is the wire code), then a [`refused_reply`] certificate.
+    fn golden_forward_bytes() -> Vec<u8> {
         let mut buf = Vec::new();
         for o in outcomes() {
             encode_outcome(&o, &mut buf).unwrap();
         }
-        let d = fnv1a(&buf);
-        assert_eq!(
-            d,
-            GOLDEN,
-            "forward outcome digest {d:#018x} (len {})",
-            buf.len()
+        for &m in TRANSIENT {
+            encode_outcome(&Err(StoreError::Transient(m)), &mut buf).unwrap();
+        }
+        buf.extend_from_slice(&refused_reply(1_000_000_000_016));
+        buf
+    }
+
+    const FORWARD_FIXTURE: &str = "src/testdata/forward_outcomes.hex";
+
+    /// Crate-perf item 14 golden: the forwarded-outcome bytes (including a batch
+    /// result whose `prev` is populated) must stay identical across in-memory
+    /// layout changes of `BatchOpResult` / `KvEntry`. F-038: the full bytes
+    /// are pinned in `src/testdata/forward_outcomes.hex` (captured from the
+    /// wave5 tip); a mixed-version cluster forwards these between voters.
+    #[test]
+    fn outcome_bytes_are_stable() {
+        let buf = golden_forward_bytes();
+        crate::golden_fixture::assert_golden(
+            &format!("forward outcomes (fnv1a {:#018x})", fnv1a(&buf)),
+            include_str!("../testdata/forward_outcomes.hex"),
+            &buf,
+        );
+    }
+
+    /// The golden covers every outcome variant: a variant missing from
+    /// [`outcomes`] (or added to [`ProposalOutcome`] without a label) fails.
+    #[test]
+    fn golden_covers_every_outcome_variant() {
+        let seen: std::collections::BTreeSet<&str> =
+            outcomes().iter().map(outcome_variant).collect();
+        let all: std::collections::BTreeSet<&str> = ALL_OUTCOME_VARIANTS.into_iter().collect();
+        assert_eq!(all.len(), ALL_OUTCOME_VARIANTS.len(), "duplicate label");
+        assert_eq!(seen, all, "outcomes() must hold every variant");
+    }
+
+    /// Regenerates [`FORWARD_FIXTURE`] (a deliberate wire change only; voters
+    /// of different versions exchange these bytes).
+    #[test]
+    #[ignore = "regenerates the golden fixture; run deliberately"]
+    fn regenerate_forward_outcomes_fixture() {
+        crate::golden_fixture::regenerate(
+            &format!("{}/{FORWARD_FIXTURE}", env!("CARGO_MANIFEST_DIR")),
+            "F-038 golden: forwarded outcomes, every TRANSIENT code and a refused \
+             certificate (ha::fwd::tests::golden_forward_bytes); regenerate: cargo test -p \
+             rk-raft-store --lib regenerate_forward_outcomes_fixture -- --ignored",
+            &golden_forward_bytes(),
         );
     }
 

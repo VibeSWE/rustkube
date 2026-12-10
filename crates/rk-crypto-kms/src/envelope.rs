@@ -824,11 +824,11 @@ mod tests {
     /// annotations. `encryptedData` is sealed with exactly the steps of [`seal_seed`]
     /// (`info || nonce || AES-256-GCM(seed_key(seed, info)) || tag`) because
     /// `seal_seed` draws its info / nonce from the CSPRNG; the production read path
-    /// must open it. The digest pins the on-disk bytes byte for byte.
-    #[test]
-    #[ignore = "golden pending pin"]
-    fn golden_kms_v2_envelope_bytes() {
-        const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
+    /// must open it. F-038: the full stored bytes are pinned in
+    /// `src/testdata/kms_v2_envelope.hex` (captured from the wave5 tip); the
+    /// seed, info, nonce and wrapped seed are fixed synthetic test values,
+    /// never real key material.
+    fn golden_kms_v2_stored() -> Vec<u8> {
         let seed = SecretKey::from_bytes([0x5A; 32]);
         let info = [0x11u8; INFO_LEN];
         let nonce = [0x22u8; NONCE_LEN];
@@ -870,8 +870,31 @@ mod tests {
                 .as_slice(),
             plaintext
         );
-        let digest = fnv1a64(&stored);
-        assert_eq!(digest, GOLDEN, "kms v2 envelope digest {digest:#018x}");
+        stored
+    }
+
+    const KMS_V2_FIXTURE: &str = "src/testdata/kms_v2_envelope.hex";
+
+    #[test]
+    fn golden_kms_v2_envelope_bytes() {
+        let stored = golden_kms_v2_stored();
+        crate::golden_fixture::assert_golden(
+            &format!("kms v2 envelope (fnv1a64 {:#018x})", fnv1a64(&stored)),
+            include_str!("testdata/kms_v2_envelope.hex"),
+            &stored,
+        );
+    }
+
+    /// Regenerates [`KMS_V2_FIXTURE`] (a deliberate format change only).
+    #[test]
+    #[ignore = "regenerates the golden fixture; run deliberately"]
+    fn regenerate_kms_v2_envelope_fixture() {
+        crate::golden_fixture::regenerate(
+            &format!("{}/{KMS_V2_FIXTURE}", env!("CARGO_MANIFEST_DIR")),
+            "F-038 golden: KMS v2 stored value (envelope::tests::golden_kms_v2_stored); \
+             regenerate: cargo test -p rk-crypto-kms --lib regenerate_kms_v2_envelope_fixture -- --ignored",
+            &golden_kms_v2_stored(),
+        );
     }
 
     #[test]
