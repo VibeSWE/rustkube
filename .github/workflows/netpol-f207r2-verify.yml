@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f207-r2", sha: a53964a7888dbed3be8c914dfef71bfbddf1de92, crates: "rk-proxy rk-kubelet rustkube" }
+          - { id: "f207-r2", sha: e846acd39f62a3a423850ff5a6e2f3bc5d81a0c4, crates: "rk-proxy rk-kubelet rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f207-r2", sha: 77c8650c4d93f8a48dc3458c3741a6170bfb96e9, pkgs: "rustkube", filter: "test(/netpol_gate::|an_older_control_plane_fails_the_read_naming_the_skew_rule|node_config_is_published_and_readable_only_by_nodes/)" }
+          - { id: "f207-r2", sha: 5abacc79da458ca53ff9b26c3dad767d8d6d97a4, pkgs: "rustkube", filter: "test(/netpol_gate::|an_older_control_plane_fails_the_read_naming_the_skew_rule|node_config_is_published_and_readable_only_by_nodes/)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
