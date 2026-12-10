@@ -2241,6 +2241,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-netpol-nft"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "rk-api-meta",
+ "rk-api-networking",
+ "rk-netpol",
+ "rk-proxy-nft",
+]
+
+[[package]]
 name = "rk-projected"
 version = "0.0.1"
 dependencies = [
