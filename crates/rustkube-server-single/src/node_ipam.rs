@@ -751,6 +751,51 @@ mod tests {
     }
 
     #[test]
+    fn residual_daemonset_pods_leave_through_the_eviction_api() {
+        // F-166 (rc6): reading a budget's ALLOWED DISRUPTIONS reserves
+        // nothing, so a later direct `kubectl delete pod` can spend an
+        // allowance concurrent maintenance already took. Each residual
+        // DaemonSet pod is submitted as a policy/v1 Eviction instead (the
+        // apiserver checks and charges the budget atomically, or refuses
+        // with 429 and disrupts nothing), and a refusal is re-run, never
+        // turned into a delete.
+        let policy =
+            NodeCidrPolicy::new(cidr("10.244.0.0/16"), 24).unwrap_or_else(|e| panic!("{e}"));
+        let hint = legacy_pod_cidr_steps("cp", "10.244.0.0/16", policy);
+        for want in [
+            "kubectl create --raw /api/v1/namespaces/NS/pods/NAME/eviction -f -",
+            r#"{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"NAME","namespace":"NS"}}"#,
+            "TooManyRequests (429)",
+            "re-run the same eviction",
+            "never deleted directly",
+        ] {
+            assert!(hint.contains(want), "{want:?} missing: {hint}");
+        }
+        assert!(
+            !hint.contains("kubectl delete pod"),
+            "residual pods must not be deleted outside the Eviction API: {hint}"
+        );
+        assert!(
+            !hint.contains("ALLOWED DISRUPTIONS"),
+            "a budget read must not gate a disruption: {hint}"
+        );
+        let order: Vec<usize> = [
+            "only after the drain succeeded",
+            ":NoSchedule",
+            "/eviction -f -",
+            "TooManyRequests",
+            "(4)",
+        ]
+        .iter()
+        .map(|m| {
+            hint.find(m)
+                .unwrap_or_else(|| panic!("{m} missing: {hint}"))
+        })
+        .collect();
+        assert!(order.is_sorted(), "{hint}");
+    }
+
+    #[test]
     fn shared_handle_serializes_claims() {
         let ipam = SharedIpam::new(
             NodeCidrPolicy::new(cidr("10.244.0.0/16"), 24).unwrap_or_else(|e| panic!("{e}")),
