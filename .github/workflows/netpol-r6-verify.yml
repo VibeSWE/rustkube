@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f191", sha: 0c63acb15b37cc5ea2e109dffb54c7dcd608d21a, crates: "rk-netpol rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube" }
+          - { id: "f191", sha: 3c8adfb7b07d4e017e79d96285cfc754bf39926b, crates: "rk-netpol rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube" }
     steps:
       - name: Free runner disk
         run: |
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f191", sha: 4b1e766f425f3e38a642c26461f6941b568d2574, pkgs: "rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube", filter: "test(/oversized_cutover_is_retryable|degraded_watch_|netpol_degraded_condition_is_reported|node_health_follows_the_degraded_watch|netpol_degraded::/)" }
+          - { id: "f191", sha: 3d5db693d43933b073ac95a5967bb98103e7571a, pkgs: "rk-netpol-nft rk-proxy rk-kubelet rustkube-server-single rustkube", filter: "test(/oversized_cutover_is_retryable|degraded_watch_|netpol_degraded_condition_is_reported|node_health_follows_the_degraded_watch|netpol_degraded::/)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
