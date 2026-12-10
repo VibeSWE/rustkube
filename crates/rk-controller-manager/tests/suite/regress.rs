@@ -3,7 +3,8 @@
 //! pure-logic findings (P2-2, P2-3, P2-4, P2-6, P2-7, P2-9, P2-10) are also
 //! covered by unit tests next to the code.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rk_api_apps::{Deployment, DeploymentStrategy, ReplicaSet};
@@ -756,7 +757,11 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
     let d = server.get::<Deployment>("uidp", "hist").unwrap();
     let old_rs = rs_of(&server, &d)[0].metadata.name.clone();
     let foreign_rs = old_rs.clone();
+    // Set by the hook, i.e. once history cleanup's DELETE reached the old RS.
+    let swapped = Arc::new(AtomicBool::new(false));
+    let swapped_in_hook = Arc::clone(&swapped);
     server.on_write("apps", "replicasets", &old_rs, move |s| {
+        swapped_in_hook.store(true, Ordering::SeqCst);
         s.delete_now::<ReplicaSet>("uidp", &foreign_rs);
         let mut rs = ReplicaSet {
             metadata: meta("uidp", &foreign_rs),
@@ -773,6 +778,17 @@ async fn p2_8_stale_deletes_carry_uid_preconditions() {
     eventually(&server, "uidp", "v2 rolled out", || {
         deployment_done(&server, "uidp", "hist", 1, "v2")
     })
+    .await;
+    // F-202: "v2 rolled out" holds once the old RS is scaled to 0, BEFORE
+    // history cleanup deletes it; checking survival from then raced the
+    // cleanup (the old, still-owned RS failed the check at once). Wait until
+    // the cleanup DELETE has hit the hook and the foreign RS is in place.
+    eventually(
+        &server,
+        "uidp",
+        "history cleanup reached the old ReplicaSet",
+        || swapped.load(Ordering::SeqCst),
+    )
     .await;
     consistently(
         "recreated same-name ReplicaSet survives cleanup",
