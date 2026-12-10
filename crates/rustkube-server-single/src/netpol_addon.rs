@@ -181,10 +181,9 @@ pub fn watch_bridge_filtering(
     recheck: Duration,
 ) -> BridgeWatch {
     let node = log::quote_value(node);
-    let report = move |why: Option<&str>| {
-        if let Some(h) = &netpol {
-            h.set_precondition(why.map(bridge_precondition));
-        }
+    // DO-NOT-LAND control: the pre-fix snapshot (the precondition is never updated).
+    let report = move |_why: Option<&str>| {
+        let _ = &netpol;
     };
     report(first.failure());
     let mut held = first.failure().is_some_and(|why| {
