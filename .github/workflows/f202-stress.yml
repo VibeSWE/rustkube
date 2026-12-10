@@ -1,0 +1,37 @@
+# F-202 stress (branch-only, never lands): runs ./f202-stress.sh (one test, 300
+# isolated runs + 300 at -P8 under load) on the rc6 tip.
+name: F-202 stress
+on:
+  push:
+    branches: ["t3/a2-f202-stress*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: f202-stress
+      - name: Stress
+        shell: bash {0}
+        run: ./f202-stress.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f202-logs
+          path: out/
+          if-no-files-found: ignore
