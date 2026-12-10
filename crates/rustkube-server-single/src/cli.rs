@@ -188,7 +188,8 @@ Options:
                                distro dirs /usr/libexec/cni and /usr/lib/cni for the default config)
   --pod-network-backend <MODE> How that default pod network reaches other Nodes: host-gw
                                (default; one L2 segment), vxlan (a VXLAN overlay to every Node)
-                               or auto (host-gw on-link, VXLAN for Nodes behind a router)
+                               or auto (host-gw on-link, VXLAN for Nodes behind a router);
+                               with vxlan/auto new pods get the overlay MTU (underlay - 50)
   --vxlan-vni <N>              VXLAN network id of that overlay (default: 1)
   --vxlan-port <PORT>          Its UDP port, open between Nodes (default: 8472)
   --vxlan-device <NAME>        Its device (default: rk.vxlan)

@@ -200,7 +200,8 @@ options:
                                   prefix when smaller)
   --pod-network-backend <MODE>    how that default network reaches other Nodes: host-gw
                                   (default; one L2 segment), vxlan (a VXLAN overlay to every
-                                  Node) or auto (host-gw on-link, VXLAN behind a router)
+                                  Node) or auto (host-gw on-link, VXLAN behind a router);
+                                  with vxlan/auto new pods get the overlay MTU (underlay - 50)
   --vxlan-vni <N>                 VXLAN network id of that overlay (default: 1)
   --vxlan-port <PORT>             its UDP port, open between Nodes (default: 8472)
   --vxlan-device <NAME>           its device (default: rk.vxlan)
