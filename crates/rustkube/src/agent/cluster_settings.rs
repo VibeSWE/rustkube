@@ -9,6 +9,12 @@
 //! ([`super::AgentConfig::cluster_settings_from_server`]): a `--kubeconfig`
 //! node (K3s / kubeadm) and `--fake-runtime` keep the DNS flags as given.
 //!
+//! F-189: an agent that enforces NetworkPolicies by default (no
+//! `--network-policy`) follows the published mode: under the control
+//! plane's `--network-policy=off` the node-wide read grant is removed, so it
+//! does not enforce (loudly) instead of failing its first sync on a 403; an
+//! explicit `--network-policy=native` there is refused with the fix.
+//!
 //! F-140/F-144: the RustKube-managed default pod network (decided first,
 //! from the CNI dirs alone) needs a trusted pod network policy in every
 //! credential mode: `--cluster-cidr` / `--node-cidr-mask-size`, else the
@@ -23,7 +29,9 @@ use rk_client_api::{GetOptions, NamespaceScope, RkClient};
 use rk_controller_manager::resource::Kube;
 use rustkube_server_single::node_config::{NAME, NAMESPACE, NodeClusterConfig};
 
-use super::{AgentConfig, AgentError, agent_err, enroll_ctx};
+use rk_proxy::NetworkPolicyMode;
+
+use super::{AgentConfig, AgentError, AgentNetpol, BootstrapSource, agent_err, enroll_ctx};
 
 /// How long the agent waits for a control plane that has not published the
 /// settings yet (an HA control plane writes them once a controller manager
@@ -75,6 +83,52 @@ pub fn needed(cfg: &AgentConfig, managed: bool) -> Needs {
             && (cfg.cluster_dns.is_empty() || !cfg.cluster_domain_explicit),
         pod_network: managed && cfg.pod_network.is_none(),
     }
+}
+
+/// `cfg` enforces NetworkPolicies under a RustKube control plane (a
+/// `--kubeconfig` node has no published settings), so the control plane's
+/// mode matters ([`apply_netpol`]).
+#[must_use]
+pub fn netpol_needed(cfg: &AgentConfig) -> bool {
+    !matches!(cfg.bootstrap, BootstrapSource::NodeKubeconfig(_))
+        && !matches!(
+            cfg.network_policy,
+            AgentNetpol::Off | AgentNetpol::OffRemoveStale
+        )
+}
+
+/// F-189: under the control plane's `--network-policy=off` a default
+/// enforcing agent does not enforce (logged as a warning; a table left by an
+/// earlier native run is removed, never on a fake backend).
+///
+/// # Errors
+/// An explicit `--network-policy=native` there: its first sync could only
+/// fail on the missing grant.
+pub fn apply_netpol(cfg: &mut AgentConfig, s: &NodeClusterConfig) -> Result<(), AgentError> {
+    if s.network_policy != Some(NetworkPolicyMode::Off) {
+        return Ok(());
+    }
+    if cfg.network_policy_explicit {
+        return Err(agent_err(format!(
+            "--network-policy=native, but the control plane runs --network-policy=off \
+             ({NAMESPACE}/{NAME}), which removes the node-wide read grant native enforcement \
+             needs: drop the flag (this node then follows the control plane) or run the control \
+             plane with --network-policy=native"
+        )));
+    }
+    cfg.network_policy = if matches!(cfg.network_policy, AgentNetpol::Fake(_)) {
+        AgentNetpol::Off
+    } else {
+        AgentNetpol::OffRemoveStale
+    };
+    rustkube_server_single::log::warn(
+        "agent",
+        "netpol_mode",
+        "the control plane runs --network-policy=off: this node does NOT enforce \
+         NetworkPolicies (an external CNI must); pass --network-policy=native only with a \
+         control plane in native mode",
+    );
+    Ok(())
 }
 
 /// Reads the published settings, waiting up to `wait` for them to appear.
@@ -341,5 +395,50 @@ mod tests {
                 pod_network: true
             }
         );
+    }
+
+    /// F-189: a default enforcing agent follows the control plane's `off`
+    /// (not enforced, stale table removed; a fake backend is never cleaned),
+    /// an explicit `--network-policy=native` there is refused, and a native
+    /// control plane or one that predates the key changes nothing.
+    #[test]
+    fn netpol_follows_the_published_mode_unless_explicit() {
+        use std::sync::Arc;
+
+        use rk_proxy::rk_proxy_nft::FakeNftBackend;
+
+        let mode = |m: Option<NetworkPolicyMode>| {
+            let mut s = published();
+            s.network_policy = m;
+            s
+        };
+        let off = mode(Some(NetworkPolicyMode::Off));
+        let dbg = |c: &AgentConfig| format!("{:?}", c.network_policy);
+
+        let mut cfg = parse(&[]);
+        assert!(netpol_needed(&cfg), "default native on a real runtime");
+        for keep in [None, Some(NetworkPolicyMode::Native)] {
+            apply_netpol(&mut cfg, &mode(keep)).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(dbg(&cfg), "Native", "{keep:?}");
+        }
+        apply_netpol(&mut cfg, &off).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(dbg(&cfg), "OffRemoveStale");
+        assert!(!netpol_needed(&cfg), "nothing left to decide");
+
+        let mut fake = parse(&[]);
+        fake.network_policy = AgentNetpol::Fake(Arc::new(FakeNftBackend::new()));
+        apply_netpol(&mut fake, &off).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(dbg(&fake), "Off", "a fake backend never touches the host");
+
+        let mut explicit = parse(&["--network-policy", "native"]);
+        assert!(explicit.network_policy_explicit);
+        let e = apply_netpol(&mut explicit, &off).expect_err("explicit native vs off");
+        assert!(e.to_string().contains("--network-policy=off"), "{e}");
+        assert_eq!(dbg(&explicit), "Native", "unchanged");
+
+        assert!(!netpol_needed(&parse(&["--network-policy", "off"])));
+        let mut kubeconfig_node = parse(&[]);
+        kubeconfig_node.bootstrap = BootstrapSource::NodeKubeconfig("/k".into());
+        assert!(!netpol_needed(&kubeconfig_node), "no published settings to read");
     }
 }

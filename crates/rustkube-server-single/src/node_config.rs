@@ -1,8 +1,10 @@
 //! Cluster settings a joined worker needs and cannot know on its own,
 //! published by the control plane as `ConfigMap kube-system/`[`NAME`]
 //! (F-124): the cluster DNS Service IP (`--cluster-dns`), the cluster domain
-//! (`--cluster-domain`), and the pod network with its per-Node block size
-//! (`--pod-cidr`, `--node-cidr-mask-size`).
+//! (`--cluster-domain`), the pod network with its per-Node block size
+//! (`--pod-cidr`, `--node-cidr-mask-size`), and (F-189) the NetworkPolicy
+//! mode (`--network-policy`): a worker left at its default follows it, since
+//! under `off` the node-wide read grant its native enforcer needs is removed.
 //!
 //! `rustkube agent` reads it with its node credentials after enrollment
 //! (the agent-join authorizer grants every `system:node:*` exactly `get` on
@@ -45,6 +47,9 @@ pub const KEY_CLUSTER_DOMAIN: &str = "clusterDomain";
 pub const KEY_CLUSTER_CIDR: &str = "clusterCIDR";
 /// Key: the prefix length of each Node's pod CIDR block.
 pub const KEY_NODE_CIDR_MASK_SIZE: &str = "nodeCIDRMaskSize";
+/// Key: the server's NetworkPolicy mode (`native` / `off`; F-189). Optional:
+/// an object published before it is read as "not stated".
+pub const KEY_NETWORK_POLICY: &str = "networkPolicy";
 /// Label stamped on the published object.
 pub const LABEL: (&str, &str) = ("rustkube.io/addon", "node-config");
 
@@ -59,6 +64,9 @@ pub struct NodeClusterConfig {
     pub cluster_cidr: Ipv4Cidr,
     /// Prefix length of each Node's block of [`Self::cluster_cidr`].
     pub node_cidr_mask_size: u8,
+    /// The server's `--network-policy` (`None`: an object published by a
+    /// server that predates [`KEY_NETWORK_POLICY`]).
+    pub network_policy: Option<rk_proxy::NetworkPolicyMode>,
 }
 
 impl NodeClusterConfig {
@@ -75,13 +83,14 @@ impl NodeClusterConfig {
                 .unwrap_or_else(|| cfg.cluster_domain.clone()),
             cluster_cidr: cfg.pod_cidr,
             node_cidr_mask_size: policy.mask,
+            network_policy: Some(cfg.network_policy),
         })
     }
 
     /// The ConfigMap `data`.
     #[must_use]
     pub fn to_data(&self) -> BTreeMap<String, String> {
-        BTreeMap::from([
+        let mut data = BTreeMap::from([
             (KEY_CLUSTER_DNS.to_owned(), self.cluster_dns.to_string()),
             (KEY_CLUSTER_DOMAIN.to_owned(), self.cluster_domain.clone()),
             (KEY_CLUSTER_CIDR.to_owned(), self.cluster_cidr.to_string()),
@@ -89,7 +98,11 @@ impl NodeClusterConfig {
                 KEY_NODE_CIDR_MASK_SIZE.to_owned(),
                 self.node_cidr_mask_size.to_string(),
             ),
-        ])
+        ]);
+        if let Some(m) = self.network_policy {
+            data.insert(KEY_NETWORK_POLICY.to_owned(), m.as_str().to_owned());
+        }
+        data
     }
 
     /// Parses the ConfigMap `data` (every key required, each validated).
@@ -124,11 +137,18 @@ impl NodeClusterConfig {
             .ok()
             .filter(|&m| crate::node_ipam::NodeCidrPolicy::new(cluster_cidr, m).is_ok())
             .ok_or_else(|| bad(KEY_NODE_CIDR_MASK_SIZE, mask))?;
+        let network_policy = match data.get(KEY_NETWORK_POLICY).map(|v| v.trim()) {
+            None => None,
+            Some(v) => Some(
+                rk_proxy::NetworkPolicyMode::parse(v).ok_or_else(|| bad(KEY_NETWORK_POLICY, v))?,
+            ),
+        };
         Ok(Self {
             cluster_dns,
             cluster_domain: domain,
             cluster_cidr,
             node_cidr_mask_size,
+            network_policy,
         })
     }
 
@@ -236,11 +256,13 @@ async fn publish<C: RkClient>(
                     "reconciled",
                     format!(
                         "{NAMESPACE}/{NAME} differed from this server's flags; rewritten to \
-                         clusterDNS={} clusterDomain={} clusterCIDR={} nodeCIDRMaskSize={}",
+                         clusterDNS={} clusterDomain={} clusterCIDR={} nodeCIDRMaskSize={} \
+                         networkPolicy={}",
                         want.cluster_dns,
                         want.cluster_domain,
                         want.cluster_cidr,
-                        want.node_cidr_mask_size
+                        want.node_cidr_mask_size,
+                        want.network_policy.map_or("unset", rk_proxy::NetworkPolicyMode::as_str)
                     ),
                 );
                 return Ok(());
@@ -299,6 +321,7 @@ mod tests {
         assert_eq!(c.cluster_domain, "cluster.local");
         assert_eq!(c.cluster_cidr.to_string(), "10.244.0.0/16");
         assert_eq!(c.node_cidr_mask_size, 24);
+        assert_eq!(c.network_policy, Some(rk_proxy::NetworkPolicyMode::Native));
         assert_eq!(NodeClusterConfig::from_data(&c.to_data()), Ok(c.clone()));
 
         cfg.cluster_dns = Some("10.43.0.53".parse().unwrap_or_else(|e| panic!("{e}")));
@@ -345,11 +368,34 @@ mod tests {
             (KEY_CLUSTER_CIDR, "10.244.0.0"),
             (KEY_NODE_CIDR_MASK_SIZE, "8"),
             (KEY_NODE_CIDR_MASK_SIZE, "31"),
+            (KEY_NETWORK_POLICY, "external"),
+            (KEY_NETWORK_POLICY, ""),
         ] {
             let mut d = good.clone();
             d.insert(key.to_owned(), v.to_owned());
             assert!(NodeClusterConfig::from_data(&d).is_err(), "{key}={v:?}");
         }
+    }
+
+    /// F-189: the server's `--network-policy` is published, and an object
+    /// from a server that predates the key still parses (mode not stated).
+    #[test]
+    fn publishes_the_network_policy_mode_and_reads_legacy_objects() {
+        use rk_proxy::NetworkPolicyMode;
+        let mut cfg = ServerConfig::new("/x");
+        cfg.network_policy = NetworkPolicyMode::Off;
+        let c = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
+        let mut data = c.to_data();
+        assert_eq!(data.get(KEY_NETWORK_POLICY).map(String::as_str), Some("off"));
+        assert_eq!(NodeClusterConfig::from_data(&data), Ok(c.clone()));
+        data.remove(KEY_NETWORK_POLICY);
+        let legacy = NodeClusterConfig::from_data(&data).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(legacy.network_policy, None);
+        assert_eq!(
+            reconciled(legacy.object(), &c).map(|o| o.0.data),
+            Some(Some(c.to_data())),
+            "a legacy object is rewritten with the mode"
+        );
     }
 
     /// F-138: every domain spelling the server accepts is published in the

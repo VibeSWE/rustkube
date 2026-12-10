@@ -230,8 +230,10 @@ options:
   --disable-proxy                 do not run the Service proxy
                                   (default with --fake-runtime)
   --network-policy <native|off>   NetworkPolicy enforcement: native nftables (default;
-                                  off with --fake-runtime), or off (the CNI enforces; a
-                                  table left by a native run is removed)
+                                  off with --fake-runtime; without the flag a RustKube
+                                  control plane's --network-policy=off is followed), or
+                                  off (the CNI enforces; a table left by a native run is
+                                  removed)
   -h, --help                      show this help
 
 commands (talk to the running agent over <data-dir>/agent.sock, root only):
@@ -472,6 +474,11 @@ pub struct AgentConfig {
     pub proxy: AgentProxy,
     /// NetworkPolicy enforcement.
     pub network_policy: AgentNetpol,
+    /// `--network-policy` was given. F-189: otherwise an enforcing default
+    /// follows the RustKube control plane's published mode
+    /// ([`cluster_settings::apply_netpol`]): its `off` removes the node-wide
+    /// read grant the enforcer needs.
+    pub network_policy_explicit: bool,
     /// Node Lease renew interval override (`None`: kubelet default).
     pub lease_renew_interval: Option<Duration>,
     /// Cluster DNS Service IPs for `ClusterFirst` pods (`--cluster-dns`;
@@ -524,6 +531,7 @@ impl AgentConfig {
             cert_expiration: None,
             proxy: AgentProxy::Off,
             network_policy: AgentNetpol::Off,
+            network_policy_explicit: false,
             lease_renew_interval: None,
             cluster_dns: Vec::new(),
             cluster_domain: DEFAULT_CLUSTER_DOMAIN.to_owned(),
@@ -1032,6 +1040,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
         Some(NetworkPolicyMode::Native) | None => AgentNetpol::Native,
         Some(NetworkPolicyMode::Off) => AgentNetpol::OffRemoveStale,
     };
+    cfg.network_policy_explicit = f.network_policy.is_some();
     cfg.validate().map_err(|e| e.to_string())
 }
 
@@ -3451,6 +3460,22 @@ async fn resolve_from_server(
     // RustKube-managed default network needs the pod network policy.
     let managed = net.is_some_and(|p| p.default_network);
     let needs = cluster_settings::needed(cfg, managed);
+    let netpol = cluster_settings::netpol_needed(cfg);
+    if !needs.any() && netpol {
+        // F-189: only the NetworkPolicy mode is wanted; a control plane
+        // that cannot share it keeps this node's mode.
+        match Box::pin(cluster_settings::fetch(client, cluster_settings::WAIT, needs)).await {
+            Ok(s) => cluster_settings::apply_netpol(cfg, &s)?,
+            Err(e) => rustkube_server_single::log::warn(
+                "agent",
+                "netpol_mode",
+                format!(
+                    "the control plane's NetworkPolicy mode is unknown ({e}); keeping {:?}",
+                    cfg.network_policy
+                ),
+            ),
+        }
+    }
     if needs.any() {
         let s = Box::pin(cluster_settings::fetch(
             client,
@@ -3459,6 +3484,9 @@ async fn resolve_from_server(
         ))
         .await?;
         cluster_settings::apply(cfg, &s, needs);
+        if netpol {
+            cluster_settings::apply_netpol(cfg, &s)?;
+        }
         rustkube_server_single::log::info(
             "agent",
             "cluster_settings",
@@ -4455,6 +4483,18 @@ mod tests {
         bad.extend_from_slice(&["--network-policy", "calico"]);
         assert!(parse_args(&args(&bad)).is_err());
         assert!(USAGE.contains("--network-policy"));
+        // F-189: only the flag makes the mode explicit.
+        let explicit = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            match parse_args(&args(&a)) {
+                Ok(AgentCommand::Run(cfg)) => cfg.network_policy_explicit,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            }
+        };
+        assert!(!explicit(&[]));
+        assert!(explicit(&["--network-policy", "native"]));
+        assert!(explicit(&["--network-policy", "off"]));
     }
 
     /// `--cluster-dns` / `--cluster-domain` / `--resolv-conf` (upstream
