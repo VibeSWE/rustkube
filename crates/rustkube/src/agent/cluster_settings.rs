@@ -17,7 +17,10 @@
 //! F-227: an object without the mode (a server that predates the key, or
 //! an older HA voter whose leader term rewrote the object wholesale during
 //! a rolling upgrade, F-139) is "unknown", never "off": this node keeps its
-//! own mode and warns ([`netpol_mode_unknown`]).
+//! own mode and warns ([`netpol_mode_unknown`]). The overlay identity is
+//! the same ([`overlay_unknown`]): absent, partial or invalid keys keep this
+//! node's backend / VNI / port flags (or defaults) with a warning, never
+//! host-gw, a mismatch or a refusal.
 //!
 //! F-140/F-144: the RustKube-managed default pod network (decided first,
 //! from the CNI dirs alone) needs a trusted pod network policy in every
@@ -48,7 +51,8 @@ use rk_api_core::ConfigMap;
 use rk_client_api::{GetOptions, NamespaceScope, RkClient};
 use rk_controller_manager::resource::Kube;
 use rustkube_server_single::node_config::{
-    KEY_NETWORK_POLICY, NAME, NAMESPACE, NodeClusterConfig, PublishedOverlay,
+    KEY_NETWORK_POLICY, KEY_POD_NETWORK_BACKEND, KEY_VXLAN_PORT, KEY_VXLAN_VNI, NAME, NAMESPACE,
+    NodeClusterConfig, PublishedOverlay,
 };
 
 use rk_proxy::NetworkPolicyMode;
@@ -257,6 +261,52 @@ pub fn apply_overlay(
          control plane included, the same values",
         o.vxlan.vni, o.vxlan.port, p.vni, p.port
     ))
+}
+
+/// F-227 overlay half (D 3/7, 4/7): the warning for a published object
+/// without a usable overlay identity (an older server, an older HA voter's
+/// leader term that rewrote it wholesale, F-139, or a partial / invalid
+/// key set). `cfg` keeps its backend / VNI / port from its flags or the
+/// defaults: unknown, never host-gw, a mismatch or a refusal.
+#[must_use]
+pub fn overlay_unknown(cfg: &AgentConfig, s: &NodeClusterConfig) -> Option<String> {
+    if s.overlay.is_some() {
+        return None;
+    }
+    let why = s.overlay_invalid.as_deref().map_or_else(
+        || {
+            format!(
+                "has no {KEY_POD_NETWORK_BACKEND} / {KEY_VXLAN_VNI} / {KEY_VXLAN_PORT} (a control \
+                 plane older than this agent, or an older server rewrote it during a rolling \
+                 upgrade)"
+            )
+        },
+        |e| format!("ignored: {e}"),
+    );
+    let o = &cfg.pod_overlay;
+    Some(format!(
+        "{NAMESPACE}/{NAME} {why}: the cluster's pod network backend and VXLAN identity are \
+         unknown, not treated as host-gw or a mismatch; --pod-network-backend {} / --vxlan-vni {} \
+         / --vxlan-port {} kept from flags/defaults",
+        o.backend, o.vxlan.vni, o.vxlan.port
+    ))
+}
+
+/// The published overlay identity for [`apply_overlay`] when `wanted` (the
+/// managed network reads it), warning ([`overlay_unknown`]) when the object
+/// carries none usable.
+pub fn take_overlay(
+    cfg: &AgentConfig,
+    s: &NodeClusterConfig,
+    wanted: bool,
+) -> Option<PublishedOverlay> {
+    if !wanted {
+        return None;
+    }
+    if let Some(w) = overlay_unknown(cfg, s) {
+        rustkube_server_single::log::warn("agent", "cluster_overlay_unknown", w);
+    }
+    s.overlay
 }
 
 /// Reads the published settings, waiting up to `wait` for them to appear.
@@ -735,5 +785,80 @@ mod tests {
         let mut cfg = parse(&[]);
         apply_netpol(&mut cfg, &present).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(dbg(&cfg), "OffRemoveStale");
+    }
+
+    /// F-227 overlay half (D 3/7): an older voter's leader term drops the
+    /// overlay keys mid-upgrade. Absent is unknown: a worker keeps its own
+    /// backend / VNI / port (flags or defaults) with a warning naming the
+    /// keys, never host-gw, a mismatch or a refusal; the next new term's
+    /// values apply again.
+    #[test]
+    fn an_overlay_identity_dropped_mid_upgrade_keeps_the_flags_with_a_warning() {
+        use rustkube_server_single::pod_overlay::PodNetworkBackend;
+        let present = published_overlay("vxlan", "1", "8472");
+        assert_eq!(overlay_unknown(&parse(&[]), &present), None);
+        let mut old = present.to_data();
+        for k in [KEY_POD_NETWORK_BACKEND, KEY_VXLAN_VNI, KEY_VXLAN_PORT] {
+            old.remove(k);
+        }
+        let dropped = NodeClusterConfig::from_data(&old).unwrap_or_else(|e| panic!("{e}"));
+        for (flags, kept) in [
+            (&[][..], (PodNetworkBackend::HostGw, 1, 8472)),
+            (
+                &[
+                    "--pod-network-backend",
+                    "vxlan",
+                    "--vxlan-vni",
+                    "7",
+                    "--vxlan-port",
+                    "4789",
+                ][..],
+                (PodNetworkBackend::Vxlan, 7, 4789),
+            ),
+        ] {
+            let mut cfg = parse(flags);
+            let w = overlay_unknown(&cfg, &dropped)
+                .unwrap_or_else(|| panic!("{flags:?}: an absent overlay must warn"));
+            assert!(
+                w.contains(KEY_POD_NETWORK_BACKEND)
+                    && w.contains("not treated as host-gw")
+                    && w.contains("kept from flags/defaults"),
+                "{flags:?}: {w}"
+            );
+            let taken = take_overlay(&cfg, &dropped, true);
+            assert_eq!(
+                apply_overlay(&mut cfg, taken),
+                Ok(None),
+                "{flags:?}: an absent overlay must not refuse start"
+            );
+            let o = &cfg.pod_overlay;
+            assert_eq!((o.backend, o.vxlan.vni, o.vxlan.port), kept, "{flags:?}");
+        }
+        // The next new leader term publishes them again: they apply.
+        let mut cfg = parse(&[]);
+        let taken = take_overlay(&cfg, &present, true);
+        assert_eq!(apply_overlay(&mut cfg, taken), Ok(None));
+        assert_eq!(cfg.pod_overlay.backend, PodNetworkBackend::Vxlan);
+    }
+
+    /// D 4/7: a partial or invalid overlay key set warns with the reason and
+    /// keeps the flags, while DNS / the pod network policy still apply.
+    #[test]
+    fn a_bad_overlay_key_set_is_named_and_ignored_alone() {
+        let mut data = published_overlay("vxlan", "1", "8472").to_data();
+        data.insert(KEY_VXLAN_VNI.to_owned(), "0".to_owned());
+        let s = NodeClusterConfig::from_data(&data).unwrap_or_else(|e| panic!("{e}"));
+        let mut cfg = parse(&["--vxlan-port", "4789"]);
+        let w = overlay_unknown(&cfg, &s).unwrap_or_else(|| panic!("no warning"));
+        assert!(
+            w.contains("ignored: invalid vxlanVNI") && w.contains("--vxlan-port 4789"),
+            "{w}"
+        );
+        let needs = needed(&cfg, true);
+        apply(&mut cfg, &s, needs);
+        assert_eq!(cfg.cluster_domain, "rk.internal");
+        let taken = take_overlay(&cfg, &s, true);
+        assert_eq!(apply_overlay(&mut cfg, taken), Ok(None));
+        assert_eq!(cfg.pod_overlay.vxlan.port, 4789);
     }
 }
