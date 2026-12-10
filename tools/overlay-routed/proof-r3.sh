@@ -12,8 +12,10 @@
 # MODE=onlink (venue onlink: one L2 segment): both run --pod-network-backend auto, and rkW already has a
 #   K3s-Flannel-like vxlan device flannel.1 on VNI 1 / UDP 8472 (a true collision). The worker must refuse
 #   to take it (no rk.vxlan, flannel.1 untouched), still write its default CNI config at the host-gw MTU
-#   (F-197: no `mtu` key) and run pods that reach the server's pods over host-gw. Graded: POD_READY (the pod
-#   on rkw). Preconditions: SERVER_READY, SERVER_NODE_READY, WORKER_READY, WORKER_DEVICE_REFUSED.
+#   (F-197: no `mtu` key) and run pods that reach the server's pods over host-gw. Graded: WORKER_READY (a
+#   withheld conflist keeps the kubelet's NetworkReady=false, so the Node never goes Ready: the pre-F-197
+#   symptom). Preconditions: SERVER_READY, SERVER_NODE_READY, WORKER_JOINED (its Node exists),
+#   WORKER_DEVICE_REFUSED.
 # EXPECT=pass (default) needs every check PASS. EXPECT=fail is the negative control (a pre-r3 binary): it
 # succeeds only when every precondition of the mode PASSES and the graded check FAILS, so a broken venue,
 # image pull or pod never reads as a red control.
@@ -27,8 +29,8 @@ MODE=${MODE:-routed}
 case "$MODE" in
   routed) W=$NET.2.11; BACKEND=vxlan; WFLAGS=""; GRADE=POD_TO_POD
     PRE="SERVER_READY SERVER_NODE_READY WORKER_READY POD_READY WORKER_HOST_TO_POD" ;;
-  onlink) W=$NET.1.12; BACKEND=auto; WFLAGS="--pod-network-backend auto"; GRADE=POD_READY
-    PRE="SERVER_READY SERVER_NODE_READY WORKER_READY WORKER_DEVICE_REFUSED" ;;
+  onlink) W=$NET.1.12; BACKEND=auto; WFLAGS="--pod-network-backend auto"; GRADE=WORKER_READY
+    PRE="SERVER_READY SERVER_NODE_READY WORKER_JOINED WORKER_DEVICE_REFUSED" ;;
   *) echo "bad MODE $MODE"; exit 2 ;;
 esac
 B=$KIT/bin/rustkube
@@ -109,6 +111,16 @@ on rkW "sudo -n bash -c 'rm -rf /var/lib/rustkube-agent /run/rustkube; mkdir -p 
 setsid -f /usr/local/bin/rustkube __anchor --socket @rk-ovr-anchor -- /usr/local/bin/rustkube __rt --anchor @rk-ovr-anchor --run-dir /run/rustkube --launch /usr/local/bin/rustkube --log-root /var/lib/rustkube-agent/logs --volume-root /var/lib/rustkube-agent/kubelet/pods --cgroup-parent /sys/fs/cgroup/rustkube > /var/log/rk-rt.log 2>&1 < /dev/null'"
 waitfor 30 on rkW 'sudo -n test -S /run/rustkube/rt.sock' || echo "WARN: rkW rt.sock not up"
 on rkW "sudo -n bash -c 'setsid -f /usr/local/bin/rustkube agent --server https://$V:6443 --ca-cert /etc/rustkube-ca.crt --bootstrap-token $TOKEN --node-name rkw $WFLAGS > /var/log/rk-agent.log 2>&1 < /dev/null'"
+node_joined() { k get node rkw >/dev/null 2>&1; }
+waitfor 180 node_joined
+pass_if WORKER_JOINED "Node rkw registered" node_joined
+if [ "$MODE" = onlink ]; then
+  # Before Ready: a pre-F-197 binary never gets there with the device refused.
+  refused() { ! on rkW 'ip link show rk.vxlan' >/dev/null 2>&1 && on rkW 'ip -d link show flannel.1' | grep -qE "vxlan id 1 .*dstport 8472 "; }
+  sleep 15 # a few node-network passes
+  pass_if WORKER_DEVICE_REFUSED "rkW: rk.vxlan $(on rkW 'ip link show rk.vxlan >/dev/null 2>&1 && echo present || echo absent'), flannel.1 [$(on rkW 'ip -d link show flannel.1' | grep -o 'vxlan id [0-9]* .*dstport [0-9]*' | head -1)]" refused
+  echo "rkW device / conflist lines: $(on rkW 'sudo -n grep -m4 -E "flannel.1|default_config" /var/log/rk-agent.log' 2>/dev/null)"
+fi
 waitfor 240 node_ready rkw
 pass_if WORKER_READY "rkw Ready (flags: ${WFLAGS:-none})" node_ready rkw
 node_ready rkw || { on rkW 'sudo -n tail -n 20 /var/log/rk-agent.log'; finish; }
@@ -128,14 +140,10 @@ if [ "$MODE" = routed ]; then
 else
   took() { [[ "$AGENT_NET" == *"backend=auto vxlan_vni=1 vxlan_port=8472"* ]]; }
   pass_if WORKER_RUNS_AUTO "rkW agent: [$AGENT_NET]" took
-  refused() { ! on rkW 'ip link show rk.vxlan' >/dev/null 2>&1 && on rkW 'ip -d link show flannel.1' | grep -qE "vxlan id 1 .*dstport 8472 "; }
-  sleep 10 # a few node-network passes
-  pass_if WORKER_DEVICE_REFUSED "rkW: rk.vxlan $(on rkW 'ip link show rk.vxlan >/dev/null 2>&1 && echo present || echo absent'), flannel.1 [$(on rkW 'ip -d link show flannel.1' | grep -o 'vxlan id [0-9]* .*dstport [0-9]*' | head -1)]" refused
   conf() { on rkW 'sudo -n sh -c "cat /var/lib/rustkube-agent/cni/net.d/*.conflist"' 2>/dev/null; }
   conf_default() { local c; c=$(conf); [ -n "$c" ] && ! grep -q '"mtu"' <<<"$c"; }
   waitfor 60 conf_default
   pass_if WORKER_CONFLIST_DEFAULT_MTU "rkW conflist: $(conf | tr -d ' \n' | head -c 300)" conf_default
-  echo "rkW device refusal lines: $(on rkW 'sudo -n grep -m3 -F flannel.1 /var/log/rk-agent.log' 2>/dev/null)"
 fi
 
 step "pods"
