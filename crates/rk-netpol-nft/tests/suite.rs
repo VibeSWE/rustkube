@@ -482,6 +482,166 @@ fn oversized_cutover_is_retryable_and_keeps_the_previous_generation() {
     assert_kernel_matches_plan(ap.backend(), &small);
 }
 
+/// The generation-tagged chains and sets in the netpol table.
+fn generation_objects(fake: &FakeNftBackend) -> std::collections::BTreeSet<String> {
+    let st = fake.state_snapshot();
+    let t = &st.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+    t.chains
+        .keys()
+        .chain(t.sets.keys())
+        .filter(|n| rk_netpol_nft::render::generation_of(n).is_some())
+        .cloned()
+        .collect()
+}
+
+/// `plan` with 20,000 more cluster pod IPs in its fail-closed known set: a
+/// cutover over one netlink datagram.
+fn oversized(plan: &Ruleset) -> Ruleset {
+    let mut big = plan.clone();
+    big.known_ips
+        .extend((0..20_000u32).map(|i| IpAddr::from(std::net::Ipv4Addr::from(0x0a80_0000 + i))));
+    big.known_ips.sort();
+    big.known_ips.dedup();
+    big
+}
+
+/// The forward chain and the known set: what decides every verdict.
+fn enforced(fake: &FakeNftBackend) -> String {
+    let st = fake.state_snapshot();
+    let t = &st.tables[&(NFPROTO_INET, NETPOL_TABLE.to_owned())];
+    format!(
+        "{:?} {:?}",
+        t.chains.get(CHAIN_FORWARD),
+        t.sets.get("known4")
+    )
+}
+
+/// F-228: an oversized cutover is sized before anything is prepared, so its
+/// retries (backoff up to 10 s, forever while the cluster stays large) never
+/// pile up unreferenced generations in kernel memory.
+#[test]
+fn repeated_oversized_cutovers_leave_no_generation_behind() {
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    let small = plan_for(0, &default_deny_x());
+    ap.sync(&small).unwrap();
+    let live = generation_objects(ap.backend());
+    let enforcing = enforced(ap.backend());
+    assert!(!live.is_empty(), "the small plan has per-pod objects");
+    let big = oversized(&small);
+    for attempt in 1..=2 {
+        let e = ap.sync(&big).unwrap_err();
+        assert!(rk_netpol_nft::is_cutover_too_large(&e), "{e}");
+        assert_eq!(
+            generation_objects(ap.backend()),
+            live,
+            "oversized attempt {attempt} leaked generation-tagged objects"
+        );
+    }
+    assert_eq!(
+        enforced(ap.backend()),
+        enforcing,
+        "the previous generation still enforces"
+    );
+    assert_kernel_matches_plan(ap.backend(), &small);
+}
+
+/// Prepare batches of a resync of `plan` on `fake` (`None` when it does not
+/// program there).
+fn prepare_batches(plan: &Ruleset, fake: FakeNftBackend) -> Option<usize> {
+    let mut twin = NetpolApplier::new(fake, marker()).unwrap();
+    twin.sync(plan).ok()?;
+    // A resync's batches: prepare, the cutover, one cleanup.
+    Some(twin.resync(plan).ok()?.batches - 2)
+}
+
+/// F-228: a failed cutover commit (after the prepare batches committed)
+/// deletes exactly the just-prepared generation; the previous one keeps
+/// enforcing.
+#[test]
+fn failed_cutover_commit_leaves_no_generation_behind() {
+    let deny = plan_for(0, &default_deny_x());
+    let k = prepare_batches(&deny, FakeNftBackend::new()).unwrap();
+    assert!(k >= 1, "the resync prepares per-pod objects");
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    ap.sync(&deny).unwrap();
+    let live = generation_objects(ap.backend());
+    let enforcing = enforced(ap.backend());
+    ap.backend()
+        .inject_error_after(k, NftError::kernel(12, "test", "ENOMEM"));
+    let e = ap.resync(&deny).unwrap_err();
+    assert!(e.to_string().contains("ENOMEM"), "the cutover failed: {e}");
+    assert_eq!(
+        generation_objects(ap.backend()),
+        live,
+        "the failed cutover leaked its prepared generation"
+    );
+    assert_eq!(
+        enforced(ap.backend()),
+        enforcing,
+        "the previous generation still enforces"
+    );
+    assert_kernel_matches_plan(ap.backend(), &deny);
+    // The next good sync programs normally.
+    ap.resync(&deny).unwrap();
+    assert_kernel_matches_plan(ap.backend(), &deny);
+}
+
+/// F-228: a prepare batch failing after an earlier one committed deletes
+/// what that earlier batch created.
+#[test]
+fn failed_later_prepare_batch_leaves_no_generation_behind() {
+    let rich: Vec<PolicySpec> = (0..8u8)
+        .map(|i| PolicySpec {
+            ns: i,
+            target: i,
+            types: 2,
+            ingress: (0..3u8)
+                .map(|r| (vec![i + r, i + r + 1, i + r + 3], vec![r, r + 1, r + 3]))
+                .collect(),
+            egress: (0..3u8)
+                .map(|r| (vec![i + r + 2, i + r + 4], vec![r + 2, r + 4]))
+                .collect(),
+        })
+        .collect();
+    let plan = plan_for(0, &build(&rich));
+    // The smallest datagram cap at which the plan still programs splits its
+    // prepare into the most batches.
+    let (limit, k) = (2..=256usize)
+        .map(|i| i * 256)
+        .find_map(|limit| {
+            let fake = FakeNftBackend::new().with_max_datagram_bytes(limit);
+            Some((limit, prepare_batches(&plan, fake)?))
+        })
+        .expect("the plan programs at some datagram cap");
+    assert!(
+        k >= 2,
+        "prepare spans several batches at {limit} bytes: {k}"
+    );
+    let fake = FakeNftBackend::new().with_max_datagram_bytes(limit);
+    let mut ap = NetpolApplier::new(fake, marker()).unwrap();
+    ap.sync(&plan).unwrap();
+    let live = generation_objects(ap.backend());
+    let enforcing = enforced(ap.backend());
+    ap.backend()
+        .inject_error_after(1, NftError::kernel(12, "test", "ENOMEM"));
+    let e = ap.resync(&plan).unwrap_err();
+    assert!(
+        e.to_string().contains("ENOMEM"),
+        "the second prepare batch failed: {e}"
+    );
+    assert_eq!(
+        generation_objects(ap.backend()),
+        live,
+        "the first prepare batch's objects leaked"
+    );
+    assert_eq!(
+        enforced(ap.backend()),
+        enforcing,
+        "the previous generation still enforces"
+    );
+    assert_kernel_matches_plan(ap.backend(), &plan);
+}
+
 #[test]
 fn established_bypass_and_fail_closed_gate_are_programmed() {
     let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();

@@ -11,7 +11,11 @@
 //!
 //! Fail-closed: a failure before or during cutover leaves the previous
 //! generation enforcing (the kernel batch is atomic); a failed cleanup only
-//! leaks unreferenced objects until the next sync. The table is never
+//! leaks unreferenced objects until the next sync. The cutover is rendered
+//! and sized BEFORE any prepare batch (an oversized one programs nothing),
+//! and any failure after a prepare batch committed deletes exactly the
+//! just-prepared generation (F-228), so a retried failure never piles up
+//! unreferenced generations in kernel memory. The table is never
 //! deleted on shutdown: rules keep enforcing while the agent is down, and the
 //! fail-closed gate keeps new pods unreachable until an agent programs them.
 //! Only [`NetpolApplier::remove_table`] (`--network-policy=off`) removes it.
@@ -149,7 +153,9 @@ impl<B: NftBackend> NetpolApplier<B> {
     ///
     /// # Errors
     /// Backend, ownership ([`NftErrorKind::ForeignTable`]) or oversized
-    /// cutover ([`NftErrorKind::InvalidInput`]) errors.
+    /// cutover ([`ERRNO_EMSGSIZE`], retryable) errors. Nothing of the failed
+    /// generation is left in the table (F-228), unless deleting it failed
+    /// too (said in the error; reclaimed by the next successful sync).
     pub fn sync(&mut self, rs: &Ruleset) -> Result<SyncReport, NftError> {
         if self.applied.as_ref() == Some(rs) {
             return Ok(SyncReport {
@@ -198,12 +204,9 @@ impl<B: NftBackend> NetpolApplier<B> {
             .unwrap_or(0);
         let generation = self.generation.max(old_max).saturating_add(1);
         let rendered = render(rs, generation);
-        let mut prepare = stable;
-        prepare.extend(rendered.prepare);
-        for txn in pack_ops_into_batches(prepare, max)? {
-            self.commit_owned(&txn)?;
-            batches += 1;
-        }
+        // F-228: render and size the cutover (pure) BEFORE anything of the
+        // new generation reaches the kernel, so an oversized one creates
+        // nothing for its retries to leak.
         let mut cut = NftTransaction::new();
         for op in rendered.cutover {
             cut.push(op);
@@ -228,8 +231,12 @@ impl<B: NftBackend> NetpolApplier<B> {
                 ),
             ));
         }
-        self.commit_owned(&cut)?;
-        batches += 1;
+        let mut prepare = stable;
+        prepare.extend(rendered.prepare);
+        let packed = pack_ops_into_batches(prepare, max)?;
+        if let Err(e) = self.prepare_and_cut(&packed, &cut, &mut batches) {
+            return Err(self.discard_failed_generation(generation, e));
+        }
         self.generation = generation;
         self.applied = Some(rs.clone());
         let cleanup_failed = self.cleanup(generation, &mut batches).is_err();
@@ -255,34 +262,83 @@ impl<B: NftBackend> NetpolApplier<B> {
         self.sync(rs)
     }
 
-    fn cleanup(&self, keep: u64, batches: &mut usize) -> Result<(), NftError> {
+    /// Commits the prepare batches, then the atomic cutover.
+    fn prepare_and_cut(
+        &self,
+        prepare: &[NftTransaction],
+        cut: &NftTransaction,
+        batches: &mut usize,
+    ) -> Result<(), NftError> {
+        for txn in prepare {
+            self.commit_owned(txn)?;
+            *batches += 1;
+        }
+        self.commit_owned(cut)?;
+        *batches += 1;
+        Ok(())
+    }
+
+    /// F-228: after `cause` failed the prepare or cutover of `generation`,
+    /// deletes exactly that generation's chains and sets (best effort: a
+    /// failure is appended to `cause`, and the next successful sync's cleanup
+    /// reclaims them). The live generation is never touched: `generation` is
+    /// newer than every generation in the table, and nothing is deleted when
+    /// the cutover's outcome is unknown (an ambiguous commit may have made
+    /// `generation` the live one). Returns `cause`, keeping its kind.
+    fn discard_failed_generation(&self, generation: u64, cause: NftError) -> NftError {
+        if cause.is_ambiguous_commit() {
+            return cause;
+        }
+        match self.delete_generations(|g| g == generation) {
+            Ok(_) => cause,
+            Err(e) => err(
+                cause.kind(),
+                cause.context(),
+                format!(
+                    "{}; deleting the unused generation {generation} also failed (retried at \
+                     the next sync): {e}",
+                    cause.detail()
+                ),
+            ),
+        }
+    }
+
+    /// Deletes every per-generation chain and set whose generation matches
+    /// `doomed` (chains first: their rules reference the sets). Returns
+    /// whether a batch was committed.
+    fn delete_generations(&self, doomed: impl Fn(u64) -> bool) -> Result<bool, NftError> {
         let inv = self.backend.list_table_objects(NETPOL_TABLE)?;
-        let stale = |n: &&String| generation_of(n).is_some_and(|g| g != keep);
-        // Chains first (their rules reference the sets), then sets.
+        let hit = |n: &&String| generation_of(n).is_some_and(&doomed);
         let mut ops: Vec<NftOp> = inv
             .regular_chains
             .iter()
-            .filter(stale)
+            .filter(hit)
             .map(|c| NftOp::DeleteChain {
                 family: NFPROTO_INET,
                 table: NETPOL_TABLE.to_owned(),
                 name: c.clone(),
             })
             .collect();
-        ops.extend(inv.sets.iter().filter(stale).map(|s| NftOp::DeleteSet {
+        ops.extend(inv.sets.iter().filter(hit).map(|s| NftOp::DeleteSet {
             family: NFPROTO_INET,
             table: NETPOL_TABLE.to_owned(),
             name: s.clone(),
         }));
         if ops.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut txn = NftTransaction::new();
         for op in ops {
             txn.push(op);
         }
         self.commit_owned(&txn)?;
-        *batches += 1;
+        Ok(true)
+    }
+
+    fn cleanup(&self, keep: u64, batches: &mut usize) -> Result<(), NftError> {
+        if self.delete_generations(|g| g != keep)? {
+            *batches += 1;
+        }
         Ok(())
     }
 
