@@ -561,9 +561,177 @@ mod tests {
         octets.iter().map(|&o| ip(o).to_string()).collect()
     }
 
-    async fn renew_and_reconcile(v: &mut Voter) -> Option<Backends> {
+    async fn renew_and_reconcile<C: RkClient>(
+        v: &mut ApiserverLeaseReconciler<RaftStore, C>,
+    ) -> Option<Backends> {
         v.renew().await.unwrap();
         v.reconcile_once(Instant::now(), true).await.unwrap()
+    }
+
+    /// Voter `192.0.2.<last_octet>` serving on `port`, publishing through the
+    /// production private loopback (its narrow authorizer included).
+    fn voter_on(
+        store: &RaftStore,
+        last_octet: u8,
+        port: u16,
+    ) -> ApiserverLeaseReconciler<RaftStore, crate::audit::AuditingLoopback<RaftStore>> {
+        let audit = Arc::new(crate::audit::AuditSink::new(64, None).unwrap());
+        let alloc = voter_config(last_octet).service_alloc_config();
+        let client = crate::server::kubernetes_service_endpoints_loopback(store, alloc, &audit);
+        ApiserverLeaseReconciler::new(store.clone(), client, ip(last_octet), port)
+    }
+
+    /// `(port, addresses)` of every `Endpoints/default/kubernetes` subset, in
+    /// stored order.
+    async fn endpoint_groups(client: &Client) -> Vec<(i32, Vec<String>)> {
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = NamespaceScope::Namespaced("default".to_owned());
+        let get = GetOptions::default();
+        let ep = client.get_typed::<EndpointsObj>(&ctx, ns, "kubernetes", &get);
+        let ep = ep.await.unwrap();
+        ep.0.subsets
+            .iter()
+            .map(|s| {
+                assert_eq!(s.ports.len(), 1, "one port per subset: {s:?}");
+                assert_eq!(s.ports[0].name, "https");
+                let ips = s.addresses.iter().map(|a| a.ip.clone()).collect();
+                (s.ports[0].port, ips)
+            })
+            .collect()
+    }
+
+    /// `(name, port, addresses)` of every `kubernetes.io/service-name=kubernetes`
+    /// slice, sorted by name.
+    async fn slice_groups(client: &Client) -> Vec<(String, i32, Vec<String>)> {
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = NamespaceScope::Namespaced("default".to_owned());
+        let opts = rk_client_api::ListOptions {
+            label_selector: "kubernetes.io/service-name=kubernetes".to_owned(),
+            ..rk_client_api::ListOptions::default()
+        };
+        let list = client.list_typed::<EndpointSliceObj>(&ctx, ns, &opts);
+        let mut out: Vec<_> = list
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|s| {
+                let ports = s.0.ports.unwrap_or_default();
+                assert_eq!(ports.len(), 1, "one port per slice: {ports:?}");
+                assert_eq!(ports[0].name.as_deref(), Some("https"));
+                let ips = s.0.endpoints.unwrap_or_default();
+                let ips = ips
+                    .into_iter()
+                    .flat_map(|e| e.addresses.unwrap_or_default());
+                (s.0.metadata.name, ports[0].port.unwrap(), ips.collect())
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// `resourceVersion`s of `Endpoints/default/kubernetes` and of every slice
+    /// of the Service (by name).
+    async fn resource_versions(client: &Client) -> Vec<String> {
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = || NamespaceScope::Namespaced("default".to_owned());
+        let get = GetOptions::default();
+        let ep = client.get_typed::<EndpointsObj>(&ctx, ns(), "kubernetes", &get);
+        let mut out = vec![ep.await.unwrap().0.metadata.resource_version];
+        let opts = rk_client_api::ListOptions {
+            label_selector: "kubernetes.io/service-name=kubernetes".to_owned(),
+            ..rk_client_api::ListOptions::default()
+        };
+        let list = client.list_typed::<EndpointSliceObj>(&ctx, ns(), &opts);
+        let mut slices: Vec<_> = list
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|s| s.0.metadata)
+            .collect();
+        slices.sort_by(|a, b| a.name.cmp(&b.name));
+        out.extend(
+            slices
+                .into_iter()
+                .map(|m| format!("{}={}", m.name, m.resource_version)),
+        );
+        out
+    }
+
+    #[tokio::test]
+    async fn mixed_port_voters_are_all_published_grouped_by_their_real_port() {
+        let (store, client, _clock) = cluster().await;
+        let mut v1 = voter_on(&store, 11, 6443);
+        let mut v2 = voter_on(&store, 12, 6443);
+        let mut v3 = voter_on(&store, 13, 7443);
+        for v in [&mut v3, &mut v2, &mut v1] {
+            renew_and_reconcile(v).await;
+        }
+        // Every live voter is discoverable, each on the port it serves.
+        let want_ep = vec![(6443, ips(&[11, 12])), (7443, ips(&[13]))];
+        assert_eq!(endpoint_groups(&client).await, want_ep);
+        let want_slices = vec![
+            ("kubernetes".to_owned(), 6443, ips(&[11, 12])),
+            ("kubernetes-7443".to_owned(), 7443, ips(&[13])),
+        ];
+        assert_eq!(slice_groups(&client).await, want_slices);
+        // Every voter converges on the same objects without rewriting them.
+        let rvs = resource_versions(&client).await;
+        for v in [&mut v1, &mut v2, &mut v3] {
+            renew_and_reconcile(v).await;
+        }
+        assert_eq!(resource_versions(&client).await, rvs);
+
+        // The odd-port voter leaves: its per-port slice is deleted.
+        v3.remove().await.unwrap();
+        assert_eq!(endpoint_groups(&client).await, [(6443, ips(&[11, 12]))]);
+        let only_common = vec![("kubernetes".to_owned(), 6443, ips(&[11, 12]))];
+        assert_eq!(slice_groups(&client).await, only_common);
+
+        // The majority moves to 7443: the `kubernetes` slice follows it, the
+        // minority gets its own slice, and no stale port slice is left.
+        for o in [13, 14, 15] {
+            renew_and_reconcile(&mut voter_on(&store, o, 7443)).await;
+        }
+        let want_ep = vec![(6443, ips(&[11, 12])), (7443, ips(&[13, 14, 15]))];
+        assert_eq!(endpoint_groups(&client).await, want_ep);
+        let want_slices = vec![
+            ("kubernetes".to_owned(), 7443, ips(&[13, 14, 15])),
+            ("kubernetes-6443".to_owned(), 6443, ips(&[11, 12])),
+        ];
+        assert_eq!(slice_groups(&client).await, want_slices);
+    }
+
+    #[tokio::test]
+    async fn uniform_port_publication_is_exactly_the_single_port_objects() {
+        let (store, client, _clock) = cluster().await;
+        for o in [13, 11, 12] {
+            renew_and_reconcile(&mut voter_on(&store, o, 6443)).await;
+        }
+        let all = [ip(11), ip(12), ip(13)];
+        let ctx = RequestContext::new(bootstrap_identity());
+        let ns = || NamespaceScope::Namespaced("default".to_owned());
+        let get = GetOptions::default();
+        let ep = client.get_typed::<EndpointsObj>(&ctx, ns(), "kubernetes", &get);
+        let ep = ep.await.unwrap().0;
+        let want = crate::bootstrap::kubernetes_endpoints_for(&all, 6443).0;
+        assert_eq!(ep.subsets, want.subsets);
+        assert_eq!(ep.metadata.labels, want.metadata.labels);
+        let slice = client.get_typed::<EndpointSliceObj>(&ctx, ns(), "kubernetes", &get);
+        let slice = slice.await.unwrap().0;
+        let want = crate::bootstrap::kubernetes_endpoint_slice_for(&all, 6443).0;
+        assert_eq!(slice.address_type, want.address_type);
+        assert_eq!(slice.endpoints, want.endpoints);
+        assert_eq!(slice.ports, want.ports);
+        assert_eq!(slice.metadata.labels, want.metadata.labels);
+        // ... and no other slice exists for the Service.
+        let names: Vec<String> = slice_groups(&client)
+            .await
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        assert_eq!(names, ["kubernetes"]);
     }
 
     #[test]
