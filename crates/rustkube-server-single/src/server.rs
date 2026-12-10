@@ -609,6 +609,7 @@ impl SingleNodeServer {
         }
         config.validate()?;
         crate::csi::check_startup_csi_preflight(&config)?;
+        crate::pod_overlay::check_startup_port(&config)?;
         let (pki, store) = prepare_pki_and_storage(&config, &mut shutdown).await?;
         Box::pin(start_single_node_with_store(
             config,
@@ -650,6 +651,7 @@ impl ControlPlaneServer {
         }
         config.validate()?;
         crate::csi::check_startup_csi_preflight(&config)?;
+        crate::pod_overlay::check_startup_port(&config)?;
         if let Some(ha_cfg) = config.ha.clone() {
             return Box::pin(start_ha_control_plane(
                 config,
