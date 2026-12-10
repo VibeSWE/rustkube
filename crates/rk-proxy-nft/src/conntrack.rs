@@ -1018,6 +1018,29 @@ impl NetlinkConntrackCleaner {
     }
 }
 
+impl NetlinkConntrackCleaner {
+    /// Deletes every `family` (`NFPROTO_IPV4` / `NFPROTO_IPV6`) entry that
+    /// `pred` selects: one dump, then one exact delete per match (entries
+    /// with ports: TCP, UDP, SCTP...). Returns how many the kernel removed;
+    /// one that expired meanwhile is not counted.
+    ///
+    /// # Errors
+    /// The dump or a delete failed (the deletes before it stand).
+    pub fn evict_matching(
+        &self,
+        family: u8,
+        pred: impl Fn(&CtEntry) -> bool,
+    ) -> Result<usize, NftError> {
+        let mut evicted = 0;
+        for entry in self.dump_family(family)?.iter().filter(|e| pred(e)) {
+            if self.delete_entry(entry)? {
+                evicted += 1;
+            }
+        }
+        Ok(evicted)
+    }
+}
+
 impl ConntrackCleaner for NetlinkConntrackCleaner {
     fn evict_udp_endpoints(
         &mut self,
@@ -2425,6 +2448,82 @@ mod tests {
             evicted, 1,
             "exactly 1 of the 2 conntrack entries (the pod flow) must be evicted"
         );
+    }
+
+    /// F-237: [`NetlinkConntrackCleaner::evict_matching`] deletes exactly
+    /// the entries its predicate selects (TCP here), by their orig tuple.
+    #[test]
+    fn f237_evict_matching_deletes_only_selected_tcp_flows() {
+        let v4 = |a, b, c, d| IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        let tcp = Protocol::Tcp.number();
+        let flow = |src: IpAddr, dst: IpAddr, reply_src: IpAddr, sport: u16, id: u32| CtEntry {
+            family: NFPROTO_IPV4,
+            orig: CtTuple {
+                src_ip: src,
+                dst_ip: dst,
+                proto: tcp,
+                src_port: sport,
+                dst_port: 443,
+            },
+            reply: CtTuple {
+                src_ip: reply_src,
+                dst_ip: src,
+                proto: tcp,
+                src_port: 6443,
+                dst_port: sport,
+            },
+            id: Some(id),
+        };
+        let pod = v4(10, 244, 1, 5);
+        let voter = v4(192, 0, 2, 7);
+        // Through the Service VIP (DNAT): selected by its reply source.
+        let to_voter = flow(pod, v4(10, 96, 0, 1), voter, 40_001, 1);
+        let elsewhere = flow(pod, v4(10, 96, 0, 1), v4(192, 0, 2, 8), 40_002, 2);
+        let want = to_voter.orig;
+
+        let (client, server) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .expect("socketpair");
+        for s in [&client, &server] {
+            sockopt::set_socket_timeout(s, Timeout::Recv, Some(Duration::from_secs(2)))
+                .expect("timeout");
+        }
+        let server_thread = std::thread::spawn(move || {
+            let dump_seq = read_req_seq(&server);
+            let mut dump = build_ct_new_msg(dump_seq, &to_voter);
+            dump.extend_from_slice(&build_ct_new_msg(dump_seq, &elsewhere));
+            dump.extend_from_slice(&build_nlmsg_done(dump_seq));
+            rustix::net::send(&server, &dump, SendFlags::empty()).expect("send dump");
+            let mut buf = [0u8; 256];
+            let (n, _) = rustix::net::recv(&server, &mut buf, RecvFlags::empty()).expect("recv");
+            let del = buf.get(..n).expect("delete");
+            let msg_type = del.get(4..6).and_then(|b| b.try_into().ok());
+            let msg_type = u16::from_ne_bytes(msg_type.expect("type"));
+            let seq = del.get(8..12).and_then(|b| b.try_into().ok());
+            let seq = u32::from_ne_bytes(seq.expect("seq"));
+            assert_eq!(msg_type, ct_msg_type(IPCTNL_MSG_CT_DELETE));
+            let attrs = del.get(NLMSG_HDRLEN + 4..).expect("attrs");
+            let mut orig = None;
+            for item in nla_iter(attrs) {
+                let (kind, val) = item.expect("nla");
+                if kind & NLA_TYPE_MASK == CTA_TUPLE_ORIG {
+                    orig = parse_ct_tuple_attrs(val).expect("orig");
+                }
+            }
+            assert_eq!(orig, Some(want), "only the flow to the voter is deleted");
+            rustix::net::send(&server, &build_nlmsg_error(seq, 0), SendFlags::empty())
+                .expect("ack");
+        });
+        let cleaner = NetlinkConntrackCleaner::from_fd(client);
+        let evicted = cleaner
+            .evict_matching(NFPROTO_IPV4, |e| e.reply.src_ip == voter)
+            .expect("evict_matching");
+        server_thread.join().expect("server thread");
+        assert_eq!(evicted, 1);
     }
 
     #[test]
