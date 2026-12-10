@@ -2,6 +2,7 @@
 //! blocking device / neighbour / FDB / reply-path passes, and publishing this
 //! node's vtep MAC on its Node ([`crate::pod_overlay`]).
 
+use std::borrow::Cow;
 use std::net::Ipv4Addr;
 
 use rk_client_api::{Bytes, NamespaceScope, PatchBody, PatchOptions, RequestContext, RkClient};
@@ -14,7 +15,7 @@ use super::{
 };
 use crate::config::Ipv4Cidr;
 use crate::log;
-use crate::pod_overlay::{self, OverlayKernel, OverlayPeer, PodNetworkBackend};
+use crate::pod_overlay::{self, OverlayKernel, OverlayPeer, PodNetworkBackend, VxlanSettings};
 
 /// Whether `backend` sends a peer whose InternalIP is `link` through the
 /// overlay (`None`: neither way works).
@@ -66,6 +67,65 @@ pub(super) fn plan_overlay_peer(
         mac,
         name: p.name.clone(),
     });
+}
+
+/// Peers whose published VXLAN identity ([`pod_overlay::ANNOTATION_VXLAN`])
+/// differs from this node's: planned without their vtep MAC (so never an
+/// overlay route; a direct host-gw route in `auto` is unaffected), with the
+/// problem to report when they needed the overlay ([`flag_mismatches`]).
+/// A peer without the annotation (an older node) is taken as matching.
+pub(super) fn vxlan_mismatches<'a>(
+    cfg: &NodeNetworkConfig,
+    peers: &'a [PeerNode],
+) -> (Cow<'a, [PeerNode]>, Vec<(String, String)>) {
+    if !cfg.backend.uses_overlay() {
+        return (Cow::Borrowed(peers), Vec::new());
+    }
+    let ours = (cfg.vxlan.vni, cfg.vxlan.port);
+    let bad: Vec<(String, String)> = peers
+        .iter()
+        .filter(|p| p.name != cfg.node_name)
+        .filter_map(|p| {
+            let theirs = p.vxlan.as_deref().and_then(pod_overlay::parse_vxlan_id)?;
+            (theirs != ours).then(|| (p.name.clone(), mismatch_problem(&p.name, theirs, ours)))
+        })
+        .collect();
+    if bad.is_empty() {
+        return (Cow::Borrowed(peers), bad);
+    }
+    let planned = peers
+        .iter()
+        .map(|p| {
+            let mut p = p.clone();
+            if bad.iter().any(|(n, _)| *n == p.name) {
+                p.vtep_mac = None;
+            }
+            p
+        })
+        .collect();
+    (Cow::Owned(planned), bad)
+}
+
+/// The stable (deduplicated per peer) problem text of a VNI/port mismatch.
+fn mismatch_problem(peer: &str, theirs: (u32, u16), ours: (u32, u16)) -> String {
+    format!(
+        "default pod network: peer node {peer} runs VXLAN VNI {} / UDP port {}, this node VNI {} \
+         / UDP port {}: no overlay route to its pods (VXLAN packets between them would be \
+         dropped); give every node the same --vxlan-vni / --vxlan-port (the control plane \
+         publishes its own in kube-system/rustkube-node-config)",
+        theirs.0, theirs.1, ours.0, ours.1
+    )
+}
+
+/// Turns the mismatched peers the plan left pending (they needed the
+/// overlay) into problems.
+pub(super) fn flag_mismatches(out: &mut Applied, mismatched: Vec<(String, String)>) {
+    for (name, msg) in mismatched {
+        if let Some(i) = out.pending.iter().position(|p| *p == name) {
+            out.pending.remove(i);
+            out.problems.push((name, msg));
+        }
+    }
 }
 
 /// Ensures this node's overlay device (blocking); `None` when it has none.
@@ -133,8 +193,9 @@ pub(super) fn apply_overlay_entries(
     out.errors.extend(errors);
 }
 
-/// What this node's Node shows: the published vtep MAC and backend.
-pub type Published = (Option<String>, Option<String>);
+/// What this node's Node shows: the published vtep MAC, backend and VXLAN
+/// identity.
+pub type Published = (Option<String>, Option<String>, Option<String>);
 
 /// The annotation patch this node owes, given what its Node shows and its
 /// device's MAC this pass. `None`: up to date (or the overlay device failed:
@@ -142,18 +203,20 @@ pub type Published = (Option<String>, Option<String>);
 #[must_use]
 pub fn vtep_annotation_patch(
     backend: PodNetworkBackend,
+    vxlan: &VxlanSettings,
     published: &Published,
     mac: Option<MacAddr>,
 ) -> Option<String> {
-    let (pub_mac, pub_backend) = published;
+    let (pub_mac, pub_backend, pub_vxlan) = published;
     if backend.uses_overlay() {
         let mac = mac?;
         let fresh = pub_mac.as_deref().and_then(pod_overlay::parse_mac) == Some(mac)
-            && pub_backend.as_deref() == Some(backend.as_str());
-        (!fresh).then(|| pod_overlay::annotation_patch(backend, Some(mac)))
+            && pub_backend.as_deref() == Some(backend.as_str())
+            && pub_vxlan.as_deref() == Some(pod_overlay::format_vxlan_id(vxlan).as_str());
+        (!fresh).then(|| pod_overlay::annotation_patch(backend, vxlan, Some(mac)))
     } else {
-        (pub_mac.is_some() || pub_backend.is_some())
-            .then(|| pod_overlay::annotation_patch(backend, None))
+        (pub_mac.is_some() || pub_backend.is_some() || pub_vxlan.is_some())
+            .then(|| pod_overlay::annotation_patch(backend, vxlan, None))
     }
 }
 
@@ -165,7 +228,7 @@ pub(super) async fn publish_vtep<C: RkClient>(
     published: &Published,
     mac: Option<MacAddr>,
 ) {
-    let Some(patch) = vtep_annotation_patch(cfg.backend, published, mac) else {
+    let Some(patch) = vtep_annotation_patch(cfg.backend, &cfg.vxlan, published, mac) else {
         return;
     };
     let res = Box::pin(client.patch_typed::<NodeObj>(
