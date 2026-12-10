@@ -379,6 +379,117 @@ fn reconciled(have: Kube<ConfigMap>, want: &NodeClusterConfig) -> Option<Kube<Co
     Some(Kube::new(cm))
 }
 
+/// F-240: version of the key set a [`fingerprint`] covers. Bump it when
+/// [`NodeClusterConfig::to_data`] gains or loses a key (and extend
+/// [`FINGERPRINT_IDS`]): voters only compare fingerprints of the same
+/// version, so a rolling upgrade that adds a key never looks like a
+/// disagreement.
+pub const FINGERPRINT_VERSION: u32 = 1;
+
+/// F-240: the short id of each fingerprinted key (a key outside the table
+/// is fingerprinted under its own name).
+pub const FINGERPRINT_IDS: [(&str, &str); 8] = [
+    (KEY_CLUSTER_DNS, "dns"),
+    (KEY_CLUSTER_DOMAIN, "domain"),
+    (KEY_CLUSTER_CIDR, "cidr"),
+    (KEY_NODE_CIDR_MASK_SIZE, "mask"),
+    (KEY_NETWORK_POLICY, "netpol"),
+    (KEY_POD_NETWORK_BACKEND, "backend"),
+    (KEY_VXLAN_VNI, "vni"),
+    (KEY_VXLAN_PORT, "port"),
+];
+
+/// FNV-1a 32 of `s`, as 8 hex digits.
+fn short_hash(s: &str) -> String {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    format!("{h:08x}")
+}
+
+/// F-240: the settings fingerprint a voter carries in its apiserver lease:
+/// `v<FINGERPRINT_VERSION>:<id>=<8 hex>,...` over the [`Self::to_data`]
+/// pairs (sorted by id). It names which settings differ between two
+/// voters without carrying their values (each voter logs its own).
+///
+/// [`Self::to_data`]: NodeClusterConfig::to_data
+#[must_use]
+pub fn fingerprint(c: &NodeClusterConfig) -> String {
+    let mut parts: Vec<(String, String)> = c
+        .to_data()
+        .iter()
+        .map(|(k, v)| {
+            let id = FINGERPRINT_IDS
+                .iter()
+                .find(|(key, _)| key == k)
+                .map_or(k.as_str(), |(_, id)| id);
+            (id.to_owned(), short_hash(v))
+        })
+        .collect();
+    parts.sort();
+    let body = parts
+        .iter()
+        .map(|(id, h)| format!("{id}={h}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("v{FINGERPRINT_VERSION}:{body}")
+}
+
+/// F-240: the [`fingerprint`] a voter started with `cfg` carries in its
+/// lease, after logging its settings (`node_config_settings`) so an
+/// operator told they disagree can compare the voters' logs. `None` when
+/// the flags do not form settings (the start fails on them elsewhere).
+#[must_use]
+pub fn voter_settings_fingerprint(cfg: &ServerConfig) -> Option<String> {
+    let c = NodeClusterConfig::from_server(cfg).ok()?;
+    let fp = fingerprint(&c);
+    let settings = c
+        .to_data()
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    crate::log::info(
+        "node-config",
+        "node_config_settings",
+        format!("{settings} fingerprint={fp}"),
+    );
+    Some(fp)
+}
+
+/// F-240: parses a [`fingerprint`] into its version and `id -> hash` map
+/// (`None`: malformed).
+#[must_use]
+pub fn parse_fingerprint(s: &str) -> Option<(u32, BTreeMap<String, String>)> {
+    let (version, body) = s.trim().strip_prefix('v')?.split_once(':')?;
+    let version = version.parse::<u32>().ok()?;
+    let mut out = BTreeMap::new();
+    for item in body.split(',').filter(|i| !i.is_empty()) {
+        let (id, hash) = item.split_once('=')?;
+        if out.insert(id.to_owned(), hash.to_owned()).is_some() {
+            return None;
+        }
+    }
+    Some((version, out))
+}
+
+/// F-240: the ids whose hashes differ between two parsed fingerprints
+/// (present in only one included), sorted.
+#[must_use]
+pub fn fingerprint_diff(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> Vec<String> {
+    let mut ids: Vec<String> = a
+        .keys()
+        .chain(b.keys())
+        .filter(|id| a.get(*id) != b.get(*id))
+        .cloned()
+        .collect();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
 #[cold]
 #[inline(never)]
 fn config_err(msg: impl Into<String>) -> ServerError {
@@ -388,6 +499,33 @@ fn config_err(msg: impl Into<String>) -> ServerError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-240: fingerprints name the differing settings; the version covers
+    /// exactly today's key set (bump [`FINGERPRINT_VERSION`] when it
+    /// changes).
+    #[test]
+    fn fingerprints_name_differing_settings_and_cover_every_key() {
+        let mut cfg = ServerConfig::new("/var/lib/rustkube");
+        cfg.pod_overlay.backend = PodNetworkBackend::Vxlan;
+        let a = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
+        let keys: Vec<&str> = a.to_data().keys().map(String::as_str).collect();
+        let mut ids: Vec<&str> = FINGERPRINT_IDS.iter().map(|(k, _)| *k).collect();
+        ids.sort_unstable();
+        assert_eq!(keys, ids, "to_data changed: bump FINGERPRINT_VERSION");
+        let fa = fingerprint(&a);
+        assert!(fa.starts_with("v1:backend="), "{fa}");
+        assert_eq!(fingerprint(&a), fa, "deterministic");
+        cfg.pod_overlay.vxlan.vni = 4242;
+        cfg.cluster_domain = "rk.test".to_owned();
+        let b = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
+        let (va, ma) = parse_fingerprint(&fa).unwrap_or_else(|| panic!("{fa}"));
+        let (vb, mb) = parse_fingerprint(&fingerprint(&b)).unwrap_or_else(|| panic!("b"));
+        assert_eq!((va, vb), (FINGERPRINT_VERSION, FINGERPRINT_VERSION));
+        assert_eq!(fingerprint_diff(&ma, &mb), ["domain", "vni"]);
+        assert!(fingerprint_diff(&ma, &ma).is_empty());
+        assert_eq!(parse_fingerprint("x1:a=1"), None);
+        assert_eq!(parse_fingerprint("v1:a=1,a=2"), None);
+    }
 
     #[test]
     fn round_trips_the_server_flags() {

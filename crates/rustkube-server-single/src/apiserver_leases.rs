@@ -91,6 +91,25 @@
 //! its routed set (a worker joining or leaving the overlay), through the
 //! same durable commit path; the per-renewal write load is unchanged. No
 //! durability or consistency guarantee is relaxed.
+//!
+//! # Voter settings agreement (F-240)
+//!
+//! The elected controller manager publishes ITS cluster settings
+//! (`kube-system/rustkube-node-config`: DNS, domain, pod CIDR and mask,
+//! NetworkPolicy mode, pod network backend, VXLAN VNI and port), so voters
+//! started with different flags make workers follow whichever one leads.
+//! Each voter carries a versioned fingerprint of its own settings in its
+//! lease (`v<N>:<id>=<8 hex>,…`: per-setting short hashes, never the
+//! values; each voter logs its values at start, `node_config_settings`).
+//! Every reconcile pass compares the live voters' fingerprints of this
+//! binary's version only (an older voter carries none, a newer one may use
+//! another key set); a disagreement that persisted two renew intervals (a
+//! flag change rolled voter by voter is not reported) is logged and posted
+//! as ONE `ClusterSettingsDisagree` Warning Event on `Service/default/
+//! kubernetes` naming the differing settings and the voter groups, under a
+//! deterministic name and re-posted like the slice-conflict Event (F-224).
+//! It only reports: nothing is refused or rewritten. Durability: about 100
+//! bytes more per renewal put, same commit path; nothing is relaxed.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -114,6 +133,7 @@ use crate::bootstrap::{
     kubernetes_port_slice_name,
 };
 use crate::error::{ServerError, err_storage};
+use crate::node_config;
 use crate::pod_overlay::{
     LEASE_ANNOTATION_VXLAN_VTEP, MAX_VTEP_PEERS_BYTES, VtepAdvert, VtepAdvertChanges, VtepRecord,
     format_peer_ips, format_vtep_peers, format_vteps, parse_peer_ips,
@@ -122,6 +142,16 @@ use crate::pod_overlay::{
 /// Storage prefix of the apiserver lease records (upstream `/masterleases/`
 /// under the `/registry` storage prefix).
 pub(crate) const MASTER_LEASE_PREFIX: &[u8] = b"/registry/masterleases/";
+/// F-240: annotation of a voter's lease record: its cluster settings
+/// fingerprint ([`node_config::fingerprint`]).
+pub(crate) const LEASE_ANNOTATION_SETTINGS_FINGERPRINT: &str =
+    "rustkube.io/node-config-fingerprint";
+/// F-240: Warning Event reason on `Service/default/kubernetes` while the
+/// voters' cluster settings disagree.
+pub(crate) const REASON_SETTINGS_DISAGREE: &str = "ClusterSettingsDisagree";
+/// F-240: how long a disagreement must persist before it is reported (an
+/// operator rolling a flag change voter by voter is not warned).
+const DISAGREE_GRACE: Duration = Duration::from_secs(2 * MASTER_LEASE_RENEW_INTERVAL.as_secs());
 /// F-248: storage prefix of each voter's routed-peers record
 /// (`<prefix><ip>` = [`format_peer_ips`]); outside [`MASTER_LEASE_PREFIX`].
 pub(crate) const VTEP_PEERS_PREFIX: &[u8] = b"/registry/masterleases-vtep-peers/";
@@ -320,20 +350,136 @@ pub(crate) struct Lease {
     pub(crate) vtep: Option<VtepRecord>,
 }
 
-/// Lease record value: upstream's shape (an `Endpoints` with one address and
-/// the apiserver port) so operators reading raw storage see the same thing,
-/// plus the voter's VTEP record as an annotation while its overlay is up.
+/// A lease record value without a settings fingerprint.
+#[cfg(test)]
 #[must_use]
 fn lease_value(ip: Ipv4Addr, port: u16, vtep: Option<VtepRecord>) -> Bytes {
-    let annotations = vtep.map_or_else(String::new, |r| {
-        format!(
-            r#","annotations":{{"{LEASE_ANNOTATION_VXLAN_VTEP}":"{}"}}"#,
+    lease_value_with(ip, port, vtep, None)
+}
+
+/// Lease record value: upstream's shape (an `Endpoints` with one address and
+/// the apiserver port) so operators reading raw storage see the same thing,
+/// plus the voter's VTEP record as an annotation while its overlay is up,
+/// and its settings `fingerprint` (F-240; only `[a-z0-9:=,]` is written, so
+/// no JSON escaping is needed).
+#[must_use]
+fn lease_value_with(
+    ip: Ipv4Addr,
+    port: u16,
+    vtep: Option<VtepRecord>,
+    fingerprint: Option<&str>,
+) -> Bytes {
+    let mut pairs = Vec::new();
+    if let Some(r) = vtep {
+        pairs.push(format!(
+            r#""{LEASE_ANNOTATION_VXLAN_VTEP}":"{}""#,
             r.encode()
-        )
-    });
+        ));
+    }
+    if let Some(f) = fingerprint.filter(|f| f.bytes().all(fingerprint_byte)) {
+        pairs.push(format!(
+            r#""{LEASE_ANNOTATION_SETTINGS_FINGERPRINT}":"{f}""#
+        ));
+    }
+    let annotations = if pairs.is_empty() {
+        String::new()
+    } else {
+        format!(r#","annotations":{{{}}}"#, pairs.join(","))
+    };
     Bytes::from(format!(
         r#"{{"kind":"Endpoints","apiVersion":"v1","metadata":{{"creationTimestamp":null{annotations}}},"subsets":[{{"addresses":[{{"ip":"{ip}"}}],"ports":[{{"port":{port},"protocol":"TCP"}}]}}]}}"#
     ))
+}
+
+/// F-240: a byte a settings fingerprint may hold.
+const fn fingerprint_byte(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b':' | b'=' | b',')
+}
+
+/// F-240: the settings fingerprint of a lease record (`None`: none, an
+/// older voter, or unreadable).
+#[must_use]
+fn lease_fingerprint(entry: &KvEntry) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(&entry.value).ok()?;
+    value
+        .pointer("/metadata/annotations")?
+        .get(LEASE_ANNOTATION_SETTINGS_FINGERPRINT)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// F-240: two or more live voters of this binary's fingerprint version
+/// whose cluster settings flags differ.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SettingsDisagreement {
+    /// The voters per distinct fingerprint, sorted.
+    pub(crate) groups: Vec<Vec<Ipv4Addr>>,
+    /// The ids of the settings that differ ([`node_config::FINGERPRINT_IDS`]).
+    pub(crate) settings: Vec<String>,
+}
+
+impl SettingsDisagreement {
+    /// The Event message.
+    fn message(&self) -> String {
+        let groups = self
+            .groups
+            .iter()
+            .map(|g| format!("{g:?}"))
+            .collect::<Vec<_>>()
+            .join(" vs ");
+        format!(
+            "the API servers run with different cluster settings ({}): {groups}; the elected \
+             controller manager publishes its own in {}/{} each term, so workers follow \
+             whichever voter leads: give every voter the same --cluster-dns, --cluster-domain, \
+             --pod-cidr, --node-cidr-mask-size, --network-policy, --pod-network-backend, \
+             --vxlan-vni and --vxlan-port (each logs its own at start: node_config_settings)",
+            self.settings.join(", "),
+            node_config::NAMESPACE,
+            node_config::NAME
+        )
+    }
+}
+
+/// F-240: the disagreement among `voters` (`(address, fingerprint)` of the
+/// live leases that carry one), comparing only fingerprints of this
+/// binary's [`node_config::FINGERPRINT_VERSION`] (an older or newer voter
+/// with another key set is never a disagreement). `None`: they agree.
+#[must_use]
+pub(crate) fn settings_disagreement(voters: &[(Ipv4Addr, String)]) -> Option<SettingsDisagreement> {
+    let mut by_fp: BTreeMap<String, Vec<Ipv4Addr>> = BTreeMap::new();
+    let mut parsed = BTreeMap::new();
+    for (ip, fp) in voters {
+        let Some((version, ids)) = node_config::parse_fingerprint(fp) else {
+            continue;
+        };
+        if version != node_config::FINGERPRINT_VERSION {
+            continue;
+        }
+        by_fp.entry(fp.clone()).or_default().push(*ip);
+        parsed.insert(fp.clone(), ids);
+    }
+    if by_fp.len() < 2 {
+        return None;
+    }
+    let maps: Vec<&BTreeMap<String, String>> = parsed.values().collect();
+    let mut settings: Vec<String> = maps
+        .iter()
+        .flat_map(|a| {
+            maps.iter()
+                .flat_map(|b| node_config::fingerprint_diff(a, b))
+        })
+        .collect();
+    settings.sort();
+    settings.dedup();
+    let mut groups: Vec<Vec<Ipv4Addr>> = by_fp
+        .into_values()
+        .map(|mut g| {
+            g.sort_unstable();
+            g
+        })
+        .collect();
+    groups.sort();
+    Some(SettingsDisagreement { groups, settings })
 }
 
 /// A lease record: the address from the key, the port (and VTEP record) from
@@ -404,6 +550,9 @@ pub(crate) fn desired_backends(live: &[Lease]) -> Option<Backends> {
 struct Observed {
     live: Vec<Lease>,
     stale: Vec<(Bytes, Revision)>,
+    /// F-240: `(address, settings fingerprint)` of the live leases that
+    /// carry one.
+    fingerprints: Vec<(Ipv4Addr, String)>,
 }
 
 /// Local-monotonic staleness backstop (see the module docs): remembers when
@@ -426,6 +575,9 @@ impl LeaseTracker {
             if now.saturating_duration_since(first) > MASTER_LEASE_TTL + STALE_GRACE {
                 out.stale.push((e.key.clone(), e.mod_rev));
             } else if let Some(lease) = parse_lease(e) {
+                if let Some(fp) = lease_fingerprint(e) {
+                    out.fingerprints.push((lease.ip, fp));
+                }
                 out.live.push(lease);
             }
         }
@@ -454,6 +606,12 @@ pub(crate) struct ApiserverLeaseReconciler<S, C> {
     /// F-248: the routed-peer set this process last committed to its
     /// [`peers_key`] (`None`: none yet, or the last write failed).
     peers_written: std::sync::Mutex<Option<Vec<Ipv4Addr>>>,
+    /// F-240: this voter's cluster settings fingerprint, carried in its
+    /// lease (`None`: not carried).
+    fingerprint: Option<String>,
+    /// F-240: the disagreement being watched, since when, and when its
+    /// Event was last posted.
+    disagree: Option<(SettingsDisagreement, Instant, Option<Instant>)>,
 }
 
 impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
@@ -473,6 +631,8 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             event_refresh: conflict_event_refresh_interval(crate::config::DEFAULT_EVENT_TTL),
             advert: None,
             peers_written: std::sync::Mutex::new(None),
+            fingerprint: None,
+            disagree: None,
         }
     }
 
@@ -488,6 +648,14 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
     #[must_use]
     pub(crate) fn with_advert(mut self, advert: Option<VtepAdvert>) -> Self {
         self.advert = advert;
+        self
+    }
+
+    /// F-240: carries this voter's cluster settings `fingerprint`
+    /// ([`node_config::fingerprint`]) in its lease.
+    #[must_use]
+    pub(crate) fn with_fingerprint(mut self, fingerprint: Option<String>) -> Self {
+        self.fingerprint = fingerprint;
         self
     }
 
@@ -553,7 +721,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             key: lease_key(self.ip),
             expect: ExpectRev::Any,
             op: WriteOp::Put {
-                value: lease_value(self.ip, self.port, carried),
+                value: lease_value_with(self.ip, self.port, carried, self.fingerprint.as_deref()),
                 ttl_secs: Some(MASTER_LEASE_TTL_SECS),
                 rv_offset: None,
             },
@@ -619,6 +787,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             .await
             .map_err(|e| err_storage(format!("list vxlan vtep peers: {e}")))?;
         desired.vtep_peers = vtep_peers_of(&peers.entries, &desired.vteps);
+        Box::pin(self.report_disagreement(&observed.fingerprints, now)).await;
         if !force && self.published.as_ref() == Some(&desired) {
             self.mark_published(&desired);
             return Ok(Some(desired));
@@ -826,11 +995,66 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         self.conflicts = next;
     }
 
+    /// F-240: watches `fingerprints` (the live voters'); a disagreement that
+    /// persisted [`DISAGREE_GRACE`] is logged and posted as a
+    /// [`REASON_SETTINGS_DISAGREE`] Warning Event (one deterministic name
+    /// per disagreement, cluster-wide), re-posted every `event_refresh`
+    /// while it lasts (F-224).
+    async fn report_disagreement(&mut self, fingerprints: &[(Ipv4Addr, String)], now: Instant) {
+        let Some(d) = settings_disagreement(fingerprints) else {
+            self.disagree = None;
+            return;
+        };
+        let (since, posted) = match self.disagree.take() {
+            Some((prev, since, posted)) if prev == d => (since, posted),
+            _ => (now, None),
+        };
+        let due = now.saturating_duration_since(since) >= DISAGREE_GRACE
+            && posted.is_none_or(|at| {
+                self.event_refresh
+                    .is_some_and(|every| now.saturating_duration_since(at) >= every)
+            });
+        let mut posted = posted;
+        if due {
+            let message = d.message();
+            let warn = |reposted: bool| {
+                crate::log::warn(
+                    "apiserver-leases",
+                    "cluster_settings_disagree",
+                    format!(
+                        "settings={} reposted={reposted} message={}",
+                        d.settings.join(","),
+                        crate::log::quote_value(&message)
+                    ),
+                );
+            };
+            let refresh = posted.is_some();
+            if !refresh {
+                warn(false);
+            }
+            let name = conflict_event_name("cluster-settings", &format!("{d:?}"));
+            let event = Box::pin(self.post_event(name, REASON_SETTINGS_DISAGREE, message.clone()));
+            if event.await && refresh {
+                warn(true);
+            }
+            posted = Some(now);
+        }
+        self.disagree = Some((d, since, posted));
+    }
+
     /// Creates the [`REASON_ENDPOINT_SLICE_CONFLICT`] Warning Event about
     /// slice `name` / `uid` on `Service/default/kubernetes`. Returns whether
     /// this call created it (`false`: it already existed, or the write failed
     /// and was logged).
     async fn post_conflict_event(&self, name: &str, uid: &str, message: String) -> bool {
+        let event = conflict_event_name(name, uid);
+        Box::pin(self.post_event(event, REASON_ENDPOINT_SLICE_CONFLICT, message)).await
+    }
+
+    /// Creates the Warning Event `event` (`reason`) on
+    /// `Service/default/kubernetes`. Returns whether this call created it
+    /// (`false`: it already existed, or the write failed and was logged).
+    async fn post_event(&self, event: String, reason: &str, message: String) -> bool {
         let svc_uid = Box::pin(self.client.get_typed::<ServiceObj>(
             &self.ctx,
             NamespaceScope::Namespaced("default".to_owned()),
@@ -846,7 +1070,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
         let at =
             rk_api_meta::Time::from_unix_seconds(i64::try_from(now.as_secs()).unwrap_or(i64::MAX));
         let mut ev = Event::default();
-        ev.metadata.name = conflict_event_name(name, uid);
+        ev.metadata.name = event;
         ev.metadata.namespace = "default".to_owned();
         ev.involved_object = ObjectReference {
             kind: "Service".to_owned(),
@@ -856,7 +1080,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
             api_version: "v1".to_owned(),
             ..ObjectReference::default()
         };
-        ev.reason = REASON_ENDPOINT_SLICE_CONFLICT.to_owned();
+        ev.reason = reason.to_owned();
         ev.message = message;
         ev.source = EventSource {
             component: EVENT_COMPONENT.to_owned(),
@@ -877,7 +1101,7 @@ impl<S: KvStore, C: RkClient> ApiserverLeaseReconciler<S, C> {
                     "apiserver-leases",
                     "event_failed",
                     format!(
-                        "reason={REASON_ENDPOINT_SLICE_CONFLICT} slice=default/{name} error={}",
+                        "reason={reason} error={}",
                         crate::log::quote_value(&e.to_string())
                     ),
                 );
@@ -1483,6 +1707,11 @@ mod tests {
 
     /// Every `EndpointSliceConflict` Event in `default`.
     async fn conflict_events(client: &Client) -> Vec<rk_api_core::Event> {
+        events_with_reason(client, "EndpointSliceConflict").await
+    }
+
+    /// Every Event in `default` with `reason`.
+    async fn events_with_reason(client: &Client, reason: &str) -> Vec<rk_api_core::Event> {
         let ctx = RequestContext::new(bootstrap_identity());
         let ns = NamespaceScope::Namespaced("default".to_owned());
         let opts = rk_client_api::ListOptions::default();
@@ -1493,7 +1722,7 @@ mod tests {
             .items
             .into_iter()
             .map(|e| e.0)
-            .filter(|e| e.reason == "EndpointSliceConflict")
+            .filter(|e| e.reason == reason)
             .collect()
     }
 
@@ -1587,6 +1816,115 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// F-240: the settings fingerprint of voter `last_octet`, with
+    /// `--vxlan-vni` `vni`.
+    fn voter_fingerprint(last_octet: u8, vni: u32) -> String {
+        let mut cfg = voter_config(last_octet);
+        cfg.pod_overlay.vxlan.vni = vni;
+        node_config::fingerprint(&node_config::NodeClusterConfig::from_server(&cfg).unwrap())
+    }
+
+    /// F-240: only fingerprints of this binary's version are compared, and
+    /// the disagreement names the differing settings and the voter groups.
+    #[test]
+    fn settings_disagree_only_within_one_fingerprint_version() {
+        let (a, b) = (voter_fingerprint(11, 1), voter_fingerprint(11, 2));
+        let newer = format!("v{}:vni=00000000", node_config::FINGERPRINT_VERSION + 1);
+        let agree = [
+            (ip(11), a.clone()),
+            (ip(12), a.clone()),
+            (ip(13), newer.clone()),
+        ];
+        assert_eq!(settings_disagreement(&agree), None);
+        assert_eq!(
+            settings_disagreement(&[(ip(11), a.clone()), (ip(12), "junk".into())]),
+            None
+        );
+        let voters = [
+            (ip(13), b.clone()),
+            (ip(11), a.clone()),
+            (ip(12), a.clone()),
+            (ip(14), newer),
+        ];
+        let d = settings_disagreement(&voters).expect("vni differs");
+        assert_eq!(d.settings, ["vni"]);
+        assert_eq!(d.groups, [vec![ip(11), ip(12)], vec![ip(13)]]);
+        let m = d.message();
+        assert!(m.contains("(vni)") && m.contains("--vxlan-vni"), "{m}");
+        assert!(
+            m.contains("[192.0.2.11, 192.0.2.12] vs [192.0.2.13]"),
+            "{m}"
+        );
+
+        // The lease record carries it; a malformed one is never written.
+        let entry = |value: Bytes| KvEntry {
+            key: lease_key(ip(11)),
+            value,
+            create_rev: Revision(1),
+            mod_rev: Revision(1),
+            version: 1,
+        };
+        let with = entry(lease_value_with(ip(11), 6443, None, Some(&a)));
+        assert_eq!(lease_fingerprint(&with), Some(a));
+        assert_eq!(parse_lease(&with).map(|l| l.port), Some(6443));
+        assert_eq!(
+            lease_fingerprint(&entry(lease_value(ip(11), 6443, None))),
+            None
+        );
+        let bad = entry(lease_value_with(ip(11), 6443, None, Some("v1:x=\"}")));
+        assert_eq!(lease_fingerprint(&bad), None);
+        assert!(parse_lease(&bad).is_some());
+    }
+
+    /// F-240: voters whose cluster settings differ are reported as ONE
+    /// `ClusterSettingsDisagree` Warning Event on `Service/default/kubernetes`
+    /// once the disagreement outlived the grace; an older voter (no
+    /// fingerprint) is never part of it, and agreeing voters post nothing.
+    #[tokio::test]
+    async fn voters_with_different_cluster_settings_are_reported_after_the_grace() {
+        let (store, client, _clock) = cluster().await;
+        let mut voters = [11, 12, 13, 14].map(|o| voter_on(&store, o, 6443));
+        for (v, o) in voters.iter_mut().zip([11, 12, 13]) {
+            v.fingerprint = Some(voter_fingerprint(o, if o == 13 { 7 } else { 1 }));
+        }
+        let events = || events_with_reason(&client, REASON_SETTINGS_DISAGREE);
+        let t0 = Instant::now();
+        pass_at(&mut voters, t0).await;
+        pass_at(&mut voters, t0 + MASTER_LEASE_RENEW_INTERVAL).await;
+        assert!(events().await.is_empty(), "reported within the grace");
+
+        pass_at(&mut voters, t0 + DISAGREE_GRACE).await;
+        pass_at(
+            &mut voters,
+            t0 + DISAGREE_GRACE + MASTER_LEASE_RENEW_INTERVAL,
+        )
+        .await;
+        let got = events().await;
+        assert_eq!(got.len(), 1, "one Event cluster-wide: {got:?}");
+        let ev = &got[0];
+        assert_eq!(ev.type_, "Warning");
+        assert_eq!(
+            (
+                ev.involved_object.kind.as_str(),
+                ev.involved_object.name.as_str()
+            ),
+            ("Service", "kubernetes")
+        );
+        assert!(ev.message.contains("(vni)"), "{}", ev.message);
+        assert!(
+            ev.message
+                .contains("[192.0.2.11, 192.0.2.12] vs [192.0.2.13]"),
+            "older voter .14 listed or groups wrong: {}",
+            ev.message
+        );
+
+        // Voter .13 is restarted with the cluster's settings: settled.
+        voters[2].fingerprint = Some(voter_fingerprint(13, 1));
+        pass_at(&mut voters, t0 + 3 * DISAGREE_GRACE).await;
+        assert!(voters.iter().all(|v| v.disagree.is_none()));
+        assert_eq!(events().await.len(), 1);
     }
 
     #[test]
