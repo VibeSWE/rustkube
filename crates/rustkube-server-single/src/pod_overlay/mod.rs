@@ -26,9 +26,13 @@
 //! overlay entry and the device ([`teardown`]).
 //!
 //! The device is only ever adopted by name and kind: a non-`vxlan` link of
-//! that name, or another `vxlan` device on the same VNI and port (K3s
-//! Flannel's `flannel.1`), is refused with a hint, never taken over.
+//! that name, or another `vxlan` device on the same UDP port (K3s Flannel's
+//! `flannel.1` on 8472, whatever its VNI), is refused with a hint, never
+//! taken over ([`port_clash`]). With `vxlan` that refusal stops startup;
+//! with `auto` it is reported per peer that needs the overlay, and peers on
+//! the same L2 keep their host-gw routes.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
@@ -321,20 +325,8 @@ fn format_mac_prefix() -> String {
 #[must_use]
 pub fn plan_device(want: &DeviceWant<'_>, links: &[LinkDetails]) -> DevicePlan {
     let s = want.settings;
-    let clash = links.iter().find(|l| {
-        l.name != s.device
-            && l.kind.as_deref() == Some("vxlan")
-            && l.vxlan
-                .as_ref()
-                .is_some_and(|v| v.vni == Some(s.vni) && v.port == Some(s.port))
-    });
-    if let Some(other) = clash {
-        return DevicePlan::Refuse(format!(
-            "vxlan device {} already uses VNI {} on UDP port {} (K3s Flannel's flannel.1?): \
-             not taking it over; pass e.g. --vxlan-vni 4096 --vxlan-port 8473, or \
-             --pod-network-backend host-gw",
-            other.name, s.vni, s.port
-        ));
+    if let Some(other) = foreign_on_port(s, links) {
+        return DevicePlan::Refuse(foreign_device_message(s, other));
     }
     let Some(link) = links.iter().find(|l| l.name == s.device) else {
         return DevicePlan::Create;
@@ -373,6 +365,87 @@ pub fn plan_device(want: &DeviceWant<'_>, links: &[LinkDetails]) -> DevicePlan {
     } else {
         DevicePlan::Recreate(link.index)
     }
+}
+
+fn on_port(link: &LinkDetails, port: u16) -> bool {
+    link.kind.as_deref() == Some("vxlan")
+        && link.vxlan.as_ref().is_some_and(|v| v.port == Some(port))
+}
+
+/// Another `vxlan` device (not ours by name) on our UDP port, any VNI.
+fn foreign_on_port<'a>(s: &VxlanSettings, links: &'a [LinkDetails]) -> Option<&'a LinkDetails> {
+    links
+        .iter()
+        .find(|l| l.name != s.device && on_port(l, s.port))
+}
+
+fn foreign_device_message(s: &VxlanSettings, other: &LinkDetails) -> String {
+    let ours = other.mac.is_some_and(|m| m.starts_with(&VTEP_MAC_PREFIX));
+    let whose = if ours {
+        format!(
+            "an earlier RustKube overlay device (another --vxlan-device): delete it with `ip link \
+             del {}`, or",
+            other.name
+        )
+    } else {
+        "K3s Flannel's flannel.1? not taking it over:".to_owned()
+    };
+    format!(
+        "vxlan device {} already uses UDP port {} ({whose} pass another --vxlan-port, e.g. \
+         --vxlan-port 8473, the same on every node), or --pod-network-backend host-gw",
+        other.name, s.port
+    )
+}
+
+/// Why this host cannot run our overlay on `s.port`, if it cannot: another
+/// `vxlan` device on that port ([`foreign_on_port`]), or the port `bound`
+/// by something that is no `vxlan` device at all. Kernel `vxlan` sockets
+/// (ours from a previous run, Flannel's) show up bound without an owner
+/// process, so a bound port is a clash only when no `vxlan` device of this
+/// host explains it; our own device (by name) never is one.
+#[must_use]
+pub fn port_clash(
+    s: &VxlanSettings,
+    links: &[LinkDetails],
+    bound: &BTreeSet<u16>,
+) -> Option<String> {
+    if let Some(other) = foreign_on_port(s, links) {
+        return Some(foreign_device_message(s, other));
+    }
+    let explained = links.iter().any(|l| on_port(l, s.port));
+    (bound.contains(&s.port) && !explained).then(|| {
+        format!(
+            "UDP port {} is already bound on this host by something other than a vxlan device \
+             (another overlay?): pass another --vxlan-port (the same on every node), or \
+             --pod-network-backend host-gw",
+            s.port
+        )
+    })
+}
+
+/// The local UDP ports bound in a `/proc/net/udp` or `/proc/net/udp6` table
+/// (`local_address` is `<hex addr>:<hex port>`; the header line is skipped).
+#[must_use]
+pub fn parse_udp_ports(table: &str) -> BTreeSet<u16> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().nth(1))
+        .filter_map(|local| local.rsplit_once(':'))
+        .filter_map(|(_, port)| u16::from_str_radix(port, 16).ok())
+        .collect()
+}
+
+/// [`port_clash`] over `links` and the raw `/proc/net/udp{,6}` tables (the
+/// exact path the startup probe takes).
+#[must_use]
+pub fn clash_from_tables(
+    s: &VxlanSettings,
+    links: &[LinkDetails],
+    tables: &[&str],
+) -> Option<String> {
+    let bound: BTreeSet<u16> = tables.iter().flat_map(|t| parse_udp_ports(t)).collect();
+    port_clash(s, links, &bound)
 }
 
 /// Whether `link` is an overlay device this node created (kind `vxlan`, our
