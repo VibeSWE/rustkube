@@ -36,7 +36,7 @@ use crate::api::NodeObj;
 use crate::context::{KubeletEnv, Shared};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType};
-use crate::node_shutdown::{LeaveMode, PriorityGrace};
+use crate::node_shutdown::{LeaveMode, PriorityGrace, ShutdownGate};
 
 /// `status.message` (and `DisruptionTarget` message) of a pod terminated by
 /// a drain.
@@ -135,6 +135,9 @@ pub struct DrainReport {
     pub terminated: usize,
     /// The cordon.
     pub cordon: CordonState,
+    /// A rejoin ended this drain before it finished (F-212 / F-222): its
+    /// remaining groups were never asked to terminate.
+    pub superseded: bool,
 }
 
 /// Outcome of a rejoin ([`crate::Kubelet::rejoin`]).
@@ -174,8 +177,9 @@ impl CordonSlot {
         self.intent.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records a new intent (pending until written).
-    fn set(&self, drained: bool) {
+    /// Records a new intent (pending until written); called only by
+    /// [`ShutdownGate::begin_drain`] / [`ShutdownGate::end_drain`] (F-222).
+    pub(crate) fn set(&self, drained: bool) {
         let mut c = self.intent();
         let generation = c.map_or(0, |c| c.generation.wrapping_add(1));
         *c = Some(CordonIntent {
@@ -279,6 +283,23 @@ async fn node_event<E: KubeletEnv>(sh: &Shared<E>, reason: &str, message: &str) 
         .is_err();
 }
 
+/// Closes admission and records the cordon intent of a new drain: the drain
+/// generation; `None` (nothing changes) during a host shutdown.
+/// Both happen in one critical section ([`ShutdownGate::begin_drain`]).
+fn start_drain(gate: &ShutdownGate, cordon: &CordonSlot) -> Option<u64> {
+    let generation = gate.begin_drain(cordon)?;
+    #[cfg(test)]
+    tests::after_begin_drain();
+    Some(generation)
+}
+
+/// Ends a drain and records the uncordon intent in one critical section
+/// ([`ShutdownGate::end_drain`]); `None` (nothing changes) during a host
+/// shutdown.
+fn end_drain(gate: &ShutdownGate, cordon: &CordonSlot) -> Option<(bool, usize)> {
+    gate.end_drain(cordon)
+}
+
 /// Drains the node over `groups` (see the module docs).
 ///
 /// # Errors
@@ -290,10 +311,9 @@ pub(crate) async fn drain<E: KubeletEnv>(
 ) -> Result<DrainReport> {
     // Admission first, so no pod becomes active after the kill snapshot
     // without being rejected.
-    let Some(generation) = sh.node_shutdown.begin_drain() else {
+    let Some(generation) = start_drain(&sh.node_shutdown, &sh.drain_cordon) else {
         return Err(err(ErrorKind::Invalid, "the node is shutting down"));
     };
-    sh.drain_cordon.set(true);
     let cordon = bounded_cordon(sh).await;
     let budget: Duration = groups.iter().map(|g| g.grace).sum();
     node_event(
@@ -311,6 +331,7 @@ pub(crate) async fn drain<E: KubeletEnv>(
         requested,
         terminated,
         cordon,
+        superseded: sh.node_shutdown.superseded(generation),
     })
 }
 
@@ -321,13 +342,12 @@ pub(crate) async fn drain<E: KubeletEnv>(
 ///
 /// A host shutdown is in progress: there is no way back from it.
 pub(crate) async fn rejoin<E: KubeletEnv>(sh: &Arc<Shared<E>>) -> Result<RejoinReport> {
-    let Some((was_draining, cancelled)) = sh.node_shutdown.end_drain() else {
+    let Some((was_draining, cancelled)) = end_drain(&sh.node_shutdown, &sh.drain_cordon) else {
         return Err(err(
             ErrorKind::Invalid,
             "the node is shutting down; it rejoins after the host is back",
         ));
     };
-    sh.drain_cordon.set(false);
     let cordon = bounded_cordon(sh).await;
     node_event(sh, EVENT_REJOIN, "Node rejoined: admitting pods again").await;
     Ok(RejoinReport {
@@ -339,8 +359,45 @@ pub(crate) async fn rejoin<E: KubeletEnv>(sh: &Arc<Shared<E>>) -> Result<RejoinR
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
-    use crate::node_shutdown::ShutdownGate;
+
+    thread_local! {
+        /// Runs once inside [`start_drain`], right after admission closed.
+        static AFTER_BEGIN_DRAIN: RefCell<Option<Box<dyn FnOnce()>>> =
+            const { RefCell::new(None) };
+    }
+
+    pub(super) fn after_begin_drain() {
+        if let Some(f) = AFTER_BEGIN_DRAIN.with(|h| h.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    /// F-222: a rejoin landing right after a drain closed admission (before
+    /// its cordon intent was recorded) wins: admission open AND the node's
+    /// cordon intent lifted; a drain must never leave its cordon behind a
+    /// rejoin that already ended it.
+    #[test]
+    fn a_rejoin_right_after_a_drain_began_leaves_the_node_uncordoned() {
+        let gate = Arc::new(ShutdownGate::default());
+        let cordon = Arc::new(CordonSlot::default());
+        let (g, c) = (Arc::clone(&gate), Arc::clone(&cordon));
+        AFTER_BEGIN_DRAIN.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                assert!(end_drain(&g, &c).is_some(), "rejoin");
+            }));
+        });
+        let generation = start_drain(&gate, &cordon).expect("drain");
+        assert_eq!(gate.mode(), None, "admission reopened by the rejoin");
+        assert!(gate.superseded(generation));
+        assert_eq!(
+            cordon.state().map(|(drained, _)| drained),
+            Some(false),
+            "the rejoin's uncordon must be the last cordon intent"
+        );
+    }
 
     fn annotated(node: &v1::Node) -> bool {
         node.metadata
@@ -385,25 +442,26 @@ mod tests {
     #[test]
     fn a_shutdown_overrides_a_drain() {
         let g = ShutdownGate::default();
+        let c = CordonSlot::default();
         assert_eq!(g.mode(), None);
-        assert!(g.begin_drain().is_some());
+        assert!(g.begin_drain(&c).is_some());
         assert_eq!(g.mode(), Some(LeaveMode::Drain));
         assert_eq!(g.admit_message(), ADMIT_MESSAGE);
         g.set_active(true);
         assert_eq!(g.mode(), Some(LeaveMode::Shutdown));
         assert_eq!(g.admit_message(), crate::node_shutdown::ADMIT_MESSAGE);
-        assert!(g.end_drain().is_none(), "no rejoin during a shutdown");
+        assert!(g.end_drain(&c).is_none(), "no rejoin during a shutdown");
         g.set_active(false);
         assert_eq!(
             g.mode(),
             Some(LeaveMode::Drain),
             "the drain outlives a cancelled shutdown"
         );
-        assert_eq!(g.end_drain(), Some((true, 0)));
+        assert_eq!(g.end_drain(&c), Some((true, 0)));
         assert_eq!(g.mode(), None);
-        assert_eq!(g.end_drain(), Some((false, 0)), "rejoin is idempotent");
+        assert_eq!(g.end_drain(&c), Some((false, 0)), "rejoin is idempotent");
         g.set_active(true);
-        assert!(g.begin_drain().is_none(), "no drain during a shutdown");
+        assert!(g.begin_drain(&c).is_none(), "no drain during a shutdown");
     }
 
     /// F-212: a rejoin ends the drain generation before admission reopens;
@@ -412,10 +470,11 @@ mod tests {
     #[test]
     fn a_rejoin_ends_the_drain_generation() {
         let g = ShutdownGate::default();
+        let c = CordonSlot::default();
         let grace = Duration::from_secs(20);
-        let first = g.begin_drain().expect("drain");
+        let first = g.begin_drain(&c).expect("drain");
         assert!(g.request_kill("a", grace, LeaveMode::Drain, Some(first)));
-        assert_eq!(g.end_drain(), Some((true, 1)));
+        assert_eq!(g.end_drain(&c), Some((true, 1)));
         assert!(g.superseded(first));
         assert!(
             !g.request_kill("b", grace, LeaveMode::Drain, Some(first)),
@@ -428,7 +487,7 @@ mod tests {
         assert!(g.request_kill("c", grace, LeaveMode::Shutdown, None));
         assert_eq!(g.take_kill("c"), Some((grace, LeaveMode::Shutdown)));
 
-        let second = g.begin_drain().expect("drain again");
+        let second = g.begin_drain(&c).expect("drain again");
         assert_ne!(first, second);
         assert!(!g.request_kill("d", grace, LeaveMode::Drain, Some(first)));
         assert!(g.request_kill("d", grace, LeaveMode::Drain, Some(second)));

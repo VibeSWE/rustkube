@@ -187,8 +187,13 @@ pub fn drain_summary(r: &DrainReport) -> String {
     } else {
         format!(", {late} still stopping")
     };
+    let verb = if r.superseded {
+        "drain ended by a rejoin"
+    } else {
+        "drained"
+    };
     format!(
-        "drained: cordon {}; {} pod(s) terminated{late}",
+        "{verb}: cordon {}; {} pod(s) terminated{late}",
         cordon_text(r.cordon),
         r.terminated
     )
@@ -467,6 +472,7 @@ mod tests {
             requested: 2,
             terminated: 1,
             cordon: CordonState::Pending,
+            superseded: false,
         };
         assert_eq!(
             drain_summary(&r),
@@ -504,6 +510,7 @@ mod tests {
                     requested: 1,
                     terminated: 1,
                     cordon: CordonState::Done,
+                    superseded: false,
                 })
             })
         }

@@ -544,6 +544,13 @@ impl NodeShutdownHandle {
 /// under the kills lock BEFORE it reopens admission, so a drain still in
 /// flight cannot queue another kill afterwards ([`Self::request_kill`]
 /// refuses a stale generation) and stops waiting out its current group.
+///
+/// F-222: the drain's cordon intent ([`crate::node_drain::CordonSlot`]) is
+/// recorded in the same critical section as the drain flag and the
+/// generation (cordon in [`Self::begin_drain`], uncordon in
+/// [`Self::end_drain`]), so the last cordon intent always matches the last
+/// of the two: a drain can never leave a cordon behind a rejoin that already
+/// ended it, nor a rejoin uncordon a drain that started after it.
 #[derive(Debug, Default)]
 pub(crate) struct ShutdownGate {
     shutdown: AtomicBool,
@@ -591,30 +598,38 @@ impl ShutdownGate {
         }
     }
 
-    /// Starts (or keeps) a drain: the drain generation its kills belong to;
-    /// `None` while a host shutdown is in progress.
-    pub(crate) fn begin_drain(&self) -> Option<u64> {
+    /// Starts (or keeps) a drain and records its cordon intent on `cordon`:
+    /// the drain generation its kills belong to; `None` (nothing changes)
+    /// while a host shutdown is in progress.
+    pub(crate) fn begin_drain(&self, cordon: &crate::node_drain::CordonSlot) -> Option<u64> {
         if self.shutdown.load(Ordering::SeqCst) {
             return None;
         }
         // Under the kills lock: a concurrent rejoin either precedes this
-        // (and the drain gets the new generation with admission closed) or
-        // follows it (and invalidates the generation returned here).
+        // (and the drain gets the new generation with admission closed and
+        // the cordon intent set) or follows it (and invalidates the
+        // generation returned here, its uncordon intent last).
         let _kills = self.kills();
         self.drain.store(true, Ordering::SeqCst);
+        cordon.set(true);
         Some(self.drain_gen.load(Ordering::SeqCst))
     }
 
-    /// Ends a drain: `(was draining, pending kills dropped)`; `None` (and
-    /// nothing changes) while a host shutdown is in progress. Invalidates
-    /// every drain in flight before admission reopens.
-    pub(crate) fn end_drain(&self) -> Option<(bool, usize)> {
+    /// Ends a drain and records the uncordon intent on `cordon`: `(was
+    /// draining, pending kills dropped)`; `None` (and nothing changes)
+    /// while a host shutdown is in progress. Invalidates every drain in
+    /// flight before admission reopens.
+    pub(crate) fn end_drain(
+        &self,
+        cordon: &crate::node_drain::CordonSlot,
+    ) -> Option<(bool, usize)> {
         if self.shutdown.load(Ordering::SeqCst) {
             return None;
         }
         let mut kills = self.kills();
         self.drain_gen.fetch_add(1, Ordering::SeqCst);
         let was = self.drain.swap(false, Ordering::SeqCst);
+        cordon.set(false);
         let dropped = kills.len();
         kills.clear();
         drop(kills);
@@ -809,11 +824,17 @@ impl<E: KubeletEnv> Manager<E> {
         let kept = self.sh.node_shutdown.mode() == Some(LeaveMode::Drain);
         self.asleep = Some(kept);
         // A refused drain means a shutdown started meanwhile: it drains.
-        let _drained = crate::node_drain::drain(&self.sh, &self.groups).await;
+        let drained = crate::node_drain::drain(&self.sh, &self.groups).await;
         self.lock.release();
-        self.phase.send_replace(NodeShutdownPhase::Armed(
-            "sleeping: pods drained, lock released for the suspend".to_owned(),
-        ));
+        let detail = if drained.is_ok_and(|r| r.superseded) {
+            // F-222: a rejoin ended the drain; the remaining pods were
+            // left running and admission is open.
+            "sleeping: drain superseded by a rejoin, lock released for the suspend"
+        } else {
+            "sleeping: pods drained, lock released for the suspend"
+        };
+        self.phase
+            .send_replace(NodeShutdownPhase::Armed(detail.to_owned()));
     }
 
     /// `PrepareForSleep(false)`: the host resumed. Rejoin (unless a drain

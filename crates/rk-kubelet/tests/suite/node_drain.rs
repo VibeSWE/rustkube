@@ -338,11 +338,18 @@ async fn a_rejoin_ends_an_in_flight_sleep_drain() {
     assert!(back.was_draining);
     assert_eq!(h.kubelet.leave_mode(), None, "admission reopened");
 
-    // The sleep drain ends instead of moving on to the critical group.
+    // The sleep drain ends instead of moving on to the critical group, and
+    // says so (F-222: not "pods drained").
     wait_until("lock released", Duration::from_secs(60), || {
         !handle.lock().is_held()
     })
     .await;
+    assert!(
+        matches!(handle.phase(), NodeShutdownPhase::Armed(ref d)
+            if d.starts_with("sleeping") && d.contains("superseded by a rejoin")),
+        "{:?}",
+        handle.phase()
+    );
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(
         h.ops_matching("stop crit").is_empty(),
