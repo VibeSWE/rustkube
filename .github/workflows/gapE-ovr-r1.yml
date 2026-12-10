@@ -1,0 +1,100 @@
+# Branch-only (never lands): the F-209 routed-subnets proof (tools/overlay-routed at HARNESS) on two
+# binaries: the fix (EXPECT=pass, every check PASS) and the pre-fix tip as the DO-NOT-LAND negative control
+# (EXPECT=fail: green only when APISERVER_POD_PROXY fails). Runs on pushes to exactly this branch.
+name: gapE ovr r1
+
+on:
+  push:
+    branches:
+      - t3/gapE-gha-ovr-r1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gapE-ovr-r1-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HARNESS: abd4cd2f2b3258f602914192cf41ac67ff4d23ff
+
+jobs:
+  build:
+    name: build ${{ matrix.id }} @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: fix, sha: abd4cd2f2b3258f602914192cf41ac67ff4d23ff }
+          - { id: control, sha: 04f72c07e2ea722c81f6aa638868094e90a22865 }
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - name: Build (gate profile)
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          cargo build --locked --profile gate -p rustkube --bin rustkube
+          mkdir -p kit/bin && cp target/gate/rustkube kit/bin/ && (cd kit/bin && sha256sum rustkube > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ovr-bin-${{ matrix.id }}
+          path: kit/bin
+          retention-days: 3
+
+  proof:
+    name: proof ${{ matrix.id }} (EXPECT=${{ matrix.expect }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: fix, expect: pass }
+          - { id: control, expect: fail }
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.HARNESS }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: ovr-bin-${{ matrix.id }}
+          path: kit-dl
+      - name: Kit
+        run: |
+          set -euo pipefail
+          KIT=$RUNNER_TEMP/kit; echo "KIT=$KIT" >> "$GITHUB_ENV"
+          mkdir -p "$KIT/bin"; cp kit-dl/* "$KIT/bin/"; chmod 0755 "$KIT/bin/rustkube"
+          ( cd "$KIT/bin" && sha256sum -c --quiet SHA256SUMS )
+          curl -fsSLo "$KIT/kubectl" https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl
+          echo "$(curl -fsSL https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl.sha256)  $KIT/kubectl" | sha256sum -c --quiet
+          chmod 0755 "$KIT/kubectl"
+      - name: Boot the two routed nspawn nodes
+        run: sudo env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" bash tools/overlay-routed/setup.sh "$(id -un)"
+      - name: Run the proof
+        run: EXPECT=${{ matrix.expect }} bash tools/overlay-routed/proof.sh
+      - name: Report
+        if: always()
+        run: cat "$KIT/overlay-routed-report.txt" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ovr-report-${{ matrix.id }}
+          path: |
+            ${{ env.KIT }}/logs
+            ${{ env.KIT }}/overlay-routed-report.txt
+          retention-days: 5
