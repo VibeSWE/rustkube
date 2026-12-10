@@ -3288,8 +3288,7 @@ fn netpol_marker(node: &str) -> Vec<u8> {
 /// this node's `--pod-cidr`, so an unprogrammed pod address anywhere in the
 /// cluster drops while a policy exists.
 fn netpol_gate_cidrs(cfg: &AgentConfig) -> Vec<Cidr> {
-    let pool = cfg
-        .pod_network
+    let pool = None::<rustkube_server_single::node_ipam::NodeCidrPolicy>
         .and_then(|p| Cidr::new(IpAddr::V4(p.cluster.addr), p.cluster.prefix));
     let node = cfg.pod_cidr.as_deref().and_then(Cidr::parse);
     let mut out: Vec<Cidr> = pool.into_iter().chain(node).collect();

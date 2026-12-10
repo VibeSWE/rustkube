@@ -78,7 +78,7 @@ pub fn needed(cfg: &AgentConfig, managed: bool) -> Needs {
     Needs {
         dns: cfg.cluster_settings_from_server
             && (cfg.cluster_dns.is_empty() || !cfg.cluster_domain_explicit),
-        pod_network: (managed || enforces_netpol(cfg)) && cfg.pod_network.is_none(),
+        pod_network: managed && cfg.pod_network.is_none(),
     }
 }
 
