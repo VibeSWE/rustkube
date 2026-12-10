@@ -16,13 +16,16 @@
 //!    lookup enabled: the Secret exists, is not being deleted (its `type` is
 //!    not checked, as upstream), its `data["token"]` equals the
 //!    presented token (constant-time over SHA-256 digests) and it carries no
-//!    [`LEGACY_TOKEN_INVALID_SINCE_LABEL`]; the ServiceAccount exists, is not
+//!    nonempty [`LEGACY_TOKEN_INVALID_SINCE_LABEL`]
+//!    ([`legacy_token_invalidated`]); the ServiceAccount exists, is not
 //!    being deleted and its UID equals the claimed UID.
 //!
 //! The presented token itself is never stored in
 //! [`SignatureVerifiedToken`]: only its SHA-256 digest is (it is `Debug`).
 //! Last-used tracking (`kubernetes.io/legacy-token-last-used`) is not
 //! implemented.
+
+use std::collections::BTreeMap;
 
 use ring::digest::{SHA256, digest};
 use rk_client_api::Identity;
@@ -43,6 +46,17 @@ pub const SECRET_TYPE_SERVICE_ACCOUNT_TOKEN: &str = "kubernetes.io/service-accou
 /// Label marking a legacy token Secret invalid (upstream
 /// `LegacyTokenInvalidatedLabelKey`).
 pub const LEGACY_TOKEN_INVALID_SINCE_LABEL: &str = "kubernetes.io/legacy-token-invalid-since";
+
+/// `true` when a token Secret's `labels` mark its legacy token invalid:
+/// upstream `legacy.go:154` (`invalidSince != ""`) — only a NONEMPTY
+/// [`LEGACY_TOKEN_INVALID_SINCE_LABEL`] value invalidates; an absent label
+/// or an empty value (a valid Kubernetes label value) does not.
+#[must_use]
+pub fn legacy_token_invalidated(labels: Option<&BTreeMap<String, String>>) -> bool {
+    labels
+        .and_then(|l| l.get(LEGACY_TOKEN_INVALID_SINCE_LABEL))
+        .is_some_and(|v| !v.is_empty())
+}
 
 /// Payload of a legacy token: exactly upstream `jwt.Claims{iss, sub}` plus
 /// `legacyPrivateClaims`; anything else is rejected.
@@ -314,6 +328,22 @@ mod tests {
             .verify_signed_claims(&token, &[], &FixedClock::new(1_000))
             .unwrap();
         assert!(!format!("{v:?}").contains(&token));
+    }
+
+    /// Upstream `legacy.go:154`: absent, empty and dated invalid-since
+    /// labels (only a nonempty value invalidates).
+    #[test]
+    fn only_a_nonempty_invalid_since_label_invalidates() {
+        let labels =
+            |v: &str| BTreeMap::from([(LEGACY_TOKEN_INVALID_SINCE_LABEL.to_owned(), v.to_owned())]);
+        let other = BTreeMap::from([("app".to_owned(), "x".to_owned())]);
+        assert!(!legacy_token_invalidated(None), "no labels");
+        assert!(!legacy_token_invalidated(Some(&other)), "label absent");
+        assert!(!legacy_token_invalidated(Some(&labels(""))), "empty value");
+        assert!(
+            legacy_token_invalidated(Some(&labels("2026-12-01"))),
+            "dated"
+        );
     }
 
     /// Upstream `legacyValidator.Validate` with lookup, plus the
