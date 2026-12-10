@@ -379,6 +379,10 @@ fn open_linux_reports_the_selected_wal_sync_mode() {
     assert_eq!(ws.mode, Some(SyncMode::BufferedFdatasync));
     assert!(ws.probe.is_none(), "a fixed mode never probes");
     assert_eq!(ws.created_slots, 4);
+    // Dropping the last handle only *requests* the writer's stop; `shutdown()` waits
+    // until the writer has dropped the WAL (its exclusive `flock`) so the reopen below
+    // cannot race it and see `Locked`.
+    store.shutdown();
     drop(store);
 
     let probed = LinuxStoreConfig {
@@ -402,6 +406,7 @@ fn open_linux_reports_the_selected_wal_sync_mode() {
     assert_eq!(probe.fs, ws.fs);
     assert!(!probe.results.is_empty());
     assert_eq!(ws.created_slots, 0, "the reopen reuses every segment");
+    store.shutdown();
     drop(store);
     fs::remove_dir_all(&root).unwrap();
 }
