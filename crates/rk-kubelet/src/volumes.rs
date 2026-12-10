@@ -584,25 +584,48 @@ impl VolumeSources {
     }
 }
 
-/// Claim names of the pod's `persistentVolumeClaim` volumes.
-fn claim_names(pod: &v1::Pod) -> BTreeSet<String> {
-    pod.spec
-        .volumes
-        .iter()
-        .filter_map(|v| v.volume_source.persistent_volume_claim.as_ref())
-        .map(|c| c.claim_name.clone())
-        .collect()
+/// Claims the pod's volumes reference: every `persistentVolumeClaim` name
+/// plus the derived `<pod>-<volume>` claim of every generic `ephemeral`
+/// volume (upstream `ephemeral.VolumeClaimName`). The value is `true` when
+/// some ephemeral volume derives that name, so the claim must be controlled
+/// by this pod ([`rk_volume_binding::claim_is_for_pod`]).
+fn claim_names(pod: &v1::Pod) -> BTreeMap<String, bool> {
+    let mut out = BTreeMap::new();
+    for c in rk_volume_binding::pod_claim_names(pod) {
+        *out.entry(c.claim).or_insert(false) |= c.ephemeral;
+    }
+    out
+}
+
+/// Claim name and `readOnly` of a `persistentVolumeClaim` or generic
+/// `ephemeral` volume (`None` for every other volume type). An ephemeral
+/// volume's claim is never read-only at the volume level (upstream has no
+/// such field; the claim's access modes decide).
+#[must_use]
+pub fn volume_claim(pod: &v1::Pod, vol: &v1::Volume) -> Option<(String, bool)> {
+    if let Some(c) = vol.volume_source.persistent_volume_claim.as_deref() {
+        return Some((c.claim_name.clone(), c.read_only));
+    }
+    vol.volume_source
+        .ephemeral
+        .as_ref()
+        .map(|_| (format!("{}-{}", pod.metadata.name, vol.name), false))
 }
 
 /// PVC → bound PV → `spec.csi` (+ `VolumeAttachment.status.attachmentMetadata`
 /// when `CSIDriver.spec.attachRequired` is true, default true when unset or
 /// missing).
+///
+/// `owner` is the pod when the claim backs a generic ephemeral volume: such
+/// a claim must be controlled by that pod (upstream `VolumeIsForPod`), so a
+/// foreign PVC that merely has the derived name is never mounted.
 async fn resolve_claim<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     ns: &str,
     claim: &str,
     node_name: &str,
+    owner: Option<&v1::Pod>,
 ) -> Result<ClaimSource> {
     let pvc = match client
         .get_typed::<PvcObj>(
@@ -621,6 +644,14 @@ async fn resolve_claim<C: RkClient>(
         }
         Err(e) => return Err(Error::api("get persistentvolumeclaim", e)),
     };
+    if let Some(pod) = owner {
+        if pod.metadata.uid.is_empty() || !rk_volume_binding::claim_is_for_pod(pod, &pvc) {
+            return Ok(ClaimSource::Pending(format!(
+                "PVC {ns}/{claim} was not created for pod {ns}/{} (pod is not owner)",
+                pod.metadata.name
+            )));
+        }
+    }
     if let Some(why) = claim_unbound(ns, claim, &pvc) {
         return Ok(ClaimSource::Pending(why));
     }
@@ -1152,8 +1183,9 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             Err(e) => return Err(Error::api("get secret", e)),
         }
     }
-    for claim in claim_names(pod) {
-        let resolved = resolve_claim(client, ctx, ns, &claim, &pod.spec.node_name).await?;
+    for (claim, ephemeral) in claim_names(pod) {
+        let owner = ephemeral.then_some(pod);
+        let resolved = resolve_claim(client, ctx, ns, &claim, &pod.spec.node_name, owner).await?;
         out.claims.insert(claim, resolved);
     }
     let sa = if pod.spec.service_account_name.is_empty() {
@@ -1976,11 +2008,11 @@ pub fn plan_volumes(
                 payload: plan_projected(pod, name, p, sources, facts)?,
                 memory: true,
             }
-        } else if let Some(c) = &src.persistent_volume_claim {
-            match sources.claims.get(&c.claim_name) {
+        } else if let Some((claim_name, read_only)) = volume_claim(pod, vol) {
+            match sources.claims.get(&claim_name) {
                 Some(ClaimSource::Csi(v)) => {
                     let mut v = v.clone();
-                    v.read_only |= c.read_only;
+                    v.read_only |= read_only;
                     VolumeKind::Csi(v)
                 }
                 Some(ClaimSource::Unsupported(why)) => {
@@ -1996,8 +2028,7 @@ pub fn plan_volumes(
                     return Err(err(
                         ErrorKind::Volume,
                         format!(
-                            "volume {name:?}: persistentvolumeclaim {} not resolved yet",
-                            c.claim_name
+                            "volume {name:?}: persistentvolumeclaim {claim_name} not resolved yet"
                         ),
                     ));
                 }
