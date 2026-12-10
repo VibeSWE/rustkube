@@ -41,8 +41,10 @@ use rk_cni::overlay::{
 use crate::config::Ipv4Cidr;
 use crate::node_network::HostRoute;
 
+mod advert;
 mod kernel;
 
+pub use advert::*;
 pub use kernel::*;
 
 /// Default overlay device name.

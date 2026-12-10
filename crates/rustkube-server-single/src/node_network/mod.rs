@@ -82,7 +82,7 @@ mod api_servers;
 mod conflist;
 mod overlay;
 
-pub use api_servers::{plan_api_servers, published_api_servers};
+pub use api_servers::{ApiServer, ApiServerPlan, plan_api_servers, published_api_servers};
 use overlay::{
     DeviceRefusalEvents, apply_overlay_entries, ensure_overlay, plan_overlay_peer, publish_vtep,
     report_device_refusal, wants_overlay,
@@ -558,7 +558,7 @@ fn apply(
     cfg: &NodeNetworkConfig,
     own_cidr: &str,
     peers: &[PeerNode],
-    api_servers: &[Ipv4Addr],
+    api_servers: &[ApiServer],
 ) -> Applied {
     let mut out = Applied::default();
     let own = parse_pod_cidr(own_cidr);
@@ -606,7 +606,10 @@ fn apply(
     if cfg.backend.uses_overlay() {
         // F-209: API servers without a Node are overlay peers too.
         let mut entries = plan.overlay;
-        entries.extend(plan_api_servers(cfg, api_servers, peers, &routes, overlay));
+        let (api_entries, api_problems) =
+            plan_api_servers(cfg, api_servers, peers, &routes, overlay);
+        entries.extend(api_entries);
+        out.problems.extend(api_problems);
         entries.sort_unstable();
         // Neighbours and FDB before the routes that need them.
         apply_overlay_entries(cfg, own, overlay, &entries, &routes, &mut out);
@@ -789,10 +792,10 @@ where
     resync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Node heartbeats do not change the projection: only a podCIDR or
     // InternalIP change (or the periodic resync) triggers a pass.
-    let mut last: Option<(String, Vec<PeerNode>, Vec<Ipv4Addr>)> = None;
+    let mut last: Option<(String, Vec<PeerNode>, Vec<ApiServer>)> = None;
     // F-209: the API servers without a Node, re-read every pass (a failed
     // read keeps the previous list).
-    let mut api_servers: Vec<Ipv4Addr> = Vec::new();
+    let mut api_servers: Vec<ApiServer> = Vec::new();
     let mut force = true;
     // F-158: a failed quiesce is retried soon, not at the next resync.
     let mut retry_quiesce = false;
