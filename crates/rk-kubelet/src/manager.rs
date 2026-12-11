@@ -1675,6 +1675,16 @@ async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
     health.set_runtime_ready(runtime_ok);
     let network_ok = sh.deps.network.ready().await;
     health.set_network_ready(network_ok);
+    if sh.apparmor_host && runtime_ok {
+        use crate::runtime::LocalhostAppArmorSupport as S;
+        // F-303: only a definitive answer moves the condition; a probe
+        // that errored keeps the last one.
+        health.set_localhost_apparmor(match sh.deps.runtime.localhost_apparmor_support().await {
+            S::Applies => Some(true),
+            S::Missing => Some(false),
+            S::Unknown(_) => None,
+        });
+    }
 }
 
 /// Most pods a [`reason::NETWORK_POLICY_NOT_ENFORCED`] node event names.
