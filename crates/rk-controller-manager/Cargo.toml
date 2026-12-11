@@ -44,6 +44,8 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 
 [dev-dependencies]
+# W5b property tests over the pure decision kernels (`tests/suite/prop_w5b.rs`).
+proptest.workspace = true
 # Track 09: the built-in `StorageObjectInUseProtection` admission plugin on
 # the fake server's create path.
 rk-admission.workspace = true

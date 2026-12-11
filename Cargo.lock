@@ -1929,6 +1929,7 @@ dependencies = [
 name = "rk-controller-manager"
 version = "0.0.1"
 dependencies = [
+ "proptest",
  "rk-admission",
  "rk-api-apps",
  "rk-api-authorization",
