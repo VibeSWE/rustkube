@@ -1212,6 +1212,28 @@ impl Client {
         }
     }
 
+    /// F-300: whether this rt creates device-plugin devices
+    /// ([`api::CAP_DEVICE_MAPPINGS`]). An rt that answers
+    /// [`Request::Capabilities`] without the bit, answers it `Unsupported`,
+    /// or predates it (the SAME rt drops the resent request,
+    /// [`Self::resend_after_drop`]) does not.
+    ///
+    /// # Errors
+    /// Undecided: transport errors or an rt restart mid-probe. Callers
+    /// treat that as unknown, never as "creates devices".
+    pub fn device_mappings_support(&mut self) -> io::Result<bool> {
+        let bits = match self.capabilities_once() {
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                match self.resend_after_drop(e, Self::capabilities_once)? {
+                    Resent::Answer(r) => r?,
+                    Resent::Predates => None,
+                }
+            }
+            r => r?,
+        };
+        Ok(bits.is_some_and(|b| b & api::CAP_DEVICE_MAPPINGS != 0))
+    }
+
     /// [`Request::Capabilities`]: `Some(bits)`, or `None` when the rt
     /// answers `Unsupported`.
     fn capabilities_once(&mut self) -> io::Result<Option<u64>> {
