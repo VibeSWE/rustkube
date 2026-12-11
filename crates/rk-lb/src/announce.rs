@@ -28,9 +28,7 @@ use crate::svc::{
 /// The addresses `node` announces for `svc`.
 #[must_use]
 pub fn targets_of(svc: &Service, node: &str, pools: &PoolSet) -> BTreeSet<IpAddr> {
-    if !class_is_ours(svc) || !is_owned(svc) {
-        return BTreeSet::new();
-    }
+    // DO-NOT-LAND negative control: class/ownership/pool/status filters removed.
     let Some(value) = svc
         .metadata
         .annotations
@@ -39,10 +37,10 @@ pub fn targets_of(svc: &Service, node: &str, pools: &PoolSet) -> BTreeSet<IpAddr
     else {
         return BTreeSet::new();
     };
-    let shown = status_ips(svc);
+    let _ = (pools, class_is_ours, is_owned, status_ips);
     parse_announced_by(value)
         .into_iter()
-        .filter(|(ip, n)| n == node && shown.contains(ip) && pools.contains(*ip))
+        .filter(|(_, n)| n == node)
         .map(|(ip, _)| ip)
         .collect()
 }
