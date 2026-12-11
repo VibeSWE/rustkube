@@ -54,7 +54,7 @@ use crate::auth::{AuthzAttributes, check};
 use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, MAX_RETRIES, NS_FENCE_ATTEMPTS,
+    ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, NS_FENCE_ATTEMPTS,
     NamespaceFence, PatchRetry, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
     check_delete_collection_options, dedup_owner_references, encode_continue,
     encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting, parse_rv, rel_key,
@@ -2449,7 +2449,11 @@ where
                 .await?
                 .ok_or_else(|| ApiError::conflict_modified(r.gr(), name).storage_race());
         }
-        for _ in 0..MAX_RETRIES {
+        // F-308: a lost CAS re-runs the PUT against the winning object
+        // (its resourceVersion check then decides) until the request
+        // deadline, like upstream `GuaranteedUpdate`.
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             if let Some(out) = self
                 .cr_update_attempt(r, ns, name, new.clone(), nmeta.clone(), sub, w, None, true)
                 .await?
@@ -2457,7 +2461,7 @@ where
                 return Ok(out);
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     /// Executes one CR `GuaranteedUpdate` attempt. Returns `Ok(None)` on a CAS
@@ -2959,8 +2963,15 @@ where
             .map(|(v, p)| (v.as_str(), p.as_deref()))
             .collect();
         let api_version = r.crd.api_version(&r.ver.name);
-        let max_attempts = if is_put { MAX_RETRIES } else { 1 };
-        for _ in 0..max_attempts {
+        // F-308: a PUT retries lost races until the request deadline; a
+        // PATCH runs one attempt here (its own loop re-reads and re-patches).
+        let mut budget = PatchRetry::new();
+        let mut once = true;
+        while if is_put {
+            budget.next_round().await
+        } else {
+            core::mem::replace(&mut once, false)
+        } {
             let (entry, mut obj) = match base.take() {
                 Some(b) => b,
                 None => self.cr_fetch(r, c.ns, c.name()).await?,
@@ -3072,7 +3083,11 @@ where
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), c.name()))
+        Err(if is_put {
+            ApiError::patch_retry_timeout()
+        } else {
+            ApiError::conflict_modified(r.gr(), c.name())
+        })
     }
 
     /// Server-side apply of an `autoscaling/v1.Scale` through `/scale`:
@@ -3330,7 +3345,9 @@ where
             tracking: Tracking::Off,
             identity,
         };
-        for _ in 0..MAX_RETRIES {
+        // F-308: lost delete races retry until the request deadline.
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let entry = self
                 .cr_entry(r, &key, name)
                 .await?
@@ -3435,7 +3452,7 @@ where
             }
             return Ok((obj, true));
         }
-        Err(ApiError::conflict_modified(r.gr(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     async fn cr_delete_reply(&self, c: &Call<'_, '_>, r: &CrRef) -> ApiResult<RestReply> {
