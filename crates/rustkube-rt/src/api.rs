@@ -1170,7 +1170,10 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
                 if !apparmor_profile_name_ok(&name) {
                     return Err(DecodeError("apparmor profile name"));
                 }
-                apparmor = Some(name);
+                // DO-NOT-LAND F-294 R3 negative control: an rt that reads the
+                // tag but DROPS the profile (journal replay and wire create).
+                drop(name);
+                apparmor = None;
             }
             _ if apparmor.is_some() => return Err(DecodeError("container ext tag after apparmor")),
             CPU_SHARES_WIRE_TAG if !saw_shares && !saw_seccomp && !saw_stdio => {
