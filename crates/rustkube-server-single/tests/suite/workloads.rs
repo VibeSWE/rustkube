@@ -665,7 +665,6 @@ async fn uncordon_under_no_controllers_lifts_a_stale_unschedulable_taint() {
     until(
         "NodeLifecycle unschedulable:NoSchedule + disk-pressure:NoSchedule",
         async || {
-            merge_node_conditions(&admin, "wl-cp", &disk_full).await;
             let n = admin.get("/api/v1/nodes/wl-cp").await.json;
             (has_taint(&n, TAINT_UNSCHEDULABLE, "NoSchedule")
                 && has_taint(&n, TAINT_DISK_PRESSURE, "NoSchedule")
@@ -731,7 +730,6 @@ async fn uncordon_under_no_controllers_lifts_a_stale_unschedulable_taint() {
     until(
         "cordon + DiskPressure=True adds both taints under --no-controllers",
         async || {
-            merge_node_conditions(&admin, "wl-cp", &disk_full_again).await;
             let n = admin.get("/api/v1/nodes/wl-cp").await.json;
             (has_taint(&n, TAINT_UNSCHEDULABLE, "NoSchedule")
                 && has_taint(&n, TAINT_DISK_PRESSURE, "NoSchedule")
