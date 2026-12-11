@@ -929,8 +929,9 @@ impl AllocationManager {
     /// F-304: `true` while restored pods other than `uid` are not reconciled
     /// and the reconciliation window is open.
     fn reconciling(&self, st: &State, uid: &str) -> bool {
-        st.unreconciled.iter().any(|u| u != uid)
-            && tokio::time::Instant::now() < self.reconcile_until
+        // DO-NOT-LAND control: deferral disabled.
+        let _ = (st, uid, self.reconcile_until);
+        false
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
