@@ -1,0 +1,88 @@
+# Branch-only verify runner for the LB failover-margin fix (audit2 P3, minimum 6s):
+# verify-crate.sh rk-lb + rustkube-server-single (+ MSRV) at the fix, and one
+# DO-NOT-LAND control (minimum back to 4s) whose margin test must FAIL for the
+# named reason. Non-landing: lives only on its own t3/* branch.
+name: LB margin verify
+
+on:
+  push:
+    branches:
+      - t3/lb-margin-gha-verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lb-margin-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  verify:
+    name: verify lb margin @ 7c396793
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: 7c3967933b358fcaf638625c9cafda965e0069cc
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: MSRV toolchain
+        run: rustup toolchain install 1.85.0 --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh (fmt, ci-fast, clippy, nextest, doc, MSRV)
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          test "$(git rev-parse HEAD)" = 7c3967933b358fcaf638625c9cafda965e0069cc
+          ./scripts/verify-crate.sh rk-lb rustkube-server-single --msrv
+      - name: The margin and bound tests ran and passed
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          cargo nextest run --locked -p rk-lb -p rustkube-server-single --lib \
+            -E 'test(timing_margins_hold_across_the_accepted_range) | test(failover_timeout_is_bounded)' 2>&1 | tee m.log
+          grep -E '^\s+PASS \[' m.log
+          test "$(grep -cE '^\s+PASS \[' m.log)" = 2
+
+  negative-control:
+    name: negative control minimum 4s @ 12ab7058 (margin test must FAIL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 12ab7058b2d3e0509236a15cc6656da3acebe521
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: The margin test fails at a 4s minimum, for the named reason
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set +e
+          git log --oneline -1
+          cargo nextest run --locked -p rk-lb --lib --no-fail-fast -E 'test(mode::tests::)' > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[' nc.log | sort -u
+          grep -E 'panicked at|breaks a failover safety margin' nc.log | sort -u | head
+          failed=$(grep -E '^\s+FAIL \[' nc.log | awk '{print $NF}' | sort -u)
+          passed=$(grep -cE '^\s+PASS \[' nc.log)
+          echo "passed=$passed failed=$failed"
+          [ "$failed" = "mode::tests::timing_margins_hold_across_the_accepted_range" ] && [ "$passed" -ge 2 ] \
+            && grep -q "4000 ms breaks a failover safety margin" nc.log && { echo "NEGATIVE CONTROL OK"; exit 0; }
+          echo "NEGATIVE CONTROL BROKEN"; exit 1
