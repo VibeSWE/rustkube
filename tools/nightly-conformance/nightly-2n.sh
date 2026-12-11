@@ -62,6 +62,8 @@
 # <out>/k3s-fdatasync.log (count in META K3S_FDATASYNC_OVER_1S).
 # RK_2N_IFACE: node interface carrying the node IPs and pod routes on both nodes (two-node-cluster --iface;
 # default there: eth0; e.g. host0 on systemd-nspawn nodes).
+# RK_2N_LOCAL_CSI=1: keep the server's built-in local.csi.rustkube.io driver (two-node-cluster --local-csi;
+# storage e2e venue only, never on a K3s host).
 # Triage (opt-in): RK_2N_E2E_EXTRA_ARGS: extra e2e.test flags (whitespace-split, e.g.
 # --delete-namespace-on-failure=false); RK_2N_DEBUG_CAPTURE=1: before teardown, save each node's RustKube
 # unit journals + log files, nft ruleset, iptables-save, conntrack and routes, plus the server's Services /
@@ -86,6 +88,8 @@ CAP_CMD=""; UNCAP_CMD=""; START_CMD=""; CLEANUP_RID=""; CAPPED=0; TD_RC=0
 EXTRA_GUARD=${RK_2N_EXTRA_GUARD_CMD:-}
 IFACE=${RK_2N_IFACE:-}
 [ -z "$IFACE" ] || [[ "$IFACE" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || { echo "bad RK_2N_IFACE '$IFACE'"; exit 2; }
+LOCAL_CSI=${RK_2N_LOCAL_CSI:-}
+[ -z "$LOCAL_CSI" ] || [ "$LOCAL_CSI" = 1 ] || { echo "bad RK_2N_LOCAL_CSI '$LOCAL_CSI' (1 or unset)"; exit 2; }
 MSS=${RK_2N_MVCC_STATS_SECS:-}
 [ -z "$MSS" ] || { [[ "$MSS" =~ ^[0-9]{1,4}$ ]] && [ "$MSS" -le 3600 ]; } || { echo "bad RK_2N_MVCC_STATS_SECS '$MSS' (0..3600)"; exit 2; }
 SN=""; AN=""; REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
@@ -151,7 +155,7 @@ meta() { echo "$1=$2" >> "$OUT/META"; }
 meta DATE "$DATE"; meta SHA "$SHA"; meta SHA8 "$S8"; meta REV "$REV"; meta RESOLVED_AT "$(date +%FT%T)"
 meta MODE "$MODE"; meta SLICES "$ALL"; [ "$MODE" = full ] || meta FOCUS "$FOCUS"; meta TOPOLOGY "two-node (server + agent), one cluster for the whole suite"
 meta NODE "$SN (control plane) + $AN (agent)"; meta PROCS "$PROCS"; meta CNI_PROFILE conformance
-meta E2E_EXTRA_ARGS "${RK_2N_E2E_EXTRA_ARGS:-}"; QUAL=0
+meta E2E_EXTRA_ARGS "${RK_2N_E2E_EXTRA_ARGS:-}"; meta LOCAL_CSI "${LOCAL_CSI:-0}"; QUAL=0
 # F-178: upstream e2e sets framework NumNodes only in ginkgo proc 1 when --num-nodes is unset (-1), so with
 # --procs>1 node-count-gated specs ("Requires at least 2 nodes (not -1)") skip at random on procs 2..N. The
 # topology is always exactly two nodes, so run-2n-e2e.sh passes --num-nodes=2 by default (an RK_2N_E2E_EXTRA_ARGS
@@ -507,7 +511,7 @@ RID=$(python3 -I -c 'import secrets, string; a = string.ascii_lowercase + string
 "$H/run.sh" up --server-host "$SN" --agent-host "$AN" --server-bin-dir "$P" --agent-bin-dir "$P" \
   --server-cni-bin-dir "$C/cni" --agent-cni-bin-dir "$C/cni" --kubectl "$C/upstream/bin/kubectl" --run-id "$RID" \
   --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} ${IFACE:+--iface "$IFACE"} ${MSS:+--mvcc-stats-secs "$MSS"} \
-  --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
+  ${LOCAL_CSI:+--local-csi} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
 UP_PID=$!
 while kill -0 "$UP_PID" 2>/dev/null; do
   tripped && { say "guard trip during cluster up: killing it (no teardown I/O now)"; kill -KILL "$UP_PID" 2>/dev/null; wait "$UP_PID"; finish stopped 20; }

@@ -5,7 +5,9 @@
 # Usage: setup-nspawn.sh <driver-user>
 # Env: RK_NSPAWN_MIRROR (debootstrap mirror), RK_NSPAWN_DNS (node resolver(s), space-separated; default the
 # GCE metadata resolver, so set it off GCE, e.g. "1.1.1.1 8.8.8.8" on GitHub runners), RK_NSPAWN_NET (the
-# bridge /24 as its first three octets; default 10.77.0: bridge .1, rkA .11, rkB .12).
+# bridge /24 as its first three octets; default 10.77.0: bridge .1, rkA .11, rkB .12), RK_NSPAWN_LOOP (default 0:
+# the number of host loop devices /dev/loop0..N-1 bound into both nodes with /dev/loop-control, for the storage
+# e2e venue's local block volumes; off for the conformance venue).
 set -euo pipefail
 exec 9>/var/tmp/setup-nspawn.lock; flock -n 9 || { echo "another setup-nspawn.sh is running"; exit 75; }
 DRV=${1:?driver user}
@@ -21,6 +23,8 @@ for i in $(seq 1 120); do pgrep -x unattended-upgr >/dev/null || pgrep -f '^/usr
 MIRROR=${RK_NSPAWN_MIRROR:-http://archive.ubuntu.com/ubuntu/}
 DNS=${RK_NSPAWN_DNS:-169.254.169.254}
 [[ "$DNS" =~ ^[0-9a-fA-F:.\ ]+$ ]] || { echo "bad RK_NSPAWN_DNS '$DNS'"; exit 2; }
+LOOPS=${RK_NSPAWN_LOOP:-0}
+[[ "$LOOPS" =~ ^[0-9]{1,2}$ ]] || { echo "bad RK_NSPAWN_LOOP '$LOOPS' (0..99)"; exit 2; }
 NET=${RK_NSPAWN_NET:-10.77.0}
 [[ "$NET" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "bad RK_NSPAWN_NET '$NET'"; exit 2; }
 apt-get update -q >/dev/null
@@ -66,6 +70,23 @@ mkdir -p /etc/systemd/nspawn
 mkdir -p /etc/systemd/system/systemd-nspawn@.service.d
 printf '[Service]\nDelegate=yes\nCPUWeight=100\nEnvironment=SYSTEMD_NSPAWN_API_VFS_WRITABLE=yes\n' \
   > /etc/systemd/system/systemd-nspawn@.service.d/10-rk-venue.conf
+# (3) Opt-in loop devices (storage venue): the upstream local-volume e2e driver runs `losetup -f` on the
+# node, so the node needs /dev/loop-control plus device nodes for whatever index the kernel hands out.
+LOOP_BINDS=""
+if [ "$LOOPS" -gt 0 ]; then
+  modprobe loop 2>/dev/null || true
+  [ -c /dev/loop-control ] || { echo "RK_NSPAWN_LOOP=$LOOPS but the host has no /dev/loop-control"; exit 1; }
+  printf '[Service]\nDeviceAllow=/dev/loop-control rwm\nDeviceAllow=block-loop rwm\n' \
+    > /etc/systemd/system/systemd-nspawn@.service.d/20-rk-loop.conf
+  LOOP_BINDS="Bind=/dev/loop-control"
+  for i in $(seq 0 $((LOOPS - 1))); do
+    [ -b "/dev/loop$i" ] || mknod -m 0660 "/dev/loop$i" b 7 "$i"
+    LOOP_BINDS="$LOOP_BINDS
+Bind=/dev/loop$i"
+  done
+else
+  rm -f /etc/systemd/system/systemd-nspawn@.service.d/20-rk-loop.conf
+fi
 systemctl daemon-reload
 n=10
 for M in rkA rkB; do
@@ -91,6 +112,7 @@ PrivateUsers=no
 [Network]
 Bridge=br-rk
 EOF
+  if [ -n "$LOOP_BINDS" ]; then printf '[Files]\n%s\n' "$LOOP_BINDS" >> "/etc/systemd/nspawn/$M.nspawn"; fi
   grep -q "^$IP $M\$" /etc/hosts || echo "$IP $M" >> /etc/hosts
 done
 chown "$DRV:$DRV" "$S/known_hosts_rk"

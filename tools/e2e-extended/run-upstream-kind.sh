@@ -6,6 +6,9 @@
 # (run-2n-e2e.sh), so a spec that passes here and fails on RustKube is a RustKube gap, not the venue.
 #
 # Usage: run-upstream-kind.sh --focus-file <shard.focus> --out <dir> [--procs N] [--timeout-min M]
+#          [--setup-cmd <cmd>] [--e2e-arg <arg>]...
+# --setup-cmd runs once the cluster is Ready (bash -c, KUBECONFIG + kubectl on PATH), e.g. a driver
+# install; --e2e-arg appends one e2e.test flag (repeatable), e.g. --storage.testdriver=<file>.
 # Needs docker and sudo-less access to it (GitHub-hosted ubuntu runners). Pinned, sha256-verified
 # downloads only (the same e2e/kubectl pins as tools/nightly-conformance/setup-node.sh).
 # Writes <out>/junit_01.xml, <out>/ginkgo.log, <out>/cluster.txt. Exit 0 once ginkgo ran (the
@@ -16,14 +19,16 @@ KIND_VER=v0.33.0
 KIND_SHA256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
 KT_SHA256=57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33
 KUBECTL_SHA256=9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
-FOCUS_FILE=""; OUT=""; PROCS=4; TM=225
+FOCUS_FILE=""; OUT=""; PROCS=4; TM=225; SETUP_CMD=""; E2E_EXTRA=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --focus-file) FOCUS_FILE=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
     --procs) PROCS=$2; shift 2 ;;
     --timeout-min) TM=$2; shift 2 ;;
-    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --setup-cmd) SETUP_CMD=$2; shift 2 ;;
+    --e2e-arg) E2E_EXTRA+=("$2"); shift 2 ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown arg $1"; exit 2 ;;
   esac
 done
@@ -76,6 +81,11 @@ kind create cluster --name "$NAME" --image "$IMG" --config "$W/kind.yaml" --kube
 k() { kubectl --kubeconfig "$KC" "$@"; }
 k taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null 2>&1 || true
 k wait --for=condition=Ready nodes --all --timeout=180s >/dev/null
+if [ -n "$SETUP_CMD" ]; then
+  say "setup: $SETUP_CMD"
+  KUBECONFIG=$KC bash -c "$SETUP_CMD" > "$OUT/setup.log" 2>&1 \
+    || { tail -60 "$OUT/setup.log"; echo "setup command failed"; kind delete cluster --name "$NAME" >/dev/null 2>&1 || true; exit 4; }
+fi
 { k version; echo; k get nodes -o wide; echo; k get pods -A -o wide; } > "$OUT/cluster.txt" 2>&1
 say "$(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; running ginkgo (procs=$PROCS, timeout ${TM}m)"
 
@@ -83,7 +93,7 @@ rc=0
 ( cd "$OUT" && HOME=${HOME:-/tmp} timeout -k 120 $((TM + 5))m "$T/ginkgo" --procs="$PROCS" --timeout="${TM}m" \
     --no-color --poll-progress-after=20m --focus="$FOCUS" "$T/e2e.test" -- \
     --kubeconfig="$KC" --provider=skeleton --kubectl-path="$W/bin/kubectl" \
-    --report-dir="$OUT" --e2e-output-dir="$OUT" --allowed-not-ready-nodes=0 --num-nodes=2 ) > "$OUT/ginkgo.log" 2>&1 || rc=$?
+    --report-dir="$OUT" --e2e-output-dir="$OUT" --allowed-not-ready-nodes=0 --num-nodes=2 ${E2E_EXTRA[@]+"${E2E_EXTRA[@]}"} ) > "$OUT/ginkgo.log" 2>&1 || rc=$?
 echo "EXIT=$rc" >> "$OUT/ginkgo.log"
 say "ginkgo exit $rc: $(grep -oE 'Ran [0-9]+ of [0-9]+ Specs in [0-9.]+ seconds' "$OUT/ginkgo.log" | tail -1)"
 k get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -n 300 > "$OUT/events-tail.txt" || true
