@@ -1,0 +1,83 @@
+# DO-NOT-LAND: branch-only F-308 verify (PUT/DELETE retry deadline).
+name: f308-verify
+on:
+  push:
+    branches: [t3/f308-verify-*]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: f9f83ec6f3bea950b0d39402e5c114251626fc2f
+  CTLBASE: 324de530e360b57e9410dedf63470defc5967955
+  CTLROUNDS: 626d0e7bca91a1eff156f002dd3bf4a78bfc5f72
+  CARGO_TERM_COLOR: never
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv, ctlbase, ctlrounds]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in ctlbase) r=$CTLBASE ;; ctlrounds) r=$CTLROUNDS ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rk-apiserver --no-deps --all-targets -j 2 -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: cargo nextest run --locked -p rk-apiserver --no-fail-fast -j 2 --build-jobs 2
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rk-apiserver --all-targets -j 2
+      - name: control must fail on the intended tests only
+        if: matrix.leg == 'ctlbase' || matrix.leg == 'ctlrounds'
+        run: |
+          set +e
+          leg=${{ matrix.leg }}
+          cargo nextest run --locked -p rk-apiserver --test suite --no-fail-fast --build-jobs 2 \
+            -E 'test(write_retry::) | test(patch_retry::) | test(r3_p1_1_concurrent_put_create_collision_retries_as_update)' 2>&1 | tee ctl.txt
+          grep -E 'PASS \[|FAIL \[|panicked|assertion|left:|right:|must retry|504|409' ctl.txt | head -60
+          ok=1
+          fails() { grep 'FAIL \[' ctl.txt | grep -q "$1" || { echo "expected FAIL: $1"; ok=0; }; }
+          passes() { grep 'PASS \[' ctl.txt | grep -q "$1" || { echo "expected PASS: $1"; ok=0; }; }
+          fails write_retry::put_and_delete_outlast_many_lost_races
+          fails write_retry::endless_races_end_in_504_at_the_backstop
+          fails write_retry::custom_resource_and_scale_writes_outlast_many_lost_races
+          if [ "$leg" = ctlbase ]; then
+            fails r3_p1_1_concurrent_put_create_collision_retries_as_update
+            passes patch_retry::unpinned_patches_outlast_many_lost_races
+            grep -q 'an unconditional PUT must retry' ctl.txt || { echo "PUT test did not fail on the retry"; ok=0; }
+          else
+            fails patch_retry::unpinned_patches_outlast_many_lost_races
+            grep -q 'custom resource PATCH' ctl.txt || { echo "CR test did not fail on the PATCH"; ok=0; }
+          fi
+          test $ok = 1 && echo "control failed as required"
