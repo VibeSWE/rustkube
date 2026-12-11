@@ -15,6 +15,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 import cl2report  # noqa: E402
+import rk_cluster  # noqa: E402
 
 
 def load_privacy():
@@ -23,6 +24,46 @@ def load_privacy():
     assert spec.loader is not None
     spec.loader.exec_module(mod)
     return mod
+
+
+class ClusterTest(unittest.TestCase):
+    def test_token_and_bootstrap_kubeconfig(self) -> None:
+        tok = rk_cluster.make_bootstrap_token()
+        self.assertRegex(tok, r"^[a-z0-9]{6}\.[a-z0-9]{16}$")
+        kc = rk_cluster.render_bootstrap_kubeconfig("https://127.0.0.1:6443", b"-----BEGIN CERTIFICATE-----\nx\n", tok)
+        self.assertIn(f"token: {tok}", kc)
+        self.assertIn("server: https://127.0.0.1:6443", kc)
+        with self.assertRaises(rk_cluster.SetupError):
+            rk_cluster.render_bootstrap_kubeconfig("https://x", b"nope", tok)
+        with self.assertRaises(rk_cluster.SetupError):
+            rk_cluster.render_bootstrap_kubeconfig("https://x", b"BEGIN CERTIFICATE", "bad")
+
+    def test_server_keeps_durability_defaults(self) -> None:
+        argv = rk_cluster.server_argv(pathlib.Path("rustkube"), 6443, 7000, pathlib.Path("d"), pathlib.Path("p"), pathlib.Path("t"))
+        self.assertEqual(argv[1:4], ["server", "--ha-cluster", "--disable-agent"])
+        for flag in ("--allow-volatile-wal", "--wal-fdatasync", "--ephemeral", "--wal-slots", "--wal-segment-mib"):
+            self.assertNotIn(flag, argv, "the harness must run the server's own WAL/fsync defaults")
+        self.assertIn("1=127.0.0.1:7000", argv)
+
+    def test_agent_argv(self) -> None:
+        argv = rk_cluster.agent_argv(pathlib.Path("rustkube"), 7, pathlib.Path("d"), pathlib.Path("bk"))
+        self.assertEqual(argv[1], "agent")
+        self.assertIn("--fake-runtime", argv)
+        self.assertEqual(argv[argv.index("--node-name") + 1], "cl2-node-0007")
+
+    def test_rewrite_kubeconfig_server(self) -> None:
+        kc = "clusters:\n- cluster:\n    server: https://0.0.0.0:6443\n  name: x\n"
+        self.assertIn("    server: https://127.0.0.1:9\n", rk_cluster.rewrite_kubeconfig_server(kc, "https://127.0.0.1:9"))
+        with self.assertRaises(rk_cluster.SetupError):
+            rk_cluster.rewrite_kubeconfig_server("nothing", "u")
+
+    def test_ready_nodes(self) -> None:
+        def node(name, ready):
+            return {"metadata": {"name": name}, "status": {"conditions": [{"type": "Ready", "status": ready}]}}
+        nl = {"items": [node("cl2-node-0000", "True"), node("cl2-node-0001", "False"), node("other", "True"),
+                        {"metadata": {"name": "cl2-node-0002"}}]}
+        self.assertEqual(rk_cluster.ready_nodes(nl), (1, 3))
+        self.assertEqual(rk_cluster.ready_nodes({}), (0, 0))
 
 
 class ScrapeTest(unittest.TestCase):
@@ -176,10 +217,14 @@ class EntryPointsTest(unittest.TestCase):
         return subprocess.run(["bash", *args], capture_output=True, text=True, timeout=30, check=False)
 
     def test_help_and_usage_errors(self) -> None:
-        r = self.run_sh(str(HERE / "build-tools.sh"), "--help")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Usage", r.stdout)
+        for script in ("build-tools.sh", "kind-cluster.sh", "run-cl2.sh"):
+            r = self.run_sh(str(HERE / script), "--help")
+            self.assertEqual(r.returncode, 0, (script, r.stderr))
+            self.assertIn("Usage" if script != "kind-cluster.sh" else "kind-cluster.sh up", r.stdout)
         self.assertEqual(self.run_sh(str(HERE / "build-tools.sh")).returncode, 2)
+        self.assertEqual(self.run_sh(str(HERE / "kind-cluster.sh"), "nope").returncode, 2)
+        self.assertEqual(self.run_sh(str(HERE / "run-cl2.sh"), "--config", "x").returncode, 2)
+        self.assertEqual(rk_cluster.main(["up", "--bin-dir", "/nonexistent", "--kubectl", "k", "--work", "w", "--nodes", "1"]), 2)
 
     def test_pins(self) -> None:
         pins = dict(l.split("=", 1) for l in (HERE / "pins.env").read_text().splitlines() if l and not l.startswith("#"))
