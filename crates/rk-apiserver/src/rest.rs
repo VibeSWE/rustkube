@@ -465,7 +465,15 @@ fn decode_object<K: ApiKind>(
     req: &RestRequest<'_>,
     q: &QueryOptions<'_>,
 ) -> ApiResult<(K, Vec<String>)> {
-    let (mut obj, w) = decode_body::<K>(req, q)?;
+    if req.body.is_empty() {
+        return Err(ApiError::bad_request("the request body must not be empty"));
+    }
+    let format =
+        rk_wire::negotiate_input(req.content_type, SERVED).map_err(|e| ApiError::wire(&e))?;
+    let mut w = Vec::new();
+    let opts = DecodeOptions::with_validation(q.field_validation);
+    let mut obj = rk_wire::decode::<K>(req.body, format, &opts, &mut w)
+        .map_err(|e| transform_decode_error(K::DEF.kind, req.body, format, &e))?;
     obj.check_incoming().map_err(|e| {
         let (kind, version) = (K::DEF.kind, K::DEF.version);
         ApiError::bad_request(format!(
@@ -475,6 +483,93 @@ fn decode_object<K: ApiKind>(
     obj.apply_defaults();
     mark_managed_fields_reset(&mut obj, req.body);
     Ok((obj, w))
+}
+
+/// Upstream `transformDecodeError` (`apiserver/pkg/endpoints/handlers/rest.go`) for a create /
+/// update body that does not decode as `into_kind` (400 `BadRequest`): when the body names its
+/// kind, `<Kind> in version "<v>" cannot be handled as a <into_kind>: <err>`; when even
+/// `apiVersion` / `kind` cannot be read (`json.SimpleMetaFactory.Interpret` fails, e.g. a YAML
+/// body sent without a YAML content type, as `kubectl create --raw -f x.yaml` does),
+/// `the object provided is unrecognized (must be of type <into_kind>): couldn't get
+/// version/kind; json parse error: <err> (<summary>)`. Only JSON-body decode failures are
+/// rewritten; size, depth, strict-field and protobuf errors keep their own status and text.
+#[cold]
+#[inline(never)]
+fn transform_decode_error(
+    into_kind: &str,
+    body: &[u8],
+    format: WireFormat,
+    e: &WireError,
+) -> ApiError {
+    if format != WireFormat::Json || e.kind() != rk_wire::WireErrorKind::Json {
+        return ApiError::wire(e);
+    }
+    let peek_opts = DecodeOptions::with_validation(FieldValidation::Ignore);
+    let mut ignored = Vec::new();
+    match rk_wire::decode_json::<TypeMeta>(body, &peek_opts, &mut ignored) {
+        Ok(tm) if !tm.kind.is_empty() => {
+            let version = tm.api_version.rsplit('/').next().unwrap_or_default();
+            ApiError::bad_request(format!(
+                "{} in version {version:?} cannot be handled as a {into_kind}: {}",
+                tm.kind,
+                e.detail()
+            ))
+        }
+        Ok(_) => ApiError::wire(e),
+        Err(peek) => {
+            let detail = go_json_start_error(body).unwrap_or_else(|| peek.detail().to_owned());
+            ApiError::bad_request(format!(
+                "the object provided is unrecognized (must be of type {into_kind}): couldn't get \
+                 version/kind; json parse error: {detail} ({})",
+                summarize_data(body, 30)
+            ))
+        }
+    }
+}
+
+/// Go `encoding/json`'s error for a document whose first non-blank byte cannot start a JSON
+/// value (`invalid character 'a' looking for beginning of value`); `None` when it can.
+fn go_json_start_error(body: &[u8]) -> Option<String> {
+    let first = *body
+        .iter()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))?;
+    if matches!(
+        first,
+        b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9'
+    ) {
+        return None;
+    }
+    Some(match first {
+        b'\'' => "invalid character '\\'' looking for beginning of value".to_owned(),
+        0x20..=0x7e => format!(
+            "invalid character '{}' looking for beginning of value",
+            char::from(first)
+        ),
+        b => format!("invalid character '\\x{b:02x}' looking for beginning of value"),
+    })
+}
+
+/// Upstream `summarizeData`: `<empty>`, a JSON-looking body's first `max` bytes as text, any
+/// other body's first `max` bytes in hex; ` ...` when cut.
+fn summarize_data(data: &[u8], max: usize) -> String {
+    use core::fmt::Write as _;
+    let Some(&first) = data.first() else {
+        return "<empty>".to_owned();
+    };
+    let head = data.get(..max).unwrap_or(data);
+    let mut out = if first == b'{' {
+        String::from_utf8_lossy(head).into_owned()
+    } else {
+        let mut h = String::with_capacity(head.len() * 2);
+        for b in head {
+            let _ = write!(h, "{b:02x}");
+        }
+        h
+    };
+    if data.len() > max {
+        out.push_str(" ...");
+    }
+    out
 }
 
 /// An explicit `metadata.managedFields: []` in a JSON body resets field
