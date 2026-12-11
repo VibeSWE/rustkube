@@ -244,6 +244,10 @@ pub fn conf_dir_decision(
 /// calls a pod network. A valid podman or loopback-only file that sorts
 /// earlier is what pods get, so the line says so, and it is not listed as
 /// ignored. When no file is usable, the line says pods stay NetworkNotReady.
+///
+/// F-281: the pod network configs the selected file shadows (non-hidden,
+/// sorting after it and usable by the kubelet, which never reaches them)
+/// are listed as ignored too, in `shadowed=`, with the reason in the hint.
 fn kept_decision(conf_dir: &Path, dir: &str, found: &[FoundConfig]) -> (&'static str, String) {
     use crate::log::quote_value;
     let selected = match rk_cni::config::discover_default_network(conf_dir) {
@@ -281,11 +285,31 @@ fn kept_decision(conf_dir: &Path, dir: &str, found: &[FoundConfig]) -> (&'static
         .iter()
         .map(|p| p.plugin_type.as_str())
         .collect();
+    let shadowed: Vec<&str> = found
+        .iter()
+        .filter(|c| {
+            c.role == ConfigRole::PodNetwork
+                && !c.file.starts_with('.')
+                && c.file.as_bytes() > file.as_bytes()
+                && rk_cni::config::NetworkConfigList::from_file(&conf_dir.join(&c.file)).is_ok()
+        })
+        .map(|c| c.file.as_str())
+        .collect();
     let ignored: Vec<&str> = found
         .iter()
         .filter(|c| c.role != ConfigRole::PodNetwork && c.file != file)
         .map(|c| c.file.as_str())
+        .chain(shadowed.iter().copied())
         .collect();
+    let unused = if shadowed.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; the pod network config {} is not used: shadowed by the selected {file}, which \
+             the kubelet takes first by file name",
+            shadowed.join(", ")
+        )
+    };
     let (event, why) = match role {
         ConfigRole::PodNetwork => ("existing_config", "the kubelet uses this existing config"),
         ConfigRole::ContainerEngine => (
@@ -303,13 +327,14 @@ fn kept_decision(conf_dir: &Path, dir: &str, found: &[FoundConfig]) -> (&'static
         ),
     };
     let detail = format!(
-        "outcome=Kept dir={dir} file={} network={} plugins={} ignored={} hint={}",
+        "outcome=Kept dir={dir} file={} network={} plugins={} ignored={} shadowed={} hint={}",
         quote_value(&file),
         quote_value(&selected.name),
         plugins.join(","),
         quote_value(&ignored.join(",")),
+        quote_value(&shadowed.join(",")),
         quote_value(&format!(
-            "{why}; RustKube's default pod network (ptp, {FILE_NAME}) is not written; if pods \
+            "{why}{unused}; RustKube's default pod network (ptp, {FILE_NAME}) is not written; if pods \
              stay NetworkNotReady, install its plugins ({}) in --cni-bin-dir, or move the file \
              out of the directory to get the default network; pass --cni-conf-dir explicitly to \
              use it on purpose",
@@ -919,7 +944,11 @@ mod tests {
             detail.contains(r#"file="07-podman-bridge.conflist" network="podman""#),
             "{detail}"
         );
-        assert!(detail.contains(r#"ignored="""#), "{detail}");
+        // (F-281: the flannel config it shadows is ignored.)
+        assert!(
+            detail.contains(r#"ignored="10-flannel.conflist""#),
+            "{detail}"
+        );
         assert!(detail.contains("container engine"), "{detail}");
 
         // So is a valid loopback-only one sorting before both.
@@ -934,7 +963,7 @@ mod tests {
             "{detail}"
         );
         assert!(
-            detail.contains(r#"ignored="07-podman-bridge.conflist""#),
+            detail.contains(r#"ignored="07-podman-bridge.conflist,10-flannel.conflist""#),
             "{detail}"
         );
         assert!(detail.contains("only sets up loopback"), "{detail}");
@@ -961,6 +990,77 @@ mod tests {
         assert!(
             detail.contains(r#"file="10-flannel.conflist" network="cbr0" plugins=flannel,portmap"#),
             "F-280: a 0.3.1 conflist is usable: {detail}"
+        );
+    }
+
+    /// F-281 (F-278 follow-up): the pod network configs a selected earlier
+    /// file shadows are listed as ignored, in `shadowed=`, and the hint
+    /// says they are not used and why. An unusable one (unparsable, an
+    /// unknown cniVersion, hidden) is never called shadowed.
+    #[test]
+    fn f281_pod_network_configs_shadowed_by_the_selected_file_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let dir = tmp.path().join("net.d");
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        let write = |name: &str, raw: &str| {
+            std::fs::write(dir.join(name), raw).unwrap_or_else(|e| panic!("write {name}: {e}"));
+        };
+        let decide = || {
+            let (event, detail) = conf_dir_decision(true, &dir, &Plan::Keep)
+                .unwrap_or_else(|| panic!("no decision line"));
+            println!("F-281 {event} {detail}");
+            (event, detail)
+        };
+        write(
+            "00-loopback.conf",
+            r#"{"cniVersion":"1.0.0","name":"lo","type":"loopback"}"#,
+        );
+        write("07-podman-bridge.conflist", &v1(PODMAN));
+        write("10-flannel.conflist", &v1(FLANNEL));
+        write("20-mine.conflist", &v1(FLANNEL).replace("cbr0", "mine"));
+        write("30-broken.conflist", "{");
+        write(
+            "40-old.conflist",
+            &FLANNEL.replace("\"0.3.1\"", "\"0.5.0\""),
+        );
+        write(".50-hidden.conflist", &v1(FLANNEL));
+
+        let (event, detail) = decide();
+        assert_eq!(event, "existing_config_not_pod_network", "{detail}");
+        assert!(detail.contains(r#"file="00-loopback.conf""#), "{detail}");
+        assert!(
+            detail.contains(
+                r#"ignored="07-podman-bridge.conflist,10-flannel.conflist,20-mine.conflist""#
+            ) && detail.contains(r#"shadowed="10-flannel.conflist,20-mine.conflist""#),
+            "F-281: the shadowed pod network configs must be listed as ignored: {detail}"
+        );
+        assert!(
+            detail.contains(
+                "the pod network config 10-flannel.conflist, 20-mine.conflist is not used: \
+                 shadowed by the selected 00-loopback.conf"
+            ),
+            "{detail}"
+        );
+
+        // A pod network selected first shadows the later one the same way.
+        for f in ["00-loopback.conf", "07-podman-bridge.conflist"] {
+            std::fs::remove_file(dir.join(f)).unwrap_or_else(|e| panic!("rm {f}: {e}"));
+        }
+        let (event, detail) = decide();
+        assert_eq!(event, "existing_config", "{detail}");
+        assert!(
+            detail.contains(r#"file="10-flannel.conflist""#)
+                && detail.contains(r#"ignored="20-mine.conflist" shadowed="20-mine.conflist""#)
+                && detail.contains("shadowed by the selected 10-flannel.conflist"),
+            "{detail}"
+        );
+
+        // Nothing usable after it: nothing shadowed, no such sentence.
+        std::fs::remove_file(dir.join("20-mine.conflist")).unwrap_or_else(|e| panic!("rm: {e}"));
+        let (_, detail) = decide();
+        assert!(
+            detail.contains(r#"ignored="" shadowed="""#) && !detail.contains("not used"),
+            "{detail}"
         );
     }
 }
