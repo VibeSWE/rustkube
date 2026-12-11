@@ -1332,8 +1332,9 @@ pub fn prepare_mounts_confined(
 /// namespace (`user_namespaced`: `hostUsers: false`). This is what upstream
 /// gives a privileged container (every host device; e.g. the SeaweedFS CSI
 /// node plugin's `hostPath: /dev` → `/dev` for `/dev/fuse`); every other bind —
-/// `emptyDir`, projected, CSI, any mount of a non-privileged or
-/// user-namespaced container — stays `nodev,nosuid`. `rustkube-rt`
+/// `emptyDir`, projected, CSI, any mount of a user-namespaced container, any
+/// mount of a non-privileged one except a device `hostPath`
+/// ([`device_source_mounts`], F-298(a)) — stays `nodev,nosuid`. `rustkube-rt`
 /// re-authorizes the request at create, at start and in the launcher
 /// (`rustkube_rt::launch::check_mount_devices`).
 #[must_use]
@@ -1368,6 +1369,87 @@ pub fn grant_host_devices(
         spec.devices = mount_host_devices(m, privileged, user_namespaced);
     }
     Ok(())
+}
+
+/// `st_dev` of the host's `/dev` when it is its own filesystem (devtmpfs, or
+/// the tmpfs of a container-hosted node), else `None`: a `/dev` that is a
+/// plain directory of `/` would make every `hostPath` on `/` look like a
+/// device source ([`is_device_source`]).
+#[must_use]
+pub fn host_dev_fs() -> Option<u64> {
+    let dev = rustix::fs::stat("/dev").ok()?.st_dev;
+    let root = rustix::fs::stat("/").ok()?.st_dev;
+    (dev != root).then_some(dev)
+}
+
+/// F-298(a): `true` when a pinned `hostPath` source (`st_mode`, `st_dev` of
+/// the fd the kubelet resolved, [`rk_kubelet::runtime::Mount::open_source`])
+/// carries device nodes: it is a character or block device, or it lies on
+/// the host's `/dev` filesystem (`dev_fs`, [`host_dev_fs`]; e.g. the GPU
+/// device plugin's `hostPath: /dev/dri`). Decided on the resolved inode,
+/// never the path text: the kubelet pins a `hostPath` following its
+/// symlinks, so `/host-dev -> /dev` is a device source and a link that
+/// resolves to a regular directory is not.
+#[must_use]
+pub fn is_device_source(st_mode: u32, st_dev: u64, dev_fs: Option<u64>) -> bool {
+    matches!(
+        rustix::fs::FileType::from_raw_mode(st_mode),
+        rustix::fs::FileType::CharacterDevice | rustix::fs::FileType::BlockDevice
+    ) || dev_fs == Some(st_dev)
+}
+
+/// F-298(a): indices of the runtime mounts `specs` (built from the kubelet
+/// mounts `mounts` in order, [`prepare_mounts_confined`], with the passed
+/// fds `fds` in the order of their `source_fd` specs) that a
+/// **non-privileged** container outside a user namespace may bind with
+/// device nodes ([`MountSpec::devices`]): a `hostPath` whose pinned fd is a
+/// device source ([`is_device_source`]). `rustkube-rt` then keeps `nodev`
+/// off that bind only while the container's default-deny device program is
+/// attached, so every open stays decided by that program (upstream parity),
+/// and refuses the start otherwise
+/// (`rustkube_rt::devcg::DEVCG_REFUSED`). Every other mount stays `nodev`.
+///
+/// # Errors
+/// [`ErrorKind::Invalid`] when the tables do not line up, or `fstat` of a
+/// passed fd fails.
+pub fn device_source_mounts(
+    specs: &[MountSpec],
+    mounts: &[Mount],
+    fds: &[OwnedFd],
+    dev_fs: Option<u64>,
+) -> Result<Vec<usize>> {
+    let passed = specs.iter().filter(|s| s.source_fd).count();
+    if specs.len() != mounts.len() || passed != fds.len() {
+        return Err(err(
+            ErrorKind::Invalid,
+            "mount devices",
+            &format!(
+                "{} runtime mounts ({passed} passed by fd) for {} kubelet mounts and {} fds",
+                specs.len(),
+                mounts.len(),
+                fds.len()
+            ),
+        ));
+    }
+    let mut out = Vec::new();
+    let mut fd_iter = fds.iter();
+    for (i, (spec, m)) in specs.iter().zip(mounts).enumerate() {
+        let fd = if spec.source_fd { fd_iter.next() } else { None };
+        let Some(fd) = fd.filter(|_| m.is_host_path) else {
+            continue;
+        };
+        let st = rustix::fs::fstat(fd).map_err(|e| {
+            err(
+                ErrorKind::Invalid,
+                "fstat hostPath source",
+                &format!("{}: {e}", m.container_path),
+            )
+        })?;
+        if is_device_source(st.st_mode, st.st_dev, dev_fs) {
+            out.push(i);
+        }
+    }
+    Ok(out)
 }
 
 /// Subdirectory under `<volume_root>/<pod_uid>/` used by pre-upgrade
@@ -2545,6 +2627,31 @@ impl Inner {
         Ok(user_namespaced)
     }
 
+    /// F-298(a): marks [`MountSpec::devices`] on a non-privileged
+    /// container's device `hostPath` binds ([`device_source_mounts`]), unless
+    /// its sandbox has a user namespace (asked only when such a bind exists;
+    /// a missing sandbox fails closed).
+    fn grant_device_sources(
+        &self,
+        pod: &PodUid,
+        specs: &mut [MountSpec],
+        mounts: &[Mount],
+        fds: &[OwnedFd],
+    ) -> Result<()> {
+        let idx = device_source_mounts(specs, mounts, fds, host_dev_fs())?;
+        if idx.is_empty()
+            || self.sandbox_user_namespaced(pod, "hostPath devices", "device access")?
+        {
+            return Ok(());
+        }
+        for i in idx {
+            if let Some(s) = specs.get_mut(i) {
+                s.devices = true;
+            }
+        }
+        Ok(())
+    }
+
     /// `true` when `pod`'s sandbox has a user namespace (`hostUsers:
     /// false`), from rustkube-rt's own sandbox record (never the request).
     /// A missing or unreadable sandbox fails closed (`what` / `purpose`
@@ -2732,10 +2839,11 @@ impl Inner {
         };
         let pod = spec.pod_uid.clone();
         let privileged = spec.privileged;
-        // Device nodes ([`mount_host_devices`]) only for a `hostPath` of a
-        // privileged container outside a user namespace: the sandbox is
-        // asked once, only when a propagating mount or such a candidate
-        // exists (fail closed).
+        // Device nodes ([`mount_host_devices`]) for a `hostPath` of a
+        // privileged container outside a user namespace, and (F-298(a),
+        // [`device_source_mounts`]) for a device `hostPath` of a
+        // non-privileged one: the sandbox is asked only when a propagating
+        // mount or such a candidate exists (fail closed).
         let user_namespaced = match &pod {
             Some(pod) => self.check_sandbox_mount_policy(pod, privileged, mounts)?,
             None => false,
@@ -2745,8 +2853,11 @@ impl Inner {
             self.cfg.csi_publish_root.as_deref(),
             mounts,
         )?;
-        if pod.is_some() {
+        if let Some(pod) = &pod {
             grant_host_devices(&mut mount_specs, mounts, privileged, user_namespaced)?;
+            if !privileged {
+                self.grant_device_sources(pod, &mut mount_specs, mounts, &mount_fds)?;
+            }
         }
         spec.mounts = mount_specs;
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
@@ -4571,6 +4682,94 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Invalid);
         drop(mounts);
         std::fs::remove_dir(&base).expect("remove temp dir");
+    }
+
+    /// F-298(a): a non-privileged container's `hostPath` is a device source
+    /// ([`device_source_mounts`]) only when its pinned, symlink-resolved
+    /// inode is a device node or lies on the host's `/dev` filesystem: `/dev`
+    /// itself, a symlink to it and `/dev/null` qualify; a regular directory
+    /// (also reached through a symlink) and a non-`hostPath` mount never do.
+    #[test]
+    fn device_sources_follow_the_pinned_inode() {
+        use rustix::fs::FileType as T;
+        let raw = |t: T| t.as_raw_mode() | 0o600;
+        assert!(is_device_source(raw(T::CharacterDevice), 1, None));
+        assert!(is_device_source(raw(T::BlockDevice), 1, Some(9)));
+        assert!(is_device_source(raw(T::Directory), 9, Some(9)));
+        assert!(!is_device_source(raw(T::Directory), 8, Some(9)));
+        assert!(!is_device_source(raw(T::RegularFile), 9, None));
+        let base = (0_u32..)
+            .map(|n| {
+                std::env::temp_dir()
+                    .join(format!("rk-kubelet-rt-devsrc-{}-{n}", std::process::id()))
+            })
+            .find(|p| std::fs::create_dir(p).is_ok())
+            .expect("exclusive temp dir");
+        let regular = base.join("regular");
+        std::fs::create_dir(&regular).expect("mkdir");
+        std::os::unix::fs::symlink("/dev", base.join("host-dev")).expect("symlink");
+        std::os::unix::fs::symlink(&regular, base.join("to-regular")).expect("symlink");
+        let mount = |src: &Path, dst: &str, is_host_path: bool| Mount {
+            host_path: src.to_path_buf(),
+            root: Some(pin_dir(src)),
+            sub_path: String::new(),
+            container_path: dst.to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            kubelet_managed: !is_host_path,
+            create_missing_sub_path: false,
+            is_host_path,
+            propagation: Default::default(),
+        };
+        let mounts = [
+            mount(Path::new("/dev"), "/dev", true),
+            mount(&base.join("host-dev"), "/host-dev", true),
+            mount(&regular, "/regular", true),
+            mount(&base.join("to-regular"), "/to-regular", true),
+            mount(&regular, "/cache", false),
+        ];
+        let (specs, fds) = prepare_mounts_confined(None, None, &mounts).expect("prepare");
+        let dev_fs = host_dev_fs();
+        let idx = device_source_mounts(&specs, &mounts, &fds, dev_fs).expect("classify");
+        if dev_fs.is_some() {
+            assert_eq!(idx, [0, 1], "{specs:?}");
+        } else {
+            assert!(
+                idx.is_empty(),
+                "/dev is not its own filesystem here: {idx:?}"
+            );
+        }
+        // Never with the tables out of line.
+        let e = device_source_mounts(&specs, &mounts, fds.get(1..).unwrap_or_default(), dev_fs)
+            .expect_err("fd count");
+        assert_eq!(e.kind(), ErrorKind::Invalid);
+        assert!(
+            device_source_mounts(specs.get(1..).unwrap_or_default(), &mounts, &fds, dev_fs)
+                .is_err()
+        );
+        // `/dev/null` as a `CharDevice` hostPath is a device source anywhere.
+        let null = Mount {
+            root: Some(rk_kubelet::runtime::VolumeHandle::new(
+                rustix::fs::open(
+                    "/dev/null",
+                    rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .expect("pin /dev/null"),
+            )),
+            ..mount(&regular, "/null", true)
+        };
+        let one = std::slice::from_ref(&null);
+        let (specs, fds) = prepare_mounts_confined(None, None, one).expect("prepare");
+        assert_eq!(
+            device_source_mounts(&specs, one, &fds, None).expect("null"),
+            [0]
+        );
+        drop((mounts, null));
+        std::fs::remove_file(base.join("host-dev")).ok();
+        std::fs::remove_file(base.join("to-regular")).ok();
+        std::fs::remove_dir(&regular).ok();
+        std::fs::remove_dir(&base).ok();
     }
 
     /// Upstream runc model (`hostPath` outside `--volume-root`, e.g. Sonobuoy
