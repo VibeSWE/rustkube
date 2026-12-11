@@ -953,7 +953,14 @@ impl Rt {
                 // formatting the `/proc/<pid>/fd/<fd>/.` path per sandbox per list.)
                 let retained = self.cfg.isolation != Isolation::Full
                     || self.sandbox_dirs.contains_key(&s.spec.pod_uid);
+                // F-293: a sandbox whose journal record this rt could not
+                // fully read is `NotReady`: the kubelet stops and re-creates it.
                 let ready = !s.stopped
+                    && self
+                        .journal
+                        .state()
+                        .sandbox_unreadable(&s.spec.pod_uid)
+                        .is_none()
                     && retained
                     && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
                 SandboxStatus {
@@ -1041,6 +1048,14 @@ impl Rt {
                 "sandbox missing or stopped",
             ));
         };
+        if let Some(why) = self.journal.state().sandbox_unreadable(&pod) {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                format!(
+                    "sandbox journal record is unreadable by this rt ({why}): no new containers"
+                ),
+            ));
+        }
         if let Some(m) = sb.spec.user_ns {
             crate::userns::validate_container_ids(m, spec.uid, spec.gid, &spec.groups)
                 .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
@@ -3244,5 +3259,81 @@ mod tests {
         assert_eq!(count_open_to_vol(), 0, "zero pinned fds after pod delete");
 
         drop(std::fs::remove_dir_all(&dir));
+    }
+
+    /// F-293: a container whose journal record this rt could not fully read
+    /// is never started or exec'd; such a sandbox is `NotReady` and takes no
+    /// new containers. Readable neighbours are unaffected.
+    #[test]
+    fn unreadable_journal_objects_are_never_run() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("f293");
+        let sandbox = |p: &PodUid| SandboxSpec {
+            pod_uid: p.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        };
+        let ctr = |id: ContainerId, p: &PodUid| ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(p.clone()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        };
+        let (bad_pod, ok_pod) = (PodUid::new("bad").unwrap(), PodUid::new("ok").unwrap());
+        let (bad, ok) = (
+            ContainerId::new("bad").unwrap(),
+            ContainerId::new("ok").unwrap(),
+        );
+        for p in [&bad_pod, &ok_pod] {
+            rt.append(EventKind::SandboxCreated(Box::new(sandbox(p))))
+                .unwrap();
+        }
+        rt.append(EventKind::ContainerCreated(Box::new(ctr(bad, &ok_pod))))
+            .unwrap();
+        let st = rt.journal.state_mut_for_test();
+        st.unreadable_containers.insert(bad, "container ext tag");
+        st.unreadable_sandboxes
+            .insert(bad_pod.clone(), "sandbox flags");
+
+        let (code, msg) = rt.start_container(bad).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(
+            msg.contains("unreadable") && msg.contains("container ext tag"),
+            "{msg}"
+        );
+        let (code, msg) = rt.exec(bad, vec!["/bin/true".into()], false).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(msg.contains("unreadable"), "{msg}");
+
+        let state = |rt: &Rt, p: &PodUid| {
+            rt.sandbox_statuses()
+                .iter()
+                .find(|s| &s.spec.pod_uid == p)
+                .map(|s| s.state)
+                .unwrap()
+        };
+        assert_eq!(state(&rt, &bad_pod), SandboxState::NotReady);
+        assert_eq!(state(&rt, &ok_pod), SandboxState::Ready);
+        let (code, msg) = rt
+            .create_container(
+                ctr(ContainerId::new("new").unwrap(), &bad_pod),
+                Vec::new(),
+                api::API_VERSION_V3,
+            )
+            .unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(
+            msg.contains("unreadable") && msg.contains("sandbox flags"),
+            "{msg}"
+        );
+        rt.create_container(ctr(ok, &ok_pod), Vec::new(), api::API_VERSION_V3)
+            .unwrap();
+        assert!(rt.journal.state().containers.contains_key(&ok));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
