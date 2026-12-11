@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.leg == 'rt-base' && 'f2b78c65b' || github.sha }}
+          ref: ${{ matrix.leg == 'rt-base' && 'f2b78c65b51667fcc2b7b157e984eaa0c4204632' || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.leg == 'msrv' && '1.85.0' || '1.100.1' }}
