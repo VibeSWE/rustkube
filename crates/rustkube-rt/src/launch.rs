@@ -912,15 +912,31 @@ impl LeafGuard {
     }
 
     /// F-301 fallback: the device program could not be attached; the container
-    /// runs with `nodev` on every mount (the pre-F-301 barrier).
+    /// runs with `nodev` on every mount (the pre-F-301 barrier). A refusal by
+    /// the host's policy is a WARN; the kernel rejecting the program or the
+    /// attachment ([`crate::devcg::is_kernel_rejection`]) is an ERROR, since
+    /// no host setting fixes it.
     #[cold]
     #[inline(never)]
     fn warn_device_cgroup(e: &io::Error) {
-        let _ = writeln!(
-            io::stderr(),
-            "rustkube-launch: WARN device cgroup unavailable ({e}): the container runs with nodev on \
-         every mount and no device program (allow bpf(2) and BPF_PROG_ATTACH for the runtime)"
-        );
+        let _ = writeln!(io::stderr(), "{}", Self::device_cgroup_warning(e));
+    }
+
+    /// The log line of [`Self::warn_device_cgroup`].
+    fn device_cgroup_warning(e: &io::Error) -> String {
+        if crate::devcg::is_kernel_rejection(e) {
+            format!(
+                "rustkube-launch: ERROR device cgroup program rejected by the kernel ({e}): the \
+                 container runs with nodev on every mount and no device program; a RustKube bug, an \
+                 unsupported kernel or 64 programs already on the cgroup, not a host setting"
+            )
+        } else {
+            format!(
+                "rustkube-launch: WARN device cgroup unavailable ({e}): the container runs with \
+                 nodev on every mount and no device program (allow bpf(2) and BPF_PROG_ATTACH \
+                 for the runtime; before Linux 5.11 also raise its RLIMIT_MEMLOCK)"
+            )
+        }
     }
 
     /// Rollback: leave the leaf, kill whatever is in it, remove it.
@@ -8655,6 +8671,23 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// F-301 s1b: the kernel rejecting the program is an ERROR that says no
+    /// host setting fixes it; the host refusing `bpf(2)` is a WARN with the fix.
+    #[test]
+    fn device_cgroup_warning_is_louder_on_kernel_rejection() {
+        let e = |n| io::Error::new(io::Error::from_raw_os_error(n).kind(), "attach");
+        for n in [libc::EINVAL, libc::E2BIG] {
+            let w = LeafGuard::device_cgroup_warning(&e(n));
+            assert!(w.starts_with("rustkube-launch: ERROR "), "{w}");
+            assert!(w.contains("not a host setting"), "{w}");
+        }
+        for n in [libc::EPERM, libc::ENOSYS, libc::EACCES] {
+            let w = LeafGuard::device_cgroup_warning(&e(n));
+            assert!(w.starts_with("rustkube-launch: WARN "), "{w}");
+            assert!(w.contains("allow bpf(2)"), "{w}");
+        }
     }
 
     /// The relay's one status send never blocks and never raises `SIGPIPE`:

@@ -1552,6 +1552,45 @@ fn apparmor_localhost_capability_probe() {
     assert!(c.list_containers(None).unwrap().is_empty());
 }
 
+/// F-301: `Client::device_cgroup_support` reads [`CAP_DEVICE_CGROUP`]; an rt
+/// that predates `Capabilities` (drops it) predates F-301: `false`. The
+/// lifecycle rt runs `--isolation none` (no leaf, no program): `false`.
+///
+/// [`CAP_DEVICE_CGROUP`]: rustkube_rt::api::CAP_DEVICE_CGROUP
+fn device_cgroup_capability() {
+    let dir = common::private_tempdir("devcg-cap");
+    fn caps(
+        bits: u64,
+    ) -> impl FnMut(&Request) -> Option<(Response, Vec<std::os::fd::OwnedFd>)> + Send + 'static
+    {
+        move |req| match req {
+            Request::Capabilities => Some((Response::Capabilities { bits }, Vec::new())),
+            _ => None,
+        }
+    }
+    let sock = dir.join("attaches.sock");
+    fake_rt(&sock, caps(rustkube_rt::api::CAP_DEVICE_CGROUP | 1));
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(c.device_cgroup_support().unwrap());
+    drop(c);
+    let sock = dir.join("refused.sock");
+    fake_rt(&sock, caps(rustkube_rt::api::CAP_APPARMOR_LOCALHOST));
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(!c.device_cgroup_support().unwrap());
+    drop(c);
+    let sock = dir.join("rc12.sock");
+    fake_rt(&sock, |_| None);
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(!c.device_cgroup_support().unwrap());
+    drop(c);
+    let s = stack("devcg-cap", &[]);
+    let mut c = s.client();
+    assert!(
+        !c.device_cgroup_support().unwrap(),
+        "--isolation none attaches nothing"
+    );
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -1574,6 +1613,7 @@ fn main() -> ExitCode {
             "apparmor_localhost_capability_probe",
             apparmor_localhost_capability_probe,
         ),
+        ("device_cgroup_capability", device_cgroup_capability),
         ("log_rotation", log_rotation),
         ("near_max_frame_create", near_max_frame_create),
         ("id_reuse_after_drain", id_reuse_after_drain),

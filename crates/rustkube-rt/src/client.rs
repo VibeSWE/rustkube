@@ -1212,6 +1212,29 @@ impl Client {
         }
     }
 
+    /// F-301: whether this rt attaches the default-deny device cgroup
+    /// program to non-privileged containers right now
+    /// ([`api::CAP_DEVICE_CGROUP`]; it can change while the rt runs, so it
+    /// is never cached). An rt that predates [`Request::Capabilities`] (it
+    /// drops the connection, or answers `Unsupported`) predates F-301 too:
+    /// `false`.
+    ///
+    /// # Errors
+    /// Undecided: transport errors, or an rt restart mid-probe
+    /// ([`Self::resend_after_drop`]).
+    pub fn device_cgroup_support(&mut self) -> io::Result<bool> {
+        let bits = match self.capabilities_once() {
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                match self.resend_after_drop(e, Self::capabilities_once)? {
+                    Resent::Answer(r) => r?,
+                    Resent::Predates => None,
+                }
+            }
+            r => r?,
+        };
+        Ok(bits.is_some_and(|b| b & api::CAP_DEVICE_CGROUP != 0))
+    }
+
     /// [`Request::Capabilities`]: `Some(bits)`, or `None` when the rt
     /// answers `Unsupported`.
     fn capabilities_once(&mut self) -> io::Result<Option<u64>> {
