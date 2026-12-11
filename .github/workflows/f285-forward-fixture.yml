@@ -1,39 +1,56 @@
-# Branch-only (never lands): F-285 live host FORWARD firewall-reload fixture for GIVEN rustkube release bytes
-# (tools/f285-forward-fixture/fixture.py). One root runner: a host netns runs `rustkube server --pod-cidr`
-# (managed ptp network), two routed pod netns send real TCP and CoreDNS-style UDP/53 packets through the
-# host's FORWARD hook, and each case (direct + custom-chain filters added after startup, commented
-# DROP/REJECT catch-alls, an annotated RUSTKUBE-FORWARD jump, commented pod-range accepts above/below a
-# deny, a ufw-style re-append, a full flush) must converge within one recheck (5 s) plus margin.
+# F-285: live host FORWARD firewall-reload check for GIVEN rustkube release bytes, run on every RC before Astra
+# (tools/f285-forward-fixture/fixture.py; test infra only, no product code). One root runner: a host netns runs
+# `rustkube server --pod-cidr` (managed ptp network), two routed pod netns send real TCP and CoreDNS-style
+# UDP/53 packets through the host's FORWARD hook, and each case (direct + custom-chain filters added after
+# startup, commented DROP/REJECT catch-alls, an annotated RUSTKUBE-FORWARD jump, a duplicate jump, commented
+# pod-range accepts above/below a deny, a ufw-style re-append, a full flush) must converge within one recheck
+# (5 s) plus margin.
 #
-# Bytes: every RUNS entry is an RC reproduce (release, --locked, rustc 1.100.1 as root, CARGO_HOME=/root/.cargo,
-# CARGO_INCREMENTAL=0, like gapE-rc9c4.yml / multinode-quickstart.yml RC mode) that FAILS unless the binary's
-# sha256 equals `sha256`. `from_run` = <run id> instead reuses that run's sha-verified `f285-bin-<id>`
-# artifact (5 days), still checked against `sha256`.
-# `expect_fail`: "" = every case must pass (the RC verdict), "c,c_dup,d_below" = exactly those cases must fail with
-# every case run (negative control), "report" = print the verdict, never fail on it.
-#
-# To run it on RC bytes: branch from this one as t3/f285-fwd-fixture-<rc>, set RUNS to one entry
-# {"id":"<rc>","sha":"<manifest commit>","sha256":"<manifest rustkube sha256>","expect_fail":"","from_run":""},
-# push. Verdict: the proof job's last report line, F285_RESULT PASS (the job fails otherwise).
+# A run entry is {"id","sha","sha256","expect_fail","from_run"}:
+#   sha / sha256  the RC manifest's commit and rustkube sha256. The bytes are an RC reproduce (release, --locked,
+#                 rustc 1.100.1 as root, CARGO_HOME=/root/.cargo, CARGO_INCREMENTAL=0, like multinode-quickstart.yml
+#                 RC mode) that FAILS unless the binary's sha256 equals `sha256`;
+#   from_run      instead reuses run <id>'s sha-verified `f285-bin-<id>` artifact (5 days), re-checked;
+#   expect_fail   "" = every case must pass (the RC verdict); "a,b" = exactly those cases must fail with every case
+#                 run (a negative control, e.g. rc11 df0d8190 / e92364c1 = "c,c_dup,d_below"); "report" = print only.
+# Inputs, either way:
+#   * workflow_dispatch (once this file is on the default branch): one entry from the inputs;
+#   * push of a branch t3/f285-run-<name> that adds .github/f285-runs.json, a JSON array of entries (e.g. the RC
+#     under test plus a control); the branch never lands.
+# Verdict: each proof job's last report line: F285_RESULT PASS (RC) or CONTROL_OK (control); the job fails otherwise.
 name: F-285 forward fixture
 
 on:
   push:
     branches:
-      - t3/f285-fwd-fixture*
+      - t3/f285-run-*
+  workflow_dispatch:
+    inputs:
+      id:
+        description: "Short label, e.g. rc12"
+        required: true
+      sha:
+        description: "RC manifest commit (40 hex)"
+        required: true
+      sha256:
+        description: "RC manifest rustkube sha256 (64 hex)"
+        required: true
+      expect_fail:
+        description: "\"\" = all cases pass; comma-separated case ids = negative control; report"
+        required: false
+        default: ""
+      from_run:
+        description: "Reuse this run's sha-verified bytes artifact instead of rebuilding"
+        required: false
+        default: ""
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: f285-fwd-${{ github.ref }}
+  group: f285-fwd-${{ github.ref }}-${{ inputs.id || 'file' }}
   cancel-in-progress: true
-
-env:
-  RUNS: >-
-    [{"id":"rc11","sha":"df0d8190256496f118d1f74a16c243f8c81e7b68","sha256":"e92364c1691ce15cf3282a5b785cdea341e8672f18a1819abd427beb3115a55e","expect_fail":"c,c_dup,d_below","from_run":"48735825309"},
-     {"id":"rc10","sha":"857b7849cf7ac8ac0361283346ea2341fcf7fda3","sha256":"a50160a94f5b1d864120f3345d5ac924185f1849536a68e0d82e7cc967df9a55","expect_fail":"report","from_run":"48735825309"}]
 
 jobs:
   plan:
@@ -41,11 +58,33 @@ jobs:
     outputs:
       runs: ${{ steps.p.outputs.runs }}
     steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push'
       - id: p
+        env:
+          IN_ID: ${{ inputs.id }}
+          IN_SHA: ${{ inputs.sha }}
+          IN_SHA256: ${{ inputs.sha256 }}
+          IN_EXPECT: ${{ inputs.expect_fail }}
+          IN_FROM: ${{ inputs.from_run }}
         run: |
           set -euo pipefail
-          echo "$RUNS" | jq -e 'all(.[]; (.sha|test("^[0-9a-f]{40}$")) and (.sha256|test("^[0-9a-f]{64}$")) and (.from_run|test("^[0-9]*$")))' >/dev/null
-          echo "runs=$(echo "$RUNS" | jq -c .)" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            runs=$(jq -nc --arg id "$IN_ID" --arg sha "$IN_SHA" --arg sha256 "$IN_SHA256" --arg ef "$IN_EXPECT" \
+              --arg fr "$IN_FROM" '[{id:$id,sha:$sha,sha256:$sha256,expect_fail:$ef,from_run:$fr}]')
+          else
+            [ -f .github/f285-runs.json ] || { echo "::error::a t3/f285-run-* branch must add .github/f285-runs.json"; exit 1; }
+            runs=$(jq -c . .github/f285-runs.json)
+          fi
+          echo "$runs" | jq -e 'type == "array" and length > 0 and all(.[];
+            (.id|test("^[a-z0-9][a-z0-9._-]{0,31}$")) and (.sha|test("^[0-9a-f]{40}$"))
+            and (.sha256|test("^[0-9a-f]{64}$")) and ((.from_run // "")|test("^[0-9]*$"))
+            and ((.expect_fail // "")|test("^(report|[a-z0-9_]+(,[a-z0-9_]+)*)?$")))
+            and ([.[].id] | length == (unique | length))' >/dev/null \
+            || { echo "::error::invalid run entries: $runs"; exit 1; }
+          runs=$(echo "$runs" | jq -c 'map(.expect_fail //= "" | .from_run //= "")')
+          echo "$runs" | jq .
+          echo "runs=$runs" >> "$GITHUB_OUTPUT"
 
   build:
     name: bytes ${{ matrix.id }} @ ${{ matrix.sha }}

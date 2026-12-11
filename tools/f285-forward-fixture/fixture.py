@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """F-285: live host FORWARD firewall-reload fixture for a GIVEN rustkube release binary.
 
-Branch-only (never lands). Expectations come from iptables semantics and the rc10/rc11 Astra
-findings (RC10-01, RC11-01, RC11-02), not from the implementation under test.
+Run on every RC before Astra (.github/workflows/f285-forward-fixture.yml). Expectations come from
+iptables semantics and the rc10/rc11 Astra findings (RC10-01, RC11-01, RC11-02), not from the
+implementation under test.
 
 Venue (root, one runner): a "host" netns `f285-host` runs `rustkube server --pod-cidr 10.245.0.0/16`
 (default managed ptp pod network, so the server manages the iptables FORWARD jump to
@@ -401,6 +402,12 @@ def run_case(cid, title, mutate, require_jump, denies):
 
 
 def main_run(args):
+    known = {c[0] for c in CASES}
+    unknown = [x for x in args.expect_fail.split(",") if x and args.expect_fail != "report" and x not in known]
+    if unknown:
+        print(f"F285_RESULT SETUP_ERROR unknown case id(s) in --expect-fail: {','.join(unknown)} "
+              f"(known: {','.join(c[0] for c in CASES)})", flush=True)
+        return 2
     os.makedirs(args.work, exist_ok=True)
     srv_log = os.path.join(args.work, "server.log")
     pod_srv = server = None
