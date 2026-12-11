@@ -1525,6 +1525,23 @@ pub enum SeccompProfile {
     Localhost(String),
 }
 
+/// Effective `AppArmor` profile of a container (upstream
+/// `apparmor.GetProfile`: container field > `container.apparmor.security.
+/// beta.kubernetes.io/<name>` annotation > pod field), as the kubelet hands
+/// it to the runtime (CRI `LinuxContainerSecurityContext.apparmor`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum AppArmorProfile {
+    /// No profile requested (CRI field absent: the runtime's default).
+    #[default]
+    Unset,
+    /// `Unconfined`.
+    Unconfined,
+    /// `RuntimeDefault` (`runtime/default`).
+    RuntimeDefault,
+    /// `Localhost` (`localhost/<name>`): a profile loaded on the node.
+    Localhost(String),
+}
+
 /// Process security settings (resolved from pod + container `securityContext`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SecurityConfig {
@@ -1547,6 +1564,8 @@ pub struct SecurityConfig {
     pub unmasked_proc_mount: bool,
     /// Effective seccomp profile (container-or-pod-inherited).
     pub seccomp_profile: SeccompProfile,
+    /// Effective `AppArmor` profile (F-286).
+    pub apparmor_profile: AppArmorProfile,
 }
 
 /// cgroup limits.
