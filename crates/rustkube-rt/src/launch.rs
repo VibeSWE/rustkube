@@ -2748,9 +2748,8 @@ fn setup_dev(
             rustix::mount::mount_bind(Path::new("/dev").join(n), proc_fd_path(node.as_fd())),
         )?;
     }
-    if privileged && userns.is_none() {
-        step("privileged: host devices", bind_host_devices(dev.as_fd()))?;
-    }
+    // DO-NOT-LAND control: no host-device passthrough.
+    let _ = (privileged, bind_host_devices as fn(BorrowedFd<'_>) -> io::Result<usize>);
     let shm = step("pin /dev/shm", pin_rootfs_dir(dev.as_fd(), "shm"))?;
     if host_ipc {
         bind_host_dev_shm(shm.as_fd())?;
