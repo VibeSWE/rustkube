@@ -49,6 +49,15 @@ exclude_re = [
   # An except with an equal prefix inside `c` IS `c`, already removed above.
   "crates/rk-netpol/src/plan\\.rs:.*replace > with >= in subtract_into$",
 
+  # rk-crypto-kms: `|` of disjoint bit fields (varint continuation bit, HPACK
+  # prefix flags, Huffman shift-in) equals `^`. (Reserve sizes are NOT noise
+  # here: the KMS write path must never reallocate a buffer holding plaintext.)
+  "crates/rk-crypto-kms/src/.*replace \\| with \\^ in (put_varint|put_int|huffman_decode)$",
+
+  # rk-mvcc-cacher: the key_revs offset always points at the key's first
+  # delta (debug_assert in the other arm), so the guard is an invariant check.
+  "crates/rk-mvcc-cacher/src/ring\\.rs:.*with true in DeltaRing::first_change_after$",
+
   # rk-wal: latency percentiles of the open-time probe (reporting only).
   "crates/rk-wal/src/stats\\.rs:",
 ]

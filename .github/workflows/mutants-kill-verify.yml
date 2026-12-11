@@ -49,7 +49,7 @@ jobs:
         run: |
           set +e
           case "$CRATE" in
-            rk-crypto-kms) f=(-F 'in (check_key_id|check_dek_source|is_fqdn|check_resource_prefix|decode)$') ;;
+            rk-crypto-kms) f=(-F 'in (check_key_id|check_dek_source|is_fqdn|check_resource_prefix|decode|encoded_len_hint)$') ;;
             *) f=(-F 'in MvccCacher::list_page_counted_opts$') ;;
           esac
           timeout -s INT -k 120 150m cargo mutants -p "$CRATE" "${f[@]}" -j 2 --copy-target=true --output out > cm.log 2>&1
