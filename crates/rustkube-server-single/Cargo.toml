@@ -67,6 +67,8 @@ rk-csi-local.workspace = true
 rk-csi-node.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
+# Service load balancers: pools, ARP/NDP speaker (`crate::lb`).
+rk-lb.workspace = true
 # Built-in metrics.k8s.io/v1beta1 (`node_metrics`): the kubelet's cgroup v2
 # reader + `/metrics/resource` encoder, the metrics engine, and rustkube-rt's
 # `pod-<uid>/ctr-<id>` cgroup layout (already linked via rustkube-kubelet-rt).
