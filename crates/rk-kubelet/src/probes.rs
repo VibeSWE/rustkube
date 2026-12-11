@@ -27,7 +27,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::runtime::PodRuntime;
@@ -939,6 +939,10 @@ impl ProbeManager {
             (ProbeKind::Readiness, c.readiness_probe.as_deref()),
         ];
         let has_startup = c.startup_probe.is_some();
+        // Upstream `prober_manager.UpdatePodStatus`: once the container is
+        // started, a readiness probe with no result yet runs at once
+        // (`manualTriggerCh`) instead of after its period.
+        let started = Arc::new(Notify::new());
         {
             let mut res = self.results.lock().unwrap_or_else(PoisonError::into_inner);
             for (kind, p) in &probes {
@@ -967,6 +971,7 @@ impl ProbeManager {
                 kind,
                 probe: p.clone(),
                 has_startup,
+                started: Arc::clone(&started),
             };
             handles.push(tokio::spawn(w.run()));
         }
@@ -1014,6 +1019,9 @@ struct Worker<R> {
     kind: ProbeKind,
     probe: v1::Probe,
     has_startup: bool,
+    /// Signalled by the startup worker when its probe succeeds; the
+    /// readiness worker then probes without waiting out its period.
+    started: Arc<Notify>,
 }
 
 impl<R: PodRuntime> Worker<R> {
@@ -1105,13 +1113,21 @@ impl<R: PodRuntime> Worker<R> {
                 // A succeeded startup probe never runs again; a failed
                 // liveness / startup probe holds until the container restarts.
                 if self.kind == ProbeKind::Startup && current {
+                    // A stored permit: the readiness worker may be probing
+                    // or between checks right now.
+                    self.started.notify_one();
                     return;
                 }
                 if self.kind != ProbeKind::Readiness && decided == Some(false) {
                     return;
                 }
             }
-            tokio::time::sleep(timing.period).await;
+            if self.kind == ProbeKind::Readiness && gated {
+                let _woken_or_elapsed =
+                    tokio::time::timeout(timing.period, self.started.notified()).await;
+            } else {
+                tokio::time::sleep(timing.period).await;
+            }
         }
     }
 }
