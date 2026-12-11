@@ -323,6 +323,47 @@ async fn set_node_conditions(admin: &Https, node: &str, conditions: &Value) {
     panic!("nodes/{node}/status kept conflicting");
 }
 
+/// Merges `conditions` into the live `status.conditions` of `node` by type
+/// (other conditions are kept) unless every one of them already holds there
+/// with the same `status`; conflict-retried `PUT /status`.
+///
+/// The embedded kubelet owns `Ready` and `DiskPressure`: its status write
+/// (every 10 s once its view of the node changed, sooner on a health
+/// change) recomputes them from the real host, so a condition a test fakes
+/// can be overwritten before NodeLifecycle has acted on it, and the kubelet
+/// then stays quiet until its 300 s report frequency. A wait on a faked
+/// condition therefore re-asserts it on every probe (F-263).
+async fn merge_node_conditions(admin: &Https, node: &str, conditions: &Value) {
+    let path = format!("/api/v1/nodes/{node}");
+    let want = conditions.as_array().cloned().unwrap_or_default();
+    for _ in 0..20 {
+        let mut n = admin.get(&path).await.expect(200).json;
+        let live = n["status"]["conditions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let holds = want.iter().all(|w| {
+            live.iter()
+                .any(|c| c["type"] == w["type"] && c["status"] == w["status"])
+        });
+        if holds {
+            return;
+        }
+        let mut merged: Vec<Value> = live
+            .into_iter()
+            .filter(|c| !want.iter().any(|w| w["type"] == c["type"]))
+            .collect();
+        merged.extend(want.iter().cloned());
+        n["status"]["conditions"] = Value::Array(merged);
+        let r = admin.put(&format!("{path}/status"), &n).await;
+        if r.code == 200 {
+            return;
+        }
+        assert_eq!(r.code, 409, "{}", r.text);
+    }
+    panic!("nodes/{node}/status kept conflicting");
+}
+
 fn unix_now() -> i64 {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -597,24 +638,34 @@ async fn uncordon_under_no_controllers_lifts_a_stale_unschedulable_taint() {
     })
     .await;
     let now = rfc3339_time(unix_now());
-    set_node_conditions(
+    let disk_full = json!([
+        {
+            "type": "Ready", "status": "True", "reason": "KubeletReady",
+            "message": "set by the test", "lastHeartbeatTime": now, "lastTransitionTime": now,
+        },
+        {
+            "type": "DiskPressure", "status": "True", "reason": "KubeletHasDiskPressure",
+            "message": "disk full", "lastHeartbeatTime": now, "lastTransitionTime": now,
+        },
+    ]);
+    set_node_conditions(&admin, "wl-cp", &disk_full).await;
+    // F-263: what the embedded kubelet's due status write does to the faked
+    // condition when it lands first (seen on a loaded CI runner); the wait
+    // below must still converge within the same 45 s bound.
+    merge_node_conditions(
         &admin,
         "wl-cp",
-        &json!([
-            {
-                "type": "Ready", "status": "True", "reason": "KubeletReady",
-                "message": "set by the test", "lastHeartbeatTime": now, "lastTransitionTime": now,
-            },
-            {
-                "type": "DiskPressure", "status": "True", "reason": "KubeletHasDiskPressure",
-                "message": "disk full", "lastHeartbeatTime": now, "lastTransitionTime": now,
-            },
-        ]),
+        &json!([{
+            "type": "DiskPressure", "status": "False", "reason": "KubeletHasNoDiskPressure",
+            "message": "kubelet has no disk pressure",
+            "lastHeartbeatTime": now, "lastTransitionTime": now,
+        }]),
     )
     .await;
     until(
         "NodeLifecycle unschedulable:NoSchedule + disk-pressure:NoSchedule",
         async || {
+            merge_node_conditions(&admin, "wl-cp", &disk_full).await;
             let n = admin.get("/api/v1/nodes/wl-cp").await.json;
             (has_taint(&n, TAINT_UNSCHEDULABLE, "NoSchedule")
                 && has_taint(&n, TAINT_DISK_PRESSURE, "NoSchedule")
@@ -666,24 +717,21 @@ async fn uncordon_under_no_controllers_lifts_a_stale_unschedulable_taint() {
         n["spec"]["unschedulable"] = json!(true);
     })
     .await;
-    set_node_conditions(
-        &admin,
-        "wl-cp",
-        &json!([
-            {
-                "type": "Ready", "status": "True", "reason": "KubeletReady",
-                "message": "set by the test", "lastHeartbeatTime": now, "lastTransitionTime": now,
-            },
-            {
-                "type": "DiskPressure", "status": "True", "reason": "KubeletHasDiskPressure",
-                "message": "disk full again", "lastHeartbeatTime": now, "lastTransitionTime": now,
-            },
-        ]),
-    )
-    .await;
+    let disk_full_again = json!([
+        {
+            "type": "Ready", "status": "True", "reason": "KubeletReady",
+            "message": "set by the test", "lastHeartbeatTime": now, "lastTransitionTime": now,
+        },
+        {
+            "type": "DiskPressure", "status": "True", "reason": "KubeletHasDiskPressure",
+            "message": "disk full again", "lastHeartbeatTime": now, "lastTransitionTime": now,
+        },
+    ]);
+    set_node_conditions(&admin, "wl-cp", &disk_full_again).await;
     until(
         "cordon + DiskPressure=True adds both taints under --no-controllers",
         async || {
+            merge_node_conditions(&admin, "wl-cp", &disk_full_again).await;
             let n = admin.get("/api/v1/nodes/wl-cp").await.json;
             (has_taint(&n, TAINT_UNSCHEDULABLE, "NoSchedule")
                 && has_taint(&n, TAINT_DISK_PRESSURE, "NoSchedule")
