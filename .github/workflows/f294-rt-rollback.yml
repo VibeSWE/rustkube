@@ -209,7 +209,7 @@ jobs:
       - name: Run the fixture
         run: |
           sudo python3 tools/f294-rt-rollback-fixture/fixture.py run --new "$PWD/kit/new/rustkube" \
-            --old "$PWD/kit/old/rustkube" --work "$RUNNER_TEMP/f294" --cni-bin-dir "$CNI_BIN_DIR" \
+            --old "$PWD/kit/old/rustkube" --work /var/lib/rk-f294 --cni-bin-dir "$CNI_BIN_DIR" \
             --expect-fail "${{ matrix.expect_fail }}" 2>&1 | tee "$RUNNER_TEMP/f294-report.txt"
           exit "${PIPESTATUS[0]}"
       - name: Report
@@ -218,7 +218,7 @@ jobs:
           { echo "### ${{ matrix.id }}: N+1 ${{ matrix.new_sha256 }} -> N ${{ matrix.old_sha256 }}"; echo '```';
             sed -n '/==== F-294 report ====/,/^---- /p' "$RUNNER_TEMP/f294-report.txt"; tail -n 1 "$RUNNER_TEMP/f294-report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
           mkdir -p "$RUNNER_TEMP/logs"
-          sudo sh -c "cp $RUNNER_TEMP/f294/server-*.log $RUNNER_TEMP/f294/data/rustkube-rt.log $RUNNER_TEMP/logs/ 2>/dev/null; chmod -R a+r $RUNNER_TEMP/logs" || true
+          sudo sh -c "cp /var/lib/rk-f294/server-*.log /var/lib/rk-f294/data/rustkube-rt.log $RUNNER_TEMP/logs/ 2>/dev/null; chmod -R a+r $RUNNER_TEMP/logs" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:

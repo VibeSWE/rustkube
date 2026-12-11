@@ -40,7 +40,7 @@ Cases (6):
                   never ran with the field dropped (sampler); at the end either running again with
                   the field in force, or down with the API not reporting it Running+ready.
 
-Usage (root): fixture.py run --new <rustkube N+1> --old <rustkube N> --work <dir>
+Usage (root): fixture.py run --new <rustkube N+1> --old <rustkube N> --work <root-owned dir>
                              --cni-bin-dir <dir> [--busybox <static busybox>] [--expect-fail a,b|report]
 Exit: 0 verdict matches the expectation, 1 mismatch, 2 setup error (no verdict).
 """
@@ -581,7 +581,9 @@ def main_run(args):
     if any(w not in CASES for w in want):
         print(f"F294_RESULT SETUP_ERROR unknown expect_fail ids {want} (cases: {','.join(CASES)})")
         return 2
-    os.makedirs(args.work, exist_ok=True)
+    # The kubelet refuses pod dirs below a directory another user can write to (a runner's home):
+    # the work dir must be a fresh root-owned path such as /var/lib/rk-f294.
+    os.makedirs(args.work, mode=0o700, exist_ok=True)
     v = Venue(args)
     results = {}
     reg = None
