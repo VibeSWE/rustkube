@@ -18,6 +18,8 @@
 name: Mutation testing
 
 on:
+  push:   # DO-NOT-LAND: verify branch trigger
+    branches: ["t3/mutants-ci-verify*"]
   pull_request:
     paths:   # keep in step with the crates in tools/mutants/baseline.json (test_unit checks)
       - "crates/rk-admission/src/**"
