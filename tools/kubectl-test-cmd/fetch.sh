@@ -56,7 +56,7 @@ if [ "$(git -C "$K" rev-parse HEAD 2>/dev/null)" != "$COMMIT" ]; then
   git -C "$K" -c advice.detachedHead=false checkout -q FETCH_HEAD
 fi
 [ "$(git -C "$K" rev-parse HEAD)" = "$COMMIT" ] || { echo "checkout is not $COMMIT"; exit 4; }
-[ -f "$K/hack/make-rules/test-cmd.sh" ] && [ -f "$K/test/cmd/legacy-script.sh" ] || { echo "sparse checkout incomplete"; exit 4; }
+if [ ! -f "$K/hack/make-rules/test-cmd.sh" ] || [ ! -f "$K/test/cmd/legacy-script.sh" ]; then echo "sparse checkout incomplete"; exit 4; fi
 
 # 2. Binaries into THIS_PLATFORM_BIN.
 B=$K/_output/bin

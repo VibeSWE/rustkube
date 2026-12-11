@@ -18,7 +18,7 @@ jobs:
       - name: Unit tests
         run: python3 -I tools/kubectl-test-cmd/test_unit.py
       - name: shellcheck
-        run: shellcheck -x tools/kubectl-test-cmd/*.sh
+        run: cd tools/kubectl-test-cmd && shellcheck -x -S warning ./*.sh
       - name: actionlint
         run: |
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7

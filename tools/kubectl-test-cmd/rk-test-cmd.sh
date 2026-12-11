@@ -40,6 +40,8 @@ rc=0
 (
   cd "$W/k8s"
   export PATH="$OUT/stub:$PATH"
+  # hack/lib/test.sh runs `tput` when sourced and fails without a terminal type (CI has none).
+  export TERM="${TERM:-xterm}"
   export WHAT KUBE_JUNIT_REPORT_DIR="$OUT/junit" ARTIFACTS="$OUT/artifacts"
   export RK_BIN="$BIN" RK_DATA="$SCRATCH/data" RK_HERE="$HERE"
   exec bash "$HERE/rk-driver.sh"

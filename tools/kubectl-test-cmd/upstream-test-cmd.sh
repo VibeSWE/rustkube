@@ -37,6 +37,8 @@ rc=0
 (
   cd "$W/k8s"
   export PATH="$OUT/stub:$W/etcd:$PATH"
+  # hack/lib/test.sh runs `tput` when sourced and fails without a terminal type (CI has none).
+  export TERM="${TERM:-xterm}"
   export WHAT KUBE_JUNIT_REPORT_DIR="$OUT/junit" ARTIFACTS="$OUT/artifacts"
   # shellcheck disable=SC2016 # expanded by the inner bash
   exec bash -c 'source "$1"; source hack/make-rules/test-cmd.sh' upstream-test-cmd "$HERE/shims.sh"
