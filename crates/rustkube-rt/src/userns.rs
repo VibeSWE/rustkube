@@ -284,6 +284,37 @@ pub fn is_distinct_from_host_userns(pin_path: &Path) -> bool {
 /// before launching a container into a user-namespaced sandbox.
 #[must_use]
 pub fn verify_sandbox_userns_pin(dir: &Path, expected: UserNsMapping) -> bool {
+    let ok = verify_sandbox_userns_pin_inner(dir, expected);
+    if !ok {
+        use std::os::unix::fs::MetadataExt as _;
+        let map = std::fs::read_to_string(dir.join(USERNS_MAP_FILE));
+        let pin = dir.join(USERNS_PIN_NAME);
+        let open = rustix::fs::open(
+            &pin,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        );
+        #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
+        let fstype = open
+            .as_ref()
+            .map(|fd| rustix::fs::fstatfs(fd).map(|st| st.f_type as i64));
+        let pm = std::fs::metadata(&pin).map(|m| (m.dev(), m.ino()));
+        let sm = std::fs::metadata("/proc/self/ns/user").map(|m| (m.dev(), m.ino()));
+        let ls = std::fs::read_dir(dir).map(|d| {
+            d.filter_map(|e| e.ok().map(|e| e.file_name()))
+                .collect::<Vec<_>>()
+        });
+        crate::emit!(
+            "RK rt DEBUG-F295 userns_unverified pid={} dir={} expected={expected:?} map={map:?} open={:?} fstype={fstype:?} pin={pm:?} self={sm:?} ls={ls:?}",
+            std::process::id(),
+            dir.display(),
+            open.as_ref().map(|_| ()),
+        );
+    }
+    ok
+}
+
+fn verify_sandbox_userns_pin_inner(dir: &Path, expected: UserNsMapping) -> bool {
     if read_sandbox_map_file(dir) != Some(expected) {
         return false;
     }

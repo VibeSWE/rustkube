@@ -7,23 +7,43 @@ permissions:
   contents: read
   actions: read
 jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+      - name: Build (gate profile)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          rustup toolchain install 1.100.1 --profile minimal >/dev/null
+          RUSTUP_TOOLCHAIN=1.100.1 CARGO_INCREMENTAL=0 cargo build --locked --profile gate -p rustkube --bin rustkube
+          mkdir -p kit && cp target/gate/rustkube kit/rustkube && (cd kit && sha256sum rustkube > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: f295-bin-debug
+          path: kit
+          retention-days: 5
   repro:
+    needs: build
     name: repro ${{ matrix.v }} rep${{ matrix.rep }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        v: [swap, swap-f294pods, f294pods, fixture-self]
-        rep: [1, 2]
+        v: [swap-f294pods, f294pods, fixture-self]
+        rep: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
-      - name: Bytes (F-286 r4 release, reused from run 48750493567)
+      - name: Bytes (this branch, gate profile)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run download 48750493567 -R "$GITHUB_REPOSITORY" -n f294-bin-44322ee606acc268 -D kit
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n f295-bin-debug -D kit
           (cd kit && sha256sum -c --quiet SHA256SUMS); chmod 0755 kit/rustkube
       - name: Venue
         run: |
