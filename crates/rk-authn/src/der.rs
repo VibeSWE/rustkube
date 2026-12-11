@@ -2047,7 +2047,8 @@ mod tests {
             let (tag, body) = r.read_tlv().expect("read tlv");
             assert_eq!(parse_x509_time(tag, body).expect("parse"), ts);
         }
-        let mut r = DerReader::new(&encode_x509_time(4_107_542_400).expect("encode"));
+        let encoded = encode_x509_time(4_107_542_400).expect("encode");
+        let mut r = DerReader::new(&encoded);
         let (_, body) = r.read_tlv().expect("read tlv");
         assert_eq!(body, b"21000301000000Z");
     }
