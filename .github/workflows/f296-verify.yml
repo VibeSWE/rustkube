@@ -1,0 +1,89 @@
+# Branch-only verify runner for F-296 (rk-ssa W5a oracle: f:data "." ownership): scripts/verify-crate.sh
+# rk-ssa at the fix, the model oracle at 20000 random cases, and a negative control (DO-NOT-LAND SHA: the
+# new regressions on the old keys-only oracle) that must FAIL for the named reason. Non-landing: lives only
+# on its own t3/* branch and runs on pushes to exactly that branch.
+name: F-296 verify
+
+on:
+  push:
+    branches:
+      - t3/f296-gha-verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f296-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  verify:
+    name: verify f296 @ d99355db
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: d99355db03629278f714077a4af7d1cb525e7cad
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          test "$(git rev-parse HEAD)" = d99355db03629278f714077a4af7d1cb525e7cad
+          ./scripts/verify-crate.sh rk-ssa
+      - name: Oracle at 20000 random cases + regressions ran
+        env:
+          CARGO_BUILD_JOBS: "4"
+          PROPTEST_CASES: "20000"
+        run: |
+          cargo nextest run --locked -p rk-ssa --test proptest_patch --no-fail-fast \
+            -E 'test(=ssa_model::ssa_ownership_matches_model_oracle) | test(=ssa_model::ssa_model_regressions)' 2>&1 | tee new.log
+          grep -E '^\s+(PASS|FAIL) \[' new.log
+          test "$(grep -cE '^\s+PASS \[' new.log)" = 2
+
+  negative-control:
+    name: negative control @ dd470f6f (regressions must FAIL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dd470f6f659cbcf43865ba15112475709813772e
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Regressions fail on the keys-only oracle, for the named reason
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set +e
+          git log --oneline -1
+          cargo nextest run --locked -p rk-ssa --test proptest_patch --no-fail-fast \
+            -E 'test(=ssa_model::ssa_model_regressions)' > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[' nc.log | sort -u
+          grep -E 'panicked at|model accepts|engine rejects|conflict' nc.log | sort -u | head -20
+          passed=$(grep -cE '^\s+PASS \[' nc.log)
+          failed=$(grep -E '^\s+FAIL \[' nc.log | awk '{print $NF}' | sort -u | wc -l)
+          echo "passed=$passed failed_distinct=$failed want=1"
+          [ "$passed" = 0 ] && [ "$failed" = 1 ] \
+            && grep -q 'step 3: model accepts, engine rejects' nc.log && grep -q 'using v1: .data' nc.log \
+            && { echo "NEGATIVE CONTROL OK"; exit 0; }
+          echo "NEGATIVE CONTROL BROKEN"; exit 1
