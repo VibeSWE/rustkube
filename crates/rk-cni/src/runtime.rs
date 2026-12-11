@@ -1,4 +1,6 @@
-//! High-level spec-strict CNI 1.0/1.1 runtime orchestrator.
+//! High-level spec-strict CNI runtime orchestrator: configs at 0.1.0 – 1.1.0
+//! (F-280, upstream `libcni`'s `version.All`), results read in the CNI 1.0
+//! shape ([`CniResult::from_plugin_stdout`]).
 //!
 //! Coordinates lexicographical config discovery, per-sandbox concurrency
 //! locking (keyed by `container_id` with a writer-preferring GC barrier),
@@ -111,7 +113,7 @@ pub struct RecoveryReport {
     pub quarantined_corrupt: Vec<(PathBuf, String)>,
 }
 
-/// Spec-strict CNI 1.0.0 / 1.1.0 runtime orchestrator (`libcni` equivalent).
+/// Spec-strict CNI 0.1.0 – 1.1.0 runtime orchestrator (`libcni` equivalent).
 #[derive(Debug)]
 pub struct CniRuntime {
     cfg: CniRuntimeConfig,
@@ -370,7 +372,7 @@ impl CniRuntime {
                 let out = self
                     .executor
                     .exec(&plugin.plugin_type, &env, &stdin_bytes)?;
-                serde_json::from_slice(&out.stdout).map_err(|e| {
+                CniResult::from_plugin_stdout(&out.stdout).map_err(|e| {
                     CniError::json(
                         format!("decode CNI ADD result from '{}'", plugin.plugin_type),
                         e,
@@ -977,7 +979,7 @@ impl CniRuntime {
         if eligible.is_empty() {
             return Err(CniError::new(CniErrorKind::UnsupportedVersion {
                 required: min_required
-                    .map_or_else(|| "1.0.0 or 1.1.0".to_string(), |v| v.to_string()),
+                    .map_or_else(|| CniVersion::SUPPORTED_TEXT.to_string(), |v| v.to_string()),
                 found: config.cni_version.clone(),
             }));
         }
@@ -1041,6 +1043,14 @@ impl CniRuntime {
         let netns_opt = classify_del_netns(&attachment.netns)
             .passes()
             .then(|| attachment.netns.to_string_lossy().into_owned());
+
+        // F-280: like upstream `libcni`, `DEL` gets the cached `prevResult`
+        // only from 0.4.0 on (0.3.x plugins never expect one).
+        let prev_result = prev_result.filter(|_| {
+            config
+                .parsed_version()
+                .is_ok_and(CniVersion::del_gets_prev_result)
+        });
 
         let mut first_err: Option<CniError> = None;
 

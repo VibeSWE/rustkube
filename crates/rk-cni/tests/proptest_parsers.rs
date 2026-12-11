@@ -704,8 +704,13 @@ mod proptest_netlink {
 // ============================================================================ config
 
 const VERSIONS: &[&str] = &[
+    "0.1.0",
+    "0.2.0",
+    "0.3.0",
     "0.3.1",
+    "0.3.2",
     "0.4.0",
+    "0.5.0",
     "1.0.0",
     "1.1.0",
     "01.0.0",
@@ -913,6 +918,7 @@ fn cni_document() -> impl Strategy<Value = (Value, bool)> {
 #[derive(Debug)]
 struct Accepted {
     best: CniVersion,
+    /// The offered versions upstream `libcni` accepts (F-280: 0.1.0 – 1.1.0).
     one_x: BTreeSet<CniVersion>,
     name: String,
     plugins: Vec<Map<String, Value>>,
@@ -952,7 +958,12 @@ fn config_oracle(doc: &Value, is_conflist: bool) -> Option<Accepted> {
     let one_x: BTreeSet<CniVersion> = offered
         .iter()
         .filter_map(|v| parse_version(v))
-        .filter(|v| v.major == 1 && v.minor <= 1)
+        .filter(|v| {
+            matches!(
+                (v.major, v.minor, v.patch),
+                (0, 1..=2 | 4, 0) | (0, 3, 0..=1) | (1, 0..=1, 0)
+            )
+        })
         .collect();
     let best = *one_x.iter().next_back()?;
     let name = obj.get("name").and_then(Value::as_str).map(str::trim)?;

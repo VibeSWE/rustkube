@@ -4,7 +4,9 @@
 //! equivalent for Track 08 (§2.3) and ADR-023:
 //!
 //! * **CNI 1.0.0 / 1.1.0 conformant** (`ADD` forward chain, `DEL` strict reverse
-//!   chain, `CHECK`, `VERSION`, and CNI 1.1.0 `STATUS` / `GC`).
+//!   chain, `CHECK`, `VERSION`, and CNI 1.1.0 `STATUS` / `GC`), and like
+//!   upstream `libcni` (F-280) runs configs at 0.1.0 – 0.4.0 too (stock
+//!   flannel's `0.3.1`), reading their results in the 1.0 shape.
 //! * **Lexicographical config discovery** from `/etc/cni/net.d/*.{conflist,conf,json}`
 //!   (ignoring hidden files and non-JSON files).
 //! * **Write-ahead intent journal** (`pending` -> `committed` atomic rename +

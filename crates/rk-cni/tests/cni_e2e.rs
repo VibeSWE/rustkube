@@ -3253,3 +3253,284 @@ fn real_ptp_del_succeeds_after_the_netns_pin_was_unmounted_but_not_unlinked() {
     rt.del(&cfg, &att).expect("repeated DEL stays idempotent");
     rt.netns().delete(&ns.path).unwrap();
 }
+
+// ============================================================================
+// F-280: CNI 0.1.0 – 0.4.0 configs (stock flannel 0.3.1, bridge 0.3.x / 0.4.0)
+// load, are selected and run, and their plugins' results are read
+// (unprivileged fake plugins named like the stock ones).
+// ============================================================================
+
+const F280_ALL: &str = r#""0.1.0","0.2.0","0.3.0","0.3.1","0.4.0","1.0.0""#;
+/// bridge + host-local's result shape at 0.3.x / 0.4.0 (what flannel returns).
+const F280_RES_0X: &str = r#"{"cniVersion":"@VER@","interfaces":[{"name":"cni0","mac":"aa:bb:cc:dd:ee:01"},{"name":"veth1","mac":"aa:bb:cc:dd:ee:02"},{"name":"eth0","mac":"aa:bb:cc:dd:ee:03","sandbox":"/run/netns/f280"}],"ips":[{"version":"4","interface":2,"address":"10.244.1.5/24","gateway":"10.244.1.1"}],"routes":[{"dst":"10.244.0.0/16"},{"dst":"0.0.0.0/0","gw":"10.244.1.1"}],"dns":{}}"#;
+const F280_RES_020: &str = r#"{"cniVersion":"@VER@","ip4":{"ip":"10.22.0.5/16","gateway":"10.22.0.1","routes":[{"dst":"0.0.0.0/0"}]},"dns":{}}"#;
+
+/// A fake plugin `name` that logs `name:CMD:<stdin>` to `trace` and prints
+/// `add_out` (`@VER@` = the stdin's `cniVersion`) on `ADD`. `versions`:
+/// its `VERSION` list, or `None` for a plugin older than `VERSION`.
+fn f280_plugin(bin: &Path, name: &str, trace: &Path, versions: Option<&str>, add_out: &str) {
+    let version = versions.map_or_else(
+        || r#"echo '{"code":4,"msg":"unknown CNI_COMMAND: VERSION"}'; exit 1"#.to_owned(),
+        |v| format!(r#"echo '{{"cniVersion":"0.4.0","supportedVersions":[{v}]}}'; exit 0"#),
+    );
+    let script = r#"#!/usr/bin/env bash
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  @VERSION@
+fi
+stdin=$(cat)
+echo "@NAME@:$CNI_COMMAND:$stdin" >> "@TRACE@"
+VER="$(printf '%s' "$stdin" | sed -n 's/.*"cniVersion":"\([^"]*\)".*/\1/p')"
+if [ "$CNI_COMMAND" = "ADD" ]; then
+  printf '%s\n' '@OUT@' | sed "s/@VER@/$VER/"
+fi
+exit 0
+"#
+    .replace("@VERSION@", &version)
+    .replace("@NAME@", name)
+    .replace("@TRACE@", &trace.display().to_string())
+    .replace("@OUT@", add_out);
+    write_executable(&bin.join(name), &script);
+}
+
+fn f280_runtime(ws: &TempWorkspace, bin: PathBuf) -> CniRuntime {
+    CniRuntime::new(CniRuntimeConfig {
+        conf_dir: ws.subdir("net.d"),
+        bin_dirs: vec![bin],
+        state_dir: ws.subdir("results"),
+        netns_dir: ws.subdir("netns"),
+        timeout: Duration::from_secs(10),
+        mtu_policy: MtuPolicy::Disabled,
+        sysfs_net_dir: ws.subdir("sysfs"),
+        flannel_net_conf_path: ws.root.join("flannel-net-conf.json"),
+    })
+}
+
+/// `(plugin, command, stdin)` of every logged invocation.
+fn f280_trace(trace: &Path) -> Vec<(String, String, serde_json::Value)> {
+    fs::read_to_string(trace)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| {
+            let mut it = l.splitn(3, ':');
+            let (p, c, j) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+            (p.to_owned(), c.to_owned(), serde_json::from_str(j).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn f280_stock_flannel_and_bridge_0x_conflists_add_check_del() {
+    let flannel = r#"{"name":"cbr0","cniVersion":"0.3.1","plugins":[{"type":"flannel","delegate":{"hairpinMode":true,"isDefaultGateway":true}},{"type":"portmap","capabilities":{"portMappings":true}}]}"#.to_owned();
+    let bridge = |v: &str| {
+        format!(
+            r#"{{"cniVersion":"{v}","name":"containerd-net","plugins":[{{"type":"bridge","bridge":"cni0","isGateway":true,"ipMasq":true,"promiscMode":true,"ipam":{{"type":"host-local","ranges":[[{{"subnet":"10.88.0.0/16"}}]],"routes":[{{"dst":"0.0.0.0/0"}}]}}}},{{"type":"portmap","capabilities":{{"portMappings":true}}}}]}}"#
+        )
+    };
+    let mut ran = Vec::new();
+    for (v, conf, first) in [
+        ("0.3.1", flannel, "flannel"),
+        ("0.3.0", bridge("0.3.0"), "bridge"),
+        ("0.3.1", bridge("0.3.1"), "bridge"),
+        ("0.4.0", bridge("0.4.0"), "bridge"),
+    ] {
+        let ws = TempWorkspace::new("f280-0x");
+        let bin = ws.subdir("bin");
+        let trace = ws.root.join("trace.log");
+        for p in ["flannel", "bridge", "portmap"] {
+            f280_plugin(&bin, p, &trace, Some(F280_ALL), F280_RES_0X);
+        }
+        let rt = f280_runtime(&ws, bin);
+        fs::write(ws.subdir("net.d").join("10-net.conflist"), &conf).unwrap();
+        fs::write(
+            ws.subdir("net.d").join("20-later.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"later","plugins":[{"type":"portmap"}]}"#,
+        )
+        .unwrap();
+        // Selection: the 0.x file is the default network.
+        let cfg = rt.discover_default_network().unwrap();
+        assert_eq!(cfg.cni_version, v, "{first} {v}: selected");
+
+        let cid = derive_sandbox_container_id(&format!("pod-f280-{first}-{v}"), 0);
+        let att = Attachment::new(&cid, "/run/netns/f280");
+        let res = rt.add(&cfg, &att).expect("ADD of a stock 0.x chain");
+        assert_eq!(res.cni_version, v);
+        assert_eq!(
+            res.pod_ips("eth0", false),
+            vec!["10.244.1.5".parse::<IpAddr>().unwrap()],
+            "{first} {v}: pod IP from the 0.x result"
+        );
+        assert_eq!(res.ips[0].interface, Some(2));
+        let check = rt.check(&cfg, &att);
+        if v == "0.4.0" {
+            check.expect("CHECK at 0.4.0");
+        } else {
+            assert!(
+                matches!(
+                    check.unwrap_err().kind(),
+                    CniErrorKind::UnsupportedVersion { .. }
+                ),
+                "{v}: CHECK needs 0.4.0"
+            );
+        }
+        rt.del(&cfg, &att).unwrap();
+
+        let log = f280_trace(&trace);
+        let of = |cmd: &str| {
+            log.iter()
+                .filter(|(_, c, _)| c == cmd)
+                .map(|(p, _, j)| (p.clone(), j.clone()))
+                .collect::<Vec<_>>()
+        };
+        let adds = of("ADD");
+        assert_eq!(
+            adds.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            vec![first, "portmap"]
+        );
+        for (p, j) in log.iter().map(|(p, _, j)| (p, j)) {
+            assert_eq!(j["cniVersion"], v, "{p}: runs at the config's version");
+        }
+        assert!(adds[0].1.get("prevResult").is_none());
+        let prev = &adds[1].1["prevResult"];
+        assert_eq!(prev["cniVersion"], v);
+        assert_eq!(
+            prev["ips"][0]["version"], "4",
+            "{v}: ips[].version is passed on"
+        );
+        assert_eq!(prev["ips"][0]["interface"], 2);
+        let dels = of("DEL");
+        assert_eq!(
+            dels.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            vec!["portmap", first],
+            "strict reverse DEL"
+        );
+        for (p, j) in &dels {
+            assert_eq!(
+                j.get("prevResult").is_some(),
+                v == "0.4.0",
+                "{p} DEL at {v}: prevResult only from 0.4.0 (libcni)"
+            );
+        }
+        let checks = of("CHECK");
+        assert_eq!(checks.len(), if v == "0.4.0" { 2 } else { 0 });
+        assert!(
+            checks
+                .iter()
+                .all(|(_, j)| j["prevResult"]["ips"][0]["address"] == "10.244.1.5/24")
+        );
+        ran.push(format!("{first}@{v}"));
+    }
+    assert_eq!(
+        ran,
+        vec![
+            "flannel@0.3.1",
+            "bridge@0.3.0",
+            "bridge@0.3.1",
+            "bridge@0.4.0"
+        ]
+    );
+}
+
+#[test]
+fn f280_v020_configs_and_version_less_plugins() {
+    let ws = TempWorkspace::new("f280-020");
+    let bin = ws.subdir("bin");
+    let trace = ws.root.join("trace.log");
+    f280_plugin(&bin, "bridge", &trace, Some(F280_ALL), F280_RES_020);
+    f280_plugin(&bin, "tuning", &trace, Some(F280_ALL), F280_RES_020);
+    f280_plugin(&bin, "oldplug", &trace, None, F280_RES_020);
+    let rt = f280_runtime(&ws, bin);
+    let pod = vec!["10.22.0.5".parse::<IpAddr>().unwrap()];
+
+    // 0.2.0 single-plugin .conf: ip4 read as the pod IP, DEL without prevResult.
+    let conf = NetworkConfigList::from_json_str(
+        r#"{"cniVersion":"0.2.0","name":"mynet","type":"bridge","bridge":"cni0","ipam":{"type":"host-local","subnet":"10.22.0.0/16"}}"#,
+        false,
+    )
+    .unwrap();
+    let att = Attachment::new(
+        &derive_sandbox_container_id("pod-f280-020", 0),
+        "/run/netns/f280",
+    );
+    let res = rt.add(&conf, &att).expect("ADD at 0.2.0");
+    assert_eq!(
+        (res.cni_version.as_str(), res.pod_ips("eth0", false)),
+        ("0.2.0", pod.clone())
+    );
+    rt.del(&conf, &att).unwrap();
+
+    // 0.2.0 two-plugin chain: the second plugin's prevResult is 0.2.0-shaped.
+    let chain = NetworkConfigList::from_json_str(
+        r#"{"cniVersion":"0.2.0","name":"chain020","plugins":[{"type":"bridge"},{"type":"tuning"}]}"#,
+        true,
+    )
+    .unwrap();
+    let att2 = Attachment::new(
+        &derive_sandbox_container_id("pod-f280-chain", 0),
+        "/run/netns/f280",
+    );
+    assert_eq!(rt.add(&chain, &att2).unwrap().pod_ips("eth0", false), pod);
+    rt.del(&chain, &att2).unwrap();
+
+    // A plugin older than VERSION speaks 0.1.0 only.
+    let old = NetworkConfigList::from_json_str(
+        r#"{"cniVersion":"0.1.0","name":"oldnet","type":"oldplug"}"#,
+        false,
+    )
+    .unwrap();
+    let att3 = Attachment::new(
+        &derive_sandbox_container_id("pod-f280-old", 0),
+        "/run/netns/f280",
+    );
+    assert_eq!(
+        rt.add(&old, &att3)
+            .expect("ADD at 0.1.0")
+            .pod_ips("eth0", false),
+        pod
+    );
+    rt.del(&old, &att3).unwrap();
+    let old031 = NetworkConfigList::from_json_str(
+        r#"{"cniVersion":"0.3.1","name":"oldnet31","plugins":[{"type":"oldplug"}]}"#,
+        true,
+    )
+    .unwrap();
+    let att4 = Attachment::new(
+        &derive_sandbox_container_id("pod-f280-old31", 0),
+        "/run/netns/f280",
+    );
+    let err = rt.add(&old031, &att4).unwrap_err();
+    assert!(
+        matches!(err.kind(), CniErrorKind::UnsupportedVersion { .. }),
+        "{err}"
+    );
+
+    let log = f280_trace(&trace);
+    let seen: Vec<String> = log.iter().map(|(p, c, _)| format!("{p}:{c}")).collect();
+    assert_eq!(
+        seen,
+        vec![
+            "bridge:ADD",
+            "bridge:DEL",
+            "bridge:ADD",
+            "tuning:ADD",
+            "tuning:DEL",
+            "bridge:DEL",
+            "oldplug:ADD",
+            "oldplug:DEL",
+        ]
+    );
+    let tuning_add = &log[3].2;
+    assert_eq!(tuning_add["prevResult"]["ip4"]["ip"], "10.22.0.5/16");
+    assert_eq!(
+        tuning_add["prevResult"]["ip4"]["routes"][0]["dst"],
+        "0.0.0.0/0"
+    );
+    assert!(
+        tuning_add["prevResult"].get("ips").is_none(),
+        "0.2.0 shape, not 1.0"
+    );
+    assert!(
+        log.iter()
+            .filter(|(_, c, _)| c == "DEL")
+            .all(|(_, _, j)| j.get("prevResult").is_none())
+    );
+}
