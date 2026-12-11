@@ -348,7 +348,18 @@ fn uncertain_and_cancelled_service_writes_are_all_or_nothing() {
             assert_eq!(req(&a, Method::Post, SVCS, s).0, 201, "{fault:?}");
         }
         let (_, mut cur) = get(&a, &name);
-        cur["spec"]["ports"][0]["nodePort"] = json!(32000);
+        // F-309: a port the Service does not hold already. A random
+        // nodePort of 32000 made the update a no-op (200, no store write)
+        // and a random healthCheckNodePort of 32000 made it 422 before the
+        // store, so the injected fault was never reached (1 run in ~450).
+        let held = [
+            cur["spec"]["ports"][0]["nodePort"].as_u64(),
+            cur["spec"]["healthCheckNodePort"].as_u64(),
+        ];
+        let port = (32000..=32767_u64)
+            .find(|p| !held.contains(&Some(*p)))
+            .unwrap_or(32000);
+        cur["spec"]["ports"][0]["nodePort"] = json!(port);
         store.inject(svc_prefix(), fault);
         if fault == Fault::Hang {
             poll_once_then_drop(&a, Method::Put, &path, &cur);
