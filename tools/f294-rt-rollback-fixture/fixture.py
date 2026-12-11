@@ -551,6 +551,12 @@ def run_features(v, pids, sampler, results):
         reasons.append(f"plain restartCount={cs.get('restartCount')}")
     if v.plain_cid and cs.get("containerID") and cs.get("containerID") != v.plain_cid:
         reasons.append(f"plain containerID changed {v.plain_cid} -> {cs.get('containerID')}")
+    for c in PODS:
+        code, ev = v.api.req("GET", "/api/v1/namespaces/default/events?fieldSelector="
+                             f"involvedObject.name%3Df294-{c}")
+        for e in (ev.get("items", []) if isinstance(ev, dict) else []):
+            if e.get("reason") not in ("Scheduled", "Pulled", "Created", "Started", "Pulling"):
+                log(f"EVENT {c}: {e.get('reason')}: {(e.get('message') or '')[:300]} (x{e.get('count', 1)})")
     results["plain_survives"] = (not reasons, reasons or
                                  [f"original pid={pids['plain']} alive, Ready, restartCount 0"])
 

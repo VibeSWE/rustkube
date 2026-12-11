@@ -1651,6 +1651,23 @@ impl<E: KubeletEnv> Worker<E> {
     /// sandbox's active mapping matches that range; host-users pod ⇒ sandbox
     /// has no userns).
     fn sandbox_user_ns_matches(&self, s: &SandboxInfo, runtime_handler: &str) -> bool {
+        let ok = self.sandbox_user_ns_matches_inner(s, runtime_handler);
+        if !ok {
+            eprintln!(
+                "DEBUG-F295 kubelet: sandbox_user_ns_matches=false pod={} handler={runtime_handler:?} expected={:?} sandbox={s:?} modes_ok={} handler_ok={}",
+                self.uid,
+                self.sh.userns.get(&self.uid),
+                sandbox_namespace_modes_match(&self.pod, s),
+                self.sh
+                    .deps
+                    .runtime
+                    .sandbox_matches_handler(s, runtime_handler),
+            );
+        }
+        ok
+    }
+
+    fn sandbox_user_ns_matches_inner(&self, s: &SandboxInfo, runtime_handler: &str) -> bool {
         // Astra R1 P1-5: PID / IPC namespace modes first (every caller —
         // adoption, post-create verification, reconcile — recreates on
         // `false`).
@@ -1707,6 +1724,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// recreates it with the right handler.
     async fn reconcile_sandbox(&mut self) -> Result<()> {
         let observed = self.observe_sandbox().await?;
+        if self.pod.spec.host_users == Some(false) {
+            eprintln!(
+                "DEBUG-F295 kubelet: reconcile pod={} observed={observed:?} expected={:?}",
+                self.uid,
+                self.sh.userns.get(&self.uid)
+            );
+        }
         let userns_missing = self.pod.spec.host_users == Some(false)
             && observed
                 .as_ref()
@@ -2727,6 +2751,10 @@ impl<E: KubeletEnv> Worker<E> {
                     ));
                 }
                 if cfg.user_namespace_required && !sandbox_has_user_namespace(&s) {
+                    eprintln!(
+                        "DEBUG-F295 kubelet: post-create no userns pod={} sandbox={s:?}",
+                        self.uid
+                    );
                     return Err(err(
                         ErrorKind::Config,
                         "hostUsers: false: the runtime created a sandbox without a pod user namespace",
@@ -2739,6 +2767,10 @@ impl<E: KubeletEnv> Worker<E> {
                             .and_then(crate::runtime::UserNamespaceMapping::to_user_ns)
                     });
                     if observed != Some(expected) {
+                        eprintln!(
+                            "DEBUG-F295 kubelet: post-create userns mismatch pod={} expected={expected:?} sandbox={s:?}",
+                            self.uid
+                        );
                         return Err(err(
                             ErrorKind::Runtime,
                             "sandbox user namespace does not match requested isolation",
@@ -2878,6 +2910,10 @@ impl<E: KubeletEnv> Worker<E> {
         if sandbox_has_user_namespace(&s) {
             return Ok(EvictOutcome::None);
         }
+        eprintln!(
+            "DEBUG-F295 kubelet: evict_unisolated pod={} sandbox={s:?}",
+            self.uid
+        );
         let msg = "Pod sandbox changed, it will be killed and re-created: \
                    the pod requires a user namespace (hostUsers: false) and the sandbox runs without one";
         self.record("", EventType::Normal, reason::SANDBOX_CHANGED, msg)
