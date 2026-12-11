@@ -68,3 +68,68 @@ async fn f312_paused_10min() {
     h.kubelet.shutdown().await;
     panic!("{msg}");
 }
+
+fn sandbox_summary(h: &Harness, label: &str, real: Duration) -> String {
+    let creates = h.ops_matching("create_sandbox");
+    let first = creates.first().map(|o| o.at);
+    let offsets: Vec<u128> = creates
+        .iter()
+        .take(40)
+        .map(|o| first.map_or(0, |f| o.at.duration_since(f).as_millis()))
+        .collect();
+    format!(
+        "F312 {label}: real {real:?}, create_sandbox={} start_app={} total_ops={} offsets_ms(first 40)={offsets:?}",
+        creates.len(),
+        h.ops_matching("start app#").len(),
+        h.rt.ops().len()
+    )
+}
+
+#[tokio::test]
+async fn f312_sandbox_refused_real_time_30s() {
+    let h = Harness::start().await;
+    h.rt.fail_sandbox_creates(u32::MAX);
+    h.create_pod(&pod("web", vec![container("app")]));
+    let t0 = std::time::Instant::now();
+    for s in 1..=30 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        println!(
+            "F312 sandbox-refused t={s}s create_sandbox={}",
+            h.ops_matching("create_sandbox").len()
+        );
+    }
+    let msg = sandbox_summary(&h, "sandbox refused 30s", t0.elapsed());
+    h.kubelet.shutdown().await;
+    panic!("{msg}");
+}
+
+#[tokio::test]
+async fn f312_sandbox_dies_after_create_real_time_30s() {
+    let h = Harness::start().await;
+    let uid = h
+        .create_pod(&pod("web", vec![container("app")]))
+        .metadata
+        .uid;
+    let rt = std::sync::Arc::clone(&h.rt);
+    let killer_uid = uid.clone();
+    let killer = tokio::spawn(async move {
+        loop {
+            if rt.sandbox_ready(&killer_uid) == Some(true) {
+                rt.lose_sandbox(&killer_uid);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let t0 = std::time::Instant::now();
+    for s in 1..=30 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        println!(
+            "F312 sandbox-dies t={s}s create_sandbox={}",
+            h.ops_matching("create_sandbox").len()
+        );
+    }
+    killer.abort();
+    let msg = sandbox_summary(&h, "sandbox dies 30s", t0.elapsed());
+    h.kubelet.shutdown().await;
+    panic!("{msg}");
+}
