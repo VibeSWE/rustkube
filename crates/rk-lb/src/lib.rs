@@ -35,6 +35,7 @@
 
 pub mod ipam;
 pub mod pool;
+pub mod svc;
 
 pub use ipam::{AllocError, FamilyPolicy, Ipam, PoolUsage, PortKey, Protocol, Request, SvcKey};
 pub use pool::{DEFAULT_POOL, Family, IpRange, Pool, PoolError, PoolSet};
