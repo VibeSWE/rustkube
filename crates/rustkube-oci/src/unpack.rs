@@ -589,7 +589,7 @@ impl<R: BufRead> MultiZstdDecoder<R> {
         let mut inner = zstd::stream::read::Decoder::with_buffer(source)
             .map_err(|err| Error::io("init zstd decoder", err))?;
         inner
-            .window_log_max(ZSTD_WINDOW_LOG_MAX)
+            .window_log_max(31)
             .map_err(|err| Error::io("init zstd decoder", err))?;
         Ok(Self { inner })
     }
