@@ -989,6 +989,62 @@ fn sign_raw_jwt(key: &SigningKey, header_json: &str, payload_json: &str) -> Stri
     format!("{signing_input}.{}", B64URL.encode(sig.as_ref()))
 }
 
+/// The signature check is only reached by tokens that pass the size and
+/// ASCII prefilter: a correctly signed 16 KiB+ token, or one with a non-ASCII
+/// byte, is rejected without being decoded, and an empty ServiceAccount UID
+/// is never minted.
+#[test]
+fn oversized_or_non_ascii_signed_tokens_and_empty_uids_are_rejected() {
+    let clock = FixedClock::new(BASE_TIME);
+    let key = SigningKey::generate().expect("k");
+    let kid = key.kid().to_owned();
+    let ring = Arc::new(SigningKeyRing::new(
+        SigningKey::from_pkcs8_der(
+            zeroize::Zeroizing::new(key.pkcs8_der().to_vec()),
+            Some(kid.clone()),
+        )
+        .expect("clone key"),
+    ));
+    let authn = ServiceAccountTokenAuthenticator::new(ISSUER, ring)
+        .expect("SA authn")
+        .with_clock_skew_secs(5);
+    let hdr = format!(r#"{{"alg":"ES256","kid":"{kid}","typ":"JWT"}}"#);
+    let payload = |pad: &str| {
+        format!(
+            r#"{{"iss":"{ISSUER}","sub":"system:serviceaccount:default:app","aud":["{ISSUER}"],"exp":{},"nbf":{},"iat":{},"pad":"{pad}","kubernetes.io":{{"namespace":"default","serviceaccount":{{"name":"app","uid":"u1"}}}}}}"#,
+            BASE_TIME + 600,
+            BASE_TIME,
+            BASE_TIME
+        )
+    };
+    let small = sign_raw_jwt(&key, &hdr, &payload("x"));
+    authn
+        .verify_signed_claims(&small, &[], &clock)
+        .expect("control: the small signed token verifies");
+    let big = sign_raw_jwt(&key, &hdr, &payload(&"x".repeat(16 * 1024)));
+    assert!(big.len() > 16 * 1024 && big.is_ascii());
+    let err = authn
+        .verify_signed_claims(&big, &[], &clock)
+        .expect_err("a signed token over 16 KiB must be rejected");
+    assert_eq!(err.kind(), AuthErrorKind::InvalidToken);
+    assert!(err.to_string().contains("maximum length"), "{err}");
+    let err = authn
+        .verify_signed_claims(&format!("{small}\u{e9}"), &[], &clock)
+        .expect_err("a non-ASCII token must be rejected");
+    assert!(err.to_string().contains("non-ASCII"), "{err}");
+
+    for uid in ["", "u\n1"] {
+        assert_eq!(
+            authn
+                .issue_token(&IssueTokenParams::new("default", "app", uid), &clock)
+                .expect_err("an empty or control-character SA UID is never minted")
+                .kind(),
+            AuthErrorKind::InvalidArgument,
+            "{uid:?}"
+        );
+    }
+}
+
 /// Two-phase chain authentication: only a ServiceAccount JWT whose
 /// signature and standard claims verified ever asks for bound objects
 /// (`BearerStep::NeedsBoundObjects`); forged / wrong-key / malformed-identity

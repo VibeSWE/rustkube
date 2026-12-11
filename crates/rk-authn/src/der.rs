@@ -2031,6 +2031,68 @@ mod tests {
         }
     }
 
+    /// Past 2100-03-01 the century term `doe / 36_524` of the calendar
+    /// conversion is non-zero.
+    #[test]
+    fn x509_time_roundtrip_past_the_first_century_of_an_era() {
+        for ts in [
+            4_107_542_400i64,
+            7_263_216_000,
+            13_569_379_200,
+            13_574_563_200,
+        ] {
+            // 2100-03-01, 2200-03-01, 2399-12-31, 2400-02-29 (all 00:00:00Z)
+            let encoded = encode_x509_time(ts).expect("encode time");
+            let mut r = DerReader::new(&encoded);
+            let (tag, body) = r.read_tlv().expect("read tlv");
+            assert_eq!(parse_x509_time(tag, body).expect("parse"), ts);
+        }
+        let encoded = encode_x509_time(4_107_542_400).expect("encode");
+        let mut r = DerReader::new(&encoded);
+        let (_, body) = r.read_tlv().expect("read tlv");
+        assert_eq!(body, b"21000301000000Z");
+    }
+
+    /// 2000-02-29 is the one day of a 400-year era where `doe / 146_096` is 1.
+    #[test]
+    fn x509_time_roundtrip_across_the_era_leap_day() {
+        for ts in [951_782_400i64, 951_868_800] {
+            // 2000-02-29T00:00:00Z, 2000-03-01T00:00:00Z
+            let encoded = encode_x509_time(ts).expect("encode time");
+            let mut r = DerReader::new(&encoded);
+            let (tag, body) = r.read_tlv().expect("read tlv");
+            assert_eq!(
+                body.get(..6),
+                Some(if ts == 951_782_400 {
+                    &b"000229"[..]
+                } else {
+                    &b"000301"[..]
+                })
+            );
+            assert_eq!(parse_x509_time(tag, body).expect("parse"), ts);
+        }
+    }
+
+    /// A validity date that does not exist (April 31, Feb 29 of a non-leap
+    /// century) is a malformed certificate, not the next day.
+    #[test]
+    fn x509_time_rejects_days_past_the_end_of_the_month() {
+        for ok in [&b"260430235959Z"[..], b"240229000000Z"] {
+            assert!(parse_x509_time(TAG_UTC_TIME, ok).is_ok(), "{ok:?}");
+        }
+        assert!(parse_x509_time(TAG_GENERALIZED_TIME, b"20000229000000Z").is_ok());
+        for bad in [
+            &b"260431000000Z"[..],
+            b"260631000000Z",
+            b"260931000000Z",
+            b"261131000000Z",
+            b"250229000000Z",
+        ] {
+            assert!(parse_x509_time(TAG_UTC_TIME, bad).is_err(), "{bad:?}");
+        }
+        assert!(parse_x509_time(TAG_GENERALIZED_TIME, b"21000229000000Z").is_err());
+    }
+
     #[test]
     fn pem_roundtrip_and_errors() {
         let der = vec![0x30, 0x03, 0x02, 0x01, 0x05];
