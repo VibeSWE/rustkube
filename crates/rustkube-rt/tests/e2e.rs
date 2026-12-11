@@ -617,6 +617,16 @@ fn device_cgroup_default_deny() {
         );
     };
     check_plain("plain");
+    let applied = applied_of(&mut s, "devplain");
+    assert!(
+        applied.split(',').any(|b| b == "devices"),
+        "applied={applied}"
+    );
+    let applied = applied_of(&mut s, "devpriv");
+    assert!(
+        !applied.split(',').any(|b| b == "devices"),
+        "privileged: applied={applied}"
+    );
     assert_eq!(
         devcg_programs(&lv),
         0,
@@ -639,6 +649,101 @@ fn device_cgroup_default_deny() {
     c.stop_sandbox(&pod, 0).unwrap();
     c.remove_sandbox(&pod).unwrap();
     println!("RK e2e device_cgroup_default_deny ok");
+}
+
+/// containerd's default capability set (CRI non-privileged), incl. `CAP_MKNOD`.
+const DEFAULT_CAPS: u64 = (1 << 0)
+    | (1 << 1)
+    | (1 << 3)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 10)
+    | (1 << 13)
+    | (1 << 18)
+    | (1 << 27)
+    | (1 << 29)
+    | (1 << 31);
+
+/// The `applied=` list rt logged for container `id`.
+fn applied_of(s: &mut Stack, id: &str) -> String {
+    let want = format!("RK rt started id={id} ");
+    let l = s
+        .lines
+        .wait_from(0, "rt started", Duration::from_secs(10), |l| {
+            l.starts_with(&want)
+        });
+    common::field(&l, "applied").unwrap_or_default().to_owned()
+}
+
+/// F-301 fallback (the attach-denied path). Runs only when `bpf(2)` is refused
+/// to this process (CI runs it under `systemd-run -p SystemCallFilter=~bpf`);
+/// otherwise it returns at once. A non-privileged container still RUNS, with no
+/// device program (`applied` lacks `devices`) and `nodev` as the barrier: with
+/// containerd's default capabilities (`CAP_MKNOD`) it can `mknod` a `/dev/kmsg`
+/// node on `/dev` and `/dev/shm`, but every open FAILS with `EACCES`.
+fn device_cgroup_fallback() {
+    let probe = std::fs::File::open("/sys/fs/cgroup").unwrap();
+    match rustkube_rt::sys::bpf_query_cgroup_device(&probe) {
+        Ok(_) => {
+            println!("RK e2e device_cgroup_fallback skipped: bpf(2) is available here");
+            return;
+        }
+        Err(e) => println!("RK e2e device_cgroup_fallback: bpf(2) refused here: {e}"),
+    }
+    let mut s = stack("devcg-fb", &[]);
+    let mut c = s.client();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "pdevfb", "devfb-host");
+    let script = "for d in /dev /dev/shm; do \
+                    if mknod $d/f301-kmsg c 1 11 2>/dev/null; then m=1; else m=0; fi; \
+                    e=$(dd if=$d/f301-kmsg of=/dev/null bs=1 count=0 2>&1) && e=OPENED; \
+                    echo \"R $d $m $e\"; \
+                  done; echo done; exec sleep 1000";
+    let cid = ContainerId::new("devfb").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(cid),
+        pod_uid: Some(pod.clone()),
+        name: "devfb".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        rootfs: root.path.to_string_lossy().into_owned(),
+        env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+        capabilities: DEFAULT_CAPS,
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    c.start_container(cid).unwrap();
+    Stack::wait_log(&mut c, cid, "done");
+    let applied = applied_of(&mut s, "devfb");
+    assert!(
+        !applied.split(',').any(|b| b == "devices"),
+        "no device program can be attached here: applied={applied}"
+    );
+    let log = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+    let rows: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.split_once("R /").map(|(_, r)| r))
+        .collect();
+    println!("RK e2e device_cgroup_fallback rows: {rows:?}");
+    assert_eq!(rows.len(), 2, "{log}");
+    for r in &rows {
+        assert!(r.contains(" 1 "), "mknod must succeed (CAP_MKNOD): {r}");
+        assert!(!r.contains("OPENED"), "the open must FAIL: {r}");
+        assert!(
+            r.contains("Permission denied"),
+            "nodev must refuse it with EACCES: {r}"
+        );
+    }
+    assert_eq!(
+        c.container_status(cid).unwrap().state,
+        ContainerState::Running
+    );
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    println!("RK e2e device_cgroup_fallback ok");
 }
 
 /// Loads (`-r`) or removes (`-R`) an `AppArmor` profile with `apparmor_parser`.
@@ -4385,6 +4490,7 @@ fn main() -> ExitCode {
         ("volume_mount_propagation", volume_mount_propagation),
         ("privileged_host_dev_volume", privileged_host_dev_volume),
         ("device_cgroup_default_deny", device_cgroup_default_deny),
+        ("device_cgroup_fallback", device_cgroup_fallback),
         (
             "host_path_passed_fd_confinement_symlink_and_mountinfo",
             host_path_passed_fd_confinement_symlink_and_mountinfo,
