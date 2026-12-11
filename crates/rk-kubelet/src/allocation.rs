@@ -533,6 +533,13 @@ pub const REASON_NODE_PORTS: &str = "NodePorts";
 pub const MSG_NODE_PORTS: &str =
     "Predicate NodePorts failed: node(s) didn't have free ports for the requested pod ports";
 
+/// F-304: how long after kubelet start a rejection caused only by restored,
+/// not yet reconciled pods is deferred. A restored pod that never reconciles
+/// (its runtime is down, its stop can never be confirmed) holds deferred
+/// pods back at most this long; then they get their final admission
+/// decision with the unreconciled pods counted as active.
+pub const RECONCILE_GRACE: core::time::Duration = core::time::Duration::from_secs(120);
+
 /// F-304: the message of a host-port admission deferred until the pods
 /// admitted before a kubelet restart have re-registered their host ports.
 pub const MSG_PORTS_UNRECONCILED: &str =
@@ -697,6 +704,11 @@ pub struct AllocationManager {
     store: Arc<CheckpointDir>,
     state: Mutex<State>,
     persist_failures: AtomicU64,
+    /// F-304: end of the startup reconciliation window. Until then a
+    /// rejection that only the not yet reconciled restored pods cause is
+    /// deferred; afterwards they simply count (upstream counts every pod it
+    /// cannot prove terminated) and every rejection is final again.
+    reconcile_until: tokio::time::Instant,
 }
 
 fn insufficient(resource: &str, requested: i64, used: i64, capacity: i64) -> Rejection {
@@ -902,7 +914,23 @@ impl AllocationManager {
             store,
             state: Mutex::new(state),
             persist_failures: AtomicU64::new(0),
+            reconcile_until: tokio::time::Instant::now() + RECONCILE_GRACE,
         })
+    }
+
+    /// Replaces [`RECONCILE_GRACE`]: the reconciliation window now ends
+    /// `grace` after this call.
+    #[must_use]
+    pub fn with_reconcile_grace(mut self, grace: core::time::Duration) -> Self {
+        self.reconcile_until = tokio::time::Instant::now() + grace;
+        self
+    }
+
+    /// F-304: `true` while restored pods other than `uid` are not reconciled
+    /// and the reconciliation window is open.
+    fn reconciling(&self, st: &State, uid: &str) -> bool {
+        st.unreconciled.iter().any(|u| u != uid)
+            && tokio::time::Instant::now() < self.reconcile_until
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1093,7 +1121,7 @@ impl AllocationManager {
         req: (i64, i64),
         r: Rejection,
     ) -> AdmitError {
-        if st.unreconciled.iter().any(|u| u != uid)
+        if self.reconciling(st, uid)
             && self
                 .fits_skipping(st, uid, req, true, Some(&st.unreconciled))
                 .is_ok()
@@ -1166,7 +1194,7 @@ impl AllocationManager {
             return Err(self.final_or_deferred(&st, uid, (cpu, mem), r));
         }
         let ports = host_ports(pod);
-        if !ports.is_empty() && st.unreconciled.iter().any(|u| u != uid) {
+        if !ports.is_empty() && self.reconciling(&st, uid) {
             // A restored pod's host ports are not checkpointed: they are
             // only known again once it is re-admitted (or gone).
             return Err(AdmitError::Deferred(Rejection {
@@ -2279,6 +2307,41 @@ mod tests {
         assert_eq!(r.reason, "OutOfcpu");
         m.remove_pod("busy").unwrap();
         m.add_pod(&new).unwrap();
+    }
+
+    /// F-304: the deferral is bounded. A restored pod that never
+    /// reconciles (stop never confirmed, runtime down) counts again once the
+    /// reconciliation window closed, and the rejection is final.
+    #[test]
+    fn a_restart_deferral_ends_with_the_reconcile_window() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let res = node(2000, 4 * GI);
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        m.add_pod(&pod("stuck", vec![container("c", "1500m", "1Gi")]))
+            .unwrap();
+        m.add_pod(&port_pod("ports", &[("", "", 21017)], None))
+            .unwrap();
+        drop(m);
+
+        let open = AllocationManager::new(&res, Arc::clone(&store))
+            .unwrap()
+            .with_reconcile_grace(core::time::Duration::from_secs(3600));
+        let new = pod("new", vec![container("c", "1500m", "1Gi")]);
+        assert!(matches!(open.add_pod(&new), Err(AdmitError::Deferred(_))));
+        drop(open);
+
+        let closed = AllocationManager::new(&res, store)
+            .unwrap()
+            .with_reconcile_grace(core::time::Duration::ZERO);
+        assert_eq!(closed.unreconciled(), 2, "nothing reconciled the pods");
+        let Err(AdmitError::Rejected(r)) = closed.add_pod(&new) else {
+            panic!("after the window the unreconciled pod counts: final rejection");
+        };
+        assert_eq!(r.reason, "OutOfcpu");
+        // A host-port pod is decided too (its own port is free).
+        closed
+            .add_pod(&port_pod("web", &[("", "", 8080)], None))
+            .unwrap();
     }
 
     /// F-304 / RC12-03 "keep port ownership": host ports are not
