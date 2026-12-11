@@ -1,0 +1,26 @@
+{
+  "comment": "Pinned inputs of the upstream kubectl command suite (kubernetes test/cmd). The tag must still peel to `commit` (fetch.sh checks it with git ls-remote and refuses a moved tag); the tree is fetched by commit, so git verifies its content. SHA256s are dl.k8s.io's own .sha256 files and etcd's release SHA256SUMS, read on 2026-12-10. kubectl comes from tools/kubectl-skew-harness/versions.json (slot 1.37) so both harnesses use the same bytes.",
+  "tag": "v1.37.3",
+  "commit": "f81a9c5f95912fd97b7c8aa4966301aeae84a253",
+  "repo": "https://github.com/kubernetes/kubernetes",
+  "sparse_paths": [
+    "/hack/",
+    "/test/cmd/",
+    "/test/fixtures/",
+    "/test/e2e/testing-manifests/",
+    "/third_party/forked/shell2junit/"
+  ],
+  "kubectl_slot": "1.37",
+  "binaries": {
+    "kubectl-convert": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl-convert", "sha256": "77c655c24db28c5f3338d5c5719f66bfb7948bf4868701065b6040b7cb0b9769", "sides": ["rustkube", "upstream"]},
+    "kube-apiserver": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kube-apiserver", "sha256": "2c834e8bdf2c75ecdf8688634da436eddd972a8222358189171f927ed3356fd9", "sides": ["upstream"]},
+    "kube-controller-manager": {"url": "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kube-controller-manager", "sha256": "8d42590658ec7bb39636429238207df0c6e2afeb034a49d70d068cc5d59fe507", "sides": ["upstream"]}
+  },
+  "etcd": {
+    "comment": "hack/lib/etcd.sh at the pinned commit requires ETCD_VERSION 3.7.0 or newer",
+    "version": "v3.7.0",
+    "url": "https://github.com/etcd-io/etcd/releases/download/v3.7.0/etcd-v3.7.0-linux-amd64.tar.gz",
+    "sha256": "b05cb07f5686dab8f9cdab89986b44f0dd24aaf5c627176aff325e21fa56f9f0",
+    "member": "etcd-v3.7.0-linux-amd64/etcd"
+  }
+}
