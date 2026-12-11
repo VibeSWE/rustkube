@@ -1,0 +1,94 @@
+# F-267 verify (branch-only, never lands), toolchain 1.100.1.
+name: F-267 verify
+
+on:
+  push:
+    branches: ["t3/f267-gha-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: gate
+            sha: 3ae984e5bdd04a62dd0d537e831ba4a74122be70
+          - leg: ctl
+            sha: a3bcbf917e90181ceab28a840f4ec24db135a343
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'gate'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -2; rustup default 1.100.1; rustc --version; uname -r
+      - name: rustfmt
+        if: matrix.leg == 'gate'
+        run: cargo fmt --all -- --check
+      - name: xtask ci-fast
+        if: matrix.leg == 'gate'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg == 'gate'
+        run: cargo clippy --locked -p rustkube-rt --no-deps --all-targets -- -D warnings
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'gate'
+        run: cargo +1.85.0 check --locked -p rustkube-rt --all-targets
+      - name: rustkube-rt tests (unprivileged)
+        if: matrix.leg == 'gate'
+        run: |
+          cargo nextest run --locked -p rustkube-rt --no-fail-fast 2>&1 | tee unpriv.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -h Summary unpriv.txt
+      - name: build test binaries as runner user
+        run: cargo nextest run --locked -p rustkube-rt --lib --no-run
+      - name: rustkube-rt mount tests as root (private mount ns)
+        if: matrix.leg == 'gate'
+        run: |
+          sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            RK_REQUIRE_PRIVILEGED=1 unshare -m --propagation private \
+            cargo nextest run --locked --offline -p rustkube-rt --lib --no-fail-fast --no-capture \
+            -E 'test(/volume|bind|mount/) - test(=launch::tests::passed_fd_host_path_mounts_in_new_ns_with_unchanged_host_mountinfo_and_symlink_semantics) - test(=launch::tests::systemd_logs_passed_fd_bind_attach_failure_fails_closed_before_payload)' 2>&1 | tee priv.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(PASS|FAIL) \[' priv.txt | sort | uniq -c | sort -rn | head -5
+          grep -h Summary priv.txt
+          grep -E 'PASS .*volumes_nested_in_a_read_only_volume_attach_and_the_parent_stays_read_only$' priv.txt
+          grep -E 'PASS .*recursive_volume_bind_keeps_nested_mounts_and_hides_covered_dirs$' priv.txt
+          grep -E 'PASS .*idmapped_volumes_nested_in_a_read_only_volume_end_up_read_only$' priv.txt
+          if grep -q 'skipped: requires root' priv.txt; then echo "a privileged test skipped"; exit 1; fi
+          test "$rc" -eq 0
+      - name: negative control (the idmapped test must fail on the read-only parent)
+        if: matrix.leg == 'ctl'
+        run: |
+          set +e
+          sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            RK_REQUIRE_PRIVILEGED=1 unshare -m --propagation private \
+            cargo nextest run --locked --offline -p rustkube-rt --lib --no-fail-fast \
+            -E 'test(=launch::tests::idmapped_volumes_nested_in_a_read_only_volume_end_up_read_only)' 2>&1 | tee ctl.txt
+          grep -hE '^\s+(PASS|FAIL) \[|tests run' ctl.txt | sort -u
+          grep -hE -A4 'panicked' ctl.txt
+          ok=1
+          grep -q '1 test run: 0 passed, 1 failed' ctl.txt || { echo "expected exactly 1 test, failing"; ok=0; }
+          grep -q 'F-267: idmapped /etc/coredns/ read-only must be true' ctl.txt || { echo "did not fail on the read-only parent"; ok=0; }
+          test $ok = 1 && echo "control failed as required"
