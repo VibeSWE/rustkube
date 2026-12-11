@@ -3061,7 +3061,10 @@ fn ephemeral_target_confinement_and_seccomp() {
         "  me=$(awk '/^Uid:/{print $2}' /proc/$$/status 2>/dev/null || true); ",
         "  [ -n \"$me\" ] || ok=0; ",
         "  for p in /proc/[0-9]*; do ",
-        "    [ -d \"$p\" ] || { ok=0; continue; }; ",
+        // Listed by the glob but gone now: a PID that exited in between
+        // (the debugger forks `cat`/`sleep` every 20 ms) is the benign race,
+        // not a blind read.
+        "    [ -d \"$p\" ] || continue; ",
         "    pid=${p#/proc/}; ",
         "    [ \"$pid\" = \"1\" ] || [ \"$pid\" = \"$$\" ] && continue; ",
         "    st=$(cat \"$p/status\" 2>/dev/null || true); ",
