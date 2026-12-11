@@ -1,0 +1,57 @@
+{
+  "binaries": {
+    "rk-shadow-mirror": {
+      "bin": "rk-shadow-mirror",
+      "package": "rk-shadow-mirror",
+      "sha256": "3d9af64244c8c45d6f5a22b0e4fddcf35cabff93c289020b321868af1265c54a",
+      "size_bytes": 3426624
+    },
+    "rustkube": {
+      "bin": "rustkube",
+      "package": "rustkube",
+      "sha256": "33a3e91c112b83bd07e37768814e42e59358a7fe8130f03af374c79de5c4f62d",
+      "size_bytes": 55888032
+    }
+  },
+  "branch": "t3/wave5-batch",
+  "builder": "colab",
+  "cargo_profile": {
+    "codegen_units": 1,
+    "lto": "fat",
+    "opt_level": "s",
+    "panic": "abort",
+    "strip": "symbols"
+  },
+  "commit": "fbc321272c83b03f659a1192cad9d7caf22e5352",
+  "created_at": "2026-12-11T09:53:57Z",
+  "multicall_aliases": [
+    "rustkube-server-single",
+    "rustkube-anchor",
+    "rustkube-rt",
+    "rustkube-launch"
+  ],
+  "profile": "release",
+  "rc_id": "rc12",
+  "results_file": "results.jsonl",
+  "schema": 1,
+  "workspace_tests": {
+    "allowed_reds": [
+      {
+        "finding": "F-297",
+        "owner": "worker E (via coordinator 53535a00); fix in rc13",
+        "test": "rk-apiserver::suite::prop_api_semantics::concurrent_patches_never_lose_an_update"
+      },
+      {
+        "finding": "F-296",
+        "owner": "worker D (via coordinator 53535a00); fix in rc13",
+        "test": "rk-ssa::proptest_patch::ssa_model::ssa_ownership_matches_model_oracle"
+      }
+    ],
+    "commit": "fbc321272c83b03f659a1192cad9d7caf22e5352",
+    "failed": 2,
+    "finished_utc": "2026-12-11T09:15:24Z",
+    "junit_sha256": "a19e8901b1a47c42de0a2aadb500f58cac09a43e94d30dfd5b70978c152c32e0",
+    "runner_euid": 1001,
+    "tests": 8642
+  }
+}
