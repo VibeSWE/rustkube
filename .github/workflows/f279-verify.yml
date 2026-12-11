@@ -1,0 +1,95 @@
+# F-279 verify (branch-only, never lands), toolchain 1.100.1.
+name: F-279 verify
+
+on:
+  push:
+    branches: ["t3/f279-gha-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "1"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: lint
+            sha: 002ab4bc3f7f9f5e073ff57c03a4ed0cccb312d0
+          - leg: test
+            sha: 002ab4bc3f7f9f5e073ff57c03a4ed0cccb312d0
+          - leg: msrv
+            sha: 002ab4bc3f7f9f5e073ff57c03a4ed0cccb312d0
+          - leg: ctl
+            sha: 679b48055ec9cad327739b2286266894f661c1da
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 24G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -2; rustup default 1.100.1; rustc --version
+      - name: rustfmt
+        if: matrix.leg == 'lint'
+        run: cargo fmt --all -- --check
+      - name: xtask ci-fast
+        if: matrix.leg == 'lint'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg == 'lint'
+        run: cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings
+      - name: rk-kubelet tests (lib + suite + alloc)
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rk-kubelet --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          grep -E 'PASS .*allocation::tests::stopped_pods_no_longer_count_against_admission_until_removed$' gate.txt
+          grep -E 'PASS .*termination::completed_pod_still_cleaning_up_frees_its_pod_slot$' gate.txt
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rk-kubelet --all-targets
+      - name: negative control (both F-279 tests must fail on their slot assertions)
+        if: matrix.leg == 'ctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-kubelet --no-fail-fast -E 'test(/allocation::tests::stopped_pods_no_longer_count_against_admission_until_removed$/) | test(/termination::completed_pod_still_cleaning_up_frees_its_pod_slot$/) | test(/allocation::tests::admission_enforces_max_pods$/)' 2>&1 | tee ctl.txt
+          grep -hE '^\s+(PASS|FAIL) \[|tests run' ctl.txt | sort -u
+          grep -hE -A8 'panicked' ctl.txt
+          ok=1
+          grep -q '3 tests run: 1 passed, 2 failed' ctl.txt || { echo "expected 3 tests, exactly 2 failing"; ok=0; }
+          grep -qE 'PASS .*allocation::tests::admission_enforces_max_pods$' ctl.txt || { echo "the max-pods baseline did not pass"; ok=0; }
+          grep -qE 'FAIL .*allocation::tests::stopped_pods_no_longer_count_against_admission_until_removed$' ctl.txt || { echo "unit test did not fail"; ok=0; }
+          grep -qE 'FAIL .*termination::completed_pod_still_cleaning_up_frees_its_pod_slot$' ctl.txt || { echo "suite test did not fail"; ok=0; }
+          grep -q "a stopped pod's pod slot, cpu and memory must be free for admission" ctl.txt || { echo "unit test did not fail on the slot assertion"; ok=0; }
+          grep -q 'a stopped pod still cleaning up must not hold a pod slot: Pod was rejected: Node didn.t have enough resource: pods, requested: 1, used: 1, capacity: 1' ctl.txt || { echo "suite test did not fail on the OutOfpods assertion"; ok=0; }
+          test $ok = 1 && echo "control failed as required"
