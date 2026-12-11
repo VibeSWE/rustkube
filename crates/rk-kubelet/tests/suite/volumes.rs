@@ -2446,3 +2446,63 @@ async fn generic_ephemeral_volume_refuses_a_foreign_claim_of_the_same_name() {
     }
     h.kubelet.shutdown().await;
 }
+
+/// A pod whose container mounts an emptyDir read-only with
+/// `recursiveReadOnly: rro` (upstream node e2e `mount_rro_linux_test.go`).
+fn rro_pod(name: &str, rro: &str) -> v1::Pod {
+    let mut c = container("busybox");
+    c.volume_mounts = vec![v1::VolumeMount {
+        name: "mnt".to_owned(),
+        mount_path: "/mnt".to_owned(),
+        read_only: true,
+        recursive_read_only: Some(rro.to_owned()),
+        ..v1::VolumeMount::default()
+    }];
+    let mut p = pod(name, vec![c]);
+    p.spec.volumes = vec![vol(
+        "mnt",
+        v1::VolumeSource {
+            empty_dir: Some(Box::default()),
+            ..v1::VolumeSource::default()
+        },
+    )];
+    p
+}
+
+/// F-287 (upstream `resolveRecursiveReadOnly`, node e2e "Mount recursive
+/// read-only ... when the runtime does not support recursive read-only
+/// mounts should reject recursive read-only mounts"): on a runtime handler
+/// without recursively read-only binds, `recursiveReadOnly: Enabled` is
+/// refused with `CreateContainerConfigError` and upstream's message, the
+/// pod stays `Pending` and no container is created; it is never run with a
+/// plain `ro` bind whose submounts stay writable. `IfPossible` falls back to
+/// a plain read-only bind and runs.
+#[tokio::test(start_paused = true)]
+async fn recursive_read_only_enabled_is_refused_without_runtime_support() {
+    let h = Harness::start().await;
+    h.create_pod(&rro_pod("rro", "Enabled"));
+    h.create_pod(&rro_pod("rro-if-possible", "IfPossible"));
+    let want = "failed to resolve recursive read-only mode: volume \"mnt\" requested recursive \
+                read-only mode, but it is not supported by the runtime";
+    wait_until("CreateContainerConfigError", Duration::from_secs(30), || {
+        h.pod("rro").is_some_and(|p| {
+            crate::harness::status_of(&p, "busybox")
+                .and_then(|s| s.state.waiting.as_ref())
+                .is_some_and(|w| w.reason == "CreateContainerConfigError" && w.message == want)
+        })
+    })
+    .await;
+    wait_until("IfPossible runs", Duration::from_secs(30), || {
+        h.pod("rro-if-possible")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let p = h.pod("rro").expect("pod");
+    assert_eq!(p.status.phase, "Pending");
+    assert!(h.has_event("Failed", &format!("Error: {want}")));
+    assert!(
+        h.containers_named(&p.metadata.uid, "busybox").is_empty(),
+        "never created with a plain read-only bind"
+    );
+    h.kubelet.shutdown().await;
+}
