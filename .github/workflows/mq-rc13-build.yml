@@ -1,5 +1,5 @@
 # Verification branch only. The checkout under test is the unmodified candidate.
-name: RC13 integration checks
+name: RC13 binaries and doctests
 on:
   push:
     branches: [t3/mq-rc13-build-check]
@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [workspace, lint]
+        part: [bins, docs]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,21 +29,9 @@ jobs:
           components: clippy, rustfmt
       - name: Check the candidate revision
         run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
-      - name: Install protobuf compiler for raft-proto
-        if: matrix.part == 'workspace'
-        run: |
-          if ! command -v protoc; then
-            sudo apt-get update -qq
-            sudo apt-get install -y protobuf-compiler
-          fi
-      - name: Check the full workspace and both changed crates
-        if: matrix.part == 'workspace'
-        run: |
-          cargo check --workspace --all-targets --locked
-          cargo clippy --locked --no-deps --all-targets -p rk-kubelet -p rustkube-cri-client -- -D warnings
-      - name: Tier-1 lint and harness checks
-        if: matrix.part == 'lint'
-        env:
-          CI_CHECK_FMT: "1"
-          CI_TIER1_PART: lint
-        run: ./scripts/ci-tier1.sh
+      - name: Build all Tier-1 workspace binaries
+        if: matrix.part == 'bins'
+        run: cargo build --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike --exclude rk-proxy-spike --bins
+      - name: Run all Tier-1 workspace doctests
+        if: matrix.part == 'docs'
+        run: cargo test --doc --locked -p rk-api-meta -p rk-apiserver -p rk-controller-manager -p rk-crypto-kms -p rk-csi-node -p rk-dst -p rk-kubelet-streaming -p rk-netpol-nft -p rk-projected -p rk-proxy-ebpf -p rk-raft-store-snapshot -p rk-raft-store -p rk-scheduler -p rk-stream -p rk-volume-manager -p rk-wal -p rustkube-anchor -p rustkube-rt -p rustkube-server-single -p rustkube -p xtask
