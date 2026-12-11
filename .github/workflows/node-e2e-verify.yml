@@ -7,6 +7,8 @@
 #   fix-sa      t3/node-e2e-fix-default-sa: verify-crate rk-apiserver; the default-SA wait tests PASS
 #   fix-sa-nc   its tests on the plain base must FAIL with 403
 #   e2e-full    on t3/node-e2e-verify-full*: the whole default tier, 3 shards per side, and nothing else
+#   kubelet     on t3/node-e2e-verify-kubelet*: verify-crate rk-kubelet on each kubelet fix branch,
+#               and each fix's test on the plain base must FAIL for the documented reason
 name: node-e2e verify
 
 on:
@@ -29,7 +31,7 @@ env:
 
 jobs:
   streaming:
-    if: ${{ !contains(github.ref_name, '-full') }}
+    if: ${{ !contains(github.ref_name, '-full') && !contains(github.ref_name, '-kubelet') }}
     name: verify rk-kubelet-streaming (+msrv) + rustkube + python
     runs-on: ubuntu-24.04
     timeout-minutes: 200
@@ -67,7 +69,7 @@ jobs:
           rustup run 1.85.0 cargo check --locked -p rustkube --all-targets
 
   server:
-    if: ${{ !contains(github.ref_name, '-full') }}
+    if: ${{ !contains(github.ref_name, '-full') && !contains(github.ref_name, '-kubelet') }}
     name: verify rustkube-server-single
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -104,7 +106,7 @@ jobs:
 
   fix-sa:
     name: verify rk-apiserver @ t3/node-e2e-fix-default-sa
-    if: ${{ !contains(github.ref_name, '-full') }}
+    if: ${{ !contains(github.ref_name, '-full') && !contains(github.ref_name, '-kubelet') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -137,7 +139,7 @@ jobs:
 
   fix-sa-nc:
     name: negative control (default-SA tests without the fix must FAIL with 403)
-    if: ${{ !contains(github.ref_name, '-full') }}
+    if: ${{ !contains(github.ref_name, '-full') && !contains(github.ref_name, '-kubelet') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     steps:
@@ -177,3 +179,117 @@ jobs:
       procs: "4"
       upstream: true
       profile: gate
+
+  kubelet-init-started:
+    name: verify rk-kubelet @ t3/node-e2e-fix-init-started
+    if: ${{ contains(github.ref_name, '-kubelet') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-init-started
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh rk-kubelet
+        run: |
+          git log -1 --format='%H %s'
+          ./scripts/verify-crate.sh rk-kubelet 2>&1 | tee verify.log
+          grep -E "^\\s+PASS \\[.*status::tests::init_container_status_transitions_and_conditions$" verify.log || { echo "missing PASS: status::tests::init_container_status_transitions_and_conditions"; exit 1; }
+          grep -E 'Summary \[' verify.log
+
+  kubelet-init-started-nc:
+    name: negative control (running regular init container started, without the fix must FAIL)
+    if: ${{ contains(github.ref_name, '-kubelet') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-init-started-negative-control
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: The test FAILS without the fix
+        run: |
+          set +e
+          git log -1 --format='%H %s'
+          cargo nextest run --locked -p rk-kubelet --no-fail-fast -E 'test(=status::tests::init_container_status_transitions_and_conditions)' > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[|panicked at|left:|right:|ready .* after started|Summary' nc.log | head -30
+          grep -qE '^\s+FAIL \[.*status::tests::init_container_status_transitions_and_conditions$' nc.log \
+            && grep -qE 'Summary .* 1 test run' nc.log \
+            && grep -qE 'left: Some\(false\)' nc.log \
+            && grep -qE 'right: Some\(true\)' nc.log \
+            && { echo "NEGATIVE CONTROL OK"; exit 0; }
+          tail -80 nc.log; echo "NEGATIVE CONTROL BROKEN"; exit 1
+
+  kubelet-readiness:
+    name: verify rk-kubelet @ t3/node-e2e-fix-readiness-after-startup
+    if: ${{ contains(github.ref_name, '-kubelet') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-readiness-after-startup
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh rk-kubelet
+        run: |
+          git log -1 --format='%H %s'
+          ./scripts/verify-crate.sh rk-kubelet 2>&1 | tee verify.log
+          grep -E "^\\s+PASS \\[.*probes::readiness_runs_as_soon_as_the_startup_probe_succeeds$" verify.log || { echo "missing PASS: probes::readiness_runs_as_soon_as_the_startup_probe_succeeds"; exit 1; }
+          grep -E "^\\s+PASS \\[.*probes::startup_probe_gates_liveness_and_readiness$" verify.log || { echo "missing PASS: probes::startup_probe_gates_liveness_and_readiness"; exit 1; }
+          grep -E 'Summary \[' verify.log
+
+  kubelet-readiness-nc:
+    name: negative control (readiness waits for its period after startup, without the fix must FAIL)
+    if: ${{ contains(github.ref_name, '-kubelet') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-readiness-after-startup-negative-control
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: The test FAILS without the fix
+        run: |
+          set +e
+          git log -1 --format='%H %s'
+          cargo nextest run --locked -p rk-kubelet --no-fail-fast -E 'test(=probes::readiness_runs_as_soon_as_the_startup_probe_succeeds)' > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[|panicked at|left:|right:|ready .* after started|Summary' nc.log | head -30
+          grep -qE '^\s+FAIL \[.*probes::readiness_runs_as_soon_as_the_startup_probe_succeeds$' nc.log \
+            && grep -qE 'Summary .* 1 test run' nc.log \
+            && grep -qE 'the 30 s readiness period was waited out' nc.log \
+            && { echo "NEGATIVE CONTROL OK"; exit 0; }
+          tail -80 nc.log; echo "NEGATIVE CONTROL BROKEN"; exit 1
