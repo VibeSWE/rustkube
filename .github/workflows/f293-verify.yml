@@ -1,0 +1,66 @@
+# F-293 verify (branch-only, never lands), toolchain 1.100.1: quick compile/lint/unit loop.
+name: F-293 verify
+
+on:
+  push:
+    branches: ["t3/f293-gha-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  FIX: 774c4918f13783af419b2317a12bf8af1d87ca5e
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: git checkout -q "$FIX" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        if: matrix.leg == 'test'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + xtask ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          rustup default 1.100.1
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rustkube-rt --no-deps --all-targets -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: |
+          rustup default 1.100.1
+          cargo nextest run --locked -p rustkube-rt --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          grep -E '^\s+(PASS|FAIL) .*(f293|unreadable|unframeable)' gate.txt || true
+          n=$(grep -cE '^\s+PASS .*(f293_tests|unreadable_journal_objects|unframeable_replayed)' gate.txt || true); echo "f293 tests passed: $n"
+          test "$n" -ge 9
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rustkube-rt --all-targets
