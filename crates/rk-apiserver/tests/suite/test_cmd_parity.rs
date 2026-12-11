@@ -30,10 +30,8 @@ fn yaml_body_without_content_type_is_an_unrecognized_object() {
     ));
     assert_eq!(code, 400, "{o}");
     assert_eq!(o["reason"], "BadRequest", "{o}");
-    let hex: String = VALID_POD_YAML[..30]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    // The first 30 bytes, `apiVersion: v1\nkind: Pod\nmetad`, in hex.
+    let hex = "61706956657273696f6e3a2076310a6b696e643a20506f640a6d65746164";
     assert_eq!(
         o["message"],
         format!(
