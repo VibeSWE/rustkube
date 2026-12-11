@@ -132,6 +132,13 @@ setup
 run_kube_apiserver
 run_kube_controller_manager
 create_node
+# D-NODE-AGE: the node lifecycle controller (RustKube and upstream alike: 60s startup grace) marks
+# the kubelet-less node 127.0.0.1 Unknown (conditions + unreachable taints) one minute after it is
+# created. Upstream shards always get there before run_nodes_tests / the debug node tests (which
+# assert on it); RustKube can be faster, so start the tests from that same node state.
+kube::log::status "D-NODE-AGE: waiting for the node lifecycle controller to mark node 127.0.0.1"
+kube::util::wait_for_success 120 2 "kubectl get node 127.0.0.1 -o jsonpath='{.status.conditions[*].type}' | grep -q Ready" \
+  || kube::log::error_exit "node 127.0.0.1 got no conditions within 120s"
 export SUPPORTED_RESOURCES=("*")
 # WARNING (upstream): Do not wrap this call in a subshell to capture output.
 runTests

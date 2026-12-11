@@ -104,6 +104,15 @@
       "here": "RBAC only, plus ClusterRoleBinding rk-test-cmd-always-allow (cluster-admin to system:authenticated + system:unauthenticated)",
       "why": "RustKube has no authorization-mode flag; this binding allows what AlwaysAllow allows. Visible differences: one extra ClusterRoleBinding, and SAR/can-i reasons name it",
       "evidence_re": "rk-test-cmd-always-allow"
+    },
+    {
+      "id": "D-NODE-AGE",
+      "sides": [
+        "rustkube"
+      ],
+      "upstream": "runTests starts right after create_node; the node lifecycle controller marks the kubelet-less node 127.0.0.1 Unknown (NodeStatusNeverUpdated conditions, unreachable taints) after its 60s startup grace, which in upstream runs always happens before run_nodes_tests (156s after setup in run 48729631235)",
+      "here": "rk-driver.sh waits (at most 120s) until node 127.0.0.1 has a Ready condition before runTests",
+      "why": "RustKube uses the same 60s grace but reached run_nodes_tests after 50s in one run (fail: describe has no Conditions:) and 74s in another (pass); the wait gives both sides the same node state instead of a timing race"
     }
   ]
 }

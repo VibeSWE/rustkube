@@ -10,7 +10,10 @@ record_command) become the synthetic shim `run_inline_api_resources_get_all_test
 the same place. Every shim the plan relies on must exist in shims.sh (checked here).
 
 Shards are contiguous runs of that order (upstream order kept inside a shard), each run on a fresh
-API server by the drivers.
+API server by the drivers. Some functions do not switch to a namespace of their own
+(create_and_use_new_namespace) and rely on the one the previous function left in the kubeconfig
+context, as in a full upstream run; a shard therefore never starts with such a function (its
+boundary moves forward to the next self-contained one).
 
 Usage: plan.py --k8s <upstream tree> --shards N [--only REGEX] --out <dir> [--matrix-out FILE]
 Writes <out>/plan.json and <out>/<shard>.what (space-separated WHAT tokens).
@@ -87,19 +90,53 @@ def entries(legacy_text: str, shims_text: str) -> list[dict]:
     return rows
 
 
+FUNC_RE = re.compile(r"^(?:function\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{?\s*$")
+
+
+def function_bodies(cmd_dir: pathlib.Path) -> dict[str, str]:
+    """name -> body of every top-level function in test/cmd/*.sh (up to the closing `}`)."""
+    out: dict[str, str] = {}
+    for f in sorted(cmd_dir.glob("*.sh")):
+        name, buf = None, []
+        for line in f.read_text().splitlines():
+            if name is None:
+                m = FUNC_RE.match(line)
+                if m:
+                    name, buf = m.group(1), []
+            elif line.startswith("}"):
+                out[name] = "\n".join(buf)
+                name = None
+            else:
+                buf.append(line)
+    return out
+
+
+def mark_self_contained(rows: list[dict], bodies: dict[str, str]) -> None:
+    """row["fresh_ns"]: the function switches to a namespace of its own before anything else."""
+    for r in rows:
+        fn = r["name"] if not r["name"].startswith("(inline)") else ""
+        r["fresh_ns"] = "create_and_use_new_namespace" in bodies.get(fn, "")
+
+
 def shard(rows: list[dict], n: int) -> dict[str, list[dict]]:
-    """n contiguous, near-equal shards s1..sn (empty shards dropped)."""
+    """n contiguous, near-equal shards s1..sn (empty shards dropped); a shard after the first starts
+    at a row with fresh_ns (rows without the key count as self-contained)."""
     if n < 1:
         raise ValueError("shards must be >= 1")
-    out: dict[str, list[dict]] = {}
     q, r = divmod(len(rows), n)
-    i = 0
+    starts, i = [], 0
     for k in range(n):
-        size = q + (1 if k < r else 0)
-        if size:
-            out[f"s{k + 1}"] = rows[i:i + size]
-        i += size
-    return out
+        starts.append(i)
+        i += q + (1 if k < r else 0)
+    fixed = [0]
+    for b in starts[1:]:
+        b = max(b, fixed[-1] + 1)
+        while b < len(rows) and not rows[b].get("fresh_ns", True):
+            b += 1
+        if b < len(rows):
+            fixed.append(b)
+    fixed.append(len(rows))
+    return {f"s{k + 1}": rows[a:z] for k, (a, z) in enumerate(zip(fixed, fixed[1:])) if z > a}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -115,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     legacy = (a.k8s / "test/cmd/legacy-script.sh").read_text()
     rows = entries(legacy, SHIMS.read_text())
+    mark_self_contained(rows, function_bodies(a.k8s / "test/cmd"))
     total = len(rows)
     if a.only:
         rx = re.compile(a.only)

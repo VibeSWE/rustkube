@@ -86,11 +86,29 @@ class PlanTest(unittest.TestCase):
         self.assertEqual([r["what"] for v in s.values() for r in v], [str(i) for i in range(10)])
         self.assertEqual(list(plan.shard(rows[:2], 2)), ["s1", "s2"])
 
+    def test_shard_never_starts_without_its_own_namespace(self) -> None:
+        rows = [{"what": str(i), "fresh_ns": i not in (3, 4)} for i in range(9)]
+        s = plan.shard(rows, 3)
+        self.assertEqual([[r["what"] for r in v] for v in s.values()],
+                         [["0", "1", "2", "3", "4"], ["5"], ["6", "7", "8"]])
+        self.assertEqual(len(plan.shard([{"what": "a", "fresh_ns": True}, {"what": "b", "fresh_ns": False}], 2)), 1)
+
+    def test_function_bodies_and_marking(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            p = pathlib.Path(d)
+            (p / "a.sh").write_text("run_a_tests() {\n  create_and_use_new_namespace\n}\n"
+                                    "function run_b_tests() {\n  kubectl get pods\n}\n")
+            bodies = plan.function_bodies(p)
+        rows = [{"name": "run_a_tests"}, {"name": "run_b_tests"}, {"name": "(inline) x"}]
+        plan.mark_self_contained(rows, bodies)
+        self.assertEqual([r["fresh_ns"] for r in rows], [True, False, False])
+
     def test_main_writes_what_files(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             k = pathlib.Path(d) / "k8s" / "test" / "cmd"
             k.mkdir(parents=True)
             (k / "legacy-script.sh").write_text(LEGACY)
+            (k / "wait.sh").write_text("run_wait_tests() {\n  create_and_use_new_namespace\n}\n")
             out = pathlib.Path(d) / "plan"
             with contextlib.redirect_stdout(io.StringIO()):
                 rc = plan.main(["--k8s", str(k.parent.parent), "--shards", "2", "--only", "pod|wait|secrets",
