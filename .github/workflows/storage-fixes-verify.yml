@@ -3,7 +3,7 @@
 #   B t3/storage-fix-local-pv-source (rk-kubelet: hostPath / local PVs bound as host paths)
 #   E t3/storage-fix-emptydir-fsgroup (rk-kubelet: emptyDir root takes the pod fsGroup + setgid)
 # Each push runs only the fixes listed in the matrices (A and B were proven by runs 48716044487 /
-# 48717135556).
+# 48717135556; A again at its pvexpand flake fix 7aee1bef).
 # verify-crate (fmt, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each fix,
 # and a negative control per fix whose new assertions must FAIL without the behaviour change.
 name: storage fixes verify
@@ -25,7 +25,7 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
-  FIX_A: aefbea80924cedaf3526a04d37397df8de33e68f
+  FIX_A: 7aee1bef1c3defd540015dc185eb7c44ff2727c6
   FIX_B: 1e846716ca2c47b6f045912d57d1c793aef3053e
   FIX_E: e183a9d1a95eae89909568ed9816559a5174e854
 
@@ -38,6 +38,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - fix: A
+            pkg: rk-controller-manager
           - fix: E
             pkg: rk-kubelet
     steps:
