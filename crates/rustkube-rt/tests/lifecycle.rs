@@ -145,9 +145,16 @@ fn lifecycle_exit_codes_logs_stop_exec() {
         .read_to_string(&mut out)
         .unwrap();
     assert_eq!(out, "from-exec\n");
-    if v.exit_info == "supported" {
-        assert_eq!(x.wait(Duration::from_secs(5)), Some(5));
-    }
+    // The 6.15 path is unchanged: with a trusted `PIDFD_INFO_EXIT` rt never
+    // asks for the exit-status relay (classic launcher, no extra fd) and the
+    // code comes from the kernel; only without it is the relay attached.
+    assert_eq!(
+        x.exit_relay.is_some(),
+        v.exit_info != "supported",
+        "exit relay iff PIDFD_INFO_EXIT is not trusted (exit_info={})",
+        v.exit_info
+    );
+    assert_eq!(x.wait(Duration::from_secs(5)), Some(5));
 
     // Attach sees raw output.
     let at = c.attach(l).ok();
@@ -178,6 +185,95 @@ fn lifecycle_exit_codes_logs_stop_exec() {
         c.create_container(rustkube_rt::api::ContainerSpec::default())
             .is_err()
     );
+}
+
+/// An exited child of ours that is **not reaped**: the kernel publishes
+/// `PIDFD_INFO_EXIT` only at reap time, so on every kernel its (readable)
+/// pidfd answers "no exit info" — exactly what a `< 6.15` kernel answers for
+/// every pidfd.
+fn unreaped_exited_child() -> (std::process::Child, std::os::fd::OwnedFd) {
+    let child = std::process::Command::new("/bin/true").spawn().unwrap();
+    let fd = common::pidfd(i32::try_from(child.id()).unwrap());
+    assert!(rustkube_rt::util::wait_readable(
+        &fd,
+        Duration::from_secs(5)
+    ));
+    assert!(!matches!(
+        rustkube_rt::exitinfo::query_exit(&fd),
+        rustkube_rt::exitinfo::IoctlOutcome::Exit(_)
+    ));
+    (child, fd)
+}
+
+/// `< 6.15` exec exit codes (forced with `--exit-info fallback`, so it runs
+/// on any kernel): the session's launcher stays its parent and relays the
+/// `waitpid` status. Each session's pidfd is swapped for one that never
+/// publishes `PIDFD_INFO_EXIT` (an unreaped zombie of ours), so the client
+/// cannot fall back on the kernel: before the relay, `wait` answered `None`
+/// here on every kernel. Covers a plain exit, a signal (`128 + 9`) and a
+/// session that outlives rt's 5 s launcher-exit wait (the relay is not rt's
+/// child and the status reader is the client, so neither vanishes at 5 s).
+fn exec_exit_code_forced_fallback() {
+    let mut s = stack("exec-fallback", &["--exit-info", "fallback"]);
+    let mut c = s.client();
+    let v = c.version().unwrap();
+    assert_ne!(v.exit_info, "supported", "--exit-info fallback");
+    let pod = Stack::sandbox(&mut c, "p1", "p1");
+    let l = s.run_sh(&mut c, &pod, "l", "while :; do sleep 0.05; done", |_| {});
+    for (script, want, out_want) in [
+        ("echo from-exec; exit 5", 5, "from-exec\n"),
+        ("echo bye; kill -9 $$", 137, "bye\n"),
+        ("sleep 6; echo late; exit 7", 7, "late\n"),
+    ] {
+        let mut x = c
+            .exec(l, vec!["/bin/sh".into(), "-c".into(), script.into()], false)
+            .unwrap();
+        assert_eq!(x.stdio.len(), 3, "{script}");
+        drop(x.stdio.remove(0)); // stdin: EOF
+        let mut out = String::new();
+        std::fs::File::from(x.stdio.remove(0))
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, out_want, "{script}");
+        assert!(
+            rustkube_rt::util::wait_readable(&x.pidfd, Duration::from_secs(20)),
+            "{script}: session never exited"
+        );
+        let (mut zombie, stand_in) = unreaped_exited_child();
+        x.pidfd = stand_in;
+        assert_eq!(x.wait(Duration::from_secs(5)), Some(want), "{script}");
+        zombie.wait().unwrap();
+    }
+    // A TTY session (`[pty_master]`): the relay fd never shifts the stdio.
+    let mut x = c
+        .exec(
+            l,
+            vec!["/bin/sh".into(), "-c".into(), "echo tty-out; exit 4".into()],
+            true,
+        )
+        .unwrap();
+    assert_eq!(x.stdio.len(), 1, "[pty_master]");
+    let mut master = std::fs::File::from(x.stdio.remove(0));
+    let mut out = Vec::new();
+    let mut buf = [0_u8; 256];
+    // EIO once the slave side is gone: end of output.
+    while let Ok(n @ 1..) = master.read(&mut buf) {
+        out.extend_from_slice(buf.get(..n).unwrap());
+    }
+    assert!(String::from_utf8_lossy(&out).contains("tty-out"), "{out:?}");
+    assert!(rustkube_rt::util::wait_readable(
+        &x.pidfd,
+        Duration::from_secs(20)
+    ));
+    let (mut zombie, stand_in) = unreaped_exited_child();
+    x.pidfd = stand_in;
+    assert_eq!(x.wait(Duration::from_secs(5)), Some(4), "tty");
+    zombie.wait().unwrap();
+    c.stop_container(l, 0).unwrap();
+    c.remove_container(l).unwrap();
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    println!("RK lifecycle exec_exit_code_forced_fallback ok");
 }
 
 /// Forced stop (grace 0): `SIGKILL` at once — the `TERM` handler never runs,
@@ -1352,6 +1448,10 @@ fn main() -> ExitCode {
         (
             "lifecycle_exit_codes_logs_stop_exec",
             lifecycle_exit_codes_logs_stop_exec,
+        ),
+        (
+            "exec_exit_code_forced_fallback",
+            exec_exit_code_forced_fallback,
         ),
         ("crash_recovery_and_replay", crash_recovery_and_replay),
         ("log_rotation", log_rotation),
