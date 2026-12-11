@@ -6,7 +6,7 @@
 //! ([`crate::api::ContainerSpec::apparmor_profile`], upstream's
 //! `localhost/<name>` / `type: Localhost`). F-289: its default profile
 //! [`DEFAULT_PROFILE`] (containerd's `cri-containerd.apparmor.d`, generated
-//! from the containerd template the homelab's K3s ships, [`generate`]) is carried the same way,
+//! from the template of K3s v1.37.2+k3s1's containerd, [`generate`]) is carried the same way,
 //! as that name: the kubelet sends it for `RuntimeDefault` and for an unset
 //! profile of a non-privileged container when [`host_supports`] holds
 //! (containerd's `generateApparmorSpecOpts`), and create loads it on first
@@ -163,7 +163,7 @@ pub fn load_data(name: &str, apparmor_d: &Path) -> ProfileData {
 }
 
 /// containerd's `contrib/apparmor/template.go` `defaultTemplate` as shipped
-/// by the K3s the homelab runs (k3s v1.37.2+k3s1 → `k3s-io/containerd`
+/// by K3s v1.37.2+k3s1 (its containerd, `k3s-io/containerd`
 /// v2.3.7-k3s1; Apache-2.0, itself from moby's `profiles/apparmor`),
 /// rendered byte for byte like its `text/template`. The F-289 proof renders
 /// that Go template on the same host and compares.
@@ -539,7 +539,7 @@ mod tests {
     }
 
     /// F-289: the generated default profile carries every rule of
-    /// containerd v2.3.7-k3s1's template (the homelab K3s's containerd;
+    /// containerd v2.3.7-k3s1's template (K3s v1.37.2+k3s1's containerd;
     /// failing before: no default profile).
     #[test]
     fn default_profile_is_containerds_template() {
