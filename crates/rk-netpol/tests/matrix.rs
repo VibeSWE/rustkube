@@ -765,3 +765,169 @@ fn plan_groups_selector_peers_into_one_rule() {
     let rules = &xa.ingress.as_ref().unwrap().rules;
     assert_eq!(rules.len(), 1, "{rules:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Mutation-testing survivors (cargo-mutants, .github/workflows/mutants.yml).
+// ---------------------------------------------------------------------------
+
+/// Two pods in `x` whose named port `web` maps to different numbers.
+fn named_world() -> (Vec<PodInfo>, Vec<NamespaceInfo>) {
+    let pod = |name: &str, last: u8, web: u16| PodInfo {
+        namespace: "x".to_owned(),
+        name: name.to_owned(),
+        node_name: "node-0".to_owned(),
+        labels: labels(&[("pod", name)]),
+        ips: vec![IpAddr::from([10, 0, 0, last])],
+        host_network: false,
+        named_ports: vec![NamedPort {
+            name: "web".to_owned(),
+            protocol: Protocol::Tcp,
+            port: web,
+        }],
+    };
+    let nss = vec![NamespaceInfo {
+        name: "x".to_owned(),
+        labels: labels(&[(NAMESPACE_NAME_LABEL, "x")]),
+    }];
+    (vec![pod("a", 1, 8080), pod("b", 2, 9090)], nss)
+}
+
+/// A named port resolves on the policy's TARGET for ingress and on the PEER
+/// for egress (mutants: the `dir == Dir::Ingress` match guard → true / false).
+#[test]
+fn named_ports_resolve_on_target_for_ingress_and_peer_for_egress() {
+    let (pods, nss) = named_world();
+    let web = || vec![port(Some("TCP"), Some(IntOrString::from_str("web")), None)];
+    let (a, b) = (pods[0].ips[0], pods[1].ips[0]);
+    // Ingress to a from b on `web`: a's own 8080.
+    let ing = [policy(
+        "x",
+        sel(&[("pod", "a")]),
+        &["Ingress"],
+        vec![ingress(vec![pods_peer(sel(&[("pod", "b")]))], web())],
+        vec![],
+    )];
+    let c = compile(&ing, &pods, &nss, Scope::All);
+    assert!(c.issues.is_empty(), "{:?}", c.issues);
+    assert!(c.allows(b, a, Protocol::Tcp, 8080));
+    assert!(!c.allows(b, a, Protocol::Tcp, 9090));
+    // Egress from b to a on `web`: the peer a's 8080, not b's own 9090.
+    let eg = [policy(
+        "x",
+        sel(&[("pod", "b")]),
+        &["Egress"],
+        vec![],
+        vec![egress(vec![pods_peer(sel(&[("pod", "a")]))], web())],
+    )];
+    let c = compile(&eg, &pods, &nss, Scope::All);
+    assert!(c.issues.is_empty(), "{:?}", c.issues);
+    assert!(c.allows(b, a, Protocol::Tcp, 8080));
+    assert!(!c.allows(b, a, Protocol::Tcp, 9090));
+}
+
+#[test]
+fn from_pod_reads_ips_named_ports_and_skips_terminal_pods() {
+    use rk_api_core::{Container, ContainerPort, Pod, PodIP};
+    let mut pod = Pod::default();
+    pod.metadata.namespace = "x".to_owned();
+    pod.metadata.name = "a".to_owned();
+    pod.status.pod_ip = "10.0.0.9".to_owned();
+    pod.status.pod_ips = vec![
+        PodIP {
+            ip: "10.0.0.1".to_owned(),
+        },
+        PodIP {
+            ip: "fd00::1".to_owned(),
+        },
+    ];
+    pod.spec.init_containers.push(Container {
+        ports: vec![
+            ContainerPort {
+                name: "web".to_owned(),
+                container_port: 8080,
+                ..ContainerPort::default()
+            },
+            ContainerPort {
+                name: String::new(),
+                container_port: 1,
+                ..ContainerPort::default()
+            },
+            ContainerPort {
+                name: "dns".to_owned(),
+                container_port: 53,
+                protocol: "UDP".to_owned(),
+                ..ContainerPort::default()
+            },
+        ],
+        ..Container::default()
+    });
+    let info = PodInfo::from_pod(&pod).expect("running pod");
+    assert_eq!(
+        info.ips,
+        [
+            "10.0.0.1".parse::<IpAddr>().unwrap(),
+            "fd00::1".parse().unwrap()
+        ]
+    );
+    assert_eq!(info.resolve_named("web", Protocol::Tcp), Some(8080));
+    assert_eq!(info.resolve_named("dns", Protocol::Udp), Some(53));
+    assert_eq!(info.resolve_named("dns", Protocol::Tcp), None);
+    assert!(info.named_ports.iter().all(|p| !p.name.is_empty()));
+    pod.status.pod_ips.clear();
+    assert_eq!(
+        PodInfo::from_pod(&pod).unwrap().ips,
+        ["10.0.0.9".parse::<IpAddr>().unwrap()]
+    );
+    for phase in ["Succeeded", "Failed"] {
+        pod.status.phase = phase.to_owned();
+        assert_eq!(PodInfo::from_pod(&pod), None, "{phase}");
+    }
+}
+
+#[test]
+fn protocol_numbers_and_strict_cidr_parsing() {
+    assert_eq!(
+        [Protocol::Tcp, Protocol::Udp, Protocol::Sctp].map(Protocol::number),
+        [6, 17, 132]
+    );
+    for bad in [
+        "10.0.0.0/+8",
+        "10.0.0.0/",
+        "10.0.0.0/0008",
+        "10.0.0.0/33",
+        "fd00::/129",
+    ] {
+        assert_eq!(Cidr::parse(bad), None, "{bad}");
+    }
+    assert_eq!(
+        Cidr::parse("10.1.2.3/8").map(|c| (c.addr(), c.prefix())),
+        Some(("10.0.0.0".parse().unwrap(), 8))
+    );
+    let v6 = Cidr::parse("fd00:1:2:3::9/48").unwrap();
+    assert_eq!(
+        (v6.addr(), v6.prefix()),
+        ("fd00:1:2::".parse().unwrap(), 48)
+    );
+    assert!(v6.contains("fd00:1:2:ffff::1".parse().unwrap()));
+    assert!(!v6.contains("fd00:1:3::1".parse().unwrap()));
+}
+
+#[test]
+fn subtract_splits_around_the_except() {
+    let got: Vec<String> = rk_netpol::subtract(
+        Cidr::parse("10.0.0.0/22").unwrap(),
+        &[Cidr::parse("10.0.1.0/24").unwrap()],
+    )
+    .iter()
+    .map(|c| format!("{}/{}", c.addr(), c.prefix()))
+    .collect();
+    assert_eq!(got, ["10.0.0.0/24", "10.0.2.0/23"]);
+    let got6: Vec<String> = rk_netpol::subtract(
+        Cidr::parse("fd00::/126").unwrap(),
+        &[Cidr::parse("fd00::1/128").unwrap()],
+    )
+    .iter()
+    .map(|c| format!("{}/{}", c.addr(), c.prefix()))
+    .collect();
+    assert_eq!(got6, ["fd00::/128", "fd00::2/127"]);
+}
