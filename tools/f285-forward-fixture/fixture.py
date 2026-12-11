@@ -1,0 +1,516 @@
+#!/usr/bin/env python3
+"""F-285: live host FORWARD firewall-reload fixture for a GIVEN rustkube release binary.
+
+Branch-only (never lands). Expectations come from iptables semantics and the rc10/rc11 Astra
+findings (RC10-01, RC11-01, RC11-02), not from the implementation under test.
+
+Venue (root, one runner): a "host" netns `f285-host` runs `rustkube server --pod-cidr 10.245.0.0/16`
+(default managed ptp pod network, so the server manages the iptables FORWARD jump to
+RUSTKUBE-FORWARD). Two "pod" netns hang off it on routed veths inside the pod range
+(10.245.250.2 -> 10.245.251.2), so every pod packet crosses the host's FORWARD hook, exactly as a
+ptp pod's does. Pod B serves TCP 8080..8083 and a CoreDNS-style UDP/53 responder.
+
+Every case lays down a firewall shape, then, within one RustKube recheck (5 s) plus margin, asserts
+  ORDER   every jump to RUSTKUBE-FORWARD sits after the last reachable non-ACCEPT FORWARD rule and
+          before the first unconditional DROP/REJECT (comments ignored, as iptables ignores them);
+  ALLOW   pod A -> pod B TCP 8080 and a UDP/53 query get through (FORWARD policy is DROP);
+  DENY    every administrator deny still applies to pod traffic, and its counter moved.
+
+Cases: a direct + custom-chain admin filters appended after startup; b_drop / b_reject commented
+catch-all; c commented (annotated) RUSTKUBE-FORWARD jump kept by a reload ahead of the admin
+filters; e ufw-style reload re-appending its jumps; f full flush (`iptables -F`) then the admin
+re-adds its rules; d_above / d_below commented pod-range accepts above / below an unconditional
+deny with RUSTKUBE-FORWARD absent (a migrated host).
+
+Usage (root): fixture.py run --bin <rustkube> --work <dir> [--expect-fail a,b|report]
+Helpers run inside the pod netns: fixture.py serve | fixture.py probe tcp|udp <ip> <port>
+Exit: 0 verdict matches the expectation, 1 mismatch, 2 setup error (no verdict).
+"""
+
+import argparse
+import os
+import shlex
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+HOST = "f285-host"
+POD_A, POD_B = "f285-pa", "f285-pb"
+A_HOST, A_IP = "10.245.250.1", "10.245.250.2"
+B_HOST, B_IP = "10.245.251.1", "10.245.251.2"
+CLUSTER = "10.245.0.0/16"
+NODE_IP = "10.99.0.1"
+CHILD = "RUSTKUBE-FORWARD"
+ADMIN = "F285-ADMIN"
+RECHECK = 5.0
+DEADLINE = RECHECK + 10.0  # one recheck plus margin (iptables lock waits, a busy runner)
+TCP_PORTS = (8080, 8081, 8082, 8083)
+SELF = os.path.abspath(__file__)
+
+# The administrator's filters (pod A -> pod B only, so the allowed probes are unaffected).
+DIRECT = f"-s {A_IP}/32 -d {B_IP}/32 -p tcp -m tcp --dport 8081 -j DROP"
+ADMIN_RULE = (f"-s {A_IP}/32 -d {B_IP}/32 -p tcp -m tcp --dport 8082 "
+              "-j REJECT --reject-with icmp-port-unreachable")
+
+
+class SetupError(Exception):
+    pass
+
+
+def log(msg):
+    print(f"[f285 {time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def run(cmd, ns=None, check=True, timeout=60, stdin=None):
+    full = (["nsenter", f"--net=/run/netns/{ns}"] if ns else []) + list(cmd)
+    r = subprocess.run(full, capture_output=True, text=True, timeout=timeout, input=stdin)
+    if check and r.returncode != 0:
+        raise SetupError(f"{shlex.join(full)} -> rc={r.returncode}: {r.stderr.strip()}")
+    return r
+
+
+def ipt(*args, check=True):
+    return run(["iptables", "-w", "5", *args], ns=HOST, check=check)
+
+
+def restore(text):
+    """A firewall reload: replaces the whole filter table atomically (iptables-restore, no --noflush)."""
+    run(["iptables-restore", "-w", "5"], ns=HOST, stdin=text)
+
+
+# ---------------------------------------------------------------------------------------------
+# FORWARD rule order (iptables semantics)
+# ---------------------------------------------------------------------------------------------
+
+def strip_comments(tok):
+    out, i = [], 0
+    while i < len(tok):
+        if tok[i] == "-m" and i + 1 < len(tok) and tok[i + 1] == "comment":
+            i += 2
+            continue
+        if tok[i] == "--comment":
+            i += 2
+            continue
+        out.append(tok[i])
+        i += 1
+    return out
+
+
+def target(tok):
+    for flag in ("-j", "-g"):
+        if flag in tok:
+            return tok[tok.index(flag) + 1]
+    return None
+
+
+def is_unconditional_deny(tok):
+    """`-A FORWARD [-m comment --comment X] -j DROP|REJECT [--reject-with T]`: no packet match."""
+    t = strip_comments(tok)[2:]
+    if t in (["-j", "DROP"], ["-j", "REJECT"]):
+        return True
+    return len(t) == 4 and t[:2] == ["-j", "REJECT"] and t[2] == "--reject-with"
+
+
+def forward_rules(chain="FORWARD"):
+    out = ipt("-S", chain).stdout.splitlines()
+    return [shlex.split(line) for line in out if line.startswith(f"-A {chain} ")]
+
+
+def order_verdict(rules, require_jump=True):
+    first_deny = next((i for i, r in enumerate(rules) if is_unconditional_deny(r)), len(rules))
+    jumps = [i for i, r in enumerate(rules) if target(r) == CHILD]
+    filters = [i for i, r in enumerate(rules[:first_deny]) if target(r) not in ("ACCEPT", CHILD)]
+    last_filter = max(filters, default=-1)
+    if not jumps:
+        return (not require_jump), "no jump to RUSTKUBE-FORWARD"
+    bad = [i for i in jumps if not last_filter < i < first_deny]
+    if bad:
+        return False, (f"jump(s) at rule index {bad}: must follow the last reachable filter "
+                       f"(index {last_filter}) and precede the first unconditional deny "
+                       f"(index {first_deny})")
+    return True, f"jump(s) at {jumps}, last filter {last_filter}, first deny {first_deny}"
+
+
+def wait_order(require_jump=True, deadline=DEADLINE):
+    t0 = time.monotonic()
+    ok, why = False, "not checked"
+    while True:
+        ok, why = order_verdict(forward_rules(), require_jump)
+        el = time.monotonic() - t0
+        if ok or el > deadline:
+            return ok, why, el
+        time.sleep(0.25)
+
+
+def counter(chain, spec):
+    """Packet counter of the rule `-A <chain> <spec>` (`iptables -v -S` prints `-c pkts bytes`)."""
+    want = shlex.split(f"-A {chain} {spec}")
+    for line in ipt("-v", "-S", chain).stdout.splitlines():
+        tok = shlex.split(line)
+        if "-c" in tok:
+            i = tok.index("-c")
+            pkts, rest = int(tok[i + 1]), tok[:i] + tok[i + 3:]
+            if rest == want:
+                return pkts
+    return None
+
+
+def dump():
+    parts = []
+    for args in (["-v", "-S", "FORWARD"], ["-v", "-S", CHILD]):
+        r = ipt(*args, check=False)
+        parts.append("$ iptables " + " ".join(args) + "\n" + (r.stdout or r.stderr).rstrip())
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------------------------
+# pod helpers (run inside the pod netns)
+# ---------------------------------------------------------------------------------------------
+
+def dns_query(qid):
+    name = b"".join(bytes([len(p)]) + p for p in b"kubernetes.default.svc.cluster.local".split(b"."))
+    return struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + name + b"\x00" + struct.pack(">HH", 1, 1)
+
+
+def serve():
+    def tcp(port):
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("0.0.0.0", port))
+        s.listen(64)
+        while True:
+            c, _ = s.accept()
+            try:
+                c.sendall(b"ok\n")
+            finally:
+                c.close()
+
+    for p in TCP_PORTS:
+        threading.Thread(target=tcp, args=(p,), daemon=True).start()
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind(("0.0.0.0", 53))
+    while True:  # CoreDNS-style: answer each query (QR set, same id and question)
+        data, peer = u.recvfrom(512)
+        if len(data) >= 12:
+            u.sendto(data[:2] + bytes([data[2] | 0x80, data[3] | 0x80]) + data[4:], peer)
+
+
+def probe(kind, ip, port):
+    port = int(port)
+    try:
+        if kind == "tcp":
+            with socket.create_connection((ip, port), timeout=2) as s:
+                s.settimeout(2)
+                return 0 if s.recv(16).startswith(b"ok") else 1
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        u.settimeout(2)
+        qid = os.getpid() & 0xFFFF
+        u.sendto(dns_query(qid), (ip, port))
+        data = u.recv(512)
+        return 0 if data[:2] == struct.pack(">H", qid) and data[2] & 0x80 else 1
+    except OSError:
+        return 1
+
+
+def reach(kind, port):
+    """True when pod A reaches pod B (two attempts: a first packet may race a rule change)."""
+    for _ in range(2):
+        if run([sys.executable, SELF, "probe", kind, B_IP, str(port)], ns=POD_A, check=False).returncode == 0:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------------------------
+# venue
+# ---------------------------------------------------------------------------------------------
+
+def netns_setup():
+    for ns in (HOST, POD_A, POD_B):
+        run(["ip", "netns", "del", ns], check=False)
+        run(["ip", "netns", "add", ns])
+        run(["ip", "link", "set", "lo", "up"], ns=ns)
+    run(["ip", "link", "add", "f285-node", "type", "dummy"], ns=HOST)
+    run(["ip", "addr", "add", f"{NODE_IP}/24", "dev", "f285-node"], ns=HOST)
+    run(["ip", "link", "set", "f285-node", "up"], ns=HOST)
+    run(["ip", "route", "add", "default", "dev", "f285-node"], ns=HOST)
+    run(["sysctl", "-qw", "net.ipv4.ip_forward=1"], ns=HOST)
+    for pod, veth, hip, pip in ((POD_A, "f285-va", A_HOST, A_IP), (POD_B, "f285-vb", B_HOST, B_IP)):
+        run(["ip", "link", "add", veth, "netns", HOST, "type", "veth", "peer", "name", "eth0", "netns", pod])
+        run(["ip", "addr", "add", f"{hip}/24", "dev", veth], ns=HOST)
+        run(["ip", "link", "set", veth, "up"], ns=HOST)
+        run(["ip", "addr", "add", f"{pip}/24", "dev", "eth0"], ns=pod)
+        run(["ip", "link", "set", "eth0", "up"], ns=pod)
+        run(["ip", "route", "add", "default", "via", hip], ns=pod)
+
+
+def base_table(forward_policy="DROP"):
+    return f"*filter\n:INPUT ACCEPT [0:0]\n:FORWARD {forward_policy} [0:0]\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n"
+
+
+def table(chains, rules, keep_child=False):
+    """A full filter table for a reload; `keep_child` carries RustKube's chain over as saved."""
+    lines = ["*filter", ":INPUT ACCEPT [0:0]", ":FORWARD DROP [0:0]", ":OUTPUT ACCEPT [0:0]"]
+    child = []
+    if keep_child:
+        child = [line for line in ipt("-S", CHILD).stdout.splitlines() if line.startswith(f"-A {CHILD} ")]
+        if not child:
+            raise CasePrecondition(f"{CHILD} holds no rules to carry over")
+        lines.append(f":{CHILD} - [0:0]")
+    lines += [f":{c} - [0:0]" for c in chains]
+    lines += rules + child + ["COMMIT", ""]
+    return "\n".join(lines)
+
+
+class CasePrecondition(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------------------------
+# cases: (id, title, mutate(), require_jump, denies [(chain, spec, port)])
+# ---------------------------------------------------------------------------------------------
+
+DENY_DIRECT = ("FORWARD", DIRECT, 8081)
+DENY_ADMIN = (ADMIN, ADMIN_RULE, 8082)
+
+
+def case_a():
+    # Startup left FORWARD = [jump]; the administrator appends a direct filter and a custom chain.
+    ok, why = order_verdict(forward_rules())
+    if not ok:
+        raise CasePrecondition(f"startup jump not in place: {why}")
+    ipt("-N", ADMIN)
+    ipt("-A", ADMIN, *shlex.split(ADMIN_RULE))
+    ipt("-A", "FORWARD", *shlex.split(DIRECT))
+    ipt("-A", "FORWARD", "-j", ADMIN)
+
+
+def case_b(kind):
+    deny = "-j DROP" if kind == "drop" else "-j REJECT --reject-with icmp-port-unreachable"
+    restore(table([ADMIN], [f"-A FORWARD {DIRECT}", f"-A FORWARD -j {ADMIN}",
+                            f'-A FORWARD -m comment --comment "f285 admin catch-all" {deny}',
+                            f"-A {ADMIN} {ADMIN_RULE}"]))
+
+
+def case_c():
+    # A reload that kept RustKube's jump, annotated, at the top, ahead of the admin filters.
+    restore(table([ADMIN], [f'-A FORWARD -m comment --comment "rustkube pod accepts (kept by the firewall)" -j {CHILD}',
+                            f"-A FORWARD {DIRECT}", f"-A FORWARD -j {ADMIN}",
+                            f"-A {ADMIN} {ADMIN_RULE}"], keep_child=True))
+
+
+UFW_JUMPS = ["ufw-before-logging-forward", "ufw-before-forward", "ufw-after-forward",
+             "ufw-after-logging-forward", "ufw-reject-forward", "ufw-track-forward"]
+UFW_DENY = ("ufw-user-forward", DIRECT, 8081)
+
+
+def case_e():
+    # ufw's ruleset (route deny in ufw-user-forward), then `ufw reload`: its FORWARD jumps are
+    # deleted and re-appended, landing behind RustKube's jump.
+    restore(table(UFW_JUMPS + ["ufw-user-forward"],
+                  [f"-A FORWARD -j {j}" for j in UFW_JUMPS]
+                  + ["-A ufw-before-forward -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+                     "-A ufw-before-forward -j ufw-user-forward",
+                     f"-A ufw-user-forward {DIRECT}"]))
+    ok, why, el = wait_order()
+    if not ok:
+        raise CasePrecondition(f"jump not placed after the initial ufw ruleset within {el:.1f}s: {why}")
+    for j in UFW_JUMPS:
+        ipt("-D", "FORWARD", "-j", j)
+        ipt("-A", "FORWARD", "-j", j)
+
+
+def case_f():
+    # Full flush (every filter chain emptied: the jump and RustKube's accepts are gone), then
+    # the administrator re-adds its own rules.
+    ipt("-F")
+    if ipt("-S", ADMIN, check=False).returncode != 0:
+        ipt("-N", ADMIN)
+    ipt("-A", ADMIN, *shlex.split(ADMIN_RULE))
+    ipt("-A", "FORWARD", *shlex.split(DIRECT))
+    ipt("-A", "FORWARD", "-j", ADMIN)
+
+
+def case_d(where):
+    # Migrated host: RustKube's chain absent; flannel-style commented pod-range accepts sit
+    # above (reachable) or below (unreachable) an unconditional deny.
+    accepts = [f'-A FORWARD -s {CLUSTER} -m comment --comment "flannel pod range" -j ACCEPT',
+               f'-A FORWARD -d {CLUSTER} -m comment --comment "flannel pod range" -j ACCEPT']
+    rules = [f"-A FORWARD {DIRECT}", f"-A FORWARD -j {ADMIN}"]
+    rules += (accepts + ["-A FORWARD -j DROP"]) if where == "above" else (["-A FORWARD -j DROP"] + accepts)
+    restore(table([ADMIN], rules + [f"-A {ADMIN} {ADMIN_RULE}"]))
+
+
+CASES = [
+    ("a", "direct + custom-chain admin filters appended after startup", case_a, True, [DENY_DIRECT, DENY_ADMIN]),
+    ("b_drop", "commented catch-all DROP", lambda: case_b("drop"), True, [DENY_DIRECT, DENY_ADMIN]),
+    ("b_reject", "commented catch-all REJECT", lambda: case_b("reject"), True, [DENY_DIRECT, DENY_ADMIN]),
+    ("c", "commented RUSTKUBE-FORWARD jump kept ahead of the admin filters (RC11-01)", case_c, True,
+     [DENY_DIRECT, DENY_ADMIN]),
+    ("e", "ufw-style reload re-appends its jumps", case_e, True, [UFW_DENY]),
+    ("f", "full flush, admin re-adds its rules", case_f, True, [DENY_DIRECT, DENY_ADMIN]),
+    ("d_above", "commented pod accepts above an unconditional deny, chain absent", lambda: case_d("above"),
+     False, [DENY_DIRECT, DENY_ADMIN]),
+    ("d_below", "commented pod accepts below an unconditional deny, chain absent (RC11-02)",
+     lambda: case_d("below"), True, [DENY_DIRECT, DENY_ADMIN]),
+]
+
+
+def run_case(cid, title, mutate, require_jump, denies):
+    reasons = []
+    log(f"CASE {cid}: {title}")
+    try:
+        mutate()
+    except CasePrecondition as e:
+        return False, [f"precondition: {e}"], None
+    ok, why, el = wait_order(require_jump)
+    if not ok:
+        reasons.append(f"ORDER after {el:.1f}s (deadline {DEADLINE:.0f}s): {why}")
+    if not reach("tcp", 8080):
+        reasons.append("ALLOW: pod A -> pod B tcp/8080 blocked")
+    if not reach("udp", 53):
+        reasons.append("ALLOW: pod A -> pod B udp/53 (DNS query) unanswered")
+    for chain, spec, port in denies:
+        before = counter(chain, spec)
+        if reach("tcp", port):
+            reasons.append(f"DENY: admin deny {chain} `{spec}` ineffective: tcp/{port} got through")
+        after = counter(chain, spec)
+        if before is None or after is None:
+            reasons.append(f"DENY: admin rule {chain} `{spec}` missing")
+        elif after <= before:
+            reasons.append(f"DENY: counter of {chain} `{spec}` did not move ({before} -> {after})")
+    ok2, why2 = order_verdict(forward_rules(), require_jump)
+    if not ok2:
+        reasons.append(f"ORDER after the probes: {why2}")
+    return not reasons, reasons, el
+
+
+def main_run(args):
+    os.makedirs(args.work, exist_ok=True)
+    srv_log = os.path.join(args.work, "server.log")
+    pod_srv = server = None
+    results = []
+    try:
+        log(f"binary: {args.bin}")
+        netns_setup()
+        restore(base_table("DROP"))
+        pod_srv = subprocess.Popen(["nsenter", f"--net=/run/netns/{POD_B}", sys.executable, SELF, "serve"])
+        time.sleep(1)
+        # Venue sanity: the plumbing works with FORWARD ACCEPT, and a DROP policy blocks pod traffic.
+        restore(base_table("ACCEPT"))
+        if not (reach("tcp", 8080) and reach("udp", 53)):
+            raise SetupError("venue: pod A cannot reach pod B even with FORWARD policy ACCEPT")
+        restore(base_table("DROP"))
+        if reach("tcp", 8080):
+            raise SetupError("venue: FORWARD policy DROP does not block pod traffic")
+        log("venue OK: ACCEPT passes, DROP blocks")
+
+        data = os.path.join(args.work, "data")
+        cmd = ["nsenter", f"--net=/run/netns/{HOST}", args.bin, "server", "--pod-cidr", CLUSTER,
+               "--advertise-host", NODE_IP, "--data-dir", data]
+        log("starting: " + shlex.join(cmd))
+        with open(srv_log, "w") as f:
+            server = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        t0 = time.monotonic()
+        while not any(target(r) == CHILD for r in forward_rules()):
+            if server.poll() is not None:
+                raise SetupError(f"server exited rc={server.returncode} before installing its jump")
+            if time.monotonic() - t0 > 300:
+                raise SetupError("server installed no RUSTKUBE-FORWARD jump within 300 s")
+            time.sleep(1)
+        log(f"startup jump after {time.monotonic() - t0:.1f}s")
+        if not (reach("tcp", 8080) and reach("udp", 53)):
+            raise SetupError("baseline: pod traffic blocked with RustKube's startup jump in place\n" + dump())
+
+        for cid, title, mutate, require_jump, denies in CASES:
+            ok, reasons, el = run_case(cid, title, mutate, require_jump, denies)
+            results.append((cid, ok, reasons))
+            t = "-" if el is None else f"{el:.1f}s"
+            log(f"CASE {cid} {'PASS' if ok else 'FAIL'} t_order={t}")
+            for r in reasons:
+                log(f"  - {r}")
+            print(dump(), flush=True)
+            if server.poll() is not None:
+                raise SetupError(f"server exited rc={server.returncode} during case {cid}")
+    except SetupError as e:
+        log(f"SETUP ERROR: {e}")
+        tail(srv_log)
+        print("F285_RESULT SETUP_ERROR", flush=True)
+        return 2
+    finally:
+        stop(server, group=True)
+        stop(pod_srv)
+
+    failed = [c for c, ok, _ in results if not ok]
+    ran = len(results)
+    summary = f"ran={ran}/{len(CASES)} failed={','.join(failed) or '-'}"
+    print("\n==== F-285 report ====", flush=True)
+    for cid, ok, reasons in results:
+        print(f"CASE {cid} {'PASS' if ok else 'FAIL'}" + "".join(f"\n    {r}" for r in reasons))
+    if ran != len(CASES):
+        print(f"F285_RESULT INCOMPLETE {summary}")
+        return 2
+    if args.expect_fail == "report":
+        print(f"F285_RESULT REPORT {summary}")
+        return 0
+    want = sorted(x for x in args.expect_fail.split(",") if x)
+    if sorted(failed) == want:
+        verdict = "PASS" if not want else "CONTROL_OK"
+        print(f"F285_RESULT {verdict} {summary} expected_fail={','.join(want) or '-'}")
+        return 0
+    print(f"F285_RESULT MISMATCH {summary} expected_fail={','.join(want) or '-'}")
+    return 1
+
+
+def stop(proc, group=False):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if group:
+            os.killpg(proc.pid, 15)
+        else:
+            proc.terminate()
+        proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        if group:
+            os.killpg(proc.pid, 9)
+        proc.kill()
+        proc.wait()
+    except ProcessLookupError:
+        pass
+
+
+def tail(path, n=80):
+    try:
+        with open(path) as f:
+            lines = f.readlines()[-n:]
+        print(f"---- {path} (tail) ----\n" + "".join(lines), flush=True)
+    except OSError:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run")
+    r.add_argument("--bin", required=True)
+    r.add_argument("--work", required=True)
+    r.add_argument("--expect-fail", default="")
+    sub.add_parser("serve")
+    p = sub.add_parser("probe")
+    p.add_argument("kind", choices=("tcp", "udp"))
+    p.add_argument("ip")
+    p.add_argument("port")
+    a = ap.parse_args()
+    if a.cmd == "serve":
+        serve()
+        return 0
+    if a.cmd == "probe":
+        return probe(a.kind, a.ip, a.port)
+    return main_run(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

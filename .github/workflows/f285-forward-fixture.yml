@@ -1,0 +1,151 @@
+# Branch-only (never lands): F-285 live host FORWARD firewall-reload fixture for GIVEN rustkube release bytes
+# (tools/f285-forward-fixture/fixture.py). One root runner: a host netns runs `rustkube server --pod-cidr`
+# (managed ptp network), two routed pod netns send real TCP and CoreDNS-style UDP/53 packets through the
+# host's FORWARD hook, and each case (direct + custom-chain filters added after startup, commented
+# DROP/REJECT catch-alls, an annotated RUSTKUBE-FORWARD jump, commented pod-range accepts above/below a
+# deny, a ufw-style re-append, a full flush) must converge within one recheck (5 s) plus margin.
+#
+# Bytes: every RUNS entry is an RC reproduce (release, --locked, rustc 1.100.1 as root, CARGO_HOME=/root/.cargo,
+# CARGO_INCREMENTAL=0, like gapE-rc9c4.yml / multinode-quickstart.yml RC mode) that FAILS unless the binary's
+# sha256 equals `sha256`. `from_run` = <run id> instead reuses that run's sha-verified `f285-bin-<id>`
+# artifact (5 days), still checked against `sha256`.
+# `expect_fail`: "" = every case must pass (the RC verdict), "c,d_below" = exactly those cases must fail with
+# every case run (negative control), "report" = print the verdict, never fail on it.
+#
+# To run it on RC bytes: branch from this one as t3/f285-fwd-fixture-<rc>, set RUNS to one entry
+# {"id":"<rc>","sha":"<manifest commit>","sha256":"<manifest rustkube sha256>","expect_fail":"","from_run":""},
+# push. Verdict: the proof job's last report line, F285_RESULT PASS (the job fails otherwise).
+name: F-285 forward fixture
+
+on:
+  push:
+    branches:
+      - t3/f285-fwd-fixture*
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: f285-fwd-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUNS: >-
+    [{"id":"rc11","sha":"df0d8190256496f118d1f74a16c243f8c81e7b68","sha256":"e92364c1691ce15cf3282a5b785cdea341e8672f18a1819abd427beb3115a55e","expect_fail":"c,d_below","from_run":""},
+     {"id":"rc10","sha":"857b7849cf7ac8ac0361283346ea2341fcf7fda3","sha256":"a50160a94f5b1d864120f3345d5ac924185f1849536a68e0d82e7cc967df9a55","expect_fail":"report","from_run":""}]
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      runs: ${{ steps.p.outputs.runs }}
+    steps:
+      - id: p
+        run: |
+          set -euo pipefail
+          echo "$RUNS" | jq -e 'all(.[]; (.sha|test("^[0-9a-f]{40}$")) and (.sha256|test("^[0-9a-f]{64}$")) and (.from_run|test("^[0-9]*$")))' >/dev/null
+          echo "runs=$(echo "$RUNS" | jq -c .)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: bytes ${{ matrix.id }} @ ${{ matrix.sha }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.runs) }}
+    steps:
+      - name: Reuse the sha-verified bytes of run ${{ matrix.from_run }}
+        if: matrix.from_run != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: f285-bin-${{ matrix.id }}
+          path: kit/bin
+          run-id: ${{ matrix.from_run }}
+          github-token: ${{ github.token }}
+      - name: Free runner disk
+        if: matrix.from_run == ''
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+        if: matrix.from_run == ''
+        with:
+          ref: ${{ matrix.sha }}
+      - name: RC toolchain (rustc 1.100.1 as root, CARGO_HOME=/root/.cargo)
+        if: matrix.from_run == ''
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "${{ matrix.sha }}" ]
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain 1.100.1
+      - name: RC build (release, --locked, as root with a clean env)
+        if: matrix.from_run == ''
+        run: |
+          set -euo pipefail
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          sudo chown -R "$(id -u):$(id -g)" target
+          mkdir -p kit/bin && cp target/release/rustkube kit/bin/rustkube
+      - name: sha256 must match
+        run: |
+          set -euo pipefail
+          got=$(sha256sum kit/bin/rustkube | cut -c1-64)
+          echo "want ${{ matrix.sha256 }}"; echo "got  $got"
+          [ "$got" = "${{ matrix.sha256 }}" ] || { echo "::error::bytes do not match: $got"; exit 1; }
+          (cd kit/bin && sha256sum rustkube > SHA256SUMS)
+          echo "${{ matrix.id }}: \`$got\` from \`${{ matrix.sha }}\`${{ matrix.from_run != '' && format(' (reused from run {0})', matrix.from_run) || ' (reproduced)' }}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: f285-bin-${{ matrix.id }}
+          path: kit/bin
+          retention-days: 5
+
+  proof:
+    name: fixture ${{ matrix.id }} (expect_fail=${{ matrix.expect_fail || 'none' }})
+    needs: [plan, build]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.runs) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: f285-bin-${{ matrix.id }}
+          path: kit
+      - name: Bytes and venue packages
+        run: |
+          set -euo pipefail
+          (cd kit && sha256sum -c --quiet SHA256SUMS)
+          [ "$(cut -c1-64 kit/SHA256SUMS)" = "${{ matrix.sha256 }}" ]
+          chmod 0755 kit/rustkube
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins iptables >/dev/null
+          ls /usr/lib/cni | tr '\n' ' '; echo; iptables --version; uname -r
+      - name: Run the fixture
+        run: |
+          sudo python3 tools/f285-forward-fixture/fixture.py run --bin "$PWD/kit/rustkube" \
+            --work "$RUNNER_TEMP/f285" --expect-fail "${{ matrix.expect_fail }}" 2>&1 | tee "$RUNNER_TEMP/f285-report.txt"
+          exit "${PIPESTATUS[0]}"
+      - name: Report
+        if: always()
+        run: |
+          { echo "### ${{ matrix.id }} (${{ matrix.sha256 }})"; echo '```';
+            sed -n '/==== F-285 report ====/,$p' "$RUNNER_TEMP/f285-report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          sudo cp -r "$RUNNER_TEMP/f285/server.log" "$RUNNER_TEMP/" 2>/dev/null; sudo chmod a+r "$RUNNER_TEMP/server.log" 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f285-report-${{ matrix.id }}
+          path: |
+            ${{ runner.temp }}/f285-report.txt
+            ${{ runner.temp }}/server.log
+          retention-days: 7
