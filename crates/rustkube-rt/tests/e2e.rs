@@ -477,6 +477,258 @@ fn exec_relay_outside_container_cgroup() {
     println!("RK e2e exec_relay_outside_container_cgroup ok");
 }
 
+/// F-298(b): a privileged container sees the host's devices in `/dev`
+/// (containerd `WithHostDevices`): here `/dev/net/tun`, `/dev/fuse` and a
+/// loop block device the test attaches to a marker file, each with the host's
+/// type and major:minor, and each opens (the loop device reads the marker).
+/// The `/dev` tmpfs itself stays `nodev`. A non-privileged container of the
+/// same pod sees none of them (only the six standard nodes), and neither does
+/// a privileged container in a user-namespaced pod (`hostUsers: false`).
+/// The device binds exist only in the container's mount namespace (never the
+/// host's) and are gone from every mount namespace once the pod is removed.
+fn privileged_host_devices() {
+    let scratch = common::private_tempdir("hostdevs");
+    let lo = LoopDetach::attach_marker(&scratch.join("loop.img"));
+    let loopdev = lo.0.clone();
+    let want = host_dev_types(&[loopdev.as_str(), "/dev/net/tun", "/dev/fuse"]);
+
+    let s = stack("hostdevs", &[]);
+    let mut c = s.client();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "phostdevs", "hostdevs-host");
+    let script = format!(
+        "for p in {l} /dev/net/tun /dev/fuse; do echo \"T $p $(stat -c '%F|%t:%T' $p 2>&1)\"; done; \
+         if [ -c /dev/net/tun ] && (: <>/dev/net/tun) 2>/dev/null; then echo 'O tun ok'; else echo 'O tun fail'; fi; \
+         if [ -c /dev/fuse ] && (: <>/dev/fuse) 2>/dev/null; then echo 'O fuse ok'; else echo 'O fuse fail'; fi; \
+         echo \"D $(head -c 17 {l} 2>&1)\"; \
+         awk '$5==\"/dev\" {{l=$0}} END {{print \"MI:\" l}}' /proc/self/mountinfo; \
+         echo \"C $(ls /dev | wc -l)\"; echo done; exec sleep 1000",
+        l = loopdev
+    );
+    let spec = |id: &str, privileged: bool, caps: u64| rustkube_rt::api::ContainerSpec {
+        id: Some(ContainerId::new(id).unwrap()),
+        pod_uid: Some(pod.clone()),
+        name: id.into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), script.clone()],
+        rootfs: root.to_string_lossy().into_owned(),
+        env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+        capabilities: caps,
+        privileged,
+        ..rustkube_rt::api::ContainerSpec::default()
+    };
+    let mut logs = Vec::new();
+    for (id, privileged, caps) in [
+        ("hdpriv", true, rustkube_rt::launch::PRIVILEGED_CAPS),
+        ("hdplain", false, DEFAULT_CAPS),
+    ] {
+        let cid = ContainerId::new(id).unwrap();
+        c.create_container(spec(id, privileged, caps)).unwrap();
+        c.start_container(cid).unwrap();
+        Stack::wait_log(&mut c, cid, "done");
+        let log = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+        println!("RK e2e privileged_host_devices {id}:\n{log}");
+        logs.push(log);
+    }
+    let (priv_log, plain_log) = (&logs[0], &logs[1]);
+    for (p, t) in &want {
+        assert!(
+            priv_log.contains(&format!("T {p} {t}")),
+            "privileged: {p} must be the host node {t}:\n{priv_log}"
+        );
+        assert!(
+            !plain_log.contains(&format!("T {p} {t}")),
+            "non-privileged: {p} must be absent:\n{plain_log}"
+        );
+    }
+    assert!(
+        priv_log.contains("O tun ok"),
+        "privileged opens /dev/net/tun:\n{priv_log}"
+    );
+    assert!(
+        priv_log.contains("O fuse ok"),
+        "privileged opens /dev/fuse:\n{priv_log}"
+    );
+    assert!(
+        priv_log.contains("D F298B-LOOP-MARKER"),
+        "privileged reads {loopdev}:\n{priv_log}"
+    );
+    for log in [priv_log, plain_log] {
+        // `<id> <parent> <dev> <root> /dev <opts> ... - tmpfs ...`
+        let m = log
+            .lines()
+            .find_map(|l| l.split_once("MI:").map(|(_, m)| m.trim()))
+            .unwrap_or_default();
+        let opts = m.split(' ').nth(5).unwrap_or_default();
+        assert!(
+            m.contains(" - tmpfs ") && opts.split(',').any(|o| o == "nodev"),
+            "/dev tmpfs stays nodev: {m}"
+        );
+    }
+    let priv_pid = c
+        .container_status(ContainerId::new("hdpriv").unwrap())
+        .unwrap()
+        .pid;
+    assert_dev_bind_confined(priv_pid, &loopdev);
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    let loop_root = loopdev.trim_start_matches("/dev");
+    assert!(
+        wait_until(Duration::from_secs(15), || dev_bind_holders(
+            loop_root, &loopdev
+        )
+        .is_empty()),
+        "{loopdev} bind outlived the pod in: {:?}",
+        dev_bind_holders(loop_root, &loopdev)
+    );
+
+    privileged_userns_gets_no_host_devices(&mut c, &spec, &want);
+    drop(root);
+    println!("RK e2e privileged_host_devices ok");
+}
+
+/// A loop device attached to a 1 MiB file starting with `F298B-LOOP-MARKER`;
+/// detached on drop.
+struct LoopDetach(String);
+
+impl LoopDetach {
+    fn attach_marker(img: &Path) -> Self {
+        let mut data = b"F298B-LOOP-MARKER".to_vec();
+        data.resize(1 << 20, 0);
+        std::fs::write(img, &data).unwrap();
+        let out = std::process::Command::new("losetup")
+            .args(["--find", "--show"])
+            .arg(img)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "losetup: {out:?}");
+        Self(String::from_utf8(out.stdout).unwrap().trim().to_owned())
+    }
+}
+
+impl Drop for LoopDetach {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("losetup")
+            .args(["-d", &self.0])
+            .status();
+    }
+}
+
+/// `(path, "<type>|<major hex>:<minor hex>")` of each host device node.
+fn host_dev_types(paths: &[&str]) -> Vec<(String, String)> {
+    paths
+        .iter()
+        .map(|p| {
+            let o = std::process::Command::new("stat")
+                .args(["-c", "%F|%t:%T", p])
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "host has no {p}: {o:?}");
+            (
+                (*p).to_owned(),
+                String::from_utf8(o.stdout).unwrap().trim().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The loop node's bind is held by the privileged container's mount
+/// namespace (`priv_pid`) and never by the host's.
+fn assert_dev_bind_confined(priv_pid: i32, loopdev: &str) {
+    let loop_root = loopdev.trim_start_matches("/dev");
+    let holders = dev_bind_holders(loop_root, loopdev);
+    assert!(
+        holders.contains(&priv_pid),
+        "the privileged container ({priv_pid}) holds the {loopdev} bind: {holders:?}"
+    );
+    let own = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(
+        !own.lines().any(|l| is_dev_bind(l, loop_root, loopdev)),
+        "{loopdev} bind leaked into the host mount namespace:\n{own}"
+    );
+}
+
+/// `hostUsers: false`: a privileged container gets no host devices.
+fn privileged_userns_gets_no_host_devices(
+    c: &mut Client,
+    spec: &impl Fn(&str, bool, u64) -> rustkube_rt::api::ContainerSpec,
+    want: &[(String, String)],
+) {
+    let upod = PodUid::new("phostdevsu").unwrap();
+    c.create_sandbox(rustkube_rt::api::SandboxSpec {
+        pod_uid: upod.clone(),
+        name: "phostdevsu".into(),
+        namespace: "default".into(),
+        hostname: "hostdevs-userns".into(),
+        share_pid: false,
+        host_network: false,
+        host_pid: false,
+        host_ipc: false,
+        user_ns: Some(rustkube_rt::api::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        }),
+    })
+    .unwrap();
+    let ucid = ContainerId::new("hdprivu").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        pod_uid: Some(upod.clone()),
+        ..spec("hdprivu", true, rustkube_rt::launch::PRIVILEGED_CAPS)
+    })
+    .unwrap();
+    c.start_container(ucid).unwrap();
+    Stack::wait_log(c, ucid, "done");
+    let ulog = std::fs::read_to_string(c.container_status(ucid).unwrap().log_path).unwrap();
+    println!("RK e2e privileged_host_devices hdprivu:\n{ulog}");
+    for (p, t) in want {
+        assert!(
+            !ulog.contains(&format!("T {p} {t}")),
+            "privileged + user namespace: {p} must be absent:\n{ulog}"
+        );
+    }
+    c.stop_sandbox(&upod, 0).unwrap();
+    c.remove_sandbox(&upod).unwrap();
+}
+
+/// Whether a `mountinfo` line is the bind of the host device node `/dev<root>`
+/// onto `mount_point` (root field = the node's path inside devtmpfs).
+fn is_dev_bind(line: &str, root: &str, mount_point: &str) -> bool {
+    let mut f = line.split(' ').skip(3);
+    f.next() == Some(root) && f.next() == Some(mount_point)
+}
+
+/// Pids whose mount namespace has the bind of `/dev<root>` on `mount_point`.
+fn dev_bind_holders(root: &str, mount_point: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|p| p.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(mi) = std::fs::read_to_string(e.path().join("mountinfo")) else {
+            continue;
+        };
+        if mi.lines().any(|l| is_dev_bind(l, root, mount_point)) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// containerd's default capability set (CRI non-privileged), incl. `CAP_MKNOD`.
+const DEFAULT_CAPS: u64 = (1 << 0)
+    | (1 << 1)
+    | (1 << 3)
+    | (1 << 4)
+    | (1 << 5)
+    | (1 << 6)
+    | (1 << 7)
+    | (1 << 8)
+    | (1 << 10)
+    | (1 << 13)
+    | (1 << 18)
+    | (1 << 27)
+    | (1 << 29)
+    | (1 << 31);
+
 /// Loads (`-r`) or removes (`-R`) an `AppArmor` profile with `apparmor_parser`.
 fn apparmor_parser(op: &str, profile: &str) {
     use std::io::Write as _;
@@ -4223,6 +4475,7 @@ fn main() -> ExitCode {
         ("volume_bind_mounts", volume_bind_mounts),
         ("volume_mount_propagation", volume_mount_propagation),
         ("privileged_host_dev_volume", privileged_host_dev_volume),
+        ("privileged_host_devices", privileged_host_devices),
         (
             "host_path_passed_fd_confinement_symlink_and_mountinfo",
             host_path_passed_fd_confinement_symlink_and_mountinfo,
