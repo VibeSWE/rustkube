@@ -1,0 +1,51 @@
+# Upstream external storage testdriver (e2e.test --storage.testdriver, test/e2e/storage/external,
+# v1.37.3) for RustKube's built-in node-local CSI driver, local.csi.rustkube.io (crates/rk-csi-local,
+# served in-process by rustkube-server-single; the in-process provisioner in
+# crates/rustkube-server-single/src/csi_provisioner.rs plays external-provisioner + external-resizer).
+#
+# Capabilities are what the shipped driver + CSIDriver object actually claim, not what makes the suite
+# green (tools/storage-e2e/test_unit.py pins each one to its source):
+#   persistence, exec, multipods, singleNodeVolume  node-local RWO directories, shared by pods of one node
+#   controllerExpansion, nodeExpansion,             ControllerExpandVolume + NodeExpandVolume, plugin
+#   onlineExpansion, offlineExpansion               capability VolumeExpansion ONLINE; local-csi class
+#                                                   allowVolumeExpansion: true
+#   topology                                        NodeGetInfo accessible_topology on TopologyKeys below
+#   readWriteOncePod                                SINGLE_NODE_MULTI_WRITER (SINGLE_NODE_SINGLE_WRITER)
+#   block: false              capability_error refuses raw block volumes
+#   fsGroup: false            CSIDriver leaves fsGroupPolicy at the API default (ReadWriteOnceWithFSType)
+#                             and provisioned PVs carry no fsType, so fsGroup ownership never applies
+#   snapshotDataSource: false the provisioner refuses dataSource / dataSourceRef (the driver itself
+#   pvcDataSource: false      can snapshot and clone; nothing in the cluster drives it)
+#   capacity: false           CSIDriver storageCapacity: false (no CSIStorageCapacity objects)
+#   RWX, volumeLimits: false  node-local; max_volumes_per_node 0 (unlimited)
+#   no InlineVolumes          volumeLifecycleModes: [Persistent] only
+#
+# The StorageClass is a copy of the bootstrapped `local-csi` class (WaitForFirstConsumer, Delete,
+# allowVolumeExpansion). Only nodes whose CSINode lists the driver are eligible (the scheduler's
+# VolumeBinding rejects the others), so no ClientNodeName is needed.
+StorageClass:
+  FromExistingClassName: local-csi
+DriverInfo:
+  Name: local.csi.rustkube.io
+  SupportedSizeRange:
+    Min: 1Mi
+  TopologyKeys:
+  - topology.local.csi.rustkube.io/node
+  Capabilities:
+    persistence: true
+    exec: true
+    multipods: true
+    singleNodeVolume: true
+    controllerExpansion: true
+    nodeExpansion: true
+    onlineExpansion: true
+    offlineExpansion: true
+    topology: true
+    readWriteOncePod: true
+    block: false
+    fsGroup: false
+    snapshotDataSource: false
+    pvcDataSource: false
+    capacity: false
+    RWX: false
+    volumeLimits: false

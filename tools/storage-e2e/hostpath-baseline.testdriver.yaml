@@ -1,0 +1,36 @@
+# Baseline for tools/storage-e2e/local-csi.testdriver.yaml: the upstream reference CSI driver
+# (kubernetes-csi/csi-driver-host-path, pinned in install-csi-hostpath.sh) on a two-node upstream
+# v1.37.3 kind cluster, described with EXACTLY the same capabilities, size range and binding mode
+# (WaitForFirstConsumer class from hostpath-baseline.storageclass.yaml), so the same specs run on both
+# sides and a spec that passes here but fails on RustKube is a RustKube gap. compare.py maps
+# `[Driver: hostpath.csi.k8s.io]` onto `[Driver: local.csi.rustkube.io]`. test_unit.py keeps the two
+# capability sets identical. install-csi-hostpath.sh applies the class and appends `ClientNodeName:`
+# (the node of the single csi-hostpathplugin replica, as the driver's own CI does: its volumes live in
+# that pod's host directory). RustKube needs no ClientNodeName: its scheduler only places a pod with a
+# local-csi claim on a node whose CSINode lists the driver.
+StorageClass:
+  FromExistingClassName: csi-hostpath-wffc
+DriverInfo:
+  Name: hostpath.csi.k8s.io
+  SupportedSizeRange:
+    Min: 1Mi
+  TopologyKeys:
+  - topology.hostpath.csi/node
+  Capabilities:
+    persistence: true
+    exec: true
+    multipods: true
+    singleNodeVolume: true
+    controllerExpansion: true
+    nodeExpansion: true
+    onlineExpansion: true
+    offlineExpansion: true
+    topology: true
+    readWriteOncePod: true
+    block: false
+    fsGroup: false
+    snapshotDataSource: false
+    pvcDataSource: false
+    capacity: false
+    RWX: false
+    volumeLimits: false
