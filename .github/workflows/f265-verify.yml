@@ -1,0 +1,94 @@
+# F-265 verify (branch-only, never lands), toolchain 1.100.1.
+name: F-265 verify
+
+on:
+  push:
+    branches: ["t3/f265-gha-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: gate
+            sha: 914f56176650319cc6d2ad8f51e68ea40710341a
+          - leg: ctl
+            sha: 658570fc531732ef609cb84444e1f2c24527ebf2
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'gate'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -2; rustup default 1.100.1; rustc --version; uname -r
+      - name: rustfmt
+        if: matrix.leg == 'gate'
+        run: cargo fmt --all -- --check
+      - name: xtask ci-fast
+        if: matrix.leg == 'gate'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg == 'gate'
+        run: cargo clippy --locked -p rustkube-rt --no-deps --all-targets -- -D warnings
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'gate'
+        run: cargo +1.85.0 check --locked -p rustkube-rt --all-targets
+      - name: rustkube-rt tests (unprivileged)
+        if: matrix.leg == 'gate'
+        run: |
+          cargo nextest run --locked -p rustkube-rt --no-fail-fast 2>&1 | tee unpriv.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -h Summary unpriv.txt
+      - name: build test binaries as runner user
+        run: cargo nextest run --locked -p rustkube-rt --lib --no-run
+      - name: rustkube-rt mount tests as root (private mount ns)
+        if: matrix.leg == 'gate'
+        run: |
+          sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            RK_REQUIRE_PRIVILEGED=1 unshare -m --propagation private \
+            cargo nextest run --locked --offline -p rustkube-rt --lib --no-fail-fast --no-capture \
+            -E 'test(/volume|bind|mount/)' 2>&1 | tee priv.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(PASS|FAIL) \[' priv.txt | sort | uniq -c | sort -rn | head -5
+          grep -h Summary priv.txt
+          grep -E 'PASS .*volumes_nested_in_a_read_only_volume_attach_and_the_parent_stays_read_only$' priv.txt
+          grep -E 'PASS .*recursive_volume_bind_keeps_nested_mounts_and_hides_covered_dirs$' priv.txt
+          if grep -q 'skipped: requires root' priv.txt; then echo "a privileged test skipped"; exit 1; fi
+          test "$rc" -eq 0
+      - name: negative control (the new test must fail on the read-only nested mount point)
+        if: matrix.leg == 'ctl'
+        run: |
+          set +e
+          sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            RK_REQUIRE_PRIVILEGED=1 unshare -m --propagation private \
+            cargo nextest run --locked --offline -p rustkube-rt --lib --no-fail-fast \
+            -E 'test(=launch::tests::volumes_nested_in_a_read_only_volume_attach_and_the_parent_stays_read_only)' 2>&1 | tee ctl.txt
+          grep -hE '^\s+(PASS|FAIL) \[|tests run' ctl.txt | sort -u
+          grep -hE -A4 'panicked' ctl.txt
+          ok=1
+          grep -q '1 test run: 0 passed, 1 failed' ctl.txt || { echo "expected exactly 1 test, failing"; ok=0; }
+          grep -q 'F-265: volumes nested inside a read-only volume must attach' ctl.txt || { echo "did not fail at the attach"; ok=0; }
+          grep -q 'Read-only file system' ctl.txt || { echo "not the EROFS mount-target failure"; ok=0; }
+          test $ok = 1 && echo "control failed as required"
