@@ -393,6 +393,14 @@ pub struct LaunchSpec {
     /// so the payload's `execve` enters the profile or the launch fails.
     /// Refused outside `--isolation full`.
     pub apparmor_profile: Option<String>,
+    /// `--devcg-attached`, `init` only (F-298(a)): the launcher attached the
+    /// container's default-deny device program
+    /// ([`crate::cgroup::applied::DEVICES`]) before `init` joined the leaf.
+    /// Set by the launcher from its own applied bits when it spawns `init`
+    /// ([`launch_payload`]); refused in every other mode, so rt can never
+    /// assert it. Gates a non-privileged [`LaunchMount::devices`] bind
+    /// ([`check_launch_devcg`]).
+    pub devcg_attached: bool,
 }
 
 /// One bind mount as the launcher receives it: the confinement contract of
@@ -421,7 +429,9 @@ pub struct LaunchMount {
     /// Device nodes stay usable on this bind (no `nodev`;
     /// [`crate::api::MountSpec::devices`]); `nosuid` is kept. The launcher
     /// re-authorizes explicit `privileged`, full [`PRIVILEGED_CAPS`] and no
-    /// user namespace ([`check_launch_devices`]) and confines the source
+    /// user namespace ([`check_launch_devices`]), or for a non-privileged
+    /// container the attached device program ([`check_launch_devcg`],
+    /// F-298(a)), and confines the source
     /// (`--volume-root` for path-based mounts, passed `SCM_RIGHTS` fds for
     /// `hostPath`), while trusting rt's privileged CRI client
     /// (`rustkube-kubelet-rt`) to restrict this bit to kubelet-authorized
@@ -638,6 +648,7 @@ impl LaunchSpec {
             "--env" => self.env.push(it.next().ok_or_else(|| bad("--env"))?),
             "--volume-root" => self.volume_root = Some(path(it.next())?),
             "--privileged" => self.privileged = true,
+            "--devcg-attached" => self.devcg_attached = true,
             "--unmasked-proc-mount" => self.unmasked_proc_mount = true,
             "--volume-root-ident" => {
                 let v = it.next().ok_or_else(|| bad("--volume-root-ident"))?;
@@ -799,6 +810,7 @@ impl LaunchSpec {
             ("--share-pid", self.share_pid),
             ("--privileged", self.privileged),
             ("--unmasked-proc-mount", self.unmasked_proc_mount),
+            ("--devcg-attached", self.devcg_attached),
         ] {
             if on {
                 a.push(k.into());
@@ -2286,8 +2298,14 @@ fn launch_payload(
     let mut cmd = Command::new("/proc/self/exe");
     // argv[0] picks the launch role in the multicall `rustkube` binary.
     cmd.arg0(crate::LAUNCH_ARGV0);
+    // F-298(a): `init` learns whether the device program is attached only
+    // from the launcher's own applied bits, never from rt's argv.
+    let init_spec = LaunchSpec {
+        devcg_attached: f & cgroup::applied::DEVICES != 0,
+        ..spec.clone()
+    };
     cmd.arg("init")
-        .args(spec.to_args())
+        .args(init_spec.to_args())
         .env_clear()
         .stdin(Stdio::from(st_w))
         .stdout(out_w)
@@ -3687,6 +3705,14 @@ pub fn check_mount_devices(
     if !devices || mount_devices_authorized(privileged, caps, userns) {
         return Ok(());
     }
+    if !privileged && !userns {
+        // F-298(a): a non-privileged container's device bind (upstream: a
+        // `hostPath` such as `/dev/dri`, with opens decided by the device
+        // cgroup) is deferred to `init`, which attaches it without `nodev`
+        // only once the launcher confirmed the default-deny device program
+        // ([`check_launch_devcg`]).
+        return Ok(());
+    }
     let why = if userns {
         "is not allowed in a pod with hostUsers: false"
     } else {
@@ -3715,6 +3741,46 @@ pub fn check_launch_devices(spec: &LaunchSpec) -> io::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// F-298(a): `init`'s gate for a non-privileged [`LaunchMount::devices`]
+/// bind (one [`mount_devices_authorized`] does not cover): it keeps device
+/// nodes usable only when the launcher attached the container's default-deny
+/// device program ([`LaunchSpec::devcg_attached`], from
+/// [`crate::cgroup::applied::DEVICES`]), so opens stay decided by that
+/// program. Without it — the host refused `bpf(2)`, or no cgroup leaf
+/// (`isolation` other than `full`) — the launch is refused before anything
+/// is attached ([`crate::devcg::DEVCG_REFUSED`]), never run `nodev`-less
+/// without the program.
+///
+/// # Errors
+/// [`io::ErrorKind::PermissionDenied`] with [`crate::devcg::DEVCG_REFUSED`].
+pub fn check_launch_devcg(spec: &LaunchSpec) -> io::Result<()> {
+    if spec.devcg_attached {
+        return Ok(());
+    }
+    let userns = spec.userns.is_some();
+    match spec
+        .mounts
+        .iter()
+        .find(|m| m.devices && !mount_devices_authorized(spec.privileged, spec.caps, userns))
+    {
+        Some(m) => Err(devcg_refused(&m.container_path)),
+        None => Ok(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn devcg_refused(container_path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "mount {}: {}; refusing",
+            container_path.display(),
+            crate::devcg::DEVCG_REFUSED
+        ),
+    )
 }
 
 /// The launcher's own re-authorization of every bind of `spec` before
@@ -4234,15 +4300,20 @@ fn apply_bind_mounts(
     userns: Option<crate::api::UserNsMapping>,
     mi: &OwnedFd,
     harden_kernel_fs: bool,
+    devcg: bool,
 ) -> io::Result<Vec<AppliedMount>> {
     use rustix::fs::OFlags;
     if mounts.is_empty() {
         return Ok(Vec::new());
     }
     // Defense-in-depth (before anything is attached): a non-privileged
-    // container never gets a bind without `nodev`, whatever the spec says
-    // ([`check_launch_devices`] already refused it).
-    if let Some(m) = mounts.iter().find(|m| harden_kernel_fs && m.devices) {
+    // container never gets a bind without `nodev` unless its device program
+    // is attached (`devcg`, F-298(a); [`check_launch_devcg`] already
+    // refused it).
+    if let Some(m) = mounts
+        .iter()
+        .find(|m| harden_kernel_fs && m.devices && !devcg)
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
@@ -4304,6 +4375,7 @@ fn apply_bind_mounts(
             read_only: false,
             harden_kernel_fs,
             devices: m.devices,
+            devcg,
         };
         let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, mode, None)?;
         verify_volume_flags(&fd, false, m.devices)?;
@@ -4333,6 +4405,7 @@ fn apply_bind_mounts(
             read_only: true,
             harden_kernel_fs,
             devices: a.devices,
+            devcg,
         };
         harden_volume_tree(a.fd.as_fd(), a.mount_id, mi, mode, Some(&a.tree_ids))?;
         verify_volume_flags(&a.fd, true, a.devices)?;
@@ -4412,9 +4485,23 @@ pub struct VolumeMode {
     /// kernel pseudo-fs of the tree is forced `ro,noexec`.
     pub harden_kernel_fs: bool,
     /// [`LaunchMount::devices`] (authorized by [`check_launch_devices`],
-    /// hence never together with `harden_kernel_fs`): `nodev` is **not**
-    /// added; `nosuid` still is, and an inherited `nodev` is never cleared.
+    /// hence never together with `harden_kernel_fs` unless [`Self::devcg`]):
+    /// `nodev` is **not** added; `nosuid` still is, and an inherited `nodev`
+    /// is never cleared.
     pub devices: bool,
+    /// F-298(a): the container's default-deny device program is attached
+    /// ([`LaunchSpec::devcg_attached`]), so a non-privileged
+    /// (`harden_kernel_fs`) bind may honor [`Self::devices`]; kernel
+    /// pseudo-filesystems stay forced `ro,noexec`.
+    pub devcg: bool,
+}
+
+impl VolumeMode {
+    /// `nodev` is left off: [`Self::devices`] of a privileged container, or
+    /// of a non-privileged one whose device program is attached.
+    const fn keeps_devices(self) -> bool {
+        self.devices && (!self.harden_kernel_fs || self.devcg)
+    }
 }
 
 /// `MS_REMOUNT | MS_BIND` flags of one mount of a pod-volume tree: the
@@ -4462,6 +4549,7 @@ pub fn volume_remount_flags_for(
             read_only,
             harden_kernel_fs,
             devices: false,
+            devcg: false,
         },
         fstype,
     )
@@ -4479,7 +4567,7 @@ pub fn volume_remount_flags_mode(
     let mut f = volume_remount_flags_devices(
         inherited,
         mode.read_only || force_pseudo_ro,
-        mode.devices && !mode.harden_kernel_fs,
+        mode.keeps_devices(),
     );
     if force_pseudo_ro {
         f |= MountFlags::NOEXEC;
@@ -4522,12 +4610,23 @@ pub fn volume_mount_hardened_for_devices(
     harden_kernel_fs: bool,
     devices: bool,
 ) -> bool {
-    let force_pseudo_ro = harden_kernel_fs && is_kernel_pseudo_fstype(&t.fstype);
-    volume_mount_hardened_devices(
+    volume_mount_hardened_mode(
         t,
-        read_only || force_pseudo_ro,
-        devices && !harden_kernel_fs,
-    ) && (!force_pseudo_ro || t.flags.contains(MountFlags::NOEXEC))
+        VolumeMode {
+            read_only,
+            harden_kernel_fs,
+            devices,
+            devcg: false,
+        },
+    )
+}
+
+/// [`volume_mount_hardened_for_devices`] under a full [`VolumeMode`]
+/// ([`VolumeMode::devcg`] lets a non-privileged device bind skip `nodev`).
+fn volume_mount_hardened_mode(t: &RoTarget, mode: VolumeMode) -> bool {
+    let force_pseudo_ro = mode.harden_kernel_fs && is_kernel_pseudo_fstype(&t.fstype);
+    volume_mount_hardened_devices(t, mode.read_only || force_pseudo_ro, mode.keeps_devices())
+        && (!force_pseudo_ro || t.flags.contains(MountFlags::NOEXEC))
 }
 
 /// P0 for a recursively attached pod-volume tree (`root`, mount id
@@ -4547,7 +4646,8 @@ pub fn volume_mount_hardened_for_devices(
 /// With [`VolumeMode::devices`] (an authorized privileged `hostPath` such as
 /// `/dev`, [`check_launch_devices`]) `nodev` is not added — `nosuid` (and
 /// `ro`) still are on every mount of the tree; `devices` together with
-/// `harden_kernel_fs` (a non-privileged container) is refused outright.
+/// `harden_kernel_fs` (a non-privileged container) is refused outright
+/// unless [`VolumeMode::devcg`] (its device program is attached, F-298(a)).
 ///
 /// `only` restricts the pass to those mount ids (the read-only-last pass of
 /// [`apply_bind_mounts`], F-265: binds attached beneath the volume later are
@@ -4565,8 +4665,9 @@ fn harden_volume_tree(
         read_only,
         harden_kernel_fs,
         devices,
+        devcg,
     } = mode;
-    if devices && harden_kernel_fs {
+    if devices && harden_kernel_fs && !devcg {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "device access (a volume without nodev) requested for a non-privileged container",
@@ -4641,14 +4742,18 @@ fn harden_volume_tree(
             continue;
         }
         let must_ro = read_only || forced_ro_ids.contains(&t.id);
-        if !volume_mount_hardened_for_devices(&t, must_ro, harden_kernel_fs, devices) {
+        let want = VolumeMode {
+            read_only: must_ro,
+            ..mode
+        };
+        if !volume_mount_hardened_mode(&t, want) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
                     "pod volume mount {} ({}) is not {}nosuid{}",
                     t.abs.display(),
                     t.fstype,
-                    if devices { "" } else { "nodev," },
+                    if want.keeps_devices() { "" } else { "nodev," },
                     if must_ro || (harden_kernel_fs && is_kernel_pseudo_fstype(&t.fstype)) {
                         ",ro"
                     } else {
@@ -5257,6 +5362,7 @@ fn setup_rootfs(
         spec.userns,
         mountinfo,
         harden_kernel_fs,
+        spec.devcg_attached,
     )?;
     if spec.readonly_rootfs {
         make_rootfs_readonly(rootfd.as_fd(), mountinfo, &applied)?;
@@ -5363,6 +5469,7 @@ fn build_mounts(
     // `mountPropagation` (privileged, writable, no user namespace) and device
     // access itself.
     check_launch_binds(spec)?;
+    check_launch_devcg(spec)?;
     let mut staged = prepare_bind_mounts(vroot, &spec.mounts, mount_fds, userns_fd)?;
     const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
     let idmapped_rootfs = match (&spec.rootfs, spec.userns, userns_fd) {
@@ -8481,6 +8588,13 @@ pub fn unpin_sandbox_at_checked(dir: BorrowedFd<'_>) -> Result<usize, (usize, St
 pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
     let mode = args.next().unwrap_or_default();
     let spec = match LaunchSpec::parse(args) {
+        Ok(s) if s.devcg_attached && mode.to_str() != Some("init") => {
+            let _ = writeln!(
+                io::stderr(),
+                "rustkube-launch: --devcg-attached is set by the launcher for init only"
+            );
+            return 2;
+        }
         Ok(s) => s,
         Err(e) => {
             let _ = writeln!(io::stderr(), "rustkube-launch: {e}");
@@ -8961,14 +9075,15 @@ mod tests {
     }
 
     /// Device access (a bind without `nodev`, [`LaunchMount::devices`]) is
-    /// authorized only for an explicitly `privileged` container holding
-    /// every capability outside a user namespace — never for
-    /// `privileged: false` with every capability, a privileged container
-    /// missing one (e.g. `CAP_MKNOD`), uncapped `None`, or `hostUsers:
-    /// false` — and the launcher refuses an unauthorized request outright
-    /// (never silently downgraded). Such a bind still gets `nosuid` (and
-    /// `ro`), is verified without `ST_NODEV`, keeps an inherited `nodev`,
-    /// and `harden_kernel_fs` (a non-privileged container) always wins.
+    /// authorized outright only for an explicitly `privileged` container
+    /// holding every capability outside a user namespace — never for a
+    /// privileged container missing one (e.g. `CAP_MKNOD`), uncapped `None`,
+    /// or `hostUsers: false`, which the launcher refuses outright (never
+    /// silently downgraded). A `privileged: false` request outside a user
+    /// namespace is deferred to `init` (F-298(a), [`check_launch_devcg`]).
+    /// Such a bind still gets `nosuid` (and `ro`), is verified without
+    /// `ST_NODEV`, keeps an inherited `nodev`, and `harden_kernel_fs` (a
+    /// non-privileged container) wins unless its device program is attached.
     #[test]
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     fn privileged_host_path_devices_policy() {
@@ -8977,9 +9092,12 @@ mod tests {
         assert!(mount_devices_authorized(true, all, false));
         assert!(mount_devices_authorized(true, Some(u64::MAX), false));
         check_mount_devices(true, true, all, false).unwrap();
+        // F-298(a): deferred to `init`'s device-program gate.
+        for caps in [all, Some(u64::MAX), Some(0), None] {
+            assert!(!mount_devices_authorized(false, caps, false));
+            check_mount_devices(true, false, caps, false).unwrap();
+        }
         for (privileged, caps, userns, why) in [
-            (false, all, false, "privileged"),
-            (false, Some(u64::MAX), false, "privileged"),
             (
                 true,
                 Some(PRIVILEGED_CAPS & !(1 << 27)),
@@ -9016,9 +9134,16 @@ mod tests {
             ..LaunchSpec::default()
         };
         check_launch_devices(&spec).unwrap();
+        check_launch_devcg(&spec).unwrap();
         spec.privileged = false;
-        let e = check_launch_devices(&spec).unwrap_err();
-        assert!(e.to_string().contains("/dev"), "{e}");
+        check_launch_devices(&spec).unwrap();
+        let e = check_launch_devcg(&spec).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert!(e.to_string().contains("mount /dev: "), "{e}");
+        assert!(crate::devcg::is_devcg_refusal(&e.to_string()), "{e}");
+        spec.devcg_attached = true;
+        check_launch_devcg(&spec).unwrap();
+        spec.devcg_attached = false;
         spec.privileged = true;
         spec.caps = Some(PRIVILEGED_CAPS & !(1 << 27));
         assert!(check_launch_devices(&spec).is_err());
@@ -9034,6 +9159,13 @@ mod tests {
         spec.rootfs = Some(PathBuf::from("/nonexistent-rk-devices-rootfs"));
         let e = build_mounts(&spec, None, &mut [], None, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        // F-298(a): a non-privileged device bind without the device program
+        // is refused by `build_mounts` too, before anything is opened.
+        spec.userns = None;
+        spec.privileged = false;
+        spec.caps = Some(0);
+        let e = build_mounts(&spec, None, &mut [], None, None).unwrap_err();
+        assert!(crate::devcg::is_devcg_refusal(&e.to_string()), "{e}");
 
         // Effective (`fstatvfs`) flags of the attached bind.
         check_volume_flags_devices(F::NOSUID, false, true).unwrap();
@@ -9071,6 +9203,7 @@ mod tests {
             read_only: false,
             harden_kernel_fs: true,
             devices: true,
+            devcg: false,
         };
         assert!(
             volume_remount_flags_mode(inherited, non_priv, "tmpfs").contains(MountFlags::NODEV)
@@ -9079,6 +9212,29 @@ mod tests {
             volume_remount_flags_mode(inherited, non_priv, "devtmpfs")
                 .contains(MountFlags::NODEV | MountFlags::RDONLY | MountFlags::NOEXEC)
         );
+        // F-298(a): with the device program attached a non-privileged
+        // device bind skips `nodev`; kernel pseudo-fs stay `ro,noexec`.
+        let attached = VolumeMode {
+            devcg: true,
+            ..non_priv
+        };
+        let f = volume_remount_flags_mode(inherited, attached, "devtmpfs");
+        assert!(
+            f.contains(MountFlags::NOSUID | MountFlags::RDONLY | MountFlags::NOEXEC)
+                && !f.contains(MountFlags::NODEV),
+            "{f:?}"
+        );
+        let f = volume_remount_flags_mode(inherited, attached, "ext4");
+        assert!(
+            f.contains(MountFlags::NOSUID) && !f.intersects(MountFlags::NODEV | MountFlags::RDONLY),
+            "{f:?}"
+        );
+        // `devcg` alone never drops `nodev` (no `devices` request).
+        let plain = VolumeMode {
+            devices: false,
+            ..attached
+        };
+        assert!(volume_remount_flags_mode(inherited, plain, "ext4").contains(MountFlags::NODEV));
         let privileged = VolumeMode {
             harden_kernel_fs: false,
             ..non_priv
@@ -9117,6 +9273,21 @@ mod tests {
         assert!(!volume_mount_hardened_for(&t[0], false, false));
         assert!(!volume_mount_hardened_for_devices(&t[0], true, false, true));
         assert!(!volume_mount_hardened_for_devices(&t[0], false, true, true));
+        // F-298(a): non-privileged + device program: no `nodev` needed, but
+        // devtmpfs must be `ro,noexec`; without `devcg` `nodev` is required.
+        let np = |devcg| VolumeMode {
+            read_only: false,
+            harden_kernel_fs: true,
+            devices: true,
+            devcg,
+        };
+        let dri = "70 1 0:50 /dri /r/dri ro,nosuid,noexec - devtmpfs udev rw\n\
+                   71 1 0:50 /dri /r/rw rw,nosuid - devtmpfs udev rw\n";
+        let d = mounts_under(dri, Path::new("/r/dri"));
+        assert!(volume_mount_hardened_mode(&d[0], np(true)), "{d:?}");
+        assert!(!volume_mount_hardened_mode(&d[0], np(false)), "{d:?}");
+        let w = mounts_under(dri, Path::new("/r/rw"));
+        assert!(!volume_mount_hardened_mode(&w[0], np(true)), "{w:?}");
     }
 
     /// Pod-volume tree remount flags add `nodev,nosuid` (and `ro` for a
@@ -9206,7 +9377,8 @@ mod tests {
         let mut staged = prepare_bind_mounts(Some(&pin), &mounts, &mut [], None).unwrap();
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
         let applied =
-            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true).unwrap();
+            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true, false)
+                .unwrap();
         assert_eq!(applied.len(), 2);
         for a in &applied {
             assert!(
@@ -9322,8 +9494,9 @@ mod tests {
         let mi = open_trusted_mountinfo().unwrap();
         let mut staged = prepare_bind_mounts(Some(&pin), &mounts, &mut [], None).unwrap();
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
-        let applied = apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true)
-            .expect("F-265: volumes nested inside a read-only volume must attach");
+        let applied =
+            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true, false)
+                .expect("F-265: volumes nested inside a read-only volume must attach");
         assert_eq!(applied.len(), mounts.len());
 
         let etc = rootfs.join("etc/coredns");
@@ -9448,8 +9621,9 @@ mod tests {
         let mi = open_trusted_mountinfo().unwrap();
         let mut staged = prepare_bind_mounts(Some(&pin), &mounts, &mut [], None).unwrap();
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
-        let applied = apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true)
-            .expect("both binds attach");
+        let applied =
+            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true, false)
+                .expect("both binds attach");
         assert_eq!(applied.len(), mounts.len());
 
         for (dir, ro) in [
@@ -9607,6 +9781,7 @@ mod tests {
             Some(mapping),
             &mi,
             true,
+            false,
         )
         .expect("idmapped volumes nested inside a read-only volume must attach");
         assert_eq!(applied.len(), mounts.len());
@@ -10005,8 +10180,16 @@ mod tests {
             assert_eq!(s.source, src);
         }
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
-        let applied =
-            apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, false).unwrap();
+        let applied = apply_bind_mounts(
+            rootfd.as_fd(),
+            &mounts,
+            &mut staged,
+            None,
+            &mi,
+            false,
+            false,
+        )
+        .unwrap();
         assert_eq!(applied.len(), 3);
         assert!(applied.iter().all(|a| !a.read_only));
         let info = read_trusted_mountinfo(&mi).unwrap();
@@ -10055,8 +10238,8 @@ mod tests {
         ] {
             let child = [mount(dst, p)];
             let mut st = prepare_bind_mounts(Some(&pin), &child, &mut [], None).unwrap();
-            let e =
-                apply_bind_mounts(rootfd.as_fd(), &child, &mut st, None, &mi, false).unwrap_err();
+            let e = apply_bind_mounts(rootfd.as_fd(), &child, &mut st, None, &mi, false, false)
+                .unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{dst}: {e}");
             assert!(e.to_string().contains("shared mount"), "{dst}: {e}");
         }
@@ -10422,6 +10605,23 @@ mod tests {
             ..LaunchSpec::default()
         };
         IdentityPlan::new(&spec).unwrap();
+    }
+
+    /// F-298(a): `--devcg-attached` round-trips for `init`, and every other
+    /// mode refuses it before doing anything (rt never asserts it).
+    #[test]
+    fn devcg_attached_is_init_only() {
+        let dc = LaunchSpec::parse(os(&["--devcg-attached", "--", "x"])).unwrap();
+        assert!(dc.devcg_attached);
+        assert_eq!(LaunchSpec::parse(dc.to_args()).unwrap(), dc);
+        assert!(!LaunchSpec::parse(os(&["--", "x"])).unwrap().devcg_attached);
+        for mode in ["container", "exec", "exec-relay", "sandbox", "clone-proc"] {
+            assert_eq!(
+                main_with_args(os(&[mode, "--devcg-attached", "--", "x"]).into_iter()),
+                2,
+                "{mode}"
+            );
+        }
     }
 
     #[test]
@@ -11345,6 +11545,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(false),
+            false,
         )
         .expect("memory emptyDir binds must attach cleanly on Linux >= 6.16");
         assert_eq!(applied.len(), 2);
@@ -11678,6 +11879,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(false),
+            false,
         )
         .unwrap();
 
@@ -11722,6 +11924,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(true),
+            false,
         )
         .unwrap();
         std::fs::write(rootfs.join("node-priv/proc/sys/net/ipv4/ip_forward"), v)
@@ -11922,6 +12125,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(false),
+            false,
         )
         .expect("non-privileged writable hostPath: / with devtmpfs /node/dev must succeed");
 
@@ -12098,6 +12302,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(true),
+            false,
         )
         .expect("privileged hostPath /dev with devices");
         let a = applied.first().unwrap();
@@ -12129,6 +12334,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(true),
+            false,
         )
         .unwrap();
         assert!(applied2.iter().all(|a| !a.devices));
@@ -12154,6 +12360,7 @@ mod tests {
             None,
             &mi,
             should_harden_volume_kernel_fs(false),
+            false,
         )
         .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
@@ -13180,6 +13387,7 @@ mod tests {
                     None,
                     &mi,
                     should_harden_volume_kernel_fs(false),
+                    false,
                 )
                 .unwrap();
                 assert_eq!(applied.len(), 4);
@@ -13338,6 +13546,7 @@ mod tests {
                 None,
                 &mi,
                 should_harden_volume_kernel_fs(true),
+                false,
             )
             .expect("passed-fd Bidirectional/HostToContainer/None must attach cleanly");
             assert_eq!(applied.len(), 3);
@@ -13385,8 +13594,16 @@ mod tests {
             let nested = [mk("/bidi/nested", P::None)];
             let mut n_fds = vec![Some(open_hp())];
             let mut n_staged = prepare_bind_mounts(None, &nested, &mut n_fds, None).unwrap();
-            let e = apply_bind_mounts(rootfd.as_fd(), &nested, &mut n_staged, None, &mi, false)
-                .unwrap_err();
+            let e = apply_bind_mounts(
+                rootfd.as_fd(),
+                &nested,
+                &mut n_staged,
+                None,
+                &mi,
+                false,
+                false,
+            )
+            .unwrap_err();
             assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
             assert!(e.to_string().contains("shared mount"), "{e}");
 
@@ -13635,6 +13852,7 @@ mod tests {
                     None,
                     &mi,
                     should_harden_volume_kernel_fs(true),
+                    false,
                 )
                 .unwrap_err();
                 assert!(
@@ -13673,6 +13891,7 @@ mod tests {
                     None,
                     &mi,
                     should_harden_volume_kernel_fs(true),
+                    false,
                 )
                 .unwrap();
                 assert_eq!(applied.len(), 2);
