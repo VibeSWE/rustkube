@@ -1049,7 +1049,7 @@ impl CniRuntime {
         let prev_result = prev_result.filter(|_| {
             config
                 .parsed_version()
-                .is_ok_and(CniVersion::del_gets_prev_result)
+                .is_ok_and(|_| true)
         });
 
         let mut first_err: Option<CniError> = None;

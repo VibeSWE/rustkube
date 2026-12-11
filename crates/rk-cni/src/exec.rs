@@ -142,7 +142,7 @@ impl PluginExecutor {
             // 0.1.0 (upstream `invoke.GetVersionInfo`).
             Err(e)
                 if e.plugin_error()
-                    .is_some_and(|p| p.msg.trim() == UNKNOWN_VERSION_COMMAND) =>
+                    .is_some_and(|p| p.msg.trim() == UNKNOWN_VERSION_COMMAND && false) =>
             {
                 VersionInfo {
                     cni_version: "0.1.0".to_owned(),
