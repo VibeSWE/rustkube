@@ -10,11 +10,15 @@
 //! lease stops advancing. A node that cannot reach the API server would
 //! otherwise keep answering for it after the move (two nodes answering the
 //! same address). So the speaker reads its own node Lease every [`TICK`]
-//! and goes quiet once it has not seen the lease change for half the
-//! failover timeout: before the controller (which waits the whole timeout)
-//! can have moved anything. It resumes when the lease advances again.
+//! (each read bounded by [`TICK`]: a stalled connection counts as no
+//! progress) and goes quiet once it has not seen the lease change for half
+//! the failover timeout: before the controller (which waits the whole
+//! timeout) can have moved anything. It starts quiet and only answers after
+//! it has seen the lease advance once, so a stale lease read at startup
+//! never makes it speak. It resumes when the lease advances again.
 
 use std::collections::BTreeSet;
+use std::future::Future;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -48,21 +52,36 @@ pub struct SpeakerConfig {
 
 /// Fence state: when the node's own lease was last seen to change.
 struct Fence {
+    /// The last lease marker read (`renewTime`).
     marker: Option<String>,
-    changed_at: Instant,
+    /// When the marker last changed; `None` until a change was seen (the
+    /// first read only sets the baseline).
+    changed_at: Option<Instant>,
     quiet: bool,
 }
 
 impl Fence {
+    /// Quiet until the lease is seen to advance.
+    const fn new() -> Self {
+        Self {
+            marker: None,
+            changed_at: None,
+            quiet: true,
+        }
+    }
+
     fn observe(&mut self, marker: Option<String>, now: Instant) {
         if marker.is_some() && marker != self.marker {
+            if self.marker.is_some() {
+                self.changed_at = Some(now);
+            }
             self.marker = marker;
-            self.changed_at = now;
         }
     }
 
     fn fenced(&self, now: Instant, window: Duration) -> bool {
-        now.saturating_duration_since(self.changed_at) > window
+        self.changed_at
+            .is_none_or(|t| now.saturating_duration_since(t) > window)
     }
 
     /// Records the latest lease marker and returns whether the speaker must
@@ -88,6 +107,16 @@ impl Fence {
         }
         quiet
     }
+}
+
+/// Waits at most `limit` for one lease read; a read that fails or does not
+/// finish in time is `None` (no progress), so a stalled API connection
+/// cannot hold the fence open.
+async fn lease_marker<F>(read: F, limit: Duration) -> Option<String>
+where
+    F: Future<Output = Option<String>>,
+{
+    tokio::time::timeout(limit, read).await.ok().flatten()
 }
 
 /// Runs the speaker until `shutdown`; the responder stops (answers
@@ -155,27 +184,26 @@ pub async fn run_speaker<C>(
     );
     let lister = services.lister();
     let window = cfg.failover_timeout / 2;
-    let mut fence = Fence {
-        marker: None,
-        changed_at: Instant::now(),
-        quiet: false,
-    };
+    let mut fence = Fence::new();
     let mut current: BTreeSet<IpAddr> = BTreeSet::new();
     loop {
         tokio::select! {
             () = shutdown.cancelled() => break,
             () = tokio::time::sleep(TICK) => {}
         }
-        let lease = client
-            .get_typed::<Kube<Lease>>(
-                &request,
-                NamespaceScope::namespaced(LEASE_NAMESPACE.to_owned()),
-                &cfg.node_name,
-                &GetOptions::default(),
-            )
-            .await
-            .ok()
-            .and_then(|l| l.spec.renew_time.as_ref().map(ToString::to_string));
+        let read = async {
+            client
+                .get_typed::<Kube<Lease>>(
+                    &request,
+                    NamespaceScope::namespaced(LEASE_NAMESPACE.to_owned()),
+                    &cfg.node_name,
+                    &GetOptions::default(),
+                )
+                .await
+                .ok()
+                .and_then(|l| l.spec.renew_time.as_ref().map(ToString::to_string))
+        };
+        let lease = lease_marker(read, TICK).await;
         let quiet = fence.update(lease, Instant::now(), window);
         let want = if quiet || !factory.all_synced() {
             BTreeSet::new()
@@ -208,14 +236,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fence_starts_quiet_until_the_lease_advances() {
+        let t0 = Instant::now();
+        let w = Duration::from_secs(5);
+        let mut f = Fence::new();
+        assert!(f.fenced(t0, w));
+        // The first read is only a baseline: a stale lease never unfences.
+        f.observe(Some("stale".to_owned()), t0);
+        assert!(f.fenced(t0 + Duration::from_secs(1), w));
+        f.observe(None, t0 + Duration::from_secs(2));
+        assert!(f.fenced(t0 + Duration::from_secs(2), w));
+        f.observe(Some("next".to_owned()), t0 + Duration::from_secs(3));
+        assert!(!f.fenced(t0 + Duration::from_secs(3), w));
+    }
+
+    #[test]
     fn fence_trips_after_the_window_and_clears_on_change() {
         let t0 = Instant::now();
         let w = Duration::from_secs(5);
-        let mut f = Fence {
-            marker: None,
-            changed_at: t0,
-            quiet: false,
-        };
+        let mut f = Fence::new();
+        f.observe(Some("z".to_owned()), t0);
         f.observe(Some("a".to_owned()), t0);
         assert!(!f.fenced(t0 + Duration::from_secs(4), w));
         // The same marker (or a failed read) does not count as progress.
@@ -224,5 +264,39 @@ mod tests {
         assert!(f.fenced(t0 + Duration::from_secs(6), w));
         f.observe(Some("b".to_owned()), t0 + Duration::from_secs(6));
         assert!(!f.fenced(t0 + Duration::from_secs(7), w));
+    }
+
+    /// audit2 P2: a lease read that never answers (stalled API connection)
+    /// must count as no progress within one [`TICK`], so the fence trips
+    /// after its window instead of the speaker answering on.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_lease_read_is_no_progress_and_fences() {
+        let bounded = tokio::time::timeout(
+            TICK * 4,
+            lease_marker(std::future::pending::<Option<String>>(), TICK),
+        )
+        .await;
+        assert_eq!(bounded, Ok(None), "the lease read must give up after TICK");
+        assert_eq!(
+            lease_marker(std::future::ready(Some("r".to_owned())), TICK).await,
+            Some("r".to_owned())
+        );
+
+        let w = TICK * 2;
+        let mut f = Fence::new();
+        let t0 = Instant::now();
+        f.observe(Some("a".to_owned()), t0);
+        f.observe(Some("b".to_owned()), t0);
+        assert!(!f.fenced(t0, w));
+        let mut now = t0;
+        for _ in 0..3 {
+            let m = lease_marker(std::future::pending::<Option<String>>(), TICK).await;
+            now += TICK;
+            f.observe(m, now);
+        }
+        assert!(
+            f.fenced(now, w),
+            "stalled reads past the window fence the speaker"
+        );
     }
 }
