@@ -476,6 +476,17 @@ impl<E: KubeletEnv> Kubelet<E> {
             .clone()
             .unwrap_or_else(|| Arc::new(crate::checkpoint::CheckpointDir::in_memory()));
         let health = Arc::new(NodeHealth::default());
+        let alloc =
+            crate::allocation::AllocationManager::new(&config.resources, Arc::clone(&checkpoints))?;
+        // The pods admitted before a restart: the suspects if the device
+        // checkpoint is unreadable.
+        let devices = config.device_plugins.as_ref().map(|h| {
+            crate::devices::DeviceManager::new(
+                Arc::clone(&h.0),
+                Arc::clone(&checkpoints),
+                alloc.uids(),
+            )
+        });
         let shared = Arc::new(Shared {
             senders: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
@@ -494,10 +505,8 @@ impl<E: KubeletEnv> Kubelet<E> {
                 config.backoff_reset,
             ),
             registry: PodRegistry::default(),
-            alloc: crate::allocation::AllocationManager::new(
-                &config.resources,
-                Arc::clone(&checkpoints),
-            )?,
+            alloc,
+            devices,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
             userns: crate::userns::UserNsManager::new(
                 config.resources.pods,
@@ -1266,6 +1275,11 @@ fn queue_checkpoint_only<E: KubeletEnv>(
     let mut checkpoint_only: HashSet<String> = HashSet::new();
     let mut stale_ckpts: Vec<String> = sh.userns.uids();
     stale_ckpts.extend(sh.alloc.uids());
+    stale_ckpts.extend(
+        sh.devices
+            .iter()
+            .flat_map(crate::devices::DeviceManager::uids),
+    );
     stale_ckpts.extend(lock(pending_releases).iter().cloned());
     for uid in stale_ckpts {
         if !known.contains(&uid) && !candidates.contains_key(&uid) {
@@ -1372,9 +1386,10 @@ async fn sweep_orphans<E: KubeletEnv>(
                 let alloc_ok = sh.alloc.remove_pod(uid).is_ok();
                 let userns_ok = sh.userns.release(uid).is_ok();
                 let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
+                let dev_ok = sh.release_devices(uid);
                 drop(claim);
                 released_any = true;
-                if alloc_ok && userns_ok && ev_ok {
+                if alloc_ok && userns_ok && ev_ok && dev_ok {
                     lock(pending_releases).remove(uid);
                     if !checkpoint_only.contains(uid) {
                         cleaned += 1;

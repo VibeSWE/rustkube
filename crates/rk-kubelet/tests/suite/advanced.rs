@@ -2412,6 +2412,7 @@ mod sidecar_and_ephemeral_r2 {
             working_dir: String::new(),
             env: Vec::new(),
             mounts: Vec::new(),
+            devices: Vec::new(),
             security: rk_kubelet::runtime::SecurityConfig::default(),
             resources: rk_kubelet::runtime::ResourceLimits::default(),
             log_path: "/tmp/debugger.log".to_owned(),

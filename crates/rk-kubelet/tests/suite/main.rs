@@ -17,6 +17,7 @@ mod burst_start;
 mod cni_dead_netns;
 
 mod containers;
+mod devices;
 mod kubelet_status;
 mod lifecycle;
 mod network;

@@ -169,6 +169,10 @@ pub struct KubeletConfig {
     /// namespace ranges). `None` = a private in-memory store: nothing
     /// survives a restart (tests, `--fake-runtime`).
     pub checkpoints: Option<std::sync::Arc<crate::checkpoint::CheckpointDir>>,
+    /// Device plugins (F-300): plugin-served extended resources are
+    /// allocated at admission and their device nodes, mounts and envs given
+    /// to the containers. `None` = no device plugin support.
+    pub device_plugins: Option<crate::devices::DevicePluginsHandle>,
     /// Node-pressure eviction thresholds and timing.
     pub eviction: crate::eviction::EvictionConfig,
     /// `--allowed-unsafe-sysctls`: patterns (exact names, or prefixes ending
@@ -226,6 +230,7 @@ impl KubeletConfig {
             kubernetes_service_host: None,
             kubernetes_service_port: None,
             checkpoints: None,
+            device_plugins: None,
             eviction: crate::eviction::EvictionConfig::default(),
             node_shutdown: crate::node_shutdown::NodeShutdownConfig::default(),
             allowed_unsafe_sysctls: Vec::new(),

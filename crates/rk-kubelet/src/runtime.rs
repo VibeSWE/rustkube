@@ -1837,6 +1837,9 @@ pub struct ContainerConfig {
     pub working_dir: String,
     /// Mounts.
     pub mounts: Vec<Mount>,
+    /// Device nodes from device plugins (F-300). Non-empty only when the
+    /// runtime reports [`PodRuntime::supports_device_mappings`].
+    pub devices: Vec<DeviceMapping>,
     /// Security.
     pub security: SecurityConfig,
     /// Limits.
@@ -2138,6 +2141,13 @@ pub trait PodRuntime: Send + Sync + 'static {
     /// [`crate::node::runtime_handlers`]). Default: the default handler only.
     fn runtime_handler_names(&self) -> Vec<String> {
         vec![String::new()]
+    }
+    /// `true` if this runtime creates [`ContainerConfig::devices`] (and
+    /// allows them in the container's device cgroup). Default: `false`, so
+    /// the kubelet refuses a container that was allocated plugin devices
+    /// rather than run it without them.
+    fn supports_device_mappings(&self) -> bool {
+        false
     }
     /// `true` if this runtime can enforce `profile` on containers.
     /// Default: only [`SeccompProfile::Unconfined`].

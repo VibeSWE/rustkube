@@ -276,6 +276,8 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) registry: PodRegistry,
     /// Admission against node allocatable + in-place resize allocations.
     pub(crate) alloc: crate::allocation::AllocationManager,
+    /// Device-plugin allocations (`None` without device plugins).
+    pub(crate) devices: Option<crate::devices::DeviceManager>,
     /// Node-pressure eviction.
     pub(crate) eviction: crate::eviction::EvictionManager,
     /// `hostUsers: false` ID ranges.
@@ -310,6 +312,16 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// the allocation checkpoint nor the runtime's on-host marker recorded a
     /// pod network ([`crate::runtime::SandboxNetworkMode::Unknown`]).
     pub(crate) unknown_network_mode_skips: AtomicU64,
+}
+
+impl<E: KubeletEnv> Shared<E> {
+    /// Forgets `uid`'s device allocations (`true` when there are none left
+    /// to forget or the checkpoint write succeeded).
+    pub(crate) fn release_devices(&self, uid: &str) -> bool {
+        self.devices
+            .as_ref()
+            .is_none_or(|d| d.remove_pod(uid).is_ok())
+    }
 }
 
 impl<E: KubeletEnv> Shared<E> {

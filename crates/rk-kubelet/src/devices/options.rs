@@ -13,15 +13,18 @@
 //!   present; a CDI-only response cannot be run.
 
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::PathBuf;
 
 use rk_api_core::core_v1 as v1;
 use rk_csi_node::proto::Message as _;
 use rk_device_plugin::api::ContainerAllocateResponse;
 
 use super::{CHECKPOINT_FILE, DeviceManager, devices_in};
-use crate::runtime::DeviceMapping;
+use crate::error::{ErrorKind, Result, err};
+use crate::runtime::{DeviceMapping, Mount, MountPropagation, VolumeHandle};
 
-/// Most device nodes one container may be given.
+/// Most device nodes one container may be given (upstream has no limit;
+/// the runtime passes one fd per node).
 pub const MAX_DEVICES_PER_CONTAINER: usize = 64;
 
 /// A bind mount a plugin asked for (not a device node of the container).
@@ -193,9 +196,85 @@ impl DeviceManager {
                 }),
             }
         }
+        for (k, v) in &resp.envs {
+            if k.is_empty() || k.contains('=') || k.contains('\0') || v.contains('\0') {
+                return Err(bad(
+                    k,
+                    "env names must be non-empty without '=' or NUL, values without NUL",
+                ));
+            }
+        }
         out.envs.extend(resp.envs);
         Ok(())
     }
+}
+
+/// Upstream env order: the device plugins' envs first, the container's
+/// after (the runtime keeps the last value). Returned deduplicated: the
+/// container's value wins, then the later plugin value.
+#[must_use]
+pub fn with_plugin_env(
+    plugin: Vec<(String, String)>,
+    env: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    if plugin.is_empty() {
+        return env;
+    }
+    let mut out: Vec<(String, String)> = Vec::with_capacity(plugin.len() + env.len());
+    for (k, v) in plugin {
+        if env.iter().any(|(n, _)| *n == k) {
+            continue;
+        }
+        match out.iter_mut().find(|(n, _)| *n == k) {
+            Some(slot) => slot.1 = v,
+            None => out.push((k, v)),
+        }
+    }
+    out.extend(env);
+    out
+}
+
+/// The plugin mounts as runtime binds, each host path pinned now (`O_PATH`,
+/// symlinks followed like upstream's bind). A pod volume at the same
+/// container path wins (upstream stacks it on top), so that mount is left
+/// out.
+///
+/// # Errors
+/// A host path that cannot be opened (`CreateContainerConfigError`).
+pub fn plugin_mounts(plugin: &[PluginMount], volumes: &[Mount]) -> Result<Vec<Mount>> {
+    use rk_mount::rustix::fs::{Mode, OFlags, open};
+    plugin
+        .iter()
+        .filter(|m| !volumes.iter().any(|v| v.container_path == m.container_path))
+        .map(|m| {
+            let fd = open(
+                m.host_path.as_str(),
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                err(
+                    ErrorKind::Config,
+                    format!(
+                        "device plugin mount {}: open {}: {e}",
+                        m.container_path, m.host_path
+                    ),
+                )
+            })?;
+            Ok(Mount {
+                host_path: PathBuf::from(&m.host_path),
+                root: Some(VolumeHandle::new(fd)),
+                sub_path: String::new(),
+                container_path: m.container_path.clone(),
+                read_only: m.read_only,
+                atomic_writer: false,
+                kubelet_managed: false,
+                create_missing_sub_path: false,
+                is_host_path: true,
+                propagation: MountPropagation::None,
+            })
+        })
+        .collect()
 }
 
 /// `rdev` of the char / block node at `path` (symlinks followed).

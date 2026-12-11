@@ -150,6 +150,14 @@ fn invalid_responses_are_refused() {
             .unwrap_err();
         assert!(e.contains(want), "{e} !~ {want}");
     }
+    let bad_env = ContainerAllocateResponse {
+        envs: std::collections::BTreeMap::from([("A=B".to_owned(), "1".to_owned())]),
+        ..ContainerAllocateResponse::default()
+    };
+    let e = m
+        .add_response(GPU, bad_env, &mut DeviceRunOptions::default())
+        .unwrap_err();
+    assert!(e.contains("env names"), "{e}");
     let cdi_only = ContainerAllocateResponse {
         cdi_devices: vec![CdiDevice {
             name: "example.com/gpu=0".to_owned(),
