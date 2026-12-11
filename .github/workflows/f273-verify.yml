@@ -24,7 +24,7 @@ env:
 
 jobs:
   verify:
-    name: verify f273 @ 4f121183
+    name: verify f273 @ 78a6bc37
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     steps:
@@ -34,7 +34,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: 4f12118317a3784276eb0341321081de7dd67b79
+          ref: 78a6bc37b630afe410ba38ecab7ad782ebc33ca1
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -46,7 +46,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
         run: |
-          test "$(git rev-parse HEAD)" = 4f12118317a3784276eb0341321081de7dd67b79
+          test "$(git rev-parse HEAD)" = 78a6bc37b630afe410ba38ecab7ad782ebc33ca1
           ./scripts/verify-crate.sh rustkube-server-single
       - name: Root netns test (F-270 + F-273)
         env:
@@ -60,7 +60,7 @@ jobs:
           grep -q "RK_F270_NETNS ok" netns.log
 
   negative-control:
-    name: negative control f273 @ cf7161bd (admin-rule tests must FAIL)
+    name: negative control f273 @ 8922e89d (admin-rule tests must FAIL)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -70,7 +70,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: cf7161bdaf8633196e75bdde8fed16b0b945ab0b
+          ref: 8922e89db49bb21acb667f6ac8fd461fffc3f30c
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
