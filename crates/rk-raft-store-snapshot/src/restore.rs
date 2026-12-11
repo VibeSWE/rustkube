@@ -2824,4 +2824,45 @@ mod tests {
         );
         assert_eq!(names(&dir.join(backup)), ["keep"], "rk-wal removed");
     }
+
+    /// Mutation-testing survivors (cargo-mutants): a later checkpoint continues
+    /// the restored cluster at an EQUAL term, head and floor, and only when its
+    /// `applied_index` is the file's index (mutants: `term <` → `<=`, the
+    /// first `||` → `&&`); the restore checkpoint itself needs its digest.
+    #[test]
+    fn continuity_boundaries_of_a_later_checkpoint() {
+        let m = ClusterManifest {
+            cluster_id: "c".into(),
+            node_id: "a".into(),
+            voters: parse_initial_cluster("a=http://a:1").unwrap(),
+            restored_from_sha256: "00".into(),
+            restored_head_rev: Revision(INITIAL_REVISION + 10),
+            restored_compacted_rev: Revision(INITIAL_REVISION + 2),
+            restore_term: 3,
+            restore_index: 4,
+            bootstrap_checkpoint_sha256: [1; 32],
+        };
+        let meta = |applied_index, term, head, floor| CheckpointMeta {
+            term,
+            applied_index,
+            current_rev: Revision(INITIAL_REVISION + head),
+            compacted_rev: Revision(INITIAL_REVISION + floor),
+        };
+        assert_eq!(continues_manifest(5, &meta(5, 3, 10, 2), None, &m), Ok(()));
+        assert_eq!(continues_manifest(9, &meta(9, 4, 11, 3), None, &m), Ok(()));
+        for (what, got) in [
+            ("older term", meta(5, 2, 10, 2)),
+            ("older head", meta(5, 3, 9, 2)),
+            ("older floor", meta(5, 3, 10, 1)),
+            ("applied index is not the file index", meta(6, 3, 10, 2)),
+        ] {
+            assert!(continues_manifest(5, &got, None, &m).is_err(), "{what}");
+        }
+        assert!(continues_manifest(3, &meta(3, 3, 10, 2), None, &m).is_err());
+        let boot = manifest_meta(&m);
+        assert_eq!(continues_manifest(4, &boot, Some(&[1; 32]), &m), Ok(()));
+        assert!(continues_manifest(4, &boot, Some(&[2; 32]), &m).is_err());
+        assert!(continues_manifest(4, &boot, None, &m).is_err());
+        assert!(continues_manifest(4, &meta(4, 3, 11, 2), Some(&[1; 32]), &m).is_err());
+    }
 }

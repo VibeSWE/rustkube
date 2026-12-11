@@ -476,4 +476,49 @@ mod tests {
         m.node_id = "z".into();
         assert!(m.encode().is_err());
     }
+
+    // Mutation-testing survivors (cargo-mutants, .github/workflows/mutants.yml).
+
+    /// Older and newer formats are refused for different reasons (mutants: the
+    /// `f < MANIFEST_FORMAT` guard → true, `<` → `>`).
+    #[test]
+    fn older_and_newer_formats_name_their_reason() {
+        let text = sample().encode().unwrap();
+        let body = text.split("crc32c=").next().unwrap();
+        let reseal = |body: &str| format!("{body}crc32c={:08x}\n", crc32c(body.as_bytes()));
+        let older =
+            ClusterManifest::parse(&reseal(&body.replace("format=2", "format=1"))).unwrap_err();
+        assert_eq!(older.kind(), ErrorKind::Unsupported);
+        assert!(older.detail().contains("predates"), "{}", older.detail());
+        let newer =
+            ClusterManifest::parse(&reseal(&body.replace("format=2", "format=3"))).unwrap_err();
+        assert_eq!(newer.kind(), ErrorKind::Unsupported);
+        assert!(
+            newer.detail().contains("newer than this build"),
+            "{}",
+            newer.detail()
+        );
+    }
+
+    /// `MAX_VOTERS` voters are accepted, one more is not; cluster IDs need every
+    /// byte in `[A-Za-z0-9._-]` and 1..=64 of them (mutants: `>` → `>=`, `&&` → `||`).
+    #[test]
+    fn voter_count_and_cluster_id_bounds() {
+        let urls = |n: usize| {
+            (0..n)
+                .map(|i| format!("n{i}=http://n{i}:2380"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        assert_eq!(
+            parse_initial_cluster(&urls(MAX_VOTERS)).unwrap().len(),
+            MAX_VOTERS
+        );
+        assert!(parse_initial_cluster(&urls(MAX_VOTERS + 1)).is_err());
+        assert!(is_valid_cluster_id("abc-1.2_3"));
+        assert!(is_valid_cluster_id(&"x".repeat(64)));
+        for bad in ["", "a b", "a/b", "ü", &"x".repeat(65)] {
+            assert!(!is_valid_cluster_id(bad), "{bad:?}");
+        }
+    }
 }
