@@ -24,7 +24,7 @@ env:
 
 jobs:
   verify:
-    name: verify f282 @ 47c1f494
+    name: verify f282 @ b21c0937
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     steps:
@@ -34,7 +34,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: 47c1f4944d308a43c8b78afdc554e30d7ac51be5
+          ref: b21c0937a0dccea5480c0ecc4414a7106c104553
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -46,7 +46,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
         run: |
-          test "$(git rev-parse HEAD)" = 47c1f4944d308a43c8b78afdc554e30d7ac51be5
+          test "$(git rev-parse HEAD)" = b21c0937a0dccea5480c0ecc4414a7106c104553
           ./scripts/verify-crate.sh rustkube-server-single
       - name: Matrix size and new tests ran
         env:
@@ -76,12 +76,12 @@ jobs:
       matrix:
         include:
           - id: "a-f282-fixed-delete-spec"
-            sha: cde21b5aa3337c97d5fcfdb15e8bea74e572e8d4
+            sha: d16c2aa68cb9dc55240fb52f213854211ae89087
             filter: "test(f282_a_commented_jump_is_deleted_by_its_exact_spec) | test(f282_f283_every_forward_shape_ends_placed_with_pod_traffic_accepted)"
             want: "2"
             netns_reason: "F-282: the recheck must move the commented jump behind the admin's drop"
           - id: "b-f283-unreachable-accepts-cover"
-            sha: 9b2e44c308a07503eaa5ba8fee4417fcab69fd8e
+            sha: ff2ca87a3826feaad4d1bcbed0546860ab669eab
             filter: "test(f283_accepts_below_the_first_deny_are_not_coverage) | test(f282_f283_every_forward_shape_ends_placed_with_pod_traffic_accepted)"
             want: "2"
             netns_reason: "F-283: accepts below the deny are no coverage, the jump must be installed"
