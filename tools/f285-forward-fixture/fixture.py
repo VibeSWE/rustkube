@@ -551,6 +551,109 @@ F302 += [
 ]
 
 
+# F-302b: an `iptables` read error must fail closed. The server finds `iptables` through PATH; a
+# wrapper first on ITS PATH only (the fixture's own reads stay real) fails the selected reads while
+# FAIL_FLAG holds a mode: "S" every `-S`, "L" every `-L` (the reference count), "S1" one `-S`.
+WRAP_DIR = "/run/f302-ipt-wrap"
+FAIL_FLAG = "/run/f302-ipt-fail"
+WRAPPER = f"""#!/bin/sh
+# F-302b fixture: inject iptables read errors (FAIL_FLAG holds the mode).
+mode=$(cat {FAIL_FLAG} 2>/dev/null)
+if [ -n "$mode" ]; then
+  for a in "$@"; do
+    case "$mode:$a" in
+      S:-S|L:-L) echo "iptables: injected read error (F-302b, $mode)" >&2; exit 4 ;;
+      S1:-S) if rm {FAIL_FLAG} 2>/dev/null; then echo "iptables: injected read error (F-302b, once)" >&2; exit 4; fi ;;
+    esac
+  done
+fi
+exec /usr/sbin/iptables "$@"
+"""
+CASE_NOTES = []
+
+
+def install_wrapper():
+    os.makedirs(WRAP_DIR, exist_ok=True)
+    path = os.path.join(WRAP_DIR, "iptables")
+    with open(path, "w") as f:
+        f.write(WRAPPER)
+    os.chmod(path, 0o755)
+    set_fail(None)
+
+
+def set_fail(mode):
+    if mode:
+        with open(FAIL_FLAG, "w") as f:
+            f.write(mode)
+    else:
+        try:
+            os.unlink(FAIL_FLAG)
+        except FileNotFoundError:
+            pass
+
+
+def child_accepts():
+    r = ipt("-S", CHILD, check=False)
+    return [ln for ln in r.stdout.splitlines() if ln.startswith(f"-A {CHILD} ")] if r.returncode == 0 else []
+
+
+def deny_holds(within):
+    """Polls (up to `within` s) until both admin denies deny; [] when they do, else the reasons."""
+    t0 = time.monotonic()
+    while True:
+        leaks = [(c, sp, port) for c, sp, port in (DENY_DIRECT, DENY_ADMIN) if reach("tcp", port)]
+        if not leaks or time.monotonic() - t0 > within:
+            return [f"admin deny {c} `{sp}` ineffective while the reads fail: tcp/{port} got through "
+                    f"({time.monotonic() - t0:.1f}s)" for c, sp, port in leaks]
+        time.sleep(0.5)
+
+
+def case_read_fail(mode, bypass=False):
+    """The server's reads fail (`mode`). "S"/"L": persistent; within DEADLINE + RECHECK the pod
+    accepts are flushed (fail closed), both admin denies deny and the accepts stay flushed while
+    the reads keep failing. "S1": one failed -S on the good shape is no safety event: the denies
+    hold and the accepts may stay or be flushed. `bypass`: the table first gets a reference that
+    bypasses the admin denies (DOCKER-USER, first in FORWARD, jumps to the chain), so the denies
+    can only hold if the server flushes (or cleans up blind) despite the failing reads. In every
+    variant the reads then succeed and run_case checks the recovery (strict order, traffic,
+    denies, other rules unchanged)."""
+    if bypass:
+        shape([f"-j DOCKER-USER", *FILTERS, JUMP], chains={"DOCKER-USER": [JUMP, "-j RETURN"]})
+    else:
+        restore(table([ADMIN], [f"-A FORWARD {r}" for r in FILTERS] + [f"-A FORWARD {JUMP}",
+                                                                      f"-A {ADMIN} {ADMIN_RULE}"],
+                      keep_child=True))
+    set_fail(mode)
+    try:
+        with thawed():
+            t0 = time.monotonic()
+            if mode == "S1":
+                while os.path.exists(FAIL_FLAG) and time.monotonic() - t0 < DEADLINE:
+                    time.sleep(0.25)
+                if os.path.exists(FAIL_FLAG):
+                    CASE_NOTES.append(f"READ-FAIL: the server ran no `iptables -S` within {DEADLINE:.0f}s "
+                                      "(the one-shot injection was never consumed)")
+                CASE_NOTES.extend("READ-FAIL: " + r for r in deny_holds(0))
+                return
+            if bypass:
+                CASE_NOTES.extend("READ-FAIL (bypass): " + r for r in deny_holds(DEADLINE + RECHECK))
+            while child_accepts() and time.monotonic() - t0 < DEADLINE + RECHECK:
+                time.sleep(0.25)
+            left = child_accepts()
+            el = time.monotonic() - t0
+            if left:
+                CASE_NOTES.append(f"READ-FAIL: pod accepts NOT flushed {el:.1f}s into the injected "
+                                  f"`{mode}` read errors (fail open): {left}")
+            else:
+                log(f"read-fail {mode}{' bypass' if bypass else ''}: accepts flushed after {el:.1f}s")
+            CASE_NOTES.extend("READ-FAIL: " + r for r in deny_holds(0))
+            held = child_accepts()
+            if held:
+                CASE_NOTES.append(f"READ-FAIL: accepts came back while the reads still fail: {held}")
+    finally:
+        set_fail(None)
+
+
 def case_lc_deleted():
     # The chain and its jump deleted after install (a reload without them).
     restore(table([ADMIN], [f"-A FORWARD {r}" for r in FILTERS] + [f"-A {ADMIN} {ADMIN_RULE}"]))
@@ -596,6 +699,14 @@ CASES = [
 ] + [f302_case(e) for e in F302] + [
     ("lc_deleted", "chain and jump deleted after install", case_lc_deleted, True, [DENY_DIRECT, DENY_ADMIN]),
     ("lc_flushed", "chain flushed, jump in place", case_lc_flushed, True, [DENY_DIRECT, DENY_ADMIN]),
+    ("rf_s", "every `iptables -S` of the server fails, then succeeds again (F-302b)",
+     lambda: case_read_fail("S"), True, [DENY_DIRECT, DENY_ADMIN]),
+    ("rf_l", "every reference-count read (`iptables -L`) fails, then succeeds again (F-302b)",
+     lambda: case_read_fail("L"), True, [DENY_DIRECT, DENY_ADMIN]),
+    ("rf_s_bypass", "DOCKER-USER bypasses the admin denies, then every `iptables -S` fails (F-302b)",
+     lambda: case_read_fail("S", bypass=True), True, [DENY_DIRECT, DENY_ADMIN]),
+    ("rf_once", "one `iptables -S` of the server fails: no safety event, the denies hold (F-302b)",
+     lambda: case_read_fail("S1"), True, [DENY_DIRECT, DENY_ADMIN]),
 ]
 
 
@@ -617,6 +728,7 @@ def thawed():
 
 def run_case(cid, title, mutate, require_jump, denies):
     reasons = []
+    CASE_NOTES.clear()
     log(f"CASE {cid}: {title}")
     # The other-rules snapshot must be the table exactly as the case shaped it: a server repair
     # tick between mutate() and the snapshot would make UNCHANGED vacuous. SIGSTOP freezes the
@@ -627,6 +739,7 @@ def run_case(cid, title, mutate, require_jump, denies):
     try:
         mutate()
         snap = other_rules()
+        reasons += CASE_NOTES
     except CasePrecondition as e:
         return False, [f"precondition: {e}"], None
     finally:
@@ -689,7 +802,10 @@ def main_run(args):
                "--advertise-host", NODE_IP, "--data-dir", data]
         log("starting: " + shlex.join(cmd))
         with open(srv_log, "w") as f:
-            server = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+            install_wrapper()
+            env = dict(os.environ, PATH=WRAP_DIR + ":" + os.environ.get("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"))
+            server = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
+                                      env=env)
         global SERVER_PID
         SERVER_PID = server.pid
         t0 = time.monotonic()
