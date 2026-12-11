@@ -17,6 +17,8 @@ Phase 1 runs a kubelet that the suite does not manage. Excluded, with the reason
   needs kubelet-restart          stops / restarts / kills the kubelet unit                  (phase 2)
   needs cri                      dials the CRI runtime socket (RustKube's native runtime has none)
   needs podresources             dials the kubelet podresources socket (not implemented)
+  not registered on this host    the other host variant of a spec (AppArmor on / off): with
+                                 --verify-e2e the host's own dry-run decides which specs exist
 Tiers: default (no [Slow]), slow (the [Slow] specs passing the filters above), all.
 
 Ginkgo matches --focus against "<suite description> <spec text>", so a spec is selected exactly by
@@ -67,8 +69,18 @@ def read_list(path):
     return rows
 
 
-def exclusion_reason(name, needs=()):
-    """Why a spec is outside phase 1, or None if it is selectable."""
+NOT_REGISTERED = "not registered on this host"
+
+
+def norm(name):
+    return re.sub(" +", " ", name)
+
+
+def exclusion_reason(name, needs=(), registered=None):
+    """Why a spec is outside phase 1, or None if it is selectable. `registered` (normalised names
+    the host's dry-run registers, see host_registered) drops the other host variant of a spec."""
+    if registered is not None and norm(name) not in registered:
+        return NOT_REGISTERED
     tg = ext.tags(name)
     for t in EXCLUDE_TAGS:
         if t in tg:
@@ -82,9 +94,9 @@ def exclusion_reason(name, needs=()):
     return None
 
 
-def classify(name, needs=()):
+def classify(name, needs=(), registered=None):
     """'default', 'slow' or None (excluded)."""
-    if exclusion_reason(name, needs) is not None:
+    if exclusion_reason(name, needs, registered) is not None:
         return None
     return "slow" if "Slow" in ext.tags(name) else "default"
 
@@ -96,13 +108,13 @@ def focus_regex(names):
     return r"(?:^|\s)(?:" + "|".join(re.sub(" +", " +", ext.go_escape(n)) for n in names) + r")$"
 
 
-def build_plan(rows, tier, shards, limit=0):
+def build_plan(rows, tier, shards, limit=0, registered=None):
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}")
     if shards < 1 or shards > 10:
         raise ValueError("shards must be 1..10")
-    picked = ext.thin(sorted(n for n, needs in rows
-                             if classify(n, needs) is not None and (tier == "all" or classify(n, needs) == tier)),
+    tiers = {n: classify(n, needs, registered) for n, needs in rows}
+    picked = ext.thin(sorted(n for n, t in tiers.items() if t is not None and (tier == "all" or t == tier)),
                       limit)
     # Round-robin over the sorted names: one Describe's specs spread over every shard.
     parts = [sorted(picked[i::shards]) for i in range(shards)]
@@ -116,10 +128,10 @@ def build_plan(rows, tier, shards, limit=0):
     return plan
 
 
-def excluded_summary(rows):
+def excluded_summary(rows, registered=None):
     counts = {}
     for n, needs in rows:
-        r = exclusion_reason(n, needs)
+        r = exclusion_reason(n, needs, registered)
         if r is not None:
             counts[r] = counts.get(r, 0) + 1
     return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
@@ -146,6 +158,20 @@ def dry_run_names(e2e_node, focus):
     return names
 
 
+def host_registered(rows, e2e_node):
+    """Normalised names of the [NodeConformance] specs e2e_node.test registers on this host; every one
+    must be in the list (a spec registered here but never classified is an error)."""
+    names = dry_run_names(e2e_node, r"\[NodeConformance\]")
+    if not names:
+        raise SystemExit("the [NodeConformance] dry-run of e2e_node.test selected nothing")
+    registered = {norm(n) for n in names}
+    unlisted = sorted(registered - {norm(n) for n, _ in rows})
+    if unlisted:
+        raise SystemExit("registered on this host but not in the list (re-run classify.py):\n  "
+                         + "\n  ".join(unlisted))
+    return registered
+
+
 def verify(plan, e2e_node):
     """Dry-run each shard's focus through the real e2e_node.test; exact count or fail, naming the
     planned specs this binary on this host does not select (and any it selects unplanned)."""
@@ -160,12 +186,12 @@ def verify(plan, e2e_node):
             bad.append(s["id"])
             names = dry_run_names(e2e_node, s["focus"])
             if names is not None:
-                norm = {re.sub(" +", " ", n) for n in names}
+                got_names = {norm(n) for n in names}
                 for n in s["names"]:
-                    if re.sub(" +", " ", n) not in norm:
+                    if norm(n) not in got_names:
                         print(f"  planned, not selected: {n}")
-                planned = {re.sub(" +", " ", n) for n in s["names"]}
-                for n in sorted(norm - planned):
+                planned = {norm(n) for n in s["names"]}
+                for n in sorted(got_names - planned):
                     print(f"  selected, not planned: {n}")
     if bad:
         raise SystemExit(f"focus verification failed for {', '.join(bad)}")
@@ -178,15 +204,17 @@ def main(argv=None):
     ap.add_argument("--shards", type=int, default=3)
     ap.add_argument("--limit", type=int, default=0, help="smoke run: at most N specs in total (0 = all)")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--verify-e2e", help="path to e2e_node.test: dry-run every shard and require exact counts")
+    ap.add_argument("--verify-e2e", help="path to e2e_node.test: keep the specs it registers on this host, "
+                    "dry-run every shard and require exact counts")
     ap.add_argument("--matrix-out", help="write the GitHub Actions matrix JSON (shard ids) here")
     a = ap.parse_args(argv)
     rows = read_list(a.list)
+    registered = host_registered(rows, a.verify_e2e) if a.verify_e2e else None
     try:
-        plan = build_plan(rows, a.tier, a.shards, a.limit)
+        plan = build_plan(rows, a.tier, a.shards, a.limit, registered)
     except ValueError as e:
         raise SystemExit(str(e))
-    plan["excluded"] = excluded_summary(rows)
+    plan["excluded"] = excluded_summary(rows, registered)
     ext.write(plan, a.out)
     print(f"tier={a.tier} selected={plan['selected']} of {len(rows)} specs in {len(plan['shards'])} shards: "
           + ", ".join(f"{s['id']}={s['count']}" for s in plan["shards"]))
