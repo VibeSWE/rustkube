@@ -22,7 +22,7 @@ env:
 
 jobs:
   s1:
-    name: S1 grpc streaming @ a58cf98e
+    name: S1 grpc streaming @ d76d2294
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -32,7 +32,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: a58cf98e2cab637afb6dc681f2208fc2568fb4bb
+          ref: d76d2294d83a65d047bf7e8bed20115b39a81c53
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -44,17 +44,17 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
         run: |
-          test "$(git rev-parse HEAD)" = a58cf98e2cab637afb6dc681f2208fc2568fb4bb
+          test "$(git rev-parse HEAD)" = d76d2294d83a65d047bf7e8bed20115b39a81c53
           ./scripts/verify-crate.sh rk-csi-node
       - name: Dependents still build (clippy, all targets)
         env:
           CARGO_BUILD_JOBS: "4"
         run: cargo clippy --locked -p rk-csi-local -p rk-volume-manager --all-targets --no-deps -- -D warnings
-      - name: New streaming tests ran, 20x
+      - name: New streaming tests ran, 50x
         env:
           CARGO_BUILD_JOBS: "4"
         run: |
-          for i in $(seq 1 20); do
+          for i in $(seq 1 50); do
             cargo nextest run --locked -p rk-csi-node --lib --no-fail-fast \
               -E 'test(server_streaming) | test(dropping_the_stream) | test(a_dead_server) | test(frame_decoder) | test(frame_roundtrip)' > s.log 2>&1 \
               || { cat s.log; exit 1; }
