@@ -1640,6 +1640,10 @@ impl Journal {
 }
 
 #[cfg(test)]
+#[path = "journal_f293_tests.rs"]
+mod f293_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::strategies;
