@@ -503,6 +503,26 @@ fn cond(ty: &str, on: bool, reason: &str, message: &str) -> v1::NodeCondition {
     }
 }
 
+/// F-303: [`crate::runtime::APPARMOR_CONDITION`] for
+/// [`HealthSnapshot::localhost_apparmor`] (none while not reported).
+fn apparmor_condition(applies: Option<bool>) -> Option<v1::NodeCondition> {
+    Some(if applies? {
+        cond(
+            crate::runtime::APPARMOR_CONDITION,
+            false,
+            crate::runtime::APPARMOR_CONDITION_APPLIES,
+            "the container runtime applies Localhost AppArmor profiles",
+        )
+    } else {
+        cond(
+            crate::runtime::APPARMOR_CONDITION,
+            true,
+            crate::runtime::APPARMOR_CONDITION_MISSING,
+            crate::runtime::APPARMOR_RESTART_HINT,
+        )
+    })
+}
+
 /// Computes node conditions, preserving `lastTransitionTime` when a
 /// condition's status is unchanged and stamping `lastHeartbeatTime = now`.
 #[must_use]
@@ -622,21 +642,7 @@ pub fn node_conditions(
             NETPOL_GATE_UNCOVERED_MESSAGE,
         ));
     }
-    match h.localhost_apparmor {
-        Some(false) => out.push(cond(
-            crate::runtime::APPARMOR_CONDITION,
-            true,
-            crate::runtime::APPARMOR_CONDITION_MISSING,
-            crate::runtime::APPARMOR_RESTART_HINT,
-        )),
-        Some(true) => out.push(cond(
-            crate::runtime::APPARMOR_CONDITION,
-            false,
-            crate::runtime::APPARMOR_CONDITION_APPLIES,
-            "the container runtime applies Localhost AppArmor profiles",
-        )),
-        None => {}
-    }
+    out.extend(apparmor_condition(h.localhost_apparmor));
     for c in &mut out {
         c.last_heartbeat_time = t;
         c.last_transition_time = old

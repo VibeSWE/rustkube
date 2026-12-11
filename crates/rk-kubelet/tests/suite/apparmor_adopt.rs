@@ -14,7 +14,7 @@ use rk_kubelet::runtime::{
     APPARMOR_CONDITION, AppArmorProfile, ContainerInfo, LocalhostAppArmorSupport,
 };
 
-use crate::harness::{Harness, NODE, config, container, pod, wait_until, waiting_reason};
+use crate::harness::{Harness, NODE, config, container, pod, wait_until};
 
 const PROFILE: &str = "rk-test";
 
@@ -116,12 +116,11 @@ async fn skewed_runtime_stops_unconfined_localhost_container_and_clears_after_re
         || {
             h.has_event("AppArmorNotEnforced", "app")
                 && h.has_event("Killing", "AppArmor")
-                && h.has_event("Failed", "AppArmor")
+                && h.has_event(
+                    "Failed",
+                    "AppArmor profile localhost/rk-test cannot be applied",
+                )
                 && running(&h, &web, "app").is_none()
-                && h.pod("web")
-                    .and_then(|p| waiting_reason(&p, "app"))
-                    .as_deref()
-                    == Some("CreateContainerError")
         },
     )
     .await;

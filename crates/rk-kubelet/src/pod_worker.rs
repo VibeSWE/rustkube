@@ -1511,10 +1511,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
         Box::pin(self.maybe_refresh_volumes()).await;
         let mut groups = self.containers().await?;
-        if !self.st.adopted {
-            self.adopt(&groups);
-        }
-        Box::pin(self.verify_adopted_confinement(&groups)).await;
+        Box::pin(self.adopt_and_verify(&groups)).await;
         self.confirm_lost_starts(&groups);
         let resize = Box::pin(self.sync_resize(&groups)).await;
         if let Some(reason) = resize.initial_pod_cgroup_error {
@@ -3191,6 +3188,15 @@ impl<E: KubeletEnv> Worker<E> {
         );
     }
 
+    /// Adopts the runtime's containers once ([`Self::adopt`]), then checks
+    /// the confinement of those still pending ([`Self::verify_adopted_confinement`]).
+    async fn adopt_and_verify(&mut self, groups: &HashMap<String, Incarnations>) {
+        if !self.st.adopted {
+            self.adopt(groups);
+        }
+        Box::pin(self.verify_adopted_confinement(groups)).await;
+    }
+
     /// F-303: checks each adopted running container that requests a
     /// `Localhost` `AppArmor` profile against the runtime's report of its
     /// init process's label. A verified one resumes probing; a mismatched
@@ -4657,6 +4663,32 @@ impl<E: KubeletEnv> Worker<E> {
         })
     }
 
+    /// F-303: a `Localhost` `AppArmor` container is not created on a runtime
+    /// that definitively cannot apply the profile (an adopted older runtime
+    /// would reject or drop the create); the error says why.
+    async fn localhost_apparmor_refusal(
+        &self,
+        c: &v1::Container,
+        cfg: &ContainerConfig,
+    ) -> Option<Error> {
+        let crate::runtime::AppArmorProfile::Localhost(name) = &cfg.security.apparmor_profile
+        else {
+            return None;
+        };
+        (self.sh.deps.runtime.localhost_apparmor_support().await
+            == crate::runtime::LocalhostAppArmorSupport::Missing)
+            .then(|| {
+                err(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "container {:?}: AppArmor profile localhost/{name} cannot be applied: {}",
+                        c.name,
+                        crate::runtime::APPARMOR_RESTART_HINT
+                    ),
+                )
+            })
+    }
+
     /// F-286: refuses an `AppArmor` profile the runtime cannot enforce and,
     /// on an `AppArmor` host whose runtime runs `RuntimeDefault` unconfined
     /// (the built-in runtime until F-289), logs that once per pod.
@@ -4745,27 +4777,9 @@ impl<E: KubeletEnv> Worker<E> {
             }
         };
         let rt = Arc::clone(&self.sh.deps.runtime);
-        let missing = match &cfg.security.apparmor_profile {
-            crate::runtime::AppArmorProfile::Localhost(name) => {
-                (rt.localhost_apparmor_support().await
-                    == crate::runtime::LocalhostAppArmorSupport::Missing)
-                    .then_some(name)
-            }
-            _ => None,
-        };
-        let created = if let Some(name) = missing {
-            // F-303: an adopted older runtime would reject (or drop) the
-            // create; say why instead.
-            Err(err(
-                ErrorKind::Unsupported,
-                format!(
-                    "container {:?}: AppArmor profile localhost/{name} cannot be applied: {}",
-                    c.name,
-                    crate::runtime::APPARMOR_RESTART_HINT
-                ),
-            ))
-        } else {
-            rt.create_container(&cfg).await
+        let created = match self.localhost_apparmor_refusal(c, &cfg).await {
+            Some(refused) => Err(refused),
+            None => rt.create_container(&cfg).await,
         };
         if let Err(e) = created {
             // A runtime pulling with the pod's credential may echo it in
