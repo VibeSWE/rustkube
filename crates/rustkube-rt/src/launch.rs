@@ -8769,6 +8769,49 @@ mod tests {
         assert_eq!(std::fs::read(scratch_dir.join("probe")).unwrap(), b"x");
     }
 
+    /// Kills and reaps the process holding a test user namespace.
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A real user namespace mapping `0 -> host_start` (65536 ids) for
+    /// idmapped mounts: `unshare -U` (no maps of its own), mapped by us
+    /// (root) once it has unshared. Keep the [`Reap`] alive while the fd is
+    /// used.
+    fn mapped_userns(host_start: u32) -> (Reap, std::fs::File) {
+        use std::os::unix::fs::MetadataExt;
+        let holder = Reap(
+            std::process::Command::new("unshare")
+                .args(["-U", "--", "sleep", "120"])
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn unshare -U"),
+        );
+        let ns_ident = |p: &Path| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        let ours = ns_ident(Path::new("/proc/self/ns/user"));
+        let proc_dir = PathBuf::from(format!("/proc/{}", holder.0.id()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ns_ident(&proc_dir.join("ns/user")) == ours {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unshare -U never left our user namespace"
+            );
+            std::thread::yield_now();
+        }
+        let map = format!("0 {host_start} 65536\n");
+        std::fs::write(proc_dir.join("uid_map"), &map).unwrap();
+        std::fs::write(proc_dir.join("gid_map"), &map).unwrap();
+        let userns = std::fs::File::open(proc_dir.join("ns/user")).unwrap();
+        (holder, userns)
+    }
+
     /// F-267 (audit2 on F-265): the read-only-last pass also covers
     /// **idmapped** volume binds (`hostUsers: false`), which are no longer
     /// cloned read-only: a read-only ConfigMap with a nested read-only
@@ -8792,13 +8835,6 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        struct Reap(std::process::Child);
-        impl Drop for Reap {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
         if !rustix::process::geteuid().is_root() {
             assert_ne!(
                 std::env::var("RK_REQUIRE_PRIVILEGED").as_deref(),
@@ -8813,34 +8849,7 @@ mod tests {
             host_start: HOST_START,
             length: 65_536,
         };
-        // A real target user namespace: `unshare -U` (no maps of its own),
-        // mapped `0 -> HOST_START` by us (root) once it has unshared.
-        let holder = Reap(
-            std::process::Command::new("unshare")
-                .args(["-U", "--", "sleep", "120"])
-                .stdin(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn unshare -U"),
-        );
-        let ns_ident = |p: &str| {
-            let m = std::fs::metadata(p).unwrap();
-            (m.dev(), m.ino())
-        };
-        let ours = ns_ident("/proc/self/ns/user");
-        let proc_dir = PathBuf::from(format!("/proc/{}", holder.0.id()));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while ns_ident(proc_dir.join("ns/user").to_str().unwrap()) == ours {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "unshare -U never left our user namespace"
-            );
-            std::thread::yield_now();
-        }
-        let map = format!("0 {HOST_START} 65536\n");
-        std::fs::write(proc_dir.join("uid_map"), &map).unwrap();
-        std::fs::write(proc_dir.join("gid_map"), &map).unwrap();
-        let userns = std::fs::File::open(proc_dir.join("ns/user")).unwrap();
-
+        let (_holder, userns) = mapped_userns(HOST_START);
         let mut base = Detach(scratch("idmap-ro-last"), false);
         rustix::mount::mount_bind(&base.0, &base.0).unwrap();
         base.1 = true;
