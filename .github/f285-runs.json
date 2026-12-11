@@ -1,0 +1,16 @@
+[
+ {
+  "id": "rc12",
+  "sha": "fbc321272c83b03f659a1192cad9d7caf22e5352",
+  "sha256": "33a3e91c112b83bd07e37768814e42e59358a7fe8130f03af374c79de5c4f62d",
+  "expect_fail": "",
+  "from_run": ""
+ },
+ {
+  "id": "rc11",
+  "sha": "df0d8190256496f118d1f74a16c243f8c81e7b68",
+  "sha256": "e92364c1691ce15cf3282a5b785cdea341e8672f18a1819abd427beb3115a55e",
+  "expect_fail": "c,c_dup,d_below",
+  "from_run": "48737971090"
+ }
+]
