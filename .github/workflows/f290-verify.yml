@@ -39,8 +39,9 @@ jobs:
         run: cargo clippy --locked -p rustkube-rt --all-targets -- -D warnings
       - name: ephemeral_target_confinement_and_seccomp x40 as root
         run: |
-          cargo test --locked -p rustkube-rt --test e2e --no-run
-          bin=$(ls -t "$CARGO_TARGET_DIR"/debug/deps/e2e-* | grep -v '\.d$' | head -1)
+          bin=$(cargo test --locked -p rustkube-rt --test e2e --no-run --message-format json \
+            | jq -r 'select(.executable != null and .target.name == "e2e") | .executable' | tail -1)
+          echo "bin=$bin"; test -x "$bin"
           pass=0; fail=0
           for i in $(seq 1 40); do
             if sudo env RK_REQUIRE_PRIVILEGED=1 RK_RT_REQUIRE_E2E=1 unshare -m --propagation private \
