@@ -1,0 +1,54 @@
+# F-303 verify (branch-only, never lands), toolchain 1.100.1.
+name: F-303 verify
+on:
+  push:
+    branches: ["t3/f303-gha-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TARGET_DIR: /mnt/rk-target
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [clippy, kubelet, rt, rt-base]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.leg == 'rt-base' && 'f2b78c65b' || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.leg == 'msrv' && '1.85.0' || '1.100.1' }}
+          components: clippy, rustfmt
+      - run: sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
+      - if: matrix.leg == 'clippy'
+        run: cargo fmt --all --check
+      - if: matrix.leg == 'clippy'
+        run: >
+          cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt
+          -p rustkube-server-node-stream --all-targets -- -D warnings
+      - if: matrix.leg == 'msrv'
+        run: >
+          cargo check --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt
+          -p rustkube-server-node-stream
+      - if: matrix.leg == 'kubelet'
+        run: |
+          cargo test --locked -p rk-kubelet --lib apparmor
+          cargo test --locked -p rk-kubelet --lib node
+          cargo test --locked -p rk-kubelet --test suite -- apparmor restart
+          cargo test --locked -p rustkube-server-node-stream --lib
+          cargo test --locked -p rustkube-kubelet-rt --lib
+      - if: matrix.leg == 'rt-base'
+        run: cargo test --locked -p rustkube-rt --test lifecycle
+      - if: matrix.leg == 'rt'
+        run: |
+          cargo test --locked -p rustkube-rt --lib api
+          cargo test --locked -p rustkube-rt --test lifecycle
