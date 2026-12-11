@@ -13,6 +13,7 @@
 mod admission_n4_w5;
 mod compaction;
 mod conformance_controllers;
+mod gc_propagation_dst;
 mod ha_server;
 mod ha_voter;
 mod large_objects;
