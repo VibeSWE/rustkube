@@ -193,11 +193,13 @@ pub mod applied {
     pub const PID_SHARED: u32 = 1 << 16;
     /// Stayed in the host PID namespace (`hostPID`): no `CLONE_NEWPID`.
     pub const HOST_PID: u32 = 1 << 17;
+    /// The payload `execve`d into its `AppArmor` profile (F-286).
+    pub const APPARMOR: u32 = 1 << 18;
 
     /// Human-readable list of all applied bits.
     #[must_use]
     pub fn describe(f: u32) -> String {
-        const NAMES: [(u32, &str); 17] = [
+        const NAMES: [(u32, &str); 18] = [
             (NET, "net"),
             (UTS, "uts"),
             (IPC, "ipc"),
@@ -215,6 +217,7 @@ pub mod applied {
             (SECCOMP, "seccomp"),
             (PID_SHARED, "pid-shared"),
             (HOST_PID, "host-pid"),
+            (APPARMOR, "apparmor"),
         ];
         let v: Vec<&str> = NAMES
             .iter()
@@ -383,6 +386,12 @@ pub struct LaunchSpec {
     pub pid_target: bool,
     /// Install the built-in `RuntimeDefault` seccomp BPF filter.
     pub seccomp_runtime_default: bool,
+    /// `--apparmor-profile <name>` ([`crate::api::ContainerSpec::apparmor_profile`]):
+    /// `init` and every exec session write `exec <name>` to their own
+    /// `attr/apparmor/exec` before anything else ([`crate::apparmor::set_onexec`]),
+    /// so the payload's `execve` enters the profile or the launch fails.
+    /// Refused outside `--isolation full`.
+    pub apparmor_profile: Option<String>,
 }
 
 /// One bind mount as the launcher receives it: the confinement contract of
@@ -659,6 +668,16 @@ impl LaunchSpec {
             }
             "--pid-target" => self.pid_target = true,
             "--seccomp-runtime-default" => self.seccomp_runtime_default = true,
+            "--apparmor-profile" => {
+                let v = it.next().ok_or_else(|| bad("--apparmor-profile"))?;
+                let name = v
+                    .into_string()
+                    .map_err(|v| bad(&format!("bad --apparmor-profile {v:?}")))?;
+                if !crate::api::apparmor_profile_name_ok(&name) {
+                    return Err(bad("bad --apparmor-profile"));
+                }
+                self.apparmor_profile = Some(name);
+            }
             "--host-network" => self.host_network = true,
             "--host-ipc" => self.host_ipc = true,
             "--host-pid" => self.host_pid = true,
@@ -736,6 +755,9 @@ impl LaunchSpec {
         }
         if let Some((rows, cols)) = self.tty_size {
             kv("--tty-size", format!("{rows}x{cols}").as_ref());
+        }
+        if let Some(p) = &self.apparmor_profile {
+            kv("--apparmor-profile", p.as_ref());
         }
         if let Some(v) = &self.volume_root {
             a.push("--volume-root".into());
@@ -2186,6 +2208,9 @@ fn launch_payload(
         }
         if spec.seccomp_runtime_default {
             f |= applied::SECCOMP;
+        }
+        if spec.apparmor_profile.is_some() {
+            f |= applied::APPARMOR;
         }
     }
     let PayloadStdio {
@@ -5651,10 +5676,12 @@ pub enum ChildStage {
     AfterSetnsUser = 20,
     /// `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)` (`RuntimeDefault`).
     Seccomp = 21,
+    /// `exec <name>` to `/proc/thread-self/attr/apparmor/exec` (F-286).
+    AppArmor = 22,
 }
 
 impl ChildStage {
-    const ALL: [Self; 21] = [
+    const ALL: [Self; 22] = [
         Self::AfterFork,
         Self::SetnsMnt,
         Self::AfterSetnsMnt,
@@ -5676,6 +5703,7 @@ impl ChildStage {
         Self::SetnsUser,
         Self::AfterSetnsUser,
         Self::Seccomp,
+        Self::AppArmor,
     ];
 
     /// Stable name (used in error text).
@@ -5703,6 +5731,7 @@ impl ChildStage {
             Self::SetnsUser => "setns user",
             Self::AfterSetnsUser => "non-dumpable after setns(user)",
             Self::Seccomp => "seccomp",
+            Self::AppArmor => "apparmor onexec",
         }
     }
 
@@ -6173,6 +6202,12 @@ fn prepare_init(
     spec: &LaunchSpec,
     status: Option<&OwnedFd>,
 ) -> io::Result<(IdentityPlan, Command, Option<OwnedFd>)> {
+    // F-286: first, while this thread still sees the host procfs. The
+    // transition happens at the payload's `execve` (no other `execve`
+    // follows in `init`) and is inherited by the `pid_target` payload fork.
+    if let Some(name) = spec.apparmor_profile.as_deref() {
+        apply_apparmor_onexec(spec, name)?;
+    }
     // Trusted host procfs handle of THIS thread, opened before `build_mounts`
     // unshares / pivots: in `pid_target` mode the container's `/proc` is the
     // TARGET's procfs and `init` stays in the host PID namespace, so every
@@ -6316,6 +6351,20 @@ fn prepare_init(
     }
     let cmd = payload_command(spec)?;
     Ok((identity, cmd, proc_task))
+}
+
+/// F-286: `init`'s `aa_change_onexec` (see [`crate::apparmor::set_onexec`]).
+fn apply_apparmor_onexec(spec: &LaunchSpec, name: &str) -> io::Result<()> {
+    if spec.iso() != Isolation::Full {
+        return Err(bad("apparmor profiles require --isolation full"));
+    }
+    let cmd = crate::apparmor::onexec_command(name)?;
+    crate::apparmor::set_onexec(&cmd).map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("apply apparmor profile {name:?}: {e}"),
+        )
+    })
 }
 
 /// `init` mode (pid 1 of the container, or host-PID-ns confined setup stage
@@ -6481,6 +6530,8 @@ fn expect_nondumpable(at: &'static str) -> io::Result<()> {
 /// syscalls only — no `String`, `Vec`, `format!` or file read after `fork`
 /// (async-signal-safe; pinned by `tests/alloc.rs`).
 struct ExecChild {
+    /// F-286: `exec <name>` for [`crate::apparmor::set_onexec`], built before `fork`.
+    apparmor: Option<std::ffi::CString>,
     mnt: Option<OwnedFd>,
     user: Option<OwnedFd>,
     full: bool,
@@ -6500,6 +6551,11 @@ impl ExecChild {
     /// after `setns(user)`, after `setgid`, after `setuid` and right before std's `execve`.
     fn run(&mut self) -> Result<(), ChildErr> {
         check_nondumpable(ChildStage::AfterFork)?;
+        if let Some(cmd) = &self.apparmor {
+            // F-286: in the host mount namespace (its procfs shows this
+            // thread), before `setns(mnt)` and any identity change.
+            ck(ChildStage::AppArmor, crate::apparmor::set_onexec(cmd))?;
+        }
         match self.mnt.take() {
             Some(mnt) => {
                 // `setns(CLONE_NEWNS)` also moves root + cwd to the container's root.
@@ -6765,6 +6821,16 @@ fn exec_session(
 ) -> io::Result<()> {
     let id = spec.id.ok_or_else(|| bad("missing --id"))?;
     let full = spec.iso() == Isolation::Full;
+    // F-286: an exec session enters the container's AppArmor profile too.
+    let apparmor = match spec.apparmor_profile.as_deref() {
+        Some(name) => {
+            if !full {
+                return Err(bad("apparmor profiles require --isolation full"));
+            }
+            Some(crate::apparmor::onexec_command(name)?)
+        }
+        None => None,
+    };
     let ns = if full {
         Some(open_target_ns(
             target.as_fd(),
@@ -6864,6 +6930,7 @@ fn exec_session(
     // Everything the child touches is built now: after `fork` it only issues syscalls.
     let (report_r, report_w) = rustix::pipe::pipe_with(cloexec)?;
     let mut child_plan = ExecChild {
+        apparmor,
         mnt,
         user,
         full,
@@ -12015,6 +12082,32 @@ mod tests {
         assert!(err.to_string().contains("procfs root inode"), "{err}");
     }
 
+    /// F-286: `--apparmor-profile` round-trips; an invalid name is refused.
+    #[test]
+    fn apparmor_profile_flag_roundtrip() {
+        let aa = LaunchSpec::parse(os(&[
+            "--apparmor-profile",
+            "e2e-node-apparmor-test-deny-write",
+            "--",
+            "touch",
+            "foo",
+        ]))
+        .unwrap();
+        assert_eq!(
+            aa.apparmor_profile.as_deref(),
+            Some("e2e-node-apparmor-test-deny-write")
+        );
+        assert_eq!(LaunchSpec::parse(aa.to_args()).unwrap(), aa);
+        for bad in ["", " p", "p\n"] {
+            assert!(
+                LaunchSpec::parse(os(&["--apparmor-profile", bad, "--", "x"])).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(LaunchSpec::parse(os(&["--apparmor-profile"])).is_err());
+        assert!(applied::describe(applied::APPARMOR).contains("apparmor"));
+    }
+
     #[test]
     fn seccomp_flag_and_child_stage_roundtrip() {
         let s = LaunchSpec {
@@ -12032,6 +12125,11 @@ mod tests {
             Some(ChildStage::Seccomp)
         );
         assert_eq!(ChildStage::Seccomp.as_str(), "seccomp");
+        assert_eq!(
+            ChildStage::from_u32(ChildStage::AppArmor as u32),
+            Some(ChildStage::AppArmor)
+        );
+        assert_eq!(ChildStage::AppArmor.as_str(), "apparmor onexec");
     }
 
     /// Body of the top-level `fn` starting with `sig` in this file.
@@ -12548,6 +12646,24 @@ mod tests {
             );
         }
         let init = fn_body(src, "fn prepare_init(");
+        // F-286: the AppArmor on-exec write is init's first step (host
+        // procfs, before any unshare/pivot/userns), and the exec child's
+        // first step after the fork's dumpable check (before `setns(mnt)`).
+        let aa_at = init
+            .find("apply_apparmor_onexec(spec, name)")
+            .expect("prepare_init applies the AppArmor profile");
+        assert!(
+            aa_at < init.find("open_trusted_proc_task()").unwrap()
+                && aa_at < init.find("build_mounts(").unwrap()
+                && aa_at < init.find("LinkNameSpaceType::User").unwrap(),
+            "apparmor onexec must precede every namespace step"
+        );
+        let child = fn_body(src, "fn run(&mut self) -> Result<(), ChildErr>");
+        let ca = child
+            .find("crate::apparmor::set_onexec(cmd)")
+            .expect("exec child applies the AppArmor profile");
+        assert!(ca < child.find("LinkNameSpaceType::Mount").unwrap());
+        assert!(ca < child.find("self.identity.apply(true)").unwrap());
         let open_at = init
             .find("open_trusted_proc_task()")
             .expect("prepare_init opens the trusted handle");
