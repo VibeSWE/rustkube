@@ -1579,7 +1579,7 @@ mod tests {
         let e = entry(b"/a", INITIAL_REVISION + 3);
         let added = WatchEvent::Added { entry: e.clone() };
         let modified = WatchEvent::Modified {
-            entry: e.clone(),
+            entry: e,
             prev: Arc::new(entry(b"/a", INITIAL_REVISION + 1)),
         };
         let deleted = WatchEvent::Deleted {
