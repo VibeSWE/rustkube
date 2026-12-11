@@ -1,17 +1,17 @@
-# Branch-only (never lands): F-312 measurement on tip 5a12f7d9 (DO-NOT-LAND tests that print the retry
-# count of an always-refused StartContainer; they panic on purpose).
-name: gapE r67 verify
+# Branch-only (never lands): F-312 measurements (DO-NOT-LAND tests that panic with their numbers): the
+# sandbox paths on 5a12f7d9, and every path on the fix head f4d9b3ef.
+name: gapE r70 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r67
+      - t3/gapE-gha-verify-r70
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r67-verify-${{ github.ref }}
+  group: gapE-r70-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -28,7 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f312-measure", sha: 513a2b048903ea84928c2449ca26bfe59ae290ac, crates: "rk-kubelet", tests_only: true, filter: "-E 'test(/f312/)'" }
+          - { id: "measure-tip-sandbox", sha: 89cd7c53f1e094955630e2b35b2abdbaa09a9b78, crates: "rk-kubelet", tests_only: true, filter: "-E 'test(/f312_sandbox/)'" }
+          - { id: "measure-fix", sha: ebb1a30cd2ad46d6e203fbf4056d95360a4d5a0e, crates: "rk-kubelet", tests_only: true, filter: "-E 'test(/f312_/)'" }
     steps:
       - name: Free runner disk
         run: |
