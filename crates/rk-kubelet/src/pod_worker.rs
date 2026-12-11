@@ -261,6 +261,23 @@ pub(crate) struct Incarnations {
     pub(crate) previous: Option<ContainerInfo>,
 }
 
+/// The `FailedMount` event text, as upstream `VolumeToMount.GenerateError`
+/// renders it ("<prefix> for volume %q : <cause>", the event's simple
+/// message): a volume error (`volume "<name>": <cause>`, see
+/// `volumes::plan_volumes`) names the volume, so node e2e's wait for
+/// "MountVolume.SetUp failed for volume" sees it; an error tied to no one
+/// volume keeps `<prefix>: <detail>`.
+pub(crate) fn mount_failed_message(prefix: &str, detail: &str) -> String {
+    let scoped = detail
+        .strip_prefix("volume \"")
+        .and_then(|rest| rest.split_once("\": "))
+        .filter(|(name, _)| !name.is_empty() && !name.contains(['"', '\\']));
+    match scoped {
+        Some((name, cause)) => format!("{prefix} for volume \"{name}\" : {cause}"),
+        None => format!("{prefix}: {detail}"),
+    }
+}
+
 /// Groups runtime containers by name (newest attempt first); returns the
 /// groups and the ids of older incarnations to garbage-collect.
 pub(crate) fn group_containers(
@@ -1859,7 +1876,7 @@ impl<E: KubeletEnv> Worker<E> {
                         let d = next_token_retry(self.st.token_retry.map(|(_, d)| d));
                         self.st.token_retry = Some((now + d, d));
                     }
-                    let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                    let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
                     self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                         .await;
                 }
@@ -1999,7 +2016,7 @@ impl<E: KubeletEnv> Worker<E> {
                     }
                     self.st.sources = Some(Arc::new(next));
                 }
-                let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
                 self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                     .await;
                 self.retry_sandbox();
@@ -2053,7 +2070,7 @@ impl<E: KubeletEnv> Worker<E> {
                 Ok(Box::pin(self.expand_on_mount()).await)
             }
             Err(e) => {
-                let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
                 self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                     .await;
                 self.retry_sandbox();
@@ -2076,9 +2093,9 @@ impl<E: KubeletEnv> Worker<E> {
                 true
             }
             Err(e) => {
-                let msg = format!(
-                    "MountVolume.Setup failed while expanding volume: {}",
-                    e.detail()
+                let msg = mount_failed_message(
+                    "MountVolume.Setup failed while expanding volume",
+                    e.detail(),
                 );
                 self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                     .await;
@@ -2245,7 +2262,7 @@ impl<E: KubeletEnv> Worker<E> {
                 Ok(r) => r,
                 Err(e) => {
                     // Unreadable records: never guess a generation.
-                    let msg = format!("MountVolume.SetUp failed: {}", e.detail());
+                    let msg = mount_failed_message("MountVolume.SetUp failed", e.detail());
                     self.record("", EventType::Warning, reason::FAILED_MOUNT, &msg)
                         .await;
                     self.retry_sandbox();
@@ -2288,7 +2305,7 @@ impl<E: KubeletEnv> Worker<E> {
                 }
                 ImageOutcome::Waiting(why, msg) => {
                     let detail =
-                        format!("MountVolume.SetUp failed for volume {name:?}: {why}: {msg}");
+                        format!("MountVolume.SetUp failed for volume {name:?} : {why}: {msg}");
                     self.record("", EventType::Warning, reason::FAILED_MOUNT, &detail)
                         .await;
                     // `ensure_image_ref` already scheduled the retry (pull
@@ -6158,6 +6175,36 @@ fn pod_grow_target(
 mod tests {
     use super::*;
     use crate::runtime::ContainerRunState;
+
+    /// Upstream `VolumeToMount.GenerateError`'s event text: the volume is
+    /// named ("for volume %q : <cause>"); errors tied to no volume keep
+    /// "<prefix>: <detail>".
+    #[test]
+    fn mount_failed_message_names_the_volume_like_upstream() {
+        let p = "MountVolume.SetUp failed";
+        for (detail, want) in [
+            (
+                "volume \"cm\": ConfigMap \"cm-that-unblock-pod-condition\" not found",
+                "MountVolume.SetUp failed for volume \"cm\" : ConfigMap \"cm-that-unblock-pod-condition\" not found",
+            ),
+            (
+                "volume \"data\": mkdir x: exists",
+                "MountVolume.SetUp failed for volume \"data\" : mkdir x: exists",
+            ),
+            (
+                "pod DNS config: bad",
+                "MountVolume.SetUp failed: pod DNS config: bad",
+            ),
+            ("volume \"\": x", "MountVolume.SetUp failed: volume \"\": x"),
+            (
+                "volume \"a\\\"b\": x",
+                "MountVolume.SetUp failed: volume \"a\\\"b\": x",
+            ),
+            ("volume \"open", "MountVolume.SetUp failed: volume \"open"),
+        ] {
+            assert_eq!(mount_failed_message(p, detail), want, "{detail}");
+        }
+    }
 
     /// Probe: [`PodUpdate`] clones made by the `refresh` channel read over
     /// 64 loop iterations with an unchanged update (every worker wake-up's
