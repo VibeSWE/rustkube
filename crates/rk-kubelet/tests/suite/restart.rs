@@ -984,11 +984,11 @@ async fn wedged_earlier_alternate_does_not_block_forced_teardown_on_later_health
 }
 
 /// F-304 setup: a finished Job (cleanup pending: its volume teardown
-/// fails) is restored by a kubelet restart with its container state turned
-/// unknown while the kubelet was down (its stop cannot be re-confirmed),
-/// and a pod `next` that fits once the Job is inactive is bound meanwhile.
-/// `pods: 1`. Returns `(job uid, job container id, next uid)`.
-async fn restart_with_unreconciled_finished_job(h: &mut Harness) -> (String, String, String) {
+/// fails) is restored by a kubelet restart while the runtime cannot list
+/// its containers (its stop cannot be re-confirmed), and a pod `next` that
+/// fits once the Job is inactive is bound meanwhile. `pods: 1`. Returns
+/// `(job uid, next uid)`.
+async fn restart_with_unreconciled_finished_job(h: &mut Harness) -> (String, String) {
     h.rt.script(
         "app",
         ContainerScript::exits_after(Duration::from_secs(5), 0),
@@ -1005,16 +1005,15 @@ async fn restart_with_unreconciled_finished_job(h: &mut Harness) -> (String, Str
         h.rt.sandbox_ready(&uid) == Some(false)
     })
     .await;
+    assert!(h.kubelet.allocation().allocated(&uid).is_some());
     h.kubelet.shutdown().await;
-    let app = h.containers_named(&uid, "app");
-    let id = app.last().expect("app container").id.clone();
-    h.rt.set_unknown(&id);
+    h.rt.fail_container_listing_of(&uid, true);
     let next_uid = h
         .create_pod(&pod("next", vec![container("web")]))
         .metadata
         .uid;
     h.restart_kubelet().await;
-    (uid, id, next_uid)
+    (uid, next_uid)
 }
 
 fn pods_one() -> rk_kubelet::KubeletConfig {
@@ -1032,7 +1031,7 @@ fn pods_one() -> rk_kubelet::KubeletConfig {
 #[tokio::test(start_paused = true)]
 async fn a_pod_that_fits_is_not_rejected_while_a_restored_finished_pod_reconciles() {
     let mut h = Harness::start_with(pods_one()).await;
-    let (uid, id, next_uid) = restart_with_unreconciled_finished_job(&mut h).await;
+    let (uid, next_uid) = restart_with_unreconciled_finished_job(&mut h).await;
     tokio::time::sleep(Duration::from_secs(20)).await;
     let next = h.pod("next").expect("next");
     assert_ne!(
@@ -1047,7 +1046,7 @@ async fn a_pod_that_fits_is_not_rejected_while_a_restored_finished_pod_reconcile
     assert!(h.kubelet.allocation().allocated(&uid).is_some());
 
     // The Job's stop is confirmed: it stops counting, `next` is admitted.
-    h.rt.resolve_unknown(&id, 0);
+    h.rt.fail_container_listing_of(&uid, false);
     wait_until("next Running", Duration::from_secs(60), || {
         h.pod("next").is_some_and(|p| p.status.phase == "Running")
     })
@@ -1072,7 +1071,7 @@ async fn a_pod_that_fits_is_not_rejected_while_a_restored_finished_pod_reconcile
 #[tokio::test(start_paused = true)]
 async fn a_deferred_pod_gets_its_final_decision_when_the_reconcile_window_closes() {
     let mut h = Harness::start_with(pods_one()).await;
-    let (uid, _id, next_uid) = restart_with_unreconciled_finished_job(&mut h).await;
+    let (uid, next_uid) = restart_with_unreconciled_finished_job(&mut h).await;
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert_ne!(h.pod("next").expect("next").status.phase, "Failed");
     let grace = rk_kubelet::allocation::RECONCILE_GRACE;
