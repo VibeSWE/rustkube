@@ -346,6 +346,13 @@ if [ "$F153" = on ] && [ $F153_AGENT = no ]; then
 elif [ "$F153" = on ]; then
   step "F-153/F-168: stop rkd's first --server voter (cp-1); rkd fails over to cp-2/cp-3"
   API=$V2
+  # F-266: cp-1 may have just rejoined (the CoreDNS re-create stop above): until rkd's api-lb has re-probed it
+  # (every 5 s), its last state for cp-1 is still down, the stop below is no transition and nothing is logged.
+  # Wait (bounded) until rkd's latest api-lb event for cp-1 is endpoint_up, so the stop is a real up -> down.
+  rkd_v1_last() { on rkD "sudo -n grep -oE 'component=api-lb event=endpoint_(up|down) target=$V1:6443' /var/log/rk-agent.log | tail -n 1" 2>/dev/null; }
+  rkd_v1_up() { case "$(rkd_v1_last)" in *endpoint_up*) return 0 ;; *) return 1 ;; esac; }
+  V1_UP_BEFORE=yes; waitfor 60 rkd_v1_up || V1_UP_BEFORE=no
+  echo "rkd api-lb before the stop: ${V1_UP_BEFORE} ($(rkd_v1_last))"
   DOWN0=$(rke_lb endpoint_down $V1); UP0=$(rke_lb endpoint_up $V1)
   LOG_OFF=$(on rkD 'sudo -n stat -c %s /var/log/rk-agent.log' 2>/dev/null || echo 0)
   T0=$(date -u +%s)
@@ -383,7 +390,11 @@ elif [ "$F153" = on ]; then
   pass_if AGENT_FAILOVER_POD_STATUS "pod on rkd created after the stop: $(k get pod f153-p -o jsonpath='{.status.phase} {.status.podIP}' 2>/dev/null)" pod_reported
   # Only lines written after the stop (byte offset at T0): a historical endpoint_down never counts.
   lb_logged() { on rkD "sudo -n tail -c +$((LOG_OFF + 1)) /var/log/rk-agent.log | grep -q 'endpoint_down.*$V1:6443'"; }
-  pass_if AGENT_FAILOVER_LOGGED "rkd agent, after byte $LOG_OFF: endpoint_down for $V1:6443" lb_logged
+  if [ "$V1_UP_BEFORE" = yes ]; then
+    pass_if AGENT_FAILOVER_LOGGED "rkd agent, after byte $LOG_OFF: endpoint_down for $V1:6443" lb_logged
+  else
+    check AGENT_FAILOVER_LOGGED FAIL "precondition: rkd's api-lb never re-verified $V1:6443 up within 60 s before the stop (last: $(rkd_v1_last))"
+  fi
   kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null
   NS=$(wc -l < "$SAMPLES")
   primary_down() { [ "$NS" -ge 10 ] && ! grep -qvE ' proc=down tcp=closed ' "$SAMPLES"; }
