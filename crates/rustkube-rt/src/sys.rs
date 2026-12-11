@@ -22,6 +22,9 @@
 //! * `madvise(MADV_DONTNEED)` ([`release_clean_exe_pages`], F-096) — `rustix::mm::madvise`
 //!   is `unsafe` because dropping pages can change memory; it is applied only to private,
 //!   read-only executable mappings with no copy-on-write page, which refault identically.
+//! * `bpf(2)` ([`bpf_load_cgroup_device`], [`bpf_attach_cgroup_device`],
+//!   [`bpf_query_cgroup_device`], F-301) — rustix has no `bpf` wrapper; the
+//!   per-container device cgroup is a `BPF_PROG_TYPE_CGROUP_DEVICE` program.
 //!
 //! Sanctioned exception to the workspace `unsafe_code = "forbid"` (this crate sets
 //! `deny` and allows it only here). Removal path: upstream a safe `pidfd_get_info` and a
@@ -861,6 +864,159 @@ pub fn release_clean_exe_pages() -> usize {
         }
     }
     released
+}
+
+/// `bpf(2)` command numbers and constants used by the device cgroup (F-301).
+mod bpf_abi {
+    pub(super) const BPF_PROG_LOAD: u32 = 5;
+    pub(super) const BPF_PROG_ATTACH: u32 = 8;
+    pub(super) const BPF_PROG_QUERY: u32 = 16;
+    pub(super) const BPF_PROG_TYPE_CGROUP_DEVICE: u32 = 15;
+    pub(super) const BPF_CGROUP_DEVICE: u32 = 6;
+    pub(super) const BPF_F_ALLOW_MULTI: u32 = 2;
+    /// The `union bpf_attr` prefix every command used here fits in.
+    pub(super) const ATTR_WORDS: usize = 16;
+}
+
+/// A zeroed, 8-byte aligned `union bpf_attr` image (128 B).
+struct BpfAttr([u64; bpf_abi::ATTR_WORDS]);
+
+impl BpfAttr {
+    const fn new() -> Self {
+        Self([0; bpf_abi::ATTR_WORDS])
+    }
+
+    fn put_u32(&mut self, off: usize, v: u32) {
+        let w = off / 8;
+        if let Some(word) = self.0.get_mut(w) {
+            let mut b = word.to_ne_bytes();
+            if let Some(dst) = b.get_mut(off % 8..off % 8 + 4) {
+                dst.copy_from_slice(&v.to_ne_bytes());
+            }
+            *word = u64::from_ne_bytes(b);
+        }
+    }
+
+    fn put_u64(&mut self, off: usize, v: u64) {
+        if let Some(word) = self.0.get_mut(off / 8) {
+            *word = v;
+        }
+    }
+
+    fn get_u32(&self, off: usize) -> u32 {
+        let b = self.0.get(off / 8).copied().unwrap_or(0).to_ne_bytes();
+        let mut v = [0u8; 4];
+        if let Some(src) = b.get(off % 8..off % 8 + 4) {
+            v.copy_from_slice(src);
+        }
+        u32::from_ne_bytes(v)
+    }
+}
+
+/// `bpf(cmd, attr, sizeof(attr))`.
+fn sys_bpf(cmd: u32, attr: &mut BpfAttr) -> io::Result<libc::c_long> {
+    // SAFETY: `attr` is a live, exclusively borrowed 128-byte, 8-aligned
+    // buffer the kernel reads (and for `BPF_PROG_QUERY` writes) only within
+    // the size passed. Every pointer stored in it was derived by the calling
+    // wrapper from a borrow that outlives this call, with its length stored
+    // next to it.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            libc::c_long::from(cmd),
+            attr.0.as_mut_ptr(),
+            core::mem::size_of::<BpfAttr>(),
+        )
+    };
+    if ret < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(ret)
+    }
+}
+
+/// Loads a `BPF_PROG_TYPE_CGROUP_DEVICE` program (`insns` are raw 8-byte
+/// `struct bpf_insn` words) named `name` (≤ 15 bytes). `log`, when given, receives
+/// the verifier log (`log_level = 1`).
+///
+/// # Errors
+/// The kernel's `bpf(BPF_PROG_LOAD)` error (`EPERM` without `CAP_BPF` /
+/// `CAP_SYS_ADMIN`, `EINVAL` / `EACCES` from the verifier, `E2BIG`).
+pub fn bpf_load_cgroup_device(
+    insns: &[u64],
+    name: &str,
+    log: Option<&mut [u8]>,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd as _;
+    const LICENSE: &[u8] = b"Apache-2.0\0";
+    let n = u32::try_from(insns.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "BPF program too long"))?;
+    let mut a = BpfAttr::new();
+    a.put_u32(0, bpf_abi::BPF_PROG_TYPE_CGROUP_DEVICE);
+    a.put_u32(4, n);
+    a.put_u64(8, insns.as_ptr() as usize as u64);
+    a.put_u64(16, LICENSE.as_ptr() as usize as u64);
+    if let Some(log) = log {
+        let size = u32::try_from(log.len()).unwrap_or(u32::MAX >> 8);
+        a.put_u32(24, 1);
+        a.put_u32(28, size);
+        a.put_u64(32, log.as_mut_ptr() as usize as u64);
+    }
+    // `prog_name` (16 bytes at offset 48): NUL-terminated, at most 15 bytes.
+    let mut nm = [0u8; 16];
+    for (d, s) in nm.iter_mut().zip(name.bytes().take(15)) {
+        *d = s;
+    }
+    let (lo, hi) = nm.split_at(8);
+    let word = |b: &[u8]| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(b);
+        u64::from_ne_bytes(w)
+    };
+    a.put_u64(48, word(lo));
+    a.put_u64(56, word(hi));
+    let fd = sys_bpf(bpf_abi::BPF_PROG_LOAD, &mut a)?;
+    let fd = i32::try_from(fd).map_err(io::Error::other)?;
+    // SAFETY: `fd` was just returned by a successful `BPF_PROG_LOAD`, which
+    // allocates a new descriptor this call exclusively owns.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+fn fd_u32<Fd: AsFd>(fd: Fd) -> io::Result<u32> {
+    use std::os::fd::AsRawFd as _;
+    u32::try_from(fd.as_fd().as_raw_fd()).map_err(io::Error::other)
+}
+
+/// Attaches the device program `prog` to the cgroup directory `cgroup` with
+/// `BPF_F_ALLOW_MULTI` (`bpf(BPF_PROG_ATTACH, BPF_CGROUP_DEVICE)`). The
+/// attachment belongs to the cgroup, not to either descriptor: it stays in
+/// force after both are closed and until the cgroup is removed. Descendant
+/// cgroups inherit it, and with `ALLOW_MULTI` a program attached below can only
+/// narrow access (every effective program must allow).
+///
+/// # Errors
+/// The kernel's `bpf(BPF_PROG_ATTACH)` error (`E2BIG` past 64 programs).
+pub fn bpf_attach_cgroup_device<C: AsFd, P: AsFd>(cgroup: C, prog: P) -> io::Result<()> {
+    let mut a = BpfAttr::new();
+    a.put_u32(0, fd_u32(cgroup)?);
+    a.put_u32(4, fd_u32(prog)?);
+    a.put_u32(8, bpf_abi::BPF_CGROUP_DEVICE);
+    a.put_u32(12, bpf_abi::BPF_F_ALLOW_MULTI);
+    sys_bpf(bpf_abi::BPF_PROG_ATTACH, &mut a).map(drop)
+}
+
+/// The number of device programs attached directly to the cgroup directory
+/// `cgroup` (`bpf(BPF_PROG_QUERY, BPF_CGROUP_DEVICE)`, not the inherited ones).
+///
+/// # Errors
+/// The kernel's `bpf(BPF_PROG_QUERY)` error.
+pub fn bpf_query_cgroup_device<C: AsFd>(cgroup: C) -> io::Result<u32> {
+    let mut a = BpfAttr::new();
+    a.put_u32(0, fd_u32(cgroup)?);
+    a.put_u32(4, bpf_abi::BPF_CGROUP_DEVICE);
+    sys_bpf(bpf_abi::BPF_PROG_QUERY, &mut a)?;
+    // `prog_cnt` (u32 at offset 24) is written back by the kernel.
+    Ok(a.get_u32(24))
 }
 
 #[cfg(test)]
