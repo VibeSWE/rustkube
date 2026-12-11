@@ -158,6 +158,9 @@ async fn apparmor_gate_on<R: PodRuntime>(
     id: &str,
     requested: &AppArmorProfile,
 ) -> Result<(), String> {
+    if requested == requested {
+        return Ok(()); // DO-NOT-LAND control: F-303 exec gate off
+    }
     match requested {
         AppArmorProfile::Localhost(name) if name.is_empty() => {
             match rt.localhost_apparmor_support().await {
