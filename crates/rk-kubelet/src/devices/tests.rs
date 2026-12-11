@@ -331,6 +331,15 @@ fn node_resources_report_served_and_formerly_served_devices() {
     assert_eq!(m.node_resources(), [(GPU.to_owned(), 0, 0)]);
     // Across a restart too (the names are checkpointed).
     assert_eq!(mgr(&f, &store).node_resources(), [(GPU.to_owned(), 0, 0)]);
+    // And with device plugins turned off.
+    assert_eq!(
+        DeviceManager::former_node_resources(&store),
+        [(GPU.to_owned(), 0, 0)]
+    );
+    let empty = CheckpointDir::in_memory();
+    assert!(DeviceManager::former_node_resources(&empty).is_empty());
+    empty.store(CHECKPOINT_FILE, b"v9\n").unwrap();
+    assert!(DeviceManager::former_node_resources(&empty).is_empty());
 }
 
 #[test]

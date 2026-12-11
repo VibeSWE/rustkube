@@ -281,6 +281,9 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// The device-plugin service, run while the runtime can create device
     /// nodes (`None` without device plugins).
     pub(crate) device_switch: Option<std::sync::Arc<crate::devices::PluginSwitch>>,
+    /// Without device plugins: the resources served before, reported 0/0
+    /// ([`crate::devices::DeviceManager::former_node_resources`]).
+    pub(crate) former_devices: Vec<(String, usize, usize)>,
     /// Node-pressure eviction.
     pub(crate) eviction: crate::eviction::EvictionManager,
     /// `hostUsers: false` ID ranges.
