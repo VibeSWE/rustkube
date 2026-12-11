@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - t3/f298-probe-*
+      - t3/f301-probe-*
 permissions:
   contents: read
   actions: read
@@ -38,12 +39,12 @@ jobs:
           echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
       - name: Probe
         run: |
-          sudo python3 tools/f298-dev-probe/probe.py --bin "$PWD/kit/rustkube" --work /var/lib/rk-f298 \
+          sudo python3 tools/f301-mknod-probe/probe.py --bin "$PWD/kit/rustkube" --work /var/lib/rk-f298 \
             --cni-bin-dir "$CNI_BIN_DIR" 2>&1 | tee "$RUNNER_TEMP/f298.txt"
           exit "${PIPESTATUS[0]}"
       - if: always()
         run: |
-          { echo '```'; grep -E "^F298 CASE|^    |^F298_RESULT" "$RUNNER_TEMP/f298.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          { echo '```'; grep -E "^F301|^F298" "$RUNNER_TEMP/f298.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
           mkdir -p "$RUNNER_TEMP/logs"; sudo sh -c "cp /var/lib/rk-f298/server-*.log /var/lib/rk-f298/data/rustkube-rt.log $RUNNER_TEMP/logs/ 2>/dev/null; chmod -R a+r $RUNNER_TEMP/logs" || true
       - uses: actions/upload-artifact@v4
         if: always()
