@@ -1,0 +1,50 @@
+# DO NOT LAND: F-296 upstream probe. Replays the rk-ssa W5a minimal case on an upstream kind cluster
+# and prints managedFields after each step.
+name: f296-upstream-probe
+on:
+  push:
+    branches: [t3/f296-upstream-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: kind
+        run: |
+          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          echo "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d  kind" | sha256sum -c --quiet
+          chmod +x kind && sudo mv kind /usr/local/bin/
+          kind create cluster --name p --wait 180s
+          kubectl version
+      - name: replay
+        run: |
+          set -u
+          cm() { # name data-yaml
+            printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: %s\n  namespace: default\n%s\n' "$1" "$2"
+          }
+          show() { echo "--- $1"; kubectl get cm "$2" -o yaml --show-managed-fields | sed -n '/^data:/,/^kind:/p;/managedFields:/,/^  name:/p'; }
+          step() { # label cmd...
+            local l=$1; shift
+            if out=$("$@" 2>&1); then echo "RESULT $l: OK"; else echo "RESULT $l: FAIL"; fi
+            echo "$out"
+          }
+          A=$'data:\n  a: "1"'; A2=$'data:\n  a: "2"'
+          echo "=== case1: Update u0 {a:2} -> force Apply m1 {a:1} -> Apply m1 {} -> Apply m0 {a:1}"
+          step c1s1 kubectl create --field-manager=u0 -f <(cm case1 "$A2"); show c1s1 case1
+          step c1s2 kubectl apply --server-side --force-conflicts --field-manager=m1 -f <(cm case1 "$A"); show c1s2 case1
+          step c1s3 kubectl apply --server-side --field-manager=m1 -f <(cm case1 ""); show c1s3 case1
+          step c1s4 kubectl apply --server-side --field-manager=m0 -f <(cm case1 "$A"); show c1s4 case1
+          echo "=== case2 (sanity): Update u0 {a:2} -> Apply m0 {a:1} (expect conflict at .data.a)"
+          step c2s1 kubectl create --field-manager=u0 -f <(cm case2 "$A2")
+          step c2s2 kubectl apply --server-side --field-manager=m0 -f <(cm case2 "$A"); show c2s2 case2
+          echo "=== case3: Update u0 {a:2} -> Update u0 {} (data dropped) -> Apply m0 {a:1}"
+          step c3s1 kubectl create --field-manager=u0 -f <(cm case3 "$A2")
+          step c3s2 kubectl replace --field-manager=u0 -f <(cm case3 ""); show c3s2 case3
+          step c3s3 kubectl apply --server-side --field-manager=m0 -f <(cm case3 "$A"); show c3s3 case3
+          echo "=== case4: Update u0 {a:2} -> force Apply m1 {a:1} -> Apply m1 {b:1} -> Apply m0 {a:1}"
+          step c4s1 kubectl create --field-manager=u0 -f <(cm case4 "$A2")
+          step c4s2 kubectl apply --server-side --force-conflicts --field-manager=m1 -f <(cm case4 "$A")
+          step c4s3 kubectl apply --server-side --field-manager=m1 -f <(cm case4 $'data:\n  b: "1"'); show c4s3 case4
+          step c4s4 kubectl apply --server-side --field-manager=m0 -f <(cm case4 "$A"); show c4s4 case4
