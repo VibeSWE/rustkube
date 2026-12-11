@@ -430,12 +430,15 @@ pub fn render_pod_hosts(
          fe00::2\tip6-allrouters\n",
     );
 
-    let hostname = if pod.spec.hostname.is_empty() {
-        pod.metadata.name.as_str()
-    } else {
-        pod.spec.hostname.as_str()
+    // Upstream `GeneratePodHostNameAndDomain`: a `hostnameOverride` is the
+    // hostname and the pod has no domain (no FQDN entry).
+    let (hostname, subdomain) = match pod.spec.hostname_override.as_deref() {
+        Some(o) => (o, ""),
+        None if pod.spec.hostname.is_empty() => {
+            (pod.metadata.name.as_str(), pod.spec.subdomain.as_str())
+        }
+        None => (pod.spec.hostname.as_str(), pod.spec.subdomain.as_str()),
     };
-    let subdomain = pod.spec.subdomain.as_str();
     let ns = if pod.metadata.namespace.is_empty() {
         "default"
     } else {
@@ -801,6 +804,25 @@ mod tests {
         ] {
             assert!(!is_valid_dns_domain(bad), "{bad:?}");
         }
+    }
+
+    /// Upstream `GeneratePodHostNameAndDomain`: `hostnameOverride` wins
+    /// over `hostname` and drops the subdomain FQDN.
+    #[test]
+    fn render_pod_hosts_uses_the_hostname_override_without_a_domain() {
+        let mut pod = pod_in("prod", "ClusterFirst");
+        pod.metadata.name = "web-0".to_owned();
+        pod.spec.hostname = "custom-host".to_owned();
+        pod.spec.subdomain = "headless".to_owned();
+        pod.spec.hostname_override = Some("override-host".to_owned());
+        let rendered = render_pod_hosts(&pod, &["10.244.0.5".to_owned()], &kubelet_cfg(), None)
+            .expect("managed hosts");
+        assert!(
+            rendered.contains("10.244.0.5\toverride-host\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("custom-host"), "{rendered}");
+        assert!(!rendered.contains("headless"), "{rendered}");
     }
 
     #[test]
