@@ -2609,4 +2609,44 @@ mod tests {
         assert_eq!(rec.spec.cpu_shares, 256);
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// DO-NOT-LAND F-293 control: a journal holding one container record
+    /// with an extension tag a newer rt wrote (0xC7) must still open, with
+    /// the other container intact.
+    #[test]
+    fn f293_ctl_future_tag_journal_opens() {
+        let dir = tmpdir("f293-ctl");
+        drop(Journal::open(&dir, JournalLimits::default()).unwrap());
+        let ev = |seq: u64, kind: EventKind| {
+            let mut b = Vec::new();
+            assert!(encode_record(
+                &mut b,
+                &Record::Event(Event {
+                    seq,
+                    ts_ns: seq,
+                    kind
+                })
+            ));
+            b
+        };
+        let future = ContainerSpec {
+            privileged: true,
+            ..cspec("future")
+        };
+        let mut tagged = ev(2, EventKind::ContainerCreated(Box::new(future)));
+        tagged.push(0xC7);
+        let mut out = Vec::new();
+        let mut rec = Vec::new();
+        for b in [
+            ev(1, EventKind::ContainerCreated(Box::new(cspec("keep")))),
+            tagged,
+        ] {
+            frame_record(&mut rec, &b);
+            out.extend_from_slice(&rec);
+        }
+        std::fs::write(dir.join(JOURNAL_FILE), out).unwrap();
+        let (j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert!(j.state().containers.contains_key(&cid("keep")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
