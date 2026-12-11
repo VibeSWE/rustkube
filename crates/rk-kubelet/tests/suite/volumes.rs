@@ -654,15 +654,25 @@ fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
     let vols = mgr.setup("uid-local-pv", &plans).expect("setup");
     assert!(vols.host_paths.contains("ro") && vols.host_paths.contains("rw"));
     assert!(vols.read_only.contains("ro") && !vols.read_only.contains("rw"));
+    // Every volumeMount of the read-only claim is read-only — a second plain
+    // mount, a `subPath` and a `subPathExpr` one, none of which sets
+    // `readOnly` itself — and no mount of the read-write claim is.
     let mut c = container("app");
-    c.volume_mounts = ["ro", "rw"]
-        .iter()
-        .map(|n| v1::VolumeMount {
-            name: (*n).to_owned(),
-            mount_path: format!("/{n}"),
-            ..v1::VolumeMount::default()
-        })
-        .collect();
+    let vm = |name: &str, path: &str, sub: &str, expr: &str| v1::VolumeMount {
+        name: name.to_owned(),
+        mount_path: path.to_owned(),
+        sub_path: sub.to_owned(),
+        sub_path_expr: expr.to_owned(),
+        ..v1::VolumeMount::default()
+    };
+    c.volume_mounts = vec![
+        vm("ro", "/ro", "", ""),
+        vm("ro", "/ro-again", "", ""),
+        vm("ro", "/ro-sub", "data", ""),
+        vm("ro", "/ro-expr", "", "data"),
+        vm("rw", "/rw", "", ""),
+        vm("rw", "/rw-sub", "data", ""),
+    ];
     let mounts = container_mounts(
         &c,
         &vols,
@@ -671,16 +681,28 @@ fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
         &str::to_owned,
     )
     .expect("mounts");
+    assert_eq!(mounts.len(), 6, "one mount per volumeMount");
     let by_path = |p: &str| {
         mounts
             .iter()
             .find(|m| m.container_path == p)
             .expect("mount")
     };
-    let (ro, rw) = (by_path("/ro"), by_path("/rw"));
-    assert!(ro.read_only && !ro.atomic_writer && ro.is_host_path);
-    assert!(!rw.read_only && !rw.atomic_writer && rw.is_host_path);
-    assert_eq!(ro.host_path, disk);
+    for p in ["/ro", "/ro-again", "/ro-sub", "/ro-expr"] {
+        let ro = by_path(p);
+        assert!(
+            ro.read_only,
+            "{p}: the claim's readOnly makes this mount read-only"
+        );
+        assert!(!ro.atomic_writer && ro.is_host_path, "{p}");
+        assert_eq!(ro.host_path, disk, "{p}");
+    }
+    assert_eq!(by_path("/ro-sub").sub_path, "data");
+    assert_eq!(by_path("/ro-expr").sub_path, "data");
+    for p in ["/rw", "/rw-sub"] {
+        let rw = by_path(p);
+        assert!(!rw.read_only && !rw.atomic_writer && rw.is_host_path, "{p}");
+    }
 
     // The `local` path must exist: a missing one fails setup (never created).
     let gone = root.join("gone");
