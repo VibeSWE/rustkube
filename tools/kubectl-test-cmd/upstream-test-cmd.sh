@@ -48,6 +48,8 @@ rc=0
     exit 4
   fi
   export WHAT KUBE_JUNIT_REPORT_DIR="$OUT/junit" ARTIFACTS="$OUT/artifacts"
+  # D-SKEW: upstream runTests adds --match-server-version unless ALLOW_SKEW is set (both sides).
+  export ALLOW_SKEW=true
   # shellcheck disable=SC2016 # expanded by the inner bash
   exec bash -c 'source "$1"; source hack/make-rules/test-cmd.sh' upstream-test-cmd "$HERE/shims.sh"
 ) > "$OUT/test-cmd.log" 2>&1 || rc=$?

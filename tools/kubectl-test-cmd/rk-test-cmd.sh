@@ -51,6 +51,8 @@ rc=0
     exit 4
   fi
   export WHAT KUBE_JUNIT_REPORT_DIR="$OUT/junit" ARTIFACTS="$OUT/artifacts"
+  # D-SKEW: upstream runTests adds --match-server-version unless ALLOW_SKEW is set (both sides).
+  export ALLOW_SKEW=true
   export RK_BIN="$BIN" RK_DATA="$SCRATCH/data" RK_HERE="$HERE"
   exec bash "$HERE/rk-driver.sh"
 ) > "$OUT/test-cmd.log" 2>&1 || rc=$?

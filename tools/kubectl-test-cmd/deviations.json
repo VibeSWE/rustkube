@@ -12,6 +12,16 @@
       "why": "no Go build of Kubernetes; the release binaries are the same version and are what users run"
     },
     {
+      "id": "D-SKEW",
+      "sides": [
+        "rustkube",
+        "upstream"
+      ],
+      "upstream": "runTests adds --match-server-version to kube_flags unless ALLOW_SKEW is set; kubectl then requires the server's gitVersion, gitCommit AND gitTreeState to equal its own",
+      "here": "ALLOW_SKEW=true on both sides (an upstream knob), so neither side passes --match-server-version",
+      "why": "RustKube reports gitVersion v1.37.3 but gitCommit \"rustkube\" (it is not built from upstream's commit), so every kubectl call with --match-server-version fails before reaching the API. Set on both sides to keep the baseline comparable"
+    },
+    {
       "id": "D-STORE",
       "sides": [
         "rustkube"
