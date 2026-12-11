@@ -75,6 +75,14 @@ jobs:
           echo "manifest $RC_SHA256"; echo "built    $got"
           [ "$got" = "$RC_SHA256" ] || { echo "::error::NOT REPRODUCIBLE: built $got, manifest $RC_SHA256"; exit 1; }
           mkdir -p ../stage/bin && sudo install -m 0755 target/release/rustkube ../stage/bin/rustkube
+          # rk-shadow-mirror: separate invocation (no cross-package feature unification), sha-gated like rustkube,
+          # so the staged dir verifies against the full RC manifest (rc.verify_bin_dir pins every binary).
+          want_m=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binaries"]["rk-shadow-mirror"]["sha256"])' ../wf/.github/rc-gates/manifest.json)
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rk-shadow-mirror --bin rk-shadow-mirror
+          got_m=$(sha256sum target/release/rk-shadow-mirror | cut -c1-64)
+          [ "$got_m" = "$want_m" ] || { echo "::error::rk-shadow-mirror NOT REPRODUCIBLE: built $got_m, manifest $want_m"; exit 1; }
+          sudo install -m 0755 target/release/rk-shadow-mirror ../stage/bin/rk-shadow-mirror
           echo "rustc=$(sudo -H /root/.cargo/bin/rustc -V)" > ../stage/bin/BUILDINFO.txt
           tar -C ../stage -cJf ../rk-bin.tar.xz bin
       - uses: actions/upload-artifact@v4
@@ -96,6 +104,9 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
       - uses: actions/checkout@v4
         with:
+          path: wf
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ env.PREV_COMMIT }}
           path: prev
       - name: Previous-RC toolchain (as root, like the RC builder)
@@ -114,6 +125,12 @@ jobs:
           echo "prev manifest $PREV_SHA256"; echo "prev built    $got"
           [ "$got" = "$PREV_SHA256" ] || { echo "::error::PREVIOUS RC NOT REPRODUCIBLE: built $got, expected $PREV_SHA256"; exit 1; }
           mkdir -p ../stage/bin && sudo install -m 0755 target/release/rustkube ../stage/bin/rustkube
+          want_m=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binaries"]["rk-shadow-mirror"]["sha256"])' ../wf/.github/rc-gates/prev-manifest.json)
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rk-shadow-mirror --bin rk-shadow-mirror
+          got_m=$(sha256sum target/release/rk-shadow-mirror | cut -c1-64)
+          [ "$got_m" = "$want_m" ] || { echo "::error::previous rk-shadow-mirror NOT REPRODUCIBLE: built $got_m, expected $want_m"; exit 1; }
+          sudo install -m 0755 target/release/rk-shadow-mirror ../stage/bin/rk-shadow-mirror
           echo "rustc=$(sudo -H /root/.cargo/bin/rustc -V)" > ../stage/bin/BUILDINFO.txt
           tar -C ../stage -cJf ../rk-prevbin.tar.xz bin
       - uses: actions/upload-artifact@v4
