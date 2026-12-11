@@ -422,6 +422,20 @@ pub fn launch_spec(
             ),
         // Only the launcher sets it, for `init` (F-298(a)).
         devcg_attached: false,
+        devices: if full {
+            spec.devices
+                .iter()
+                .map(|d| crate::launch::LaunchDevice {
+                    container_path: PathBuf::from(&d.container_path),
+                    access: d.access,
+                    block: d.kind == crate::api::DeviceKind::Block,
+                    major: d.major,
+                    minor: d.minor,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
