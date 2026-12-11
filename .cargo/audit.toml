@@ -1,0 +1,25 @@
+# cargo-audit configuration (read from .cargo/audit.toml in the repository root; see
+# .github/workflows/supply-chain.yml).
+#
+# Every ignore below is reachable ONLY through crates/rk-raft-spike, the quarantined Raft-library
+# evaluation spike. It is excluded from Tier-1 (scripts/ci-tier1.sh workspace_exclude_pkgs), from the
+# MSRV job, and no shipped crate depends on it (`cargo tree -i <crate> --workspace` shows
+# rk-raft-spike as the only root). Re-check that before adding to or keeping this list, and drop the
+# entry when the spike is deleted or its candidate library is upgraded.
+#
+# Do NOT ignore RUSTSEC-2026-0344 (ruzstd decompression bomb): rustkube-oci decodes untrusted image
+# layers with it and is fixed by ruzstd >= 0.9.1 plus an explicit window cap, not ignored.
+
+[advisories]
+ignore = [
+    # protobuf 2.28.0: uncontrolled recursion crash on untrusted input (patched >= 3.7.2).
+    # Path: raft 0.7.0 / raft-proto 0.7.0 -> rk-raft-spike (candidate B, tikv raft-rs). The spike
+    # only decodes messages it encoded itself in-process; raft-rs 0.7 pins protobuf 2.x.
+    "RUSTSEC-2024-0437",
+    # fxhash 0.2.1: unmaintained (informational, no vulnerability).
+    # Path: raft 0.7.0 -> rk-raft-spike.
+    "RUSTSEC-2025-0057",
+    # chrono 0.4.45: unmaintained (informational, no vulnerability).
+    # Path: openraft 0.9.26 / openraft-macros -> rk-raft-spike (candidate A).
+    "RUSTSEC-2026-0543",
+]
