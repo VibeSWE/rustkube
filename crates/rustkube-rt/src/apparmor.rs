@@ -234,6 +234,22 @@ const DEFAULT_PROFILE_BODY: &str = "
   # provided all other LSM and yama setting allow it.
 ";
 
+/// containerd's `WithDefaultProfile` at container create: when `name` is
+/// [`DEFAULT_PROFILE`] on a host that [`host_supports`], it is generated and
+/// loaded on first use ([`load_default_profile`]); any other name is left to
+/// [`check_profile`].
+///
+/// # Errors
+/// containerd's `failed to generate apparmor spec opts: load apparmor
+/// profile …` when the default profile cannot be loaded (the container is
+/// refused).
+pub fn ensure_default_loaded(name: &str) -> Result<(), String> {
+    if name != DEFAULT_PROFILE || !host_supports() {
+        return Ok(());
+    }
+    load_default_profile(name).map_err(|m| format!("failed to generate apparmor spec opts: {m}"))
+}
+
 /// Serializes [`load_default_profile`] (one parser run per missing profile).
 static LOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
