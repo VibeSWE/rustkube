@@ -40,7 +40,12 @@ pub mod liveness;
 pub mod mode;
 pub mod nodeip;
 pub mod pool;
+#[cfg(target_os = "linux")]
+pub mod responder;
+pub mod route;
 pub mod svc;
+#[cfg(target_os = "linux")]
+pub mod sys;
 pub mod wire;
 
 pub use ipam::{AllocError, FamilyPolicy, Ipam, PoolUsage, PortKey, Protocol, Request, SvcKey};

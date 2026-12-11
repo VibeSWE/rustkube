@@ -8,4 +8,5 @@ mod ipam_props;
 mod liveness_props;
 mod nodeip_props;
 mod pool_props;
+mod route_props;
 mod wire_props;
