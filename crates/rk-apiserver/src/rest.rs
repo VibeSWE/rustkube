@@ -554,6 +554,63 @@ fn map_wire_patch_err(submitted_patch: &[u8], err: &rk_wire::WireError) -> ApiEr
     }
 }
 
+/// Go types `FromUnstructured` hands to their `json.Unmarshaler` (a JSON
+/// decode error, not a `cannot restore struct` one).
+const SMP_JSON_UNMARSHALERS: &[&str] = &[
+    "Time",
+    "MicroTime",
+    "Duration",
+    "Quantity",
+    "IntOrString",
+    "RawExtension",
+    "FieldsV1",
+    "JSON",
+];
+
+/// The shape error upstream's strategic merge patch reports for a patched
+/// document that does not fit the typed object: `smpPatcher` converts the
+/// merged map with `runtime.DefaultUnstructuredConverter.FromUnstructured`
+/// (`apimachinery/pkg/runtime/converter.go`), whose errors read `cannot
+/// restore map from string`, `cannot restore slice from bool` or `cannot
+/// restore struct from: string` (kubectl's `test/cmd` matches the first).
+/// `None` for every other decode failure, which keeps
+/// [`map_wire_patch_err`]'s text. The detail names Go reflect kinds only,
+/// never a merged value, so it cannot leak stored fields.
+#[cold]
+#[inline(never)]
+fn smp_restore_detail(patch_kind: PatchKind, err: &rk_wire::WireError) -> Option<String> {
+    if patch_kind != PatchKind::Strategic || err.kind() != rk_wire::WireErrorKind::Json {
+        return None;
+    }
+    // rk-wire `type_error`: `json: cannot unmarshal <found> into Go struct
+    // field <path> of type <expected>`.
+    let rest = err.detail().strip_prefix("json: cannot unmarshal ")?;
+    let (found, rest) = rest.split_once(" into Go struct field ")?;
+    let (_, expected) = rest.rsplit_once(" of type ")?;
+    // The reflect kind of the unstructured value (`null` decodes to the zero
+    // value upstream and numbers are int64 or float64: neither is mapped).
+    let from = match found {
+        "object" => "map",
+        "array" => "slice",
+        "string" => "string",
+        "bool" => "bool",
+        _ => return None,
+    };
+    match expected {
+        "map" => Some(format!("cannot restore map from {from}")),
+        "array" => Some(format!("cannot restore slice from {from}")),
+        // A nested schema (`ObjectMeta`, `PodSpec`, ...) is a Go struct,
+        // except the types upstream decodes with their own JSON unmarshaler.
+        s if s.starts_with(|c: char| c.is_ascii_uppercase())
+            && s.chars().all(|c| c.is_ascii_alphanumeric())
+            && !SMP_JSON_UNMARSHALERS.contains(&s) =>
+        {
+            Some(format!("cannot restore struct from: {from}"))
+        }
+        _ => None,
+    }
+}
+
 /// Decodes the JSON document produced by applying a JSON / merge / strategic
 /// merge patch, validates `apiVersion` / `kind` for JSON and merge patches
 /// (upstream `jsonPatcher.applyPatchToCurrentObject` in `patch.go:349`:
@@ -577,8 +634,12 @@ pub(crate) fn decode_patched_typed<M: Message>(
     missing_api_version: MissingApiVersionPolicy,
 ) -> ApiResult<M> {
     let (expected_api_version, expected_kind) = expected_gvk;
-    let mut obj: M = rk_wire::decode_json(patched, opts, warnings)
-        .map_err(|e| map_wire_patch_err(submitted_patch, &e))?;
+    let mut obj: M = rk_wire::decode_json(patched, opts, warnings).map_err(|e| {
+        match smp_restore_detail(patch_kind, &e) {
+            Some(detail) => patch_decode_invalid(submitted_patch, detail),
+            None => map_wire_patch_err(submitted_patch, &e),
+        }
+    })?;
     let tm = type_meta_mut(&mut obj);
     if patch_kind != PatchKind::Strategic {
         if !tm.api_version.is_empty() && tm.api_version != expected_api_version {
