@@ -1,0 +1,125 @@
+# F-293 verify r3 (branch-only, never lands), toolchain 1.100.1.
+#   lint    fmt, xtask ci-fast, clippy -D warnings (rustkube-rt, all targets) at the fix tip
+#   test    nextest rustkube-rt at the fix tip (>= 12 F-293 tests)
+#   msrv    1.85.0 check of each slice alone
+#   uctl    DO-NOT-LAND control (wave5 tip + tests): the future-tag journal open test fails on the decode error
+#   rte2e   privileged rt e2e (AppArmor host): journal_rollback_quarantine + ec1/ec3 recovery + apparmor
+#   rtctl   same on the control: journal_rollback_quarantine fails (rt never respawns: journal open fatal)
+name: F-293 verify
+
+on:
+  push:
+    branches: ["t3/f293-gha-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  FIX: bff70096a45dec9a64088a23c2650e263fa5e2c5
+  S1: 96c4016a6199e0d30ea418d864742317e89dedf0
+  S2: 6168e8abf0ecc56bc700de810fafe06de7e420ec
+  CTL: 49a30e2220ddb7adad27e25c6ceb554c7c272029
+  CASES: journal_rollback_quarantine ec1_crash_recovery ec3_journal_replay apparmor_profile_enforced
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv, uctl, rte2e, rtctl]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in uctl|rtctl) r=$CTL ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain + AppArmor state
+        run: |
+          rustup default 1.100.1; rustc --version; uname -r
+          cat /sys/module/apparmor/parameters/enabled; command -v apparmor_parser
+      - name: rustfmt + xtask ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rustkube-rt --no-deps --all-targets -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rustkube-rt --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          grep -E '^\s+(PASS|FAIL) .*(f293|unreadable|unframeable)' gate.txt || true
+          n=$(grep -cE '^\s+PASS .*(f293_tests|unreadable|unframeable_replayed)' gate.txt || true); echo "f293 tests passed: $n"
+          test "$n" -ge 12
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0, each slice alone
+        if: matrix.leg == 'msrv'
+        run: |
+          set -e
+          for r in $S1 $S2 $FIX; do
+            git checkout -q "$r"; git log --oneline -1
+            cargo +1.85.0 check --locked -p rustkube-rt --all-targets
+          done
+      - name: unit control (must fail on the journal decode error)
+        if: matrix.leg == 'uctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube-rt --no-fail-fast -E 'test(f293_ctl_future_tag_journal_opens)' 2>&1 | tee ctl.txt
+          rc="${PIPESTATUS[0]}"
+          grep -nE 'FAIL|panicked|decode error' ctl.txt | head -20
+          ok=1
+          test "$rc" -ne 0 || { echo "control passed: not red"; ok=0; }
+          grep -qE '^\s+FAIL .*f293_ctl_future_tag_journal_opens' ctl.txt || { echo "the control test did not fail"; ok=0; }
+          grep -q 'DecodeError("container ext tag' ctl.txt || { echo "not red for the decode error"; ok=0; }
+          test $ok = 1 && echo "unit control red for the right reason"
+      - name: privileged rustkube-rt e2e (root, cgroup v2, AppArmor required)
+        if: matrix.leg == 'rte2e' || matrix.leg == 'rtctl'
+        run: |
+          set +e
+          leg=${{ matrix.leg }}
+          cargo test --locked -p rustkube-rt --test e2e --no-run
+          # shellcheck disable=SC2086
+          sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            RK_RT_REQUIRE_E2E=1 RK_REQUIRE_APPARMOR=1 RUST_BACKTRACE=0 \
+            cargo test --locked --offline -p rustkube-rt --test e2e -- --exact $CASES 2>&1 | tee e2e.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^test |^result:|^RK e2e (journal_rollback|f293|apparmor_profile_enforced ok)|RK rt (journal_loaded|recovery_done|recovery_unreadable)' e2e.txt | cut -c1-400
+          grep -hE -A8 'panicked' e2e.txt | cut -c1-400 | head -40
+          ok=1
+          case "$leg" in
+          rte2e)
+            test "$rc" -eq 0 || ok=0
+            for c in $CASES; do grep -qx "test $c ... ok ([0-9]* ms)" e2e.txt || { echo "case $c did not pass"; ok=0; }; done
+            grep -qx 'RK e2e journal_rollback_quarantine ok' e2e.txt || { echo "rollback case did not finish"; ok=0; }
+            grep -q '^RK e2e f293 tagged=4 .*unreadable_killed=3 unreadable_retired=1 ' e2e.txt || { echo "the AppArmor container was not in the rollback"; ok=0; } ;;
+          rtctl)
+            grep -qE '^test journal_rollback_quarantine \.\.\. FAILED' e2e.txt || { echo "the F-293 case did not fail"; ok=0; }
+            grep -q 'timed out waiting for respawned rt ready' e2e.txt || { echo "not red on the rt respawn"; ok=0; }
+            grep -q 'rustkube-rt: decode error: container ext tag' e2e.txt || { echo "no journal decode error from the rt"; ok=0; }
+            for c in ec1_crash_recovery ec3_journal_replay apparmor_profile_enforced; do grep -qx "test $c ... ok ([0-9]* ms)" e2e.txt || { echo "baseline $c did not pass"; ok=0; }; done
+            test $ok = 1 && echo "control failed as required" ;;
+          esac
+          sudo chown -R "$(id -u):$(id -g)" target || true
+          test $ok = 1
