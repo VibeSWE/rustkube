@@ -3,7 +3,7 @@ name: F-267 verify
 
 on:
   push:
-    branches: ["t3/f267-gha-verify*"]
+    branches: ["t3/f267-gha-verify-r2*"]
 
 permissions:
   contents: read
@@ -21,9 +21,9 @@ jobs:
       matrix:
         include:
           - leg: gate
-            sha: 3ae984e5bdd04a62dd0d537e831ba4a74122be70
+            sha: e853224f50b839bef43315b400e7e02394f88aac
           - leg: ctl
-            sha: a3bcbf917e90181ceab28a840f4ec24db135a343
+            sha: 70fd7f7b1650d5eb505b84b1444f6d231c90ce55
     name: ${{ matrix.leg }}
     steps:
       - uses: actions/checkout@v4
