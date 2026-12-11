@@ -420,6 +420,8 @@ pub fn launch_spec(
                 spec.seccomp_profile,
                 crate::api::SeccompProfile::RuntimeDefault
             ),
+        // Only the launcher sets it, for `init` (F-298(a)).
+        devcg_attached: false,
     }
 }
 
@@ -1488,8 +1490,10 @@ impl Rt {
             )
             .map_err(|e| api_err(ErrorCode::FailedPrecondition, e.to_string()))?;
             // Device nodes (no `nodev`): explicitly privileged, every
-            // capability, no user namespace — re-authorized at every start
-            // (also for a journal-recovered spec); the launcher checks again.
+            // capability, no user namespace — or non-privileged with the
+            // device program attached, which only `init` can confirm
+            // (F-298(a)) — re-authorized at every start (also for a
+            // journal-recovered spec); the launcher checks again.
             crate::launch::check_mount_devices(
                 m.devices,
                 spec.privileged,

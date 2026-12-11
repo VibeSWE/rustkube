@@ -27,10 +27,12 @@
 //! * `mountPropagation`: a privileged `Bidirectional` bind returns a mount made
 //!   in the container to the host, `HostToContainer` only receives host mounts,
 //!   `None` neither; unauthorized / private-source `Bidirectional` fails closed.
-//! * Device access (SeaweedFS CSI `hostPath: /dev` → `/dev`): only an explicitly
+//! * Device access (SeaweedFS CSI `hostPath: /dev` → `/dev`): an explicitly
 //!   privileged, fully capable bind with `devices` keeps device nodes usable
 //!   (`nosuid`, no `nodev`); without it start fails on `/dev/null` (`EACCES`),
-//!   and an unauthorized request is refused at create.
+//!   and an unauthorized request is refused at create. F-298(a): a
+//!   non-privileged `devices` bind skips `nodev` only under its attached
+//!   device program, else the start is refused.
 
 #![allow(
     clippy::unwrap_used,
@@ -980,6 +982,183 @@ fn device_cgroup_fallback() {
     c.remove_sandbox(&pod).unwrap();
     drop(root);
     println!("RK e2e device_cgroup_fallback ok");
+}
+
+/// `L` (listing), `O` (open results) and `MI:` (`<point> <options>`) rows
+/// of a [`hostpath_device_nodes_devcg`] container's log, once it printed `done`.
+fn hpdev_rows(c: &mut Client, cid: ContainerId) -> [Vec<String>; 3] {
+    Stack::wait_log(c, cid, "done");
+    let log = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+    println!("RK e2e hostpath_device_nodes_devcg {cid:?}:\n{log}");
+    ["L ", "O ", "MI:"].map(|p| {
+        log.lines()
+            .filter_map(|l| l.splitn(4, ' ').nth(3))
+            .filter_map(|l| l.strip_prefix(p))
+            .map(|l| l.trim().to_owned())
+            .collect()
+    })
+}
+
+/// Per-mount options of the `MI:` row for `point` ([`hpdev_rows`]).
+fn hpdev_opts(mi: &[String], point: &str) -> Vec<String> {
+    let l = mi
+        .iter()
+        .find(|l| l.split(' ').next() == Some(point))
+        .unwrap_or_else(|| panic!("no {point} mount: {mi:?}"));
+    l.split(' ')
+        .nth(1)
+        .unwrap_or_default()
+        .split(',')
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The `O` row of node `n` ([`hpdev_rows`]).
+fn hpdev_open<'a>(opens: &'a [String], n: &str) -> &'a str {
+    opens
+        .iter()
+        .find(|o| o.starts_with(&format!("{n} ")))
+        .unwrap_or_else(|| panic!("{n}: {opens:?}"))
+}
+
+/// The staged `hostPath` of [`hostpath_device_nodes_devcg`]: `card0` =
+/// char 1:3 (runc's default allow list) and `kmsg` = char 1:11 (outside it).
+fn hpdev_nodes(dri: &Path) {
+    std::fs::create_dir_all(dri).unwrap();
+    for (n, minor) in [("card0", "3"), ("kmsg", "11")] {
+        let node = dri.join(n);
+        let st = std::process::Command::new("mknod")
+            .args(["-m", "0666"])
+            .arg(&node)
+            .args(["c", "1", minor])
+            .status()
+            .unwrap();
+        assert!(st.success(), "mknod {}", node.display());
+    }
+}
+
+const HPDEV_SCRIPT: &str = "echo \"L $(ls /hd | tr '\\n' ' ')\"; \
+    for n in card0 kmsg; do \
+      e=$(dd if=/hd/$n of=/dev/null bs=1 count=0 2>&1) && e=OPENED; \
+      echo \"O $n $e\"; \
+    done; \
+    awk '$5==\"/hd\" || $5==\"/pl\" {print \"MI:\" $5 \" \" $6}' /proc/self/mountinfo; \
+    echo done; exec sleep 1000";
+
+/// F-298(a) (non-privileged, real launches): a `hostPath` of device nodes
+/// (the GPU device-plugin `hostPath: /dev/dri` shape, [`hpdev_nodes`]) bound
+/// with `devices` into a non-privileged container with containerd's default
+/// capabilities, next to a plain bind:
+/// * device program attached (`applied` has `devices`): both nodes are
+///   listed, the device bind has no `nodev` (the plain one keeps it),
+///   `card0` opens and `kmsg` fails with `EPERM` from the program;
+/// * `bpf(2)` refused (the `SystemCallFilter=~bpf` venue of
+///   [`device_cgroup_fallback`]): the start is refused with
+///   `devcg::DEVCG_REFUSED` and the payload never runs;
+/// * without `devices` (rc12, the F-298 bug) the bind is `nodev` and both
+///   opens fail with `EACCES`.
+fn hostpath_device_nodes_devcg() {
+    let probe = std::fs::File::open("/sys/fs/cgroup").unwrap();
+    let bpf = rustkube_rt::sys::bpf_query_cgroup_device(&probe).is_ok();
+    println!("RK e2e hostpath_device_nodes_devcg: bpf(2) available={bpf}");
+    let scratch = std::fs::canonicalize(common::private_tempdir("hpdev")).unwrap();
+    let vroot = scratch.join("pods");
+    let (dri, plain) = (vroot.join("u1/volumes/dri"), vroot.join("u1/volumes/plain"));
+    hpdev_nodes(&dri);
+    std::fs::create_dir_all(&plain).unwrap();
+    let vr = vroot.to_string_lossy().into_owned();
+    let mut s = stack("hpdev", &["--volume-root", &vr]);
+    let mut c = s.client();
+    let root = make_rootfs(&s.dir);
+    std::fs::create_dir_all(root.join("hd")).unwrap();
+    std::fs::create_dir_all(root.join("pl")).unwrap();
+    let pod = Stack::sandbox(&mut c, "phpdev", "hpdev-host");
+    let create = |c: &mut Client, id: &str, devices: bool| {
+        let cid = ContainerId::new(id).unwrap();
+        c.create_container(rustkube_rt::api::ContainerSpec {
+            id: Some(cid),
+            pod_uid: Some(pod.clone()),
+            name: id.into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), HPDEV_SCRIPT.into()],
+            rootfs: root.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            capabilities: DEFAULT_CAPS,
+            mounts: vec![
+                rustkube_rt::api::MountSpec {
+                    devices,
+                    ..vol_mount(&dri, "", "/hd", false)
+                },
+                vol_mount(&plain, "", "/pl", false),
+            ],
+            ..rustkube_rt::api::ContainerSpec::default()
+        })
+        .unwrap();
+        cid
+    };
+
+    // rc12 shape: no `devices`, so `nodev` refuses every open with EACCES.
+    let nd = create(&mut c, "hpnodev", false);
+    c.start_container(nd).unwrap();
+    let [ls, opens, mi] = hpdev_rows(&mut c, nd);
+    assert_eq!(ls, ["card0 kmsg"], "{ls:?}");
+    assert!(
+        hpdev_opts(&mi, "/hd").iter().any(|o| o == "nodev"),
+        "{mi:?}"
+    );
+    assert_eq!(opens.len(), 2, "{opens:?}");
+    for o in &opens {
+        assert!(
+            !o.contains("OPENED") && o.contains("Permission denied"),
+            "nodev: {o}"
+        );
+    }
+
+    let dv = create(&mut c, "hpdev", true);
+    if bpf {
+        c.start_container(dv).unwrap();
+        let applied = applied_of(&mut s, "hpdev");
+        assert!(
+            applied.split(',').any(|b| b == "devices"),
+            "device program attached: applied={applied}"
+        );
+        let [ls, opens, mi] = hpdev_rows(&mut c, dv);
+        assert_eq!(ls, ["card0 kmsg"], "{ls:?}");
+        let hd = hpdev_opts(&mi, "/hd");
+        assert!(
+            hd.iter().any(|o| o == "nosuid") && !hd.iter().any(|o| o == "nodev"),
+            "{mi:?}"
+        );
+        assert!(
+            hpdev_opts(&mi, "/pl").iter().any(|o| o == "nodev"),
+            "{mi:?}"
+        );
+        assert_eq!(opens.len(), 2, "{opens:?}");
+        assert!(hpdev_open(&opens, "card0").contains("OPENED"), "{opens:?}");
+        let k = hpdev_open(&opens, "kmsg");
+        assert!(
+            !k.contains("OPENED") && k.contains("Operation not permitted"),
+            "the device program must refuse kmsg with EPERM: {k}"
+        );
+        assert_eq!(
+            c.container_status(dv).unwrap().state,
+            ContainerState::Running
+        );
+    } else {
+        let e = c.start_container(dv).unwrap_err().to_string();
+        println!("RK e2e hostpath_device_nodes_devcg refused: {e}");
+        assert!(rustkube_rt::devcg::is_devcg_refusal(&e), "{e}");
+        assert!(e.contains("mount /hd: "), "{e}");
+        assert_ne!(
+            c.container_status(dv).unwrap().state,
+            ContainerState::Running
+        );
+    }
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    let how = if bpf { "attached" } else { "refused" };
+    println!("RK e2e hostpath_device_nodes_devcg {how} ok");
 }
 
 /// Loads (`-r`) or removes (`-R`) an `AppArmor` profile with `apparmor_parser`.
@@ -2117,8 +2296,8 @@ fn top_dev_mount(log: &str) -> String {
 /// host's `/dev`, staged beneath `--volume-root` the way
 /// `rustkube-kubelet-rt` forwards a non-propagating `hostPath: /dev`
 /// (`host_path: false`), bound over the container's `/dev`:
-/// * rt refuses `devices` at create for `privileged: false` (even with every
-///   capability) and for a privileged container missing `CAP_MKNOD`;
+/// * rt refuses `devices` at create for a privileged container missing
+///   `CAP_MKNOD` (`privileged: false` is `hostpath_device_nodes_devcg`);
 /// * without `devices` (the verifier failure) start fails on the launcher's
 ///   own `open /dev/null` with `EACCES`: the bind is `nodev`;
 /// * with `devices` (explicitly privileged, every capability, no user
@@ -2163,10 +2342,9 @@ fn privileged_host_dev_volume() {
             mounts: vec![dev(devices)],
             ..rustkube_rt::api::ContainerSpec::default()
         };
-    for (id, privileged, caps) in [
-        ("dev-unpriv", false, all),
-        ("dev-nomknod", true, all & !(1 << 27)),
-    ] {
+    // A `privileged: false` request is deferred to the launcher's
+    // device-program gate (F-298(a), `hostpath_device_nodes_devcg`).
+    for (id, privileged, caps) in [("dev-nomknod", true, all & !(1 << 27))] {
         let e = c
             .create_container(spec_for(id, privileged, caps, true))
             .unwrap_err()
@@ -4749,6 +4927,7 @@ fn main() -> ExitCode {
         ("privileged_host_devices", privileged_host_devices),
         ("device_cgroup_default_deny", device_cgroup_default_deny),
         ("device_cgroup_fallback", device_cgroup_fallback),
+        ("hostpath_device_nodes_devcg", hostpath_device_nodes_devcg),
         (
             "host_path_passed_fd_confinement_symlink_and_mountinfo",
             host_path_passed_fd_confinement_symlink_and_mountinfo,

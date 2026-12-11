@@ -234,15 +234,20 @@ pub struct MountSpec {
     /// Keep device nodes usable on this bind: the bind (and every submount
     /// it carries) is remounted `nosuid` but **not** `nodev` (flags bit 4 of
     /// the tagged mount table, [`mount_flags`]). Set by the kubelet adapter
-    /// only for a `hostPath` volume (e.g. `/dev`, so a CSI node plugin can
-    /// open `/dev/fuse` and `/dev/null`) of a `privileged: true` container
-    /// outside a user namespace. rt refuses it at create and at start
-    /// unless the container is explicitly
-    /// [`ContainerSpec::privileged`] **and** holds every capability
-    /// ([`crate::launch::PRIVILEGED_CAPS`]) **and** its sandbox has no user
-    /// namespace ([`crate::launch::check_mount_devices`]); the launcher
-    /// re-checks it and verifies `ST_NOSUID` on the attached bind. Every
-    /// other bind stays `nodev,nosuid`.
+    /// only for a `hostPath` volume outside a user namespace: any of a
+    /// `privileged: true` container (e.g. `/dev`, so a CSI node plugin can
+    /// open `/dev/fuse` and `/dev/null`), or (F-298(a)) a device `hostPath`
+    /// (e.g. `/dev/dri`) of a non-privileged one. rt refuses it at create and
+    /// at start in a user-namespaced sandbox and for an explicitly
+    /// [`ContainerSpec::privileged`] container missing a capability
+    /// ([`crate::launch::PRIVILEGED_CAPS`],
+    /// [`crate::launch::check_mount_devices`]). For a non-privileged
+    /// container `init` keeps device nodes usable only when the launcher
+    /// attached its default-deny device program, which then decides every
+    /// open; otherwise the start is refused
+    /// ([`crate::devcg::DEVCG_REFUSED`], [`crate::launch::check_launch_devcg`]).
+    /// The launcher verifies `ST_NOSUID` on the attached bind. Every other
+    /// bind stays `nodev,nosuid`.
     ///
     /// Trust boundary: rt enforces the `privileged` / capability / user
     /// namespace rules above and strict source confinement (`--volume-root`

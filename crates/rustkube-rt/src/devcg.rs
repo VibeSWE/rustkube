@@ -230,6 +230,26 @@ pub fn attach_default_deny(dir: &std::fs::File, extra: &[DeviceRule]) -> io::Res
         .map_err(|e| io::Error::new(e.kind(), format!("attach device cgroup program: {e}")))
 }
 
+/// F-298(a): the human text of a launch refused because a non-privileged
+/// container asked for device nodes on a `hostPath` bind (no `nodev`,
+/// [`crate::api::MountSpec::devices`]) while its device program is not
+/// attached ([`crate::cgroup::applied::DEVICES`] unset: the host refused
+/// `bpf(2)`, or the container has no cgroup leaf). Such a bind is never
+/// attached without `nodev` and without the program.
+///
+/// Typed on the Rust side, string-stable on the wire: the launcher's error
+/// (`mount <path>: DEVCG_REFUSED; refusing`) reaches the kubelet as the
+/// start error text with the existing error code, never as a new
+/// `ErrorCode` (an older peer would fail to decode the whole response).
+/// Match it with [`is_devcg_refusal`].
+pub const DEVCG_REFUSED: &str = "device access needs the device cgroup, which is not attached";
+
+/// `true` when `msg` (a start error) is a [`DEVCG_REFUSED`] refusal.
+#[must_use]
+pub fn is_devcg_refusal(msg: &str) -> bool {
+    msg.contains(DEVCG_REFUSED)
+}
+
 /// Retries the load with the verifier log, for the error text.
 #[cold]
 #[inline(never)]
@@ -254,6 +274,24 @@ fn load_failed(insns: &[u64], e: &io::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F-298(a): the refusal text is part of the wire contract (the kubelet
+    /// side maps it to a `DeviceCgroupUnavailable` Warning event); changing
+    /// it breaks an older or newer peer's match.
+    #[test]
+    fn devcg_refusal_text_is_pinned() {
+        assert_eq!(
+            DEVCG_REFUSED,
+            "device access needs the device cgroup, which is not attached"
+        );
+        assert!(is_devcg_refusal(&format!(
+            "start: mount /dev/dri: {DEVCG_REFUSED}; refusing"
+        )));
+        assert!(!is_devcg_refusal(
+            "mount /dev: device access (a volume without nodev) is not allowed in a pod \
+             with hostUsers: false"
+        ));
+    }
 
     /// A minimal interpreter for exactly the generator's instruction set; any
     /// other opcode, a backward jump or running off the end panics.

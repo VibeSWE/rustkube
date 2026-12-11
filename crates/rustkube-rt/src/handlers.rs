@@ -166,10 +166,11 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
         ) {
             return Err(api_err(ErrorCode::InvalidArgument, e.to_string()));
         }
-        // Device nodes (a bind without `nodev`) only for an explicitly
-        // privileged container holding every capability; the sandbox's
-        // user namespace is checked in `create_container`, and start and the
-        // launcher re-check everything. Trust boundary: rt itself enforces
+        // Device nodes (a bind without `nodev`) for an explicitly privileged
+        // container holding every capability, or (F-298(a)) a non-privileged
+        // one whose `init` then requires the attached device program; the
+        // sandbox's user namespace is checked in `create_container`, and
+        // start and the launcher re-check everything. Trust boundary: rt itself enforces
         // explicit `privileged`, full `PRIVILEGED_CAPS`, a non-userns sandbox
         // and source confinement (`validate_mount_roots`), but trusts its
         // privileged CRI client (`rustkube-kubelet-rt`) for the volume kind:
@@ -2169,9 +2170,11 @@ mod tests {
     }
 
     /// rt refuses a bind with device nodes (`devices`: no `nodev`) at create
-    /// unless the container is explicitly `privileged` **and** holds every
-    /// capability **and** its sandbox has no user namespace; `devices:
-    /// false` is accepted for any container.
+    /// for an explicitly `privileged` container missing a capability and in
+    /// any user-namespaced sandbox; a privileged one holding every
+    /// capability is authorized, and a `privileged: false` one is accepted
+    /// here and gated by `init` on its attached device program (F-298(a));
+    /// `devices: false` is accepted for any container.
     #[test]
     fn mount_devices_are_authorized_at_create() {
         use crate::api::MountSpec;
@@ -2190,12 +2193,18 @@ mod tests {
         let all = crate::launch::PRIVILEGED_CAPS;
         let mut s = spec();
         s.rootfs = "/rootfs".into();
-        for (privileged, caps) in [
-            (false, 0),
-            (false, all),
-            (true, 0),
-            (true, all & !(1 << 27)),
-        ] {
+        for caps in [0, all] {
+            s.privileged = false;
+            s.capabilities = caps;
+            for ro in [false, true] {
+                s.mounts = vec![mount(true, ro)];
+                validate_container_spec(&s, Isolation::Full).unwrap();
+                let (code, msg) = check_userns_propagation(&s).unwrap_err();
+                assert_eq!(code, ErrorCode::InvalidArgument);
+                assert!(msg.contains("hostUsers: false"), "{msg}");
+            }
+        }
+        for (privileged, caps) in [(true, 0), (true, all & !(1 << 27))] {
             s.privileged = privileged;
             s.capabilities = caps;
             for ro in [false, true] {
