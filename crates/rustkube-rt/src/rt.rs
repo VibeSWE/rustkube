@@ -384,6 +384,11 @@ pub struct Rt {
     /// R4 P1-1: the `--isolation` mode each container was created under
     /// (durable, next to the journal); start / exec refuse a weaker mode.
     pub(crate) iso_ledger: crate::isoledger::IsolationLedger,
+    /// F-301: whether device programs attach on this host
+    /// ([`crate::api::CAP_DEVICE_CGROUP`]): probed once at start
+    /// (`--isolation full` only), then the outcome of each non-privileged
+    /// launch.
+    pub(crate) devcg: crate::devcg::AttachState,
     /// F-096: when [`crate::sys::release_clean_exe_pages`] runs next.
     pub(crate) exe_trim: rustkube_anchor::trim::TrimSchedule,
 }
@@ -478,6 +483,10 @@ pub fn run(cfg: RtConfig) -> io::Result<()> {
                 offered.trim()
             );
         }
+        rt.set_devcg(
+            crate::devcg::probe_attach(&rt.cfg.cgroup_parent).map_err(|e| e.to_string()),
+            "probe",
+        );
     }
     rt.run_dir_fd = Some(run_dir_fd.try_clone()?);
     rt.recover(run_dir_fd.as_fd())?;
@@ -614,6 +623,7 @@ impl Rt {
             crate::isoledger::IsolationLedger::load_at(journal.dir_fd(), journal.state())?;
         let rt = Rt {
             iso_ledger,
+            devcg: crate::devcg::AttachState::Unknown,
             epoll: epoll::create(epoll::CreateFlags::CLOEXEC)?,
             anchor,
             listener: None,
@@ -673,6 +683,29 @@ impl Rt {
     pub(crate) fn drop_pending_fds(&mut self, id: &ContainerId) {
         self.pending_mount_fds.remove(id);
         self.pending_device_fds.remove(id);
+    }
+
+    /// F-301: records whether a device program attached (`source`: `probe`
+    /// at start, `launch` for a non-privileged container), logging each
+    /// change once: an `Err` is the host's refusal, so the node's containers
+    /// run with `nodev` on every mount and no device program.
+    pub(crate) fn set_devcg(&mut self, outcome: Result<(), String>, source: &str) {
+        use crate::devcg::AttachState;
+        let next = if outcome.is_ok() {
+            AttachState::Attaches
+        } else {
+            AttachState::Refused
+        };
+        if next == self.devcg {
+            return;
+        }
+        self.devcg = next;
+        match outcome {
+            Ok(()) => emit!("RK rt device_cgroup state=attaches source={source}"),
+            Err(e) => emit!(
+                "RK rt device_cgroup state=refused source={source} error=\"{e}\" effect=\"containers run with nodev on every mount and no device program; hostPath device binds are refused\" fix=\"allow bpf(2) BPF_PROG_LOAD + BPF_PROG_ATTACH for the runtime (CAP_BPF or CAP_SYS_ADMIN, no seccomp filter on bpf, CONFIG_CGROUP_BPF)\""
+            ),
+        }
     }
 
     /// Anchor `recv` with a deadline (the socket is non-blocking).

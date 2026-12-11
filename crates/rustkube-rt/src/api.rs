@@ -958,7 +958,7 @@ pub enum Response {
 // [`Response::Capabilities`] bit table: mask values (single-bit powers of
 // two, one per feature, never reused); the next free one is 4, not 3.
 //   1 = CAP_APPARMOR_LOCALHOST (F-303)
-//   2 = reserved for CAP_DEVICE_CGROUP (F-301)
+//   2 = CAP_DEVICE_CGROUP (F-301)
 // A client treats an unknown bit as absent and an rt that predates the
 // request (connection dropped) as having none of them.
 
@@ -966,8 +966,20 @@ pub enum Response {
 /// `Localhost` `AppArmor` profile to its init and to every exec (F-286).
 pub const CAP_APPARMOR_LOCALHOST: u64 = 1;
 
+/// [`Response::Capabilities`] bit: this rt attaches the default-deny device
+/// cgroup program to every non-privileged container leaf **right now**
+/// (F-301): its start-up probe ([`crate::devcg::probe_attach`]) or its last
+/// non-privileged launch attached one. Unlike [`CAP_APPARMOR_LOCALHOST`] it
+/// can change while the rt runs (a launch refused by the host clears it, a
+/// later one that attaches sets it again). Absent: the host refuses `bpf(2)`
+/// (containers run with `nodev` on every mount and no device program, and a
+/// `hostPath` device bind is refused, [`crate::devcg::DEVCG_REFUSED`]), the
+/// rt runs `--isolation none` (no leaf, so no program), or the rt predates
+/// it.
+pub const CAP_DEVICE_CGROUP: u64 = 2;
+
 /// Every assigned [`Response::Capabilities`] mask (add new ones here).
-const CAP_MASKS: &[u64] = &[CAP_APPARMOR_LOCALHOST];
+const CAP_MASKS: &[u64] = &[CAP_APPARMOR_LOCALHOST, CAP_DEVICE_CGROUP];
 const _: () = {
     let mut i = 0;
     while i < CAP_MASKS.len() {

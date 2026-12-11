@@ -24,6 +24,13 @@
 //! with `BPF_F_ALLOW_MULTI` a program attached below it can only narrow access.
 //! Nothing is journaled: the policy is derived from the container's existing
 //! `privileged` bit at launch.
+//!
+//! Scope and floor: only `--isolation full` creates container leaves, so
+//! `--isolation none` has no leaf and no program (and never sets
+//! [`crate::api::CAP_DEVICE_CGROUP`]). Loading needs `CONFIG_CGROUP_BPF`,
+//! `CAP_BPF` (or `CAP_SYS_ADMIN`) and `bpf(2)` not filtered by seccomp; before
+//! Linux 5.11 the program's memory is charged to `RLIMIT_MEMLOCK` instead of
+//! the memory cgroup, so a low memlock limit refuses it there.
 
 use std::io;
 
@@ -244,6 +251,58 @@ pub fn attach_default_deny(dir: &std::fs::File, extra: &[DeviceRule]) -> io::Res
 /// Match it with [`is_devcg_refusal`].
 pub const DEVCG_REFUSED: &str = "device access needs the device cgroup, which is not attached";
 
+/// Whether device programs attach on this host, as the rt last saw it
+/// ([`crate::api::CAP_DEVICE_CGROUP`] is set only for
+/// [`AttachState::Attaches`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AttachState {
+    /// Not probed: `--isolation none` (no leaf, no program), or before the
+    /// start-up probe.
+    Unknown,
+    /// The start-up probe or the last non-privileged launch attached one.
+    Attaches,
+    /// The host refused the last attach (probe or launch).
+    Refused,
+}
+
+/// The scratch cgroup [`probe_attach`] creates under the rt's cgroup parent.
+/// `@` is outside the pod-uid and container-id alphabets, so it never aliases
+/// a `pod-<uid>` cgroup (and the orphan sweep ignores it).
+pub const PROBE_LEAF: &str = "@devcg-probe";
+
+/// F-301: attaches the default-deny program to an empty scratch cgroup
+/// ([`PROBE_LEAF`]) under `cgroup_parent` and removes it again (the
+/// attachment goes with the cgroup), so the rt knows before any pod whether
+/// this host lets it attach device programs.
+///
+/// # Errors
+/// The scratch cgroup could not be created, or [`attach_default_deny`]'s
+/// error.
+pub fn probe_attach(cgroup_parent: &std::path::Path) -> io::Result<()> {
+    let leaf = cgroup_parent.join(PROBE_LEAF);
+    match std::fs::create_dir(&leaf) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let r = crate::cgroup::open_cgroup_dir(&leaf).and_then(|d| attach_default_deny(&d, &[]));
+    let _ = std::fs::remove_dir(&leaf);
+    r
+}
+
+/// `true` when an [`attach_default_deny`] error is the kernel rejecting the
+/// program or the attachment itself (`EINVAL`: a verifier or ABI mismatch,
+/// i.e. a RustKube bug or an unsupported kernel; `E2BIG`: the cgroup already
+/// holds 64 programs), not the host's policy (`EPERM`, `ENOSYS`, a seccomp
+/// `EACCES`): those get a louder log line. Decided by the error kind, which
+/// [`attach_default_deny`] keeps from the errno.
+#[must_use]
+pub fn is_kernel_rejection(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::ArgumentListTooLong
+    )
+}
+
 /// `true` when `msg` (a start error) is a [`DEVCG_REFUSED`] refusal.
 #[must_use]
 pub fn is_devcg_refusal(msg: &str) -> bool {
@@ -257,6 +316,8 @@ fn load_failed(insns: &[u64], e: &io::Error) -> io::Error {
     let mut log = vec![0u8; 16 * 1024];
     let detail = match crate::sys::bpf_load_cgroup_device(insns, PROG_NAME, Some(&mut log)) {
         Ok(_) => String::new(),
+        // Refused before the verifier ran (`EPERM`, seccomp): it logged nothing.
+        Err(_) if log.first().is_none_or(|&b| b == 0) => String::new(),
         Err(_) => {
             let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
             let text = String::from_utf8_lossy(log.get(..end).unwrap_or_default());
@@ -265,10 +326,14 @@ fn load_failed(insns: &[u64], e: &io::Error) -> io::Error {
             lines.get(from..).unwrap_or_default().join(" | ")
         }
     };
-    io::Error::new(
-        e.kind(),
-        format!("load device cgroup program: {e}; verifier: {detail}"),
-    )
+    let msg = if detail.is_empty() {
+        format!("load device cgroup program: {e}")
+    } else {
+        format!("load device cgroup program: {e}; verifier: {detail}")
+    };
+    // The kind is kept, so callers tell a policy refusal from a rejection
+    // ([`is_kernel_rejection`]).
+    io::Error::new(e.kind(), msg)
 }
 
 #[cfg(test)]
@@ -291,6 +356,27 @@ mod tests {
             "mount /dev: device access (a volume without nodev) is not allowed in a pod \
              with hostUsers: false"
         ));
+    }
+
+    /// F-301 s1b: a host policy refusal is not a kernel rejection; the
+    /// kind survives [`load_failed`]'s rewrap.
+    #[test]
+    fn kernel_rejection_is_told_from_policy() {
+        let raw = |n| io::Error::from_raw_os_error(n);
+        assert!(is_kernel_rejection(&raw(libc::EINVAL)));
+        assert!(is_kernel_rejection(&raw(libc::E2BIG)));
+        for n in [libc::EPERM, libc::ENOSYS, libc::EACCES] {
+            assert!(!is_kernel_rejection(&raw(n)), "errno {n}");
+        }
+        let wrapped = io::Error::new(raw(libc::EINVAL).kind(), "attach device cgroup program");
+        assert!(is_kernel_rejection(&wrapped));
+    }
+
+    /// F-301 s1b: the probe cgroup can never alias a pod cgroup.
+    #[test]
+    fn probe_leaf_is_no_pod_cgroup() {
+        assert!(!PROBE_LEAF.starts_with("pod-"));
+        assert!(crate::ids::PodUid::new(PROBE_LEAF).is_none());
     }
 
     /// A minimal interpreter for exactly the generator's instruction set; any
