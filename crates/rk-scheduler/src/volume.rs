@@ -465,12 +465,8 @@ async fn write_plan<C: RkClient>(
             continue;
         }
         let m = &b.pvc.metadata;
-        let Some(live_pvc) = get_pvc(client, ctx, &m.namespace, &m.name).await? else {
-            return Err(format!(
-                "binding volumes: claim {}/{} was deleted before binding pv {:?}",
-                m.namespace, m.name, b.pv.metadata.name
-            ));
-        };
+        // DO-NOT-LAND (F-262 negative control): no live re-GET, trust the cache.
+        let live_pvc = PvcObject(rk_api_core::PersistentVolumeClaim::clone(&b.pvc));
         if live_pvc.0.metadata.uid != m.uid {
             return Err(format!(
                 "binding volumes: claim {}/{} UID changed before binding pv {:?}",
