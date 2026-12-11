@@ -1,0 +1,89 @@
+# Branch-only F-262 stress repro (DO-NOT-LAND): runs the instrumented
+# storage::omitted_class_pvc_deleted_between_prebind_get_and_pv_put_keeps_pv_available
+# in a loop under stress-ng CPU contention, records the iteration count and every
+# failure's PV/PVC dump. PASS criterion: zero Released / reclaimed PVs and every
+# claimRef points at the live c-omitted UID. Runs only on pushes to its own branch.
+name: F-262 stress
+
+on:
+  push:
+    branches:
+      - t3/f262-stress-gha
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f262-stress-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  stress:
+    name: stress ${{ matrix.id }} @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: "r1", sha: ffd87fb530fe57d03dfadbff9b999b37b1e8c011, loops: 3, iters: 100 }
+          - { id: "r2", sha: ffd87fb530fe57d03dfadbff9b999b37b1e8c011, loops: 3, iters: 100 }
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the suite binary
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          cargo test --locked -p rk-controller-manager --test suite --no-run --message-format=json > build.json
+          bin=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="suite" and .executable!=null) | .executable' build.json | tail -1)
+          test -x "$bin"; echo "BIN=$bin" >> "$GITHUB_ENV"
+      - name: Stress loop under CPU contention
+        env:
+          LOOPS: ${{ matrix.loops }}
+          ITERS: ${{ matrix.iters }}
+          T: storage::omitted_class_pvc_deleted_between_prebind_get_and_pv_put_keeps_pv_available
+        run: |
+          sudo apt-get install -y -qq stress-ng >/dev/null
+          nproc
+          stress-ng --cpu "$(( $(nproc) * 2 ))" --cpu-method matrixprod --timeout 0 >/dev/null 2>&1 &
+          SP=$!
+          mkdir -p out
+          for l in $(seq "$LOOPS"); do
+            (
+              for i in $(seq "$ITERS"); do
+                if "$BIN" --exact "$T" > "out/l$l-i$i.log" 2>&1; then echo PASS >> "out/l$l.res"; rm -f "out/l$l-i$i.log"
+                else echo FAIL >> "out/l$l.res"; fi
+              done
+            ) &
+          done
+          wait $(jobs -p | grep -v "^$SP$") || true
+          kill "$SP" || true
+          cat out/*.res | sort | uniq -c
+          iters=$(cat out/*.res | wc -l); fails=$(grep -c FAIL out/*.res | awk -F: '{s+=$2} END {print s+0}')
+          echo "ITERATIONS=$iters FAILURES=$fails"
+          shopt -s nullglob
+          bad=0
+          for f in out/*.log; do
+            echo "=== $f"; grep -E 'F262DUMP|panicked|violated|test result' "$f"
+            # Released / reclaimed PV is a durability failure.
+            if grep -qE 'F262DUMP.*(PV phase=Released|PV phase=Failed|PV=GONE)' "$f"; then echo "DURABILITY: Released/reclaimed in $f"; bad=1; fi
+            # Every claimRef must name the live c-omitted UID.
+            while IFS= read -r line; do
+              ref_uid=$(sed -nE 's/.*claimRef=Some\(\("astra1", "c-omitted", "([^"]*)"\)\).*/\1/p' <<<"$line")
+              [ -z "$ref_uid" ] && continue
+              pvc_uid=$(sed -nE 's/.*PVC uid=([^ ]*) .*/\1/p' <<<"$line")
+              if [ "$ref_uid" != "$pvc_uid" ]; then echo "CLAIMREF MISMATCH: $line"; bad=1; fi
+            done < <(grep 'F262DUMP' "$f")
+            if grep -q 'F262DUMP.*claimRef=Some' "$f" && grep -q 'F262DUMP.*claimRef=Some((\"[^a]' "$f"; then echo "FOREIGN claimRef in $f"; bad=1; fi
+          done
+          echo "ITERATIONS=$iters FAILURES=$fails BAD=$bad"
+          [ "$bad" = 0 ] && echo "F262 STRESS OK: zero Released/reclaimed, every claimRef names the live c-omitted UID"
+          exit "$bad"
