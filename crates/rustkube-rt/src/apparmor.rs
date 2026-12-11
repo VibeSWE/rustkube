@@ -2,14 +2,26 @@
 //! loaded-profile check at create, and the fail-closed `aa_change_onexec`
 //! the launcher performs right before the payload's `execve`.
 //!
-//! The runtime applies only a named, already-loaded profile
+//! The runtime applies a named profile
 //! ([`crate::api::ContainerSpec::apparmor_profile`], upstream's
-//! `localhost/<name>` / `type: Localhost`). It has no default profile of its
-//! own yet (F-289): the kubelet sends no profile for `RuntimeDefault`, as for
-//! `Unconfined` and no profile.
+//! `localhost/<name>` / `type: Localhost`). F-289: its default profile
+//! [`DEFAULT_PROFILE`] (containerd's `cri-containerd.apparmor.d`, generated
+//! from the containerd template the homelab's K3s ships, [`generate`]) is carried the same way,
+//! as that name: the kubelet sends it for `RuntimeDefault` and for an unset
+//! profile of a non-privileged container when [`host_supports`] holds
+//! (containerd's `generateApparmorSpecOpts`), and create loads it on first
+//! use ([`load_default_profile`], containerd's `LoadDefaultProfile`).
+//!
+//! Rollback: the default rides the existing `apparmor` wire / journal tag as
+//! a plain profile name, so a runtime from before F-289 replays it like any
+//! `Localhost` profile; the profile stays loaded in the kernel until reboot,
+//! so such a runtime keeps a recovered container confined (and still fails
+//! closed, `ENOENT`, if it is gone).
 //!
 //! * [`host_enabled`] mirrors upstream's `apparmor.IsEnabled` (the
-//!   `securityfs` directory exists and the module parameter reads `Y`).
+//!   `securityfs` directory exists and the module parameter reads `Y`);
+//!   [`host_supports`] is containerd's stricter `apparmor.hostSupports`
+//!   (also `apparmor_parser` present and no `container` environment).
 //! * [`check_profile`] mirrors containerd's CRI checks at container create
 //!   (`apparmor is not supported` without `AppArmor`; `apparmor profile not
 //!   found <name>` when the profile is not in the kernel's loaded list).
@@ -38,6 +50,13 @@ pub const ENABLED_PARAM: &str = "/sys/module/apparmor/parameters/enabled";
 pub const PROFILES_LIST: &str = "/sys/kernel/security/apparmor/profiles";
 /// This thread's `AppArmor` on-exec attribute (Linux 5.8+).
 pub const ONEXEC_ATTR: &std::ffi::CStr = c"/proc/thread-self/attr/apparmor/exec";
+/// The runtime's default profile (containerd's `cri-containerd.apparmor.d`).
+pub const DEFAULT_PROFILE: &str = "rustkube-default";
+/// The parser containerd's `hostSupports` requires (and that loads
+/// [`DEFAULT_PROFILE`]).
+pub const PARSER: &str = "/sbin/apparmor_parser";
+/// Where `#include`d abstractions live (containerd's `macroExists`).
+pub const APPARMOR_D: &str = "/etc/apparmor.d";
 
 /// `true` when this host runs `AppArmor` (upstream `apparmor.IsEnabled`).
 #[must_use]
@@ -50,6 +69,262 @@ pub fn host_enabled() -> bool {
 pub fn host_enabled_at(securityfs: &Path, enabled_param: &Path) -> bool {
     securityfs.exists()
         && std::fs::read(enabled_param).is_ok_and(|b| b.len() > 1 && b.first() == Some(&b'Y'))
+}
+
+/// containerd's `apparmor.hostSupports` (evaluated once per process, like its
+/// `sync.Once`): [`host_enabled`], not inside a container (`container`
+/// environment variable unset or empty) and [`PARSER`] present. Only then do
+/// unset / `RuntimeDefault` containers get [`DEFAULT_PROFILE`].
+#[must_use]
+pub fn host_supports() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| {
+        host_supports_with(
+            host_enabled(),
+            std::env::var_os("container").as_deref(),
+            Path::new(PARSER),
+        )
+    })
+}
+
+/// [`host_supports`] with explicit inputs (tests).
+#[must_use]
+pub fn host_supports_with(
+    enabled: bool,
+    container_env: Option<&std::ffi::OsStr>,
+    parser: &Path,
+) -> bool {
+    enabled && container_env.is_none_or(std::ffi::OsStr::is_empty) && parser.exists()
+}
+
+/// containerd's `cleanProfileName`: the profile part of an `attr/current`
+/// label (`"name (enforce)"` → `"name"`), `unconfined` when empty.
+#[must_use]
+pub fn clean_profile_name(label: &str) -> &str {
+    let name = label
+        .trim_end_matches(['\0', '\n'])
+        .split(' ')
+        .next()
+        .unwrap_or_default();
+    if name.is_empty() { "unconfined" } else { name }
+}
+
+/// The inputs of [`generate`] (containerd's template `data`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProfileData {
+    /// `abi/3.0` when `<apparmor.d>/abi/3.0` exists.
+    pub abi: Option<String>,
+    /// Profile name.
+    pub name: String,
+    /// `#include <tunables/global>` when present, else `@{PROC}=/proc/`.
+    pub imports: Vec<String>,
+    /// `#include <abstractions/base>` when present.
+    pub inner_imports: Vec<String>,
+    /// The runtime's own profile, allowed to signal containers.
+    pub daemon_profile: String,
+    /// `rootlesskit` on `PATH`, allowed to signal containers.
+    pub rootlesskit: Option<String>,
+}
+
+/// containerd's `loadData` for `name` against the abstractions under
+/// `apparmor_d` (its `macroExists`), this process's own profile and
+/// `rootlesskit` on `PATH`.
+#[must_use]
+pub fn load_data(name: &str, apparmor_d: &Path) -> ProfileData {
+    let abi = apparmor_d
+        .join("abi/3.0")
+        .exists()
+        .then(|| "abi/3.0".to_owned());
+    let imports = if apparmor_d.join("tunables/global").exists() {
+        vec!["#include <tunables/global>".to_owned()]
+    } else {
+        vec!["@{PROC}=/proc/".to_owned()]
+    };
+    let inner_imports = if apparmor_d.join("abstractions/base").exists() {
+        vec!["#include <abstractions/base>".to_owned()]
+    } else {
+        Vec::new()
+    };
+    // containerd reads `attr/current` (unreadable: unconfined).
+    let label = std::fs::read_to_string("/proc/self/attr/current").unwrap_or_default();
+    let rootlesskit = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join("rootlesskit"))
+            .find(|f| f.is_file())
+            .map(|f| f.display().to_string())
+    });
+    ProfileData {
+        abi,
+        name: name.to_owned(),
+        imports,
+        inner_imports,
+        daemon_profile: clean_profile_name(&label).to_owned(),
+        rootlesskit,
+    }
+}
+
+/// containerd's `contrib/apparmor/template.go` `defaultTemplate` as shipped
+/// by the K3s the homelab runs (k3s v1.37.2+k3s1 → `k3s-io/containerd`
+/// v2.3.7-k3s1; Apache-2.0, itself from moby's `profiles/apparmor`),
+/// rendered byte for byte like its `text/template`. The F-289 proof renders
+/// that Go template on the same host and compares.
+#[must_use]
+pub fn generate(p: &ProfileData) -> String {
+    use std::fmt::Write as _;
+    let name = &p.name;
+    let mut o = String::with_capacity(2048);
+    o.push('\n');
+    if let Some(abi) = &p.abi {
+        write!(o, "abi <{abi}>,\n").ok();
+    }
+    o.push('\n');
+    for i in &p.imports {
+        write!(o, "\n{i}\n").ok();
+    }
+    write!(
+        o,
+        "\n\nprofile {name} flags=(attach_disconnected,mediate_deleted) {{\n"
+    )
+    .ok();
+    for i in &p.inner_imports {
+        write!(o, "\n  {i}\n").ok();
+    }
+    let daemon = &p.daemon_profile;
+    write!(
+        o,
+        "\n\n  network,\n  capability,\n  file,\n  umount,\n\
+         \x20 # Host (privileged) processes may send signals to container processes.\n\
+         \x20 signal (receive) peer=unconfined,\n\
+         \x20 # runc may send signals to container processes.\n\
+         \x20 signal (receive) peer=runc,\n\
+         \x20 # crun may send signals to container processes.\n\
+         \x20 signal (receive) peer=crun,\n\
+         \x20 # Manager may send signals to container processes.\n\
+         \x20 signal (receive) peer={daemon},\n\
+         \x20 # Container processes may send signals amongst themselves.\n\
+         \x20 signal (send,receive) peer={name},\n"
+    )
+    .ok();
+    if let Some(r) = &p.rootlesskit {
+        write!(
+            o,
+            "\n  # https://github.com/containerd/nerdctl/issues/2730\n  signal (receive) peer={r},\n"
+        )
+        .ok();
+    }
+    write!(
+        o,
+        "{DEFAULT_PROFILE_BODY}  ptrace (trace,tracedby,read,readby) peer={name},\n}}\n"
+    )
+    .ok();
+    o
+}
+
+/// The fixed rules of containerd's template after the signal rules.
+const DEFAULT_PROFILE_BODY: &str = "
+
+  deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
+  # deny write to files not in /proc/<number>/** or /proc/sys/**
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
+  deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
+  deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
+  deny @{PROC}/sysrq-trigger rwklx,
+  deny @{PROC}/kcore rwklx,
+
+  deny mount,
+
+  deny /sys/[^f]*/** wklx,
+  deny /sys/f[^s]*/** wklx,
+  deny /sys/fs/[^c]*/** wklx,
+  deny /sys/fs/c[^g]*/** wklx,
+  deny /sys/fs/cg[^r]*/** wklx,
+  deny /sys/firmware/** rwklx,
+  deny /sys/devices/virtual/powercap/** rwklx,
+  deny /sys/kernel/security/** rwklx,
+
+  # allow processes within the container to trace each other,
+  # provided all other LSM and yama setting allow it.
+";
+
+/// containerd's `WithDefaultProfile` at container create: when `name` is
+/// [`DEFAULT_PROFILE`] on a host that [`host_supports`], it is generated and
+/// loaded on first use ([`load_default_profile`]); any other name is left to
+/// [`check_profile`].
+///
+/// # Errors
+/// containerd's `failed to generate apparmor spec opts: load apparmor
+/// profile …` when the default profile cannot be loaded (the container is
+/// refused).
+pub fn ensure_default_loaded(name: &str) -> Result<(), String> {
+    if name != DEFAULT_PROFILE || !host_supports() {
+        return Ok(());
+    }
+    load_default_profile(name).map_err(|m| format!("failed to generate apparmor spec opts: {m}"))
+}
+
+/// Serializes [`load_default_profile`] (one parser run per missing profile).
+static LOAD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// containerd's `LoadDefaultProfile`: nothing to do when `name` is already
+/// loaded (a profile loaded before keeps its rules until reboot, exactly like
+/// containerd); otherwise generates it ([`load_data`] + [`generate`]) and
+/// loads it with `apparmor_parser -Kr` (replace, no cache), the profile text
+/// on stdin instead of containerd's temp file.
+///
+/// # Errors
+/// `load apparmor profile <name>: …` (containerd's text): the profile list
+/// is unreadable, the parser cannot run, or it fails (`parser error(<out>)`).
+pub fn load_default_profile(name: &str) -> Result<(), String> {
+    let _serial = LOAD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    load_default_profile_with(
+        || std::fs::read_to_string(PROFILES_LIST),
+        |text| run_parser(Path::new(PARSER), text),
+        name,
+    )
+}
+
+/// [`load_default_profile`] with an explicit profile list and parser (tests).
+///
+/// # Errors
+/// As [`load_default_profile`].
+pub fn load_default_profile_with(
+    list: impl FnOnce() -> io::Result<String>,
+    parse: impl FnOnce(&str) -> Result<(), String>,
+    name: &str,
+) -> Result<(), String> {
+    let wrap = |e: String| format!("load apparmor profile {name}: {e}");
+    match list() {
+        Ok(l) if profile_listed(&l, name) => return Ok(()),
+        Ok(_) => {}
+        Err(e) => return Err(wrap(e.to_string())),
+    }
+    parse(&generate(&load_data(name, Path::new(APPARMOR_D)))).map_err(wrap)
+}
+
+/// `apparmor_parser -Kr` with `text` on stdin; containerd's `parser
+/// error(%q)` on failure.
+fn run_parser(parser: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(parser)
+        .arg("-Kr")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("run {}: {e}", parser.display()))?;
+    let wrote = child.stdin.take().map(|mut i| i.write_all(text.as_bytes()));
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("wait {}: {e}", parser.display()))?;
+    let mut msg = String::from_utf8_lossy(&out.stdout).into_owned();
+    msg.push_str(&String::from_utf8_lossy(&out.stderr));
+    if out.status.success() && !matches!(wrote, Some(Err(_))) {
+        return Ok(());
+    }
+    Err(format!("parser error({:?}): {}", msg.trim(), out.status))
 }
 
 /// `true` when `list` (the [`PROFILES_LIST`] text) names a loaded profile
@@ -205,6 +480,189 @@ mod tests {
             assert_eq!(host_enabled_at(&fs, &param), want, "{v:?}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn host_supports_mirrors_containerd() {
+        let dir = std::env::temp_dir().join(format!("rk-aa-sup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let parser = dir.join("apparmor_parser");
+        let none: Option<&std::ffi::OsStr> = None;
+        assert!(!host_supports_with(true, none, &parser), "no parser");
+        std::fs::write(&parser, b"").unwrap();
+        assert!(host_supports_with(true, none, &parser));
+        assert!(
+            host_supports_with(true, Some("".as_ref()), &parser),
+            "empty env"
+        );
+        assert!(!host_supports_with(true, Some("docker".as_ref()), &parser));
+        assert!(!host_supports_with(
+            true,
+            Some("systemd-nspawn".as_ref()),
+            &parser
+        ));
+        assert!(!host_supports_with(false, none, &parser), "AppArmor off");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn clean_profile_name_matches_containerd() {
+        for (label, want) in [
+            ("unconfined\n", "unconfined"),
+            ("rk-daemon (enforce)\n", "rk-daemon"),
+            ("/usr/bin/x (complain)", "/usr/bin/x"),
+            ("", "unconfined"),
+            ("\0", "unconfined"),
+        ] {
+            assert_eq!(clean_profile_name(label), want, "{label:?}");
+        }
+    }
+
+    fn data(includes: bool) -> ProfileData {
+        ProfileData {
+            abi: includes.then(|| "abi/3.0".to_owned()),
+            name: DEFAULT_PROFILE.to_owned(),
+            imports: vec![
+                if includes {
+                    "#include <tunables/global>"
+                } else {
+                    "@{PROC}=/proc/"
+                }
+                .to_owned(),
+            ],
+            inner_imports: if includes {
+                vec!["#include <abstractions/base>".to_owned()]
+            } else {
+                Vec::new()
+            },
+            daemon_profile: "unconfined".to_owned(),
+            rootlesskit: None,
+        }
+    }
+
+    /// F-289: the generated default profile carries every rule of
+    /// containerd v2.3.7-k3s1's template (the homelab K3s's containerd;
+    /// failing before: no default profile).
+    #[test]
+    fn default_profile_is_containerds_template() {
+        // F-289 proof hook: the profile this host would load, for a byte
+        // comparison with containerd's own `text/template` rendering.
+        if let Some(out) = std::env::var_os("RK_DUMP_DEFAULT_PROFILE") {
+            let text = generate(&load_data(DEFAULT_PROFILE, Path::new(APPARMOR_D)));
+            std::fs::write(out, text).unwrap();
+        }
+        let p = generate(&data(true));
+        let lines: Vec<&str> = p.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let want = [
+            "abi <abi/3.0>,",
+            "#include <tunables/global>",
+            "profile rustkube-default flags=(attach_disconnected,mediate_deleted) {",
+            "#include <abstractions/base>",
+            "network,",
+            "capability,",
+            "file,",
+            "umount,",
+            "# Host (privileged) processes may send signals to container processes.",
+            "signal (receive) peer=unconfined,",
+            "# runc may send signals to container processes.",
+            "signal (receive) peer=runc,",
+            "# crun may send signals to container processes.",
+            "signal (receive) peer=crun,",
+            "# Manager may send signals to container processes.",
+            "signal (receive) peer=unconfined,",
+            "# Container processes may send signals amongst themselves.",
+            "signal (send,receive) peer=rustkube-default,",
+            "deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)",
+            "# deny write to files not in /proc/<number>/** or /proc/sys/**",
+            "deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,",
+            "deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)",
+            "deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/",
+            "deny @{PROC}/sysrq-trigger rwklx,",
+            "deny @{PROC}/kcore rwklx,",
+            "deny mount,",
+            "deny /sys/[^f]*/** wklx,",
+            "deny /sys/f[^s]*/** wklx,",
+            "deny /sys/fs/[^c]*/** wklx,",
+            "deny /sys/fs/c[^g]*/** wklx,",
+            "deny /sys/fs/cg[^r]*/** wklx,",
+            "deny /sys/firmware/** rwklx,",
+            "deny /sys/devices/virtual/powercap/** rwklx,",
+            "deny /sys/kernel/security/** rwklx,",
+            "# allow processes within the container to trace each other,",
+            "# provided all other LSM and yama setting allow it.",
+            "ptrace (trace,tracedby,read,readby) peer=rustkube-default,",
+            "}",
+        ];
+        assert_eq!(lines, want);
+        let bare = generate(&ProfileData {
+            daemon_profile: "rk-daemon".to_owned(),
+            rootlesskit: Some("/usr/bin/rootlesskit".to_owned()),
+            ..data(false)
+        });
+        assert!(bare.starts_with("\n\n\n@{PROC}=/proc/\n"), "{bare:?}");
+        assert!(!bare.contains("abi <"), "{bare}");
+        assert!(!bare.contains("#include"), "{bare}");
+        assert!(
+            bare.contains("  signal (receive) peer=rk-daemon,\n"),
+            "{bare}"
+        );
+        assert!(
+            bare.contains("  signal (receive) peer=/usr/bin/rootlesskit,\n"),
+            "{bare}"
+        );
+    }
+
+    #[test]
+    fn default_profile_loads_only_when_missing() {
+        let loaded = || Ok("rustkube-default (enforce)\nother (enforce)\n".to_owned());
+        let never = |_: &str| -> Result<(), String> { Err("parser ran".to_owned()) };
+        assert_eq!(
+            load_default_profile_with(loaded, never, DEFAULT_PROFILE),
+            Ok(())
+        );
+
+        let mut text = String::new();
+        let missing = || Ok("rustkube-default-x (enforce)\n".to_owned());
+        assert_eq!(
+            load_default_profile_with(
+                missing,
+                |t| {
+                    text = t.to_owned();
+                    Ok(())
+                },
+                DEFAULT_PROFILE
+            ),
+            Ok(())
+        );
+        assert!(
+            text.contains("profile rustkube-default flags=(attach_disconnected,mediate_deleted) {")
+        );
+
+        let e = load_default_profile_with(
+            missing,
+            |_| Err("parser error(\"boom\"): exit status: 1".to_owned()),
+            DEFAULT_PROFILE,
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "load apparmor profile rustkube-default: parser error(\"boom\"): exit status: 1"
+        );
+        let e = load_default_profile_with(
+            || Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            never,
+            DEFAULT_PROFILE,
+        )
+        .unwrap_err();
+        assert!(
+            e.starts_with("load apparmor profile rustkube-default: "),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn default_profile_name_is_a_valid_profile_name() {
+        assert!(crate::api::apparmor_profile_name_ok(DEFAULT_PROFILE));
     }
 
     #[test]
