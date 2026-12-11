@@ -33,6 +33,19 @@ fx.PODS = {
 fx.MARKERS = {k: v["spec"]["containers"][0]["command"][2] for k, v in fx.PODS.items()}
 
 
+def f294_pods():
+    """--f294-pods: the F-294 fixture's four pods (plain, privileged, procmount, apparmor)."""
+    fx.PODS = {
+        "plain": fx.pod("plain", "294001"),
+        "privileged": fx.pod("privileged", "294002", csc={"privileged": True}),
+        "procmount": fx.pod("procmount", "294003", spec_extra={"hostUsers": False},
+                            csc={"procMount": "Unmasked"}),
+        "apparmor": fx.pod("apparmor", "294004", csc={"appArmorProfile": {
+            "type": "Localhost", "localhostProfile": fx.PROFILE}}),
+    }
+    fx.MARKERS = {k: v["spec"]["containers"][0]["command"][2] for k, v in fx.PODS.items()}
+
+
 def events_for(v, name):
     code, ev = v.api.req("GET", "/api/v1/namespaces/default/events?fieldSelector="
                          f"involvedObject.name%3Df294-{name}")
@@ -50,11 +63,18 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--cni-bin-dir", required=True)
     ap.add_argument("--busybox", default="/bin/busybox")
+    ap.add_argument("--swap", action="store_true",
+                    help="repoint <W>/bin at a byte-identical copy at another path before the restart")
+    ap.add_argument("--f294-pods", action="store_true")
     a = ap.parse_args()
+    if a.f294_pods:
+        f294_pods()
     os.makedirs(a.work, mode=0o700, exist_ok=True)
     v = fx.Venue(a)
     reg = None
     try:
+        if a.f294_pods:
+            fx.setup_apparmor()
         fx.setup_cgroup()
         v.cni_conf = fx.write_cni(v.work)
         img = os.path.join(v.work, "image")
@@ -77,6 +97,12 @@ def main():
         if a.mode in ("server", "both"):
             rc = v.stop_server()
             fx.log(f"server stopped rc={rc} (detach); rt={fx.rt_procs()}")
+            if a.swap:
+                cp = os.path.join(v.work, "copy", "rustkube")
+                os.makedirs(os.path.dirname(cp), exist_ok=True)
+                fx.sh(["cp", a.bin, cp])
+                fx.link_bins(v.work, cp)
+                fx.log(f"<W>/bin now -> {cp}")
             err = v.start_server("second")
             if err:
                 fx.log(f"SECOND SERVER: {err}")

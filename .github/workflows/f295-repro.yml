@@ -8,13 +8,14 @@ permissions:
   actions: read
 jobs:
   repro:
-    name: repro ${{ matrix.mode }}
+    name: repro ${{ matrix.v }} rep${{ matrix.rep }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        mode: [server, rt, both]
+        v: [swap, swap-f294pods, f294pods, fixture-self]
+        rep: [1, 2]
     steps:
       - uses: actions/checkout@v4
       - name: Bytes (F-286 r4 release, reused from run 48750493567)
@@ -29,25 +30,34 @@ jobs:
           set -euo pipefail
           sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
           sudo apt-get update -qq
-          sudo apt-get install -y -qq containernetworking-plugins busybox-static >/dev/null
+          sudo apt-get install -y -qq containernetworking-plugins apparmor busybox-static >/dev/null
           [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo swapoff -a
           br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
           echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
       - name: Repro
         run: |
-          sudo python3 tools/f295-userns-restart-repro/repro.py --bin "$PWD/kit/rustkube" --mode ${{ matrix.mode }} \
-            --work /var/lib/rk-f294 --cni-bin-dir "$CNI_BIN_DIR" 2>&1 | tee "$RUNNER_TEMP/report.txt"
+          case "${{ matrix.v }}" in
+            swap) extra="--swap";; swap-f294pods) extra="--swap --f294-pods";; f294pods) extra="--f294-pods";;
+          esac
+          if [ "${{ matrix.v }}" = fixture-self ]; then
+            mkdir -p kit/new kit/old; cp kit/rustkube kit/new/; cp kit/rustkube kit/old/
+            sudo python3 tools/f294-rt-rollback-fixture/fixture.py run --new "$PWD/kit/new/rustkube" --old "$PWD/kit/old/rustkube" \
+              --work /var/lib/rk-f294 --cni-bin-dir "$CNI_BIN_DIR" --expect-fail report 2>&1 | tee "$RUNNER_TEMP/report.txt"
+          else
+            sudo python3 tools/f295-userns-restart-repro/repro.py --bin "$PWD/kit/rustkube" --mode both $extra \
+              --work /var/lib/rk-f294 --cni-bin-dir "$CNI_BIN_DIR" 2>&1 | tee "$RUNNER_TEMP/report.txt"
+          fi
           exit "${PIPESTATUS[0]}"
       - name: Logs
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/logs"
-          sudo sh -c "cp /var/lib/rk-f294/server-*.log /var/lib/rk-f294/data/rustkube-rt.log $RUNNER_TEMP/logs/ 2>/dev/null; chmod -R a+r $RUNNER_TEMP/logs" || true
+          sudo sh -c "cp /var/lib/rk-f294/server-*.log /var/lib/rk-f294/data/kubelet*.log /var/lib/rk-f294/data/rustkube-rt.log $RUNNER_TEMP/logs/ 2>/dev/null; chmod -R a+r $RUNNER_TEMP/logs" || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: f295-${{ matrix.mode }}
+          name: f295-${{ matrix.v }}-${{ matrix.rep }}
           path: |
             ${{ runner.temp }}/report.txt
             ${{ runner.temp }}/logs
