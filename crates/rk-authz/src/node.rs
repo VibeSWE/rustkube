@@ -1807,4 +1807,292 @@ mod tests {
             }
         }
     }
+
+    // Mutation-testing survivors (cargo-mutants, .github/workflows/mutants.yml):
+    // node-isolation decisions and graph bookkeeping no test pinned.
+
+    #[test]
+    fn csinodes_are_own_node_only() {
+        let authz = NodeAuthorizer::new(Arc::new(NodeGraph::new()));
+        let g = vec![GROUP_SYSTEM_NODES.to_owned()];
+        let csi = |n| ResourceAttrs::new("storage.k8s.io", "csinodes").name(n);
+        let d = |verb, n| decide(&authz, "system:node:a", &g, verb, "", csi(n));
+        for verb in ["get", "update", "patch", "delete"] {
+            assert_eq!(d(verb, "a"), Decision::Allow, "{verb}");
+            assert_eq!(d(verb, "b"), NO, "{verb}");
+        }
+        // Any name on create: NodeRestriction admission pins it.
+        assert_eq!(d("create", "a"), Decision::Allow);
+        assert_eq!(d("create", "b"), Decision::Allow);
+        for verb in ["list", "watch", "deletecollection"] {
+            assert_eq!(d(verb, "a"), NO, "{verb}");
+        }
+        let explain = |verb, n| {
+            authz.explain(&Attributes::new(AuthzRequest {
+                user: UserInfo::new("system:node:a", &g),
+                verb,
+                namespace: "",
+                target: Target::Resource(csi(n)),
+            }))
+        };
+        assert_eq!(explain("update", "a").reason, "");
+        assert_eq!(
+            explain("update", "b").reason,
+            "can only access CSINode with the same name as the requesting node"
+        );
+    }
+
+    #[test]
+    fn graph_only_mode_has_no_opinion_outside_the_graph() {
+        let graph = Arc::new(NodeGraph::new());
+        let full = NodeAuthorizer::new(Arc::clone(&graph));
+        let only = NodeAuthorizer::new(graph).graph_only(true);
+        let g = vec![GROUP_SYSTEM_NODES.to_owned()];
+        let u = "system:node:a";
+        let lease = || ResourceAttrs::new("coordination.k8s.io", "leases").name("a");
+        let csi = || ResourceAttrs::new("storage.k8s.io", "csinodes").name("a");
+        let node = || ResourceAttrs::new("", "nodes").name("a");
+        let slices = || ResourceAttrs::new("discovery.k8s.io", "endpointslices");
+        assert_eq!(
+            decide(&full, u, &g, "update", "kube-node-lease", lease()),
+            Decision::Allow
+        );
+        assert_eq!(decide(&full, u, &g, "update", "", csi()), Decision::Allow);
+        assert_eq!(decide(&full, u, &g, "patch", "", node()), Decision::Allow);
+        assert_eq!(decide(&full, u, &g, "watch", "", slices()), Decision::Allow);
+        assert_eq!(
+            decide(&only, u, &g, "update", "kube-node-lease", lease()),
+            NO
+        );
+        assert_eq!(decide(&only, u, &g, "update", "", csi()), NO);
+        assert_eq!(decide(&only, u, &g, "patch", "", node()), NO);
+        assert_eq!(decide(&only, u, &g, "watch", "", slices()), NO);
+    }
+
+    #[test]
+    fn pvc_reads_and_status_writes_follow_live_pods() {
+        let graph = Arc::new(NodeGraph::new());
+        let authz = NodeAuthorizer::new(Arc::clone(&graph));
+        let g = vec![GROUP_SYSTEM_NODES.to_owned()];
+        graph.upsert_pod(&pod("ns", "run", "a", "s", "live"));
+        let mut done = pod("ns", "done", "a", "s", "old");
+        done.status.phase = "Succeeded".to_owned();
+        graph.upsert_pod(&done);
+        let pvc = |n| ResourceAttrs::new("", "persistentvolumeclaims").name(n);
+        let u = "system:node:a";
+        assert_eq!(
+            decide(&authz, u, &g, "get", "ns", pvc("live")),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(&authz, u, &g, "get", "ns", pvc("old")),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(&authz, "system:node:b", &g, "get", "ns", pvc("live")),
+            NO
+        );
+        for verb in ["get", "update", "patch"] {
+            let st = |n| pvc(n).subresource("status");
+            assert_eq!(
+                decide(&authz, u, &g, verb, "ns", st("live")),
+                Decision::Allow,
+                "{verb}"
+            );
+            assert_eq!(
+                decide(&authz, u, &g, verb, "ns", st("old")),
+                NO,
+                "{verb}: terminal pod"
+            );
+            assert_eq!(
+                decide(&authz, "system:node:b", &g, verb, "ns", st("live")),
+                NO,
+                "{verb}"
+            );
+        }
+        for verb in ["create", "delete", "list"] {
+            assert_eq!(
+                decide(&authz, u, &g, verb, "ns", pvc("live").subresource("status")),
+                NO,
+                "{verb}"
+            );
+        }
+        graph.delete_pod("ns", "run");
+        assert_eq!(
+            decide(
+                &authz,
+                u,
+                &g,
+                "update",
+                "ns",
+                pvc("live").subresource("status")
+            ),
+            NO
+        );
+    }
+
+    #[test]
+    fn graph_gating_covers_exactly_node_graph_requests() {
+        let graph = Arc::new(NodeGraph::new());
+        let full = NodeAuthorizer::new(Arc::clone(&graph));
+        let only = NodeAuthorizer::new(graph).graph_only(true);
+        let nodes = vec![GROUP_SYSTEM_NODES.to_owned()];
+        let none: Vec<String> = Vec::new();
+        let gated = |a: &NodeAuthorizer, user, groups: &[String], verb, res| {
+            a.is_graph_gated(&Attributes::new(AuthzRequest {
+                user: UserInfo::new(user, groups),
+                verb,
+                namespace: "ns",
+                target: Target::Resource(res),
+            }))
+        };
+        let n = "system:node:a";
+        for r in [
+            "secrets",
+            "configmaps",
+            "persistentvolumeclaims",
+            "persistentvolumes",
+            "serviceaccounts",
+        ] {
+            let res = || ResourceAttrs::new("", r).name("x");
+            assert!(gated(&full, n, &nodes, "get", res()), "{r}");
+            assert!(gated(&only, n, &nodes, "get", res()), "{r}");
+            assert!(!gated(&full, "alice", &none, "get", res()), "{r}");
+            assert!(
+                !gated(&full, n, &none, "get", res()),
+                "{r}: not in system:nodes"
+            );
+            assert!(
+                !gated(&full, n, &nodes, "get", ResourceAttrs::new("apps", r)),
+                "{r}"
+            );
+        }
+        assert!(!gated(
+            &full,
+            n,
+            &nodes,
+            "get",
+            ResourceAttrs::new("", "pods")
+        ));
+        let pcr = || ResourceAttrs::new("certificates.k8s.io", "podcertificaterequests").name("x");
+        assert!(gated(&full, n, &nodes, "get", pcr()));
+        assert!(gated(&full, n, &nodes, "delete", pcr()));
+        assert!(!gated(&full, n, &nodes, "list", pcr()));
+        assert!(!gated(&full, n, &nodes, "create", pcr()));
+        assert!(!gated(&only, n, &nodes, "get", pcr()));
+        let csr = ResourceAttrs::new("certificates.k8s.io", "certificatesigningrequests").name("x");
+        assert!(!gated(&full, n, &nodes, "get", csr));
+        assert!(
+            !full.is_graph_gated(&Attributes::new(AuthzRequest::non_resource(
+                UserInfo::new(n, &nodes),
+                "get",
+                "/healthz"
+            )))
+        );
+    }
+
+    #[test]
+    fn graph_resync_and_revision_bookkeeping() {
+        let graph = NodeGraph::new();
+        let p1 = pod("ns", "p1", "a", "s1", "");
+        let p2 = pod("ns", "p2", "b", "s2", "");
+        graph.upsert_pod(&p1);
+        graph.upsert_pod(&p2);
+        assert_eq!(graph.pod_count(), 2);
+        graph.replace_all(
+            [&p2],
+            [] as [&PersistentVolumeClaim; 0],
+            [] as [&PersistentVolume; 0],
+        );
+        assert_eq!(graph.pod_count(), 1);
+        assert!(
+            !has_secret(&graph, "a", "ns", "s1"),
+            "relist drops vanished pods"
+        );
+        assert!(has_secret(&graph, "b", "ns", "s2"));
+        assert_eq!(graph.revision(), 0);
+        graph.set_revision(7);
+        graph.set_revision(5);
+        assert_eq!(graph.revision(), 7, "the applied revision never regresses");
+        graph.clear();
+        assert_eq!(graph.revision(), 0);
+        assert_eq!(graph.pod_count(), 0);
+        assert!(!has_secret(&graph, "b", "ns", "s2"));
+    }
+
+    #[test]
+    fn deleting_or_misnaming_the_claim_revokes_the_volume() {
+        let graph = NodeGraph::new();
+        let pv1 = GraphObject::PersistentVolume { name: "pv1" };
+        graph.upsert_pod(&pod("ns", "p", "a", "s", "claim"));
+        graph.upsert_pvc(&bound_pvc("ns", "claim", "u1", "pv1", "Bound"));
+        graph.upsert_pv(&csi_pv("pv1", ("ns", "claim", "u1")));
+        assert!(graph.has_path("a", pv1));
+        graph.delete_pvc("ns", "claim");
+        assert!(!graph.has_path("a", pv1));
+        assert!(!has_secret(&graph, "a", "drivers", "node-publish"));
+        graph.upsert_pvc(&bound_pvc("ns", "claim", "u1", "pv1", "Bound"));
+        assert!(graph.has_path("a", pv1));
+        // The claimRef must name this claim's namespace, name AND uid.
+        for claim in [
+            ("ns", "other", "u1"),
+            ("other", "claim", "u1"),
+            ("ns", "claim", "u2"),
+        ] {
+            graph.upsert_pv(&csi_pv("pv1", claim));
+            assert!(!graph.has_path("a", pv1), "{claim:?}");
+        }
+    }
+
+    #[test]
+    fn env_references_grant_reads() {
+        use rk_api_core::{
+            ConfigMapEnvSource, Container, EnvFromSource, EnvVar, EnvVarSource,
+            LocalObjectReference, SecretKeySelector,
+        };
+        let graph = Arc::new(NodeGraph::new());
+        let authz = NodeAuthorizer::new(Arc::clone(&graph));
+        let g = vec![GROUP_SYSTEM_NODES.to_owned()];
+        let mut p = pod("ns", "p", "a", "vol", "");
+        p.spec.init_containers.push(Container {
+            env: vec![EnvVar {
+                name: "X".to_owned(),
+                value_from: Some(Box::new(EnvVarSource {
+                    secret_key_ref: Some(Box::new(SecretKeySelector {
+                        local_object_reference: LocalObjectReference {
+                            name: "env-secret".to_owned(),
+                        },
+                        ..SecretKeySelector::default()
+                    })),
+                    ..EnvVarSource::default()
+                })),
+                ..EnvVar::default()
+            }],
+            env_from: vec![EnvFromSource {
+                config_map_ref: Some(Box::new(ConfigMapEnvSource {
+                    local_object_reference: LocalObjectReference {
+                        name: "env-cm".to_owned(),
+                    },
+                    ..ConfigMapEnvSource::default()
+                })),
+                ..EnvFromSource::default()
+            }],
+            ..Container::default()
+        });
+        graph.upsert_pod(&p);
+        let u = "system:node:a";
+        let get = |r, n| {
+            decide(
+                &authz,
+                u,
+                &g,
+                "get",
+                "ns",
+                ResourceAttrs::new("", r).name(n),
+            )
+        };
+        assert_eq!(get("secrets", "env-secret"), Decision::Allow);
+        assert_eq!(get("configmaps", "env-cm"), Decision::Allow);
+        assert_eq!(get("secrets", "env-cm"), NO);
+    }
 }
