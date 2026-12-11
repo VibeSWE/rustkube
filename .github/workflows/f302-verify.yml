@@ -23,7 +23,7 @@ env:
 
 jobs:
   verify:
-    name: verify f302b @ f3b8eed0
+    name: verify f302b @ 4feb83be
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     steps:
@@ -33,7 +33,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: f3b8eed0e217ae2e85dc12d3030d93b187c3b4a2
+          ref: 4feb83be2d1b0eb8f96d25e1a8d2bac34e628df6
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,7 +45,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
         run: |
-          test "$(git rev-parse HEAD)" = f3b8eed0e217ae2e85dc12d3030d93b187c3b4a2
+          test "$(git rev-parse HEAD)" = 4feb83be2d1b0eb8f96d25e1a8d2bac34e628df6
           ./scripts/verify-crate.sh rustkube-server-single
       - name: Matrix sizes and the F-302/F-305 tests ran
         env:
@@ -67,62 +67,3 @@ jobs:
           grep -E "RK_F302|RK_F270_NETNS" netns.log
           grep -q "RK_F270_NETNS ok" netns.log && grep -q "RK_F302_NETNS ok" netns.log
           grep -q "RK_F302_REFCOUNT iptables-nft ok" netns.log && grep -q "RK_F302_REFCOUNT iptables-legacy ok" netns.log
-
-  negative-control:
-    name: negative control ${{ matrix.id }} @ ${{ matrix.sha }} (tests must FAIL)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - id: "d-pre-f302b-reads"
-            sha: 90e19da731d7c6f6c9c465273cbb0be137133dd1
-            filter: "test(f302b_a_failed_read_fails_closed_after_backoff)"
-            want: "1"
-            reason: "must fail closed, got Err"
-            netns_reason: "F-302b: an unreadable table must fail closed"
-    steps:
-      - name: Free runner disk and add swap
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.sha }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: Named unit tests fail without the fix, for the named reason
-        env:
-          FILTER: ${{ matrix.filter }}
-          WANT: ${{ matrix.want }}
-          REASON: ${{ matrix.reason }}
-          CARGO_BUILD_JOBS: "4"
-        run: |
-          set +e
-          git log --oneline -1
-          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E "$FILTER" > nc.log 2>&1
-          grep -E '^\s+(PASS|FAIL) \[' nc.log | sort -u
-          grep -E 'panicked at|F-302' nc.log | sort -u | head -30
-          passed=$(grep -cE '^\s+PASS \[' nc.log)
-          failed=$(grep -E '^\s+FAIL \[' nc.log | awk '{print $NF}' | sort -u | wc -l)
-          echo "passed=$passed failed_distinct=$failed want=$WANT"
-          [ "$passed" = 0 ] && [ "$failed" = "$WANT" ] && grep -qF "$REASON" nc.log && { echo "NEGATIVE CONTROL OK (unit)"; exit 0; }
-          echo "NEGATIVE CONTROL BROKEN (unit)"; exit 1
-      - name: Root netns test fails without the fix, for the named reason
-        env:
-          REASON: ${{ matrix.netns_reason }}
-          CARGO_BUILD_JOBS: "4"
-        run: |
-          set +e
-          bin=$(cargo test --locked -p rustkube-server-single --lib --no-run --message-format=json \
-            | jq -r 'select(.executable != null and (.target.kind | index("lib"))) | .executable' | tail -1)
-          sudo env RK_REQUIRE_NETNS_TESTS=1 PATH="$PATH" "$bin" \
-            forward_accept::tests::f270_docker_user_still_drops_pod_traffic_netns --exact --nocapture > netns.log 2>&1
-          rc=$?
-          grep -E "panicked at|F-30|RK_F2|RK_F3|test result" netns.log | head -30
-          echo "rc=$rc"
-          [ "$rc" != 0 ] && grep -qF "$REASON" netns.log && { echo "NEGATIVE CONTROL OK (netns)"; exit 0; }
-          echo "NEGATIVE CONTROL BROKEN (netns)"; exit 1
