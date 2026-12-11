@@ -22,6 +22,42 @@ fn node_condition(n: &v1::Node, ty: &str) -> Option<(String, String)> {
         .map(|c| (c.status.clone(), c.reason.clone()))
 }
 
+/// F-292 (upstream node e2e `mount_rro_linux_test.go` `supportsRRO` reads
+/// `runtimeHandlers[name == ""].features.recursiveReadOnlyMounts`): the
+/// node advertises every runtime handler with the recursive read-only and
+/// user-namespace support the kubelet enforces for it.
+#[tokio::test(start_paused = true)]
+async fn node_status_advertises_runtime_handler_features() {
+    let h = Harness::start().await;
+    h.rt.set_recursive_read_only(true);
+    h.rt.set_runtime_handler("kata", true);
+    let features = |n: &v1::Node| {
+        n.status
+            .runtime_handlers
+            .iter()
+            .map(|r| {
+                let f = r.features.as_deref().cloned().unwrap_or_default();
+                (
+                    r.name.clone(),
+                    f.recursive_read_only_mounts,
+                    f.user_namespaces,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let want = [
+        (String::new(), Some(true), Some(false)),
+        ("kata".to_owned(), Some(false), Some(true)),
+    ];
+    wait_until("runtimeHandlers", Duration::from_secs(60), || {
+        h.api
+            .get::<v1::Node>("", NODE)
+            .is_some_and(|n| features(&n) == want)
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn registers_node_with_capacity_labels_conditions_and_taints() {
     let mut cfg = config();

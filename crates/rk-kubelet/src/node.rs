@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use crate::api::{NodeObj, Typed, to_time};
 use crate::config::KubeletConfig;
 use crate::error::{Error, Result};
+use crate::runtime::PodRuntime;
 
 /// Operating system reported by this kubelet (`kubernetes.io/os` and
 /// `status.nodeInfo.operatingSystem`), matching upstream `runtime.GOOS` on Linux
@@ -699,6 +700,31 @@ async fn adopt_node<C: RkClient>(
 #[derive(Debug, Default)]
 pub struct NodeStatusReporter {
     last: Option<(tokio::time::Instant, v1::NodeStatus)>,
+    /// `status.runtimeHandlers` to report ([`Self::set_runtime_handlers`]);
+    /// `None` keeps what the stored `Node` has.
+    runtime_handlers: Option<Vec<v1::NodeRuntimeHandler>>,
+}
+
+/// F-292 (upstream `setters.go` `RuntimeHandlers` from CRI
+/// `RuntimeStatus.runtime_handlers`): one `node.status.runtimeHandlers`
+/// entry per handler `rt` serves, with `features.recursiveReadOnlyMounts`
+/// and `features.userNamespaces` exactly as the kubelet enforces them
+/// ([`PodRuntime::supports_recursive_read_only_for_handler`],
+/// [`PodRuntime::supports_user_namespaces_for_handler`]).
+#[must_use]
+pub fn runtime_handlers<R: PodRuntime>(rt: &R) -> Vec<v1::NodeRuntimeHandler> {
+    rt.runtime_handler_names()
+        .into_iter()
+        .map(|name| v1::NodeRuntimeHandler {
+            features: Some(Box::new(v1::NodeRuntimeHandlerFeatures {
+                recursive_read_only_mounts: Some(
+                    rt.supports_recursive_read_only_for_handler(&name),
+                ),
+                user_namespaces: Some(rt.supports_user_namespaces_for_handler(&name)),
+            })),
+            name,
+        })
+        .collect()
 }
 
 /// Result of [`NodeStatusReporter::sync`].
@@ -732,6 +758,12 @@ fn monotonic_heartbeat_time(existing: &[v1::NodeCondition], now: SystemTime) -> 
 }
 
 impl NodeStatusReporter {
+    /// Reports `handlers` as `status.runtimeHandlers` from the next sync on
+    /// ([`runtime_handlers`]).
+    pub fn set_runtime_handlers(&mut self, handlers: Vec<v1::NodeRuntimeHandler>) {
+        self.runtime_handlers = Some(handlers);
+    }
+
     /// Recomputes and (if needed) writes `nodes/<name>/status`, retrying
     /// conflicts with a fresh GET (5 attempts, `nodeStatusUpdateRetry`).
     ///
@@ -794,6 +826,9 @@ impl NodeStatusReporter {
             status.node_info = node_info(cfg);
             status.daemon_endpoints.kubelet_endpoint.port = cfg.kubelet_port;
             status.volumes_in_use.clone_from(&in_use);
+            if let Some(h) = &self.runtime_handlers {
+                status.runtime_handlers.clone_from(h);
+            }
             let effective_now = monotonic_heartbeat_time(&node.0.status.conditions, now);
             status.conditions = merge_conditions(&node.0.status.conditions, health, effective_now);
             let due = self.last.as_ref().is_none_or(|(at, prev)| {
