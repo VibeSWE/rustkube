@@ -269,12 +269,11 @@ pub fn check_devices(s: &ContainerSpec) -> Result<(), ApiErr> {
     Ok(())
 }
 
-/// F-300: a create request names no device node (rt will resolve each
-/// entry's kind and numbers from its passed fd alone), and until rt binds
-/// devices every mapping is refused.
+/// F-300: a create request names no device node: rt resolves each entry's
+/// kind and numbers from its passed fd alone ([`resolve_devices`]).
 ///
 /// # Errors
-/// `InvalidArgument` for a pre-resolved device, `Unsupported` otherwise.
+/// `InvalidArgument` for a pre-resolved device.
 pub fn check_device_request(s: &ContainerSpec) -> Result<(), ApiErr> {
     if s.devices
         .iter()
@@ -285,14 +284,79 @@ pub fn check_device_request(s: &ContainerSpec) -> Result<(), ApiErr> {
             "device kind and numbers are resolved by rt from the passed fd",
         ));
     }
-    if s.devices.is_empty() {
-        Ok(())
-    } else {
-        Err(api_err(
-            ErrorCode::Unsupported,
-            "device mappings are not supported by this rt",
-        ))
+    Ok(())
+}
+
+/// F-300: takes one passed fd per `spec.devices` entry from `fds` (after the
+/// mount source fds) and fills in each entry's kind and numbers from that
+/// fd's `fstat` (a character or block node only). Two mappings of one path
+/// must still be identical once resolved.
+///
+/// # Errors
+/// `InvalidArgument`: a missing fd, a fd that is not a device node, or one
+/// path mapped to two nodes.
+pub fn resolve_devices(
+    spec: &mut ContainerSpec,
+    fds: &mut impl Iterator<Item = OwnedFd>,
+) -> Result<Vec<OwnedFd>, ApiErr> {
+    use std::os::fd::AsFd as _;
+    let mut out = Vec::with_capacity(spec.devices.len());
+    for d in &mut spec.devices {
+        let fd = fds
+            .next()
+            .ok_or_else(|| api_err(ErrorCode::InvalidArgument, "missing passed device fd"))?;
+        let (block, major, minor) = crate::launch::stat_device_fd(fd.as_fd()).map_err(|e| {
+            api_err(
+                ErrorCode::InvalidArgument,
+                format!("device {}: {e}", d.container_path),
+            )
+        })?;
+        d.kind = if block {
+            crate::api::DeviceKind::Block
+        } else {
+            crate::api::DeviceKind::Char
+        };
+        d.major = major;
+        d.minor = minor;
+        out.push(fd);
     }
+    check_devices(spec)?;
+    Ok(out)
+}
+
+/// The passed fds of a create request, in order: one per `source_fd`
+/// mount (validated against its `root_identity`), then one per device
+/// ([`resolve_devices`]); none may be left over.
+///
+/// # Errors
+/// `InvalidArgument`: a missing, invalid or extra fd.
+fn take_passed_fds(
+    spec: &mut ContainerSpec,
+    fds: Vec<OwnedFd>,
+) -> Result<(Vec<Option<OwnedFd>>, Vec<OwnedFd>), ApiErr> {
+    use std::os::fd::AsFd as _;
+    let mut fd_iter = fds.into_iter();
+    let mut mount_fds: Vec<Option<OwnedFd>> = Vec::with_capacity(spec.mounts.len());
+    for m in &spec.mounts {
+        if m.source_fd {
+            let fd = fd_iter.next().ok_or_else(|| {
+                api_err(ErrorCode::InvalidArgument, "missing passed mount source fd")
+            })?;
+            crate::launch::validate_passed_mount_fd(fd.as_fd(), m.root_identity)
+                .map_err(|e| api_err(ErrorCode::InvalidArgument, e.to_string()))?;
+            mount_fds.push(Some(fd));
+        } else {
+            mount_fds.push(None);
+        }
+    }
+    let device_fds = resolve_devices(spec, &mut fd_iter)?;
+    if fd_iter.next().is_some() {
+        return Err(api_err(
+            ErrorCode::InvalidArgument,
+            "extra passed mount source fds",
+        ));
+    }
+    Ok((mount_fds, device_fds))
 }
 
 /// What a container in a user-namespaced (`hostUsers: false`) sandbox may
@@ -1110,7 +1174,6 @@ impl Rt {
         fds: Vec<OwnedFd>,
         proto: u8,
     ) -> Result<(), ApiErr> {
-        use std::os::fd::AsFd as _;
         if (!fds.is_empty() || spec.mounts.iter().any(|m| m.source_fd))
             && proto < api::API_VERSION_V3
         {
@@ -1184,27 +1247,12 @@ impl Rt {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default();
         }
-        validate_mount_roots(&spec, self.cfg.volume_root.as_deref(), fds.len())?;
-        let mut fd_iter = fds.into_iter();
-        let mut mount_fds: Vec<Option<OwnedFd>> = Vec::with_capacity(spec.mounts.len());
-        for m in &spec.mounts {
-            if m.source_fd {
-                let fd = fd_iter.next().ok_or_else(|| {
-                    api_err(ErrorCode::InvalidArgument, "missing passed mount source fd")
-                })?;
-                crate::launch::validate_passed_mount_fd(fd.as_fd(), m.root_identity)
-                    .map_err(|e| api_err(ErrorCode::InvalidArgument, e.to_string()))?;
-                mount_fds.push(Some(fd));
-            } else {
-                mount_fds.push(None);
-            }
-        }
-        if fd_iter.next().is_some() {
-            return Err(api_err(
-                ErrorCode::InvalidArgument,
-                "extra passed mount source fds",
-            ));
-        }
+        validate_mount_roots(
+            &spec,
+            self.cfg.volume_root.as_deref(),
+            fds.len().saturating_sub(spec.devices.len()),
+        )?;
+        let (mount_fds, device_fds) = take_passed_fds(&mut spec, fds)?;
         if !ids::is_strictly_below(Path::new(&spec.log_path), &self.cfg.log_root) {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
@@ -1237,6 +1285,9 @@ impl Rt {
         if mount_fds.iter().any(Option::is_some) {
             self.pending_mount_fds.insert(id, mount_fds);
         }
+        if !device_fds.is_empty() {
+            self.pending_device_fds.insert(id, device_fds);
+        }
         Ok(())
     }
 
@@ -1257,7 +1308,7 @@ impl Rt {
             .is_some_and(|l| l.phase != crate::supervise::Phase::Done || l.leaf_cleanup_pending)
             || self.leaf_still_populated(&id);
         if !began && !unfinished {
-            self.pending_mount_fds.remove(&id);
+            self.drop_pending_fds(&id);
             return self.reply(i, req_id, Response::Ok, Vec::new());
         }
         self.waiters.push(Waiter {
@@ -1376,7 +1427,7 @@ impl Rt {
             .map(|(id, _)| *id)
             .collect();
         for id in ids {
-            self.pending_mount_fds.remove(&id);
+            self.drop_pending_fds(&id);
         }
     }
 
@@ -1387,7 +1438,7 @@ impl Rt {
     /// the id can never be torn down by the old one's finalization.
     fn remove_container(&mut self, id: &ContainerId) -> Result<(), ApiErr> {
         let Some(rec) = self.journal.state().containers.get(id) else {
-            self.pending_mount_fds.remove(id);
+            self.drop_pending_fds(id);
             return Ok(()); // idempotent, like CRI
         };
         let pod = rec.spec.pod_uid.clone();
@@ -1403,7 +1454,7 @@ impl Rt {
         }
         // Close any pinned `hostPath` source fds before leaf/container teardown
         // (and even if cgroup cleanup returns a retryable `Unavailable`).
-        self.pending_mount_fds.remove(id);
+        self.drop_pending_fds(id);
         if let Some(i) = self.live_index(id) {
             // Exited, but a leftover process still holds stdout/stderr: kill what is
             // left in its leaf and drain in-line (bounded). Removing the record while
@@ -1438,7 +1489,7 @@ impl Rt {
         }
         self.append(EventKind::ContainerRemoved(*id))
             .map_err(|e| journal_err(&e))?;
-        self.pending_mount_fds.remove(id);
+        self.drop_pending_fds(id);
         self.iso_ledger.forget(id);
         self.log_incomplete.remove(id);
         Ok(())
@@ -2992,9 +3043,9 @@ mod tests {
     /// F-300: device mappings need `--isolation full` and a rootfs, a
     /// non-root normalized path outside `/proc` and the cgroup view, and two
     /// mappings of one path must be identical; a create request never names
-    /// the node (rt resolves it) and is refused until rt binds devices.
+    /// the node (rt resolves it), and never in a user namespace.
     #[test]
-    fn device_mappings_are_validated_and_refused_until_supported() {
+    fn device_mappings_are_validated() {
         use crate::api::{DEVICE_ACCESS_READ, DEVICE_ACCESS_WRITE, DeviceKind, DeviceSpec};
         fn dev(path: &str) -> DeviceSpec {
             DeviceSpec {
@@ -3045,11 +3096,7 @@ mod tests {
         assert!(validate_container_spec(&many, Isolation::Full).is_err());
 
         check_device_request(&spec()).unwrap();
-        assert_eq!(
-            check_device_request(&s).unwrap_err().0,
-            ErrorCode::Unsupported,
-            "refused until rt binds devices"
-        );
+        check_device_request(&s).unwrap();
         // F-300: never in a user-namespaced sandbox.
         let m = crate::api::UserNsMapping {
             host_start: 65_536,
@@ -3073,6 +3120,73 @@ mod tests {
             ErrorCode::InvalidArgument,
             "a client never names the node"
         );
+    }
+
+    /// F-300: rt resolves each device from its passed fd alone (a regular
+    /// file is refused), takes exactly one fd per device after the mount
+    /// fds, and refuses one path mapped to two different nodes.
+    #[test]
+    fn devices_resolve_from_passed_fds_only() {
+        use crate::api::{DEVICE_ACCESS_READ, DeviceKind, DeviceSpec};
+        fn open(p: &str) -> OwnedFd {
+            rustix::fs::open(
+                p,
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap()
+        }
+        fn with_devices(paths: [&str; 2]) -> ContainerSpec {
+            let mut s = spec();
+            s.rootfs = "/r".into();
+            s.devices = paths
+                .iter()
+                .map(|p| DeviceSpec {
+                    container_path: (*p).into(),
+                    access: DEVICE_ACCESS_READ,
+                    ..DeviceSpec::default()
+                })
+                .collect();
+            s
+        }
+        let mut s = with_devices(["/dev/a", "/dev/b"]);
+        let (mounts, devs) =
+            take_passed_fds(&mut s, vec![open("/dev/null"), open("/dev/zero")]).unwrap();
+        assert!(mounts.is_empty());
+        assert_eq!(devs.len(), 2);
+        let got: Vec<_> = s
+            .devices
+            .iter()
+            .map(|d| (d.kind, d.major, d.minor))
+            .collect();
+        assert_eq!(got, [(DeviceKind::Char, 1, 3), (DeviceKind::Char, 1, 5)]);
+        for (paths, fds) in [
+            // A regular file is not a device node.
+            (
+                ["/dev/a", "/dev/b"],
+                vec![open("/dev/null"), open("/proc/self/stat")],
+            ),
+            // One fd short, and one extra.
+            (["/dev/a", "/dev/b"], vec![open("/dev/null")]),
+            (
+                ["/dev/a", "/dev/b"],
+                vec![open("/dev/null"), open("/dev/zero"), open("/dev/null")],
+            ),
+            // One path, two different nodes.
+            (
+                ["/dev/a", "/dev/a"],
+                vec![open("/dev/null"), open("/dev/zero")],
+            ),
+        ] {
+            let mut s = with_devices(paths);
+            assert_eq!(
+                take_passed_fds(&mut s, fds).unwrap_err().0,
+                ErrorCode::InvalidArgument
+            );
+        }
+        // One path, the same node twice: identical mappings are fine.
+        let mut s = with_devices(["/dev/a", "/dev/a"]);
+        take_passed_fds(&mut s, vec![open("/dev/null"), open("/dev/null")]).unwrap();
     }
 
     #[test]

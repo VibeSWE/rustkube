@@ -1161,6 +1161,112 @@ fn hostpath_device_nodes_devcg() {
     println!("RK e2e hostpath_device_nodes_devcg {how} ok");
 }
 
+/// F-300 (S5, real launches): a device-plugin allocation. The host node is a
+/// `fuse`-numbered char node (10:229, outside runc's default allow list) in a
+/// scratch directory, passed as an `O_PATH` fd with a `devices` entry for
+/// `/dev/gpu0`; rt resolves the numbers from the fd (the client sends none):
+/// * device program attached: `/dev/gpu0` opens inside the container, and the
+///   leaf's program now allows exactly 10:229 on top of runc's default list —
+///   every other [`DEVCG_DENIED`] sibling (`kmsg`, `mem`, `loop0`, …) is still
+///   `EPERM`;
+/// * `bpf(2)` refused: the start is refused with `devcg::DEVCG_REFUSED` naming
+///   the device path, and the payload never runs.
+fn allocated_devices_devcg() {
+    use rustkube_rt::api::{DEVICE_ACCESS_READ, DEVICE_ACCESS_WRITE, DeviceKind, DeviceSpec};
+    use std::os::fd::AsFd as _;
+    let probe = std::fs::File::open("/sys/fs/cgroup").unwrap();
+    let bpf = rustkube_rt::sys::bpf_query_cgroup_device(&probe).is_ok();
+    println!("RK e2e allocated_devices_devcg: bpf(2) available={bpf}");
+    let scratch = std::fs::canonicalize(common::private_tempdir("allocdev")).unwrap();
+    let node = scratch.join("gpu0");
+    let st = std::process::Command::new("mknod")
+        .args(["-m", "0666"])
+        .arg(&node)
+        .args(["c", "10", "229"])
+        .status()
+        .unwrap();
+    assert!(st.success(), "mknod {}", node.display());
+    let host = rustix::fs::open(
+        &node,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
+    let mut s = stack("allocdev", &[]);
+    let mut c = s.client();
+    let root = make_rootfs(&s.dir);
+    let pod = Stack::sandbox(&mut c, "pallocdev", "allocdev-host");
+    let script = "e=$(dd if=/dev/gpu0 of=/dev/null bs=1 count=0 2>&1) && e=OPENED; \
+                  echo \"G $e\"; echo done; exec sleep 1000";
+    let cid = ContainerId::new("allocdev").unwrap();
+    c.create_container_with_fds(
+        rustkube_rt::api::ContainerSpec {
+            id: Some(cid),
+            pod_uid: Some(pod.clone()),
+            name: "allocdev".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            rootfs: root.path.to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
+            capabilities: DEFAULT_CAPS,
+            devices: vec![DeviceSpec {
+                container_path: "/dev/gpu0".into(),
+                access: DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE,
+                kind: DeviceKind::Unresolved,
+                major: 0,
+                minor: 0,
+            }],
+            ..rustkube_rt::api::ContainerSpec::default()
+        },
+        &[host.as_fd()],
+    )
+    .unwrap();
+    drop(host);
+    if bpf {
+        c.start_container(cid).unwrap();
+        Stack::wait_log(&mut c, cid, "done");
+        let applied = applied_of(&mut s, "allocdev");
+        assert!(
+            applied.split(',').any(|b| b == "devices"),
+            "device program attached: applied={applied}"
+        );
+        let log = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
+        println!("RK e2e allocated_devices_devcg log:\n{log}");
+        let g: Vec<&str> = log.lines().filter(|l| l.contains(" G ")).collect();
+        assert_eq!(g.len(), 1, "{log}");
+        assert!(g[0].contains("OPENED"), "the allocated device opens: {log}");
+        let lp = leaf(&s, "pallocdev", "allocdev");
+        let rows = devcg_probe(Some(lp.as_path()), "allocated");
+        for (n, m, denied) in &rows {
+            assert!(*m, "allocated: mknod of {n} is allowed");
+            let want = n != "fuse" && DEVCG_DENIED.iter().any(|d| d.0 == n);
+            assert_eq!(
+                *denied, want,
+                "allocated: open of {n}: denied={denied}, want {want}: {rows:?}"
+            );
+        }
+        assert_eq!(devcg_programs(&lp), 1, "one device program on the leaf");
+        assert_eq!(
+            c.container_status(cid).unwrap().state,
+            ContainerState::Running
+        );
+    } else {
+        let e = c.start_container(cid).unwrap_err().to_string();
+        println!("RK e2e allocated_devices_devcg refused: {e}");
+        assert!(rustkube_rt::devcg::is_devcg_refusal(&e), "{e}");
+        assert!(e.contains("/dev/gpu0"), "{e}");
+        assert_ne!(
+            c.container_status(cid).unwrap().state,
+            ContainerState::Running
+        );
+    }
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    drop(root);
+    common::remove_tree_unless_mounted(&scratch).unwrap();
+    let how = if bpf { "attached" } else { "refused" };
+    println!("RK e2e allocated_devices_devcg {how} ok");
+}
+
 /// Loads (`-r`) or removes (`-R`) an `AppArmor` profile with `apparmor_parser`.
 fn apparmor_parser(op: &str, profile: &str) {
     use std::io::Write as _;
@@ -4926,6 +5032,7 @@ fn main() -> ExitCode {
         ("device_cgroup_default_deny", device_cgroup_default_deny),
         ("device_cgroup_fallback", device_cgroup_fallback),
         ("hostpath_device_nodes_devcg", hostpath_device_nodes_devcg),
+        ("allocated_devices_devcg", allocated_devices_devcg),
         (
             "host_path_passed_fd_confinement_symlink_and_mountinfo",
             host_path_passed_fd_confinement_symlink_and_mountinfo,
