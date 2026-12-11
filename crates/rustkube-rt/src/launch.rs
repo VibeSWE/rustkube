@@ -2798,12 +2798,14 @@ const MAX_HOST_DEVICES: usize = 4096;
 /// Bound on the `/dev` directory depth walked (`/dev/dri/by-path` is depth 2).
 const MAX_HOST_DEV_DEPTH: usize = 4;
 
-/// The host's char/block device nodes under `/dev`, as paths relative to
-/// `/dev` (symlinks, sockets, FIFOs and regular files are skipped, as are
-/// [`HOST_DEV_SKIP`]), sorted, at most [`MAX_HOST_DEVICES`].
-fn host_device_nodes(root: &Path) -> Vec<PathBuf> {
+/// The host's char/block device nodes under `root` (`/dev`), as paths
+/// relative to it (symlinks, sockets, FIFOs and regular files are skipped, as
+/// are [`HOST_DEV_SKIP`]), sorted, at most `max`; the second value counts the
+/// nodes found past `max` (never silently dropped: the caller warns).
+fn host_device_nodes(root: &Path, max: usize) -> (Vec<PathBuf>, usize) {
     use std::os::unix::fs::FileTypeExt as _;
     let mut out = Vec::new();
+    let mut over = 0usize;
     let mut stack = vec![(PathBuf::new(), 0usize)];
     while let Some((rel, depth)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(root.join(&rel)) else {
@@ -2819,14 +2821,28 @@ fn host_device_nodes(root: &Path) -> Vec<PathBuf> {
             let r = rel.join(&name);
             if ft.is_dir() && depth + 1 < MAX_HOST_DEV_DEPTH {
                 stack.push((r, depth + 1));
-            } else if (ft.is_char_device() || ft.is_block_device()) && out.len() < MAX_HOST_DEVICES
-            {
-                out.push(r);
+            } else if ft.is_char_device() || ft.is_block_device() {
+                if out.len() < max {
+                    out.push(r);
+                } else {
+                    over += 1;
+                }
             }
         }
     }
     out.sort();
-    out
+    (out, over)
+}
+
+/// The launcher's stderr (the rt log) says when the host has more device
+/// nodes than [`MAX_HOST_DEVICES`]: the rest are not passed through.
+#[cold]
+fn warn_host_devices_capped(over: usize) {
+    let _ = writeln!(
+        io::stderr(),
+        "rustkube-launch: WARN privileged container: host /dev has {over} device \
+         node(s) past the {MAX_HOST_DEVICES} passed through; they are not in the container"
+    );
 }
 
 /// F-298(b): a privileged container sees the host's devices in its `/dev`, as
@@ -2838,11 +2854,22 @@ fn host_device_nodes(root: &Path) -> Vec<PathBuf> {
 /// fresh tmpfs, never following a symlink. A name already present (the six
 /// standard nodes) is kept. Only for a privileged container without a user
 /// namespace; returns the number of nodes passed through.
+///
+/// The set is a **snapshot at container start**: a device hot-plugged later
+/// does not appear (and one unplugged stays as a dead node) until the
+/// container restarts, as with containerd's privileged containers. The binds
+/// live only in the container's private mount namespace (the launcher made
+/// `/` recursively `MS_PRIVATE` before building the rootfs), so nothing propagates to the
+/// host and they go away with the namespace.
 fn bind_host_devices(dev: BorrowedFd<'_>) -> io::Result<usize> {
     use rustix::fs::{Mode, OFlags};
     let host = Path::new("/dev");
     let mut n = 0usize;
-    for rel in host_device_nodes(host) {
+    let (nodes, over) = host_device_nodes(host, MAX_HOST_DEVICES);
+    if over > 0 {
+        warn_host_devices_capped(over);
+    }
+    for rel in nodes {
         let mut dir: Option<OwnedFd> = None;
         let comps: Vec<&std::ffi::OsStr> = rel.iter().collect();
         let Some((leaf, parents)) = comps.split_last() else {
@@ -8503,6 +8530,33 @@ mod tests {
 
     fn os(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
+    }
+
+    /// F-298(b): the host `/dev` walk keeps char/block nodes (never the
+    /// skipped `pts`/`ptmx`/`console`, never a symlink) and **counts** what a
+    /// cap leaves out instead of dropping it silently; no root needed.
+    #[test]
+    fn host_device_nodes_skip_and_count_past_the_cap() {
+        use std::os::unix::fs::FileTypeExt as _;
+        let dev = Path::new("/dev");
+        let (all, over) = host_device_nodes(dev, usize::MAX);
+        assert_eq!(over, 0);
+        assert!(all.iter().any(|p| p == Path::new("null")), "{all:?}");
+        for p in &all {
+            let top = p.iter().next().and_then(|c| c.to_str()).unwrap_or_default();
+            assert!(!HOST_DEV_SKIP.contains(&top), "skipped entry walked: {p:?}");
+            let ft = std::fs::symlink_metadata(dev.join(p)).unwrap().file_type();
+            assert!(ft.is_char_device() || ft.is_block_device(), "{p:?}");
+        }
+        let mut sorted = all.clone();
+        sorted.sort();
+        assert_eq!(all, sorted);
+        let (one, over) = host_device_nodes(dev, 1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(over, all.len() - 1, "every node past the cap is counted");
+        let (none, over) = host_device_nodes(dev, 0);
+        assert!(none.is_empty());
+        assert_eq!(over, all.len());
     }
 
     fn scratch(tag: &str) -> PathBuf {

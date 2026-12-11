@@ -482,7 +482,10 @@ fn exec_relay_outside_container_cgroup() {
 /// loop block device the test attaches to a marker file, each with the host's
 /// type and major:minor, and each opens (the loop device reads the marker).
 /// The `/dev` tmpfs itself stays `nodev`. A non-privileged container of the
-/// same pod sees none of them (only the six standard nodes).
+/// same pod sees none of them (only the six standard nodes), and neither does
+/// a privileged container in a user-namespaced pod (`hostUsers: false`).
+/// The device binds exist only in the container's mount namespace (never the
+/// host's) and are gone from every mount namespace once the pod is removed.
 fn privileged_host_devices() {
     let scratch = common::private_tempdir("hostdevs");
     let img = scratch.join("loop.img");
@@ -592,10 +595,95 @@ fn privileged_host_devices() {
             "/dev tmpfs stays nodev: {m}"
         );
     }
+    // The loop node's bind (`<id> <parent> <dev> /loopN /dev/loopN ...`) is in
+    // the privileged container's mount namespace, never in the host's.
+    let priv_pid = c
+        .container_status(ContainerId::new("hdpriv").unwrap())
+        .unwrap()
+        .pid;
+    let loop_root = loopdev.trim_start_matches("/dev");
+    let holders = dev_bind_holders(loop_root, &loopdev);
+    assert!(
+        holders.contains(&priv_pid),
+        "the privileged container ({priv_pid}) holds the {loopdev} bind: {holders:?}"
+    );
+    let own = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(
+        !own.lines().any(|l| is_dev_bind(l, loop_root, &loopdev)),
+        "{loopdev} bind leaked into the host mount namespace:\n{own}"
+    );
     c.stop_sandbox(&pod, 0).unwrap();
     c.remove_sandbox(&pod).unwrap();
+    assert!(
+        wait_until(Duration::from_secs(15), || dev_bind_holders(
+            loop_root, &loopdev
+        )
+        .is_empty()),
+        "{loopdev} bind outlived the pod in: {:?}",
+        dev_bind_holders(loop_root, &loopdev)
+    );
+
+    // `hostUsers: false`: a privileged container gets no host devices.
+    let upod = PodUid::new("phostdevsu").unwrap();
+    c.create_sandbox(rustkube_rt::api::SandboxSpec {
+        pod_uid: upod.clone(),
+        name: "phostdevsu".into(),
+        namespace: "default".into(),
+        hostname: "hostdevs-userns".into(),
+        share_pid: false,
+        host_network: false,
+        host_pid: false,
+        host_ipc: false,
+        user_ns: Some(rustkube_rt::api::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        }),
+    })
+    .unwrap();
+    let ucid = ContainerId::new("hdprivu").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        pod_uid: Some(upod.clone()),
+        ..spec("hdprivu", true, rustkube_rt::launch::PRIVILEGED_CAPS)
+    })
+    .unwrap();
+    c.start_container(ucid).unwrap();
+    Stack::wait_log(&mut c, ucid, "done");
+    let ulog = std::fs::read_to_string(c.container_status(ucid).unwrap().log_path).unwrap();
+    println!("RK e2e privileged_host_devices hdprivu:\n{ulog}");
+    for (p, t) in &want {
+        assert!(
+            !ulog.contains(&format!("T {p} {t}")),
+            "privileged + user namespace: {p} must be absent:\n{ulog}"
+        );
+    }
+    c.stop_sandbox(&upod, 0).unwrap();
+    c.remove_sandbox(&upod).unwrap();
     drop(root);
     println!("RK e2e privileged_host_devices ok");
+}
+
+/// Whether a `mountinfo` line is the bind of the host device node `/dev<root>`
+/// onto `mount_point` (root field = the node's path inside devtmpfs).
+fn is_dev_bind(line: &str, root: &str, mount_point: &str) -> bool {
+    let mut f = line.split(' ').skip(3);
+    f.next() == Some(root) && f.next() == Some(mount_point)
+}
+
+/// Pids whose mount namespace has the bind of `/dev<root>` on `mount_point`.
+fn dev_bind_holders(root: &str, mount_point: &str) -> Vec<i32> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").unwrap().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|p| p.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(mi) = std::fs::read_to_string(e.path().join("mountinfo")) else {
+            continue;
+        };
+        if mi.lines().any(|l| is_dev_bind(l, root, mount_point)) {
+            out.push(pid);
+        }
+    }
+    out
 }
 
 /// containerd's default capability set (CRI non-privileged), incl. `CAP_MKNOD`.
