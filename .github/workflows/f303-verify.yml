@@ -1,0 +1,42 @@
+# F-303 verify (branch-only, never lands), toolchain 1.100.1.
+name: F-303 verify
+on:
+  push:
+    branches: ["t3/f303-gha-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TARGET_DIR: /mnt/rk-target
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: s1
+            sha: 160d5340947b770655300ef42d45f41413efb4f0
+          - leg: s2
+            sha: 39f5d3e0f70f4cdd97aa300e913e57f97125ef41
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - run: sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
+      - run: cargo fmt --all --check
+      - if: matrix.leg == 's1'
+        run: cargo clippy --locked -p rustkube-rt --all-targets -- -D warnings
+      - if: matrix.leg == 's2'
+        run: >
+          cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt
+          -p rustkube-server-node-stream --all-targets -- -D warnings
