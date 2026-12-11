@@ -847,6 +847,8 @@ pub fn security_config(
         }
     }
     let seccomp_profile = resolve_seccomp_profile(&c.name, privileged, psc, csc)?;
+    let apparmor_profile = crate::apparmor::resolve(pod, &c.name, csc)
+        .map_err(|e| err(ErrorKind::Config, format!("container {:?}: {e}", c.name)))?;
     Ok(SecurityConfig {
         uid,
         gid,
@@ -861,8 +863,7 @@ pub fn security_config(
         // `ConvertToRuntimeMaskedPaths`): anything but `Unmasked` is `Default`.
         unmasked_proc_mount: csc.and_then(|s| s.proc_mount.as_deref()) == Some("Unmasked"),
         seccomp_profile,
-        // Resolved from the pod by F-286 3/3.
-        apparmor_profile: crate::runtime::AppArmorProfile::Unset,
+        apparmor_profile,
     })
 }
 
@@ -1350,6 +1351,43 @@ mod tests {
         assert_eq!(s.capabilities, cap_bit("NET_ADMIN").unwrap());
         assert_eq!(s.uid, 1000);
         assert!(s.no_new_privs && s.readonly_rootfs);
+    }
+
+    /// F-286: the effective AppArmor profile reaches `SecurityConfig`
+    /// (annotation form here; precedence is pinned in `crate::apparmor`), and
+    /// a `Localhost` profile without a name is a config error.
+    #[test]
+    fn security_config_carries_the_apparmor_profile() {
+        use crate::runtime::AppArmorProfile;
+        let mut pod = v1::Pod::default();
+        let mut c = v1::Container {
+            name: "app".to_owned(),
+            ..v1::Container::default()
+        };
+        let s = security_config(&pod, &c, &ImageRef::default()).unwrap();
+        assert_eq!(s.apparmor_profile, AppArmorProfile::Unset);
+        pod.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            "container.apparmor.security.beta.kubernetes.io/app".to_owned(),
+            "localhost/deny-write".to_owned(),
+        )]));
+        let s = security_config(&pod, &c, &ImageRef::default()).unwrap();
+        assert_eq!(
+            s.apparmor_profile,
+            AppArmorProfile::Localhost("deny-write".to_owned())
+        );
+        c.security_context = Some(Box::new(v1::SecurityContext {
+            app_armor_profile: Some(Box::new(v1::AppArmorProfile {
+                type_: "Localhost".to_owned(),
+                localhost_profile: None,
+            })),
+            ..v1::SecurityContext::default()
+        }));
+        let e = security_config(&pod, &c, &ImageRef::default()).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("missing localhost apparmor profile name"),
+            "{e}"
+        );
     }
 
     #[test]

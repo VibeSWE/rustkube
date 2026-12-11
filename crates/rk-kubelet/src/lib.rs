@@ -49,6 +49,7 @@
 pub mod adapters;
 pub mod allocation;
 pub mod api;
+pub mod apparmor;
 pub mod checkpoint;
 pub mod clock;
 pub mod config;

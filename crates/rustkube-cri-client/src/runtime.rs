@@ -2649,6 +2649,12 @@ impl CriPodRuntime {
 }
 
 impl PodRuntime for CriPodRuntime {
+    /// F-286: the CRI runtime receives every profile
+    /// (`LinuxContainerSecurityContext.apparmor`) and enforces it.
+    fn supports_apparmor_profile(&self, _profile: &AppArmorProfile) -> bool {
+        true
+    }
+
     fn create_sandbox(
         &self,
         cfg: &SandboxConfig,
