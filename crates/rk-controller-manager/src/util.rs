@@ -578,45 +578,44 @@ fn duration_nanos_since(now: Time, t: Time) -> i128 {
     n - o
 }
 
-/// Upstream `logarithmicRankDiff`: compares `floor(log2(now - t))` buckets.
-fn log_rank_diff(t1: Time, t2: Time, now: Time) -> i64 {
-    let rank = |t: Time| -> i64 {
-        let d = duration_nanos_since(now, t);
-        if d > 0 {
-            i64::from(u128::try_from(d).map_or(0, u128::ilog2))
-        } else {
-            -1
-        }
-    };
-    rank(t1) - rank(t2)
+/// Upstream `logarithmicRankDiff` bucket of `t`: `floor(log2(now - t))`, `-1`
+/// for a `t` at or after `now` (newer buckets are smaller).
+fn log_rank(t: Time, now: Time) -> i64 {
+    let d = duration_nanos_since(now, t);
+    if d > 0 {
+        i64::from(u128::try_from(d).map_or(0, u128::ilog2))
+    } else {
+        -1
+    }
 }
 
-/// `afterOrZero(t1, t2)`: `t1` zero ranks first, otherwise newer first.
-fn after_or_zero(t1: Time, t2: Time) -> bool {
-    if t1.is_zero() || t2.is_zero() {
-        return t1.is_zero();
+/// Deletion-order key of one timestamp: a zero time first (upstream
+/// `afterOrZero`), then the newer one first: by exact time without a `now`,
+/// by [`log_rank`] bucket with one (`LogarithmicScaleDown`).
+fn deletion_time_key(t: Time, now: Time) -> (bool, i128) {
+    if t.is_zero() {
+        return (false, 0);
     }
-    t1 > t2
+    if now.is_zero() {
+        return (true, -duration_nanos_since(t, Time::default()));
+    }
+    (true, i128::from(log_rank(t, now)))
 }
 
-fn compare_times_for_deletion(
-    a: Time,
-    b: Time,
-    now: Time,
-    uid_a: &str,
-    uid_b: &str,
-) -> Option<bool> {
-    if a == b {
-        return None;
-    }
-    if now.is_zero() || a.is_zero() || b.is_zero() {
-        return Some(after_or_zero(a, b));
-    }
-    let diff = log_rank_diff(a, b, now);
-    if diff == 0 {
-        return Some(uid_a < uid_b);
-    }
-    Some(diff < 0)
+/// `true` when the pod with time `a` goes before the pod with time `b`:
+/// [`deletion_time_key`], ties (the same bucket, or the very same time)
+/// broken by UID as upstream breaks same-bucket ties.
+///
+/// Upstream's `ActivePodsWithRanks.Less` instead falls through to the next
+/// criterion when the two times are exactly equal, which is not a strict weak
+/// order (A = B by time, then ranked by restarts or creation, while A and B
+/// are each ranked against a third pod C of the same bucket by UID: A < C <
+/// B < A). Go's `sort.Sort` tolerates that; Rust's `sort_by` may panic on it
+/// ("user-provided comparison function does not correctly implement a total
+/// order"), which aborted the server during a ReplicaSet scale-down under
+/// clusterloader2 load. Equal times therefore rank by UID too.
+fn time_less_for_deletion(a: Time, b: Time, now: Time, uid_a: &str, uid_b: &str) -> bool {
+    (deletion_time_key(a, now), uid_a) < (deletion_time_key(b, now), uid_b)
 }
 
 /// Upstream `ActivePodsWithRanks.Less(i, j)` with `PodDeletionCost` and
@@ -625,8 +624,9 @@ fn compare_times_for_deletion(
 ///
 /// Order: unassigned < assigned; `Pending` < `Unknown` < `Running`; not-ready <
 /// ready; lower `pod-deletion-cost` < higher; doubled-up (higher rank) <
-/// not doubled-up; ready for less time < more; more restarts < fewer; newer <
-/// older.
+/// not doubled-up; ready for less time < more (both ready: decided here,
+/// see [`time_less_for_deletion`]); more restarts < fewer; newer < older.
+/// A strict weak order (a total order on distinct UIDs), as `sort_by` needs.
 #[must_use]
 pub fn pod_deletion_less(a: &Pod, rank_a: usize, b: &Pod, rank_b: usize, now: Time) -> bool {
     let (na, nb) = (&a.spec.node_name, &b.spec.node_name);
@@ -654,24 +654,19 @@ pub fn pod_deletion_less(a: &Pod, rank_a: usize, b: &Pod, rank_b: usize, now: Ti
     if ra && rb {
         let ta = pod_ready_time(a).unwrap_or_default();
         let tb = pod_ready_time(b).unwrap_or_default();
-        if let Some(less) =
-            compare_times_for_deletion(ta, tb, now, &a.metadata.uid, &b.metadata.uid)
-        {
-            return less;
-        }
+        return time_less_for_deletion(ta, tb, now, &a.metadata.uid, &b.metadata.uid);
     }
     let (xa, xb) = (max_container_restarts(a), max_container_restarts(b));
     if xa != xb {
         return xa > xb;
     }
-    compare_times_for_deletion(
+    time_less_for_deletion(
         a.metadata.creation_timestamp,
         b.metadata.creation_timestamp,
         now,
         &a.metadata.uid,
         &b.metadata.uid,
     )
-    .unwrap_or(false)
 }
 
 /// Upstream `getPodsToDelete`: ranks `candidates` by
@@ -902,6 +897,107 @@ mod tests {
             .map(|p| p.metadata.name.clone())
             .collect();
         assert_eq!(order, ["unassigned", "pending", "rnr", "new", "old"]);
+    }
+
+    /// A Ready `Running` pod on `n1` with an explicit UID, ready time,
+    /// container restarts and creation time.
+    fn ready_pod(uid: &str, ready_at: i64, restarts: i32, created: i64) -> Arc<Kube<Pod>> {
+        let mut p = Pod::default();
+        p.metadata.name = uid.to_owned();
+        p.metadata.uid = uid.to_owned();
+        p.metadata.creation_timestamp = Time::from_unix_seconds(created);
+        p.spec.node_name = "n1".to_owned();
+        p.status.phase = phase::RUNNING.to_owned();
+        p.status.conditions.push(rk_api_core::PodCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: Time::from_unix_seconds(ready_at),
+            ..Default::default()
+        });
+        p.status
+            .container_statuses
+            .push(rk_api_core::ContainerStatus {
+                restart_count: restarts,
+                ..Default::default()
+            });
+        Arc::new(Kube(p))
+    }
+
+    /// Every violation of a strict weak order by [`pod_deletion_less`] over
+    /// `pods` (irreflexivity, asymmetry, transitivity of `<` and of
+    /// incomparability), as `(a, b, c)` UIDs.
+    fn order_violations(pods: &[Arc<Kube<Pod>>], now: Time) -> Vec<(String, String, String)> {
+        let less = |a: &Kube<Pod>, b: &Kube<Pod>| pod_deletion_less(a, 0, b, 0, now);
+        let eq = |a: &Kube<Pod>, b: &Kube<Pod>| !less(a, b) && !less(b, a);
+        let uid = |p: &Kube<Pod>| p.metadata.uid.clone();
+        let mut out = Vec::new();
+        for a in pods {
+            if less(a, a) {
+                out.push((uid(a), uid(a), uid(a)));
+            }
+            for b in pods {
+                if less(a, b) && less(b, a) {
+                    out.push((uid(a), uid(b), uid(b)));
+                }
+                for c in pods {
+                    let bad_lt = less(a, b) && less(b, c) && !less(a, c);
+                    let bad_eq = eq(a, b) && eq(b, c) && !eq(a, c);
+                    if bad_lt || bad_eq {
+                        out.push((uid(a), uid(b), uid(c)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn deletion_order_is_a_strict_weak_order_with_equal_times() {
+        let now = Time::from_unix_seconds(100_000);
+        // A and B became Ready in the same second (exactly equal times), C one
+        // second later (the same log2 bucket). Upstream's Less ranks A against B
+        // by restarts but each against C by UID: uid-1 < uid-2 < uid-3 < uid-1.
+        let a = ready_pod("uid-1", 99_000, 0, 98_000);
+        let b = ready_pod("uid-3", 99_000, 1, 98_000);
+        let c = ready_pod("uid-2", 99_001, 0, 98_000);
+        // Non-ready pods: equal creation times fall through the same way.
+        let mut d = (*ready_pod("uid-4", 0, 0, 98_000)).clone();
+        d.status.conditions.clear();
+        let mut e = (*ready_pod("uid-6", 0, 0, 98_000)).clone();
+        e.status.conditions.clear();
+        let mut f = (*ready_pod("uid-5", 0, 0, 98_001)).clone();
+        f.status.conditions.clear();
+        let zero = ready_pod("uid-0", 0, 0, 0);
+        let pods = [a, b, c, Arc::new(d), Arc::new(e), Arc::new(f), zero];
+        assert_eq!(order_violations(&pods, now), Vec::new());
+        assert_eq!(order_violations(&pods, Time::default()), Vec::new());
+    }
+
+    #[test]
+    fn scale_down_of_pods_ready_in_the_same_second_never_panics() {
+        // The clusterloader2 load test shape: hundreds of replicas that became
+        // Ready within a few seconds of each other, some with restarts. Before
+        // the fix `sort_by` aborted the server here ("user-provided comparison
+        // function does not correctly implement a total order").
+        let now = Time::from_unix_seconds(100_000);
+        let pods: Vec<_> = (0..300_i64)
+            .map(|i| {
+                let uid = format!("uid-{:03}", (i * 7919) % 300);
+                ready_pod(&uid, 99_000 + i % 3, i32::from(i % 5 == 0), 98_000 + i % 2)
+            })
+            .collect();
+        let victims = pods_to_delete(&pods, &pods, 150, now);
+        assert_eq!(victims.len(), 150);
+        // Same bucket for every ready time: UID order decides.
+        let mut uids: Vec<_> = victims.iter().map(|p| p.metadata.uid.clone()).collect();
+        let sorted = {
+            let mut s = uids.clone();
+            s.sort();
+            s
+        };
+        assert_eq!(uids, sorted);
+        uids.dedup();
+        assert_eq!(uids.len(), 150);
     }
 
     fn status_error(code: i32, causes: &[&str]) -> ControllerError {
