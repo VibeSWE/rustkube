@@ -126,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
           find reuse -name '*.tar.xz' -print0 | while IFS= read -r -d '' t; do mkdir -p "$t.d"; tar -C "$t.d" -xJf "$t"; done
-          hit=$(find reuse -type f -size +1M -exec sha256sum {} + | awk -v w="${{ matrix.sha256 }}" '$1 == w {print $2; exit}')
+          hit=$(find reuse -type f -size +1M -exec sha256sum {} + | awk -v w="${{ matrix.sha256 }}" '$1 == w && h == "" {h = $2} END {print h}')
           [ -n "$hit" ] || { echo "::error::run ${{ matrix.from_run }} has no bin artifact file with sha256 ${{ matrix.sha256 }}"; exit 1; }
           echo "reusing $hit"; mkdir -p kit/bin && cp "$hit" kit/bin/rustkube
       - name: Free runner disk
