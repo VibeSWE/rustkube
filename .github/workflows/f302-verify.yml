@@ -23,7 +23,7 @@ env:
 
 jobs:
   verify:
-    name: verify f302 @ 80787763
+    name: verify f302 @ d8309128
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     steps:
@@ -33,7 +33,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: 80787763cb5388d92100c6a7ab062966a06970bb
+          ref: d83091280572ee9db2eba81206c0a0c5d9f83f35
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,7 +45,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
         run: |
-          test "$(git rev-parse HEAD)" = 80787763cb5388d92100c6a7ab062966a06970bb
+          test "$(git rev-parse HEAD)" = d83091280572ee9db2eba81206c0a0c5d9f83f35
           ./scripts/verify-crate.sh rustkube-server-single
       - name: Matrix sizes and the F-302/F-305 tests ran
         env:
@@ -54,7 +54,7 @@ jobs:
           cargo nextest run --locked -p rustkube-server-single --lib --no-capture \
             -E 'test(forward_accept::tests::f30) | test(forward_accept::tests::f282_f283_every)' 2>&1 | tee new.log
           grep -E '^\s+PASS \[|matrix: [0-9]+ shapes' new.log
-          test "$(grep -cE '^\s+PASS \[' new.log)" = 5
+          test "$(grep -cE '^\s+PASS \[' new.log)" = 6
       - name: Root netns test (F-270 .. F-284 + F-302, nft and legacy refcount header)
         env:
           CARGO_BUILD_JOBS: "4"
@@ -68,31 +68,6 @@ jobs:
           grep -q "RK_F270_NETNS ok" netns.log && grep -q "RK_F302_NETNS ok" netns.log
           grep -q "RK_F302_REFCOUNT iptables-nft ok" netns.log && grep -q "RK_F302_REFCOUNT iptables-legacy ok" netns.log
 
-  slice1:
-    name: slice 1 alone @ 0dc9f3f7
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - name: Free runner disk and add swap
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
-      - uses: actions/checkout@v4
-        with:
-          ref: 0dc9f3f7da854e26435d7649ca6f472c18c10ec3
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: clippy + forward_accept tests
-        env:
-          CARGO_BUILD_JOBS: "4"
-        run: |
-          cargo clippy --locked -p rustkube-server-single --all-targets --no-deps -- -D warnings
-          cargo nextest run --locked -p rustkube-server-single --lib -E 'test(forward_accept::)'
-
   negative-control:
     name: negative control ${{ matrix.id }} @ ${{ matrix.sha }} (tests must FAIL)
     runs-on: ubuntu-24.04
@@ -101,18 +76,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - id: "a-rc12-semantics"
-            sha: a95f4aba4ef753712d3a4c0afa3fd86070c59b52
-            filter: "test(f302_every_reference_shape) | test(f302_unverifiable) | test(f302_a_changed_table)"
-            want: "3"
-            reason: "references in the table"
-            netns_reason: "F-302: the recheck must delete"
-          - id: "b-rc12-parser-with-refcount"
-            sha: 6314875fd8b40ec3505db51f171bc5172975b3bd
-            filter: "test(f302_every_reference_shape) | test(f302_a_changed_table)"
-            want: "2"
-            reason: "F-302: a well-formed shape must verify"
-            netns_reason: "pod -> pod"
+          - id: "c-recheck-without-accepts"
+            sha: e4fe6fd34b059a5c248340243c4a9fabd7cec5bf
+            filter: "test(f302_recheck_restores_a_flushed_chain)"
+            want: "1"
+            reason: "flushed: FORWARD alone misses it"
+            netns_reason: "F-302: recheck refills"
     steps:
       - name: Free runner disk and add swap
         run: |
