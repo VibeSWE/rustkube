@@ -49,10 +49,15 @@ Optional case (F-289, --late-pod-label <label>):
                   equal to <label> (e.g. `rustkube-default (enforce)` when N carries the runtime
                   default profile and N+1 is older, an upgrade; `unconfined` for no default).
 
+Optional case (F-289, --plain-label <label>):
+  plain_label     the plain pod's container (no securityContext) runs with AppArmor label <label> on
+                  N+1 (else SETUP_ERROR), and at the end that ORIGINAL process is still alive with the
+                  same label (e.g. a rollback of a pod that N+1 confined with its runtime default).
+
 Usage (root): fixture.py run --mode selfexe|siblings --new <rustkube N+1> --old <rustkube N>
                              --work <fresh root-owned dir> --cni-bin-dir <dir> --kubectl <kubectl>
                              [--busybox <static busybox>] [--expect-fail a,b|report]
-                             [--late-pod-label <label>]
+                             [--late-pod-label <label>] [--plain-label <label>]
 Exit: 0 verdict matches the expectation, 1 mismatch, 2 setup error (no verdict).
 """
 
@@ -757,7 +762,8 @@ def main_run(args):
         if not os.access(b, os.X_OK):
             print(f"F294_RESULT SETUP_ERROR not executable: {b}")
             return 2
-    cases = CASES + (("late_pod",) if args.late_pod_label else ())
+    cases = CASES + (("late_pod",) if args.late_pod_label else ()) + (
+        ("plain_label",) if args.plain_label else ())
     want = [] if args.expect_fail == "report" else sorted(x for x in args.expect_fail.split(",") if x)
     if any(w not in cases for w in want):
         print(f"F294_RESULT SETUP_ERROR unknown expect_fail ids {want} (cases: {','.join(cases)})")
@@ -790,10 +796,21 @@ def main_run(args):
             raise SetupError(f"pods not Running on N+1: {json.dumps(pids['__pending__'])[:1500]}")
         v.note_cids()
         baseline(v, pids)
+        if args.plain_label:
+            a = attrs(pids["plain"])
+            got = a["label"] if a else None
+            if got != args.plain_label:
+                raise SetupError(f"plain pod label on N+1 is {got!r}, want {args.plain_label!r}")
         log(f"N+1 baseline OK: {pids} cids={v.cids}")
         sampler = Sampler(pids["plain"])
         sampler.start()
         (run_selfexe if args.mode == "selfexe" else run_siblings)(v, pids, sampler, results)
+        if args.plain_label:
+            a = attrs(pids["plain"])
+            got = a["label"] if a else None
+            results["plain_label"] = (got == args.plain_label, [
+                f"original plain pid {pids['plain']} at the end: label={got!r} "
+                f"(want {args.plain_label!r}; None = the process is gone)"])
     except SetupError as e:
         log(f"SETUP ERROR: {e}")
         for path in (v.server_log, v.rt_log):
@@ -846,6 +863,8 @@ def main():
     r.add_argument("--kubectl", required=True)
     r.add_argument("--busybox", default="/bin/busybox")
     r.add_argument("--expect-fail", default="")
+    r.add_argument("--plain-label", default="",
+                   help="F-289: the plain pod's AppArmor label on N+1, kept by its original process")
     r.add_argument("--late-pod-label", default="",
                    help="F-289: also create an unset pod after the adoption; its AppArmor label")
     return main_run(ap.parse_args())
