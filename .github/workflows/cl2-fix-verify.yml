@@ -1,0 +1,39 @@
+# DO-NOT-LAND: verify runs of the clusterloader2 fix branches.
+name: cl2-fix-verify
+on:
+  push:
+    branches: ["t3/cl2-fix-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Swap 16G
+        run: |
+          sudo swapoff -a || true
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 >/dev/null && sudo swapon /swapfile2
+          free -g
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cl2-fix-verify-scope
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked -p rustkube-server-single --all-targets -- -D warnings
+      - name: tests
+        run: cargo test --locked -p rustkube-server-single --lib -- audit:: 2>&1 | tee test.log; test ${PIPESTATUS[0]} -eq 0
+      - name: every intended test ran
+        if: always()
+        run: |
+          for t in request_scope_matches_upstream_clean_scope disabled_sink_records_identical_request_metrics; do
+            grep -E "test audit::tests::$t \.\.\. (ok|FAILED)" test.log || { echo "::error::$t did not run"; exit 1; }
+          done
