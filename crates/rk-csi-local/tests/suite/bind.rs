@@ -492,7 +492,7 @@ fn foreign_mount_covering_the_target_root_keeps_the_record() {
 /// blocked. Moving the original parent back lets the teardown detach the
 /// mount and complete.
 #[test]
-fn renamed_target_parent_keeps_the_record() {
+fn renamed_target_parent_keeps_its_record() {
     if !privileged("renamed_target_parent") {
         return;
     }
