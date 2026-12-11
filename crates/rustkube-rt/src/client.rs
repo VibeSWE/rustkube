@@ -206,6 +206,17 @@ fn is_peer_drop(e: &io::Error) -> bool {
 }
 
 /// [`is_peer_drop`] or an aborted connection: the peer went away.
+/// F-295 follow-up: an rt reporting API v3+ refused a v2 sandbox request it
+/// must serve; falling back to v1 would drop every sandbox's `user_ns`.
+#[cold]
+#[inline(never)]
+fn v3_refused_v2_sandboxes() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "rt reports API v3+ but refused a v2 sandbox request; not falling back to v1 (no user_ns)",
+    )
+}
+
 fn is_drop(e: &io::Error) -> bool {
     is_peer_drop(e) || e.kind() == io::ErrorKind::ConnectionAborted
 }
@@ -704,23 +715,32 @@ impl Client {
     /// ([`Self::resend_after_drop`]); then `Ok(None)` (on a usable
     /// connection). The retried request's answer is `Ok(Some(_))`.
     ///
+    /// An rt whose `Version` reports [`api::API_VERSION_V3`] or later never
+    /// predates the v2 sandbox requests (v3 came after them), so its refusal
+    /// is never a reason to fall back: the client stays undecided and the
+    /// caller gets an error (F-295 follow-up).
+    ///
     /// # Errors
     /// `first` when the rt changed between the attempts (nothing is decided:
-    /// the next call probes again), or the retry's own failure.
+    /// the next call probes again), the retry's own failure, or a refusal by
+    /// an rt that reports API v3 or later.
     fn retry_sandbox_v2<T>(
         &mut self,
         first: io::Error,
         v2: fn(&mut Self) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
-        if first.kind() == io::ErrorKind::Unsupported {
-            return Ok(None);
+        if first.kind() != io::ErrorKind::Unsupported {
+            match self.resend_after_drop(first, v2)? {
+                Resent::Answer(Ok(out)) => return Ok(Some(out)),
+                Resent::Answer(Err(e)) if e.kind() != io::ErrorKind::Unsupported => return Err(e),
+                Resent::Answer(Err(_)) | Resent::Predates => {}
+            }
         }
-        match self.resend_after_drop(first, v2)? {
-            Resent::Answer(Ok(out)) => Ok(Some(out)),
-            Resent::Answer(Err(e)) if e.kind() == io::ErrorKind::Unsupported => Ok(None),
-            Resent::Answer(Err(e)) => Err(e),
-            Resent::Predates => Ok(None),
+        self.ensure_negotiated()?;
+        if self.proto >= api::API_VERSION_V3 {
+            return Err(v3_refused_v2_sandboxes());
         }
+        Ok(None)
     }
 
     /// F-295: a dropped connection is not proof that the rt predates a
@@ -2257,6 +2277,16 @@ mod tests {
         rts: Vec<(u32, i32)>,
         answer: impl Fn(usize, &Request) -> Option<Response> + Send + 'static,
     ) -> (PathBuf, std::thread::JoinHandle<()>) {
+        scripted_rt_api(tag, API_VERSION_V1, rts, answer)
+    }
+
+    /// [`scripted_rt`] whose `Version` reports API `api`.
+    fn scripted_rt_api(
+        tag: &str,
+        api: u8,
+        rts: Vec<(u32, i32)>,
+        answer: impl Fn(usize, &Request) -> Option<Response> + Send + 'static,
+    ) -> (PathBuf, std::thread::JoinHandle<()>) {
         let dir = std::env::temp_dir().join(format!("rk-rt-f295-{tag}-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
@@ -2282,7 +2312,7 @@ mod tests {
                     };
                     let resp = if matches!(req, Request::Version) {
                         Response::Version {
-                            api: API_VERSION_V1,
+                            api,
                             anchor_proto: 1,
                             generation,
                             pid,
@@ -2394,6 +2424,47 @@ mod tests {
         let listed = client.list_sandboxes().unwrap();
         assert_eq!(listed[0].spec.user_ns, None, "v1 carries no user_ns");
         assert_eq!(client.sandbox_v2, Some(false));
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    /// F-295 follow-up (failing before: a v3 rt dropping `ListSandboxesV2`
+    /// twice, or answering `Unsupported`, downgraded the client to v1): an
+    /// rt that reports API v3 or later never predates the v2 sandbox
+    /// requests, so the client stays undecided and reports an error.
+    #[test]
+    fn v3_rt_refusing_v2_lists_never_downgrades() {
+        let (sock, srv) = scripted_rt_api(
+            "v3-drops",
+            api::API_VERSION_V3,
+            vec![(1, 100), (1, 100), (1, 100)],
+            |_, req| match req {
+                Request::ListSandboxesV2 => None,
+                other => serve_lists(other),
+            },
+        );
+        let mut client = Client::connect(&sock).unwrap();
+        let e = client.list_sandboxes().unwrap_err();
+        assert!(e.to_string().contains("API v3+"), "{e}");
+        assert_eq!(client.sandbox_v2, None, "a v3 rt is never downgraded to v1");
+        drop(client);
+        srv.join().unwrap();
+
+        let (sock, srv) = scripted_rt_api(
+            "v3-unsupported",
+            api::API_VERSION_V3,
+            vec![(1, 100)],
+            |_, req| match req {
+                Request::ListSandboxesV2 => Some(Response::Error {
+                    code: ErrorCode::Unsupported,
+                    message: "unknown".into(),
+                }),
+                other => serve_lists(other),
+            },
+        );
+        let mut client = Client::connect(&sock).unwrap();
+        assert!(client.list_sandboxes().is_err());
+        assert_eq!(client.sandbox_v2, None, "a v3 rt is never downgraded to v1");
         drop(client);
         srv.join().unwrap();
     }
