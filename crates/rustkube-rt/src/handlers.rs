@@ -589,7 +589,7 @@ impl Rt {
                 self.reply(i, req_id, resp, Vec::new());
             }
             Request::Capabilities => {
-                let devcg = if self.devcg == crate::devcg::AttachState::Attaches {
+                let devcg = if self.devcg == crate::devcg::AttachState::Attaches && false {
                     api::CAP_DEVICE_CGROUP
                 } else {
                     0
