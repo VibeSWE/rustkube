@@ -65,6 +65,7 @@ fn busy_host() -> (Layout, Scan) {
         nft_unprobed: vec![],
         owned_routes: vec![],
         hostport: vec![],
+        forward_accept: vec![],
         vxlan_links: vec![],
         vxlan_fdb: vec![],
         overlay_rules: vec![],
@@ -342,6 +343,31 @@ fn hostport_sweep_takes_only_our_network_in_the_nat_table() {
     assert_eq!(
         parse_hostport("iptables", plain, CNI_NETWORK).chains,
         ["CNI-DN-dddd"]
+    );
+}
+
+#[test]
+fn f270_forward_accept_chain_is_found_only_in_filter_and_removed() {
+    let docker = "*nat\n:PREROUTING ACCEPT [0:0]\n-A POSTROUTING -j RUSTKUBE-FORWARD-NOT\nCOMMIT\n\
+                  *filter\n:INPUT ACCEPT [0:0]\n:FORWARD DROP [0:0]\n:DOCKER-USER - [0:0]\n\
+                  -A FORWARD -j DOCKER-USER\nCOMMIT\n";
+    assert!(!has_forward_accept(docker));
+    let ours = docker.replace(
+        "-A FORWARD -j DOCKER-USER\n",
+        "-A FORWARD -j DOCKER-USER\n-A FORWARD -j RUSTKUBE-FORWARD\n",
+    );
+    assert!(has_forward_accept(&ours));
+    // Only the chain left (the jump already gone): still ours to delete.
+    let chain_only = docker.replace(":DOCKER-USER", ":RUSTKUBE-FORWARD - [0:0]\n:DOCKER-USER");
+    assert!(has_forward_accept(&chain_only));
+    let scan = Scan {
+        forward_accept: vec!["iptables-nft".to_owned()],
+        ..Scan::default()
+    };
+    let p = plan(&Layout::defaults(), &scan, Options::default());
+    assert_eq!(
+        rendered(&p),
+        ["delete-forward-accept iptables-nft filter: FORWARD jumps + RUSTKUBE-FORWARD"]
     );
 }
 

@@ -51,6 +51,9 @@ fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
         Step::KillCgroup(cg) => kill_cgroup(cg),
         Step::CniDel(a) => cni_del(a),
         Step::DeleteHostportRules(h) => delete_hostport(h),
+        Step::DeleteForwardAccept(tool) => {
+            rustkube_server_single::forward_accept::remove(tool).map(|_| ())
+        }
         Step::Unmount(m) => unmount(m),
         Step::RemoveCgroup(c) => remove_cgroup(c),
         Step::DeleteLink(l) => delete_link(l),

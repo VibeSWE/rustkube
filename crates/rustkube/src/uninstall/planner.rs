@@ -92,6 +92,33 @@ impl HostportRules {
     }
 }
 
+/// The server's host FORWARD accept chain
+/// ([`rustkube_server_single::forward_accept::CHILD_CHAIN`]).
+pub const FORWARD_ACCEPT_CHAIN: &str = rustkube_server_single::forward_accept::CHILD_CHAIN;
+
+/// `true` when a `<tool>-save` dump's `filter` table holds
+/// [`FORWARD_ACCEPT_CHAIN`] or a jump to it (a server on a FORWARD-DROP
+/// host, e.g. Docker's, added it). Nothing else in `filter` is ours.
+#[must_use]
+pub fn has_forward_accept(save: &str) -> bool {
+    let declared = format!(":{FORWARD_ACCEPT_CHAIN} ");
+    let mut in_filter = false;
+    for line in save.lines() {
+        if let Some(table) = line.strip_prefix('*') {
+            in_filter = table.trim() == "filter";
+            continue;
+        }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let jumps = words
+            .windows(2)
+            .any(|w| matches!(w, ["-j" | "-g", c] if *c == FORWARD_ACCEPT_CHAIN));
+        if in_filter && (line.starts_with(&declared) || jumps) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The hostport rules of CNI network `network` in a `<tool>-save` dump
 /// (`nat` table only). A rule is ours only when its comment carries
 /// `name: "<network>"` (the closing quote included, so `rustkube-x` never
@@ -327,6 +354,10 @@ pub enum Step {
     /// (re-read right before, so a CNI `DEL` that already removed them is
     /// not an error).
     DeleteHostportRules(HostportRules),
+    /// Remove every `-j` [`FORWARD_ACCEPT_CHAIN`] jump from the `filter`
+    /// FORWARD chain, then flush and delete the chain, through this
+    /// iptables tool (backend).
+    DeleteForwardAccept(String),
     /// Lazy (`MNT_DETACH`) unmount of one mount point.
     Unmount(PathBuf),
     /// `rmdir` of one cgroup (children first).
@@ -385,6 +416,7 @@ impl Step {
             Self::KillCgroup(_) => "kill-cgroup",
             Self::CniDel(_) => "cni-del",
             Self::DeleteHostportRules(_) => "delete-hostport-rules",
+            Self::DeleteForwardAccept(_) => "delete-forward-accept",
             Self::Unmount(_) => "unmount",
             Self::RemoveCgroup(_) => "remove-cgroup",
             Self::DeleteLink(_) => "delete-link",
@@ -415,6 +447,9 @@ impl Step {
             | Self::RemoveCgroup(p)
             | Self::RemoveTree(p)
             | Self::RemoveFile(p) => p.display().to_string(),
+            Self::DeleteForwardAccept(tool) => {
+                format!("{tool} filter: FORWARD jumps + {FORWARD_ACCEPT_CHAIN}")
+            }
             Self::DeleteHostportRules(h) => format!(
                 "{} nat: {} rule(s), chains [{}]",
                 h.tool,
@@ -602,6 +637,10 @@ fn plan_runtime(layout: &Layout, scan: &Scan, p: &mut Plan) {
             p.steps.push(Step::DeleteHostportRules(h.clone()));
         }
     }
+    // The pod-range FORWARD accepts a server adds on a FORWARD-DROP host.
+    for tool in &scan.forward_accept {
+        p.steps.push(Step::DeleteForwardAccept(tool.clone()));
+    }
     // Mounts strictly below the data / run dirs, deepest first; stacked
     // mounts on one path are unmounted once per layer (last mounted first).
     let roots: Vec<&PathBuf> = layout.data_dirs.iter().chain(&layout.run_dirs).collect();
@@ -778,6 +817,9 @@ pub struct Scan {
     pub owned_routes: Vec<(Ipv4Addr, u8)>,
     /// Leftover `portmap` hostport rules of [`CNI_NETWORK`], per backend.
     pub hostport: Vec<HostportRules>,
+    /// IPv4 iptables tools (backends) whose `filter` table holds
+    /// [`FORWARD_ACCEPT_CHAIN`] or a jump to it.
+    pub forward_accept: Vec<String>,
     /// `vxlan` links (any name, ours or not).
     pub vxlan_links: Vec<LinkDetails>,
     /// Bridge FDB entries on those links.
