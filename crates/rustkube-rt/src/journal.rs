@@ -841,6 +841,7 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
                 privileged: t.privileged,
                 unmasked_proc_mount: t.unmasked_proc_mount,
                 apparmor_profile: t.apparmor_profile,
+                devices: t.devices,
                 ..api::SpecTail::default()
             }
         };
@@ -949,6 +950,7 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.privileged = tail.privileged;
             spec.unmasked_proc_mount = tail.unmasked_proc_mount;
             spec.apparmor_profile = tail.apparmor_profile;
+            spec.devices = tail.devices;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -1650,6 +1652,26 @@ mod tests {
     use crate::api::{ExitReason, ExitVia};
     use proptest::prelude::*;
     use std::path::PathBuf;
+
+    /// F-300: two resolved device mappings (as rt journals them).
+    fn test_devices() -> Vec<api::DeviceSpec> {
+        vec![
+            api::DeviceSpec {
+                container_path: "/dev/fake0".into(),
+                access: api::DEVICE_ACCESS_READ | api::DEVICE_ACCESS_WRITE,
+                kind: api::DeviceKind::Char,
+                major: 10,
+                minor: 200,
+            },
+            api::DeviceSpec {
+                container_path: "/dev/fakeblk".into(),
+                access: api::DEVICE_ACCESS_READ,
+                kind: api::DeviceKind::Block,
+                major: 7,
+                minor: 0,
+            },
+        ]
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -2625,6 +2647,18 @@ mod tests {
             |s| {
                 s.apparmor_profile = Some("deny-write".into());
                 s.pid_target = Some(ContainerId::new("t").unwrap());
+            },
+            // F-300: resolved device mappings, alone and with every layout.
+            |s| s.devices = test_devices(),
+            |s| {
+                s.devices = test_devices();
+                s.apparmor_profile = Some("deny-write".into());
+                s.tty = true;
+            },
+            |s| {
+                s.devices = test_devices();
+                s.pid_target = Some(ContainerId::new("t").unwrap());
+                s.cpu_shares = 512;
             },
         ] {
             for privileged in [false, true] {

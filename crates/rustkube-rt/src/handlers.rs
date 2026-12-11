@@ -63,6 +63,7 @@ pub fn isolation_violation(s: &ContainerSpec, iso: Isolation) -> Option<&'static
         (s.privileged, "privileged"),
         (s.unmasked_proc_mount, "procMount"),
         (s.apparmor_profile.is_some(), "appArmorProfile"),
+        (!s.devices.is_empty(), "devices"),
     ]
     .into_iter()
     .find_map(|(set, field)| set.then_some(field))
@@ -222,7 +223,99 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
             "request too large to journal: event or compacted snapshot record exceeds MAX_RECORD",
         );
     }
+    check_devices(s)
+}
+
+/// F-300: the device mappings of `s` ([`ContainerSpec::devices`]): at most
+/// [`crate::api::MAX_DEVICES`], each at a non-root normalized absolute
+/// NUL-free `container_path` outside `/proc` and the cgroup view, only with
+/// a rootfs, and two mappings of one path must be identical.
+///
+/// # Errors
+/// `InvalidArgument` with the reason.
+pub fn check_devices(s: &ContainerSpec) -> Result<(), ApiErr> {
+    let bad = |m: &str| Err(api_err(ErrorCode::InvalidArgument, m));
+    if s.devices.is_empty() {
+        return Ok(());
+    }
+    if s.rootfs.is_empty() {
+        return bad("devices require a rootfs");
+    }
+    if s.devices.len() > crate::api::MAX_DEVICES {
+        return bad("too many devices");
+    }
+    for (i, d) in s.devices.iter().enumerate() {
+        let path = Path::new(&d.container_path);
+        if d.container_path.is_empty()
+            || d.container_path == "/"
+            || d.container_path.contains('\0')
+            || !ids::is_normalized_absolute(path)
+        {
+            return bad(
+                "device container_path must be a non-root normalized absolute NUL-free path",
+            );
+        }
+        if crate::launch::is_proc_destination(path) || crate::launch::is_cgroup_view_path(path) {
+            return bad("device container_path must not be below /proc or cover /sys/fs/cgroup");
+        }
+        let earlier = s.devices.iter().take(i);
+        if earlier
+            .filter(|e| e.container_path == d.container_path)
+            .any(|e| e != d)
+        {
+            return bad("two different devices map to one container_path");
+        }
+    }
     Ok(())
+}
+
+/// F-300: a create request names no device node (rt will resolve each
+/// entry's kind and numbers from its passed fd alone), and until rt binds
+/// devices every mapping is refused.
+///
+/// # Errors
+/// `InvalidArgument` for a pre-resolved device, `Unsupported` otherwise.
+pub fn check_device_request(s: &ContainerSpec) -> Result<(), ApiErr> {
+    if s.devices
+        .iter()
+        .any(|d| d.kind != crate::api::DeviceKind::Unresolved)
+    {
+        return Err(api_err(
+            ErrorCode::InvalidArgument,
+            "device kind and numbers are resolved by rt from the passed fd",
+        ));
+    }
+    if s.devices.is_empty() {
+        Ok(())
+    } else {
+        Err(api_err(
+            ErrorCode::Unsupported,
+            "device mappings are not supported by this rt",
+        ))
+    }
+}
+
+/// What a container in a user-namespaced (`hostUsers: false`) sandbox may
+/// not ask for: ids outside the mapping, propagating or device binds
+/// ([`check_userns_propagation`]) and, F-300, device-plugin devices.
+///
+/// # Errors
+/// `InvalidArgument`, or `FailedPrecondition` for devices.
+pub fn check_userns_container(
+    m: crate::api::UserNsMapping,
+    spec: &ContainerSpec,
+) -> Result<(), ApiErr> {
+    crate::userns::validate_container_ids(m, spec.uid, spec.gid, &spec.groups)
+        .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
+    check_userns_propagation(spec)?;
+    if spec.devices.is_empty() {
+        Ok(())
+    } else {
+        Err(api_err(
+            ErrorCode::FailedPrecondition,
+            "device plugins are not supported with hostUsers: false",
+        ))
+    }
 }
 
 /// A user-namespaced (`hostUsers: false`) sandbox never gets a
@@ -1064,10 +1157,9 @@ impl Rt {
             ));
         }
         if let Some(m) = sb.spec.user_ns {
-            crate::userns::validate_container_ids(m, spec.uid, spec.gid, &spec.groups)
-                .map_err(|why| api_err(ErrorCode::InvalidArgument, why))?;
-            check_userns_propagation(&spec)?;
+            check_userns_container(m, &spec)?;
         }
+        check_device_request(&spec)?;
         let mut spec = spec;
         // Astra R2 P2-1: POD (`share_pid`) / NODE (`host_pid`) PID
         // namespace precedence is applied BEFORE the target lookup — the
@@ -2895,6 +2987,92 @@ mod tests {
         frames.clear();
         chunk_frames::<SandboxStatus>(1, &[], &mk, &mut frames);
         assert_eq!(frames.len(), 1);
+    }
+
+    /// F-300: device mappings need `--isolation full` and a rootfs, a
+    /// non-root normalized path outside `/proc` and the cgroup view, and two
+    /// mappings of one path must be identical; a create request never names
+    /// the node (rt resolves it) and is refused until rt binds devices.
+    #[test]
+    fn device_mappings_are_validated_and_refused_until_supported() {
+        use crate::api::{DEVICE_ACCESS_READ, DEVICE_ACCESS_WRITE, DeviceKind, DeviceSpec};
+        fn dev(path: &str) -> DeviceSpec {
+            DeviceSpec {
+                container_path: path.into(),
+                access: DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE,
+                ..DeviceSpec::default()
+            }
+        }
+        let mut s = spec();
+        s.rootfs = "/r".into();
+        s.devices = vec![dev("/dev/fake0"), dev("/dev/fake1"), dev("/dev/fake0")];
+        validate_container_spec(&s, Isolation::Full).unwrap();
+        assert_eq!(
+            validate_container_spec(&s, Isolation::None).unwrap_err().0,
+            ErrorCode::InvalidArgument,
+            "devices require --isolation full"
+        );
+        let cases: [fn(&mut ContainerSpec); 8] = [
+            |s| s.rootfs.clear(),
+            |s| s.devices = vec![dev("")],
+            |s| s.devices = vec![dev("/")],
+            |s| s.devices = vec![dev("dev/x")],
+            |s| s.devices = vec![dev("/dev/../x")],
+            |s| s.devices = vec![dev("/proc/x")],
+            |s| s.devices = vec![dev("/sys/fs/cgroup")],
+            |s| {
+                let mut ro = dev("/dev/fake0");
+                ro.access = DEVICE_ACCESS_READ;
+                s.devices = vec![dev("/dev/fake0"), ro];
+            },
+        ];
+        for f in cases {
+            let mut bad = s.clone();
+            f(&mut bad);
+            assert_eq!(
+                validate_container_spec(&bad, Isolation::Full)
+                    .unwrap_err()
+                    .0,
+                ErrorCode::InvalidArgument,
+                "{:?}",
+                bad.devices
+            );
+        }
+        let mut many = s.clone();
+        many.devices = (0..=crate::api::MAX_DEVICES)
+            .map(|i| dev(&format!("/dev/d{i}")))
+            .collect();
+        assert!(validate_container_spec(&many, Isolation::Full).is_err());
+
+        check_device_request(&spec()).unwrap();
+        assert_eq!(
+            check_device_request(&s).unwrap_err().0,
+            ErrorCode::Unsupported,
+            "refused until rt binds devices"
+        );
+        // F-300: never in a user-namespaced sandbox.
+        let m = crate::api::UserNsMapping {
+            host_start: 65_536,
+            length: 65_536,
+        };
+        check_userns_container(m, &spec()).unwrap();
+        let (code, msg) = check_userns_container(m, &s).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition);
+        assert_eq!(
+            msg,
+            "device plugins are not supported with hostUsers: false"
+        );
+        let mut resolved = s;
+        if let Some(d) = resolved.devices.first_mut() {
+            d.kind = DeviceKind::Char;
+            d.major = 1;
+            d.minor = 3;
+        }
+        assert_eq!(
+            check_device_request(&resolved).unwrap_err().0,
+            ErrorCode::InvalidArgument,
+            "a client never names the node"
+        );
     }
 
     #[test]
