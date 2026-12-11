@@ -37,7 +37,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, Clock, DeleteOutcome, ListParams, PatchRetry, UpdateMode, WriteOpts,
+    ApiPipeline, Clock, DeleteOutcome, ListParams, MAX_RETRIES, UpdateMode, WriteOpts,
     clear_type_meta, qr, rv_string, scope_ns, unconditional_update_invalid,
     validate_delete_options, validate_list_params,
 };
@@ -2258,8 +2258,7 @@ where
     ) -> ApiResult<(rk_api_autoscaling::Scale, Vec<String>)> {
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
-        let mut budget = PatchRetry::new();
-        while budget.next_round().await {
+        for _ in 0..MAX_RETRIES {
             let (entry, obj) = self.fetch_obj::<K>(ns, c.name()).await?;
             let read_rev = entry.mod_rev;
             let cur = crate::subresource::scale_of(&obj)?;
@@ -2291,7 +2290,7 @@ where
                 Ok(out) => return Ok((out, warnings)),
             }
         }
-        Err(ApiError::patch_retry_timeout())
+        Err(ApiError::conflict_modified(qr::<K>(), c.name()))
     }
 
     /// Validates negotiated `Table` query options (e.g. `includeObject`)
@@ -2563,8 +2562,7 @@ where
     ) -> ApiResult<RestReply> {
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
-        let mut budget = PatchRetry::new();
-        while budget.next_round().await {
+        for _ in 0..MAX_RETRIES {
             let (entry, mut cur) = self.fetch_obj::<K>(ns, c.name()).await?;
             cur.stamp_type_meta();
             let read_rev = entry.mod_rev;
@@ -2609,7 +2607,7 @@ where
                 }
             }
         }
-        Err(ApiError::patch_retry_timeout())
+        Err(ApiError::conflict_modified(qr::<K>(), c.name()))
     }
 
     /// Server-side apply (`application/apply-patch+yaml`): applied onto
@@ -2633,8 +2631,7 @@ where
             sub: mode.subresource(),
             now: self.now(),
         };
-        let mut budget = PatchRetry::new();
-        while budget.next_round().await {
+        for _ in 0..MAX_RETRIES {
             req.now = self.now();
             if let ApplyRound::Done(out, warnings, code) =
                 Box::pin(self.apply_once::<K>(c, ns, mode, &req, &w)).await?
@@ -2642,7 +2639,7 @@ where
                 return self.object_reply(c, n, code, &out, warnings);
             }
         }
-        Err(ApiError::patch_retry_timeout())
+        Err(ApiError::conflict_modified(qr::<K>(), c.name()))
     }
 
     /// One apply round against the latest stored state. A configuration's
