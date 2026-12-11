@@ -1,0 +1,31 @@
+# MQ branch-only check (never lands): F-302 slice gate (clippy -D server-single all-targets + ci-fast).
+name: MQ F-302 slice gate
+on:
+  push:
+    branches:
+      - t3/mq-f302-check
+permissions:
+  contents: read
+jobs:
+  cifast:
+    name: ci-fast @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [0d26041a0f6df34c1bf0e1325acc1344a41de7fa, 79351fb6cd3b6e47044e3b178b314b850aeaf597]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: xtask ci-fast
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          cargo clippy -p rustkube-server-single --all-targets -- -D warnings
+          cargo xtask ci-fast
