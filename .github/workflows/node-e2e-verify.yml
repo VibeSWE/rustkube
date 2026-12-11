@@ -1,0 +1,140 @@
+# Branch-only verify runner for t3/node-e2e (DO NOT LAND): /configz on the kubelet endpoint
+# (rk-kubelet-streaming, rustkube-server-single, rustkube agent) and the tools/e2e-node harness.
+#   streaming   verify-crate rk-kubelet-streaming --msrv; clippy + nextest -p rustkube; python units
+#   server      verify-crate rustkube-server-single; the configz tests must PASS and must not skip
+#   negctl      t3/node-e2e-negative-control (the suite test without the renderer) must FAIL on 404
+#   e2e-smoke   tools/e2e-node through e2e-node.yml: 12 specs, 1 shard, RustKube + upstream + compare
+name: node-e2e verify
+
+on:
+  push:
+    branches: ["t3/node-e2e-verify*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: node-e2e-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  streaming:
+    name: verify rk-kubelet-streaming (+msrv) + rustkube + python
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Python unit tests (e2e-node, e2e-extended, nightly privacy)
+        run: |
+          python3 -m unittest tools/e2e-node/test_unit.py
+          python3 -m unittest tools/e2e-extended/test_unit.py
+          python3 -m unittest tools/nightly-conformance/test_unit.py
+      - name: verify-crate.sh rk-kubelet-streaming --msrv
+        run: |
+          ./scripts/verify-crate.sh rk-kubelet-streaming --msrv 2>&1 | tee verify.log
+          for t in 'route::tests::.*configz' 'auth::tests::configz_requires_nodes_configz_or_proxy' \
+                   'configz_serves_the_document_to_configz_or_proxy_readers'; do
+            grep -E "^\s+PASS \[.*$t" verify.log || { echo "missing PASS: $t"; exit 1; }
+          done
+      - name: clippy + nextest -p rustkube
+        run: |
+          cargo clippy --locked -p rustkube --no-deps --all-targets -- -D warnings
+          cargo nextest run --locked -p rustkube 2>&1 | tee rustkube.log
+          rustup run 1.85.0 cargo check --locked -p rustkube --all-targets
+
+  server:
+    name: verify rustkube-server-single
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh rustkube-server-single --msrv
+        run: |
+          ./scripts/verify-crate.sh rustkube-server-single --msrv 2>&1 | tee verify.log
+          for t in kubelet_configz::tests::go_durations kubelet_configz::tests::quantities \
+                   kubelet_configz::tests::renders_the_kubelet_configuration_upstream_decodes \
+                   kubelet_configz::tests::runtime_and_authentication_variants \
+                   kubelet_configz::configz_served_through_the_node_proxy_and_authorized_as_nodes_configz; do
+            grep -E "^\s+PASS \[.*$t\$" verify.log || { echo "missing PASS: $t"; exit 1; }
+          done
+      - name: The node proxy configz test ran (did not skip for lack of a host address)
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-capture \
+            -E 'test(=kubelet_configz::configz_served_through_the_node_proxy_and_authorized_as_nodes_configz)' 2>&1 | tee run.log
+          grep -E '^\s+PASS \[' run.log
+          if grep -q '^skip:' run.log; then echo "the test skipped"; exit 1; fi
+
+  negctl:
+    name: negative control (suite test without the renderer must FAIL on 404)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-negative-control
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: The configz suite test FAILS at the node proxy GET with 404
+        run: |
+          set +e
+          git log -1 --format='%H %s'
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --no-capture \
+            -E 'test(=kubelet_configz::configz_served_through_the_node_proxy_and_authorized_as_nodes_configz)' > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[|^skip:|panicked at|assertion|left:|right:|Summary' nc.log | head -30
+          passed=$(grep -cE '^\s+PASS \[' nc.log)
+          failed=$(grep -cE '^\s+FAIL \[' nc.log)
+          echo "passed=$passed failed=$failed"
+          [ "$passed" = 0 ] && [ "$failed" -ge 1 ] && ! grep -q '^skip:' nc.log \
+            && grep -qE 'left: 404' nc.log && grep -qE 'right: 200' nc.log \
+            && { echo "NEGATIVE CONTROL OK"; exit 0; }
+          tail -80 nc.log; echo "NEGATIVE CONTROL BROKEN"; exit 1
+
+  e2e-smoke:
+    name: e2e-node smoke
+    uses: ./.github/workflows/e2e-node.yml
+    with:
+      tier: default
+      shards: "1"
+      limit: "12"
+      procs: "4"
+      upstream: true
+      profile: gate
