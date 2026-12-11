@@ -1,0 +1,76 @@
+# W5b verify (branch-only, never lands): property + DST tests for the
+# scheduler kernel and workload controllers. Toolchain 1.100.1.
+name: W5b verify
+
+on:
+  push:
+    branches: ["t3/w5b-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, sched, ctrl]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -6; rustup default 1.100.1; rustc --version
+      - name: rustfmt + xtask ci-fast
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg == 'lint'
+        run: cargo clippy --locked -p rk-scheduler-core -p rk-controller-manager --no-deps --all-targets -- -D warnings
+      - name: rk-scheduler-core tests
+        if: matrix.leg == 'sched'
+        run: |
+          cargo nextest run --locked -p rk-scheduler-core --no-fail-fast 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV) \[' out.txt | sort -u
+          grep -hE 'PASS .*prop_invariants::' out.txt
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: rk-controller-manager tests (dst + props, then the whole suite)
+        if: matrix.leg == 'ctrl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-controller-manager --no-fail-fast -E 'test(/dst_|prop_w5b/)' 2>&1 | tee dst.txt
+          rc1=${PIPESTATUS[0]}
+          grep -hE '^\s+(PASS|FAIL|SIGABRT) \[' dst.txt | sort -u
+          grep -hE -A30 'panicked' dst.txt | head -400
+          cargo nextest run --locked -p rk-controller-manager --no-fail-fast 2>&1 | tee all.txt
+          rc2=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV) \[' all.txt | sort -u
+          grep -h Summary all.txt
+          test "$rc1" -eq 0 && test "$rc2" -eq 0
