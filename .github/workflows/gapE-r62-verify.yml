@@ -1,18 +1,18 @@
-# Branch-only (never lands): F-300 S3c head 85b2ff61 (r61 clippy fix: build_config under 120 lines) full
+# Branch-only (never lands): F-300 S3c head 85b2ff61 (r62 clippy fix: build_config under 120 lines) full
 # verify of rk-kubelet (fmt, xtask ci-fast, clippy -D warnings, nextest + doctests, MSRV 1.85.0).
-# The r61 DO-NOT-LAND control 6585ad79 already proved the devices tests. Runs on pushes to this branch.
-name: gapE r61 verify
+# The r62 DO-NOT-LAND control 6585ad79 already proved the devices tests. Runs on pushes to this branch.
+name: gapE r62 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r61
+      - t3/gapE-gha-verify-r62
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r61-verify-${{ github.ref }}
+  group: gapE-r62-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f300-s3c", sha: 85b2ff6116c39c3369aca318a98d35f0eb08ac50, crates: "rk-kubelet --msrv" }
+          - { id: "f300-s3c", sha: 0221648922d3dcaa2c4cd0acdedfacbb3adc64c4, crates: "rk-kubelet --msrv" }
     steps:
       - name: Free runner disk
         run: |
