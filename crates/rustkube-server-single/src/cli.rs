@@ -153,7 +153,7 @@ Options:
   --lb-interface <IFACE>       l2: interface answering ARP/NDP (default: the one routing to
                                the first pool)
   --lb-failover-timeout <DUR>  l2: how long a node may go silent before its addresses move
-                               (default: 10s; 4s-40s; node leases renew every quarter)
+                               (default: 10s; 6s-40s; node leases renew every quarter)
   --lb-avoid-buggy-ips         l2: never hand out IPv4 .0 / .255 addresses
   --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
                                socket-LB fast path over nftables; falls back to nftables

@@ -384,6 +384,11 @@ mod tests {
         let mut lb = l2(&["198.51.100.240"]);
         lb.failover_timeout = Duration::from_secs(1);
         assert!(validate(&cfg_with(lb.clone())).is_err());
+        // 4 s left no failover safety margin (rk_lb::mode::timing_margins_hold).
+        lb.failover_timeout = Duration::from_secs(4);
+        assert!(validate(&cfg_with(lb.clone())).is_err());
+        lb.failover_timeout = Duration::from_secs(6);
+        validate(&cfg_with(lb.clone())).unwrap();
         lb.failover_timeout = Duration::from_secs(8);
         validate(&cfg_with(lb.clone())).unwrap();
         assert_eq!(lb.lease_renew_interval(), Some(Duration::from_secs(2)));
