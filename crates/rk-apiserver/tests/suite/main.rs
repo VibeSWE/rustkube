@@ -15,6 +15,9 @@
 //! * [`semantics`] — REST-level v1.37 semantics.
 //! * [`prop_api_semantics`] — seeded DST sweeps: writes and dry-run against
 //!   a model, paginated selector lists as one snapshot, concurrent patches.
+//! * [`patch_retry`] — F-297: a PATCH without a resourceVersion precondition
+//!   re-applies itself to the latest object after lost write races (bounded
+//!   by the request deadline); pinned / replaced objects still fail.
 //! * [`loopback`] — in-process `RkClient`.
 //! * [`http`] — hyper HTTP/1.1 + HTTP/2 (+ TLS / mTLS) end-to-end.
 //! * [`pod_certificate`] — `PodCertificateRequest` proof of possession,
@@ -157,6 +160,7 @@ mod flowcontrol;
 mod http;
 mod list_delete_p2;
 mod loopback;
+mod patch_retry;
 mod pod_certificate;
 mod pod_subresources;
 mod prop_api_semantics;
