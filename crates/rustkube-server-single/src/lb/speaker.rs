@@ -33,7 +33,7 @@ use rk_lb::responder::Responder;
 use crate::log;
 
 /// How often the speaker re-plans and reads its lease.
-pub(crate) const TICK: Duration = Duration::from_millis(500);
+pub(crate) const TICK: Duration = rk_lb::mode::SPEAKER_TICK;
 /// Node Lease namespace.
 const LEASE_NAMESPACE: &str = "kube-node-lease";
 
@@ -183,7 +183,7 @@ pub async fn run_speaker<C>(
         ),
     );
     let lister = services.lister();
-    let window = cfg.failover_timeout / 2;
+    let window = rk_lb::mode::speaker_quiet_window(cfg.failover_timeout);
     let mut fence = Fence::new();
     let mut current: BTreeSet<IpAddr> = BTreeSet::new();
     loop {
