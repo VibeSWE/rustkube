@@ -1,0 +1,259 @@
+# F-286 verify (branch-only, never lands), toolchain 1.100.1.
+#   lint      fmt, xtask ci-fast, clippy -D warnings (4 crates, all targets) at the fix tip
+#   test      nextest: rustkube-rt, rustkube-kubelet-rt, rk-kubelet, rustkube-cri-client
+#   msrv      1.85.0 check of each slice alone (1/3, 2/3, 3/3) + the rustkube binary at 3/3
+#   rte2e     privileged rustkube-rt e2e on an AppArmor host (fix tip)
+#   rtctl     same, DO-NOT-LAND control (no on-exec write): must fail on the denied write
+#   rtbase    ephemeral_target_confinement_and_seccomp on the unchanged wave5 tip (pre-existing?)
+#   node-*    upstream e2e_node.test v1.37.3 AppArmor specs against `rustkube server`
+#             (fix, and the wave5 tip as control; both + the node-e2e harness/configz merge),
+#             AppArmor on (GitHub's Ubuntu runner) and masked off (enabled param bound to N)
+name: F-286 verify
+
+on:
+  push:
+    branches: ["t3/f286-gha-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  FIX: b85f050e013748073dfa1ac8ffbc67d2c403c511
+  S1: 842c4b2240bec3bc6d886f5f040ef6d8d87a0393
+  S2: cf0e68307716470371656c42a5dbfb96ad264a73
+  CTL: 232850bcc9c9ce65edaea436fa96e26bd00a11e7
+  BASE: 2c16741c1
+  CASES: apparmor_profile_enforced ec2_rootfs_identity_exec exec_mount_ns_confinement ephemeral_target_pid_namespace
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv, rte2e, rtctl, rtbase]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in rtctl) r=$CTL ;; rtbase) r=$BASE ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain + AppArmor state
+        run: |
+          rustup default 1.100.1; rustc --version; uname -r
+          cat /sys/module/apparmor/parameters/enabled; ls -d /sys/kernel/security/apparmor
+          command -v apparmor_parser
+      - name: rustfmt
+        if: matrix.leg == 'lint'
+        run: cargo fmt --all -- --check
+      - name: xtask ci-fast
+        if: matrix.leg == 'lint'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg == 'lint'
+        run: cargo clippy --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet -p rustkube-cri-client --no-deps --all-targets -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet -p rustkube-cri-client --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          grep -iE 'apparmor' gate.txt | grep -E '^\s+(PASS|FAIL)' || true
+          n=$(grep -ciE '^\s+PASS .*apparmor' gate.txt || true); echo "apparmor tests passed: $n"
+          test "$n" -ge 14
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0 check, each slice alone
+        if: matrix.leg == 'msrv'
+        run: |
+          set -e
+          for r in $S1 $S2 $FIX; do
+            git checkout -q "$r"; git log --oneline -1
+            cargo +1.85.0 check --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet -p rustkube-cri-client --all-targets
+          done
+          cargo +1.85.0 check --locked -p rustkube --bin rustkube
+      - name: privileged rustkube-rt e2e (root, cgroup v2, AppArmor required)
+        if: matrix.leg == 'rte2e' || matrix.leg == 'rtctl' || matrix.leg == 'rtbase'
+        run: |
+          set +e
+          leg=${{ matrix.leg }}
+          cases=$CASES
+          [ "$leg" = rtbase ] && cases="ephemeral_target_confinement_and_seccomp ephemeral_target_pid_namespace"
+          cargo test --locked -p rustkube-rt --test e2e --no-run
+          # sudo -E is ignored on GitHub runners (env_reset): pass the variables explicitly.
+          # shellcheck disable=SC2086
+          sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            RK_RT_REQUIRE_E2E=1 RK_REQUIRE_APPARMOR=1 RUST_BACKTRACE=0 \
+            cargo test --locked --offline -p rustkube-rt --test e2e -- --exact $cases 2>&1 | tee e2e.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^test |^result:|^RK e2e apparmor' e2e.txt
+          grep -hE -A8 'panicked' e2e.txt
+          ok=1
+          case "$leg" in
+          rte2e)
+            test "$rc" -eq 0 || ok=0
+            for c in $cases; do grep -qx "test $c ... ok ([0-9]* ms)" e2e.txt || { echo "case $c did not pass"; ok=0; }; done
+            grep -qx 'RK e2e apparmor_profile_enforced ok' e2e.txt || { echo "AppArmor case did not run on an AppArmor host"; ok=0; } ;;
+          rtctl)
+            grep -qE '^test apparmor_profile_enforced \.\.\. FAILED' e2e.txt || { echo "the F-286 case did not fail"; ok=0; }
+            grep -q 'the profile denies the write' e2e.txt || { echo "did not fail on the denied-write assertion"; ok=0; }
+            for c in ec2_rootfs_identity_exec exec_mount_ns_confinement ephemeral_target_pid_namespace; do grep -qx "test $c ... ok ([0-9]* ms)" e2e.txt || { echo "baseline $c did not pass"; ok=0; }; done
+            grep -q '^result: 1 failed' e2e.txt || { echo "expected exactly 1 failed case"; ok=0; }
+            test $ok = 1 && echo "control failed as required" ;;
+          rtbase)
+            echo "base rc=$rc (informational: is ephemeral_target_confinement_and_seccomp red without F-286?)" ;;
+          esac
+          sudo chown -R "$(id -u):$(id -g)" target || true
+          test $ok = 1
+
+  build:
+    name: build ${{ matrix.side }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: fix
+            sha: 6c6dbb87d7dc434624f62d6c576117d46dd149a1
+          - side: ctl
+            sha: 99c09d90f66bdd8eb6e39c17868aba1e115367b0
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci && sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Build the single binary (gate profile)
+        run: cargo build --locked --profile gate -p rustkube --bin rustkube
+      - name: Stage
+        run: |
+          set -euo pipefail
+          S=stage/bin; mkdir -p "$S"
+          install -m 0755 target/gate/rustkube "$S/rustkube"
+          h=$(sha256sum "$S/rustkube" | cut -c1-64)
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -s rustkube "$S/$a"; done
+          ( cd "$S"; for n in rustkube-server-single rustkube rustkube-anchor rustkube-rt rustkube-launch; do echo "$h  $n"; done > SHA256SUMS; sha256sum -c --quiet SHA256SUMS )
+          tar -C stage -cJf rk-bin.tar.xz bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rk-bin-${{ matrix.side }}
+          path: rk-bin.tar.xz
+          retention-days: 7
+
+  node:
+    name: node ${{ matrix.side }} apparmor-${{ matrix.aa }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [fix, ctl]
+        aa: ["on", "off"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side == 'fix' && '6c6dbb87d7dc434624f62d6c576117d46dd149a1' || '99c09d90f66bdd8eb6e39c17868aba1e115367b0' }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-bin-${{ matrix.side }}
+          path: dl
+      - name: Unpack binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/rk" && tar -C "$RUNNER_TEMP/rk" -xJf dl/rk-bin.tar.xz
+          cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS
+      - name: Host prep (as e2e-node.yml)
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq && sudo apt-get install -y -qq containernetworking-plugins apparmor
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          if [ "${{ matrix.aa }}" = off ]; then
+            # Upstream IsEnabled() (suite and kubelet) and RustKube's check read this parameter.
+            echo N > "$RUNNER_TEMP/aa-enabled-off"
+            sudo mount --bind "$RUNNER_TEMP/aa-enabled-off" /sys/module/apparmor/parameters/enabled
+            echo "AppArmor masked off: $(cat /sys/module/apparmor/parameters/enabled)"
+            printf '%s' 'AppArmor when running without AppArmor' > focus.txt
+          else
+            echo "AppArmor: $(cat /sys/module/apparmor/parameters/enabled)"
+            printf '%s' 'AppArmor when running with AppArmor' > focus.txt
+          fi
+      - name: Run the AppArmor specs
+        run: |
+          sudo env "PATH=$PATH" RUNNER_TEMP="$RUNNER_TEMP" NODE_E2E_TIMEOUT_MIN=40 bash tools/e2e-node/run-rustkube.sh \
+            --rustkube "$RUNNER_TEMP/rk/bin/rustkube" --focus-file focus.txt --out results --procs 2
+      - name: Grade
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" results 2>/dev/null || true
+          grep -oE 'Ran [0-9]+ of [0-9]+ Specs.*' results/ginkgo.log | tail -1
+          python3 - "${{ matrix.side }}" "${{ matrix.aa }}" <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          side, aa = sys.argv[1], sys.argv[2]
+          root = ET.parse("results/junit_01.xml").getroot()
+          ran = {}
+          for tc in root.iter("testcase"):
+              name = tc.get("name", "")
+              if "AppArmor" not in name or tc.get("status") == "skipped" or tc.find("skipped") is not None:
+                  continue
+              f = tc.find("failure")
+              ran[name] = "FAIL" if f is not None else "PASS"
+              if f is not None:
+                  print(f"  FAIL {name}\n       {(f.get('message') or '')[:600]}")
+          for n, v in sorted(ran.items()):
+              print(f"{v} {n}")
+          want = 6 if aa == "on" else 2
+          assert len(ran) == want, f"expected {want} AppArmor specs to run, got {len(ran)}"
+          fails = {n for n, v in ran.items() if v == "FAIL"}
+          if side == "fix":
+              assert not fails, f"fix: {len(fails)} failed"
+              print("fix: every AppArmor spec passed")
+          else:
+              exp = ({n for n in ran if "blocking writes" in n or "unloaded profile" in n}
+                     if aa == "on" else set(ran))
+              assert fails == exp, f"control: failed {sorted(fails)} != expected {sorted(exp)}"
+              print(f"control: red for the right specs ({len(fails)})")
+          PY
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: node-${{ matrix.side }}-${{ matrix.aa }}
+          path: |
+            results/*.log
+            results/*.txt
+            results/junit_01.xml
+          retention-days: 14
