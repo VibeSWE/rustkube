@@ -1,0 +1,57 @@
+# cargo-mutants configuration (read by `cargo mutants` from the workspace root).
+# Used by .github/workflows/mutants.yml: the crate list, shard counts and the
+# missed-mutant ratchet baseline live in tools/mutants/baseline.json.
+#
+# Run one crate locally (it builds and tests in a scratch copy):
+#   cargo mutants -p rk-authz-eval -j 2
+# Only the mutants a diff touches:
+#   git diff origin/t3/wave5-batch... > d.diff && cargo mutants -p rk-wal --in-diff d.diff
+
+# Generated API types, test/bench code and spikes are never mutated.
+exclude_globs = [
+  "**/generated/**",
+  "**/tests/**",
+  "**/benches/**",
+  "**/examples/**",
+  "crates/*-spike/**",
+]
+
+# Mutants whose survival says nothing about a decision. Matched against the
+# `--list` names (`<file>:<line>:<col>: replace ... in <fn>`).
+exclude_re = [
+  # Formatting, error plumbing and metrics counters.
+  "<impl [A-Za-z:]*fmt::(Display|Debug) for [^>]*>::fmt",
+  "<impl [A-Za-z:]*[Ee]rror for [^>]*>::(source|description|cause)",
+  "[A-Za-z]*Metrics(Snapshot)?(<[^>]*>)?::",
+  "::metrics -> ",
+  "::as_metric_[a-z_]* -> ",
+  # Test doubles compiled into the library for downstream test suites.
+  "FakeClusterState::",
+  "<impl [A-Za-z:]+ for FakeClusterState>",
+
+  # rk-authz-eval: hash mixing and capacity hints. A weaker hash or a wrong
+  # size hint changes probe lengths, never a lookup result: every probe also
+  # compares the full 32-bit hash and the string (W6 measurement, 2026-12-11).
+  "crates/rk-authz-eval/src/intern\\.rs:.*(fnv_extend|hash_key|finish)$",
+  "crates/rk-authz-eval/src/intern\\.rs:.*replace hash_key -> u32",
+  "crates/rk-authz-eval/src/intern\\.rs:.*StrTable::(len|arena_bytes) -> usize",
+  "crates/rk-authz-eval/src/snapshot\\.rs:.*RoleTable::(text_bytes|with_capacity)",
+  # Namespace span reuse in RoleTable::push (interning the same string again
+  # is equivalent) and its debug_assert-only sortedness check.
+  "crates/rk-authz-eval/src/snapshot\\.rs:.*with false in RoleTable::push$",
+  "crates/rk-authz-eval/src/snapshot\\.rs:.*RoleTable::is_sorted",
+
+  # rk-netpol: CIDR halving is only reached for a strictly shorter prefix than
+  # an except inside it (so `next` never exceeds the family width), and the
+  # host bit OR-ed in is zero in a masked network address (`|` == `^`).
+  "crates/rk-netpol/src/plan\\.rs:.*replace match guard next <= (32|128) with true in halves$",
+  "crates/rk-netpol/src/plan\\.rs:.*replace \\| with \\^ in halves$",
+  # An except with an equal prefix inside `c` IS `c`, already removed above.
+  "crates/rk-netpol/src/plan\\.rs:.*replace > with >= in subtract_into$",
+
+  # rk-wal: latency percentiles of the open-time probe (reporting only).
+  "crates/rk-wal/src/stats\\.rs:",
+]
+
+# Doctests are slow to build and never the only check on a decision.
+additional_cargo_test_args = ["--tests"]
