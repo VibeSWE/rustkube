@@ -1,3 +1,0 @@
-# rc12 s5 rerun after rk-ssa proptest ssa_ownership_matches_model_oracle failed in run 48748952255 (crate alone, same 4/4 as the shard)
-rk-ssa 4 4 a
-rk-ssa 4 4 b
