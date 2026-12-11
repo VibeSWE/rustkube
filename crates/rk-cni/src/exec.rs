@@ -18,6 +18,10 @@ use crate::config::validate_plugin_type;
 use crate::error::{CniError, CniErrorKind, CniPluginError, ERR_IO_FAILURE};
 use crate::types::{CniCommand, VersionInfo};
 
+/// The failure of a plugin that predates `VERSION` (upstream `skel`), read as
+/// "supports 0.1.0 only" like upstream `invoke.GetVersionInfo` (F-280).
+pub(crate) const UNKNOWN_VERSION_COMMAND: &str = "unknown CNI_COMMAND: VERSION";
+
 /// Default CNI plugin binary search directory.
 pub(crate) const DEFAULT_BIN_DIR: &str = "/opt/cni/bin";
 /// Default per-plugin invocation timeout (30 seconds).
@@ -109,6 +113,10 @@ impl PluginExecutor {
     }
 
     /// Query (and mtime-cache) a plugin's supported CNI specification versions via `VERSION`.
+    ///
+    /// # Errors
+    /// The plugin is missing, failed (other than [`UNKNOWN_VERSION_COMMAND`])
+    /// or printed no valid `VERSION` object.
     pub(crate) fn query_version(&self, plugin_type: &str) -> Result<VersionInfo, CniError> {
         let bin_path = self.find_plugin(plugin_type)?;
         let mtime = fs::metadata(&bin_path)
@@ -126,10 +134,23 @@ impl PluginExecutor {
         let env = ExecEnv::for_command(CniCommand::Version);
         // Send `{}` on VERSION stdin so plugins that JSON-decode stdin work cleanly,
         // while plugins that exit immediately without reading stdin ignore it (BrokenPipe).
-        let output = self.exec_path(plugin_type, &bin_path, &env, b"{}")?;
-        let info: VersionInfo = serde_json::from_slice(&output.stdout).map_err(|e| {
-            CniError::json(format!("decode CNI VERSION output from '{plugin_type}'"), e)
-        })?;
+        let info = match self.exec_path(plugin_type, &bin_path, &env, b"{}") {
+            Ok(output) => serde_json::from_slice(&output.stdout).map_err(|e| {
+                CniError::json(format!("decode CNI VERSION output from '{plugin_type}'"), e)
+            })?,
+            // F-280: a plugin older than the `VERSION` command speaks only
+            // 0.1.0 (upstream `invoke.GetVersionInfo`).
+            Err(e)
+                if e.plugin_error()
+                    .is_some_and(|p| p.msg.trim() == UNKNOWN_VERSION_COMMAND) =>
+            {
+                VersionInfo {
+                    cni_version: "0.1.0".to_owned(),
+                    supported_versions: vec!["0.1.0".to_owned()],
+                }
+            }
+            Err(e) => return Err(e),
+        };
 
         if let Ok(mut cache) = self.version_cache.lock() {
             cache.insert(bin_path, (mtime, info.clone()));

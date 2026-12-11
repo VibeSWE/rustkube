@@ -239,7 +239,8 @@ pub fn conf_dir_decision(
 /// F-278: it names the file the kubelet's CNI ADD will use, found by the
 /// kubelet's own selection, [`rk_cni::config::discover_default_network`]:
 /// the first file, in filename byte order with hidden names skipped, that
-/// parses with a CNI 1.x version. It is not the first file [`classify`]
+/// parses with a supported CNI version (F-280: 0.1.0 – 1.1.0, as upstream
+/// `libcni`, [`rk_cni::CniVersion::SUPPORTED`]). It is not the first file [`classify`]
 /// calls a pod network. A valid podman or loopback-only file that sorts
 /// earlier is what pods get, so the line says so, and it is not listed as
 /// ignored. When no file is usable, the line says pods stay NetworkNotReady.
@@ -256,9 +257,10 @@ fn kept_decision(conf_dir: &Path, dir: &str, found: &[FoundConfig]) -> (&'static
                     quote_value(&format!(
                         "this directory holds a pod network config, so RustKube's default pod \
                          network (ptp, {FILE_NAME}) is not written, but the kubelet can use none \
-                         of its files (each must parse with cniVersion 1.0.0 or 1.1.0), so pods \
-                         stay NetworkNotReady; fix the config, or move the files out of the \
-                         directory to get the default network"
+                         of its files (each must parse with cniVersion {}), so pods stay \
+                         NetworkNotReady; fix the config, or move the files out of the directory \
+                         to get the default network",
+                        rk_cni::CniVersion::SUPPORTED_TEXT
                     )),
                 ),
             );
@@ -793,8 +795,7 @@ mod tests {
     const PODMAN: &str = r#"{"cniVersion":"0.4.0","name":"podman","plugins":[{"type":"bridge","bridge":"cni-podman0","isGateway":true,"ipMasq":true,"hairpinMode":true,"ipam":{"type":"host-local","routes":[{"dst":"0.0.0.0/0"}],"ranges":[[{"subnet":"10.88.0.0/16","gateway":"10.88.0.1"}]]}},{"type":"portmap","capabilities":{"portMappings":true}},{"type":"firewall"},{"type":"tuning"}]}"#;
     const FLANNEL: &str = r#"{"name":"cbr0","cniVersion":"0.3.1","plugins":[{"type":"flannel","delegate":{"hairpinMode":true,"isDefaultGateway":true}},{"type":"portmap","capabilities":{"portMappings":true}}]}"#;
 
-    /// `raw` offering CNI 1.0.0, which the kubelet needs (rk-cni rejects
-    /// a config offering only 0.x versions).
+    /// `raw` offering CNI 1.0.0 (a 1.x file next to the stock 0.x ones).
     fn v1(raw: &str) -> String {
         raw.replace("\"0.4.0\"", "\"1.0.0\"")
             .replace("\"0.3.1\"", "\"1.0.0\"")
@@ -893,11 +894,14 @@ mod tests {
             (event, detail)
         };
 
-        // Earlier names the kubelet skips: hidden, unparsable, 0.x only.
-        // classify() calls each of them a pod network.
+        // Earlier names the kubelet skips: hidden, unparsable, a cniVersion
+        // libcni does not know. classify() calls each of them a pod network.
         write(".00-hidden.conflist", &v1(FLANNEL));
         write("01-broken.conflist", "{");
-        write("05-old.conflist", FLANNEL);
+        write(
+            "05-old.conflist",
+            &FLANNEL.replace("\"0.3.1\"", "\"0.5.0\""),
+        );
         write("10-flannel.conflist", &v1(FLANNEL));
         let (event, detail) = decide();
         assert_eq!(event, "existing_config", "{detail}");
@@ -948,5 +952,15 @@ mod tests {
         assert_eq!(event, "existing_config_unusable", "{detail}");
         assert!(detail.contains("file=none"), "{detail}");
         assert!(detail.contains("NetworkNotReady"), "{detail}");
+        assert!(detail.contains("0.1.0, 0.2.0"), "{detail}");
+
+        // F-280: stock flannel's own 0.3.1 conflist is what the kubelet uses.
+        write("10-flannel.conflist", FLANNEL);
+        let (event, detail) = decide();
+        assert_eq!(event, "existing_config", "{detail}");
+        assert!(
+            detail.contains(r#"file="10-flannel.conflist" network="cbr0" plugins=flannel,portmap"#),
+            "F-280: a 0.3.1 conflist is usable: {detail}"
+        );
     }
 }
