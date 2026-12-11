@@ -687,7 +687,9 @@ fn ensure_masquerade(cfg: &NodeNetworkConfig, peers: &[PeerNode], out: &Applied)
     if ranges.is_empty() {
         return None;
     }
-    crate::pod_masq::ensure(&ranges, masq_overlay_device(cfg, out)).err()
+    let masq = crate::pod_masq::ensure(&ranges, masq_overlay_device(cfg, out)).err();
+    crate::forward_accept::ensure_logged(&ranges);
+    masq
 }
 
 /// The device whose pod traffic [`crate::pod_masq`] accepts without
