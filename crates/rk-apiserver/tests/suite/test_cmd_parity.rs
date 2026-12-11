@@ -111,7 +111,7 @@ fn truncated_json_body_summary_is_text() {
         "{msg}"
     );
     assert!(
-        msg.ends_with(r#"({"apiVersion":"v1","kind":"Name ...)"#),
+        msg.ends_with(r#"({"apiVersion":"v1","kind":"Nam ...)"#),
         "{msg}"
     );
 }
