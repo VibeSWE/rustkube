@@ -2088,7 +2088,10 @@ class WorkDirConfinement(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.lstat(staged).st_mode), 0o500)
             cluster = g.Cluster(Path("/nonexistent"), staged, run_wd, kubectl_identity=run_wd.entry_identity("kubectl"))
             cluster.kubectl_guard()
-            os.unlink(staged)
+            # Move the original aside instead of unlinking it: a freed inode can be handed
+            # straight back to the replacement (seen on a GitHub runner), and an identical
+            # (dev, ino) is not a detectable swap.
+            os.rename(staged, staged.with_name(staged.name + ".orig"))
             staged.write_bytes(b"#!/bin/sh\necho evil\n")
             os.chmod(staged, 0o500)
             with self.assertRaises(g.GateError) as cm:
