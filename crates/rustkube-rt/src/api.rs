@@ -690,6 +690,11 @@ pub enum Request {
         /// Initial terminal columns (`tty` only; `0` = unsized).
         cols: u16,
     },
+    /// F-303: what this rt supports, answered with
+    /// [`Response::Capabilities`]. An rt that predates it cannot decode it
+    /// and drops the connection (rc11 / rc12): the client then falls back
+    /// to probing.
+    Capabilities,
     /// Client acknowledgement that it received the fds for an earlier
     /// [`Request::ExecOwned`] (`exec_req_id`) and took over kill ownership;
     /// answered with `Response::Ok`, or `Error{NotFound}` when no such
@@ -858,7 +863,45 @@ pub enum Response {
         /// Containers in this chunk.
         containers: Vec<ContainerStatus>,
     },
+    /// Reply to [`Request::Capabilities`]: `CAP_*` bits; unknown bits are
+    /// ignored by the client.
+    Capabilities {
+        /// `CAP_*` bits.
+        bits: u64,
+    },
 }
+
+// [`Response::Capabilities`] bit table: mask values (single-bit powers of
+// two, one per feature, never reused); the next free one is 4, not 3.
+//   1 = CAP_APPARMOR_LOCALHOST (F-303)
+//   2 = reserved for CAP_DEVICE_CGROUP (F-301)
+// A client treats an unknown bit as absent and an rt that predates the
+// request (connection dropped) as having none of them.
+
+/// [`Response::Capabilities`] bit: this rt applies a container's
+/// `Localhost` `AppArmor` profile to its init and to every exec (F-286).
+pub const CAP_APPARMOR_LOCALHOST: u64 = 1;
+
+/// Every assigned [`Response::Capabilities`] mask (add new ones here).
+const CAP_MASKS: &[u64] = &[CAP_APPARMOR_LOCALHOST];
+const _: () = {
+    let mut i = 0;
+    while i < CAP_MASKS.len() {
+        assert!(
+            CAP_MASKS[i].is_power_of_two(),
+            "capability masks are single bits"
+        );
+        let mut j = i + 1;
+        while j < CAP_MASKS.len() {
+            assert!(
+                CAP_MASKS[i] != CAP_MASKS[j],
+                "capability masks are distinct"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+};
 
 /// A decoded frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1740,6 +1783,7 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
             w.u16(*rows);
             w.u16(*cols);
         }
+        Request::Capabilities => w.u8(26),
     }
 }
 
@@ -1801,6 +1845,10 @@ fn enc_response(w: &mut Writer<'_>, r: &Response, version: u8) {
             w.i32(*pid);
             w.bool(*tty);
             w.bool(*exit_relay);
+        }
+        Response::Capabilities { bits } => {
+            w.u8(16);
+            w.u64(*bits);
         }
         Response::Subscribed { from_seq, head_seq } => {
             w.u8(8);
@@ -2600,6 +2648,7 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
             rows: r.u16()?,
             cols: r.u16()?,
         },
+        26 => Request::Capabilities,
         _ => return Err(DecodeError("request op")),
     })
 }
@@ -2685,6 +2734,7 @@ fn dec_response(r: &mut Reader<'_>, version: u8) -> Result<Response, DecodeError
             tty: r.bool()?,
             exit_relay: r.bool()?,
         },
+        16 => Response::Capabilities { bits: r.u64()? },
         _ => return Err(DecodeError("response op")),
     })
 }
@@ -2854,6 +2904,7 @@ pub(crate) mod strategies {
             Just(Request::Snapshot),
             Just(Request::SnapshotV2),
             Just(Request::Reexec),
+            Just(Request::Capabilities),
             spec().prop_map(|s| Request::CreateContainer(Box::new(s))),
             id().prop_map(Request::StartContainer),
             (id(), any::<u32>()).prop_map(|(id, grace_ms)| Request::StopContainer { id, grace_ms }),
@@ -2942,6 +2993,7 @@ pub(crate) mod strategies {
                 .prop_map(|(list, more)| Response::Containers { list, more }),
             status().prop_map(|s| Response::Status(Box::new(s))),
             (any::<i32>(), any::<bool>()).prop_map(|(pid, tty)| Response::Exec { pid, tty }),
+            any::<u64>().prop_map(|bits| Response::Capabilities { bits }),
             (any::<i32>(), any::<bool>(), any::<bool>()).prop_map(|(pid, tty, exit_relay)| {
                 Response::ExecWithStatus {
                     pid,
