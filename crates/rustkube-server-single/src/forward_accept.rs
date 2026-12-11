@@ -74,7 +74,8 @@ pub fn is_filter_target(target: &str) -> bool {
 pub struct ForwardChain {
     /// `-P FORWARD DROP`.
     pub policy_drop: bool,
-    /// An unconditional `-A FORWARD -j DROP` / `-j REJECT ...` rule.
+    /// An unconditional `-A FORWARD -j DROP` / `-j REJECT ...` rule (F-275:
+    /// a comment on it, `-m comment --comment ...`, keeps it unconditional).
     pub unconditional_drop: bool,
     /// `-A FORWARD -j RUSTKUBE-FORWARD` is there.
     pub jumps_to_child: bool,
@@ -129,6 +130,57 @@ impl ForwardChain {
     }
 }
 
+/// The words of one `iptables -S` line. `iptables` double-quotes an
+/// argument holding spaces (a `--comment`), escaping `"` and `\` inside with
+/// a backslash; a quoted argument is one word.
+fn rule_words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => word.extend(chars.next()),
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_word {
+                    out.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        out.push(word);
+    }
+    out
+}
+
+/// `words` without the `comment` match (`-m comment`, `--comment <text>`),
+/// which selects no packets (F-275). Every other match is kept, so a rule
+/// is read as unconditional only when nothing but a comment is on it.
+fn without_comments(words: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut it = words.into_iter().peekable();
+    while let Some(w) = it.next() {
+        // `--comment <text>` and `-m comment`: drop the word after it too.
+        if w == "--comment" || (w == "-m" && it.peek().is_some_and(|m| m == "comment")) {
+            it.next();
+        } else {
+            out.push(w);
+        }
+    }
+    out
+}
+
 /// Parses `iptables -S FORWARD` output.
 #[must_use]
 pub fn parse_forward(text: &str) -> ForwardChain {
@@ -136,7 +188,11 @@ pub fn parse_forward(text: &str) -> ForwardChain {
     let mut rule = 0_usize;
     let mut guards: Vec<usize> = Vec::new();
     for line in text.lines() {
-        let t: Vec<&str> = line.split_whitespace().collect();
+        // F-275: quote-aware words with the comment match dropped, so a
+        // commented catch-all is still unconditional and a comment's text
+        // never reads as a target.
+        let words = without_comments(rule_words(line));
+        let t: Vec<&str> = words.iter().map(String::as_str).collect();
         if t.starts_with(&["-A", "FORWARD"]) {
             rule += 1;
             let target = t
@@ -786,6 +842,62 @@ mod tests {
              -A FORWARD -d 10.244.0.0/16 -j ACCEPT\n",
         );
         assert!(!drifted(&covered, &ranges));
+    }
+
+    /// F-275: a catch-all DROP/REJECT that only carries a comment
+    /// (`iptables -A FORWARD -m comment --comment "..." -j DROP`, as
+    /// `iptables -S` prints it, quotes included) is still unconditional: on
+    /// a FORWARD-ACCEPT host it drops pod traffic, so the jump must go right
+    /// before it. A drop with a packet match stays conditional, and a
+    /// comment never hides or fakes a target.
+    #[test]
+    fn f275_commented_catch_all_drop_is_unconditional() {
+        let ranges = [cidr("10.244.0.0/16")];
+        for catch_all in [
+            "-A FORWARD -m comment --comment \"default deny\" -j DROP",
+            "-A FORWARD -m comment --comment deny -j DROP",
+            "-A FORWARD -m comment --comment \"say \\\"no\\\" -j ACCEPT\" -j REJECT \
+             --reject-with icmp-host-prohibited",
+        ] {
+            let text = format!("-P FORWARD ACCEPT\n-A FORWARD -j DOCKER-USER\n{catch_all}\n");
+            let fwd = parse_forward(&text);
+            assert_eq!(fwd.first_drop_at, Some(2), "{catch_all}");
+            assert!(fwd.unconditional_drop, "{catch_all}");
+            assert_eq!(fwd.last_guard_at, Some(1), "{catch_all}");
+            assert!(fwd.blocking_reason().is_some(), "{catch_all}");
+            let Plan::Apply { cmds, .. } = plan(&fwd, None, &ranges) else {
+                panic!("{catch_all}: {:?}", plan(&fwd, None, &ranges));
+            };
+            assert_eq!(
+                cmds.last().map(|c| c.join(" ")).as_deref(),
+                Some("-I FORWARD 2 -j RUSTKUBE-FORWARD"),
+                "{catch_all}"
+            );
+            // Placed there, the next pass leaves it alone.
+            let placed = parse_forward(&format!(
+                "-P FORWARD ACCEPT\n-A FORWARD -j DOCKER-USER\n-A FORWARD -j {CHILD_CHAIN}\n\
+                 {catch_all}\n"
+            ));
+            assert!(placed.jump_well_placed(), "{catch_all}");
+            assert!(!drifted(&placed, &ranges), "{catch_all}");
+        }
+        // A packet match keeps a commented drop conditional: it is a filter
+        // the jump must stay behind, not a catch-all.
+        let conditional = parse_forward(
+            "-P FORWARD ACCEPT\n-A FORWARD -s 10.244.0.0/16 -m comment --comment x -j DROP\n\
+             -A FORWARD -m comment --comment \"no -j DROP here\" -i eth9 -j REJECT\n",
+        );
+        assert_eq!(conditional.first_drop_at, None);
+        assert!(!conditional.unconditional_drop);
+        assert_eq!(conditional.last_guard_at, Some(2));
+        assert_eq!(conditional.blocking_reason(), None);
+        // A commented accept still covers its range.
+        let covered = parse_forward(
+            "-P FORWARD DROP\n\
+             -A FORWARD -s 10.244.0.0/16 -m comment --comment \"pods out\" -j ACCEPT\n\
+             -A FORWARD -d 10.244.0.0/16 -m comment --comment \"pods in\" -j ACCEPT\n",
+        );
+        assert!(covered.covers(&ranges));
     }
 
     #[test]
