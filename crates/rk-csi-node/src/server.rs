@@ -811,8 +811,8 @@ mod tests {
         count: usize,
         end: Option<Status>,
         step: Arc<Semaphore>,
-        /// The live stream's sender, to watch for client cancellation.
-        live: std::sync::Mutex<Option<MessageSender>>,
+        /// Notified when a send fails because the client cancelled.
+        cancelled: Arc<tokio::sync::Notify>,
     }
 
     fn streamer(count: usize, end: Option<Status>) -> Arc<Streamer> {
@@ -820,7 +820,7 @@ mod tests {
             count,
             end,
             step: Arc::new(Semaphore::new(0)),
-            live: std::sync::Mutex::new(None),
+            cancelled: Arc::new(tokio::sync::Notify::new()),
         })
     }
 
@@ -840,15 +840,16 @@ mod tests {
         ) -> Result<MessageStream, Status> {
             let req: NodeStageVolumeRequest = decode_request(&request)?;
             assert_eq!(req.volume_id, "watch");
-            let (tx, rx) = mpsc::channel(1);
-            *self.live.lock().unwrap() = Some(tx.clone());
+            let (tx, rx): (MessageSender, _) = mpsc::channel(1);
             let (count, end, step) = (self.count, self.end.clone(), Arc::clone(&self.step));
+            let cancelled = Arc::clone(&self.cancelled);
             tokio::spawn(async move {
                 for i in 0..count {
                     if i > 0 {
                         step.acquire().await.unwrap().forget();
                     }
                     if tx.send(Ok(msg(i))).await.is_err() {
+                        cancelled.notify_one();
                         return;
                     }
                 }
@@ -944,10 +945,10 @@ mod tests {
         let ch = UdsChannel::new(&sock);
         let mut s = open(&ch).await.unwrap();
         assert_eq!(next_id(&mut s).await.unwrap().as_deref(), Some("m0"));
-        let tx = h.live.lock().unwrap().take().unwrap();
-        assert!(!tx.is_closed());
         drop(s);
-        tokio::time::timeout(T, tx.closed())
+        // The handler's next send fails: its receiver went with the stream.
+        h.step.add_permits(1);
+        tokio::time::timeout(T, h.cancelled.notified())
             .await
             .expect("the server-side receiver is dropped when the client cancels");
         // The shared connection still serves new streams.
