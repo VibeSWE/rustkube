@@ -1,0 +1,126 @@
+# Branch-only verify runner (DO NOT LAND) for the W1 storage fixes:
+#   A t3/storage-fix-missing-class-binding (rk-controller-manager PV binder: object-less class -> Immediate)
+#   B t3/storage-fix-local-pv-source (rk-kubelet: hostPath / local PVs bound as host paths)
+# verify-crate (fmt, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each fix,
+# and a negative control per fix whose new assertions must FAIL without the behaviour change.
+name: storage fixes verify
+
+on:
+  push:
+    branches:
+      - t3/storage-fixes-verify*
+
+permissions:
+  contents: read
+
+concurrency:
+  group: storage-fixes-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  FIX_A: aefbea80924cedaf3526a04d37397df8de33e68f
+  FIX_B: fad4b6ee9a92569796c4941b6cc87f950c9d71e3
+
+jobs:
+  verify:
+    name: verify ${{ matrix.fix }} (${{ matrix.pkg }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fix: A
+            pkg: rk-controller-manager
+          - fix: B
+            pkg: rk-kubelet
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.fix == 'A' && env.FIX_A || env.FIX_B }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh
+        env:
+          CARGO_BUILD_JOBS: "2"
+          PKG: ${{ matrix.pkg }}
+        run: |
+          git log --oneline -1
+          ./scripts/verify-crate.sh "$PKG"
+
+  negative-control:
+    name: negative control ${{ matrix.fix }} (new assertions must FAIL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fix: A
+            pkg: rk-controller-manager
+            test: binder_resolves_uncached_classes_live_and_keeps_bound_claim_status
+            expect: "object-less class binds Immediate"
+          - fix: B
+            pkg: rk-kubelet
+            test: local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only
+            expect: "ClaimSource::HostPath|HostPath \\{|Unsupported"
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.fix == 'A' && env.FIX_A || env.FIX_B }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Revert the behaviour, keep the new tests
+        env:
+          FIX: ${{ matrix.fix }}
+        run: |
+          set -eux
+          if [ "$FIX" = A ]; then
+            # The whole production change goes; the test only uses the fake API server.
+            git checkout HEAD~1 -- crates/rk-controller-manager/src
+          else
+            # Keep the new types (the test needs them), drop only the behaviour: a plain
+            # hostPath / local PV is Unsupported again, as before the fix.
+            f=crates/rk-kubelet/src/volumes.rs
+            grep -q 'Ok(None) => host_path_claim(pv_name, pv),' "$f"
+            sed -i 's|Ok(None) => host_path_claim(pv_name, pv),|Ok(None) => ClaimSource::Unsupported(format!("persistentvolume {pv_name} is not a CSI or local-path volume")),|' "$f"
+            sed -i 's|^fn host_path_claim(|#[allow(dead_code)]\nfn host_path_claim(|' "$f"
+          fi
+          git diff --stat
+      - name: The new test fails
+        env:
+          CARGO_BUILD_JOBS: "2"
+          PKG: ${{ matrix.pkg }}
+          TEST: ${{ matrix.test }}
+          EXPECT: ${{ matrix.expect }}
+        run: |
+          set +e
+          cargo nextest run --locked -p "$PKG" --no-fail-fast -E "test(/$TEST/)" > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[|panicked at|assertion|timed out|left:|right:' nc.log | sort -u | head -40
+          passed=$(grep -cE '^\s+PASS \[' nc.log)
+          failed=$(grep -E '^\s+FAIL \[' nc.log | awk '{print $NF}' | sort -u | wc -l)
+          echo "passed=$passed failed_distinct=$failed"
+          if [ "$passed" = 0 ] && [ "$failed" = 1 ] && grep -Eq "$EXPECT" nc.log; then
+            echo "NEGATIVE CONTROL OK"; exit 0
+          fi
+          tail -60 nc.log; echo "NEGATIVE CONTROL BROKEN"; exit 1
