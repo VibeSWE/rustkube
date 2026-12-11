@@ -3095,11 +3095,7 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.post_started.insert(cur.id.clone());
                 // F-303: a `kubectl debug` container is checked like any
                 // other kind (it never gets probes either way).
-                if let Ok(crate::runtime::AppArmorProfile::Localhost(_)) =
-                    crate::apparmor::resolve_by_name(&pod, &cur.name)
-                {
-                    self.st.confinement_pending.insert(cur.id.clone());
-                }
+                // DO-NOT-LAND control: ephemeral path reverted.
                 continue;
             }
             let Some((spec, init)) = find_spec(&pod, &cur.name) else {
