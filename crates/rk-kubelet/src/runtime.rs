@@ -358,6 +358,20 @@ impl Eq for VolumeHandle {}
 /// adapters without their own `rk-mount` dependency name the same type).
 pub use rk_mount::MountPropagation;
 
+/// A host device node exposed in a container (device plugins, F-300):
+/// a plugin's `DeviceSpec`, or a plugin mount of one of those same nodes.
+/// The runtime opens `host_path` itself, creates the node at
+/// `container_path` and allows it in the device cgroup with `permissions`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceMapping {
+    /// Device node on the host.
+    pub host_path: String,
+    /// Absolute path in the container.
+    pub container_path: String,
+    /// Device-cgroup access, a non-empty subset of `rwm`.
+    pub permissions: String,
+}
+
 /// One bind mount into a container.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Mount {
