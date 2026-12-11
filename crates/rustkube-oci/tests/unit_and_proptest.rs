@@ -1113,14 +1113,85 @@ fn zstd_rejects_empty_and_mislabelled_layers_as_invalid_tar() {
     }
 }
 
-#[test]
-fn zstd_window_above_128_mib_is_refused_before_allocating_it() {
-    // Frame header without Single_Segment: Window_Descriptor 0x90 = 2^(10+18)
-    // = 256 MiB window, then one empty last raw block.
-    let blob = [0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x90, 0x01, 0x00, 0x00];
-    let (work, res) = unpack_zstd_blob("zstd-window", &blob, None, &UnpackOptions::default());
-    assert!(res.is_err());
+/// Encodes `payload` as one multi-segment zstd frame whose header declares a
+/// `1 << window_log` byte window (Window_Descriptor exponent `window_log - 10`,
+/// mantissa 0), carried in a single last raw block.
+fn zstd_frame_with_window(window_log: u8, payload: &[u8]) -> Vec<u8> {
+    assert!((10..=41).contains(&window_log));
+    let len = u32::try_from(payload.len()).unwrap();
+    assert!(len < 128 * 1024, "one raw block holds at most 128 KiB");
+    let mut out = Vec::with_capacity(payload.len() + 9);
+    out.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    // Frame_Header_Descriptor: no content size, Single_Segment=0, no checksum,
+    // no dictionary; then the Window_Descriptor.
+    out.push(0x00);
+    out.push((window_log - 10) << 3);
+    // Block header: Last_Block=1, Block_Type=Raw, Block_Size=len.
+    out.extend_from_slice(&(1 | (len << 3)).to_le_bytes()[..3]);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Unpacks a one-file tar layer framed with a `1 << window_log` window:
+/// `(result, Rust heap bytes allocated by the unpack)`.
+fn unpack_with_zstd_window(window_log: u8) -> (rustkube_oci::Result<u64>, usize) {
+    let mut tb = TarBuilder::new();
+    tb.add_file("w.txt", 0o644, b"window");
+    let raw_tar = tb.finish();
+    let blob = zstd_frame_with_window(window_log, &raw_tar);
+    let label = format!("zstd-window-{window_log}");
+    let work = make_temp_dir(&label);
+    let path = work.join("layer.tar.zst");
+    std::fs::write(&path, &blob).unwrap();
+    let out = work.join("unpacked");
+    std::fs::create_dir_all(&out).unwrap();
+    let diff_id = Digest::sha256(&raw_tar);
+    let opts = UnpackOptions::default();
+    let (res, _calls, bytes) = count_allocs(|| {
+        unpack_layer_file(&path, LayerCompression::Zstd, Some(diff_id), &out, &opts)
+    });
+    let res = res.map(|stats| {
+        assert_eq!(std::fs::read(out.join("w.txt")).unwrap(), b"window");
+        stats.files_extracted
+    });
     drop(std::fs::remove_dir_all(&work));
+    (res, bytes)
+}
+
+/// F-268 (RUSTSEC-2026-0344 class, which names ruzstd; wave5 decodes with
+/// libzstd since b8fb2fc0): the layer decoder caps the zstd window at
+/// `2^27` = 128 MiB (`ZSTD_WINDOW_LOG_MAX`, so `zstd --long=27` layers still
+/// decode). A tiny frame that declares a bigger window is refused from its
+/// header: libzstd returns `frameParameter_windowTooLarge` ("Frame requires
+/// too much memory for decoding") before it sizes its buffers, and nothing
+/// on the Rust side is sized from the header either.
+#[test]
+fn zstd_window_above_128_mib_is_refused_from_the_header_without_allocating() {
+    // 256 MiB, 4 GiB and 2 TiB windows.
+    for window_log in [28u8, 32, 41] {
+        let (res, bytes) = unpack_with_zstd_window(window_log);
+        let err = res.expect_err("a window above 128 MiB must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Frame requires too much memory for decoding"),
+            "window_log {window_log}: not refused at the frame header: {msg}"
+        );
+        // Everything this unpack allocated on the Rust heap (paths, buffered
+        // reader, tar state) stays far below the declared window.
+        assert!(
+            bytes < 8 * 1024 * 1024,
+            "window_log {window_log}: {bytes} B allocated before refusing"
+        );
+    }
+    // The cap itself (128 MiB, `zstd --long=27`) and a 64 MiB window
+    // (`zstd --long=26`) still unpack.
+    for window_log in [27u8, 26] {
+        let (res, _) = unpack_with_zstd_window(window_log);
+        assert_eq!(
+            res.unwrap_or_else(|e| panic!("window_log {window_log} must unpack: {e}")),
+            1
+        );
+    }
 }
 
 #[test]
