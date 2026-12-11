@@ -30,7 +30,8 @@ jobs:
       - name: clippy
         run: cargo clippy --locked -p rk-controller-manager --all-targets -- -D warnings
       - name: tests
-        run: cargo test --locked -p rk-controller-manager --lib -- util:: 2>&1 | tee test.log; test ${PIPESTATUS[0]} -eq 0
+        run: |
+          cargo test --locked -p rk-controller-manager --lib -- util:: 2>&1 | tee test.log; test ${PIPESTATUS[0]} -eq 0
       - name: every intended test ran
         if: always()
         run: |
