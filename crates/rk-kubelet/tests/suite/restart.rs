@@ -1016,9 +1016,12 @@ async fn restart_with_unreconciled_finished_job(h: &mut Harness) -> (String, Str
     (uid, next_uid)
 }
 
+/// `pods: 1`, with checkpoints that survive [`Harness::restart_kubelet`]
+/// (the default is a fresh in-memory directory per kubelet).
 fn pods_one() -> rk_kubelet::KubeletConfig {
     let mut c = config();
     c.resources.pods = 1;
+    c.checkpoints = Some(Arc::new(rk_kubelet::checkpoint::CheckpointDir::in_memory()));
     c
 }
 
