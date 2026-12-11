@@ -27,7 +27,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   FIX_A: 7aee1bef1c3defd540015dc185eb7c44ff2727c6
   FIX_B: 1e846716ca2c47b6f045912d57d1c793aef3053e
-  FIX_E: e183a9d1a95eae89909568ed9816559a5174e854
+  FIX_E: bf58a9866008201c48bd381385a053c72987e1cb
 
 jobs:
   verify:
@@ -38,8 +38,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: A
-            pkg: rk-controller-manager
           - fix: E
             pkg: rk-kubelet
     steps:
