@@ -26,7 +26,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   FIX_A: 7aee1bef1c3defd540015dc185eb7c44ff2727c6
-  FIX_B: 1e846716ca2c47b6f045912d57d1c793aef3053e
+  FIX_B: 1be1a801d0c3af975b28817a2f83b85c6f3f5a09
   FIX_E: c06f5b088be56f3c13d43412063968428faa80d8
 
 jobs:
@@ -38,8 +38,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: E
-            pkg: rk-projected
+          - fix: B
+            pkg: rk-kubelet
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -47,7 +47,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.fix == 'A' && env.FIX_A || matrix.fix == 'B' && env.FIX_B || env.FIX_E }}
+          ref: ${{ matrix.fix == 'A' && env.FIX_A || startsWith(matrix.fix, 'B') && env.FIX_B || env.FIX_E }}
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -82,10 +82,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: E2
-            pkg: rk-projected
-            test: empty_dir_memory_is_size_capped_tmpfs
-            expect: "keeps the tmpfs default 1777"
+          - fix: B-ro
+            pkg: rk-kubelet
+            test: local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only
+            expect: "/ro: the claim's readOnly makes this mount read-only"
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -93,7 +93,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.fix == 'A' && env.FIX_A || matrix.fix == 'B' && env.FIX_B || env.FIX_E }}
+          ref: ${{ matrix.fix == 'A' && env.FIX_A || startsWith(matrix.fix, 'B') && env.FIX_B || env.FIX_E }}
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
@@ -104,7 +104,14 @@ jobs:
           FIX: ${{ matrix.fix }}
         run: |
           set -eux
-          if [ "$FIX" = E2 ]; then
+          if [ "$FIX" = B-ro ]; then
+            # Keep classification and plans, drop only the claim's readOnly at the mounts.
+            f=crates/rk-kubelet/src/volumes.rs
+            grep -q '^ *|| vols\.read_only\.contains(&vm\.name);$' "$f"
+            sed -i 's#^\( *\)|| vols\.read_only\.contains(&vm\.name);$#\1;#' "$f"
+            if grep -q 'vols\.read_only\.contains(&vm\.name)' "$f"; then exit 1; fi
+            git diff -- "$f"
+          elif [ "$FIX" = E2 ]; then
             # The memory root goes back to mode=0777; the new const fn stays for the test.
             f=crates/rk-projected/src/emptydir.rs
             grep -q 'setup_volume_dir(parent, name, medium, empty_dir_mode(medium))' "$f"
@@ -128,6 +135,7 @@ jobs:
           git diff --stat
       - name: The new test fails
         env:
+          CARGO_TERM_COLOR: never
           FIX: ${{ matrix.fix }}
           CARGO_BUILD_JOBS: "2"
           PKG: ${{ matrix.pkg }}
