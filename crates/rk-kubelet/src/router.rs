@@ -1289,10 +1289,6 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         self.default.supports_apparmor_profile(profile)
     }
 
-    fn apparmor_runtime_default_is_unconfined(&self) -> bool {
-        self.default.apparmor_runtime_default_is_unconfined()
-    }
-
     fn supports_pid_target(&self) -> bool {
         self.default.supports_pid_target()
     }
