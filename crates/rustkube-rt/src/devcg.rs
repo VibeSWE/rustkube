@@ -223,7 +223,7 @@ pub fn attach_default_deny(dir: &std::fs::File, extra: &[DeviceRule]) -> io::Res
     let insns = program(&rules);
     let prog = match crate::sys::bpf_load_cgroup_device(&insns, PROG_NAME, None) {
         Ok(p) => p,
-        Err(e) => return Err(load_failed(&insns, e)),
+        Err(e) => return Err(load_failed(&insns, &e)),
     };
     crate::sys::bpf_attach_cgroup_device(dir, &prog)
         .map_err(|e| io::Error::new(e.kind(), format!("attach device cgroup program: {e}")))
@@ -232,15 +232,16 @@ pub fn attach_default_deny(dir: &std::fs::File, extra: &[DeviceRule]) -> io::Res
 /// Retries the load with the verifier log, for the error text.
 #[cold]
 #[inline(never)]
-fn load_failed(insns: &[u64], e: io::Error) -> io::Error {
+fn load_failed(insns: &[u64], e: &io::Error) -> io::Error {
     let mut log = vec![0u8; 16 * 1024];
     let detail = match crate::sys::bpf_load_cgroup_device(insns, PROG_NAME, Some(&mut log)) {
         Ok(_) => String::new(),
         Err(_) => {
             let end = log.iter().position(|&b| b == 0).unwrap_or(log.len());
             let text = String::from_utf8_lossy(log.get(..end).unwrap_or_default());
-            let tail: Vec<&str> = text.lines().rev().take(3).collect();
-            tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+            let lines: Vec<&str> = text.lines().collect();
+            let from = lines.len().saturating_sub(3);
+            lines.get(from..).unwrap_or_default().join(" | ")
         }
     };
     io::Error::new(
@@ -378,9 +379,9 @@ mod tests {
             assert!(ok(ty, maj, min, m), "{ty} {maj}:{min} mknod");
             assert!(!ok(ty, maj, min, m | u32::from(ACC_READ)));
         }
-        // An unknown type or access bit is denied.
+        // An unknown device type is denied. (The kernel defines only the three
+        // access bits; an `rwm` rule, as in runc's program, checks no access.)
         assert!(!ok(0, 1, 3, rw));
-        assert!(!ok(CHAR, 1, 3, 8));
     }
 
     #[test]

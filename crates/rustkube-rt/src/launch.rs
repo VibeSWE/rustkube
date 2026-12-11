@@ -12257,15 +12257,24 @@ mod tests {
         assert!(flags_at < verify_at);
         assert!(build.contains("open_beneath_no_symlinks(&slash, \"sys/fs/cgroup\", PIN_DIR)"));
         // Astra R1 #4: the leaf is pinned once; limits and the join go through it.
-        let join = fn_body(src, "    fn join(leaf: &Path, limits: &LeafLimits)");
+        let join = fn_body(
+            src,
+            "    fn join(\n        leaf: &Path,\n        limits: &LeafLimits,",
+        );
         for want in [
             "cgroup::open_cgroup_dir(leaf)",
             "guard.dir.insert(dir)",
             "cgroup::apply_limits_at(dir, limits)",
+            "crate::devcg::attach_default_deny(dir, extra)",
             "cgroup::join_procs(dir)",
         ] {
             assert!(join.contains(want), "missing {want}:\n{join}");
         }
+        // F-301: the device program is attached before any process joins.
+        assert!(
+            join.find("attach_default_deny").unwrap()
+                < join.find("cgroup::join_procs(dir)").unwrap()
+        );
         assert!(
             !join.contains("leaf.join("),
             "no path re-resolution:\n{join}"
