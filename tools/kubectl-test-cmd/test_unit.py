@@ -200,6 +200,15 @@ class CompareTest(unittest.TestCase):
         rows = compare.compare(self.plan, self.rk, None, self.devs)
         self.assertEqual({r["class"] for r in rows}, {"pass", "unknown"})
 
+    def test_hints_ignore_output_of_earlier_assertions(self) -> None:
+        dump = ['"name": "kube-api-access-abcde"'] + ["ok"] * compare.HINT_WINDOW
+        fail = ["\x1b[1m\x1b[31mFAIL!\x1b(B\x1b[m", "message:failed to decode patched object"]
+        sec = compare.log_sections("+++ Running case: test-cmd.run_x_tests\n"
+                                   + "\n".join(dump + fail) + "\n+++ exit code: 1\n")["run_x_tests"]
+        self.assertIn("FAIL!", sec)  # colour escapes are stripped
+        self.assertNotIn("kube-api-access", compare.hint_text(sec))
+        self.assertIn("kube-api-access", compare.hint_text(dump[-5:] + dump[:1] + fail))
+
     def test_cosmetic_hint_needs_same_words(self) -> None:
         self.assertFalse(compare.cosmetic_hint(["  Expected: a:b:", "  Got:      a:c:"]))
         self.assertFalse(compare.cosmetic_hint(["  Expected: a:b:", "  Got:      a:b:"]))
