@@ -32,6 +32,9 @@ jobs:
           - leg: rk-crd
             pkgs: "-p rk-crd"
             filter: "all()"
+          - leg: server-single-gc
+            pkgs: "-p rustkube-server-single"
+            filter: "binary(suite) & test(/^gc_propagation_dst::/)"
           - leg: rk-apiserver
             pkgs: "-p rk-apiserver"
             filter: "binary(suite) & (test(/^prop_api_semantics::/) | test(/^crd/))"
