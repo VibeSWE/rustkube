@@ -26,6 +26,9 @@ jobs:
           - leg: rk-ssa
             pkgs: "-p rk-ssa"
             filter: "binary(proptest_patch)"
+          - leg: rk-schema
+            pkgs: "-p rk-schema"
+            filter: "binary(proptest_schema)"
     name: ${{ matrix.leg }}
     steps:
       - name: Free runner disk and add swap
