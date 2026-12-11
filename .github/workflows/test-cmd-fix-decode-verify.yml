@@ -1,4 +1,4 @@
-# DO NOT LAND: branch-only verify for t3/test-cmd-fix-decode-error-text (fix 0777c33212d089fad37b0cc3fcbc4b35a365c610) and its
+# DO NOT LAND (this push: negative control r2 d66b1620 only; the fix job runs in 48750946325): branch-only verify for t3/test-cmd-fix-decode-error-text (fix 0777c33212d089fad37b0cc3fcbc4b35a365c610) and its
 # negative control f2f748d4d8997fd308f4e6833940d8cde45dbc77 (the new tests without the fix: they must FAIL on the message).
 name: test-cmd fix decode-error-text verify
 
@@ -16,10 +16,10 @@ env:
   CARGO_BUILD_JOBS: "2"
 
 jobs:
-  verify:
-    name: fix @ 0777c332 (fmt, clippy, rk-apiserver suite)
+  negative-control:
+    name: negative control @ d66b1620 (new tests must FAIL)
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 180
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -27,21 +27,20 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: 0777c33212d089fad37b0cc3fcbc4b35a365c610
+          ref: d66b16203c6bc8bebab7adf6a4e5731d3d6c6e57
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # fmt + clippy -D warnings passed at this SHA in run 48741658869, whose runner was then lost
-      # building the suite binary: build at low priority, one job, so the runner agent stays live.
-      - name: New tests ran and passed
+      - name: The 3 new tests fail for the message, not for setup
         env:
           CARGO_BUILD_JOBS: "1"
         run: |
-          nice -n 19 cargo nextest run --locked -p rk-apiserver --test suite -E 'test(test_cmd_parity::)' --no-fail-fast 2>&1 | tee new.log
-          test "$(grep -cE '^\s+PASS \[.*test_cmd_parity::' new.log)" = 3
-      - name: Whole rk-apiserver crate (lib + suite)
-        env:
-          CARGO_BUILD_JOBS: "1"
-        run: nice -n 19 cargo nextest run --locked -p rk-apiserver --no-fail-fast -j 2
-
+          set +e
+          nice -n 19 cargo nextest run --locked -p rk-apiserver --test suite -E 'test(test_cmd_parity::)' --no-fail-fast 2>&1 | tee neg.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          test "$rc" != 0
+          grep -E 'Summary \[' neg.log
+          grep -qE 'Summary \[.*3 tests run: 0 passed, 3 failed' neg.log
+          grep -E "panicked at|^\s+(the object|invalid|unexpected|json|left|right)" neg.log | head -20
