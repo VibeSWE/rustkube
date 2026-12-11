@@ -621,6 +621,19 @@ struct UnconfirmedStart {
     alloc: Option<ContainerAlloc>,
 }
 
+/// F-312: a container whose create or start the runtime refused is not
+/// tried again before `at`. The runtime events of that attempt (create,
+/// remove) wake the worker at once, so pacing by the wake-up delay alone
+/// retried it in a tight loop; every sync now waits the gate out.
+#[derive(Clone, Copy, Debug)]
+struct RetryGate {
+    at: Instant,
+    /// A refused start: reported as upstream's `CrashLoopBackOff` meanwhile.
+    start: bool,
+    /// The `BackOff` event of this gate was recorded.
+    reported: bool,
+}
+
 #[derive(Debug, Default)]
 struct PodState {
     /// F-304: admission is deferred until the pods admitted before a kubelet
@@ -631,7 +644,12 @@ struct PodState {
     /// while the pod object and the status input are unchanged.
     status_memo: PodStatusMemo,
     start_time: Option<Time>,
-    sandbox_ready: bool,
+    sandbox_ready_since: Option<Instant>,
+    /// Delay for the next loss of a ready sandbox. Independent of setup
+    /// retries, which reset as soon as creation succeeds.
+    sandbox_loss_delay: Duration,
+    /// Applies only to creation. A failed cleanup must still retry promptly.
+    sandbox_recreate_at: Option<Instant>,
     sandbox_attempted: bool,
     sandbox_retry_at: Option<Instant>,
     /// Consecutive "not ready yet" retries ([`not_ready_retry_delay`]):
@@ -684,6 +702,9 @@ struct PodState {
     unconfirmed_starts: HashMap<String, UnconfirmedStart>,
     reported_backoff: HashSet<String>,
     pull_failed_at: HashMap<String, Instant>,
+    /// F-312: containers whose last create or start the runtime refused,
+    /// by name ([`RetryGate`]).
+    container_retry: HashMap<String, RetryGate>,
     initialized: bool,
     adopted: bool,
     failed: Option<(String, String)>,
@@ -1545,10 +1566,10 @@ impl<E: KubeletEnv> Worker<E> {
         if let Some(outcome) = self.ensure_admitted().await? {
             return Ok(outcome);
         }
-        if self.st.sandbox_ready {
-            Box::pin(self.reconcile_sandbox()).await?;
+        if let Some(since) = self.st.sandbox_ready_since {
+            Box::pin(self.reconcile_sandbox(since)).await?;
         }
-        if !self.st.sandbox_ready && !Box::pin(self.ensure_sandbox()).await? {
+        if self.st.sandbox_ready_since.is_none() && !Box::pin(self.ensure_sandbox()).await? {
             Box::pin(self.write_status(false)).await?;
             return Ok(Outcome::Continue);
         }
@@ -1760,7 +1781,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// `FailedCreatePodSandBox` and torn down (CNI `DEL` before
     /// `remove_sandbox`) before any container (re)start; the regular path then
     /// recreates it with the right handler.
-    async fn reconcile_sandbox(&mut self) -> Result<()> {
+    async fn reconcile_sandbox(&mut self, ready_since: Instant) -> Result<()> {
         let observed = self.observe_sandbox().await?;
         let userns_missing = self.pod.spec.host_users == Some(false)
             && observed
@@ -1824,8 +1845,31 @@ impl<E: KubeletEnv> Worker<E> {
         } else {
             KillMode::graceful(&self.pod)
         };
+        let lost = observed.as_ref().is_none_or(|s| !s.ready);
+        let uptime = ready_since.elapsed();
         self.invalidate_sandbox_with(mode, observed_hn).await;
+        if lost {
+            self.back_off_sandbox_loss(uptime);
+        }
         Ok(())
+    }
+
+    /// Recover from an isolated runtime restart immediately. If each new
+    /// sandbox dies shortly after creation, its own runtime events can wake
+    /// the worker continuously. Keep a deadline across those notifications,
+    /// even when the app started successfully in between losses.
+    fn back_off_sandbox_loss(&mut self, uptime: Duration) {
+        let cfg = &self.sh.config;
+        let delay = if uptime >= cfg.backoff_reset {
+            Duration::ZERO
+        } else {
+            self.st.sandbox_loss_delay
+        };
+        self.st.sandbox_loss_delay = delay
+            .saturating_mul(2)
+            .max(cfg.backoff_initial)
+            .min(cfg.backoff_max);
+        self.st.sandbox_recreate_at = (!delay.is_zero()).then(|| Instant::now() + delay);
     }
 
     /// Forgets the sandbox: stops probes of its containers, detaches CNI
@@ -1849,7 +1893,7 @@ impl<E: KubeletEnv> Worker<E> {
         mode: KillMode,
         sandbox_host_network: Option<bool>,
     ) -> bool {
-        self.st.sandbox_ready = false;
+        self.st.sandbox_ready_since = None;
         self.st.pod_ips.clear();
         self.st.initialized = false;
         self.st.init_progress = 0;
@@ -2077,14 +2121,87 @@ impl<E: KubeletEnv> Worker<E> {
         self.set_wake(d);
     }
 
-    /// A container could not be configured, created or started yet
-    /// (`CreateContainerConfigError` / `CreateContainerError` /
-    /// `RunContainerError`): retried on the short not-ready back-off instead
-    /// of waiting for the `POD_RESYNC`; once the fast retries are spent the
-    /// pod resync paces it as before.
+    /// A container could not be configured yet (`CreateContainerConfigError`:
+    /// a ConfigMap / Secret / token still settling, no runtime call made):
+    /// retried on the short not-ready back-off instead of waiting for the
+    /// `POD_RESYNC`; once the fast retries are spent the pod resync paces it.
     fn retry_container(&mut self) {
         if let Some(d) = self.next_not_ready_delay() {
             self.set_wake(d);
+        }
+    }
+
+    /// F-312: the runtime refused to create (`start: false`) or start
+    /// (`start: true`) `c`: it is retried after the container's
+    /// CrashLoopBackOff delay (upstream: `10 s`, doubling, `5 min` cap,
+    /// reset after `10 min` without a failure), never sooner.
+    fn gate_container(&mut self, c: &v1::Container, start: bool) {
+        let now = Instant::now();
+        let d = self.sh.backoff.next(&backoff_key(&self.uid, &c.name), now);
+        self.st.container_retry.insert(
+            c.name.clone(),
+            RetryGate {
+                at: now + d,
+                start,
+                reported: false,
+            },
+        );
+        self.set_wake(d);
+    }
+
+    /// F-312: `true` while `c` waits out a [`RetryGate`] (the wake-up is
+    /// re-armed for its end). A refused start is reported as upstream's
+    /// `CrashLoopBackOff` (and one `BackOff` event); a refused create keeps
+    /// its `CreateContainerError`.
+    async fn retry_gated(&mut self, c: &v1::Container, init: bool) -> bool {
+        let Some(gate) = self.st.container_retry.get_mut(&c.name) else {
+            return false;
+        };
+        let rem = gate.at.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            self.st.container_retry.remove(&c.name);
+            return false;
+        }
+        if gate.start {
+            let first = !core::mem::replace(&mut gate.reported, true);
+            let delay = self
+                .sh
+                .backoff
+                .delay(&backoff_key(&self.uid, &c.name))
+                .unwrap_or(rem);
+            self.report_backoff(c, init, delay, first).await;
+        }
+        self.set_wake(rem);
+        true
+    }
+
+    async fn report_backoff(
+        &mut self,
+        c: &v1::Container,
+        init: bool,
+        delay: Duration,
+        first: bool,
+    ) {
+        let m = &self.pod.metadata;
+        let msg = format!(
+            "back-off {} restarting failed container={} pod={}_{}({})",
+            go_duration(delay),
+            c.name,
+            m.name,
+            m.namespace,
+            self.uid
+        );
+        self.set_waiting(c, "CrashLoopBackOff", msg);
+        if first {
+            let m = &self.pod.metadata;
+            let ev = format!(
+                "Back-off restarting failed container {} in pod {}_{}({})",
+                c.name, m.name, m.namespace, self.uid
+            );
+            let fp =
+                ephemeral_field_path(&self.pod, &c.name).unwrap_or_else(|| field_path(c, init));
+            self.record(&fp, EventType::Warning, reason::BACKOFF, &ev)
+                .await;
         }
     }
 
@@ -2630,6 +2747,13 @@ impl<E: KubeletEnv> Worker<E> {
                 self.retry_sandbox();
                 return Ok(false);
             }
+            if let Some(at) = self.st.sandbox_recreate_at {
+                let remaining = at.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    self.set_wake(remaining);
+                    return Ok(false);
+                }
+            }
             let Some(user_ns) = self.sandbox_user_ns(&runtime_handler).await else {
                 self.retry_sandbox();
                 return Ok(false);
@@ -2747,7 +2871,8 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
         }
-        self.st.sandbox_ready = true;
+        self.st.sandbox_ready_since = Some(Instant::now());
+        self.st.sandbox_recreate_at = None;
         self.st.sandbox_retry_at = None;
         self.st.not_ready_attempts = 0;
         self.sh.backoff.reset(&format!("sandbox/{}/pod", self.uid));
@@ -4209,43 +4334,29 @@ impl<E: KubeletEnv> Worker<E> {
         exited: &ContainerInfo,
         init: bool,
     ) -> Result<bool> {
+        // A refused replacement waits from the failed attempt, even
+        // when the old container exited long before that attempt.
+        if self.retry_gated(c, init).await {
+            return Ok(false);
+        }
         let key = backoff_key(&self.uid, &c.name);
         let since = self.instant_of(exited.exit.as_ref().map_or(0, |e| e.finished_ns));
         let now = Instant::now();
         if let Some(rem) = self.sh.backoff.remaining(&key, since, now) {
             let delay = self.sh.backoff.delay(&key).unwrap_or(rem);
-            let m = &self.pod.metadata;
-            let msg = format!(
-                "back-off {} restarting failed container={} pod={}_{}({})",
-                go_duration(delay),
-                c.name,
-                m.name,
-                m.namespace,
-                self.uid
-            );
-            self.st
-                .waiting
-                .insert(c.name.clone(), ("CrashLoopBackOff".to_owned(), msg));
-            if self.st.reported_backoff.insert(exited.id.clone()) {
-                let ev = format!(
-                    "Back-off restarting failed container {} in pod {}_{}({})",
-                    c.name, m.name, m.namespace, self.uid
-                );
-                self.record(
-                    &field_path(c, init),
-                    EventType::Warning,
-                    reason::BACKOFF,
-                    &ev,
-                )
-                .await;
-            }
+            let first = self.st.reported_backoff.insert(exited.id.clone());
+            self.report_backoff(c, init, delay, first).await;
             self.set_wake(rem);
             return Ok(false);
         }
-        self.sh.backoff.next(&key, now);
         self.sh.probes.stop(&exited.id);
         let next = exited.attempt.saturating_add(1);
         let started = Box::pin(self.start(c, next, init)).await?;
+        // A refused create/start already advanced this same backoff in
+        // gate_container. Count the replacement attempt exactly once.
+        if !self.st.container_retry.contains_key(&c.name) {
+            self.sh.backoff.next(&key, now);
+        }
         // The kill markers (`spec_changed` / `probe_killed`) are only dropped
         // once the replacement container actually **started** (`start`
         // records `started_image` only after `start_container` succeeded):
@@ -4844,7 +4955,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// The latest desired state is re-read before create, start and
     /// `postStart`, so a delete arriving during a slow pull aborts startup.
     async fn start(&mut self, c: &v1::Container, attempt: u32, init: bool) -> Result<bool> {
-        if self.aborted() {
+        if self.aborted() || self.retry_gated(c, init).await {
             return Ok(false);
         }
         let ephemeral = ephemeral_field_path(&self.pod, &c.name);
@@ -4918,7 +5029,7 @@ impl<E: KubeletEnv> Worker<E> {
                 "CreateContainerError"
             };
             self.set_waiting(c, why, msg);
-            self.retry_container();
+            self.gate_container(c, false);
             return Ok(false);
         }
         self.record(
@@ -4958,6 +5069,7 @@ impl<E: KubeletEnv> Worker<E> {
         )
         .await;
         self.st.waiting.remove(&c.name);
+        self.st.container_retry.remove(&c.name);
         self.st.not_ready_attempts = 0;
         if self.aborted() {
             // Termination stops it; `postStart` never runs for a deleted pod.
@@ -5014,7 +5126,7 @@ impl<E: KubeletEnv> Worker<E> {
             },
         );
         self.set_waiting(c, "RunContainerError", msg);
-        self.retry_container();
+        self.gate_container(c, true);
         None
     }
 
@@ -5075,6 +5187,7 @@ impl<E: KubeletEnv> Worker<E> {
                 self.st.started_image.remove(&prev.id);
             }
             self.st.waiting.remove(&cur.name);
+            self.st.container_retry.remove(&cur.name);
             self.st.not_ready_attempts = 0;
             let running_for = Duration::from_nanos(now_ns.saturating_sub(cur.started_ns));
             match find_spec(&pod, &cur.name) {
@@ -5404,7 +5517,7 @@ impl<E: KubeletEnv> Worker<E> {
         };
         let pod = Arc::clone(&self.pod);
         let mut input = PodStatusInput {
-            sandbox_ready: self.st.sandbox_ready && !terminating,
+            sandbox_ready: self.st.sandbox_ready_since.is_some() && !terminating,
             host_ip: self.sh.config.host_ip().to_owned(),
             pod_ips: self.st.pod_ips.clone(),
             start_time: self.st.start_time,
