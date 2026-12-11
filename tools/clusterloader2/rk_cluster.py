@@ -147,6 +147,7 @@ class Cluster:
         self.work = work
         self.binary = binary
         self.kubectl = kubectl
+        self.server_data_dir: Path | None = None
         self.state_path = work / "state.json"
         self.state: dict[str, Any] = {"server": None, "agents": {}}
         if self.state_path.exists():
@@ -180,10 +181,11 @@ class Cluster:
         check(pki.returncode == 0, f"ha-pki failed: {pki.stderr.strip()[-400:]}")
         api, raft = free_port(), free_port()
         t0 = time.monotonic()
-        pid = self.spawn(server_argv(self.binary, api, raft, w / "server", w / "pki", token_file), w / "logs" / "server.log")
+        data = self.server_data_dir or w / "server"
+        pid = self.spawn(server_argv(self.binary, api, raft, data, w / "pki", token_file), w / "logs" / "server.log")
         self.state.update(server=pid, api_port=api, raft_port=raft, token_file=str(token_file))
         self.save()
-        admin = w / "server" / "admin.kubeconfig"
+        admin = data / "admin.kubeconfig"
         deadline = t0 + ready_timeout
         while time.monotonic() < deadline:
             check(proc_sample(pid) is not None, "server exited during startup (see logs/server.log)")
@@ -293,6 +295,7 @@ class Cluster:
 def cmd_up(a: argparse.Namespace) -> int:
     a.work.mkdir(parents=True, exist_ok=True)
     c = Cluster(a.work, a.bin_dir / "rustkube", a.kubectl)
+    c.server_data_dir = a.server_data_dir.resolve() if a.server_data_dir else None
     server_s = c.start_server(a.ready_timeout)
     c.write_scrape()
     t0 = time.monotonic()
@@ -316,6 +319,7 @@ def cmd_down(a: argparse.Namespace) -> int:
 def cmd_ceiling(a: argparse.Namespace) -> int:
     a.work.mkdir(parents=True, exist_ok=True)
     c = Cluster(a.work, a.bin_dir / "rustkube", a.kubectl)
+    c.server_data_dir = a.server_data_dir.resolve() if a.server_data_dir else None
     report: dict[str, Any] = {"step": a.step, "max_nodes": a.max_nodes, "ready_timeout_s": a.ready_timeout,
                               "min_avail_mib": a.min_avail_mib, "steps": [], "stop_reason": None}
     try:
@@ -370,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--ready-timeout", type=float, default=600)
         p.add_argument("--batch", type=int, default=10, help="agents started back to back")
         p.add_argument("--batch-pause", type=float, default=1.0)
+        p.add_argument("--server-data-dir", type=Path,
+                       help="server --data-dir (default WORK/server); an A/B knob, e.g. tmpfs to take disk fsync out")
         if name == "up":
             p.add_argument("--nodes", type=int, required=True)
         else:

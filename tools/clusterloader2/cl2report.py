@@ -432,7 +432,9 @@ def cmd_evaluate(a: argparse.Namespace) -> int:
             series = prom_get(a.prom, "/api/v1/series", {"match[]": metric, "start": str(a.start), "end": str(a.end)})
         except (urllib.error.URLError, OSError):
             return set()
-        return {k for s in series[:200] for k in s} - {"__name__", "job", "instance", "cluster"}
+        # Every series: Prometheus drops empty labels, so a label such as
+        # `subresource` shows up only on the few series that carry a value.
+        return {k for s in series for k in s} - {"__name__", "job", "instance", "cluster"}
 
     result["metric_gaps"] = metric_gaps(names, labels_of)
     result["api"] = {m: api_calls(q, m, a.start, a.end) for m in (SLI_METRIC, DURATION_METRIC)}
