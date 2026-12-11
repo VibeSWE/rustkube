@@ -61,14 +61,24 @@ fn copy_busybox(dst: &Path) -> bool {
 ///
 /// Accepts both legacy `lowerdir=.../erofs::.../objects` and Linux 6.8+ new
 /// mount API `lowerdir+=.../erofs,datadir+=.../objects` alongside
-/// `metacopy=on` and `redirect_dir=on`.
+/// `metacopy=on` and `redirect_dir=on`. Overlayfs lists `redirect_dir` only
+/// when it differs from the module default, so on a kernel whose default is
+/// already on (`/sys/module/overlay/parameters/redirect_dir` = `Y`) the option
+/// is absent; any explicit value other than `on` still fails.
 fn has_composefs_overlay_opts(merged_line: &str) -> bool {
+    let default_on = std::fs::read_to_string("/sys/module/overlay/parameters/redirect_dir")
+        .is_ok_and(|v| v.trim() == "Y");
+    has_composefs_overlay_opts_with(merged_line, default_on)
+}
+
+fn has_composefs_overlay_opts_with(merged_line: &str, redirect_default_on: bool) -> bool {
     let Some(opts_field) = merged_line.split_whitespace().nth(3) else {
         return false;
     };
     let opts: Vec<&str> = opts_field.split(',').collect();
     let has_metacopy = opts.contains(&"metacopy=on");
-    let has_redirect = opts.contains(&"redirect_dir=on");
+    let has_redirect = opts.contains(&"redirect_dir=on")
+        || (redirect_default_on && !opts.iter().any(|o| o.starts_with("redirect_dir=")));
     if !(has_metacopy && has_redirect) {
         return false;
     }
@@ -156,20 +166,30 @@ fn composefs_overlay_opts_accepts_linux_6_8_plus_and_legacy_formats() {
         rw,seclabel,nodev,relatime,lowerdir+=/var/tmp/x/containers/kcfs-0/erofs,\
         datadir+=/var/tmp/x/objects,upperdir=/var/tmp/x/upper,workdir=/var/tmp/x/work,\
         redirect_dir=on,uuid=on,metacopy=on 0 0";
-    assert!(has_composefs_overlay_opts(linux_6_19));
+    assert!(has_composefs_overlay_opts_with(linux_6_19, false));
 
     let legacy = "overlay /var/tmp/x/containers/kcfs-0/merged overlay \
         rw,nodev,relatime,lowerdir=/var/tmp/x/containers/kcfs-0/erofs::/var/tmp/x/objects,\
         upperdir=/var/tmp/x/upper,workdir=/var/tmp/x/work,redirect_dir=on,metacopy=on 0 0";
-    assert!(has_composefs_overlay_opts(legacy));
+    assert!(has_composefs_overlay_opts_with(legacy, false));
 
     let plain_overlay = "overlay /var/tmp/x/merged overlay \
         rw,nodev,lowerdir=/var/tmp/x/layer0,upperdir=/var/tmp/x/upper,workdir=/var/tmp/x/work 0 0";
-    assert!(!has_composefs_overlay_opts(plain_overlay));
+    assert!(!has_composefs_overlay_opts_with(plain_overlay, true));
 
     let missing_datadir = "none /var/tmp/x/merged overlay \
         rw,nodev,lowerdir+=/var/tmp/x/erofs,redirect_dir=on,metacopy=on 0 0";
-    assert!(!has_composefs_overlay_opts(missing_datadir));
+    assert!(!has_composefs_overlay_opts_with(missing_datadir, true));
+
+    // Default-on kernels omit `redirect_dir` from /proc/mounts.
+    let default_on = "none /var/tmp/x/containers/kcfs-0/merged overlay \
+        rw,nodev,relatime,lowerdir+=/var/tmp/x/containers/kcfs-0/erofs,\
+        datadir+=/var/tmp/x/objects,upperdir=/var/tmp/x/upper,workdir=/var/tmp/x/work,\
+        uuid=on,metacopy=on,nouserxattr 0 0";
+    assert!(has_composefs_overlay_opts_with(default_on, true));
+    assert!(!has_composefs_overlay_opts_with(default_on, false));
+    let explicit_off = default_on.replace("metacopy=on", "metacopy=on,redirect_dir=nofollow");
+    assert!(!has_composefs_overlay_opts_with(&explicit_off, true));
 }
 
 #[test]
