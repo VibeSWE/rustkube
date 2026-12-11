@@ -4940,6 +4940,29 @@ impl<E: KubeletEnv> Worker<E> {
             ready,
             image_id: self.image_id(c).await,
             restart_pending,
+            supports_recursive_read_only: self.supports_recursive_read_only(),
+        }
+    }
+
+    /// F-292: whether this pod's runtime handler binds read-only mounts
+    /// recursively (upstream `runtimeClassSupportsRecursiveReadOnlyMounts`).
+    /// Before the handler was looked up, a pod without `runtimeClassName`
+    /// runs on the default (empty) handler; any other pod reports `false`
+    /// until its `RuntimeClass` was resolved.
+    fn supports_recursive_read_only(&self) -> bool {
+        let rt = &self.sh.deps.runtime;
+        match self.st.runtime_handler.as_deref() {
+            Some(h) => rt.supports_recursive_read_only_for_handler(h),
+            None if self
+                .pod
+                .spec
+                .runtime_class_name
+                .as_deref()
+                .is_none_or(str::is_empty) =>
+            {
+                rt.supports_recursive_read_only_for_handler("")
+            }
+            None => false,
         }
     }
 

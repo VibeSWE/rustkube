@@ -2966,6 +2966,12 @@ impl PodRuntime for FakeRuntime {
         runtime_handler.is_empty() && lock(&self.inner.state).recursive_read_only
     }
 
+    fn runtime_handler_names(&self) -> Vec<String> {
+        core::iter::once(String::new())
+            .chain(lock(&self.inner.state).runtime_handlers.keys().cloned())
+            .collect()
+    }
+
     fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
         let st = lock(&self.inner.state);
         if runtime_handler.is_empty() {
