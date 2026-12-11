@@ -19,6 +19,8 @@
 name: Storage e2e (local CSI vs upstream, csi-sanity)
 
 on:
+  push:
+    branches: ["t3/storage-ext-suite-verify*"]   # DO NOT LAND: verify branch only
   workflow_dispatch:
     inputs:
       ref:
@@ -152,6 +154,41 @@ jobs:
           name: storage-e2e-plan
           path: plan/
           retention-days: 30
+
+  crate-verify:   # DO NOT LAND: verify branch only
+    name: verify-crate rk-csi-local + tool unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - name: Free runner disk + 16G swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 >/dev/null && sudo swapon /swapfile2
+          df -h /; free -g
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: storage-ext-verify
+      - name: Tool unit tests
+        run: |
+          set -euo pipefail
+          for t in tools/storage-e2e/test_unit.py tools/e2e-extended/test_unit.py tools/two-node-cluster/test_unit.py \
+                   tools/nightly-conformance/test_unit.py; do echo "== $t"; python3 -I "$t"; done
+      - name: verify-crate rk-csi-local (fmt, xtask ci-fast, clippy -D warnings, nextest)
+        run: ./scripts/verify-crate.sh rk-csi-local
+      - name: clippy the csi-sanity-serve example
+        run: cargo clippy --locked -p rk-csi-local --example csi-sanity-serve --no-deps -- -D warnings
 
   build:
     name: Build rustkube + csi-sanity-serve (${{ inputs.profile || 'gate' }})
@@ -376,7 +413,7 @@ jobs:
 
   upstream:
     name: Upstream ${{ matrix.shard }} (kind + csi-driver-host-path)
-    needs: resolve
+    needs: [resolve, crate-verify]   # DO NOT LAND: keeps the verify run at <= 6 concurrent jobs
     if: needs.resolve.outputs.ok == 'true' && (github.event_name != 'workflow_dispatch' || inputs.upstream)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
