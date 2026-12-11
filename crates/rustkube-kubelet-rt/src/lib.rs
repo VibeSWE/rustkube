@@ -1633,6 +1633,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
             ));
         }
     };
+    let apparmor_profile = rt_apparmor_profile(&s.apparmor_profile);
     Ok(ContainerSpec {
         id: Some(id),
         pod_uid: Some(pod_uid(&cfg.pod_uid)?),
@@ -1667,8 +1668,23 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         // kernel-fs hardening.
         privileged: s.privileged,
         unmasked_proc_mount: s.unmasked_proc_mount,
-        apparmor_profile: None,
+        apparmor_profile,
     })
+}
+
+/// The built-in runtime's `AppArmor` profile for a resolved kubelet profile
+/// (F-286): only `Localhost` names a profile to apply. `RuntimeDefault`
+/// resolves to unconfined, exactly like an unset profile, because
+/// `rustkube-rt` has no default profile of its own yet (F-289); the kubelet
+/// logs that once per pod on an `AppArmor` host.
+#[must_use]
+pub fn rt_apparmor_profile(p: &rk_kubelet::runtime::AppArmorProfile) -> Option<String> {
+    match p {
+        rk_kubelet::runtime::AppArmorProfile::Localhost(name) => Some(name.clone()),
+        rk_kubelet::runtime::AppArmorProfile::Unset
+        | rk_kubelet::runtime::AppArmorProfile::Unconfined
+        | rk_kubelet::runtime::AppArmorProfile::RuntimeDefault => None,
+    }
 }
 
 /// Maps a runtime exit record.
@@ -4044,6 +4060,23 @@ mod tests {
         assert_eq!(spec.capabilities, CAP_ALL);
         assert!(spec.privileged, "privileged flag reaches ContainerSpec");
         assert!(!spec.unmasked_proc_mount);
+        // F-286: only a Localhost AppArmor profile reaches rustkube-rt;
+        // RuntimeDefault is unconfined like unset (no default profile, F-289).
+        assert_eq!(spec.apparmor_profile, None);
+        for (p, want) in [
+            (rk_kubelet::runtime::AppArmorProfile::Unset, None),
+            (rk_kubelet::runtime::AppArmorProfile::Unconfined, None),
+            (rk_kubelet::runtime::AppArmorProfile::RuntimeDefault, None),
+            (
+                rk_kubelet::runtime::AppArmorProfile::Localhost("deny-write".into()),
+                Some("deny-write"),
+            ),
+        ] {
+            let mut c = cfg.clone();
+            c.security.apparmor_profile = p;
+            let spec = container_spec(&c).expect("spec");
+            assert_eq!(spec.apparmor_profile.as_deref(), want);
+        }
         assert!(
             !spec.no_new_privs,
             "privileged containers may gain privileges"

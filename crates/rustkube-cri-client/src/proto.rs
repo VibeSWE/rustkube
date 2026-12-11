@@ -509,6 +509,32 @@ pub struct LinuxContainerSecurityContext {
     /// Paths mounted read-only inside the container.
     #[prost(string, repeated, tag = "14")]
     pub readonly_paths: Vec<String>,
+    /// `AppArmor` profile (`None` = the runtime's default).
+    #[prost(message, optional, tag = "16")]
+    pub apparmor: Option<SecurityProfile>,
+}
+
+/// CRI `SecurityProfile` (seccomp / `AppArmor`).
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct SecurityProfile {
+    /// [`ProfileType`].
+    #[prost(enumeration = "ProfileType", tag = "1")]
+    pub profile_type: i32,
+    /// Profile name for [`ProfileType::Localhost`].
+    #[prost(string, tag = "2")]
+    pub localhost_ref: String,
+}
+
+/// CRI `SecurityProfile.ProfileType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, prost::Enumeration)]
+#[repr(i32)]
+pub enum ProfileType {
+    /// `RuntimeDefault`.
+    RuntimeDefault = 0,
+    /// `Unconfined`.
+    Unconfined = 1,
+    /// `Localhost`.
+    Localhost = 2,
 }
 
 /// `LinuxContainerConfig`.
@@ -1190,6 +1216,18 @@ mod tests {
         assert_eq!(
             round_trip(&sc),
             [0x6a, 0x02, b'/', b'm', 0x72, 0x02, b'/', b'r']
+        );
+        // F-286: `apparmor` = 16 (len): profile_type = 1, localhost_ref = 2.
+        let aa = LinuxContainerSecurityContext {
+            apparmor: Some(SecurityProfile {
+                profile_type: ProfileType::Localhost as i32,
+                localhost_ref: "p".to_owned(),
+            }),
+            ..LinuxContainerSecurityContext::default()
+        };
+        assert_eq!(
+            round_trip(&aa),
+            [0x82, 0x01, 0x05, 0x08, 0x02, 0x12, 0x01, b'p']
         );
         let st = ContainerStatus {
             mounts: vec![Mount {
