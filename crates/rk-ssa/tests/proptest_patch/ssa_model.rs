@@ -24,7 +24,7 @@
 //! Every step also checks the no-op law: `Applied::changed` is `true` exactly
 //! when `data` changed.
 
-#![allow(clippy::too_many_lines)]
+#![allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -32,7 +32,6 @@ use std::fmt::Write as _;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use rk_api_core::ConfigMap;
-use rk_api_meta::schema::Message;
 use rk_api_meta::{ManagedFieldsEntry, Time};
 use rk_ssa::smd::{
     FieldScope, FieldSet, PathElement, Target, Tracked, UpdateInput, Value, apply, conflicts_of,
