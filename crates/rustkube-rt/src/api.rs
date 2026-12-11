@@ -374,6 +374,79 @@ pub struct ContainerSpec {
     /// enabled and the profile loaded) and applied fail-closed through
     /// `/proc/thread-self/attr/apparmor/exec` before the payload's `execve`.
     pub apparmor_profile: Option<String>,
+    /// F-300: device nodes a device plugin allocated to this container
+    /// ([`DEVICES_WIRE_TAG`]). Each host node travels as an `O_PATH` fd
+    /// (after the mount fds, in this order); rt resolves
+    /// [`DeviceSpec::kind`] / `major` / `minor` from that fd alone.
+    pub devices: Vec<DeviceSpec>,
+}
+
+/// F-300: one device node a device plugin allocated to a container
+/// (upstream `DeviceSpec`: `container_path` + `permissions`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DeviceSpec {
+    /// Where the node appears in the container (normalized absolute path).
+    pub container_path: String,
+    /// Non-empty subset of [`DEVICE_ACCESS_READ`] / [`DEVICE_ACCESS_WRITE`] /
+    /// [`DEVICE_ACCESS_MKNOD`] (upstream `"rwm"`).
+    pub access: u8,
+    /// Node type, resolved by rt from the passed fd ([`DeviceKind::Unresolved`]
+    /// on a create request: the client never names the node it grants).
+    pub kind: DeviceKind,
+    /// Device major number (resolved by rt; `0` while unresolved).
+    pub major: u32,
+    /// Device minor number (resolved by rt; `0` while unresolved).
+    pub minor: u32,
+}
+
+/// [`DeviceSpec::kind`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DeviceKind {
+    /// Not resolved yet (what a create request carries).
+    #[default]
+    Unresolved = 0,
+    /// Character device (`S_IFCHR`).
+    Char = 1,
+    /// Block device (`S_IFBLK`).
+    Block = 2,
+}
+
+impl DeviceKind {
+    const fn from_code(c: u8) -> Option<Self> {
+        match c {
+            0 => Some(Self::Unresolved),
+            1 => Some(Self::Char),
+            2 => Some(Self::Block),
+            _ => None,
+        }
+    }
+}
+
+/// [`DeviceSpec::access`] bit: read (`r`).
+pub const DEVICE_ACCESS_READ: u8 = 1;
+/// [`DeviceSpec::access`] bit: write (`w`).
+pub const DEVICE_ACCESS_WRITE: u8 = 2;
+/// [`DeviceSpec::access`] bit: mknod (`m`).
+pub const DEVICE_ACCESS_MKNOD: u8 = 4;
+const DEVICE_ACCESS_MASK: u8 = DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE | DEVICE_ACCESS_MKNOD;
+/// Most device mappings one container may carry.
+pub const MAX_DEVICES: usize = 64;
+
+/// The [`DeviceSpec::access`] bits of an upstream permissions string
+/// (`"rwm"` subset); `None` for an empty string or any other letter.
+#[must_use]
+pub fn device_access_of(perms: &str) -> Option<u8> {
+    let mut bits = 0u8;
+    for c in perms.chars() {
+        bits |= match c {
+            'r' => DEVICE_ACCESS_READ,
+            'w' => DEVICE_ACCESS_WRITE,
+            'm' => DEVICE_ACCESS_MKNOD,
+            _ => return None,
+        };
+    }
+    (bits != 0).then_some(bits)
 }
 
 /// `true` for a profile name the runtime accepts on the wire and writes to
@@ -1042,6 +1115,13 @@ pub const UNMASKED_PROC_MOUNT_WIRE_TAG: u8 = 0xC5;
 /// tag instead of starting the container unconfined. Follows the
 /// `cpu_shares` / seccomp / stdio tags and precedes [`PRIVILEGED_WIRE_TAG`].
 pub const APPARMOR_WIRE_TAG: u8 = 0xC6;
+/// F-300: optional trailing extension tag for [`ContainerSpec::devices`]
+/// (payload: `u32` count `1..=`[`MAX_DEVICES`], then per device
+/// `container_path`, `access`, `kind`, `major`, `minor`). Absent = no
+/// devices, so every released layout is unchanged and an older rt refuses
+/// the tag instead of starting the container without its devices. Follows
+/// [`APPARMOR_WIRE_TAG`] and precedes [`PRIVILEGED_WIRE_TAG`].
+pub const DEVICES_WIRE_TAG: u8 = 0xC7;
 
 fn stdio_flags_of(s: &ContainerSpec) -> u8 {
     let mut flags = 0u8;
@@ -1073,6 +1153,7 @@ pub fn has_container_ext_tags(s: &ContainerSpec) -> bool {
         || s.privileged
         || s.unmasked_proc_mount
         || s.apparmor_profile.is_some()
+        || !s.devices.is_empty()
 }
 
 /// The optional extension tags of `s` (`cpu_shares`, `seccomp_profile`,
@@ -1080,15 +1161,7 @@ pub fn has_container_ext_tags(s: &ContainerSpec) -> bool {
 /// [`MOUNTS_WIRE_V1`] / [`SPEC_TAIL_WIRE_V2`] tail (stdio flags live in the
 /// latter's header).
 pub fn enc_container_spec_ext_tags(w: &mut Writer<'_>, s: &ContainerSpec) {
-    enc_ext_tags(
-        w,
-        s.cpu_shares,
-        &s.seccomp_profile,
-        0,
-        s.apparmor_profile.as_deref(),
-        s.privileged,
-        s.unmasked_proc_mount,
-    );
+    enc_ext_tags(w, s.cpu_shares, &s.seccomp_profile, 0, Some(s));
 }
 
 /// Like [`enc_container_ext_tags`], also encoding non-zero stdio flags.
@@ -1098,17 +1171,17 @@ pub fn enc_container_ext_tags_with_stdio(
     seccomp: &SeccompProfile,
     stdio_flags: u8,
 ) {
-    enc_ext_tags(w, cpu_shares, seccomp, stdio_flags, None, false, false);
+    enc_ext_tags(w, cpu_shares, seccomp, stdio_flags, None);
 }
 
+/// `security`: the spec whose `AppArmor` / device / privileged / procMount
+/// tags follow (`None`: none of them).
 fn enc_ext_tags(
     w: &mut Writer<'_>,
     cpu_shares: u64,
     seccomp: &SeccompProfile,
     stdio_flags: u8,
-    apparmor: Option<&str>,
-    privileged: bool,
-    unmasked_proc_mount: bool,
+    security: Option<&ContainerSpec>,
 ) {
     if cpu_shares > 0 {
         w.u8(CPU_SHARES_WIRE_TAG);
@@ -1130,18 +1203,69 @@ fn enc_ext_tags(
         w.u8(STDIO_FLAGS_WIRE_TAG);
         w.u8(stdio_flags);
     }
-    if let Some(name) = apparmor {
+    let Some(s) = security else {
+        return;
+    };
+    if let Some(name) = s.apparmor_profile.as_deref() {
         w.u8(APPARMOR_WIRE_TAG);
         w.str(name);
     }
-    if privileged {
+    if !s.devices.is_empty() {
+        w.u8(DEVICES_WIRE_TAG);
+        enc_devices(w, &s.devices);
+    }
+    if s.privileged {
         w.u8(PRIVILEGED_WIRE_TAG);
         w.u8(1);
     }
-    if unmasked_proc_mount {
+    if s.unmasked_proc_mount {
         w.u8(UNMASKED_PROC_MOUNT_WIRE_TAG);
         w.u8(1);
     }
+}
+
+fn enc_devices(w: &mut Writer<'_>, devices: &[DeviceSpec]) {
+    let n = w.len(devices.len());
+    for d in devices.iter().take(n) {
+        w.str(&d.container_path);
+        w.u8(d.access);
+        w.u8(d.kind as u8);
+        w.u32(d.major);
+        w.u32(d.minor);
+    }
+}
+
+/// Decodes a [`DEVICES_WIRE_TAG`] payload: `1..=`[`MAX_DEVICES`] entries,
+/// each with a non-empty `rwm` access mask and a known kind; an unresolved
+/// entry carries no numbers. Path checks are the create handler's.
+fn dec_devices(r: &mut Reader<'_>) -> Result<Vec<DeviceSpec>, DecodeError> {
+    // Minimum entry: empty string (4) + access + kind + major + minor.
+    let n = r.len(14)?;
+    if n == 0 || n > MAX_DEVICES {
+        return Err(DecodeError("device count"));
+    }
+    let mut devices = Vec::with_capacity(n);
+    for _ in 0..n {
+        let container_path = r.string()?;
+        let access = r.u8()?;
+        if access == 0 || access & !DEVICE_ACCESS_MASK != 0 {
+            return Err(DecodeError("device access"));
+        }
+        let kind = DeviceKind::from_code(r.u8()?).ok_or(DecodeError("device kind"))?;
+        let major = r.u32()?;
+        let minor = r.u32()?;
+        if kind == DeviceKind::Unresolved && (major != 0 || minor != 0) {
+            return Err(DecodeError("unresolved device with numbers"));
+        }
+        devices.push(DeviceSpec {
+            container_path,
+            access,
+            kind,
+            major,
+            minor,
+        });
+    }
+    Ok(devices)
 }
 
 /// Decodes optional trailing container extension tags (`cpu_shares`, `seccomp_profile`).
@@ -1150,7 +1274,11 @@ fn enc_ext_tags(
 /// Malformed or duplicated/out-of-order extension tags.
 pub fn dec_container_ext_tags(r: &mut Reader<'_>) -> Result<(u64, SeccompProfile), DecodeError> {
     let t = dec_ext_tags(r, false)?;
-    if t.privileged || t.unmasked_proc_mount || t.apparmor_profile.is_some() {
+    if t.privileged
+        || t.unmasked_proc_mount
+        || t.apparmor_profile.is_some()
+        || !t.devices.is_empty()
+    {
         return Err(DecodeError("security ext tag in a legacy tail"));
     }
     debug_assert_eq!(t.stdio, 0);
@@ -1172,6 +1300,8 @@ pub struct ExtTags {
     pub unmasked_proc_mount: bool,
     /// [`APPARMOR_WIRE_TAG`].
     pub apparmor_profile: Option<String>,
+    /// [`DEVICES_WIRE_TAG`].
+    pub devices: Vec<DeviceSpec>,
 }
 
 /// Decodes the optional extension tags of a [`MOUNTS_WIRE_V1`] /
@@ -1191,6 +1321,7 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
     let mut privileged = false;
     let mut unmasked_proc_mount = false;
     let mut apparmor: Option<String> = None;
+    let mut devices: Vec<DeviceSpec> = Vec::new();
     let mut saw_shares = false;
     let mut saw_seccomp = false;
     let mut saw_stdio = false;
@@ -1213,6 +1344,8 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
                 privileged = true;
             }
             _ if privileged => return Err(DecodeError("container ext tag after privileged")),
+            DEVICES_WIRE_TAG if devices.is_empty() => devices = dec_devices(r)?,
+            _ if !devices.is_empty() => return Err(DecodeError("container ext tag after devices")),
             APPARMOR_WIRE_TAG if apparmor.is_none() => {
                 let name = r.string()?;
                 if !apparmor_profile_name_ok(&name) {
@@ -1255,6 +1388,7 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
         privileged,
         unmasked_proc_mount,
         apparmor_profile: apparmor,
+        devices,
     })
 }
 
@@ -1379,6 +1513,8 @@ pub struct SpecTail {
     pub unmasked_proc_mount: bool,
     /// [`ContainerSpec::apparmor_profile`] ([`APPARMOR_WIRE_TAG`]).
     pub apparmor_profile: Option<String>,
+    /// [`ContainerSpec::devices`] ([`DEVICES_WIRE_TAG`]).
+    pub devices: Vec<DeviceSpec>,
 }
 
 /// Encodes the trailing mounts + optional `pid_target` + optional `cpu_shares`
@@ -1472,9 +1608,7 @@ pub fn enc_container_ext_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
         s.cpu_shares,
         &s.seccomp_profile,
         stdio_flags_of(s),
-        s.apparmor_profile.as_deref(),
-        s.privileged,
-        s.unmasked_proc_mount,
+        Some(s),
     );
 }
 
@@ -2113,6 +2247,7 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
     spec.privileged = tail.privileged;
     spec.unmasked_proc_mount = tail.unmasked_proc_mount;
     spec.apparmor_profile = tail.apparmor_profile;
+    spec.devices = tail.devices;
     Ok(spec)
 }
 
@@ -2147,6 +2282,7 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
                     privileged: t.privileged,
                     unmasked_proc_mount: t.unmasked_proc_mount,
                     apparmor_profile: t.apparmor_profile,
+                    devices: t.devices,
                     ..SpecTail::default()
                 })
             });
@@ -2196,6 +2332,7 @@ pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
         privileged: t.privileged,
         unmasked_proc_mount: t.unmasked_proc_mount,
         apparmor_profile: t.apparmor_profile,
+        devices: t.devices,
     })
 }
 
@@ -2225,6 +2362,7 @@ pub fn dec_container_ext_spec(r: &mut Reader<'_>) -> Result<SpecTail, DecodeErro
         privileged: t.privileged,
         unmasked_proc_mount: t.unmasked_proc_mount,
         apparmor_profile: t.apparmor_profile,
+        devices: t.devices,
     })
 }
 
@@ -2372,6 +2510,7 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         privileged: false,
         unmasked_proc_mount: false,
         apparmor_profile: None,
+        devices: Vec::new(),
     })
 }
 
@@ -2830,6 +2969,7 @@ pub(crate) mod strategies {
                     privileged: false,
                     unmasked_proc_mount: false,
                     apparmor_profile: None,
+                    devices: Vec::new(),
                 },
             )
     }
@@ -3192,6 +3332,7 @@ pub(crate) mod pre_mount_fixtures {
             privileged: false,
             unmasked_proc_mount: false,
             apparmor_profile: None,
+            devices: Vec::new(),
         }
     }
 }
@@ -4461,6 +4602,144 @@ mod tests {
             req: Request::CreateContainer(Box::new(on)),
         };
         assert_eq!(rt(&req), req);
+    }
+
+    /// F-300: [`DEVICES_WIRE_TAG`] round-trips in every tail layout, sits
+    /// between the `AppArmor` and privileged tags, is absent without devices,
+    /// and every malformed payload or ordering fails the decode (an rt that
+    /// predates the tag has no arm for it and refuses it the same way).
+    #[test]
+    fn devices_wire_roundtrip_and_strict_decode() {
+        let base = ContainerSpec {
+            id: Some(ContainerId::new("c-dev").unwrap()),
+            pod_uid: Some(PodUid::new("p-dev").unwrap()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/r".into(),
+            ..ContainerSpec::default()
+        };
+        let enc = |s: &ContainerSpec| {
+            let mut buf = Vec::new();
+            enc_container_spec(&mut Writer::new(&mut buf), s);
+            buf
+        };
+        let dec = |b: &[u8]| dec_container_spec(&mut Reader::new(b));
+        let devices = vec![
+            DeviceSpec {
+                container_path: "/dev/fake0".into(),
+                access: DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE,
+                ..DeviceSpec::default()
+            },
+            DeviceSpec {
+                container_path: "/dev/fake1".into(),
+                access: DEVICE_ACCESS_READ,
+                kind: DeviceKind::Char,
+                major: 1,
+                minor: 3,
+            },
+        ];
+        let mut payload = Vec::new();
+        enc_devices(&mut Writer::new(&mut payload), &devices);
+        let tag = [&[DEVICES_WIRE_TAG][..], &payload].concat();
+        let variants: [fn(&mut ContainerSpec); 8] = [
+            |_| {},
+            |s| s.cpu_shares = 512,
+            |s| s.seccomp_profile = SeccompProfile::RuntimeDefault,
+            |s| s.tty = true,
+            |s| s.pid_target = Some(ContainerId::new("target").unwrap()),
+            |s| s.apparmor_profile = Some("p".into()),
+            |s| s.privileged = true,
+            |s| s.unmasked_proc_mount = true,
+        ];
+        for tweak in variants {
+            let mut off = base.clone();
+            tweak(&mut off);
+            let mut on = off.clone();
+            on.devices.clone_from(&devices);
+            let (b_off, b_on) = (enc(&off), enc(&on));
+            assert_eq!(dec(&b_off).unwrap(), off);
+            assert_eq!(dec(&b_on).unwrap(), on);
+            assert!(!b_off.contains(&DEVICES_WIRE_TAG), "absent without devices");
+            let at = b_on
+                .windows(tag.len())
+                .rposition(|w| w == tag.as_slice())
+                .expect("tag present");
+            let rest = b_on.get(at + tag.len()..).unwrap();
+            let mut after = Vec::new();
+            if on.privileged {
+                after.extend_from_slice(&[PRIVILEGED_WIRE_TAG, 1]);
+            }
+            if on.unmasked_proc_mount {
+                after.extend_from_slice(&[UNMASKED_PROC_MOUNT_WIRE_TAG, 1]);
+            }
+            assert_eq!(rest, after.as_slice(), "only privileged/unmasked follow");
+            let head = b_on.get(..at).unwrap();
+            let entry = |path: &[u8], access: u8, kind: u8, major: u8| {
+                let mut e = vec![DEVICES_WIRE_TAG, 1, 0, 0, 0];
+                e.extend_from_slice(&u32::try_from(path.len()).unwrap().to_le_bytes());
+                e.extend_from_slice(path);
+                e.extend_from_slice(&[access, kind, major, 0, 0, 0, 0, 0, 0, 0]);
+                e
+            };
+            let mut too_many = vec![DEVICES_WIRE_TAG];
+            too_many.extend_from_slice(&65u32.to_le_bytes());
+            for _ in 0..65 {
+                too_many.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            for bad in [
+                // Twice.
+                [head, &tag[..], &tag[..], rest].concat(),
+                // An earlier tag after it.
+                [head, &tag[..], &[SECCOMP_WIRE_TAG, 1][..], rest].concat(),
+                [
+                    head,
+                    &tag[..],
+                    &[APPARMOR_WIRE_TAG, 1, 0, 0, 0, b'p'][..],
+                    rest,
+                ]
+                .concat(),
+                // Empty table, too many, bad access, bad kind, numbers unresolved.
+                [head, &[DEVICES_WIRE_TAG, 0, 0, 0, 0][..], rest].concat(),
+                [head, &too_many[..], rest].concat(),
+                [head, &entry(b"/dev/x", 0, 0, 0)[..], rest].concat(),
+                [head, &entry(b"/dev/x", 8, 0, 0)[..], rest].concat(),
+                [head, &entry(b"/dev/x", 1, 3, 0)[..], rest].concat(),
+                [head, &entry(b"/dev/x", 1, 0, 7)[..], rest].concat(),
+                // A tag number no rt knows (fail closed, never skipped).
+                [head, &[0xC8, 1][..], rest].concat(),
+            ] {
+                assert!(dec(&bad).is_err(), "{on:?}");
+            }
+            assert!(dec(&[head, &entry(b"/dev/x", 7, 2, 9)[..], rest].concat()).is_ok());
+        }
+        // The legacy decoder never silently drops the devices.
+        let mut buf = Vec::new();
+        enc_container_spec_ext_tags(
+            &mut Writer::new(&mut buf),
+            &ContainerSpec {
+                devices: devices.clone(),
+                ..ContainerSpec::default()
+            },
+        );
+        assert_eq!(buf, tag);
+        assert!(dec_container_ext_tags(&mut Reader::new(&buf)).is_err());
+        // ... and a `CreateContainer` request frame carries them.
+        let mut on = base;
+        on.devices = devices;
+        let req = Frame::Request {
+            req_id: 9,
+            req: Request::CreateContainer(Box::new(on)),
+        };
+        assert_eq!(rt(&req), req);
+    }
+
+    #[test]
+    fn device_access_strings() {
+        assert_eq!(device_access_of("rwm"), Some(7));
+        assert_eq!(device_access_of("r"), Some(DEVICE_ACCESS_READ));
+        assert_eq!(device_access_of("mw"), Some(6));
+        for bad in ["", "x", "rx", "R"] {
+            assert_eq!(device_access_of(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
