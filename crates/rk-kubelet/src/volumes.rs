@@ -2532,12 +2532,15 @@ const EMPTY_DIR_MARKERS_DIR: &str = "emptydir-volumes";
 /// included — completed (upstream `volumeutil.SetReady` in
 /// `<pod>/plugins/kubernetes.io~empty-dir/<volume>/ready`). A ready volume
 /// whose directory still exists (disk) or whose tmpfs is still mounted
-/// (memory) is reused as it stands when the kubelet materialises it again
+/// (memory) — and, with fsGroup, whose root still has the group and
+/// `setgid` — is reused as it stands when the kubelet materialises it again
 /// after a restart: its root is not re-`chmod`ed and fsGroup ownership is
 /// not walked again (upstream `SetUpAt` returns early on `IsReady`), so
 /// modes the containers set are kept and a restart costs no `O(files)`
-/// walk. Written only after setup succeeded (a crash mid-walk redoes it);
-/// removed with the pod directory.
+/// walk. Removed before any setup that is not a reuse (disk) or right after
+/// it (memory: adoption is only known then), written only after setup and
+/// ownership succeeded (a crash mid-walk redoes it); removed with the pod
+/// directory.
 const EMPTY_DIR_READY_DIR: &str = "emptydir-ready";
 
 /// The pod's opened kubelet-owned kind-marker directories (`None`: absent).
@@ -3151,17 +3154,33 @@ impl HostVolumeManager {
                 } else {
                     rk_projected::EmptyDirMedium::Disk
                 };
+                // Reused only when ready AND, with fsGroup, its root still
+                // carries the group and setgid: a root that lost them (e.g.
+                // a tmpfs remounted after a reboot whose walk never
+                // finished) is walked again.
                 let ready = volume_marked(markers.empty_dir_ready, name)?;
-                if ready && medium == rk_projected::EmptyDirMedium::Disk {
+                let disk = medium == rk_projected::EmptyDirMedium::Disk;
+                if ready && disk {
                     if let Some(fd) = existing_dir(parent, name) {
-                        return Ok(fd);
+                        if fs_group_root_ok(std::os::fd::AsFd::as_fd(&fd), *fs_group) {
+                            return Ok(fd);
+                        }
                     }
+                }
+                // Not reused: the marker goes BEFORE anything is set up
+                // (upstream removes it when the volume directory is
+                // missing), so a crash from here on never leaves a stale
+                // "ready" behind. A memory volume is only known to be
+                // adopted once set up: its marker goes right after.
+                if disk {
+                    unmark_volume(markers.empty_dir_ready, name)?;
                 }
                 let vol = rk_projected::setup_empty_dir(parent, name, medium)
                     .map_err(|e| vol_err(name, &e))?;
-                if ready && vol.adopted() {
+                if ready && vol.adopted() && fs_group_root_ok(vol.dir(), *fs_group) {
                     return pin_child(parent, name);
                 }
+                unmark_volume(markers.empty_dir_ready, name)?;
                 if let Some(gid) = *fs_group {
                     rk_mount::apply_fs_group(vol.dir(), &rk_mount::FsGroupOptions::new(gid))
                         .map_err(|e| {
@@ -3547,6 +3566,35 @@ fn pin_child(parent: &std::fs::File, name: &str) -> Result<std::os::fd::OwnedFd>
     rk_mount::resolve_subpath_beneath(parent, name)
         .map(rk_mount::Resolved::into_fd)
         .map_err(|e| err(ErrorKind::Volume, format!("pin volume {name:?}: {e}")))
+}
+
+/// Whether a volume root already carries `fs_group` as it was applied: the
+/// group and `setgid` (always `true` without fsGroup). An `fstat` failure
+/// answers `false` (the volume is set up again).
+fn fs_group_root_ok(root: std::os::fd::BorrowedFd<'_>, fs_group: Option<u32>) -> bool {
+    const SETGID: u32 = 0o2000;
+    let Some(gid) = fs_group else {
+        return true;
+    };
+    rk_mount::rustix::fs::fstat(root).is_ok_and(|st| st.st_gid == gid && st.st_mode & SETGID != 0)
+}
+
+/// Removes `name` from the kind-marker directory `markers` (idempotent:
+/// an absent marker or directory is fine; never follows a symlink).
+fn unmark_volume(markers: Option<&std::fs::File>, name: &str) -> Result<()> {
+    use rk_mount::rustix::fs::{AtFlags, unlinkat};
+    use rk_mount::rustix::io::Errno;
+    let Some(markers) = markers else {
+        return Ok(());
+    };
+    match unlinkat(markers, name, AtFlags::empty()) {
+        Ok(()) => Ok(()),
+        Err(e) if e == Errno::NOENT => Ok(()),
+        Err(e) => Err(err(
+            ErrorKind::Volume,
+            format!("unmark volume {name:?}: {e}"),
+        )),
+    }
 }
 
 /// The existing volume directory `name` beneath `parent` (never through a
