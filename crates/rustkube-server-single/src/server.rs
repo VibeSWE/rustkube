@@ -4846,7 +4846,10 @@ where
             .backend
             .uses_overlay()
             .then_some(overlay.vxlan.device.as_str());
-        crate::pod_masq::ensure(&[config.pod_cidr], overlay_device)
+        let masq = crate::pod_masq::ensure(&[config.pod_cidr], overlay_device);
+        // Same-node pod -> pod is forwarded: a Docker/ufw FORWARD DROP would eat it.
+        crate::forward_accept::ensure_logged(&[config.pod_cidr]);
+        masq
     } else {
         Ok(())
     };

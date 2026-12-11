@@ -34,6 +34,8 @@ pub enum ErrorCode {
     /// The cgroup v2 `cpu` controller cannot be handed down to the runtime's
     /// cgroup, so every pod with a CPU request or limit would fail.
     CgroupCpuUnavailable = 18,
+    /// A host FORWARD chain drops forwarded (pod -> pod) traffic (warning).
+    ForwardPolicyDrop = 19,
     /// A listen address is already taken.
     PortInUse = 20,
     /// Another process holds the data dir lock.
@@ -72,6 +74,7 @@ impl ErrorCode {
             Self::DiskFull => "env.disk-full",
             Self::CniDefaultConfigUnwritable => "env.cni-default-config-unwritable",
             Self::CgroupCpuUnavailable => "env.cgroup-cpu-unavailable",
+            Self::ForwardPolicyDrop => "env.forward-policy-drop",
             Self::PortInUse => "conflict.port-in-use",
             Self::DataDirLocked => "conflict.data-dir-locked",
             Self::ProxyNotSynced => "startup.proxy-not-synced",
