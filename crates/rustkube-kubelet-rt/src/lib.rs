@@ -80,9 +80,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rk_kubelet::runtime::{
-    ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, DEFAULT_RUN_DIR, ExecResult,
-    LeakedRootfsInventory, Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent,
-    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
+    AppArmorConfinement, ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState,
+    DEFAULT_RUN_DIR, ExecResult, LeakedRootfsInventory, LocalhostAppArmorSupport, Mount,
+    PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent, RuntimeEventKind, SandboxConfig,
+    SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
@@ -780,6 +781,9 @@ struct Inner {
     resource_update: AtomicBool,
     /// Whether `Request::Version` capability negotiation has completed at least once.
     capabilities_probed: AtomicBool,
+    /// F-303: the DEFINITIVE `Localhost` `AppArmor` answer of the rt with
+    /// this `(pid, generation)` (an undecided probe is never cached).
+    apparmor_support: Mutex<Option<((i32, u32), bool)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1855,6 +1859,76 @@ pub fn map_event(
 
 /// Connects, reporting failures as `NotConnected` so a missing supervisor is
 /// never mistaken for an API-level `NotFound` (which removes treat as success).
+impl Inner {
+    /// F-303: whether the connected rt applies `Localhost` `AppArmor`, on a
+    /// dedicated connection (an older rt drops the connection the probe
+    /// uses), cached per rt identity once definitive.
+    fn localhost_apparmor_support(&self) -> LocalhostAppArmorSupport {
+        let unknown =
+            |what: &str, e: &io::Error| LocalhostAppArmorSupport::Unknown(format!("{what}: {e}"));
+        let mut c = match connect(&self.cfg.socket) {
+            Ok(c) => c,
+            Err(e) => return unknown("connect", &e),
+        };
+        let rt = match c.version() {
+            Ok(v) => (v.pid, v.generation),
+            Err(e) => return unknown("version", &e),
+        };
+        if let Some((known, applies)) = *lock(&self.apparmor_support) {
+            if known == rt {
+                return support(applies);
+            }
+        }
+        match c.apparmor_localhost_support() {
+            Ok(applies) => {
+                *lock(&self.apparmor_support) = Some((rt, applies));
+                support(applies)
+            }
+            Err(e) => unknown("capability probe", &e),
+        }
+    }
+
+    /// F-303: the `AppArmor` label of running container `id`'s init process,
+    /// read between two status calls that name the same running pid (a pid
+    /// reused by another process in between is never reported as its label).
+    fn apparmor_confinement(&self, id: ContainerId) -> Result<AppArmorConfinement> {
+        let status = |i: &Self| {
+            i.call(REQUEST_TIMEOUT, |c| c.container_status(id))
+                .map_err(|e| rt_err("container status", &e))
+        };
+        let before = status(self)?;
+        if before.state != ContainerState::Running || before.pid <= 0 {
+            return Err(err(ErrorKind::NotFound, "container", "not running"));
+        }
+        let label = read_apparmor_label(before.pid)
+            .map_err(|e| err(ErrorKind::Runtime, "read AppArmor label", &e.to_string()))?;
+        let after = status(self)?;
+        if after.state != ContainerState::Running || after.pid != before.pid {
+            return Err(err(
+                ErrorKind::Runtime,
+                "read AppArmor label",
+                "the container restarted while it was read",
+            ));
+        }
+        Ok(AppArmorConfinement::Label(label))
+    }
+}
+
+const fn support(applies: bool) -> LocalhostAppArmorSupport {
+    if applies {
+        LocalhostAppArmorSupport::Applies
+    } else {
+        LocalhostAppArmorSupport::Missing
+    }
+}
+
+/// `/proc/<pid>/attr/apparmor/current` (stacked LSMs), else the legacy
+/// `/proc/<pid>/attr/current`.
+fn read_apparmor_label(pid: i32) -> io::Result<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/attr/apparmor/current"))
+        .or_else(|_| std::fs::read_to_string(format!("/proc/{pid}/attr/current")))
+}
+
 fn connect(socket: &Path) -> io::Result<Client> {
     Client::connect(socket).map_err(|e| connect_err(socket, &e))
 }
@@ -3214,6 +3288,7 @@ impl RtPodRuntime {
                 events_taken: AtomicBool::new(false),
                 resource_update: AtomicBool::new(initial),
                 capabilities_probed: AtomicBool::new(initial),
+                apparmor_support: Mutex::new(None),
             }),
         }
     }
@@ -3629,6 +3704,17 @@ impl PodRuntime for RtPodRuntime {
 
     fn apparmor_runtime_default_is_unconfined(&self) -> bool {
         true
+    }
+
+    async fn localhost_apparmor_support(&self) -> LocalhostAppArmorSupport {
+        self.blocking(|i| Ok(i.localhost_apparmor_support()))
+            .await
+            .unwrap_or_else(|e| LocalhostAppArmorSupport::Unknown(e.to_string()))
+    }
+
+    async fn apparmor_confinement(&self, id: &str) -> Result<AppArmorConfinement> {
+        let id = cid(id)?;
+        self.blocking(move |i| i.apparmor_confinement(id)).await
     }
 
     fn supports_seccomp_profile(&self, profile: &rk_kubelet::runtime::SeccompProfile) -> bool {

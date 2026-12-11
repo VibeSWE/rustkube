@@ -3153,16 +3153,13 @@ impl<E: KubeletEnv> Worker<E> {
             // F-303: a container that predates the runtime's `Localhost`
             // support may run unconfined; it is not treated as running (no
             // probes) until `verify_adopted_confinement` checked it.
-            match crate::apparmor::resolve(&pod, &cur.name, spec.security_context.as_deref()) {
-                Ok(crate::runtime::AppArmorProfile::Localhost(_)) => {
-                    self.st.confinement_pending.insert(cur.id.clone());
-                    continue;
-                }
-                Err(why) => {
-                    self.st.confinement_failed.insert(cur.id.clone(), why);
-                    continue;
-                }
-                Ok(_) => {}
+            // Only `Localhost` is checked (F-289 scope): the rest, and a
+            // profile that does not resolve, are adopted as before.
+            if let Ok(crate::runtime::AppArmorProfile::Localhost(_)) =
+                crate::apparmor::resolve(&pod, &cur.name, spec.security_context.as_deref())
+            {
+                self.st.confinement_pending.insert(cur.id.clone());
+                continue;
             }
             self.start_adopted_probes(cur, spec, prev.copied(), now_ns);
         }
@@ -3254,7 +3251,9 @@ impl<E: KubeletEnv> Worker<E> {
             crate::apparmor::warn_not_enforced(
                 &format!("{}/{}", m.namespace, m.name),
                 &cur.name,
-                requested.as_ref().unwrap_or(&crate::runtime::AppArmorProfile::Unset),
+                requested
+                    .as_ref()
+                    .unwrap_or(&crate::runtime::AppArmorProfile::Unset),
                 &why,
             );
             self.record(
@@ -4746,7 +4745,29 @@ impl<E: KubeletEnv> Worker<E> {
             }
         };
         let rt = Arc::clone(&self.sh.deps.runtime);
-        if let Err(e) = rt.create_container(&cfg).await {
+        let missing = match &cfg.security.apparmor_profile {
+            crate::runtime::AppArmorProfile::Localhost(name) => {
+                (rt.localhost_apparmor_support().await
+                    == crate::runtime::LocalhostAppArmorSupport::Missing)
+                    .then_some(name)
+            }
+            _ => None,
+        };
+        let created = if let Some(name) = missing {
+            // F-303: an adopted older runtime would reject (or drop) the
+            // create; say why instead.
+            Err(err(
+                ErrorKind::Unsupported,
+                format!(
+                    "container {:?}: AppArmor profile localhost/{name} cannot be applied: {}",
+                    c.name,
+                    crate::runtime::APPARMOR_RESTART_HINT
+                ),
+            ))
+        } else {
+            rt.create_container(&cfg).await
+        };
+        if let Err(e) = created {
             // A runtime pulling with the pod's credential may echo it in
             // its error (Astra R3 P2-3): scrubbed before any Event / status.
             let msg = redact_credentials(e.detail(), cfg.pull_auth.as_ref());

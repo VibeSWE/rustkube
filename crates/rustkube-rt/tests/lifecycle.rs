@@ -1498,7 +1498,12 @@ fn apparmor_localhost_capability_probe() {
     });
     let mut c = Client::connect(&sock).unwrap();
     assert!(!c.apparmor_localhost_support().unwrap());
-    assert_eq!(count(&seen, "CreateContainer"), 2, "{:?}", seen.lock().unwrap());
+    assert_eq!(
+        count(&seen, "CreateContainer"),
+        2,
+        "{:?}",
+        seen.lock().unwrap()
+    );
     drop(c);
 
     // rc12: drops `Capabilities`, but decodes the tagged create and refuses
