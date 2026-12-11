@@ -169,6 +169,21 @@ fn api_error(code: ErrorCode, message: &str) -> io::Error {
     io::Error::new(kind, ApiError(format!("{code}: {message}")))
 }
 
+/// F-303: the container spec of the `AppArmor` capability probe
+/// ([`Client::apparmor_localhost_support`]). It names no container and no
+/// pod, so every rt refuses it (`id and pod_uid are required`, or earlier)
+/// before any side effect; only its `AppArmor` tag tells an rt that decodes
+/// it from one that does not.
+#[must_use]
+pub fn apparmor_probe_spec() -> ContainerSpec {
+    ContainerSpec {
+        id: None,
+        pod_uid: None,
+        apparmor_profile: Some("rk-capability-probe".to_owned()),
+        ..ContainerSpec::default()
+    }
+}
+
 /// `true` for an rt `Error` *answer* ([`api_error`]): a definitive outcome,
 /// unlike a transport failure.
 fn is_api_error(e: &io::Error) -> bool {
@@ -1155,6 +1170,71 @@ impl Client {
             ));
         }
         Ok(ExecSession::new(pid, pidfd, it.collect(), relay))
+    }
+
+    /// F-303: whether this rt applies `Localhost` `AppArmor` profiles (to
+    /// a container's init and every exec, F-286). An rt from rc13 on says so
+    /// ([`Request::Capabilities`]); one that predates that op drops the
+    /// connection, and is then asked with [`apparmor_probe_spec`] — an
+    /// `AppArmor`-tagged create that can never create anything (no id): an
+    /// rt that decodes the tag refuses it with an API error (rc12: applies
+    /// `Localhost`), one that does not (rc11) drops the connection.
+    ///
+    /// A drop is decided by [`Self::resend_after_drop`]: only the SAME rt
+    /// (pid + generation) dropping the resent probe means "predates"; an
+    /// rt that restarted in between is an error (undecided, probe again).
+    ///
+    /// # Errors
+    /// Undecided: transport errors, an rt restart mid-probe, or an answer
+    /// that is neither a refusal nor a drop. Callers treat that as unknown
+    /// (fail closed for exec), never as "applies" or "predates".
+    pub fn apparmor_localhost_support(&mut self) -> io::Result<bool> {
+        let explicit = match self.capabilities_once() {
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                match self.resend_after_drop(e, Self::capabilities_once)? {
+                    Resent::Answer(r) => r?,
+                    Resent::Predates => None,
+                }
+            }
+            r => r?,
+        };
+        if let Some(bits) = explicit {
+            return Ok(bits & api::CAP_APPARMOR_LOCALHOST != 0);
+        }
+        match self.apparmor_create_probe() {
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                match self.resend_after_drop(e, Self::apparmor_create_probe)? {
+                    Resent::Answer(r) => r.map(|()| true),
+                    Resent::Predates => Ok(false),
+                }
+            }
+            r => r.map(|()| true),
+        }
+    }
+
+    /// [`Request::Capabilities`]: `Some(bits)`, or `None` when the rt
+    /// answers `Unsupported`.
+    fn capabilities_once(&mut self) -> io::Result<Option<u64>> {
+        let req_id = self.send(Request::Capabilities)?;
+        match self.response(req_id) {
+            Ok((Response::Capabilities { bits }, _)) => Ok(Some(bits)),
+            Ok((other, _)) => Err(unexpected(&other)),
+            Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Sends [`apparmor_probe_spec`]; `Ok` = the rt decoded its `AppArmor`
+    /// tag and refused the id-less spec with an API error.
+    fn apparmor_create_probe(&mut self) -> io::Result<()> {
+        let req_id = self.send(Request::CreateContainer(Box::new(apparmor_probe_spec())))?;
+        match self.response(req_id) {
+            Err(e) if is_api_error(&e) => Ok(()),
+            Ok((other, _)) => Err(io::Error::other(format!(
+                "AppArmor capability probe was answered {other:?} instead of being refused"
+            ))),
+            Err(e) => Err(e),
+        }
     }
 
     /// Side-effect-free probe for [`Request::ExecWithStatus`] (same contract

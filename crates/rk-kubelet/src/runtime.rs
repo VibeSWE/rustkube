@@ -1542,6 +1542,46 @@ pub enum AppArmorProfile {
     Localhost(String),
 }
 
+/// What a runtime reports about a running container's effective `AppArmor`
+/// confinement (F-303: a container adopted across an upgrade may predate the
+/// runtime's `Localhost` support and run unconfined).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AppArmorConfinement {
+    /// The runtime does not report it: it applied the requested profile
+    /// itself when it created the container, and the kubelet trusts that, as
+    /// upstream does (a CRI runtime).
+    NotReported,
+    /// The `AppArmor` label of the container's init process, as
+    /// `/proc/<pid>/attr/current` reads (`<profile> (<mode>)` or
+    /// `unconfined`).
+    Label(String),
+}
+
+/// Whether the runtime applies `Localhost` `AppArmor` profiles (F-303: a
+/// runtime adopted from an older release may not).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LocalhostAppArmorSupport {
+    /// It applies them, to a container's init and to every exec.
+    Applies,
+    /// Definitively not (the same runtime answered so): an older runtime
+    /// adopted across an upgrade.
+    Missing,
+    /// Not decided yet (probe failed, runtime restarting): exec into a
+    /// `Localhost` container is refused, nothing is stopped for it.
+    Unknown(String),
+}
+
+/// The node condition type set while the runtime cannot apply `Localhost`
+/// `AppArmor` (F-303).
+pub const APPARMOR_CONDITION: &str = "RuntimeAppArmorUnavailable";
+/// [`APPARMOR_CONDITION`] reason while `True`.
+pub const APPARMOR_CONDITION_MISSING: &str = "AdoptedRuntimeLacksAppArmor";
+/// [`APPARMOR_CONDITION`] reason once a capable runtime is connected.
+pub const APPARMOR_CONDITION_APPLIES: &str = "RuntimeAppliesAppArmor";
+/// What to do about [`LocalhostAppArmorSupport::Missing`].
+pub const APPARMOR_RESTART_HINT: &str = "adopted runtime cannot apply Localhost AppArmor; restart \
+     the runtime: stop the server with --stop-runtime-on-exit, then start it again";
+
 /// Process security settings (resolved from pod + container `securityContext`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SecurityConfig {
@@ -2139,6 +2179,26 @@ pub trait PodRuntime: Send + Sync + 'static {
             profile,
             AppArmorProfile::Unset | AppArmorProfile::Unconfined
         )
+    }
+    /// The effective `AppArmor` confinement of the running container `id`
+    /// (F-303). Default: [`AppArmorConfinement::NotReported`].
+    ///
+    /// # Errors
+    /// The runtime should report it but cannot (container gone, `/proc`
+    /// unreadable): the kubelet then treats a requested `Localhost` profile
+    /// as unverified and replaces the container.
+    fn apparmor_confinement(
+        &self,
+        _id: &str,
+    ) -> impl Future<Output = Result<AppArmorConfinement>> + Send {
+        core::future::ready(Ok(AppArmorConfinement::NotReported))
+    }
+    /// Whether this runtime applies `Localhost` `AppArmor` profiles
+    /// (F-303). Default: [`LocalhostAppArmorSupport::Applies`] — a runtime
+    /// that cannot refuses them at create
+    /// ([`Self::supports_apparmor_profile`]).
+    fn localhost_apparmor_support(&self) -> impl Future<Output = LocalhostAppArmorSupport> + Send {
+        core::future::ready(LocalhostAppArmorSupport::Applies)
     }
     /// `true` when this runtime runs `RuntimeDefault` `AppArmor` unconfined,
     /// like an unset profile (the built-in runtime until F-289): the kubelet

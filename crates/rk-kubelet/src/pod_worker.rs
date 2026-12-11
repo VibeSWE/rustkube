@@ -176,6 +176,11 @@ const PULL_FAILURE_RESYNC: Duration = Duration::from_secs(1);
 /// Re-sync delay while a container is in the indeterminate
 /// [`ContainerRunState::Unknown`] state (stopped, waiting for a definite one).
 const UNKNOWN_STATE_RESYNC: Duration = Duration::from_secs(2);
+/// F-303: attempts to read an adopted `Localhost` container's `AppArmor`
+/// label before it counts as unverifiable (and is stopped).
+const CONFINEMENT_TRIES: u8 = 3;
+/// F-303: delay between those attempts.
+const CONFINEMENT_RETRY: Duration = Duration::from_secs(1);
 
 /// First retry of a pod whose sandbox, volumes, network or container
 /// config are not ready yet (a ConfigMap / Secret / token / runtime still
@@ -714,6 +719,15 @@ struct PodState {
     probe_killed: HashSet<String>,
     /// Containers killed because their spec changed (restarted regardless of policy).
     spec_changed: HashSet<String>,
+    /// F-303: adopted running containers whose requested `Localhost`
+    /// `AppArmor` confinement is not verified yet (no probes until it is).
+    confinement_pending: HashSet<String>,
+    /// F-303: adopted running containers that are not (provably) confined
+    /// as requested, with why: killed and replaced through a confined create.
+    confinement_failed: HashMap<String, String>,
+    /// F-303: failed attempts to read a pending container's confinement
+    /// (it is stopped after [`CONFINEMENT_TRIES`]).
+    confinement_tries: HashMap<String, u8>,
     /// Image each running container id was created from.
     started_image: HashMap<String, String>,
     /// Resources this pod was admitted with (upstream "allocated"): what
@@ -1512,9 +1526,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
         Box::pin(self.maybe_refresh_volumes()).await;
         let mut groups = self.containers().await?;
-        if !self.st.adopted {
-            self.adopt(&groups);
-        }
+        Box::pin(self.adopt_and_verify(&groups)).await;
         self.confirm_lost_starts(&groups);
         let resize = Box::pin(self.sync_resize(&groups)).await;
         if let Some(reason) = resize.initial_pod_cgroup_error {
@@ -3096,6 +3108,13 @@ impl<E: KubeletEnv> Worker<E> {
             };
             if cur.is_running() && ephemeral_field_path(&pod, &cur.name).is_some() {
                 self.st.post_started.insert(cur.id.clone());
+                // F-303: a `kubectl debug` container is checked like any
+                // other kind (it never gets probes either way).
+                if let Ok(crate::runtime::AppArmorProfile::Localhost(_)) =
+                    crate::apparmor::resolve_by_name(&pod, &cur.name)
+                {
+                    self.st.confinement_pending.insert(cur.id.clone());
+                }
                 continue;
             }
             let Some((spec, init)) = find_spec(&pod, &cur.name) else {
@@ -3150,22 +3169,171 @@ impl<E: KubeletEnv> Worker<E> {
                     .image_ids
                     .insert(cur.name.clone(), s.image_id.clone());
             }
-            if self.sh.probes.is_probing(&cur.id) {
+            // F-303: a container that predates the runtime's `Localhost`
+            // support may run unconfined; it is not treated as running (no
+            // probes) until `verify_adopted_confinement` checked it.
+            // Only `Localhost` is checked (F-289 scope): the rest, and a
+            // profile that does not resolve, are adopted as before.
+            if let Ok(crate::runtime::AppArmorProfile::Localhost(_)) =
+                crate::apparmor::resolve(&pod, &cur.name, spec.security_context.as_deref())
+            {
+                self.st.confinement_pending.insert(cur.id.clone());
                 continue;
             }
-            self.sh.probes.start(
-                &self.sh.deps.runtime,
-                ProbeTarget {
-                    pod_uid: self.uid.clone(),
-                    container_id: cur.id.clone(),
-                    container: spec.clone(),
-                    host: self.probe_host(),
-                    running_for: Duration::from_nanos(now_ns.saturating_sub(cur.started_ns)),
-                    seed_started: prev.is_some_and(|s| s.started == Some(true)),
-                    seed_ready: prev.is_some_and(|s| s.ready),
-                },
-            );
+            self.start_adopted_probes(cur, spec, prev.copied(), now_ns);
         }
+    }
+
+    /// Resumes probing an adopted running container, seeded from its last
+    /// reported status.
+    fn start_adopted_probes(
+        &self,
+        cur: &ContainerInfo,
+        spec: &v1::Container,
+        prev: Option<&v1::ContainerStatus>,
+        now_ns: u64,
+    ) {
+        if self.sh.probes.is_probing(&cur.id) {
+            return;
+        }
+        self.sh.probes.start(
+            &self.sh.deps.runtime,
+            ProbeTarget {
+                pod_uid: self.uid.clone(),
+                container_id: cur.id.clone(),
+                container: spec.clone(),
+                host: self.probe_host(),
+                running_for: Duration::from_nanos(now_ns.saturating_sub(cur.started_ns)),
+                seed_started: prev.is_some_and(|s| s.started == Some(true)),
+                seed_ready: prev.is_some_and(|s| s.ready),
+            },
+        );
+    }
+
+    /// Adopts the runtime's containers once ([`Self::adopt`]), then checks
+    /// the confinement of those still pending ([`Self::verify_adopted_confinement`]).
+    async fn adopt_and_verify(&mut self, groups: &HashMap<String, Incarnations>) {
+        if !self.st.adopted {
+            self.adopt(groups);
+        }
+        Box::pin(self.verify_adopted_confinement(groups)).await;
+    }
+
+    /// F-303: checks each adopted running container that requests a
+    /// `Localhost` `AppArmor` profile against the runtime's report of its
+    /// init process's label, whatever its kind (regular, init, sidecar or
+    /// ephemeral). A verified one resumes probing (an ephemeral one has
+    /// none); a mismatched or unverifiable one is marked for
+    /// [`Self::kill_for_restart`] (fail closed): replaced through a confined
+    /// create, or for an ephemeral container stopped and never replaced.
+    async fn verify_adopted_confinement(&mut self, groups: &HashMap<String, Incarnations>) {
+        if self.st.confinement_pending.is_empty() {
+            return;
+        }
+        let pod = Arc::clone(&self.pod);
+        let now_ns = system_time_ns(self.sh.deps.clock.now());
+        let pending = std::mem::take(&mut self.st.confinement_pending);
+        for inc in groups.values() {
+            let Some(cur) = inc
+                .current
+                .as_ref()
+                .filter(|c| c.is_running() && pending.contains(&c.id))
+            else {
+                continue;
+            };
+            // `None`: an ephemeral container (never probed, never replaced).
+            let found = find_spec(&pod, &cur.name).map(|(spec, init)| (spec.clone(), init));
+            let fp = match &found {
+                Some((spec, init)) => field_path(spec, *init),
+                None => match ephemeral_field_path(&pod, &cur.name) {
+                    Some(fp) => fp,
+                    None => continue,
+                },
+            };
+            let requested = crate::apparmor::resolve_by_name(&pod, &cur.name);
+            let verdict = match &requested {
+                Ok(r) => crate::apparmor::adopt_verdict(&*self.sh.deps.runtime, &cur.id, r).await,
+                Err(why) => crate::apparmor::AdoptVerdict::Stop(why.clone()),
+            };
+            let why = match verdict {
+                crate::apparmor::AdoptVerdict::Keep => {
+                    self.st.confinement_tries.remove(&cur.id);
+                    let Some((spec, _)) = &found else {
+                        continue;
+                    };
+                    let full_id = format!("{}{}", crate::status::CONTAINER_ID_PREFIX, cur.id);
+                    let prev = pod
+                        .status
+                        .init_container_statuses
+                        .iter()
+                        .chain(&pod.status.container_statuses)
+                        .find(|s| s.container_id == full_id);
+                    self.start_adopted_probes(cur, spec, prev, now_ns);
+                    continue;
+                }
+                crate::apparmor::AdoptVerdict::Retry(why) => {
+                    let tries = self.st.confinement_tries.entry(cur.id.clone()).or_default();
+                    *tries = tries.saturating_add(1);
+                    if *tries < CONFINEMENT_TRIES {
+                        self.st.confinement_pending.insert(cur.id.clone());
+                        self.set_wake(CONFINEMENT_RETRY);
+                        continue;
+                    }
+                    why
+                }
+                crate::apparmor::AdoptVerdict::Stop(why) => why,
+            };
+            self.st.confinement_tries.remove(&cur.id);
+            let m = &pod.metadata;
+            crate::apparmor::warn_not_enforced(
+                &format!("{}/{}", m.namespace, m.name),
+                &cur.name,
+                requested
+                    .as_ref()
+                    .unwrap_or(&crate::runtime::AppArmorProfile::Unset),
+                &why,
+            );
+            self.record(
+                &fp,
+                EventType::Warning,
+                reason::APPARMOR_NOT_ENFORCED,
+                &format!(
+                    "Container {} is not confined by its requested AppArmor profile: {why}",
+                    cur.name
+                ),
+            )
+            .await;
+            self.st.confinement_failed.insert(cur.id.clone(), why);
+        }
+    }
+
+    /// F-303: stops an adopted ephemeral container that is not (provably)
+    /// confined by its requested `Localhost` profile. Ephemeral containers
+    /// are one-shot, so it is never replaced ([`Self::sync_ephemeral`]
+    /// skips an exited incarnation).
+    async fn stop_unconfined_ephemeral(&self, pod: &v1::Pod, cur: &ContainerInfo, why: &str) {
+        let msg = format!(
+            "Container {} is not confined by its requested AppArmor profile ({why}), \
+             will not be restarted",
+            cur.name
+        );
+        self.sh.probes.stop(&cur.id);
+        let host = self.probe_host();
+        let _stopped = kill_container(
+            &self.sh,
+            pod,
+            cur,
+            &msg,
+            &host,
+            Kill {
+                stop: Stop::Graceful {
+                    deadline: Instant::now() + pod_grace(pod),
+                    hooks: false,
+                },
+                ordering: None,
+            },
+        )
+        .await;
     }
 
     /// Kills running containers that must be recreated: a failed liveness /
@@ -3178,6 +3346,10 @@ impl<E: KubeletEnv> Worker<E> {
                 continue;
             };
             let Some((spec, _)) = find_spec(&pod, &cur.name) else {
+                if let Some(why) = self.st.confinement_failed.remove(&cur.id) {
+                    self.stop_unconfined_ephemeral(&pod, cur, &why).await;
+                    killed = true;
+                }
                 continue;
             };
             let changed = self
@@ -3185,7 +3357,19 @@ impl<E: KubeletEnv> Worker<E> {
                 .started_image
                 .get(&cur.id)
                 .is_some_and(|img| *img != spec.image);
-            let (grace, msg) = if changed {
+            let (grace, msg) = if let Some(why) = self.st.confinement_failed.remove(&cur.id) {
+                // F-303: replaced through a confined create whatever the
+                // restart policy (an old runtime refuses that create).
+                self.st.spec_changed.insert(cur.id.clone());
+                (
+                    pod_grace(&pod),
+                    format!(
+                        "Container {} is not confined by its requested AppArmor profile ({why}), \
+                         will be replaced",
+                        cur.name
+                    ),
+                )
+            } else if changed {
                 self.st.spec_changed.insert(cur.id.clone());
                 (
                     pod_grace(&pod),
@@ -4543,6 +4727,32 @@ impl<E: KubeletEnv> Worker<E> {
         })
     }
 
+    /// F-303: a `Localhost` `AppArmor` container is not created on a runtime
+    /// that definitively cannot apply the profile (an adopted older runtime
+    /// would reject or drop the create); the error says why.
+    async fn localhost_apparmor_refusal(
+        &self,
+        c: &v1::Container,
+        cfg: &ContainerConfig,
+    ) -> Option<Error> {
+        let crate::runtime::AppArmorProfile::Localhost(name) = &cfg.security.apparmor_profile
+        else {
+            return None;
+        };
+        (self.sh.deps.runtime.localhost_apparmor_support().await
+            == crate::runtime::LocalhostAppArmorSupport::Missing)
+            .then(|| {
+                err(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "container {:?}: AppArmor profile localhost/{name} cannot be applied: {}",
+                        c.name,
+                        crate::runtime::APPARMOR_RESTART_HINT
+                    ),
+                )
+            })
+    }
+
     /// F-286: refuses an `AppArmor` profile the runtime cannot enforce and,
     /// on an `AppArmor` host whose runtime runs `RuntimeDefault` unconfined
     /// (the built-in runtime until F-289), logs that once per pod.
@@ -4631,7 +4841,11 @@ impl<E: KubeletEnv> Worker<E> {
             }
         };
         let rt = Arc::clone(&self.sh.deps.runtime);
-        if let Err(e) = rt.create_container(&cfg).await {
+        let created = match self.localhost_apparmor_refusal(c, &cfg).await {
+            Some(refused) => Err(refused),
+            None => rt.create_container(&cfg).await,
+        };
+        if let Err(e) = created {
             // A runtime pulling with the pod's credential may echo it in
             // its error (Astra R3 P2-3): scrubbed before any Event / status.
             let msg = redact_credentials(e.detail(), cfg.pull_auth.as_ref());

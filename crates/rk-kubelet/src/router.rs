@@ -1293,6 +1293,32 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         self.default.apparmor_runtime_default_is_unconfined()
     }
 
+    /// F-303: the default backend applies `AppArmor` profiles.
+    fn localhost_apparmor_support(
+        &self,
+    ) -> impl Future<Output = crate::runtime::LocalhostAppArmorSupport> + Send {
+        self.default.localhost_apparmor_support()
+    }
+
+    /// F-303: read from the backend owning `id`.
+    fn apparmor_confinement(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<crate::runtime::AppArmorConfinement>> + Send {
+        async move {
+            match self.owner_of_container(id).await? {
+                Some(Backend::Default) => Box::pin(self.default.apparmor_confinement(id)).await,
+                Some(Backend::Alternate(i)) => {
+                    Box::pin(self.alt(i)?.apparmor_confinement(id)).await
+                }
+                None => Err(err(
+                    ErrorKind::NotFound,
+                    format!("container {id} not found"),
+                )),
+            }
+        }
+    }
+
     fn supports_pid_target(&self) -> bool {
         self.default.supports_pid_target()
     }

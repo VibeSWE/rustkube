@@ -1342,6 +1342,15 @@ struct RtState {
     list_outage_after_lost_start: u32,
     /// `remove_container` refuses a running container (like `rustkube-rt`).
     refuse_remove_running: bool,
+    /// F-303: `Some` models a runtime that applies (or definitively lacks,
+    /// or cannot yet tell) `Localhost` `AppArmor` and reports each running
+    /// container's label; `None` = no `Localhost` support, nothing reported.
+    localhost_apparmor: Option<crate::runtime::LocalhostAppArmorSupport>,
+    /// F-303: label overrides per container id (else derived from the
+    /// created config: `<name> (enforce)` or `unconfined`).
+    apparmor_labels: HashMap<String, String>,
+    /// F-303: remaining injected label-read failures.
+    fail_apparmor_label_reads: u32,
     /// Remaining injected `stop_container` failures per container name
     /// (the container keeps running, like a stuck `SIGKILL`).
     fail_stops: HashMap<String, u32>,
@@ -1569,6 +1578,9 @@ impl FakeRuntime {
                     lose_start_replies: HashMap::new(),
                     list_outage_after_lost_start: 0,
                     refuse_remove_running: false,
+                    localhost_apparmor: None,
+                    apparmor_labels: HashMap::new(),
+                    fail_apparmor_label_reads: 0,
                     fail_stops: HashMap::new(),
                     list_calls: 0,
                     fail_leaked_listing: 0,
@@ -2307,6 +2319,31 @@ impl FakeRuntime {
             .collect()
     }
 
+    /// F-303: models a runtime whose `Localhost` `AppArmor` support is
+    /// `support` (`None` = no support, labels not reported).
+    pub fn set_localhost_apparmor(
+        &self,
+        support: Option<crate::runtime::LocalhostAppArmorSupport>,
+    ) {
+        lock(&self.inner.state).localhost_apparmor = support;
+    }
+
+    /// F-303: running container `id`'s reported `AppArmor` label (e.g.
+    /// `unconfined` for one an older runtime started); `None` restores the
+    /// label derived from its config.
+    pub fn set_apparmor_label(&self, id: &str, label: Option<&str>) {
+        let mut st = lock(&self.inner.state);
+        match label {
+            Some(l) => st.apparmor_labels.insert(id.to_owned(), l.to_owned()),
+            None => st.apparmor_labels.remove(id),
+        };
+    }
+
+    /// F-303: the next `n` label reads fail.
+    pub fn fail_apparmor_label_reads(&self, n: u32) {
+        lock(&self.inner.state).fail_apparmor_label_reads = n;
+    }
+
     /// Container configs as created (env / argv / mounts / security).
     #[must_use]
     pub fn container_config(&self, id: &str) -> Option<ContainerConfig> {
@@ -3016,6 +3053,55 @@ impl PodRuntime for FakeRuntime {
 
     fn supports_pid_target(&self) -> bool {
         lock(&self.inner.state).pid_target
+    }
+
+    fn supports_apparmor_profile(&self, profile: &crate::runtime::AppArmorProfile) -> bool {
+        use crate::runtime::AppArmorProfile as P;
+        matches!(profile, P::Unset | P::Unconfined)
+            || lock(&self.inner.state).localhost_apparmor.is_some()
+    }
+
+    fn localhost_apparmor_support(
+        &self,
+    ) -> impl Future<Output = crate::runtime::LocalhostAppArmorSupport> + Send {
+        ready(
+            lock(&self.inner.state)
+                .localhost_apparmor
+                .clone()
+                .unwrap_or(crate::runtime::LocalhostAppArmorSupport::Applies),
+        )
+    }
+
+    fn apparmor_confinement(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<crate::runtime::AppArmorConfinement>> + Send {
+        use crate::runtime::{AppArmorConfinement as C, AppArmorProfile as P};
+        let mut st = lock(&self.inner.state);
+        let r = if st.localhost_apparmor.is_none() {
+            Ok(C::NotReported)
+        } else if st.fail_apparmor_label_reads > 0 {
+            st.fail_apparmor_label_reads -= 1;
+            Err(rt_err(format!(
+                "read AppArmor label of {id}: injected failure"
+            )))
+        } else {
+            match st.containers.get(id) {
+                Some(c) if c.info.state == ContainerRunState::Running => Ok(C::Label(
+                    st.apparmor_labels.get(id).cloned().unwrap_or_else(|| {
+                        match &c.cfg.security.apparmor_profile {
+                            P::Localhost(n) => format!("{n} (enforce)"),
+                            _ => "unconfined".to_owned(),
+                        }
+                    }),
+                )),
+                _ => Err(err(
+                    ErrorKind::NotFound,
+                    format!("container {id} not running"),
+                )),
+            }
+        };
+        ready(r)
     }
 
     fn update_container_resources(
