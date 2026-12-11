@@ -1,5 +1,5 @@
 # DO NOT LAND: F-296 upstream probe. Replays the rk-ssa W5a minimal case on an upstream kind cluster
-# and prints managedFields after each step.
+# and prints managedFields after each step (v2: the three ssa_model_regressions F-296 cases).
 name: f296-upstream-probe
 on:
   push:
@@ -31,20 +31,24 @@ jobs:
             echo "$out"
           }
           A=$'data:\n  a: "1"'; A2=$'data:\n  a: "2"'
-          echo "=== case1: Update u0 {a:2} -> force Apply m1 {a:1} -> Apply m1 {} -> Apply m0 {a:1}"
-          step c1s1 kubectl create --field-manager=u0 -f <(cm case1 "$A2"); show c1s1 case1
-          step c1s2 kubectl apply --server-side --force-conflicts --field-manager=m1 -f <(cm case1 "$A"); show c1s2 case1
-          step c1s3 kubectl apply --server-side --field-manager=m1 -f <(cm case1 ""); show c1s3 case1
-          step c1s4 kubectl apply --server-side --field-manager=m0 -f <(cm case1 "$A"); show c1s4 case1
-          echo "=== case2 (sanity): Update u0 {a:2} -> Apply m0 {a:1} (expect conflict at .data.a)"
-          step c2s1 kubectl create --field-manager=u0 -f <(cm case2 "$A2")
-          step c2s2 kubectl apply --server-side --field-manager=m0 -f <(cm case2 "$A"); show c2s2 case2
-          echo "=== case3: Update u0 {a:2} -> Update u0 {} (data dropped) -> Apply m0 {a:1}"
-          step c3s1 kubectl create --field-manager=u0 -f <(cm case3 "$A2")
-          step c3s2 kubectl replace --field-manager=u0 -f <(cm case3 ""); show c3s2 case3
-          step c3s3 kubectl apply --server-side --field-manager=m0 -f <(cm case3 "$A"); show c3s3 case3
-          echo "=== case4: Update u0 {a:2} -> force Apply m1 {a:1} -> Apply m1 {b:1} -> Apply m0 {a:1}"
-          step c4s1 kubectl create --field-manager=u0 -f <(cm case4 "$A2")
-          step c4s2 kubectl apply --server-side --force-conflicts --field-manager=m1 -f <(cm case4 "$A")
-          step c4s3 kubectl apply --server-side --field-manager=m1 -f <(cm case4 $'data:\n  b: "1"'); show c4s3 case4
-          step c4s4 kubectl apply --server-side --field-manager=m0 -f <(cm case4 "$A"); show c4s4 case4
+          upd() { kubectl replace --field-manager="$1" -f <(cm "$2" "$3"); }
+          crt() { kubectl create --field-manager="$1" -f <(cm "$2" "$3"); }
+          app() { kubectl apply --server-side --field-manager="$1" -f <(cm "$2" "$3"); }
+          frc() { kubectl apply --server-side --force-conflicts --field-manager="$1" -f <(cm "$2" "$3"); }
+          B=$'data:\n  b: "1"'; C=$'data:\n  c: "1"'
+          echo "=== R1 (ssa_model_regressions F-296): Update u0 {a:2}; force Apply m1 {a:1}; Apply m1 {}; Apply m0 {a:1}; force Apply m0 {a:1}"
+          step r1s1 crt u0 r1 "$A2"; show r1s1 r1
+          step r1s2 frc m1 r1 "$A"; show r1s2 r1
+          step r1s3 app m1 r1 ""; show r1s3 r1
+          step r1s4 app m0 r1 "$A"; show r1s4 r1
+          step r1s5 frc m0 r1 "$A"; show r1s5 r1
+          echo "=== R2: Update u0 {a:2}; force Apply m1 {a:1}; Apply m1 {}; Update m0 {b:1}; Apply m2 {c:1}"
+          step r2s1 crt u0 r2 "$A2"; show r2s1 r2
+          step r2s2 frc m1 r2 "$A"; show r2s2 r2
+          step r2s3 app m1 r2 ""; show r2s3 r2
+          step r2s4 upd m0 r2 "$B"; show r2s4 r2
+          step r2s5 app m2 r2 "$C"; show r2s5 r2
+          echo "=== R3: Update u0 {a:2}; Update u0 {}; Apply m0 {a:1}"
+          step r3s1 crt u0 r3 "$A2"; show r3s1 r3
+          step r3s2 upd u0 r3 ""; show r3s2 r3
+          step r3s3 app m0 r3 "$A"; show r3s3 r3
