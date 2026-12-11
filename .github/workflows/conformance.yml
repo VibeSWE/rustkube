@@ -207,6 +207,17 @@ jobs:
           cat "$RK_NIGHTLY_HOME/nightly/serial-passes.tsv" 2>/dev/null | cut -c1-160
           echo "SERIAL_EXIT=$rc"; exit $rc
 
+      - name: Venue reset between clusters (F-274 harness gap)
+        if: success() || failure()
+        # tools/two-node-cluster teardown deletes inet rustkube_proxy but not inet rustkube_netpol, which the
+        # serial R1 cluster's server/agent left behind; the full run's fresh node names then hit the product's
+        # (intended) fail-closed refusal of a table owned by another node. Remove only that stale table.
+        run: |
+          set -uo pipefail
+          for n in rkA rkB; do
+            ssh -o BatchMode=yes -o ConnectTimeout=10 "$n" 'if sudo -n nft list table inet rustkube_netpol >/dev/null 2>&1; then sudo -n nft delete table inet rustkube_netpol && echo "removed stale inet rustkube_netpol"; else echo "no inet rustkube_netpol"; fi; sudo -n nft list tables' | sed "s/^/$n: /"
+          done
+
       - name: Run the full qualifying suite
         if: success() || failure()
         env:
