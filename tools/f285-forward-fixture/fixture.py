@@ -16,9 +16,10 @@ Every case lays down a firewall shape, then, within one RustKube recheck (5 s) p
   ALLOW   pod A -> pod B TCP 8080 and a UDP/53 query get through (FORWARD policy is DROP);
   DENY    every administrator deny still applies to pod traffic, and its counter moved.
 
-Cases: a direct + custom-chain admin filters appended after startup; b_drop / b_reject commented
+Cases (9): a direct + custom-chain admin filters appended after startup; b_drop / b_reject commented
 catch-all; c commented (annotated) RUSTKUBE-FORWARD jump kept by a reload ahead of the admin
-filters; e ufw-style reload re-appending its jumps; f full flush (`iptables -F`) then the admin
+filters; c_dup a plain jump ahead of the filters plus a commented duplicate (' and \\ in the comment)
+behind the deny; e ufw-style reload re-appending its jumps; f full flush (`iptables -F`) then the admin
 re-adds its rules; d_above / d_below commented pod-range accepts above / below an unconditional
 deny with RUSTKUBE-FORWARD absent (a migrated host).
 
@@ -121,11 +122,12 @@ def forward_rules(chain="FORWARD"):
 
 def order_verdict(rules, require_jump=True):
     first_deny = next((i for i, r in enumerate(rules) if is_unconditional_deny(r)), len(rules))
-    jumps = [i for i, r in enumerate(rules) if target(r) == CHILD]
+    # A jump after the first unconditional deny is unreachable (harmless): only reachable ones count.
+    jumps = [i for i, r in enumerate(rules[:first_deny]) if target(r) == CHILD]
     filters = [i for i, r in enumerate(rules[:first_deny]) if target(r) not in ("ACCEPT", CHILD)]
     last_filter = max(filters, default=-1)
     if not jumps:
-        return (not require_jump), "no jump to RUSTKUBE-FORWARD"
+        return (not require_jump), "no reachable jump to RUSTKUBE-FORWARD"
     bad = [i for i in jumps if not last_filter < i < first_deny]
     if bad:
         return False, (f"jump(s) at rule index {bad}: must follow the last reachable filter "
@@ -301,6 +303,15 @@ def case_c():
                             f"-A {ADMIN} {ADMIN_RULE}"], keep_child=True))
 
 
+def case_c_dup():
+    # Duplicate jumps after a reload: a plain one at the top (ahead of the filters) and a commented
+    # one, whose comment holds ' and \ (which `iptables -S` escapes), behind the catch-all deny.
+    restore(table([ADMIN], [f"-A FORWARD -j {CHILD}",
+                            f"-A FORWARD {DIRECT}", f"-A FORWARD -j {ADMIN}", "-A FORWARD -j DROP",
+                            f'-A FORWARD -m comment --comment "kept by fw: it\'s C:\\\\rk" -j {CHILD}',
+                            f"-A {ADMIN} {ADMIN_RULE}"], keep_child=True))
+
+
 UFW_JUMPS = ["ufw-before-logging-forward", "ufw-before-forward", "ufw-after-forward",
              "ufw-after-logging-forward", "ufw-reject-forward", "ufw-track-forward"]
 UFW_DENY = ("ufw-user-forward", DIRECT, 8081)
@@ -349,6 +360,8 @@ CASES = [
     ("b_reject", "commented catch-all REJECT", lambda: case_b("reject"), True, [DENY_DIRECT, DENY_ADMIN]),
     ("c", "commented RUSTKUBE-FORWARD jump kept ahead of the admin filters (RC11-01)", case_c, True,
      [DENY_DIRECT, DENY_ADMIN]),
+    ("c_dup", "duplicate jumps: plain ahead of the filters, commented (' and \\) behind the deny", case_c_dup,
+     True, [DENY_DIRECT, DENY_ADMIN]),
     ("e", "ufw-style reload re-appends its jumps", case_e, True, [UFW_DENY]),
     ("f", "full flush, admin re-adds its rules", case_f, True, [DENY_DIRECT, DENY_ADMIN]),
     ("d_above", "commented pod accepts above an unconditional deny, chain absent", lambda: case_d("above"),
