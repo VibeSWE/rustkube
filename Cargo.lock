@@ -2178,6 +2178,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-lb"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "proptest",
+ "rk-api-core",
+ "rustix 1.1.6",
+]
+
+[[package]]
 name = "rk-meta-soa"
 version = "0.0.1"
 

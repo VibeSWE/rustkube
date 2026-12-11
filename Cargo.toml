@@ -153,6 +153,7 @@ members = [
     "crates/rk-proxy-model",
     "crates/rk-netpol",
     "crates/rk-netpol-nft",
+    "crates/rk-lb",
     "crates/rk-proxy-nft",
     "crates/rk-proxy-ebpf",
     "crates/rk-proxy",
@@ -254,6 +255,7 @@ default-members = [
     "crates/rk-proxy-model",
     "crates/rk-netpol",
     "crates/rk-netpol-nft",
+    "crates/rk-lb",
     "crates/rk-proxy-nft",
     "crates/rk-proxy-ebpf",
     "crates/rk-proxy",
@@ -349,6 +351,7 @@ rk-crypto-kms = { path = "crates/rk-crypto-kms" }
 rk-proxy-model = { path = "crates/rk-proxy-model" }
 rk-netpol = { path = "crates/rk-netpol" }
 rk-netpol-nft = { path = "crates/rk-netpol-nft" }
+rk-lb = { path = "crates/rk-lb" }
 rk-proxy-nft = { path = "crates/rk-proxy-nft" }
 rk-proxy-ebpf = { path = "crates/rk-proxy-ebpf" }
 rk-proxy = { path = "crates/rk-proxy" }
