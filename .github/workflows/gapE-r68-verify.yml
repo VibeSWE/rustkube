@@ -1,18 +1,16 @@
-# Branch-only (never lands): F-300 S3d-2 head (--device-plugin-dir on server + agent, fixture pin) full
-# verify of rustkube-server-single and rustkube (fmt, xtask ci-fast, clippy -D warnings, nextest + doctests,
-# MSRV 1.85.0). S3d-1 (rk-kubelet) is verified by r64.
-name: gapE r64 verify
+# Branch-only (never lands): DO-NOT-LAND control for F-300 S3d-2 (expected red in the two flag tests).
+name: gapE r68 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r64
+      - t3/gapE-gha-verify-r68
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r64-verify-${{ github.ref }}
+  group: gapE-r68-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,8 +27,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "s3d2-server", sha: 2ef9a2bfdfcd3fa908f95d1a16d63cf88d3ba68d, crates: "rustkube-server-single --msrv" }
-          - { id: "s3d2-agent", sha: 2ef9a2bfdfcd3fa908f95d1a16d63cf88d3ba68d, crates: "rustkube --msrv" }
+          - { id: "s3d2-ctl-server", sha: 72445dfcc523a60d0d756d53094aa1add4612fa5, crates: "rustkube-server-single", tests_only: true, filter: "-E 'test(/device_plugin_dir/)'" }
+          - { id: "s3d2-ctl-agent", sha: 72445dfcc523a60d0d756d53094aa1add4612fa5, crates: "rustkube", tests_only: true, filter: "-E 'test(/parses_drain_on_sleep_and_control_flags/)'" }
     steps:
       - name: Free runner disk
         run: |
