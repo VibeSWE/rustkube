@@ -1021,6 +1021,17 @@ impl Rt {
         }
         validate_container_spec(&spec, self.cfg.isolation)?;
         if let Some(name) = spec.apparmor_profile.as_deref() {
+            // F-289: the runtime's default profile is generated and loaded
+            // on first use (containerd's `WithDefaultProfile`); a load
+            // failure refuses the container.
+            if name == crate::apparmor::DEFAULT_PROFILE && crate::apparmor::host_supports() {
+                crate::apparmor::load_default_profile(name).map_err(|m| {
+                    api_err(
+                        ErrorCode::FailedPrecondition,
+                        format!("failed to generate apparmor spec opts: {m}"),
+                    )
+                })?;
+            }
             // F-286: containerd's create-time checks and messages (host
             // without AppArmor, profile not loaded); the launcher still
             // fails closed if the profile vanishes before the payload runs.
