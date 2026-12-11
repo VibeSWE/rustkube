@@ -1042,6 +1042,25 @@ async fn a_pod_that_fits_is_not_rejected_while_a_restored_finished_pod_reconcile
         "a pod that fits once the restored Job is reconciled was rejected: {} {}",
         next.status.reason, next.status.message
     );
+    // F-307: the deferral is reported once, never as a generic sync error
+    // per retry, and the retries are timed (2 s), not a spin.
+    assert!(
+        !h.has_event("FailedSync", "pod admission pending retry"),
+        "F-307: a pending admission is not a sync error: {:?}",
+        h.events()
+    );
+    let deferred: Vec<v1::Event> = h
+        .events()
+        .into_iter()
+        .filter(|e| e.message.contains("admission deferred"))
+        .collect();
+    assert_eq!(deferred.len(), 1, "{deferred:?}");
+    assert_eq!(deferred[0].count, 1, "{deferred:?}");
+    let tries = h.kubelet.allocation().deferred_admissions();
+    assert!(
+        (5..=15).contains(&tries),
+        "F-307: about one retry per 2 s over 20 s, got {tries}"
+    );
     assert!(
         h.kubelet.allocation().allocated(&next_uid).is_none(),
         "next must not be admitted while the restored Job still counts"
@@ -1063,6 +1082,54 @@ async fn a_pod_that_fits_is_not_rejected_while_a_restored_finished_pod_reconcile
         h.kubelet.allocation().allocated(&uid).is_none()
     })
     .await;
+    h.kubelet.shutdown().await;
+}
+
+/// F-307: a finished Job restored by a kubelet restart is never
+/// re-admitted (it is terminal), yet it keeps its host port until its
+/// cleanup finishes, as it would without the restart. A pod bound meanwhile
+/// that wants the same port is rejected `NodePorts`, not started onto it.
+#[tokio::test(start_paused = true)]
+async fn a_restored_finished_pod_keeps_its_host_port_until_its_cleanup() {
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::new(rk_kubelet::checkpoint::CheckpointDir::in_memory()));
+    let mut h = Harness::start_with(cfg).await;
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(5), 0),
+    );
+    let with_port = |mut c: v1::Container| {
+        c.ports = vec![v1::ContainerPort {
+            host_port: 21017,
+            container_port: 80,
+            ..v1::ContainerPort::default()
+        }];
+        c
+    };
+    let mut job = pod("job", vec![with_port(container("app"))]);
+    job.spec.restart_policy = "Never".to_owned();
+    let uid = h.create_pod(&job).metadata.uid;
+    h.vols.fail_teardowns_of(&uid, true);
+    wait_until("job Succeeded", Duration::from_secs(60), || {
+        h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
+    })
+    .await;
+    h.restart_kubelet().await;
+    h.create_pod(&pod("next", vec![with_port(container("web"))]));
+    wait_until("next decided", Duration::from_secs(60), || {
+        h.pod("next")
+            .is_some_and(|p| p.status.phase == "Failed" || p.status.phase == "Running")
+    })
+    .await;
+    let next = h.pod("next").expect("next");
+    assert_eq!(
+        (next.status.phase.as_str(), next.status.reason.as_str()),
+        ("Failed", "NodePorts"),
+        "F-307: next took the restored Job's host port before its cleanup: {}",
+        next.status.message
+    );
+    assert!(h.kubelet.allocation().allocated(&uid).is_some());
+    h.vols.fail_teardowns_of(&uid, false);
     h.kubelet.shutdown().await;
 }
 
