@@ -42,6 +42,12 @@ pub const ANNOTATION_POOL: [&str; 3] = [
     "metallb.universe.tf/address-pool",
 ];
 /// Sharing key: Services with the same key may share an address.
+///
+/// The key is matched across namespaces, as in MetalLB: Services in
+/// different namespaces with the same key (and non-clashing ports) share one
+/// address. Anyone allowed to create LoadBalancer Services can therefore
+/// join an existing shared address by reusing its key; use separate pools
+/// (`address-pool`) to keep tenants apart.
 pub const ANNOTATION_SHARED: [&str; 3] = [
     "lb.rustkube.io/allow-shared-ip",
     "metallb.io/allow-shared-ip",
