@@ -94,12 +94,10 @@ fn target(manager: &str) -> Target<'_> {
     }
 }
 
-/// `ConfigMap` JSON; `uid` is empty for the not-yet-created object.
-fn object(uid: &str, data: &Data, with_type: bool) -> Value {
+/// `ConfigMap` JSON (also the apply configuration, with an empty `uid`).
+fn object(uid: &str, data: &Data) -> Value {
     let mut s = String::from("{");
-    if with_type {
-        s.push_str(r#""apiVersion":"v1","kind":"ConfigMap","#);
-    }
+    s.push_str(r#""apiVersion":"v1","kind":"ConfigMap","#);
     s.push_str(r#""metadata":{"name":"cm","namespace":"ns""#);
     if !uid.is_empty() {
         s.push_str(r#","uid":""#);
@@ -292,7 +290,7 @@ fn run(steps: &[Step]) -> Result<(), TestCaseError> {
                     &target(manager),
                     &live,
                     &managed,
-                    &object("", config, true),
+                    &object("", config),
                     *force,
                 );
                 match (model.apply(manager, config, *force), got) {
@@ -305,7 +303,7 @@ fn run(steps: &[Step]) -> Result<(), TestCaseError> {
                                 i
                             );
                         }
-                        live = object("uid-1", &data_of(&out.object), false);
+                        live = object("uid-1", &data_of(&out.object));
                         managed = out.managed_fields;
                     }
                     (Expect::Conflict(want), Err(err)) => {
@@ -332,7 +330,7 @@ fn run(steps: &[Step]) -> Result<(), TestCaseError> {
             }
             Step::Update { manager, data } => {
                 model.update(manager, data);
-                let new = object("uid-1", data, false);
+                let new = object("uid-1", data);
                 let input = UpdateInput {
                     live: &live,
                     live_managed: &managed,
@@ -424,16 +422,16 @@ fn reapply_is_a_noop() {
                                 &target(manager),
                                 &live,
                                 &managed,
-                                &object("", config, true),
+                                &object("", config),
                                 *force,
                             ) {
-                                live = object("uid-1", &data_of(&out.object), false);
+                                live = object("uid-1", &data_of(&out.object));
                                 managed = out.managed_fields;
                                 exists = true;
                             }
                         }
                         Step::Update { manager, data } => {
-                            let new = object("uid-1", data, false);
+                            let new = object("uid-1", data);
                             let input = UpdateInput {
                                 live: &live,
                                 live_managed: &managed,
@@ -453,7 +451,7 @@ fn reapply_is_a_noop() {
                     &target(manager),
                     &live,
                     &managed,
-                    &object("", &config, true),
+                    &object("", &config),
                     false,
                 )
                 .map_err(|e| {
