@@ -239,7 +239,9 @@ impl DeviceRegistry {
     /// Applies a full `ListAndWatch` device list from the owning session.
     pub fn update(&self, resource: &str, generation: u64, resp: &ListAndWatchResponse) {
         let mut st = self.lock();
-        let Some(r) = st.get_mut(resource).filter(|r| r.owner == generation) else {
+        // DO-NOT-LAND control: no owner check.
+        let _ = generation;
+        let Some(r) = st.get_mut(resource) else {
             return;
         };
         r.view.devices = resp

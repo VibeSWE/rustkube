@@ -366,17 +366,7 @@ async fn session(shared: Arc<Shared>, req: RegisterRequest, generation: u64) {
                     return; // replaced (or removed): the new owner reports.
                 }
             }
-            _ = stop.changed() => return,
-            _ = probe.tick() => {
-                let ok = Box::pin(channel.unary::<Empty, DevicePluginOptions>(
-                    GET_DEVICE_PLUGIN_OPTIONS,
-                    &Empty {},
-                    shared.cfg.call_timeout,
-                ))
-                .await
-                .is_ok();
-                shared.registry.set_responsive(&resource, generation, ok);
-            }
+            // DO-NOT-LAND control: no stop branch, no liveness probe.
         }
     };
     shared.registry.disconnect(&resource, generation, error);
