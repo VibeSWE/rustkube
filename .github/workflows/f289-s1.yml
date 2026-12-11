@@ -1,0 +1,54 @@
+# F-289 r6 slice 1 alone (on F-303 9452b198) (branch-only, never lands): fmt, ci-fast, clippy -D (rt + dependents), nextest rt, MSRV.
+name: F-289 slice 1
+
+on:
+  push:
+    branches: ["t3/f289-gha-verify-s1*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  S1: 01099f2ec451b7bc5625efba327c2004f2336c7b
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$S1" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: rustup default 1.100.1
+      - if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet --no-deps --all-targets -- -D warnings
+      - if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rustkube-rt -p rustkube-kubelet-rt --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"; grep -hE '^\s+FAIL \[' gate.txt | sort -u || true; grep -h Summary gate.txt; test "$rc" -eq 0
+      - if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rustkube-rt -p rustkube-kubelet-rt --all-targets
