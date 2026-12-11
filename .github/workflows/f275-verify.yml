@@ -25,7 +25,7 @@ env:
 
 jobs:
   verify:
-    name: verify f275 @ 43d659c2
+    name: verify f275 @ e4b47e87
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     steps:
@@ -35,7 +35,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: 43d659c205adb7a68e86a0ba4d26530d68f15945
+          ref: e4b47e872218bf722639a4fe73f5c54f7d13feb6
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -47,7 +47,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
         run: |
-          test "$(git rev-parse HEAD)" = 43d659c205adb7a68e86a0ba4d26530d68f15945
+          test "$(git rev-parse HEAD)" = e4b47e872218bf722639a4fe73f5c54f7d13feb6
           ./scripts/verify-crate.sh rustkube-server-single 2>&1 | tee verify.log
           grep -E '^\s+PASS \[.*forward_accept::tests::f275_commented_catch_all_drop_is_unconditional$' verify.log
       - name: Root netns test (F-270 + F-273 at the F-275 parser)
