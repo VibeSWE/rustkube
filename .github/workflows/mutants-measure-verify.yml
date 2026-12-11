@@ -1,0 +1,108 @@
+# NEVER LANDS. W6 mutation-testing measurement: one job per candidate crate, a uniform
+# round-robin sample of its mutants (shard 0/K), time-boxed, results as artifacts.
+name: mutants-measure-verify
+
+on:
+  push:
+    branches: ["t3/mutants-measure-verify*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CM_VERSION: "27.1.0"
+  CM_SHA256: "dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e"
+  BOX_MIN: "75"
+
+jobs:
+  measure:
+    name: mutants ${{ matrix.crate }} (1/${{ matrix.k }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include:
+          # security first, then durability, API semantics, scheduling/network
+          - { crate: rk-authz-eval, k: 1 }
+          - { crate: rk-authz, k: 1 }
+          - { crate: rk-wal, k: 4 }
+          - { crate: rk-store-api, k: 1 }
+          - { crate: rk-netpol, k: 1 }
+          - { crate: rk-netpol-nft, k: 1 }
+          - { crate: rk-admission, k: 12 }
+          - { crate: rk-authn, k: 14 }
+          - { crate: rk-crypto-kms, k: 6 }
+          - { crate: rk-raft-store, k: 18 }
+          - { crate: rk-raft-store-snapshot, k: 4 }
+          - { crate: rk-mvcc-cacher, k: 4 }
+          - { crate: rk-ssa, k: 9 }
+          - { crate: rk-wire, k: 12 }
+          - { crate: rk-schema, k: 6 }
+          - { crate: rk-crd, k: 3 }
+          - { crate: rk-cel, k: 26 }
+          - { crate: rk-api-meta, k: 20 }
+          - { crate: rk-api-core, k: 9 }
+          - { crate: rk-scheduler-core, k: 10 }
+          - { crate: rk-proxy-model, k: 1 }
+          - { crate: rk-dns-wire, k: 8 }
+          - { crate: rk-apf, k: 6 }
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /; nproc; free -g
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-mutants (sha256-pinned release binary)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o cm.tgz "https://github.com/sourcefrog/cargo-mutants/releases/download/v${CM_VERSION}/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${CM_SHA256}  cm.tgz" | sha256sum -c -
+          tar -xzf cm.tgz -C "$HOME/.cargo/bin" cargo-mutants && rm cm.tgz
+          cargo mutants --version
+      - name: Pre-warm the test build
+        env: { CRATE: "${{ matrix.crate }}" }
+        run: |
+          set -euo pipefail
+          t0=$(date +%s)
+          cargo test -p "$CRATE" --tests --no-run
+          echo "prewarm_s=$(( $(date +%s) - t0 ))" | tee -a meta.env
+      - name: Mutants (sampled, time-boxed)
+        env: { CRATE: "${{ matrix.crate }}", K: "${{ matrix.k }}" }
+        run: |
+          set -uo pipefail
+          generated=$(cargo mutants --list -p "$CRATE" | wc -l)
+          echo "generated=$generated" | tee -a meta.env
+          t0=$(date +%s)
+          timeout -s INT -k 120 "${BOX_MIN}m" cargo mutants -p "$CRATE" --shard "0/$K" --sharding round-robin \
+            --shuffle -j 2 --copy-target=true --output out 2>&1 | tail -n 400
+          rc=${PIPESTATUS[0]}
+          echo "rc=$rc wall_s=$(( $(date +%s) - t0 ))" | tee -a meta.env
+          exit 0
+      - name: Summary
+        if: always()
+        env: { CRATE: "${{ matrix.crate }}", K: "${{ matrix.k }}" }
+        run: |
+          set -uo pipefail
+          d=out/mutants.out
+          n() { [ -f "$d/$1" ] && wc -l < "$d/$1" || echo 0; }
+          . ./meta.env 2>/dev/null || true
+          sampled=$(( (${generated:-0} + K - 1) / K ))
+          jq -n --arg crate "$CRATE" --argjson k "$K" --argjson generated "${generated:-0}" --argjson sampled "$sampled" \
+            --argjson caught "$(n caught.txt)" --argjson missed "$(n missed.txt)" --argjson timeout "$(n timeout.txt)" \
+            --argjson unviable "$(n unviable.txt)" --argjson wall_s "${wall_s:-0}" --argjson prewarm_s "${prewarm_s:-0}" --argjson rc "${rc:-99}" \
+            '{crate:$crate,k:$k,generated:$generated,sampled:$sampled,caught:$caught,missed:$missed,timeout:$timeout,unviable:$unviable,
+              tested:($caught+$missed+$timeout+$unviable),wall_s:$wall_s,prewarm_s:$prewarm_s,rc:$rc}' | tee summary.json
+          { echo "### $CRATE"; echo '```'; cat summary.json; echo '--- missed'; head -n 60 "$d/missed.txt" 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p art && cp summary.json art/ && cp -r "$d" art/ 2>/dev/null || true
+          rm -rf art/mutants.out/log art/mutants.out/diff 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mutants-${{ matrix.crate }}
+          path: art/
+          retention-days: 30
