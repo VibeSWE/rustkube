@@ -52,8 +52,8 @@ use serde_json::Value;
 pub use client::{
     CallError, ClientIdentity, Endpoint, MAX_RESPONSE_BYTES, WebhookClient, check_destination,
 };
-pub use dispatch::scope_audit_annotations;
 pub(crate) use dispatch::{collect_warnings, push_audit_annotations, push_warnings};
+pub use dispatch::{scope_audit_annotations, scope_request_warnings};
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;

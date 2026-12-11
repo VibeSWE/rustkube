@@ -105,6 +105,20 @@ pub(crate) async fn collect_warnings<F: core::future::Future>(fut: F) -> (F::Out
         .await
 }
 
+/// Runs one whole HTTP request, authentication included, with a warning
+/// sink; returns its output and the warnings recorded OUTSIDE the
+/// dispatch-time sink of [`collect_warnings`] (which nests inside and keeps
+/// its own). Upstream records the auto-generated legacy ServiceAccount token
+/// warning during authentication (v1.37.3 `pkg/serviceaccount/legacy.go:165`
+/// `warning.AddWarning`) into a recorder installed OUTSIDE authentication
+/// (`staging/src/k8s.io/apiserver/pkg/server/config.go:1082`
+/// `WithWarningRecorder` wraps `WithAuthentication` at `:1075`), so it
+/// reaches the response even before any dispatch sink exists (F-231); the
+/// serving loop appends these as `Warning: 299` headers.
+pub async fn scope_request_warnings<F: core::future::Future>(fut: F) -> (F::Output, Vec<String>) {
+    collect_warnings(fut).await
+}
+
 /// Adds `w` to the request's warning sink (identical warnings are
 /// recorded once, like upstream's per-request warning recorder; a request
 /// without a sink drops them).
