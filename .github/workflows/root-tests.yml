@@ -103,8 +103,7 @@ jobs:
             select: --test e2e
             lister: ""
             nsprivate: "1"
-            # host /dev volume shadowed by the runtime's /dev tmpfs
-            quarantine: privileged_host_dev_volume=F-298
+            quarantine: ""
             floor: 25
           - leg: rustkube-kubelet-rt
             pkg: rustkube-kubelet-rt
