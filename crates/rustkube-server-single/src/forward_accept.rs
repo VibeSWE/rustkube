@@ -1199,6 +1199,26 @@ mod tests {
             removal_cmds(&top, true).first().map(Vec::as_slice),
             Some(&want.map(str::to_owned)[..])
         );
+        // `iptables -S` (xtables_save_string) escapes `"`, `'` and `\`.
+        let escaped = parse_forward(&format!(
+            "-A FORWARD -m comment --comment \"it\\'s \\\\ \\\"x\\\"\" -j {CHILD_CHAIN}\n"
+        ));
+        assert_eq!(
+            escaped.child_jumps.first().map(|j| j.spec.clone()),
+            Some(
+                [
+                    "FORWARD",
+                    "-m",
+                    "comment",
+                    "--comment",
+                    "it's \\ \"x\"",
+                    "-j",
+                    CHILD_CHAIN
+                ]
+                .map(str::to_owned)
+                .to_vec()
+            )
+        );
     }
 
     /// F-283 (rc11 Astra RC11-02): pod-range accepts below the first
@@ -1721,7 +1741,8 @@ mod tests {
             "-m",
             "comment",
             "--comment",
-            "rustkube \"managed\" jump",
+            // `iptables -S` escapes `"`, `'` and `\` in it.
+            "rustkube \"managed\" it's a \\ jump",
             "-j",
             CHILD_CHAIN,
         ]);
