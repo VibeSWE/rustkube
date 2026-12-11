@@ -298,8 +298,13 @@ async fn mounts_sub_path_read_only_and_missing_sources() {
     ];
     let created = h.create_pod(&p);
     let uid = created.metadata.uid.clone();
+    // Upstream `VolumeToMount.GenerateError` text, which node e2e
+    // pod_conditions waits for ("MountVolume.SetUp failed for volume").
     wait_until("FailedMount", Duration::from_secs(10), || {
-        h.has_event("FailedMount", "late-config")
+        h.has_event(
+            "FailedMount",
+            "MountVolume.SetUp failed for volume \"config\" : ConfigMap \"late-config\" not found",
+        )
     })
     .await;
     let pending = h.pod("web").expect("pod");
@@ -2055,7 +2060,7 @@ async fn image_volume_pull_failures_report_and_recover() {
             .is_some_and(|p| waiting_reason(&p, "app").as_deref() == Some("ErrImageNeverPull"))
     })
     .await;
-    assert!(h.has_event("FailedMount", "volume \"volume\": ErrImageNeverPull"));
+    assert!(h.has_event("FailedMount", "for volume \"volume\" : ErrImageNeverPull"));
     assert!(!h.images.pulls().iter().any(|i| i == ABSENT));
 
     wait_until("flaky running", Duration::from_secs(120), || {
@@ -2086,7 +2091,7 @@ async fn image_volume_pull_failures_report_and_recover() {
         "a container not mounting the volume never reports its pull"
     );
     assert_eq!(h.images.pulls().iter().filter(|i| *i == FLAKY).count(), 3);
-    assert!(h.has_event("FailedMount", "volume \"volume\": ErrImagePull"));
+    assert!(h.has_event("FailedMount", "for volume \"volume\" : ErrImagePull"));
     assert!(h.has_event("Failed", &format!("Failed to pull image \"{FLAKY}\"")));
 
     let mut c = container("app");
