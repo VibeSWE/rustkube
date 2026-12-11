@@ -66,7 +66,18 @@ pub const RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 /// the jump do not move it.
 #[must_use]
 pub fn is_filter_target(target: &str) -> bool {
-    target != "ACCEPT" && target != CHILD_CHAIN
+    // DO NOT LAND (F-273 control): F-270's prefix-only guard match.
+    [
+        "DOCKER-USER",
+        "DOCKER-ISOLATION",
+        "DOCKER-FORWARD",
+        "ufw-",
+        "ufw6-",
+        "FORWARD_",
+        "f2b-",
+    ]
+    .iter()
+    .any(|p| target.starts_with(p))
 }
 
 /// What `iptables -S FORWARD` says about the pod ranges.
