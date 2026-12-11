@@ -2152,6 +2152,8 @@ dependencies = [
  "rk-authn",
  "rk-client-api",
  "rk-cni",
+ "rk-csi-node",
+ "rk-device-plugin",
  "rk-event-record",
  "rk-informer",
  "rk-mount",

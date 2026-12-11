@@ -1,0 +1,614 @@
+//! Device-plugin device manager (upstream `pkg/kubelet/cm/devicemanager`,
+//! F-300): admission-time allocation of plugin-served extended resources,
+//! the `device_manager_state` checkpoint, and the per-container run options
+//! (device nodes, bind mounts, environment) handed to the runtime.
+//!
+//! * **Admission** ([`DeviceManager::allocate_pod`]): per container (init
+//!   containers first), the devices of a non-restartable init container are
+//!   reused by later containers; the rest come from the resource's healthy,
+//!   unallocated devices — the plugin's `GetPreferredAllocation` first when
+//!   it advertises one — then `Allocate`. Any failure rejects the pod as
+//!   upstream does: `UnexpectedAdmissionError`, "Allocate failed due to …,
+//!   which is unexpected". A pod with `hostUsers: false` that requests a
+//!   device resource is refused (device nodes are not mapped into user
+//!   namespaces yet).
+//! * **Durability**: the pod's new allocations are checkpointed
+//!   ([`CheckpointDir::store_synced`]: `<name>.tmp` → `fsync` → `rename` →
+//!   directory `fsync`) **before** admission returns, so before any of its
+//!   containers is created. A failed write rolls the allocation back and the
+//!   admission is retried. Container (re)creation — a restart, a kubelet
+//!   restart, or a runtime that lost a created container's device fds —
+//!   rebuilds the run options from the checkpointed `ContainerAllocateResponse`
+//!   and never calls `Allocate` again.
+//! * **Fail closed**: a `device_manager_state` that is corrupt or of an
+//!   unknown version leaves every allocation unknown. Until each pod admitted
+//!   before the restart is gone (any of them may hold devices), no new device
+//!   pod is admitted, and a container of such a pod that needs devices fails
+//!   to start. Nothing is ever allocated twice.
+//!
+//! Checkpoint format (`v1`, FNV-1a trailer from [`CheckpointDir`]): one
+//! `A\t<uid>\t<container>\t<resource>\t<ids>\t<response>` line per
+//! allocation, every field lower-case hex (ids: comma-separated hex ids;
+//! response: the protobuf `ContainerAllocateResponse`). Rollback: a kubelet
+//! without a device manager ignores the file; it has no device support.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use rk_api_core::core_v1 as v1;
+use rk_csi_node::proto::Message as _;
+use rk_device_plugin::api::{
+    ContainerAllocateResponse, ContainerPreferredAllocationRequest, is_extended_resource_name,
+};
+
+use crate::checkpoint::CheckpointDir;
+use crate::error::{ErrorKind, Result, err};
+use crate::status::is_sidecar;
+
+/// Checkpoint file name.
+pub const CHECKPOINT_FILE: &str = "device_manager_state";
+/// Upstream admission reason for every device allocation failure.
+pub const REASON_UNEXPECTED_ADMISSION: &str = "UnexpectedAdmissionError";
+/// Deadline of each plugin call (upstream
+/// `KubeletPreStartContainerRPCTimeoutInSecs`; upstream leaves `Allocate`
+/// unbounded, a hung plugin would block admission forever).
+pub const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A boxed plugin call.
+pub type DeviceCall<'a, T> =
+    Pin<Box<dyn Future<Output = std::result::Result<T, String>> + Send + 'a>>;
+
+/// A plugin-served resource as the device manager sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PluginResource {
+    /// Healthy device ids, in id order.
+    pub healthy: Vec<String>,
+    /// The plugin is connected and answers (new allocations allowed).
+    pub usable: bool,
+    /// `GetPreferredAllocation` is served.
+    pub preferred_allocation: bool,
+    /// `PreStartContainer` must precede every container start.
+    pub pre_start_required: bool,
+}
+
+/// The device-plugin registry and its calls (implemented over
+/// [`rk_device_plugin::DevicePluginManager`]; faked in tests).
+pub trait DevicePlugins: Send + Sync + 'static {
+    /// Resource `name`, while a plugin serves it (or within its grace).
+    fn resource(&self, name: &str) -> Option<PluginResource>;
+    /// `GetPreferredAllocation` for one container.
+    fn preferred<'a>(
+        &'a self,
+        resource: &'a str,
+        req: ContainerPreferredAllocationRequest,
+    ) -> DeviceCall<'a, Vec<String>>;
+    /// `Allocate` for one container.
+    fn allocate<'a>(
+        &'a self,
+        resource: &'a str,
+        ids: Vec<String>,
+    ) -> DeviceCall<'a, ContainerAllocateResponse>;
+    /// `PreStartContainer`.
+    fn pre_start<'a>(&'a self, resource: &'a str, ids: Vec<String>) -> DeviceCall<'a, ()>;
+}
+
+#[cold]
+#[inline(never)]
+fn unregistered(resource: &str) -> String {
+    format!("cannot allocate unregistered device {resource}")
+}
+
+/// Failure of [`DeviceManager::allocate_pod`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DeviceAdmitError {
+    /// Permanent rejection: `(reason, message)`.
+    Rejected(String, String),
+    /// The checkpoint write failed; nothing was recorded, retry admission.
+    Persist(String),
+}
+
+#[cold]
+#[inline(never)]
+fn reject(why: impl core::fmt::Display) -> DeviceAdmitError {
+    DeviceAdmitError::Rejected(
+        REASON_UNEXPECTED_ADMISSION.to_owned(),
+        format!("Allocate failed due to {why}, which is unexpected"),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    ids: Vec<String>,
+    resp: Vec<u8>,
+}
+
+/// container → resource → allocation.
+type PodDevices = BTreeMap<String, BTreeMap<String, Entry>>;
+
+#[derive(Debug, Default)]
+struct State {
+    pods: BTreeMap<String, PodDevices>,
+    /// Terminated pods: their devices no longer count as in use.
+    inactive: BTreeSet<String>,
+    /// `Some` while the checkpoint was unreadable: the pods admitted before
+    /// the restart that may still hold devices.
+    suspects: Option<BTreeSet<String>>,
+}
+
+impl State {
+    fn in_use(&self, resource: &str) -> BTreeSet<String> {
+        self.pods
+            .iter()
+            .filter(|(uid, _)| !self.inactive.contains(*uid))
+            .flat_map(|(_, cs)| cs.values())
+            .filter_map(|rs| rs.get(resource))
+            .flat_map(|e| e.ids.iter().cloned())
+            .collect()
+    }
+
+    fn knows(&self, resource: &str) -> bool {
+        self.pods
+            .values()
+            .flat_map(BTreeMap::values)
+            .any(|rs| rs.contains_key(resource))
+    }
+
+    fn forget_suspect(&mut self, uid: &str) -> bool {
+        let Some(s) = &mut self.suspects else {
+            return false;
+        };
+        s.remove(uid);
+        if s.is_empty() {
+            self.suspects = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// One container's device requests (upstream reads `limits`, which API
+/// validation requires and equals `requests` for extended resources).
+struct Wanted<'a> {
+    name: &'a str,
+    reusable_init: bool,
+    resources: Vec<(String, usize)>,
+}
+
+/// Device-plugin device manager.
+pub struct DeviceManager {
+    plugins: Arc<dyn DevicePlugins>,
+    store: Arc<CheckpointDir>,
+    state: Mutex<State>,
+    /// Serialises admissions (upstream `ManagerImpl.mutex` around `Allocate`).
+    admit: tokio::sync::Mutex<()>,
+    load_error: Option<String>,
+}
+
+impl DeviceManager {
+    /// Loads `device_manager_state`. When it is unreadable, `restored` (the
+    /// pods admitted before the restart) become the suspects that keep
+    /// device admission closed ([`Self::load_error`] says why).
+    pub fn new(
+        plugins: Arc<dyn DevicePlugins>,
+        store: Arc<CheckpointDir>,
+        restored: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let loaded = store
+            .load(CHECKPOINT_FILE)
+            .and_then(|raw| raw.map_or_else(|| Ok(BTreeMap::new()), |b| decode(&b)));
+        let mut st = State::default();
+        let load_error = match loaded {
+            Ok(pods) => {
+                st.pods = pods;
+                None
+            }
+            Err(e) => {
+                let s: BTreeSet<String> = restored.into_iter().collect();
+                st.suspects = (!s.is_empty()).then_some(s);
+                Some(e.to_string())
+            }
+        };
+        Self {
+            plugins,
+            store,
+            state: Mutex::new(st),
+            admit: tokio::sync::Mutex::new(()),
+            load_error,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Why the checkpoint could not be loaded (report it once).
+    #[must_use]
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    /// Device admission is closed by an unreadable checkpoint.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.lock().suspects.is_some()
+    }
+
+    /// Devices of `resource` held by active pods (S4: node allocatable).
+    #[must_use]
+    pub fn in_use(&self, resource: &str) -> usize {
+        self.lock().in_use(resource).len()
+    }
+
+    fn is_device_resource(&self, st: &State, name: &str) -> bool {
+        is_extended_resource_name(name) && (self.plugins.resource(name).is_some() || st.knows(name))
+    }
+
+    fn wanted<'p>(&self, st: &State, pod: &'p v1::Pod) -> Vec<Wanted<'p>> {
+        let init = pod.spec.init_containers.iter().map(|c| (c, !is_sidecar(c)));
+        let main = pod.spec.containers.iter().flatten().map(|c| (c, false));
+        init.chain(main)
+            .map(|(c, reusable_init)| Wanted {
+                name: &c.name,
+                reusable_init,
+                resources: c
+                    .resources
+                    .limits
+                    .iter()
+                    .flatten()
+                    .filter(|(name, _)| self.is_device_resource(st, name))
+                    .filter_map(|(name, q)| Some((name.clone(), devices_in(q)?)))
+                    .filter(|(_, n)| *n > 0)
+                    .collect(),
+            })
+            .filter(|w| !w.resources.is_empty())
+            .collect()
+    }
+
+    /// Upstream `Allocate` admit handler for `pod` (already fit-checked).
+    ///
+    /// # Errors
+    /// [`DeviceAdmitError::Rejected`] when the pod's devices cannot be
+    /// allocated; [`DeviceAdmitError::Persist`] when the checkpoint write
+    /// failed (nothing recorded).
+    pub async fn allocate_pod(&self, pod: &v1::Pod) -> std::result::Result<(), DeviceAdmitError> {
+        let uid = pod.metadata.uid.as_str();
+        let _serial = self.admit.lock().await;
+        let wanted = {
+            let mut st = self.lock();
+            if !requests_extended(pod) {
+                self.reopen_if(st.forget_suspect(uid), &mut st);
+            }
+            self.wanted(&st, pod)
+        };
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        if pod.spec.host_users == Some(false) {
+            let names: BTreeSet<&str> = wanted
+                .iter()
+                .flat_map(|w| w.resources.iter().map(|(r, _)| r.as_str()))
+                .collect();
+            return Err(reject(format_args!(
+                "device plugin resources ({}) are not supported in a pod with hostUsers: false",
+                names.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        if let Some(s) = &self.lock().suspects {
+            if s.contains(uid) {
+                return Ok(());
+            }
+            return Err(reject(format_args!(
+                "device allocations are unknown ({CHECKPOINT_FILE} was unreadable): new device \
+                 pods are refused until the {} pods admitted before the restart are gone",
+                s.len()
+            )));
+        }
+        let fresh = self.allocate_containers(uid, &wanted).await?;
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let mut st = self.lock();
+        let before = st.pods.get(uid).cloned();
+        let pod_devs = st.pods.entry(uid.to_owned()).or_default();
+        for (c, r, e) in fresh {
+            pod_devs.entry(c).or_default().insert(r, e);
+        }
+        if let Err(e) = self.persist(&st) {
+            match before {
+                Some(b) => st.pods.insert(uid.to_owned(), b),
+                None => st.pods.remove(uid),
+            };
+            return Err(DeviceAdmitError::Persist(e.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn allocate_containers(
+        &self,
+        uid: &str,
+        wanted: &[Wanted<'_>],
+    ) -> std::result::Result<Vec<(String, String, Entry)>, DeviceAdmitError> {
+        let mut reuse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut fresh: Vec<(String, String, Entry)> = Vec::new();
+        for w in wanted {
+            for (res, n) in &w.resources {
+                let have = self
+                    .lock()
+                    .pods
+                    .get(uid)
+                    .and_then(|p| p.get(w.name))
+                    .and_then(|c| c.get(res))
+                    .map(|e| e.ids.clone());
+                let ids = match have {
+                    Some(ids) if ids.len() == *n => ids,
+                    Some(ids) => {
+                        return Err(reject(format_args!(
+                            "pod {uid}, container {} changed request for resource {res} from {} \
+                             to {n}",
+                            w.name,
+                            ids.len()
+                        )));
+                    }
+                    None => {
+                        let pool = reuse.get(res).cloned().unwrap_or_default();
+                        let ids = self.pick(res, *n, &pool, &fresh).await?;
+                        let resp = self
+                            .plugins
+                            .allocate(res, ids.clone())
+                            .await
+                            .map_err(reject)?;
+                        let entry = Entry {
+                            ids: ids.clone(),
+                            resp: resp.encode_to_vec(),
+                        };
+                        fresh.push((w.name.to_owned(), res.clone(), entry));
+                        ids
+                    }
+                };
+                let pool = reuse.entry(res.clone()).or_default();
+                if w.reusable_init {
+                    pool.extend(ids);
+                } else {
+                    for id in &ids {
+                        pool.remove(id);
+                    }
+                }
+            }
+        }
+        Ok(fresh)
+    }
+
+    /// Upstream `devicesToAllocate`: reusable init-container devices first,
+    /// then the plugin's preferred devices, then the rest in id order.
+    async fn pick(
+        &self,
+        res: &str,
+        n: usize,
+        reusable: &BTreeSet<String>,
+        fresh: &[(String, String, Entry)],
+    ) -> std::result::Result<Vec<String>, DeviceAdmitError> {
+        let view = self
+            .plugins
+            .resource(res)
+            .ok_or_else(|| reject(unregistered(res)))?;
+        let mut chosen: Vec<String> = reusable.iter().take(n).cloned().collect();
+        if chosen.len() == n {
+            return Ok(chosen);
+        }
+        let mut busy = self.lock().in_use(res);
+        busy.extend(
+            fresh
+                .iter()
+                .filter(|(_, r, _)| r == res)
+                .flat_map(|(_, _, e)| e.ids.iter().cloned()),
+        );
+        busy.extend(chosen.iter().cloned());
+        let available: Vec<String> = if view.usable {
+            view.healthy
+                .into_iter()
+                .filter(|id| !busy.contains(id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let missing = n - chosen.len();
+        if available.len() < missing {
+            return Err(reject(format_args!(
+                "requested number of devices unavailable for {res}. Requested: {n}, Available: {}",
+                available.len() + chosen.len()
+            )));
+        }
+        if view.preferred_allocation {
+            let req = ContainerPreferredAllocationRequest {
+                available_device_ids: chosen.iter().chain(&available).cloned().collect(),
+                must_include_device_ids: chosen.clone(),
+                allocation_size: i32::try_from(n).unwrap_or(i32::MAX),
+            };
+            let preferred = self.plugins.preferred(res, req).await.map_err(reject)?;
+            for id in preferred {
+                if chosen.len() < n && available.contains(&id) && !chosen.contains(&id) {
+                    chosen.push(id);
+                }
+            }
+        }
+        for id in available {
+            if chosen.len() == n {
+                break;
+            }
+            if !chosen.contains(&id) {
+                chosen.push(id);
+            }
+        }
+        Ok(chosen)
+    }
+
+    fn reopen_if(&self, reopened: bool, st: &mut State) {
+        if reopened {
+            st.pods.clear();
+            // Best effort: a failed write leaves the unreadable file, so a
+            // restart closes admission again (safe).
+            let _stale = self.persist(st).is_err();
+        }
+    }
+
+    fn persist(&self, st: &State) -> Result<()> {
+        self.store
+            .store_synced(CHECKPOINT_FILE, encode(&st.pods).as_bytes())
+    }
+
+    /// The pod's containers are all stopped: its devices are free for other
+    /// pods (upstream counts only active pods). Kept until [`Self::remove_pod`].
+    pub fn deactivate(&self, uid: &str) {
+        let mut st = self.lock();
+        st.inactive.insert(uid.to_owned());
+        let reopened = st.forget_suspect(uid);
+        self.reopen_if(reopened, &mut st);
+    }
+
+    /// Forgets `uid`'s allocations (pod cleaned up).
+    ///
+    /// # Errors
+    /// The checkpoint write failed; the allocation is still forgotten in
+    /// memory (a stale record only over-reserves until the next write).
+    pub fn remove_pod(&self, uid: &str) -> Result<()> {
+        self.retain_where(|u| u != uid)
+    }
+
+    /// Forgets every pod not in `known`.
+    ///
+    /// # Errors
+    /// As [`Self::remove_pod`].
+    pub fn retain(&self, known: &HashSet<String>) -> Result<()> {
+        self.retain_where(|u| known.contains(u))
+    }
+
+    fn retain_where(&self, keep: impl Fn(&str) -> bool) -> Result<()> {
+        let mut st = self.lock();
+        let before = st.pods.len();
+        st.pods.retain(|u, _| keep(u));
+        st.inactive.retain(|u| keep(u));
+        let gone: Vec<String> = st
+            .suspects
+            .iter()
+            .flatten()
+            .filter(|u| !keep(u))
+            .cloned()
+            .collect();
+        let mut reopened = false;
+        for u in &gone {
+            reopened |= st.forget_suspect(u);
+        }
+        if reopened {
+            st.pods.clear();
+        }
+        if st.pods.len() == before && !reopened {
+            return Ok(());
+        }
+        self.persist(&st)
+    }
+}
+
+fn requests_extended(pod: &v1::Pod) -> bool {
+    pod.spec
+        .init_containers
+        .iter()
+        .chain(pod.spec.containers.iter().flatten())
+        .flat_map(|c| c.resources.limits.iter().flatten())
+        .any(|(name, _)| is_extended_resource_name(name))
+}
+
+/// Device count of a quantity, rounded up like upstream `Quantity.Value()`.
+fn devices_in(q: &rk_api_meta::Quantity) -> Option<usize> {
+    let milli = q.as_milli_i64()?;
+    usize::try_from(milli.checked_add(999)? / 1000).ok()
+}
+
+fn hex(b: &[u8]) -> String {
+    use core::fmt::Write as _;
+    b.iter()
+        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
+            let _infallible = write!(s, "{x:02x}");
+            s
+        })
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|p| u8::from_str_radix(core::str::from_utf8(p).ok()?, 16).ok())
+        .collect()
+}
+
+fn unhex_str(s: &str) -> Option<String> {
+    String::from_utf8(unhex(s)?).ok()
+}
+
+fn encode(pods: &BTreeMap<String, PodDevices>) -> String {
+    let mut out = String::from("v1\n");
+    for (uid, cs) in pods {
+        for (c, rs) in cs {
+            for (r, e) in rs {
+                let ids: Vec<String> = e.ids.iter().map(|i| hex(i.as_bytes())).collect();
+                let line = format!(
+                    "A\t{}\t{}\t{}\t{}\t{}\n",
+                    hex(uid.as_bytes()),
+                    hex(c.as_bytes()),
+                    hex(r.as_bytes()),
+                    ids.join(","),
+                    hex(&e.resp)
+                );
+                out.push_str(&line);
+            }
+        }
+    }
+    out
+}
+
+fn decode(raw: &[u8]) -> Result<BTreeMap<String, PodDevices>> {
+    let bad = |why: &str| {
+        err(
+            ErrorKind::Volume,
+            format!("checkpoint {CHECKPOINT_FILE}: {why}"),
+        )
+    };
+    let text = core::str::from_utf8(raw).map_err(|_utf8| bad("not UTF-8"))?;
+    let mut lines = text.lines();
+    if lines.next() != Some("v1") {
+        return Err(bad("unknown version"));
+    }
+    let mut pods: BTreeMap<String, PodDevices> = BTreeMap::new();
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        let [tag, uid, c, r, ids, resp] = f.as_slice() else {
+            return Err(bad("malformed record"));
+        };
+        if *tag != "A" {
+            return Err(bad("unknown record"));
+        }
+        let field = |s: &str| unhex_str(s).ok_or_else(|| bad("malformed field"));
+        let ids = if ids.is_empty() {
+            Vec::new()
+        } else {
+            ids.split(',').map(field).collect::<Result<Vec<_>>>()?
+        };
+        let entry = Entry {
+            ids,
+            resp: unhex(resp).ok_or_else(|| bad("malformed response"))?,
+        };
+        pods.entry(field(uid)?)
+            .or_default()
+            .entry(field(c)?)
+            .or_default()
+            .insert(field(r)?, entry);
+    }
+    Ok(pods)
+}
+
+#[cfg(test)]
+mod tests;
