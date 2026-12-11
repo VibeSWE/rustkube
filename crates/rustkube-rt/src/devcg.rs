@@ -215,8 +215,9 @@ pub const PROG_NAME: &str = "rk_devices";
 ///
 /// # Errors
 /// Loading or attaching failed (no `CONFIG_CGROUP_BPF`, no `CAP_BPF` /
-/// `CAP_SYS_ADMIN`, a verifier rejection). The caller fails the launch: a
-/// non-privileged container never runs without its device cgroup.
+/// `CAP_SYS_ADMIN`, `bpf(2)` blocked by seccomp, a verifier rejection). The
+/// launcher then runs the container without the program, with `nodev` on every
+/// mount as the barrier (the pre-F-301 state), and logs a WARN.
 pub fn attach_default_deny(dir: &std::fs::File, extra: &[DeviceRule]) -> io::Result<()> {
     let mut rules = RUNC_DEFAULT_ALLOW.to_vec();
     rules.extend_from_slice(extra);
