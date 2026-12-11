@@ -746,8 +746,13 @@ impl Rt {
                 self.reply(i, req_id, resp, Vec::new());
             }
             Request::Capabilities => {
+                let devcg = if self.devcg == crate::devcg::AttachState::Attaches {
+                    api::CAP_DEVICE_CGROUP
+                } else {
+                    0
+                };
                 let resp = Response::Capabilities {
-                    bits: api::CAP_APPARMOR_LOCALHOST,
+                    bits: api::CAP_APPARMOR_LOCALHOST | devcg,
                 };
                 self.reply(i, req_id, resp, Vec::new());
             }

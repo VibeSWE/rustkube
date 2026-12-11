@@ -1855,6 +1855,24 @@ impl Rt {
             ));
         }
         self.check_exit(i);
+        // F-301: a non-privileged leaf either got the device program or the
+        // host refused it (the launcher's WARN names why).
+        if self.cfg.isolation == Isolation::Full
+            && !spec.privileged
+            && msg.aux & crate::cgroup::applied::LEAF != 0
+        {
+            let attached = msg.aux & crate::cgroup::applied::DEVICES != 0;
+            self.set_devcg(
+                if attached {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "not attached to container {id} (see its launcher WARN)"
+                    ))
+                },
+                "launch",
+            );
+        }
         emit!(
             "RK rt started id={id} pid={} applied={} launch_us={} early_status={early:?}",
             msg.pid,

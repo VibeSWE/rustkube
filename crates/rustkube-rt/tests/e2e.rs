@@ -827,6 +827,11 @@ fn devcg_programs(leaf: &Path) -> u32 {
 fn device_cgroup_default_deny() {
     let mut s = stack("devcg", &[]);
     let mut c = s.client();
+    // F-301 s1b: the start-up probe already says so, before any container.
+    assert!(
+        c.device_cgroup_support().unwrap(),
+        "CAP_DEVICE_CGROUP before any launch (start-up probe)"
+    );
     let pod = Stack::sandbox(&mut c, "pdevcg", "devcg-host");
     // The venue: outside any leaf, every node opens (no `nodev` on the scratch fs).
     let host = devcg_probe(None, "host");
@@ -899,6 +904,10 @@ fn device_cgroup_default_deny() {
     );
     check_plain("after-rt-respawn");
     assert_eq!(devcg_programs(&lv), 0);
+    assert!(
+        c.device_cgroup_support().unwrap(),
+        "CAP_DEVICE_CGROUP after the launches"
+    );
 
     c.stop_sandbox(&pod, 0).unwrap();
     c.remove_sandbox(&pod).unwrap();
@@ -933,6 +942,11 @@ fn device_cgroup_fallback() {
     }
     let mut s = stack("devcg-fb", &[]);
     let mut c = s.client();
+    // F-301 s1b: the start-up probe was refused too.
+    assert!(
+        !c.device_cgroup_support().unwrap(),
+        "no CAP_DEVICE_CGROUP where bpf(2) is refused"
+    );
     let root = make_rootfs(&s.dir);
     let pod = Stack::sandbox(&mut c, "pdevfb", "devfb-host");
     let script = "for d in /dev /dev/shm; do \
@@ -958,6 +972,10 @@ fn device_cgroup_fallback() {
     assert!(
         !applied.split(',').any(|b| b == "devices"),
         "no device program can be attached here: applied={applied}"
+    );
+    assert!(
+        !c.device_cgroup_support().unwrap(),
+        "still no CAP_DEVICE_CGROUP after a refused launch"
     );
     let log = std::fs::read_to_string(c.container_status(cid).unwrap().log_path).unwrap();
     let rows: Vec<&str> = log
