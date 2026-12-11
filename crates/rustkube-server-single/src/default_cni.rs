@@ -918,11 +918,14 @@ mod tests {
             (event, detail)
         };
 
-        // Earlier names the kubelet skips: hidden, unparsable, 0.x only.
-        // classify() calls each of them a pod network.
+        // Earlier names the kubelet skips: hidden, unparsable, a cniVersion
+        // libcni does not know. classify() calls each of them a pod network.
         write(".00-hidden.conflist", &v1(FLANNEL));
         write("01-broken.conflist", "{");
-        write("05-old.conflist", FLANNEL);
+        write(
+            "05-old.conflist",
+            &FLANNEL.replace("\"0.3.1\"", "\"0.5.0\""),
+        );
         write("10-flannel.conflist", &v1(FLANNEL));
         let (event, detail) = decide();
         assert_eq!(event, "existing_config", "{detail}");
@@ -981,8 +984,8 @@ mod tests {
 
     /// F-281 (F-278 follow-up): the pod network configs a selected earlier
     /// file shadows are listed as ignored, in `shadowed=`, and the hint
-    /// says they are not used and why. An unusable one (unparsable, 0.x
-    /// only, hidden) is never called shadowed.
+    /// says they are not used and why. An unusable one (unparsable, an
+    /// unknown cniVersion, hidden) is never called shadowed.
     #[test]
     fn f281_pod_network_configs_shadowed_by_the_selected_file_are_ignored() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
@@ -1005,7 +1008,10 @@ mod tests {
         write("10-flannel.conflist", &v1(FLANNEL));
         write("20-mine.conflist", &v1(FLANNEL).replace("cbr0", "mine"));
         write("30-broken.conflist", "{");
-        write("40-old.conflist", FLANNEL);
+        write(
+            "40-old.conflist",
+            &FLANNEL.replace("\"0.3.1\"", "\"0.5.0\""),
+        );
         write(".50-hidden.conflist", &v1(FLANNEL));
 
         let (event, detail) = decide();
