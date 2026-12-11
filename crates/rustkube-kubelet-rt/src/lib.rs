@@ -81,8 +81,8 @@ use std::time::{Duration, Instant};
 
 use rk_kubelet::runtime::{
     AppArmorConfinement, ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState,
-    DEFAULT_RUN_DIR, ExecResult, LeakedRootfsInventory, LocalhostAppArmorSupport, Mount,
-    PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent, RuntimeEventKind, SandboxConfig,
+    DEFAULT_RUN_DIR, DeviceMapping, ExecResult, LeakedRootfsInventory, LocalhostAppArmorSupport,
+    Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent, RuntimeEventKind, SandboxConfig,
     SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
@@ -784,6 +784,9 @@ struct Inner {
     /// F-303: the DEFINITIVE `Localhost` `AppArmor` answer of the rt with
     /// this `(pid, generation)` (an undecided probe is never cached).
     apparmor_support: Mutex<Option<((i32, u32), bool)>>,
+    /// F-300: the DEFINITIVE device-mapping answer of the rt with this
+    /// `(pid, generation)` (an undecided probe is never cached).
+    device_support: Mutex<Option<((i32, u32), bool)>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1668,6 +1671,79 @@ fn legacy_staging_pass(
     }
 }
 
+/// F-300: the rt device mappings of `cfg.devices`, in order, each with no
+/// node named: rt resolves the kind and numbers from the `O_PATH` fd of its
+/// `host_path` ([`open_device_nodes`]), passed after the mount source fds.
+/// At most [`rustkube_rt::api::MAX_DEVICES`], each with a non-empty `rwm`
+/// subset (rt checks the paths and duplicates again).
+///
+/// # Errors
+/// [`ErrorKind::Invalid`] for too many devices, a relative container path or
+/// bad permissions.
+pub fn device_specs(cfg: &ContainerConfig) -> Result<Vec<rustkube_rt::api::DeviceSpec>> {
+    if cfg.devices.len() > rustkube_rt::api::MAX_DEVICES {
+        return Err(err(
+            ErrorKind::Invalid,
+            "devices",
+            &format!(
+                "{} device nodes, at most {}",
+                cfg.devices.len(),
+                rustkube_rt::api::MAX_DEVICES
+            ),
+        ));
+    }
+    cfg.devices
+        .iter()
+        .map(|d| {
+            let access = rustkube_rt::api::device_access_of(&d.permissions).ok_or_else(|| {
+                err(
+                    ErrorKind::Invalid,
+                    "devices",
+                    &format!("{}: permissions {:?}", d.container_path, d.permissions),
+                )
+            })?;
+            if !d.container_path.starts_with('/') {
+                return Err(err(
+                    ErrorKind::Invalid,
+                    "devices",
+                    &format!("container path {:?} is not absolute", d.container_path),
+                ));
+            }
+            Ok(rustkube_rt::api::DeviceSpec {
+                container_path: d.container_path.clone(),
+                access,
+                ..rustkube_rt::api::DeviceSpec::default()
+            })
+        })
+        .collect()
+}
+
+/// F-300: an `O_PATH` fd of each device's `host_path`, opened at create and
+/// passed at once (nothing holds them afterwards; rt keeps its own until
+/// start). rt refuses a fd that is not a device node.
+///
+/// # Errors
+/// [`ErrorKind::Runtime`] when a node cannot be opened.
+fn open_device_nodes(devices: &[DeviceMapping]) -> Result<Vec<OwnedFd>> {
+    devices
+        .iter()
+        .map(|d| {
+            rustix::fs::open(
+                d.host_path.as_str(),
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| {
+                err(
+                    ErrorKind::Runtime,
+                    "open device node",
+                    &format!("{}: {e}", d.host_path),
+                )
+            })
+        })
+        .collect()
+}
+
 /// Maps a kubelet container request onto the Phase-1 `ContainerSpec`
 /// (`rootfs` is filled in once the overlay is mounted).
 ///
@@ -1755,9 +1831,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         privileged: s.privileged,
         unmasked_proc_mount: s.unmasked_proc_mount,
         apparmor_profile,
-        // F-300: device-plugin devices travel as passed fds; the adapter
-        // fills these only once rt reports device-mapping support.
-        devices: Vec::new(),
+        devices: device_specs(cfg)?,
     })
 }
 
@@ -1969,6 +2043,24 @@ impl Inner {
             }
             Err(e) => unknown("capability probe", &e),
         }
+    }
+
+    /// F-300: whether the connected rt creates device-plugin devices
+    /// ([`rustkube_rt::api::CAP_DEVICE_MAPPINGS`]), cached per rt identity
+    /// once definitive; `None` while undecided (connect, version or probe
+    /// failed, rt restarting).
+    fn device_mappings_support(&self) -> Option<bool> {
+        let mut c = connect(&self.cfg.socket).ok()?;
+        let v = c.version().ok()?;
+        let rt = (v.pid, v.generation);
+        if let Some((known, creates)) = *lock(&self.device_support) {
+            if known == rt {
+                return Some(creates);
+            }
+        }
+        let creates = c.device_mappings_support().ok()?;
+        *lock(&self.device_support) = Some((rt, creates));
+        Some(creates)
     }
 
     /// F-303: the `AppArmor` label of running container `id`'s init process,
@@ -2909,6 +3001,7 @@ impl Inner {
         &self,
         mut spec: ContainerSpec,
         mounts: &[Mount],
+        devices: &[DeviceMapping],
         layers: &[PathBuf],
     ) -> Result<()> {
         let Some(id) = spec.id else {
@@ -2937,12 +3030,19 @@ impl Inner {
             }
         }
         spec.mounts = mount_specs;
+        // F-300: one node fd per device, after the mount source fds.
+        let device_fds = open_device_nodes(devices)?;
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
-        let borrowed: Vec<BorrowedFd<'_>> = mount_fds.iter().map(AsFd::as_fd).collect();
+        let borrowed: Vec<BorrowedFd<'_>> = mount_fds
+            .iter()
+            .chain(&device_fds)
+            .map(AsFd::as_fd)
+            .collect();
         let r = self.call(REQUEST_TIMEOUT, |c| {
             c.create_container_with_fds(spec, &borrowed)
         });
         drop(mount_fds);
+        drop(device_fds);
         match tolerate(r, io::ErrorKind::AlreadyExists) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -3403,6 +3503,7 @@ impl RtPodRuntime {
                 resource_update: AtomicBool::new(initial),
                 capabilities_probed: AtomicBool::new(initial),
                 apparmor_support: Mutex::new(None),
+                device_support: Mutex::new(None),
             }),
         }
     }
@@ -3758,7 +3859,8 @@ impl PodRuntime for RtPodRuntime {
         require_layers(&cfg.image.layers)?;
         let layers = cfg.image.layers.clone();
         let mounts = cfg.mounts.clone();
-        self.blocking(move |i| i.create_container(spec, &mounts, &layers))
+        let devices = cfg.devices.clone();
+        self.blocking(move |i| i.create_container(spec, &mounts, &devices, &layers))
             .await
     }
 
@@ -3818,6 +3920,13 @@ impl PodRuntime for RtPodRuntime {
 
     fn apparmor_runtime_default_is_unconfined(&self) -> bool {
         true
+    }
+
+    async fn device_mappings_support(&self) -> Option<bool> {
+        self.blocking(|i| Ok(i.device_mappings_support()))
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn localhost_apparmor_support(&self) -> LocalhostAppArmorSupport {
@@ -4248,6 +4357,80 @@ mod tests {
         let other = "0a1b2c3d-0000-4000-8000-000000000002";
         std::os::unix::fs::symlink(&pod, dir.join(format!("pod-{other}"))).expect("ln");
         assert!(pod_cgroup_usage(&root, other, &[]).is_none());
+    }
+
+    /// F-300: plugin devices become rt mappings in order, with access bits
+    /// and no node named (rt resolves it from the passed fd); too many, bad
+    /// permissions or a relative path are refused before any fd is opened.
+    #[test]
+    fn device_specs_map_plugin_devices() {
+        use rustkube_rt::api::{
+            DEVICE_ACCESS_MKNOD, DEVICE_ACCESS_READ, DEVICE_ACCESS_WRITE, DeviceKind, MAX_DEVICES,
+        };
+        let dev = |c: &str, p: &str| DeviceMapping {
+            host_path: "/dev/null".to_owned(),
+            container_path: c.to_owned(),
+            permissions: p.to_owned(),
+        };
+        let mut cfg = container_cfg();
+        assert!(container_spec(&cfg).expect("spec").devices.is_empty());
+        cfg.devices = vec![dev("/dev/gpu0", "rw"), dev("/dev/gpu1", "rwm")];
+        let spec = container_spec(&cfg).expect("spec");
+        let got: Vec<_> = spec
+            .devices
+            .iter()
+            .map(|d| {
+                (
+                    d.container_path.as_str(),
+                    d.access,
+                    d.kind,
+                    d.major,
+                    d.minor,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "/dev/gpu0",
+                    DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE,
+                    DeviceKind::Unresolved,
+                    0,
+                    0
+                ),
+                (
+                    "/dev/gpu1",
+                    DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE | DEVICE_ACCESS_MKNOD,
+                    DeviceKind::Unresolved,
+                    0,
+                    0
+                ),
+            ]
+        );
+        for bad in [
+            vec![dev("/dev/gpu0", "")],
+            vec![dev("/dev/gpu0", "x")],
+            vec![dev("dev/gpu0", "rw")],
+            (0..=MAX_DEVICES)
+                .map(|i| dev(&format!("/dev/d{i}"), "r"))
+                .collect(),
+        ] {
+            cfg.devices = bad;
+            assert_eq!(
+                container_spec(&cfg).expect_err("refused").kind(),
+                ErrorKind::Invalid
+            );
+        }
+        // One fd per node, opened O_PATH at create; a missing node fails.
+        let fds = open_device_nodes(&[dev("/dev/a", "r"), dev("/dev/b", "r")]).expect("open");
+        assert_eq!(fds.len(), 2);
+        let mut missing = dev("/dev/a", "r");
+        missing.host_path = "/nonexistent/rk-device".to_owned();
+        assert_eq!(
+            open_device_nodes(&[missing]).expect_err("missing").kind(),
+            ErrorKind::Runtime
+        );
     }
 
     #[test]
