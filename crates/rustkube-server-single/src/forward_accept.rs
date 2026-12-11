@@ -250,9 +250,9 @@ pub fn parse_forward(text: &str) -> ForwardChain {
                 out.unconditional_drop = true;
                 out.first_drop_at.get_or_insert(rule);
             }
-            // F-283: only an accept packets reach counts as coverage.
+            // DO-NOT-LAND control B: every accept counts again (pre-F-283).
             ["-A", "FORWARD", dir @ ("-s" | "-d"), net, "-j", "ACCEPT"]
-                if out.first_drop_at.is_none() =>
+                if out.first_drop_at.is_none() || true =>
             {
                 if let Ok(c) = net.parse::<Ipv4Cidr>() {
                     if *dir == "-s" {
