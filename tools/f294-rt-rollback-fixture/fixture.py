@@ -48,12 +48,14 @@ candidate), which ADOPTS the running runtime N. Two matrix rows (--upgrade-from)
   skewed  (N = rc11, a runtime that cannot confine) (a) within CONVERGE s the Localhost container is
           STOPPED (no live process; never a new unconfined one) and stays stopped HOLD s, a Warning
           AppArmorNotEnforced pod Event and node condition RuntimeAppArmorUnavailable=True
-          (AdoptedRuntimeLacksAppArmor) say why, a Localhost exec is refused naming AppArmor, and an exec
+          (AdoptedRuntimeLacksAppArmor) say why, a refused replacement leaves a Warning Failed Event
+          naming the AppArmor profile (the waiting reason is only logged: CreateContainerError turns
+          into CrashLoopBackOff at the next sync), a Localhost exec is refused naming AppArmor, and an exec
           into the plain container still works;
           (b) the server is restarted with --stop-runtime-on-exit and stopped (the runtime stops), then
           started plainly: within CONVERGE s the pod is Running+ready with every process in the profile
           (enforce), a new exec runs in it, and the condition has cleared.
-          Cases (10): adopt, skew_stopped, skew_event, skew_condition, skew_exec_refused, skew_plain_exec,
+          Cases (11): adopt, skew_stopped, skew_event, skew_failed_event, skew_condition, skew_exec_refused, skew_plain_exec,
           restart_confined, restart_exec, restart_condition_cleared, plain_running.
   capable (N = rc12, a runtime that confines) the adopted container is verified and KEEPS running: the
           same pid, in the profile, restartCount unchanged for HOLD s; a new exec runs in the profile;
@@ -103,7 +105,7 @@ CASES = ("adopt", "journal_open", "node_ready", "plain_survives", "privileged", 
 FEATURES = ("privileged", "procmount", "apparmor")
 UPGRADE_CASES = {
     # N's runtime cannot confine (e.g. rc11): fail closed, then a runtime restart confines.
-    "skewed": ("adopt", "skew_stopped", "skew_event", "skew_condition", "skew_exec_refused", "skew_plain_exec",
+    "skewed": ("adopt", "skew_stopped", "skew_event", "skew_failed_event", "skew_condition", "skew_exec_refused", "skew_plain_exec",
                "restart_confined", "restart_exec", "restart_condition_cleared", "plain_running"),
     # N's runtime confines (e.g. rc12): the adopted container is verified and keeps running.
     "capable": ("adopt", "kept_running", "kept_exec", "kept_no_condition", "plain_running"),
@@ -794,12 +796,12 @@ def run_upgrade(v, pids, results):
                                           f"plain not Running+ready: {json.dumps(cs)[:300]}"])
 
 
-def pod_events(v, case):
+def pod_events(v, case, reason=EVENT_REASON):
     code, ev = v.api.req("GET", "/api/v1/namespaces/default/events")
     items = ev.get("items", []) if code == 200 and isinstance(ev, dict) else []
     return [f"{e.get('type')}/{e.get('reason')}: {str(e.get('message'))[:200]}" for e in items
             if (e.get("involvedObject") or {}).get("name") == f"f294-{case}"
-            and e.get("reason") == EVENT_REASON and e.get("type") == "Warning"]
+            and e.get("reason") == reason and e.get("type") == "Warning"]
 
 
 def upgrade_capable(v, pids, orig, results):
@@ -880,6 +882,12 @@ def upgrade_skewed(v, pids, orig, results):
     ev = pod_events(v, "apparmor")
     results["skew_event"] = (bool(ev), [f"event(s): {ev[-2:]}"] if ev else [
         f"no Warning {EVENT_REASON} Event for f294-apparmor"])
+    # A refused replacement: Warning Failed naming the profile (stable, unlike the waiting reason).
+    want = f"localhost/{PROFILE}"
+    fe = [e for e in pod_events(v, "apparmor", "Failed") if "AppArmor" in e and want in e]
+    results["skew_failed_event"] = (bool(fe), [f"event(s): {fe[-2:]}"] if fe else [
+        f"no Warning Failed Event naming AppArmor and {want} for f294-apparmor "
+        f"(Failed ones: {pod_events(v, 'apparmor', 'Failed')[-2:]})"])
     cur = flagged_conditions(v)
     ok_c = any(c.startswith(f"{COND_TYPE}/{COND_REASON}:") for c in cur or [])
     results["skew_condition"] = (ok_c, [f"condition(s) set: {cur}"] if ok_c else [
