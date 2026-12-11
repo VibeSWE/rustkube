@@ -151,10 +151,10 @@ use std::time::Duration;
 use rk_kubelet::ErrorKind;
 use rk_kubelet::router::RuntimeRouter;
 use rk_kubelet::runtime::{
-    ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult, HostPortMapping,
-    IdMapping, Mount, PodNamespaceModes, PodRuntime, PortProtocol, PrivateDir, RegistryAuth,
-    ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo, SecurityConfig, UserNamespaceMapping,
-    check_private_path, fnv1a64,
+    AppArmorProfile, ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState, ExecResult,
+    HostPortMapping, IdMapping, Mount, PodNamespaceModes, PodRuntime, PortProtocol, PrivateDir,
+    RegistryAuth, ResourceLimits, RuntimeEvent, SandboxConfig, SandboxInfo, SecurityConfig,
+    UserNamespaceMapping, check_private_path, fnv1a64,
 };
 use tokio::sync::mpsc;
 
@@ -168,7 +168,8 @@ use crate::proto::{
     LinuxContainerResources, LinuxContainerSecurityContext, LinuxPodSandboxConfig,
     LinuxSandboxSecurityContext, Mount as CriMount, MountPropagation, NamespaceMode,
     NamespaceOption, PodSandbox, PodSandboxConfig, PodSandboxFilter, PodSandboxMetadata,
-    PodSandboxState, PodSandboxStatus, PortMapping, Protocol, RuntimeConfigResponse, UserNamespace,
+    PodSandboxState, PodSandboxStatus, PortMapping, ProfileType, Protocol, RuntimeConfigResponse,
+    SecurityProfile, UserNamespace,
 };
 use crate::visibility::{MountNamespaceProbe, ProcMountNamespaceProbe, StagingVisibility};
 
@@ -524,7 +525,40 @@ pub fn security_context(s: &SecurityConfig, ns: NamespaceOption) -> LinuxContain
         no_new_privs: s.no_new_privs,
         masked_paths,
         readonly_paths,
+        apparmor_profile: cri_apparmor_deprecated(&s.apparmor_profile),
+        apparmor: cri_apparmor(&s.apparmor_profile),
     }
+}
+
+/// The deprecated CRI `apparmor_profile` string (field 9) upstream's
+/// `getAppArmorProfile` still sends for runtimes that predate field 16:
+/// without it such a runtime would apply its own default instead of the
+/// requested profile.
+#[must_use]
+pub fn cri_apparmor_deprecated(p: &AppArmorProfile) -> String {
+    match p {
+        AppArmorProfile::Unset => String::new(),
+        AppArmorProfile::Unconfined => "unconfined".to_owned(),
+        AppArmorProfile::RuntimeDefault => "runtime/default".to_owned(),
+        AppArmorProfile::Localhost(n) => format!("localhost/{n}"),
+    }
+}
+
+/// CRI `AppArmor` profile of a resolved kubelet profile (upstream
+/// `kuberuntime` `getAppArmorProfile`): unset sends none, so the runtime
+/// applies its own default, as with the upstream kubelet.
+#[must_use]
+pub fn cri_apparmor(p: &AppArmorProfile) -> Option<SecurityProfile> {
+    let (t, name) = match p {
+        AppArmorProfile::Unset => return None,
+        AppArmorProfile::Unconfined => (ProfileType::Unconfined, ""),
+        AppArmorProfile::RuntimeDefault => (ProfileType::RuntimeDefault, ""),
+        AppArmorProfile::Localhost(n) => (ProfileType::Localhost, n.as_str()),
+    };
+    Some(SecurityProfile {
+        profile_type: t as i32,
+        localhost_ref: name.to_owned(),
+    })
 }
 
 /// Namespace modes of a pod (upstream `kuberuntime` mapping).
@@ -2947,9 +2981,54 @@ mod tests {
                 unmasked_proc_mount: true,
                 ..SecurityConfig::default()
             },
-            ns,
+            ns.clone(),
         );
         assert!(unmasked.masked_paths.is_empty() && unmasked.readonly_paths.is_empty());
+        // F-286: the resolved AppArmor profile reaches the CRI field 16
+        // (unset = absent, the runtime's default, as upstream).
+        assert_eq!(unmasked.apparmor, None);
+        assert_eq!(unmasked.apparmor_profile, "");
+        for (p, deprecated) in [
+            (AppArmorProfile::Unconfined, "unconfined"),
+            (AppArmorProfile::RuntimeDefault, "runtime/default"),
+            (
+                AppArmorProfile::Localhost("deny-write".into()),
+                "localhost/deny-write",
+            ),
+        ] {
+            let sc = security_context(
+                &SecurityConfig {
+                    apparmor_profile: p,
+                    ..SecurityConfig::default()
+                },
+                ns.clone(),
+            );
+            assert_eq!(sc.apparmor_profile, deprecated);
+        }
+        for (p, want) in [
+            (AppArmorProfile::Unconfined, (ProfileType::Unconfined, "")),
+            (
+                AppArmorProfile::RuntimeDefault,
+                (ProfileType::RuntimeDefault, ""),
+            ),
+            (
+                AppArmorProfile::Localhost("deny-write".into()),
+                (ProfileType::Localhost, "deny-write"),
+            ),
+        ] {
+            let sc = security_context(
+                &SecurityConfig {
+                    apparmor_profile: p,
+                    ..SecurityConfig::default()
+                },
+                ns.clone(),
+            );
+            let got = sc.apparmor.unwrap();
+            assert_eq!(
+                (got.profile_type, got.localhost_ref.as_str()),
+                (want.0 as i32, want.1)
+            );
+        }
         assert_eq!(parse_cpu_list("0-2,5,x,7-6\n"), [0, 1, 2, 5]);
         assert!(parse_cpu_list("").is_empty());
     }

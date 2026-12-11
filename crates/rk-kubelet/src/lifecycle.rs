@@ -861,6 +861,8 @@ pub fn security_config(
         // `ConvertToRuntimeMaskedPaths`): anything but `Unmasked` is `Default`.
         unmasked_proc_mount: csc.and_then(|s| s.proc_mount.as_deref()) == Some("Unmasked"),
         seccomp_profile,
+        // Resolved from the pod by F-286 3/3.
+        apparmor_profile: crate::runtime::AppArmorProfile::Unset,
     })
 }
 
