@@ -584,6 +584,39 @@ mod tests {
         }
     }
 
+    /// The write path reserves `encoded_len_hint` once and seals plaintext in
+    /// place, so the hint must cover the whole envelope: an underestimate
+    /// would reallocate (and leave a copy of) a buffer holding plaintext.
+    #[test]
+    fn encoded_len_hint_covers_the_whole_envelope() {
+        let mut one = Annotations::new();
+        one.insert("a.example.com".into(), b"v".to_vec());
+        let long_kid = "k".repeat(MAX_KEY_ID_LEN);
+        for ann in [Annotations::new(), one] {
+            for (data_len, kid, wrapped) in [
+                (0usize, "k", &b"w"[..]),
+                (100, "key-v1", &[7u8; 60][..]),
+                (70_000, long_kid.as_str(), &[7u8; MAX_DEK_SOURCE_LEN][..]),
+            ] {
+                let mut out = Vec::new();
+                encode(
+                    &mut out,
+                    &vec![0u8; data_len],
+                    kid,
+                    wrapped,
+                    &ann,
+                    DekSourceType::HkdfSha256XNonceAesGcmSeed,
+                );
+                let hint = encoded_len_hint(data_len, kid, wrapped, &ann);
+                assert!(
+                    hint >= out.len(),
+                    "hint {hint} < {} ({data_len})",
+                    out.len()
+                );
+            }
+        }
+    }
+
     /// 253 bytes is the longest FQDN; one more is not a name.
     #[test]
     fn fqdn_length_limit_is_253_bytes() {
