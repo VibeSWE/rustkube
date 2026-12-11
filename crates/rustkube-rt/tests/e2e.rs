@@ -488,49 +488,18 @@ fn exec_relay_outside_container_cgroup() {
 /// host's) and are gone from every mount namespace once the pod is removed.
 fn privileged_host_devices() {
     let scratch = common::private_tempdir("hostdevs");
-    let img = scratch.join("loop.img");
-    let mut data = b"F298B-LOOP-MARKER".to_vec();
-    data.resize(1 << 20, 0);
-    std::fs::write(&img, &data).unwrap();
-    let out = std::process::Command::new("losetup")
-        .args(["--find", "--show"])
-        .arg(&img)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "losetup: {out:?}");
-    let loopdev = String::from_utf8(out.stdout).unwrap().trim().to_owned();
-    struct LoopDetach(String);
-    impl Drop for LoopDetach {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("losetup")
-                .args(["-d", &self.0])
-                .status();
-        }
-    }
-    let _detach = LoopDetach(loopdev.clone());
-    let want: Vec<(String, String)> = [loopdev.as_str(), "/dev/net/tun", "/dev/fuse"]
-        .iter()
-        .map(|p| {
-            let o = std::process::Command::new("stat")
-                .args(["-c", "%F|%t:%T", p])
-                .output()
-                .unwrap();
-            assert!(o.status.success(), "host has no {p}: {o:?}");
-            (
-                (*p).to_owned(),
-                String::from_utf8(o.stdout).unwrap().trim().to_owned(),
-            )
-        })
-        .collect();
+    let lo = LoopDetach::attach_marker(&scratch.join("loop.img"));
+    let loopdev = lo.0.clone();
+    let want = host_dev_types(&[loopdev.as_str(), "/dev/net/tun", "/dev/fuse"]);
 
-    let mut s = stack("hostdevs", &[]);
+    let s = stack("hostdevs", &[]);
     let mut c = s.client();
     let root = make_rootfs(&s.dir);
     let pod = Stack::sandbox(&mut c, "phostdevs", "hostdevs-host");
     let script = format!(
         "for p in {l} /dev/net/tun /dev/fuse; do echo \"T $p $(stat -c '%F|%t:%T' $p 2>&1)\"; done; \
-         if (: <>/dev/net/tun) 2>/dev/null; then echo 'O tun ok'; else echo 'O tun fail'; fi; \
-         if (: <>/dev/fuse) 2>/dev/null; then echo 'O fuse ok'; else echo 'O fuse fail'; fi; \
+         if [ -c /dev/net/tun ] && (: <>/dev/net/tun) 2>/dev/null; then echo 'O tun ok'; else echo 'O tun fail'; fi; \
+         if [ -c /dev/fuse ] && (: <>/dev/fuse) 2>/dev/null; then echo 'O fuse ok'; else echo 'O fuse fail'; fi; \
          echo \"D $(head -c 17 {l} 2>&1)\"; \
          awk '$5==\"/dev\" {{l=$0}} END {{print \"MI:\" l}}' /proc/self/mountinfo; \
          echo \"C $(ls /dev | wc -l)\"; echo done; exec sleep 1000",
@@ -595,25 +564,14 @@ fn privileged_host_devices() {
             "/dev tmpfs stays nodev: {m}"
         );
     }
-    // The loop node's bind (`<id> <parent> <dev> /loopN /dev/loopN ...`) is in
-    // the privileged container's mount namespace, never in the host's.
     let priv_pid = c
         .container_status(ContainerId::new("hdpriv").unwrap())
         .unwrap()
         .pid;
-    let loop_root = loopdev.trim_start_matches("/dev");
-    let holders = dev_bind_holders(loop_root, &loopdev);
-    assert!(
-        holders.contains(&priv_pid),
-        "the privileged container ({priv_pid}) holds the {loopdev} bind: {holders:?}"
-    );
-    let own = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
-    assert!(
-        !own.lines().any(|l| is_dev_bind(l, loop_root, &loopdev)),
-        "{loopdev} bind leaked into the host mount namespace:\n{own}"
-    );
+    assert_dev_bind_confined(priv_pid, &loopdev);
     c.stop_sandbox(&pod, 0).unwrap();
     c.remove_sandbox(&pod).unwrap();
+    let loop_root = loopdev.trim_start_matches("/dev");
     assert!(
         wait_until(Duration::from_secs(15), || dev_bind_holders(
             loop_root, &loopdev
@@ -623,7 +581,78 @@ fn privileged_host_devices() {
         dev_bind_holders(loop_root, &loopdev)
     );
 
-    // `hostUsers: false`: a privileged container gets no host devices.
+    privileged_userns_gets_no_host_devices(&mut c, &spec, &want);
+    drop(root);
+    println!("RK e2e privileged_host_devices ok");
+}
+
+/// A loop device attached to a 1 MiB file starting with `F298B-LOOP-MARKER`;
+/// detached on drop.
+struct LoopDetach(String);
+
+impl LoopDetach {
+    fn attach_marker(img: &Path) -> Self {
+        let mut data = b"F298B-LOOP-MARKER".to_vec();
+        data.resize(1 << 20, 0);
+        std::fs::write(img, &data).unwrap();
+        let out = std::process::Command::new("losetup")
+            .args(["--find", "--show"])
+            .arg(img)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "losetup: {out:?}");
+        Self(String::from_utf8(out.stdout).unwrap().trim().to_owned())
+    }
+}
+
+impl Drop for LoopDetach {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("losetup")
+            .args(["-d", &self.0])
+            .status();
+    }
+}
+
+/// `(path, "<type>|<major hex>:<minor hex>")` of each host device node.
+fn host_dev_types(paths: &[&str]) -> Vec<(String, String)> {
+    paths
+        .iter()
+        .map(|p| {
+            let o = std::process::Command::new("stat")
+                .args(["-c", "%F|%t:%T", p])
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "host has no {p}: {o:?}");
+            (
+                (*p).to_owned(),
+                String::from_utf8(o.stdout).unwrap().trim().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// The loop node's bind is held by the privileged container's mount
+/// namespace (`priv_pid`) and never by the host's.
+fn assert_dev_bind_confined(priv_pid: i32, loopdev: &str) {
+    let loop_root = loopdev.trim_start_matches("/dev");
+    let holders = dev_bind_holders(loop_root, loopdev);
+    assert!(
+        holders.contains(&priv_pid),
+        "the privileged container ({priv_pid}) holds the {loopdev} bind: {holders:?}"
+    );
+    let own = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+    assert!(
+        !own.lines().any(|l| is_dev_bind(l, loop_root, loopdev)),
+        "{loopdev} bind leaked into the host mount namespace:\n{own}"
+    );
+}
+
+/// `hostUsers: false`: a privileged container gets no host devices.
+fn privileged_userns_gets_no_host_devices(
+    c: &mut Client,
+    spec: &impl Fn(&str, bool, u64) -> rustkube_rt::api::ContainerSpec,
+    want: &[(String, String)],
+) {
     let upod = PodUid::new("phostdevsu").unwrap();
     c.create_sandbox(rustkube_rt::api::SandboxSpec {
         pod_uid: upod.clone(),
@@ -647,10 +676,10 @@ fn privileged_host_devices() {
     })
     .unwrap();
     c.start_container(ucid).unwrap();
-    Stack::wait_log(&mut c, ucid, "done");
+    Stack::wait_log(c, ucid, "done");
     let ulog = std::fs::read_to_string(c.container_status(ucid).unwrap().log_path).unwrap();
     println!("RK e2e privileged_host_devices hdprivu:\n{ulog}");
-    for (p, t) in &want {
+    for (p, t) in want {
         assert!(
             !ulog.contains(&format!("T {p} {t}")),
             "privileged + user namespace: {p} must be absent:\n{ulog}"
@@ -658,8 +687,6 @@ fn privileged_host_devices() {
     }
     c.stop_sandbox(&upod, 0).unwrap();
     c.remove_sandbox(&upod).unwrap();
-    drop(root);
-    println!("RK e2e privileged_host_devices ok");
 }
 
 /// Whether a `mountinfo` line is the bind of the host device node `/dev<root>`
