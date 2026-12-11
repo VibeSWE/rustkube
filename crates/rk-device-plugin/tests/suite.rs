@@ -1,6 +1,8 @@
 //! F-300 S2: the device-plugin manager against an in-process v1beta1 plugin
 //! over real Unix sockets.
 
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
