@@ -597,18 +597,46 @@ def child_accepts():
     return [ln for ln in r.stdout.splitlines() if ln.startswith(f"-A {CHILD} ")] if r.returncode == 0 else []
 
 
-def case_read_fail(mode):
-    """From the good shape (filters, then the managed jump), the server's reads fail (`mode`):
-    within DEADLINE the pod accepts are flushed (fail closed) and both admin denies still deny
-    while the reads keep failing; then the reads succeed and run_case checks the recovery
-    (strict order, traffic, denies, other rules unchanged)."""
-    restore(table([ADMIN], [f"-A FORWARD {r}" for r in FILTERS] + [f"-A FORWARD {JUMP}",
-                                                                  f"-A {ADMIN} {ADMIN_RULE}"],
-                  keep_child=True))
+def deny_holds(within):
+    """Polls (up to `within` s) until both admin denies deny; [] when they do, else the reasons."""
+    t0 = time.monotonic()
+    while True:
+        leaks = [(c, sp, port) for c, sp, port in (DENY_DIRECT, DENY_ADMIN) if reach("tcp", port)]
+        if not leaks or time.monotonic() - t0 > within:
+            return [f"admin deny {c} `{sp}` ineffective while the reads fail: tcp/{port} got through "
+                    f"({time.monotonic() - t0:.1f}s)" for c, sp, port in leaks]
+        time.sleep(0.5)
+
+
+def case_read_fail(mode, bypass=False):
+    """The server's reads fail (`mode`). "S"/"L": persistent; within DEADLINE + RECHECK the pod
+    accepts are flushed (fail closed), both admin denies deny and the accepts stay flushed while
+    the reads keep failing. "S1": one failed -S on the good shape is no safety event: the denies
+    hold and the accepts may stay or be flushed. `bypass`: the table first gets a reference that
+    bypasses the admin denies (DOCKER-USER, first in FORWARD, jumps to the chain), so the denies
+    can only hold if the server flushes (or cleans up blind) despite the failing reads. In every
+    variant the reads then succeed and run_case checks the recovery (strict order, traffic,
+    denies, other rules unchanged)."""
+    if bypass:
+        shape([f"-j DOCKER-USER", *FILTERS, JUMP], chains={"DOCKER-USER": [JUMP, "-j RETURN"]})
+    else:
+        restore(table([ADMIN], [f"-A FORWARD {r}" for r in FILTERS] + [f"-A FORWARD {JUMP}",
+                                                                      f"-A {ADMIN} {ADMIN_RULE}"],
+                      keep_child=True))
     set_fail(mode)
     try:
         with thawed():
             t0 = time.monotonic()
+            if mode == "S1":
+                while os.path.exists(FAIL_FLAG) and time.monotonic() - t0 < DEADLINE:
+                    time.sleep(0.25)
+                if os.path.exists(FAIL_FLAG):
+                    CASE_NOTES.append(f"READ-FAIL: the server ran no `iptables -S` within {DEADLINE:.0f}s "
+                                      "(the one-shot injection was never consumed)")
+                CASE_NOTES.extend("READ-FAIL: " + r for r in deny_holds(0))
+                return
+            if bypass:
+                CASE_NOTES.extend("READ-FAIL (bypass): " + r for r in deny_holds(DEADLINE + RECHECK))
             while child_accepts() and time.monotonic() - t0 < DEADLINE + RECHECK:
                 time.sleep(0.25)
             left = child_accepts()
@@ -617,13 +645,8 @@ def case_read_fail(mode):
                 CASE_NOTES.append(f"READ-FAIL: pod accepts NOT flushed {el:.1f}s into the injected "
                                   f"`{mode}` read errors (fail open): {left}")
             else:
-                log(f"read-fail {mode}: accepts flushed after {el:.1f}s")
-            if mode == "S1":
-                return  # one failed read: no window to hold; the recovery is what is checked
-            for chain, spec, port in (DENY_DIRECT, DENY_ADMIN):
-                if reach("tcp", port):
-                    CASE_NOTES.append(f"READ-FAIL: admin deny {chain} `{spec}` ineffective while "
-                                      f"reads fail: tcp/{port} got through")
+                log(f"read-fail {mode}{' bypass' if bypass else ''}: accepts flushed after {el:.1f}s")
+            CASE_NOTES.extend("READ-FAIL: " + r for r in deny_holds(0))
             held = child_accepts()
             if held:
                 CASE_NOTES.append(f"READ-FAIL: accepts came back while the reads still fail: {held}")
@@ -680,7 +703,9 @@ CASES = [
      lambda: case_read_fail("S"), True, [DENY_DIRECT, DENY_ADMIN]),
     ("rf_l", "every reference-count read (`iptables -L`) fails, then succeeds again (F-302b)",
      lambda: case_read_fail("L"), True, [DENY_DIRECT, DENY_ADMIN]),
-    ("rf_once", "one `iptables -S` of the server fails (F-302b)",
+    ("rf_s_bypass", "DOCKER-USER bypasses the admin denies, then every `iptables -S` fails (F-302b)",
+     lambda: case_read_fail("S", bypass=True), True, [DENY_DIRECT, DENY_ADMIN]),
+    ("rf_once", "one `iptables -S` of the server fails: no safety event, the denies hold (F-302b)",
      lambda: case_read_fail("S1"), True, [DENY_DIRECT, DENY_ADMIN]),
 ]
 
