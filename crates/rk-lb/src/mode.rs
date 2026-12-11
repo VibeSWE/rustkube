@@ -99,6 +99,13 @@ pub const RENEW_JITTER_MARGIN: Duration = Duration::from_millis(500);
 
 /// How long a speaker's own lease may stand still before it stops
 /// answering: half the failover timeout.
+///
+/// One missed kubelet renewal leaves a gap of two renew intervals (T/2), so
+/// the speaker may fence itself briefly until the next renewal lands and
+/// clients re-learn the address from its gratuitous ARP/NA. That is the
+/// fail-safe direction: a short availability blip, never two nodes
+/// answering for one address. The controller only moves addresses after
+/// the full timeout, so one missed renewal never moves them.
 #[must_use]
 pub fn speaker_quiet_window(failover_timeout: Duration) -> Duration {
     failover_timeout / 2
