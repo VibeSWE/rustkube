@@ -3830,8 +3830,7 @@ fn bind_source_tags(
 /// Opens every bind source beneath the pinned `--volume-root` and clones each
 /// into a detached mount tree while still in `vroot`'s mount namespace.
 /// When `userns_fd` is `Some`, each volume clone is atomically idmapped with
-/// `mount_setattr(MOUNT_ATTR_IDMAP | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID)`;
-/// `ro` comes last, in [`apply_bind_mounts`] (F-265).
+/// `mount_setattr(MOUNT_ATTR_IDMAP | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID [| MOUNT_ATTR_RDONLY])`.
 ///
 /// `mountPropagation` ([`LaunchMount::propagation`]) is NOT mutated on the
 /// detached clone (Linux >= 6.16 rejects propagation changes on detached
@@ -3887,10 +3886,10 @@ fn prepare_bind_mounts(
         let source = bind_source_tags(m, fd.as_fd(), host_mountinfo.as_deref())?;
         let tree = match userns_fd {
             Some(ufd) => {
-                // F-265: never `ro` here: mount points of volumes nested
-                // inside this one are created after it is attached, and
-                // `apply_bind_mounts` makes it read-only last.
-                let attrs = sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOSUID;
+                let mut attrs = sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOSUID;
+                if m.read_only {
+                    attrs |= sys::MOUNT_ATTR_RDONLY;
+                }
                 let what = format!(
                     "idmapped volume bind {} -> {}",
                     m.source_root.display(),
@@ -3989,13 +3988,10 @@ fn verify_bind_propagation(
 /// once more on the detached tree, then `move_mount` below the private
 /// rootfs bind, which keeps the tree's own peer-group relation) and then
 /// [`harden_volume_tree`]ed: its root **and every nested submount** gets
-/// [`pod_volume_attrs`] (`nodev,nosuid`); the
+/// [`pod_volume_attrs`] (`nodev,nosuid`, plus `ro` when requested); the
 /// root's effective flags are verified on the attached fd and its
 /// peer-group relation to the source is proven from the trusted
-/// `mountinfo` ([`check_propagation_tags`]). Once every bind is attached
-/// (so mount points of volumes nested inside a read-only volume could be
-/// created, F-265), each read-only volume's own mounts are remounted `ro`
-/// and verified through its pinned fd. Finally every
+/// `mountinfo` ([`check_propagation_tags`]). Finally every
 /// destination must still resolve to exactly its own attached mount
 /// (mount-id equality): nothing shadowed, nothing redirected.
 fn apply_bind_mounts(
@@ -4068,16 +4064,13 @@ fn apply_bind_mounts(
                 tree.attach(&target, propagation)?
             }
         };
-        // F-265: `nodev,nosuid` (and the forced kernel pseudo-fs `ro`) now,
-        // the requested `ro` only once every bind is attached: a volume
-        // nested inside this one needs its mount point created first.
         let mode = VolumeMode {
-            read_only: false,
+            read_only: m.read_only,
             harden_kernel_fs,
             devices: m.devices,
         };
-        let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, mode, None)?;
-        verify_volume_flags(&fd, false, m.devices)?;
+        let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, mode)?;
+        verify_volume_flags(&fd, m.read_only, m.devices)?;
         verify_bind_propagation(m, src.source, mount_id, mi)?;
         applied.push(AppliedMount {
             index: i,
@@ -4087,26 +4080,6 @@ fn apply_bind_mounts(
             devices: m.devices,
             tree_ids,
         });
-    }
-    // F-265 (runc `finalizeRootfs` ordering): read-only last. Every mount
-    // point, including those of volumes nested inside a read-only volume
-    // (K3s CoreDNS `/etc/coredns/custom` inside `/etc/coredns`), now exists;
-    // each read-only volume's own mounts (`tree_ids`: its root and the
-    // submounts its recursive clone carried, never a later bind attached
-    // beneath it) are remounted `ro` and verified through the pinned fd.
-    // Plain and idmapped (`hostUsers: false`) trees alike: neither is cloned
-    // read-only any more (F-267 covers the idmapped path). runc parity: a
-    // `readOnly` hostPath parent therefore gets the mount points of volumes
-    // nested inside it created **on the host**, in its source directory,
-    // while it is still writable (before anything in the container runs).
-    for a in applied.iter().filter(|a| a.read_only) {
-        let mode = VolumeMode {
-            read_only: true,
-            harden_kernel_fs,
-            devices: a.devices,
-        };
-        harden_volume_tree(a.fd.as_fd(), a.mount_id, mi, mode, Some(&a.tree_ids))?;
-        verify_volume_flags(&a.fd, true, a.devices)?;
     }
     for a in &applied {
         let m = mounts.get(a.index).ok_or_else(|| bad("mount index"))?;
@@ -4319,16 +4292,11 @@ pub fn volume_mount_hardened_for_devices(
 /// `/dev`, [`check_launch_devices`]) `nodev` is not added — `nosuid` (and
 /// `ro`) still are on every mount of the tree; `devices` together with
 /// `harden_kernel_fs` (a non-privileged container) is refused outright.
-///
-/// `only` restricts the pass to those mount ids (the read-only-last pass of
-/// [`apply_bind_mounts`], F-265: binds attached beneath the volume later are
-/// not part of it and keep their own mode).
 fn harden_volume_tree(
     root: BorrowedFd<'_>,
     root_id: u64,
     mi: &OwnedFd,
     mode: VolumeMode,
-    only: Option<&[u64]>,
 ) -> io::Result<Vec<u64>> {
     use rk_mount::Errno;
     use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
@@ -4350,10 +4318,7 @@ fn harden_volume_tree(
     let mut ids = Vec::new();
     let mut forced_ro_ids = Vec::new();
     let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
-    let mut tree = mounts_under(&info, &canon);
-    if let Some(only) = only {
-        tree.retain(|t| only.contains(&t.id));
-    }
+    let tree = mounts_under(&info, &canon);
     if !tree.iter().any(|t| t.id == root_id) {
         return Err(bad(
             "attached pod volume is missing from the trusted mountinfo",
