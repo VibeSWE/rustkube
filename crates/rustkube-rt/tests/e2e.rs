@@ -589,6 +589,230 @@ fn apparmor_profile_enforced() {
     println!("RK e2e apparmor_profile_enforced ok");
 }
 
+/// F-293: appends an extension tag no released rt writes (`0xC7`, as a
+/// newer rt would journal a new setting) to every journal record that
+/// carries the spec of one of `ids` (`ContainerCreated` events and compacted
+/// container records), re-framing each. Returns how many records changed.
+fn tag_journal_records_as_future(journal: &Path, ids: &[ContainerId]) -> usize {
+    use rustkube_rt::journal::{Record, decode_record, scan_records};
+    let data = std::fs::read(journal).unwrap();
+    let (bodies, _) = scan_records(&data);
+    let mut out = Vec::with_capacity(data.len() + 64);
+    let mut tagged = 0;
+    for body in bodies {
+        let id = match decode_record(body) {
+            Ok(Record::Event(Event {
+                kind: EventKind::ContainerCreated(spec),
+                ..
+            })) => spec.id,
+            Ok(Record::Container(c)) => c.spec.id,
+            _ => None,
+        };
+        let mut b = body.to_vec();
+        if id.is_some_and(|i| ids.contains(&i)) {
+            b.push(0xC7);
+            tagged += 1;
+        }
+        out.extend_from_slice(&u32::try_from(b.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&rustkube_rt::codec::crc32(&b).to_le_bytes());
+        out.extend_from_slice(&b);
+    }
+    // Atomically (the anchor respawns rt ~100 ms after the kill): a
+    // private temp file renamed over the journal.
+    let tmp = journal.with_extension("f293");
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .unwrap();
+        f.write_all(&out).unwrap();
+        f.sync_all().unwrap();
+    }
+    std::fs::rename(&tmp, journal).unwrap();
+    tagged
+}
+
+/// F-293: the respawned rt reported every tagged record unreadable and
+/// every running tagged container killed, and retired the created one.
+fn assert_rollback_reports(s: &mut Stack, mark: usize, tagged: usize, gone: &[ContainerId]) {
+    let loaded = s
+        .lines
+        .wait_from(mark, "journal_loaded", Duration::from_secs(5), |l| {
+            l.starts_with("RK rt journal_loaded")
+        });
+    assert_eq!(
+        common::field(&loaded, "unreadable"),
+        Some(tagged.to_string().as_str()),
+        "{loaded}"
+    );
+    let recovery = s
+        .lines
+        .wait_from(mark, "recovery_done", Duration::from_secs(5), |l| {
+            l.starts_with("RK rt recovery_done")
+        });
+    println!("RK e2e f293 tagged={tagged} {recovery}");
+    assert_eq!(
+        common::field(&recovery, "unreadable_killed"),
+        Some(gone.len().to_string().as_str()),
+        "{recovery}"
+    );
+    assert_eq!(
+        common::field(&recovery, "unreadable_retired"),
+        Some("1"),
+        "{recovery}"
+    );
+    for id in gone {
+        s.lines
+            .wait_from(mark, "unreadable report", Duration::from_secs(5), |l| {
+                l.starts_with("RK rt recovery_unreadable_container")
+                    && common::field(l, "id") == Some(id.to_string().as_str())
+                    && common::field(l, "action") == Some("killed")
+            });
+    }
+}
+
+/// F-293: each retired container is `Exited{137, ContainerStatusUnknown}`,
+/// can be neither started nor exec'd, and its process (`pids`) is no
+/// longer running.
+fn assert_never_run_again(c: &mut Client, ids: &[ContainerId], pids: &[i32]) {
+    for id in ids.iter().copied() {
+        let st = c.container_status(id).unwrap();
+        assert_eq!(st.state, ContainerState::Exited, "{id}");
+        let exit = st.exit.unwrap();
+        assert_eq!((exit.code, exit.reason), (137, ExitReason::Unknown), "{id}");
+        let e = c.start_container(id).unwrap_err().to_string();
+        assert!(e.contains("not in state Created"), "{id}: {e}");
+        assert!(
+            c.exec(id, vec!["/bin/true".into()], false).is_err(),
+            "{id} exec"
+        );
+    }
+    // Gone or a zombie (reaped once the anchor removes it): never running.
+    let running = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|st| {
+            st.rsplit_once(") ")
+                .is_some_and(|(_, r)| !r.starts_with('Z'))
+        })
+    };
+    for &pid in pids {
+        assert!(
+            wait_until(Duration::from_secs(5), || !running(pid)),
+            "pid {pid} still running"
+        );
+    }
+}
+
+/// F-293: a rollback onto this rt from a newer one. While no rt is alive,
+/// the journal records of a privileged, an unmasked-procMount and (on an
+/// AppArmor host) an AppArmor-profiled running container, plus a created
+/// privileged one, gain an extension tag this rt does not know. The
+/// respawned rt must open the journal, keep the plain container running and
+/// logging, and kill + report the unreadable ones as `Exited{137,
+/// ContainerStatusUnknown}`; none is ever started or exec'd again.
+fn journal_rollback_quarantine() {
+    let mut s = stack("f293", &[]);
+    let mut c = s.client();
+    let pod = Stack::sandbox(&mut c, "p1", "f293");
+    let aa = rustkube_rt::apparmor::host_enabled();
+    let name = format!("rk-e2e-f293-{}", std::process::id());
+    let profile = format!(
+        "#include <tunables/global>\nprofile {name} flags=(attach_disconnected) {{\n  \
+         #include <abstractions/base>\n  file,\n}}\n"
+    );
+    if aa {
+        apparmor_parser("-r", &profile);
+    }
+    let plain = s.run_sh(
+        &mut c,
+        &pod,
+        "plain",
+        "i=0; while :; do echo \"tick $i\"; i=$((i+1)); sleep 0.2; done",
+        |_| {},
+    );
+    let sleeper = "echo up; exec sleep 1000";
+    let mut gone = vec![
+        s.run_sh(&mut c, &pod, "priv", sleeper, |sp| sp.privileged = true),
+        s.run_sh(&mut c, &pod, "procmount", sleeper, |sp| {
+            sp.unmasked_proc_mount = true;
+        }),
+    ];
+    if aa {
+        let n = name.clone();
+        gone.push(s.run_sh(&mut c, &pod, "aa", sleeper, move |sp| {
+            sp.apparmor_profile = Some(n);
+        }));
+    }
+    let pending = ContainerId::new("pending").unwrap();
+    c.create_container(rustkube_rt::api::ContainerSpec {
+        id: Some(pending),
+        pod_uid: Some(pod.clone()),
+        name: "pending".into(),
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "touch \"$RK_DIR/pending-ran\"".into(),
+        ],
+        env: vec![format!("RK_DIR={}", s.dir.display())],
+        privileged: true,
+        ..rustkube_rt::api::ContainerSpec::default()
+    })
+    .unwrap();
+    let mut pids = Vec::new();
+    for id in &gone {
+        Stack::wait_log(&mut c, *id, "up");
+        pids.push(c.container_status(*id).unwrap().pid);
+    }
+    Stack::wait_log(&mut c, plain, "tick 2");
+
+    let journal = s.run_dir.join("journal").join("events.journal");
+    let mut ids = gone.clone();
+    ids.push(pending);
+    let mut tagged = 0;
+    let mark = s.lines.mark();
+    s.kill_rt_with(&mut c, || {
+        tagged = tag_journal_records_as_future(&journal, &ids);
+    });
+    assert!(tagged >= ids.len(), "tagged {tagged} records for {ids:?}");
+    assert_rollback_reports(&mut s, mark, tagged, &gone);
+
+    let mut c = s.client();
+    assert_never_run_again(&mut c, &ids, &pids);
+    assert!(
+        !s.dir.join("pending-ran").exists(),
+        "the created container never ran"
+    );
+    let st = c.container_status(plain).unwrap();
+    assert_eq!(
+        st.state,
+        ContainerState::Running,
+        "the readable container survives"
+    );
+    let before = std::fs::read_to_string(&st.log_path)
+        .unwrap()
+        .lines()
+        .count();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            std::fs::read_to_string(&st.log_path)
+                .unwrap()
+                .lines()
+                .count()
+                > before + 2
+        }),
+        "plain keeps logging"
+    );
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    if aa {
+        apparmor_parser("-R", &profile);
+    }
+    println!("RK e2e journal_rollback_quarantine ok");
+}
+
 /// P0-2: a writable root (and its writable submount) is `nodev` on every
 /// launch: uid 0 holding `CAP_MKNOD` creates a node but can never open it,
 /// and `/` reports `nodev` in the container's own mountinfo.
@@ -4005,6 +4229,7 @@ fn main() -> ExitCode {
             systemd_logs_passed_fd_attach_failure_aborts_before_payload,
         ),
         ("ec1_crash_recovery", ec1_crash_recovery),
+        ("journal_rollback_quarantine", journal_rollback_quarantine),
         ("ec3_journal_replay", ec3_journal_replay),
         ("cri_rotation", cri_rotation),
         ("exec_mount_ns_confinement", exec_mount_ns_confinement),
