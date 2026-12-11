@@ -1,0 +1,77 @@
+# Branch-only verify runner (DO NOT LAND) for t3/node-e2e-fix-failed-mount-message:
+#   kubelet-failed-mount     verify-crate rk-kubelet (fmt, xtask ci-fast, clippy -D warnings, nextest, MSRV);
+#                             the unit test and the strengthened suite test must PASS
+#   kubelet-failed-mount-nc  the strengthened event wait on the plain base must time out
+name: node-e2e verify
+
+on:
+  push:
+    branches: ["t3/node-e2e-verify*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: 2
+  CARGO_TERM_COLOR: never
+
+jobs:
+  kubelet-failed-mount:
+    name: verify rk-kubelet @ t3/node-e2e-fix-failed-mount-message
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-failed-mount-message
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh rk-kubelet
+        run: |
+          git log -1 --format='%H %s'
+          ./scripts/verify-crate.sh rk-kubelet 2>&1 | tee verify.log
+          for t in volumes::mounts_sub_path_read_only_and_missing_sources pod_worker::tests::mount_failed_message_names_the_volume_like_upstream; do
+            grep -E "^\\s+PASS \\[.*$t$" verify.log || { echo "missing PASS: $t"; exit 1; }
+          done
+          grep -E 'Summary \[' verify.log
+
+  kubelet-failed-mount-nc:
+    name: negative control (FailedMount says "for volume" only with the fix; must FAIL without it)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-failed-mount-message-negative-control
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: The test FAILS without the fix
+        run: |
+          set +e
+          git log -1 --format='%H %s'
+          cargo nextest run --locked -p rk-kubelet --no-fail-fast -E 'test(=volumes::mounts_sub_path_read_only_and_missing_sources)' > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[|panicked at|timed out|Summary' nc.log | head -30
+          grep -qE '^\s+FAIL \[.*volumes::mounts_sub_path_read_only_and_missing_sources$' nc.log \
+            && grep -qE 'Summary .* 1 test run' nc.log \
+            && grep -qE 'timed out waiting for: FailedMount' nc.log \
+            && { echo "NEGATIVE CONTROL OK"; exit 0; }
+          tail -80 nc.log; echo "NEGATIVE CONTROL BROKEN"; exit 1
