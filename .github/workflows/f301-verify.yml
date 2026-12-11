@@ -1,4 +1,4 @@
-# DO-NOT-LAND: branch-only F-301 verify (device cgroup).
+# DO-NOT-LAND: branch-only F-301 A/B: ephemeral_target_confinement_and_seccomp on FIX vs 75d66e5a.
 name: f301-verify
 on:
   push:
@@ -10,6 +10,7 @@ env:
   BASE: 50d91fdc8
   FIX: 9076442cca5025bad21fd5fbba8670ca84de6935
   CTL: 8a3bc4662d7a6f4450cc5f6a715f0a14bfea42d3
+  OLD: 75d66e5a
   CARGO_TERM_COLOR: never
 jobs:
   verify:
@@ -18,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [lint, test, msrv, rte2e]
+        leg: [abfix, abold, fullold, fullfix]
     name: ${{ matrix.leg }}
     steps:
       - name: Free runner disk and add swap
@@ -33,7 +34,7 @@ jobs:
           fetch-depth: 0
       - name: Select the revision
         run: |
-          case "${{ matrix.leg }}" in rtctl) r=$CTL ;; rtbase) r=$BASE ;; *) r=$FIX ;; esac
+          case "${{ matrix.leg }}" in abold|fullold) r=$OLD ;; *) r=$FIX ;; esac
           git checkout -q "$r" && git log --oneline -1
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -75,56 +76,28 @@ jobs:
         run: |
           cargo +1.85.0 check --locked -p rustkube-rt --all-targets
           cargo +1.85.0 check --locked -p rustkube --bin rustkube
-      - name: privileged rustkube-rt e2e (root, cgroup v2)
-        if: matrix.leg == 'rte2e' || matrix.leg == 'rtctl' || matrix.leg == 'rtbase'
+      - name: e2e A/B (root, cgroup v2)
         run: |
           set +e
           leg=${{ matrix.leg }}
-          cases=""
-          [ "$leg" = rtctl ] && cases="--exact device_cgroup_default_deny ec2_exit_codes_oom_cleanup exec_mount_ns_confinement"
           cargo test --locked -p rustkube-rt --test e2e --no-run
-          # sudo -E is ignored on GitHub runners (env_reset): pass the variables explicitly.
-          # shellcheck disable=SC2086
-          sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
-            RK_RT_REQUIRE_E2E=1 RUST_BACKTRACE=0 \
-            cargo test --locked --offline -p rustkube-rt --test e2e -- $cases 2>&1 | tee e2e.txt
-          rc="${PIPESTATUS[0]}"
-          grep -hE '^test |^result:|^RK e2e device_cgroup' e2e.txt
-          grep -hE -A8 'panicked' e2e.txt
-          grep -hE '^test .* \.\.\. (ok|FAILED)' e2e.txt | sed -E 's/ \([0-9]+ ms\)//' | sort > "cases-$leg.txt"
-          ok=1
+          run() {
+            # shellcheck disable=SC2086
+            sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+              RK_RT_REQUIRE_E2E=1 RUST_BACKTRACE=0 cargo test --locked --offline -p rustkube-rt --test e2e -- "$@" 2>&1
+          }
           case "$leg" in
-          rte2e)
-            test "$rc" -eq 0 || { echo "fix e2e rc=$rc"; ok=0; }
-            grep -qx 'RK e2e device_cgroup_default_deny ok' e2e.txt || { echo "device case did not pass"; ok=0; } ;;
-          rtctl)
-            grep -qE '^test device_cgroup_default_deny \.\.\. FAILED' e2e.txt || { echo "the F-301 case did not fail"; ok=0; }
-            grep -q 'open of kmsg: denied=false' e2e.txt || { echo "did not fail on the kmsg open assertion"; ok=0; }
-            for c in ec2_exit_codes_oom_cleanup exec_mount_ns_confinement; do grep -qE "^test $c \.\.\. ok" e2e.txt || { echo "baseline $c did not pass"; ok=0; }; done
-            test $ok = 1 && echo "control failed as required" ;;
-          rtbase)
-            echo "base rc=$rc (informational: the same suite without F-301)" ;;
+          ab*)
+            pass=0; fail=0
+            for i in 1 2 3 4 5 6 7 8; do
+              run --exact ephemeral_target_confinement_and_seccomp > one.txt
+              if grep -qE '^test ephemeral_target_confinement_and_seccomp \.\.\. ok' one.txt; then pass=$((pass+1)); else fail=$((fail+1)); grep -E -A3 'panicked' one.txt | head -4; fi
+            done
+            echo "AB $leg ephemeral_target pass=$pass fail=$fail" ;;
+          full*)
+            for i in 1 2; do
+              run > full.txt
+              grep -hE '^result:|^test ephemeral_target' full.txt
+            done ;;
           esac
-          if [ "$leg" = rte2e ]; then
-            # F-301 attach-denied path: the same e2e binary, with bpf(2) refused by seccomp.
-            bin=$(cargo test --locked --offline -p rustkube-rt --test e2e --no-run --message-format=json 2>/dev/null \
-              | jq -r 'select(.profile.test == true and .target.name == "e2e") | .executable' | tail -1)
-            echo "e2e binary: $bin"
-            sudo systemd-run --wait --pipe --collect -p SystemCallFilter=~bpf -p SystemCallErrorNumber=EPERM \
-              -p WorkingDirectory="$PWD" -E RK_RT_REQUIRE_E2E=1 -E RUST_BACKTRACE=0 -E "PATH=$PATH" \
-              "$bin" --exact device_cgroup_fallback 2>&1 | tee fb.txt
-            grep -hE '^test |^result:|^RK e2e device_cgroup_fallback' fb.txt
-            grep -hE -A8 'panicked' fb.txt
-            grep -q 'RK e2e device_cgroup_fallback: bpf(2) refused here' fb.txt || { echo "bpf was not refused under the filter"; ok=0; }
-            grep -qx 'RK e2e device_cgroup_fallback ok' fb.txt || { echo "fallback case did not pass"; ok=0; }
-          fi
           sudo chown -R "$(id -u):$(id -g)" target || true
-          test $ok = 1
-      - name: Upload e2e case list
-        if: always() && (matrix.leg == 'rte2e' || matrix.leg == 'rtbase' || matrix.leg == 'rtctl')
-        uses: actions/upload-artifact@v4
-        with:
-          name: f301-cases-${{ matrix.leg }}
-          path: |
-            cases-*.txt
-            e2e.txt
