@@ -424,6 +424,81 @@ fn ssa_model_regressions() {
                 force: false,
             },
         ],
+        // F-296: the updater that added `data` keeps `f:data` `.` after a
+        // force apply takes `.data.a` and that applier prunes `data` to
+        // `{}` (dropped by storage); applying `data` again conflicts with it
+        // at `.data`, exactly as upstream v1.37 does.
+        vec![
+            Step::Update {
+                manager: "u0",
+                data: d(&[("a", "2")]),
+            },
+            Step::Apply {
+                manager: "m1",
+                config: d(&[("a", "1")]),
+                force: true,
+            },
+            Step::Apply {
+                manager: "m1",
+                config: d(&[]),
+                force: false,
+            },
+            Step::Apply {
+                manager: "m0",
+                config: d(&[("a", "1")]),
+                force: false,
+            },
+            Step::Apply {
+                manager: "m0",
+                config: d(&[("a", "1")]),
+                force: true,
+            },
+        ],
+        // An update that adds `data` back takes `f:data` `.` from its
+        // previous owner (updates force), so a later apply does not
+        // conflict with either at `.data`.
+        vec![
+            Step::Update {
+                manager: "u0",
+                data: d(&[("a", "2")]),
+            },
+            Step::Apply {
+                manager: "m1",
+                config: d(&[("a", "1")]),
+                force: true,
+            },
+            Step::Apply {
+                manager: "m1",
+                config: d(&[]),
+                force: false,
+            },
+            Step::Update {
+                manager: "m0",
+                data: d(&[("b", "1")]),
+            },
+            Step::Apply {
+                manager: "m2",
+                config: d(&[("c", "1")]),
+                force: false,
+            },
+        ],
+        // An update that drops `data` drops `f:data` `.` from everyone; the
+        // next apply adds it without a conflict.
+        vec![
+            Step::Update {
+                manager: "u0",
+                data: d(&[("a", "2")]),
+            },
+            Step::Update {
+                manager: "u0",
+                data: d(&[]),
+            },
+            Step::Apply {
+                manager: "m0",
+                config: d(&[("a", "1")]),
+                force: false,
+            },
+        ],
         // Re-applying an empty configuration is a no-op.
         vec![
             Step::Apply {
