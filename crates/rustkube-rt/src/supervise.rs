@@ -58,6 +58,25 @@ pub type ApiErr = (ErrorCode, String);
 
 #[cold]
 #[inline(never)]
+/// F-293: a container whose journal record this rt could not fully read
+/// ([`crate::journal::State::unreadable_containers`]) is never started or
+/// exec'd: its spec holds only what decoded, so its security settings
+/// (privileged, procMount, AppArmor, ...) are unknown.
+pub(crate) fn refuse_unreadable(
+    st: &crate::journal::State,
+    id: &ContainerId,
+) -> Result<(), ApiErr> {
+    match st.container_unreadable(id) {
+        None => Ok(()),
+        Some(why) => Err(api_err(
+            ErrorCode::FailedPrecondition,
+            format!(
+                "container journal record is unreadable by this rt ({why}): refusing to run it"
+            ),
+        )),
+    }
+}
+
 pub(crate) fn api_err(code: ErrorCode, msg: impl Into<String>) -> ApiErr {
     (code, msg.into())
 }
@@ -1399,6 +1418,7 @@ impl Rt {
                 "container is not in state Created",
             ));
         }
+        refuse_unreadable(self.journal.state(), &id)?;
         let spec = rec.spec.clone();
         // Astra R5 P1-1: never start into a leaf whose cleanup is still
         // parked (a background retry is about to `cgroup.kill` it): one
@@ -1838,6 +1858,7 @@ impl Rt {
         if argv.is_empty() {
             return Err(api_err(ErrorCode::InvalidArgument, "empty argv"));
         }
+        refuse_unreadable(self.journal.state(), &id)?;
         let l = self
             .live(&id)
             .filter(|l| l.phase == Phase::Running)

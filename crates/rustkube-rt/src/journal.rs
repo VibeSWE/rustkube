@@ -138,6 +138,18 @@ pub struct State {
     pub sandboxes: BTreeMap<PodUid, SandboxRec>,
     /// Containers by id.
     pub containers: BTreeMap<ContainerId, ContainerRec>,
+    /// F-293: containers whose journal record or event this rt could not
+    /// fully read (e.g. an extension tag written by a newer rt before a
+    /// rollback), with why. Their spec holds only what decoded: they are
+    /// never started, restarted or exec'd; recovery kills any process and
+    /// journals them `Exited` (`ContainerStatusUnknown`). Cleared when the id
+    /// is removed or re-created.
+    pub unreadable_containers: BTreeMap<ContainerId, &'static str>,
+    /// F-293: sandboxes whose journal record or event this rt could not
+    /// fully read, with why: reported `NotReady` (the kubelet stops and
+    /// re-creates the pod) and refuse new containers. Cleared when the pod is
+    /// removed or re-created.
+    pub unreadable_sandboxes: BTreeMap<PodUid, &'static str>,
 }
 
 impl State {
@@ -151,6 +163,7 @@ impl State {
                     .get(&spec.pod_uid)
                     .is_none_or(|s| ev.seq > s.as_of);
                 if fresh {
+                    self.unreadable_sandboxes.remove(&spec.pod_uid);
                     self.sandboxes.insert(
                         spec.pod_uid.clone(),
                         SandboxRec {
@@ -171,6 +184,7 @@ impl State {
             EventKind::SandboxRemoved(p) => {
                 if self.sandboxes.get(p).is_some_and(|s| ev.seq > s.as_of) {
                     self.sandboxes.remove(p);
+                    self.unreadable_sandboxes.remove(p);
                 }
             }
             EventKind::ContainerCreated(spec) => self.apply_created(ev, spec),
@@ -192,6 +206,7 @@ impl State {
             EventKind::ContainerRemoved(id) => {
                 if self.containers.get(id).is_some_and(|c| ev.seq > c.as_of) {
                     self.containers.remove(id);
+                    self.unreadable_containers.remove(id);
                 }
             }
             EventKind::ContainerLogIncomplete(id) => {
@@ -210,6 +225,7 @@ impl State {
         if self.containers.get(&id).is_some_and(|c| ev.seq <= c.as_of) {
             return;
         }
+        self.unreadable_containers.remove(&id);
         self.containers.insert(
             id,
             ContainerRec {
@@ -227,6 +243,38 @@ impl State {
 
     fn live_container(&mut self, id: &ContainerId, seq: u64) -> Option<&mut ContainerRec> {
         self.containers.get_mut(id).filter(|c| seq > c.as_of)
+    }
+
+    /// F-293: why `id`'s journal record could not be fully read, if so.
+    #[must_use]
+    pub fn container_unreadable(&self, id: &ContainerId) -> Option<&'static str> {
+        self.unreadable_containers.get(id).copied()
+    }
+
+    /// F-293: why `pod`'s sandbox journal record could not be fully read, if so.
+    #[must_use]
+    pub fn sandbox_unreadable(&self, pod: &PodUid) -> Option<&'static str> {
+        self.unreadable_sandboxes.get(pod).copied()
+    }
+
+    /// F-293: the first quarantined object whose partial record must not be
+    /// compacted yet: a container not `Exited` or a sandbox not stopped. A
+    /// snapshot would re-encode its partial spec as a READABLE record and
+    /// lose the quarantine on the next open; once it is `Exited` / stopped
+    /// it is inert (never started again, no new containers).
+    fn quarantine_pending(&self) -> Option<String> {
+        let ctr = self.unreadable_containers.keys().find(|id| {
+            self.containers
+                .get(*id)
+                .is_some_and(|c| c.state != ContainerState::Exited)
+        });
+        if let Some(id) = ctr {
+            return Some(format!("unreadable container {id} is not exited yet"));
+        }
+        self.unreadable_sandboxes
+            .keys()
+            .find(|p| self.sandboxes.get(*p).is_some_and(|s| !s.stopped))
+            .map(|p| format!("unreadable sandbox {p} is not stopped yet"))
     }
 }
 
@@ -248,6 +296,9 @@ pub struct LoadReport {
     pub events: u64,
     /// Bytes of torn/corrupt tail truncated away.
     pub truncated_bytes: u64,
+    /// F-293: CRC-valid records this rt could not fully read (quarantined
+    /// or skipped, see [`Unreadable`]); never an open failure.
+    pub unreadable: u64,
 }
 
 /// The journal (file + replay ring + rebuilt state).
@@ -736,6 +787,10 @@ fn snapshot_err(what: &str) -> io::Error {
     )
 }
 
+fn fmt_opt(id: Option<&ContainerId>) -> String {
+    id.map(ToString::to_string).unwrap_or_default()
+}
+
 /// A snapshot header announced more sandbox/container records than followed it.
 fn check_snapshot_complete(snap: Option<(u64, u64)>) -> io::Result<()> {
     match snap {
@@ -923,13 +978,204 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
     Ok(rec)
 }
 
+/// What [`salvage`] could still learn from a CRC-valid record that
+/// [`decode_record`] refused (F-293).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Partial {
+    /// A container snapshot record or `ContainerCreated` event: the spec
+    /// holds only what decoded (at least the id and pod); quarantined.
+    Container(Box<ContainerRec>),
+    /// A sandbox snapshot record or `SandboxCreated` event: quarantined.
+    Sandbox(Box<SandboxRec>),
+    /// An id-first container event whose rest did not decode: that
+    /// container's state is unknown, so it is quarantined.
+    ContainerEvent {
+        /// Event seq.
+        seq: u64,
+        /// The container.
+        id: ContainerId,
+    },
+    /// A pod-first sandbox event whose rest did not decode: quarantined.
+    SandboxEvent {
+        /// Event seq.
+        seq: u64,
+        /// The pod.
+        pod: PodUid,
+    },
+    /// Nothing identifies an object (an unknown GLOBAL event kind `128..`,
+    /// an unknown record type, or a header of another snapshot version):
+    /// skipped, its seq (if known) still consumed.
+    Opaque {
+        /// The seq it carries, if that decoded.
+        seq: Option<u64>,
+    },
+}
+
+/// A CRC-valid journal record this rt could not fully read (F-293): never
+/// an open failure. Every journal record keeps its leading fields (record
+/// type; an event's `seq`, `ts`, kind and object id; a snapshot record's
+/// counters, state and spec base fields) in the layout every rt reads, and
+/// new data only as trailing extensions, so a rollback can always salvage
+/// the object's identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Unreadable {
+    /// The record type byte.
+    pub record_type: u8,
+    /// What could be salvaged.
+    pub what: Partial,
+    /// Why the record did not fully decode.
+    pub why: DecodeError,
+}
+
+/// [`decode_record`], or what could be salvaged from a record it refused.
+///
+/// # Errors
+/// The record did not fully decode: see [`Unreadable`].
+pub fn decode_record_lenient(body: &[u8]) -> Result<Record, Unreadable> {
+    decode_record(body).map_err(|why| Unreadable {
+        record_type: body.first().copied().unwrap_or(0),
+        what: salvage(body),
+        why,
+    })
+}
+
+fn salvage(body: &[u8]) -> Partial {
+    let mut r = Reader::new(body);
+    match r.u8() {
+        Ok(REC_EVENT) => salvage_event(&mut r),
+        Ok(REC_SANDBOX) => salvage_sandbox_rec(&mut r),
+        Ok(REC_CONTAINER) => salvage_container_rec(&mut r),
+        Ok(REC_SNAPSHOT_HEADER) => {
+            let seq = r.u8().and_then(|_| r.u64()).ok();
+            Partial::Opaque { seq }
+        }
+        _ => Partial::Opaque { seq: None },
+    }
+}
+
+fn salvage_event(r: &mut Reader<'_>) -> Partial {
+    let Ok(seq) = r.u64() else {
+        return Partial::Opaque { seq: None };
+    };
+    let opaque = Partial::Opaque { seq: Some(seq) };
+    let (Ok(ts_ns), Ok(kind)) = (r.u64(), r.u8()) else {
+        return opaque;
+    };
+    match kind {
+        api::EV_SANDBOX_CREATED => api::salvage_sandbox_spec(r).map_or(opaque, |spec| {
+            Partial::Sandbox(Box::new(SandboxRec {
+                spec,
+                stopped: false,
+                created_ns: ts_ns,
+                as_of: seq,
+            }))
+        }),
+        api::EV_SANDBOX_STOPPED | api::EV_SANDBOX_REMOVED => {
+            api::salvage_pod_uid(r).map_or(opaque, |pod| Partial::SandboxEvent { seq, pod })
+        }
+        api::EV_CONTAINER_CREATED => {
+            api::salvage_container_spec(r.take_rest()).map_or(opaque, |spec| {
+                Partial::Container(Box::new(ContainerRec {
+                    spec,
+                    state: ContainerState::Created,
+                    pid: 0,
+                    created_ns: ts_ns,
+                    started_ns: 0,
+                    exit: None,
+                    log_incomplete: false,
+                    as_of: seq,
+                }))
+            })
+        }
+        // A newer rt's container- or sandbox-scoped kind (the F-293 forward
+        // contract on `api::EV_SANDBOX_CREATED`) quarantines its object.
+        k if matches!(
+            k,
+            api::EV_CONTAINER_STARTED
+                | api::EV_CONTAINER_EXITED
+                | api::EV_CONTAINER_REMOVED
+                | api::EV_CONTAINER_LOG_INCOMPLETE
+        ) || api::EV_CONTAINER_SCOPED.contains(&k) =>
+        {
+            api::salvage_container_id(r).map_or(opaque, |id| Partial::ContainerEvent { seq, id })
+        }
+        k if api::EV_SANDBOX_SCOPED.contains(&k) => {
+            api::salvage_pod_uid(r).map_or(opaque, |pod| Partial::SandboxEvent { seq, pod })
+        }
+        _ => opaque,
+    }
+}
+
+fn salvage_sandbox_rec(r: &mut Reader<'_>) -> Partial {
+    let Ok(as_of) = r.u64() else {
+        return Partial::Opaque { seq: None };
+    };
+    let opaque = Partial::Opaque { seq: Some(as_of) };
+    // The spec rides in an embedded `SandboxCreated` event (seq/ts zero).
+    let (Ok(created_ns), Ok(stopped), Ok(_), Ok(_), Ok(api::EV_SANDBOX_CREATED)) =
+        (r.u64(), r.bool(), r.u64(), r.u64(), r.u8())
+    else {
+        return opaque;
+    };
+    api::salvage_sandbox_spec(r).map_or(opaque, |spec| {
+        Partial::Sandbox(Box::new(SandboxRec {
+            spec,
+            stopped,
+            created_ns,
+            as_of,
+        }))
+    })
+}
+
+fn salvage_container_rec(r: &mut Reader<'_>) -> Partial {
+    let Ok(as_of) = r.u64() else {
+        return Partial::Opaque { seq: None };
+    };
+    let opaque = Partial::Opaque { seq: Some(as_of) };
+    let (Ok(created_ns), Ok(started_ns), Ok(state), Ok(pid)) = (r.u64(), r.u64(), r.u8(), r.i32())
+    else {
+        return opaque;
+    };
+    let state = match state {
+        1 => ContainerState::Created,
+        3 => ContainerState::Exited,
+        // `Running`, or a state a newer rt added: treat it as possibly
+        // running, so recovery kills whatever is left of it.
+        _ => ContainerState::Running,
+    };
+    let Ok(exit) = r.opt(api::dec_exit) else {
+        return opaque;
+    };
+    api::salvage_container_spec(r.take_rest()).map_or(opaque, |spec| {
+        Partial::Container(Box::new(ContainerRec {
+            spec,
+            state,
+            pid,
+            created_ns,
+            started_ns,
+            exit,
+            log_incomplete: false,
+            as_of,
+        }))
+    })
+}
+
 impl Journal {
     /// Opens (creating) `<dir>/events.journal`, repairs a torn tail, rebuilds the state
     /// and the replay ring.
     ///
+    /// F-293: a CRC-valid record this rt cannot fully read (written by a
+    /// newer rt before a rollback, or otherwise undecodable) never fails the
+    /// open: [`decode_record_lenient`] salvages the object it names, which
+    /// is quarantined ([`State::unreadable_containers`] /
+    /// [`State::unreadable_sandboxes`]) or, if nothing identifies one,
+    /// skipped; either way it is reported (`RK rt journal_unreadable_record`)
+    /// and counted in [`LoadReport::unreadable`], and the replay ring is
+    /// reset past it (subscribers resync from a full list).
+    ///
     /// # Errors
-    /// I/O failure, or a structurally valid record that does not decode (corruption
-    /// that the CRC cannot explain: refuse to guess).
+    /// I/O failure, or a compacted snapshot that announced more object
+    /// records than follow it (a lost record, not an unreadable one).
     pub fn open(dir: &Path, limits: JournalLimits) -> io::Result<(Self, LoadReport)> {
         Self::open_with(dir, limits, &mut || {})
     }
@@ -979,9 +1225,28 @@ impl Journal {
         // (announced, seen) snapshot records of the current snapshot header.
         let mut snap: Option<(u64, u64)> = None;
         for body in &bodies {
-            let rec =
-                decode_record(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             report.records += 1;
+            let rec = match decode_record_lenient(body) {
+                Ok(rec) => rec,
+                Err(u) => {
+                    report.unreadable += 1;
+                    match u.record_type {
+                        REC_SANDBOX | REC_CONTAINER => {
+                            if let Some((_, seen)) = snap.as_mut() {
+                                *seen += 1;
+                            }
+                        }
+                        // Its object counts cannot be trusted: stop checking them.
+                        REC_SNAPSHOT_HEADER => {
+                            check_snapshot_complete(snap)?;
+                            snap = None;
+                        }
+                        _ => {}
+                    }
+                    j.load_unreadable(u);
+                    continue;
+                }
+            };
             match &rec {
                 Record::Event(_) => report.events += 1,
                 Record::SnapshotHeader(h) => {
@@ -994,7 +1259,7 @@ impl Journal {
                     }
                 }
             }
-            j.load_record(rec)?;
+            j.load_record(rec);
         }
         check_snapshot_complete(snap)?;
         let total = u64::try_from(data.len()).unwrap_or(u64::MAX);
@@ -1007,12 +1272,19 @@ impl Journal {
         Ok((j, report))
     }
 
-    fn load_record(&mut self, rec: Record) -> io::Result<()> {
+    fn load_record(&mut self, rec: Record) {
         match rec {
             Record::Event(ev) => {
                 self.next_seq = self.next_seq.max(ev.seq.saturating_add(1));
                 self.state.apply(&ev);
-                self.push_ring(&ev)?;
+                if let Err(e) = self.push_ring(&ev) {
+                    // F-293: the state keeps the event; subscribers resync.
+                    self.reset_ring();
+                    rustkube_anchor::emit!(
+                        "RK rt journal_replay_ring_reset seq={} err=\"{e}\"",
+                        ev.seq
+                    );
+                }
             }
             Record::Sandbox(s) => {
                 self.next_seq = self.next_seq.max(s.as_of.saturating_add(1));
@@ -1028,7 +1300,80 @@ impl Journal {
                 self.next_seq = self.next_seq.max(h.head_seq.saturating_add(1));
             }
         }
-        Ok(())
+    }
+
+    /// F-293: loads what [`decode_record_lenient`] salvaged from a record
+    /// this rt could not fully read, quarantining the object it names.
+    fn load_unreadable(&mut self, u: Unreadable) {
+        let why = u.why.0;
+        let (seq, object) = match u.what {
+            Partial::Container(c) => {
+                let seq = c.as_of;
+                let id = c.spec.id;
+                let pod = c.spec.pod_uid.clone();
+                let fresh = u.record_type != REC_EVENT
+                    || id
+                        .as_ref()
+                        .and_then(|i| self.state.containers.get(i))
+                        .is_none_or(|old| seq > old.as_of);
+                if let (Some(i), true) = (id, fresh) {
+                    self.state.containers.insert(i, *c);
+                    self.state.unreadable_containers.insert(i, why);
+                }
+                let pod = pod.map(|p| p.to_string()).unwrap_or_default();
+                (
+                    Some(seq),
+                    format!("container={} pod={pod}", fmt_opt(id.as_ref())),
+                )
+            }
+            Partial::Sandbox(sb) => {
+                let seq = sb.as_of;
+                let pod = sb.spec.pod_uid.clone();
+                let fresh = u.record_type != REC_EVENT
+                    || self
+                        .state
+                        .sandboxes
+                        .get(&pod)
+                        .is_none_or(|old| seq > old.as_of);
+                if fresh {
+                    self.state.sandboxes.insert(pod.clone(), *sb);
+                    self.state.unreadable_sandboxes.insert(pod.clone(), why);
+                }
+                (Some(seq), format!("pod={pod}"))
+            }
+            Partial::ContainerEvent { seq, id } => {
+                if let Some(c) = self.state.live_container(&id, seq) {
+                    c.as_of = seq;
+                    self.state.unreadable_containers.insert(id, why);
+                }
+                (Some(seq), format!("container={id}"))
+            }
+            Partial::SandboxEvent { seq, pod } => {
+                if let Some(sb) = self.state.sandboxes.get_mut(&pod).filter(|s| seq > s.as_of) {
+                    sb.as_of = seq;
+                    self.state.unreadable_sandboxes.insert(pod.clone(), why);
+                }
+                (Some(seq), format!("pod={pod}"))
+            }
+            Partial::Opaque { seq } => (seq, "object=unknown".to_owned()),
+        };
+        if let Some(seq) = seq {
+            self.next_seq = self.next_seq.max(seq.saturating_add(1));
+        }
+        if u.record_type == REC_EVENT {
+            self.reset_ring();
+        }
+        rustkube_anchor::emit!(
+            "RK rt journal_unreadable_record type={} seq={} {object} why=\"{why}\"",
+            u.record_type,
+            seq.unwrap_or(0)
+        );
+    }
+
+    /// Empties the replay ring: every subscriber behind its head resyncs.
+    fn reset_ring(&mut self) {
+        self.ring.clear();
+        self.ring_bytes = 0;
     }
 
     /// Publishes a replayed event to the replay ring. P1-5: an event that
@@ -1091,7 +1436,14 @@ impl Journal {
             return Err(too_large("event does not fit one journal record"));
         }
         if self.poisoned {
-            self.compact()?;
+            // F-293: retry the truncation first. Compaction (the fallback)
+            // is refused while a quarantine is pending, so it alone would
+            // fail every append until a restart.
+            if self.file.set_len(self.size).is_ok() {
+                self.poisoned = false;
+            } else {
+                self.compact()?;
+            }
         }
         self.write_record(&rec)?;
         self.next_seq += 1;
@@ -1170,6 +1522,9 @@ impl Journal {
     /// Encodes the compacted journal image. Every record is validated: an inexact or
     /// oversized one is an error (never written, never skipped).
     fn snapshot_bytes(&self) -> io::Result<Vec<u8>> {
+        if let Some(why) = self.state.quarantine_pending() {
+            return Err(snapshot_err(&why));
+        }
         let count = |n: usize| u32::try_from(n).map_err(|_| snapshot_err("too many objects"));
         let header = SnapshotHeader {
             version: SNAPSHOT_VERSION,
@@ -1272,6 +1627,12 @@ impl Journal {
     }
 
     /// Swaps the backing file (fault injection: `/dev/full` ⇒ `ENOSPC`).
+    /// F-293 tests: the rebuilt state, mutable (to quarantine an object).
+    #[cfg(test)]
+    pub(crate) fn state_mut_for_test(&mut self) -> &mut State {
+        &mut self.state
+    }
+
     #[cfg(test)]
     pub(crate) fn replace_file_for_test(&mut self, f: File) -> File {
         std::mem::replace(&mut self.file, f)
@@ -1673,10 +2034,11 @@ mod tests {
     }
 
     /// P1-5: a replayed event that cannot re-encode exactly into one API
-    /// frame (record fits [`MAX_RECORD`], frame would not) fails the open —
-    /// never a clamped or silently dropped ring entry.
+    /// frame (record fits [`MAX_RECORD`], frame would not) is never a
+    /// clamped or silently dropped ring entry. F-293: nor does it fail the
+    /// open — the state keeps it and the ring resets (subscribers resync).
     #[test]
-    fn unframeable_replayed_event_fails_closed() {
+    fn unframeable_replayed_event_resets_the_ring() {
         let dir = tmpdir("unframeable");
         drop(Journal::open(&dir, JournalLimits::default()).unwrap());
         let mk = |pad: usize| {
@@ -1697,9 +2059,10 @@ mod tests {
         let mut rec = Vec::new();
         frame_record(&mut rec, &body);
         std::fs::write(dir.join(JOURNAL_FILE), &rec).unwrap();
-        let e = Journal::open(&dir, JournalLimits::default()).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
-        assert!(e.to_string().contains("replayed event 1"), "{e}");
+        let (j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!((r.records, r.unreadable, j.head_seq()), (1, 0, 1));
+        assert!(j.state().containers.contains_key(&cid("big")));
+        assert!(j.entry(1).is_none() && !j.can_replay_from(0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
