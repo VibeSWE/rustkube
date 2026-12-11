@@ -2527,6 +2527,19 @@ const PAYLOAD_MARKERS_DIR: &str = "payload-volumes";
 /// release (a workload-created `..data` inside the mount never counts).
 const EMPTY_DIR_MARKERS_DIR: &str = "emptydir-volumes";
 
+/// Kubelet-owned sibling of `<pod>/volumes`: one empty marker file per
+/// `emptyDir` of the pod (either medium) whose setup — fsGroup ownership
+/// included — completed (upstream `volumeutil.SetReady` in
+/// `<pod>/plugins/kubernetes.io~empty-dir/<volume>/ready`). A ready volume
+/// whose directory still exists (disk) or whose tmpfs is still mounted
+/// (memory) is reused as it stands when the kubelet materialises it again
+/// after a restart: its root is not re-`chmod`ed and fsGroup ownership is
+/// not walked again (upstream `SetUpAt` returns early on `IsReady`), so
+/// modes the containers set are kept and a restart costs no `O(files)`
+/// walk. Written only after setup succeeded (a crash mid-walk redoes it);
+/// removed with the pod directory.
+const EMPTY_DIR_READY_DIR: &str = "emptydir-ready";
+
 /// The pod's opened kubelet-owned kind-marker directories (`None`: absent).
 #[derive(Clone, Copy, Debug, Default)]
 struct KindMarkers<'a> {
@@ -2534,6 +2547,8 @@ struct KindMarkers<'a> {
     payload: Option<&'a std::fs::File>,
     /// [`EMPTY_DIR_MARKERS_DIR`].
     empty_dir: Option<&'a std::fs::File>,
+    /// [`EMPTY_DIR_READY_DIR`] (setup only).
+    empty_dir_ready: Option<&'a std::fs::File>,
     /// [`crate::image_volume::IMAGE_VOLUME_BASE_DIR`] (setup only): the
     /// verified-empty bottom layer of the pod's image-volume overlays.
     image_base: Option<&'a std::fs::File>,
@@ -3136,8 +3151,17 @@ impl HostVolumeManager {
                 } else {
                     rk_projected::EmptyDirMedium::Disk
                 };
+                let ready = volume_marked(markers.empty_dir_ready, name)?;
+                if ready && medium == rk_projected::EmptyDirMedium::Disk {
+                    if let Some(fd) = existing_dir(parent, name) {
+                        return Ok(fd);
+                    }
+                }
                 let vol = rk_projected::setup_empty_dir(parent, name, medium)
                     .map_err(|e| vol_err(name, &e))?;
+                if ready && vol.adopted() {
+                    return pin_child(parent, name);
+                }
                 if let Some(gid) = *fs_group {
                     rk_mount::apply_fs_group(vol.dir(), &rk_mount::FsGroupOptions::new(gid))
                         .map_err(|e| {
@@ -3147,6 +3171,7 @@ impl HostVolumeManager {
                             )
                         })?;
                 }
+                mark_volume(markers.empty_dir_ready, name)?;
                 pin_child(parent, name)
             }
             (VolumeKind::Image(iv), _) => {
@@ -3524,6 +3549,15 @@ fn pin_child(parent: &std::fs::File, name: &str) -> Result<std::os::fd::OwnedFd>
         .map_err(|e| err(ErrorKind::Volume, format!("pin volume {name:?}: {e}")))
 }
 
+/// The existing volume directory `name` beneath `parent` (never through a
+/// symlink); `None` when it is missing or not a directory.
+fn existing_dir(parent: &std::fs::File, name: &str) -> Option<std::os::fd::OwnedFd> {
+    use rk_mount::rustix::fs::{FileType, fstat};
+    let fd = pin_child(parent, name).ok()?;
+    let st = fstat(&fd).ok()?;
+    (FileType::from_raw_mode(st.st_mode) == FileType::Directory).then_some(fd)
+}
+
 /// Creates (when `needed`) and opens the pod's kind-marker directory
 /// `<pod>/<sub>` ([`PAYLOAD_MARKERS_DIR`] / [`EMPTY_DIR_MARKERS_DIR`]).
 fn marker_dir(pod: &std::fs::File, sub: &str, needed: bool) -> Result<Option<std::fs::File>> {
@@ -3727,6 +3761,13 @@ impl HostVolumeManager {
                 .iter()
                 .any(|p| matches!(p.kind, VolumeKind::EmptyDir { memory: true, .. })),
         )?;
+        let empty_dir_ready = marker_dir(
+            &pod,
+            EMPTY_DIR_READY_DIR,
+            plans
+                .iter()
+                .any(|p| matches!(p.kind, VolumeKind::EmptyDir { .. })),
+        )?;
         // `image` volumes: the pod's empty base layer, its kubelet-private
         // mount records and the pinned image store.
         let (image_base, image_records, image_store, image_mounts) =
@@ -3758,6 +3799,7 @@ impl HostVolumeManager {
         let markers = KindMarkers {
             payload: payload_markers.as_ref(),
             empty_dir: empty_dir_markers.as_ref(),
+            empty_dir_ready: empty_dir_ready.as_ref(),
             image_base: image_base.as_ref(),
             image_records: image_records.as_ref(),
             image_store: image_store.as_ref(),
