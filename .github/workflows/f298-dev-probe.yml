@@ -1,0 +1,55 @@
+# F-298 step 1 (DO-NOT-LAND probe branch): host-device shapes on given sha256-checked rustkube bytes.
+name: F-298 dev probe
+on:
+  push:
+    branches:
+      - t3/f298-probe-*
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: in
+        run: |
+          set -euo pipefail
+          echo "run=$(jq -r .from_run .github/f298-probe.json)" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(jq -r .sha256 .github/f298-probe.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-bin-*"
+          path: reuse
+          run-id: ${{ steps.in.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Bytes and venue
+        run: |
+          set -euo pipefail
+          hit=$(find reuse -type f -size +1M -exec sha256sum {} + | awk -v w="${{ steps.in.outputs.sha256 }}" '$1 == w && h == "" {h = $2} END {print h}')
+          [ -n "$hit" ] || { echo "::error::no file with sha256 ${{ steps.in.outputs.sha256 }}"; exit 1; }
+          mkdir -p kit && cp "$hit" kit/rustkube && chmod 0755 kit/rustkube
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins busybox-static >/dev/null
+          sudo swapoff -a
+          br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
+          echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
+      - name: Probe
+        run: |
+          sudo python3 tools/f298-dev-probe/probe.py --bin "$PWD/kit/rustkube" --work /var/lib/rk-f298 \
+            --cni-bin-dir "$CNI_BIN_DIR" 2>&1 | tee "$RUNNER_TEMP/f298.txt"
+          exit "${PIPESTATUS[0]}"
+      - if: always()
+        run: |
+          { echo '```'; grep -E "^F298 CASE|^    |^F298_RESULT" "$RUNNER_TEMP/f298.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          mkdir -p "$RUNNER_TEMP/logs"; sudo sh -c "cp /var/lib/rk-f298/server-*.log /var/lib/rk-f298/data/rustkube-rt.log $RUNNER_TEMP/logs/ 2>/dev/null; chmod -R a+r $RUNNER_TEMP/logs" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f298-probe
+          path: |
+            ${{ runner.temp }}/f298.txt
+            ${{ runner.temp }}/logs
+          retention-days: 7
