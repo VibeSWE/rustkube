@@ -1,0 +1,72 @@
+# DO NOT LAND: branch-only verify for t3/test-cmd-fix-smp-patch-error-text (fix 554f6234155a744d2b1cc9cbb63fa6705ea3b3c5) and its
+# negative control df70eb98c1f9e80522c568259b27130e16a9202c (the new tests without the fix: they must FAIL on the message).
+name: test-cmd fix smp-patch-error-text verify
+
+on:
+  push:
+    branches: ["t3/test-cmd-fix-smp-patch-error-text-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    name: fix @ 554f6234 (fmt, clippy, rk-apiserver suite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: 554f6234155a744d2b1cc9cbb63fa6705ea3b3c5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: fmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --locked -p rk-apiserver --all-targets -- -D warnings
+      - name: New tests ran and passed
+        run: |
+          cargo nextest run --locked -p rk-apiserver --test suite -E 'test(smp_restore_errors::)' --no-fail-fast 2>&1 | tee new.log
+          test "$(grep -cE '^\s+PASS \[.*smp_restore_errors::' new.log)" = 2
+      - name: Whole rk-apiserver crate (lib + suite)
+        run: cargo nextest run --locked -p rk-apiserver --no-fail-fast -j 2
+
+  negative-control:
+    name: negative control @ df70eb98 (new tests must FAIL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: df70eb98c1f9e80522c568259b27130e16a9202c
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: The 2 new tests fail for the message, not for setup
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-apiserver --test suite -E 'test(smp_restore_errors::)' --no-fail-fast 2>&1 | tee neg.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          test "$rc" != 0
+          test "$(grep -cE '^\s+FAIL \[.*smp_restore_errors::' neg.log)" = 2
+          grep -E "failed to decode patched object|left: |assertion" neg.log | head -20
