@@ -1,18 +1,18 @@
-# Branch-only (never lands) verify for the gap-worker-E F-261 (rc9 Astra RC9-03) head 09ef9521 on tip b757c8fe plus the nextest-only DO-NOT-LAND control 29b2947e: scripts/verify-crate.sh
+# Branch-only (never lands) verify for the gap-worker-E F-280 (rk-cni CNI 0.1.0-0.4.0 configs) head d352e41b on tip 561db305 plus the nextest-only DO-NOT-LAND control 0f06be71: scripts/verify-crate.sh
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r45 verify
+name: gapE r46 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r45
+      - t3/gapE-gha-verify-r46
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r45-verify-${{ github.ref }}
+  group: gapE-r46-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,8 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f261-head", sha: 09ef9521aed7cd872994cd5f3f6567f15c19154c, crates: "rustkube" }
-          - { id: "ctl", sha: 29b2947e795680ba7c4edea6d95bd05ff30d4a8a, crates: "rustkube", tests_only: true }
+          - { id: "f280-head", sha: d352e41b82ab7986bf3cffce9fd8ed44a8c79273, crates: "rk-cni rustkube-server-single" }
+          - { id: "ctl", sha: 0f06be71946e8cc07ceb483a75a20f796a94ac21, crates: "rk-cni rustkube-server-single", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
