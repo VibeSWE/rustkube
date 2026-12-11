@@ -379,65 +379,99 @@ async fn resolve_imports<C: RkClient>(
     for imported in added {
         cf.extend(imported);
     }
+    Box::pin(follow_block_imports(c, ctx, cf, pod, &mut unchecked)).await?;
+    Box::pin(read_hosts_files(c, ctx, cf, pod, &mut unchecked)).await?;
+    Ok(unchecked)
+}
+
+/// F-272: adds the plugins of the files each in-block `import` reads to its
+/// block; the first that cannot be followed goes to `unchecked`.
+///
+/// # Errors
+/// As [`resolve_imports`].
+async fn follow_block_imports<C: RkClient>(
+    c: &C,
+    ctx: &RequestContext,
+    cf: &mut corefile::Corefile,
+    pod: &PodSpec,
+    unchecked: &mut Option<String>,
+) -> Result<(), ServerError> {
     for (bi, arg) in cf.block_imports() {
         let cm = match source_data(c, ctx, cf, pod, &arg).await? {
             Ok(Some(cm)) => cm,
             Ok(None) => continue,
             Err(why) => {
-                note(format!("{why} (an import in a server block)"));
+                unchecked.get_or_insert(format!("{why} (an import in a server block)"));
                 continue;
             }
         };
         for (name, text) in cm.files {
-            match corefile::parse_block_body(&text) {
-                Some(body) => {
-                    if let Some(why) = cf.merge_into_block(bi, body) {
-                        note(format!("import {arg} (in a server block): {name}: {why}"));
-                    }
-                }
-                None => note(format!(
-                    "import {arg} (in a server block): {name} has unbalanced braces"
-                )),
+            let why = match corefile::parse_block_body(&text) {
+                Some(body) => cf.merge_into_block(bi, body),
+                None => Some("it has unbalanced braces".to_owned()),
+            };
+            if let Some(why) = why {
+                unchecked.get_or_insert(format!("import {arg} (in a server block): {name}: {why}"));
             }
         }
     }
+    Ok(())
+}
+
+/// F-272: reads the file of each `hosts` plugin with a `fallthrough` for the
+/// names it answers; one that cannot be read stays unread (so the plugin may
+/// take any lookup) and the first reason goes to `unchecked`.
+///
+/// # Errors
+/// As [`resolve_imports`].
+async fn read_hosts_files<C: RkClient>(
+    c: &C,
+    ctx: &RequestContext,
+    cf: &mut corefile::Corefile,
+    pod: &PodSpec,
+    unchecked: &mut Option<String>,
+) -> Result<(), ServerError> {
     for (bi, ai, path) in cf.hosts_files() {
-        let names: Vec<String> = if path == "/etc/hosts" {
-            // The kubelet writes it: the pod's own names and `hostAliases`;
-            // on the host network, or mounted over, it is another file.
-            let over = pod
-                .containers
-                .iter()
-                .flatten()
-                .flat_map(|c| &c.volume_mounts)
-                .any(|m| ["", "/etc", "/etc/hosts"].contains(&m.mount_path.trim_end_matches('/')));
-            if pod.host_network || over {
-                note(format!(
-                    "hosts file {path} is not the kubelet's in the CoreDNS pod"
-                ));
-                continue;
-            }
-            pod.host_aliases
-                .iter()
-                .flat_map(|a| a.hostnames.iter().cloned())
-                .collect()
+        let names = if path == "/etc/hosts" {
+            kubelet_hosts_names(pod)
+                .ok_or_else(|| format!("hosts file {path} is not the kubelet's in the CoreDNS pod"))
         } else {
             match source_data(c, ctx, cf, pod, &path).await? {
-                Ok(Some(cm)) => cm
+                Ok(Some(cm)) => Ok(cm
                     .files
                     .iter()
                     .flat_map(|(_, text)| corefile::hosts_file_names(text))
-                    .collect(),
-                Ok(None) => Vec::new(),
-                Err(why) => {
-                    note(format!("hosts file {path}: {why}"));
-                    continue;
-                }
+                    .collect()),
+                Ok(None) => Ok(Vec::new()),
+                Err(why) => Err(format!("hosts file {path}: {why}")),
             }
         };
-        cf.set_hosts_names(bi, ai, &names);
+        match names {
+            Ok(names) => cf.set_hosts_names(bi, ai, &names),
+            Err(why) => {
+                unchecked.get_or_insert(why);
+            }
+        }
     }
-    Ok(unchecked)
+    Ok(())
+}
+
+/// The names the kubelet writes to `/etc/hosts` that a lookup could ask for:
+/// the pod's `hostAliases`. `None` on the host network, or with a volume
+/// mounted over it: another file.
+fn kubelet_hosts_names(pod: &PodSpec) -> Option<Vec<String>> {
+    let over = pod
+        .containers
+        .iter()
+        .flatten()
+        .flat_map(|c| &c.volume_mounts)
+        .any(|m| ["", "/etc", "/etc/hosts"].contains(&m.mount_path.trim_end_matches('/')));
+    (!pod.host_network && !over).then(|| {
+        pod.host_aliases
+            .iter()
+            .flat_map(|a| a.hostnames.iter().cloned())
+            .collect()
+    })
 }
 
 /// The files a path (an `import` argument or a `hosts` file) reads in the
