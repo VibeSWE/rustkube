@@ -281,6 +281,13 @@ class Rendering(unittest.TestCase):
     def setUp(self):
         self.p = plan()
 
+    def test_local_csi_is_opt_in(self):
+        self.assertIn("--no-local-csi", t.server_argv(self.p))
+        self.p.local_csi = True
+        argv = t.server_argv(self.p)
+        self.assertNotIn("--no-local-csi", argv)
+        self.assertEqual(argv[:4], ["/opt/rk/bin/rustkube-server-single", "server", "--single-node", "--spawn-runtime"])
+
     def test_server_argv_values(self):
         argv = t.server_argv(self.p)
         kv = dict(zip(argv[2:], argv[3:]))

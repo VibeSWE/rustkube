@@ -275,6 +275,10 @@ class Plan:
     k3s_cidrs: list[str] = field(default_factory=lambda: list(K3S_DEFAULT_CIDRS))
     k3s_node_port_range: str = K3S_DEFAULT_NODE_PORT_RANGE
     agent_proxy: bool = True
+    # Keep the server's built-in local.csi.rustkube.io driver (default off: `--no-local-csi`, so a
+    # server node that also hosts K3s never touches its local-path storage). Only for venues without
+    # K3s (the nspawn storage e2e venue).
+    local_csi: bool = False
     image: str = DEFAULT_IMAGE
     e2e_test: str | None = None
     resolv_conf: str | None = None
@@ -656,7 +660,7 @@ def server_argv(p: Plan) -> list[str]:
         f"{p.server_bin_dir}/rustkube-server-single",
         "server",
         "--single-node",
-        "--no-local-csi",
+        *([] if p.local_csi else ["--no-local-csi"]),
         "--spawn-runtime", "--stop-runtime-on-exit",
         "--no-coredns",  # nightly-2n applies its own coredns-2n.json
         "--enable-agent-join",
@@ -2328,6 +2332,11 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--k3s-cidrs", default=",".join(K3S_DEFAULT_CIDRS), help="K3s cluster+service CIDRs on node B (comma-separated)")
         sp.add_argument("--k3s-node-port-range", default=K3S_DEFAULT_NODE_PORT_RANGE)
         sp.add_argument("--no-agent-proxy", action="store_true", help="run `rustkube agent --disable-proxy` (no nftables on node B)")
+        sp.add_argument(
+            "--local-csi",
+            action="store_true",
+            help="keep node A's built-in local.csi.rustkube.io driver (default: --no-local-csi; never on a K3s host)",
+        )
         sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"busybox image for test pods (default {DEFAULT_IMAGE})")
         sp.add_argument("--resolv-conf", help="host resolv.conf for both kubelets (server and agent --resolv-conf)")
         sp.add_argument(
@@ -2386,6 +2395,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         k3s_cidrs=[c.strip() for c in a.k3s_cidrs.split(",") if c.strip()],
         k3s_node_port_range=a.k3s_node_port_range,
         agent_proxy=not a.no_agent_proxy,
+        local_csi=getattr(a, "local_csi", False),
         image=a.image,
         e2e_test=a.e2e_test,
         resolv_conf=a.resolv_conf,

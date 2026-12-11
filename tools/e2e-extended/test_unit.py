@@ -217,7 +217,7 @@ class PinsTest(unittest.TestCase):
             kind = f.read()
         flags = "--allowed-not-ready-nodes=0 --num-nodes=2"
         self.assertEqual(rk.count(flags + ' "${X[@]}"'), 1)  # before the opt-in extras, so they can override
-        self.assertEqual(kind.count(flags + " )"), 1)
+        self.assertEqual(kind.count(flags + ' ${E2E_EXTRA[@]+"${E2E_EXTRA[@]}"} )'), 1)  # same order
         self.assertIn("meta E2E_NUM_NODES 2", rk)
 
     def test_kind_script_refuses_an_empty_focus(self):
