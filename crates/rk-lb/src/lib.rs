@@ -33,6 +33,7 @@
 #![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 
+pub mod announce;
 pub mod elect;
 pub mod ipam;
 pub mod liveness;
@@ -40,6 +41,7 @@ pub mod mode;
 pub mod nodeip;
 pub mod pool;
 pub mod svc;
+pub mod wire;
 
 pub use ipam::{AllocError, FamilyPolicy, Ipam, PoolUsage, PortKey, Protocol, Request, SvcKey};
 pub use liveness::Liveness;
