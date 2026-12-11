@@ -1,0 +1,81 @@
+{
+  "comment": "The ONE list of every way the RustKube run differs from upstream `make test-cmd` (hack/make-rules/test-cmd.sh v1.37.3). The upstream test/cmd scripts and hack/lib are never patched: rk-driver.sh replaces only the server start-up functions test-cmd.sh itself defines, and both sides source shims.sh (WHAT names only, see plan.py). Each id appears in rk-driver.sh / the drivers where it is implemented. `evidence_re` (optional) marks a failure whose evidence matches as probably caused by that deviation: compare.py still reports it, under the deviation, never hides it. Nothing is skipped.",
+  "deviations": [
+    {
+      "id": "D-BUILD",
+      "sides": [
+        "rustkube",
+        "upstream"
+      ],
+      "upstream": "test-cmd.sh and setup() run `make WHAT=cmd/...` to build kubectl, kubectl-convert, kube-apiserver and kube-controller-manager from source",
+      "here": "`make` on PATH is a no-op stub; _output/bin holds the sha256-pinned v1.37.3 release binaries (fetch.sh)",
+      "why": "no Go build of Kubernetes; the release binaries are the same version and are what users run"
+    },
+    {
+      "id": "D-STORE",
+      "sides": [
+        "rustkube"
+      ],
+      "upstream": "kube::etcd::start runs etcd on 127.0.0.1:2379",
+      "here": "kube::etcd::start/cleanup are no-ops",
+      "why": "RustKube embeds its durable store"
+    },
+    {
+      "id": "D-VERSION",
+      "sides": [
+        "rustkube"
+      ],
+      "upstream": "test-cmd.sh first boots kube-apiserver --version=<v>-custom and checks gitVersion in /version",
+      "here": "not run",
+      "why": "RustKube has no version override flag (kube-apiserver --version=...); not a kubectl behaviour"
+    },
+    {
+      "id": "D-SERVER",
+      "sides": [
+        "rustkube"
+      ],
+      "upstream": "kube-apiserver (--bind-address 127.0.0.1 --secure-port 6443 --service-cluster-ip-range 10.0.0.0/24) + kube-controller-manager as separate processes",
+      "here": "one `rustkube server --no-agent --bind-addr 127.0.0.1:6443 --service-cidr 10.0.0.0/24` as an ordinary user: in-process controllers AND scheduler (upstream test-cmd runs no scheduler; with no schedulable node pods stay Pending either way). Controller readiness = the default ServiceAccount exists (upstream waits for the KCM /healthz)",
+      "why": "the single binary is the product; there is no separate controller-manager to start"
+    },
+    {
+      "id": "D-ADDONS",
+      "sides": [
+        "rustkube"
+      ],
+      "upstream": "a bare kube-apiserver + KCM: no DNS add-on, no metrics.k8s.io, no CSI driver",
+      "here": "--disable coredns,metrics-api,csi",
+      "why": "keep discovery and the namespaces the scripts list comparable"
+    },
+    {
+      "id": "D-ADMISSION",
+      "sides": [
+        "rustkube"
+      ],
+      "upstream": "--enable-admission-plugins=LimitRanger,ResourceQuota --disable-admission-plugins=ServiceAccount,DefaultStorageClass,DefaultTolerationSeconds,MutatingAdmissionWebhook,ValidatingAdmissionWebhook,StorageObjectInUseProtection",
+      "here": "RustKube's fixed admission chain: ServiceAccount, DefaultStorageClass, DefaultTolerationSeconds, StorageObjectInUseProtection, PodSecurity, Priority, RuntimeClass, ... and webhooks are always on",
+      "why": "RustKube has no --enable/--disable-admission-plugins; pods gain a token volume, default tolerations and need the namespace's default ServiceAccount to exist",
+      "evidence_re": "error looking up service account|serviceaccount \\\"default\\\" not found|kube-api-access-|node\\.kubernetes\\.io/(not-ready|unreachable)|kubernetes\\.io/pvc-protection|kubernetes\\.io/pv-protection|violates PodSecurity|storageclass\\.kubernetes\\.io/is-default-class"
+    },
+    {
+      "id": "D-AUTHN",
+      "sides": [
+        "rustkube"
+      ],
+      "upstream": "--token-auth-file=hack/testdata/auth-tokens.csv (admin-token -> user admin, group system:masters) and --client-ca-file=hack/testdata/ca/ca.crt",
+      "here": "the kubeconfig user test-admin additionally carries an X.509 cert CN=admin O=system:masters from the RustKube CA (rk_issue_admin_cert), so kubectl through the test kubeconfig authenticates as the same identity. Requests that present only `admin-token` (curl -H 'Authorization: Bearer admin-token', exec credential plugins, hand-written kubeconfigs) and certs from hack/testdata/ca are rejected (401)",
+      "why": "RustKube has no --token-auth-file and no extra --client-ca-file; both are missing features, reported as gaps, not hidden",
+      "evidence_re": "Unauthorized|\\b401\\b|must be logged in|provide credentials"
+    },
+    {
+      "id": "D-AUTHZ",
+      "sides": [
+        "rustkube"
+      ],
+      "upstream": "--authorization-mode=RBAC,AlwaysAllow",
+      "here": "RBAC only, plus ClusterRoleBinding rk-test-cmd-always-allow (cluster-admin to system:authenticated + system:unauthenticated)",
+      "why": "RustKube has no authorization-mode flag; this binding allows what AlwaysAllow allows. Visible differences: one extra ClusterRoleBinding, and SAR/can-i reasons name it",
+      "evidence_re": "rk-test-cmd-always-allow"
+    }
+  ]
+}
