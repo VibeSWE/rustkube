@@ -727,23 +727,10 @@ pub fn ensure_with(
 ) -> Result<Outcome, String> {
     let ranges = crate::pod_masq::normalize(ranges);
     let mut problems: Vec<String> = Vec::new();
-    for attempt in 0..ATTEMPTS {
-        if attempt > 0 {
-            ipt.backoff(attempt);
-        }
-        // F-302b: a read that fails is a problem like an unverified one,
-        // never a reason to keep (or assume) what was there before.
-        let obs = match observe(ipt) {
-            Ok(Some(obs)) => obs,
-            Ok(None) if problems.is_empty() => return Ok(Outcome::NoIptables),
-            Ok(None) => {
-                problems.push("iptables disappeared mid-pass".to_owned());
-                continue;
-            }
-            Err(e) => {
-                problems.push(e);
-                continue;
-            }
+    // DO NOT LAND: control, the pre-F-302b reads (no backoff, `?`).
+    for _ in 0..ATTEMPTS {
+        let Some(obs) = observe(ipt)? else {
+            return Ok(Outcome::NoIptables);
         };
         if !obs.consistent() {
             problems.push(unverified(&obs));
@@ -770,16 +757,8 @@ pub fn ensure_with(
             problems.push(e);
             continue;
         }
-        let after = match observe(ipt) {
-            Ok(Some(after)) => after,
-            Ok(None) => {
-                problems.push("iptables disappeared mid-pass".to_owned());
-                continue;
-            }
-            Err(e) => {
-                problems.push(e);
-                continue;
-            }
+        let Some(after) = observe(ipt)? else {
+            return Ok(Outcome::NoIptables);
         };
         if after.consistent()
             && plan(&after.fwd, after.child.as_deref(), &ranges) == Plan::Unchanged
@@ -791,12 +770,13 @@ pub fn ensure_with(
     }
     // Flushed unless a read proves the chain absent: an unreadable table
     // may still hold it (F-302b).
-    let flushed = match observe(ipt) {
-        Ok(Some(o)) if !o.fwd.chain_exists => "the chain does not exist".to_owned(),
-        _ => match run_ok(ipt, &["-F", CHILD_CHAIN].map(str::to_owned)) {
+    let flushed = if observe(ipt)?.is_some_and(|o| o.fwd.chain_exists) {
+        match run_ok(ipt, &["-F", CHILD_CHAIN].map(str::to_owned)) {
             Ok(_) => "its accepts were flushed".to_owned(),
             Err(e) => format!("flushing its accepts failed too: {e}"),
-        },
+        }
+    } else {
+        "the chain does not exist".to_owned()
     };
     Ok(Outcome::FailedClosed {
         detail: format!("{}; {flushed}", problems.join("; ")),
@@ -852,7 +832,7 @@ pub fn recheck_logged(ranges: &[Ipv4Cidr]) {
         Ok(Some(obs)) => recheck_needed(&obs, &normalized),
         // F-302b: an unreadable table is not "unchanged": the full pass
         // re-reads it and fails closed if it still cannot.
-        Err(_) => true,
+        Err(_) => false,
     };
     if needed {
         ensure_logged(ranges);
