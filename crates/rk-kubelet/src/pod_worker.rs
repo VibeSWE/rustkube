@@ -324,16 +324,54 @@ pub(crate) fn truncate_pod_hostname(raw: &str) -> String {
     }
 }
 
-/// Computes the sandbox UTS hostname for `pod` (`spec.hostname` if set,
-/// otherwise `metadata.name`, truncated to an RFC 1123 label <= 63 bytes).
+/// Computes the pod hostname (upstream `GeneratePodHostNameAndDomain`):
+/// `spec.hostnameOverride` if set (GA in v1.37; the pod then has no
+/// domain), else `spec.hostname`, else `metadata.name`, truncated to
+/// <= 63 bytes.
 #[must_use]
 pub(crate) fn pod_hostname(pod: &v1::Pod) -> String {
-    let raw = if pod.spec.hostname.is_empty() {
-        pod.metadata.name.as_str()
-    } else {
-        pod.spec.hostname.as_str()
+    let raw = match pod.spec.hostname_override.as_deref() {
+        Some(o) => o,
+        None if pod.spec.hostname.is_empty() => pod.metadata.name.as_str(),
+        None => pod.spec.hostname.as_str(),
     };
     truncate_pod_hostname(raw)
+}
+
+/// Longest FQDN the kernel `nodename` field holds (upstream
+/// `GetNodenameForKernel`: 64 bytes).
+pub(crate) const MAX_POD_FQDN_LEN: usize = 64;
+
+/// The sandbox UTS hostname (upstream `generatePodSandboxConfig`:
+/// `GeneratePodHostNameAndDomain` then `GetNodenameForKernel`): the pod's
+/// FQDN `<hostname>.<subdomain>.<ns>.svc.<clusterDomain>` when
+/// `setHostnameAsFQDN: true` and the pod has a domain (a `subdomain` and
+/// no `hostnameOverride`), else [`pod_hostname`]. An FQDN over
+/// [`MAX_POD_FQDN_LEN`] bytes is upstream's error, which the caller reports
+/// as `FailedCreatePodSandBox` while the pod stays `Pending`.
+pub(crate) fn pod_kernel_hostname(
+    pod: &v1::Pod,
+    cluster_domain: &str,
+) -> std::result::Result<String, String> {
+    let hostname = pod_hostname(pod);
+    let has_domain = pod.spec.hostname_override.is_none() && !pod.spec.subdomain.is_empty();
+    if !has_domain || pod.spec.set_hostname_as_fqdn != Some(true) {
+        return Ok(hostname);
+    }
+    let fqdn = format!(
+        "{hostname}.{}.{}.svc.{}",
+        pod.spec.subdomain,
+        pod.metadata.namespace,
+        cluster_domain.trim().trim_end_matches('.')
+    );
+    if fqdn.len() > MAX_POD_FQDN_LEN {
+        return Err(format!(
+            "failed to construct FQDN from pod hostname and cluster domain, FQDN {fqdn} is too \
+             long ({MAX_POD_FQDN_LEN} characters is the max, {} characters requested)",
+            fqdn.len()
+        ));
+    }
+    Ok(fqdn)
 }
 
 /// Go-style duration (`10s`, `1m20s`, `5m0s`) used in back-off messages.
@@ -2748,7 +2786,19 @@ impl<E: KubeletEnv> Worker<E> {
             }
         };
         self.st.runtime_handler = Some(runtime_handler.clone());
-        let cfg = sandbox_config(&self.uid, &pod, runtime_handler);
+        let mut cfg = sandbox_config(&self.uid, &pod, runtime_handler);
+        if !pod.spec.host_network {
+            match pod_kernel_hostname(&pod, &self.sh.config.cluster_domain) {
+                Ok(h) => cfg.hostname = h,
+                Err(e) => {
+                    let msg = format!("Failed to create pod sandbox: {e}");
+                    self.record("", EventType::Warning, reason::FAILED_CREATE_SANDBOX, &msg)
+                        .await;
+                    self.retry_sandbox();
+                    return Ok(None);
+                }
+            }
+        }
         let precheck = if !rt.supports_runtime_handler(&cfg.runtime_handler) {
             Err(err(
                 ErrorKind::Unsupported,
@@ -6204,6 +6254,55 @@ mod tests {
         ] {
             assert_eq!(mount_failed_message(p, detail), want, "{detail}");
         }
+    }
+
+    /// Upstream `GeneratePodHostNameAndDomain` + `GetNodenameForKernel`.
+    #[test]
+    fn kernel_hostname_honours_override_and_set_hostname_as_fqdn() {
+        let mut p = v1::Pod::default();
+        p.metadata.name = "web".into();
+        p.metadata.namespace = "ns".into();
+        assert_eq!(
+            pod_kernel_hostname(&p, "cluster.local").as_deref(),
+            Ok("web")
+        );
+        p.spec.hostname = "custom-host".into();
+        p.spec.subdomain = "t".into();
+        assert_eq!(
+            pod_kernel_hostname(&p, "cluster.local").as_deref(),
+            Ok("custom-host"),
+            "a subdomain alone keeps the short name"
+        );
+        p.spec.set_hostname_as_fqdn = Some(true);
+        assert_eq!(
+            pod_kernel_hostname(&p, "cluster.local.").as_deref(),
+            Ok("custom-host.t.ns.svc.cluster.local")
+        );
+        p.spec.hostname_override = Some("override.example.host".into());
+        assert_eq!(pod_hostname(&p), "override.example.host");
+        assert_eq!(
+            pod_kernel_hostname(&p, "cluster.local").as_deref(),
+            Ok("override.example.host"),
+            "an override has no domain, so no FQDN"
+        );
+        p.spec.hostname_override = None;
+        p.spec.hostname = "h".repeat(50);
+        let e = pod_kernel_hostname(&p, "cluster.local").expect_err("too long");
+        let fqdn = format!("{}.t.ns.svc.cluster.local", "h".repeat(50));
+        assert_eq!(
+            e,
+            format!(
+                "failed to construct FQDN from pod hostname and cluster domain, FQDN {fqdn} is \
+                 too long (64 characters is the max, {} characters requested)",
+                fqdn.len()
+            )
+        );
+        p.spec.hostname = "h".repeat(64 - ".t.ns.svc.cluster.local".len());
+        assert_eq!(
+            pod_kernel_hostname(&p, "cluster.local").map(|h| h.len()),
+            Ok(64),
+            "exactly 64 bytes fits"
+        );
     }
 
     /// Probe: [`PodUpdate`] clones made by the `refresh` channel read over
