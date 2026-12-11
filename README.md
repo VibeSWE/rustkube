@@ -51,6 +51,16 @@ kubectl certificate approve NAME   # or: kubectl certificate deny NAME
 ```
 Approve only when `spec.username` is `system:node:NODE` (groups include `system:nodes`) for the worker you joined, and the requested SANs (`kubectl get csr NAME -o jsonpath='{.spec.request}' | base64 -d | openssl req -noout -text`) are exactly DNS `NODE` and that node's IP (`kubectl get node NODE -o wide`). Then confirm `kubectl logs` and `kubectl exec` work for a pod on that worker.
 
+### LoadBalancer Services
+Off by default (`type: LoadBalancer` stays `<pending>`, as upstream without a cloud). `--lb-mode=l2` hands out addresses from your pools and makes one node answer ARP/NDP for each, moving it when that node fails (MetalLB layer-2 style; `metallb.io/loadBalancerIPs`, `address-pool` and `allow-shared-ip` annotations work unchanged). `--lb-mode=node-ip` uses the nodes' own addresses (one Service per port, k3s ServiceLB style).
+
+```sh
+rustkube server --lb-mode l2 --lb-pool 198.51.100.240-198.51.100.250   # unused addresses on the nodes' LAN, outside DHCP
+kubectl get svc                       # EXTERNAL-IP from the pool
+kubectl describe svc NAME             # events: IPAllocated, nodeAssigned, AllocationFailed (with the reason)
+```
+Workers follow the server's mode; `rustkube agent --lb-interface IFACE` picks the LAN interface when the route to the pool is ambiguous. `--lb-failover-timeout` (default 10s) bounds failover; a node that loses the API server stops answering after half of it. Label a node `node.kubernetes.io/exclude-from-external-load-balancers` to keep addresses off it. `--lb-mode=off` releases every address RustKube handed out. Use only one load balancer per Service class: Services with another `loadBalancerClass` (MetalLB, Tailscale, a cloud) are never touched.
+
 ## Architecture Documentation
 Synthesized from 30 independent architectural RFCs (10 tracks × 3 models: Gemini 4 Neon, Claude Fable 5.2, GPT-6.2 Astra):
 

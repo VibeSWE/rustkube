@@ -2656,6 +2656,7 @@ dependencies = [
  "rk-informer",
  "rk-kubelet",
  "rk-kubelet-streaming",
+ "rk-lb",
  "rk-proxy",
  "rk-raft-store",
  "rk-raft-store-snapshot",

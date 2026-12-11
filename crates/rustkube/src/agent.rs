@@ -254,6 +254,9 @@ options:
                                   control plane's --network-policy=off is followed), or
                                   off (the CNI enforces; a table left by a native run is
                                   removed)
+  --lb-interface <IFACE>          interface answering ARP/NDP for this node's load-balancer
+                                  addresses when the control plane runs --lb-mode=l2
+                                  (default: the one routing to the first pool)
   -h, --help                      show this help
 
 commands (talk to the running agent over <data-dir>/agent.sock, root only):
@@ -513,6 +516,10 @@ pub struct AgentConfig {
     pub network_policy_explicit: bool,
     /// Node Lease renew interval override (`None`: kubelet default).
     pub lease_renew_interval: Option<Duration>,
+    /// `--lb-interface`: where this node's layer-2 load-balancer speaker
+    /// answers when the control plane runs `--lb-mode=l2` (default: the
+    /// interface routing to the first pool).
+    pub lb_interface: Option<String>,
     /// How the default pod network reaches other Nodes
     /// (`--pod-network-backend`, `--vxlan-*`).
     pub pod_overlay: PodNetworkSettings,
@@ -573,6 +580,7 @@ impl AgentConfig {
             proxy: AgentProxy::Off,
             network_policy: AgentNetpol::Off,
             network_policy_explicit: false,
+            lb_interface: None,
             lease_renew_interval: None,
             pod_overlay: PodNetworkSettings::default(),
             pod_overlay_given: cluster_settings::OverlayGiven::default(),
@@ -708,6 +716,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut overlay_given = cluster_settings::OverlayGiven::default();
     let mut proxy: Option<bool> = None;
     let mut network_policy: Option<NetworkPolicyMode> = None;
+    let mut lb_interface: Option<String> = None;
     let mut socket = None;
     let mut cni_conf = None;
     let mut cni_bin = None;
@@ -800,6 +809,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                     format!("invalid --network-policy {value:?}: expected native or off")
                 })?);
             }
+            "--lb-interface" => lb_interface = Some(value),
             "--node-name" => node_name = Some(value),
             "--node-ip" => node_ip = Some(value),
             "--kubelet-port" => {
@@ -936,6 +946,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 overlay_given,
                 proxy,
                 network_policy,
+                lb_interface,
                 socket,
                 cni_conf,
                 cni_bin,
@@ -995,6 +1006,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             overlay_given,
             proxy,
             network_policy,
+            lb_interface,
             socket,
             cni_conf,
             cni_bin,
@@ -1024,6 +1036,7 @@ struct CommonFlags {
     overlay_given: cluster_settings::OverlayGiven,
     proxy: Option<bool>,
     network_policy: Option<NetworkPolicyMode>,
+    lb_interface: Option<String>,
     socket: Option<PathBuf>,
     cni_conf: Option<PathBuf>,
     cni_bin: Option<PathBuf>,
@@ -1108,6 +1121,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
         Some(NetworkPolicyMode::Off) => AgentNetpol::OffRemoveStale,
     };
     cfg.network_policy_explicit = f.network_policy.is_some();
+    cfg.lb_interface = f.lb_interface;
     cfg.validate().map_err(|e| e.to_string())
 }
 
@@ -3768,6 +3782,99 @@ async fn resolve_from_server(
     Ok(())
 }
 
+/// The control plane's layer-2 load-balancer settings (`Some` only for
+/// `--lb-mode=l2`), read once before the kubelet starts so its Lease renews
+/// fast enough for failover. A server that does not say (older, or the read
+/// fails) means no speaker on this node: its addresses stay with the other
+/// nodes, never answered twice.
+async fn lb_settings(
+    cfg: &mut AgentConfig,
+    client: &RemoteClient,
+) -> Option<rustkube_server_single::lb::PublishedLb> {
+    use rustkube_server_single::node_config::{NAME, NAMESPACE};
+    let cm = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.get_typed::<Kube<rk_api_core::ConfigMap>>(
+            &enroll_ctx(),
+            NamespaceScope::Namespaced(NAMESPACE.to_owned()),
+            NAME,
+            &GetOptions::default(),
+        ),
+    )
+    .await;
+    let data = match cm {
+        Ok(Ok(cm)) => cm.0.data.unwrap_or_default(),
+        Ok(Err(e)) => {
+            rustkube_server_single::log::warn("agent", "lb_settings", e.to_string());
+            return None;
+        }
+        Err(_elapsed) => {
+            rustkube_server_single::log::warn("agent", "lb_settings", "timed out");
+            return None;
+        }
+    };
+    let lb = match rustkube_server_single::lb::published(&data) {
+        Ok(lb) => lb,
+        Err(e) => {
+            rustkube_server_single::log::warn("agent", "lb_settings", e);
+            return None;
+        }
+    };
+    if lb.mode != rk_lb::LbMode::L2 {
+        return None;
+    }
+    let timeout = lb
+        .failover_timeout
+        .unwrap_or(rk_lb::mode::DEFAULT_FAILOVER_TIMEOUT);
+    let renew = rk_lb::mode::lease_renew_interval(timeout);
+    cfg.lease_renew_interval = Some(cfg.lease_renew_interval.map_or(renew, |r| r.min(renew)));
+    rustkube_server_single::log::info(
+        "agent",
+        "lb_settings",
+        format!(
+            "mode=l2 failover_timeout={}ms lease_renew={}ms",
+            timeout.as_millis(),
+            renew.as_millis()
+        ),
+    );
+    Some(lb)
+}
+
+/// Starts the layer-2 speaker when the cluster runs `--lb-mode=l2`
+/// (`lb` is what [`lb_settings`] read; `None`: no speaker on this node).
+#[cfg(target_os = "linux")]
+fn spawn_lb_speaker(
+    cfg: &AgentConfig,
+    client: &RemoteClient,
+    lb: Option<rustkube_server_single::lb::PublishedLb>,
+    shutdown: ShutdownSignal,
+) {
+    let Some(lb) = lb else { return };
+    drop(tokio::spawn(rustkube_server_single::lb::run_speaker(
+        client.clone(),
+        enroll_ctx(),
+        rustkube_server_single::lb::SpeakerConfig {
+            node_name: cfg.node_name.clone(),
+            pools: lb.pools,
+            interface: cfg.lb_interface.clone(),
+            failover_timeout: lb
+                .failover_timeout
+                .unwrap_or(rk_lb::mode::DEFAULT_FAILOVER_TIMEOUT),
+        },
+        shutdown,
+    )));
+}
+
+/// No layer-2 speaker off Linux (it needs `AF_PACKET`).
+#[cfg(not(target_os = "linux"))]
+fn spawn_lb_speaker(
+    _cfg: &AgentConfig,
+    _client: &RemoteClient,
+    _lb: Option<rustkube_server_single::lb::PublishedLb>,
+    _shutdown: ShutdownSignal,
+) {
+}
+
 /// Bootstraps credentials (if needed) and starts the kubelet + rotator.
 ///
 /// # Errors
@@ -3794,6 +3901,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         net.as_ref(),
     ))
     .await?;
+    let lb = Box::pin(lb_settings(&mut cfg, &client)).await;
     let status = Arc::new(RotationStatus::default());
     status.set(info);
     let trigger = Arc::new(Notify::new());
@@ -3874,6 +3982,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         }
     };
     let network = default_network::spawn(&cfg, add_gate, &client, bg.signal());
+    spawn_lb_speaker(&cfg, &client, lb, bg.signal());
     let node_shutdown = kubelet.arm_node_shutdown(cfg.drain_on_sleep);
     if let Some(ns) = node_shutdown.clone() {
         drop(tokio::spawn(log_node_shutdown(ns)));
