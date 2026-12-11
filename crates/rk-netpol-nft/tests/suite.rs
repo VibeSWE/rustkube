@@ -1334,13 +1334,16 @@ fn real_kernel_cutover_at_the_pinned_size_boundary_is_retryable() {
 /// range" shortcut in `port_exprs` unchecked.
 #[test]
 fn dual_stack_ip_blocks_and_open_ended_port_ranges_match_the_plan() {
-    let v6 = |net: u16, host: u16| IpAddr::from([0xfd00, 0, 0, net, 0, 0, 0, host]);
+    // Pods live in the gated pod ranges; the ipBlock peers are outside them
+    // (an unknown address INSIDE a gated pod range is dropped as spoofed).
+    let pod6 = |host: u16| IpAddr::from([0xfd00, 0, 0, 0, 0, 0, 0, host]);
+    let v6 = |net: u16, host: u16| IpAddr::from([0x2001, 0xdb8, 0, net, 0, 0, 0, host]);
     let pod = |name: &str, last: u8, host: u16| PodInfo {
         namespace: "x".into(),
         name: name.into(),
         node_name: "node-0".into(),
         labels: labels(&[("pod", name)]),
-        ips: vec![IpAddr::from([10, 0, 0, last]), v6(0, host)],
+        ips: vec![IpAddr::from([10, 0, 0, last]), pod6(host)],
         host_network: false,
         named_ports: vec![],
     };
@@ -1363,8 +1366,8 @@ fn dual_stack_ip_blocks_and_open_ended_port_ranges_match_the_plan() {
     np.spec.policy_types = vec!["Ingress".into()];
     np.spec.ingress = vec![NetworkPolicyIngressRule {
         from: vec![
-            block("fd00::/64", &["fd00::2/127"]),
-            block("10.0.0.0/24", &["10.0.0.2/31"]),
+            block("2001:db8::/64", &["2001:db8::2/127"]),
+            block("192.0.2.0/24", &["192.0.2.2/31"]),
         ],
         ports: vec![NetworkPolicyPort {
             protocol: Some("TCP".into()),
@@ -1379,15 +1382,15 @@ fn dual_stack_ip_blocks_and_open_ended_port_ranges_match_the_plan() {
     let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
     ap.sync(&plan).unwrap();
 
-    let v4 = |last: u8| IpAddr::from([10, 0, 0, last]);
+    let v4 = |last: u8| IpAddr::from([192, 0, 2, last]);
     let cases: [(IpAddr, [IpAddr; 5]); 2] = [
         (
-            v6(0, 1),
+            pod6(1),
             [v6(0, 2), v6(0, 3), v6(0, 4), v6(1, 4), v6(0, 0xffff)],
         ),
         (
-            v4(1),
-            [v4(2), v4(3), v4(4), v4(200), "10.0.1.4".parse().unwrap()],
+            IpAddr::from([10, 0, 0, 1]),
+            [v4(2), v4(3), v4(4), v4(200), "192.0.3.4".parse().unwrap()],
         ),
     ];
     for (dst, srcs) in cases {
@@ -1411,7 +1414,8 @@ fn dual_stack_ip_blocks_and_open_ended_port_ranges_match_the_plan() {
         }
     }
     // The oracle itself: inside the block, outside its except, ports 1000..=65535.
-    for (src, dst) in [(v6(0, 4), v6(0, 1)), (v4(4), v4(1))] {
+    let (a4, a6) = (IpAddr::from([10, 0, 0, 1]), pod6(1));
+    for (src, dst) in [(v6(0, 4), a6), (v4(4), a4)] {
         assert_eq!(
             plan.verdict(src, dst, Protocol::Tcp, 65535),
             Verdict::Accept
@@ -1420,15 +1424,15 @@ fn dual_stack_ip_blocks_and_open_ended_port_ranges_match_the_plan() {
         assert_ne!(plan.verdict(src, dst, Protocol::Tcp, 999), Verdict::Accept);
     }
     assert_ne!(
-        plan.verdict(v6(0, 3), v6(0, 1), Protocol::Tcp, 1000),
+        plan.verdict(v6(0, 3), a6, Protocol::Tcp, 1000),
         Verdict::Accept
     );
     assert_ne!(
-        plan.verdict(v6(1, 4), v6(0, 1), Protocol::Tcp, 1000),
+        plan.verdict(v6(1, 4), a6, Protocol::Tcp, 1000),
         Verdict::Accept
     );
     assert_ne!(
-        plan.verdict(v4(3), v4(1), Protocol::Tcp, 1000),
+        plan.verdict(v4(3), a4, Protocol::Tcp, 1000),
         Verdict::Accept
     );
 }
