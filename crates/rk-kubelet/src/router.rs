@@ -1243,6 +1243,10 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
+    fn supports_device_mappings(&self) -> bool {
+        self.default.supports_device_mappings()
+    }
+
     fn supports_user_namespaces(&self) -> bool {
         self.default.supports_user_namespaces()
     }
@@ -1287,10 +1291,6 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
 
     fn supports_apparmor_profile(&self, profile: &crate::runtime::AppArmorProfile) -> bool {
         self.default.supports_apparmor_profile(profile)
-    }
-
-    fn supports_device_mappings(&self) -> bool {
-        self.default.supports_device_mappings()
     }
 
     fn apparmor_runtime_default_is_unconfined(&self) -> bool {
