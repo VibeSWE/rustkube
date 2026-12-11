@@ -1573,37 +1573,37 @@ pub fn enc_event(w: &mut Writer<'_>, ev: &Event) {
     w.u64(ev.ts_ns);
     match &ev.kind {
         EventKind::SandboxCreated(s) => {
-            w.u8(1);
+            w.u8(EV_SANDBOX_CREATED);
             enc_sandbox_spec_tail(w, s);
         }
         EventKind::SandboxStopped(p) => {
-            w.u8(2);
+            w.u8(EV_SANDBOX_STOPPED);
             enc_pod(w, p);
         }
         EventKind::SandboxRemoved(p) => {
-            w.u8(3);
+            w.u8(EV_SANDBOX_REMOVED);
             enc_pod(w, p);
         }
         EventKind::ContainerCreated(s) => {
-            w.u8(4);
+            w.u8(EV_CONTAINER_CREATED);
             enc_container_spec(w, s);
         }
         EventKind::ContainerStarted { id, pid } => {
-            w.u8(5);
+            w.u8(EV_CONTAINER_STARTED);
             enc_id(w, id);
             w.i32(*pid);
         }
         EventKind::ContainerExited { id, exit } => {
-            w.u8(6);
+            w.u8(EV_CONTAINER_EXITED);
             enc_id(w, id);
             enc_exit(w, exit);
         }
         EventKind::ContainerRemoved(id) => {
-            w.u8(7);
+            w.u8(EV_CONTAINER_REMOVED);
             enc_id(w, id);
         }
         EventKind::ContainerLogIncomplete(id) => {
-            w.u8(8);
+            w.u8(EV_CONTAINER_LOG_INCOMPLETE);
             enc_id(w, id);
         }
     }
@@ -1918,6 +1918,74 @@ fn dec_id(r: &mut Reader<'_>) -> Result<ContainerId, DecodeError> {
 
 fn dec_pod(r: &mut Reader<'_>) -> Result<PodUid, DecodeError> {
     PodUid::new(r.str()?).ok_or(DecodeError("pod uid"))
+}
+
+/// F-293: the container id that leads an id-first event payload
+/// (`ContainerStarted` / `Exited` / `Removed` / `LogIncomplete`) whose rest
+/// did not decode, so the journal can quarantine that container.
+pub(crate) fn salvage_container_id(r: &mut Reader<'_>) -> Option<ContainerId> {
+    dec_id(r).ok()
+}
+
+/// F-293: the pod uid that leads a pod-first payload whose rest did not
+/// decode (`SandboxStopped` / `SandboxRemoved`).
+pub(crate) fn salvage_pod_uid(r: &mut Reader<'_>) -> Option<PodUid> {
+    dec_pod(r).ok()
+}
+
+/// F-293: what a journal reader can still learn from a container spec that
+/// [`dec_container_spec`] (or a snapshot tail) refused, e.g. one carrying an
+/// extension tag a newer rt wrote: the base fields when they decode, else
+/// only the id and pod. `None` unless both the id and the pod are known.
+/// The tail (mounts, security extensions) is never guessed: a container
+/// read this way is quarantined, never started (see
+/// [`crate::journal::State::unreadable_containers`]).
+pub(crate) fn salvage_container_spec(buf: &[u8]) -> Option<ContainerSpec> {
+    if let Ok(spec) = dec_container_spec_base(&mut Reader::new(buf)) {
+        return (spec.id.is_some() && spec.pod_uid.is_some()).then_some(spec);
+    }
+    let mut r = Reader::new(buf);
+    let id = r.opt(dec_id).ok()??;
+    let pod_uid = r.opt(dec_pod).ok()??;
+    Some(ContainerSpec {
+        id: Some(id),
+        pod_uid: Some(pod_uid),
+        ..ContainerSpec::default()
+    })
+}
+
+/// F-293: what a journal reader can still learn from a sandbox spec that
+/// [`dec_sandbox_spec_tail`] refused (an unknown flag bit or extension a
+/// newer rt wrote): the pod, and when they decode its names and the KNOWN
+/// flag bits. `user_ns` is never guessed. `None` without the pod uid. A
+/// sandbox read this way is quarantined: `NotReady`, no new containers
+/// (see [`crate::journal::State::unreadable_sandboxes`]).
+pub(crate) fn salvage_sandbox_spec(r: &mut Reader<'_>) -> Option<SandboxSpec> {
+    let pod_uid = dec_pod(r).ok()?;
+    let mut spec = SandboxSpec {
+        pod_uid,
+        name: String::new(),
+        namespace: String::new(),
+        hostname: String::new(),
+        share_pid: false,
+        host_network: false,
+        host_pid: false,
+        host_ipc: false,
+        user_ns: None,
+    };
+    let (Ok(name), Ok(namespace), Ok(hostname), Ok(flags)) =
+        (r.string(), r.string(), r.string(), r.u8())
+    else {
+        return Some(spec);
+    };
+    spec.name = name;
+    spec.namespace = namespace;
+    spec.hostname = hostname;
+    spec.share_pid = flags & SANDBOX_FLAG_SHARE_PID != 0;
+    spec.host_network = flags & SANDBOX_FLAG_HOST_NETWORK != 0;
+    spec.host_pid = flags & SANDBOX_FLAG_HOST_PID != 0;
+    spec.host_ipc = flags & SANDBOX_FLAG_HOST_IPC != 0;
+    Some(spec)
 }
 
 fn dec_strs(r: &mut Reader<'_>) -> Result<Vec<String>, DecodeError> {
@@ -2388,6 +2456,18 @@ fn dec_sandbox_status_v2(r: &mut Reader<'_>) -> Result<SandboxStatus, DecodeErro
     Ok(st)
 }
 
+/// Event kind wire codes ([`enc_event`] / [`dec_event`]; the journal's F-293
+/// salvage reads them too). Every kind's payload starts with its object id
+/// (pod uid or container id), and a newer rt only appends to a payload.
+pub(crate) const EV_SANDBOX_CREATED: u8 = 1;
+pub(crate) const EV_SANDBOX_STOPPED: u8 = 2;
+pub(crate) const EV_SANDBOX_REMOVED: u8 = 3;
+pub(crate) const EV_CONTAINER_CREATED: u8 = 4;
+pub(crate) const EV_CONTAINER_STARTED: u8 = 5;
+pub(crate) const EV_CONTAINER_EXITED: u8 = 6;
+pub(crate) const EV_CONTAINER_REMOVED: u8 = 7;
+pub(crate) const EV_CONTAINER_LOG_INCOMPLETE: u8 = 8;
+
 /// Decodes an event body.
 ///
 /// # Errors
@@ -2396,20 +2476,20 @@ pub fn dec_event(r: &mut Reader<'_>) -> Result<Event, DecodeError> {
     let seq = r.u64()?;
     let ts_ns = r.u64()?;
     let kind = match r.u8()? {
-        1 => EventKind::SandboxCreated(Box::new(dec_sandbox_spec_tail(r)?)),
-        2 => EventKind::SandboxStopped(dec_pod(r)?),
-        3 => EventKind::SandboxRemoved(dec_pod(r)?),
-        4 => EventKind::ContainerCreated(Box::new(dec_container_spec(r)?)),
-        5 => EventKind::ContainerStarted {
+        EV_SANDBOX_CREATED => EventKind::SandboxCreated(Box::new(dec_sandbox_spec_tail(r)?)),
+        EV_SANDBOX_STOPPED => EventKind::SandboxStopped(dec_pod(r)?),
+        EV_SANDBOX_REMOVED => EventKind::SandboxRemoved(dec_pod(r)?),
+        EV_CONTAINER_CREATED => EventKind::ContainerCreated(Box::new(dec_container_spec(r)?)),
+        EV_CONTAINER_STARTED => EventKind::ContainerStarted {
             id: dec_id(r)?,
             pid: r.i32()?,
         },
-        6 => EventKind::ContainerExited {
+        EV_CONTAINER_EXITED => EventKind::ContainerExited {
             id: dec_id(r)?,
             exit: dec_exit(r)?,
         },
-        7 => EventKind::ContainerRemoved(dec_id(r)?),
-        8 => EventKind::ContainerLogIncomplete(dec_id(r)?),
+        EV_CONTAINER_REMOVED => EventKind::ContainerRemoved(dec_id(r)?),
+        EV_CONTAINER_LOG_INCOMPLETE => EventKind::ContainerLogIncomplete(dec_id(r)?),
         _ => return Err(DecodeError("event kind")),
     };
     Ok(Event { seq, ts_ns, kind })
