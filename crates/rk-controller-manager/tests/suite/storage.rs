@@ -3039,15 +3039,75 @@ async fn omitted_class_pvc_deleted_between_prebind_get_and_pv_put_keeps_pv_avail
     )
     .await;
 
-    consistently(
-        "pv-class-a must stay Available with no claimRef and never become Released",
-        Duration::from_millis(500),
-        || {
-            pv_of(&server, "pv-class-a")
-                .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
-        },
-    )
-    .await;
+    // DO-NOT-LAND (F-262 stress instrumentation): sample the original 500 ms
+    // window; on a violation keep sampling 3 s more and dump every distinct
+    // PV/PVC state, so the stress loop can tell a legitimate bind from a
+    // Released/reclaimed PV.
+    let snap = || {
+        let pv = pv_of(&server, "pv-class-a");
+        let pvc = pvc_of(&server, "astra1", "c-omitted");
+        let pv_s = pv.as_ref().map_or_else(
+            || "PV=GONE".to_owned(),
+            |p| {
+                format!(
+                    "PV phase={} claimRef={:?}",
+                    p.status.phase,
+                    p.spec.claim_ref.as_deref().map(|r| (
+                        r.namespace.clone(),
+                        r.name.clone(),
+                        r.uid.clone()
+                    ))
+                )
+            },
+        );
+        let pvc_s = pvc.as_ref().map_or_else(
+            || "PVC=GONE".to_owned(),
+            |c| {
+                format!(
+                    "PVC uid={} class={:?} volumeName={:?} phase={} deleting={}",
+                    c.metadata.uid,
+                    c.spec.storage_class_name,
+                    c.spec.volume_name,
+                    c.status.phase,
+                    c.metadata.deletion_timestamp.is_some()
+                )
+            },
+        );
+        let ok = pv.is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available");
+        (
+            ok,
+            format!(
+                "{pv_s} | {pvc_s} | hit={}",
+                pv_write_hit.load(Ordering::SeqCst)
+            ),
+        )
+    };
+    let start_at = tokio::time::Instant::now();
+    let mut states: Vec<String> = Vec::new();
+    let mut violated_at = None;
+    let mut last: Option<String> = None;
+    while start_at.elapsed() < Duration::from_millis(500)
+        || violated_at.is_some_and(|t: Duration| start_at.elapsed() < t + Duration::from_secs(3))
+    {
+        let (ok, s) = snap();
+        if !ok && violated_at.is_none() {
+            violated_at = Some(start_at.elapsed());
+        }
+        if last.as_ref() != Some(&s) {
+            states.push(format!("+{}ms {s}", start_at.elapsed().as_millis()));
+            last = Some(s);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    if let Some(t) = violated_at {
+        for st in &states {
+            eprintln!("F262DUMP {st}");
+        }
+        panic!(
+            "condition violated at +{}ms: pv-class-a must stay Available with no claimRef and never become Released",
+            t.as_millis()
+        );
+    }
     assert_eq!(
         pv_write_hit.load(Ordering::SeqCst),
         0,
