@@ -1,18 +1,17 @@
-# Branch-only (never lands): F-300 S4b head 2e5015f3 (plugins off: former device resources 0/0) full
-# verify of rk-kubelet, plus the DO-NOT-LAND control 94ee183c (former resources never read):
-# devices tests only, expected red.
-name: gapE r66 verify
+# Branch-only (never lands): F-312 head f4d9b3ef (refused create/start back-off) full verify of rk-kubelet,
+# plus the DO-NOT-LAND control f9a0cad8 (the new tests on 5a12f7d9 without the fix): expected red.
+name: gapE r69 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r66
+      - t3/gapE-gha-verify-r69
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r66-verify-${{ github.ref }}
+  group: gapE-r69-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,8 +28,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f300-s4b", sha: 2e5015f339f6208da14cc417aee94f6dfedcb9d5, crates: "rk-kubelet --msrv" }
-          - { id: "s4b-ctl", sha: 94ee183cd15043f0852f9aa0526322eb8a1bc09a, crates: "rk-kubelet", tests_only: true, filter: "-E 'test(/devices/)'" }
+          - { id: "f312", sha: f4d9b3ef787183d6ddb5e5c9b2bd95a42468690e, crates: "rk-kubelet --msrv" }
+          - { id: "f312-ctl", sha: f9a0cad84d7862171d2a0fc23f5a5d2c853e2c71, crates: "rk-kubelet", tests_only: true, filter: "-E 'test(/start_backoff/)'" }
     steps:
       - name: Free runner disk
         run: |
