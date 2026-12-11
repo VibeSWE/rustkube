@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        crate: [rk-authz-eval, rk-store-api]
+        crate: [rk-authz-eval, rk-store-api, rk-authz, rk-netpol]
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
