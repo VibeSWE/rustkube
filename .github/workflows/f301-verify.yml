@@ -1,0 +1,117 @@
+# DO-NOT-LAND: branch-only F-301 verify (device cgroup).
+name: f301-verify
+on:
+  push:
+    branches: [t3/f301-verify-*]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  BASE: 50d91fdc8
+  FIX: 75d66e5a79a527febf408565d6b75273b1f72cf7
+  CTL: 8a3bc4662d7a6f4450cc5f6a715f0a14bfea42d3
+  CARGO_TERM_COLOR: never
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv, rte2e]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in rtctl) r=$CTL ;; rtbase) r=$BASE ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain + host
+        run: |
+          rustup default 1.100.1; rustc --version; uname -r
+          ls -l /dev/net/tun /dev/kmsg || true; findmnt -no OPTIONS --target /tmp
+      - name: rustfmt
+        if: matrix.leg == 'lint'
+        run: cargo fmt --all -- --check
+      - name: xtask ci-fast
+        if: matrix.leg == 'lint'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg == 'lint'
+        run: cargo clippy --locked -p rustkube-rt --no-deps --all-targets -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rustkube-rt --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          grep -E '^\s+PASS .*devcg::' gate.txt || true
+          n=$(grep -cE '^\s+PASS .*devcg::tests::' gate.txt || true); echo "devcg tests passed: $n"
+          test "$n" -ge 3
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv'
+        run: |
+          cargo +1.85.0 check --locked -p rustkube-rt --all-targets
+          cargo +1.85.0 check --locked -p rustkube --bin rustkube
+      - name: privileged rustkube-rt e2e (root, cgroup v2)
+        if: matrix.leg == 'rte2e' || matrix.leg == 'rtctl' || matrix.leg == 'rtbase'
+        run: |
+          set +e
+          leg=${{ matrix.leg }}
+          cases=""
+          [ "$leg" = rtctl ] && cases="--exact device_cgroup_default_deny ec2_exit_codes_oom_cleanup exec_mount_ns_confinement"
+          cargo test --locked -p rustkube-rt --test e2e --no-run
+          # sudo -E is ignored on GitHub runners (env_reset): pass the variables explicitly.
+          # shellcheck disable=SC2086
+          sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+            RK_RT_REQUIRE_E2E=1 RUST_BACKTRACE=0 \
+            cargo test --locked --offline -p rustkube-rt --test e2e -- $cases 2>&1 | tee e2e.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^test |^result:|^RK e2e device_cgroup' e2e.txt
+          grep -hE -A8 'panicked' e2e.txt
+          grep -hE '^test .* \.\.\. (ok|FAILED)' e2e.txt | sed -E 's/ \([0-9]+ ms\)//' | sort > "cases-$leg.txt"
+          ok=1
+          case "$leg" in
+          rte2e)
+            test "$rc" -eq 0 || { echo "fix e2e rc=$rc"; ok=0; }
+            grep -qx 'RK e2e device_cgroup_default_deny ok' e2e.txt || { echo "device case did not pass"; ok=0; } ;;
+          rtctl)
+            grep -qE '^test device_cgroup_default_deny \.\.\. FAILED' e2e.txt || { echo "the F-301 case did not fail"; ok=0; }
+            grep -q 'open of kmsg: denied=false' e2e.txt || { echo "did not fail on the kmsg open assertion"; ok=0; }
+            for c in ec2_exit_codes_oom_cleanup exec_mount_ns_confinement; do grep -qE "^test $c \.\.\. ok" e2e.txt || { echo "baseline $c did not pass"; ok=0; }; done
+            test $ok = 1 && echo "control failed as required" ;;
+          rtbase)
+            echo "base rc=$rc (informational: the same suite without F-301)" ;;
+          esac
+          sudo chown -R "$(id -u):$(id -g)" target || true
+          test $ok = 1
+      - name: Upload e2e case list
+        if: always() && (matrix.leg == 'rte2e' || matrix.leg == 'rtbase' || matrix.leg == 'rtctl')
+        uses: actions/upload-artifact@v4
+        with:
+          name: f301-cases-${{ matrix.leg }}
+          path: |
+            cases-*.txt
+            e2e.txt
