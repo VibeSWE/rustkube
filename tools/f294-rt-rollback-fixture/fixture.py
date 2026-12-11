@@ -669,7 +669,7 @@ def late_pod_check(v, label):
     code, resp = v.api.req("POST", "/api/v1/namespaces/default/pods", LATE)
     if code != 201:
         return False, [f"create pod late -> {code}: {str(resp)[:300]}"]
-    want = b"/bin/busybox\0sleep\0294009\0"
+    want = b"/bin/busybox\x00sleep\x00294009\x00"
     t0 = time.monotonic()
     while time.monotonic() - t0 < 120:
         running, cs = container_status(v.api.pod("late"))
