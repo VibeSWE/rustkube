@@ -10,6 +10,21 @@ use crate::error::{Error, Result};
 /// Upstream `emptyDir` permissions (`0777`, world-writable for any UID).
 pub const EMPTY_DIR_MODE: u32 = 0o777;
 
+/// Root of a `medium: Memory` `emptyDir`: upstream mounts its tmpfs without
+/// `mode=`, so the root keeps tmpfs's default `1777` (world-writable and
+/// sticky: only a file's owner may remove it).
+pub const EMPTY_DIR_TMPFS_MODE: u32 = 0o1777;
+
+/// The root mode of an `emptyDir` on `medium` ([`EMPTY_DIR_MODE`] on disk,
+/// [`EMPTY_DIR_TMPFS_MODE`] on tmpfs).
+#[must_use]
+pub const fn empty_dir_mode(medium: EmptyDirMedium) -> u32 {
+    match medium {
+        EmptyDirMedium::Disk => EMPTY_DIR_MODE,
+        EmptyDirMedium::Memory { .. } => EMPTY_DIR_TMPFS_MODE,
+    }
+}
+
 /// `emptyDir.medium`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum EmptyDirMedium {
@@ -170,7 +185,8 @@ fn setup_volume_dir_with(
     })
 }
 
-/// Sets up an `emptyDir` volume (`0777`).
+/// Sets up an `emptyDir` volume ([`empty_dir_mode`]: `0777` on disk, `1777`
+/// on tmpfs). An existing tmpfs is adopted with whatever root mode it has.
 ///
 /// # Errors
 /// As [`setup_volume_dir`].
@@ -179,7 +195,7 @@ pub fn setup_empty_dir(
     name: &str,
     medium: EmptyDirMedium,
 ) -> Result<EmptyDirVolume> {
-    setup_volume_dir(parent, name, medium, EMPTY_DIR_MODE)
+    setup_volume_dir(parent, name, medium, empty_dir_mode(medium))
 }
 
 /// Sets up the memory-backed directory for a Secret / bound-token /
