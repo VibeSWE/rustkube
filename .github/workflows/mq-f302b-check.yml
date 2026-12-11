@@ -1,0 +1,39 @@
+# MQ branch-only check (never lands): F-302b merge gate on the tip (clippy, MSRV, ci-fast).
+name: MQ F-302b merge gate
+on:
+  push:
+    branches:
+      - t3/mq-f302b-check-r2
+permissions:
+  contents: read
+jobs:
+  gate:
+    name: gate @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [e0df5507254da3ba4d3878296737f08968f90ef2, dda449e10a970fbbe1262b4d62a721f1cef12875]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: clippy + MSRV + ci-fast
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          cargo +stable clippy -p rustkube-server-single --all-targets -- -D warnings
+          cargo +1.85.0 check -p rustkube-server-single --all-targets
+          set +e
+          cargo +stable xtask ci-fast > ci-fast.log 2>&1
+          rc=$?
+          set -e
+          grep -E '^==> |OK \(|FAIL|error' ci-fast.log | tail -n 60
+          echo "ci-fast exit $rc"
+          exit $rc
