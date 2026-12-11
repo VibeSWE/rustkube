@@ -216,7 +216,21 @@ pub fn conf_dir_decision(
         .map(|c| c.file.as_str())
         .collect();
     match plan {
-        Plan::Keep if default_config => Some(kept_decision(conf_dir, &dir, &found)),
+        // DO-NOT-LAND control: the pre-F-278 selection.
+        Plan::Keep if default_config => {
+            let used = found.iter().find(|c| c.role == ConfigRole::PodNetwork)?;
+            Some((
+                "existing_config",
+                format!(
+                    "outcome=Kept dir={dir} file={} network={} plugins={} ignored={} hint={}",
+                    crate::log::quote_value(&used.file),
+                    crate::log::quote_value(used.network.as_deref().unwrap_or("?")),
+                    used.plugins.join(","),
+                    crate::log::quote_value(&ignored.join(",")),
+                    "x",
+                ),
+            ))
+        }
         Plan::Write(_) | Plan::MissingPlugins(_) if !ignored.is_empty() => Some((
             "foreign_config_ignored",
             format!(
@@ -243,6 +257,7 @@ pub fn conf_dir_decision(
 /// calls a pod network. A valid podman or loopback-only file that sorts
 /// earlier is what pods get, so the line says so, and it is not listed as
 /// ignored. When no file is usable, the line says pods stay NetworkNotReady.
+#[allow(dead_code)]
 fn kept_decision(conf_dir: &Path, dir: &str, found: &[FoundConfig]) -> (&'static str, String) {
     use crate::log::quote_value;
     let selected = match rk_cni::config::discover_default_network(conf_dir) {
