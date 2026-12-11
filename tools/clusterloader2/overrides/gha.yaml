@@ -1,0 +1,6 @@
+# clusterloader2 overrides shared by the RustKube and the upstream run (identical on both sides).
+# Everything else keeps the upstream testing/load and testing/density defaults (30 pods per node,
+# 10 pods/s load throughput, 20 pods/s density throughput, >= 500 latency pods, scheduler-throughput
+# phase, Deployments, StatefulSets, DaemonSets, Jobs, Services, ConfigMaps and Secrets).
+# Simulated nodes have no storage: kubemark presets run without PersistentVolumes too.
+CL2_ENABLE_PVS: false
