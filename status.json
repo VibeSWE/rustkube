@@ -15,9 +15,9 @@
   "pass": 461,
   "regressed_specs": [],
   "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/48675560799",
-  "sha": "6bd81cfd90ec515bc883d053116fea51823c2528",
-  "sha8": "6bd81cfd",
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/48699086138",
+  "sha": "3c6d408139ceb0cb75ad09a7010a3862c320fd2f",
+  "sha8": "3c6d4081",
   "status": "complete",
   "total": 462
  },
@@ -33,13 +33,13 @@
   "pass": 461,
   "regressed_specs": [],
   "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/48675560799",
-  "sha": "6bd81cfd90ec515bc883d053116fea51823c2528",
-  "sha8": "6bd81cfd",
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/48699086138",
+  "sha": "3c6d408139ceb0cb75ad09a7010a3862c320fd2f",
+  "sha8": "3c6d4081",
   "status": "complete",
   "total": 462
  },
  "note": "GitHub iteration runs (no RC manifest): never qualifying, never update conformance/ledger.toml",
  "schema": 1,
- "updated": "2026-12-11T01:33:49Z"
+ "updated": "2026-12-11T03:34:01Z"
 }
