@@ -1,0 +1,66 @@
+# W5a property / DST suites verify (branch-only, never lands), toolchain 1.100.1.
+name: W5a prop verify
+
+on:
+  push:
+    branches: ["t3/apiserver-storage-prop-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: lint
+            pkgs: ""
+            filter: ""
+          - leg: rk-ssa
+            pkgs: "-p rk-ssa"
+            filter: "binary(proptest_patch)"
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -8; rustup default 1.100.1; rustc --version
+      - name: rustfmt + xtask ci-fast
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo xtask ci-fast
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg != 'lint'
+        run: cargo clippy --locked ${{ matrix.pkgs }} --no-deps --all-targets -- -D warnings
+      - name: targeted tests
+        if: matrix.leg != 'lint'
+        run: |
+          cargo nextest run --locked ${{ matrix.pkgs }} --no-fail-fast -E '${{ matrix.filter }}' 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(PASS|FAIL|SLOW) \[' out.txt | sort -u
+          grep -hE -B2 -A30 'panicked|minimal failing input' out.txt | head -300
+          grep -h Summary out.txt
+          test "$rc" -eq 0
