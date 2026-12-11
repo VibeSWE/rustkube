@@ -282,6 +282,9 @@ pub async fn exec_check<R: PodRuntime>(
     id: &str,
     requested: &AppArmorProfile,
 ) -> Result<(), String> {
+    if requested != &AppArmorProfile::Unset {
+        return Ok(()); // DO-NOT-LAND control: F-303 exec gate off
+    }
     if !matches!(requested, AppArmorProfile::Localhost(_)) {
         return Ok(());
     }

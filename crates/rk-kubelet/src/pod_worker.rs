@@ -3152,9 +3152,10 @@ impl<E: KubeletEnv> Worker<E> {
             // probes) until `verify_adopted_confinement` checked it.
             // Only `Localhost` is checked (F-289 scope): the rest, and a
             // profile that does not resolve, are adopted as before.
-            if let Ok(crate::runtime::AppArmorProfile::Localhost(_)) =
-                crate::apparmor::resolve(&pod, &cur.name, spec.security_context.as_deref())
-            {
+            if let (true, Ok(crate::runtime::AppArmorProfile::Localhost(_))) = (
+                false, // DO-NOT-LAND control: F-303 adopt check off
+                crate::apparmor::resolve(&pod, &cur.name, spec.security_context.as_deref()),
+            ) {
                 self.st.confinement_pending.insert(cur.id.clone());
                 continue;
             }
