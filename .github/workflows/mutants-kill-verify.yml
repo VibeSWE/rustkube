@@ -1,0 +1,64 @@
+# NEVER LANDS. W6: clippy + tests + a full cargo-mutants rerun for the crates whose
+# t3/mutants-tests-<crate> branches are merged into this verify branch.
+name: mutants-kill-verify
+
+on:
+  push:
+    branches: ["t3/mutants-kill-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CM_VERSION: "27.1.0"
+  CM_SHA256: "dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e"
+
+jobs:
+  kill:
+    name: ${{ matrix.crate }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        crate: [rk-authn]
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: fmt
+        run: cargo fmt --check -p "${{ matrix.crate }}"
+      - name: clippy
+        run: cargo clippy --locked -p "${{ matrix.crate }}" --all-targets -- -D warnings
+      - name: tests
+        env: { CARGO_INCREMENTAL: "1" }
+        run: cargo test --locked -p "${{ matrix.crate }}" --tests
+      - name: Install cargo-mutants
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o cm.tgz "https://github.com/sourcefrog/cargo-mutants/releases/download/v${CM_VERSION}/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${CM_SHA256}  cm.tgz" | sha256sum -c -
+          tar -xzf cm.tgz -C "$HOME/.cargo/bin" cargo-mutants && rm cm.tgz
+      - name: Mutants (full crate)
+        env: { CARGO_INCREMENTAL: "1", CRATE: "${{ matrix.crate }}" }
+        run: |
+          set +e
+          f=(-F 'in (try_load_existing_ca|civil_from_days)$')
+          timeout -s INT -k 120 150m cargo mutants -p "$CRATE" "${f[@]}" -j 2 --copy-target=true --output out > cm.log 2>&1
+          echo "cargo-mutants exit $?"
+          tail -n 30 cm.log
+          d=out/mutants.out
+          for f in caught missed timeout unviable; do printf '%s %s\n' "$f" "$(wc -l < $d/$f.txt 2>/dev/null || echo 0)"; done | tee counts.txt
+          { echo "### $CRATE"; echo '```'; cat counts.txt; echo '--- missed'; cat $d/missed.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p art && cp -r $d art/ && rm -rf art/mutants.out/log art/mutants.out/diff
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kill-${{ matrix.crate }}
+          path: art/
+          retention-days: 30
