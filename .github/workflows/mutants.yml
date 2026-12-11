@@ -18,6 +18,8 @@
 name: Mutation testing
 
 on:
+  push:   # DO-NOT-LAND: in-diff negative control
+    branches: ["t3/mutants-ci-verify-diff*"]
   pull_request:
     paths:   # keep in step with the crates in tools/mutants/baseline.json (test_unit checks)
       - "crates/rk-admission/src/**"
@@ -61,7 +63,7 @@ env:
 jobs:
   in-diff:
     name: Mutants in the PR diff
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
@@ -91,6 +93,7 @@ jobs:
           set +e -u
           mkdir -p res/pr--0
           [ -f tools/mutants/baseline.json ] || { echo "this ref lacks tools/mutants: nothing to gate"; exit 0; }
+          BASE_SHA=${BASE_SHA:-$(git merge-base origin/t3/wave5-batch HEAD)}   # DO-NOT-LAND: push has no PR base
           git diff "$BASE_SHA"...HEAD -- '*.rs' > pr.diff
           pkgs=()
           for c in $(python3 -I -c 'import json;print(" ".join(json.load(open("tools/mutants/baseline.json"))["crates"]))'); do
@@ -117,7 +120,7 @@ jobs:
 
   plan:
     name: Resolve ref + plan shards
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
