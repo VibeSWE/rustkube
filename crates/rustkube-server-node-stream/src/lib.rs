@@ -67,8 +67,12 @@ use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_kubelet::KubeletPodLookup;
+use rk_kubelet::apparmor::{exec_check, resolve_by_name};
 use rk_kubelet::fake::FakeRuntime;
-use rk_kubelet::runtime::{ContainerInfo, ContainerRunState, PodRuntime, SandboxInfo};
+use rk_kubelet::runtime::{
+    AppArmorProfile, ContainerInfo, ContainerRunState, LocalhostAppArmorSupport, PodRuntime,
+    SandboxInfo,
+};
 use rk_kubelet::status::CONTAINER_ID_PREFIX;
 use rk_kubelet_streaming::backend::{
     AttemptState, BoxFuture, ContainerLogStatus, PortForwardTarget,
@@ -145,6 +149,27 @@ impl NodeRuntime {
             Self::Cri(r) => r.list_containers(Some(pod_uid)).await,
         }
         .map_err(|e| runtime_error(&e))
+    }
+}
+
+/// [`NodeStreamingBackend::apparmor_exec_gate`] on one runtime.
+async fn apparmor_gate_on<R: PodRuntime>(
+    rt: &R,
+    id: &str,
+    requested: &AppArmorProfile,
+) -> Result<(), String> {
+    match requested {
+        AppArmorProfile::Localhost(name) if name.is_empty() => {
+            match rt.localhost_apparmor_support().await {
+                LocalhostAppArmorSupport::Applies => Ok(()),
+                _ => Err(
+                    "exec refused: the container's AppArmor profile is not known and \
+                     the runtime does not provably apply Localhost AppArmor profiles"
+                        .to_owned(),
+                ),
+            }
+        }
+        _ => exec_check(rt, id, requested).await,
     }
 }
 
@@ -566,6 +591,7 @@ impl NodeStreamingBackend {
                 )));
             }
         }
+        self.apparmor_exec_gate(target, &c).await?;
         match &self.runtime {
             NodeRuntime::Fake(rt) => {
                 // The runtime validates and records the exec (as for probes);
@@ -586,6 +612,47 @@ impl NodeStreamingBackend {
                 "exec is not served by the opt-in CRI runtime backend",
             )),
         }
+    }
+
+    /// F-303: an exec into a container whose requested `AppArmor` profile is
+    /// `Localhost` runs only when the runtime applies `Localhost` profiles
+    /// AND the container's init process is verified to run under it
+    /// ([`rk_kubelet::apparmor::exec_check`]); any other answer (an adopted
+    /// older runtime, a probe that failed, an unverifiable label) refuses
+    /// it. Other profiles are never checked. When the kubelet does not know
+    /// the pod's spec, the exec needs a runtime that applies `Localhost`
+    /// profiles (it then confines the exec as its container).
+    async fn apparmor_exec_gate(
+        &self,
+        target: &ContainerRef,
+        c: &ContainerInfo,
+    ) -> Result<(), BackendError> {
+        let Some(pods) = &self.pods else {
+            return Ok(());
+        };
+        let requested = pods
+            .pod_and_status(&target.pod.namespace, &target.pod.name)
+            .filter(|(pod, _)| pod.metadata.uid == c.pod_uid)
+            .map(|(pod, _)| resolve_by_name(&pod, &target.container));
+        let requested = match requested {
+            Some(Ok(p)) => p,
+            // Unknown spec or profile: as strict as `Localhost`, minus the
+            // label check (there is no name to compare against).
+            Some(Err(_)) | None => AppArmorProfile::Localhost(String::new()),
+        };
+        let checked = match &self.runtime {
+            NodeRuntime::Fake(rt) => apparmor_gate_on(&**rt, &c.id, &requested).await,
+            NodeRuntime::Rt(rt) => apparmor_gate_on(&**rt, &c.id, &requested).await,
+            // Exec is not served by the CRI backend.
+            #[cfg(feature = "cri")]
+            NodeRuntime::Cri(_) => Ok(()),
+        };
+        checked.map_err(|why| {
+            BackendError::bad_request(format!(
+                "container {:?} in pod {}/{}: {why}",
+                target.container, target.pod.namespace, target.pod.name
+            ))
+        })
     }
 
     async fn attach_inner(

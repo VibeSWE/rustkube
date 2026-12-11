@@ -192,6 +192,15 @@ pub fn resolve(
     }
 }
 
+/// [`resolve`] for the container of `pod` named `container` (regular, init
+/// or ephemeral); `Err` when no such container exists.
+pub fn resolve_by_name(pod: &v1::Pod, container: &str) -> Result<AppArmorProfile, String> {
+    let (_, csc) = containers(pod)
+        .find(|(n, _)| *n == container)
+        .ok_or_else(|| format!("container {container:?} is not in the pod spec"))?;
+    resolve(pod, container, csc)
+}
+
 /// The profile name of an `AppArmor` label (`/proc/<pid>/attr/current`):
 /// `<profile> (<mode>)` gives `<profile>`, `unconfined` stays `unconfined`;
 /// trailing newline / NUL bytes are ignored.
@@ -255,7 +264,8 @@ pub async fn adopt_verdict<R: PodRuntime>(
         return AdoptVerdict::Stop(APPARMOR_RESTART_HINT.to_owned());
     }
     match rt.apparmor_confinement(id).await {
-        Ok(c) => check_confinement(requested, &c).map_or_else(AdoptVerdict::Stop, |()| AdoptVerdict::Keep),
+        Ok(c) => check_confinement(requested, &c)
+            .map_or_else(AdoptVerdict::Stop, |()| AdoptVerdict::Keep),
         Err(e) => AdoptVerdict::Retry(format!("its confinement could not be verified: {e}")),
     }
 }

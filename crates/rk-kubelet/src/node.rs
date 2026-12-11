@@ -73,6 +73,9 @@ pub struct NodeHealth {
     netpol_gate_uncovered: AtomicBool,
     /// Active [`PodNetworkHold`] bits ([`PodNetworkHolds`]).
     pod_network_holds: AtomicU8,
+    /// F-303 [`HealthSnapshot::localhost_apparmor`]: 0 not reported,
+    /// 1 applies, 2 missing.
+    localhost_apparmor: AtomicU8,
     changed: Notify,
 }
 
@@ -88,6 +91,7 @@ impl Default for NodeHealth {
             netpol_degraded: AtomicBool::new(false),
             netpol_gate_uncovered: AtomicBool::new(false),
             pod_network_holds: AtomicU8::new(0),
+            localhost_apparmor: AtomicU8::new(0),
             changed: Notify::new(),
         }
     }
@@ -118,6 +122,11 @@ pub struct HealthSnapshot {
     /// is active, no new CNI `ADD` runs and `Ready=False` with the first
     /// reason's [`PodNetworkHold::message`].
     pub pod_network_holds: PodNetworkHolds,
+    /// F-303: on an `AppArmor` host, whether the runtime applies `Localhost`
+    /// profiles (`Some(false)`: [`crate::runtime::APPARMOR_CONDITION`] is
+    /// `True`). `None`: not reported (no `AppArmor`, or no definitive answer
+    /// yet), and the condition keeps its last reported status.
+    pub localhost_apparmor: Option<bool>,
 }
 
 impl HealthSnapshot {
@@ -282,6 +291,19 @@ impl NodeHealth {
     pub fn set_netpol_gate_uncovered(&self, v: bool) {
         self.set(&self.netpol_gate_uncovered, v);
     }
+    /// F-303: the runtime's definitive `Localhost` `AppArmor` answer
+    /// (`None` leaves the last one in place; see
+    /// [`HealthSnapshot::localhost_apparmor`]).
+    pub fn set_localhost_apparmor(&self, applies: Option<bool>) {
+        let v = match applies {
+            None => return,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        if self.localhost_apparmor.swap(v, Ordering::SeqCst) != v {
+            self.changed.notify_one();
+        }
+    }
     /// Holds new pod networks for `reason` ([`HealthSnapshot::pod_network_holds`]).
     pub fn hold_pod_network(&self, reason: PodNetworkHold) {
         if self
@@ -319,6 +341,11 @@ impl NodeHealth {
             netpol_degraded: self.netpol_degraded.load(Ordering::SeqCst),
             netpol_gate_uncovered: self.netpol_gate_uncovered.load(Ordering::SeqCst),
             pod_network_holds: PodNetworkHolds(self.pod_network_holds.load(Ordering::SeqCst)),
+            localhost_apparmor: match self.localhost_apparmor.load(Ordering::SeqCst) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            },
         }
     }
 
@@ -594,6 +621,21 @@ pub fn node_conditions(
             "PodAddressesOutsideGate",
             NETPOL_GATE_UNCOVERED_MESSAGE,
         ));
+    }
+    match h.localhost_apparmor {
+        Some(false) => out.push(cond(
+            crate::runtime::APPARMOR_CONDITION,
+            true,
+            crate::runtime::APPARMOR_CONDITION_MISSING,
+            crate::runtime::APPARMOR_RESTART_HINT,
+        )),
+        Some(true) => out.push(cond(
+            crate::runtime::APPARMOR_CONDITION,
+            false,
+            crate::runtime::APPARMOR_CONDITION_APPLIES,
+            "the container runtime applies Localhost AppArmor profiles",
+        )),
+        None => {}
     }
     for c in &mut out {
         c.last_heartbeat_time = t;
