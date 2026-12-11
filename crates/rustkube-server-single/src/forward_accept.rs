@@ -117,9 +117,11 @@ impl ChildJump {
     /// rule number, so a rule another tool added meanwhile is never hit).
     #[must_use]
     pub fn delete_cmd(&self) -> Vec<String> {
-        std::iter::once("-D".to_owned())
-            .chain(self.spec.iter().cloned())
-            .collect()
+        // DO-NOT-LAND control A: the pre-F-282 fixed spec.
+        let _ = &self.spec;
+        ["-D", "FORWARD", "-j", CHILD_CHAIN]
+            .map(str::to_owned)
+            .to_vec()
     }
 }
 
