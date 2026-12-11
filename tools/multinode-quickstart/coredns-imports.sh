@@ -2,8 +2,10 @@
 # CoreDNS K3s-style import fixture (F-250 / F-259; Astra rc9 verifier check 3), run on the host as the driver
 # user AFTER proof.sh, on the cluster it leaves running (HA voters rkA-rkC + workers rkD/rkE, single-node rkF).
 # Real CoreDNS (the add-on image) serves a K3s-migrated layout: the Corefile gains a top-level
-# `import /etc/coredns/custom/*.server` and the Deployment mounts the optional ConfigMap kube-system/coredns-custom
-# at /etc/coredns/custom. Its a.server is a forward-only `cluster.local:53` block that shadows the cluster domain;
+# `import $DIR/*.server` and the Deployment mounts the optional ConfigMap kube-system/coredns-custom at $DIR.
+# DIR is /etc/coredns-custom by default; CDI_K3S_NESTED=1 uses K3s's own /etc/coredns/custom, nested inside the
+# /etc/coredns ConfigMap mount (rc9: rustkube-rt cannot create that nested mount point, "mkdirat mount target:
+# Read-only file system", so the CoreDNS pod never starts; RustKube follows either mount the same way). Its a.server is a forward-only `cluster.local:53` block that shadows the cluster domain;
 # its b.server has a nested `import` (which RustKube does not follow) and an unrelated block.
 # For the HA cluster (publication on a controller-manager term change: the lease holder is stopped, then
 # restarted) and the single-node server (publication at startup: the server is restarted), each:
@@ -33,6 +35,7 @@ VOTERS=(rkA rkB rkC)
 EXPECTED_CHECKS=10
 FAILS=0
 EV=coredns.rk-corefile-routing-unchecked
+DIR=/etc/coredns-custom; [ "${CDI_K3S_NESTED:-0}" = 1 ] && DIR=/etc/coredns/custom
 on() { local n=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "$n" "$@"; }
 API=""
 k() { "$KIT/kubectl" --kubeconfig "$KIT/admin.kubeconfig" --request-timeout=20s ${API:+--server "https://$API:6443"} "$@"; }
@@ -59,24 +62,24 @@ finish() {
   exit $((FAILS > 0))
 }
 : > "$REPORT"; mkdir -p "$LOGS"
-echo "COREDNS_IMPORTS bin_sha256=$(sha256sum "$KIT/bin/rustkube" | cut -c1-64) started=$(date -u +%FT%TZ)" | tee -a "$REPORT"
+echo "COREDNS_IMPORTS bin_sha256=$(sha256sum "$KIT/bin/rustkube" | cut -c1-64) import_dir=$DIR started=$(date -u +%FT%TZ)" | tee -a "$REPORT"
 
 A_SERVER=$'cluster.local:53 {\n    errors\n    forward . 1.1.1.1\n}\n'
-B_SERVER=$'import /etc/coredns/custom/nested/*.conf\nunrelated.test:53 {\n    errors\n    forward . 1.1.1.1\n}\n'
+B_SERVER=$'import '"$DIR"$'/nested/*.conf\nunrelated.test:53 {\n    errors\n    forward . 1.1.1.1\n}\n'
 json_str() { python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
 
 # k3s_layout <kubectl fn>: the import line, the coredns-custom ConfigMap and the Deployment mount (idempotent).
 k3s_layout() {
   local K=$1 cf
   cf=$($K -n kube-system get cm coredns -o jsonpath='{.data.Corefile}') || return 1
-  grep -q '^import /etc/coredns/custom/\*\.server' <<<"$cf" || cf="$cf"$'\nimport /etc/coredns/custom/*.server\n'
+  grep -qF "import $DIR/*.server" <<<"$cf" || cf="$cf"$'\nimport '"$DIR"$'/*.server\n'
   $K -n kube-system patch cm coredns --type merge -p "{\"data\":{\"Corefile\":$(printf '%s' "$cf" | json_str)}}" || return 1
   $K -n kube-system delete cm coredns-custom --ignore-not-found >/dev/null
   $K -n kube-system create cm coredns-custom --from-literal=a.server="$A_SERVER" --from-literal=b.server="$B_SERVER" || return 1
   if ! $K -n kube-system get deploy coredns -o jsonpath='{.spec.template.spec.volumes[*].name}' | grep -qw custom-config-volume; then
     $K -n kube-system patch deploy coredns --type json -p '[
       {"op":"add","path":"/spec/template/spec/volumes/-","value":{"name":"custom-config-volume","configMap":{"name":"coredns-custom","optional":true}}},
-      {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts/-","value":{"name":"custom-config-volume","mountPath":"/etc/coredns/custom","readOnly":true}}]' || return 1
+      {"op":"add","path":"/spec/template/spec/containers/0/volumeMounts/-","value":{"name":"custom-config-volume","mountPath":"'"$DIR"'","readOnly":true}}]' || return 1
   fi
 }
 # restart_coredns <kubectl fn>: new pods read the current ConfigMaps; wait until a fresh pod is Ready.
@@ -111,12 +114,13 @@ term_change() {
   API=""
   echo "term change: $H0 -> $H1 (cp-$HID restarted)"
 }
-# A single-node restart: the server publishes the worker settings at startup.
+# A single-node restart: with agent join on (node_config::at_bootstrap) the server publishes the worker
+# settings at startup.
 sn_restart() {
   on rkF 'sudo -n pkill -TERM -f "^/usr/local/bin/rustkube server"'
   gone() { ! on rkF 'pgrep -f "^/usr/local/bin/rustkube server" >/dev/null'; }
   waitfor 60 gone || return 1
-  on rkF "sudo -n bash -c 'setsid -f /usr/local/bin/rustkube server --pod-cidr 10.245.0.0/16 --advertise-host $SN >> /var/log/rk-server.log 2>&1 < /dev/null'"
+  on rkF "sudo -n bash -c 'setsid -f /usr/local/bin/rustkube server --pod-cidr 10.245.0.0/16 --advertise-host $SN --enable-agent-join >> /var/log/rk-server.log 2>&1 < /dev/null'"
   sn_readyz() { [ "$(ks get --raw /readyz 2>/dev/null)" = ok ]; }
   waitfor 180 sn_readyz
 }
