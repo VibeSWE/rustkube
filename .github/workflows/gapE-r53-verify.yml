@@ -1,19 +1,19 @@
-# Branch-only (never lands): F-304 head fd26f609 (full verify) and the nextest-only DO-NOT-LAND control 3 548cf35f
-# (fd26f609 with reconciling() forced false; expected red: 5 allocation unit tests + 2 suite restart tests):
+# Branch-only (never lands): F-304 head c798bafb (full verify) and the nextest-only DO-NOT-LAND control 4 c5fee5a8
+# (c798bafb with reconciling() forced false; expected red: 5 allocation unit tests + 2 suite restart tests):
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r52 verify
+name: gapE r53 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r52
+      - t3/gapE-gha-verify-r53
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r52-verify-${{ github.ref }}
+  group: gapE-r53-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,8 +30,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f304", sha: fd26f6090a9869c6a2e947422dd95eb56b68fd49, crates: "rk-kubelet" }
-          - { id: "f304-ctl3", sha: 548cf35f89119150964be4f8e789ba3cc103c115, crates: "rk-kubelet", tests_only: true }
+          - { id: "f304", sha: c798bafb634d595443bf91dbaff080624f5be2a0, crates: "rk-kubelet" }
+          - { id: "f304-ctl4", sha: c5fee5a8b7afc25ce243741a418508a7af65c0a0, crates: "rk-kubelet", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
