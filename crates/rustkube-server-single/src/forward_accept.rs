@@ -376,6 +376,17 @@ pub fn child_rules(ranges: &[Ipv4Cidr]) -> Vec<String> {
         .collect()
 }
 
+/// `true` when `child` (the `iptables -S` lines of [`CHILD_CHAIN`]) holds
+/// exactly the `want` ([`child_rules`]) accepts, in order.
+fn child_holds(child: &str, want: &[String]) -> bool {
+    let have: Vec<&str> = child
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("-A "))
+        .collect();
+    have == want
+}
+
 /// What [`plan`] decided.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Plan {
@@ -412,14 +423,7 @@ pub fn plan(forward: &ForwardChain, child: Option<&str>, ranges: &[Ipv4Cidr]) ->
         (Some(_), _) => "refresh pod ranges",
     };
     let want = child_rules(ranges);
-    let rules_current = child.is_some_and(|text| {
-        let have: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| l.starts_with("-A "))
-            .collect();
-        have == want
-    });
+    let rules_current = child.is_some_and(|text| child_holds(text, &want));
     let placed = forward.jump_well_placed();
     if rules_current && placed {
         return Plan::Unchanged;
@@ -791,9 +795,9 @@ pub fn drifted(forward: &ForwardChain, ranges: &[Ipv4Cidr]) -> bool {
 
 /// The cheap check the node network runs every [`RECHECK`] between
 /// full passes (blocking: `iptables -S`, plus `iptables -L RUSTKUBE-FORWARD
-/// -n` when the chain exists): [`ensure_logged`] only when FORWARD
-/// [`drifted`] or the kernel's reference count disagrees with the parse
-/// (F-302). No `iptables`, or an empty `ranges`: nothing to do.
+/// -n` when the chain exists): [`ensure_logged`] only when
+/// [`recheck_needed`] (F-302). No `iptables`, or an empty `ranges`: nothing
+/// to do.
 pub fn recheck_logged(ranges: &[Ipv4Cidr]) {
     let normalized = crate::pod_masq::normalize(ranges);
     if normalized.is_empty() {
@@ -802,9 +806,23 @@ pub fn recheck_logged(ranges: &[Ipv4Cidr]) {
     let Ok(Some(obs)) = observe(&mut Tool("iptables")) else {
         return;
     };
-    if !obs.consistent() || drifted(&obs.fwd, &normalized) {
+    if recheck_needed(&obs, &normalized) {
         ensure_logged(ranges);
     }
+}
+
+/// What makes [`recheck_logged`] run a full pass: the kernel count
+/// disagrees with the parse, FORWARD [`drifted`], or [`CHILD_CHAIN`] exists
+/// without exactly the accepts for `ranges` (a reload restored it flushed,
+/// or a pass failed closed: the recheck is what retries it within
+/// [`RECHECK`] rather than at the next full pass).
+fn recheck_needed(obs: &Observed, ranges: &[Ipv4Cidr]) -> bool {
+    !obs.consistent()
+        || drifted(&obs.fwd, ranges)
+        || obs
+            .child
+            .as_deref()
+            .is_some_and(|c| !child_holds(c, &child_rules(ranges)))
 }
 
 /// Removes [`CHILD_CHAIN`] and every jump to it through `tool` (`iptables`,
@@ -2345,6 +2363,39 @@ mod tests {
         );
     }
 
+    /// F-302: the recheck also acts on the accepts themselves. A reload
+    /// that restores the chain flushed behind a well-placed jump, and a
+    /// pass that failed closed, are both retried within [`RECHECK`] (not
+    /// only at the next full pass), though FORWARD has not drifted.
+    #[test]
+    fn f302_recheck_restores_a_flushed_chain() {
+        let ranges = [cidr("10.244.0.0/16")];
+        let needed = |sim: &mut Sim| {
+            let obs = observe(sim).unwrap().expect("iptables");
+            (recheck_needed(&obs, &ranges), drifted(&obs.fwd, &ranges))
+        };
+        let mut sim = f302_verified();
+        assert_eq!(sim.ensure(&ranges), Ok(Outcome::Unchanged));
+        assert_eq!(needed(&mut sim), (false, false), "a verified table");
+        // A reload restores the chain empty; the jump stays well placed.
+        sim.child = Some(Vec::new());
+        assert_eq!(needed(&mut sim), (true, false), "flushed: FORWARD alone misses it");
+        let out = sim.ensure(&ranges).unwrap();
+        assert!(matches!(out, Outcome::Applied { .. }), "{out:?}");
+        assert_eq!(needed(&mut sim), (false, false), "accepts restored");
+        // A stale range (a resize) is refreshed the same way.
+        sim.child = Some(vec![words_of(CHILD_CHAIN, "-s 10.99.0.0/16 -j ACCEPT")]);
+        assert_eq!(needed(&mut sim), (true, false));
+        // A pass that failed closed is retried once the table verifies.
+        sim.hidden_refs = 1;
+        assert!(matches!(sim.ensure(&ranges), Ok(Outcome::FailedClosed { .. })));
+        sim.hidden_refs = 0;
+        assert_eq!(needed(&mut sim), (true, false), "failed closed: retried");
+        let out = sim.ensure(&ranges).unwrap();
+        assert!(matches!(out, Outcome::Applied { .. }), "{out:?}");
+        assert_eq!(needed(&mut sim), (false, false));
+    }
+
     /// F-302: a table another tool rewrites between our read and our
     /// mutations is re-read and fixed, not reported as done; a delete
     /// whose argv does not round-trip fails closed after [`ATTEMPTS`].
@@ -2765,6 +2816,14 @@ mod tests {
         assert_eq!(ipt(&["-S"]), before, "a lookalike is not a reference");
         assert!(!reaches(a, "192.0.2.2", 7071));
         ipt(&[&["-D"][..], &lookalike[..]].concat());
+        // A reload restoring the chain flushed behind the well-placed jump:
+        // the recheck restores the accepts (not only the next full pass).
+        ipt(&["-F", CHILD_CHAIN]);
+        assert!(!reaches(a, "10.42.1.2", 80), "flushed: pod -> pod dropped");
+        let out = child("recheck");
+        let all = ipt(&["-S"]);
+        assert!(reaches(a, "10.42.1.2", 80), "F-302: recheck refills: {all}\n{out}");
+        assert_eq!(refcount(), Some(1), "{all}");
         println!("RK_F302_NETNS ok");
     }
 
