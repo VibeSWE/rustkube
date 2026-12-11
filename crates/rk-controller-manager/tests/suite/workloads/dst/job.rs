@@ -23,7 +23,7 @@
 //! * **finalizers** — every tracking finalizer is gone once the Job finished
 //!   and `uncountedTerminatedPods` is drained.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -75,7 +75,7 @@ struct Ledger {
     failed: BTreeSet<String>,
     /// Tracked active UIDs the schedule deleted.
     deleted_active: BTreeSet<String>,
-    /// Every UID the pod observer saw deleting while still tracked and not
+    /// Every UID the pod observer saw deleted while still tracked and not
     /// `Succeeded` (the schedule's deletions and the controller's own).
     deleting: Arc<Mutex<BTreeSet<String>>>,
     max_succeeded: i32,
@@ -229,17 +229,29 @@ async fn run_seed(seed: u64, indexed: bool) {
         spec.completions, spec.backoff_limit
     ));
     let mut ledger = Ledger::default();
+    // The observer sees pods that are not deleting; a pod that leaves that
+    // set was deleted, and counts if its last state was tracked and not
+    // `Succeeded` (a controller that drops the finalizer first is seen
+    // untracked before the delete).
     let deleting = Arc::clone(&ledger.deleting);
+    let last = Mutex::new(BTreeMap::<String, bool>::new());
     c.server.set_observer(move |pods| {
+        let now: BTreeMap<String, bool> = pods
+            .iter()
+            .filter(|p| p.metadata.namespace == NS)
+            .map(|p| {
+                let open = tracked(p) && p.status.phase != "Succeeded";
+                (p.metadata.uid.clone(), open)
+            })
+            .collect();
+        let mut last = last.lock().unwrap();
         let mut d = deleting.lock().unwrap();
-        for p in pods.iter().filter(|p| {
-            p.metadata.namespace == NS
-                && p.metadata.deletion_timestamp.is_some()
-                && tracked(p)
-                && p.status.phase != "Succeeded"
-        }) {
-            d.insert(p.metadata.uid.clone());
+        for (uid, open) in last.iter() {
+            if *open && !now.contains_key(uid) {
+                d.insert(uid.clone());
+            }
         }
+        *last = now;
     });
     for _ in 0..90 {
         step(&mut c, &mut ledger).await;

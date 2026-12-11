@@ -56,6 +56,11 @@ fn run(pods: usize, allowed: i32, threads: usize, duplicates: bool) {
     }
     let work = Arc::new(work);
     let barrier = Arc::new(Barrier::new(threads));
+    #[expect(
+        clippy::needless_collect,
+        reason = "spawn every thread before joining any: a lazy chain would join each \
+                  thread before spawning the next and deadlock the barrier"
+    )]
     let handles: Vec<_> = (0..threads)
         .map(|t| {
             let (a, barrier, work) = (Arc::clone(&a), Arc::clone(&barrier), Arc::clone(&work));

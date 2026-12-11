@@ -60,7 +60,9 @@ fn toleration_strategy() -> impl Strategy<Value = Toleration> {
         any::<bool>(),
         0usize..2,
         0usize..4,
-        prop::option::of(-5i64..400),
+        // Non-positive seconds (evict now; negative clamps to 0) get a
+        // quarter of the draws so the clamp is exercised every run.
+        prop::option::of(prop_oneof![1 => -5i64..=0, 3 => 1i64..400]),
     )
         .prop_map(|(k, exists, v, e, secs)| {
             let key = if k == 4 { "" } else { KEYS[k] };
