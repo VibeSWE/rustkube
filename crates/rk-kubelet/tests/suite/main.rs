@@ -48,3 +48,4 @@ mod start_backoff;
 mod termination;
 mod volume_expansion;
 mod volumes;
+mod f312_measure;
