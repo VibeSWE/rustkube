@@ -1,0 +1,33 @@
+# DO NOT LAND: verify-branch driver for tools/kubectl-test-cmd (runs the real workflow on push).
+name: kubectl test-cmd verify (DO NOT LAND)
+
+on:
+  push:
+    branches: ["t3/kubectl-test-cmd-verify*"]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Unit tests + shellcheck + actionlint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: python3 -I tools/kubectl-test-cmd/test_unit.py
+      - name: shellcheck
+        run: shellcheck -x tools/kubectl-test-cmd/*.sh
+      - name: actionlint
+        run: |
+          bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/v1.7.7/scripts/download-actionlint.bash) 1.7.7
+          ./actionlint .github/workflows/kubectl-test-cmd.yml
+
+  suite:
+    name: Suite
+    uses: ./.github/workflows/kubectl-test-cmd.yml
+    with:
+      ref: ${{ github.sha }}
+      shards: "3"
+      upstream: true
