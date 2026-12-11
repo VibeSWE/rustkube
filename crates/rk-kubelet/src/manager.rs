@@ -1703,6 +1703,8 @@ async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
         });
     }
     if runtime_ok {
+        // F-301: `None` (no answer this time) keeps the last status.
+        health.set_device_cgroup(sh.deps.runtime.device_cgroup_support().await);
         follow_device_support(sh).await;
     }
 }

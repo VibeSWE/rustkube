@@ -76,6 +76,9 @@ pub struct NodeHealth {
     /// F-303 [`HealthSnapshot::localhost_apparmor`]: 0 not reported,
     /// 1 applies, 2 missing.
     localhost_apparmor: AtomicU8,
+    /// F-301 [`HealthSnapshot::device_cgroup`]: 0 not reported, 1 attached,
+    /// 2 not attached.
+    device_cgroup: AtomicU8,
     changed: Notify,
 }
 
@@ -92,6 +95,7 @@ impl Default for NodeHealth {
             netpol_gate_uncovered: AtomicBool::new(false),
             pod_network_holds: AtomicU8::new(0),
             localhost_apparmor: AtomicU8::new(0),
+            device_cgroup: AtomicU8::new(0),
             changed: Notify::new(),
         }
     }
@@ -127,6 +131,12 @@ pub struct HealthSnapshot {
     /// `True`). `None`: not reported (no `AppArmor`, or no definitive answer
     /// yet), and the condition keeps its last reported status.
     pub localhost_apparmor: Option<bool>,
+    /// F-301: whether the runtime attaches the device cgroup program to
+    /// non-privileged containers (`Some(false)`:
+    /// [`crate::runtime::DEVICE_CGROUP_CONDITION`] is `True`). `None`: not
+    /// reported (a runtime without one, or no answer yet), and the condition
+    /// keeps its last reported status.
+    pub device_cgroup: Option<bool>,
 }
 
 impl HealthSnapshot {
@@ -304,6 +314,18 @@ impl NodeHealth {
             self.changed.notify_one();
         }
     }
+    /// F-301: the runtime's device cgroup answer (`None` leaves the last
+    /// one in place; see [`HealthSnapshot::device_cgroup`]).
+    pub fn set_device_cgroup(&self, attached: Option<bool>) {
+        let v = match attached {
+            None => return,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        if self.device_cgroup.swap(v, Ordering::SeqCst) != v {
+            self.changed.notify_one();
+        }
+    }
     /// Holds new pod networks for `reason` ([`HealthSnapshot::pod_network_holds`]).
     pub fn hold_pod_network(&self, reason: PodNetworkHold) {
         if self
@@ -342,6 +364,11 @@ impl NodeHealth {
             netpol_gate_uncovered: self.netpol_gate_uncovered.load(Ordering::SeqCst),
             pod_network_holds: PodNetworkHolds(self.pod_network_holds.load(Ordering::SeqCst)),
             localhost_apparmor: match self.localhost_apparmor.load(Ordering::SeqCst) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            },
+            device_cgroup: match self.device_cgroup.load(Ordering::SeqCst) {
                 1 => Some(true),
                 2 => Some(false),
                 _ => None,
@@ -523,6 +550,27 @@ fn apparmor_condition(applies: Option<bool>) -> Option<v1::NodeCondition> {
     })
 }
 
+/// F-301: [`crate::runtime::DEVICE_CGROUP_CONDITION`] for
+/// [`HealthSnapshot::device_cgroup`] (none while not reported).
+fn device_cgroup_condition(attached: Option<bool>) -> Option<v1::NodeCondition> {
+    use crate::runtime as r;
+    Some(if attached? {
+        cond(
+            r::DEVICE_CGROUP_CONDITION,
+            false,
+            r::DEVICE_CGROUP_CONDITION_ATTACHED,
+            "the container runtime attaches the device cgroup program to non-privileged containers",
+        )
+    } else {
+        cond(
+            r::DEVICE_CGROUP_CONDITION,
+            true,
+            r::DEVICE_CGROUP_CONDITION_MISSING,
+            r::DEVICE_CGROUP_MISSING_MESSAGE,
+        )
+    })
+}
+
 /// Computes node conditions, preserving `lastTransitionTime` when a
 /// condition's status is unchanged and stamping `lastHeartbeatTime = now`.
 #[must_use]
@@ -643,6 +691,7 @@ pub fn node_conditions(
         ));
     }
     out.extend(apparmor_condition(h.localhost_apparmor));
+    out.extend(device_cgroup_condition(h.device_cgroup));
     for c in &mut out {
         c.last_heartbeat_time = t;
         c.last_transition_time = old
@@ -954,6 +1003,7 @@ pub fn merge_conditions(
         if !NODE_CONDITIONS.contains(&c.type_.as_str())
             && c.type_ != NETWORK_POLICY_DEGRADED
             && c.type_ != crate::runtime::APPARMOR_CONDITION
+            && c.type_ != crate::runtime::DEVICE_CGROUP_CONDITION
         {
             out.push(c.clone());
         }
@@ -965,6 +1015,14 @@ pub fn merge_conditions(
         out.extend(
             old.iter()
                 .find(|c| c.type_ == crate::runtime::APPARMOR_CONDITION)
+                .cloned(),
+        );
+    }
+    // F-301: the same for the device cgroup condition.
+    if h.device_cgroup.is_none() {
+        out.extend(
+            old.iter()
+                .find(|c| c.type_ == crate::runtime::DEVICE_CGROUP_CONDITION)
                 .cloned(),
         );
     }
@@ -1069,6 +1127,61 @@ mod tests {
                 crate::runtime::APPARMOR_CONDITION_APPLIES.to_owned()
             ))
         );
+    }
+
+    /// F-301: `DeviceCgroupUnavailable` is kubelet-owned: one copy, replaced
+    /// by each answer (it follows the runtime both ways), kept while there
+    /// is none, never reported for a runtime that does not report it.
+    #[test]
+    fn device_cgroup_condition_follows_the_runtime_one_copy() {
+        use crate::runtime::DEVICE_CGROUP_CONDITION as T;
+        let now = SystemTime::UNIX_EPOCH;
+        let of = |cs: &[v1::NodeCondition]| {
+            let all: Vec<_> = cs
+                .iter()
+                .filter(|c| c.type_ == T)
+                .map(|c| (c.status.clone(), c.reason.clone()))
+                .collect();
+            assert!(all.len() <= 1, "{cs:?}");
+            all.into_iter().next()
+        };
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        let mut cs = merge_conditions(&[], h.snapshot(), now);
+        assert_eq!(of(&cs), None, "not reported: no condition");
+        h.set_device_cgroup(Some(false));
+        for _ in 0..3 {
+            cs = merge_conditions(&cs, h.snapshot(), now);
+        }
+        assert_eq!(
+            of(&cs),
+            Some((
+                "True".to_owned(),
+                crate::runtime::DEVICE_CGROUP_CONDITION_MISSING.to_owned()
+            ))
+        );
+        // No answer this time (or a restarted kubelet): the last one stays.
+        h.set_device_cgroup(None);
+        let fresh = NodeHealth::default();
+        fresh.set_runtime_ready(true);
+        fresh.set_network_ready(true);
+        cs = merge_conditions(&cs, fresh.snapshot(), now);
+        assert_eq!(of(&cs).map(|s| s.0), Some("True".to_owned()));
+        fresh.set_device_cgroup(Some(true));
+        for _ in 0..2 {
+            cs = merge_conditions(&cs, fresh.snapshot(), now);
+        }
+        assert_eq!(
+            of(&cs),
+            Some((
+                "False".to_owned(),
+                crate::runtime::DEVICE_CGROUP_CONDITION_ATTACHED.to_owned()
+            ))
+        );
+        fresh.set_device_cgroup(Some(false));
+        cs = merge_conditions(&cs, fresh.snapshot(), now);
+        assert_eq!(of(&cs).map(|s| s.0), Some("True".to_owned()));
     }
 
     #[test]
