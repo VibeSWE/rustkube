@@ -18,15 +18,25 @@
 //! idempotent (an unchanged chain is not rewritten). The rules stay after the
 //! server stops, as K3s's do; `rustkube uninstall` removes them ([`remove`]).
 //!
-//! **Placement (F-270).** The jump goes at the *end* of FORWARD, or just
-//! before its first unconditional DROP/REJECT rule, so it always comes after
-//! the host administrator's own FORWARD filters: Docker's `DOCKER-USER` /
-//! `DOCKER-ISOLATION-*` / `DOCKER-FORWARD`, ufw's `ufw-*` and firewalld's
-//! `FORWARD_*` chains ([`GUARD_CHAIN_PREFIXES`]). A pod-range packet those
-//! chains drop (a `DOCKER-USER` rule closing an unpublished port, a
-//! `ufw route deny`) stays dropped; only what would otherwise fall through
-//! to the DROP policy is accepted. A jump found ahead of one of those chains
-//! (an earlier build inserted it at the top) is moved on the next pass.
+//! **Placement (F-270, F-273).** The jump goes at the *end* of FORWARD, or
+//! just before its first unconditional DROP/REJECT rule, so it always comes
+//! after the host administrator's own FORWARD filters: every rule that can
+//! filter ([`is_filter_target`]: any target but a plain `ACCEPT`), so
+//! Docker's `DOCKER-USER` / `DOCKER-ISOLATION-*` / `DOCKER-FORWARD`, ufw's
+//! `ufw-*`, firewalld's `FORWARD_*`, and an administrator's own
+//! `-A FORWARD -s <pod range> ... -j DROP` or custom chain alike. A
+//! pod-range packet those rules drop (a `DOCKER-USER` rule closing an
+//! unpublished port, a `ufw route deny`) stays dropped; only what would
+//! otherwise fall through to the DROP policy is accepted. A jump found ahead
+//! of one of them (an earlier build inserted it at the top; a rule appended
+//! later; ufw re-appending its jumps on reload) is moved: by the next full
+//! pass, and within [`RECHECK`] by [`recheck_logged`], which the node
+//! network runs between passes (one `iptables -S FORWARD`).
+//!
+//! **IPv4 only.** RustKube's own pod network is IPv4-only (the default
+//! conflist's host-local range and [`crate::node_ipam`] are IPv4), so pods
+//! have no IPv6 address that an `ip6tables` FORWARD DROP could drop; with
+//! another CNI (`--cni-conf-dir`) this module is not used at all.
 //!
 //! A forward-hook chain with policy drop that iptables does not manage (a
 //! native nftables ruleset such as `inet filter` from `/etc/nftables.conf`)
@@ -43,23 +53,20 @@ use crate::config::Ipv4Cidr;
 pub const CHILD_CHAIN: &str = "RUSTKUBE-FORWARD";
 /// `iptables -w <secs>`: wait this long for the xtables lock.
 const LOCK_WAIT_SECS: &str = "5";
-/// FORWARD jump targets that are the host administrator's own filters
-/// (Docker, ufw, firewalld's iptables backend, fail2ban): the jump to
-/// [`CHILD_CHAIN`] must come after every one of them (F-270).
-pub const GUARD_CHAIN_PREFIXES: [&str; 7] = [
-    "DOCKER-USER",
-    "DOCKER-ISOLATION",
-    "DOCKER-FORWARD",
-    "ufw-",
-    "ufw6-",
-    "FORWARD_",
-    "f2b-",
-];
+/// How often the node network re-checks the jump's place between full
+/// passes ([`recheck_logged`]; F-273).
+pub const RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// `true` for a [`GUARD_CHAIN_PREFIXES`] chain.
+/// `true` for a FORWARD rule target that can filter traffic, which the jump
+/// to [`CHILD_CHAIN`] must come after: every target but a plain `ACCEPT`
+/// and [`CHILD_CHAIN`] itself. F-270 matched only known chain names
+/// (Docker, ufw, firewalld, fail2ban); F-273: an administrator's own
+/// `-A FORWARD -s <pod range> -d <db> -j DROP` or custom chain counts too.
+/// Accepts never count, so flannel-style `-s <range> -j ACCEPT` rules after
+/// the jump do not move it.
 #[must_use]
-pub fn is_guard_chain(chain: &str) -> bool {
-    GUARD_CHAIN_PREFIXES.iter().any(|p| chain.starts_with(p))
+pub fn is_filter_target(target: &str) -> bool {
+    target != "ACCEPT" && target != CHILD_CHAIN
 }
 
 /// What `iptables -S FORWARD` says about the pod ranges.
@@ -73,8 +80,8 @@ pub struct ForwardChain {
     pub jumps_to_child: bool,
     /// 1-based FORWARD rule numbers of the `-j RUSTKUBE-FORWARD` rules.
     pub child_jump_at: Vec<usize>,
-    /// Rule number of the last jump to a [`GUARD_CHAIN_PREFIXES`] chain
-    /// before [`Self::first_drop_at`] (later ones are never reached).
+    /// Rule number of the last [`is_filter_target`] rule before
+    /// [`Self::first_drop_at`] (later ones are never reached).
     pub last_guard_at: Option<usize>,
     /// Rule number of the first unconditional `-j DROP` / `-j REJECT` rule.
     pub first_drop_at: Option<usize>,
@@ -98,7 +105,8 @@ impl ForwardChain {
     }
 
     /// `true` when there is exactly one jump to [`CHILD_CHAIN`], after every
-    /// reachable guard chain and before the first unconditional drop (F-270).
+    /// reachable filtering rule and before the first unconditional drop
+    /// (F-270, F-273).
     #[must_use]
     pub fn jump_well_placed(&self) -> bool {
         match self.child_jump_at.as_slice() {
@@ -136,7 +144,7 @@ pub fn parse_forward(text: &str) -> ForwardChain {
                 .skip_while(|w| **w != "-j" && **w != "-g")
                 .nth(1)
                 .copied();
-            if target.is_some_and(is_guard_chain) {
+            if target.is_some_and(is_filter_target) {
                 guards.push(rule);
             }
         }
@@ -327,6 +335,12 @@ fn iptables_s(chain: &str) -> std::io::Result<std::process::Output> {
 /// # Errors
 /// The failing `iptables` command and its stderr.
 pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<Outcome, String> {
+    // F-273: the node network pass and its between-pass recheck never
+    // interleave their read-plan-apply sequences.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ranges = crate::pod_masq::normalize(ranges);
     let fwd = match iptables_s("FORWARD") {
         Ok(o) if o.status.success() => parse_forward(&String::from_utf8_lossy(&o.stdout)),
@@ -359,6 +373,37 @@ pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<Outcome, String> {
             }
             Ok(Outcome::Applied(reason))
         }
+    }
+}
+
+/// `true` when FORWARD needs a full [`ensure`] pass now rather than at the
+/// next resync (F-273): our jump is there but no longer well placed (a
+/// filtering rule was appended after it, ufw re-appended its jumps), or
+/// there is none while FORWARD drops pod traffic that nothing accepts.
+#[must_use]
+pub fn drifted(forward: &ForwardChain, ranges: &[Ipv4Cidr]) -> bool {
+    if forward.jumps_to_child {
+        !forward.jump_well_placed()
+    } else {
+        forward.blocking_reason().is_some() && !forward.covers(ranges)
+    }
+}
+
+/// The cheap check the node network runs every [`RECHECK`] between
+/// full passes (blocking: one `iptables -S FORWARD`): [`ensure_logged`]
+/// only when FORWARD [`drifted`]. No `iptables`, or an empty `ranges`:
+/// nothing to do.
+pub fn recheck_logged(ranges: &[Ipv4Cidr]) {
+    let normalized = crate::pod_masq::normalize(ranges);
+    if normalized.is_empty() {
+        return;
+    }
+    let fwd = match iptables_s("FORWARD") {
+        Ok(o) if o.status.success() => parse_forward(&String::from_utf8_lossy(&o.stdout)),
+        _ => return,
+    };
+    if drifted(&fwd, &normalized) {
+        ensure_logged(ranges);
     }
 }
 
@@ -656,7 +701,8 @@ mod tests {
              -A FORWARD -m conntrack --ctstate INVALID -j DROP\n\
              -A FORWARD -j REJECT --reject-with icmp-host-prohibited\n",
         );
-        assert_eq!((fwd.last_guard_at, fwd.first_drop_at), (Some(5), Some(7)));
+        // F-273: the conditional INVALID drop (rule 6) filters too.
+        assert_eq!((fwd.last_guard_at, fwd.first_drop_at), (Some(6), Some(7)));
         let Plan::Apply { cmds, .. } = plan(&fwd, None, &ranges) else {
             panic!();
         };
@@ -678,6 +724,68 @@ mod tests {
                 "-I FORWARD 2 -j RUSTKUBE-FORWARD"
             ]
         );
+    }
+
+    #[test]
+    fn f273_any_filtering_rule_after_the_jump_moves_it_but_accepts_do_not() {
+        let ranges = [cidr("10.244.0.0/16")];
+        let child = format!("-N {CHILD_CHAIN}\n{}\n", child_rules(&ranges).join("\n"));
+        let placed = format!("{DOCKER}-A FORWARD -j {CHILD_CHAIN}\n");
+        assert_eq!(
+            plan(&parse_forward(&placed), Some(&child), &ranges),
+            Plan::Unchanged
+        );
+        // An administrator's own drop for pod traffic, appended after the
+        // jump, and a custom chain: neither has a known prefix.
+        for rule in [
+            "-A FORWARD -s 10.244.0.0/16 -d 203.0.113.7/32 -p tcp -m tcp --dport 5432 -j DROP",
+            "-A FORWARD -j ADMIN-EGRESS",
+            "-A FORWARD -s 10.244.0.0/16 -j REJECT --reject-with icmp-port-unreachable",
+        ] {
+            let fwd = parse_forward(&format!("{placed}{rule}\n"));
+            assert!(!fwd.jump_well_placed(), "{rule}");
+            assert!(drifted(&fwd, &ranges), "{rule}");
+            let Plan::Apply { cmds, .. } = plan(&fwd, Some(&child), &ranges) else {
+                panic!("{rule}: {:?}", plan(&fwd, Some(&child), &ranges));
+            };
+            let cmds: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
+            assert_eq!(
+                cmds,
+                [
+                    "-D FORWARD -j RUSTKUBE-FORWARD",
+                    "-A FORWARD -j RUSTKUBE-FORWARD"
+                ],
+                "{rule}"
+            );
+        }
+        // Accepts after the jump (flannel's, conntrack) leave it in place.
+        let accepts = parse_forward(&format!(
+            "{placed}-A FORWARD -s 10.244.0.0/16 -j ACCEPT\n\
+             -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT\n"
+        ));
+        assert!(accepts.jump_well_placed() && !drifted(&accepts, &ranges));
+    }
+
+    #[test]
+    fn f273_drift_is_what_a_full_pass_would_fix_now() {
+        let ranges = [cidr("10.244.0.0/16")];
+        let placed = format!("{DOCKER_UFW}-A FORWARD -j {CHILD_CHAIN}\n");
+        assert!(!drifted(&parse_forward(&placed), &ranges));
+        // `ufw reload` re-appends its jumps after ours.
+        let reloaded = parse_forward(&format!(
+            "{placed}-A FORWARD -j ufw-before-logging-forward\n\
+             -A FORWARD -j ufw-before-forward\n-A FORWARD -j ufw-after-forward\n"
+        ));
+        assert!(drifted(&reloaded, &ranges));
+        // FORWARD flushed (jump gone) while the policy still drops.
+        assert!(drifted(&parse_forward(DOCKER), &ranges));
+        // Nothing drops, or other accepts cover the range: not urgent.
+        assert!(!drifted(&parse_forward("-P FORWARD ACCEPT\n"), &ranges));
+        let covered = parse_forward(
+            "-P FORWARD DROP\n-A FORWARD -s 10.244.0.0/16 -j ACCEPT\n\
+             -A FORWARD -d 10.244.0.0/16 -j ACCEPT\n",
+        );
+        assert!(!drifted(&covered, &ranges));
     }
 
     #[test]
@@ -776,6 +884,10 @@ mod tests {
             Ok("remove") => {
                 let out = remove("iptables").unwrap_or_else(|e| panic!("remove: {e}"));
                 println!("RK_F270_CHILD remove {out}");
+            }
+            Ok("recheck") => {
+                recheck_logged(&ranges);
+                println!("RK_F270_CHILD recheck");
             }
             _ => {}
         }
@@ -945,6 +1057,68 @@ mod tests {
         assert!(parse_forward(&fwd).jump_well_placed(), "{fwd}");
         // A second pass changes nothing.
         assert!(child("ensure").contains("Unchanged"));
+
+        // F-273: an administrator's drop appended after our jump (no known
+        // chain prefix) is bypassed by it until the recheck moves the jump.
+        ipt(&[
+            "-A",
+            "FORWARD",
+            "-s",
+            "10.42.0.0/16",
+            "-d",
+            "192.0.2.2",
+            "-p",
+            "tcp",
+            "--dport",
+            "9090",
+            "-j",
+            "DROP",
+        ]);
+        assert!(
+            reaches(a, "192.0.2.2", 9090),
+            "the appended drop is behind the jump"
+        );
+        child("recheck");
+        let fwd = ipt(&["-S", "FORWARD"]);
+        assert!(
+            !reaches(a, "192.0.2.2", 9090),
+            "F-273: the admin's appended drop must apply to pods after the recheck: {fwd}"
+        );
+        assert!(
+            reaches(a, "10.42.1.2", 80),
+            "pod -> pod still passes: {fwd}"
+        );
+        assert!(parse_forward(&fwd).jump_well_placed(), "{fwd}");
+        // ufw re-appending its jumps (`ufw reload`) after ours.
+        ipt(&["-N", "ufw-before-forward"]);
+        ipt(&[
+            "-A",
+            "ufw-before-forward",
+            "-s",
+            "10.42.0.0/16",
+            "-d",
+            "192.0.2.2",
+            "-p",
+            "tcp",
+            "--dport",
+            "7070",
+            "-j",
+            "DROP",
+        ]);
+        ipt(&["-A", "FORWARD", "-j", "ufw-before-forward"]);
+        child("recheck");
+        let fwd = ipt(&["-S", "FORWARD"]);
+        assert!(
+            !reaches(a, "192.0.2.2", 7070),
+            "F-273: ufw's re-appended chain must apply to pods after the recheck: {fwd}"
+        );
+        assert!(
+            reaches(a, "192.0.2.2", 80),
+            "pod -> internet still passes: {fwd}"
+        );
+        // Well placed: the recheck is a read-only no-op.
+        child("recheck");
+        assert_eq!(ipt(&["-S", "FORWARD"]), fwd);
 
         child("remove");
         let all = ipt(&["-S"]);
