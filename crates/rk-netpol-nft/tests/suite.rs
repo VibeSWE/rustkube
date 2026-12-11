@@ -1325,3 +1325,114 @@ fn real_kernel_cutover_at_the_pinned_size_boundary_is_retryable() {
     assert!(!ap.sync(&open).unwrap().unchanged);
     assert!(NetpolApplier::remove_table(ap.backend()).unwrap());
 }
+
+// ---------------------------------------------------------------- mutation survivors
+
+/// Dual-stack ipBlock peers and an open-ended (`..=65535`) port range: the
+/// random world above is IPv4-only with ports 80/81, so cargo-mutants found
+/// the IPv6 prefix mask, the per-family object index and the "full port
+/// range" shortcut in `port_exprs` unchecked.
+#[test]
+fn dual_stack_ip_blocks_and_open_ended_port_ranges_match_the_plan() {
+    // Pods live in the gated pod ranges; the ipBlock peers are outside them
+    // (an unknown address INSIDE a gated pod range is dropped as spoofed).
+    let pod6 = |host: u16| IpAddr::from([0xfd00, 0, 0, 0, 0, 0, 0, host]);
+    let v6 = |net: u16, host: u16| IpAddr::from([0x2001, 0xdb8, 0, net, 0, 0, 0, host]);
+    let pod = |name: &str, last: u8, host: u16| PodInfo {
+        namespace: "x".into(),
+        name: name.into(),
+        node_name: "node-0".into(),
+        labels: labels(&[("pod", name)]),
+        ips: vec![IpAddr::from([10, 0, 0, last]), pod6(host)],
+        host_network: false,
+        named_ports: vec![],
+    };
+    let pods = vec![pod("a", 1, 1), pod("b", 2, 2)];
+    let nss = vec![NamespaceInfo {
+        name: "x".into(),
+        labels: labels(&[("ns", "x")]),
+    }];
+    let block = |cidr: &str, except: &[&str]| NetworkPolicyPeer {
+        ip_block: Some(Box::new(IPBlock {
+            cidr: cidr.into(),
+            except: except.iter().map(|e| (*e).into()).collect(),
+        })),
+        ..NetworkPolicyPeer::default()
+    };
+    let mut np = NetworkPolicy::default();
+    np.metadata.namespace = "x".into();
+    np.metadata.name = "dual".into();
+    np.spec.pod_selector = *sel(&[("pod", "a")]).unwrap();
+    np.spec.policy_types = vec!["Ingress".into()];
+    np.spec.ingress = vec![NetworkPolicyIngressRule {
+        from: vec![
+            block("2001:db8::/64", &["2001:db8::2/127"]),
+            block("192.0.2.0/24", &["192.0.2.2/31"]),
+        ],
+        ports: vec![NetworkPolicyPort {
+            protocol: Some("TCP".into()),
+            port: Some(IntOrString::from_int(1000)),
+            end_port: Some(65535),
+        }],
+    }];
+    let c = compile(&[np], &pods, &nss, Scope::Node("node-0"));
+    assert!(c.issues.is_empty(), "{:?}", c.issues);
+    let gates = [gate_cidr(), Cidr::parse("fd00::/48").unwrap()];
+    let plan = Ruleset::plan(&c, &pods, &gates);
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    ap.sync(&plan).unwrap();
+
+    let v4 = |last: u8| IpAddr::from([192, 0, 2, last]);
+    let cases: [(IpAddr, [IpAddr; 5]); 2] = [
+        (
+            pod6(1),
+            [v6(0, 2), v6(0, 3), v6(0, 4), v6(1, 4), v6(0, 0xffff)],
+        ),
+        (
+            IpAddr::from([10, 0, 0, 1]),
+            [v4(2), v4(3), v4(4), v4(200), "192.0.3.4".parse().unwrap()],
+        ),
+    ];
+    for (dst, srcs) in cases {
+        for src in srcs {
+            for dport in [80u16, 999, 1000, 4242, 65535] {
+                let want = plan.verdict(src, dst, Protocol::Tcp, dport) == Verdict::Accept;
+                let pkt = Pkt {
+                    src,
+                    dst,
+                    l4: Protocol::Tcp.number(),
+                    dport,
+                    ct_state: NEW,
+                };
+                let got = kernel_verdict(ap.backend(), pkt);
+                assert_eq!(
+                    got == Out::Accept,
+                    want,
+                    "{src}->{dst} tcp/{dport}: kernel {got:?}"
+                );
+            }
+        }
+    }
+    // The oracle itself: inside the block, outside its except, ports 1000..=65535.
+    let (a4, a6) = (IpAddr::from([10, 0, 0, 1]), pod6(1));
+    for (src, dst) in [(v6(0, 4), a6), (v4(4), a4)] {
+        assert_eq!(
+            plan.verdict(src, dst, Protocol::Tcp, 65535),
+            Verdict::Accept
+        );
+        assert_eq!(plan.verdict(src, dst, Protocol::Tcp, 1000), Verdict::Accept);
+        assert_ne!(plan.verdict(src, dst, Protocol::Tcp, 999), Verdict::Accept);
+    }
+    assert_ne!(
+        plan.verdict(v6(0, 3), a6, Protocol::Tcp, 1000),
+        Verdict::Accept
+    );
+    assert_ne!(
+        plan.verdict(v6(1, 4), a6, Protocol::Tcp, 1000),
+        Verdict::Accept
+    );
+    assert_ne!(
+        plan.verdict(v4(3), a4, Protocol::Tcp, 1000),
+        Verdict::Accept
+    );
+}
