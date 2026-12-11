@@ -70,7 +70,7 @@ jobs:
             lister: ""
             nsprivate: "1"
             # host /dev volume shadowed by the runtime's /dev tmpfs
-            quarantine: privileged_host_dev_volume=F-TBD-DEVSHADOW
+            quarantine: privileged_host_dev_volume=F-298
             floor: 25
           - leg: rustkube-kubelet-rt
             pkg: rustkube-kubelet-rt
@@ -80,7 +80,7 @@ jobs:
             # mount namespace, as on a node
             nsprivate: ""
             # util-linux `unshare --user=<pin>` EPERM on kernel 7.0 runners
-            quarantine: sysctls_land_in_pinned_sandbox_namespaces_only=F-TBD-USERNSPIN
+            quarantine: sysctls_land_in_pinned_sandbox_namespaces_only=F-299
             floor: 3
           - leg: rk-csi-local
             pkg: rk-csi-local
