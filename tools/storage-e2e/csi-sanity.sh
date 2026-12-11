@@ -2,7 +2,9 @@
 # csi-sanity.sh - runs upstream csi-sanity (kubernetes-csi/csi-test, pinned by
 # .github/workflows/storage-e2e.yml) against RustKube's built-in local.csi.rustkube.io driver, served
 # standalone on a Unix socket by the rk-csi-local `csi-sanity-serve` example (the shipped LocalDriver,
-# no kubelet). csi-sanity's mount and staging dirs sit beneath the driver's only allowed target root.
+# no kubelet). csi-sanity's mount and staging dirs sit beneath the driver's only allowed target root,
+# fresh ones per test (--csi.createmountpathcmd / createstagingpathcmd), so a target one test leaves
+# behind fails that test only instead of every later one ("mkdir ...: file exists").
 #
 # Usage: csi-sanity.sh --serve <csi-sanity-serve> --sanity <csi-sanity> --backend portable|btrfs
 #                      --out <dir> [--publish bind|symlink|auto] [--skip <regex>]
@@ -19,7 +21,7 @@ while [ $# -gt 0 ]; do
     --out) OUT=$2; shift 2 ;;
     --publish) PUBLISH=$2; shift 2 ;;
     --skip) SKIP=$2; shift 2 ;;
-    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown arg $1"; exit 2 ;;
   esac
 done
@@ -34,6 +36,12 @@ STORE=$W/storage
 TARGETS=$W/targets
 SOCK=$W/csi.sock
 mkdir -p "$STORE" "$TARGETS"
+# csi-sanity runs these with the base path as $1 and uses their stdout as the test's dir. Removal is
+# rmdir only: a dir still holding a published target is left for the cleanup below (never rm -rf
+# across a mount).
+printf '#!/bin/sh\nexec mktemp -d "$1.XXXXXX"\n' > "$W/mkpath"
+printf '#!/bin/sh\nrmdir "$1" 2>/dev/null || true\n' > "$W/rmpath"
+chmod 0755 "$W/mkpath" "$W/rmpath"
 PID=""
 cleanup() {
   [ -n "$PID" ] && kill "$PID" 2>/dev/null && wait "$PID" 2>/dev/null || true
@@ -65,6 +73,8 @@ grep -q '^READY ' "$OUT/driver.log" || { cat "$OUT/driver.log"; echo "driver not
 
 # 64 MiB volumes expanded to 128 MiB: the runner's disk, not the driver, bounds the default 10 GiB.
 args=(--csi.endpoint="unix://$SOCK" --csi.mountdir="$TARGETS/mount" --csi.stagingdir="$TARGETS/staging"
+  --csi.createmountpathcmd="$W/mkpath" --csi.createstagingpathcmd="$W/mkpath"
+  --csi.removemountpathcmd="$W/rmpath" --csi.removestagingpathcmd="$W/rmpath"
   --csi.testvolumesize=67108864 --csi.testvolumeexpandsize=134217728
   --ginkgo.junit-report="$OUT/junit.xml" --ginkgo.no-color --ginkgo.timeout=30m)
 [ -n "$SKIP" ] && args+=(--ginkgo.skip="$SKIP")
