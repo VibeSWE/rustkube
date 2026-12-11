@@ -949,6 +949,78 @@ mod tests {
         st.code() != Some(124)
     }
 
+    /// F-273, inside [`f270_docker_user_still_drops_pod_traffic_netns`]
+    /// (jump well placed in host netns `h`, pod netns `a`): filtering rules
+    /// appended after the jump apply to pods once [`recheck_logged`] ran.
+    fn f273_recheck_honours_appended_filters(h: &str, a: &str, child: &dyn Fn(&str) -> String) {
+        let ipt = |args: &[&str]| {
+            let mut v = vec!["ip", "netns", "exec", h, "iptables", "-w", "5"];
+            v.extend_from_slice(args);
+            run(&v)
+        };
+        // F-273: an administrator's drop appended after our jump (no known
+        // chain prefix) is bypassed by it until the recheck moves the jump.
+        ipt(&[
+            "-A",
+            "FORWARD",
+            "-s",
+            "10.42.0.0/16",
+            "-d",
+            "192.0.2.2",
+            "-p",
+            "tcp",
+            "--dport",
+            "9090",
+            "-j",
+            "DROP",
+        ]);
+        assert!(
+            reaches(a, "192.0.2.2", 9090),
+            "the appended drop is behind the jump"
+        );
+        child("recheck");
+        let fwd = ipt(&["-S", "FORWARD"]);
+        assert!(
+            !reaches(a, "192.0.2.2", 9090),
+            "F-273: the admin's appended drop must apply to pods after the recheck: {fwd}"
+        );
+        assert!(
+            reaches(a, "10.42.1.2", 80),
+            "pod -> pod still passes: {fwd}"
+        );
+        assert!(parse_forward(&fwd).jump_well_placed(), "{fwd}");
+        // ufw re-appending its jumps (`ufw reload`) after ours.
+        ipt(&["-N", "ufw-before-forward"]);
+        ipt(&[
+            "-A",
+            "ufw-before-forward",
+            "-s",
+            "10.42.0.0/16",
+            "-d",
+            "192.0.2.2",
+            "-p",
+            "tcp",
+            "--dport",
+            "7070",
+            "-j",
+            "DROP",
+        ]);
+        ipt(&["-A", "FORWARD", "-j", "ufw-before-forward"]);
+        child("recheck");
+        let fwd = ipt(&["-S", "FORWARD"]);
+        assert!(
+            !reaches(a, "192.0.2.2", 7070),
+            "F-273: ufw's re-appended chain must apply to pods after the recheck: {fwd}"
+        );
+        assert!(
+            reaches(a, "192.0.2.2", 80),
+            "pod -> internet still passes: {fwd}"
+        );
+        // Well placed: the recheck is a read-only no-op.
+        child("recheck");
+        assert_eq!(ipt(&["-S", "FORWARD"]), fwd);
+    }
+
     /// F-270, on a real kernel: a host whose FORWARD policy is DROP with a
     /// `DOCKER-USER` rule that drops pod traffic to one port. With the
     /// accepts installed, pod -> pod and pod -> "internet" pass, but the
@@ -1069,67 +1141,7 @@ mod tests {
         // A second pass changes nothing.
         assert!(child("ensure").contains("Unchanged"));
 
-        // F-273: an administrator's drop appended after our jump (no known
-        // chain prefix) is bypassed by it until the recheck moves the jump.
-        ipt(&[
-            "-A",
-            "FORWARD",
-            "-s",
-            "10.42.0.0/16",
-            "-d",
-            "192.0.2.2",
-            "-p",
-            "tcp",
-            "--dport",
-            "9090",
-            "-j",
-            "DROP",
-        ]);
-        assert!(
-            reaches(a, "192.0.2.2", 9090),
-            "the appended drop is behind the jump"
-        );
-        child("recheck");
-        let fwd = ipt(&["-S", "FORWARD"]);
-        assert!(
-            !reaches(a, "192.0.2.2", 9090),
-            "F-273: the admin's appended drop must apply to pods after the recheck: {fwd}"
-        );
-        assert!(
-            reaches(a, "10.42.1.2", 80),
-            "pod -> pod still passes: {fwd}"
-        );
-        assert!(parse_forward(&fwd).jump_well_placed(), "{fwd}");
-        // ufw re-appending its jumps (`ufw reload`) after ours.
-        ipt(&["-N", "ufw-before-forward"]);
-        ipt(&[
-            "-A",
-            "ufw-before-forward",
-            "-s",
-            "10.42.0.0/16",
-            "-d",
-            "192.0.2.2",
-            "-p",
-            "tcp",
-            "--dport",
-            "7070",
-            "-j",
-            "DROP",
-        ]);
-        ipt(&["-A", "FORWARD", "-j", "ufw-before-forward"]);
-        child("recheck");
-        let fwd = ipt(&["-S", "FORWARD"]);
-        assert!(
-            !reaches(a, "192.0.2.2", 7070),
-            "F-273: ufw's re-appended chain must apply to pods after the recheck: {fwd}"
-        );
-        assert!(
-            reaches(a, "192.0.2.2", 80),
-            "pod -> internet still passes: {fwd}"
-        );
-        // Well placed: the recheck is a read-only no-op.
-        child("recheck");
-        assert_eq!(ipt(&["-S", "FORWARD"]), fwd);
+        f273_recheck_honours_appended_filters(h, a, &child);
 
         child("remove");
         let all = ipt(&["-S"]);
