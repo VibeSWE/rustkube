@@ -1,6 +1,9 @@
 # Branch-only verify runner (DO NOT LAND) for the W1 storage fixes:
 #   A t3/storage-fix-missing-class-binding (rk-controller-manager PV binder: object-less class -> Immediate)
 #   B t3/storage-fix-local-pv-source (rk-kubelet: hostPath / local PVs bound as host paths)
+#   E t3/storage-fix-emptydir-fsgroup (rk-kubelet: emptyDir root takes the pod fsGroup + setgid)
+# Each push runs only the fixes listed in the matrices (A and B were proven by runs 48716044487 /
+# 48717135556).
 # verify-crate (fmt, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each fix,
 # and a negative control per fix whose new assertions must FAIL without the behaviour change.
 name: storage fixes verify
@@ -24,6 +27,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   FIX_A: aefbea80924cedaf3526a04d37397df8de33e68f
   FIX_B: 1e846716ca2c47b6f045912d57d1c793aef3053e
+  FIX_E: e183a9d1a95eae89909568ed9816559a5174e854
 
 jobs:
   verify:
@@ -34,9 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: A
-            pkg: rk-controller-manager
-          - fix: B
+          - fix: E
             pkg: rk-kubelet
     steps:
       - name: Free runner disk and add swap
@@ -45,7 +47,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.fix == 'A' && env.FIX_A || env.FIX_B }}
+          ref: ${{ matrix.fix == 'A' && env.FIX_A || matrix.fix == 'B' && env.FIX_B || env.FIX_E }}
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -69,14 +71,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: A
-            pkg: rk-controller-manager
-            test: binder_resolves_uncached_classes_live_and_keeps_bound_claim_status
-            expect: "object-less class binds Immediate"
-          - fix: B
+          - fix: E
             pkg: rk-kubelet
-            test: local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only
-            expect: "ClaimSource::HostPath|HostPath \\{|Unsupported"
+            test: empty_dir_root_takes_the_pod_fs_group_with_setgid
+            expect: "setgid added to the 0777 emptyDir root"
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -84,7 +82,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.fix == 'A' && env.FIX_A || env.FIX_B }}
+          ref: ${{ matrix.fix == 'A' && env.FIX_A || matrix.fix == 'B' && env.FIX_B || env.FIX_E }}
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@v2
@@ -95,7 +93,12 @@ jobs:
           FIX: ${{ matrix.fix }}
         run: |
           set -eux
-          if [ "$FIX" = A ]; then
+          if [ "$FIX" = E ]; then
+            # Keep the new field (the test needs it), drop only the ownership walk.
+            f=crates/rk-kubelet/src/volumes.rs
+            grep -q 'if let Some(gid) = \*fs_group {' "$f"
+            sed -i 's|if let Some(gid) = \*fs_group {|if let Some(gid) = fs_group.filter(\|_\| false) {|' "$f"
+          elif [ "$FIX" = A ]; then
             # The whole production change goes; the test only uses the fake API server.
             git checkout HEAD~1 -- crates/rk-controller-manager/src
           else
