@@ -1,0 +1,141 @@
+# Branch-only (never lands): rc9 Astra check 4 (joined-worker overlay identity cache across starts, F-239 +
+# F-261 / RC9-03) as a release-binary fixture, tools/overlay-routed/rc9-check4.sh on the routed two-node
+# nspawn venue of tools/overlay-routed/setup.sh. Phase A runs the `old` binary (rc8 b9cca8b6: an rc8 agent
+# dir), then both nodes are upgraded to the binary under test (`new`, or `ctl` for the negative control).
+#
+# Each build entry is a gate build of `sha` when `sha256` is empty, else an RC reproduce (release, --locked,
+# pinned rustc as root with CARGO_HOME=/root/.cargo, CARGO_INCREMENTAL=0, like multinode-quickstart.yml RC
+# mode) that FAILS unless the binary's sha256 equals `sha256`.
+# To run it on RC bytes: branch from this one as t3/gapE-gha-rc9c4-<rc>, set the `new` entry's sha and sha256
+# to the RC manifest's commit and rustkube sha256, drop the `ctl` build and proof entries, push. Verdict:
+# the proof job's last report line, RC9_CHECK4_RESULT PASS (the job fails otherwise).
+# The DO-NOT-LAND control (`ctl`, rc9 3582f589: F-239 without F-261) runs EXPECT=fail: green only when every
+# precondition passes and D_CACHE_KEPT fails (the refused start replaced the accepted tuple).
+name: gapE rc9 check4
+
+on:
+  push:
+    branches:
+      - t3/gapE-gha-rc9c4*
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gapE-rc9c4-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build ${{ matrix.id }} @ ${{ matrix.sha }}${{ matrix.sha256 != '' && ' (RC reproduce)' || ' (gate)' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: old, sha: b9cca8b663f201f39d85e14f632b2b1db1ddd56d, sha256: "" }
+          - { id: new, sha: fe8dd795bf481430d62a663fc7a732e117026622, sha256: "" }
+          - { id: ctl, sha: 3582f5893407c61e1a9844e5e135b03bcc67b576, sha256: "" }
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - name: Inputs
+        run: |
+          set -euo pipefail
+          [[ "${{ matrix.sha }}" =~ ^[0-9a-f]{40}$ ]] && [ "$(git rev-parse HEAD)" = "${{ matrix.sha }}" ]
+          [ -z "${{ matrix.sha256 }}" ] || [[ "${{ matrix.sha256 }}" =~ ^[0-9a-f]{64}$ ]]
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.sha256 == ''
+        with:
+          toolchain: 1.100.1
+      - name: Build (gate profile)
+        if: matrix.sha256 == ''
+        run: |
+          cargo build --locked --profile gate -p rustkube --bin rustkube
+          echo "BIN=target/gate/rustkube" >> "$GITHUB_ENV"
+      - name: RC toolchain (rustc 1.100.1 as root, CARGO_HOME=/root/.cargo)
+        if: matrix.sha256 != ''
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain 1.100.1
+      - name: RC build (release, --locked, as root with a clean env) + sha256 must match
+        if: matrix.sha256 != ''
+        run: |
+          set -euo pipefail
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          sudo chown -R "$(id -u):$(id -g)" target
+          got=$(sha256sum target/release/rustkube | cut -c1-64)
+          echo "want ${{ matrix.sha256 }}"; echo "got  $got"
+          [ "$got" = "${{ matrix.sha256 }}" ] || { echo "::error::NOT REPRODUCIBLE: built $got"; exit 1; }
+          echo "REPRODUCED \`$got\` from \`${{ matrix.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "BIN=target/release/rustkube" >> "$GITHUB_ENV"
+      - name: Stage
+        run: |
+          mkdir -p kit/bin && cp "$BIN" kit/bin/rustkube && (cd kit/bin && sha256sum rustkube > SHA256SUMS && cat SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c4-bin-${{ matrix.id }}
+          path: kit/bin
+          retention-days: 5
+
+  proof:
+    name: check4 ${{ matrix.id }} (EXPECT=${{ matrix.expect }})
+    needs: build
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: new, expect: pass }
+          - { id: ctl, expect: fail }
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: c4-bin-old
+          path: kit-old
+      - uses: actions/download-artifact@v4
+        with:
+          name: c4-bin-${{ matrix.id }}
+          path: kit-new
+      - name: Kit
+        run: |
+          set -euo pipefail
+          KIT=$RUNNER_TEMP/kit; echo "KIT=$KIT" >> "$GITHUB_ENV"
+          ( cd kit-old && sha256sum -c --quiet SHA256SUMS ); ( cd kit-new && sha256sum -c --quiet SHA256SUMS )
+          mkdir -p "$KIT/bin"
+          install -m 0755 kit-old/rustkube "$KIT/bin/rustkube-old"; install -m 0755 kit-new/rustkube "$KIT/bin/rustkube"
+          curl -fsSLo "$KIT/kubectl" https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl
+          echo "$(curl -fsSL https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl.sha256)  $KIT/kubectl" | sha256sum -c --quiet
+          chmod 0755 "$KIT/kubectl"
+          { echo "old: $(cat kit-old/SHA256SUMS)"; echo "${{ matrix.id }}: $(cat kit-new/SHA256SUMS)"; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Boot the two nspawn nodes (routed)
+        run: sudo env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" RK_OVR_LAYOUT=routed bash tools/overlay-routed/setup.sh "$(id -un)"
+      - name: Run check 4
+        run: EXPECT=${{ matrix.expect }} bash tools/overlay-routed/rc9-check4.sh
+      - name: Report
+        if: always()
+        run: cat "$KIT/rc9-check4-report.txt" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: c4-report-${{ matrix.id }}
+          path: |
+            ${{ env.KIT }}/logs
+            ${{ env.KIT }}/rc9-check4-report.txt
+          retention-days: 7
