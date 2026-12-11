@@ -62,6 +62,11 @@ pub enum VolumeKind {
         memory: bool,
         /// `sizeLimit` bytes.
         size_limit: Option<u64>,
+        /// The pod's `securityContext.fsGroup`: the volume root gets this
+        /// group, `setgid` and `ug+rwx` when it is set up (upstream
+        /// `SetVolumeOwnership` on `emptyDir`), so files the containers
+        /// create in it inherit the group.
+        fs_group: Option<u32>,
     },
     /// `hostPath`.
     HostPath {
@@ -1933,6 +1938,7 @@ pub fn plan_volumes(
 ) -> Result<Vec<VolumePlan>> {
     let mut plans = Vec::with_capacity(pod.spec.volumes.len());
     let fsu = fs_user(pod);
+    let fsg = fs_group(pod);
     for vol in &pod.spec.volumes {
         let src = &vol.volume_source;
         let name = vol.name.as_str();
@@ -1945,6 +1951,7 @@ pub fn plan_volumes(
                     .and_then(rk_api_meta::Quantity::as_bytes_i64)
                     .and_then(|b| u64::try_from(b).ok())
                     .filter(|b| *b > 0),
+                fs_group: fsg,
             }
         } else if let Some(hp) = &src.host_path {
             VolumeKind::HostPath {
@@ -2921,11 +2928,21 @@ impl HostVolumeManager {
                     rk_projected::prepare_host_path(path, ty).map_err(|e| vol_err(name, &e))?;
                 return Ok(Prepared::Pinned(pinned.into_fd()));
             }
-            VolumeKind::EmptyDir { memory, size_limit } => {
+            VolumeKind::EmptyDir {
+                memory,
+                size_limit,
+                fs_group,
+            } => {
                 fp.write(b"emptyDir");
                 fp.write(&[u8::from(*memory && self.memory_backed)]);
                 fp.write(&[u8::from(size_limit.is_some())]);
                 fp.write(&size_limit.unwrap_or(0).to_le_bytes());
+                // Only when set: a volume without fsGroup keeps the
+                // fingerprint it had before ownership was applied.
+                if let Some(gid) = fs_group {
+                    fp.write(b"fsGroup");
+                    fp.write(&gid.to_le_bytes());
+                }
                 None
             }
             VolumeKind::Payload {
@@ -2984,7 +3001,14 @@ impl HostVolumeManager {
     ) -> Result<std::os::fd::OwnedFd> {
         let name = plan.name.as_str();
         match (&plan.kind, payload) {
-            (VolumeKind::EmptyDir { memory, size_limit }, _) => {
+            (
+                VolumeKind::EmptyDir {
+                    memory,
+                    size_limit,
+                    fs_group,
+                },
+                _,
+            ) => {
                 if *memory {
                     // Kubelet-owned kind metadata first (also when adopting a
                     // mount left by an older kubelet): only a marked memory
@@ -2998,8 +3022,17 @@ impl HostVolumeManager {
                 } else {
                     rk_projected::EmptyDirMedium::Disk
                 };
-                rk_projected::setup_empty_dir(parent, name, medium)
+                let vol = rk_projected::setup_empty_dir(parent, name, medium)
                     .map_err(|e| vol_err(name, &e))?;
+                if let Some(gid) = *fs_group {
+                    rk_mount::apply_fs_group(vol.dir(), &rk_mount::FsGroupOptions::new(gid))
+                        .map_err(|e| {
+                            err(
+                                ErrorKind::Volume,
+                                format!("volume {name:?}: fsGroup {gid}: {e}"),
+                            )
+                        })?;
+                }
                 pin_child(parent, name)
             }
             (VolumeKind::Image(iv), _) => {
@@ -4267,6 +4300,7 @@ mod lock_tests {
             kind: VolumeKind::EmptyDir {
                 memory: false,
                 size_limit: None,
+                fs_group: None,
             },
         }];
         let threads: Vec<_> = (0..8)
@@ -4323,6 +4357,7 @@ mod lock_tests {
                 kind: VolumeKind::EmptyDir {
                     memory: false,
                     size_limit: None,
+                    fs_group: None,
                 },
             },
         ];
@@ -4867,6 +4902,7 @@ mod managed_tests {
                 kind: VolumeKind::EmptyDir {
                     memory: false,
                     size_limit: None,
+                    fs_group: None,
                 },
             },
             VolumePlan {
@@ -5094,6 +5130,7 @@ mod shutdown_plan_tests {
             kind: VolumeKind::EmptyDir {
                 memory: true,
                 size_limit: None,
+                fs_group: None,
             },
         }
     }
@@ -5248,6 +5285,7 @@ mod shutdown_plan_tests {
             kind: VolumeKind::EmptyDir {
                 memory: true,
                 size_limit: None,
+                fs_group: None,
             },
         };
         mgr.setup(uid, &[first_empty_dir, payload("secret", &second_name)])
@@ -5526,6 +5564,7 @@ mod shutdown_release_tests {
                 kind: VolumeKind::EmptyDir {
                     memory: true,
                     size_limit: None,
+                    fs_group: None,
                 },
             },
         ]
