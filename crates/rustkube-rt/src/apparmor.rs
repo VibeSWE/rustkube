@@ -244,7 +244,8 @@ const DEFAULT_PROFILE_BODY: &str = "
 /// profile …` when the default profile cannot be loaded (the container is
 /// refused).
 pub fn ensure_default_loaded(name: &str) -> Result<(), String> {
-    if name != DEFAULT_PROFILE || !host_supports() {
+    if name != DEFAULT_PROFILE || !host_supports() || name == DEFAULT_PROFILE {
+        // DO-NOT-LAND control: the default profile is never loaded.
         return Ok(());
     }
     load_default_profile(name).map_err(|m| format!("failed to generate apparmor spec opts: {m}"))

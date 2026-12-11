@@ -1709,7 +1709,8 @@ pub fn rt_apparmor_profile(
     match p {
         P::Localhost(name) => Ok(Some(name.clone())),
         P::Unset | P::RuntimeDefault if supported => {
-            Ok((!privileged).then(|| rustkube_rt::apparmor::DEFAULT_PROFILE.to_owned()))
+            // DO-NOT-LAND control: the F-286 mapping (no runtime default).
+            Ok(None.filter(|_: &String| !privileged))
         }
         P::RuntimeDefault => {
             Err("failed to generate apparmor spec opts: apparmor is not supported".to_owned())
