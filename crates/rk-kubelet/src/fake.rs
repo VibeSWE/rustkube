@@ -1334,6 +1334,10 @@ struct RtState {
     leaked: BTreeSet<String>,
     /// Remaining injected `start_container` failures per container name.
     fail_starts: HashMap<String, u32>,
+    /// F-301: remaining device-cgroup start refusals per container name.
+    devcg_refusals: HashMap<String, u32>,
+    /// F-301: the reported device cgroup answer (`None` = not reported).
+    device_cgroup: Option<bool>,
     /// Remaining `start_container` calls per container name that start the
     /// container but then lose the reply (F-119).
     lose_start_replies: HashMap<String, u32>,
@@ -1575,6 +1579,8 @@ impl FakeRuntime {
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
+                    devcg_refusals: HashMap::new(),
+                    device_cgroup: None,
                     lose_start_replies: HashMap::new(),
                     list_outage_after_lost_start: 0,
                     refuse_remove_running: false,
@@ -2050,6 +2056,22 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .fail_starts
             .insert(name.to_owned(), n);
+    }
+
+    /// F-301: the next `n` `start_container` calls of containers named
+    /// `name` are refused like `rustkube-rt` refuses a non-privileged
+    /// `hostPath` device bind without the device program
+    /// ([`ErrorKind::DeviceCgroupUnavailable`]).
+    pub fn refuse_starts_device_cgroup(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .devcg_refusals
+            .insert(name.to_owned(), n);
+    }
+
+    /// F-301: models a runtime that attaches (`Some(true)`) or does not
+    /// attach (`Some(false)`) the device cgroup program; `None`: not reported.
+    pub fn set_device_cgroup(&self, attached: Option<bool>) {
+        lock(&self.inner.state).device_cgroup = attached;
     }
 
     /// The next `n` `start_container` calls of containers named `name`
@@ -2896,6 +2918,17 @@ impl PodRuntime for FakeRuntime {
                 drop(st);
                 return ready(Err(rt_err(format!("injected start failure for {name:?}"))));
             }
+            if let Some(n) = st.devcg_refusals.get_mut(&name).filter(|n| **n > 0) {
+                *n -= 1;
+                RtInner::op(&mut st, format!("start_failed {name}"));
+                drop(st);
+                return ready(Err(err(
+                    ErrorKind::DeviceCgroupUnavailable,
+                    "rustkube-rt start container: mount /dev/fake: device access needs the \
+                     device cgroup, which is not attached; refusing"
+                        .to_owned(),
+                )));
+            }
         }
         let pid_target_check = st.containers.get(id).and_then(|c| {
             let target_id = c.cfg.pid_target.as_deref()?;
@@ -3059,6 +3092,10 @@ impl PodRuntime for FakeRuntime {
         use crate::runtime::AppArmorProfile as P;
         matches!(profile, P::Unset | P::Unconfined)
             || lock(&self.inner.state).localhost_apparmor.is_some()
+    }
+
+    fn device_cgroup_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        ready(lock(&self.inner.state).device_cgroup)
     }
 
     fn localhost_apparmor_support(

@@ -49,6 +49,10 @@ pub mod reason {
     /// F-303: an adopted container is not (provably) confined by its
     /// requested `Localhost` `AppArmor` profile and is stopped.
     pub const APPARMOR_NOT_ENFORCED: &str = "AppArmorNotEnforced";
+    /// F-301: a container start was refused because its `hostPath` device
+    /// bind needs the device cgroup program, which the runtime could not
+    /// attach (Warning; the container waits in `CreateContainerError`).
+    pub const DEVICE_CGROUP_UNAVAILABLE: &str = "DeviceCgroupUnavailable";
     /// Probe failure.
     pub const UNHEALTHY: &str = "Unhealthy";
     /// Probe succeeded with a warning (upstream `ContainerProbeWarning`:

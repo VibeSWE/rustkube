@@ -1592,6 +1592,19 @@ pub const APPARMOR_CONDITION: &str = "RuntimeAppArmorUnavailable";
 pub const APPARMOR_CONDITION_MISSING: &str = "AdoptedRuntimeLacksAppArmor";
 /// [`APPARMOR_CONDITION`] reason once a capable runtime is connected.
 pub const APPARMOR_CONDITION_APPLIES: &str = "RuntimeAppliesAppArmor";
+/// The node condition type set while the runtime does not attach the device
+/// cgroup program to non-privileged containers (F-301).
+pub const DEVICE_CGROUP_CONDITION: &str = "DeviceCgroupUnavailable";
+/// [`DEVICE_CGROUP_CONDITION`] reason while `True`.
+pub const DEVICE_CGROUP_CONDITION_MISSING: &str = "DeviceCgroupNotAttached";
+/// [`DEVICE_CGROUP_CONDITION`] reason while `False`.
+pub const DEVICE_CGROUP_CONDITION_ATTACHED: &str = "DeviceCgroupAttached";
+/// [`DEVICE_CGROUP_CONDITION`] message while `True`.
+pub const DEVICE_CGROUP_MISSING_MESSAGE: &str = "the container runtime does not attach the device \
+     cgroup program (bpf(2) refused by the host, --isolation none, or an older runtime): \
+     containers run with nodev on every mount and no device program, and hostPath device binds \
+     of non-privileged containers are refused; see the runtime log for the cause";
+
 /// What to do about [`LocalhostAppArmorSupport::Missing`].
 pub const APPARMOR_RESTART_HINT: &str = "adopted runtime cannot apply Localhost AppArmor; restart \
      the runtime: stop the server with --stop-runtime-on-exit, then start it again";
@@ -2213,6 +2226,14 @@ pub trait PodRuntime: Send + Sync + 'static {
     /// ([`Self::supports_apparmor_profile`]).
     fn localhost_apparmor_support(&self) -> impl Future<Output = LocalhostAppArmorSupport> + Send {
         core::future::ready(LocalhostAppArmorSupport::Applies)
+    }
+    /// Whether this runtime attaches the device cgroup program to
+    /// non-privileged containers right now (F-301, it can change while the
+    /// runtime runs): `Some(false)` sets [`DEVICE_CGROUP_CONDITION`].
+    /// `None`: not reported (a runtime without such a program, or no answer
+    /// this time) and the condition keeps its last status. Default `None`.
+    fn device_cgroup_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        core::future::ready(None)
     }
     /// `true` when this runtime runs `RuntimeDefault` `AppArmor` unconfined,
     /// like an unset profile (the built-in runtime until F-289): the kubelet

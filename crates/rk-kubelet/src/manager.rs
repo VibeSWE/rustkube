@@ -1685,6 +1685,10 @@ async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
             S::Unknown(_) => None,
         });
     }
+    if runtime_ok {
+        // F-301: `None` (no answer this time) keeps the last status.
+        health.set_device_cgroup(sh.deps.runtime.device_cgroup_support().await);
+    }
 }
 
 /// Most pods a [`reason::NETWORK_POLICY_NOT_ENFORCED`] node event names.
