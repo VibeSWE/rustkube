@@ -1,8 +1,10 @@
 //! Default pod network for a node on the native runtime ([`RuntimeMode::Rt`]).
 //!
 //! When the agent is on, `--cni-conf-dir` was not given (nor
-//! `--no-default-cni`) and the default conf dir holds no
-//! `*.conflist|*.conf|*.json`, the server writes [`FILE_NAME`] (ptp +
+//! `--no-default-cni`) and the default conf dir holds no pod network
+//! config ([`scan_conf_dir`]: a container engine's own config such as
+//! podman's `87-podman-bridge.conflist`, or a loopback-only one, does not
+//! count), the server writes [`FILE_NAME`] (ptp +
 //! host-local IPAM over the Node's own `spec.podCIDR` block of `--pod-cidr`
 //! ([`crate::node_ipam`]) + portmap with SNAT: the config the nightly
 //! conformance runs use) into `<data-dir>/cni/net.d` and points the kubelet
@@ -33,7 +35,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{CniSettings, DEFAULT_CNI_BIN_DIR, RuntimeMode, ServerConfig};
-use crate::diagnose::has_cni_config;
 use crate::error::{ErrorCode, ServerError, err_io};
 use crate::pod_overlay::PodNetworkBackend;
 
@@ -95,6 +96,164 @@ pub enum Plan {
     MissingPlugins(Vec<&'static str>),
 }
 
+/// What a CNI config file in the conf dir is ([`classify`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigRole {
+    /// A pod network (flannel, calico, a hand-written bridge, ...): kept.
+    PodNetwork,
+    /// A container engine's own network (podman's `podman` bridge on
+    /// `cni-podman0`): not a Kubernetes pod network, ignored.
+    ContainerEngine,
+    /// Only the `loopback` plugin (CRI-O's `200-loopback.conf`): ignored.
+    LoopbackOnly,
+}
+
+/// One `*.conflist|*.conf|*.json` file of a conf dir.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FoundConfig {
+    /// File name (the kubelet uses the lexically first pod network).
+    pub file: String,
+    /// Its `name`, when it parses.
+    pub network: Option<String>,
+    /// Its plugin `type`s, in order.
+    pub plugins: Vec<String>,
+    /// [`classify`].
+    pub role: ConfigRole,
+}
+
+/// Classifies one config file. Anything unreadable or unknown is a
+/// [`ConfigRole::PodNetwork`] (never ignore what might be the user's network).
+#[must_use]
+pub fn classify(file: &str, raw: &str) -> FoundConfig {
+    let v: Option<serde_json::Value> = serde_json::from_str(raw).ok();
+    let network = v
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let plugin_objs: Vec<&serde_json::Value> = match v.as_ref() {
+        Some(v) => match v.get("plugins").and_then(serde_json::Value::as_array) {
+            Some(list) => list.iter().collect(),
+            None if v.get("type").is_some() => vec![v],
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    let plugins: Vec<String> = plugin_objs
+        .iter()
+        .filter_map(|p| p.get("type").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect();
+    let podman_bridge = plugin_objs.iter().any(|p| {
+        p.get("bridge")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|b| b.starts_with("cni-podman"))
+    });
+    let role = if network.as_deref() == Some("podman")
+        || podman_bridge
+        || (file.contains("podman") && network.is_some())
+    {
+        ConfigRole::ContainerEngine
+    } else if !plugins.is_empty() && plugins.iter().all(|t| t == "loopback") {
+        ConfigRole::LoopbackOnly
+    } else {
+        ConfigRole::PodNetwork
+    };
+    FoundConfig {
+        file: file.to_owned(),
+        network,
+        plugins,
+        role,
+    }
+}
+
+/// Every `*.conflist|*.conf|*.json` in `dir`, sorted by file name (the
+/// kubelet's order), classified. Missing / unreadable dir: empty.
+#[must_use]
+pub fn scan_conf_dir(dir: &Path) -> Vec<FoundConfig> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<FoundConfig> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let ext = p.extension().and_then(|x| x.to_str());
+            if !matches!(ext, Some("conflist" | "conf" | "json")) {
+                return None;
+            }
+            let file = p.file_name()?.to_string_lossy().into_owned();
+            let raw = std::fs::read_to_string(&p).unwrap_or_default();
+            Some(classify(&file, &raw))
+        })
+        .collect();
+    out.sort_by(|a, b| a.file.cmp(&b.file));
+    out
+}
+
+/// `true` when `dir` holds a config that counts as a pod network.
+#[must_use]
+pub fn has_pod_network_config(dir: &Path) -> bool {
+    scan_conf_dir(dir)
+        .iter()
+        .any(|c| c.role == ConfigRole::PodNetwork)
+}
+
+/// The startup log line about the conf dir for this [`Plan`]: which config
+/// the kubelet will use and why, or which configs were ignored, with what to
+/// do if that is wrong. `None` when there is nothing worth saying.
+#[must_use]
+pub fn conf_dir_decision(
+    default_config: bool,
+    conf_dir: &Path,
+    plan: &Plan,
+) -> Option<(&'static str, String)> {
+    let found = scan_conf_dir(conf_dir);
+    let dir = crate::log::quote_value(&conf_dir.display().to_string());
+    let ignored: Vec<&str> = found
+        .iter()
+        .filter(|c| c.role != ConfigRole::PodNetwork)
+        .map(|c| c.file.as_str())
+        .collect();
+    match plan {
+        Plan::Keep if default_config => {
+            let used = found.iter().find(|c| c.role == ConfigRole::PodNetwork)?;
+            Some((
+                "existing_config",
+                format!(
+                    "outcome=Kept dir={dir} file={} network={} plugins={} ignored={} hint={}",
+                    crate::log::quote_value(&used.file),
+                    crate::log::quote_value(used.network.as_deref().unwrap_or("?")),
+                    used.plugins.join(","),
+                    crate::log::quote_value(&ignored.join(",")),
+                    crate::log::quote_value(&format!(
+                        "the kubelet uses this existing config, so RustKube's default pod network \
+                         (ptp, {FILE_NAME}) is not written; if pods stay NetworkNotReady, install \
+                         its plugins ({}) in --cni-bin-dir, or move the file out of the directory \
+                         to get the default network; pass --cni-conf-dir explicitly to use it on \
+                         purpose",
+                        used.plugins.join(", ")
+                    )),
+                ),
+            ))
+        }
+        Plan::Write(_) | Plan::MissingPlugins(_) if !ignored.is_empty() => Some((
+            "foreign_config_ignored",
+            format!(
+                "dir={dir} ignored={} hint={}",
+                crate::log::quote_value(&ignored.join(",")),
+                crate::log::quote_value(&format!(
+                    "a container engine's own (podman) or loopback-only config is not a \
+                     Kubernetes pod network, so RustKube uses its default ({FILE_NAME} under \
+                     --data-dir); pass --cni-conf-dir {} to use those files instead",
+                    conf_dir.display()
+                )),
+            ),
+        )),
+        _ => None,
+    }
+}
+
 /// Directory the default config is written to.
 #[must_use]
 pub fn conf_dir(data_dir: &Path) -> PathBuf {
@@ -127,7 +286,7 @@ pub fn plan_dirs(
     bin_dirs: &[PathBuf],
     data_dir: &Path,
 ) -> Plan {
-    if !default_config || has_cni_config(conf_dir) {
+    if !default_config || has_pod_network_config(conf_dir) {
         return Plan::Keep;
     }
     let mut bin_dirs = bin_dirs.to_vec();
@@ -303,7 +462,13 @@ fn write_err(path: &Path, e: &std::io::Error) -> ServerError {
 /// # Errors
 /// [`ServerError`] (`env.cni-default-config-unwritable`) when it cannot be written.
 pub fn effective(cfg: &ServerConfig, pod_cidr: Option<&str>) -> Result<CniSettings, ServerError> {
-    let Plan::Write(settings) = plan(cfg) else {
+    let plan = plan(cfg);
+    if let Some((event, detail)) =
+        conf_dir_decision(cfg.cni.default_config, &cfg.cni.conf_dir, &plan)
+    {
+        crate::log::info("cni", event, detail);
+    }
+    let Plan::Write(settings) = plan else {
         return Ok(cfg.cni.clone());
     };
     let mtu = PodMtu::for_backend(cfg.pod_overlay.backend, None);
@@ -334,6 +499,21 @@ pub fn effective(cfg: &ServerConfig, pod_cidr: Option<&str>) -> Result<CniSettin
         &settings.conf_dir,
         &render(&cfg.data_dir, pod_cidr, mtu.key()),
     )?;
+    if outcome == WriteOutcome::Foreign {
+        crate::log::warn(
+            "cni",
+            "default_config_blocked",
+            format!(
+                "path={} hint={}",
+                crate::log::quote_value(&settings.conf_dir.join(FILE_NAME).display().to_string()),
+                crate::log::quote_value(&format!(
+                    "a file without the {MARKER_KEY} marker sits where the server writes its \
+                     default config, so it is used as is; delete it to let the server manage \
+                     the default pod network, or keep it and pass --cni-conf-dir"
+                )),
+            ),
+        );
+    }
     crate::log::info(
         "cni",
         "default_config",
@@ -537,12 +717,83 @@ mod tests {
         assert_eq!(plan(&fake), Plan::Keep);
 
         std::fs::create_dir_all(&cfg.cni.conf_dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
-        std::fs::write(cfg.cni.conf_dir.join("87-podman.conflist"), "{}")
+        std::fs::write(cfg.cni.conf_dir.join("10-flannel.conflist"), "{}")
             .unwrap_or_else(|e| panic!("write: {e}"));
         assert_eq!(plan(&cfg), Plan::Keep);
         assert_eq!(
             effective(&cfg, Some("10.244.0.0/24")).ok(),
             Some(cfg.cni.clone())
         );
+    }
+
+    /// Ubuntu 24.04's podman package ships this in /etc/cni/net.d.
+    const PODMAN: &str = r#"{"cniVersion":"0.4.0","name":"podman","plugins":[{"type":"bridge","bridge":"cni-podman0","isGateway":true,"ipMasq":true,"hairpinMode":true,"ipam":{"type":"host-local","routes":[{"dst":"0.0.0.0/0"}],"ranges":[[{"subnet":"10.88.0.0/16","gateway":"10.88.0.1"}]]}},{"type":"portmap","capabilities":{"portMappings":true}},{"type":"firewall"},{"type":"tuning"}]}"#;
+    const FLANNEL: &str = r#"{"name":"cbr0","cniVersion":"0.3.1","plugins":[{"type":"flannel","delegate":{"hairpinMode":true,"isDefaultGateway":true}},{"type":"portmap","capabilities":{"portMappings":true}}]}"#;
+
+    #[test]
+    fn classify_ignores_podman_and_loopback_only_but_keeps_anything_else() {
+        let podman = classify("87-podman-bridge.conflist", PODMAN);
+        assert_eq!(podman.role, ConfigRole::ContainerEngine);
+        assert_eq!(podman.network.as_deref(), Some("podman"));
+        assert_eq!(podman.plugins, ["bridge", "portmap", "firewall", "tuning"]);
+        // Renamed file, same podman bridge: still the container engine's.
+        assert_eq!(
+            classify("50-mine.conflist", &PODMAN.replace("\"podman\"", "\"lab\"")).role,
+            ConfigRole::ContainerEngine
+        );
+        let lo = classify(
+            "200-loopback.conf",
+            r#"{"cniVersion":"0.3.1","name":"loopback","type":"loopback"}"#,
+        );
+        assert_eq!(
+            (lo.role, lo.plugins.as_slice()),
+            (ConfigRole::LoopbackOnly, &["loopback".to_owned()][..])
+        );
+        assert_eq!(
+            classify("10-flannel.conflist", FLANNEL).role,
+            ConfigRole::PodNetwork
+        );
+        // Unparsable, or a podman-named file that is not JSON: never ignored.
+        assert_eq!(
+            classify("87-podman.conflist", "{").role,
+            ConfigRole::PodNetwork
+        );
+        assert_eq!(classify("x.conf", "").role, ConfigRole::PodNetwork);
+    }
+
+    #[test]
+    fn a_podman_only_conf_dir_gets_the_default_network_and_says_why() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
+        let dir = &cfg.cni.conf_dir;
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        std::fs::write(dir.join("87-podman-bridge.conflist"), PODMAN)
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        let p = plan(&cfg);
+        assert!(matches!(p, Plan::Write(_)), "{p:?}");
+        let (event, detail) =
+            conf_dir_decision(true, dir, &p).unwrap_or_else(|| panic!("no decision line"));
+        assert_eq!(event, "foreign_config_ignored");
+        assert!(detail.contains("87-podman-bridge.conflist"), "{detail}");
+        assert!(detail.contains("--cni-conf-dir"), "{detail}");
+        let s = effective(&cfg, Some("10.244.0.0/24")).unwrap_or_else(|e| panic!("{e}"));
+        assert!(s.conf_dir.join(FILE_NAME).is_file());
+
+        // A real pod network next to it wins, and the line names it.
+        std::fs::write(dir.join("10-flannel.conflist"), FLANNEL)
+            .unwrap_or_else(|e| panic!("write: {e}"));
+        let p = plan(&cfg);
+        assert_eq!(p, Plan::Keep);
+        let (event, detail) =
+            conf_dir_decision(true, dir, &p).unwrap_or_else(|| panic!("no decision line"));
+        assert_eq!(event, "existing_config");
+        assert!(detail.contains("outcome=Kept"), "{detail}");
+        assert!(
+            detail.contains("10-flannel.conflist") && detail.contains("flannel,portmap"),
+            "{detail}"
+        );
+        assert!(detail.contains("87-podman-bridge.conflist"), "{detail}");
+        // An explicit --cni-conf-dir is the user's choice: no line.
+        assert_eq!(conf_dir_decision(false, dir, &Plan::Keep), None);
     }
 }
