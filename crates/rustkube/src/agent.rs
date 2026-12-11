@@ -737,7 +737,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut node_cidr_mask = None;
     let mut shutdown: (Option<Duration>, Option<Duration>, Option<Vec<_>>) = (None, None, None);
     let mut drain_on_sleep = true;
-    let mut device_plugin_dir = Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR));
+    let mut device_plugin_dir = None;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = match arg.split_once('=') {

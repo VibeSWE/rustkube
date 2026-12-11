@@ -1025,7 +1025,7 @@ fn apply_runtime_flag(state: &mut ParseState, flag: &str, value: &str) -> bool {
         "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
         "--insecure-registry" => state.cfg.insecure_registries.push(value.to_owned()),
         "--device-plugin-dir" => {
-            state.cfg.device_plugin_dir = (!value.is_empty()).then(|| PathBuf::from(value));
+            state.cfg.device_plugin_dir = Some(PathBuf::from(value));
         }
         _ => return false,
     }
