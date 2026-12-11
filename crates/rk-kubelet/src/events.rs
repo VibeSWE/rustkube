@@ -48,6 +48,9 @@ pub mod reason {
     pub const KILLING: &str = "Killing";
     /// Probe failure.
     pub const UNHEALTHY: &str = "Unhealthy";
+    /// Probe succeeded with a warning (upstream `ContainerProbeWarning`:
+    /// an HTTP probe that stopped at a redirect to another host).
+    pub const PROBE_WARNING: &str = "ProbeWarning";
     /// Back-off restarting / pulling.
     pub const BACKOFF: &str = "BackOff";
     /// Generic failure (`Failed`: image pull, create, start).

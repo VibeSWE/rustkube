@@ -102,9 +102,12 @@ impl ProbeTiming {
 /// Outcome of one handler execution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HandlerOutcome {
-    /// Success.
+    /// Success (upstream `probe.Success` or `probe.Warning`).
     pub ok: bool,
-    /// Failure detail (upstream event message suffix).
+    /// Upstream `probe.Warning`: a success that is also reported as a
+    /// `ProbeWarning` event ([`Self::message`] is its detail).
+    pub warning: bool,
+    /// Failure or warning detail (upstream event message suffix).
     pub message: String,
 }
 
@@ -112,12 +115,21 @@ impl HandlerOutcome {
     fn ok() -> Self {
         Self {
             ok: true,
+            warning: false,
             message: String::new(),
         }
     }
     fn fail(message: impl Into<String>) -> Self {
         Self {
             ok: false,
+            warning: false,
+            message: message.into(),
+        }
+    }
+    fn warning(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            warning: true,
             message: message.into(),
         }
     }
@@ -142,6 +154,9 @@ pub fn resolve_port(port: &IntOrString, c: &v1::Container) -> Option<u16> {
 pub const MAX_HTTP_REQUESTS: usize = 10;
 /// Maximum response head the probe reads.
 const MAX_HEAD: usize = 8 * 1024;
+/// Upstream `maxRespBodyLength` (pkg/probe/http): at most 10 KiB of a
+/// response body is read.
+const MAX_BODY: usize = 10 * 1024;
 
 /// An `http(s)://host:port/path` probe target.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -256,6 +271,9 @@ pub struct HttpResponse {
     pub code: u16,
     /// `Location` header, if any.
     pub location: Option<String>,
+    /// The first [`MAX_BODY`] bytes of the body, read only for a 3xx (the
+    /// `ProbeWarning` detail); empty otherwise.
+    pub body: String,
 }
 
 fn build_request(url: &ProbeUrl, headers: &[v1::HTTPHeader]) -> String {
@@ -319,7 +337,11 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             break;
         }
     }
-    let head = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+    let head_len = buf
+        .get(..n)
+        .and_then(|b| b.windows(4).position(|w| w == b"\r\n\r\n"))
+        .map_or(n, |i| i.saturating_add(4));
+    let head = String::from_utf8_lossy(buf.get(..head_len).unwrap_or_default()).into_owned();
     let mut lines = head.split("\r\n");
     let line = lines.next().unwrap_or("");
     let mut parts = line.split_whitespace();
@@ -331,12 +353,86 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         .next()
         .and_then(|c| c.parse::<u16>().ok())
         .ok_or_else(|| format!("malformed HTTP status line {line:?}"))?;
-    let location = lines
+    let fields: Vec<(&str, &str)> = lines
         .take_while(|l| !l.is_empty())
         .filter_map(|l| l.split_once(':'))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("location"))
-        .map(|(_, v)| v.trim().to_owned());
-    Ok(HttpResponse { code, location })
+        .map(|(k, v)| (k.trim(), v.trim()))
+        .collect();
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| *v)
+    };
+    let location = field("location").map(str::to_owned);
+    let body = if (300..400).contains(&code) {
+        let buffered = buf.get(head_len..n).unwrap_or_default();
+        redirect_body(
+            s,
+            buffered,
+            field("content-length"),
+            field("transfer-encoding"),
+        )
+        .await
+    } else {
+        String::new()
+    };
+    Ok(HttpResponse {
+        code,
+        location,
+        body,
+    })
+}
+
+/// The body of a 3xx (at most [`MAX_BODY`] bytes, lossy UTF-8): what was
+/// buffered with the head plus the rest of the stream.
+async fn redirect_body<S: AsyncRead + Unpin>(
+    s: &mut S,
+    buffered: &[u8],
+    content_length: Option<&str>,
+    transfer_encoding: Option<&str>,
+) -> String {
+    let chunked = transfer_encoding.is_some_and(|v| v.eq_ignore_ascii_case("chunked"));
+    let length = content_length
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|_| !chunked);
+    let mut body = buffered.to_vec();
+    read_body(s, &mut body, length).await;
+    let body = if chunked { dechunk(&body) } else { body };
+    String::from_utf8_lossy(body.get(..MAX_BODY).unwrap_or(&body)).into_owned()
+}
+
+/// Reads the rest of a body into `body`: up to `length` (`Content-Length`)
+/// or end of stream, never past [`MAX_BODY`] (+ chunk framing). A read
+/// error ends the body where it is (it is only a warning's detail).
+async fn read_body<S: AsyncRead + Unpin>(s: &mut S, body: &mut Vec<u8>, length: Option<usize>) {
+    let want = length.unwrap_or(MAX_BODY + 1024).min(MAX_BODY + 1024);
+    // Straight into `body` (no stack buffer: the probe future stays small);
+    // a read error ends the body like end of stream.
+    let left = u64::try_from(want.saturating_sub(body.len())).unwrap_or(0);
+    let _bytes_or_err = (&mut *s).take(left).read_to_end(body).await.is_ok();
+    body.truncate(want);
+}
+
+/// Decodes `Transfer-Encoding: chunked` (as far as it goes).
+fn dechunk(mut raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(eol) = raw.windows(2).position(|w| w == b"\r\n") {
+        let size = raw
+            .get(..eol)
+            .and_then(|l| std::str::from_utf8(l).ok())
+            .and_then(|l| usize::from_str_radix(l.split(';').next().unwrap_or("").trim(), 16).ok());
+        let Some(size) = size.filter(|n| *n > 0) else {
+            break;
+        };
+        let start = eol.saturating_add(2);
+        let end = start.saturating_add(size).min(raw.len());
+        out.extend_from_slice(raw.get(start..end).unwrap_or_default());
+        raw = raw
+            .get(end.saturating_add(2).min(raw.len())..)
+            .unwrap_or_default();
+    }
+    out
 }
 
 /// `InsecureSkipVerify`: upstream HTTPS probes never verify the serving
@@ -426,28 +522,28 @@ pub async fn http_get(url: &ProbeUrl, headers: &[v1::HTTPHeader]) -> Result<Http
 }
 
 /// `GET` following same-host redirects (at most [`MAX_HTTP_REQUESTS`]
-/// requests). A redirect to another host is not followed: its 3xx status is
-/// the result, exactly like upstream ("Probe terminated redirects").
+/// requests). A redirect to another host is not followed: its 3xx response
+/// is the result, exactly like upstream ("Probe terminated redirects").
 ///
 /// # Errors
 /// Transport failures or too many redirects.
 pub async fn http_get_following(
     mut url: ProbeUrl,
     headers: &[v1::HTTPHeader],
-) -> Result<u16, String> {
+) -> Result<HttpResponse, String> {
     let origin = url.host.clone();
     let mut requests = 0usize;
     loop {
         requests += 1;
         let r = http_get(&url, headers).await?;
         if !(300..400).contains(&r.code) {
-            return Ok(r.code);
+            return Ok(r);
         }
         let Some(next) = r.location.as_deref().and_then(|l| url.join(l)) else {
-            return Ok(r.code);
+            return Ok(r);
         };
         if !next.host.eq_ignore_ascii_case(&origin) {
-            return Ok(r.code);
+            return Ok(r);
         }
         if requests >= MAX_HTTP_REQUESTS {
             return Err("stopped after 10 redirects".to_owned());
@@ -487,8 +583,14 @@ async fn run_http(
     match tokio::time::timeout(timeout, http_get_following(url, &a.http_headers)).await {
         Err(_) => HandlerOutcome::fail(format!("Get \"{shown}\": context deadline exceeded")),
         Ok(Err(e)) => HandlerOutcome::fail(format!("Get \"{shown}\": {e}")),
-        Ok(Ok(code)) if (200..400).contains(&code) => HandlerOutcome::ok(),
-        Ok(Ok(code)) => HandlerOutcome::fail(format!("HTTP probe failed with statuscode: {code}")),
+        // Upstream `DoHTTPProbe`: a final 3xx is `probe.Warning` (success,
+        // plus a `ProbeWarning` event carrying the body).
+        Ok(Ok(r)) if (300..400).contains(&r.code) => HandlerOutcome::warning(format!(
+            "Probe terminated redirects, Response body: {}",
+            r.body
+        )),
+        Ok(Ok(r)) if (200..300).contains(&r.code) => HandlerOutcome::ok(),
+        Ok(Ok(r)) => HandlerOutcome::fail(format!("HTTP probe failed with statuscode: {}", r.code)),
     }
 }
 
@@ -822,8 +924,12 @@ pub struct ProbeEvent {
     pub result: bool,
     /// The stored result changed.
     pub transition: bool,
-    /// Failure message (empty on success).
+    /// Failure message (empty on success), or with [`Self::warning`] the
+    /// `ProbeWarning` message.
     pub message: String,
+    /// Upstream `probe.Warning`: record [`Self::message`] as a Warning
+    /// `ProbeWarning` event (not `Unhealthy`).
+    pub warning: bool,
 }
 
 type Key = (String, ProbeKind);
@@ -1043,7 +1149,7 @@ impl<R: PodRuntime> Worker<R> {
         r.insert((self.target.container_id.clone(), self.kind), state) != Some(state)
     }
 
-    fn emit(&self, result: bool, transition: bool, message: String) {
+    fn emit(&self, result: bool, transition: bool, message: String, warning: bool) {
         // Bounded: a full queue only drops the event; the pod worker's periodic
         // resync still observes the stored result.
         let _dropped = self
@@ -1056,6 +1162,7 @@ impl<R: PodRuntime> Worker<R> {
                 result,
                 transition,
                 message,
+                warning,
             })
             .is_err();
     }
@@ -1102,13 +1209,17 @@ impl<R: PodRuntime> Worker<R> {
                 };
                 let transition = decided.is_some_and(|v| self.set(v));
                 let current = decided.or_else(|| self.get(self.kind)).unwrap_or(false);
-                if !out.ok || transition {
-                    let msg = if out.ok {
+                if !out.ok || out.warning || transition {
+                    // Upstream `prober.runProbe`: "<Kind> probe warning: …"
+                    // (`ProbeWarning`) / "<Kind> probe failed: …" (`Unhealthy`).
+                    let msg = if out.warning {
+                        format!("{} probe warning: {}", self.kind.label(), out.message)
+                    } else if out.ok {
                         String::new()
                     } else {
                         format!("{} probe failed: {}", self.kind.label(), out.message)
                     };
-                    self.emit(current, transition, msg);
+                    self.emit(current, transition, msg, out.warning);
                 }
                 // A succeeded startup probe never runs again; a failed
                 // liveness / startup probe holds until the container restarts.
