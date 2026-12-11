@@ -1474,7 +1474,7 @@ fn claim_source_adopts_rancher_local_path_hostpath_and_local_pvs() {
         claim_source("pvc-legacy-1", &foreign),
         ClaimSource::HostPath {
             path: "/tmp/random".to_owned(),
-            type_: String::new(),
+            type_: "DirectoryOrCreate".to_owned(),
         }
     );
 
