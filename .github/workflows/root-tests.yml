@@ -1,0 +1,143 @@
+# F-290: the root-gated runtime tests, run as root in a private mount namespace.
+#
+# Nothing else in CI runs them: without root (or without RK_REQUIRE_PRIVILEGED=1)
+# every one of them skips and passes. Each leg runs ONE crate's root-gated tests
+# as root with RK_REQUIRE_PRIVILEGED=1 (a test that cannot run as root then
+# fails instead of skipping), prints how many ran / passed / skipped, and fails
+# unless every expected root test ran and passed and the count is at least the
+# leg's floor. The expected set comes from scripts/root-gated-tests.py (tests
+# whose body checks for root or RK_REQUIRE_PRIVILEGED, directly or through a
+# gate helper) or, for the custom-harness e2e binary, from `nextest list`.
+#
+# Per-RC check (verifier): push the RC commit to a branch named
+# `t3/root-tests-<rc>` (e.g. `git branch t3/root-tests-rc12 <sha>` then
+# rk-safe-push it); the run's head SHA is the RC commit. Once this file is on
+# the default branch, `gh workflow run root-tests.yml -f ref=<sha>` works too.
+name: Root-gated tests
+
+on:
+  push:
+    branches:
+      - t3/wave5-batch
+      - "t3/root-tests-*"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit (SHA or ref) to test, e.g. an RC commit
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: root-tests-${{ github.ref }}-${{ inputs.ref || github.sha }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  root:
+    name: root ${{ matrix.leg }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # floor = the root tests on the tip when this job was added; raise
+          # it when root tests are added, never lower it silently.
+          - leg: rustkube-rt-lib
+            pkg: rustkube-rt
+            select: --lib
+            lister: crates/rustkube-rt src/
+            floor: 11
+          - leg: rustkube-rt-e2e
+            pkg: rustkube-rt
+            select: --test e2e
+            lister: ""
+            floor: 25
+          - leg: rustkube-kubelet-rt
+            pkg: rustkube-kubelet-rt
+            select: ""
+            lister: crates/rustkube-kubelet-rt
+            floor: 3
+          - leg: rk-csi-local
+            pkg: rk-csi-local
+            select: ""
+            lister: crates/rk-csi-local
+            floor: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Tools the root tests use
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q busybox-static
+          sudo modprobe erofs || true
+          git log --oneline -1; uname -r; id -u
+      - name: Expected root tests
+        env:
+          PKG: ${{ matrix.pkg }}
+          SELECT: ${{ matrix.select }}
+          LISTER: ${{ matrix.lister }}
+        run: |
+          set -euo pipefail
+          # Build as the runner user first (root only runs the binaries).
+          # shellcheck disable=SC2086
+          cargo nextest run --locked -p "$PKG" $SELECT --no-run
+          if [ -n "$LISTER" ]; then
+            # shellcheck disable=SC2086
+            python3 scripts/root-gated-tests.py $LISTER > expected.txt
+            # shellcheck disable=SC2086
+            python3 scripts/root-gated-tests.py --nextest-filter $LISTER > filter.txt
+          else
+            # shellcheck disable=SC2086
+            cargo nextest list --locked -p "$PKG" $SELECT 2>/dev/null \
+              | sed -n 's/^ *\([A-Za-z0-9_]*\)$/\1/p' > expected.txt
+            echo 'all()' > filter.txt
+          fi
+          echo "expected root tests: $(wc -l < expected.txt)"
+          cat expected.txt
+      - name: Run them as root (private mount namespace)
+        env:
+          PKG: ${{ matrix.pkg }}
+          SELECT: ${{ matrix.select }}
+          FLOOR: ${{ matrix.floor }}
+        run: |
+          set +e
+          # shellcheck disable=SC2086
+          sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" RK_REQUIRE_PRIVILEGED=1 RK_RT_REQUIRE_E2E=1 \
+            unshare -m --propagation private \
+            cargo nextest run --locked --offline -p "$PKG" $SELECT --no-fail-fast --no-capture \
+              --test-threads 1 -E "$(cat filter.txt)" > root.raw 2>&1
+          rc=$?
+          sed 's/\x1b\[[0-9;]*m//g' root.raw > root.log
+          grep -E '^\s+(PASS|FAIL|SIGSEGV|SIGABRT|TIMEOUT) \[' root.log | sort -u
+          grep -E -A6 'panicked at' root.log | head -80
+          name() { awk '{print $NF}' | sed 's/.*:://' | sort -u; }
+          grep -E '^\s+PASS \[' root.log | name > passed.txt
+          grep -E '^\s+(FAIL|SIGSEGV|SIGABRT|TIMEOUT) \[' root.log | name > failed.txt
+          skipped=$(grep -ciE 'skipped: requires root|SKIP: needs|: skipped \(set RK_REQUIRE_PRIVILEGED' root.log)
+          expected=$(wc -l < expected.txt)
+          ran=$(cat passed.txt failed.txt | sort -u | wc -l)
+          missing=$(comm -23 <(sort -u expected.txt) passed.txt | tr '\n' ' ')
+          echo "ROOT TESTS: expected=$expected ran=$ran passed=$(wc -l < passed.txt) failed=$(wc -l < failed.txt) skipped=$skipped floor=$FLOOR nextest_rc=$rc"
+          ok=1
+          [ "$rc" -eq 0 ] || { echo "::error::nextest failed (rc $rc): $(tr '\n' ' ' < failed.txt)"; ok=0; }
+          [ "$expected" -ge "$FLOOR" ] || { echo "::error::only $expected root tests found, floor $FLOOR"; ok=0; }
+          [ "$ran" -ge "$expected" ] || { echo "::error::ran $ran of $expected root tests"; ok=0; }
+          [ -z "${missing// /}" ] || { echo "::error::expected root tests that did not pass: $missing"; ok=0; }
+          [ "$skipped" -eq 0 ] || { echo "::error::$skipped root test(s) skipped"; ok=0; }
+          test $ok = 1 && echo "ROOT TESTS OK"
