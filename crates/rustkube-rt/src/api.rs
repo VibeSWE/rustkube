@@ -360,7 +360,32 @@ pub struct ContainerSpec {
     /// skips default masked/read-only `/proc` and `/sys` paths for a
     /// non-privileged container (still hardens volume kernel pseudo-fs).
     pub unmasked_proc_mount: bool,
+    /// Name of a loaded `AppArmor` profile the payload (and every exec
+    /// session) starts in ([`APPARMOR_WIRE_TAG`]; `localhost/<name>` /
+    /// `type: Localhost`). `None` = no profile is applied, which the kubelet
+    /// sends for `Unconfined`, `RuntimeDefault` and no profile (F-286; the
+    /// built-in runtime has no default profile yet, F-289). Validated at
+    /// create ([`apparmor_profile_name_ok`]; the host must have `AppArmor`
+    /// enabled and the profile loaded) and applied fail-closed through
+    /// `/proc/thread-self/attr/apparmor/exec` before the payload's `execve`.
+    pub apparmor_profile: Option<String>,
 }
+
+/// `true` for a profile name the runtime accepts on the wire and writes to
+/// `attr/apparmor/exec`: non-empty, at most [`APPARMOR_PROFILE_NAME_MAX`]
+/// bytes, no NUL, no line break and no leading/trailing whitespace (the
+/// kernel splits the `exec <name>` command at the first space and strips
+/// trailing whitespace, so such a name could never name what was asked).
+#[must_use]
+pub fn apparmor_profile_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= APPARMOR_PROFILE_NAME_MAX
+        && name.trim() == name
+        && !name.contains(['\0', '\n', '\r'])
+}
+
+/// Longest accepted `AppArmor` profile name (bytes).
+pub const APPARMOR_PROFILE_NAME_MAX: usize = 4000;
 
 /// Container lifecycle state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -963,6 +988,12 @@ pub const PRIVILEGED_WIRE_TAG: u8 = 0xC4;
 /// and an older rt refuses the tag instead of silently masking `/proc`).
 /// Always the last tag (follows [`PRIVILEGED_WIRE_TAG`] when both are set).
 pub const UNMASKED_PROC_MOUNT_WIRE_TAG: u8 = 0xC5;
+/// Optional trailing extension tag for [`ContainerSpec::apparmor_profile`]
+/// (payload: the profile name, [`apparmor_profile_name_ok`]). Absent =
+/// `None`, so every released layout is unchanged and an older rt refuses the
+/// tag instead of starting the container unconfined. Follows the
+/// `cpu_shares` / seccomp / stdio tags and precedes [`PRIVILEGED_WIRE_TAG`].
+pub const APPARMOR_WIRE_TAG: u8 = 0xC6;
 
 fn stdio_flags_of(s: &ContainerSpec) -> u8 {
     let mut flags = 0u8;
@@ -986,10 +1017,14 @@ pub fn enc_container_ext_tags(w: &mut Writer<'_>, cpu_shares: u64, seccomp: &Sec
 /// `true` when `s` carries any optional extension tag outside a
 /// [`CONTAINER_EXT_WIRE_V2`] / [`SPEC_TAIL_WIRE_V2`] tail (`cpu_shares`,
 /// a non-`Unconfined` seccomp profile, [`ContainerSpec::privileged`],
-/// [`ContainerSpec::unmasked_proc_mount`]).
+/// [`ContainerSpec::unmasked_proc_mount`], [`ContainerSpec::apparmor_profile`]).
 #[must_use]
 pub fn has_container_ext_tags(s: &ContainerSpec) -> bool {
-    s.cpu_shares > 0 || !s.seccomp_profile.is_unconfined() || s.privileged || s.unmasked_proc_mount
+    s.cpu_shares > 0
+        || !s.seccomp_profile.is_unconfined()
+        || s.privileged
+        || s.unmasked_proc_mount
+        || s.apparmor_profile.is_some()
 }
 
 /// The optional extension tags of `s` (`cpu_shares`, `seccomp_profile`,
@@ -1002,6 +1037,7 @@ pub fn enc_container_spec_ext_tags(w: &mut Writer<'_>, s: &ContainerSpec) {
         s.cpu_shares,
         &s.seccomp_profile,
         0,
+        s.apparmor_profile.as_deref(),
         s.privileged,
         s.unmasked_proc_mount,
     );
@@ -1014,7 +1050,7 @@ pub fn enc_container_ext_tags_with_stdio(
     seccomp: &SeccompProfile,
     stdio_flags: u8,
 ) {
-    enc_ext_tags(w, cpu_shares, seccomp, stdio_flags, false, false);
+    enc_ext_tags(w, cpu_shares, seccomp, stdio_flags, None, false, false);
 }
 
 fn enc_ext_tags(
@@ -1022,6 +1058,7 @@ fn enc_ext_tags(
     cpu_shares: u64,
     seccomp: &SeccompProfile,
     stdio_flags: u8,
+    apparmor: Option<&str>,
     privileged: bool,
     unmasked_proc_mount: bool,
 ) {
@@ -1045,6 +1082,10 @@ fn enc_ext_tags(
         w.u8(STDIO_FLAGS_WIRE_TAG);
         w.u8(stdio_flags);
     }
+    if let Some(name) = apparmor {
+        w.u8(APPARMOR_WIRE_TAG);
+        w.str(name);
+    }
     if privileged {
         w.u8(PRIVILEGED_WIRE_TAG);
         w.u8(1);
@@ -1061,7 +1102,7 @@ fn enc_ext_tags(
 /// Malformed or duplicated/out-of-order extension tags.
 pub fn dec_container_ext_tags(r: &mut Reader<'_>) -> Result<(u64, SeccompProfile), DecodeError> {
     let t = dec_ext_tags(r, false)?;
-    if t.privileged || t.unmasked_proc_mount {
+    if t.privileged || t.unmasked_proc_mount || t.apparmor_profile.is_some() {
         return Err(DecodeError("security ext tag in a legacy tail"));
     }
     debug_assert_eq!(t.stdio, 0);
@@ -1081,6 +1122,8 @@ pub struct ExtTags {
     pub privileged: bool,
     /// [`UNMASKED_PROC_MOUNT_WIRE_TAG`].
     pub unmasked_proc_mount: bool,
+    /// [`APPARMOR_WIRE_TAG`].
+    pub apparmor_profile: Option<String>,
 }
 
 /// Decodes the optional extension tags of a [`MOUNTS_WIRE_V1`] /
@@ -1099,6 +1142,7 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
     let mut stdio = 0u8;
     let mut privileged = false;
     let mut unmasked_proc_mount = false;
+    let mut apparmor: Option<String> = None;
     let mut saw_shares = false;
     let mut saw_seccomp = false;
     let mut saw_stdio = false;
@@ -1121,6 +1165,14 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
                 privileged = true;
             }
             _ if privileged => return Err(DecodeError("container ext tag after privileged")),
+            APPARMOR_WIRE_TAG if apparmor.is_none() => {
+                let name = r.string()?;
+                if !apparmor_profile_name_ok(&name) {
+                    return Err(DecodeError("apparmor profile name"));
+                }
+                apparmor = Some(name);
+            }
+            _ if apparmor.is_some() => return Err(DecodeError("container ext tag after apparmor")),
             CPU_SHARES_WIRE_TAG if !saw_shares && !saw_seccomp && !saw_stdio => {
                 let s = r.u64()?;
                 if s == 0 {
@@ -1154,6 +1206,7 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
         stdio,
         privileged,
         unmasked_proc_mount,
+        apparmor_profile: apparmor,
     })
 }
 
@@ -1276,6 +1329,8 @@ pub struct SpecTail {
     pub privileged: bool,
     /// [`ContainerSpec::unmasked_proc_mount`] ([`UNMASKED_PROC_MOUNT_WIRE_TAG`]).
     pub unmasked_proc_mount: bool,
+    /// [`ContainerSpec::apparmor_profile`] ([`APPARMOR_WIRE_TAG`]).
+    pub apparmor_profile: Option<String>,
 }
 
 /// Encodes the trailing mounts + optional `pid_target` + optional `cpu_shares`
@@ -1369,6 +1424,7 @@ pub fn enc_container_ext_spec(w: &mut Writer<'_>, s: &ContainerSpec) {
         s.cpu_shares,
         &s.seccomp_profile,
         stdio_flags_of(s),
+        s.apparmor_profile.as_deref(),
         s.privileged,
         s.unmasked_proc_mount,
     );
@@ -1935,6 +1991,7 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
     spec.seccomp_profile = tail.seccomp_profile;
     spec.privileged = tail.privileged;
     spec.unmasked_proc_mount = tail.unmasked_proc_mount;
+    spec.apparmor_profile = tail.apparmor_profile;
     Ok(spec)
 }
 
@@ -1968,6 +2025,7 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
                     seccomp_profile: t.seccomp,
                     privileged: t.privileged,
                     unmasked_proc_mount: t.unmasked_proc_mount,
+                    apparmor_profile: t.apparmor_profile,
                     ..SpecTail::default()
                 })
             });
@@ -2016,6 +2074,7 @@ pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
         seccomp_profile: t.seccomp,
         privileged: t.privileged,
         unmasked_proc_mount: t.unmasked_proc_mount,
+        apparmor_profile: t.apparmor_profile,
     })
 }
 
@@ -2044,6 +2103,7 @@ pub fn dec_container_ext_spec(r: &mut Reader<'_>) -> Result<SpecTail, DecodeErro
         seccomp_profile: t.seccomp,
         privileged: t.privileged,
         unmasked_proc_mount: t.unmasked_proc_mount,
+        apparmor_profile: t.apparmor_profile,
     })
 }
 
@@ -2190,6 +2250,7 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         seccomp_profile: SeccompProfile::Unconfined,
         privileged: false,
         unmasked_proc_mount: false,
+        apparmor_profile: None,
     })
 }
 
@@ -2597,6 +2658,7 @@ pub(crate) mod strategies {
                     seccomp_profile: SeccompProfile::Unconfined,
                     privileged: false,
                     unmasked_proc_mount: false,
+                    apparmor_profile: None,
                 },
             )
     }
@@ -2956,6 +3018,7 @@ pub(crate) mod pre_mount_fixtures {
             seccomp_profile: SeccompProfile::Unconfined,
             privileged: false,
             unmasked_proc_mount: false,
+            apparmor_profile: None,
         }
     }
 }
@@ -4115,5 +4178,131 @@ mod tests {
                 .unwrap()
                 .unmasked_proc_mount
         );
+    }
+    /// F-286: `apparmor_profile` round-trips in every container-spec tail
+    /// layout, is absent from the bytes when `None` (released layouts
+    /// unchanged), sits after cpu_shares/seccomp/stdio and before the
+    /// privileged/unmasked tags, and decodes strictly (once, a valid name, no
+    /// earlier tag after it); the legacy decoder refuses it instead of
+    /// dropping it, and an older rt's decoder (no `0xC6` arm) refuses it too.
+    #[test]
+    fn apparmor_profile_wire_roundtrip_and_strict_decode() {
+        let base = ContainerSpec {
+            id: Some(ContainerId::new("c-aa").unwrap()),
+            pod_uid: Some(PodUid::new("p-aa").unwrap()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/r".into(),
+            ..ContainerSpec::default()
+        };
+        let enc = |s: &ContainerSpec| {
+            let mut buf = Vec::new();
+            enc_container_spec(&mut Writer::new(&mut buf), s);
+            buf
+        };
+        let dec = |b: &[u8]| dec_container_spec(&mut Reader::new(b));
+        let name = "e2e-node-apparmor-test-deny-write";
+        let mut tag = vec![APPARMOR_WIRE_TAG];
+        tag.extend_from_slice(&u32::try_from(name.len()).unwrap().to_le_bytes());
+        tag.extend_from_slice(name.as_bytes());
+        let variants: [fn(&mut ContainerSpec); 7] = [
+            |_| {},
+            |s| s.cpu_shares = 512,
+            |s| s.seccomp_profile = SeccompProfile::RuntimeDefault,
+            |s| s.tty = true,
+            |s| s.pid_target = Some(ContainerId::new("target").unwrap()),
+            |s| s.privileged = true,
+            |s| s.unmasked_proc_mount = true,
+        ];
+        for tweak in variants {
+            let mut off = base.clone();
+            tweak(&mut off);
+            let mut on = off.clone();
+            on.apparmor_profile = Some(name.into());
+            let (b_off, b_on) = (enc(&off), enc(&on));
+            assert_eq!(dec(&b_off).unwrap(), off);
+            assert_eq!(dec(&b_on).unwrap(), on);
+            assert!(!b_off.contains(&APPARMOR_WIRE_TAG), "absent when None");
+            let at = b_on
+                .windows(tag.len())
+                .rposition(|w| w == tag.as_slice())
+                .expect("tag present");
+            let rest = b_on.get(at + tag.len()..).unwrap();
+            let mut after = Vec::new();
+            if on.privileged {
+                after.extend_from_slice(&[PRIVILEGED_WIRE_TAG, 1]);
+            }
+            if on.unmasked_proc_mount {
+                after.extend_from_slice(&[UNMASKED_PROC_MOUNT_WIRE_TAG, 1]);
+            }
+            assert_eq!(rest, after.as_slice(), "only privileged/unmasked follow");
+            let head = b_on.get(..at).unwrap();
+            for bad in [
+                // Twice.
+                [head, &tag[..], &tag[..], rest].concat(),
+                // An earlier tag after it.
+                [
+                    head,
+                    &tag[..],
+                    &[CPU_SHARES_WIRE_TAG, 0, 0, 0, 0, 0, 0, 0, 9][..],
+                    rest,
+                ]
+                .concat(),
+                [head, &tag[..], &[SECCOMP_WIRE_TAG, 1][..], rest].concat(),
+                // An empty or whitespace-padded name.
+                [head, &[APPARMOR_WIRE_TAG, 0, 0, 0, 0][..], rest].concat(),
+                [head, &[APPARMOR_WIRE_TAG, 2, 0, 0, 0, b' ', b'p'][..], rest].concat(),
+                [
+                    head,
+                    &[APPARMOR_WIRE_TAG, 3, 0, 0, 0, b'p', b'\n', b'q'][..],
+                    rest,
+                ]
+                .concat(),
+            ] {
+                assert!(dec(&bad).is_err(), "{on:?}");
+            }
+        }
+        // The legacy decoder never silently drops the profile.
+        let mut buf = Vec::new();
+        enc_container_spec_ext_tags(
+            &mut Writer::new(&mut buf),
+            &ContainerSpec {
+                apparmor_profile: Some(name.into()),
+                ..ContainerSpec::default()
+            },
+        );
+        assert_eq!(buf, tag);
+        assert!(dec_container_ext_tags(&mut Reader::new(&buf)).is_err());
+        let mut r = Reader::new(&buf);
+        assert_eq!(
+            dec_container_spec_ext_tags(&mut r)
+                .unwrap()
+                .apparmor_profile
+                .as_deref(),
+            Some(name)
+        );
+        // ... and a `CreateContainer` request frame carries it.
+        let mut on = base.clone();
+        on.apparmor_profile = Some(name.into());
+        let req = Frame::Request {
+            req_id: 9,
+            req: Request::CreateContainer(Box::new(on)),
+        };
+        assert_eq!(rt(&req), req);
+    }
+
+    #[test]
+    fn apparmor_profile_name_rules() {
+        for ok in [
+            "p",
+            "e2e-node-apparmor-test-deny-write",
+            "/usr/bin/foo",
+            "a b",
+        ] {
+            assert!(apparmor_profile_name_ok(ok), "{ok:?}");
+        }
+        let long = "x".repeat(APPARMOR_PROFILE_NAME_MAX + 1);
+        for bad in ["", " p", "p ", "p\n", "a\0b", "a\rb", "\t", long.as_str()] {
+            assert!(!apparmor_profile_name_ok(bad), "{bad:?}");
+        }
     }
 }

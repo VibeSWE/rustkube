@@ -785,6 +785,7 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
                 seccomp_profile: t.seccomp,
                 privileged: t.privileged,
                 unmasked_proc_mount: t.unmasked_proc_mount,
+                apparmor_profile: t.apparmor_profile,
                 ..api::SpecTail::default()
             }
         };
@@ -892,6 +893,7 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.seccomp_profile = tail.seccomp_profile;
             spec.privileged = tail.privileged;
             spec.unmasked_proc_mount = tail.unmasked_proc_mount;
+            spec.apparmor_profile = tail.apparmor_profile;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -2239,13 +2241,24 @@ mod tests {
             assert!(cur.starts_with(&body));
             assert_eq!(decode_record(&cur).unwrap(), Record::Container(Box::new(c)));
         }
-        // The explicit `privileged` and `unmasked_proc_mount` flags survive
-        // compaction in every snapshot tail layout (and are absent when `false`).
+        // The explicit `privileged` and `unmasked_proc_mount` flags and the
+        // F-286 `apparmor_profile` survive compaction in every snapshot tail
+        // layout (and are absent when `false` / `None`).
         for tweak in [
             (|_: &mut ContainerSpec| {}) as fn(&mut ContainerSpec),
             |s| s.cpu_shares = 512,
             |s| s.tty = true,
             |s| s.pid_target = Some(ContainerId::new("t").unwrap()),
+            |s| s.apparmor_profile = Some("deny-write".into()),
+            |s| {
+                s.apparmor_profile = Some("deny-write".into());
+                s.tty = true;
+                s.cpu_shares = 512;
+            },
+            |s| {
+                s.apparmor_profile = Some("deny-write".into());
+                s.pid_target = Some(ContainerId::new("t").unwrap());
+            },
         ] {
             for privileged in [false, true] {
                 for unmasked_proc_mount in [false, true] {

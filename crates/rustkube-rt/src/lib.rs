@@ -98,6 +98,7 @@
 )]
 
 pub mod api;
+pub mod apparmor;
 pub mod cgroup;
 pub mod client;
 pub mod codec;
