@@ -1,19 +1,19 @@
-# Branch-only (never lands): F-304 head 92cd7aae (full verify) and the nextest-only DO-NOT-LAND control f460e4a6
-# (92cd7aae with both deferrals disabled; expected red in exactly the 4 restart allocation tests + the suite restart test):
+# Branch-only (never lands): F-297 head 2796104d and F-304 head cdeef309 (full verify), and the nextest-only F-304
+# DO-NOT-LAND control 2 6ea9c1cb (cdeef309 with reconciling() forced false; expected red: 5 allocation unit tests + 2 suite restart tests):
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r50 verify
+name: gapE r51 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r50
+      - t3/gapE-gha-verify-r51
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r50-verify-${{ github.ref }}
+  group: gapE-r51-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,8 +30,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "head", sha: 92cd7aae3e83b5207d918b6baeba7b1cfca64beb, crates: "rk-kubelet" }
-          - { id: "ctl", sha: f460e4a668b6a1833d67f7612f1f4275b57d185a, crates: "rk-kubelet", tests_only: true }
+          - { id: "f297", sha: 2796104d27a6be8d3ad2ed0cdca1d62fd4fa1c2b, crates: "rk-apiserver" }
+          - { id: "f304", sha: cdeef3096282cf4c4a1999105330f67272eff9f6, crates: "rk-kubelet" }
+          - { id: "f304-ctl2", sha: 6ea9c1cb8237e692eb55ba32db92b29276cf6f04, crates: "rk-kubelet", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
@@ -79,4 +80,4 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
           git log --oneline -1
           # shellcheck disable=SC2086
-          cargo nextest run --locked --no-fail-fast -p rk-kubelet
+          cargo nextest run --locked --no-fail-fast $(printf -- '-p %s ' $CRATES)
