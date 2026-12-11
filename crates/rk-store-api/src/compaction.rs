@@ -1303,4 +1303,100 @@ mod tests {
         let t9 = t0 + Duration::from_secs(540);
         assert_eq!(tracker.plan(t9, rev(100), rev(100)), None);
     }
+
+    // Mutation-testing survivors (cargo-mutants, .github/workflows/mutants.yml).
+
+    #[test]
+    fn duration_cap_and_enable_flag() {
+        assert_eq!(MAX_COMPACTION_DURATION, Duration::from_secs(31_536_000));
+        assert!(!CompactionConfig::disabled().is_enabled());
+        assert!(CompactionConfig::new(Duration::from_millis(1), Duration::ZERO).is_enabled());
+    }
+
+    #[test]
+    fn sample_gap_is_retention_over_half_the_ring() {
+        let t = CompactionTracker::with_max_samples(Duration::from_secs(100), 10);
+        assert_eq!(t.min_sample_gap, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn samples_need_both_progress_and_the_minimum_gap() {
+        let t0 = Instant::now();
+        let mut t = CompactionTracker::with_max_samples(Duration::from_secs(100), 10);
+        t.seed(t0, rev(5), rev(0));
+        let n = t.sample_count();
+        let late = t0 + Duration::from_secs(60);
+        // Same revision, long after: no new checkpoint.
+        assert_eq!(t.plan(late, rev(5), rev(0)), None);
+        assert_eq!(t.sample_count(), n);
+        // New revision, but inside the minimum gap: no new checkpoint.
+        assert_eq!(t.plan(t0 + Duration::from_secs(1), rev(6), rev(0)), None);
+        assert_eq!(t.sample_count(), n);
+        // New revision past the gap: recorded.
+        assert_eq!(t.plan(late, rev(7), rev(0)), None);
+        assert_eq!(t.sample_count(), n + 1);
+    }
+
+    #[test]
+    fn drained_ring_gives_its_memory_back() {
+        let t0 = Instant::now();
+        let mut t = CompactionTracker::with_max_samples(Duration::from_secs(1), 1000);
+        t.seed(t0, rev(1), rev(0));
+        for i in 2..200u64 {
+            let _ = t.plan(t0 + Duration::from_millis(10 * i), rev(i), rev(0));
+        }
+        assert!(t.samples.capacity() > 64, "precondition: the ring grew");
+        t.record_compacted(rev(500));
+        assert_eq!(t.sample_count(), 0);
+        assert!(
+            t.samples.capacity() <= 64,
+            "capacity {}",
+            t.samples.capacity()
+        );
+    }
+
+    #[test]
+    fn loop_state_counts_ticks_and_respects_the_gate() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        let open = Arc::new(AtomicBool::new(false));
+        let gate_open = Arc::clone(&open);
+        let hooks = CompactionHooks {
+            gate: Some(Arc::new(move || gate_open.load(Ordering::SeqCst))),
+            ..CompactionHooks::default()
+        };
+        let retention = Duration::from_secs(10);
+        let mut st = CompactionLoopState::new(
+            CompactionConfig::new(Duration::from_secs(5), retention),
+            hooks,
+        );
+        let t0 = Instant::now();
+        st.tracker.seed(t0, rev(10), rev(0));
+        let aged = t0 + retention + Duration::from_secs(1);
+        // Gate closed: no proposal, but the aged sample is kept.
+        assert_eq!(st.plan_tick(aged, rev(20), rev(0)), None);
+        assert_eq!((st.stats.ticks, st.stats.noop_ticks), (1, 1));
+        open.store(true, Ordering::SeqCst);
+        let target = st
+            .plan_tick(aged, rev(20), rev(0))
+            .expect("aged sample proposes once the gate opens");
+        assert_eq!((st.stats.ticks, st.stats.noop_ticks), (2, 1));
+
+        // A Raft store may answer with a live floor above the target: only the
+        // target counts as durably compacted, the stats show the live floor.
+        st.finish_compact(target, Ok(rev(15)), Duration::ZERO);
+        assert_eq!(st.stats.compactions, 1);
+        assert_eq!(st.stats.last_compacted_rev, rev(15).get());
+        assert_eq!(st.tracker.last_compacted, target.min(rev(15)));
+        st.finish_compact(target, Ok(rev(12)), Duration::ZERO);
+        assert_eq!(st.stats.compactions, 2);
+        assert_eq!(
+            st.stats.last_compacted_rev,
+            rev(15).get(),
+            "max, never regresses"
+        );
+        st.finish_compact(target, Err(StoreError::Transient("x")), Duration::ZERO);
+        assert_eq!((st.stats.compactions, st.stats.errors), (2, 1));
+        st.finish_compact(target, Err(StoreError::Transient("y")), Duration::ZERO);
+        assert_eq!(st.stats.errors, 2);
+    }
 }
