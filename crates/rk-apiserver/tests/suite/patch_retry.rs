@@ -85,12 +85,13 @@ impl RivalStore {
             return;
         }
         self.cas_writes.fetch_add(1, Ordering::SeqCst);
-        let take = self
-            .rivals_left
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
-        if take.is_err() {
+        // One request at a time (the suite drives the pipeline on one
+        // thread): a plain load / store is enough.
+        let left = self.rivals_left.load(Ordering::SeqCst);
+        if left == 0 {
             return;
         }
+        self.rivals_left.store(left - 1, Ordering::SeqCst);
         let n = self.rival_writes.fetch_add(1, Ordering::SeqCst);
         match self.mode {
             Rival::AddKey => {
