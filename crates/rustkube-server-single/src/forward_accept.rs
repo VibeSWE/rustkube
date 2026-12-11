@@ -1340,7 +1340,9 @@ mod tests {
             let mut out = format!("-P FORWARD {policy}\n");
             for r in &self.forward {
                 let words: Vec<String> = r.iter().map(|w| quote_word(w)).collect();
-                out.push_str(&format!("-A {}\n", words.join(" ")));
+                out.push_str("-A ");
+                out.push_str(&words.join(" "));
+                out.push('\n');
             }
             out
         }
@@ -1349,7 +1351,9 @@ mod tests {
             self.child.as_ref().map(|rules| {
                 let mut out = format!("-N {CHILD_CHAIN}\n");
                 for r in rules {
-                    out.push_str(&format!("-A {}\n", r.join(" ")));
+                    out.push_str("-A ");
+                    out.push_str(&r.join(" "));
+                    out.push('\n');
                 }
                 out
             })
