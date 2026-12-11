@@ -376,6 +376,11 @@ pub struct Rt {
     /// container starts, rolls back, or is removed; never persists across an
     /// rt restart/reexec (fail closed at `StartContainer`).
     pub(crate) pending_mount_fds: BTreeMap<ContainerId, Vec<Option<OwnedFd>>>,
+    /// F-300: the device-node `O_PATH` fds passed in `CreateContainer`, one
+    /// per `spec.devices` entry, in order. Same lifetime as
+    /// [`Self::pending_mount_fds`] ([`Self::drop_pending_fds`]): an rt
+    /// restart loses them and `StartContainer` then fails loud (recreate).
+    pub(crate) pending_device_fds: BTreeMap<ContainerId, Vec<OwnedFd>>,
     /// R4 P1-1: the `--isolation` mode each container was created under
     /// (durable, next to the journal); start / exec refuse a weaker mode.
     pub(crate) iso_ledger: crate::isoledger::IsolationLedger,
@@ -642,6 +647,7 @@ impl Rt {
                 .as_deref()
                 .and_then(|p| crate::launch::PinnedVolumeRoot::pin(p).ok()),
             pending_mount_fds: BTreeMap::new(),
+            pending_device_fds: BTreeMap::new(),
             exe_trim: rustkube_anchor::trim::TrimSchedule::new(Instant::now()),
             cfg,
         };
@@ -662,6 +668,13 @@ impl Rt {
 }
 
 impl Rt {
+    /// Closes every fd still pinned for container `id` (mount sources and,
+    /// F-300, device nodes): on start, rollback, stop, remove and pod teardown.
+    pub(crate) fn drop_pending_fds(&mut self, id: &ContainerId) {
+        self.pending_mount_fds.remove(id);
+        self.pending_device_fds.remove(id);
+    }
+
     /// Anchor `recv` with a deadline (the socket is non-blocking).
     pub(crate) fn anchor_recv(&self, timeout: Duration) -> io::Result<(Msg, wire::Fds)> {
         let deadline = Instant::now() + timeout;
