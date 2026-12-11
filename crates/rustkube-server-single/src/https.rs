@@ -539,6 +539,36 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(&v).ok()
 }
 
+/// Adds request-scope warnings (recorded outside dispatch, e.g. by
+/// authentication; F-231) as `Warning: 299` headers AHEAD of the dispatch
+/// warnings already on the response (upstream's recorder keeps record
+/// order, and authentication runs first): a value is never repeated
+/// (upstream dedupes per request), and the total stays within the
+/// diagnostics cap.
+fn append_request_warnings(h: &mut http::HeaderMap, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let dispatch: Vec<HeaderValue> = h.get_all(http::header::WARNING).iter().cloned().collect();
+    h.remove(http::header::WARNING);
+    let mut kept: Vec<HeaderValue> = Vec::with_capacity(warnings.len() + dispatch.len());
+    for v in warnings
+        .iter()
+        .filter_map(|w| warning_value(w.as_str()))
+        .chain(dispatch)
+    {
+        if kept.len() >= rk_wire::json::MAX_FIELD_DIAGNOSTICS {
+            break;
+        }
+        if !kept.contains(&v) {
+            kept.push(v);
+        }
+    }
+    for v in kept {
+        h.append(http::header::WARNING, v);
+    }
+}
+
 /// Converts a pipeline response with the same wire semantics as
 /// `rk-apiserver`'s own HTTPS server: the pipeline's extra headers (`ETag`,
 /// `Vary`, `Cache-Control`, **`Content-Encoding`**, `Location`, `Expires`)
@@ -1991,11 +2021,13 @@ where
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let path = req.uri().path().to_owned();
 
-    let (mut outcome, captured) = scope_audit_capture(
-        shared.audit.enabled(),
-        handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
-    )
-    .await;
+    let ((mut outcome, captured), authn_warnings) =
+        rk_apiserver::webhook::scope_request_warnings(scope_audit_capture(
+            shared.audit.enabled(),
+            handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
+        ))
+        .await;
+    append_request_warnings(outcome.response.headers_mut(), &authn_warnings);
     let duration = started.elapsed();
 
     let completion =
